@@ -389,6 +389,10 @@ export function install(rt) {
   // Bumped each time the in-memory state is replaced from the file, so a queued
   // save cannot write a snapshot taken of the state it replaced.
   let lockEpoch = 0
+  // Bumped each time this host newly claims the state lock. A write lease captured
+  // under one ownership never becomes valid again after the lock is lost and retaken.
+  let lockLeaseSerial = 0
+  let lockOwned = false
   const adoptListeners = new Set()
   const onAdopted = (listener) => {
     adoptListeners.add(listener)
@@ -409,16 +413,32 @@ export function install(rt) {
       return ''
     }
   }
-  const lock = homeLock(join(home, 'state.lock'))
+  const lock = homeLock(join(home, 'state.lock'), { onWarn: warn })
+  const ownsLock = () => {
+    const owned = lock.owns()
+    if (!owned) lockOwned = false
+    return owned
+  }
+  const trackLockClaim = () => {
+    if (holder !== undefined) {
+      lockOwned = false
+      return
+    }
+    if (!ownsLock()) return
+    if (!lockOwned) lockLeaseSerial += 1
+    lockOwned = true
+  }
   const claimLock = () => {
     if (lockBroken) return
     try {
       mkdirSync(home, { recursive: true })
       holder = lock.claim()
+      trackLockClaim()
     } catch (error) {
       // An unusable lock (a read-only or odd file system) must not stop the team; a
       // save that then cannot write still rejects.
       lockBroken = true
+      lockOwned = false
       holder = undefined
       warn('ds-bot: cannot lock %s, so another dsh on the same data could undo changes: %s', home, error)
     }
@@ -783,6 +803,16 @@ export function install(rt) {
       state.prefs.theme = LEGACY_THEMES[state.prefs.theme]
       migrated = true
     }
+    if (state.prefs.defaultBotPreset !== undefined) {
+      const clean = typeof state.prefs.defaultBotPreset === 'string' ? state.prefs.defaultBotPreset.trim() : ''
+      if (clean === '') {
+        delete state.prefs.defaultBotPreset
+        migrated = true
+      } else if (clean !== state.prefs.defaultBotPreset) {
+        state.prefs.defaultBotPreset = clean
+        migrated = true
+      }
+    }
     if (state.works === null || typeof state.works !== 'object' || Array.isArray(state.works)) state.works = {}
     if (state.closedWorks === null || typeof state.closedWorks !== 'object' || Array.isArray(state.closedWorks)) state.closedWorks = {}
     if (state.pairLoops === null || typeof state.pairLoops !== 'object' || Array.isArray(state.pairLoops)) state.pairLoops = {}
@@ -1076,7 +1106,6 @@ export function install(rt) {
     if (hadHolder) {
       claimLock()
       if (holder === undefined) {
-        warn('ds-bot: the other dsh has closed; this one now saves the Bot team')
         warnedReadOnly = false
         const { foldedOpenParts } = adopt(readFileState())
         notifyStoreSync()
@@ -1085,12 +1114,16 @@ export function install(rt) {
         if ((foldedOpenParts || storageMigrated) && !(state.retiredParts?.length > 0) && stuck === undefined && !stopped) {
           void save().catch(error => warn('ds-bot: saving the migrated Bot team failed: %s', error))
         }
+        if (teamWriteAccess() === 'locked') {
+          warn('ds-bot: the other dsh has closed; this one now saves the Bot team')
+          rt.publishLocalFeed?.('team-lock-takeover', {})
+        }
         if (!stopped && stuck === undefined) {
           void rt.adoptLiveWork?.({ lazy: true }).catch(error => warn('ds-bot: adopting work after lock takeover failed: %s', error))
         }
         return
       }
-    } else if (!lockBroken && !lock.owns()) {
+    } else if (!lockBroken && !ownsLock()) {
       // A cached "writer" is stale once the lock file no longer names this host:
       // another dsh may have taken it over, or the file may just be gone. Re-claim
       // and re-check instead of trusting the flag.
@@ -1139,7 +1172,7 @@ export function install(rt) {
   const writable = () => {
     if (stuck !== undefined) return warnReadOnly()
     if (lockBroken) return true
-    if (holder === undefined && lock.owns()) return true
+    if (holder === undefined && ownsLock()) return true
     // Lost the lock: retake it when nobody else holds it (its file was deleted), else
     // another host took it over and this one stops writing.
     if (holder === undefined) {
@@ -1160,15 +1193,18 @@ export function install(rt) {
   )
 
   let queued
-  const save = ({ required = false, stage, commit } = {}) => {
-    if (stopped) return required ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
+  const save = ({ required = false, stage, commit, lease, beforeCommit, syncRename = false } = {}) => {
+    if (stopped) return required || lease !== undefined ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
+    if (lease !== undefined) {
+      try { assertTeamWriteLease(lease) } catch (error) { return Promise.reject(error) }
+    }
     indexSessions()
     // A reading host keeps the file's revision, so its window does not skip the next change.
     if (!writable()) return required ? Promise.reject(new Error(`This host cannot save the Bot team: ${readOnly()}`)) : writing
     // If reclaiming the lock or an earlier check queued an external-state adoption,
     // a required save's pre-adopt mutation is superseded and must never report success
     // by riding the write of the adopted state (#2576).
-    if (required && adopting !== undefined) {
+    if ((required || lease !== undefined) && adopting !== undefined) {
       const rejectSuperseded = () => {
         const ro = readOnly()
         if (ro !== undefined) throw new Error(`This host cannot save the Bot team: ${ro}`)
@@ -1177,15 +1213,24 @@ export function install(rt) {
       return adopting.then(rejectSuperseded, rejectSuperseded)
     }
     const epoch = lockEpoch
+    const serial = lockLeaseSerial
     const settle = result => {
       if (result?.skipped !== undefined && required) throw new Error(`This host cannot save the Bot team: ${result.skipped}`)
       if (required && (lockEpoch !== epoch || result?.epoch !== epoch)) throw adoptedSaveError()
     }
     // Transactional saves serialize on `writing` with their own dedicated write step,
     // never joining or letting concurrent `save()` calls coalesce onto uncommitted state.
-    if (typeof stage === 'function' || typeof commit === 'function') {
+    if (typeof stage === 'function' || typeof commit === 'function' || lease !== undefined || typeof beforeCommit === 'function') {
       queued = undefined
-      const job = queueWrite({ stage, commit, expectedEpoch: required ? epoch : undefined })
+      const job = queueWrite({
+        stage,
+        commit,
+        beforeCommit,
+        syncRename,
+        expectedEpoch: required ? epoch : undefined,
+        expectedSerial: required && !lockBroken ? serial : undefined,
+        lease,
+      })
       return job.then(settle)
     }
     // A save made while another waits in the queue joins it: that write takes its
@@ -1203,7 +1248,7 @@ export function install(rt) {
       return queued.then(settle)
     })
   }
-  const queueWrite = ({ stage, commit, expectedEpoch } = {}) => {
+  const queueWrite = ({ stage, commit, beforeCommit, syncRename = false, expectedEpoch, expectedSerial, lease } = {}) => {
     const run = writing.then(async () => {
       if (queued === job) queued = undefined
       // Re-check writability once the queued write runs: an adopt queued before
@@ -1212,8 +1257,12 @@ export function install(rt) {
         warnReadOnly()
         return { skipped: readOnly(), epoch: lockEpoch }
       }
+      if (lease !== undefined) assertTeamWriteLease(lease)
       if (expectedEpoch !== undefined && lockEpoch !== expectedEpoch) {
         throw adoptedSaveError()
+      }
+      if (expectedSerial !== undefined && !lockBroken && lockLeaseSerial !== expectedSerial) {
+        throw leaseLockLostError()
       }
       // The snapshot is taken here, so a save made while an adopt was pending
       // writes the adopted state, not the stale one it had. For transactional
@@ -1243,9 +1292,14 @@ export function install(rt) {
       try {
         await mkdir(home, { recursive: true })
         const ensureLock = () => {
+          if (lease !== undefined) assertTeamWriteLease(lease)
           if (lockEpoch !== epoch) throw adoptedSaveError()
+          if (expectedSerial !== undefined && !lockBroken && lockLeaseSerial !== expectedSerial) {
+            throw leaseLockLostError()
+          }
+          if (typeof beforeCommit === 'function') beforeCommit()
           if (lockBroken) return
-          const owned = lock.owns()
+          const owned = ownsLock()
           // An outside edit under this host's lock goes through the adopt step
           // instead of being written over; a removed file is just written again.
           const changed = owned && stamp() !== '' && stamp() !== seen
@@ -1264,13 +1318,20 @@ export function install(rt) {
         // as an empty team (#2238).
         await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
         ensureLock()
-        await replaceFile(temp, statePath, ensureLock)
-        if (typeof stage === 'function' || typeof commit === 'function') {
-          state.revision += 1
-          if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
-          commit?.()
-          indexSessions()
+        let committed = false
+        const applyCommit = () => {
+          if (committed) return
+          committed = true
+          if (typeof stage === 'function' || typeof commit === 'function') {
+            state.revision += 1
+            if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
+            commit?.()
+            indexSessions()
+          }
         }
+        const sync = lease !== undefined || syncRename === true
+        await replaceFile(temp, statePath, ensureLock, { sync, onReplaced: sync ? applyCommit : undefined })
+        applyCommit()
         seen = await stampAsync()
         rt.capabilitiesStateSaved?.()
         for (const listener of savedListeners) {
@@ -1284,7 +1345,7 @@ export function install(rt) {
     })
     writing = run.catch(() => {})
     const job = run.catch(error => {
-      warn('ds-bot: state write failed: %s', error)
+      if (error?.retryStage !== true) warn('ds-bot: state write failed: %s', error)
       throw error
     })
     return job
@@ -1293,13 +1354,53 @@ export function install(rt) {
   const teamWriteAccess = () => {
     if (stopped || readOnly() !== undefined) return undefined
     if (lockBroken) return 'unlocked'
-    return lock.owns() ? 'locked' : undefined
+    return ownsLock() ? 'locked' : undefined
+  }
+
+  const teamWriteLease = () => {
+    const access = teamWriteAccess()
+    if (access === undefined) return undefined
+    return Object.freeze({
+      epoch: lockEpoch,
+      serial: access === 'locked' ? lockLeaseSerial : 0,
+      access,
+    })
+  }
+
+  const leaseLockLostError = () => Object.assign(
+    new Error('ds-bot lost the state lock to another dsh'),
+    { code: 'ELOCKLOST' },
+  )
+
+  // Synchronous lease fence for state-adjacent durable writers such as coordination.sqlite.
+  // The lease is valid only for the exact state epoch and continuous lock ownership it was
+  // captured under; on filesystems where the lock itself is unusable, the state epoch is
+  // still enforced and the existing unlocked fallback remains.
+  const assertTeamWriteLease = (lease) => {
+    if (stopped) {
+      throw Object.assign(new Error('The Bot team cannot be written after this host stopped.'), { code: 'ELOCKLOST' })
+    }
+    const reason = readOnly()
+    if (reason !== undefined) {
+      throw Object.assign(new Error(`This host cannot write the Bot team: ${reason}`), { code: 'bot/read-only' })
+    }
+    if (!lease) throw leaseLockLostError()
+    if (lease.epoch !== lockEpoch) throw adoptedSaveError()
+    if (lease.access === 'unlocked') {
+      if (!lockBroken) throw leaseLockLostError()
+      return
+    }
+    if (lease.access !== 'locked') throw leaseLockLostError()
+    if (lease.serial !== lockLeaseSerial || lockBroken || !ownsLock()) throw leaseLockLostError()
   }
 
   ctx.effect(() => () => {
     stopped = true
     clearTimeout(waitingForSchedules)
-    return Promise.allSettled([writing, retiring, sweeping, rt.stopRetiringTasks?.(), ...noteOps.values(), ...activePreloads, ...noteReads.values()]).finally(() => lock.release())
+    return Promise.allSettled([writing, retiring, sweeping, rt.stopRetiringTasks?.(), ...noteOps.values(), ...activePreloads, ...noteReads.values()]).finally(() => {
+      lockOwned = false
+      lock.release()
+    })
   }, 'ds-bot: state lock')
 
   const botOf = id => (id === undefined ? undefined : own(state.bots, id))
@@ -1368,14 +1469,39 @@ export function install(rt) {
     }
     const held = [...chatOwners.keys(), ...groupOwners.keys(), ...roomOwners.keys()].filter(id => archived.has(id))
     if (held.length === 0) return
+    // A room deleteRoom() is carrying out archives its Sessions BEFORE the room record
+    // leaves the state, so an overlapping save() indexes the still-present room and
+    // would resurrect every Session it just archived — deletion then finishes with a
+    // live, un-archived Session behind. Sessions of a room on its way out stay down:
+    // deleteRoom re-archives them once the record is gone (and this lookup can no
+    // longer fire), and if the deletion itself fails, the room leaves the deleting set
+    // and the next save takes the Sessions back out for the retry.
+    const isSessionRestorable = (sessionId) => {
+      if (!chatOwners.has(sessionId) && !groupOwners.has(sessionId) && !roomOwners.has(sessionId)) return false
+      const deletingRooms = rt.deletingRooms
+      if (deletingRooms instanceof Set && deletingRooms.size > 0) {
+        const direct = roomOwners.get(sessionId)
+        if (direct !== undefined && deletingRooms.has(direct)) return false
+        const owner = groupOwners.get(sessionId)
+        if (owner?.roomId !== undefined && deletingRooms.has(owner.roomId)) return false
+      }
+      return true
+    }
+    const restorable = held.filter(isSessionRestorable)
+    if (restorable.length === 0) return
     restoring = (async () => {
-      for (const sessionId of held) {
+      for (const sessionId of restorable) {
+        // Re-check right before each `unarchiveSession` call so a room that entered
+        // `deleteRoom()` (or left `state.rooms`) while earlier items awaited is never
+        // un-archived after deletion starts.
+        if (!isSessionRestorable(sessionId)) continue
         await registry.unarchiveSession(sessionId)
           .then(() => warn('ds-bot: current Session %s was archived in DSH; taken back out', sessionId))
           .catch(error => warn('ds-bot: current Session %s is archived in DSH and could not be taken out: %s', sessionId, error))
       }
     })().finally(() => { restoring = undefined })
   }
+  const waitForRestore = () => restoring ?? Promise.resolve()
   const indexSessions = () => {
     chatOwners.clear()
     taskOwners.clear()
@@ -1462,6 +1588,10 @@ export function install(rt) {
   )
   const roomsOf = botId => (botId === undefined ? [] : Object.values(state.rooms).filter(room => Array.isArray(room?.members) && room.members.includes(botId)))
   const groupSessionsOf = botId => Object.values(state.rooms).map(room => room.sessions?.[botId]).filter(Boolean)
+  const hasGroupVaultHistory = botId => groupSessionsOf(botId).length > 0
+    || Object.values(state.rooms).some(room => room.segments?.[botId]?.length > 0)
+    || (botOf(botId)?.tasks ?? []).some(task => typeof task?.roomId === 'string' && task.roomId !== ''
+      && (sessionIdOf(task.sessionId) !== undefined || task.segments?.some(segment => sessionIdOf(segment?.sessionId) !== undefined)))
   const dropGroupSession = (room, botId) => {
     rt.clearGroupPresented?.(room.id, botId)
     if (room.memberDirs !== undefined) delete room.memberDirs[botId]
@@ -1473,6 +1603,7 @@ export function install(rt) {
     }
     const segments = room.segments?.[botId] ?? []
     const segIds = segments.map(segment => segment?.sessionId).filter(Boolean)
+    rt.cancelGroupSecretRequests?.(room.id, botId, sessionId === undefined ? segIds : [...segIds, sessionId])
     for (const segId of segIds) {
       delete state.switching[segId]
       rt.renewMemory?.(segId)
@@ -1480,10 +1611,15 @@ export function install(rt) {
       rt.forgetSessionTurn?.(segId)
       rt.forgetHeldSteps?.(segId)
       rt.forgetSessionModel?.(segId)
+      void ctx.workspaceRegistry.archiveSession(segId, { stopActivity: true }).catch(() => {})
     }
     const notesDeleted = segIds.length > 0 ? deleteSegmentNotes(segIds) : Promise.resolve()
     if (room.segments !== undefined) delete room.segments[botId]
-    if (sessionId === undefined) return notesDeleted
+    const cleanup = () => {
+      void rt.purgeGroupTombstones?.(botId)?.catch(error => rt.warn('ds-bot: could not purge group vault history: %s', error?.code ?? error?.name))
+      return notesDeleted
+    }
+    if (sessionId === undefined) return cleanup()
     delete state.switching[sessionId]
     if (state.questions !== undefined) delete state.questions[sessionId]
     if (state.views !== undefined) delete state.views[sessionId]
@@ -1499,13 +1635,14 @@ export function install(rt) {
     // A plain archive refuses a running Session, which would go on working for a group
     // that no longer has it.
     void ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true }).catch(() => {})
-    return notesDeleted
+    return cleanup()
   }
   // A group Session DSH can no longer open is set aside; the member's earlier parts in
   // the group stay, and its next turn there starts a new Session.
   const retireGroupSession = (room, botId) => {
     const sessionId = room.sessions?.[botId]
     if (sessionId === undefined) return
+    rt.cancelGroupSecretRequests?.(room.id, botId, [sessionId, ...(room.segments?.[botId] ?? []).map(part => part.sessionId)])
     delete room.sessions[botId]
     groupOwners.delete(sessionId)
     rt.cancelApprovals?.(sessionId)
@@ -1557,14 +1694,20 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, own, onSaved, onAdopted, closeCard,
+    state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, waitForRestore, own, onSaved, onAdopted, closeCard,
     readSegmentNote, readSegmentNoteAsync, preloadSegmentNotes, writeSegmentNote, deleteSegmentNotes,
-    teamWriteAccess,
+    teamWriteAccess, teamWriteLease, assertTeamWriteLease,
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession, isTeamSession,
     chatOwners, taskOwners, groupOwners, roomOwners, pastOwners,
     cacheAffinityOf, setCacheAffinity, forgetCacheAffinity,
-    groupSessionsOf, roomsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
+    groupSessionsOf, hasGroupVaultHistory, roomsOf, dropGroupSession, retireGroupSession, findBot, findRooms, isAdminOf,
   })
+
+  if (typeof ctx.provide === 'function') {
+    ctx.provide('dsBotRoster', Object.freeze({
+      botOf: id => (typeof id === 'string' && botOf(id) !== undefined ? chatOf(id) : undefined),
+    }))
+  }
 }
 
 // LEGACY: local-agent routes moved under the `local-` prefix (see engines.js).

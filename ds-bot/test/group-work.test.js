@@ -1355,6 +1355,333 @@ test('a late post body @Name wakes nobody (zero-echo), while explicit delegate_w
   assert.equal(saved.paused, undefined)
 })
 
+// #2659: a Bot's body @Name is display-only, so a group post that names a member wakes
+// nobody. The sender is told why, silently, once per room per minute — and the route is
+// still `visible`: the hint is the only change, nobody is woken by it.
+const notesAt = address => (rt.coordDb?.listInbox(address, { unreadOnly: true }) ?? [])
+  .filter(message => message.kind === 'note')
+// A Bot speaking in a room is answered in its room thread, so the hint lands there; only
+// `post_to_group` (an external post) answers in the Bot's own chat.
+const notesFor = botId => notesAt(`fg:${botId}`)
+const roomNotesFor = (roomId, botId) => {
+  const work = rt.coordDb?.getWorkByLogicalAddress(`room:${roomId}:${botId}`)
+  return work === undefined ? [] : notesAt(work.workId)
+}
+
+// A Bot that has been called in the room keeps a room thread to be answered in. A member the
+// round only invited has none — see the fallback test at the end.
+const openRoomThread = (roomId, botId, sessionId) => rt.coordDb.createWork({
+  botId,
+  kind: 'room_work',
+  roomId,
+  logicalAddress: `room:${roomId}:${botId}`,
+  sessionId,
+  status: 'idle',
+})
+
+const latePost = async (host, sessionId, turn, text) => {
+  host.emit(sessionId, 'turn/start', { turn })
+  host.emit(sessionId, 'user/message', { content: [{ type: 'text', text: 'go' }], source: { kind: 'bot', role: 'room', exchangeId: `x${turn}`, roomId: 'r1' } })
+  host.finish(sessionId, text)
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  return host.takePost()
+}
+
+// The hint follows the line into the book, and a late post only gets there when the group
+// Session takes it up: run that round so the assertion is about a line that really landed.
+const lateRound = async (host, sessionId, turn, text) => {
+  const post = await latePost(host, sessionId, turn, text)
+  const round = host.round(`late${turn}`, post)
+  await settle(() => round() !== undefined)
+  return post
+}
+
+test('a body @Name in a group reply tells the sender in its room thread (#2659)', async (t) => {
+  const host = await start(t)
+  openRoomThread('r1', 'b', 'gb')
+  const post = await latePost(host, 'gb', 1, '@Tester 看看这个')
+  assert.equal(post.source.route?.kind, 'visible')
+  const round = host.round('c0', post)
+  await settle(() => round() !== undefined)
+  assert.equal(host.agentOf('gc').calls.length, 0, 'the mentioned member stays unwoken')
+
+  await settle(() => roomNotesFor('r1', 'b').length === 1)
+  const [note] = roomNotesFor('r1', 'b')
+  assert.match(note.payload.renderedText, /^\[Group chat "Ops" · body @Name woke nobody · no reply needed\]/)
+  assert.match(note.payload.renderedText, /@Tester/)
+  assert.match(note.payload.renderedText, /delegate_work/)
+  // A Bot speaking in the room is offered delegate_work only: post_to_group refuses it there.
+  assert.doesNotMatch(note.payload.renderedText, /post_to_group/)
+  assert.deepEqual(notesFor('b'), [], 'the hint stays out of the private chat')
+  assert.equal(host.agentOf('b').calls.length, 0, 'the hint starts no turn in the sender either')
+  assert.equal(host.agentOf('gb').calls.length, 0)
+
+  // A Bot that ends every reply with an @ is told once a minute, not once a post.
+  await latePost(host, 'gb', 2, '@Tester 再看一个')
+  assert.equal(roomNotesFor('r1', 'b').length, 1, 'a second post inside the window adds no second hint')
+})
+
+test('a body @ that names nobody in the room tells the sender nothing (#2659)', async (t) => {
+  const host = await start(t)
+  openRoomThread('r1', 'b', 'gb')
+  const unnamed = await lateRound(host, 'gb', 1, '整理好了，@Nobody 不在群里。')
+  assert.equal(unnamed.source.route?.kind, 'visible')
+  await lateRound(host, 'gb', 2, '整理好了，没有 @。')
+  assert.deepEqual(roomNotesFor('r1', 'b'), [], 'neither post named a member, so neither explained anything')
+  // A later post that does name a member proves the channel works: the one note is its own.
+  await lateRound(host, 'gb', 3, '@Tester 请看一下')
+  await settle(() => roomNotesFor('r1', 'b').length === 1)
+  const [note] = roomNotesFor('r1', 'b')
+  assert.match(note.payload.renderedText, /@Tester/)
+  assert.equal(roomNotesFor('r1', 'b').length, 1, 'the two posts that named no member explained nothing')
+})
+
+test('an in-round reply that names a member tells the sender in its room thread (#2659)', async (t) => {
+  const host = await start(t)
+  openRoomThread('r1', 'b', 'gb')
+  const first = host.round('c1', host.say('@Writer 整理文档'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '@Tester 看看这个')
+  await settle(() => rt.roomOf('r1').log.some(line => line.text === '@Tester 看看这个'))
+  await settle(() => roomNotesFor('r1', 'b').length === 1)
+  assert.match(roomNotesFor('r1', 'b')[0].payload.renderedText, /@Tester/)
+  assert.equal(host.agentOf('gc').calls.length, 0, 'the @ in an in-round reply wakes nobody')
+  await settle(() => first() !== undefined)
+})
+
+test('a body @ inside code is not a mention and explains nothing (#2659)', async (t) => {
+  const host = await start(t)
+  openRoomThread('r1', 'b', 'gb')
+  // Inline code and a fenced block are literal text: neither names the member.
+  await lateRound(host, 'gb', 1, '用 `@Tester` 跑一下：\n```\n@Tester\n```\n')
+  await loopTurn(100)
+  assert.deepEqual(roomNotesFor('r1', 'b'), [], 'the code-only post explained nothing')
+  // Then a real mention in a fresh minute, so this green is earned by the second post alone.
+  t.mock.timers.enable({ apis: ['Date'] })
+  t.mock.timers.setTime(Date.now() + 61_000)
+  await lateRound(host, 'gb', 2, '@Tester 这个才算')
+  await settle(() => roomNotesFor('r1', 'b').length === 1)
+  assert.equal(roomNotesFor('r1', 'b').length, 1, 'only the real mention explained anything')
+})
+
+test('a body @ for a member delegate_work already woke is not hinted (#2659)', async (t) => {
+  const host = await start(t)
+  const first = host.round('c1', host.say('@Writer 整理文档'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  await host.tool('delegate_work', { to: 'Tester', goal: '测一下' }, 'gb')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.finish('gb', '@Tester 我在等你')
+  await settle(() => rt.roomOf('r1').log.some(line => line.text === '@Tester 我在等你'))
+  await loopTurn(100)
+  assert.deepEqual(roomNotesFor('r1', 'b'), [], 'the member was really called, so there is nothing to explain')
+  first.cancel()
+})
+
+test('a post that lands in a running round still explains the unwoken @ (#2659)', async (t) => {
+  const { host } = await busyRound(t)
+  const queued = host.agentOf('r1').calls.length
+  await host.tool('post_to_group', { group: 'Ops', message: '@Tester 只是通知', intent: 'notice' }, 'a')
+  await settle(() => notesFor('a').length === 1)
+  const [note] = notesFor('a')
+  assert.match(note.payload.renderedText, /@Tester/)
+  // An external post is answered in the Bot's own chat, where post_to_group is offered too.
+  assert.match(note.payload.renderedText, /post_to_group/)
+  assert.deepEqual(roomNotesFor('r1', 'a'), [], 'an external post is not answered in the room thread')
+  assert.equal(host.agentOf('r1').calls.length, queued, 'absorbed into the running round, not relayed')
+  assert.equal(host.agentOf('gc').calls.length, 0, 'a notice @ wakes nobody')
+})
+
+test('a notice with no round running still explains the unwoken @ (#2659)', async (t) => {
+  const host = await start(t)
+  // A finished round leaves the ledger anchor the zero-wake fast path needs.
+  const first = host.round('c1', host.say('@Writer 整理文档'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', '整理好了。')
+  await settle(() => first() !== undefined)
+  const queued = host.agentOf('r1').calls.length
+  const receipt = await host.tool('post_to_group', { group: 'Ops', message: '@Tester 只是通知', intent: 'notice' }, 'a')
+  assert.match(receipt, /as a notice/)
+  assert.equal(host.agentOf('r1').calls.length, queued, 'the line is written without waking the group Session')
+  await settle(() => notesFor('a').length === 1)
+  assert.match(notesFor('a')[0].payload.renderedText, /@Tester/)
+  assert.equal(host.agentOf('gc').calls.length, 0)
+})
+
+test('a member with no room thread is told in its own chat rather than losing the hint (#2659)', async (t) => {
+  const host = await start(t)
+  // No room thread: the round invited this member, so there is no room work to queue into.
+  await lateRound(host, 'gb', 1, '@Tester 看看这个')
+  await settle(() => notesFor('b').length === 1)
+  assert.match(notesFor('b')[0].payload.renderedText, /@Tester/)
+  assert.deepEqual(roomNotesFor('r1', 'b'), [], 'nothing was queued into a room thread that does not exist')
+})
+
+test('a hint never lands in a room work bound to an older part (#2659)', async (t) => {
+  const host = await start(t)
+  // The member's room work is still bound to the part it spoke on before the rollover: the
+  // address finds it, but a note queued there would never reach the part it speaks on now.
+  const { work: stale } = rt.coordDb.createWork({
+    botId: 'b',
+    kind: 'room_work',
+    roomId: 'r1',
+    logicalAddress: 'room:r1:b',
+    sessionId: 'gb-old',
+    status: 'idle',
+  })
+  await lateRound(host, 'gb', 1, '@Tester 看看这个')
+  await settle(() => notesFor('b').length === 1)
+  assert.match(notesFor('b')[0].payload.renderedText, /@Tester/)
+  assert.deepEqual(
+    (rt.coordDb.listInbox(stale.workId, { unreadOnly: true }) ?? []).filter(message => message.kind === 'note'),
+    [],
+    'the part the Bot left behind gets nothing',
+  )
+})
+
+test('a notice relayed into a new group stays an external post (#2659)', async (t) => {
+  const host = await start(t)
+  // The sender has a room work bound to the session it speaks on, so the relayed post would be
+  // taken for room speech if the queue lost its `externalPost` flag on the way through.
+  rt.coordDb.createWork({
+    botId: 'a',
+    kind: 'room_work',
+    roomId: 'r1',
+    logicalAddress: 'room:r1:a',
+    sessionId: 'ga',
+    status: 'idle',
+  })
+  await host.tool('post_to_group', { group: 'Ops', message: '@Tester 只是通知', intent: 'notice' }, 'a')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  const post = host.takePost()
+  const round = host.round('fresh', post)
+  await settle(() => round() !== undefined)
+  await settle(() => notesFor('a').length === 1)
+  assert.match(notesFor('a')[0].payload.renderedText, /post_to_group/)
+  assert.deepEqual(roomNotesFor('r1', 'a'), [], 'an external post is not answered in the room thread')
+})
+
+test('a hint never lands in a finished room work, which would archive it (#2659)', async (t) => {
+  const host = await start(t)
+  // A room work that already finished: `receiveMessage` answers `archived` for it and marks the
+  // row read at once, so a hint written there is never read again.
+  const { work: ended } = rt.coordDb.createWork({
+    botId: 'b',
+    kind: 'room_work',
+    roomId: 'r1',
+    logicalAddress: 'room:r1:b',
+    sessionId: 'gb',
+    status: 'done',
+  })
+  await lateRound(host, 'gb', 1, '@Tester 看看这个')
+  await settle(() => notesFor('b').length === 1)
+  assert.match(notesFor('b')[0].payload.renderedText, /@Tester/)
+  assert.deepEqual(
+    (rt.coordDb.listInbox(ended.workId, { unreadOnly: false }) ?? []).filter(message => message.kind === 'note'),
+    [],
+    'a finished room work gets nothing, so nothing is archived away',
+  )
+})
+
+test('a parked late reply does not re-hint a member it already called (#2659)', async (t) => {
+  await start(t)
+  rt.groupOwners.set('gb', { botId: 'b', roomId: 'r1' })
+  const { work: parent } = rt.coordDb.createWork({
+    botId: 'b',
+    kind: 'room_work',
+    roomId: 'r1',
+    logicalAddress: 'room:r1:b',
+    sessionId: 'gb',
+    status: 'running',
+  })
+  // A child finished while the parent's turn was still running: its result waits unread, which
+  // is the parked branch that draws the line itself.
+  rt.coordDb.receiveMessage({
+    workId: parent.workId,
+    kind: 'result',
+    dedupKey: 'child-1',
+    bodyPreview: 'child done',
+    payload: { text: 'child done' },
+    wake: false,
+  })
+  rt.markExplicitRoomCall('x1', 'c')
+  await rt.lateRoomReply('gb', { role: 'room', exchangeId: 'x1', workId: parent.workId }, '@Tester 收尾了', { toolCount: 1, turn: 1 })
+  await loopTurn(100)
+  assert.deepEqual(roomNotesFor('r1', 'b'), [], 'Tester was really called, so there is nothing to explain')
+})
+
+test('a real caller work that finished does not swallow the hint (#2659)', async (t) => {
+  const host = await start(t)
+  const first = host.round('c1', host.say('@Writer 整理文档'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  await host.tool('delegate_work', { to: 'Tester', goal: '测一下' }, 'gb')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.begin('gc')
+  host.finish('gc', '测好了。')
+  host.finish('gb', '整理好了。')
+  await loopTurn(200)
+  first.cancel()
+  await loopTurn(100)
+
+  // `delegate_work` opened a caller work on the same room address; it is finished now.
+  const caller = rt.coordDb.listWorks({ roomId: 'r1', botId: 'b', limit: 50 })
+    .find(work => String(work.workId).startsWith('rw_caller_'))
+  assert.ok(caller !== undefined, 'delegate_work opened a caller work for the group')
+  assert.ok(['done', 'failed', 'stopped'].includes(caller.status), `caller work should be finished, got ${caller.status}`)
+
+  // A later @ for someone it did not call must still reach it, and not into that closed work.
+  await lateRound(host, 'gb', 2, '@Chief 我这边收尾了')
+  // A finished caller work can still deliver a note of its own into this inbox, so wait for
+  // the hint itself: a count of one never holds when another note arrives first.
+  const hint = () => notesFor('b').find(note => /@Chief/.test(note.payload?.renderedText ?? ''))
+  await settle(() => hint() !== undefined)
+  assert.match(hint().payload.renderedText, /@Chief/)
+  assert.deepEqual(
+    (rt.coordDb.listInbox(caller.workId, { unreadOnly: false }) ?? []).filter(message => message.kind === 'note'),
+    [],
+    'the finished caller work got nothing',
+  )
+})
+
+test('a progress line through postToRoom does not re-hint a member already woken (#2659)', async (t) => {
+  const host = await start(t)
+  openRoomThread('r1', 'b', 'gb')
+  const first = host.round('c1', host.say('@Writer 整理文档'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  await host.tool('delegate_work', { to: 'Tester', goal: '测一下' }, 'gb')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  host.finish('gb', '整理好了。')
+  await loopTurn(100)
+  // Stop the round instead of waiting for the child it opened: the anchor is already written,
+  // and the line below needs no round running.
+  first.cancel()
+  await loopTurn(100)
+
+  // A progress line posted after the round closed lands through postToRoom. Its exchange really
+  // called Tester, so the @ in it asks for nothing and must not be explained.
+  rt.markExplicitRoomCall('x1', 'c')
+  await rt.roomStepText('gb', { role: 'room', exchangeId: 'x1' }, '@Tester 还在测', true)
+  await loopTurn(100)
+  assert.deepEqual(roomNotesFor('r1', 'b'), [], 'the member was really called, so there is nothing to explain')
+
+  // The same line shape from an exchange that called nobody does explain.
+  await rt.roomStepText('gb', { role: 'room', exchangeId: 'x2' }, '@Tester 换个说法', true)
+  await settle(() => roomNotesFor('r1', 'b').length === 1)
+})
+
+test('a post that really calls a member explains nothing (#2659)', async (t) => {
+  const host = await start(t)
+  await host.tool('post_to_group', { group: 'Ops', message: '@Tester 看一下文档', intent: 'request' }, 'a')
+  await settle(() => host.agentOf('r1').calls.length === 1)
+  assert.match(host.takePost().source.route?.kind ?? '', /^(call|request)$/)
+  await loopTurn(100)
+  assert.deepEqual(notesFor('a'), [], 'a call reached its member, so there is nothing to explain')
+})
+
 // #198: a post during a running round waited for the round's own relay before
 // anyone could see it. It is written into the log and the running round at once,
 // and the relay it still opens shows it again nowhere.
@@ -1494,6 +1821,124 @@ const fileOf = (store, post) => {
 }
 const orderOf = message => text(message).match(/Members answer this message one at a time: .+\./)?.[0]
 const togetherOf = message => text(message).match(/Called together with you: [^.]+\./)?.[0]
+
+test('a long group post masks the full text for Show all and the member relay', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const entry = { name: 'POST_KEY', purpose: 'private post purpose', value: 'synthetic post value' }
+  assert.equal((await host.call('secret-set', entry)).ok, true)
+  const raw = `${entry.name}: ${entry.purpose}: ${entry.value}`
+  const padding = filler(MESSAGE_INLINE_MAX)
+  await host.tool('post_to_group', { group: 'Ops', message: `@Writer ${raw}\n${padding}\n${raw}` }, 'a')
+  const post = host.takePost()
+  assert.doesNotMatch(postBody(post), /POST_KEY|private post purpose|synthetic post value/)
+  const { file } = fileOf(store, post)
+  const expanded = await host.call('file-text', { file })
+  host.ctx.sessionController.page = async () => ({
+    records: [{ event: { type: 'user/message', seq: 1, data: post } }],
+    hasMore: false,
+  })
+  const download = await host.call('file-download', { sessionId: 'r1', attachmentId: file.attachmentId })
+  const round = host.round('vault-post', post)
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  const relayed = fileOf(store, host.begin('gb'))
+  host.finish('gb', 'Read it.')
+  await settle(() => round() !== undefined)
+  assert.equal(expanded.ok, true)
+  const expected = `@Writer [secret]: [secret]: [secret]\n${padding}\n[secret]: [secret]: [secret]`
+  assert.equal(expanded.value.text, expected)
+  assert.equal(download.ok, true)
+  assert.equal(Buffer.from(download.value.bytes, 'base64').toString('utf8'), expected)
+  assert.equal(relayed.whole, expected)
+  assert.equal((await host.call('file-text', { file: { ...file, attachmentId: 'missing' } })).ok, false)
+})
+
+test('legacy group overflow masks deleted vault details only in the linked file', async (t) => {
+  const store = fakeAttachments()
+  const host = await start(t, {}, { attachments: store })
+  const entry = { name: 'LEGACY_POST_KEY', purpose: 'private legacy post purpose', value: 'synthetic legacy post value' }
+  const opening = `First paragraph: ${filler(MESSAGE_INLINE_MAX)}`
+  const whole = `${opening}\n${entry.name}: ${entry.purpose}: ${entry.value}`
+  // Use the same raw attachment writer and source fields as the pre-fix post tool.
+  const legacy = await rt.attachLong(whole, `Post from ${entry.name}.txt`)
+  const [file] = legacy.files
+  const post = {
+    content: [{ type: 'text', text: `[Group post from Chief]\n${legacy.text}` }, { type: 'file', attachment: file }],
+    source: { kind: SOURCE_KIND, role: 'post', form: 'relay', externalPost: true, senderSessionId: 'a', senderName: 'Chief', length: legacy.length, fullText: whole },
+  }
+  const uploaded = await store.saveFile({ data: Buffer.from(whole), name: 'Post from Chief.txt' })
+  const upload = { content: [{ type: 'text', text: legacy.text }, { type: 'file', attachment: uploaded }], source: { kind: 'user' } }
+  host.ctx.sessionController.page = async () => ({
+    records: [post, upload].map((data, i) => ({ event: { type: 'user/message', seq: i + 1, data } })),
+    hasMore: false,
+  })
+  const room = rt.roomOf('r1')
+  const record = { seq: 1, time: Date.now(), who: 'Chief', botId: 'a', text: legacy.text, files: [file] }
+  rt.ledger.append('group-r1', record)
+  await rt.ledger.written('group-r1')
+  room.log = [record]
+  room.seq = record.seq
+  assert.equal((await host.call('secret-set', entry)).ok, true)
+  assert.equal((await host.call('secret-delete', { name: entry.name })).ok, true)
+
+  const request = { sessionId: 'r1', attachmentId: file.attachmentId }
+  const expected = `${opening}\n[secret]: [secret]: [secret]`
+  const check = response => {
+    assert.equal(response.ok, true)
+    assert.equal(response.value.name, 'Post from [secret].txt')
+    assert.equal(Buffer.from(response.value.bytes, 'base64').toString(), expected)
+  }
+  await t.test('mobile download, whole and chunked', async () => {
+    check(await host.call('file-download', request))
+    check(await host.call('file-download', { ...request, offset: 0 }))
+    const other = await host.call('file-download', { ...request, attachmentId: uploaded.attachmentId })
+    assert.equal(other.value.name, uploaded.name)
+    assert.equal(Buffer.from(other.value.bytes, 'base64').toString(), whole)
+  })
+  await t.test('HTTP API download of the Show all file', async () => {
+    const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await rt.apiEndpoint('api-token-create', { name: 'History reader', scopes: ['read'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}` }
+    const history = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, { headers })
+    assert.equal(history.status, 200)
+    const ref = (await history.json()).items.find(item => item.whole)?.whole.fileRef
+    assert.equal(typeof ref, 'string')
+    const download = await fetch(`${view.baseUrl}/v1/files/${ref}`, { headers })
+    assert.equal(download.status, 200)
+    assert.match(download.headers.get('content-disposition'), /Post from (?:\[secret\]|%5Bsecret%5D)\.txt/)
+    assert.equal(await download.text(), expected)
+  })
+  await t.test('member relay', async () => {
+    const masked = { ...record, text: '[secret]\nFirst paragraph: ' + filler(MESSAGE_INLINE_MAX) }
+    room.log = [masked]
+    const round = host.round('legacy-overflow', host.say('@Writer Please read the earlier post.'))
+    await settle(() => host.agentOf('gb').calls.length === 1)
+    const relayed = fileOf(store, host.begin('gb'))
+    host.finish('gb', 'Read it.')
+    await settle(() => round() !== undefined)
+    assert.equal(relayed.file?.name, 'Post from [secret].txt')
+    assert.equal(relayed.whole, expected)
+    assert.equal(fileOf(store, post).whole, whole)
+  })
+  await t.test('locked vault withholds linked bytes and name', async () => {
+    const unavailable = rt.groupVaultUnavailable
+    rt.groupVaultUnavailable = () => true
+    try {
+      const hidden = await host.call('file-download', request)
+      assert.equal(hidden.value.name, 'Post.txt')
+      assert.equal(Buffer.from(hidden.value.bytes, 'base64').toString(), '[hidden until vault unlocks]')
+      room.seen.b = 0
+      const round = host.round('legacy-overflow-locked', host.say('@Writer Please look again.'))
+      await settle(() => host.agentOf('gb').calls.length === 2)
+      const turn = host.begin('gb')
+      host.finish('gb', 'Noted.')
+      await settle(() => round() !== undefined)
+      assert.equal(fileOf(store, turn).file, undefined)
+    } finally {
+      rt.groupVaultUnavailable = unavailable
+    }
+  })
+})
 
 test('a long post calls a member named past the preview, and the preview stays the opening', async (t) => {
   const store = fakeAttachments()
@@ -2253,6 +2698,21 @@ function codexGroupAdapter(t, args = []) {
   return adapter
 }
 
+function recordedMethods(contents) {
+  // The fixture ends every record with a newline. A poll can see the next append in progress.
+  return contents.split('\n').slice(0, -1).map(line => JSON.parse(line).method)
+}
+
+test('Codex RPC polling reads only complete records', () => {
+  const first = '{"method":"thread/start"}\n'
+  const partial = '{"method":"turn/'
+  assert.deepEqual(recordedMethods(''), [])
+  assert.deepEqual(recordedMethods(partial), [])
+  assert.deepEqual(recordedMethods(first + partial), ['thread/start'])
+  assert.deepEqual(recordedMethods(first + partial + 'start"}\n'), ['thread/start', 'turn/start'])
+  assert.throws(() => recordedMethods(first + partial + '\n'), SyntaxError)
+})
+
 test('a cold Codex group delegation still returns its result after 64 seconds of thread startup', { timeout: 20_000 }, async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   t.after(() => t.mock.timers.reset())
@@ -2261,7 +2721,7 @@ test('a cold Codex group delegation still returns its result after 64 seconds of
   const gate = join(host.home, 'release-thread-start')
   const record = join(host.home, 'codex-rpc.jsonl')
   const methods = () => existsSync(record)
-    ? readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line).method)
+    ? recordedMethods(readFileSync(record, 'utf8'))
     : []
   const adapter = codexGroupAdapter(t, ['--thread-start-gate', gate, '--record', record, '--text-only'])
   const first = host.round('codex-cold-delegation', host.say('@Chief ask Writer for a report'))

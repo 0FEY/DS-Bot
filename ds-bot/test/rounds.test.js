@@ -39,6 +39,8 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
     return inboxes.get(sessionId)
   }
   let sessions = 0
+  const liveSessions = new Map()
+  const sessionEvents = new Map()
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -61,13 +63,27 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
       selectModel: async () => {},
       prompt: async (request) => {
         const inbox = inboxOf(request.sessionId)
-        inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn'].push({ id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+        const target = request.mode === 'steer' ? 'next-step' : 'next-turn'
+        const list = inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn']
+        const start = list.length
+        const msg = { id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content }
+        list.push(msg)
+        const events = sessionEvents.get(request.sessionId) ?? []
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: events.length + 1,
+          data: { target, start, removedCount: 0, inserted: [msg] },
+        })
+        sessionEvents.set(request.sessionId, events)
+        if (!liveSessions.has(request.sessionId)) {
+          liveSessions.set(request.sessionId, { id: request.sessionId, snapshotEvents: () => [...(sessionEvents.get(request.sessionId) ?? [])] })
+        }
         return { accepted: true }
       },
       page: async () => ({ events: [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   let route
   const register = ctx.connection.fetch.register
@@ -909,6 +925,40 @@ test('in admin mode a sole admin that passes leaves the group a notice', async (
   assert.match(turn.message.content[0].text, notice)
   await answer(turn.sessionId, turn.message.source.exchangeId, 'Here.', 2)
   await next
+})
+
+test('in admin mode a private secret handoff does not leave a no-answer notice', async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = (await call('state', {})).value.mainBotId
+  await call('update-room', { id: room.id, mode: 'admin' })
+
+  await emit(room.id, userMessage('Check the service.'))
+  const running = relay(room.id, 'secret-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+  await answer(first.sessionId, first.message.source.exchangeId, '', 1, { during: async () => {
+    let concluded = false
+    const request = rt.teamTools.find(tool => tool.name === 'request_secret')
+    assert.match(await request.execute({ name: 'SERVICE_KEY', purpose: 'Check the service' }, {
+      agent: { id: first.sessionId }, concludeTurn() { concluded = true },
+    }), /waiting/i)
+    assert.equal(concluded, true)
+  } })
+  const result = JSON.parse(await running)
+  assert.equal(rt.state.secretRequests[chief][0].status, 'pending')
+  const log = rt.roomOf(room.id).log
+  assert.ok(log.some(line => line.text === 'Waiting for the user to answer a private request.'))
+  assert.equal(result.replies.some(reply => reply.kind === 'admin-passed'), false)
+  assert.equal(log.some(line => line.reason === 'admin-passed'), false)
+
+  await emit(room.id, userMessage('Anything else?'))
+  const next = relay(room.id, 'silent-round')
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  await answer(second.sessionId, second.message.source.exchangeId, '[PASS]', 2)
+  assert.ok(JSON.parse(await next).replies.some(reply => reply.kind === 'admin-passed'))
 })
 
 test('in admin mode an admin that answers leaves the group no notice', async (t) => {

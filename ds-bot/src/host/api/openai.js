@@ -1,6 +1,6 @@
 // Thin opt-in OpenAI-compatible adapter (/compat/openai/v1/*) backed by the exact same
 // Run coordinator, auth, scopes, and privacy filters as /v1/*.
-import { createRequestAbortSignal, createSsePacer, httpError, readJsonBody, sendJson } from './routes.js'
+import { createRequestAbortSignal, createSsePacer, httpError, MULTIMODAL_JSON_BODY_LIMIT, readJsonBody, sendJson } from './routes.js'
 
 // Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
 // SSE responses from surfacing as unhandled 'error' events that crash the host.
@@ -12,21 +12,40 @@ const DEFAULT_SYNC_WAIT_SEC = 180
 // Same teardown grace as the /v1 SSE streams: a torn-down end() must actually disconnect.
 const SSE_DESTROY_GRACE_MS = 1_500
 
-function extractLastUserText(messages) {
-  if (!Array.isArray(messages)) return ''
+function extractLastUserInput(messages) {
+  if (!Array.isArray(messages)) return { text: '', attachments: [] }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i]
     if (msg?.role !== 'user') continue
-    if (typeof msg.content === 'string') return msg.content.trim()
+    if (typeof msg.content === 'string') return { text: msg.content.trim(), attachments: [] }
     if (Array.isArray(msg.content)) {
-      return msg.content
-        .filter(part => part?.type === 'text' && typeof part.text === 'string')
-        .map(part => part.text)
-        .join('\n')
-        .trim()
+      const texts = []
+      const attachments = []
+      for (const part of msg.content) {
+        if (!part || typeof part !== 'object') continue
+        if ((part.type === 'text' || part.type === 'input_text') && typeof part.text === 'string') {
+          texts.push(part.text)
+        } else if (part.type === 'image_url' || part.type === 'input_image') {
+          const rawUrl = typeof part.image_url === 'string'
+            ? part.image_url
+            : typeof part.image_url?.url === 'string'
+              ? part.image_url.url
+              : null
+          if (rawUrl === null || rawUrl.trim() === '') {
+            throw httpError(400, 'api/invalid-attachment', 'image_url content part must contain a non-empty url')
+          }
+          attachments.push({
+            url: rawUrl,
+            ...(typeof part.name === 'string' && part.name.trim() !== '' ? { name: part.name } : {}),
+          })
+        } else {
+          throw httpError(400, 'api/invalid-attachment', `Unsupported content part type "${String(part.type ?? '')}"; supported types are text and image_url`)
+        }
+      }
+      return { text: texts.join('\n').trim(), attachments }
     }
   }
-  return ''
+  return { text: '', attachments: [] }
 }
 
 function parseModelTarget(model) {
@@ -75,13 +94,16 @@ export function createOpenAiHandler({ auth, service, runs, sseClients, onStateCh
     }
 
     if (req.method === 'POST' && sub === 'chat/completions') {
-      const body = await readJsonBody(req)
+      if (!principal.hasScope('message')) {
+        throw httpError(403, 'api/scope-required', 'This endpoint requires the "message" scope')
+      }
+      const body = await readJsonBody(req, MULTIMODAL_JSON_BODY_LIMIT)
       const target = parseModelTarget(body.model)
       if (target === null) {
         throw httpError(400, 'api/invalid-model', 'model must be "dsbot/bot/<id>" or "dsbot/group/<id>"')
       }
-      const text = extractLastUserText(body.messages)
-      if (text === '') {
+      const { text, attachments } = extractLastUserInput(body.messages)
+      if (text === '' && attachments.length === 0) {
         throw httpError(400, 'api/invalid', 'messages must contain at least one non-empty user message')
       }
       const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined
@@ -92,8 +114,8 @@ export function createOpenAiHandler({ auth, service, runs, sseClients, onStateCh
       let run
       try {
         ({ run } = target.kind === 'bot'
-          ? await service.sendToBot(principal, target.id, { text, mode: 'chat', wait }, { idempotencyKey, signal: abort.signal })
-          : await service.sendToGroup(principal, target.id, { text, wait }, { idempotencyKey, signal: abort.signal }))
+          ? await service.sendToBot(principal, target.id, { text, attachments, mode: 'chat', wait }, { idempotencyKey, signal: abort.signal, imagesOnly: true })
+          : await service.sendToGroup(principal, target.id, { text, attachments, wait }, { idempotencyKey, signal: abort.signal, imagesOnly: true }))
       } finally {
         abort.cleanup()
       }

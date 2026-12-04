@@ -14,7 +14,7 @@ const NO_WORK = () => false
 
 export function ApprovalDock(props) {
   const everActiveRef = useRef(false)
-  const { botId, sessionId, useWork } = props
+  const { botId, sessionId, subagentSessionId, useWork } = props
   const useReadWork = useWork ?? NO_WORK
   const hasApproval = useReadWork((work) => {
     const approvals = work?.approvals
@@ -26,9 +26,12 @@ export function ApprovalDock(props) {
         && !entry.roomId
         && entry.answerable !== false)
     }
-    if (sessionId) {
+    if (sessionId || subagentSessionId) {
       return approvals.some(entry => entry
-        && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
+        && (
+          (sessionId && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId))
+          || (subagentSessionId && (entry.sessionId === subagentSessionId || entry.ownerSessionId === subagentSessionId))
+        )
         && !entry.botId
         && !entry.taskId
         && !entry.roomId

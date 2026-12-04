@@ -845,6 +845,28 @@ export function install(rt) {
           })
           continue
         }
+        if (deliveryStatus?.status === 'not_found' && !deliveryStatus.truncated) {
+          // The original may still be parked in an earlier part for its switch retry. Checking
+          // earlier parts or handing them on is not a failed status read of this session, so a
+          // failure there falls back to the ordinary recovery instead of pausing the work.
+          let held = false
+          try {
+            held = await rt.hasHeldPartDelivery?.(sessionId, work) === true
+          } catch (error) {
+            rt.warn?.('ds-bot: checking earlier parts for %s failed: %s', work.workId, error?.message ?? error)
+          }
+          // A concurrent part retry may already have moved the original claim
+          // since the status query. Let that delivery finish with its original key.
+          if (held || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+            liveTaskSessions.add(sessionId)
+            if (held) {
+              await rt.heldBack().catch(error => {
+                rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
+              })
+            }
+            continue
+          }
+        }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
         const reconciled = coordDb.transaction(() => {
           // Re-verify inside the write transaction that the work still holds the exact

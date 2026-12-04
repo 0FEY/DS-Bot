@@ -45,7 +45,7 @@ function presetRow(row, current, pick) {
 // The Agent preset a Bot runs on: the default, or one preset from the profile's
 // directory. A broken preset cannot be picked and says why; a preset the profile
 // no longer serves stays visible as missing, and the default clears it.
-export function AgentPresetMenu({ value, presets = null, dsBotDefault, error = '', onRefresh, onPick, wide = false, disabled = false, portalRef }) {
+export function AgentPresetMenu({ value, presets = null, dsBotDefault, error = '', onRefresh, onPick, allowReselect = false, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu()
   const state = presetState(value, presets, dsBotDefault)
   const rows = presetRows(value, presets, dsBotDefault)
@@ -59,7 +59,7 @@ export function AgentPresetMenu({ value, presets = null, dsBotDefault, error = '
   const pick = (id) => {
     close()
     const next = typeof id === 'string' && id !== '' ? id : null
-    if (next !== current) onPick(next)
+    if (allowReselect || next !== current) onPick(next)
   }
   // The menu's own children: the failure first, then the presets, then the retry.
   const children = [

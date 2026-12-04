@@ -7,7 +7,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { useOptionKeys } from 'deep-view/react'
 import { BotAvatar, RoomAvatar } from './mark.js'
 import { Segmented } from './motion.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { CheckIcon, ChevronRightIcon, CloseIcon } from './icons.js'
 import { Elapsed } from './cells.js'
 import { ApprovalCard, ComputerAppApprovalCard } from './member-status.js'
@@ -23,7 +23,7 @@ import { sendsOnEnter } from './enter-key.js'
 import { currentPart, previewOf } from './text.js'
 import { t } from './i18n.js'
 import { INBOX_SECTIONS, inboxSummary, inboxTag } from './inbox-text.js'
-import { InboxEntry, InboxIcon, inboxItems, waitLineOf, waitsOf } from './inbox-summary.js'
+import { InboxEntry, InboxIcon, inboxItems, isInboxOnlySecret, secretRequestOf, waitLineOf, waitsOf } from './inbox-summary.js'
 
 export { InboxEntry, InboxIcon, inboxItems, waitLineOf, waitsOf }
 
@@ -51,7 +51,7 @@ function hasOwnAction(item, bot, roster, hooks) {
     case 'computer': return Boolean(bot && hooks.asks[item.ref])
     case 'question': return Boolean(roster.questions?.[item.sessionId])
     case 'view': return Boolean(roster.views?.[item.sessionId])
-    case 'secret': return Boolean(bot && (roster.secretRequests?.[item.botId] ?? []).some(entry => entry.id === item.ref))
+    case 'secret': return Boolean(bot && secretRequestOf(roster, item))
     case 'connector': return Boolean(bot && (roster.connectorRequests?.[item.botId] ?? []).some(entry => entry.id === item.ref))
     case 'mail': return Boolean(bot && (roster.mailRequests?.[item.botId] ?? []).some(entry => entry.id === item.ref))
     case 'handoff': return Boolean(bot && (item.surface === 'computer' ? hooks.computerHolds[item.botId] : hooks.browserHolds[item.botId]))
@@ -133,7 +133,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     case 'computer': {
       const ask = hooks.asks[item.ref]
       return ask && bot
-        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions })
+        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions, readOnly: Boolean(roster?.readOnly) })
         : compact('Open in chat', open)
     }
     case 'question': {
@@ -145,7 +145,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
       return view ? h(PendingView, { sessionId: item.sessionId, view, actions, inline: true }) : compact('Open in chat', open)
     }
     case 'secret': {
-      const request = (roster.secretRequests?.[item.botId] ?? []).find(entry => entry.id === item.ref)
+      const request = secretRequestOf(roster, item)
       return request && bot ? h(SecretCard, { sessionId: request.sessionId ?? currentPart(bot), bot, request, roster, actions, inline: true }) : compact('Open in chat', open)
     }
     case 'connector': {
@@ -188,7 +188,7 @@ function TriageCard({ item, gone, roster, actions, hooks, itemRef }) {
   const room = item.roomId === undefined ? undefined : roster.roomsById?.[item.roomId]
   const who = [bot?.name, room?.name].filter(Boolean).join(' · ')
   const summary = inboxSummary(item, t, id => roster.byId?.[id]?.name)
-  const showOpenLink = !gone && hasOwnAction(item, bot, roster, hooks)
+  const showOpenLink = !gone && !isInboxOnlySecret(roster, item) && hasOwnAction(item, bot, roster, hooks)
   return h('article', {
     ref: itemRef,
     tabIndex: gone ? undefined : -1,
@@ -311,6 +311,7 @@ export function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWo
   const nameOf = id => roster.byId?.[id]?.name ?? roster.roomsById?.[id]?.name ?? ''
   useEffect(() => { if (who !== 'all' && !sources.includes(who)) setWho('all') }, [sources.join('|')])
   useEscape(() => actions.closeInbox?.())
+  useCloseLayer(() => actions.closeInbox?.())
 
   // Conversations with replies not read yet: a Bot's own chat, or a group chat. A Bot's
   // chat reads the window's completions (bot-completions.js leaves out exchanges the user

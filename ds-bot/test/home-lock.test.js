@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import fs from 'node:fs'
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { homeLock, pidAlive, processStartDefault, procStatStart, psLstart } from '../src/host/home-lock.js'
+import { createWinProcessTimeProbe, homeLock, pidAlive, processStartDefault, procStatStart, psLstart, WIN_NATIVE_UNAVAILABLE } from '../src/host/home-lock.js'
 import { fakeContext } from './fake-ctx.js'
 
 const tempHome = (t) => {
@@ -451,10 +451,83 @@ test('a missing absolute PowerShell falls back to the bare shell exactly once', 
 
 test('the Windows probe never spawns a shell for a malformed pid', () => {
   const { calls, execFile } = fakeExecFile(['133820577300000000\n'])
-  for (const pid of [0, -1, 1.5, NaN]) {
+  for (const pid of [0, -1, 1.5, NaN, 0x80000000, Number.MAX_SAFE_INTEGER]) {
     assert.equal(processStartDefault('win32', pid, { execFile }), undefined)
   }
   assert.deepEqual(calls, [])
+})
+
+test('the native Windows kernel32 probe uses WaitForSingleObject and GetProcessTimes and falls back cleanly (#2857)', () => {
+  const makeFakeKoffi = ({
+    open = () => ({ h: 1 }),
+    waitResult = 0x102,
+    exitCodeOk = 1,
+    exitCode = 259,
+    lastError = 0,
+    timesOk = 1,
+    creation = 133820577300000000n,
+    exit = 0xdeadbeefcafebaben,
+  } = {}) => {
+    const closed = []
+    let currentError = lastError
+    const api = {
+      OpenProcess: (access, inherit, pid) => (typeof open === 'function' ? open({ access, inherit, pid, setError: code => { currentError = code } }) : open),
+      WaitForSingleObject: () => waitResult,
+      GetExitCodeProcess: (_h, lpExitCode) => {
+        if (!exitCodeOk) return 0
+        lpExitCode[0] = exitCode
+        return 1
+      },
+      GetProcessTimes: (_h, lpCreation, lpExit) => {
+        if (!timesOk) return 0
+        lpCreation[0] = Number(creation & 0xffffffffn)
+        lpCreation[1] = Number((creation >> 32n) & 0xffffffffn)
+        lpExit[0] = Number(exit & 0xffffffffn)
+        lpExit[1] = Number((exit >> 32n) & 0xffffffffn)
+        return 1
+      },
+      CloseHandle: (h) => { closed.push(h); return 1 },
+      GetLastError: () => currentError,
+    }
+    return {
+      closed,
+      koffi: {
+        load(dll) {
+          assert.equal(dll, 'kernel32.dll')
+          return { func: sig => api[/\b(OpenProcess|WaitForSingleObject|GetExitCodeProcess|GetProcessTimes|CloseHandle|GetLastError)\b/u.exec(sig)[1]] }
+        },
+      },
+    }
+  }
+
+  const live = makeFakeKoffi()
+  const { calls, execFile } = fakeExecFile(['999\n'])
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(live.koffi), execFile }), 'win:133820577300000000')
+  assert.equal(live.closed.length, 1)
+  assert.equal(calls.length, 0)
+
+  const exited = makeFakeKoffi({ waitResult: 0 })
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(exited.koffi), execFile }), null)
+  assert.equal(exited.closed.length, 1)
+
+  const waitFailed = makeFakeKoffi({ waitResult: 0xffffffff })
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(waitFailed.koffi), execFile }), undefined)
+  assert.equal(waitFailed.closed.length, 1)
+
+  const limited = makeFakeKoffi({
+    open: ({ access, setError }) => (access === 0x00101000 ? (setError(5), null) : { h: 2 }),
+    exitCode: 0,
+  })
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(limited.koffi), execFile }), null)
+  assert.equal(limited.closed.length, 1)
+
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ open: () => null, lastError: 87 }).koffi), execFile }), null)
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ open: () => null, lastError: 5 }).koffi), execFile }), null)
+  assert.equal(processStartDefault('win32', 101, { winNative: createWinProcessTimeProbe(makeFakeKoffi({ open: () => null, lastError: 1450 }).koffi), execFile }), undefined)
+
+  const fb = fakeExecFile(['133820577300000000\n'])
+  assert.equal(processStartDefault('win32', 101, { winNative: () => WIN_NATIVE_UNAVAILABLE, execFile: fb.execFile }), 'win:133820577300000000')
+  assert.equal(fb.calls.length, 1)
 })
 
 test('the macOS probe pins UTC, waits a loaded-runner budget and fails closed on timeout', () => {
@@ -680,4 +753,403 @@ test('a host that lost the lock does not delete the new holder\'s file on exit',
     process.exit(0)
   `)
   assert.equal(readFileSync(path, 'utf8'), theirs)
+})
+
+test('atomic stale-lock reclaim guard blocks concurrent unlinks, respects live guards, and cleans up dead guards', (t) => {
+  // 1. Live reclaim guard for the dead token prevents a concurrent reclaimer from unlinking lockPath.
+  {
+    const home = tempHome(t)
+    const path = join(home, 'state.lock')
+    writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-T1', since: Date.now() - 120_000 }))
+    const guardPath = `${path}.reclaim.t-dead-T1`
+    writeFileSync(guardPath, JSON.stringify({ pid: 303, host: hostname(), token: 'live-guard-G1', targetToken: 'dead-T1', at: Date.now() }))
+    const contender = homeLock(path, { pid: 202, isAlive: pid => pid === 303 })
+    t.after(() => contender.release())
+    const conflict = contender.claim()
+    assert.notEqual(conflict, undefined, 'live reclaim guard must block concurrent reclaimer')
+    assert.equal(conflict.pid, 303)
+    assert.equal(contender.owns(), false)
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'dead-T1', 'concurrent reclaimer must never unlink lockPath while live guard exists')
+    assert.equal(existsSync(guardPath), true, 'live guard file must stay untouched')
+  }
+
+  // 2. Dead reclaim guard (previous reclaimer crashed mid-reclaim) is safely cleared and lock reclaimed.
+  {
+    const home = tempHome(t)
+    const path = join(home, 'state.lock')
+    writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-T2', since: Date.now() - 120_000 }))
+    const guardPath = `${path}.reclaim.t-dead-T2`
+    writeFileSync(guardPath, JSON.stringify({ pid: 99999998, host: hostname(), token: 'dead-guard-G2', targetToken: 'dead-T2', at: Date.now() - 120_000 }))
+    const old = new Date(Date.now() - 120_000)
+    utimesSync(path, old, old)
+    utimesSync(guardPath, old, old)
+    const reclaimer = homeLock(path, { pid: 202, isAlive: () => false })
+    t.after(() => reclaimer.release())
+    assert.equal(reclaimer.claim(), undefined)
+    assert.equal(reclaimer.owns(), true)
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+    assert.deepEqual(
+      readdirSync(home).filter(name => name.includes('.reclaim')),
+      [],
+      'no leftover reclaim guard files may remain after dead-guard recovery',
+    )
+  }
+
+  // 3. Delayed reclaimer arriving after winner reclaimed T1 -> T2 and removed guard must NOT unlink T2.
+  {
+    const home = tempHome(t)
+    const path = join(home, 'state.lock')
+    writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-T3', since: Date.now() - 120_000 }))
+    const winner = homeLock(path, { pid: 303, isAlive: pid => pid === 303 })
+    const loser = homeLock(path, { pid: 202, isAlive: pid => pid === 303 })
+    t.after(() => { winner.release(); loser.release() })
+    const originalLink = fs.linkSync
+    let winnerClaimed = false
+    fs.linkSync = (existingPath, newPath, ...args) => {
+      if (!winnerClaimed && newPath === `${path}.reclaim.t-dead-T3`) {
+        winnerClaimed = true
+        fs.linkSync = originalLink
+        syncBuiltinESMExports()
+        assert.equal(winner.claim(), undefined, 'winner reclaims dead-T3 first')
+      }
+      return originalLink(existingPath, newPath, ...args)
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fs.linkSync = originalLink
+      syncBuiltinESMExports()
+    })
+    const conflict = loser.claim()
+    assert.equal(conflict?.pid, 303, 'delayed loser must observe winner as live holder')
+    assert.equal(loser.owns(), false)
+    assert.equal(winner.owns(), true, 'delayed loser must NEVER unlink winner fresh lock')
+    assert.deepEqual(readdirSync(home).filter(name => name.includes('.reclaim')), [])
+  }
+})
+
+test('real 2-process concurrent stale-lock reclaim race never produces two holders or unlinks the winner lock', async (t) => {
+  const home = tempHome(t)
+  const lockPath = join(home, 'coordination.sqlite.recover.lock')
+  const rounds = 8
+
+  const startRacer = () => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { createInterface } from 'node:readline'
+      import { homeLock } from ${JSON.stringify(lockModule)}
+      const rl = createInterface({ input: process.stdin })
+      const nextLine = () => new Promise((resolve) => rl.once('line', resolve))
+      process.stdout.write('READY\\n')
+      await nextLine() // GO
+      const lock = homeLock(${JSON.stringify(lockPath)})
+      const conflict = lock.claim()
+      if (conflict === undefined) {
+        const ownsImmediate = lock.owns()
+        process.stdout.write('LOCKED\\n')
+        await nextLine() // RELEASE (parent sends only after the other racer finishes claim)
+        const ownsAfterHold = lock.owns()
+        const holderToken = lock.read()?.token ?? null
+        lock.release()
+        rl.close()
+        process.stdout.write(JSON.stringify({ won: true, pid: process.pid, ownsImmediate, ownsAfterHold, holderToken }) + '\\n')
+      } else {
+        rl.close()
+        process.stdout.write(JSON.stringify({ won: false, pid: process.pid, ownsAfter: lock.owns(), conflictPid: conflict.pid ?? null }) + '\\n')
+      }
+    `], { stdio: ['pipe', 'pipe', 'pipe'] })
+    child.stdin.on('error', () => {})
+    let buffer = ''
+    let stderr = ''
+    let resultLine = ''
+    let isLocked = false
+    let resolveReady
+    let resolveClaimed
+    const ready = new Promise((resolve) => { resolveReady = resolve })
+    const claimed = new Promise((resolve) => { resolveClaimed = resolve })
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk
+      let nl
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).replace(/\r$/, '')
+        buffer = buffer.slice(nl + 1)
+        if (line === 'READY') resolveReady()
+        else if (line === 'LOCKED') {
+          isLocked = true
+          resolveClaimed({ locked: true })
+        } else if (line.startsWith('{')) {
+          resultLine = line
+          resolveClaimed({ locked: false })
+        }
+      }
+    })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    const done = new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('exit', (code) => {
+        resolveReady()
+        resolveClaimed({ locked: false })
+        if (code !== 0) reject(new Error(`racer exited ${code}: ${stderr}`))
+        else resolve(JSON.parse(resultLine))
+      })
+    })
+    return {
+      ready,
+      claimed,
+      go: () => { if (!child.stdin.destroyed) child.stdin.write('GO\n') },
+      release: () => { if (isLocked && !child.stdin.destroyed) child.stdin.end('RELEASE\n') },
+      kill: () => { if (child.exitCode === null && child.signalCode === null) try { child.kill() } catch {} },
+      done,
+    }
+  }
+
+  for (let round = 0; round < rounds; round++) {
+    writeFileSync(lockPath, JSON.stringify({
+      pid: 99999999,
+      host: hostname(),
+      token: `dead-round-${round}`,
+      since: Date.now() - 120_000,
+    }))
+    const old = new Date(Date.now() - 120_000)
+    utimesSync(lockPath, old, old)
+    const r1 = startRacer()
+    const r2 = startRacer()
+    let results
+    try {
+      await Promise.all([r1.ready, r2.ready])
+      r1.go()
+      r2.go()
+      // Keep any winner holding the lock until BOTH racers have finished `claim()`,
+      // so a slower Windows child can never observe an already-released lock and falsely win.
+      await Promise.all([r1.claimed, r2.claimed])
+      r1.release()
+      r2.release()
+      results = await Promise.all([r1.done, r2.done])
+    } finally {
+      r1.kill()
+      r2.kill()
+    }
+    const winners = results.filter(r => r.won)
+    const losers = results.filter(r => !r.won)
+    assert.equal(winners.length, 1, `round ${round}: expected exactly 1 winner, got ${JSON.stringify(results)}`)
+    assert.equal(losers.length, 1, `round ${round}: expected exactly 1 loser, got ${JSON.stringify(results)}`)
+    assert.equal(winners[0].ownsImmediate, true, `round ${round}: winner must own lock immediately`)
+    assert.equal(winners[0].ownsAfterHold, true, `round ${round}: loser must NEVER unlink winner's fresh lock during hold window`)
+    assert.equal(losers[0].ownsAfter, false, `round ${round}: loser must not own lock`)
+    assert.equal(existsSync(lockPath), false, `round ${round}: lock file must be released cleanly`)
+    assert.deepEqual(
+      readdirSync(home).filter(name => name.includes('.reclaim')),
+      [],
+      `round ${round}: no leftover reclaim guard files`,
+    )
+  }
+})
+
+test('release() marks lock released and warns when unlink fails so a live PID never blocks another acquirer', (t) => {
+  const home = tempHome(t)
+  const path = join(home, 'state.lock')
+  const warnings = []
+  const first = homeLock(path, {
+    pid: 101,
+    isAlive: () => true,
+    processStart: (_platform, target) => `start-${target}`,
+    onWarn: (...args) => warnings.push(args),
+  })
+  const second = homeLock(path, {
+    pid: 202,
+    isAlive: () => true,
+    processStart: (_platform, target) => `start-${target}`,
+    onWarn: (...args) => warnings.push(args),
+  })
+  t.after(() => {
+    second.release()
+    first.release()
+  })
+
+  assert.equal(first.claim(), undefined)
+  assert.equal(first.owns(), true)
+
+  const originalUnlink = fs.unlinkSync
+  fs.unlinkSync = (file, ...args) => {
+    if (file === path) throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+    return originalUnlink(file, ...args)
+  }
+  syncBuiltinESMExports()
+  let releasedCleanly
+  try {
+    releasedCleanly = first.release()
+  } finally {
+    fs.unlinkSync = originalUnlink
+    syncBuiltinESMExports()
+  }
+
+  assert.equal(releasedCleanly, false, 'release() must report false when unlinkSync failed')
+  assert.equal(warnings.length, 1, 'release() must log a warning on unlink failure')
+  assert.match(String(warnings[0][0]), /marked lock released/)
+  assert.equal(first.owns(), false, 'released lock must no longer report owns() === true')
+  const onDisk = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(onDisk.released, true, 'lock file must carry released: true marker')
+  assert.equal(onDisk.pid, 101)
+
+  // Even though PID 101 is still alive with a fresh heartbeat and matching pidStart,
+  // another acquirer MUST immediately reclaim the released lock.
+  assert.equal(second.claim(), undefined, 'released: true lock must be immediately reclaimable despite live PID')
+  assert.equal(second.owns(), true)
+  const reclaimed = JSON.parse(readFileSync(path, 'utf8'))
+  assert.equal(reclaimed.pid, 202)
+  assert.equal(reclaimed.released, undefined)
+
+  // R3 P1-2 regression: once first.release() wrote the tombstone, a second release()
+  // (e.g. from process exit cleanup) must NOT touch `path` or unlink second's live lock,
+  // even if a race let first read its old tombstone right before second claimed.
+  assert.equal(first.release(), true)
+  assert.equal(second.owns(), true, 'second release() after tombstone must never unlink successor live lock')
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 202)
+})
+
+test('R3 P1-1: two reclaimers racing over a dead gen-0 guard use generation-stamped O_EXCL without unlinking a live winner', (t) => {
+  const home = tempHome(t)
+  const path = join(home, 'state.lock')
+  writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-gen-T', since: Date.now() - 120_000 }))
+  const gen0Guard = `${path}.reclaim.t-dead-gen-T`
+  writeFileSync(gen0Guard, JSON.stringify({ pid: 99999998, host: hostname(), token: 'dead-gen0-G', targetToken: 'dead-gen-T', at: Date.now() - 120_000 }))
+  const old = new Date(Date.now() - 120_000)
+  utimesSync(path, old, old)
+  utimesSync(gen0Guard, old, old)
+
+  const winner = homeLock(path, { pid: 303, isAlive: pid => pid === 303 || pid === 202 })
+  const loser = homeLock(path, { pid: 202, isAlive: pid => pid === 303 || pid === 202 })
+  t.after(() => { winner.release(); loser.release() })
+
+  // Intercept loser right as it tries to publish gen-1 guard via atomic linkSync: let
+  // winner claim completely (acquiring gen-1, replacing dead-gen-T with live pid 303,
+  // cleaning up gen-0 and gen-1), then let loser resume. Loser MUST see gen-0 vanished
+  // and abort without touching winner's live lock.
+  const originalLink = fs.linkSync
+  let winnerRan = false
+  fs.linkSync = (existingPath, newPath, ...args) => {
+    if (!winnerRan && newPath === `${path}.reclaim.t-dead-gen-T.1`) {
+      winnerRan = true
+      fs.linkSync = originalLink
+      syncBuiltinESMExports()
+      assert.equal(winner.claim(), undefined, 'winner must claim through gen-1 guard')
+    }
+    return originalLink(existingPath, newPath, ...args)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fs.linkSync = originalLink
+    syncBuiltinESMExports()
+  })
+
+  const conflict = loser.claim()
+  assert.equal(winnerRan, true)
+  assert.equal(conflict?.pid, 303, 'loser must see winner as live holder')
+  assert.equal(loser.owns(), false)
+  assert.equal(winner.owns(), true, 'loser must never unlink winner lock after racing dead gen-0 guard')
+  assert.deepEqual(readdirSync(home).filter(name => name.includes('.reclaim')), [])
+})
+
+test('R4 P2: recovery succeeds in one pass even after >16 crashed reclaim guards accumulate on disk', (t) => {
+  const home = tempHome(t)
+  const path = join(home, 'state.lock')
+  const old = new Date(Date.now() - 120_000)
+  writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-many-T', since: Date.now() - 120_000 }))
+  utimesSync(path, old, old)
+  for (let gen = 0; gen < 20; gen++) {
+    const gp = gen === 0 ? `${path}.reclaim.t-dead-many-T` : `${path}.reclaim.t-dead-many-T.${gen}`
+    writeFileSync(gp, JSON.stringify({ pid: 99999900 + gen, host: hostname(), token: `dead-G-${gen}`, targetToken: 'dead-many-T', at: Date.now() - 120_000 }))
+    utimesSync(gp, old, old)
+  }
+  const reclaimer = homeLock(path, { pid: 404, isAlive: pid => pid === 404 })
+  t.after(() => reclaimer.release())
+  assert.equal(reclaimer.claim(), undefined, 'claim() must automatically recover past >16 dead guards')
+  assert.equal(reclaimer.owns(), true)
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).pid, 404)
+  assert.deepEqual(
+    readdirSync(home).filter(name => name.includes('.reclaim')),
+    [],
+    'all 20 dead prior guards and own gen-20 guard must be cleaned up',
+  )
+})
+
+test('R5 regressions: relative ./state.lock reclaim, stalled same-host guard without pidStart past staleMs, and wx fallback error safety', (t) => {
+  // 1. Relative path `./state.lock` must match guard path identically during reclaim.
+  //    Clean up in strict reverse order (release lock → restore cwd → remove dir)
+  //    so Windows never fails removing the active working directory.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'ds-bot-lock-rel-'))
+    const prevCwd = process.cwd()
+    let reclaimer
+    t.after(() => {
+      try { reclaimer?.release() } catch {}
+      process.chdir(prevCwd)
+      rmSync(home, { recursive: true, force: true })
+    })
+    const absPath = join(home, 'state.lock')
+    writeFileSync(absPath, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-rel-T', since: Date.now() - 120_000 }))
+    const old = new Date(Date.now() - 120_000)
+    utimesSync(absPath, old, old)
+    process.chdir(home)
+    reclaimer = homeLock('./state.lock', { pid: 505, isAlive: pid => pid === 505 })
+    assert.equal(reclaimer.claim(), undefined, 'relative ./state.lock must reclaim dead lock cleanly')
+    assert.equal(reclaimer.owns(), true)
+    assert.equal(JSON.parse(readFileSync(absPath, 'utf8')).pid, 505)
+    assert.deepEqual(readdirSync(home).filter(name => name.includes('.reclaim')), [])
+  }
+
+  // 2. A live same-host reclaim guard whose pidStart probe timed out (no pidStart) must stay
+  //    protected even past staleMs while its PID is still alive.
+  {
+    const home = tempHome(t)
+    const path = join(home, 'state.lock')
+    const old = new Date(Date.now() - 120_000)
+    writeFileSync(path, JSON.stringify({ pid: 99999999, host: hostname(), token: 'dead-np', since: Date.now() - 120_000 }))
+    const guardPath = `${path}.reclaim.t-dead-np`
+    writeFileSync(guardPath, JSON.stringify({ pid: 606, host: hostname(), token: 'live-g', targetToken: 'dead-np', at: Date.now() - 120_000 }))
+    utimesSync(path, old, old)
+    utimesSync(guardPath, old, old)
+    const contender = homeLock(path, {
+      pid: 707,
+      isAlive: pid => pid === 606 || pid === 707,
+      processStart: () => undefined,
+    })
+    t.after(() => contender.release())
+    const conflict = contender.claim()
+    assert.equal(conflict?.pid, 606, 'live same-host reclaimer guard without pidStart must not be declared dead past staleMs')
+    assert.equal(contender.owns(), false)
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'dead-np')
+  }
+
+  // 3. On filesystems where linkSync is unsupported (ENOSYS), wx fallback write error must NOT
+  //    unlink a replacement file that took over `filePath` (different inode).
+  {
+    const home = tempHome(t)
+    const path = join(home, 'state.lock')
+    const origLink = fs.linkSync
+    const origWrite = fs.writeSync
+    let linkFailed = false
+    let replaced = false
+    fs.linkSync = () => {
+      linkFailed = true
+      throw Object.assign(new Error('ENOSYS'), { code: 'ENOSYS' })
+    }
+    fs.writeSync = (fd, buf, ...rest) => {
+      if (linkFailed && !replaced && typeof buf === 'string' && buf.includes('"pid":808')) {
+        replaced = true
+        // Simulate another process replacing `path` with a brand-new inode before writeSync fails.
+        fs.unlinkSync(path)
+        writeFileSync(path, JSON.stringify({ pid: 909, host: hostname(), token: 'new-owner-token', since: Date.now() }))
+        throw Object.assign(new Error('EIO'), { code: 'EIO' })
+      }
+      return origWrite(fd, buf, ...rest)
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      fs.linkSync = origLink
+      fs.writeSync = origWrite
+      syncBuiltinESMExports()
+    })
+    const contender = homeLock(path, { pid: 808, isAlive: pid => pid === 808 || pid === 909 })
+    assert.throws(() => contender.claim(), /EIO/)
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).token, 'new-owner-token', 'wx fallback error cleanup must never unlink a replacement inode')
+  }
 })

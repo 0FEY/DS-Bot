@@ -264,6 +264,17 @@ test('bare HTTP 413 / byte-payload errors never poison learned token-window ceil
   const resolvedAfterExplicit413 = await explicit413.rt.contextRuntime.resolveWindow(explicit413.fresh.session)
   assert.equal(resolvedAfterExplicit413.window, 32_768)
   assert.equal(resolvedAfterExplicit413.source, 'learned')
+
+  // (c) Standalone max_tokens / output-limit config error mentioning maximum context length
+  // must NOT trigger overflow recovery or learn a ceiling.
+  const outputConfig = makeHarness({ declaredWindow: 128_000, currentTokens: 20_000 })
+  await outputConfig.fireRequestError({
+    code: 'INVALID_REQUEST',
+    status: 400,
+    message: '400 max_tokens is too large: maximum context length is 32768 tokens',
+  })
+  assert.equal(outputConfig.rt.liveOf('s1').switched, undefined)
+  assert.equal(outputConfig.rt.contextRuntime.learnedCeilingOf('gateway', 'vision-128k'), undefined)
 })
 
 test('learned ceilings reset cleanly on provider endpoint/metadata updates without wiping unrelated pi-ai providers', async () => {

@@ -53,6 +53,7 @@ export function install(rt) {
     if (role === 'ask_back') return `[Work${tag} · ${fromName} asks before continuing${goesOn} · call answer_work to unblock or cancel_work to stop]`
     if (role === 'answer') return `[Work${tag} · ${fromName} answered your question · continue and reply when done]`
     if (role === 'room') return `[Group chat "${roomName}" · ${label}]`
+    if (role === 'group-note') return `[Group chat "${roomName}" · body @Name woke nobody · no reply needed]`
     if (role === 'report') return `[Group chat "${roomName}" · ${reportLabel}${goesOn}]`
     if (role === 'kickoff') return '[Bot team setup]'
     if (role === 'continue') return '[Retry after a failed turn]'
@@ -497,7 +498,7 @@ export function install(rt) {
     }
   }
 
-  async function fileText(file, maxLength = TEXT_SHOW_MAX) {
+  async function fileText(file, maxLength = TEXT_SHOW_MAX, mask) {
     const attachments = ctx.get?.('attachments')
     if (attachments === undefined) return undefined
     const decoder = new TextDecoder()
@@ -505,14 +506,42 @@ export function install(rt) {
     try {
       for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
         text += decoder.decode(chunk, { stream: true })
-        if (text.length > maxLength) return { text: headOf(text, maxLength), whole: false }
+        if (text.length > maxLength) {
+          const prefix = headOf(text, maxLength)
+          const end = mask?.pendingAt?.(prefix) ?? prefix.length
+          return { text: mask === undefined ? prefix : mask(prefix.slice(0, end)), whole: false }
+        }
       }
     } catch (error) {
       rt.warn('ds-bot: file %s not read: %s', file?.name, error)
       return undefined
     }
     text += decoder.decode()
-    return { text, whole: true }
+    text = mask?.(text) ?? text
+    return { text: headOf(text, maxLength), whole: text.length <= maxLength }
+  }
+
+  async function projectRoomOverflow(file, maxBytes = Infinity) {
+    await rt.loadSecrets()
+    const withheld = { name: 'Post.txt', bytes: Buffer.from('[hidden until vault unlocks]'), withheld: true }
+    if (rt.groupVaultUnavailable()) return withheld
+    const attachments = ctx.get?.('attachments')
+    if (attachments === undefined) return undefined
+    const chunks = []
+    let size = 0
+    for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
+      size += chunk.length
+      if (size > maxBytes) return undefined
+      chunks.push(Buffer.from(chunk))
+    }
+    if (rt.groupVaultUnavailable()) return withheld
+    const mask = rt.roomFileTextMask()
+    const raw = Buffer.concat(chunks)
+    const original = raw.toString('utf8')
+    const text = mask(original)
+    const name = mask(file.name ?? 'Post.txt')
+    const changed = text !== original || name !== file.name
+    return { name, bytes: changed ? Buffer.from(text) : raw, changed }
   }
 
   const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {
@@ -552,6 +581,7 @@ export function install(rt) {
     migrateLegacyExchanges,
     exchangeText,
     attachLong,
+    projectRoomOverflow,
     fileText,
     exchangesOf,
     exchangeOf,

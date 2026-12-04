@@ -13,6 +13,7 @@
 import { rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { HISTORY_TIMEOUT_MS, SOURCE_KIND } from './constants.js'
+import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const TERMINAL_TASK_STATUSES = new Set(['done', 'completed', 'cancelled', 'failed', 'interrupted', 'stopped'])
 const MAX_INSPECTED_SESSIONS = 128
@@ -25,12 +26,14 @@ const retiredError = (message = 'Per-Bot background task sessions have been reti
 export function install(rt) {
   const { ctx, state } = rt
   let disposed = false
+  const activeAdmissionWaiters = new Set()
   const admittedRpcIds = new Map() // sessionId -> Set<rpcId>
-  const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable }>
-  const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Set<rpcId>
+  const admittedLogicalRpcIds = new Map() // ownerKey -> Map<rpcId, { sessionId, durable, durableSessionId, userMessage }>
+  const inspectedSettledSessionRpcIds = new Map() // immutable sessionId -> Map<rpcId, { userMessage: boolean }>
 
   ctx.effect?.(() => () => {
     disposed = true
+    for (const finish of [...activeAdmissionWaiters]) finish()
     stopRetiringTasks()
     admittedRpcIds.clear()
     admittedLogicalRpcIds.clear()
@@ -88,7 +91,7 @@ export function install(rt) {
     if (set.size > 400) set.delete(set.values().next().value)
   }
 
-  const noteLogicalAdmittedRpc = (sessionId, rpcId, { durable = false } = {}) => {
+  const noteLogicalAdmittedRpc = (sessionId, rpcId, { durable = false, userMessage = false } = {}) => {
     if (rpcId === undefined) return
     const ownerKey = ownerKeyOf(logicalOwnerOf(sessionId))
     if (ownerKey === undefined) return
@@ -99,9 +102,24 @@ export function install(rt) {
     }
     const prev = logical.get(rpcId)
     logical.delete(rpcId)
+    let nextDurable = prev?.durable === true
+    let nextDurableSessionId = prev?.durableSessionId
+    let nextUserMessage = prev?.userMessage === true
+    if (prev?.durable === true && prev?.userMessage === true) {
+      // An append-only user/message durability proof stays permanently valid across switches.
+      nextDurable = true
+      nextUserMessage = true
+      nextDurableSessionId = prev.durableSessionId ?? prev.sessionId
+    } else if (durable === true) {
+      nextDurable = true
+      nextDurableSessionId = sessionId ?? prev?.durableSessionId ?? prev?.sessionId
+      nextUserMessage = userMessage === true
+    }
     logical.set(rpcId, {
       sessionId: sessionId ?? prev?.sessionId,
-      durable: prev?.durable === true || durable === true,
+      durable: nextDurable,
+      durableSessionId: nextDurableSessionId,
+      userMessage: nextUserMessage,
     })
     if (logical.size > 400) logical.delete(logical.keys().next().value)
   }
@@ -117,12 +135,54 @@ export function install(rt) {
     noteSessionAdmittedRpc(sessionId, rpcId)
   }
 
+  // One pass over an event log that separates two fundamentally different kinds of
+  // admission evidence: ids recorded as an append-only `user/message` (a turn that
+  // actually started; it stays on that part's transcript forever) versus ids still
+  // pending in the replayed inbox (durable input, but only consumable while the part
+  // is live — a retired part never runs again, so a pending inbox entry stranded
+  // there is no proof the owning conversation durably has the message).
+  const classifyAdmittedEvidence = (events) => {
+    const admitted = new Set()
+    const userMessages = new Set()
+    if (!Array.isArray(events)) return { admitted, userMessages }
+    const pending = { 'next-turn': [], 'next-step': [] }
+    for (const ev of events) {
+      if (ev?.type === 'user/message') {
+        for (const id of [ev.data?.id, ev.data?.message?.id, ev.data?.source?.rpcId]) {
+          if (id !== undefined) {
+            admitted.add(id)
+            userMessages.add(id)
+          }
+        }
+      } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
+        const inbox = pending[ev.data.target]
+        if (inbox !== undefined) {
+          const start = ev.data.start
+          const removedCount = ev.data.removedCount ?? 0
+          const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+          if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
+            && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
+            inbox.splice(start, removedCount, ...inserted)
+          }
+        }
+      }
+    }
+    for (const list of [pending['next-turn'], pending['next-step']]) {
+      for (const msg of list) {
+        if (msg?.id !== undefined) admitted.add(msg.id)
+        if (msg?.source?.rpcId !== undefined) admitted.add(msg.source.rpcId)
+      }
+    }
+    return { admitted, userMessages }
+  }
+
   const collectAdmittedIdsFromEvents = (events, claimed) => {
+    if (claimed === undefined) return classifyAdmittedEvidence(events).admitted
     const found = new Set()
     if (!Array.isArray(events)) return found
     const pending = { 'next-turn': [], 'next-step': [] }
     for (const ev of events) {
-      if (ev?.type === 'turn/end') claimed?.clear()
+      if (ev?.type === 'turn/end') claimed.clear()
       if (ev?.type === 'user/message') {
         if (ev.data?.id !== undefined) found.add(ev.data.id)
         if (ev.data?.message?.id !== undefined) found.add(ev.data.message.id)
@@ -136,7 +196,7 @@ export function install(rt) {
           if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
             && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
             const removed = inbox.splice(start, removedCount, ...inserted)
-            if (claimed !== undefined && inserted.length === 0 && ev.data.outcome !== 'canceled') {
+            if (inserted.length === 0 && ev.data.outcome !== 'canceled') {
               for (const msg of removed) {
                 claimed.add(msg?.id)
                 claimed.add(msg?.source?.rpcId)
@@ -153,6 +213,42 @@ export function install(rt) {
       }
     }
     return found
+  }
+
+  // The session a send to `ref` would reach now, mirroring `channel.js`:
+  // an earlier part of a thread resolves to that thread's live part.
+  const sendTargetOf = (ref) => {
+    const past = rt.pastOwners.get(ref)
+    const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+    const ownTarget = (() => {
+      if (rt.botOf(ref)) return rt.chatOf(ref)
+      const taskOwner = rt.taskOwners?.get(ref)
+      if (taskOwner !== undefined) {
+        if (taskOwner.roomId !== undefined) {
+          const ownerRoom = rt.roomOf(taskOwner.roomId)
+          return ownerRoom === undefined ? undefined : rt.sessionOfRoom(ownerRoom)
+        }
+        return rt.chatOf(taskOwner.botId)
+      }
+      if (past !== undefined && past.roomId === undefined) {
+        const bot = rt.botOf(past.botId)
+        if (threadOfPart(bot, ref)?.thread === 'task') return rt.chatOf(past.botId)
+        return threadCurrentOfPart(bot, ref) ?? rt.chatOf(past.botId)
+      }
+      return undefined
+    })()
+    return ownTarget ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+  }
+
+  // A part superseded by a newer one: it is recorded as a past part of its owner
+  // and the owner's live target no longer is this session. Its pending inbox can
+  // never be consumed again, so unconsumed inbox evidence on it must be confirmed
+  // on the replacement part instead of being trusted as durable.
+  const isSupersededPart = (sid) => {
+    if (rt.pastOwners?.has?.(sid) !== true) return false
+    if (rt.isBotSession?.(sid) === true || rt.roomOwners?.has?.(sid) === true) return false
+    const current = sendTargetOf(sid)
+    return typeof current === 'string' && current !== '' && current !== sid
   }
 
   const hasSessionAdmission = (agent, ...ids) => {
@@ -189,17 +285,20 @@ export function install(rt) {
       const finish = (ok) => {
         if (settled) return
         settled = true
+        activeAdmissionWaiters.delete(onHostDispose)
         clearTimeout(timer)
         offEvent?.()
         offDisposed?.()
         resolve(ok)
       }
+      const onHostDispose = () => finish(holdsRequest())
       const check = () => {
         if (holdsRequest()) return finish(true)
         if (disposed || !isClaimedInTurn(agent, requestId)) return finish(false)
       }
+      activeAdmissionWaiters.add(onHostDispose)
+      // Keep the bounded timeout ref'd while waiting; host dispose cancels it immediately.
       const timer = setTimeout(() => finish(holdsRequest()), timeoutMs)
-      timer.unref?.()
       offEvent = ctx.on('session/event', (evSession, ev) => {
         if (evSession?.id !== sessionId) return
         if (ev?.type === 'user/message' || ev?.type === 'turn/end' || ev?.type === 'agent/inbox/spliced') check()
@@ -236,6 +335,13 @@ export function install(rt) {
       ),
     )
     const hasUserMessageNow = () => hasUserMessageIn(session.snapshotEvents?.() ?? [])
+    // Inbox-only evidence acks durable only while the part is still live: if a part
+    // switch committed while `flush()` was awaiting, this session is now a retired
+    // past part whose pending inbox will never be consumed again. An unconsumed
+    // inbox entry stranded there is being forwarded onto the replacement part by
+    // parts.js (or may be lost if that handoff failed), so the caller must fall
+    // through to replacement confirmation instead of trusting this part.
+    const supersededWithInboxOnlyEvidence = () => !hasUserMessageNow() && isSupersededPart(sessionId)
     try {
       for (let pass = 0; pass < 4; pass += 1) {
         let before = session.snapshotEvents?.() ?? []
@@ -252,14 +358,15 @@ export function install(rt) {
         const beforeLen = before.length
         if ((await ctx.sessions.flush(session)) !== true) return false
         if (hadUserMessageBeforeFlush) {
-          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: true })
           return true
         }
         const after = session.snapshotEvents?.() ?? []
         const spliceMutatedDuringFlush = after.length < beforeLen
           || after.slice(beforeLen).some(ev => ev?.type === 'agent/inbox/spliced')
         if (!spliceMutatedDuringFlush && !hasUserMessageIn(after) && collectAdmittedIdsFromEvents(after).has(requestId)) {
-          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true })
+          if (supersededWithInboxOnlyEvidence()) return false
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: false })
           return true
         }
       }
@@ -282,27 +389,29 @@ export function install(rt) {
     if (requestId === undefined) return { admitted: false }
     const owner = logicalOwnerOf(sessionId) ?? logicalOwnerOf(ref)
     const ownerKey = ownerKeyOf(owner)
+    const hitResult = (hit, key) => {
+      const sid = hit.durableSessionId ?? hit.sessionId ?? findLiveAdmittedSession(requestId, key)
+      // A cached inbox-only durability proof is only valid while its owning part
+      // has not been superseded by a part switch; once retired, force re-confirmation
+      // on the replacement part instead of returning a stale `durable: true`.
+      const durable = hit.durable === true
+        && (hit.userMessage === true || (typeof sid === 'string' && !isSupersededPart(sid)))
+      return {
+        admitted: true,
+        sessionId: sid,
+        durable,
+        userMessage: hit.userMessage === true,
+      }
+    }
     if (ownerKey !== undefined) {
       const hit = admittedLogicalRpcIds.get(ownerKey)?.get(requestId)
-      if (hit !== undefined) {
-        return {
-          admitted: true,
-          sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId, ownerKey),
-          durable: hit.durable === true,
-        }
-      }
+      if (hit !== undefined) return hitResult(hit, ownerKey)
     }
     const isImRequest = typeof requestId === 'string' && requestId.startsWith('im:')
     if (isImRequest && !targetOnly) {
       for (const map of admittedLogicalRpcIds.values()) {
         const hit = map.get(requestId)
-        if (hit !== undefined) {
-          return {
-            admitted: true,
-            sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId),
-            durable: hit.durable === true,
-          }
-        }
+        if (hit !== undefined) return hitResult(hit, undefined)
       }
     }
     if (Array.isArray(refs) && refs.length > 0) {
@@ -310,13 +419,7 @@ export function install(rt) {
         const extraKey = ownerKeyOf(logicalOwnerOf(extraRef))
         if (extraKey === undefined) continue
         const hit = admittedLogicalRpcIds.get(extraKey)?.get(requestId)
-        if (hit !== undefined) {
-          return {
-            admitted: true,
-            sessionId: hit.sessionId ?? findLiveAdmittedSession(requestId, extraKey),
-            durable: hit.durable === true,
-          }
-        }
+        if (hit !== undefined) return hitResult(hit, extraKey)
       }
     }
 
@@ -396,35 +499,82 @@ export function install(rt) {
     }
     if (!callerSupplied || coldCandidates.length === 0) return { admitted: false }
     let readFailure
+    // Persisted evidence on a retired past part proves durability only when it is
+    // an append-only `user/message`: a turn that started there is part of the
+    // conversation's permanent transcript. A pending inbox entry stranded on a
+    // superseded part is never consumed again — it counts as durable only once
+    // the replacement part durably holds it, so it must not ack `durable: true`.
+    const durableOnColdPart = (sid, hasUserMessageEvidence) => {
+      if (hasUserMessageEvidence) return true
+      return !isSupersededPart(sid)
+    }
     for (const [sid, meta] of coldCandidates) {
       const cached = inspectedSettledSessionRpcIds.get(sid)
       if (cached !== undefined) {
-        if (cached.has(requestId)) {
-          noteAdmittedRpc(sid, requestId, { durable: true })
-          return { admitted: true, sessionId: sid, durable: true }
+        const cachedEntry = cached.get(requestId)
+        if (cachedEntry !== undefined) {
+          const userMessage = cachedEntry.userMessage === true
+          const durable = durableOnColdPart(sid, userMessage)
+          noteAdmittedRpc(sid, requestId, { durable, userMessage })
+          return { admitted: true, sessionId: sid, durable, userMessage }
         }
         continue
       }
-      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS))
+      const read = await rt.readSessionEvidence?.(sid, AbortSignal.timeout(HISTORY_TIMEOUT_MS), { preferPersisted: true })
       if (!read || read.status === 'unavailable') return { admitted: false }
       if (read.status === 'error') {
         readFailure ??= read.error
         continue
       }
-      const foundIds = collectAdmittedIdsFromEvents(read.events)
-      if (meta.immutable && read.status === 'ok') {
-        inspectedSettledSessionRpcIds.set(sid, foundIds)
+      const classified = classifyAdmittedEvidence(read.events)
+      const foundIds = classified.admitted
+      const isPersisted = read.persisted === true
+      if (meta.immutable && read.status === 'ok' && isPersisted) {
+        const entries = new Map()
+        for (const id of foundIds) entries.set(id, { userMessage: classified.userMessages.has(id) })
+        inspectedSettledSessionRpcIds.set(sid, entries)
         while (inspectedSettledSessionRpcIds.size > MAX_INSPECTED_SESSIONS) {
           inspectedSettledSessionRpcIds.delete(inspectedSettledSessionRpcIds.keys().next().value)
         }
       }
       if (foundIds.has(requestId)) {
-        noteAdmittedRpc(sid, requestId, { durable: true })
-        return { admitted: true, sessionId: sid, durable: true }
+        const userMessage = classified.userMessages.has(requestId)
+        const durable = isPersisted && durableOnColdPart(sid, userMessage)
+        noteAdmittedRpc(sid, requestId, { durable, userMessage })
+        return { admitted: true, sessionId: sid, durable, userMessage }
+      }
+      if (!isPersisted || read.status === 'not_found') {
+        const attachedAgent = agents?.get?.(sid)
+        if (attachedAgent !== undefined && (isAdmittedOn(attachedAgent, requestId) || isClaimedInTurn(attachedAgent, requestId))) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
+        const attachedSession = ctx.sessions?.get?.(sid)
+        if (attachedSession !== undefined && collectAdmittedIdsFromEvents(attachedSession.snapshotEvents?.()).has(requestId)) {
+          noteAdmittedRpc(sid, requestId)
+          return { admitted: true, sessionId: sid, durable: false }
+        }
       }
     }
     if (readFailure !== undefined) throw readFailure
     return { admitted: false }
+  }
+
+  const isDurableProofStillValid = (sid, requestId, userMessage = false) => {
+    if (userMessage === true) return true
+    if (typeof sid !== 'string' || sid === '') return false
+    if (!isSupersededPart(sid)) return true
+    if (requestId === undefined) return false
+    const session = ctx.get?.('agents')?.get?.(sid)?.session ?? ctx.sessions?.get?.(sid)
+    const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
+    if (!Array.isArray(events)) return false
+    return events.some(
+      ev => ev?.type === 'user/message' && (
+        ev.data?.id === requestId
+        || ev.data?.message?.id === requestId
+        || ev.data?.source?.rpcId === requestId
+      ),
+    )
   }
 
   const isAdmittedForSend = async (args) => (await findAdmittedForSend(args)).admitted === true
@@ -831,7 +981,14 @@ export function install(rt) {
               cascadeChildren: true,
               notifyParents: false,
             })
-            if (res?.settled) retiredCoordWorks += 1
+            if (res?.settled) {
+              retiredCoordWorks += 1
+              for (const call of res.settledCalls ?? []) {
+                if (!call?.parentWorkId) continue
+                const repaired = coordDb.unstarveWaitingWork?.(call.parentWorkId, { reason: 'legacy_task_retired' })
+                if (repaired?.action === 'requeued') shouldKickScheduler = true
+              }
+            }
             continue
           }
 
@@ -905,6 +1062,8 @@ export function install(rt) {
     shouldSpawnPeerTask: () => false,
     shouldMoveForeground: () => false,
     isLocalCliSession,
+    isSupersededPart,
+    isDurableProofStillValid,
     isAdmittedOn,
     findAdmittedForSend,
     isAdmittedForSend,

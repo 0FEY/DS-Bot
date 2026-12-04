@@ -16,7 +16,7 @@ import { CodexEngine, unwrapShellCommand } from '../src/host/local-agents/codex.
 import { JsonRpcPeer, wireProcess } from '../src/host/local-agents/jsonrpc.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { LoopbackMcp, flattenSchema } from '../src/host/local-agents/mcp.js'
-import { cleanEnv } from '../src/host/local-agents/discover.js'
+import { cleanEnv, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { ENGINES, validateCustom, isLocalAgentRoute, cliMode, acpMode, sortEfforts, isMetaToolCall, localTeamCall } from '../src/host/local-agents/engines.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { AGENT_BADGES, agentAvatar, badgeOf, isLocalRoute } from '../src/client/agent-routes.js'
@@ -34,7 +34,7 @@ const system = (id, text) => ({ id, role: 'system', content: [{ type: 'text', te
 const toolResult = (id, callId, text, isError = false) => ({ id, role: 'tool', content: [{ type: 'text', text }], toolCallId: callId, isError, source: { kind: 'tool', callId } })
 
 // An adapter wired to the fake CLIs: every engine route spawns `node fixture`.
-function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor, setTimeout, clearTimeout } = {}) {
+function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor, switchOnResumeLost, setTimeout, clearTimeout } = {}) {
   const files = { acp, codex, claude }
   const spawned = []
   const adapter = new LocalAgentAdapter({
@@ -45,6 +45,7 @@ function makeAdapter({ records = {}, preset = 'workspace-write', review = false,
     secretEnvForSession,
     idleCloseMs,
     activeToolCloseMs,
+    ...(switchOnResumeLost !== undefined ? { switchOnResumeLost } : {}),
     setTimeout,
     clearTimeout,
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }, { id: 'fake2', name: 'Fake ACP 2', command: 'x', args: [] }],
@@ -209,7 +210,7 @@ test('ACP prompts omit the DSH skill catalog and runtime context on replay and d
   const adapter = makeAdapter({ acpArgs: ['--record', recordPath], cwdFor: async () => dir })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const context = (id, kind, text) => ({ ...user(id, text), source: { kind, form: 'snapshot' } })
   const privateContext = suffix => [
@@ -291,6 +292,104 @@ test('the MCP bridge suspends the turn and the next stream answers it', async (t
   assert.equal(second.finish.kind, 'stop')
   assert.match(second.text, /tool said: Kai says hi back/)
 })
+
+test('Devin idle resume reconnects team tools without interrupting a session in the same workspace', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-devin-resume-'))
+  const records = {}
+  const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--keep-loaded-mcp'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (sessionId, messages) => collect(adapter.stream(options(sessionId, messages, { provider: 'local-devin-cli' })))
+  const first = [user('m1', 'hello')]
+  await send('a', first)
+  await send('b', first)
+  const a = adapter.live.get('a')
+  const b = adapter.live.get('b')
+  const savedId = records.a.cliSessionId
+  const childOf = live => (live.engine.workerOf(live.engineSession) ?? live.engine).child
+  const bProcess = childOf(b)
+
+  await adapter.closeLive(a, { idle: true })
+  assert.equal(a.mcp.server.listening, false)
+  for (const id of ['a', 'b']) {
+    const messages = [...first, user('m2', 'call-tool')]
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const result = await send(id, [...messages, toolResult('m3', call.calls[0].id, `reply for ${id}`)])
+    assert.equal(result.text, `tool said: reply for ${id}`)
+  }
+  assert.equal(records.a.cliSessionId, savedId)
+  assert.equal(adapter.live.get('a').engineSession.resumed, true)
+  assert.equal(childOf(adapter.live.get('b')), bProcess)
+})
+
+for (const busy of ['once', 'always']) {
+  test(`Devin ACP retries the same session and bridge when the saved session is busy: ${busy}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-busy-'))
+    const record = join(dir, 'calls.jsonl')
+    const engine = new AcpEngine('local-devin-cli', {
+      ...ENGINES['local-devin-cli'], command: process.execPath,
+      args: [FIXTURES.acp, `--load-busy-${busy}`, '--record', record],
+    }, { findExecutable: path => path })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const mcp = { url: 'http://127.0.0.1:4321/mcp', token: 'fixture' }
+    const resumeId = 'saved-devin-session'
+    const opening = engine.open('s1', { cwd: dir, resumeId, mcp })
+    if (busy === 'always') await assert.rejects(opening, /already open/i)
+    else assert.equal((await opening).resumed, true)
+
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(calls.length >= 2)
+    assert.equal(calls[0].params.mcpServers[0].url, mcp.url)
+    for (const { method, params } of calls) {
+      assert.equal(method, 'session/load')
+      assert.equal(params.sessionId, resumeId)
+      assert.deepEqual(params.mcpServers, calls[0].params.mcpServers)
+    }
+  })
+}
+
+for (const [variant, helpOutput, launchArgs] of [
+  ['legacy', 'Usage: devin acp', ['acp']],
+  ['process model supported', 'Options: --process-model <model>', ['acp', '--process-model=in-process']],
+  ['help command fails', null, null],
+]) {
+  test(`Devin ACP startup negotiates compatible arguments: ${variant}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-cli-'))
+    const record = join(dir, 'argv.jsonl')
+    const script = join(dir, 'devin.mjs')
+    writeFileSync(script, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(record)}, JSON.stringify(args) + '\\n')
+if (args.includes('--help')) {
+  const help = ${JSON.stringify(helpOutput)}
+  if (help === null) process.exit(1)
+  console.log(help)
+} else await import(${JSON.stringify(new URL('./fixtures/fake-acp.mjs', import.meta.url).href)})
+`, { mode: 0o755 })
+    const bin = process.platform === 'win32' ? join(dir, 'devin.cmd') : script
+    if (process.platform === 'win32') writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+    const engine = new AcpEngine('local-devin-cli', ENGINES['local-devin-cli'], { findExecutable: () => bin })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const opening = engine.open('test', { cwd: dir })
+    if (launchArgs === null) await assert.rejects(opening, /Could not check Devin ACP options/)
+    else await opening
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const expected = [['acp', '--help']]
+    if (launchArgs !== null) expected.push(launchArgs)
+    assert.deepEqual(calls, expected)
+  })
+}
 
 test('queued calls finish later streams', async (t) => {
   const adapter = makeAdapter()
@@ -907,6 +1006,13 @@ test('routes and modes', () => {
   assert.equal(cliMode('acp', 'workspace-write'), undefined)
 })
 
+test('ACP selects full_access only for the full-access preset', () => {
+  const modes = [{ id: 'full_access' }]
+  assert.equal(acpMode('read-only', modes), undefined)
+  assert.equal(acpMode('workspace-write', modes), undefined)
+  assert.equal(acpMode('danger-full-access', modes), 'full_access')
+})
+
 test('acp: a resumed session that lists no modes keeps the ones its CLI listed', async (t) => {
   const records = { s2: { route: 'local-acp-fake', cliSessionId: 'acp-old', model: 'default' } }
   const adapter = makeAdapter({ records, preset: 'workspace-write', acpArgs: ['--cursor-modes'] })
@@ -919,16 +1025,119 @@ test('acp: a resumed session that lists no modes keeps the ones its CLI listed',
 })
 
 test('acp: full access allows and read-only refuses a change without a card', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-denied-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const record = join(dir, 'prompts.jsonl')
   const full = makeAdapter({ preset: 'danger-full-access', acpArgs: ['--cursor-modes'] })
-  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes'] })
+  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
   t.after(() => Promise.all([full, readOnly].map(adapter => adapter.dispose())))
   // Cursor has no bypass mode: the preset is kept by DS Bot's own answer.
   const allowed = await collect(full.stream(options('s1', [user('m1', 'ask-permission')])))
   assert.equal(allowed.calls.length, 0)
   assert.match(allowed.text, /allowed via allow-once/)
+  assert.doesNotMatch(allowed.thinking, /Blocked in read-only mode/)
   const refused = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission')])))
   assert.equal(refused.calls.length, 0)
-  assert.match(refused.text, /denied/)
+  assert.equal(refused.text, 'denied')
+  assert.doesNotMatch(refused.text, /ended the turn without replying/)
+  assert.match(refused.thinking, /Blocked in read-only mode/)
+  assert.equal(readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt').length, 1)
+})
+
+test('acp: read-only auto-refusal surfaces a diagnostic when the CLI ends without replying', async (t) => {
+  const reported = []
+  const readOnly = makeAdapter({
+    preset: 'read-only',
+    acpArgs: ['--cursor-modes'],
+    rt: { noteLocalAgentEvent: (_id, event) => reported.push(event) },
+  })
+  t.after(() => readOnly.dispose())
+  const silent = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny')])))
+  assert.equal(silent.calls.length, 0)
+  assert.match(silent.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
+  assert.match(silent.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+  assert.ok(reported.some(event => event.type === 'activity' && event.failed === true && /Blocked in read-only mode/.test(event.text)))
+  // A preamble emitted before the refusal must not suppress the post-refusal diagnostic.
+  const preamble = await collect(readOnly.stream(options('s2', [user('m1', 'ask-permission preamble silent-on-deny')])))
+  assert.equal(preamble.calls.length, 0)
+  assert.match(preamble.text, /Checking files now\./)
+  assert.match(preamble.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+})
+
+test('acp: read-only auto-refusal state survives a bridged team-tool suspension across drains', async (t) => {
+  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes'] })
+  t.after(() => readOnly.dispose())
+  const first = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.match(first.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
+  assert.equal(first.calls.length, 1)
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  const done = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call'), toolResult('m2', first.calls[0].id, 'River: pong')])))
+  assert.equal(done.calls.length, 0)
+  assert.equal(done.finish.kind, 'stop')
+  assert.match(done.thinking, /Team result: River: pong/)
+  assert.match(done.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+})
+
+test('acp: a silent read-only refusal continues once and preserves output and usage', async (t) => {
+  for (const preamble of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const record = join(dir, 'prompts.jsonl')
+    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+    t.after(() => adapter.dispose())
+    const chunks = []
+    async function* capture(stream) { for await (const chunk of stream) { chunks.push(chunk); yield chunk } }
+    const input = `ask-permission silent-on-deny retry-success${preamble ? ' preamble' : ''}`
+    const out = await collect(capture(adapter.stream(options('s1', [user('m1', input)]))))
+    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.match(JSON.stringify(prompts[1].params.prompt), /Read-only mode blocked these actions/)
+    assert.equal(out.calls.length, 0)
+    assert.match(out.thinking, /Blocked in read-only mode/)
+    assert.match(out.text, /Read-only continuation succeeded\./)
+    if (preamble) assert.match(out.text, /Checking files now\./)
+    assert.doesNotMatch(out.text, /ended the turn without replying/)
+    assert.equal(out.usage.inputTokens, 30)
+    assert.equal(out.usage.outputTokens, 7)
+    assert.equal(out.usage.calls, 2)
+    const indices = chunks.filter(chunk => chunk.type === 'block-start').map(chunk => chunk.index)
+    assert.deepEqual(indices, indices.map((_, i) => i))
+  }
+})
+
+test('acp: a silent retry stops after one continuation and reports the refusal', async (t) => {
+  for (const variant of ['retry-again', 'retry-silent']) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const record = join(dir, 'prompts.jsonl')
+    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+    t.after(() => adapter.dispose())
+    const out = await collect(adapter.stream(options('s1', [user('m1', `ask-permission silent-on-deny ${variant}`)])))
+    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.equal(out.calls.length, 0)
+    assert.match(out.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+    assert.equal(out.finish.kind, 'stop')
+  }
+})
+
+test('acp: read-only retry stays limited after a bridged call suspends the retry', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const record = join(dir, 'prompts.jsonl')
+  const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+  t.after(() => adapter.dispose())
+  const messages = [user('m1', 'ask-permission silent-on-deny retry-team')]
+  const first = await collect(adapter.stream(options('s1', messages)))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  const done = await collect(adapter.stream(options('s1', [...messages, toolResult('m2', first.calls[0].id, 'River: pong')])))
+  assert.match(done.thinking, /Team result: River: pong/)
+  assert.match(done.text, /Blocked in read-only mode .*ended the turn without replying/)
+  assert.equal(done.finish.kind, 'stop')
+  const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
 })
 
 test('model review preserves read-only denials and suppresses full-access preset grants', async t => {
@@ -2487,6 +2696,7 @@ test('antigravity route, badge, avatar, modes, sign-in hint, and env stripping',
   assert.deepEqual(spec.args, ['acp'])
   assert.equal(spec.signIn, 'agy acp --login')
   assert.equal(spec.cwdPerProcess, true)
+  assert.equal(spec.sessionPerProcess, true)
   const listedModes = ['default', 'accept-edits', 'auto', 'plan'].map(id => ({ id }))
   assert.equal(acpMode('read-only', listedModes, spec.modes), 'default')
   assert.equal(acpMode('workspace-write', listedModes, spec.modes), 'accept-edits')
@@ -2637,7 +2847,7 @@ test('acp exposes per-model thought_level efforts, maps Antigravity presets, and
   assert.match(restored.text, /effort: medium/)
 })
 
-test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, and closes probe workers', async (t) => {
+test('Antigravity isolates each ACP session while preserving its cwd and closing probe workers', async (t) => {
   const dirA = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-a-')))
   const dirB = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-b-')))
   const cwds = { sA1: dirA, sA2: dirA, sB: dirB }
@@ -2664,6 +2874,7 @@ test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, a
   const models = await adapter.probeModels('local-antigravity')
   assert.ok(models.length >= 2)
   assert.equal(spawned[0].workers.size, 0)
+  assert.equal(spawned[0].probeWorkers.size, 0)
 
   const outA1 = await collect(adapter.stream(options('sA1', [user('m1', 'show-state')], { provider: 'local-antigravity', model: 'fake-large' })))
   const outB = await collect(adapter.stream(options('sB', [user('m1', 'show-state')], { provider: 'local-antigravity', model: 'fake-large' })))
@@ -2671,7 +2882,86 @@ test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, a
   assert.match(outA1.text, new RegExp(`cwd: ${dirA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   assert.match(outB.text, new RegExp(`cwd: ${dirB.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   assert.match(outA2.text, new RegExp(`cwd: ${dirA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
-  assert.equal(spawned[0].workers.size, 2)
+  const engine = spawned[0]
+  const a1 = adapter.live.get('sA1')
+  const a2 = adapter.live.get('sA2')
+  const b = adapter.live.get('sB')
+  const workers = [a1, a2, b].map(live => engine.workerOf(live.engineSession))
+  assert.equal(engine.workers.size, 3)
+  assert.equal(new Set(workers.map(worker => worker.child.pid)).size, 3)
+  assert.equal(workers[0].engine.spawnCwd, dirA)
+  assert.equal(workers[1].engine.spawnCwd, dirA)
+  assert.equal(workers[2].engine.spawnCwd, dirB)
+  assert.ok(workers.every(worker => worker.keepWarm === false))
+  assert.notEqual(a1.mcp.url, a2.mcp.url)
+})
+
+test('Antigravity retires per-session and ephemeral workers and reconnects its own bridge', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-isolation-')))
+  const records = {}
+  const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--agy-modes', '--keep-loaded-mcp'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-antigravity' })))
+  const first = [user('m1', 'call-tool')]
+  const [callA, callB] = await Promise.all([send('a', first), send('b', first)])
+  assert.equal(callA.calls[0]?.name, 'message_bot')
+  assert.equal(callB.calls[0]?.name, 'message_bot')
+  const a = adapter.live.get('a')
+  const b = adapter.live.get('b')
+  const engine = a.engine
+  const workerA = engine.workerOf(a.engineSession)
+  const workerB = engine.workerOf(b.engineSession)
+  assert.notEqual(workerA.child.pid, workerB.child.pid)
+  assert.notEqual(a.mcp.url, b.mcp.url)
+  assert.equal(workerA.engine.spawnCwd, cwd)
+  assert.equal(workerB.engine.spawnCwd, cwd)
+  assert.equal(workerA.keepWarm, false)
+  assert.equal(workerB.keepWarm, false)
+  assert.match((await send('a', [...first, toolResult('m2', callA.calls[0].id, 'result A')])).text, /result A/)
+  assert.match((await send('b', [...first, toolResult('m2', callB.calls[0].id, 'result B')])).text, /result B/)
+
+  const side = await engine.open('side', { cwd, ephemeral: true })
+  const sideWorker = engine.workerOf(side)
+  assert.notEqual(sideWorker, workerA)
+  assert.notEqual(sideWorker, workerB)
+  assert.equal(sideWorker.engine.spawnCwd, cwd)
+  const sideChild = sideWorker.child
+  await engine.closeSession(side)
+  assert.equal(engine.workers.size, 2)
+  if (sideChild.exitCode === null && sideChild.signalCode === null) await once(sideChild, 'exit', { signal: AbortSignal.timeout(2000) })
+
+  const probes = [workerA, workerB].map(worker => worker.probeOnOwnPeer)
+  for (const worker of [workerA, workerB]) worker.probeOnOwnPeer = () => { throw new Error('probe reused a conversation worker') }
+  try {
+    await engine.listModels({ cwd })
+  } finally {
+    workerA.probeOnOwnPeer = probes[0]
+    workerB.probeOnOwnPeer = probes[1]
+  }
+  assert.equal(engine.workers.size, 2)
+
+  const saved = records.a.cliSessionId
+  const oldUrl = a.mcp.url
+  const childA = workerA.child
+  await adapter.closeLive(a, { idle: true })
+  if (childA.exitCode === null && childA.signalCode === null) await once(childA, 'exit', { signal: AbortSignal.timeout(2000) })
+  assert.equal(engine.workers.size, 1)
+  const resumedMessages = [...first, toolResult('m2', callA.calls[0].id, 'result A'), user('m3', 'call-tool')]
+  const again = await send('a', resumedMessages)
+  assert.equal(again.calls[0]?.name, 'message_bot')
+  const nextA = adapter.live.get('a')
+  assert.equal(nextA.engineSession.resumed, true)
+  assert.equal(records.a.cliSessionId, saved)
+  assert.notEqual(nextA.mcp.url, oldUrl)
+  assert.notEqual(engine.workerOf(nextA.engineSession).child.pid, childA.pid)
+  assert.equal(engine.workerOf(b.engineSession), workerB)
+  assert.match((await send('a', [...resumedMessages, toolResult('m4', again.calls[0].id, 'new bridge A')])).text, /new bridge A/)
+  await adapter.closeLive(nextA, { idle: true })
+  await adapter.closeLive(b, { idle: true })
+  assert.equal(engine.workers.size, 0)
 })
 
 test('every built-in CLI in ENGINES has valid metadata, badge, valid ink, avatar, and mode mapping', () => {
@@ -3055,7 +3345,7 @@ test('the OpenCode picker keeps workspace models from the live catalog', async (
   const adapter = makeAdapter({ cwdFor: async () => cwd, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${cwd}`] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const provider = 'local-opencode'
   await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
@@ -3989,6 +4279,46 @@ test('AcpEngine cwdPerProcess retires workers when concurrent opens fail after f
   await waitExited(childC)
 })
 
+test('desktop CLI sign-in errors include the executable used by each running engine', { skip: process.platform !== 'win32' }, async (t) => {
+  // The test engines start the fake CLI scripts with Node.
+  await refreshSearchDirs({ force: true, scanBundled: () => ({ claude: process.execPath, codex: process.execPath }) })
+  t.after(() => refreshSearchDirs({ force: true, scanBundled: () => ({}) }))
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  for (const [provider, driver, suffix] of [['local-claude-code', ClaudeEngine, ''], ['local-codex-cli', CodexEngine, ' login']]) {
+    t.mock.method(driver.prototype, 'prompt', () => { throw new Error('Login required') })
+    const command = `& '${process.execPath.replaceAll("'", "''")}'${suffix}`
+    await assert.rejects(collect(adapter.stream(options(provider, [user('m1', 'hello')], { provider }))), err => {
+      assert.equal(err.code, 'LOCAL_AGENT_SIGNIN')
+      assert.ok(err.message.includes(`Sign in with: ${command}.`), err.message)
+      return true
+    })
+  }
+})
+
+test('Claude reports a local agent exit when closed during executable discovery', async () => {
+  const lookup = Promise.withResolvers()
+  const engine = new ClaudeEngine('local-claude-code', ENGINES['local-claude-code'], { findExecutable: () => lookup.promise })
+  const opening = engine.open('s1', {})
+  await engine.close()
+  lookup.resolve(process.execPath)
+  await assert.rejects(opening, { code: 'LOCAL_AGENT_EXIT' })
+})
+
+test('Codex reports a local agent exit when closed during executable discovery', async (t) => {
+  const lookup = Promise.withResolvers()
+  const engine = new CodexEngine('local-codex-cli', {
+    name: 'Codex', command: process.execPath, args: [FIXTURES.codex],
+  }, { findExecutable: () => lookup.promise })
+  t.after(() => engine.close())
+  const starting = engine.ensure()
+  await engine.close()
+  lookup.resolve(process.execPath)
+  await assert.rejects(starting, { code: 'LOCAL_AGENT_EXIT' })
+  assert.equal(engine.child, undefined)
+  assert.equal(engine.peer, undefined)
+})
+
 test('ACP upstream error data preserves code, detail and status (#1806)', async (t) => {
   const detail = "This request was blocked by Factory's usage policy check."
   const cases = [
@@ -4556,4 +4886,280 @@ process.stdin.on('data', () => {
   assert.ok(exitEvent)
   assert.equal(oldEngine.noAddDir, true)
   assert.equal(rejectedSession.cliFlagUnsupported, true)
+})
+
+test('acp: mid-turn exit(1) drains and scrubs stderr without replaying confirmed work, while stdout before exit(1) settles cleanly (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-exit-'))
+  const record = join(dir, 'record.jsonl')
+  const adapter = makeAdapter({
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog', '--record', record],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  // Unterminated final stdout JSON-RPC line written right before exit(1) flushes on
+  // stdout end / child close instead of losing the race against child exit.
+  const clean = await collect(adapter.stream(options('s-flush', [user('m1', 'reply-then-exit1')], { provider: 'local-antigravity' })))
+  assert.equal(clean.finish?.kind, 'stop')
+  assert.equal(clean.text, 'completed before exit')
+
+  // Mid-turn exit(1) after emitting thought/activity surfaces scrubbed, VT-stripped
+  // stderr diagnostics and does NOT auto-replay confirmed turn progress.
+  let failed
+  await assert.rejects(
+    async () => {
+      await collect(adapter.stream(options('s-mid', [user('m1', 'crash-stderr:secret')], { provider: 'local-antigravity' })))
+    },
+    (err) => {
+      failed = err
+      return true
+    },
+  )
+  assert.equal(failed.code, 'LOCAL_AGENT_EXIT')
+  assert.match(failed.message, /^Antigravity exited \(1\): Error: gRPC stream reset/)
+  assert.doesNotMatch(failed.message, /spinner 10%/)
+  assert.equal(failed.message.includes('\u001B'), false)
+  assert.doesNotMatch(failed.message, /sk-fake-secret-token-1234567890/)
+
+  const promptCalls = readFileSync(record, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line))
+    .filter(entry => entry.method === 'session/prompt')
+  assert.equal(promptCalls.length, 2, 'mid-turn crash after confirming output must not auto-retry')
+})
+
+test('acp: stderr causes classify Antigravity exit(1) into sign-in, quota, overload, and non-destructive load exit (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-classify-'))
+  const adapter = makeAdapter({
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog'],
+  })
+  const coldRecords = {
+    's-load': { route: 'local-antigravity', cliSessionId: 'acp-saved-1', cwd: dir },
+  }
+  const coldLoadAdapter = makeAdapter({
+    records: coldRecords,
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog', '--crash-load'],
+    switchOnResumeLost: () => true,
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await coldLoadAdapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-auth', [user('m1', 'crash-stderr:unauthenticated')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_SIGNIN' && /OAuth token has expired/.test(err.message) && /Sign in with: agy acp --login\./.test(err.message),
+  )
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-quota', [user('m1', 'crash-stderr:quota')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_QUOTA' && /exhausted your capacity/.test(err.message),
+  )
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-overload', [user('m1', 'crash-stderr:overload')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_BUSY' && err.failure?.status === 503 && /temporarily overloaded/.test(err.message),
+  )
+
+  // A cold process exit during session/load must report LOCAL_AGENT_EXIT rather than
+  // misclassifying the crash as LOCAL_AGENT_SESSION_LOST and wiping the saved session.
+  await assert.rejects(
+    () => collect(coldLoadAdapter.stream(options('s-load', [user('m1', 'hello'), user('m2', 'next turn')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_EXIT' && /database locked while loading session/.test(err.message),
+  )
+  assert.equal(coldRecords['s-load']?.cliSessionId, 'acp-saved-1', 'saved cliSessionId must survive transient session/load crash')
+})
+
+test('acp: warm Antigravity worker exit(1) before turn confirmation or after bridged tool settlement reconnects once (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-warm-retry-'))
+  const secondPromptMarker = join(dir, 'second-prompt-crashed')
+  const afterToolMarker = join(dir, 'after-tool-crashed')
+  const stateFile = join(dir, 'sessions.json')
+  const warnings = []
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => dir,
+    rt: { warn: (...args) => warnings.push(args.join(' ')) },
+    acpArgs: [
+      '--agy-modes',
+      '--agy-catalog',
+      `--state-file=${stateFile}`,
+      `--crash-second-prompt-once=${secondPromptMarker}`,
+      `--crash-after-tool-once=${afterToolMarker}`,
+    ],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  // 1) Warm worker dies immediately on receiving the second prompt before any confirming event.
+  const turn1 = await collect(adapter.stream(options('s-warm', [user('m1', 'first turn')], { provider: 'local-antigravity' })))
+  assert.equal(turn1.finish?.kind, 'stop')
+  const warmCliId = records['s-warm']?.cliSessionId
+  assert.ok(warmCliId)
+
+  const turn2 = await collect(adapter.stream(options('s-warm', [user('m1', 'first turn'), user('m2', 'second turn')], { provider: 'local-antigravity' })))
+  assert.equal(turn2.finish?.kind, 'stop')
+  assert.match(turn2.text, /ok: second turn/)
+  assert.equal(records['s-warm']?.cliSessionId, warmCliId)
+  assert.ok(warnings.some(line => line.includes('reconnecting once')), JSON.stringify(warnings))
+
+  // 2) Warm worker dies right after receiving a settled bridged MCP tool result before confirming continuation.
+  const toolStep1 = await collect(adapter.stream(options('s-tool', [user('t1', 'call-tool-exit-once')], { provider: 'local-antigravity' })))
+  assert.equal(toolStep1.finish?.kind, 'tool-calls')
+  assert.equal(toolStep1.calls.length, 1)
+  const callId = toolStep1.calls[0].id
+
+  const toolStep2 = await collect(adapter.stream(options('s-tool', [
+    user('t1', 'call-tool-exit-once'),
+    { id: 'a1', role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'message_bot', arguments: '{}' }] },
+    toolResult('tr1', callId, 'pong from Chief'),
+  ], { provider: 'local-antigravity' })))
+  assert.equal(toolStep2.finish?.kind, 'stop')
+  assert.match(toolStep2.text, /resumed after tool crash: pong from Chief/)
+})
+
+// ---------------------------------------------------------------------------
+// #2976: offloaded image placeholders name what happened instead of saying
+// "omitted", so a replayed CLI transcript never talks the agent into denying
+// it saw an image it already described. The fake Codex only echoes 60 chars of
+// a prompt, so these tests read the full turn/start input it records to disk.
+
+function recordBench(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-offload-rec-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'record.jsonl')
+  const readInput = () => {
+    const lines = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const turnStart = lines.filter(entry => entry.method === 'turn/start').at(-1)
+    return (turnStart?.params.input ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('\n')
+  }
+  return { recordPath, readInput }
+}
+
+const neverRead = () => ({ async readImage() { throw new Error('readImage must never run for an offloaded block') } })
+
+test('a replayed offloaded image reads as delivered on its original turn, never as omitted', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-replay-off', mediaType: 'image/png', bytes: 12, width: 2, height: 2, name: 'panel.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/normalized/panel.png' },
+    fs: { processPathFromHostPath: p => `/guest${p.slice('/host'.length)}` },
+  })
+  t.after(() => adapter.dispose())
+
+  // Fresh session: the whole history replays, including the answered position
+  // whose image was offloaded after the reply it produced.
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'what does the panel show?', ref, { offloaded: true }),
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'It shows three tabs.' }], source: { kind: 'assistant' } },
+    user('m2', 'and the leftmost one?'),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const input = bench.readInput()
+  const line = input.match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.notEqual(line, '', 'the replay carries the offloaded placeholder')
+  assert.match(line, /"panel\.png" \(att-replay-off\) was delivered to you as an image on its original turn/)
+  assert.match(line, /really seen and stays valid/)
+  assert.match(line, /"\/guest\/normalized\/panel\.png" \(2x2px, image\/png\)/)
+  assert.match(line, /ending in \.png before editing/)
+  assert.match(line, /read that copy with your file or image reading tools\./)
+  assert.doesNotMatch(line, /omitted/i)
+  assert.doesNotMatch(line, /read_image/)
+})
+
+test('an offloaded image of the unanswered trailing input says it is not in this request', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-fresh-off', mediaType: 'image/png', bytes: 4, width: 1, height: 1, name: 'now.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/now.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'inspect this right now', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /is not included in this request: it was removed to fit request image limits/)
+  assert.doesNotMatch(line, /delivered to you as an image/)
+  assert.doesNotMatch(line, /omitted/i)
+})
+
+test('an offloaded image without a resolvable path asks for a re-attach and leaks nothing', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-no-path', mediaType: 'image/png', bytes: 4, width: 1, height: 1, name: 'lost.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => undefined },
+  })
+  t.after(() => adapter.dispose())
+
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'look', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /No readable copy of it is available here/)
+  assert.match(line, /ask the user to attach the image again if it is needed/)
+  assert.doesNotMatch(line, /undefined/)
+})
+
+test('offloaded wording in a live delta turn matches the position of the full history', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-delta-off', mediaType: 'image/png', bytes: 6, width: 2, height: 2, name: 'later.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/later.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  // First turn hands m1 over. The second turn renders only the delta (m2),
+  // whose image was offloaded before its turn was ever answered: the wording
+  // must say it is not in this request, even though it replays nowhere.
+  await collect(adapter.stream(options('s1', [user('m1', 'start')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  const second = await collect(adapter.stream(options('s1', [
+    user('m1', 'start'),
+    imageMsg('m2', 'now this one', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(second.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /is not included in this request/)
+  assert.doesNotMatch(line, /omitted/i)
+})
+
+test('an answered offloaded position in a delta-bearing history keeps the delivered wording through the replay', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-pos-off', mediaType: 'image/png', bytes: 6, width: 2, height: 2, name: 'pos.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/pos.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  // The CLI session is fresh for a second time (record cleared): a full replay
+  // walks both the answered offloaded position and the trailing input.
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'first look', ref, { offloaded: true }),
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'I see the chart.' }], source: { kind: 'assistant' } },
+    user('m2', 'one more detail?'),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const input = bench.readInput()
+  assert.match(input, /was delivered to you as an image on its original turn/, 'the answered position keeps the delivered wording')
+  assert.doesNotMatch(input, /omitted/i)
 })

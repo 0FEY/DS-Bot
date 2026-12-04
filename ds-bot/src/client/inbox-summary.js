@@ -8,6 +8,9 @@ const NONE = Object.freeze([])
 /** The host's list, or none while it has not answered yet. */
 export const inboxItems = roster => (Array.isArray(roster?.inbox?.items) ? roster.inbox.items : NONE)
 
+export const secretRequestOf = (roster, item) => (roster.secretRequests?.[item.botId] ?? NONE).find(request => request.id === item.ref)
+export const isInboxOnlySecret = (roster, item) => item.kind === 'secret' && secretRequestOf(roster, item)?.roomId !== undefined
+
 // An item stops the chat it was asked in until the user answers; one from a background
 // task, a proposal or something to fix does not stop the chat itself.
 const blocks = item => item.group === 'decide' && item.taskId === undefined
@@ -18,7 +21,11 @@ const blocks = item => item.group === 'decide' && item.taskId === undefined
  * first that does not; the host's order puts the longest wait first.
  */
 export function waitsOf(roster, { botId, roomId }) {
-  const items = inboxItems(roster).filter(item => (roomId !== undefined ? item.roomId === roomId : item.roomId === undefined && item.botId === botId))
+  const items = inboxItems(roster).filter(item => {
+    if (roomId !== undefined) return item.roomId === roomId
+    if (item.roomId !== undefined || item.botId !== botId) return false
+    return !isInboxOnlySecret(roster, item)
+  })
   return { blocking: items.find(blocks), deferred: items.find(item => !blocks(item)), any: items.length > 0 }
 }
 

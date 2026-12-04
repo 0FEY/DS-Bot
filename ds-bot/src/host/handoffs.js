@@ -5,11 +5,12 @@
 // No state.works / closedWorks / pairLoops / abandonedWorks / imReplyOrigins / workSeq,
 // and no hardcoded WORK_ASK_BACK_LIMIT or WORK_REWORK_CHECKPOINT counters.
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { LATE_ANSWER, TEXT_KEPT } from './constants.js'
 import { CoordinationError } from './coordination-db.js'
+import { replaceFileSync } from './files.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf, textOf } from './text.js'
 import { terminalWorkContinuation, terminalWorkResultText } from './work-result.js'
@@ -305,14 +306,14 @@ export function install(rt) {
   function keepResult(id, text) {
     const body = String(text ?? '')
     if (body.length <= TEXT_KEPT || !writes()) return undefined
+    whole.set(id, body)
     const name = resultName(id)
     const path = resultPath(name)
     const temp = `${path}.${process.pid}.tmp`
     try {
       mkdirSync(resultsDir, { recursive: true })
       writeFileSync(temp, body, 'utf8')
-      renameSync(temp, path)
-      whole.set(id, body)
+      replaceFileSync(temp, path)
       if (!startupSweepDone) uncommittedStartupResults.add(name)
       return name
     } catch (error) {
@@ -1502,7 +1503,7 @@ export function install(rt) {
     if (!writableCoordDb()) return
     const work = findDbWork(id)
     if (work === undefined || TERMINAL_STATUSES.has(work.status)) return
-    rt.coordDb.stopWork(work.workId, { reason: 'dropped', cascadeChildren: false })
+    rt.coordDb.stopWork(work.workId, { reason: 'dropped', cascadeChildren: false, notifyParents: false })
     whole.delete(work.workId)
   }
 
@@ -1764,6 +1765,10 @@ export function install(rt) {
       const owner = ownerWork.botId
       const targetWork = wait.targetWorkId ? db.getWork(wait.targetWorkId) : undefined
       if (targetWork === undefined || TERMINAL_STATUSES.has(targetWork.status)) continue
+      if (wait.kind === 'call' && typeof wait.targetId === 'string' && wait.targetId !== '') {
+        const callRow = db.getCall?.(wait.targetId)
+        if (callRow !== undefined && TERMINAL_STATUSES.has(callRow.status)) continue
+      }
       const since = wait.createdAt ?? targetWork.createdAt
       const entry = view[owner] ??= { bots: [], rooms: [], for: [], waits: [] }
       if (targetWork.roomId) {
@@ -1922,7 +1927,14 @@ export function install(rt) {
         }
         const openWaits = db.listWaits({ workId: work.workId, status: 'open', limit: 20 })
         const askWaits = openWaits.filter(w => w.kind === 'ask')
-        const callWaits = openWaits.filter(w => w.kind === 'call')
+        const callWaits = openWaits.filter((w) => {
+          if (w.kind !== 'call') return false
+          if (typeof w.targetId === 'string' && w.targetId !== '') {
+            const callRow = db.getCall?.(w.targetId)
+            if (callRow !== undefined && TERMINAL_STATUSES.has(callRow.status)) return false
+          }
+          return true
+        })
         if (askWaits.length > 0) {
           const target = askWaits[0].targetWorkId ? db.getWork(askWaits[0].targetWorkId) : undefined
           lines.push(`waiting for ${nameOf(target?.botId) ?? 'the caller'} to answer a question on ${work.workRef ?? work.workId}`)
@@ -1963,6 +1975,15 @@ export function install(rt) {
             ? ` (${unreadResults.length} unread result${unreadResults.length === 1 ? '' : 's'} held behind ${stalledWaitCount} stalled wait${stalledWaitCount === 1 ? '' : 's'}; use cancel_work to clear a stuck wait)`
             : ''
           lines.push(`waiting for ${names.join(' and ')} to hand back work${blockedHint}`)
+        }
+      }
+      if (lines.length === 0) {
+        for (const work of activeWorks) {
+          if (work.kind === 'foreground' || work.originKind === 'request_dedup' || work.apiRunId !== null) continue
+          if (work.kind === 'room_work' && work.originKind === 'group') continue
+          if (work.status === 'queued') {
+            lines.push(`queued work ${work.workRef ?? work.workId} (waiting to run)`)
+          }
         }
       }
     }
@@ -2008,6 +2029,7 @@ export function install(rt) {
     delivered = true,
   }) {
     if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
+    if (rt.hasLoaded?.() && typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined) return undefined
     if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
     if (rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
     const entryId = typeof id === 'string' && id !== '' ? id : randomUUID()
@@ -2362,7 +2384,7 @@ export function install(rt) {
             },
           }
         }
-        rt.coordDb.receiveMessage({
+        const received = rt.coordDb.receiveMessage({
           workId: fgWorkId,
           kind: 'request',
           dedupKey,
@@ -2377,7 +2399,11 @@ export function install(rt) {
           priority: 'foreground',
           wake: true,
         })
-        return { admitted: true }
+        return {
+          admitted: true,
+          deduplicated: received.deduplicated === true,
+          seq: received.message?.seq,
+        }
       })
       if (outcome?.duplicate !== undefined) {
         if (outcome.duplicate.pairRecord !== undefined) {

@@ -1222,8 +1222,12 @@ export function install(rt) {
   }
 
   const failClass = (error) => {
-    if (error?.permanent === true || (typeof error?.status === 'number' && error.status >= 400 && error.status < 500 && error.status !== 429)) return 'permanent'
+    if (error?.permanent === true) return 'permanent'
     if (error?.unknown === true || error?.stopped === true) return 'drop'
+    // An adapter's explicit permanent === false verdict overrides the generic 4xx
+    // status heuristic (e.g. a QQ 401 after refresh propagation delay or a 408).
+    if (error?.permanent === false) return 'retry'
+    if (typeof error?.status === 'number' && error.status >= 400 && error.status < 500 && error.status !== 429) return 'permanent'
     return 'retry'
   }
 
@@ -1757,6 +1761,13 @@ export function install(rt) {
     const releaseInboundSeen = () => {
       if (inboundKey !== '') seenInboundIds.delete(inboundKey)
     }
+    const isDurableImProofValid = (sid, reqId, userMessage = false) => {
+      if (typeof rt.isDurableProofStillValid === 'function') {
+        return rt.isDurableProofStillValid(sid, reqId, userMessage)
+      }
+      if (userMessage === true) return true
+      return typeof sid === 'string' && sid !== '' && rt.isSupersededPart?.(sid) !== true
+    }
     const checkPriorImAdmission = async ({ allowTargetOnlyFallback = false } = {}) => {
       if (inboundKey === '' || typeof rt.findAdmittedForSend !== 'function') return false
       const priorRequestId = `im:${conn.platform}:${inboundKey}`
@@ -1788,10 +1799,13 @@ export function install(rt) {
         })
       }
       if (admitted?.admitted === true) {
-        if (admitted.durable === true
-          || (admitted.sessionId !== undefined && await rt.confirmSessionFlushed?.(admitted.sessionId, priorRequestId) === true)) {
-          await persistInboundSeen()
+        let confirmed = admitted.durable === true
+          && isDurableImProofValid(admitted.sessionId, priorRequestId, admitted.userMessage === true)
+        if (!confirmed && admitted.sessionId !== undefined) {
+          const flushed = await rt.confirmSessionFlushed?.(admitted.sessionId, priorRequestId) === true
+          confirmed = flushed && isDurableImProofValid(admitted.sessionId, priorRequestId, false)
         }
+        if (confirmed) await persistInboundSeen()
         return true
       }
       return false
@@ -1939,10 +1953,14 @@ export function install(rt) {
         // flush() === true (or a cold on-disk session already holds `requestId`), never by
         // resolving the logical Bot/room id whose foreground may have moved since prompt admission.
         const deliveredSid = delivered?.sessionId
-        if (inboundKey !== ''
-          && (delivered?.durable === true
-            || (deliveredSid !== undefined && await rt.confirmSessionFlushed?.(deliveredSid, requestId) === true))) {
-          await persistInboundSeen()
+        if (inboundKey !== '') {
+          let confirmed = delivered?.durable === true
+            && isDurableImProofValid(deliveredSid, requestId, delivered?.userMessage === true)
+          if (!confirmed && deliveredSid !== undefined) {
+            const flushed = await rt.confirmSessionFlushed?.(deliveredSid, requestId) === true
+            confirmed = flushed && isDurableImProofValid(deliveredSid, requestId, false)
+          }
+          if (confirmed) await persistInboundSeen()
         }
       } catch (error) {
         if (requestId !== undefined) requests.delete(requestId)
@@ -2109,7 +2127,7 @@ export function install(rt) {
         if (bot === undefined) continue
         for (const request of list) {
           const cardKey = `s:${request.id}`
-          if (request.status !== 'pending') continue
+          if (request.status !== 'pending' || request.roomId !== undefined) continue
           const origin = originOf(chatOfBot(botId))
           if (origin === undefined || origin.conn.id !== conn.id) continue
           await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], text('secretAsk', { bot: bot.name, name: request.name }))

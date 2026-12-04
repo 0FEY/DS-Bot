@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { symbols as cordisSymbols } from '@deepseek-ai/cordis'
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
-import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS } from './constants.js'
+import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS, VAULT_SHELL_TOOL } from './constants.js'
 import { cleanText } from './diagnostics.js'
 import { absoluteLinks } from './links.js'
 import { splitRef, stripReasoning, textOf } from './text.js'
@@ -14,7 +14,7 @@ import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
-import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE } from './overload.js'
 import { serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
@@ -45,13 +45,15 @@ export { isOverloadFailure, normalizeFailureCode }
 export function turnFailure(error) {
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
   const code = normalizeFailureCode(error)
-  const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
+  const status = httpStatusOfError(error, raw)
+  const authLike = code === 'AUTH' || (code !== 'CONTENT_POLICY' && code !== 'CONTENT_REFUSED' && (status === 401 || status === 403))
+  const message = authLike || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
   const providerRetryAfterMs = providerRetryAfterMsOf(error)
   return {
     code,
     message,
-    ...(typeof error?.status === 'number' ? { status: error.status } : {}),
+    ...(status === undefined ? {} : { status }),
     ...(requestId === undefined ? {} : { requestId }),
     ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
   }
@@ -336,13 +338,13 @@ export function install(rt) {
     if (set.size > STOPPED_KEPT) set.delete(set.values().next().value)
   }
 
-  const subagentLabelFromCall = (entry) => {
+  const subagentLabelFromCall = (entry, redact) => {
     const call = [...(entry?.calls?.values() ?? [])].findLast(item => item.name === 'subagent')
     if (call === undefined) return undefined
     try {
       const args = JSON.parse(call.args || '{}')
       const raw = [args.description, args.label, args.prompt, args.task].find(value => typeof value === 'string' && value.trim() !== '')
-      return raw?.replace(/\s+/g, ' ').trim().slice(0, 120)
+      return redact(raw)?.replace(/\s+/g, ' ').trim().slice(0, 120)
     } catch {
       return undefined
     }
@@ -356,6 +358,7 @@ export function install(rt) {
     if (map === undefined) subagentsByParent.set(parentId, map = new Map())
     const existing = map.get(childId)
     const parentEntry = live.get(parentId)
+    const redact = rt.groupVaultMask?.(parentId) ?? (value => value)
     const entryWorkId = parentEntry?.info !== undefined
       ? (parentEntry.info.coordWorkId ?? rt.workOf?.(parentEntry.info))
       : undefined
@@ -368,7 +371,7 @@ export function install(rt) {
       ?? rt.subWorkRun?.(childId, new Set())?.parent
     map.set(childId, {
       childId,
-      label: label || existing?.label || subagentLabelFromCall(parentEntry),
+      label: redact(label) || existing?.label || subagentLabelFromCall(parentEntry, redact),
       since: existing?.since ?? since,
       ...(typeof workId === 'string' && workId !== '' ? { workId } : {}),
     })
@@ -411,7 +414,8 @@ export function install(rt) {
   const noteSubagentFailure = (parentId, childId, { stopReason, helper, closing }) => {
     if (typeof childId !== 'string' || childId === '' || notedSubagentFailures.has(childId)) return
     rememberStopped(notedSubagentFailures, childId)
-    void rt.subagentFailureNotice(parentId, { stopReason, helper, closing })
+    const redact = rt.groupVaultMask?.(parentId) ?? (value => value)
+    void rt.subagentFailureNotice(parentId, { stopReason, helper: redact(helper), closing: redact(closing) })
       .catch(error => rt.warn('ds-bot: background helper failure not posted: %s', error))
   }
 
@@ -797,6 +801,56 @@ export function install(rt) {
     return agents
   }
 
+  // Stop a single subagent session (used when viewing a continuable subagent and clicking Stop).
+  async function stopSubagent(childSessionId, parentSessionId) {
+    await rt.load()
+    if (typeof childSessionId !== 'string' || childSessionId === '') return false
+    const liveAgent = serviceOf(ctx, 'agents')?.get?.(childSessionId)
+    // Derive parentage strictly from trusted host state; never trust caller-supplied parentSessionId alone.
+    const parentOf = (id) => {
+      const fromMap = subagentParent.get(id) ?? subagentJobParents.get(id)
+      if (typeof fromMap === 'string' && fromMap !== '') return fromMap
+      const ag = id === childSessionId ? liveAgent : serviceOf(ctx, 'agents')?.get?.(id)
+      const hdr = ag?.session?.header
+      if (hdr?.origin === 'subagent' && typeof hdr.parentSession === 'string' && hdr.parentSession !== '') {
+        return hdr.parentSession
+      }
+      return undefined
+    }
+    const knownParent = parentOf(childSessionId)
+    if (!knownParent) return false
+    const isDirectOwned = (id) => typeof id === 'string' && id !== '' && (
+      rt.agentOf?.(id) !== undefined
+      || rt.botOf?.(id) !== undefined
+      || rt.roomOf?.(id) !== undefined
+      || rt.chatOwners?.has?.(id) === true
+    )
+    // Walk the trusted ancestor chain to verify both root ownership and optional caller-claimed parentSessionId.
+    const seen = new Set([childSessionId])
+    let cursor = knownParent
+    let ownedRoot = false
+    let matchedClaim = typeof parentSessionId !== 'string' || parentSessionId === ''
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      if (cursor === parentSessionId) matchedClaim = true
+      if (isDirectOwned(cursor)) ownedRoot = true
+      cursor = parentOf(cursor)
+    }
+    if (!ownedRoot || !matchedClaim) return false
+    let stopped = false
+    try {
+      const interrupted = await serviceOf(ctx, 'subagents')?.interrupt?.(childSessionId, { kind: 'user', parentSessionId: knownParent })
+      if (interrupted) stopped = true
+    } catch { /* ignore */ }
+    if (liveAgent && typeof liveAgent.cancel === 'function') {
+      try {
+        liveAgent.cancel({ kind: 'user' })
+        stopped = true
+      } catch { /* ignore */ }
+    }
+    return stopped
+  }
+
   // Stop for a DSH Agent: cancels only `sessionId` when specified (and owned by this Agent),
   // or ends every running Session of the Agent when omitted (e.g. phone-wide Stop).
   async function stopAgent(agentId, sessionId) {
@@ -1099,13 +1153,15 @@ export function install(rt) {
     return merged
   }
 
-  const doingOf = (entry) => {
+  const doingOf = (entry, groupSessionId) => {
     const call = [...(entry.calls?.values() ?? [])].at(-1)
-    if (call === undefined) return entry.localDoing ?? {}
-    const said = entry.step?.replace(/\s+/g, ' ').trim().slice(0, 160)
+    const sanitize = value => rt.redactGroupVault?.(groupSessionId, value) ?? value
+    if (call === undefined) return sanitize(entry.localDoing ?? {})
+    if (groupSessionId !== undefined && (call.name === 'request_secret' || call.name === VAULT_SHELL_TOOL)) return { tool: call.name }
+    const said = sanitize(entry.step)?.replace(/\s+/g, ' ').trim().slice(0, 160)
     let args
     try { args = JSON.parse(call.args || '{}') } catch { args = {} }
-    const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== '')?.replace(/\s+/g, ' ').trim()
+    const first = keys => sanitize(keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== ''))?.replace(/\s+/g, ' ').trim()
     const note = first(['description', 'justification'])
     const path = first(['file_path', 'path'])
     const url = first(['url'])
@@ -1122,7 +1178,7 @@ export function install(rt) {
       const owner = rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId === undefined || (owner !== undefined && bots[botId] !== undefined)) continue
-      bots[botId] = { since: entry.since, ...doingOf(entry), ...(owner ? { roomId: owner.roomId } : {}) }
+      bots[botId] = { since: entry.since, ...doingOf(entry, owner === undefined ? undefined : id), ...(owner ? { roomId: owner.roomId } : {}) }
     }
     for (const [id] of subagentsByParent) {
       const sub = subagentDoingOf(id)
@@ -1159,7 +1215,7 @@ export function install(rt) {
     }
     for (const [id, entry] of live) {
       const owner = rt.groupOwners.get(id)
-      if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry) })
+      if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry, id) })
     }
     for (const [id] of subagentsByParent) {
       const owner = rt.groupOwners.get(id)
@@ -1175,12 +1231,13 @@ export function install(rt) {
     return rooms
   }
 
-  const callDetail = (sessionId, callId) => {
+  const callDetail = (sessionId, callId, ownerSessionId = sessionId) => {
     let args
     try { args = JSON.parse(live.get(sessionId)?.calls?.get(callId)?.args ?? '{}') } catch { args = {} }
     const first = keys => keys.map(key => args?.[key]).find(value => typeof value === 'string' && value.trim() !== '')
-    const text = first(['description', 'justification'])
-    const code = first(['command', 'cmd', 'file_path', 'path', 'url', 'query'])
+    const redact = rt.groupVaultMask?.(ownerSessionId) ?? (value => value)
+    const text = redact(first(['description', 'justification']))
+    const code = redact(first(['command', 'cmd', 'file_path', 'path', 'url', 'query']))
     return { ...(text ? { text: text.trim().slice(0, 300) } : {}), ...(code ? { code: code.trim().slice(0, 400) } : {}) }
   }
 
@@ -1207,7 +1264,9 @@ export function install(rt) {
     const provider = session?.requestHeader?.()?.config?.provider
     const message = failure.message ? cleanText(failure.message, { redact: rt.redactSecrets }).slice(0, 500) : ''
     const failures = bot.failures ??= {}
-    failures[id] = { turn, ...failure, message, ...(provider ? { provider } : {}), at: Date.now() }
+    const prev = failures[id]
+    const consecutive = prev !== undefined && prev.turn !== turn ? (prev.consecutive ?? 1) + 1 : (prev?.consecutive ?? 1)
+    failures[id] = { turn, ...failure, message, consecutive, ...(provider ? { provider } : {}), at: Date.now() }
     const keys = Object.keys(failures)
     if (keys.length > 6) {
       for (const key of keys.sort((a, b) => (failures[a].at ?? 0) - (failures[b].at ?? 0)).slice(0, keys.length - 6)) delete failures[key]
@@ -1292,7 +1351,7 @@ export function install(rt) {
   const guardOf = (id) => {
     let guard = runawayGuards.get(id)
     if (guard === undefined) {
-      guard = { consecutiveErrorSteps: 0, stepTotal: 0, stepErrors: 0, recentCalls: [], pendingArgs: new Map(), checkedStepKey: undefined }
+      guard = { consecutiveErrorSteps: 0, stepTotal: 0, stepErrors: 0, recentCalls: [], errorNotes: [], pauseNote: undefined, pendingArgs: new Map(), ptcChildren: new Map(), checkedStepKey: undefined }
       runawayGuards.set(id, guard)
     }
     return guard
@@ -1309,9 +1368,150 @@ export function install(rt) {
       stepTotal: prev.stepTotal,
       stepErrors: prev.stepErrors,
       recentCalls: [...prev.recentCalls],
+      errorNotes: [...prev.errorNotes],
+      pauseNote: prev.pauseNote === undefined ? undefined : { ...prev.pauseNote, tools: [...prev.pauseNote.tools] },
       pendingArgs: new Map(),
+      // Per-call child bookkeeping belongs to calls of the old part's steps: they settle
+      // there or never, never into the fresh part the carry arms.
+      ptcChildren: new Map(),
       checkedStepKey: undefined,
     })
+  }
+  // Tool-error outcomes that are no tool failure at all, so they must not count toward
+  // the consecutive-error loop pause (#3003): the user themselves rejected the call or
+  // cancelled its approval card, the call died with an abort (user Stop / computer
+  // revoke), or the host self-healed behind the model's back. The repeated-identical-call
+  // guard still sees them: their signatures stay in `recentCalls`.
+  const NON_RUNAWAY_TOOL_ERROR_CODES = new Set([
+    'APPROVAL_REJECTED', // ApprovalError: the user rejected the tool call
+    'APPROVAL_CANCELLED', // ApprovalError: the approval card was cancelled
+    'ABORTED', // the tool body was aborted mid-flight
+    'ABORTED_BEFORE_DISPATCH', // the call never started (cancelled / superseded)
+    'CUA_USER_DENIED', // ComputerUseDenied: the user did not allow the app (computer/index.js)
+    'CUA_SESSION_RESTARTED', // ComputerUseSessionRestarted: host restarted the driver session (computer/index.js)
+  ])
+  const isNonRunawayToolError = (info) => {
+    const code = info?.code
+    return typeof code === 'string' && NON_RUNAWAY_TOOL_ERROR_CODES.has(code)
+  }
+  const rawContentText = (content) => (Array.isArray(content) ? content : [])
+    .map(part => (part?.type === 'text' && typeof part.text === 'string' ? part.text : ''))
+    .join('\n')
+  // Decide whether an outer `run_code` CODE_RUN_FAILED result is an uncaught echo of a
+  // non-runaway child tool refusal rather than an independent script failure (e.g. the
+  // script caught the refusal and then threw ReferenceError or hit a timeout).
+  const ptcCodeRunEchoesChildRefusal = (content, childEntry) => {
+    const childMessage = typeof childEntry === 'string' ? childEntry : (childEntry?.message ?? '')
+    const childTool = typeof childEntry === 'string' ? '' : (childEntry?.tool ?? '')
+    const raw = rawContentText(content).trim().replace(/^error:\s*/i, '')
+    // `@deepseek-ai/dsh-tool-executor-ptc` formats program failures as:
+    // `code run failed (<kind>): <failureText>[\nCaptured output:...][\nFile sandbox:...]`
+    const match = /^code run failed \(([^)]+)\):\s*([\s\S]*)$/i.exec(raw)
+    if (!match) return false
+    const kind = match[1].toLowerCase()
+    if (kind !== 'exception' && kind !== 'error') return false
+    // Strip captured logs, sandbox footers, and code-mode middle truncation markers
+    // (`\n[code-mode: <N> characters omitted...]`) so a caught refusal printed to stdout
+    // cannot disguise an independent error, while genuine `maxResultChars` head prefixes
+    // remain recognizable.
+    let failure = match[2]
+    const codeModeCapIdx = failure.indexOf('\n[code-mode: ')
+    const cappedByCodeMode = codeModeCapIdx !== -1 && /characters omitted/.test(failure.slice(codeModeCapIdx))
+    if (cappedByCodeMode) failure = failure.slice(0, codeModeCapIdx)
+    const logsIdx = failure.indexOf('\nCaptured output:\n')
+    if (logsIdx !== -1) failure = failure.slice(0, logsIdx)
+    const sandboxIdx = failure.indexOf('\nFile sandbox:')
+    if (sandboxIdx !== -1) failure = failure.slice(0, sandboxIdx)
+    failure = failure.trim()
+    if (failure === '') return false
+    // Extract the error headline: terminal line for Python tracebacks, or everything
+    // before the first JS stack frame (`\n    at ...`).
+    let headline
+    if (/^Traceback \(most recent call last\):/i.test(failure)) {
+      const lines = failure.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+      headline = lines.at(-1) ?? ''
+    } else {
+      const stackIdx = failure.search(/\r?\n\s+at\s+/)
+      headline = (stackIdx === -1 ? failure : failure.slice(0, stackIdx)).replace(/\s+/g, ' ').trim()
+    }
+    if (headline === '') return false
+    const probe = childMessage.slice(0, 80)
+    const matchesToolCallBody = (body) => {
+      if (body === '') return false
+      if (probe === '' || body.startsWith(probe) || body.includes(probe)) return true
+      if (!cappedByCodeMode) return false
+      if (childMessage.startsWith(body)) return true
+      const colonIdx = body.indexOf(':')
+      if (colonIdx !== -1) {
+        const prefix = body.slice(0, colonIdx).trim()
+        const afterColon = body.slice(colonIdx + 1).trim()
+        if (afterColon !== '') return childMessage.startsWith(afterColon)
+        return childTool !== '' && (prefix === childTool || prefix.endsWith(`"${childTool}" failed`) || prefix.endsWith(childTool))
+      }
+      // Cut off before the colon inside a very long tool name.
+      if (childTool !== '') {
+        if (`${childTool}: ${childMessage}`.startsWith(body)) return true
+        if (`tool "${childTool}" failed: ${childMessage}`.startsWith(body)) return true
+      }
+      return false
+    }
+    const toolCallErr = /^ToolCallError:\s*([\s\S]*)$/.exec(headline)
+    if (toolCallErr) {
+      return matchesToolCallBody(toolCallErr[1].trim())
+    }
+    // Without a `ToolCallError:` wrapper, only accept a bare echo whose headline starts
+    // with the child refusal message itself (rejecting ReferenceError/TypeError/etc.).
+    if (probe !== '' && headline.startsWith(probe)) return true
+    if (cappedByCodeMode && probe !== '' && childMessage.startsWith(headline)) return true
+    return false
+  }
+  // One concise line describing why a tool call errored: the durable error info's
+  // message is not persisted, so the content text is the only source. It goes into the
+  // pause's failure message (logs, diagnostics uploads) and the Continue prompt, so it
+  // gets the same credential/path cleaning as turn failure messages.
+  const toolErrorReasonOf = (content) => {
+    const raw = rawContentText(content)
+    if (raw.trim() === '') return undefined
+    // Redact secrets BOTH before AND after whitespace collapse: the raw pass catches
+    // secrets with consecutive spaces/line breaks, and the post-collapse pass catches
+    // space-containing secrets split across adjacent text blocks joined by `\n`.
+    const cleaned = cleanText(raw, { redact: rt.redactSecrets, maxLength: Infinity })
+    const squashed = cleaned.trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+    if (squashed === '') return undefined
+    const reRedacted = cleanText(squashed, { redact: rt.redactSecrets, maxLength: Infinity }).trim()
+    if (reRedacted === '') return undefined
+    return reRedacted.length > 100 ? `${reRedacted.slice(0, 100)}…` : reRedacted
+  }
+  const noteGuardError = (guard, tool, reason) => {
+    guard.errorNotes.push({ tool, ...(reason === undefined ? {} : { reason }) })
+    if (guard.errorNotes.length > 4) guard.errorNotes.shift()
+  }
+  // What the pause records for the repair card and the Continue prompt: which tools
+  // kept failing and the latest concise reason, so a resume does not repeat them blind.
+  const pauseNoteOf = (kind, count, errorNotes, cycleTool) => {
+    const tools = []
+    for (const note of errorNotes) {
+      if (!tools.includes(note.tool)) tools.push(note.tool)
+    }
+    const reason = errorNotes.findLast(note => note.reason !== undefined)?.reason
+    return {
+      kind,
+      count,
+      // A repeat/cycle pause names the looping call itself, never a stale error's tool.
+      tools: cycleTool !== undefined ? [cycleTool] : tools.slice(0, 3),
+      ...(reason === undefined ? {} : { reason }),
+    }
+  }
+  const pauseNoteDetail = (note) => {
+    if (note.kind === 'errors') {
+      const tools = note.tools.length > 0 ? ` (${note.tools.map(tool => `"${tool}"`).join(', ')})` : ''
+      // The reason is untrusted tool error text headed for the model's prompt: quoting
+      // it as a JSON string keeps it a data literal instead of words that read as
+      // instructions.
+      return `the last ${note.count} steps in a row failed with tool errors${tools}${note.reason === undefined ? '' : `, most recently: ${JSON.stringify(note.reason)}`}`
+    }
+    if (note.kind === 'repeat') return `"${note.tools[0] ?? 'the same tool'}" was called ${note.count} times in a row with identical arguments`
+    return `the same 2-step tool cycle repeated ${note.count} times in a row`
   }
   const callSignatureOf = (name, rawArgs) => {
     const text = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? '')
@@ -1346,24 +1546,38 @@ export function install(rt) {
     if (guard.checkedStepKey === stepKey) return
     guard.checkedStepKey = stepKey
     if (guard.stepTotal > 0) {
+      // The error notes describe the live streak only: a step with any real success
+      // ends it and drops the notes with it.
       if (guard.stepErrors === guard.stepTotal) guard.consecutiveErrorSteps += 1
-      else guard.consecutiveErrorSteps = 0
+      else {
+        guard.consecutiveErrorSteps = 0
+        guard.errorNotes.length = 0
+      }
       guard.stepTotal = 0
       guard.stepErrors = 0
     }
     if (guard.consecutiveErrorSteps >= CONSECUTIVE_TOOL_ERROR_PAUSE) {
       const count = guard.consecutiveErrorSteps
+      guard.pauseNote = pauseNoteOf('errors', count, guard.errorNotes)
       guard.consecutiveErrorSteps = 0
       guard.recentCalls.length = 0
+      guard.errorNotes.length = 0
       guard.pendingArgs.clear()
+      guard.ptcChildren.clear()
       rt.warn('ds-bot: pausing %s after %d consecutive tool-error steps', id, count)
-      throw new LlmError(`Paused after ${count} consecutive tool-error steps. Reply with guidance or click Continue to resume.`, 'TURN_PAUSED_LOOP')
+      const note = guard.pauseNote
+      const toolsClause = note.tools.length > 0 ? ` — the failing tools included ${note.tools.map(tool => `"${tool}"`).join(', ')}` : ''
+      const reasonClause = note.reason === undefined ? '' : `, most recently: ${note.reason}`
+      throw new LlmError(`Paused after ${count} consecutive tool-error steps${toolsClause}${reasonClause}. Reply with guidance or click Continue to resume.`, 'TURN_PAUSED_LOOP')
     }
     const repeat = detectRepeatLoop(guard.recentCalls)
     if (repeat !== undefined) {
+      guard.pauseNote = pauseNoteOf(repeat.kind, repeat.count, guard.errorNotes, repeat.tool)
       guard.consecutiveErrorSteps = 0
       guard.recentCalls.length = 0
+      guard.errorNotes.length = 0
       guard.pendingArgs.clear()
+      guard.ptcChildren.clear()
       const msg = repeat.kind === 'repeat'
         ? `Paused after calling "${repeat.tool}" ${repeat.count} times in a row with identical arguments. Reply with guidance or click Continue to resume.`
         : `Paused after repeating the same 2-step tool cycle ${repeat.count} times in a row. Reply with guidance or click Continue to resume.`
@@ -1377,6 +1591,10 @@ export function install(rt) {
   // a turn under way in the Bot's chat, answers already: a turn on top answers twice.
   async function resumeBot(bot) {
     const currentId = rt.chatOf(bot.id)
+    // A runaway pause keeps a compact note of what kept failing: the Continue below must
+    // carry it to the model or it repeats the same calls and pauses again in a ping-pong
+    // (#3003). Read it before the guard clears, then reset the counters for the retry.
+    const pauseNote = runawayGuards.get(currentId)?.pauseNote
     clearRunawayGuard(currentId)
     rt.clearAutoSwitchChain?.(currentId)
     rt.clearToolHistoryRecovery?.(currentId)
@@ -1384,7 +1602,9 @@ export function install(rt) {
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const code = bot.blocked?.code ?? bot.failures?.[currentId]?.code
     const text = PAUSED_CODES.has(code)
-      ? 'Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. Re-evaluate your approach before repeating the same tool calls, then carry on.'
+      ? (pauseNote === undefined || code !== 'TURN_PAUSED_LOOP'
+          ? 'Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. Re-evaluate your approach before repeating the same tool calls, then carry on.'
+          : `Your last turn was automatically paused to prevent a runaway loop, and the user clicked Continue. The pause was triggered because ${pauseNoteDetail(pauseNote)}. Do not repeat that approach: change the parameters or the tool, try another way toward the goal, or explain to the user what is blocking you instead of calling the same failing tools again.`)
       : `Your last turn failed${code ? ` (${code})` : ''} and the user has fixed it. Answer the user's last unanswered message.`
     await rt.deliver({
       toId: bot.id,
@@ -1532,9 +1752,34 @@ export function install(rt) {
         if (meta !== undefined) {
           guard.pendingArgs.delete(subCallId)
           const isError = event.data?.isError === true || event.data?.ok === false || event.data?.error !== undefined
-          guard.stepTotal += 1
-          if (isError) guard.stepErrors += 1
-          else if (isWorkTool(meta.name)) {
+          // User-driven refusals, aborts and the host's own recovery envelopes are
+          // neutral for the error streak: they neither count as failures nor reset it.
+          const nonRunaway = isError && isNonRunawayToolError(event.data?.error)
+          // The real dsh-tool-executor-ptc rethrows a child's refusal into the script,
+          // so the parent `run_code` then fails with a generic CODE_RUN_FAILED. Track
+          // per-parent child outcomes so the outer result can tell a failure the user
+          // caused from one the program caused (#3003).
+          const parentCallId = event.data?.parentCallId
+          if (isError && typeof parentCallId === 'string') {
+            let children = guard.ptcChildren.get(parentCallId)
+            if (children === undefined) {
+              guard.ptcChildren.set(parentCallId, children = { realError: false, lastFailingNonRunaway: false, nonRunawayMessages: [] })
+            }
+            if (!nonRunaway) children.realError = true
+            children.lastFailingNonRunaway = nonRunaway
+            if (nonRunaway) {
+              const childMsg = rawContentText(event.data?.content).trim().replace(/^error:\s*/i, '').replace(/\s+/g, ' ').trim()
+              children.nonRunawayMessages.push({ message: childMsg, tool: meta.name ?? '' })
+            }
+          }
+          if (!nonRunaway) {
+            guard.stepTotal += 1
+            if (isError) {
+              guard.stepErrors += 1
+              noteGuardError(guard, meta.name, toolErrorReasonOf(event.data?.content))
+            }
+          }
+          if (!isError && isWorkTool(meta.name)) {
             entry.workToolCount = (entry.workToolCount ?? 0) + 1
             const activeWork = rt.workOf?.(entry.info)
             if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
@@ -1561,21 +1806,41 @@ export function install(rt) {
         if (meta !== undefined) {
           guard.pendingArgs.delete(callId)
           const isError = message?.isError === true || event.data?.isError === true || event.data?.error !== undefined
+          // User-driven refusals, aborts and the host's own recovery envelopes are
+          // neutral for the error streak (#3003): neither failures nor successes.
+          const nonRunaway = isError && isNonRunawayToolError(event.data?.error)
+          const reason = isError && !nonRunaway ? toolErrorReasonOf(message?.content) : undefined
           if (meta.program) {
             // Only failed `run_code` executions (e.g. syntax/sandbox errors with no sub-calls)
             // feed step error counts; successful programs are accounted for by their sub-calls.
             // Always record the top-level `run_code` signature for cross-step repeat detection
             // while avoiding polluting `recentCalls` with legitimate loops inside a single script.
-            if (isError) {
+            // A CODE_RUN_FAILED whose children never failed for real and whose last failing
+            // child was a neutral user-driven refusal is the refusal's echo, not a program
+            // failure: it stays neutral too, while real child errors keep it an error step.
+            const children = guard.ptcChildren.get(callId)
+            guard.ptcChildren.delete(callId)
+            const neutralProgramFailure = isError && !nonRunaway
+              && event.data?.error?.code === 'CODE_RUN_FAILED'
+              && children !== undefined && children.realError === false && children.lastFailingNonRunaway === true
+              && children.nonRunawayMessages.some(msg => ptcCodeRunEchoesChildRefusal(message?.content, msg))
+            if (isError && !nonRunaway && !neutralProgramFailure) {
               guard.stepTotal += 1
               guard.stepErrors += 1
+              noteGuardError(guard, meta.name, reason)
             }
             guard.recentCalls.push(meta.sig)
             if (guard.recentCalls.length > RECENT_CALL_WINDOW) guard.recentCalls.shift()
           } else {
-            guard.stepTotal += 1
-            if (isError) guard.stepErrors += 1
-            else if (isWorkTool(meta.name)) {
+            guard.ptcChildren.delete(callId)
+            if (!nonRunaway) {
+              guard.stepTotal += 1
+              if (isError) {
+                guard.stepErrors += 1
+                noteGuardError(guard, meta.name, reason)
+              }
+            }
+            if (!isError && isWorkTool(meta.name)) {
               entry.workToolCount = (entry.workToolCount ?? 0) + 1
               const activeWork = rt.workOf?.(entry.info)
               if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
@@ -2080,7 +2345,7 @@ export function install(rt) {
         const reason = event.data?.reason
         const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error) : undefined
         const failure = rawFailure !== undefined && overflowFailure
-          ? { ...rawFailure, code: 'CONTEXT_WINDOW_EXCEEDED' }
+          ? { ...rawFailure, code: rawFailure.code === REQUEST_TOO_LARGE ? REQUEST_TOO_LARGE : 'CONTEXT_WINDOW_EXCEEDED' }
           : rawFailure
         if (failure !== undefined) noteTurnFailure(id, failure)
         if (failure?.code === 'HOSTED_ENGINE_ROUTE') {
@@ -2119,7 +2384,9 @@ export function install(rt) {
         rt.noteCutOffTurn?.(id, { withoutText: wroteNothing, premature })
         if (cutOff) noteCutOffTurn(id, { session, wroteNothing, ...(premature ? { outputTokens } : {}) })
         if (!suppressed && failure !== undefined) {
-          runawayGuards.get(id)?.pendingArgs.clear()
+          const endedGuard = runawayGuards.get(id)
+          endedGuard?.pendingArgs.clear()
+          endedGuard?.ptcChildren.clear()
           if (watched) rememberFailure(id, turn, failure, session)
           if (blockBot(id, session, failure) && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
@@ -2140,6 +2407,7 @@ export function install(rt) {
           const guard = runawayGuards.get(id)
           if (guard !== undefined) {
             guard.pendingArgs.clear()
+            guard.ptcChildren.clear()
             if (reason?.kind === 'aborted') {
               guard.stepTotal = 0
               guard.stepErrors = 0
@@ -2605,5 +2873,5 @@ export function install(rt) {
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, stopSubagent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }

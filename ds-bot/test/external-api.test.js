@@ -139,7 +139,7 @@ function createHarness(initialState, { onPrompt, onUpload } = {}) {
     },
   })
   ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
-  ctx.sessions = { flush: async () => {}, rename: async () => {} }
+  ctx.sessions = { flush: async () => true, rename: async () => {} }
   ctx.sessionController = {
     resolveAgent: async (sid) => {
       ensureSession(sid)
@@ -158,7 +158,22 @@ function createHarness(initialState, { onPrompt, onUpload } = {}) {
         }
       }
       prompted.push({ requestId, sessionId, content, mode })
-      if (mode === 'queue' && agents.get(sessionId)?.status === 'running') return
+      if (mode === 'queue' && agents.get(sessionId)?.status === 'running') {
+        const s = ensureSession(sessionId)
+        const pendingCount = s.events.filter(ev => ev.type === 'agent/inbox/spliced' && ev.data?.target === 'next-turn').reduce((acc, ev) => acc + (ev.data?.inserted?.length ?? 0) - (ev.data?.removedCount ?? 0), 0)
+        emitSessionEvent(sessionId, {
+          type: 'agent/inbox/spliced',
+          seq: ++seqCounter,
+          time: Date.now(),
+          data: {
+            target: 'next-turn',
+            start: Math.max(0, pendingCount),
+            removedCount: 0,
+            inserted: [{ id: `queued-${seqCounter}`, role: 'user', content, source: { kind: 'user', rpcId: requestId } }],
+          },
+        })
+        return
+      }
       const text = (content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n')
       emitSessionEvent(sessionId, { type: 'turn/start', seq: ++seqCounter, time: Date.now(), data: { turn: 1 } })
       emitSessionEvent(sessionId, {
@@ -1297,6 +1312,7 @@ test('new-part after an input-content block keeps old history and waits for new 
 })
 
 test('group chat multi-member batch settlement collects ordered replies', async (t) => {
+  const vault = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' }
   const h = createHarness(undefined, {
     async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
       const room = rt.roomOf(sessionId)
@@ -1306,14 +1322,17 @@ test('group chat multi-member batch settlement collects ordered replies', async 
       rt.roomActive = () => activeFlag
       rt.roomWorkView = () => (activeFlag ? { [room.id]: [{ botId: 'b1' }] } : {})
       emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      // The real `group_relay` execution drains `rt.roomInbox` before the round
+      // starts, and the orchestrator turn ends right after it yields the relay.
+      rt.roomInbox.delete(room.id)
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
       setTimeout(() => {
         room.seq = 1
         room.log.push({ seq: 1, botId: 'b1', who: 'Chief', text: 'Assigning to Analyst', time: Date.now() })
         rt.publishFeed?.('room', { roomId: room.id })
       }, 15)
       setTimeout(() => {
-        room.seq = 2
-        room.log.push({ seq: 2, botId: 'b2', who: 'Analyst', text: 'Here is the analysis', time: Date.now() })
+        rt.logRoom(room, { botId: 'b2', who: 'Analyst', text: `Here is the analysis: ${vault.name}, ${vault.value}, ${vault.purpose}.` })
         activeFlag = false
         emitSessionEvent(sessionId, { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'rel_1', content: [{ type: 'text', text: '{}' }] } } })
         rt.publishFeed?.('room', { roomId: room.id })
@@ -1322,6 +1341,7 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   })
   t.after(h.stop)
   await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', vault)
   const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
   const { token } = await h.rt.apiEndpoint('api-token-create', {
     name: 'GroupCaller',
@@ -1352,6 +1372,174 @@ test('group chat multi-member batch settlement collects ordered replies', async 
   assert.equal(run.output.messages[0].name, 'Chief')
   assert.equal(run.output.messages[1].name, 'Analyst')
   assert.ok(run.output.text.includes('Here is the analysis'))
+  assert.match(run.output.text, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  const eventStream = await fetch(`${view.baseUrl}/v1/runs/${run.runId}/events`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).then(response => response.text())
+  assert.match(eventStream, /event: group\.message/)
+  assert.match(eventStream, /Here is the analysis: \[secret\], \[secret\], \[secret\]\./)
+  for (const surface of [run.output, eventStream, h.rt.roomOf('r1').log, h.rt.ledger.record('group-r1', 2)]) {
+    assert.doesNotMatch(JSON.stringify(surface), /PRIVATE_KEY|synthetic vault value|private vault purpose/)
+  }
+})
+
+for (const withRoomWork of [true, false]) test(`a group API run waiting on a private secret exposes only generic waiting text (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      rt.roomInbox.delete(rt.roomOf(sessionId).id)
+      if (withRoomWork) rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name, purpose }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+      // The orchestrator turn ends once the relay has been handed to the members.
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'waiting_human')
+  assert.equal(run.pendingAction?.summary, 'Waiting for the user to answer a private request.')
+  assert.equal(run.pendingAction.canRespondViaApi, false)
+  assert.equal(JSON.stringify(run).includes(name), false)
+  assert.equal(JSON.stringify(run).includes(purpose), false)
+  if (!withRoomWork) {
+    assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+    const agent = (h.ensureSession('g_b2'), h.agents.get('g_b2'))
+    let reply
+    agent.followup = message => { reply = message }
+    await h.rt.secretEndpoint('secret-cancel', { requestId: run.pendingAction.actionId })
+    assert.equal(reply?.source.idempotencyKey, `secret:${run.pendingAction.actionId}`)
+    const readRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).then(res => res.json())
+    assert.equal((await readRun()).status, 'waiting_human')
+    const emit = (type, data) => h.emitSessionEvent('g_b2', { type, seq: agent.session.seq, time: Date.now(), data })
+    emit('turn/start', { turn: 2 })
+    emit('user/message', { content: reply.content, source: reply.source })
+    h.rt.logRoom(h.rt.roomOf('r1'), { who: 'Analyst', botId: 'b2', text: 'Continued after human input.' })
+    emit('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    const done = await readRun()
+    assert.equal(done.status, 'completed')
+    assert.ok(done.output.text.includes('Continued after human input.'))
+  }
+})
+
+async function checkGroupVaultApproval(t, tool) {
+  const name = 'PRIVATE_VAULT_KEY'
+  const purpose = 'private operation purpose'
+  const command = 'echo $DSH_SECRET_' + name
+  let approval
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, agents, triggerApproval }) {
+      if (!rt.roomOf(sessionId)) return
+      h.ensureSession('g_b2')
+      rt.callDetail = () => ({ command, description: purpose })
+      approval = triggerApproval({
+        agent: agents.get('g_b2'), toolName: tool, callId: 'vault-test',
+        reason: purpose + ': ' + name, displayReason: { en: purpose, zh: name },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  await h.rt.secretEndpoint('secret-set', { name, purpose, value: 'synthetic vault value' })
+  const { baseUrl } = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  try {
+    assert.equal(run.pendingAction?.kind, 'approval')
+    assert.match(run.pendingAction.summary, tool === 'vault_shell' ? /Run a vault command/ : /bash: \[secret\]: \[secret\]/)
+    for (const surface of [run, h.rt.approvalsView()]) {
+      const projection = JSON.stringify(surface)
+      assert.equal(projection.includes(name), false)
+      assert.equal(projection.includes(purpose), false)
+    }
+  } finally {
+    const [entry] = h.rt.approvalsView()
+    if (entry) h.rt.answerApproval(entry.id, 'reject')
+    await approval
+  }
+}
+
+test('vault shell approval exposes only generic information to group API callers and approval cards', t => checkGroupVaultApproval(t, 'vault_shell'))
+test('native Bash approval masks vault metadata for group API callers', t => checkGroupVaultApproval(t, 'bash'))
+
+test('stopping a direct invite with a private action stops the group API run', async (t) => {
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      if (rt.roomOf(sessionId) === undefined) return
+      const tool = rt.teamTools.find(entry => entry.name === 'request_secret')
+      await tool.execute({ name: 'GROUP_TEST_KEY', purpose: 'Private work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+      emitSessionEvent('g_b2', { type: 'tool/result', seq: nextSeq(), time: Date.now(), data: { message: { toolCallId: 'secret-test' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const run = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Do group work', wait: 5 }),
+  }).then(res => res.json())
+  assert.equal(run.status, 'waiting_human')
+  const request = h.rt.state.secretRequests.b2.find(item => item.id === run.pendingAction.actionId)
+  assert.equal(h.rt.coordDb.getWorkBySessionId('g_b2'), undefined)
+  assert.equal(await h.rt.stopRoomWork('r1'), true)
+  assert.equal(request.status, 'canceled')
+  assert.equal(h.rt.groupSecretSession('b2', request), 'g_b2')
+  h.emitSessionEvent('g_b2', { type: 'turn/end', seq: 20, time: Date.now(), data: { turn: 1, reason: { kind: 'aborted' } } })
+  await h.rt.save()
+  const after = await fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+  assert.equal(after.status, 'stopped')
+  assert.equal(after.error?.code, 'api/cancelled')
+  assert.equal(after.pendingAction ?? null, null)
+})
+
+for (const withRoomWork of [true, false]) test(`a new group API run ignores a prior private secret request (${withRoomWork ? 'room work' : 'direct invite'})`, async (t) => {
+  const h = createHarness(undefined, {
+    onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      rt.roomInbox.delete(room.id)
+      rt.logRoom(room, { who: 'Analyst', botId: 'b2', text: 'New work completed.' })
+      emitSessionEvent('g_b2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      // The orchestrator turn ends once the relay has been handed to the members.
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  if (withRoomWork) h.rt.coordDb.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g_b2' })
+  const tool = h.rt.teamTools.find(entry => entry.name === 'request_secret')
+  await tool.execute({ name: 'EARLIER_REQUEST', purpose: 'Earlier group work' }, { agent: { id: 'g_b2' }, concludeTurn() {} })
+  const [prior] = h.rt.state.secretRequests.b2
+  assert.equal(h.rt.coordDb.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${prior.id}` }).length, Number(withRoomWork))
+
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public' })
+  const response = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: 'New work unrelated to the key', mentions: ['b2'], wait: 5 }),
+  })
+  const run = await response.json()
+  assert.equal(run.status, 'completed')
+  assert.equal(run.output.text, 'Analyst: New work completed.')
+  assert.equal(prior.status, 'pending')
 })
 
 test('run cancel, deliverables file download authorization, and global SSE stream filtering', async (t) => {
@@ -1464,6 +1652,9 @@ async function queuedGroupRun(t) {
   const replies = new Map()
   const h = createHarness(undefined, {
     onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+      // No artificial `rt.roomInbox` dequeue here: these turns never execute
+      // `group_relay`, so production leaves their user post orphaned in the room
+      // inbox. The Run settlement logic must not hinge on that leftover either way.
       replies.set(text, (reply) => {
         const room = rt.roomOf(sessionId)
         room.log.push({ seq: ++room.seq, botId: 'b1', who: 'Chief', text: reply, time: Date.now() })
@@ -1632,6 +1823,1009 @@ test('a group run only tracks replies after its own message has arrived', { time
   await secondAdmitted.promise
   replies.get('Second request')('Second reply')
   assert.equal((await getRun(second.runId)).output.text, 'Chief: Second reply')
+})
+
+test('a group run does not settle on debounced room feed pings before bot activity or while a member turn is live', { timeout: 10_000 }, async (t) => {
+  const { h, first, getRun, resume, firstSendFinished, firstAdmitted } = await queuedGroupRun(t)
+  resume()
+  await firstSendFinished
+  await firstAdmitted
+
+  // Both an explicit room feed ping with no new bot log lines (or only a User line)
+  // and the real mobile.js roomChanged debounce armed by user/message must not
+  // prematurely complete the running group Run before any bot reply arrives.
+  const room = h.rt.roomOf('r1')
+  room.log.push({ seq: ++room.seq, who: 'User', text: 'First request', time: Date.now() })
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  await delay(220)
+  const stillRunning = await getRun(first.runId)
+  assert.equal(stillRunning.status, 'running')
+  assert.equal(stillRunning.output.text, '')
+
+  // Even after an interim bot reply logs to the room, an open member turn keeps
+  // the group Run running until that member turn finishes.
+  h.emitSessionEvent('g_b2', { type: 'turn/start', seq: 500, time: Date.now(), data: { turn: 1 } })
+  room.log.push({ seq: ++room.seq, botId: 'b1', who: 'Chief', text: 'Handing off to Analyst', time: Date.now() })
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  const midTurn = await getRun(first.runId)
+  assert.equal(midTurn.status, 'running')
+  assert.equal(midTurn.output.text, 'Chief: Handing off to Analyst')
+
+  room.log.push({ seq: ++room.seq, botId: 'b2', who: 'Analyst', text: 'Analysis ready', time: Date.now() })
+  h.emitSessionEvent('g_b2', { type: 'turn/end', seq: 501, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  const roomSid = h.rt.sessionOfRoom(room)
+  h.emitSessionEvent(roomSid, { type: 'turn/end', seq: 502, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  const settled = await getRun(first.runId)
+  assert.equal(settled.status, 'completed')
+  assert.equal(settled.output.text, 'Chief: Handing off to Analyst\n\nAnalyst: Analysis ready')
+})
+
+test('a group run does not settle on non-user room activity while the orchestrator turn is still live', { timeout: 10_000 }, async (t) => {
+  const { h, first, getRun, resume, firstSendFinished, firstAdmitted } = await queuedGroupRun(t)
+  resume()
+  await firstSendFinished
+  await firstAdmitted
+
+  // A non-user room line (a failure/status notice, or any bot-authored line) makes
+  // `syncRoomLines` report activity. Before the round exists, the room orchestrator
+  // session's own live turn is the only thing proving work is still ahead: a settle
+  // check landing inside that window must not complete the Run with empty output.
+  const room = h.rt.roomOf('r1')
+  h.rt.logRoom(room, { who: 'DS Bot', kind: 'notice', text: 'Preparing the round', time: Date.now() })
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  await delay(220)
+  const midTurn = await getRun(first.runId)
+  assert.equal(midTurn.status, 'running')
+  assert.equal(midTurn.output.text, '')
+
+  const roomSid = h.rt.sessionOfRoom(room)
+  h.emitSessionEvent(roomSid, { type: 'turn/end', seq: 700, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  const settled = await getRun(first.runId)
+  assert.equal(settled.status, 'completed')
+  assert.equal(settled.output.text, '')
+})
+
+test('a group run settles with empty output when the debounced room ping is followed by silence until the orchestrator turn ends', { timeout: 10_000 }, async (t) => {
+  const { h, first, getRun, resume, firstSendFinished, firstAdmitted } = await queuedGroupRun(t)
+  resume()
+  await firstSendFinished
+  await firstAdmitted
+
+  // Nobody in the room ever speaks: neither the debounced `room` feed ping nor the
+  // silent orchestrator turn may hang the Run forever — the orchestrator `turn/end`
+  // itself counts as activity and completes the Run with an empty output.
+  const room = h.rt.roomOf('r1')
+  room.log.push({ seq: ++room.seq, who: 'User', text: 'First request', time: Date.now() })
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  await delay(220)
+  const running = await getRun(first.runId)
+  assert.equal(running.status, 'running')
+  assert.equal(running.output.text, '')
+
+  const roomSid = h.rt.sessionOfRoom(room)
+  h.emitSessionEvent(roomSid, { type: 'turn/end', seq: 600, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  const settled = await getRun(first.runId)
+  assert.equal(settled.status, 'completed')
+  assert.equal(settled.output.text, '')
+})
+
+test('a group run settles and does not wedge follow-up runs when the orchestrator turn ends without group_relay', { timeout: 10_000 }, async (t) => {
+  // Regression for the orphaned room inbox: the user message of a turn that ends
+  // WITHOUT executing `group_relay` (error, abort, or an unavailable relay tool)
+  // never reaches the members — nothing in production ever re-reads it. The settling
+  // Run withdraws its own orphaned post from `rt.roomInbox` so it can neither wedge
+  // follow-up Runs nor leak into the next relay as a phantom second prompt.
+  let roundOpen = false
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      if (text === 'Silent request') {
+        // The orchestrator turn ends here without ever calling `group_relay`.
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        return
+      }
+      // The happy path: `group_relay` drains `rt.roomInbox` while the orchestrator
+      // turn is still live, and `startRound` registers room progress synchronously
+      // in that same turn.
+      emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      rt.roomInbox.delete(room.id)
+      rt.roomActive = roomId => roomId === 'r1' && roundOpen
+      roundOpen = true
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      // A member speaks and its turn ends while the round is still open.
+      emitSessionEvent('g_b1', { type: 'turn/start', seq: nextSeq(), time: Date.now(), data: { turn: 1 } })
+      rt.logRoom(room, { who: 'Chief', botId: 'b1', text: 'Real reply' })
+      emitSessionEvent('g_b1', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+
+  assert.ok((h.rt.roomInbox.get('r1')?.length ?? 0) === 0, 'room inbox starts empty')
+  const first = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Silent request', wait: 5 }),
+  }).then(res => res.json())
+  assert.equal(first.status, 'completed', JSON.stringify(first))
+  assert.equal(first.output.text, '')
+  // The silent turn's orphaned user post is withdrawn when its Run settles: it can
+  // never leak into the next relay as a phantom prompt.
+  assert.equal((h.rt.roomInbox.get('r1')?.length ?? 0), 0)
+
+  // A subsequent API Run for the same group launches and completes instead of
+  // wedging in `queued` behind the first one, and its relay drains ONLY its own post.
+  const secondRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Real request', wait: 0 }),
+  })
+  assert.equal(secondRes.status, 202)
+  const second = await secondRes.json()
+  assert.equal(second.status, 'running', JSON.stringify(second))
+  assert.ok((h.rt.roomInbox.get('r1')?.length ?? 0) === 0, 'the relay drained the second Run\'s own post')
+  // The round closes: `finalizing` clears and the `live` frame fires.
+  roundOpen = false
+  h.rt.publishFeed('live', {})
+  await delay(50)
+  const settled = await fetch(`${view.baseUrl}/v1/runs/${second.runId}`, { headers }).then(res => res.json())
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  assert.equal(settled.output.text, 'Chief: Real reply')
+})
+
+test('a group run settles on the live feed signal when a silent round finishes after the room debounce', { timeout: 10_000 }, async (t) => {
+  // A silent round (a `[PASS]`, or one whose speakers never log a line) writes no
+  // new room lines and fires no member session events. The last settle checks ran
+  // while the round was still active, and the debounced `room` ping fired 150ms
+  // after `user/message` — long before the round finished. The only signal landing
+  // after the room goes quiet is the `live` frame `groups.js` publishes when it
+  // clears `finalizing`, so the Run must settle there.
+  let roundOpen = false
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      rt.roomInbox.delete(room.id)
+      rt.roomActive = roomId => roomId === 'r1' && roundOpen
+      roundOpen = true
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      // Nobody ever speaks: the round runs and closes without a single room line.
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const sendRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Quiet round', wait: 0 }),
+  })
+  assert.equal(sendRes.status, 202)
+  const run = await sendRes.json()
+  assert.equal(run.status, 'running')
+  const getRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+
+  // Well past the mobile.js `room` debounce window with the round still open: the
+  // debounce ping came and went mid-round and settled nothing.
+  await delay(220)
+  assert.equal((await getRun()).status, 'running')
+
+  // The round closes (a silent `[PASS]`); `finalizing` clears and the `live` frame
+  // fires — the Run settles promptly without any room line or member event.
+  roundOpen = false
+  h.rt.publishFeed('live', {})
+  await delay(50)
+  const settled = await getRun()
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  assert.equal(settled.output.text, '')
+})
+
+test('a group run does not settle while the rotated-out room part still has a live turn', { timeout: 10_000 }, async (t) => {
+  // The room rotated parts mid-run: `rt.sessionOfRoom` now names the fresh part
+  // whose turn has not started, while the Run's dispatch session (the prior part)
+  // is still closing its orchestrator turn. Settling in that window completes the
+  // Run before the relay that closing turn still executes.
+  let liveResolve
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      // `group_relay` executes mid-turn and drains `rt.roomInbox` while the turn is
+      // still live. Its (silent) round has already closed, so nothing but the live
+      // turn itself proves work is still ahead while the orchestrator finishes it.
+      emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      rt.roomInbox.delete(room.id)
+      liveResolve = () => {
+        // The prior part's orchestrator turn finally ends.
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      }
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const sendRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Rotate mid-run', wait: 0 }),
+  })
+  assert.equal(sendRes.status, 202)
+  const run = await sendRes.json()
+  const getRun = () => fetch(`${view.baseUrl}/v1/runs/${run.runId}`, { headers }).then(res => res.json())
+
+  // Rotate the room into its next part while the prior part's turn is still live.
+  h.rt.roomOf('r1').sessionId = 'r1-part2'
+  assert.equal(h.rt.sessionOfRoom(h.rt.roomOf('r1')), 'r1-part2')
+  assert.equal(run.sessionId, 'r1')
+
+  // A settle check lands in the rotation window: the fresh part has no turn, but
+  // the dispatch session's turn is still live, so the Run stays open.
+  h.rt.publishFeed('room', { roomId: 'r1' })
+  await delay(50)
+  assert.equal((await getRun()).status, 'running')
+
+  // The inbox is already drained (the relay consumed it mid-turn), the silent
+  // round is long closed, and the fresh part has no turn: only the dispatch
+  // session's live turn still holds the Run open.
+  assert.ok((h.rt.roomInbox.get('r1')?.length ?? 0) === 0, 'the relay drained the inbox mid-turn')
+
+  // The prior part's orchestrator turn ends: the Run may settle now.
+  liveResolve()
+  await delay(50)
+  const settled = await getRun()
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+})
+
+test('a group run settles on the rotated-out part\'s late turn/end and unblocks the queued follow-up run', { timeout: 10_000 }, async (t) => {
+  // Regression for the part-switch wedge (#2964): the room's FIRST Session is not the
+  // room id here (`r1-part2`, like any room that already rotated once), and the room
+  // rotates to `r1-part3` while Run #1's orchestrator turn is still live. Rotating
+  // moves `r1-part2` from `roomOwners` to `pastOwners`, so `rt.roomOf('r1-part2')`
+  // reads as no room at all. The last `live` feed frame of the silent round lands
+  // BEFORE the old part's `turn/end`; when that `turn/end` was then dropped for
+  // resolving to no room, Run #1 stayed `running` forever and Run #2 wedged `queued`
+  // behind it. The settlement check must follow the old part through `pastOwners`.
+  const handlers = new Map()
+  const h = createHarness({
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', name: 'Analyst', role: 'Research', instructions: '', createdAt: 2 },
+    },
+    rooms: {
+      r1: { id: 'r1', name: 'Core Team', named: true, members: ['b1', 'b2'], admin: 'b1', mode: 'everyone', sessionId: 'r1-part2', parts: [], sessions: { b1: 'g_b1', b2: 'g_b2' }, log: [], seq: 0, createdAt: 3 },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    revision: 1,
+  }, {
+    onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+      handlers.get(text)?.({ sessionId, rt, emitSessionEvent, nextSeq })
+      // Neither turn ends on its own: the test drives every `turn/end` by hand.
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const send = text => fetch(`${view.baseUrl}/v1/groups/r1/messages`, { method: 'POST', headers, body: JSON.stringify({ text, wait: 0 }) })
+  const getRun = runId => fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(res => res.json())
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (await check()) return
+      await delay(15)
+    }
+    throw new Error('the condition did not hold in time')
+  }
+
+  // Run #1 is admitted on the room's current part r1-part2 and its turn stays live.
+  const firstRes = await send('First request')
+  assert.equal(firstRes.status, 202)
+  const first = await firstRes.json()
+  assert.equal(first.status, 'running')
+  assert.equal(first.sessionId, 'r1-part2')
+  assert.equal(h.prompted.at(-1).sessionId, 'r1-part2')
+
+  // The room rotates parts mid-run: r1-part2 becomes history and r1-part3 is current.
+  const room = h.rt.roomOf('r1')
+  room.sessionId = 'r1-part3'
+  room.parts.push({ sessionId: 'r1-part2', endedAt: Date.now() })
+  await h.rt.save()
+  assert.equal(h.rt.sessionOfRoom(h.rt.roomOf('r1')), 'r1-part3')
+  // The regression premise: the old part no longer resolves as a room session.
+  assert.equal(h.rt.roomOf('r1-part2'), undefined)
+  assert.equal(h.rt.pastOwners.get('r1-part2')?.roomId, 'r1')
+
+  // Run #2 queues behind the dispatched Run #1.
+  const secondRes = await send('Second request')
+  assert.equal(secondRes.status, 202)
+  const second = await secondRes.json()
+  assert.equal(second.status, 'queued')
+
+  // The silent round's last `live` frame lands BEFORE the old part's turn/end: the
+  // settle check runs while the dispatch session's turn is still live, so nothing
+  // settles — and after it, only the old part's `turn/end` can ever settle Run #1.
+  h.rt.publishFeed('live', {})
+  await delay(60)
+  assert.equal((await getRun(first.runId)).status, 'running')
+  assert.equal((await getRun(second.runId)).status, 'queued')
+
+  // The rotated-out part's orchestrator turn finally ends: even though the session
+  // resolves as no room anymore, Run #1 settles and Run #2 launches on the new part.
+  h.emitSessionEvent('r1-part2', { type: 'turn/end', seq: 900, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  await until(async () => (await getRun(first.runId)).status === 'completed')
+  await until(() => h.prompted.some(prompt => prompt.sessionId === 'r1-part3'))
+  await until(async () => (await getRun(second.runId)).status === 'running')
+
+  // Run #2 replies through the new part and completes end to end.
+  const current = h.rt.roomOf('r1')
+  h.rt.logRoom(current, { who: 'Chief', botId: 'b1', text: 'Second reply' })
+  h.emitSessionEvent('r1-part3', { type: 'turn/end', seq: 950, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  await until(async () => (await getRun(second.runId)).status === 'completed')
+  const settled = await getRun(second.runId)
+  assert.equal(settled.output.text, 'Chief: Second reply')
+})
+
+test('a group run whose orchestrator turn fails before group_relay fails with the error and never leaks its prompt', { timeout: 10_000 }, async (t) => {
+  // Regression for the orphaned relay prompt (#2964): the orchestrator turn consuming
+  // Run #1's prompt FAILS before calling `group_relay`. Nothing ever re-reads the
+  // unconsumed post in `rt.roomInbox` — so the Run must not report `completed` with
+  // empty output and no error, and the orphaned prompt must be withdrawn with the Run:
+  // otherwise the NEXT Run's real `group_relay` drains both prompts into the members
+  // as if one round had asked for both.
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      if (text === 'Failing request') {
+        // The orchestrator turn dies before ever calling `group_relay`.
+        emitSessionEvent(sessionId, {
+          type: 'turn/end', seq: nextSeq(), time: Date.now(),
+          data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', message: 'mock model exploded' } } },
+        })
+        return
+      }
+      // The healthy turn: the REAL `group_relay` tool drains `rt.roomInbox` and logs
+      // exactly what it delivers to the members, synchronously inside the live turn.
+      const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+      const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+      emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_1', name: 'group_relay' } })
+      await relay.execute({ roundId: 'round-2' }, { agent, callId: 'rel_1', concludeTurn: () => {} })
+      emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (await check()) return
+      await delay(15)
+    }
+    throw new Error('the condition did not hold in time')
+  }
+
+  // Run #1 fails with the orchestrator turn's error — NOT `completed` with empty output.
+  const firstRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Failing request', wait: 5 }),
+  })
+  assert.equal(firstRes.status, 200)
+  const first = await firstRes.json()
+  assert.equal(first.status, 'failed', JSON.stringify(first))
+  assert.equal(first.error?.code, 'SERVER')
+  assert.match(first.error?.message ?? '', /mock model exploded/)
+  // Its unconsumed prompt is withdrawn with the Run: nothing of it stays behind to
+  // leak into the next relay.
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
+
+  // Run #2 launches and its turn executes the real `group_relay`: the members must be
+  // handed exactly Run #2's prompt — the failed Run's orphaned text is nowhere in it.
+  const secondRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Real request', wait: 0 }),
+  })
+  assert.equal(secondRes.status, 202)
+  const second = await secondRes.json()
+  await until(() => h.rt.roomOf('r1').log.some(line => line.who === 'User' && typeof line.text === 'string' && line.text.includes('Real request')))
+  const room = h.rt.roomOf('r1')
+  const userLines = room.log.filter(line => line.who === 'User')
+  assert.equal(userLines.length, 1, JSON.stringify(userLines))
+  assert.ok(userLines[0].text.includes('Real request'))
+  assert.equal(JSON.stringify(userLines).includes('Failing request'), false)
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
+
+  // The relay's round runs to completion and Run #2 settles — never wedged behind
+  // the failed Run #1.
+  await until(async () => {
+    const run = await fetch(`${view.baseUrl}/v1/runs/${second.runId}`, { headers }).then(res => res.json())
+    return run.status === 'completed' || run.status === 'failed' || run.status === 'stopped'
+  })
+  const settled = await fetch(`${view.baseUrl}/v1/runs/${second.runId}`, { headers }).then(res => res.json())
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+})
+
+test('a late error of a historical member Session never fails the active group run or drops its inbox post', { timeout: 10_000 }, async (t) => {
+  // Regression for false error attribution: the member b2's earlier group segment
+  // g_b2_old is archived and lives in `rt.pastOwners` as `{ botId, roomId }`. When its
+  // belated `turn/end(error)` arrives during an active API Run, the session-level
+  // fallback in the run coordinator resolves it to this room — but it is MEMBER work,
+  // never the orchestrator: the Run must stay `running`, its own room-inbox post must
+  // NOT be withdrawn, and the Run settles normally when the orchestrator turn ends.
+  const h = createHarness({
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', role: 'Chief of Staff', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', name: 'Analyst', role: 'Research', instructions: '', createdAt: 2 },
+    },
+    rooms: {
+      r1: {
+        id: 'r1', name: 'Core Team', named: true, members: ['b1', 'b2'], admin: 'b1', mode: 'everyone',
+        sessions: { b1: 'g_b1', b2: 'g_b2' }, segments: { b2: [{ sessionId: 'g_b2_old', endedAt: 5 }] },
+        log: [], seq: 0, createdAt: 3,
+      },
+    },
+    exchanges: [],
+    exchangeTurns: {},
+    revision: 1,
+  }, {
+    onPrompt() {
+      // The orchestrator turn stays live: the test drives its end by hand after the
+      // member segment's late error landed.
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const getRun = runId => fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(res => res.json())
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (await check()) return
+      await delay(15)
+    }
+    throw new Error('the condition did not hold in time')
+  }
+
+  // The regression premise: the historical member segment resolves through pastOwners
+  // as a MEMBER entry of this room — never as the room orchestrator.
+  assert.deepEqual(h.rt.pastOwners.get('g_b2_old'), { botId: 'b2', roomId: 'r1' })
+  assert.equal(h.rt.roomOf('g_b2_old'), undefined)
+
+  const firstRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Live request', wait: 0 }),
+  })
+  assert.equal(firstRes.status, 202)
+  const first = await firstRes.json()
+  assert.equal(first.status, 'running')
+  // The Run's prompt sits in the room inbox, unconsumed — the orchestrator turn has
+  // not relayed yet.
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 1)
+
+  // The historical MEMBER segment's turn ends with a late error while the Run is
+  // active. Before the fix this exact event marked the Run `failed` and purged its
+  // orphaned inbox post, because the fallback treated the member segment as the room.
+  h.emitSessionEvent('g_b2_old', {
+    type: 'turn/end', seq: 700, time: Date.now(),
+    data: { turn: 3, reason: { kind: 'error', error: { code: 'SERVER', message: 'stale member turn exploded' } } },
+  })
+  await delay(80)
+  assert.equal((await getRun(first.runId)).status, 'running', 'the member error must not fail the Run')
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 1, 'the Run\'s inbox post must not be withdrawn')
+  assert.ok((h.rt.roomInbox.get('r1') ?? []).some(post => String(post.text ?? '').includes('Live request')))
+
+  // The orchestrator turn ends cleanly (without relaying): the Run settles normally
+  // and only NOW is its own orphaned post withdrawn with the Run.
+  h.rt.logRoom(h.rt.roomOf('r1'), { who: 'Chief', botId: 'b1', text: 'Chief answered directly' })
+  h.emitSessionEvent('r1', { type: 'turn/end', seq: 710, time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+  await until(async () => (await getRun(first.runId)).status === 'completed')
+  const settled = await getRun(first.runId)
+  assert.equal(settled.output.text, 'Chief: Chief answered directly')
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
+})
+
+test('a group run relayed through run_code\'s programmatic dispatch is not failed by the orchestrator error after it', { timeout: 10_000 }, async (t) => {
+  // Regression for the PTC relay blind spot: when the orchestrator relays inside
+  // `run_code` (programmatic tool calling), the session log carries
+  // `tool/ptc-dispatch-start` / `tool/ptc-dispatch` for `group_relay` — never a direct
+  // `tool/call`. A relay unseen that way left relaySeen false, so an orchestrator
+  // `turn/end(error)` AFTER the relay had already consumed the prompt and started
+  // member work falsely failed the Run pre-relay. The run must treat the PTC dispatch
+  // — and independently, the consumed inbox post and the live round — as proof the
+  // prompt already reached the pipeline, and settle with the round's replies.
+  const h = createHarness(undefined, {
+    async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+      const room = rt.roomOf(sessionId)
+      if (!room) return
+      // The programmatic dispatch of `group_relay` inside run_code: no direct
+      // `tool/call` for it exists. The real tool drains `rt.roomInbox` and opens the
+      // round synchronously, exactly like the direct call does.
+      emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch-start', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_rel_1', name: 'group_relay' } })
+      const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+      const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+      await relay.execute({ roundId: 'round-ptc' }, { agent, callId: 'ptc_rel_1', concludeTurn: () => {} })
+      emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_rel_1', name: 'group_relay', content: '{"from":1,"anchor":"a"}' } })
+      // The orchestrator turn itself dies right after the relay ran (the provider
+      // error hits the run_code step): the prompt is already with the members, so
+      // this error must NOT fail the Run pre-relay.
+      emitSessionEvent(sessionId, {
+        type: 'turn/end', seq: nextSeq(), time: Date.now(),
+        data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', message: 'run_code blew up after relaying' } } },
+      })
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await h.rt.apiEndpoint('api-token-create', {
+    name: 'GroupCaller', scopes: ['read', 'message'], targetScope: 'all_public',
+  })
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+  const getRun = runId => fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(res => res.json())
+  const until = async (check) => {
+    for (let i = 0; i < 100; i += 1) {
+      if (await check()) return
+      await delay(15)
+    }
+    throw new Error('the condition did not hold in time')
+  }
+
+  const firstRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+    method: 'POST', headers, body: JSON.stringify({ text: 'Relayed through run_code', wait: 0 }),
+  })
+  assert.equal(firstRes.status, 202)
+  const first = await firstRes.json()
+  // The PTC relay consumed the prompt: the inbox is empty and the round is open —
+  // but the orchestrator turn ended in error. Before the fix the Run already read
+  // `failed` here; now it must keep tracking the round.
+  assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'the relay drained the prompt')
+  await delay(80)
+  const mid = await getRun(first.runId)
+  assert.notEqual(mid.status, 'failed', JSON.stringify(mid))
+  assert.ok(mid.status === 'running' || mid.status === 'completed', JSON.stringify(mid))
+
+  // Member work finishes the round and the Run settles normally with its replies.
+  await until(async () => {
+    const run = await getRun(first.runId)
+    return run.status === 'completed' || run.status === 'failed' || run.status === 'stopped'
+  })
+  const settled = await getRun(first.runId)
+  assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  assert.ok(settled.output.text.length > 0, 'the round\'s replies are the Run\'s output')
+})
+
+test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail new run, and failed PTC/direct group_relay fails run even on normal turn/end', { timeout: 10_000 }, async (t) => {
+  // 1a. P1-1 (same-ms pre-admission): Enable the API listener BEFORE the old part's
+  //     turn/start and pin Date.now so both the old turn/start and prompt admission
+  //     share the exact same millisecond. Monotonic event sequencing + successor check
+  //     must keep the old turn out of the new run's error attribution.
+  {
+    const origDateNow = Date.now
+    const sameMs = origDateNow()
+    let pinClock = false
+    Date.now = () => (pinClock ? sameMs : origDateNow())
+    t.after(() => { Date.now = origDateNow })
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        // Emit late error from pre-admission old part turn (started in same ms BEFORE prompt).
+        emitSessionEvent('r1-old-part', {
+          type: 'turn/end', seq: nextSeq(), time: sameMs,
+          data: { turn: 9, reason: { kind: 'error', error: { code: 'SERVER', message: 'stale old-part error' } } },
+        })
+        // Prompt must still be in roomInbox and survive to be relayed.
+        const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+        const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+        await relay.execute({ roundId: 'round-same-ms' }, { agent, callId: 'c_same_ms', concludeTurn: () => {} })
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: sameMs + 1, data: { turn: 1 } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const room = h.rt.roomOf('r1')
+    room.parts = [...(room.parts ?? []), { sessionId: 'r1-old-part', endedAt: sameMs }]
+    h.rt.pastOwners.set('r1-old-part', { roomId: 'r1' })
+    h.ensureSession('r1-old-part')
+
+    // Enable API BEFORE emitting old-part turn/start so runs.js observes the turn/start.
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'Caller', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    pinClock = true
+    h.emitSessionEvent('r1-old-part', { type: 'turn/start', seq: 1, time: sameMs, data: { turn: 9 } })
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Same-ms test', wait: 0 }),
+    })
+    pinClock = false
+    assert.equal(res.status, 202)
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  }
+
+  // 1b. R3 P1-1 (post-admission independent turn on historical orchestrator part):
+  //     A historical part already in `room.parts` BEFORE admission starts an independent
+  //     turn AFTER `admittedSeq` and errors while the current orchestrator turn is still
+  //     live. Because `r1-old-part` is NOT a successor of `r1`, the Run must NOT fail and
+  //     its prompt must stay in `roomInbox` until `r1` relays it.
+  {
+    let finishCurrentTurn
+    let relayFinished = false
+    let inboxCountBeforeRelay = -1
+    const h = createHarness(undefined, {
+      onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        // Historical part starts a NEW turn AFTER admission and immediately errors.
+        emitSessionEvent('r1-old-part', { type: 'turn/start', seq: nextSeq(), time: Date.now(), data: { turn: 10 } })
+        emitSessionEvent('r1-old-part', {
+          type: 'turn/end', seq: nextSeq(), time: Date.now(),
+          data: { turn: 10, reason: { kind: 'error', error: { code: 'SERVER', message: 'unrelated historical part error' } } },
+        })
+        finishCurrentTurn = async () => {
+          inboxCountBeforeRelay = (rt.roomInbox.get('r1') ?? []).length
+          const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+          const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+          await relay.execute({ roundId: 'round-hist-post' }, { agent, callId: 'c_hist_post', concludeTurn: () => {} })
+          relayFinished = true
+          emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        }
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const room = h.rt.roomOf('r1')
+    room.parts = [...(room.parts ?? []), { sessionId: 'r1-old-part', endedAt: Date.now() - 1000 }]
+    h.rt.pastOwners.set('r1-old-part', { roomId: 'r1' })
+    h.ensureSession('r1-old-part')
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerHist', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Historical post-admission test', wait: 0 }),
+    })
+    assert.equal(res.status, 202)
+    const { runId } = await res.json()
+    await delay(40)
+    const mid = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+    assert.equal(mid.status, 'running', JSON.stringify(mid))
+    await finishCurrentTurn()
+    assert.equal(inboxCountBeforeRelay, 1, 'historical part error must not withdraw current run prompt')
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(relayFinished, true)
+    assert.equal(settled.status, 'completed', JSON.stringify(settled))
+  }
+
+  // 2a. R2 P1-2: A failed PTC `group_relay` dispatch (start + error result, inbox post still
+  //     unconsumed) followed by an orchestrator turn error MUST fail the run with the error
+  //     and withdraw the orphaned inbox post — never report false `completed`.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch-start', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_fail_1', name: 'group_relay' } })
+        emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_fail_1', name: 'group_relay', isError: true, error: 'relay refused' } })
+        emitSessionEvent(sessionId, {
+          type: 'turn/end', seq: nextSeq(), time: Date.now(),
+          data: { turn: 1, reason: { kind: 'error', error: { code: 'SERVER', message: 'orchestrator failed after failed ptc relay' } } },
+        })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'Caller2', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Failed PTC relay test', wait: 0 }),
+    })
+    assert.ok(res.status === 200 || res.status === 202, `expected 200 or 202, got ${res.status}`)
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'failed', JSON.stringify(settled))
+    assert.match(String(settled.error?.message ?? ''), /orchestrator failed after failed ptc relay/)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'orphaned prompt must be withdrawn')
+  }
+
+  // 2b. R3 P1-2: A failed PTC `group_relay` dispatch followed by a NORMAL `turn/end`
+  //     (no turn error, prompt still unconsumed in inbox) MUST settle as `failed` with
+  //     the relay error — never report false `completed` with empty output.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch-start', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_fail_norm', name: 'group_relay' } })
+        emitSessionEvent(sessionId, { type: 'tool/ptc-dispatch', seq: nextSeq(), time: Date.now(), data: { subCallId: 'ptc_fail_norm', name: 'group_relay', isError: true, error: 'relay refused by policy' } })
+        emitSessionEvent(sessionId, {
+          type: 'turn/end', seq: nextSeq(), time: Date.now(),
+          data: { turn: 1, reason: { kind: 'completed' } },
+        })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'Caller3', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Failed PTC relay normal end', wait: 0 }),
+    })
+    assert.ok(res.status === 200 || res.status === 202, `expected 200 or 202, got ${res.status}`)
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'failed', JSON.stringify(settled))
+    assert.match(String(settled.error?.message ?? ''), /relay refused by policy/)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'undelivered prompt must be withdrawn on failure')
+  }
+
+  // 3. R4/R5/R6 P1-1: Consecutive part switches (`r1` -> `r1-part2` -> `r1-part3`) while the
+  //    intermediate part `r1-part2` still has a live turn. `syncScopedTools()` triggered by
+  //    saving the rotation must KEEP `group_relay` registered on `r1-part2`'s real tool
+  //    registry until `turn/end`, so dispatching `group_relay` through the registry succeeds
+  //    (no `UNKNOWN_TOOL`), drains `roomInbox`, and logs the delivered prompt.
+  {
+    let finishIntermediateTurn
+    let inboxBeforeIntermediateRelay = -1
+    let relayResultJson
+    const registeredBySession = new Map()
+    const attachToolRegistry = (agent) => {
+      const sid = agent.id
+      const tools = new Map()
+      registeredBySession.set(sid, tools)
+      agent.ctx = {
+        effect() { return () => {} },
+        tools: {
+          register(def) {
+            tools.set(def.name, def)
+            return () => { tools.delete(def.name) }
+          },
+          restrict() { return () => {} },
+        },
+      }
+    }
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        // Register scoped tools on the FIRST part (`r1`, whose sessionId === room.id).
+        const firstPartAgent = h.agents.get(sessionId)
+        attachToolRegistry(firstPartAgent)
+        h.ctx.emit('agent/created', { agent: firstPartAgent })
+        await delay(10)
+        assert.equal(registeredBySession.get('r1')?.has('group_relay'), true, 'group_relay must register on first part r1')
+        // Switch 1: r1 -> r1-part2; register real scoped tools on r1-part2 while it is current.
+        h.ensureSession('r1-part2')
+        const part2Agent = h.agents.get('r1-part2')
+        attachToolRegistry(part2Agent)
+        room.parts = [...(room.parts ?? []), { sessionId: 'r1', endedAt: Date.now() }]
+        room.sessionId = 'r1-part2'
+        await rt.save()
+        h.ctx.emit('agent/created', { agent: part2Agent })
+        await delay(10)
+        assert.equal(registeredBySession.get('r1-part2')?.has('group_relay'), true, 'group_relay must register on r1-part2 while current')
+        // Intermediate part r1-part2 opens a live continuation turn BEFORE rotating to r1-part3.
+        emitSessionEvent('r1-part2', { type: 'turn/start', seq: nextSeq(), time: Date.now(), data: { turn: 1 } })
+        // Switch 2: r1-part2 -> r1-part3; saving triggers `syncScopedTools()`.
+        h.ensureSession('r1-part3')
+        room.parts = [...room.parts, { sessionId: 'r1-part2', endedAt: Date.now() }]
+        room.sessionId = 'r1-part3'
+        await rt.save()
+        // Admission part r1 ends while r1-part2 is still live and r1-part3 is idle.
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        await rt.save()
+        // R7 P2: even though r1's sessionId === room.id, rotating it out and ending its turn
+        // MUST unregister `group_relay` from r1.
+        assert.equal(registeredBySession.get('r1')?.has('group_relay'), false, 'rotated-out first part r1 must unregister group_relay after turn/end')
+        finishIntermediateTurn = async () => {
+          inboxBeforeIntermediateRelay = (rt.roomInbox.get('r1') ?? []).length
+          // Dispatch `group_relay` through `r1-part2`'s REAL tool registry (not bypassing it).
+          const relayTool = registeredBySession.get('r1-part2')?.get('group_relay')
+          assert.notEqual(relayTool, undefined, 'group_relay must stay registered on live rotated intermediate part')
+          relayResultJson = JSON.parse(await relayTool.execute({ roundId: 'round-mid-part' }, { agent: part2Agent, callId: 'c_mid_part', concludeTurn: () => {} }))
+          emitSessionEvent('r1-part2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        }
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerMid', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Consecutive switch test', wait: 0 }),
+    })
+    assert.equal(res.status, 202)
+    const { runId } = await res.json()
+    await delay(40)
+    const mid = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+    assert.equal(mid.status, 'running', JSON.stringify(mid))
+    await finishIntermediateTurn()
+    assert.equal(inboxBeforeIntermediateRelay, 1, 'prompt must stay in inbox while intermediate part is live')
+    assert.equal(relayResultJson?.error, undefined, `intermediate part group_relay must deliver, got ${JSON.stringify(relayResultJson)}`)
+    assert.ok(typeof relayResultJson?.anchor === 'string' && relayResultJson.anchor.length > 0)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'group_relay must drain the room inbox')
+    assert.equal(registeredBySession.get('r1-part2')?.has('group_relay'), false, 'group_relay must unregister once the rotated part turn ends')
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'completed', JSON.stringify(settled))
+    assert.ok(h.rt.roomOf('r1').log.some(line => line.who === 'User' && String(line.text ?? '').includes('Consecutive switch test')), 'delivered prompt must appear in room.log')
+  }
+
+  // 3b. R5 P1-1: If `group_relay` returns a JSON `{ "error": "..." }` payload without
+  //     setting `isError: true` and leaves the prompt unconsumed in `rt.roomInbox`,
+  //     normal `turn/end(completed)` MUST still settle as `failed` with that error.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_json_err', name: 'group_relay' } })
+        emitSessionEvent(sessionId, {
+          type: 'tool/result', seq: nextSeq(), time: Date.now(),
+          data: { message: { source: { callId: 'rel_json_err' }, isError: false, content: [{ type: 'text', text: JSON.stringify({ error: 'Not a group chat' }) }] } },
+        })
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerJsonErr', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'JSON error relay test', wait: 0 }),
+    })
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'failed', JSON.stringify(settled))
+    assert.match(String(settled.error?.message ?? ''), /Not a group chat/)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
+  }
+
+  // 4. R4 P1-2: Outer `run_code` fails BEFORE issuing any `group_relay` sub-call, leaving
+  //    only an outer failing `tool/result` followed by normal `turn/end(completed)`.
+  //    Must settle as `failed` with the run_code error and withdraw the undelivered prompt.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rc_1', name: 'run_code' } })
+        emitSessionEvent(sessionId, {
+          type: 'tool/result', seq: nextSeq(), time: Date.now(),
+          data: {
+            message: { source: { callId: 'rc_1' }, isError: true, content: [{ type: 'text', text: 'Error: ReferenceError in program before relay' }] },
+          },
+        })
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerRC', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const res = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Run code fail before relay', wait: 0 }),
+    })
+    assert.ok(res.status === 200 || res.status === 202)
+    const { runId } = await res.json()
+    let settled
+    for (let i = 0; i < 100; i += 1) {
+      settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+      if (settled.status === 'completed' || settled.status === 'failed' || settled.status === 'stopped') break
+      await delay(15)
+    }
+    assert.equal(settled.status, 'failed', JSON.stringify(settled))
+    assert.match(String(settled.error?.message ?? ''), /ReferenceError in program before relay/)
+    assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0)
+  }
+
+  // 5. R4 P2: Direct `group_relay` failure preserves SDK `error.reason` (matched via
+  //    `message.source.callId`), AND a same-turn retry that succeeds clears `relayFailure`
+  //    and settles `completed`.
+  {
+    const h = createHarness(undefined, {
+      async onPrompt({ sessionId, text, rt, emitSessionEvent, nextSeq }) {
+        const room = rt.roomOf(sessionId)
+        if (!room) return
+        emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_sdk_1', name: 'group_relay' } })
+        emitSessionEvent(sessionId, {
+          type: 'tool/result', seq: nextSeq(), time: Date.now(),
+          data: {
+            message: { source: { callId: 'rel_sdk_1' }, isError: true, content: [] },
+            error: { code: 'TOOL_DENIED', reason: 'explicit sdk relay reason' },
+          },
+        })
+        if (text === 'Direct fail then retry') {
+          const relay = rt.teamTools.find(tool => tool.name === 'group_relay')
+          const agent = h.agents.get(sessionId) ?? (h.ensureSession(sessionId), h.agents.get(sessionId))
+          emitSessionEvent(sessionId, { type: 'tool/call', seq: nextSeq(), time: Date.now(), data: { callId: 'rel_sdk_2', name: 'group_relay' } })
+          await relay.execute({ roundId: 'round-retry-ok' }, { agent, callId: 'rel_sdk_2', concludeTurn: () => {} })
+          emitSessionEvent(sessionId, {
+            type: 'tool/result', seq: nextSeq(), time: Date.now(),
+            data: { message: { source: { callId: 'rel_sdk_2' }, isError: false, content: 'ok' } },
+          })
+        }
+        emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+      },
+    })
+    t.after(h.stop)
+    await h.rt.load()
+    const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+    const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'CallerSDK', scopes: ['read', 'message'], targetScope: 'all_public' })
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }
+    const poll = async (runId) => {
+      for (let i = 0; i < 100; i += 1) {
+        const cur = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())
+        if (cur.status === 'completed' || cur.status === 'failed' || cur.status === 'stopped') return cur
+        await delay(15)
+      }
+      throw new Error('run did not settle')
+    }
+    const failRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Direct fail only', wait: 0 }),
+    })
+    const failedRun = await poll((await failRes.json()).runId)
+    assert.equal(failedRun.status, 'failed', JSON.stringify(failedRun))
+    assert.equal(failedRun.error?.code, 'TOOL_DENIED')
+    assert.match(String(failedRun.error?.message ?? ''), /explicit sdk relay reason/)
+
+    const retryRes = await fetch(`${view.baseUrl}/v1/groups/r1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ text: 'Direct fail then retry', wait: 0 }),
+    })
+    const retriedRun = await poll((await retryRes.json()).runId)
+    assert.equal(retriedRun.status, 'completed', JSON.stringify(retriedRun))
+  }
 })
 
 test('a stored run.error carrying host paths is sanitized on the REST and MCP wire end to end', async (t) => {

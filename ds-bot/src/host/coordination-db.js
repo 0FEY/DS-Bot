@@ -6,17 +6,48 @@
 // atomically via BEGIN IMMEDIATE transactions, while secondary windows open the same
 // file with `{ readonly: true }` and never take write locks or mutate state.
 import { createHash, randomUUID } from 'node:crypto'
-import { constants as fsConstants, copyFileSync, existsSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { homeLock, processStartDefault } from './home-lock.js'
 import { terminalWorkResultText } from './work-result.js'
+
+const activeRecoveryLocks = new Set()
+let cachedOwnProcessStart
+let ownProcessStartResolved = false
+const recoveryProcessStart = (platform, targetPid) => {
+  if (platform === process.platform && targetPid === process.pid) {
+    if (!ownProcessStartResolved) {
+      const start = processStartDefault(platform, targetPid)
+      if (typeof start === 'string') {
+        cachedOwnProcessStart = start
+        ownProcessStartResolved = true
+      }
+      return start
+    }
+    return cachedOwnProcessStart
+  }
+  return processStartDefault(platform, targetPid)
+}
 
 export const SCHEMA_VERSION = 4
 
 const IS_WINDOWS = process.platform === 'win32'
 const CRITICAL_CORRUPT_SUFFIXES = ['', '-wal', '-journal']
 const ALL_CORRUPT_SUFFIXES = ['', '-wal', '-shm', '-journal']
-const isCorruptSqliteError = error => /malformed|not a database|corrupt|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(String(error?.message ?? error))
+// Only SQLite's own words mean damage. A `CoordinationError` we raised ourselves is a verdict, not
+// a symptom — its message can carry a file path, and a profile folder called `corrupt-backup` would
+// otherwise read as a damaged database and get the whole file replaced.
+const isCorruptSqliteError = error =>
+  !(error instanceof CoordinationError)
+  && /malformed|not a database|corrupt|SQLITE_CORRUPT|SQLITE_NOTADB/i.test(String(error?.message ?? error))
+// A database written by a newer DS Bot cannot be read by this one: the schema only moves forward.
+// Say so where the reader can act on it — the schema number alone leaves them stuck.
+const schemaNewerMessage = (version, dbPath) => [
+  `Coordination database ${dbPath} was written by a newer DS Bot (schema version ${version}; this one supports ${SCHEMA_VERSION}).`,
+  `Run the DS Bot version that wrote it, or upgrade to the latest one. Otherwise stop DS Bot and move ${basename(dbPath)} aside — together with its -wal, -shm and -journal files if they exist — then start again.`,
+  'Moving them aside loses coordination history (works, calls, queues); Bots, chats and settings stay. Nothing is deleted automatically.',
+].join(' ')
 const isFatalCorruptError = error =>
   error instanceof CoordinationError
   && (error.code === 'coordination/corrupt_backup_failed' || error.code === 'coordination/corrupt_reset_failed')
@@ -424,6 +455,8 @@ export function openCoordinationDb({
   idGenerator = randomUUID,
   onWarn,
   onWorkSettled,
+  writeFence,
+  lstat = lstatSync,
 } = {}) {
   const dbPath = explicitPath ?? (home ? join(home, 'coordination.sqlite') : undefined)
   if (!dbPath) {
@@ -434,10 +467,28 @@ export function openCoordinationDb({
     : journalMode === 'WAL'
       ? 'WAL'
       : (IS_WINDOWS ? 'DELETE' : 'WAL')
+  if (writeFence !== undefined && typeof writeFence !== 'function') {
+    throw new CoordinationError('coordination/invalid_argument', 'openCoordinationDb writeFence must be a function')
+  }
+  const assertWriteFence = writeFence ?? (() => {})
   const inMemory = dbPath === ':memory:'
+  if (!readonly) assertWriteFence()
   if (!readonly && !inMemory) {
     mkdirSync(dirname(dbPath), { recursive: true })
   }
+
+  const recoverLockPath = !readonly && !inMemory ? `${dbPath}.recover.lock` : undefined
+  const recoverLockKey = recoverLockPath
+    ? (() => {
+        try {
+          return join(realpathSync(dirname(dbPath)), basename(recoverLockPath))
+        } catch {
+          return resolve(recoverLockPath)
+        }
+      })()
+    : undefined
+  let activeRecoverLock = null
+  let recoverLockUnavailableError
 
   const makeCorruptTag = () => {
     const stamp = new Date(now()).toISOString().replace(/[:.]/g, '-')
@@ -449,7 +500,41 @@ export function openCoordinationDb({
     created: [],
     preserved: [],
     backedUp: new Map(),
+    identities: new Map(),
   })
+
+  const readFileIdentity = (filePath) => {
+    let st
+    try {
+      st = lstat(filePath, { bigint: true })
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null
+      throw error
+    }
+    return {
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeNs: st.mtimeNs,
+      isFile: st.isFile(),
+      isSymbolicLink: st.isSymbolicLink(),
+    }
+  }
+
+  const captureCorruptIdentities = (backupCtx) => {
+    for (const suffix of ALL_CORRUPT_SUFFIXES) {
+      if (!backupCtx.identities.has(suffix)) {
+        backupCtx.identities.set(suffix, readFileIdentity(`${dbPath}${suffix}`))
+      }
+    }
+  }
+
+  const sameFileIdentity = (expected, current) => {
+    if (expected === null || current === null) return false
+    if (expected.isSymbolicLink !== current.isSymbolicLink || expected.isFile !== current.isFile) return false
+    if (expected.ino <= 0n || current.ino <= 0n) return false
+    return expected.dev === current.dev && expected.ino === current.ino
+  }
 
   const cleanupCreatedBackups = (backupCtx) => {
     for (const file of backupCtx.created) {
@@ -496,7 +581,12 @@ export function openCoordinationDb({
   )
 
   const snapshotCorruptFilesBeforeClose = (corruptCause) => {
+    assertWriteFence()
+    if (recoverLockUnavailableError !== undefined) {
+      throw wrapCorruptBackupError(corruptCause, recoverLockUnavailableError, recoverLockPath)
+    }
     const backupCtx = createBackupContext()
+    captureCorruptIdentities(backupCtx)
     // Snapshot `-wal` and `-journal` BEFORE `conn.close()`, since SQLite may unlink
     // sidecar files while closing a malformed database handle.
     for (const suffix of ['-wal', '-journal']) {
@@ -524,7 +614,12 @@ export function openCoordinationDb({
 
   const backupAndClearCorruptFiles = (corruptCause, preSaved = undefined) => {
     if (inMemory || readonly) return
+    assertWriteFence()
+    if (recoverLockUnavailableError !== undefined) {
+      throw wrapCorruptBackupError(corruptCause, recoverLockUnavailableError, recoverLockPath)
+    }
     const backupCtx = preSaved ?? createBackupContext()
+    captureCorruptIdentities(backupCtx)
     let currentPath = dbPath
     try {
       for (const suffix of CRITICAL_CORRUPT_SUFFIXES) {
@@ -549,13 +644,58 @@ export function openCoordinationDb({
     }
 
     // Hard precondition satisfied: every existing critical file is verified on disk at its
-    // backup path. Only now remove originals before initializing a fresh ledger.
+    // backup path. Recovery runs under `${dbPath}.recover.lock` (mutually exclusive with
+    // concurrent writable opens/recreation), and we re-verify the write fence, recovery lock
+    // ownership, and provable non-zero `(dev, ino)` identity before every unlink.
     for (const suffix of ALL_CORRUPT_SUFFIXES) {
       const src = `${dbPath}${suffix}`
-      if (!existsSync(src)) continue
+      assertWriteFence()
+      if (activeRecoverLock !== null && !activeRecoverLock.owns()) {
+        throw new CoordinationError(
+          'coordination/corrupt_reset_failed',
+          `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but refused to remove ${src} because the recovery lock was lost`,
+          {
+            corruptCause,
+            dbPath,
+            failedPath: src,
+            backups: [...backupCtx.preserved],
+            reason: 'recovery_lock_lost',
+          },
+        )
+      }
+      const currentIdentity = readFileIdentity(src)
+      if (currentIdentity === null) continue
+      const expectedIdentity = backupCtx.identities.get(suffix) ?? null
+      if (expectedIdentity !== null && (expectedIdentity.ino <= 0n || currentIdentity.ino <= 0n)) {
+        throw new CoordinationError(
+          'coordination/corrupt_reset_failed',
+          `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but refused to remove ${src} because its filesystem inode identity cannot be verified`,
+          {
+            corruptCause,
+            dbPath,
+            failedPath: src,
+            backups: [...backupCtx.preserved],
+            reason: 'unverifiable_identity',
+          },
+        )
+      }
+      if (!sameFileIdentity(expectedIdentity, currentIdentity)) {
+        throw new CoordinationError(
+          'coordination/corrupt_reset_failed',
+          `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but refused to remove ${src} because its file identity changed before unlink`,
+          {
+            corruptCause,
+            dbPath,
+            failedPath: src,
+            backups: [...backupCtx.preserved],
+            reason: 'identity_changed',
+          },
+        )
+      }
       try {
         unlinkSync(src)
       } catch (removeError) {
+        if (removeError?.code === 'ENOENT') continue
         throw new CoordinationError(
           'coordination/corrupt_reset_failed',
           `Backed up corrupt coordination database (${backupCtx.preserved.join(', ')}) but failed to remove original file ${src}: ${removeError?.message ?? removeError}`,
@@ -581,6 +721,7 @@ export function openCoordinationDb({
   }
 
   const openAndInit = (allowCorruptReset) => {
+    if (!readonly) assertWriteFence()
     let conn
     try {
       conn = readonly
@@ -594,7 +735,21 @@ export function openCoordinationDb({
       throw new CoordinationError('coordination/open_failed', `Failed to open coordination database at ${dbPath}: ${error?.message ?? error}`, { cause: error })
     }
 
+    const schemaTransaction = (write) => {
+      assertWriteFence()
+      conn.exec('BEGIN IMMEDIATE')
+      try {
+        write()
+        assertWriteFence()
+        conn.exec('COMMIT')
+      } catch (error) {
+        try { conn.exec('ROLLBACK') } catch {}
+        throw error
+      }
+    }
+
     try {
+      if (!readonly) assertWriteFence()
       conn.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))}`)
       conn.exec('PRAGMA foreign_keys = ON')
       if (readonly) {
@@ -603,7 +758,7 @@ export function openCoordinationDb({
         if (version > SCHEMA_VERSION) {
           throw new CoordinationError(
             'coordination/schema_newer',
-            `Coordination database version ${version} is newer than supported version ${SCHEMA_VERSION}`,
+            schemaNewerMessage(version, dbPath),
             { version, supported: SCHEMA_VERSION },
           )
         }
@@ -615,23 +770,24 @@ export function openCoordinationDb({
           )
         }
       } else {
+        // Read the version first: switching to WAL rewrites the header and creates `-wal`/`-shm`,
+        // and a database this host must refuse should be left exactly as the newer one wrote it.
+        const version = conn.prepare('PRAGMA user_version').get()?.user_version ?? 0
+        if (version > SCHEMA_VERSION) {
+          throw new CoordinationError(
+            'coordination/schema_newer',
+            schemaNewerMessage(version, dbPath),
+            { version, supported: SCHEMA_VERSION },
+          )
+        }
         if (!inMemory) {
           if (targetJournalMode === 'WAL') {
             conn.exec('PRAGMA journal_mode = WAL')
           }
           conn.exec('PRAGMA synchronous = FULL')
         }
-        const version = conn.prepare('PRAGMA user_version').get()?.user_version ?? 0
-        if (version > SCHEMA_VERSION) {
-          throw new CoordinationError(
-            'coordination/schema_newer',
-            `Coordination database version ${version} is newer than supported version ${SCHEMA_VERSION}`,
-            { version, supported: SCHEMA_VERSION },
-          )
-        }
         if (version < SCHEMA_VERSION) {
-          conn.exec('BEGIN IMMEDIATE')
-          try {
+          schemaTransaction(() => {
             if (version === 2) {
               // Clean single-track upgrade from prior sidecar coordination tables (`user_version = 2`).
               conn.exec(LEGACY_V2_TABLES_SQL)
@@ -646,18 +802,13 @@ export function openCoordinationDb({
               }
             }
             conn.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`)
-            conn.exec('COMMIT')
-          } catch (error) {
-            try { conn.exec('ROLLBACK') } catch {}
-            throw error
-          }
+          })
         }
         // Additive column for already-initialized v4 databases: distinguishes late messages
         // archived on a terminal work from consumed/delivered messages without bumping SCHEMA_VERSION.
         const inboxColumns = new Set(conn.prepare('PRAGMA table_info(inbox)').all().map(col => col.name))
         if (!inboxColumns.has('archived')) {
-          conn.exec('BEGIN IMMEDIATE')
-          try {
+          schemaTransaction(() => {
             conn.exec('ALTER TABLE inbox ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
             conn.exec(`
               UPDATE inbox
@@ -671,17 +822,14 @@ export function openCoordinationDb({
                     AND inbox.seq > COALESCE(w.last_consumed_seq, 0)
                 )
             `)
-            conn.exec('COMMIT')
-          } catch (error) {
-            try { conn.exec('ROLLBACK') } catch {}
-            throw error
-          }
+          })
         }
         if (!inMemory && targetJournalMode === 'DELETE') {
           // On Windows, DELETE rollback journal avoids lingering NTFS WAL/SHM locks
           // while preserving full atomic crash-safe transactions. Switch only after
           // schema init/migration succeeds so a corrupt WAL-mode DB keeps its `-wal`
           // sidecar intact for pre-close backup before any reset.
+          assertWriteFence()
           conn.exec('PRAGMA journal_mode = DELETE')
         }
       }
@@ -709,7 +857,58 @@ export function openCoordinationDb({
     }
   }
 
-  let db = openAndInit(true)
+  const withRecoveryLock = (fn) => {
+    if (readonly || inMemory || recoverLockPath === undefined || recoverLockKey === undefined) {
+      return fn()
+    }
+    if (activeRecoveryLocks.has(recoverLockKey)) {
+      throw new CoordinationError(
+        'coordination/recovery_in_progress',
+        `Coordination database at ${dbPath} is currently being opened or recovered by another caller`,
+        { dbPath, lockPath: recoverLockPath },
+      )
+    }
+    const lock = homeLock(recoverLockPath, { now, processStart: recoveryProcessStart, onWarn })
+    let conflict
+    try {
+      conflict = lock.claim()
+    } catch (error) {
+      if (['EACCES', 'EROFS', 'EPERM'].includes(error?.code) && existsSync(dbPath)) {
+        // Directory is read-only for an existing database: allow opening a healthy DB,
+        // while corrupt recovery fails closed with `coordination/corrupt_backup_failed`.
+        recoverLockUnavailableError = error
+        activeRecoveryLocks.add(recoverLockKey)
+        try {
+          return fn()
+        } finally {
+          activeRecoveryLocks.delete(recoverLockKey)
+        }
+      }
+      throw new CoordinationError(
+        'coordination/open_failed',
+        `Failed to acquire coordination recovery lock at ${recoverLockPath}: ${error?.message ?? error}`,
+        { cause: error, dbPath, lockPath: recoverLockPath },
+      )
+    }
+    if (conflict !== undefined) {
+      throw new CoordinationError(
+        'coordination/recovery_in_progress',
+        `Coordination database at ${dbPath} is currently being opened or recovered by another process (pid ${conflict.pid ?? 'unknown'})`,
+        { dbPath, lockPath: recoverLockPath, holder: conflict },
+      )
+    }
+    activeRecoverLock = lock
+    activeRecoveryLocks.add(recoverLockKey)
+    try {
+      return fn()
+    } finally {
+      activeRecoveryLocks.delete(recoverLockKey)
+      activeRecoverLock = null
+      try { lock.release() } catch {}
+    }
+  }
+
+  let db = withRecoveryLock(() => openAndInit(true))
   const hasInboxArchived = db.prepare('PRAGMA table_info(inbox)').all().some(col => col.name === 'archived')
   let closed = false
   let txDepth = 0
@@ -722,6 +921,7 @@ export function openCoordinationDb({
     if (readonly) {
       throw new CoordinationError('coordination/readonly', 'Coordination database is open in readonly mode')
     }
+    assertWriteFence()
   }
 
   const cancelStaleRequiredCallWaits = scope => db.prepare(`
@@ -892,6 +1092,53 @@ export function openCoordinationDb({
     cancelStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ?'),
     cancelOtherStaleRequiredCallWaits: cancelStaleRequiredCallWaits('work_id = ? AND target_work_id <> ?'),
     cancelActiveWorksStaleRequiredCallWaits: cancelStaleRequiredCallWaits("work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))"),
+    cancelActiveWorksOrphanedCallWaits: db.prepare(`
+      UPDATE waits
+      SET status = 'cancelled',
+          resolution_json = json_object('reason', 'call_target_unavailable', 'targetId', target_id, 'targetWorkId', target_work_id),
+          updated_at = ?, resolved_at = ?
+      WHERE work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND status = 'open' AND kind = 'call'
+        AND (
+          (target_work_id IS NULL AND NOT EXISTS (
+            SELECT 1 FROM calls AS c
+            JOIN works AS child ON child.work_id = c.child_work_id
+            WHERE c.call_id = waits.target_id
+              AND c.status = 'open'
+              AND child.status NOT IN ('done', 'failed', 'stopped')
+          ))
+          OR (target_work_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM works AS child
+            WHERE child.work_id = waits.target_work_id AND child.status NOT IN ('done', 'failed', 'stopped')
+          ))
+          OR EXISTS (
+            SELECT 1 FROM calls AS c
+            WHERE c.call_id = waits.target_id AND c.status IN ('done', 'failed', 'stopped')
+          )
+        )
+    `),
+    listActiveWorksStaleAskWaits: db.prepare(`
+      SELECT w.*, target.status AS target_status, target.logical_address AS target_logical_address, target.bot_id AS target_bot_id, target.revision AS target_revision
+      FROM waits w
+      LEFT JOIN works target ON target.work_id = w.target_work_id
+      WHERE w.work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND w.status = 'open' AND w.kind = 'ask'
+        AND w.target_work_id IS NOT NULL
+        AND (target.work_id IS NULL OR target.status IN ('done', 'failed', 'stopped'))
+    `),
+    cancelActiveWorksStaleAskWaits: db.prepare(`
+      UPDATE waits
+      SET status = 'cancelled',
+          resolution_json = json_object('reason', 'ask_target_unavailable', 'targetWorkId', target_work_id),
+          updated_at = ?, resolved_at = ?
+      WHERE work_id IN (SELECT work_id FROM works WHERE status NOT IN ('done', 'failed', 'stopped'))
+        AND status = 'open' AND kind = 'ask'
+        AND target_work_id IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM works AS target
+          WHERE target.work_id = waits.target_work_id AND target.status NOT IN ('done', 'failed', 'stopped')
+        )
+    `),
     openWorkWaitTargets: db.prepare(
       "SELECT target_work_id, kind FROM waits WHERE work_id = ? AND status = 'open' AND target_work_id IS NOT NULL",
     ),
@@ -977,6 +1224,8 @@ export function openCoordinationDb({
       txSettledEvents = []
       try {
         const result = fn()
+        assertWriteFence()
+        ensureOpen()
         db.exec('COMMIT')
         txDepth = 0
         const committed = txSettledEvents
@@ -985,7 +1234,11 @@ export function openCoordinationDb({
         return result
       } catch (error) {
         txSettledEvents = []
-        try { db.exec('ROLLBACK') } finally { txDepth = 0 }
+        try {
+          if (!closed) db.exec('ROLLBACK')
+        } catch {} finally {
+          txDepth = 0
+        }
         throw error
       }
     }
@@ -995,14 +1248,18 @@ export function openCoordinationDb({
     txDepth += 1
     try {
       const result = fn()
+      assertWriteFence()
+      ensureOpen()
       db.exec(`RELEASE SAVEPOINT ${sp}`)
       txDepth -= 1
       return result
     } catch (error) {
       txSettledEvents.length = settledMark
       try {
-        db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
-        db.exec(`RELEASE SAVEPOINT ${sp}`)
+        if (!closed) {
+          try { db.exec(`ROLLBACK TO SAVEPOINT ${sp}`) } catch {}
+          try { db.exec(`RELEASE SAVEPOINT ${sp}`) } catch {}
+        }
       } finally {
         txDepth -= 1
       }
@@ -1335,6 +1592,13 @@ export function openCoordinationDb({
       const next = typeof patch === 'function' ? patch(current) : { ...current, ...patch }
       db.prepare('UPDATE works SET api_meta_json = ?, updated_at = ? WHERE work_id = ?').run(toJson(next), now(), workId)
       return mapWork(stmt.getWork.get(workId))
+    })
+  }
+
+  function clearApiIdempotencyKey(workId) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      db.prepare('UPDATE works SET api_idempotency_key = NULL, updated_at = ? WHERE work_id = ?').run(now(), workId)
     })
   }
 
@@ -1805,17 +2069,38 @@ export function openCoordinationDb({
       let workWoken = false
       const allRequiredCleared = beforeRequired > 0 && afterRequired === 0
       const allBlockingCleared = beforeBlocking > 0 && afterBlocking === 0
-      if (workRow && (workRow.status === 'waiting' || workRow.status === 'idle' || workRow.status === 'queued')) {
+      const canWakeNullClaimRunning = workRow?.status === 'running'
+        && workRow.claim_token === null
+        && workRow.active_delivery_key === null
+        && !isGroupRelayWork(workRow)
+        && workRow.api_run_id === null
+        && (workRow.origin_kind ?? '') !== 'request_dedup'
+      if (workRow && (workRow.status === 'waiting' || workRow.status === 'idle' || workRow.status === 'queued' || canWakeNullClaimRunning)) {
         if (wake === false) {
           if (allRequiredCleared && workRow.status === 'waiting') {
             db.prepare("UPDATE works SET status = 'idle', updated_at = ? WHERE work_id = ?").run(ts, workRow.work_id)
           }
         } else if ((workRow.kind === 'foreground' && inboxMessage !== undefined) || allRequiredCleared || allBlockingCleared) {
-          const priority = workRow.kind === 'foreground' ? 'foreground' : workRow.priority
+          if (canWakeNullClaimRunning) {
+            const nextMetaJson = withoutRequeuedClaimMeta(workRow.meta_json)
+            db.prepare(`
+              UPDATE works
+              SET status = 'queued',
+                  claim_owner = NULL,
+                  claimed_at = NULL,
+                  active_delivery_key = NULL,
+                  active_turn = NULL,
+                  meta_json = ?,
+                  updated_at = ?
+              WHERE work_id = ?
+            `).run(nextMetaJson, ts, workRow.work_id)
+          }
+          const latestForWake = stmt.getWork.get(workRow.work_id)
+          const priority = latestForWake.kind === 'foreground' ? 'foreground' : latestForWake.priority
           const wakeReason = afterRequired === 0
             ? 'waits_satisfied'
-            : (workRow.kind === 'foreground' ? 'foreground_wait_resolved' : 'waits_satisfied')
-          if (wakeWorkIfSchedulable(workRow, { priority, reason: wakeReason, ts }) === 'woken') {
+            : (latestForWake.kind === 'foreground' ? 'foreground_wait_resolved' : 'waits_satisfied')
+          if (wakeWorkIfSchedulable(latestForWake, { priority, reason: wakeReason, ts }) === 'woken') {
             workWoken = true
           }
         }
@@ -2236,6 +2521,37 @@ export function openCoordinationDb({
     })
   }
 
+  // Marks a single unconsumed inbox row dropped and clears its `dedup_key` without reusing `seq`,
+  // parking the work idle/waiting when no other unread waking rows remain.
+  function dropUnreadInboxSeq(workId, seq) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work || work.status === 'running' || work.active_delivery_key !== null) return false
+      const ts = now()
+      const targetSeq = Math.max(0, Math.trunc(seq))
+      const updated = db.prepare(`
+        UPDATE inbox
+        SET read_at = ?, dedup_key = NULL, dsh_idempotency_key = NULL
+        WHERE work_id = ? AND seq = ? AND read_at IS NULL
+      `).run(ts, workId, targetSeq)
+      if (updated.changes !== 1) return false
+      const contiguous = stmt.contiguousConsumedSeq.get(workId, workId).contiguous_seq
+      const remainingWaking = db.prepare("SELECT COUNT(*) AS n FROM inbox WHERE work_id = ? AND read_at IS NULL AND kind != 'note'")
+        .get(workId).n
+      if (remainingWaking === 0 && work.status === 'queued') {
+        const nextStatus = stmt.countOpenRequiredWaits.get(workId).n > 0 ? 'waiting' : 'idle'
+        db.prepare('UPDATE works SET status = ?, last_consumed_seq = MAX(last_consumed_seq, ?), updated_at = ? WHERE work_id = ?')
+          .run(nextStatus, contiguous, ts, workId)
+        stmt.deleteReady.run(workId)
+      } else {
+        db.prepare('UPDATE works SET last_consumed_seq = MAX(last_consumed_seq, ?), updated_at = ? WHERE work_id = ?')
+          .run(contiguous, ts, workId)
+      }
+      return true
+    })
+  }
+
   // Records `active_turn` on `turn/start` without prematurely marking inbox messages read.
   function recordActiveTurn(workId, turn, { claimToken } = {}) {
     nonEmptyString(workId, 'workId')
@@ -2438,6 +2754,18 @@ export function openCoordinationDb({
           WHERE work_id = ?
         `).run(toSql(deliveryStatus.turn), nextConsumed, ts, workId)
         return { action: 'adopt_live', work: mapWork(stmt.getWork.get(workId)) }
+      }
+
+      if (status === 'not_found' && deliveryStatus.truncated === true) {
+        db.prepare('UPDATE works SET active_delivery_key = NULL, active_turn = NULL WHERE work_id = ?').run(workId)
+        const paused = pauseWork(workId, {
+          status: 'needs_verification',
+          reason: 'delivery_history_truncated',
+          detail: {
+            deliveryKey: deliveryStatus.idempotencyKey ?? work.active_delivery_key,
+          },
+        })
+        return { action: 'needs_verification', work: paused.work }
       }
 
       if (status === 'not_found' || (status === 'aborted' && !consumed)) {
@@ -3461,6 +3789,51 @@ export function openCoordinationDb({
     })
   }
 
+  // Requeues a non-group `running` work whose host turn is confirmed gone (no live turn,
+  // no parked inbox delivery, no in-flight dispatch) while unread waking inbox input
+  // (such as an `answer_work` reply) sits unconsumed with zero blocking required waits.
+  // Clears any stale claim and `requeuedClaim` allowlist so the fresh delivery runs cleanly.
+  function requeueStrandedRunningWork(workId, { reason = 'stranded_running_requeue', priority, afterClaimedOnly = false } = {}) {
+    nonEmptyString(workId, 'workId')
+    return transaction(() => {
+      const work = stmt.getWork.get(workId)
+      if (!work) return { requeued: false, reason: 'not_found' }
+      if (work.status !== 'running') return { requeued: false, reason: 'not_running', work: mapWork(work) }
+      if (work.kind === 'room_work' && (work.origin_kind === 'group' || work.origin_kind === 'group_report')) {
+        return { requeued: false, reason: 'relay_managed', work: mapWork(work) }
+      }
+      if (work.api_run_id !== null || (work.origin_kind ?? '') === 'request_dedup') {
+        return { requeued: false, reason: 'excluded_work', work: mapWork(work) }
+      }
+      if (blockingRequiredWaitsFor(work) > 0) {
+        return { requeued: false, reason: 'still_blocked', work: mapWork(work) }
+      }
+      const afterSeq = afterClaimedOnly ? (work.claimed_inbox_seq ?? 0) : 0
+      if (stmt.hasUnreadWakingAfter.get(workId, afterSeq) === undefined) {
+        return { requeued: false, reason: 'no_unread_waking', work: mapWork(work) }
+      }
+      const ts = now()
+      clearPendingSessionBindMeta(work, ts)
+      const current = stmt.getWork.get(workId)
+      const nextMetaJson = withoutRequeuedClaimMeta(current.meta_json)
+      db.prepare(`
+        UPDATE works
+        SET status = 'queued',
+            claim_token = NULL,
+            claim_owner = NULL,
+            claimed_at = NULL,
+            active_delivery_key = NULL,
+            active_turn = NULL,
+            meta_json = ?,
+            updated_at = ?
+        WHERE work_id = ?
+      `).run(nextMetaJson, ts, workId)
+      const refreshed = stmt.getWork.get(workId)
+      enqueueReadyInternal(refreshed, priority ?? (refreshed.kind === 'foreground' ? 'foreground' : refreshed.priority), reason, ts)
+      return { requeued: true, work: mapWork(refreshed) }
+    })
+  }
+
   // Repairs the waiting-with-nothing starvation invariant: a work left in `waiting`
   // with zero open required waits must never sit there forever. One caller-side path
   // (dropping an empty shell silently) closes a wait without waking the waiter, so the
@@ -3529,7 +3902,34 @@ export function openCoordinationDb({
       : "AND COALESCE(json_extract(w.meta_json, '$.pendingSessionBind'), 0) <> 1"
     return transaction(() => {
       const ts = now()
+      const staleAskWaits = stmt.listActiveWorksStaleAskWaits.all()
+      for (const askWait of staleAskWaits) {
+        const dedupKey = `ask:${askWait.wait_id}:target_terminal`
+        if (stmt.getInboxByDedup.get(askWait.work_id, dedupKey)) continue
+        const outcome = askWait.target_status ?? 'unavailable'
+        const seq = stmt.nextInboxSeq.get(askWait.work_id).next_seq
+        stmt.insertInbox.run(
+          askWait.work_id,
+          seq,
+          dedupKey,
+          'answer',
+          askWait.target_logical_address ?? 'system:recovery',
+          askWait.target_bot_id ?? null,
+          null,
+          askWait.wait_id,
+          askWait.target_revision ?? 1,
+          null,
+          `Target work ${askWait.target_work_id} ended (${outcome}) before answering.`,
+          toJson({ targetTerminal: true, targetWorkId: askWait.target_work_id, outcome }),
+          null,
+          0,
+          null,
+          ts,
+        )
+      }
       const cancelledWaits = stmt.cancelActiveWorksStaleRequiredCallWaits.run(ts, ts).changes
+        + stmt.cancelActiveWorksOrphanedCallWaits.run(ts, ts).changes
+        + stmt.cancelActiveWorksStaleAskWaits.run(ts, ts).changes
       const archivedCalls = stmt.archiveOrphanedOpenCalls.run(ts, ts).changes
 
       const results = []
@@ -3545,11 +3945,14 @@ export function openCoordinationDb({
         }
       }
 
-      // Settle delegated non-group child works that already ran/consumed input yet fell
-      // stranded in `idle` with zero open waits, zero unread waking inbox items, no active
-      // delivery key, and no ready token. Never touch subagent rows (`meta.child`),
-      // live `pendingSessionBind` reservations, busy sessions, or never-dispatched manual
-      // `openWork` tracking rows.
+      // Settle delegated non-group child works that already ran/consumed input (or were
+      // migrated from legacy `state.works`/`bot.tasks` on startup) yet fell stranded in
+      // `idle` with zero open waits, zero unread waking inbox items, no active delivery key,
+      // and no ready token. Never touch subagent rows (`meta.child`), live `pendingSessionBind`
+      // reservations, busy sessions, or never-dispatched manual `openWork` tracking rows.
+      const legacyMigratedIdleClause = includeStrandedIdleChildren
+        ? "OR json_extract(w.meta_json, '$.migratedFrom') IN ('state.works', 'bot.tasks')"
+        : ''
       const strandedChildren = db.prepare(`
         SELECT w.* FROM works w
         WHERE w.status = 'idle'
@@ -3558,7 +3961,11 @@ export function openCoordinationDb({
           AND w.api_run_id IS NULL
           AND COALESCE(w.origin_kind, '') <> 'request_dedup'
           ${pendingBindClause}
-          AND (w.last_consumed_seq > 0 OR w.delivery_attempt > 0)
+          AND (
+            w.last_consumed_seq > 0
+            OR w.delivery_attempt > 0
+            ${legacyMigratedIdleClause}
+          )
           AND w.active_delivery_key IS NULL
           AND (w.meta_json IS NULL OR json_extract(w.meta_json, '$.child') IS NULL)
           AND EXISTS (SELECT 1 FROM calls c WHERE c.child_work_id = w.work_id AND c.status = 'open')
@@ -3781,7 +4188,7 @@ export function openCoordinationDb({
           }
           taskToWorkId.set(task.id, tWorkId)
           if (tRes.created && mappedStatus === 'queued') imported.ready += 1
-          if (task.status === 'waiting_approval') {
+          if (task.status === 'waiting_approval' && !TERMINAL_WORK_STATUSES.has(tRes.work.status)) {
             const wRes = addWait({
               waitId: `wt_legacy_appr_task_${task.id}`,
               workId: tWorkId,
@@ -3802,6 +4209,7 @@ export function openCoordinationDb({
       const hasLegacyInflightTurns = legacyInflight?.turns && typeof legacyInflight.turns === 'object'
         && Object.keys(legacyInflight.turns).length > 0
 
+      const newlyCreatedLegacyHandoffs = new Set()
       for (const [id, lw] of legacyWorkEntries) {
         // Older message_bot delegations have the same shape until a reply is delivered.
         if (lw.from && lw.to && (lw.state ?? 'open') === 'open'
@@ -3849,22 +4257,66 @@ export function openCoordinationDb({
           meta: { migratedFrom: 'state.works', legacyWorkId: id, legacyState: lw.state ?? 'open', ...(Array.isArray(lw.results) && lw.results.length > 0 ? { legacyResults: lw.results } : {}), ...(Array.isArray(lw.open) && lw.open.length > 0 ? { legacyOpenChildren: lw.open.filter(child => typeof child === 'string' && child !== '') } : {}) },
         })
         trackWork(res)
+        if (res.created) newlyCreatedLegacyHandoffs.add(workId)
         if (lw.state === 'paused' && res.created) {
           pauseWork(workId, { reason: lw.paused?.reason ?? 'legacy_paused', detail: lw.paused ?? null })
         }
         legacyWorkToWorkId.set(id, workId)
       }
 
+      const orphanedLegacyHandoffs = new Set()
+      const retireLegacyMigratedCall = (legacyId, childWorkId) => {
+        const legacyCallId = `call:${legacyId}`
+        const existingCall = stmt.getCall.get(legacyCallId)
+        const existingCallMeta = existingCall ? fromJson(existingCall.meta_json) : null
+        if (existingCall && existingCall.status === 'open' && existingCallMeta?.migratedFrom === 'state.works') {
+          const healTs = now()
+          db.prepare("UPDATE calls SET status = 'stopped', delivery_status = 'archived', updated_at = ?, settled_at = COALESCE(settled_at, ?) WHERE call_id = ? AND status = 'open'")
+            .run(healTs, healTs, legacyCallId)
+          db.prepare("UPDATE waits SET status = 'cancelled', resolution_json = json_object('reason', 'legacy_parent_terminal', 'targetId', target_id, 'targetWorkId', target_work_id), updated_at = ?, resolved_at = ? WHERE status = 'open' AND (wait_id = ? OR (kind = 'call' AND target_id = ?))")
+            .run(healTs, healTs, `wt_legacy_call_${legacyId}`, legacyCallId)
+          const callerRow = stmt.getWork.get(existingCall.parent_work_id)
+          if (callerRow && callerRow.status === 'waiting') {
+            unstarveWaitingWorkInternal(callerRow, { reason: 'legacy_parent_terminal', ts: healTs })
+          }
+        }
+        const askWait = stmt.getWait.get(`wt_legacy_ask_${legacyId}`)
+        const askMeta = askWait ? fromJson(askWait.meta_json) : null
+        if (askWait && askWait.status === 'open' && askMeta?.migratedFrom === 'state.works') {
+          const healTs = now()
+          db.prepare("UPDATE waits SET status = 'cancelled', resolution_json = json_object('reason', 'legacy_parent_terminal', 'targetWorkId', target_work_id), updated_at = ?, resolved_at = ? WHERE wait_id = ? AND status = 'open'")
+            .run(healTs, healTs, askWait.wait_id)
+        }
+        const childRow = stmt.getWork.get(childWorkId)
+        const childMeta = childRow ? fromJson(childRow.meta_json) : null
+        if (newlyCreatedLegacyHandoffs.has(childWorkId) || childMeta?.migratedFrom === 'state.works') {
+          orphanedLegacyHandoffs.add(childWorkId)
+        }
+      }
       for (const [id, lw] of legacyWorkEntries) {
         const childWorkId = legacyWorkToWorkId.get(id)
         const calleeBotId = lw.to ?? lw.from
         if (!childWorkId || !lw.from || !calleeBotId) continue
-        const parentWorkId = (lw.parent && legacyWorkToWorkId.get(lw.parent))
+        const resolvedParentWorkId = lw.parent ? legacyWorkToWorkId.get(lw.parent) : undefined
+        if (!resolvedParentWorkId && typeof lw.fromPart === 'string' && lw.fromPart !== ''
+          && terminalTaskSessions.has(lw.fromPart)) {
+          skipped.calls += 1
+          retireLegacyMigratedCall(id, childWorkId)
+          continue
+        }
+        const parentWorkId = resolvedParentWorkId
           ?? (lw.fromPart && sessionToWorkId.get(lw.fromPart))
           ?? ensureForegroundWork({ botId: lw.from }).work.workId
         const parent = stmt.getWork.get(parentWorkId)
         const child = stmt.getWork.get(childWorkId)
         if (!parent || !child || parentWorkId === childWorkId) continue
+        if (TERMINAL_WORK_STATUSES.has(parent.status) || TERMINAL_WORK_STATUSES.has(child.status)) {
+          skipped.calls += 1
+          if (TERMINAL_WORK_STATUSES.has(parent.status)) {
+            retireLegacyMigratedCall(id, childWorkId)
+          }
+          continue
+        }
 
         const callId = `call:${id}`
         if (stmt.getCall.get(callId)) {
@@ -3904,6 +4356,32 @@ export function openCoordinationDb({
           })
           if (askWait.created) imported.waits += 1
           else skipped.waits += 1
+        }
+      }
+
+      // Retire orphaned legacy handoffs (newly created or previously migrated from `state.works`)
+      // whose parent was already terminal, walking descendants safely without stopping any child
+      // that still has another live caller or was not migrated from `state.works` (#2974).
+      const orphanQueue = [...orphanedLegacyHandoffs]
+      const orphanTs = now()
+      while (orphanQueue.length > 0) {
+        const orphanWorkId = orphanQueue.shift()
+        const orphan = stmt.getWork.get(orphanWorkId)
+        if (!orphan || TERMINAL_WORK_STATUSES.has(orphan.status)) continue
+        const orphanMeta = fromJson(orphan.meta_json)
+        if (!newlyCreatedLegacyHandoffs.has(orphanWorkId) && orphanMeta?.migratedFrom !== 'state.works') continue
+        const hasOpenIncoming = db.prepare("SELECT 1 FROM calls WHERE child_work_id = ? AND status = 'open' LIMIT 1").get(orphanWorkId)
+        if (hasOpenIncoming !== undefined) continue
+        const outgoingChildren = stmt.openCallsForParent.all(orphanWorkId).map(c => c.child_work_id)
+        stopWork(orphanWorkId, { reason: 'legacy_parent_terminal', cascadeChildren: false, notifyParents: false })
+        for (const nextChildId of outgoingChildren) {
+          db.prepare("UPDATE calls SET status = 'stopped', delivery_status = 'archived', updated_at = ?, settled_at = COALESCE(settled_at, ?) WHERE parent_work_id = ? AND child_work_id = ? AND status = 'open'")
+            .run(orphanTs, orphanTs, orphanWorkId, nextChildId)
+          const nextChild = stmt.getWork.get(nextChildId)
+          const nextChildMeta = nextChild ? fromJson(nextChild.meta_json) : null
+          if (newlyCreatedLegacyHandoffs.has(nextChildId) || nextChildMeta?.migratedFrom === 'state.works') {
+            orphanQueue.push(nextChildId)
+          }
         }
       }
 
@@ -3948,6 +4426,10 @@ export function openCoordinationDb({
           meta: { migratedFrom: 'state.roomBatches', done: batch.done ?? [] },
         })
         trackWork(bRes)
+        if (TERMINAL_WORK_STATUSES.has(bRes.work.status)) {
+          skipped.calls += batch.pending.filter(memberBotId => typeof memberBotId === 'string' && memberBotId !== '').length
+          continue
+        }
         for (const memberBotId of batch.pending) {
           if (typeof memberBotId !== 'string' || memberBotId === '') continue
           const mWorkId = `room-batch:${key}:member:${memberBotId}`
@@ -3966,7 +4448,7 @@ export function openCoordinationDb({
           trackWork(mRes)
           if (mRes.created) imported.ready += 1
           const cId = `call_batch:${key}:${memberBotId}`
-          if (stmt.getCall.get(cId)) {
+          if (stmt.getCall.get(cId) || TERMINAL_WORK_STATUSES.has(bRes.work.status) || TERMINAL_WORK_STATUSES.has(mRes.work.status)) {
             skipped.calls += 1
           } else {
             const cRes = createCall({
@@ -3994,6 +4476,11 @@ export function openCoordinationDb({
       for (const [sid, q] of Object.entries(questions)) {
         const wId = sessionToWorkId.get(sid) ?? stmt.getWorkBySession.get(sid)?.work_id
         if (!wId) continue
+        const targetWork = stmt.getWork.get(wId)
+        if (!targetWork || TERMINAL_WORK_STATUSES.has(targetWork.status)) {
+          skipped.waits += 1
+          continue
+        }
         const wRes = addWait({
           waitId: `wt_legacy_q_${sid}`,
           workId: wId,
@@ -4008,11 +4495,16 @@ export function openCoordinationDb({
       const secretReqs = legacyState?.secretRequests && typeof legacyState.secretRequests === 'object' ? legacyState.secretRequests : {}
       for (const [botId, list] of Object.entries(secretReqs)) {
         for (const req of Array.isArray(list) ? list : []) {
-          if (!req || req.status !== 'pending') continue
+          if (!req || req.status !== 'pending' || req.roomId !== undefined) continue
           const reqId = String(req.id ?? req.name ?? '')
           if (!reqId) continue
           const wId = (req.sessionId && (sessionToWorkId.get(req.sessionId) ?? stmt.getWorkBySession.get(req.sessionId)?.work_id))
             ?? ensureForegroundWork({ botId }).work.workId
+          const targetWork = stmt.getWork.get(wId)
+          if (!targetWork || TERMINAL_WORK_STATUSES.has(targetWork.status)) {
+            skipped.waits += 1
+            continue
+          }
           const wRes = addWait({
             waitId: `wt_legacy_sec_${botId}_${reqId}`,
             workId: wId,
@@ -4240,19 +4732,20 @@ export function openCoordinationDb({
     return mapWork(stmt.getForegroundWork.get(botId))
   }
   function noteForegroundTurn(botId, sessionId, turn, { ended = false } = {}) {
-    ensureWritable()
-    const row = stmt.getForegroundWork.get(botId)
-    if (!row) return
-    const meta = fromJson(row.meta_json) ?? {}
-    const current = meta.directTurn
-    if (ended) {
-      if (!current || current.sessionId !== sessionId || current.turn > turn) return
-      delete meta.directTurn
-    } else {
-      if (current?.sessionId === sessionId && current.turn >= turn) return
-      meta.directTurn = { sessionId, turn }
-    }
-    db.prepare('UPDATE works SET meta_json = ? WHERE work_id = ?').run(toJson(meta), row.work_id)
+    return transaction(() => {
+      const row = stmt.getForegroundWork.get(botId)
+      if (!row) return
+      const meta = fromJson(row.meta_json) ?? {}
+      const current = meta.directTurn
+      if (ended) {
+        if (!current || current.sessionId !== sessionId || current.turn > turn) return
+        delete meta.directTurn
+      } else {
+        if (current?.sessionId === sessionId && current.turn >= turn) return
+        meta.directTurn = { sessionId, turn }
+      }
+      db.prepare('UPDATE works SET meta_json = ? WHERE work_id = ?').run(toJson(meta), row.work_id)
+    })
   }
   function getWorkBySessionId(sessionId) {
     ensureOpen()
@@ -4398,11 +4891,10 @@ export function openCoordinationDb({
       .filter(wait => cardIdsOf(wait.meta).length === 0)
   }
   function replaceInboxDeliveryKey(workId, seq, previousKey, idempotencyKey) {
-    ensureOpen()
-    return db.prepare(`
+    return transaction(() => db.prepare(`
       UPDATE inbox SET dsh_idempotency_key = ?
       WHERE work_id = ? AND seq = ? AND dsh_idempotency_key IS ?
-    `).run(idempotencyKey, workId, seq, previousKey ?? null).changes === 1
+    `).run(idempotencyKey, workId, seq, previousKey ?? null).changes === 1)
   }
   function getSnapshot({ botId, roomId } = {}) {
     ensureOpen()
@@ -4434,6 +4926,7 @@ export function openCoordinationDb({
     get readonly() { return readonly },
     get path() { return dbPath },
     isClosed: () => closed,
+    assertWritable: ensureWritable,
     schemaVersion,
     transaction,
     close,
@@ -4446,6 +4939,7 @@ export function openCoordinationDb({
     createWork,
     rebindSession,
     updateApiMeta,
+    clearApiIdempotencyKey,
     updateWorkMeta,
     receiveMessage,
     addWait,
@@ -4461,6 +4955,7 @@ export function openCoordinationDb({
     markDelivered,
     ackInbox,
     ackInboxSeq,
+    dropUnreadInboxSeq,
     recordActiveTurn,
     recordDirectDeliveryAttempt,
     parkWaiting,
@@ -4473,6 +4968,7 @@ export function openCoordinationDb({
     recordProgressCheck,
     setCallDeliveryStatus,
     requeueInterruptedWork,
+    requeueStrandedRunningWork,
     unstarveWaitingWork,
     sweepStarvedWaitingWorks,
     reconcileRuntimeInvariants,
@@ -4503,43 +4999,85 @@ export function openCoordinationDb({
 export function install(rt) {
   const dbPath = join(rt.home, 'coordination.sqlite')
   let handle = null
+  let handleLease
   let lastError = null
   let lastErrorIsReadOnly = null
+  // The same failure reaches this host on every claim, hand-off and relay; one line per reason is
+  // enough, and a different reason must still be heard.
+  let lastWarnedReason = null
   let disposed = false
   let overridden = false
   let overrideValue
 
-  const openHandle = ({ propagateFatal = false, forceRetry = false } = {}) => {
-    if (disposed) return null
-    const isReadOnly = rt.readOnly?.() !== undefined
-    if (handle !== null && !handle.isClosed() && handle.readonly === isReadOnly) {
-      return handle
+  const leaseAware = typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
+  const writeAccess = () => {
+    const storeReadOnly = rt.readOnly?.() !== undefined
+    const lease = leaseAware && !storeReadOnly ? rt.teamWriteLease() : undefined
+    return {
+      readonly: storeReadOnly || (leaseAware && lease === undefined),
+      lease,
     }
+  }
+  const sameLease = (left, right) => left === right || (
+    left !== undefined && right !== undefined
+    && left?.epoch === right?.epoch
+    && left?.serial === right?.serial
+    && left?.access === right?.access
+  )
+  const closeHandle = () => {
     if (handle !== null) {
       handle.close()
       handle = null
     }
-    if (isReadOnly && !existsSync(dbPath)) {
+    handleLease = undefined
+  }
+
+  const openHandle = ({ propagateFatal = false, forceRetry = false } = {}) => {
+    if (disposed) return null
+    const access = writeAccess()
+    if (handle !== null && !handle.isClosed() && handle.readonly === access.readonly && sameLease(handleLease, access.lease)) {
+      return handle
+    }
+    closeHandle()
+    if (access.readonly && !existsSync(dbPath)) {
+      // The file went away: whatever was reported before is no longer this database's story.
+      lastError = null
+      lastErrorIsReadOnly = null
+      lastWarnedReason = null
       return null
     }
-    if (!forceRetry && lastError !== null && lastErrorIsReadOnly === isReadOnly && isFatalCorruptError(lastError)) {
+    if (!forceRetry && lastError !== null && lastErrorIsReadOnly === access.readonly && isFatalCorruptError(lastError)) {
       if (propagateFatal) throw lastError
       return null
     }
     try {
+      const lease = access.lease
+      const assertLease = rt.assertTeamWriteLease
       handle = openCoordinationDb({
         path: dbPath,
-        readonly: isReadOnly,
+        readonly: access.readonly,
         onWarn: rt.warn,
         onWorkSettled: payload => rt.emitWorkSettled?.(payload),
+        writeFence: !access.readonly && lease !== undefined && typeof assertLease === 'function'
+          ? () => assertLease(lease)
+          : undefined,
       })
+      handleLease = access.readonly ? undefined : lease
       lastError = null
       lastErrorIsReadOnly = null
+      // The database opened: a later failure with the same words is a new event, not a repeat.
+      lastWarnedReason = null
     } catch (error) {
       lastError = error
-      lastErrorIsReadOnly = isReadOnly
-      rt.warn?.('ds-bot: coordination database unavailable: %s', error?.message ?? error)
+      lastErrorIsReadOnly = access.readonly
+      // Two different failures can share a message, so the code is part of what makes a repeat.
+      const reason = `${error?.code ?? ''}: ${error?.message ?? error}`
+      if (reason !== lastWarnedReason) {
+        lastWarnedReason = reason
+        rt.warn?.('ds-bot: coordination database unavailable: %s', error?.message ?? error)
+      }
       handle = null
+      handleLease = undefined
       if (propagateFatal && isFatalCorruptError(error)) {
         throw error
       }
@@ -4557,7 +5095,13 @@ export function install(rt) {
   const existingCoordDb = () => {
     if (overridden) return overrideValue && !overrideValue.isClosed?.() ? overrideValue : null
     if (disposed) return null
-    if (handle === null && !existsSync(dbPath)) return null
+    if (handle === null && !existsSync(dbPath)) {
+      // No file, no failure to remember — a database put here later must be able to report itself.
+      lastError = null
+      lastErrorIsReadOnly = null
+      lastWarnedReason = null
+      return null
+    }
     return openHandle({ propagateFatal: false })
   }
 
@@ -4565,15 +5109,16 @@ export function install(rt) {
     overridden = false
     overrideValue = undefined
     if (disposed) return null
-    const isReadOnly = rt.readOnly?.() !== undefined
+    const access = writeAccess()
     // Keep SQLite lazy when no coordination.sqlite exists yet so hosts/tests that never
     // use coordination do not create an OS-locked DB handle during startup/load.
     if (handle === null && !existsSync(dbPath)) {
       lastError = null
       lastErrorIsReadOnly = null
+      lastWarnedReason = null
       return null
     }
-    if (handle !== null && !handle.isClosed() && handle.readonly === isReadOnly) {
+    if (handle !== null && !handle.isClosed() && handle.readonly === access.readonly && sameLease(handleLease, access.lease)) {
       return handle
     }
     return openHandle({ propagateFatal: throwOnError, forceRetry: true })
@@ -4601,12 +5146,10 @@ export function install(rt) {
   rt.ctx?.effect?.(() => () => {
     disposed = true
     offAdopted?.()
-    if (handle !== null) {
-      handle.close()
-      handle = null
-    }
+    closeHandle()
     lastError = null
     lastErrorIsReadOnly = null
+    lastWarnedReason = null
     overridden = false
     overrideValue = undefined
   }, 'ds-bot: coordination db')

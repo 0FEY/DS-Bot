@@ -9,13 +9,14 @@ import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, offloadedImageText, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
+import { LlmAdapter, LlmError, isContextWindowExceededError, isQuotaExceededError, resolveImageAttachmentAccess, resolveRetryPolicy, textOnlyImageText } from '@deepseek-ai/dsh-llm'
+import { assistantAnsweredMessages, formatOffloadedImageBlock } from '../images.js'
 import { isClockSource, isContextOnlyMessage, isSnapshotContextSource } from '../context-messages.js'
 import { buildCompactDigest, buildReplayPack } from '../context-pack.js'
 import { truncateUtf8Bytes, utf8Bytes } from '../handoff-budget.js'
 import { GROUP_MEMORY_SOURCE, MEMORY_RECALL_SOURCE, MEMORY_UPDATE_SOURCE, OWN_HEADING, OWN_MEMORY_SOURCE } from '../memory-copy.js'
 import { textOf } from '../text.js'
-import { normalizeFailureCode } from '../overload.js'
+import { httpStatusOfError, isOutputConfigLimitMessage, isOverloadFailure, normalizeFailureCode } from '../overload.js'
 import { engineOf, cliMode, localTeamCall, signInFor, sortEfforts } from './engines.js'
 import { PROBE_FORCE_KILL_AFTER_MS } from './discover.js'
 import { LoopbackMcp } from './mcp.js'
@@ -171,6 +172,9 @@ function digestChunks(messages) {
 
 // Marks the one retry of a turn whose saved Claude conversation was gone.
 const RESUME_RETRIED = Symbol('resume retried')
+// Marks the one reconnect of a warm ACP worker that died before confirming a turn.
+const EXIT_RETRIED = Symbol('exit retried')
+const EXIT_ORPHANED = Symbol('exit orphaned')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
 
@@ -1214,6 +1218,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     const sessionId = options.sessionId
     if (sessionId === undefined) throw new LlmError('a local agent request needs a session', 'INVALID_REQUEST')
     const live = await this.liveFor(options, undefined, { checkTools: true })
+    const hadWarmEngineSession = live.engineSession !== undefined
 
     // What the request carries past the last handed message. When the marker is
     // gone the CLI session is stale or new: it gets a replay instead of a delta.
@@ -1230,19 +1235,24 @@ export class LocalAgentAdapter extends LlmAdapter {
     // tool's own result may. User text may answer a pending bridged MCP call
     // whose DSH tool concluded the turn (a question-type card).
     const settled = []
+    const consumedPending = new Map()
+    const extraOrphaned = options[EXIT_ORPHANED]
     for (const message of delta) {
       if (message.role !== 'tool') continue
       const pending = live.pending.get(message.toolCallId)
       if (pending !== undefined) {
         live.pending.delete(message.toolCallId)
+        consumedPending.set(message.toolCallId, { name: pending.name })
         const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
         pending.resolve({ text, isError: message.isError === true })
         settled.push({ name: pending.name, text, isError: message.isError === true })
         continue
       }
-      const orphaned = live.orphanedPending?.get(message.toolCallId)
+      const orphaned = live.orphanedPending?.get(message.toolCallId) ?? extraOrphaned?.get(message.toolCallId)
       if (orphaned === undefined) continue
-      live.orphanedPending.delete(message.toolCallId)
+      live.orphanedPending?.delete(message.toolCallId)
+      extraOrphaned?.delete(message.toolCallId)
+      consumedPending.set(message.toolCallId, { name: orphaned.name })
       const text = textOf(message.content) || (message.isError ? 'the call failed' : '')
       settled.push({ name: orphaned.name, text, isError: message.isError === true })
     }
@@ -1455,7 +1465,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const canSteer = live.engine.canSteer?.(live.engineSession) !== false
     const willDispatchNow = needsReplay || remaining.length > 0 || (settled.length > 0 && !canSteer)
     const supportsImages = live.spec.kind !== 'acp' || live.engine.supportsImages?.(live.engineSession) !== false
-    const resolveImage = block => this.resolveImageBlock(block, { supportsImages, signal: options.signal })
+    // Whether a reply already follows each message anywhere in this request's
+    // full history decides the offloaded-image wording (#2976); replay and delta
+    // rendering hand the message through so the placeholder matches its position.
+    const repliedMessages = assistantAnsweredMessages(messages)
+    const resolveImage = (block, message) => this.resolveImageBlock(block, { supportsImages, signal: options.signal, deliveredEarlier: repliedMessages.get(message) === true })
     let flushedContext
     let contextText = ''
     if (needsReplay) {
@@ -1523,13 +1537,16 @@ export class LocalAgentAdapter extends LlmAdapter {
       if (sentInstructions) nextPromptHash = promptHash
       promptBlocks = []
       if (flushedContext !== undefined && flushedContext.length > 0) live.flushedContext = flushedContext
-      await this.startTurn(live, blocks, options.signal, options.reasoningEffort)
+      await this.startTurn(live, blocks, options.signal, options.reasoningEffort, { preserveReadOnlyRetry: live.readOnlyContinued === true })
     } else if (settledText !== '') {
       // The turn still looks alive; keep any staged context in `live.pendingContext`
       // until either the fallback continuation actually starts in drain() or a later
       // prompt/steer carries it, so normal tool-continuation replies never drop it.
       live.continuation = settledText
-      if (remaining.length === 0) promptBlocks = []
+      if (remaining.length === 0) {
+        promptBlocks = []
+        if (live.spec.kind === 'acp' && live.events.length === 0) live.turnConfirmed = false
+      }
     }
     if (promptBlocks.length > 0) {
       await this.sendInput(live, promptBlocks, options.signal, options.reasoningEffort, settledText, flushedContext)
@@ -1555,16 +1572,40 @@ export class LocalAgentAdapter extends LlmAdapter {
 
     if (settled.length > 0 || remaining.length > 0 || needsReplay) live.orphanedPending = undefined
 
+    let yieldedFromDrain = false
     try {
       if (settled.length > 0 && live.state === 'suspended' && live.pending.size === 0) {
         live.state = 'running'
         live.scheduleIdle()
       }
-      yield* this.drain(live, options)
+      for await (const chunk of this.drain(live, options)) {
+        yieldedFromDrain = true
+        yield chunk
+      }
     } catch (error) {
       // The caller sees the failure now: a start that died before accepting its
       // prompt must not count as delivered, in case the host retries or restarts next.
       this.rollbackUnread(live, sessionId)
+      if (
+        live.spec.kind === 'acp'
+        && hadWarmEngineSession
+        && !yieldedFromDrain
+        && live.pending.size === 0
+        && live.handedRolledBack === true
+        && live.closeFailure === undefined
+        && options[EXIT_RETRIED] !== true
+        && !options.signal?.aborted
+        && toLlmError(error, live).code === 'LOCAL_AGENT_EXIT'
+      ) {
+        this.deps.rt?.warn?.('local-agents: %s exited before confirming turn on %s (%s); reconnecting once', live.spec.name, sessionId, error?.message ?? error)
+        await this.closeLive(live, { idle: true })
+        yield* this.stream({
+          ...options,
+          [EXIT_RETRIED]: true,
+          ...(consumedPending.size > 0 ? { [EXIT_ORPHANED]: consumedPending } : {}),
+        })
+        return
+      }
       if (live.closeFailure === undefined && live.promptFileRetry === true) {
         live.promptFileRetry = false
         yield* this.stream(options)
@@ -1675,7 +1716,7 @@ export class LocalAgentAdapter extends LlmAdapter {
   }
 
   // Codex resolves on acceptance; ACP resolves only when the entire turn ends.
-  startTurn(live, input, signal, effort) {
+  startTurn(live, input, signal, effort, { preserveReadOnlyRetry = false } = {}) {
     if (live.dead) return Promise.resolve()
     if (live.stopped) {
       this.discardTurnOutput(live)
@@ -1684,6 +1725,11 @@ export class LocalAgentAdapter extends LlmAdapter {
     const blocks = typeof input === 'string' ? [{ type: 'text', text: input }] : input
     live.state = 'running'
     live.turnConfirmed = false
+    if (!preserveReadOnlyRetry) {
+      live.autoRefused = []
+      live.textAfterAutoRefusal = false
+      live.readOnlyContinued = false
+    }
     live.scheduleIdle()
     // The turn an engine names is the one this stream reads: a finished turn's late
     // events carry another id and are dropped instead of answering this one (#1513).
@@ -1710,7 +1756,7 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
   }
 
-  async resolveImageBlock(block, { supportsImages, signal }) {
+  async resolveImageBlock(block, { supportsImages, signal, deliveredEarlier = false }) {
     const ref = block?.attachment
     if (ref === undefined) return { type: 'text', text: '[image unavailable]' }
     const attachments = this.deps.attachments ?? this.deps.rt?.ctx?.get?.('attachments')
@@ -1722,7 +1768,11 @@ export class LocalAgentAdapter extends LlmAdapter {
         access = resolveImageAttachmentAccess(attachments, mapHostPath, ref)
       } catch {}
     }
-    if (block.offloaded === true) return { type: 'text', text: offloadedImageText(ref, access) }
+    // Same wording Bot sessions get (#2976), with the inspection hint a local
+    // agent can act on: its own file/image tools, not the team's read_image.
+    if (block.offloaded === true) {
+      return formatOffloadedImageBlock(block, { deliveredEarlier, readonlyPath: access?.readonlyPath, inspectTool: 'your file or image reading tools' })
+    }
     if (!supportsImages) {
       const base = textOnlyImageText(ref)
       return { type: 'text', text: access?.readonlyPath ? `${base} (file: ${access.readonlyPath})` : base }
@@ -1841,6 +1891,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         .catch(error => ({ type: 'abort', error }))
         .finally(() => next.drop())
       if (event.type === 'abort') {
+        live.autoRefused = []
+        live.textAfterAutoRefusal = false
+        live.readOnlyContinued = false
         this.stopTurn(live, 'the turn was stopped')
         yield { type: 'finish', reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'the turn was stopped' } } }
         return
@@ -1850,6 +1903,7 @@ export class LocalAgentAdapter extends LlmAdapter {
       switch (event.type) {
         case 'text': {
           report(event)
+          if (event.text.trim() !== '' && live.autoRefused?.length > 0) live.textAfterAutoRefusal = true
           if (textIndex === -1) {
             if (thinkIndex !== -1) { yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }; thinkIndex = -1; thinkBuf = '' }
             yield { type: 'block-start', index: index++, blockType: 'text' }
@@ -1938,7 +1992,31 @@ export class LocalAgentAdapter extends LlmAdapter {
           // matching mode of its own: full access allows, read-only refuses a change.
           const preset = this.deps.presetFor(live.sessionId)
           const answer = this.deps.reviewFor?.(live.sessionId) && preset !== 'read-only' ? undefined : presetAnswer(preset, event)
-          if (answer !== undefined) { event.reply(answer); break }
+          if (answer !== undefined) {
+            if (preset === 'read-only' && event.changes === true) {
+              const action = String(event.action || event.detail || 'action').trim()
+              const note = `▸ Blocked in read-only mode: ${action}`
+              report({ type: 'activity', text: note, failed: true })
+              const line = `${thinkBuf === '' || thinkBuf.endsWith('\n') ? '' : '\n'}${note}\n`
+              if (thinkIndex === -1) {
+                if (textIndex !== -1) {
+                  report({ type: 'text-block', index: textIndex, text: textBuf, cwd: live.cwd })
+                  yield { type: 'block-end', index: textIndex, block: { type: 'text', text: textBuf } }
+                  textIndex = -1
+                  textBuf = ''
+                }
+                yield { type: 'block-start', index: index++, blockType: 'reasoning' }
+                thinkIndex = index - 1
+              }
+              thinkBuf += line
+              yield { type: 'reasoning-delta', index: thinkIndex, text: line }
+              live.autoRefused ??= []
+              if (!live.autoRefused.includes(action)) live.autoRefused.push(action)
+              live.textAfterAutoRefusal = false
+            }
+            event.reply(answer)
+            break
+          }
           // Without a single-use grant, Allow once would be reported to the user but
           // cancelled at the CLI. Fail closed instead of converting it to a saved grant.
           if (!event.options?.some(option => option.kind === 'allow_once')) {
@@ -1977,10 +2055,50 @@ export class LocalAgentAdapter extends LlmAdapter {
             const body = stagedText !== '' ? `${stagedText}\n\n${continuation}` : continuation
             if (staged.length > 0) live.flushedContext = staged
             this.discardTurnOutput(live)
-            await this.startTurn(live, body, options.signal, options.reasoningEffort)
+            await this.startTurn(live, body, options.signal, options.reasoningEffort, { preserveReadOnlyRetry: live.readOnlyContinued === true })
             break
           }
           live.continuation = undefined
+          const refused = live.autoRefused ?? []
+          const silentAfterRefusal = refused.length > 0 && !live.textAfterAutoRefusal
+          if (silentAfterRefusal && !live.readOnlyContinued && live.queue.length === 0 && !live.dead && !options.signal?.aborted) {
+            yield* closeBlocks()
+            if (event.usage !== undefined) yield addUsage(event.usage)
+            this.flushContext(live)
+            const staged = live.pendingContext.splice(0)
+            const stagedText = staged.map(entry => entry.text).join('\n')
+            const actions = refused.slice(0, 3).join('; ')
+            const more = refused.length > 3 ? ` (+${refused.length - 3} more)` : ''
+            const continuation = `Read-only mode blocked these actions: ${actions}${more}. Do not run commands or modify files. Continue the user's request using information already read or read-only tools within the working directory, and give a direct answer explaining any limitations.`
+            const body = stagedText !== '' ? `${stagedText}\n\n${continuation}` : continuation
+            if (staged.length > 0) live.flushedContext = staged
+            this.discardTurnOutput(live)
+            live.readOnlyContinued = true
+            live.textAfterAutoRefusal = false
+            await this.startTurn(live, body, options.signal, options.reasoningEffort, { preserveReadOnlyRetry: true })
+            break
+          }
+          live.autoRefused = []
+          live.textAfterAutoRefusal = false
+          live.readOnlyContinued = false
+          if (silentAfterRefusal && live.queue.length === 0) {
+            const shown = refused.slice(0, 3).join('; ')
+            const more = refused.length > 3 ? ` (+${refused.length - 3} more)` : ''
+            const fallback = `Blocked in read-only mode (${shown}${more}); the local agent ended the turn without replying.`
+            if (thinkIndex !== -1) {
+              yield { type: 'block-end', index: thinkIndex, block: { type: 'reasoning', text: thinkBuf } }
+              thinkIndex = -1
+              thinkBuf = ''
+            }
+            if (textIndex === -1) {
+              yield { type: 'block-start', index: index++, blockType: 'text' }
+              textIndex = index - 1
+            }
+            textBuf += fallback
+            yield { type: 'text-delta', index: textIndex, text: fallback }
+            report({ type: 'text', text: fallback })
+            report({ type: 'text-block', index: textIndex, text: textBuf, cwd: live.cwd })
+          }
           yield* closeBlocks()
           if (event.usage !== undefined) yield addUsage(event.usage)
           live.state = 'idle'
@@ -2002,6 +2120,9 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         case 'error': {
           live.state = 'idle'
+          live.autoRefused = []
+          live.textAfterAutoRefusal = false
+          live.readOnlyContinued = false
           throw toLlmError(event.error, live)
         }
         default: break
@@ -2447,7 +2568,7 @@ async function blocksOfMessage(message, { maxBytes, maxText, resolveImage, inclu
       if (piece !== '') textParts.push(piece)
     } else if (block?.type === 'image') {
       flushText()
-      out.push(await resolveImage(block))
+      out.push(await resolveImage(block, message))
     }
   }
   flushText()
@@ -2544,22 +2665,29 @@ function toLlmError(error, live) {
   const text = [...new Set([errorText(error), ...upstream.flatMap(value => [value.message, value.detail]).filter(nonEmptyString)])].join('\n')
   const upstreamCode = upstream.map(value => value?.code).find(nonEmptyString)
   const status = [...upstream, error].map(value => value?.status).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
+    ?? httpStatusOfError(error, text)
   // Classify auth and explicit rate-limit/quota (including TPM "too many tokens per minute")
   // BEFORE context-window overflow so rate limits never trigger an unnecessary part switch.
   const rateLimitOrQuota = status === 429
-    || /\brate[\s_-]?limit\b|too many requests|tokens per minute|\btpm\b|\brpm\b|requests per minute|\bquota\b|usage limit|insufficient[\s_-]?balance|credit balance|\bbilling\b/i.test(text)
+    || /\brate[\s_-]?limit\b|too many requests|tokens per minute|\btpm\b|\brpm\b|requests per minute|\bquota\b|usage limit|resource[\s_-]?exhausted|exhausted your capacity|insufficient[\s_-]?balance|credit balance|\bbilling\b/i.test(text)
     || isQuotaExceededError(text)
   // Reuse DSH's canonical overflow matcher without the ambiguous "too many tokens" clause.
-  const overflow = isContextWindowExceededError(text)
-    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text)
+  const overflow = !isOutputConfigLimitMessage(text) && (isContextWindowExceededError(text)
+    || /prompt is too long|context.?(?:window|length).?(?:exceeded|is full)|context_length_exceeded|exceeds the (?:model's )?(?:maximum )?context/i.test(text))
+  const overload = isOverloadFailure({
+    message: text,
+    ...(status === undefined ? {} : { status }),
+    error: error?.data?.error ?? error?.error,
+  })
   const code = error?.code === 'NO_ADAPTER' ? 'LOCAL_AGENT_MISSING'
     : upstreamCode !== undefined ? repairCode(upstreamCode) ?? upstreamCode
       : repairCode(error?.code) ?? (
-        /not signed in|not logged in|login required|unauthorized|authentication|auth failed/i.test(text) ? 'LOCAL_AGENT_SIGNIN'
+        /not signed in|not logged in|login required|unauthorized|unauthenticated|re-?authenticate|token (?:has )?expired|authentication|auth failed/i.test(text) ? 'LOCAL_AGENT_SIGNIN'
           : rateLimitOrQuota ? 'LOCAL_AGENT_QUOTA'
             : overflow ? 'CONTEXT_WINDOW_EXCEEDED'
-              : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
-                : nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR')
+              : overload ? 'LOCAL_AGENT_BUSY'
+                : /exited|spawn|ENOENT/i.test(text) ? 'LOCAL_AGENT_EXIT'
+                  : nonEmptyString(error?.code) ? error.code : 'LOCAL_AGENT_ERROR')
   // A capacity overload the CLI reported as a generic failure is transient, like
   // the adapter's own mid-turn LOCAL_AGENT_BUSY: normalize it at the source so the
   // written turn/end never reads as a blocking LOCAL_AGENT_ERROR (#2555).
@@ -2584,7 +2712,12 @@ function repairCode(code) {
     case 'quota_exceeded':
     case 'insufficient_quota':
     case 'usage_limit_exceeded':
+    case 'resource_exhausted':
       return 'LOCAL_AGENT_QUOTA'
+    case 'overloaded':
+    case 'overloaded_error':
+    case 'service_unavailable':
+      return 'LOCAL_AGENT_BUSY'
     case 'context_length_exceeded':
     case 'context_window_exceeded':
       return 'CONTEXT_WINDOW_EXCEEDED'

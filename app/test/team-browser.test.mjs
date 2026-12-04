@@ -14,6 +14,7 @@ const stubs = {
 const entryCode = `
   export { createTeam } from './ui/src/team.js'
   export { matchGlobalShortcut } from './ui/src/shortcuts.js'
+  export { closeActiveSurface, reloadActiveSurface } from './ui/src/surface-shortcuts.js'
   export { paintMode } from './ui/src/mode.js'
 `
 
@@ -353,9 +354,32 @@ test('createTeam wires Bot Browser actions, unified right sidebar coexistence, s
       { key: ['bot:b1', 'bot:b2'], pending: 'pend-2', options: { sites: ['github.com'] } },
     )
 
-    // Closing one of two browser tabs stays in 'browser' view on the remaining tab.
-    await team.actions.browserCloseTab('b1', tab1)
-    assert.equal(readHook(team.hooks.useUi).view, 'browser')
+    // Real team.snapshots.browserTabs() seam: Cmd/Ctrl+R reloads the active tab and
+    // Cmd/Ctrl+W closes only the active tab (tab1), keeping the right panel in 'browser' on tab2.
+    assert.equal(team.snapshots.browserTabs().b1.active, tab1)
+    const reloadsBefore = bridge.log.filter(([op, botId, tId, cmd]) => op === 'command' && botId === 'b1' && tId === tab1 && cmd === 'reload').length
+    assert.equal(exports.reloadActiveSurface({
+      fromBrowserView: true,
+      uiSnap: team.snapshots.ui(),
+      rosterSnap: team.snapshots.roster(),
+      surfaceMode: team.snapshots.surface().mode,
+      browserTabsSnap: team.snapshots.browserTabs(),
+      actions: team.actions,
+    }), true)
+    assert.equal(
+      bridge.log.filter(([op, botId, tId, cmd]) => op === 'command' && botId === 'b1' && tId === tab1 && cmd === 'reload').length,
+      reloadsBefore + 1,
+      'reloadActiveSurface reloads the active Bot browser tab via team.snapshots.browserTabs()',
+    )
+    assert.equal(exports.closeActiveSurface({
+      uiSnap: team.snapshots.ui(),
+      rosterSnap: team.snapshots.roster(),
+      surfaceMode: team.snapshots.surface().mode,
+      browserTabsSnap: team.snapshots.browserTabs(),
+      actions: team.actions,
+    }), true)
+    await tick()
+    assert.equal(readHook(team.hooks.useUi).view, 'browser', 'closing one of two browser tabs via closeActiveSurface stays in browser view')
     assert.equal(readHook(team.hooks.useBrowserTabs).b1.active, tab2)
 
     // Closing the last browser tab while workspace tabs are open falls back to 'workspace'!
@@ -851,15 +875,17 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
   assert.equal(readHook(reloaded.hooks.useLayout).pref, 'rail')
   assert.equal(readHook(reloaded.hooks.useLayout).width, 340)
 
-  // Opening Files sets panelYield; hiding and restoring the sidebar preserves panelYield so the
-  // workspace stays visible when restored in a tight window, while closing the panel clears it.
+  // Opening Files sets panelYield; toggling the left sidebar clears panelYield (clearPanelYieldOnToggle)
+  // so the user's explicit sidebar toggle is never stuck yielded, and closing the panel also clears it.
   team.actions.openFiles()
   assert.equal(readHook(team.hooks.useUi).panelYield, true)
   team.actions.toggleLeftHidden()
   assert.equal(readHook(team.hooks.useLayout).pref, 'hidden')
-  assert.equal(readHook(team.hooks.useUi).panelYield, true)
+  assert.equal(readHook(team.hooks.useUi).panelYield, false)
   team.actions.toggleLeftHidden()
   assert.equal(readHook(team.hooks.useLayout).pref, 'rail')
+  assert.equal(readHook(team.hooks.useUi).panelYield, false)
+  team.actions.openFiles()
   assert.equal(readHook(team.hooks.useUi).panelYield, true)
   team.actions.closePanel()
   assert.equal(readHook(team.hooks.useUi).panelYield, false)
@@ -887,9 +913,10 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
   const appStubs = {
     'characters.js': 'export const maskOf = () => ""',
     'error-boundary.js': 'export const ChatErrorBoundary = ({ children }) => children; export const CardErrorBoundary = ({ children }) => children',
-    'enter-key.js': 'export const sendsOnEnter = () => true',
+    'enter-key.js': 'export const sendsOnEnter = () => true; export const isImeComposing = () => false',
     'feedback.js': 'export const ErrorToast = () => null',
-    'header.js': 'export const HeaderPill = () => null',
+    'header.js': 'export const HeaderPill = () => null; export const ConnectionIslandPod = () => null',
+    'island.js': 'export const DynamicIsland = () => null',
     'i18n.js': 'export const t = s => s; export const language = () => "en"',
     'icons.js': 'export const SidebarIcon = () => ({ type: "svg", props: { children: [] } })',
     'inks.js': 'export const inkText = () => ""; export const paintCss = () => ""',
@@ -899,13 +926,14 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'motion.js': 'export const useLinger = (v) => [v, false]',
     'overlays.js': 'export const Overlays = () => null; export const coversConversation = () => false',
     'reload-recovery.js': 'export const ReloadConfirmHost = () => null',
-    'overlay-hooks.js': 'export const ESCAPE_PRIORITY = { DRAWER: 10 }; export const useEscape = (fn, active) => { globalThis.__testEscape = active ? fn : null }; export const useInert = () => {}',
+    'overlay-hooks.js': 'export const ESCAPE_PRIORITY = { DRAWER: 10 }; export const useEscape = (fn, active) => { globalThis.__testEscape = active ? fn : null }; export const useCloseLayer = () => {}; export const closeTopCloseLayer = () => false; export const useInert = () => {}',
     'sidebar.js': 'export const BotReturn = () => null; export const YouAvatar = () => null; export const TeamSidebar = (props) => ({ type: "team-sidebar", props })',
     'styles.js': 'export const installStyles = () => {}',
     'style-install.js': 'export const installStyles = () => {}',
     'text.js': 'export const MENTION_ORIGIN = "https://bot.mention.invalid/"; export const currentPart = x => x?.sessionId ?? x?.id ?? ""',
     'themes.js': 'export const allThemes = () => ({ deepseek: {} }); export const effectsOf = () => "full"; export const flatWidthOf = () => 100; export const layoutOf = () => "bubbles"; export const themeCss = () => ""; export const themesOf = () => ({}); export const widthOf = () => 100',
-    'appearance.js': 'export const appearanceCss = () => ""; export const onSafeAppearance = () => () => {}; export const pictureUrl = () => ""; export const safeAppearance = () => false; export const watchSafeAppearance = () => () => {}',
+    'appearance.js': 'export const appearanceCss = () => ""; export const backgroundShown = () => false; export const effectiveBackground = () => undefined; export const onSafeAppearance = () => () => {}; export const pictureUrl = () => ""; export const safeAppearance = () => false; export const setPinnedPicture = () => {}; export const watchSafeAppearance = () => () => {}',
+    'computer.js': 'export const ComputerIndicator = () => null',
     'api.js': 'export const call = async () => ({})',
     'shared-appearance.js': 'export const readAppearance = () => ({})',
     'mode.js': 'export const paintMode = () => {}',
@@ -917,7 +945,7 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'right-panel.js': 'export const WorkspacePaneBody = () => null; export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
     'right-panel-tabs.js': 'export const buildWorkspaceTabs = () => []; export const buildWorkspacePluginMenuItems = () => []',
     'retryable-lazy.js': 'export const createChunkLoader = fn => fn; export const createRetryableLazy = () => () => null',
-    'shortcuts.js': 'export const ShortcutsDialog = () => null; export const matchGlobalShortcut = (...args) => globalThis.__testMatchShortcut?.(...args) ?? null; export const resolveActiveModal = () => null; export const setLiveShortcutContext = () => {}',
+    'shortcuts.js': 'export const ShortcutsDialog = () => null; export const isMacPlatform = () => false; export const matchGlobalShortcut = (...args) => globalThis.__testMatchShortcut?.(...args) ?? null; export const resolveActiveModal = () => null; export const setLiveShortcutContext = () => {}',
     'shortcuts-model.js': 'export const SHORTCUT_BY_ID = {}; export const isCommandAvailable = () => false; export const isShortcutRecording = () => false; export const shortcutsStore = { getSnapshot: () => ({}), subscribe: () => () => {} }; export const visibleClassicSessions = () => []; export const visibleSidebarTargets = () => globalThis.__testSidebarTargets ?? []',
     'sidebar-slots.js': 'export const useSidebarPanel = (_registry, id) => globalThis.__testSidebarPanels?.get(id); export const SidebarFooterActions = () => null; export const SidebarMainPanel = () => null; export const SidebarSlotRows = () => null',
     'slots.js': 'export const RIGHT_PANE_TAB_SLOT = "rp"; export const ShellOverlayHost = () => null; export const slots = {}; export const useSlotEntries = () => []',

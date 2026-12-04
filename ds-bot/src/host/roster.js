@@ -408,6 +408,16 @@ export function install(rt) {
     }
     return effective.id
   }
+  // The preset the user chose for new Bots (`prefs.defaultBotPreset`), for a create that
+  // names none. It is saved, not picked now, so one that has since gone or broken is
+  // skipped with a warning and the Bot starts on DS Bot's own default instead.
+  async function newBotPreset(id = state.prefs?.defaultBotPreset) {
+    if (typeof id !== 'string' || id === '') return undefined
+    const effective = await presetUsability(id, await agentPresetRows())
+    if (effective.usable) return effective.id
+    rt.warn('ds-bot: the default agent preset for new Bots "%s" cannot be used (%s); the new Bot starts on DS Bot\'s default. Pick another one in DS Bot settings.', id, effective.reason)
+    return undefined
+  }
   // What a new Session of a Bot runs. Under the PTC preset (DSH Desktop's default) a
   // model may call only run_code, which turns down the group_relay call that a group
   // chat's Session is given; so the standard default is named explicitly when DSH
@@ -529,6 +539,12 @@ export function install(rt) {
   // from state.bots; while it is on its way out, no group or Bot change treats it as
   // alive, and a second deleteBot does not start.
   const deleting = new Set()
+  // Rooms on their way out of state.rooms. While a room is here, store.js's
+  // restoreCurrent() must not un-archive its Sessions: deleteRoom archives them BEFORE
+  // the room record leaves the state, and a concurrent save() — which re-indexes the
+  // still-present room — would otherwise resurrect them mid-deletion. The post-delete
+  // re-archive pass below finishes the job once restoreCurrent() can no longer fire.
+  const deletingRooms = new Set()
   const botDeleteHooks = []
   const liveBot = id => (deleting.has(id) ? undefined : rt.botOf(id))
   const isHeld = (kind, name) => held[kind].has(normalize(name))
@@ -603,8 +619,10 @@ export function install(rt) {
 
   async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, agentPreset, extraDirs, copyOf, pickModel = false, section, sectionId, fallbackModels }) {
     // A chosen preset is checked before the Session is made, so an unknown or broken
-    // one leaves no half-made Bot behind.
-    const presetId = cleanPreset(agentPreset) ?? undefined
+    // one leaves no half-made Bot behind. A create that names none (not even the
+    // default, null) takes the user's preset for new Bots.
+    const inherited = agentPreset === undefined
+    let presetId = inherited ? await newBotPreset() : cleanPreset(agentPreset) ?? undefined
     async function cleanFolders() {
       const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
       const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
@@ -640,7 +658,9 @@ export function install(rt) {
       const effortId = modelRef === undefined ? undefined
         : effort === null || effort === '' ? undefined
         : (await rt.resolveEffort(modelRef, effort, modelScope)) ?? await rt.defaultEffort(modelRef, modelScope)
-      const sessionPresetId = presetId !== undefined && rt.isLocalAgentRef?.(modelRef) !== true
+      // The preset for new Bots can break while the create runs: it is skipped then too.
+      if (inherited && presetId !== undefined && rt.isLocalAgentRef?.(modelRef) !== true) presetId = await newBotPreset(presetId)
+      const sessionPresetId = presetId !== undefined && !inherited && rt.isLocalAgentRef?.(modelRef) !== true
         ? await checkedPreset(presetId)
         : presetId
       id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: sessionPresetId })
@@ -840,8 +860,9 @@ export function install(rt) {
       // explicit Default pick); else the create would inherit the profile level.
       effort: served ? (bot.effort ?? null) : undefined,
       // A preset that is gone or broken since fails the copy with a visible error,
-      // rather than starting the copy on some other composition.
-      agentPreset: bot.agentPreset,
+      // rather than starting the copy on some other composition. A copy of a Bot on
+      // the default stays on it, not on the preset for new Bots.
+      agentPreset: bot.agentPreset ?? null,
       workDir,
       extraDirs,
       sectionId: bot.sectionId,
@@ -1087,8 +1108,13 @@ export function install(rt) {
     return bot
   }
 
+  const liveRoom = (id) => {
+    const room = rt.roomOf(id)
+    return room !== undefined && !deletingRooms.has(room.id) ? room : undefined
+  }
+
   async function setFlags(id, { pinned, hidden, sectionId }) {
-    const entry = rt.botOf(id) ?? rt.roomOf(id) ?? rt.own(state.agents, id)
+    const entry = rt.botOf(id) ?? liveRoom(id) ?? rt.own(state.agents, id)
     if (entry === undefined) throw new Error('Unknown conversation')
     if (typeof pinned === 'boolean') entry.pinned = pinned
     if (typeof hidden === 'boolean') entry.hidden = hidden
@@ -1129,10 +1155,10 @@ export function install(rt) {
       }
       list.push(sec)
     }
-    const entryOf = entryId => (entryId === state.mainBotIds[0] ? undefined : rt.botOf(entryId) ?? rt.roomOf(entryId) ?? rt.own(state.agents, entryId))
+    const entryOf = entryId => (entryId === state.mainBotIds[0] ? undefined : rt.botOf(entryId) ?? liveRoom(entryId) ?? rt.own(state.agents, entryId))
     if (Array.isArray(items)) {
       const keep = new Set(items)
-      for (const entry of [...Object.values(state.bots), ...Object.values(state.rooms), ...Object.values(state.agents)]) {
+      for (const entry of [...Object.values(state.bots), ...Object.values(state.rooms).filter(room => !deletingRooms.has(room.id)), ...Object.values(state.agents)]) {
         if (entry.sectionId === sec.id && !keep.has(entry.id)) delete entry.sectionId
       }
       for (const itemId of keep) {
@@ -1337,7 +1363,7 @@ export function install(rt) {
 
   // `actorId` is the Bot asking, or undefined for the user. Returns what changed, in words.
   async function updateRoom(id, patch, actorId) {
-    const asked = rt.roomOf(id)
+    const asked = liveRoom(id)
     if (asked === undefined) throw new Error('Unknown group chat')
     planRoomChange(asked, patch, actorId)
     const avatar = cleanRoomAvatar(patch.avatar)
@@ -1346,7 +1372,7 @@ export function install(rt) {
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
     const paths = [...(workDir === undefined ? [] : [workDir]), ...(extraDirs ?? [])]
     const checkFolders = paths.length > 0 ? await rt.prepareRoomFolderCheck(paths) : undefined
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const { members, admin, name, notice, permission } = planRoomChange(room, patch, actorId)
     // The privacy check and the room write must run in the same turn.
@@ -1465,8 +1491,60 @@ export function install(rt) {
   async function deleteRoom(id) {
     const room = rt.roomOf(id)
     if (room === undefined) throw new Error('Unknown group chat')
-    // Before the group's Sessions leave the state, which the archive reads.
-    const archived = rt.archiveGroupMemory(room)
+    if (deletingRooms.has(room.id)) throw new Error('Unknown group chat')
+    deletingRooms.add(room.id)
+    try {
+      rt.syncScopedTools?.()
+      return await deleteRoomInner(room)
+    } finally {
+      deletingRooms.delete(room.id)
+      if (rt.roomOf(room.id) !== undefined) rt.syncScopedTools?.()
+    }
+  }
+
+  // Tracks Session ids discovered for a room across failed/retried `deleteRoom` attempts
+  // (e.g. a historical member segment removed from `room.segments` by a concurrent
+  // `deleteBot` while the first `deleteRoom` failed on an archive EIO). Cleared only
+  // once `deleteRoom` durably commits and finishes archiving every Session.
+  const pendingDeleteRoomSessions = new Map()
+  const rememberDeleteRoomSessions = (roomId, sids) => {
+    let remembered = pendingDeleteRoomSessions.get(roomId)
+    if (remembered === undefined) {
+      remembered = new Set()
+      pendingDeleteRoomSessions.set(roomId, remembered)
+    }
+    for (const sid of sids) {
+      if (typeof sid === 'string' && sid !== '') remembered.add(sid)
+    }
+    return remembered
+  }
+
+  async function deleteRoomInner(room) {
+    // Fence the deletion with the current team write lease up front: a read-only host
+    // or one that lost the state lock must fail before archiving any Session or
+    // touching durable state.
+    let writeLease
+    if (rt.hasLoaded?.() === true && typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function') {
+      writeLease = rt.teamWriteLease()
+      rt.assertTeamWriteLease(writeLease)
+    }
+    // Snapshot every Session the room currently names synchronously BEFORE the first
+    // `await`, and persist it in `pendingDeleteRoomSessions` across retries: a concurrent
+    // `deleteBot` can run `dropGroupSession(room, botId)` while `forgetRoomReports`
+    // awaits and strip `room.segments[botId]`; if the first `deleteRoom` then hits an
+    // archive EIO, the retry still knows about and archives every historical segment.
+    const collectCurrentRoomSessionIds = () => [
+      rt.sessionOfRoom(room),
+      ...(room.parts ?? []).map(segment => segment?.sessionId),
+      ...Object.values(room.sessions ?? {}),
+      ...Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId),
+      ...(Array.isArray(room.pendingArchiveSessions) ? room.pendingArchiveSessions : []),
+    ].filter(sessionId => typeof sessionId === 'string' && sessionId !== '')
+    const rememberedSids = rememberDeleteRoomSessions(room.id, collectCurrentRoomSessionIds())
+    const collectRoomSessionIds = () => {
+      for (const sid of collectCurrentRoomSessionIds()) rememberedSids.add(sid)
+      return new Set(rememberedSids)
+    }
     // Settle pending roomReports with their rich deletion notice BEFORE sweeping remaining
     // coordination works so `forgetRoomReports` still finds every open report.
     await rt.forgetRoomReports?.(room).catch(error => rt.warn('ds-bot: settling reports of deleted group %s failed: %s', room.name, error))
@@ -1474,41 +1552,186 @@ export function install(rt) {
     await stopCoordWorks({ roomId: room.id, reason: `Group "${room.name}" was deleted before it finished.`, by: 'roster:deleteRoom' })
     await rt.stopRoomTasks?.(room.id, 'group deleted')
       .catch(error => rt.warn('ds-bot: stopping tasks of deleted group %s failed: %s', room.name, error))
+    // Archive every Session of the group BEFORE anything is deleted from the state,
+    // looping to a fixed point: a concurrent part switch or segment move publishes new
+    // Sessions onto the room record while an archive awaits, and a snapshot taken once
+    // would commit the deletion without ever archiving them. Archiving with
+    // stopActivity drops the armed scheduled tasks a part move can leave on an old
+    // Session; doing it only after the room record is gone (or worse, swallowing its
+    // failure) orphans those tasks forever: they keep firing into a group nothing can
+    // delete anymore, because a retried deleteRoom would report the group unknown. A
+    // Session already gone from DSH resolves as archived (the delete stays idempotent);
+    // every other failure rejects the deletion here, while the room record is still
+    // whole — and its memory still live — so the caller can retry safely. The loop
+    // converges: every pass either archives at least one new Session or ends it.
+    const archiveIds = new Set()
+    const sessionStateMaps = () => [
+      state.switching,
+      state.questions,
+      state.views,
+      state.closedCards,
+      state.closedCardSeqs,
+      state.exchangeTurns,
+    ].filter(Boolean)
+    let committedSids = new Set()
+    const removeRoomFromState = (sids = committedSids) => {
+      // The canonical id keys the room everywhere: `roomOf` also resolves the group's
+      // current Session id, so the raw argument can be a Session id whose `delete` and
+      // ledger drop would silently miss the room.
+      delete state.rooms[room.id]
+      for (const map of sessionStateMaps()) {
+        for (const sid of sids) delete map[sid]
+      }
+    }
+    const stageDelete = (currentSids) => {
+      committedSids = currentSids
+      const savedRoom = Object.hasOwn(state.rooms, room.id) ? state.rooms[room.id] : undefined
+      const savedEntries = []
+      for (const map of sessionStateMaps()) {
+        for (const sid of committedSids) {
+          if (Object.hasOwn(map, sid)) savedEntries.push([map, sid, map[sid]])
+        }
+      }
+      const savedRequests = []
+      const now = Date.now()
+      for (const requests of Object.values(state.secretRequests ?? {})) {
+        if (!Array.isArray(requests)) continue
+        for (const request of requests) {
+          if (request?.roomId !== room.id || !committedSids.has(request.sessionId)
+            || (request.status !== 'pending' && request.answerPending !== true)) continue
+          savedRequests.push([
+            request,
+            request.status,
+            request.settledAt,
+            Object.hasOwn(request, 'answerPending'),
+            request.answerPending,
+          ])
+          request.status = 'canceled'
+          request.settledAt = now
+          delete request.answerPending
+        }
+      }
+      removeRoomFromState(committedSids)
+      return () => {
+        if (savedRoom !== undefined) state.rooms[room.id] = savedRoom
+        for (const [map, sid, value] of savedEntries) map[sid] = value
+        for (const [request, status, settledAt, hadAnswerPending, answerPending] of savedRequests) {
+          request.status = status
+          if (settledAt === undefined) delete request.settledAt
+          else request.settledAt = settledAt
+          if (hadAnswerPending) request.answerPending = answerPending
+          else delete request.answerPending
+        }
+      }
+    }
+    const retryStageError = Object.assign(new Error('New room session appeared before deletion commit'), { retryStage: true })
+    let committed = false
+    // Combined fixed-point archive + transactional state commit loop:
+    // 1. Archive every Session currently named by `room` (rejecting on any archive I/O
+    //    error while the room is still intact in memory and on disk).
+    // 2. Enter `store.js`'s serialized `writing` queue under `lease: writeLease`. Right
+    //    inside `stage` — synchronously at the head of `writing`, AFTER any earlier
+    //    queued part-switch commit and BEFORE any disk write — re-verify that every
+    //    Session on `room` is already in `archiveIds`. If a concurrent part switch
+    //    published a fresh Session while we awaited `writing`, abort the write before
+    //    touching disk and loop back to archive the new Session first.
+    for (;;) {
+      let archiveFailure
+      for (;;) {
+        const pending = [...collectRoomSessionIds()].filter(sessionId => !archiveIds.has(sessionId))
+        if (pending.length === 0) break
+        for (const sid of pending) {
+          if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
+          archiveIds.add(sid)
+          try {
+            await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true })
+          } catch (error) {
+            if (error?.name === 'WorkspaceUnknownSessionError') continue
+            archiveFailure ??= error
+          }
+        }
+      }
+      if (archiveFailure !== undefined) throw archiveFailure
+      if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
+      committedSids = collectRoomSessionIds()
+      try {
+        const assertNoUnarchivedRoomSessions = () => {
+          const currentSids = collectRoomSessionIds()
+          for (const sid of currentSids) {
+            if (!archiveIds.has(sid)) throw retryStageError
+          }
+          return currentSids
+        }
+        await rt.save({
+          required: true,
+          lease: writeLease,
+          beforeCommit: assertNoUnarchivedRoomSessions,
+          stage: () => stageDelete(assertNoUnarchivedRoomSessions()),
+          commit: () => {
+            committed = true
+            removeRoomFromState(committedSids)
+          },
+        })
+        break
+      } catch (error) {
+        if (error === retryStageError) continue
+        throw error
+      }
+    }
+    if (!committed) removeRoomFromState(committedSids)
+
+    // The room removal is now durable on disk and committed in memory. Capture what
+    // `archiveGroupMemory` needs before `dropGroupSession` empties `room.sessions` and
+    // `room.segments`, then tear down runtime state and archive live group memory.
+    const allSessionIds = new Set([...committedSids, ...collectRoomSessionIds()])
+    const roomForMemory = {
+      ...room,
+      parts: [...(room.parts ?? [])],
+      sessions: { ...room.sessions },
+      segments: Object.fromEntries(Object.entries(room.segments ?? {}).map(([botId, segments]) => [botId, [...(segments ?? [])]])),
+    }
+    const memberSegments = Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId).filter(Boolean)
+    const partIds = (room.parts ?? []).map(segment => segment?.sessionId).filter(Boolean)
+    const roomSessions = new Set([rt.sessionOfRoom(room), ...partIds].filter(Boolean))
     const noteCleanups = []
     for (const botId of new Set([...Object.keys(room.sessions ?? {}), ...Object.keys(room.segments ?? {})])) {
       rt.forgetSessionChanges?.(room.sessions?.[botId])
       for (const segment of room.segments?.[botId] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
       noteCleanups.push(rt.dropGroupSession(room, botId))
     }
-    const partIds = (room.parts ?? []).map(segment => segment?.sessionId).filter(Boolean)
     if (partIds.length > 0) noteCleanups.push(rt.deleteSegmentNotes?.(partIds))
-    const roomSessions = new Set([rt.sessionOfRoom(room), ...partIds].filter(Boolean))
     const releaseRetains = [...roomSessions].map(sid => rt.retainLocalAgentSession?.(sid))
     try {
       for (const sid of roomSessions) {
-        delete state.switching[sid]
-        delete state.questions[sid]
-        if (state.views !== undefined) delete state.views[sid]
-        if (state.closedCards !== undefined) delete state.closedCards[sid]
-        if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[sid]
-        delete state.exchangeTurns[sid]
         rt.forgetSessionParts?.(sid, { keepLocalAgentBinding: true })
         rt.forgetSessionTurn?.(sid)
         rt.forgetHeldSteps?.(sid)
         rt.forgetSessionModel?.(sid)
       }
-      delete state.rooms[id]
-      rt.roomInbox.delete(id)
-      rt.dropGroupLines(id)
-      await archived
+      rt.roomInbox.delete(room.id)
+      rt.dropGroupLines(room.id)
       await Promise.allSettled(noteCleanups)
-      const failed = await saveForDelete()
-      // Armed scheduled tasks refuse a plain archive and would keep delivering into
-      // the deleted group; the session-stop that stopActivity runs removes them.
-      await ctx.workspaceRegistry.archiveSession(rt.sessionOfRoom(room), { stopActivity: true })
-        .catch(error => rt.warn('ds-bot: group chat %s not archived: %s', room.name, error))
-      for (const sid of roomSessions) rt.releaseSession?.(sid, { reason: 'room-deleted' })
-      if (failed !== undefined) throw failed
+      await rt.purgeRemovedRoomTombstones?.().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
+      await rt.archiveGroupMemory(roomForMemory)
+      // Drain any `restoreCurrent()` batch that was already in flight before
+      // `deleteRoom()` marked the room deleting, so an already-dispatched
+      // `unarchiveSession` on a serial registry finishes BEFORE our final re-archive.
+      await rt.waitForRestore?.()
+      // While the pre-delete archives above awaited, a concurrent save() may have run
+      // restoreCurrent() and un-archived one of these Sessions — the room record was
+      // still in the state, so it looked current. With the record gone and any prior
+      // restore batch drained, this idempotent pass finishes what the race undid.
+      for (const sid of allSessionIds) {
+        await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true }).catch((error) => {
+          if (error?.name !== 'WorkspaceUnknownSessionError') {
+            rt.warn('ds-bot: group chat %s Session %s not re-archived: %s', room.name, sid, error)
+          }
+        })
+      }
+      for (const sid of new Set([...roomSessions, ...memberSegments])) {
+        rt.releaseSession?.(sid, { reason: 'room-deleted' })
+      }
+      pendingDeleteRoomSessions.delete(room.id)
     } finally {
       for (const release of releaseRetains) release?.()
     }
@@ -1517,7 +1740,7 @@ export function install(rt) {
   // The shared to-do list of a group lives on the room, so every member reads the same
   // list and deleting the group deletes it with the rest of the room.
   async function addRoomTodo(id, text, by) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const clean = String(text ?? '').replace(/\s+/g, ' ').trim()
     if (clean === '') throw new Error('Write the to-do first.')
@@ -1533,7 +1756,7 @@ export function install(rt) {
   // Without `done` the item flips; ticking twice is not an error, so two members can
   // act on the same row without a race.
   async function setRoomTodoDone(id, todoId, done, by) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const item = (room.todos ?? []).find(entry => entry.id === todoId)
     if (item === undefined) throw new Error('That to-do is no longer on the list.')
@@ -1553,7 +1776,7 @@ export function install(rt) {
   }
 
   async function removeRoomTodo(id, todoId) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const todos = room.todos ?? []
     const index = todos.findIndex(entry => entry.id === todoId)
@@ -1566,7 +1789,7 @@ export function install(rt) {
   // Open rows stay. A full list is unblocked by dropping the completed ones, or by
   // removing a single row, and nothing is discarded on its own.
   async function clearDoneRoomTodos(id) {
-    const room = rt.roomOf(id)
+    const room = liveRoom(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const todos = room.todos ?? []
     const removed = []
@@ -1669,8 +1892,26 @@ export function install(rt) {
         }
         const touched = []
         for (const room of Object.values(state.rooms)) {
+          const rememberIfDeleting = () => {
+            if (!deletingRooms.has(room.id)) return
+            const droppedSids = [
+              room.sessions?.[id],
+              ...(room.segments?.[id] ?? []).map(segment => segment?.sessionId),
+            ].filter(sessionId => typeof sessionId === 'string' && sessionId !== '')
+            if (droppedSids.length === 0) return
+            rememberDeleteRoomSessions(room.id, droppedSids)
+            // Persist alongside `deleteBot`'s state.json commit so even a host restart
+            // before `deleteRoom` retries still archives every stripped member segment.
+            room.pendingArchiveSessions = [...new Set([
+              ...(Array.isArray(room.pendingArchiveSessions) ? room.pendingArchiveSessions : []),
+              ...droppedSids,
+            ])]
+          }
           if (!room.members.includes(id)) {
-            if (room.sessions?.[id] !== undefined || room.segments?.[id] !== undefined) noteCleanups.push(rt.dropGroupSession(room, id))
+            if (room.sessions?.[id] !== undefined || room.segments?.[id] !== undefined) {
+              rememberIfDeleting()
+              noteCleanups.push(rt.dropGroupSession(room, id))
+            }
             continue
           }
           const wasAdmin = room.admin === id
@@ -1683,6 +1924,7 @@ export function install(rt) {
           rt.cancelMemberTasks?.(room, id, 'Bot was deleted')
           rt.forgetSessionChanges?.(room.sessions?.[id])
           for (const segment of room.segments?.[id] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
+          rememberIfDeleting()
           noteCleanups.push(rt.dropGroupSession(room, id))
           touched.push(room)
         }
@@ -1722,7 +1964,7 @@ export function install(rt) {
   // to another dsh keeps them, since the other host's copy still has them.
   async function saveForDelete() {
     try {
-      await rt.save()
+      await rt.save({ required: true })
       return undefined
     } catch (error) {
       if (error?.code === 'ELOCKLOST' || rt.readOnly() !== undefined) throw error
@@ -1749,12 +1991,13 @@ export function install(rt) {
 
   Object.assign(rt, {
     agentPresetCatalog,
+    checkedPreset,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
     agentPresetRows, agentPresetFits: presetFits, botPresetOf, resolveOwnedPreset, presetProblem,
     saveSection, reorderSections, deleteSection,
-    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
+    roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom, deletingRooms,
     addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,
     setMain, deleteBot, bootstrap, releaseKickoff, greetingOut, holdKickoffAgain, clearSentKickoff, userWrote, userAnswered,
   })
