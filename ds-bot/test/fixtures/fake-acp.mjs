@@ -83,6 +83,8 @@ const noSessionClose = process.argv.includes('--no-session-close')
 const failSessionClose = process.argv.includes('--fail-session-close')
 const delaySessionCloseMs = Number(process.argv.find(arg => arg.startsWith('--delay-session-close='))?.split('=')[1] ?? 0)
 const delayLoadMs = Number(process.argv.find(arg => arg.startsWith('--delay-load='))?.split('=')[1] ?? 0)
+const loadCommandsArg = process.argv.find(arg => arg.startsWith('--load-commands='))?.slice('--load-commands='.length)
+const loadCommands = loadCommandsArg === undefined ? undefined : loadCommandsArg.split(',').map(name => name.trim()).filter(Boolean)
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const record = (method, params) => {
@@ -636,6 +638,12 @@ process.stdin.on('data', (chunk) => {
           session.mcp = undefined
         }
         saveSaved()
+        if (loadCommands !== undefined) {
+          update(params.sessionId, {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: loadCommands.map(name => ({ name, description: `Command ${name}` })),
+          })
+        }
         const loadResult = {
           sessionId: params.sessionId,
           ...(loadThoughtLevel ? {

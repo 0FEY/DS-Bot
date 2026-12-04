@@ -1430,7 +1430,7 @@ test('R2 P1-3: post-crash compact() preserves saved cliSessionId, only resumes, 
   const adapter = makeAdapter({
     records,
     cwdFor: async () => cwd,
-    acpArgs: ['--keep-loaded-mcp', '--state-file', stateFile, '--record', recordFile],
+    acpArgs: ['--keep-loaded-mcp', `--state-file=${stateFile}`, '--record', recordFile],
   })
   t.after(async () => {
     await adapter.dispose()
@@ -1607,4 +1607,318 @@ test('R2 P2-1: spawnIsolatedWorker uses isolated sessionEfforts and commands cac
   assert.equal(noteText, 'ok: isolated maintenance check')
   assert.equal(sharedEngine.sessionEfforts.get(sharedCliId), 'high', 'isolated worker must not delete or overwrite shared sessionEfforts')
   assert.deepEqual(sharedEngine.commands.get(sharedCliId), ['compact', 'shared-only-cmd'], 'isolated worker must not mutate shared commands cache')
+})
+
+// ---------------------------------------------------------------------------
+// Regression tests for Cursor GPT-6.2 Sol Review R3 (P1-1..P1-4 and P2-1)
+// ---------------------------------------------------------------------------
+
+test('R3 P1-1: same-tick stream() + note() and mid-setup note() never race on event-consumer ownership', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r3-p1-1-')))
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    acpArgs: ['--keep-loaded-mcp'],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const hA1 = [user('m1', 'hello A')]
+  await send('a', hA1)
+  assert.equal(adapter.live.get('a')?.state, 'idle')
+
+  // 1. Issue stream() and note() in the exact same tick on a warm idle live.
+  const hA2 = [...hA1, user('m2', 'user chat reply')]
+  const chatPromise = send('a', hA2)
+  const notePromise = adapter.note('a', 'background handoff', AbortSignal.timeout(10_000))
+  const [chatRes, noteRes] = await Promise.all([chatPromise, notePromise])
+  assert.equal(noteRes, 'ok: background handoff', 'note() must not lose its events to stream()')
+  assert.equal(chatRes.text, 'ok: user chat reply', 'stream() must not receive background handoff output')
+  assert.equal(adapter.live.get('a')?.activeStreams, 0)
+
+  // 2. When stream() already owns live (activeStreams > 0) and is still awaiting setup
+  //    (live.state === 'idle'), a concurrent note() must return LOCAL_AGENT_BUSY rather
+  //    than hijacking events from live.
+  let releaseEnsure
+  let ensureEntered
+  const ensureStarted = new Promise((resolve) => { ensureEntered = resolve })
+  const origEnsureMcp = adapter.ensureMcp.bind(adapter)
+  let intercepted = false
+  adapter.ensureMcp = async (live, tools, targetCwd) => {
+    if (!intercepted && live.sessionId === 'a') {
+      intercepted = true
+      ensureEntered()
+      await new Promise((resolve) => { releaseEnsure = resolve })
+    }
+    return origEnsureMcp(live, tools, targetCwd)
+  }
+
+  const hA3 = [...hA2, user('m3', 'after paused setup')]
+  const pausedChat = send('a', hA3)
+  await ensureStarted
+  assert.equal(adapter.live.get('a')?.state, 'idle')
+  assert.equal(adapter.live.get('a')?.activeStreams, 1)
+
+  await assert.rejects(
+    adapter.note('a', 'mid-setup handoff', AbortSignal.timeout(10_000)),
+    { code: 'LOCAL_AGENT_BUSY' },
+  )
+  releaseEnsure()
+  const pausedRes = await pausedChat
+  assert.equal(pausedRes.text, 'ok: after paused setup')
+  assert.equal(adapter.live.get('a')?.activeStreams, 0)
+})
+
+test('R3 P1-2: closeSession() mid-session/load awaits open teardown and never closes a newly reopened session', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r3-p1-2-')))
+  const recordFile = join(cwd, 'rpc.jsonl')
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    acpArgs: ['--keep-loaded-mcp', '--delay-load=200', '--record', recordFile],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const readRpcs = () => {
+    try {
+      return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    } catch {
+      return []
+    }
+  }
+
+  const hA1 = [user('m1', 'hello A')]
+  await send('a', hA1)
+  await send('b', [user('m1', 'keep warm B')])
+
+  const liveA = adapter.live.get('a')
+  const engine = liveA.engine
+  const cliIdA = records.a.cliSessionId
+  await adapter.closeLive(liveA, { idle: true })
+  assert.equal(engine.retainedMcps.has('a'), true)
+
+  const rpcStart = readRpcs().length
+  const firstResume = send('a', [...hA1, user('m2', 'aborted resume')])
+
+  // Wait until session/load #1 reaches the CLI before calling closeSession('a').
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    const recent = readRpcs().slice(rpcStart)
+    if (recent.some(entry => entry.method === 'session/load' && entry.params?.sessionId === cliIdA)) break
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+
+  await adapter.closeSession('a')
+  await assert.rejects(firstResume, /session closed|stopped|moved on/i)
+
+  // Immediately reopen 'a' and execute a team tool call on the same shared peer.
+  const hA2 = [...hA1, user('m3', 'call-tool after close')]
+  const step1 = await send('a', hA2)
+  assert.equal(step1.finish?.kind, 'tool-calls', `expected tool-calls, got text=${step1.text}`)
+  const step2 = await send('a', [...hA2, toolResult('t1', step1.calls[0].id, 'reopened-clean')])
+  assert.equal(step2.finish?.kind, 'stop')
+  assert.equal(step2.text, 'tool said: reopened-clean')
+
+  // Verify RPC order for cliIdA: load #1 -> close #1 -> load #2 -> prompt (no stale close after load #2).
+  const lifecycle = readRpcs()
+    .slice(rpcStart)
+    .filter(entry => entry.params?.sessionId === cliIdA && (entry.method === 'session/load' || entry.method === 'session/close'))
+    .map(entry => entry.method)
+  assert.deepEqual(lifecycle, ['session/load', 'session/close', 'session/load'])
+
+  // Defense-in-depth: a stale-generation session object must never send session/close for an active generation.
+  const liveAfter = adapter.live.get('a')
+  const staleSession = { ...liveAfter.engineSession, _generation: (liveAfter.engineSession._generation ?? 1) - 1 }
+  const closesBefore = readRpcs().filter(entry => entry.method === 'session/close' && entry.params?.sessionId === cliIdA).length
+  await engine.closeSession(staleSession)
+  const closesAfter = readRpcs().filter(entry => entry.method === 'session/close' && entry.params?.sessionId === cliIdA).length
+  assert.equal(closesAfter, closesBefore, 'stale generation must never send session/close')
+})
+
+for (const closeMode of ['no-session-close', 'fail-session-close']) {
+  test(`R3 P1-3: closeSession() mid-load on fresh attach (first resume of saved session) retains MCP when unload fails (${closeMode})`, async (t) => {
+    const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r3-p1-3-')))
+    const stateFile = join(cwd, 'acp-state.json')
+    const recordFile = join(cwd, 'rpc.jsonl')
+    const records = {}
+    const adapter = makeAdapter({
+      records,
+      cwdFor: async () => cwd,
+      acpArgs: ['--keep-loaded-mcp', `--${closeMode}`, '--delay-load=200', `--state-file=${stateFile}`, '--record', recordFile],
+    })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+    const readRpcs = () => {
+      try {
+        return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+      } catch {
+        return []
+      }
+    }
+
+    // Create and persist session 'a', then shut down its process so 'a' has NO retained MCP.
+    const hA1 = [user('m1', 'initial saved A')]
+    await send('a', hA1)
+    const savedCliId = records.a.cliSessionId
+    await adapter.closeLive(adapter.live.get('a'), { idle: true })
+    assert.equal(adapter.live.size, 0)
+
+    // Warm a fresh shared CLI process via session 'b'; retainedMcps is empty for 'a'.
+    await send('b', [user('m1', 'keep warm B')])
+    const engine = adapter.live.get('b').engine
+    assert.equal(engine.retainedMcps.has('a'), false, 'first resume must start as a fresh attach with no retained MCP')
+
+    const rpcStart = readRpcs().length
+    const firstResume = send('a', [...hA1, user('m2', 'fresh attach interrupted')])
+
+    // Wait until session/load for savedCliId reaches the warm shared CLI.
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      const recent = readRpcs().slice(rpcStart)
+      if (recent.some(entry => entry.method === 'session/load' && entry.params?.sessionId === savedCliId)) break
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const freshMcp = adapter.live.get('a')?.mcp
+    assert.ok(freshMcp, 'expected fresh LoopbackMcp to be created before session/load')
+    assert.equal(adapter.live.get('a')?.claimedMcpMeta, undefined, 'fresh attach must not have claimedMcpMeta')
+
+    // Close session 'a' mid-load while unload is unsupported/failing.
+    await adapter.closeSession('a')
+    await assert.rejects(firstResume, /session closed|stopped|moved on/i)
+
+    assert.equal(freshMcp.server.listening, true, 'fresh MCP listener must be retained when unload fails mid-load')
+    assert.equal(engine.retainedMcps.has('a'), true)
+
+    // Next turn reclaims freshMcp and runs call-tool cleanly (no fetch failed).
+    const hA2 = [...hA1, user('m3', 'call-tool after fresh mid-load close')]
+    const step1 = await send('a', hA2)
+    assert.equal(step1.finish?.kind, 'tool-calls', `expected tool-calls, got text=${step1.text}`)
+    assert.equal(adapter.live.get('a')?.mcp, freshMcp)
+    const step2 = await send('a', [...hA2, toolResult('t1', step1.calls[0].id, 'fresh-attach-survived')])
+    assert.equal(step2.finish?.kind, 'stop')
+    assert.equal(step2.text, 'tool said: fresh-attach-survived')
+  })
+}
+
+test('R3 P1-4: shared maintain() falls back to isolated worker if retained MCP entry is unloaded between check and load on same peer', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r3-p1-4-')))
+  const stateFile = join(cwd, 'acp-state.json')
+  const recordFile = join(cwd, 'rpc.jsonl')
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    acpArgs: ['--keep-loaded-mcp', `--state-file=${stateFile}`, '--record', recordFile],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (id, messages) => collect(adapter.stream(options(id, messages)))
+  const readRpcs = () => {
+    try {
+      return readFileSync(recordFile, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    } catch {
+      return []
+    }
+  }
+
+  const hA1 = [user('m1', 'hello A')]
+  await send('a', hA1)
+  await send('b', [user('m1', 'keep warm B')])
+
+  const liveA = adapter.live.get('a')
+  const sharedEngine = liveA.engine
+  const sharedPeer = sharedEngine.peer
+  const sharedPid = sharedEngine.child.pid
+  const savedCliId = records.a.cliSessionId
+  await adapter.closeLive(liveA, { idle: true })
+  assert.ok(sharedEngine.retainedMcpEntry('a', { cwd, cliSessionId: savedCliId }), 'expected pinned retained entry before race')
+
+  const rpcStart = readRpcs().length
+  const origOpenFor = adapter.openFor.bind(adapter)
+  let unloadedMidway = false
+  adapter.openFor = async (live, sessionId, opts) => {
+    if (!unloadedMidway && opts?.expectedRetainedEntry !== undefined) {
+      unloadedMidway = true
+      // Unload the retained entry while keeping the exact same shared peer alive!
+      await sharedEngine.closeRetainedSession(sessionId)
+      assert.equal(sharedEngine.peer, sharedPeer, 'shared peer must remain identical after unloading retained entry')
+      assert.equal(sharedEngine.retainedMcps.has(sessionId), false)
+    }
+    return origOpenFor(live, sessionId, opts)
+  }
+
+  const noteText = await adapter.note('a', 'summarize after retained unload', AbortSignal.timeout(10_000))
+  assert.equal(noteText, 'ok: summarize after retained unload')
+  assert.equal(unloadedMidway, true)
+
+  // Verify no empty-MCP session/load was ever sent to the shared peer PID.
+  const sharedEmptyLoads = readRpcs()
+    .slice(rpcStart)
+    .filter(entry => entry.pid === sharedPid
+      && entry.method === 'session/load'
+      && entry.params?.sessionId === savedCliId
+      && (entry.params?.mcpServers?.length ?? 0) === 0)
+  assert.equal(sharedEmptyLoads.length, 0, 'maintain() must not send empty-MCP session/load to shared peer after retained entry was unloaded')
+
+  // Next turn on the same shared peer binds a fresh MCP and executes call-tool cleanly (no Not connected).
+  const hA2 = [...hA1, user('m2', 'call-tool after pinned fallback')]
+  const step1 = await send('a', hA2)
+  assert.equal(step1.finish?.kind, 'tool-calls', `expected tool-calls, got text=${step1.text}`)
+  assert.equal(adapter.live.get('a')?.engine.child.pid, sharedPid)
+  const step2 = await send('a', [...hA2, toolResult('t1', step1.calls[0].id, 'not-poisoned')])
+  assert.equal(step2.finish?.kind, 'stop')
+  assert.equal(step2.text, 'tool said: not-poisoned')
+})
+
+test('R3 P2-1: spawnIsolatedWorker clones catalog so isolated available_commands_update never mutates shared catalog.commands', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-r3-p2-1-')))
+  const stateFile = join(cwd, 'acp-state.json')
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => cwd,
+    acpArgs: ['--keep-loaded-mcp', '--no-session-close', `--state-file=${stateFile}`, '--load-commands=isolated-only-cmd'],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  await collect(adapter.stream(options('a', [user('m1', 'hello A')])))
+  const sharedEngine = adapter.live.get('a').engine
+  assert.deepEqual(sharedEngine.catalog.commands, ['status', 'compact'])
+
+  // Direct clone check: isolated worker inherits a snapshot without sharing the catalog object.
+  const directWorker = sharedEngine.spawnIsolatedWorker(cwd)
+  t.after(() => directWorker.close())
+  assert.notEqual(directWorker.catalog, sharedEngine.catalog)
+  assert.deepEqual(directWorker.catalog.commands, ['status', 'compact'])
+  directWorker.onNotice('session/update', {
+    sessionId: 'acp-direct',
+    update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'mutated-cmd' }] },
+  })
+  assert.deepEqual(directWorker.catalog.commands, ['mutated-cmd'])
+  assert.deepEqual(sharedEngine.catalog.commands, ['status', 'compact'])
+
+  // End-to-end isolated maintenance check: isolated CLI emits available_commands_update on session/load.
+  records.cold = { route: 'local-acp-fake', cliSessionId: 'acp-cold-cmd', cwd, model: 'default' }
+  const noteText = await adapter.note('cold', 'isolated commands check', AbortSignal.timeout(10_000))
+  assert.equal(noteText, 'ok: isolated commands check')
+  assert.deepEqual(sharedEngine.catalog.commands, ['status', 'compact'], 'isolated worker available_commands_update must not mutate shared catalog.commands')
 })
