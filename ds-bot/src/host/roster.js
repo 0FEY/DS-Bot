@@ -1488,10 +1488,12 @@ export function install(rt) {
     if (room === undefined) throw new Error('Unknown group chat')
     if (deletingRooms.has(room.id)) throw new Error('Unknown group chat')
     deletingRooms.add(room.id)
+    rt.syncScopedTools?.()
     try {
       return await deleteRoomInner(room)
     } finally {
       deletingRooms.delete(room.id)
+      if (rt.roomOf(room.id) !== undefined) rt.syncScopedTools?.()
     }
   }
 

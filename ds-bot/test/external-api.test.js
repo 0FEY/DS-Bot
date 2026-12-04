@@ -2607,14 +2607,17 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
     let finishIntermediateTurn
     let inboxBeforeIntermediateRelay = -1
     let relayResultJson
-    const registeredOnPart2 = new Map()
+    const registeredBySession = new Map()
     const attachToolRegistry = (agent) => {
+      const sid = agent.id
+      const tools = new Map()
+      registeredBySession.set(sid, tools)
       agent.ctx = {
         effect() { return () => {} },
         tools: {
           register(def) {
-            registeredOnPart2.set(def.name, def)
-            return () => { registeredOnPart2.delete(def.name) }
+            tools.set(def.name, def)
+            return () => { tools.delete(def.name) }
           },
           restrict() { return () => {} },
         },
@@ -2624,6 +2627,12 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
       async onPrompt({ sessionId, rt, emitSessionEvent, nextSeq }) {
         const room = rt.roomOf(sessionId)
         if (!room) return
+        // Register scoped tools on the FIRST part (`r1`, whose sessionId === room.id).
+        const firstPartAgent = h.agents.get(sessionId)
+        attachToolRegistry(firstPartAgent)
+        h.ctx.emit('agent/created', { agent: firstPartAgent })
+        await delay(10)
+        assert.equal(registeredBySession.get('r1')?.has('group_relay'), true, 'group_relay must register on first part r1')
         // Switch 1: r1 -> r1-part2; register real scoped tools on r1-part2 while it is current.
         h.ensureSession('r1-part2')
         const part2Agent = h.agents.get('r1-part2')
@@ -2633,7 +2642,7 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
         await rt.save()
         h.ctx.emit('agent/created', { agent: part2Agent })
         await delay(10)
-        assert.equal(registeredOnPart2.has('group_relay'), true, 'group_relay must register on r1-part2 while current')
+        assert.equal(registeredBySession.get('r1-part2')?.has('group_relay'), true, 'group_relay must register on r1-part2 while current')
         // Intermediate part r1-part2 opens a live continuation turn BEFORE rotating to r1-part3.
         emitSessionEvent('r1-part2', { type: 'turn/start', seq: nextSeq(), time: Date.now(), data: { turn: 1 } })
         // Switch 2: r1-part2 -> r1-part3; saving triggers `syncScopedTools()`.
@@ -2643,10 +2652,14 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
         await rt.save()
         // Admission part r1 ends while r1-part2 is still live and r1-part3 is idle.
         emitSessionEvent(sessionId, { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
+        await rt.save()
+        // R7 P2: even though r1's sessionId === room.id, rotating it out and ending its turn
+        // MUST unregister `group_relay` from r1.
+        assert.equal(registeredBySession.get('r1')?.has('group_relay'), false, 'rotated-out first part r1 must unregister group_relay after turn/end')
         finishIntermediateTurn = async () => {
           inboxBeforeIntermediateRelay = (rt.roomInbox.get('r1') ?? []).length
           // Dispatch `group_relay` through `r1-part2`'s REAL tool registry (not bypassing it).
-          const relayTool = registeredOnPart2.get('group_relay')
+          const relayTool = registeredBySession.get('r1-part2')?.get('group_relay')
           assert.notEqual(relayTool, undefined, 'group_relay must stay registered on live rotated intermediate part')
           relayResultJson = JSON.parse(await relayTool.execute({ roundId: 'round-mid-part' }, { agent: part2Agent, callId: 'c_mid_part', concludeTurn: () => {} }))
           emitSessionEvent('r1-part2', { type: 'turn/end', seq: nextSeq(), time: Date.now(), data: { turn: 1, reason: { kind: 'completed' } } })
@@ -2671,7 +2684,7 @@ test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail ne
     assert.equal(relayResultJson?.error, undefined, `intermediate part group_relay must deliver, got ${JSON.stringify(relayResultJson)}`)
     assert.ok(typeof relayResultJson?.anchor === 'string' && relayResultJson.anchor.length > 0)
     assert.equal((h.rt.roomInbox.get('r1') ?? []).length, 0, 'group_relay must drain the room inbox')
-    assert.equal(registeredOnPart2.has('group_relay'), false, 'group_relay must unregister once the rotated part turn ends')
+    assert.equal(registeredBySession.get('r1-part2')?.has('group_relay'), false, 'group_relay must unregister once the rotated part turn ends')
     let settled
     for (let i = 0; i < 100; i += 1) {
       settled = await fetch(`${view.baseUrl}/v1/runs/${runId}`, { headers }).then(r => r.json())

@@ -1254,6 +1254,100 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     assert.equal(rt.state.rooms.r1?.sessionId, 'r3', 'memory must stay on r3')
     assert.equal(onDisk.rooms?.r1?.sessionId, 'r3', 'disk state.json must NOT advance to fresh part while deleteRoom is active')
   }
+
+  // 9. R7 P1 & P2: `renameSync()` and in-memory `commit()` execute synchronously in the
+  //    SAME turn with ZERO microtask gap, so starting `deleteRoom` in the very next
+  //    microtask after `renameSync` sees BOTH disk AND memory already committed to `s1`
+  //    (never splitting disk=`s1` vs memory=`r3`), AND starting `deleteRoom` immediately
+  //    unscopes `group_relay` while archiving is paused.
+  {
+    const { stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const folderA = join(home, 'folder-a2')
+    const folderB = join(home, 'folder-b2')
+    mkdirSync(folderA, { recursive: true })
+    mkdirSync(folderB, { recursive: true })
+    rt.state.rooms.r1.workDir = folderB
+    ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+    const origResolve = ctx.sessionController.resolveAgent
+    const registeredOnR3 = new Map()
+    ctx.sessionController.resolveAgent = async (sid) => {
+      const res = await origResolve(sid)
+      if (sid === 'r3' && res?.agent) {
+        res.agent.id = sid
+        res.agent.status = 'idle'
+        res.agent.whenIdle = async () => {}
+        res.agent.runMaintenance = async fn => fn(new AbortController().signal)
+        res.agent.session = { ...res.agent.session, id: sid, header: { ...res.agent.session?.header, cwd: folderA }, snapshotEvents: () => [], deriveMessages: () => [] }
+        res.agent.ctx = {
+          effect() { return () => {} },
+          tools: {
+            register(def) {
+              registeredOnR3.set(def.name, def)
+              return () => { registeredOnR3.delete(def.name) }
+            },
+            restrict() { return () => {} },
+          },
+        }
+      }
+      return res
+    }
+    const r3Agent = await rt.resolveAgent('r3')
+    ctx.emit('agent/created', { agent: r3Agent })
+    await settle()
+    assert.equal(registeredOnR3.has('group_relay'), true, 'group_relay must register on current room part r3')
+
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let releasePauseArchive
+    let pauseArchive = false
+    const archivePaused = new Promise((resolve) => {
+      ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+        if (pauseArchive && sid === 'gw1') {
+          resolve()
+          await new Promise(r => { releasePauseArchive = r })
+          throw Object.assign(new Error('EIO: gw1 archive failed'), { code: 'EIO' })
+        }
+        return realArchive(sid, opts)
+      }
+    })
+    const realWriteFile = fsp.writeFile
+    let releaseSwitchWrite
+    const switchWriteDone = new Promise((resolve) => {
+      let paused = false
+      fsp.writeFile = async (file, data, ...rest) => {
+        const out = await realWriteFile(file, data, ...rest)
+        if (!paused && String(file).startsWith(join(home, 'state.json')) && JSON.parse(String(data)).rooms?.r1?.sessionId !== 'r3') {
+          paused = true
+          resolve()
+          await new Promise(r => { releaseSwitchWrite = r })
+        }
+        return out
+      }
+      syncBuiltinESMExports()
+    })
+    t.after(() => {
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
+    })
+    await rt.followFolder({ roomId: 'r1' })
+    await switchWriteDone
+    pauseArchive = true
+    // Release the folder switch write and immediately queue `deleteRoom` in the next
+    // microtask — if `renameSync` and `commit` had a microtask gap, `deleteRoom` would
+    // slip in between them and split disk (`s1`) vs memory (`r3`).
+    let deletingPromise
+    releaseSwitchWrite()
+    queueMicrotask(() => { deletingPromise = rt.deleteRoom('r1') })
+    await archivePaused
+    // R7 P2: while archiving is paused inside `deleteRoom`, `group_relay` is already unscoped.
+    assert.equal(registeredOnR3.has('group_relay'), false, 'deleteRoom must unscope group_relay immediately upon entering deletingRooms')
+    releasePauseArchive()
+    await assert.rejects(deletingPromise, /EIO: gw1 archive failed/)
+    await settle()
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDisk.rooms?.r1?.sessionId, rt.state.rooms.r1?.sessionId, 'disk and memory room.sessionId must never diverge across sync rename + microtask deleteRoom')
+  }
 })
 
 test('a hidden Bot made Main Bot shows again, and a replaced Chief drops its held greeting', async (t) => {

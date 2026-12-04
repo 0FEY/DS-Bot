@@ -13,16 +13,19 @@ const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
 /**
  * Moves `temp` over `path`, trying again for a moment while Windows reports `path` busy.
  * `check` runs before each new try and throws to stop, as when the lock that allows the
- * write was lost in the meantime. When `sync: true`, `check()` and `renameSync()` run
- * back-to-back on the JS thread with zero libuv threadpool yield between them so no
- * same-process lock loss/reclaim or state mutation can interleave before rename(2).
+ * write was lost in the meantime. When `sync: true`, `check()`, `renameSync()`, and
+ * `onReplaced()` run back-to-back on the JS thread with zero microtask or libuv threadpool
+ * yield between them so no same-process lock loss/reclaim or state mutation can interleave
+ * before rename(2) or between rename(2) and the in-memory commit.
  */
-export async function replaceFile(temp, path, check = () => {}, { sync = false } = {}) {
+export async function replaceFile(temp, path, check = () => {}, { sync = false, onReplaced } = {}) {
   for (let attempt = 1; ; attempt += 1) {
     try {
       if (sync) {
         check()
-        return renameSync(temp, path)
+        const result = renameSync(temp, path)
+        onReplaced?.()
+        return result
       }
       return await rename(temp, path)
     } catch (error) {

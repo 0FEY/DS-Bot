@@ -1318,13 +1318,20 @@ export function install(rt) {
         // as an empty team (#2238).
         await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
         ensureLock()
-        await replaceFile(temp, statePath, ensureLock, { sync: lease !== undefined || syncRename === true })
-        if (typeof stage === 'function' || typeof commit === 'function') {
-          state.revision += 1
-          if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
-          commit?.()
-          indexSessions()
+        let committed = false
+        const applyCommit = () => {
+          if (committed) return
+          committed = true
+          if (typeof stage === 'function' || typeof commit === 'function') {
+            state.revision += 1
+            if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
+            commit?.()
+            indexSessions()
+          }
         }
+        const sync = lease !== undefined || syncRename === true
+        await replaceFile(temp, statePath, ensureLock, { sync, onReplaced: sync ? applyCommit : undefined })
+        applyCommit()
         seen = await stampAsync()
         rt.capabilitiesStateSaved?.()
         for (const listener of savedListeners) {

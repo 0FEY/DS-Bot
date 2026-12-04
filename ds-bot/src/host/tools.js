@@ -2373,7 +2373,14 @@ export function install(rt) {
   // Track room orchestrator Sessions with a live turn so a part that rotates out
   // mid-turn keeps `group_relay` registered until its turn actually ends (preventing
   // `UNKNOWN_TOOL` on an already-selected `group_relay` call across a part switch).
+  // Match the CURRENT room Session strictly via `rt.sessionOfRoom(room) === id` (never
+  // `rt.roomOf(id) !== undefined` alone, since a room's canonical `room.id` equals its
+  // first part's Session id even after the first part rotates out).
   const liveRoomPartTurns = new Set()
+  const isCurrentRoomSession = (id) => {
+    const room = rt.roomOf(id)
+    return room !== undefined && rt.sessionOfRoom?.(room) === id && rt.deletingRooms?.has(room.id) !== true
+  }
   const isActiveRotatedRoomPart = (id) => {
     const past = rt.pastOwners?.get(id)
     if (past === undefined || past.botId !== undefined || past.roomId === undefined) return false
@@ -2382,7 +2389,7 @@ export function install(rt) {
     if (liveRoomPartTurns.has(id) || rt.live?.get(id)?.turn !== undefined) return true
     return scoped.get(id)?.agent?.status === 'running'
   }
-  const isRoomRelaySession = (id) => rt.roomOf(id) !== undefined || isActiveRotatedRoomPart(id)
+  const isRoomRelaySession = (id) => isCurrentRoomSession(id) || isActiveRotatedRoomPart(id)
 
   const syncScopedSession = (id) => {
     if (id === undefined) return
@@ -3326,7 +3333,7 @@ export function install(rt) {
         liveRoomPartTurns.delete(id)
         calledInPosts.delete(id)
         keptUp.delete(id)
-        if (scoped.get(id)?.relay === true && rt.roomOf(id) === undefined) unscope(id)
+        if (scoped.get(id)?.relay === true && !isCurrentRoomSession(id)) unscope(id)
       }
       return
     }
