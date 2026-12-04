@@ -242,6 +242,8 @@ export interface HostRuntime {
   changesAvailable: any
   /** @owner src/host/channel.js */
   channelCall: any
+  /** @owner src/host/channel.js */
+  channelRoutes: any
   /** @owner src/host/chatgpt.js */
   chatgpt: any
   /** @owner src/host/chatgpt.js */
@@ -1236,6 +1238,8 @@ export interface HostRuntime {
   refreshShellShadows: any
   /** @owner src/host/builtin-packs.js */
   refreshToolScopeForSession: any
+  /** @owner src/host/channel.js */
+  registerChannelRoutes: any
   /** @owner src/host/dsh-adapter.js */
   registerPromptGate: any
   /** @owner src/host/privacy.js */
