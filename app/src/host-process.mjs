@@ -2,7 +2,7 @@
 // Follows DeepSeek Harness apps/desktop/src/host-process.ts (MIT); see NOTICE.
 import { spawn } from 'node:child_process'
 import { join } from 'node:path'
-import { isSparseMacPath, mergeLoginShellPath, resolveLoginShellPath } from './login-shell-env.mjs'
+import { buildProbeEnv, isSparseMacPath, mergeLoginShellPath, resolveLoginShellPath } from './login-shell-env.mjs'
 
 const STDERR_TAIL_CHARS = 8 * 1024
 
@@ -62,7 +62,7 @@ export class HostProcess {
   #messageListeners = new Set()
 
   /**
-   * @param {{ entry: string, cwd: string, env: NodeJS.ProcessEnv, pnpm: string, onFailure: (error: Error) => void, output?: (stream: 'stdout' | 'stderr', text: string) => void, redactOutput?: boolean, resolveLoginPath?: (options: { env: NodeJS.ProcessEnv, signal: AbortSignal }) => Promise<string | undefined> }} options
+   * @param {{ entry: string, cwd: string, env: NodeJS.ProcessEnv, pnpm: string, onFailure: (error: Error) => void, output?: (stream: 'stdout' | 'stderr', text: string) => void, redactOutput?: boolean, resolveLoginPath?: (options: { env: NodeJS.ProcessEnv, signal: AbortSignal }) => Promise<string | undefined>, spawnImpl?: typeof spawn }} options
    *   `onFailure` receives the first unexpected failure, also after the Host was ready. `output`
    *   takes the Host's output with the launch token hidden (unless `redactOutput: false`); by default it goes to this process's.
    */
@@ -75,36 +75,44 @@ export class HostProcess {
   start() {
     this.#ready ??= new Promise((resolve, reject) => {
       this.#rejectReady = reject
-      void this.#start(resolve, reject).catch((error) => { this.#fail(error, reject) })
+      const { env } = this.#options
+      const baseEnv = scrubHostEnv(env)
+      const childEnv = { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' }
+      if (this.#platform === 'darwin' && isSparseMacPath(baseEnv.PATH)) {
+        void this.#probeAndSpawn(baseEnv, childEnv, resolve, reject).catch(reject)
+        return
+      }
+      this.#spawnChild(childEnv, resolve, reject)
     })
     return this.#ready
   }
 
-  async #start(resolve, reject) {
-    const { entry, cwd, env, pnpm, output = (stream, text) => { process[stream].write(text) }, redactOutput = true, resolveLoginPath = resolveLoginShellPath } = this.#options
-    const baseEnv = scrubHostEnv(env)
-    const childEnv = { ...baseEnv, ELECTRON_RUN_AS_NODE: '1' }
+  async #probeAndSpawn(baseEnv, childEnv, resolve, reject) {
+    const { resolveLoginPath = resolveLoginShellPath } = this.#options
     if (this.#stopping) {
-      this.#fail(new Error('The DSH Host start was stopped'), reject)
+      reject(new Error('The DSH Host start was stopped'))
       return
     }
-    if (this.#platform === 'darwin' && isSparseMacPath(baseEnv.PATH)) {
-      const probeAbort = new AbortController()
-      this.#probeAbort = probeAbort
-      let loginPath
-      try {
-        loginPath = await resolveLoginPath({ env: baseEnv, signal: probeAbort.signal })
-      } catch { /* a PATH probe must never fail Host startup */ }
-      finally {
-        if (this.#probeAbort === probeAbort) this.#probeAbort = undefined
-      }
-      if (this.#stopping) {
-        this.#fail(new Error('The DSH Host start was stopped'), reject)
-        return
-      }
-      if (typeof loginPath === 'string' && loginPath !== '') childEnv.PATH = mergeLoginShellPath(loginPath, baseEnv.PATH)
+    const probeAbort = new AbortController()
+    this.#probeAbort = probeAbort
+    let loginPath
+    try {
+      loginPath = await resolveLoginPath({ env: buildProbeEnv(baseEnv), signal: probeAbort.signal })
+    } catch { /* a PATH probe must never fail Host startup */ }
+    finally {
+      if (this.#probeAbort === probeAbort) this.#probeAbort = undefined
     }
-    const child = spawn(hostExecutable(env.DS_BOT_RUNTIME_DIR, this.#platform), ['--expose-internals', entry, pnpm], {
+    if (this.#stopping) {
+      reject(new Error('The DSH Host start was stopped'))
+      return
+    }
+    if (typeof loginPath === 'string' && loginPath !== '') childEnv.PATH = mergeLoginShellPath(loginPath, baseEnv.PATH)
+    this.#spawnChild(childEnv, resolve, reject)
+  }
+
+  #spawnChild(childEnv, resolve, reject) {
+    const { entry, cwd, env, pnpm, output = (stream, text) => { process[stream].write(text) }, redactOutput = true, spawnImpl = spawn } = this.#options
+    const child = spawnImpl(hostExecutable(env.DS_BOT_RUNTIME_DIR, this.#platform), ['--expose-internals', entry, pnpm], {
       cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     })
     this.#child = child
