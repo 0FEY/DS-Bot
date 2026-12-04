@@ -1137,3 +1137,345 @@ test('Issue #3035: findAdmittedForSend cold path never marks a mid-read live-swi
     'confirmed message must survive immediate crash-restart on disk',
   )
 })
+
+test('Issue #3078: Web DM send must not ack on a retired part whose flush raced the part-switch commit (post-flush supersession re-check)', async (t) => {
+  // Reproduces GPT-6.2 Sol's Path A: the old part's confirm-flush STARTS while the
+  // message sits unconsumed in its inbox, a real part switch COMMITS mid-flush, and
+  // the flush then completes while the forward onto the replacement part is still
+  // pending (its own flush blocked). The send must NOT return HTTP 200 until the
+  // replacement part durably holds the message, and must fail closed when the
+  // replacement flush keeps failing.
+  const host1 = await createRealDshWebHost(t)
+  const state1 = await host1.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+
+  const evidenceIn = (session, requestId) => (session?.snapshotEvents?.() ?? []).some(
+    ev => (ev?.type === 'user/message' && (ev.data?.source?.rpcId === requestId || ev.data?.message?.source?.rpcId === requestId))
+      || (ev?.type === 'agent/inbox/spliced'
+        && Array.isArray(ev.data?.inserted)
+        && ev.data.inserted.some(msg => msg?.source?.rpcId === requestId)),
+  )
+
+  const runPostFlushSwitchRace = async ({ bodyText, failFlush }) => {
+    const oldSid = host1.rt.chatOf(chief.id)
+    const requestId = `post-flush-switch-${randomUUID()}`
+
+    // Warm the part up with a fully settled ordinary turn so every one-time
+    // initialization flush on the old part already happened before the gates arm.
+    const warm = await host1.postBot('send', {
+      sessionId: chief.id,
+      requestId: `warm-${randomUUID()}`,
+      text: `warmup ${randomUUID()}`,
+    })
+    assert.deepEqual(warm.body, { ok: true, value: true })
+    {
+      const { agent } = await host1.root.sessionController.resolveAgent(oldSid)
+      await settle(() => agent.status === 'idle', 5000, 'warmup turn did not settle')
+    }
+
+    const createEntered = Promise.withResolvers()
+    const releaseCreate = Promise.withResolvers()
+    const releaseOldFlush = Promise.withResolvers()
+    const releaseNewFlush = Promise.withResolvers()
+    let oldFlushInFlight = false
+    let oldGateReleased = false
+    let newFlushInFlight = false
+    let failActive = failFlush
+    let replacementSid
+
+    const origCreateSession = host1.rt.createSession.bind(host1.rt)
+    const origFlush = host1.root.sessions.flush.bind(host1.root.sessions)
+
+    host1.rt.createSession = async (...args) => {
+      const created = await origCreateSession(...args)
+      if (replacementSid === undefined) {
+        replacementSid = typeof created === 'string' ? created : created?.sessionId ?? created?.id
+        createEntered.resolve()
+        await releaseCreate.promise
+      }
+      return created
+    }
+    host1.root.sessions.flush = async (session) => {
+      // The evidence-shaped gates intercept ONLY flushes that already carry the raced
+      // prompt in their snapshot, so initialization flushes of either part pass through.
+      if (session?.id === oldSid && !oldGateReleased && evidenceIn(session, requestId)) {
+        oldFlushInFlight = true
+        await releaseOldFlush.promise
+        return origFlush(session)
+      }
+      if (replacementSid !== undefined && session?.id === replacementSid && evidenceIn(session, requestId)) {
+        if (failActive) return false
+        if (failFlush) return origFlush(session)
+        newFlushInFlight = true
+        await releaseNewFlush.promise
+      }
+      return origFlush(session)
+    }
+
+    let sendSettled = false
+    let sendPromise
+    try {
+      // Start a real clean part switch; `moveOn` parks inside its createSession call.
+      const switchPromise = host1.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
+        .then(result => ({ result }), error => ({ error }))
+      await createEntered.promise
+
+      // The Web DM send now races the in-flight switch: its prompt lands in the old
+      // part's inbox (the turn start is latched behind the switch maintenance) and
+      // its confirm-flush is gated so the part switch commits mid-flush.
+      sendPromise = host1.postBot('send', {
+        sessionId: chief.id,
+        requestId,
+        text: bodyText,
+      }).finally(() => { sendSettled = true })
+
+      await settle(
+        () => evidenceIn(host1.root.sessions.get(oldSid), requestId),
+        5000,
+        'raced prompt never reached the old part inbox',
+      )
+
+      // Let the switch commit: the old part is retired (pastOwners records it) while
+      // the confirm-flush is still awaiting the slow disk.
+      releaseCreate.resolve()
+      await settle(
+        () => host1.rt.pastOwners.has(oldSid) && oldFlushInFlight,
+        5000,
+        () => `part switch did not commit while the old-part confirm-flush was in flight (past=${host1.rt.pastOwners.has(oldSid)} flush=${oldFlushInFlight})`,
+      )
+
+      // The confirm-flush now resolves with the part already retired and the message
+      // still stranded unconsumed in the old part's inbox (the forward's own flush is
+      // still blocked, so the splice-out that hands it on cannot have happened).
+      oldGateReleased = true
+      releaseOldFlush.resolve()
+      if (failFlush) {
+        // The replacement flush keeps failing: the confirmation must fail closed,
+        // which settles fast with bot/unavailable — the response itself is asserted
+        // by the caller; here we only make sure the forward actually ran so the
+        // failure is exercised end to end.
+        await settle(() => host1.root.sessions.get(replacementSid) !== undefined, 5000, 'forward never attached the replacement part')
+      } else {
+        await settle(() => newFlushInFlight, 5000, 'forward onto the replacement part never reached its flush')
+        await delay(150)
+        assert.equal(
+          sendSettled,
+          false,
+          'Web DM send must NOT ack HTTP 200 while the replacement part has not durably flushed the forwarded message',
+        )
+      }
+
+      // Only now may the replacement part's flush complete; the confirmation has to
+      // ack through it, never through the retired part's stranded inbox evidence.
+      releaseNewFlush.resolve()
+      const res = await sendPromise
+      const settledSwitch = await switchPromise
+      assert.equal(settledSwitch.error, undefined, `part switch failed: ${settledSwitch.error ?? ''}`)
+      return {
+        res,
+        replacementSid,
+        requestId,
+        oldSid,
+        unfail: () => { failActive = false },
+      }
+    } finally {
+      releaseCreate.resolve()
+      releaseOldFlush.resolve()
+      releaseNewFlush.resolve()
+      failActive = false
+      host1.rt.createSession = origCreateSession
+      host1.root.sessions.flush = origFlush
+      if (sendPromise !== undefined) await sendPromise.catch(() => {})
+    }
+  }
+
+  // Case 1: replacement flush is delayed, then succeeds — HTTP 200 only after that flush,
+  // and the message survives an immediate crash-restart on the replacement part.
+  const okBody = `POST-FLUSH-SWITCH-OK-${randomUUID()}`
+  const okRun = await runPostFlushSwitchRace({ bodyText: okBody, failFlush: false })
+  assert.equal(okRun.res.status, 200)
+  assert.deepEqual(okRun.res.body, { ok: true, value: true })
+  assert.ok(okRun.replacementSid && okRun.replacementSid !== okRun.oldSid)
+
+  const oldEvidence = await host1.rt.readSessionEvidence(okRun.oldSid, undefined, { preferPersisted: true })
+  if (oldEvidence.status === 'ok') {
+    assert.equal(
+      oldEvidence.events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === okBody).length,
+      0,
+      'raced prompt must never log user/message on the retired part',
+    )
+  }
+
+  const crashDir = host1.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const persisted = await host2.rt.readSessionEvidence(okRun.replacementSid, undefined, { preferPersisted: true })
+  assert.equal(persisted.status, 'ok')
+  assert.equal(persisted.persisted, true)
+  assert.ok(
+    persisted.events.some(
+      ev => (ev?.type === 'user/message' && textOf(ev.data) === okBody)
+        || (ev?.type === 'agent/inbox/spliced'
+          && Array.isArray(ev.data?.inserted)
+          && ev.data.inserted.some(msg => textOf(msg) === okBody)),
+    ),
+    'confirmed replacement-part message must be durable on disk after crash-restart',
+  )
+
+  {
+    const { agent } = await host1.root.sessionController.resolveAgent(host1.rt.chatOf(chief.id))
+    await settle(() => agent.status === 'idle', 5000, 'replacement turn did not settle before case 2')
+  }
+
+  // Case 2: the replacement part's flush keeps failing — the send MUST fail closed
+  // with bot/unavailable (never HTTP 200), and once flush recovers the retry confirms
+  // without duplicating the prompt.
+  const failBody = `POST-FLUSH-SWITCH-FAIL-${randomUUID()}`
+  const failRun = await runPostFlushSwitchRace({ bodyText: failBody, failFlush: true })
+  assert.equal(failRun.res.status, 200)
+  assert.equal(failRun.res.body.ok, false, 'failed replacement flush after a mid-flush part-switch commit must fail closed')
+  assert.equal(failRun.res.body.error.code, 'bot/unavailable')
+  assert.equal(failRun.res.body.error.details.requestId, failRun.requestId)
+
+  failRun.unfail()
+  const retryRes = await host1.postBot('send', {
+    sessionId: chief.id,
+    requestId: failRun.requestId,
+    text: failBody,
+  })
+  assert.deepEqual(retryRes.body, { ok: true, value: true })
+  await settle(() => {
+    const fresh = host1.root.sessions.get(failRun.replacementSid)
+    if (typeof fresh?.snapshotEvents !== 'function') return false
+    return fresh.snapshotEvents().filter(ev => ev?.type === 'user/message' && textOf(ev.data) === failBody).length === 1
+  }, 5000, 'retry after replacement flush recovery must deliver the forwarded message exactly once')
+})
+
+test('Issue #3078: findAdmittedForSend cold retry never marks a retired part with only unconsumed inbox evidence as durable', async (t) => {
+  // Reproduces GPT-6.2 Sol's Path B: after a crash restart, the only persisted copy of
+  // the message is a pending inbox entry on a RETIRED part (never forwarded, never
+  // started as user/message there). Retrying with the same requestId must NOT report
+  // durable: true — while a real user/message recorded on a retired part's transcript
+  // stays durable evidence by design.
+  const host1 = await createRealDshWebHost(t)
+  const state1 = await host1.postBot('state', {})
+  const chief = state1.body.value.bots.find(b => b.id === state1.body.value.mainBotId)
+  assert.ok(chief)
+  const oldSid = chief.sessionId
+
+  // A settled ordinary turn: its append-only user/message belongs to this part's
+  // transcript forever, switch or not.
+  const startedRequestId = `started-req-${randomUUID()}`
+  const startedBody = `STARTED-TURN-${randomUUID()}`
+  const started = await host1.postBot('send', {
+    sessionId: chief.id,
+    requestId: startedRequestId,
+    text: startedBody,
+  })
+  assert.deepEqual(started.body, { ok: true, value: true })
+  {
+    const { agent } = await host1.root.sessionController.resolveAgent(oldSid)
+    await settle(() => agent.status === 'idle', 5000, 'started turn did not settle')
+  }
+
+  // A real clean part switch retires the part with nothing pending in its inbox.
+  const moved = await host1.rt.recoverNewPart(chief.id, oldSid, { manual: true, clean: true })
+  const replacementSid = moved.sessionId
+  assert.ok(replacementSid && replacementSid !== oldSid)
+  assert.ok(host1.rt.pastOwners.has(oldSid), 'switched-away part must be recorded in pastOwners')
+
+  // Simulate the stranded-inbox state a failed handoff leaves behind (GPT-6.2 Sol's
+  // Path B premise): a message whose only durable copy is a pending inbox entry on
+  // the retired part, unknown to the replacement part.
+  const strandedRequestId = `stranded-req-${randomUUID()}`
+  const strandedBody = `STRANDED-INBOX-${randomUUID()}`
+  const { agent: oldAgent } = await host1.root.sessionController.resolveAgent(oldSid)
+  oldAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: strandedBody }],
+    source: { kind: 'user', rpcId: strandedRequestId },
+  }))
+  assert.equal(await host1.root.sessions.flush(oldAgent.session), true, 'stranded inbox entry must reach the retired part disk log')
+
+  // Fixture truth: the replacement part has no trace of the stranded message, and
+  // the retired part carries it only as a pending inbox entry (never user/message).
+  const replEvidence = await host1.rt.readSessionEvidence(replacementSid, undefined, { preferPersisted: true })
+  assert.equal(replEvidence.events.some(
+    ev => ev?.type === 'agent/inbox/spliced' && Array.isArray(ev.data?.inserted)
+      && ev.data.inserted.some(msg => msg?.source?.rpcId === strandedRequestId),
+  ), false, 'fixture broken: replacement part unexpectedly carries the stranded message')
+  const oldCheck = await host1.rt.readSessionEvidence(oldSid)
+  assert.equal(oldCheck.status, 'ok')
+  assert.equal(oldCheck.events.some(ev => ev?.type === 'user/message' && (ev.data?.source?.rpcId === strandedRequestId || ev.data?.message?.source?.rpcId === strandedRequestId)), false,
+    'fixture broken: stranded message must never be a user/message on the retired part')
+  assert.equal(oldCheck.events.some(
+    ev => ev?.type === 'agent/inbox/spliced' && Array.isArray(ev.data?.inserted)
+      && ev.data.inserted.some(msg => msg?.source?.rpcId === strandedRequestId),
+  ), true, 'fixture broken: retired part must carry the stranded inbox entry')
+
+  // Immediate crash right after the fixture is durable, then a cold host restart.
+  const crashDir = host1.snapshotCrashDisk()
+  const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
+  const state2 = await host2.postBot('state', {})
+  assert.equal(state2.body.ok, true)
+  const coldReplacement = state2.body.value.bots.find(b => b.id === chief.id)?.sessionId
+  assert.equal(coldReplacement, replacementSid)
+
+  const coldOldEvidence = await host2.rt.readSessionEvidence(oldSid, undefined, { preferPersisted: true })
+  assert.equal(coldOldEvidence.status, 'ok')
+  assert.equal(coldOldEvidence.persisted, true)
+  assert.equal(coldOldEvidence.events.some(
+    ev => ev?.type === 'agent/inbox/spliced' && Array.isArray(ev.data?.inserted)
+      && ev.data.inserted.some(msg => msg?.source?.rpcId === strandedRequestId),
+  ), true, 'stranded inbox entry must survive the crash on the retired part disk log')
+
+  // Path B core regression: cold retry evidence scan must classify the stranded
+  // inbox entry as admitted (so no duplicate prompt is ever sent) but NOT durable.
+  const strandedHit = await host2.rt.findAdmittedForSend({
+    ref: chief.id,
+    sessionId: replacementSid,
+    requestId: strandedRequestId,
+    callerSupplied: true,
+  })
+  assert.equal(strandedHit.admitted, true, 'stranded retired-part inbox evidence must still dedupe the retry')
+  assert.equal(strandedHit.sessionId, oldSid)
+  assert.equal(
+    strandedHit.durable,
+    false,
+    'an unconsumed inbox entry stranded on a retired part must NEVER be reported durable',
+  )
+
+  // Contrast: the started turn's user/message on the same retired part IS durable
+  // history — the supersession guard must not regress it.
+  const startedHit = await host2.rt.findAdmittedForSend({
+    ref: chief.id,
+    sessionId: replacementSid,
+    requestId: startedRequestId,
+    callerSupplied: true,
+  })
+  assert.equal(startedHit.admitted, true)
+  assert.equal(startedHit.sessionId, oldSid)
+  assert.equal(startedHit.durable, true, 'a user/message transcript entry on a retired part stays durable evidence')
+
+  // Logical-cache parity: a repeat lookup on this cold host takes the noted
+  // admission path and must agree (never flip durable back to true).
+  const strandedHitAgain = await host2.rt.findAdmittedForSend({
+    ref: chief.id,
+    sessionId: replacementSid,
+    requestId: strandedRequestId,
+    callerSupplied: true,
+  })
+  assert.equal(strandedHitAgain.admitted, true)
+  assert.equal(strandedHitAgain.durable, false, 'cached retired-part inbox evidence must never turn durable either')
+
+  // End-to-end on the cold host: retrying the stranded send must fail closed with
+  // bot/unavailable instead of acking HTTP 200 on evidence nobody will ever consume.
+  const retry = await host2.postBot('send', {
+    sessionId: chief.id,
+    requestId: strandedRequestId,
+    text: strandedBody,
+  })
+  assert.equal(retry.status, 200)
+  assert.equal(retry.body.ok, false, 'cold retry of a stranded retired-part send must fail closed')
+  assert.equal(retry.body.error.code, 'bot/unavailable')
+  assert.equal(retry.body.error.details.requestId, strandedRequestId)
+})

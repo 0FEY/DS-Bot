@@ -2198,11 +2198,39 @@ export function install(rt) {
       }
     }
 
+    // `confirmSessionFlushed` re-checks supersession on its own verified inbox-only
+    // acks, but it also returns true for evidence shapes it cannot classify (stub
+    // sessions without snapshotEvents), and its caller must never ack a retired
+    // part whose only proof is a stranded, unconsumed inbox entry: such a part
+    // never runs again, so the replacement part is where durability must be shown.
+    // A `user/message` on the retired part is different — a turn that started there
+    // stays append-only on its transcript and counts as durable history.
+    const durableEvidenceOnPart = async (sid) => {
+      if (!isSupersededPart(sid)) return true
+      const st = sessionRequestState(sid, confirmedRequestId)
+      if (st.live) return st.hasUserMessage === true
+      // Rarely the session detaches right after its flush resolved; fall back to one
+      // persisted read and fail closed when it cannot be proven to be a started turn.
+      if (typeof rt.readSessionEvidence !== 'function') return false
+      try {
+        const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+        if (read?.status !== 'ok' || read.persisted !== true) return false
+        return eventsHaveRequestState(read.events, confirmedRequestId).hasUserMessage === true
+      } catch {
+        return false
+      }
+    }
+
+    const confirmPartDurable = async (sid) => {
+      if (!await tryConfirm(sid)) return false
+      return await durableEvidenceOnPart(sid)
+    }
+
     const confirmLiveCandidate = async (sid) => {
       const st = sessionRequestState(sid, confirmedRequestId)
       if (!st.live || !st.hasEvidence) return false
       if (isSupersededPart(sid) && !st.hasUserMessage) return false
-      if (await tryConfirm(sid)) return true
+      if (await confirmPartDurable(sid)) return true
       // If a part-switch parked the claimed prompt back into this part's inbox while
       // confirmSessionFlushed was waiting for claimed admission, re-confirm once now
       // that it sits in the inbox (still fails closed if flush fails).
@@ -2212,7 +2240,7 @@ export function install(rt) {
       if (switchedInPlace) {
         const after = sessionRequestState(sid, confirmedRequestId)
         if (after.live && after.hasEvidence && (!isSupersededPart(sid) || after.hasUserMessage)) {
-          if (await tryConfirm(sid)) return true
+          if (await confirmPartDurable(sid)) return true
         }
       }
       return false
@@ -2261,7 +2289,7 @@ export function install(rt) {
     // forward the prompt onto its replacement part).
     const initialDeliveredState = sessionRequestState(deliveredSid, confirmedRequestId)
     if (!isSupersededPart(deliveredSid) || initialDeliveredState.hasUserMessage) {
-      if (await tryConfirm(deliveredSid)) {
+      if (await confirmPartDurable(deliveredSid)) {
         return { durable: true, requestId: confirmedRequestId }
       }
       const switchedInPlace = rt.live?.get?.(deliveredSid)?.switched === true
@@ -2270,7 +2298,7 @@ export function install(rt) {
       if (switchedInPlace) {
         const after = sessionRequestState(deliveredSid, confirmedRequestId)
         if (after.live && after.hasEvidence && (!isSupersededPart(deliveredSid) || after.hasUserMessage)) {
-          if (await tryConfirm(deliveredSid)) {
+          if (await confirmPartDurable(deliveredSid)) {
             return { durable: true, requestId: confirmedRequestId }
           }
         }
