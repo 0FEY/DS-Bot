@@ -786,6 +786,7 @@ export function createUpdateController({
     openOwnApp: async () => { await getOwnAppUpdates()?.open?.() },
     downloadOwnApp: async () => { await getOwnAppUpdates()?.download?.() },
     setOwnAppAutoUpdate: async (enabled) => { await getOwnAppUpdates()?.setAutoUpdate?.(enabled === true) },
+    setOwnAppUpdateChannel: async (channel) => { await getOwnAppUpdates()?.setChannel?.(channel) },
   }
 
   return { actions, start }
