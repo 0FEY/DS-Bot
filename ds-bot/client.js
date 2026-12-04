@@ -2899,6 +2899,7 @@ var init_zh = __esm({
       "1 issue": "1 个问题",
       "Earlier output was dropped": "较早的输出已被截断",
       "Always allow is available on the computer": "“总是允许”仅支持在电脑端操作",
+      "Full access is available on the computer": "“完全权限”仅支持在电脑端操作",
       "Render document": "渲染文档",
       "Convert document": "转换文档",
       "Recalculate spreadsheet": "重算表格",
@@ -3484,6 +3485,7 @@ var init_zh = __esm({
       "Recent steps": "最近的操作",
       "failed": "失败",
       "Allow {name} to use {app}?": "允许 {name} 使用 {app} 吗？",
+      "Allow {name} to use all apps without asking": "允许 {name} 使用所有应用，不再逐个询问",
       "This time": "这一次",
       "Always": "一直允许",
       "Needs your confirmation": "需要你确认",
@@ -6184,6 +6186,7 @@ var init_ja = __esm({
       "Recent steps": "最近の操作",
       "failed": "失敗",
       "Allow {name} to use {app}?": "{name} に {app} の使用を許可しますか？",
+      "Allow {name} to use all apps without asking": "{name} にすべてのアプリの使用を確認なしで許可",
       "This time": "今回のみ",
       "Always": "常に許可",
       "Needs your confirmation": "確認が必要です",
@@ -6847,6 +6850,7 @@ var init_ja = __esm({
       "1 issue": "1 件の問題",
       "Earlier output was dropped": "以前の出力は省略されました",
       "Always allow is available on the computer": "「常に許可」はパソコン側でのみ使用できます",
+      "Full access is available on the computer": "「フルアクセス」はパソコン側でのみ使用できます",
       "Render document": "ドキュメントを描画",
       "Convert document": "ドキュメントを変換",
       "Recalculate spreadsheet": "スプレッドシートを再計算",
@@ -10466,6 +10470,7 @@ var init_ko = __esm({
       "Recent steps": "최근 조작",
       "failed": "실패",
       "Allow {name} to use {app}?": "{name}이(가) {app}을(를) 사용하도록 허용하시겠습니까?",
+      "Allow {name} to use all apps without asking": "{name}이(가) 묻지 않고 모든 앱을 사용하도록 허용",
       "This time": "이번에만",
       "Always": "항상 허용",
       "Needs your confirmation": "사용자 확인 필요",
@@ -11129,6 +11134,7 @@ var init_ko = __esm({
       "1 issue": "문제 1개",
       "Earlier output was dropped": "이전 출력이 생략되었습니다",
       "Always allow is available on the computer": "'항상 허용'은 컴퓨터에서만 사용할 수 있습니다",
+      "Full access is available on the computer": "'전체 권한'은 컴퓨터에서만 사용할 수 있습니다",
       "Render document": "문서 렌더링",
       "Convert document": "문서 변환",
       "Recalculate spreadsheet": "스프레드시트 다시 계산",
@@ -14749,6 +14755,7 @@ var init_es = __esm({
       "Recent steps": "Pasos recientes",
       "failed": "falló",
       "Allow {name} to use {app}?": "¿Permitir que {name} use {app}?",
+      "Allow {name} to use all apps without asking": "Permitir que {name} use todas las aplicaciones sin preguntar",
       "This time": "Esta vez",
       "Always": "Siempre",
       "Needs your confirmation": "Requiere tu confirmación",
@@ -15412,6 +15419,7 @@ var init_es = __esm({
       "1 issue": "1 problema",
       "Earlier output was dropped": "Se descartó la salida anterior",
       "Always allow is available on the computer": "«Permitir siempre» solo está disponible en el equipo",
+      "Full access is available on the computer": "«Acceso total» solo está disponible en el equipo",
       "Render document": "Renderizar documento",
       "Convert document": "Convertir documento",
       "Recalculate spreadsheet": "Recalcular hoja de cálculo",
@@ -18988,6 +18996,7 @@ var init_fr = __esm({
       "Recent steps": "Actions récentes",
       "failed": "échec",
       "Allow {name} to use {app}?": "Autoriser {name} à utiliser {app} ?",
+      "Allow {name} to use all apps without asking": "Autoriser {name} à utiliser toutes les applications sans demander",
       "This time": "Cette fois-ci",
       "Always": "Toujours",
       "Needs your confirmation": "Nécessite votre confirmation",
@@ -19651,6 +19660,7 @@ var init_fr = __esm({
       "1 issue": "1 problème",
       "Earlier output was dropped": "La sortie précédente a été tronquée",
       "Always allow is available on the computer": "« Toujours autoriser » est uniquement disponible sur l’ordinateur",
+      "Full access is available on the computer": "« Accès complet » est uniquement disponible sur l’ordinateur",
       "Render document": "Afficher le document",
       "Convert document": "Convertir le document",
       "Recalculate spreadsheet": "Recalculer la feuille de calcul",
@@ -23270,6 +23280,7 @@ var init_de = __esm({
       "Recent steps": "Letzte Schritte",
       "failed": "fehlgeschlagen",
       "Allow {name} to use {app}?": "{name} die Nutzung von {app} erlauben?",
+      "Allow {name} to use all apps without asking": "{name} erlauben, alle Apps ohne Rückfrage zu nutzen",
       "This time": "Diesmal",
       "Always": "Immer erlauben",
       "Needs your confirmation": "Bestätigung erforderlich",
@@ -23933,6 +23944,7 @@ var init_de = __esm({
       "1 issue": "1 Problem",
       "Earlier output was dropped": "Frühere Ausgabe wurde verworfen",
       "Always allow is available on the computer": "„Immer erlauben“ ist nur auf dem Computer verfügbar",
+      "Full access is available on the computer": "„Vollzugriff“ ist nur auf dem Computer verfügbar",
       "Render document": "Dokument rendern",
       "Convert document": "Dokument konvertieren",
       "Recalculate spreadsheet": "Tabelle neu berechnen",
@@ -34071,7 +34083,7 @@ function pollDelay(base, unchanged) {
   return Math.min(base * 2 ** steps, Math.max(base, POLL_MAX_MS));
 }
 function needsIdleSample(computer, settings) {
-  return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground");
+  return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground" || bot?.level === "full");
 }
 
 // src/client/team-core/actions.js
@@ -37602,9 +37614,9 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-submit{background:var(--bt-accent);color:var(--bt-accent-ink,#fff);animation:bt-q-submit-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards,bt-veil-in .16s ease-out backwards}
 @keyframes bt-q-submit-in{from{transform:translateX(8px) scale(.9)}}
 .bt-q-submit:hover:not(:disabled){opacity:.86}
-.bt-q-submit:disabled{opacity:.4;cursor:default}
+.bt-q-submit:disabled,.bt-q-btn:disabled{opacity:.4;cursor:default}
 .bt-q-btn{background:var(--bt-hover);color:var(--bt-ink)}
-.bt-q-btn:hover{background:var(--bt-active)}
+.bt-q-btn:hover:not(:disabled){background:var(--bt-active)}
 .bt-q-submit:focus-visible,.bt-q-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-q-foot{display:flex;justify-content:flex-end;gap:8px}
 .bt-q-raised{width:calc(var(--bt-chat-w,748px) - 32px);max-width:calc(100% - 32px);gap:0;padding:0;box-shadow:0 2px 8px rgba(20,20,20,.035),inset 0 0 0 .5px color-mix(in srgb,var(--bt-ink) 5%,transparent)}
@@ -39769,8 +39781,8 @@ var CARD_CSS = `
 :where(.bt-card-dot[data-tone=green]){background:var(--bt-green)}
 :where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
-:where(.bt-card-btn-danger){color:var(--bt-danger)}
-:where(.bt-card-btn-danger:hover:not(:disabled)){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
+.bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}
 @media (prefers-reduced-motion:reduce){:where(.bt-q-foot>button){transition:none}}
@@ -46212,13 +46224,14 @@ var LEVELS = [
   ["off", "Off"],
   ["view", "View only"],
   ["background", "Background"],
-  ["foreground", "Foreground"]
+  ["foreground", "Foreground"],
+  ["full", "Full access"]
 ];
 var levelId = (bot) => LEVELS.some(([id]) => id === bot?.computer?.level) ? bot.computer.level : "background";
 function LevelPicker({ bot, actions, run: run2, disabled }) {
   const level = levelId(bot);
   return (0, import_react27.createElement)(SelectMenu, {
-    className: "bt-level-pick",
+    className: level === "full" ? "bt-level-pick bt-level-pick-danger" : "bt-level-pick",
     "aria-label": t("Computer use level"),
     value: level,
     disabled,
@@ -46383,13 +46396,13 @@ function ComputerView({ bot, actions, hooks }) {
     ) : null
   );
 }
-function PendingAppAccess({ ask, actions, inline }) {
+function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = (0, import_react27.useState)(false);
   const busyRef = (0, import_react27.useRef)(false);
   const titleId = (0, import_react27.useId)();
   const keep = useDockHold(ask.sessionId, "computer-app", ask.id, actions, inline);
   const answer = (choice) => {
-    if (busyRef.current) return;
+    if (busyRef.current || readOnly) return;
     busyRef.current = true;
     keep();
     setClosed(true);
@@ -46400,17 +46413,26 @@ function PendingAppAccess({ ask, actions, inline }) {
       busyRef.current = false;
     });
   };
+  const botName = ask.botName ?? t("a Bot");
   return (0, import_react27.createElement)(ActionCard, {
     mode: inline ? "inline" : "dock",
     titleId,
     hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-    title: t("Allow {name} to use {app}?", { name: ask.botName ?? "a Bot", app: ask.appName }),
+    title: t("Allow {name} to use {app}?", { name: botName, app: ask.appName }),
     buttons: [
-      { key: "deny", label: t("Deny"), variant: "secondary", onClick: () => answer("deny") },
-      { key: "once", label: t("This time"), variant: "secondary", onClick: () => answer("once") },
-      { key: "always", label: t("Always"), variant: "primary", onClick: () => answer("always") }
+      { key: "deny", label: t("Deny"), variant: "secondary", disabled: readOnly, onClick: () => answer("deny") },
+      { key: "once", label: t("This time"), variant: "secondary", disabled: readOnly, onClick: () => answer("once") },
+      { key: "always", label: t("Always"), variant: "primary", disabled: readOnly, onClick: () => answer("always") },
+      {
+        key: "full",
+        label: t("Full access"),
+        variant: "danger",
+        disabled: readOnly,
+        title: t("Allow {name} to use all apps without asking", { name: botName }),
+        onClick: () => answer("full")
+      }
     ]
   });
 }
@@ -46461,15 +46483,16 @@ function AppAccessCall({ sessionId, callId, roster, actions, heldCards, hooks })
   const ask = hooks.useComputer?.((map) => Object.values(map.asks ?? {}).find((item) => item.callId === callId));
   if (!bot || ask === void 0 || !actions.computerAppAnswer) return (0, import_react27.createElement)(CellEmpty);
   if (heldCards?.[heldCardKey("computer-app", ask.id)] > 0) return (0, import_react27.createElement)(CellEmpty);
-  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true });
+  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true, readOnly: Boolean(roster?.readOnly) });
 }
 function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster((value) => value.byId[sessionId]);
+  const readOnly = useRoster((value) => Boolean(value?.readOnly));
   const ask = useComputer?.((map) => bot ? Object.values(map.asks ?? {}).find((item) => item.botId === bot.id && item.roomId === void 0) : void 0);
   const drawn = useCards?.((state) => ask?.callId !== void 0 && state[sessionId]?.[ask.callId] > 0) === true;
   const held = useHeldCards?.((state) => state[sessionId]?.[heldCardKey("computer-app", ask?.id)] > 0) === true;
   if (!bot || ask === void 0 || !actions.computerAppAnswer || drawn && !held) return null;
-  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false });
+  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly });
 }
 var HANDOFF_TITLES = {
   login: "Sign-in needed",
@@ -46598,6 +46621,7 @@ function ComputerIndicator({ useComputer, useRoster, actions }) {
 var COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-sel.bt-level-pick{max-width:200px}
+.bt-sel.bt-level-pick-danger{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 24%,var(--bt-line-2))}
 .bt-perm-state{font-size:13px;color:var(--bt-ink-2);margin-right:8px}
 .bt-perm-state[data-on]{color:var(--bt-green)}
 .bt-cview{display:flex;flex-direction:column;gap:12px}
@@ -81661,11 +81685,17 @@ function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = fals
     )
   );
 }
-function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
+function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly = false }) {
   const [busy, setBusy] = (0, import_react95.useState)(false);
+  const busyRef = (0, import_react95.useRef)(false);
   const answer = (choice) => {
+    if (busyRef.current || readOnly) return;
+    busyRef.current = true;
     setBusy(true);
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => setBusy(false));
+    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => {
+      busyRef.current = false;
+      setBusy(false);
+    });
   };
   const title = t("Allow {name} to use {app}?", { name: bot.name, app: ask.appName });
   return (0, import_react95.createElement)(
@@ -81676,9 +81706,16 @@ function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
     (0, import_react95.createElement)(
       "div",
       { className: "bt-mw-actions" },
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("deny") }, t("Deny")),
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("once") }, t("This time")),
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy, onClick: () => answer("always") }, t("Always"))
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("deny") }, t("Deny")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("once") }, t("This time")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy || readOnly, onClick: () => answer("always") }, t("Always")),
+      (0, import_react95.createElement)("button", {
+        type: "button",
+        className: "bt-q-btn bt-card-btn-danger",
+        disabled: busy || readOnly,
+        title: t("Allow {name} to use all apps without asking", { name: bot.name }),
+        onClick: () => answer("full")
+      }, t("Full access"))
     )
   );
 }
@@ -81733,7 +81770,7 @@ function MemberApprovals({ entry, bot, actions, readOnly = false }) {
     "div",
     { className: "bt-member-cards" },
     (entry.approvals ?? []).map((approval) => (0, import_react95.createElement)(ApprovalCard, { key: `t:${approval.id}`, approval, bot, actions, readOnly })),
-    (entry.computerAsks ?? []).map((ask) => (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions }))
+    (entry.computerAsks ?? []).map((ask) => (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions, readOnly }))
   );
 }
 function approvalSummary(approvals) {
@@ -81779,7 +81816,7 @@ function ApprovalIslandPod({ approvals, open, room: room2, targetId = room2?.id,
     open ? (0, import_react95.createElement)(
       "div",
       { className: "bt-apv-panel", role: "region", "aria-label": t("Waiting for your approval") },
-      approvals.map((item) => item.kind === "computer-app" ? (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true }) : (0, import_react95.createElement)(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly }))
+      approvals.map((item) => item.kind === "computer-app" ? (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true, readOnly }) : (0, import_react95.createElement)(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly }))
     ) : null
   );
 }
@@ -81843,7 +81880,7 @@ var MEMBER_CSS = `
 .bt-mw-reason{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .bt-mw-code{display:block;padding:4px 8px;border-radius:6px;background:var(--bt-main);font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-mw-scope{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:11.5px;line-height:16px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-mw-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:4px}
+.bt-mw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:4px}
 .bt-mw-actions>button{height:28px;padding:0 12px;font-size:12px}
 .bt-mw-actions>button:disabled{opacity:.5;cursor:default}
 @media (prefers-reduced-motion:reduce){.bt-mw-pill,.bt-mw-dock[data-leaving] .bt-mw-pill,.bt-mw-face,.bt-mw-label,.bt-member,.bt-mw-card{animation:none}.bt-mw-pill{transition:background-color .12s ease}.bt-member-stop{transition:opacity .12s ease,background-color .12s ease,color .12s ease}}
@@ -85050,7 +85087,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     }
     case "computer": {
       const ask = hooks.asks[item.ref];
-      return ask && bot ? (0, import_react105.createElement)(ComputerAppApprovalCard, { ask, bot, actions: guardedActions }) : compact2("Open in chat", open);
+      return ask && bot ? (0, import_react105.createElement)(ComputerAppApprovalCard, { ask, bot, actions: guardedActions, readOnly: Boolean(roster?.readOnly) }) : compact2("Open in chat", open);
     }
     case "question": {
       const question = roster.questions?.[item.sessionId];

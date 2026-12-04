@@ -133,7 +133,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     case 'computer': {
       const ask = hooks.asks[item.ref]
       return ask && bot
-        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions })
+        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions, readOnly: Boolean(roster?.readOnly) })
         : compact('Open in chat', open)
     }
     case 'question': {
