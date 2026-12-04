@@ -49,6 +49,7 @@ async function createRealDshHost(t, {
   onStream,
   existingHome,
   existingRootDir,
+  extraProviders = [],
 } = {}) {
   const baseDir = existingRootDir ?? mkdtempSync(join(tmpdir(), 'ds-bot-pool-'))
   if (!existingRootDir) tempDirs.push(baseDir)
@@ -125,7 +126,7 @@ async function createRealDshHost(t, {
       yield { type: 'finish', reason: { kind: 'stop' } }
     }
   }
-  root.llm.registerAdapter(['pool-test'], new PoolTestAdapter())
+  root.llm.registerAdapter(['pool-test', ...extraProviders], new PoolTestAdapter())
   await mountAgentLoopTestHarness(root)
 
   const defaultSelection = { provider: 'pool-test', model: 'm1' }
@@ -937,4 +938,128 @@ test('real DSH SessionController: concurrent rt.save() / syncScopedTools during 
   await rt.save()
   const nextBot = await rt.createBot({ name: 'AfterDispose', role: 'Helper', model: 'pool-test/m1' })
   await waitKickoffs(root, rt, seenPrompts, [rt.chatOf(nextBot.id)])
+})
+
+test('real DSH SessionController: historical fork derives initial model route from the forked seed prefix, matching post-restart behavior (#3109)', async (t) => {
+  const routedProviders = new Map()
+  const trackRequests = (root) => {
+    root.on('session/event', (session, ev) => {
+      if (ev?.type !== 'request/header' || typeof session?.id !== 'string') return
+      const provider = ev.data?.header?.config?.provider
+      const list = routedProviders.get(session.id) ?? []
+      list.push(provider)
+      routedProviders.set(session.id, list)
+    })
+  }
+
+  const host1 = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    extraProviders: ['pool-alt'],
+  })
+  trackRequests(host1.root)
+  await host1.rt.load()
+  // Create a plain managed session (no pre-turn model/selection event) and run its first turn
+  // on default provider A (`pool-test`), so the first `turn/start` prefix has neither
+  // `model/selection` nor `request/header`.
+  const created = await host1.rt.createManagedSession({ cwd: host1.teamDir })
+  const sourceSid = created.sessionId
+  await sendUser(host1.root, sourceSid, 'first turn on default')
+  await settle(
+    () => (routedProviders.get(sourceSid) ?? []).includes('pool-test')
+      && host1.root.agents.get(sourceSid)?.status === 'idle',
+    10_000,
+    () => `source first turn on pool-test did not settle: ${JSON.stringify(routedProviders.get(sourceSid))}`,
+  )
+
+  // Switch the source session to provider B (`pool-alt`) and complete a turn there,
+  // while keeping the host's profile default model on provider A (`pool-test`).
+  await host1.root.sessionController.selectModel({ sessionId: sourceSid, provider: 'pool-alt', model: 'm1' })
+  await host1.root.agentDefaultModel.saveSelection({ provider: 'pool-test', model: 'm1' })
+  await sendUser(host1.root, sourceSid, 'turn on alt')
+  await settle(
+    () => (routedProviders.get(sourceSid) ?? []).includes('pool-alt')
+      && host1.root.agents.get(sourceSid)?.status === 'idle',
+    10_000,
+    () => `source turn on pool-alt did not settle: ${JSON.stringify(routedProviders.get(sourceSid))}`,
+  )
+
+  const observedBeforeBack = await host1.root.sessionQuery.observeSession(sourceSid)
+  const firstTurnStart = observedBeforeBack.events.find(ev => ev.type === 'turn/start')
+  const altTurnEnd = observedBeforeBack.events.findLast(ev => ev.type === 'turn/end')
+  assert.ok(firstTurnStart !== undefined, 'source must contain an initial turn/start')
+  assert.ok(altTurnEnd !== undefined, 'source must contain a completed turn on pool-alt')
+  const earlyPrefix = observedBeforeBack.events.slice(0, firstTurnStart.seq + 1)
+  assert.equal(
+    earlyPrefix.some(ev => ev.type === 'model/selection' || ev.type === 'request/header'),
+    false,
+    'fixture check: early cut must have no recorded model/selection or request/header',
+  )
+  observedBeforeBack[Symbol.dispose]?.()
+
+  // 1) While the source tail is currently on provider B (`pool-alt`), fork at the early
+  // `turn/start` cut and immediately send: must route to default provider A (`pool-test`),
+  // never leaking the later `pool-alt` selection from the source tail.
+  const forkEarlyImmediate = await host1.rt.forkManagedSession({ sessionId: sourceSid, atSeq: firstTurnStart.seq })
+  await sendUser(host1.root, forkEarlyImmediate.sessionId, 'first send on early fork')
+  await settle(
+    () => (routedProviders.get(forkEarlyImmediate.sessionId)?.length ?? 0) >= 1
+      && host1.root.agents.get(forkEarlyImmediate.sessionId)?.status === 'idle',
+    10_000,
+    'early immediate fork did not stream',
+  )
+  assert.equal(
+    routedProviders.get(forkEarlyImmediate.sessionId)[0],
+    'pool-test',
+    'early fork without seed model record must route to default provider A',
+  )
+
+  // 2) Fork at the same early cut before host restart (sent only after restart below).
+  const forkEarlyRestart = await host1.rt.forkManagedSession({ sessionId: sourceSid, atSeq: firstTurnStart.seq })
+
+  // 3) Switch the source tail back to provider A (`pool-test`), then fork at the historical
+  // `pool-alt` turn/end: the fork must honor the seeded `pool-alt` selection, not the later tail.
+  await host1.root.sessionController.selectModel({ sessionId: sourceSid, provider: 'pool-test', model: 'm1' })
+  await sendUser(host1.root, sourceSid, 'back to default')
+  await settle(
+    () => (routedProviders.get(sourceSid) ?? []).at(-1) === 'pool-test'
+      && host1.root.agents.get(sourceSid)?.status === 'idle',
+    10_000,
+    'source return turn on pool-test did not settle',
+  )
+  const forkMidAlt = await host1.rt.forkManagedSession({ sessionId: sourceSid, atSeq: altTurnEnd.seq })
+  await sendUser(host1.root, forkMidAlt.sessionId, 'first send on alt fork')
+  await settle(
+    () => (routedProviders.get(forkMidAlt.sessionId)?.length ?? 0) >= 1
+      && host1.root.agents.get(forkMidAlt.sessionId)?.status === 'idle',
+    10_000,
+    'mid-alt fork did not stream',
+  )
+  assert.equal(
+    routedProviders.get(forkMidAlt.sessionId)[0],
+    'pool-alt',
+    'historical fork at pool-alt cut must route to pool-alt from its seed',
+  )
+
+  await host1.root.fiber.dispose()
+
+  const host2 = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    extraProviders: ['pool-alt'],
+    existingHome: host1.home,
+    existingRootDir: host1.baseDir,
+  })
+  trackRequests(host2.root)
+  await host2.rt.load()
+  await sendUser(host2.root, forkEarlyRestart.sessionId, 'first send after restart')
+  await settle(
+    () => (routedProviders.get(forkEarlyRestart.sessionId)?.length ?? 0) >= 1
+      && host2.root.agents.get(forkEarlyRestart.sessionId)?.status === 'idle',
+    10_000,
+    'restarted early fork did not stream',
+  )
+  assert.equal(
+    routedProviders.get(forkEarlyRestart.sessionId)[0],
+    'pool-test',
+    'early fork resumed after restart must also route to default provider A',
+  )
 })
