@@ -1035,10 +1035,10 @@ export function install(rt) {
     const callMethod = call?.method ?? exec.name
     const levelReason = levelRefusalReason(bot.id, { kind: callKind, method: callMethod }, bot.name)
     if (levelReason !== undefined) return refuse(levelReason)
-    if (levelOf(bot) === 'full') return undefined
     if (isAppRevoking(bot.id, app)) {
       return refuse(`${bot.name} no longer has access to ${app.name}.`)
     }
+    if (levelOf(bot) === 'full') return undefined
     const decisions = decisionsOf(bot.id, sessionId)
     const decision = decisions.get(app.key)
     if (decision === 'deny') return refuse(`The user did not allow ${bot.name} to use ${app.name}.`, COMPUTER_USER_DENIED_INFO)
@@ -1530,11 +1530,11 @@ export function install(rt) {
     app.key = appKeyOf(app)
     if (!normName(app.name) || (legacy && flight?.sessionId !== sessionId)) return deny()
     if (isProtectedApp(app)) return deny()
+    if (isAppRevoking(bot.id, app)) return deny()
     if (levelOf(bot) === 'full') {
       if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
       return allow()
     }
-    if (isAppRevoking(bot.id, app)) return deny()
     const stable = hasStableIdentity(app)
     // Legacy DSH can launch the app before returning its bundle ID. A matching
     // path alone cannot authorize that launch.
@@ -1657,7 +1657,7 @@ export function install(rt) {
     const levelReason = levelRefusalReason(botId, call, fallbackName)
     if (levelReason !== undefined) return { reason: levelReason }
     const currentBot = rt.botOf(botId)
-    if (call.provider === 'cua' && app !== undefined && app.tentative === true && levelOf(currentBot) !== 'full') {
+    if (call.provider === 'cua' && app !== undefined && app.tentative === true) {
       // DSH getApp selectors may be a display name, bundle ID, absolute path, or PID
       // whose resolved identity is not known until the provider returns. Any revoke
       // in progress or completed for this Bot since gate entry must therefore refuse
@@ -1748,7 +1748,7 @@ export function install(rt) {
     try {
       let handoffConsent
       // Every refusal is decided before a lease is taken.
-      if (call.provider === 'cua' && app !== undefined && app.tentative === true && level !== 'full') {
+      if (call.provider === 'cua' && app !== undefined && app.tentative === true) {
         if (hasPendingRevokeForBot(bot.id)) {
           return { kind: 'deny', reason: `${bot.name} no longer has access to ${app.name}.` }
         }
@@ -2314,25 +2314,46 @@ export function install(rt) {
   }), 'ds-bot: computer use section')
 
   // ---- Actions exposed to the channel ----
-  const setEnabled = async (value) => {
-    await rt.load()
-    const readOnly = rt.readOnly()
-    if (readOnly !== undefined) throw new Error(readOnly)
+  let enabledQueue = Promise.resolve()
+  const invalidateGlobalEnabled = () => {
+    globalOffEpoch += 1
+    leases.releaseAll()
+    unexecutedLeases.clear()
+    for (const { abort } of inFlight.values()) abort.abort(new Error('Computer use was turned off'))
+    for (const { abort } of pendingGates) abort.abort(new Error('Computer use was turned off'))
+  }
+  const setEnabled = (value) => {
     const next = value === true
-    if (enabled() !== next) {
-      state.computer ??= {}
-      state.computer.enabled = next
-      await rt.save()
-    }
-    if (next) {
-      void ensureProvider()
-      setProviderStatus(providerStatus.state === 'off' ? { state: 'loading' } : providerStatus)
-    } else {
-      await teardownProvider()
-      setProviderStatus({ state: 'off' })
-    }
-    refreshComputer()
-    return rt.computerView()
+    if (!next && rt.readOnly() === undefined) invalidateGlobalEnabled()
+    const run = enabledQueue.then(async () => {
+      await rt.load()
+      const readOnly = rt.readOnly()
+      if (readOnly !== undefined) throw new Error(readOnly)
+      if (!next) invalidateGlobalEnabled()
+      if (enabled() !== next) {
+        const previousEnabled = state.computer?.enabled
+        state.computer ??= {}
+        state.computer.enabled = next
+        try {
+          await rt.save()
+        } catch (error) {
+          if (previousEnabled === undefined) delete state.computer.enabled
+          else state.computer.enabled = previousEnabled
+          throw error
+        }
+      }
+      if (next) {
+        void ensureProvider()
+        setProviderStatus(providerStatus.state === 'off' ? { state: 'loading' } : providerStatus)
+      } else {
+        await teardownProvider()
+        setProviderStatus({ state: 'off' })
+      }
+      refreshComputer()
+      return rt.computerView()
+    })
+    enabledQueue = run.catch(() => {})
+    return run
   }
   const setLevel = async (botId, level) => {
     if (!LEVELS.includes(level)) throw new Error(`Level must be one of ${LEVELS.join(', ')}`)
@@ -2417,6 +2438,7 @@ export function install(rt) {
     markAnyRevokeEpoch(botId)
     markRevokeEpoch(botId, preAliases)
     const endPendingRevoke = beginPendingRevoke(botId, preAliases)
+    let endPostPendingRevoke
     let result
     let grant
     let access
@@ -2460,6 +2482,7 @@ export function install(rt) {
       wanted = normName(grant?.name ?? appKey)
       const { aliases, matchesApp } = collectRevokeAliases(grantId, grantPath, wanted)
       recorded = [...sessionApps.values()].flatMap(map => [...map.values()]).find(matchesApp)
+      endPostPendingRevoke = beginPendingRevoke(botId, aliases)
       markRevokeEpoch(botId, aliases)
       // A "This time" must not outlive the revoke, in any of this Bot's Sessions.
       for (const [key, decisions] of sessionDecisions) {
@@ -2481,26 +2504,30 @@ export function install(rt) {
           if (key.startsWith('handle:')) map.delete(key)
         }
       }
+      // The provider's CuaApplicationId is an opaque hash, so a bundle id cannot be
+      // revoked directly; and its per-agent session grants cannot be addressed at
+      // all — the guard above is what enforces a revoke. What applications() can
+      // reach is the provider's saved/session-wide decision records, matched by
+      // executable path (or by id/name when no path is available). Keep pendingRevoke
+      // active until provider cleanup settles so new calls cannot use stale provider grants.
+      if (access !== undefined && typeof access.applications === 'function' && typeof access.revoke === 'function') {
+        try {
+          const state = await access.applications()
+          const wantedPath = grantPath ?? nonEmpty(recorded?.path)
+          const wantedName = normName(grant?.name ?? recorded?.name ?? appKey)
+          for (const entry of [...(state?.allowedApps ?? []), ...(state?.blockedApps ?? [])]) {
+            const match = wantedPath !== undefined
+              ? entry.executablePath === wantedPath
+              : (grantId !== undefined ? entry.id === grantId : wantedName !== '' && normName(entry.name) === wantedName)
+            if (match && typeof entry.id === 'string') await access.revoke(entry.id).catch(() => {})
+          }
+        } catch (error) { rt.warn('ds-bot: revoking %s in the provider failed: %s', wanted, error) }
+      }
+      markAnyRevokeEpoch(botId)
+      markRevokeEpoch(botId, aliases)
     } finally {
+      endPostPendingRevoke?.()
       endPendingRevoke()
-    }
-    // The provider's CuaApplicationId is an opaque hash, so a bundle id cannot be
-    // revoked directly; and its per-agent session grants cannot be addressed at
-    // all — the guard above is what enforces a revoke. What applications() can
-    // reach is the provider's saved/session-wide decision records, matched by
-    // executable path (or by id/name when no path is available).
-    if (access !== undefined && typeof access.applications === 'function' && typeof access.revoke === 'function') {
-      try {
-        const state = await access.applications()
-        const wantedPath = grantPath ?? nonEmpty(recorded?.path)
-        const wantedName = normName(grant?.name ?? recorded?.name ?? appKey)
-        for (const entry of [...(state?.allowedApps ?? []), ...(state?.blockedApps ?? [])]) {
-          const match = wantedPath !== undefined
-            ? entry.executablePath === wantedPath
-            : (grantId !== undefined ? entry.id === grantId : wantedName !== '' && normName(entry.name) === wantedName)
-          if (match && typeof entry.id === 'string') await access.revoke(entry.id).catch(() => {})
-        }
-      } catch (error) { rt.warn('ds-bot: revoking %s in the provider failed: %s', wanted, error) }
     }
     return true
   }

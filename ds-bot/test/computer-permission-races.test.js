@@ -20,21 +20,21 @@ const TEAM = {
   questions: {},
 }
 
-function setup(team) {
+function setup(team, services = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-computer-race-'))
   const { writeFileSync } = process.getBuiltinModule('node:fs')
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
-  const ctx = fakeContext({ services: {} })
+  const ctx = fakeContext({ services })
   const rt = createRuntime(ctx, { home })
   return { ctx, home, rt }
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve))
 
-async function boot(t, computer) {
+async function boot(t, computer, services = {}) {
   const team = structuredClone(TEAM)
   if (computer !== undefined) team.bots.w1.computer = computer
-  const { ctx, home, rt } = setup(team)
+  const { ctx, home, rt } = setup(team, services)
   t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
   await rt.load()
   await rt.computerEndpoint('set-enabled', { enabled: true })
@@ -1318,10 +1318,10 @@ test('macOS getApp path/PID selectors respect revoke without path/PID in grant, 
     const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
     await track(
       { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-seed-real' },
-      async () => ({ isError: false, value: { appHandle: 'h-seed', name: 'Notes', bundleId: 'com.apple.Notes' } }),
+      async () => ({ isError: false, value: { appHandle: 'h-seed', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }),
     )
     const execPath = { name: 'cua', arguments: { method: 'getApp', params: { selector: '/System/Applications/Notes.app/Contents/MacOS/Notes' } }, agent: { id: 'w1' }, callId: 'c-path-sel', token: Symbol('tPathSel') }
-    const execPid = { name: 'cua', arguments: { method: 'getApp', params: { selector: 44 } }, agent: { id: 'w1' }, callId: 'c-pid-sel', token: Symbol('tPidSel') }
+    const execPid = { name: 'cua', arguments: { method: 'getApp', params: { selector: '44' } }, agent: { id: 'w1' }, callId: 'c-pid-sel', token: Symbol('tPidSel') }
     assert.equal((await gate(execPath, async () => ({ kind: 'ask' }))).kind, 'ask')
     assert.equal((await gate(execPid, async () => ({ kind: 'ask' }))).kind, 'ask')
 
@@ -1371,5 +1371,99 @@ test('macOS getApp path/PID selectors respect revoke without path/PID in grant, 
     assert.equal(executed, false, 'Off->Full toggle must invalidate pre-Off approvedGates entry')
     assert.equal(res.isError, true)
     assert.match(res.content[0]?.text ?? '', /stopped or cancelled/)
+  }
+})
+
+test('Full mode getApp honors revoke, pendingRevoke spans provider cleanup, and concurrent global setEnabled(false/true) invalidates pre-disable approvals', async (t) => {
+  // Part 1: In Full mode, a getApp approved before revoke-app is refused before native provider dispatch.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const exec = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-full-rev', token: Symbol('tFullRev') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+
+    assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+
+    let providerCalls = 0
+    const res = await track(exec, async () => { providerCalls += 1; return { isError: false, value: { appHandle: 'h1', name: 'Notes', bundleId: 'com.apple.Notes', running: true } } })
+    assert.equal(providerCalls, 0, 'Full mode getApp queued before revoke must not reach native provider')
+    assert.equal(res.isError, true)
+    assert.match(res.content[0]?.text ?? '', /no longer has access/)
+  }
+
+  // Part 2: revoke-app keeps pendingRevoke active across provider cleanup (cuaAccess.applications/revoke),
+  // blocking new getApp calls until the provider's stale grant is actually revoked.
+  {
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', path: '/System/Applications/Notes.app/Contents/MacOS/Notes', grantedAt: 1 }
+    const providerCleanupGate = deferred()
+    const providerEntered = deferred()
+    let providerRevokedId
+    const { rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } }, {
+      cuaAccess: {
+        applications: async () => {
+          providerEntered.resolve()
+          await providerCleanupGate.promise
+          return {
+            allowedApps: [{ id: 'opaque-notes-id', name: 'Notes', executablePath: '/System/Applications/Notes.app/Contents/MacOS/Notes' }],
+            blockedApps: [],
+          }
+        },
+        revoke: async (id) => {
+          providerRevokedId = id
+        },
+      },
+    })
+
+    const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
+    await providerEntered.promise
+
+    // Save has already completed, but provider cleanup has not finished yet.
+    const execDuringCleanup = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-during-cleanup', token: Symbol('tDuringCleanup') }
+    const gateRes = await gate(execDuringCleanup, async () => ({ kind: 'allow' }))
+    assert.equal(gateRes.kind, 'deny', 'new getApp must be refused while provider revoke cleanup is still pending')
+    assert.match(gateRes.reason, /no longer has access/)
+
+    providerCleanupGate.resolve()
+    assert.equal(await revoking, true)
+    assert.equal(providerRevokedId, 'opaque-notes-id')
+  }
+
+  // Part 3: Concurrent global setEnabled(false) + setEnabled(true) during save still invalidates
+  // pre-disable approvedGates entries before dispatch.
+  {
+    const { ctx, rt, gate } = await boot(t, { level: 'full' })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-global-race', token: Symbol('tGlobalRace') }
+    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+
+    const realSave = rt.save
+    const saveEntered = deferred()
+    const saveRelease = deferred()
+    let paused = false
+    rt.save = async (...args) => {
+      if (!paused) {
+        paused = true
+        saveEntered.resolve()
+        await saveRelease.promise
+      }
+      return realSave.apply(rt, args)
+    }
+    try {
+      const disabling = rt.computerEndpoint('set-enabled', { enabled: false })
+      await saveEntered.promise
+      const reenabling = rt.computerEndpoint('set-enabled', { enabled: true })
+
+      // Even before save completes, disabling must already have invalidated the pre-disable approval.
+      let executed = false
+      const midRes = await track(exec, async () => { executed = true; return { isError: false, content: [] } })
+      assert.equal(executed, false, 'concurrent global setEnabled(false/true) must refuse pre-disable approval')
+      assert.equal(midRes.isError, true)
+
+      saveRelease.resolve()
+      await Promise.all([disabling, reenabling])
+    } finally {
+      rt.save = realSave
+    }
   }
 })
