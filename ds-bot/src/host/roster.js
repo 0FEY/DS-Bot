@@ -1496,16 +1496,13 @@ export function install(rt) {
   }
 
   async function deleteRoomInner(room) {
-    // The group's memory is archived ONLY after the room record is durably deleted
-    // (see below): moving it first would orphan a live group whose archive of a part
-    // or segment fails — the room would stay in the state for retry while its memory
-    // already sits in the archive. What the archive needs of the room is captured
-    // here, before dropGroupSession empties the records.
-    const roomForMemory = {
-      ...room,
-      parts: [...(room.parts ?? [])],
-      sessions: { ...room.sessions },
-      segments: Object.fromEntries(Object.entries(room.segments ?? {}).map(([botId, segments]) => [botId, [...(segments ?? [])]])),
+    // Fence the deletion with the current team write lease up front: a read-only host
+    // or one that lost the state lock must fail before archiving any Session or
+    // touching durable state.
+    let writeLease
+    if (rt.hasLoaded?.() === true && typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function') {
+      writeLease = rt.teamWriteLease()
+      rt.assertTeamWriteLease(writeLease)
     }
     // Settle pending roomReports with their rich deletion notice BEFORE sweeping remaining
     // coordination works so `forgetRoomReports` still finds every open report.
@@ -1533,15 +1530,14 @@ export function install(rt) {
     // Session already gone from DSH resolves as archived (the delete stays idempotent);
     // every other failure rejects the deletion here, while the room record is still
     // whole — and its memory still live — so the caller can retry safely. The loop
-    // converges: every pass either archives at least one new Session or ends it, and
-    // parts.js refuses to publish a fresh part once the room record is gone, which is
-    // the synchronous cut the loop exits into.
+    // converges: every pass either archives at least one new Session or ends it.
     const archiveIds = new Set()
     let archiveFailure
     for (;;) {
       const pending = [...collectRoomSessionIds()].filter(sessionId => !archiveIds.has(sessionId))
       if (pending.length === 0) break
       for (const sid of pending) {
+        if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
         archiveIds.add(sid)
         try {
           await ctx.workspaceRegistry.archiveSession(sid, { stopActivity: true })
@@ -1552,10 +1548,94 @@ export function install(rt) {
       }
     }
     if (archiveFailure !== undefined) throw archiveFailure
-    // Final synchronous collection: nothing can publish onto the room between here and
-    // the `delete state.rooms` below, since neither yields — this is the exact set the
-    // deletion covers.
-    const allSessionIds = collectRoomSessionIds()
+    if (writeLease !== undefined) rt.assertTeamWriteLease(writeLease)
+
+    // Transactional state commit: snapshot the deletion without mutating in-memory
+    // `state.rooms[room.id]` until `state.json` is durably written under the lock.
+    // On EIO, ELOCKLOST, or read-only lock loss, `stageDelete` reverts synchronously
+    // before any I/O and `commit` never runs — so the room stays whole in memory and
+    // on disk, a later unrelated save does not silently drop it, live group memory
+    // remains untouched, and a retry of `deleteRoom(room.id)` finds the room cleanly.
+    const sessionStateMaps = () => [
+      state.switching,
+      state.questions,
+      state.views,
+      state.closedCards,
+      state.closedCardSeqs,
+      state.exchangeTurns,
+    ].filter(Boolean)
+    let committedSids = collectRoomSessionIds()
+    const removeRoomFromState = (sids = committedSids) => {
+      // The canonical id keys the room everywhere: `roomOf` also resolves the group's
+      // current Session id, so the raw argument can be a Session id whose `delete` and
+      // ledger drop would silently miss the room.
+      delete state.rooms[room.id]
+      for (const map of sessionStateMaps()) {
+        for (const sid of sids) delete map[sid]
+      }
+    }
+    const stageDelete = () => {
+      committedSids = collectRoomSessionIds()
+      const savedRoom = Object.hasOwn(state.rooms, room.id) ? state.rooms[room.id] : undefined
+      const savedEntries = []
+      for (const map of sessionStateMaps()) {
+        for (const sid of committedSids) {
+          if (Object.hasOwn(map, sid)) savedEntries.push([map, sid, map[sid]])
+        }
+      }
+      const savedRequests = []
+      const now = Date.now()
+      for (const requests of Object.values(state.secretRequests ?? {})) {
+        if (!Array.isArray(requests)) continue
+        for (const request of requests) {
+          if (request?.roomId !== room.id || !committedSids.has(request.sessionId)
+            || (request.status !== 'pending' && request.answerPending !== true)) continue
+          savedRequests.push([
+            request,
+            request.status,
+            request.settledAt,
+            Object.hasOwn(request, 'answerPending'),
+            request.answerPending,
+          ])
+          request.status = 'canceled'
+          request.settledAt = now
+          delete request.answerPending
+        }
+      }
+      removeRoomFromState(committedSids)
+      return () => {
+        if (savedRoom !== undefined) state.rooms[room.id] = savedRoom
+        for (const [map, sid, value] of savedEntries) map[sid] = value
+        for (const [request, status, settledAt, hadAnswerPending, answerPending] of savedRequests) {
+          request.status = status
+          if (settledAt === undefined) delete request.settledAt
+          else request.settledAt = settledAt
+          if (hadAnswerPending) request.answerPending = answerPending
+          else delete request.answerPending
+        }
+      }
+    }
+    let committed = false
+    await rt.save({
+      required: true,
+      stage: stageDelete,
+      commit: () => {
+        committed = true
+        removeRoomFromState(committedSids)
+      },
+    })
+    if (!committed) removeRoomFromState(committedSids)
+
+    // The room removal is now durable on disk and committed in memory. Capture what
+    // `archiveGroupMemory` needs before `dropGroupSession` empties `room.sessions` and
+    // `room.segments`, then tear down runtime state and archive live group memory.
+    const allSessionIds = new Set([...committedSids, ...collectRoomSessionIds()])
+    const roomForMemory = {
+      ...room,
+      parts: [...(room.parts ?? [])],
+      sessions: { ...room.sessions },
+      segments: Object.fromEntries(Object.entries(room.segments ?? {}).map(([botId, segments]) => [botId, [...(segments ?? [])]])),
+    }
     const memberSegments = Object.values(room.segments ?? {}).flat().map(segment => segment?.sessionId).filter(Boolean)
     const partIds = (room.parts ?? []).map(segment => segment?.sessionId).filter(Boolean)
     const roomSessions = new Set([rt.sessionOfRoom(room), ...partIds].filter(Boolean))
@@ -1569,31 +1649,16 @@ export function install(rt) {
     const releaseRetains = [...roomSessions].map(sid => rt.retainLocalAgentSession?.(sid))
     try {
       for (const sid of roomSessions) {
-        delete state.switching[sid]
-        delete state.questions[sid]
-        if (state.views !== undefined) delete state.views[sid]
-        if (state.closedCards !== undefined) delete state.closedCards[sid]
-        if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[sid]
-        delete state.exchangeTurns[sid]
         rt.forgetSessionParts?.(sid, { keepLocalAgentBinding: true })
         rt.forgetSessionTurn?.(sid)
         rt.forgetHeldSteps?.(sid)
         rt.forgetSessionModel?.(sid)
       }
-      // The canonical id keys the room everywhere: `roomOf` also resolves the group's
-      // current Session id, so the raw argument can be a Session id whose `delete` and
-      // ledger drop would silently miss the room.
-      delete state.rooms[room.id]
       rt.roomInbox.delete(room.id)
       rt.dropGroupLines(room.id)
       await Promise.allSettled(noteCleanups)
-      const failed = await saveForDelete()
-      if (failed === undefined) {
-        await rt.purgeRemovedRoomTombstones?.().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
-        // Only archive live group memory AFTER `saveForDelete()` durably committed
-        // the room removal (never on EIO / ELOCKLOST where the room still exists on disk).
-        await rt.archiveGroupMemory(roomForMemory)
-      }
+      await rt.purgeRemovedRoomTombstones?.().catch(error => rt.warn('ds-bot: could not purge room vault history: %s', error?.code ?? error?.name))
+      await rt.archiveGroupMemory(roomForMemory)
       // Drain any `restoreCurrent()` batch that was already in flight before
       // `deleteRoom()` marked the room deleting, so an already-dispatched
       // `unarchiveSession` on a serial registry finishes BEFORE our final re-archive.
@@ -1609,14 +1674,9 @@ export function install(rt) {
           }
         })
       }
-      // The Sessions were already archived with stopActivity before the room record
-      // was deleted, so their armed scheduled tasks are gone and a failed save could
-      // not resurrect them; only their lifecycle release is left here. The members'
-      // current group Sessions are covered by dropGroupSession above.
       for (const sid of new Set([...roomSessions, ...memberSegments])) {
         rt.releaseSession?.(sid, { reason: 'room-deleted' })
       }
-      if (failed !== undefined) throw failed
     } finally {
       for (const release of releaseRetains) release?.()
     }
@@ -1830,7 +1890,7 @@ export function install(rt) {
   // to another dsh keeps them, since the other host's copy still has them.
   async function saveForDelete() {
     try {
-      await rt.save()
+      await rt.save({ required: true })
       return undefined
     } catch (error) {
       if (error?.code === 'ELOCKLOST' || rt.readOnly() !== undefined) throw error

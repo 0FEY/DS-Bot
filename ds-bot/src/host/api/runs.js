@@ -597,23 +597,66 @@ export function createRunCoordinator(rt, auth) {
     return past !== undefined && past.botId === undefined && past.roomId === room.id
   }
 
-  // Only the prompt-consuming turn and its continuations own the prompt. Dispatch
-  // requires an idle orchestrator Session, so the turn live at admission IS the
-  // consuming turn: on the admission Session its number never decreases, and a turn
-  // below it started before the prompt existed. On any other (rotated) orchestrator
-  // part, a turn that was already running when the prompt was admitted predates it —
-  // its late error must not fail the Run — while a turn that STARTED after admission
-  // is the continuation the part switch resumed the prompt into.
-  const orchestratorTurnOwnsPrompt = (tracker, sid, turnInfo, eventTurn) => {
+  // A group Run's prompt can ONLY move forward along the room's part chain: from its
+  // admission Session (`tracker.run.sessionId`) to a successor part published AFTER
+  // admission (either strictly later in `[...room.parts, rt.sessionOfRoom(room)]` or
+  // linked through `state.switching[cursor].next`). A historical part that rotated out
+  // BEFORE admission is never a successor — even if it starts an unrelated turn after
+  // `admittedSeq`, its events do not belong to this Run's prompt.
+  const isPromptOrchestratorSuccessor = (tracker, room, sid) => {
+    const admissionSid = tracker.run.sessionId
+    if (admissionSid === undefined || sid === undefined || sid === admissionSid) return false
+    const chain = [...(room?.parts ?? []).map(part => part?.sessionId), rt.sessionOfRoom?.(room)].filter(Boolean)
+    const admissionIdx = chain.lastIndexOf(admissionSid)
+    if (admissionIdx !== -1 && chain.indexOf(sid, admissionIdx + 1) !== -1) return true
+    const seen = new Set([admissionSid])
+    let cursor = admissionSid
+    while (cursor !== undefined) {
+      const next = state.switching?.[cursor]?.next
+      if (typeof next !== 'string' || next === '' || seen.has(next)) break
+      if (next === sid) return true
+      seen.add(next)
+      cursor = next
+    }
+    return false
+  }
+
+  const isPromptOrchestratorSid = (tracker, room, sid) => sid !== undefined
+    && (sid === tracker.run.sessionId || isPromptOrchestratorSuccessor(tracker, room, sid))
+
+  // Only the prompt-consuming turn and its post-rotation continuations own the prompt.
+  // Dispatch requires an idle orchestrator Session, so the turn live at admission IS
+  // the consuming turn: on the admission Session its number never decreases, and a turn
+  // below it started before the prompt existed. On a successor orchestrator part, only
+  // a turn that STARTED after admission (`startedSeq > admittedSeq`) is the continuation
+  // the part switch resumed the prompt into; a historical part from before admission
+  // never qualifies regardless of when its turn started.
+  const orchestratorTurnOwnsPrompt = (tracker, room, sid, turnInfo, eventTurn) => {
     if (sid === tracker.run.sessionId) {
       if (!Number.isInteger(tracker.promptTurnNumber)) return true
       return !Number.isInteger(eventTurn) || eventTurn >= tracker.promptTurnNumber
     }
+    if (!isPromptOrchestratorSuccessor(tracker, room, sid)) return false
     if (!Number.isInteger(eventTurn)) return false
     return turnInfo !== undefined && turnInfo.number === eventTurn
       && Number.isInteger(turnInfo.startedSeq)
       && Number.isInteger(tracker.admittedSeq)
       && turnInfo.startedSeq > tracker.admittedSeq
+  }
+
+  function relayFailureFromEvent(data) {
+    const raw = data?.error ?? data?.message?.error
+    if (raw && typeof raw === 'object') {
+      const fail = turnFailure(raw)
+      return {
+        code: fail.code ?? 'bot/turn-failed',
+        message: fail.message || 'The group relay failed before delivering the message',
+      }
+    }
+    const text = typeof raw === 'string' && raw.trim() !== ''
+      ? raw.trim()
+      : (typeof data?.message?.content === 'string' && data.message.content.trim() !== '' ? data.message.content.trim() : '')
+    return { code: 'bot/turn-failed', message: text || 'The group relay failed before delivering the message' }
   }
 
   // An error before the relay fails the Run only while the prompt can still be an
@@ -1181,6 +1224,11 @@ export function createRunCoordinator(rt, auth) {
       if (!tracker.roomHeardActivity) return
       if (isRoomSettled(roomId, tracker)) {
         syncRoomLines(tracker)
+        const room = rt.roomOf(roomId)
+        if (tracker.relayFailure !== undefined && !hasRelayEvidence(tracker, room)) {
+          finishRun(tracker, 'failed', { error: tracker.relayFailure })
+          return
+        }
         finishRun(tracker, 'completed')
       }
     })
@@ -1401,34 +1449,53 @@ export function createRunCoordinator(rt, auth) {
         // round member work, so they still drive activity and the settle check but
         // must never fail the Run.
         const orchestratorEvent = isGroupOrchestratorSid(tracker, eventRoom, sid)
+        const promptOrchestrator = orchestratorEvent && isPromptOrchestratorSid(tracker, eventRoom, sid)
         if (event.type === 'tool/call' || event.type === 'tool/ptc-dispatch-start') {
           tracker.roomHeardActivity = true
           // Direct `tool/call` records relay attempt (still cross-checked against
-          // `rt.roomInbox` in `hasRelayEvidence`); for programmatic `run_code` PTC
-          // dispatches, do NOT mark `relaySeen` on `-start` — wait for a non-error
-          // `tool/ptc-dispatch` completion (or drained inbox evidence).
-          if (orchestratorEvent && event.type === 'tool/call' && event.data?.name === 'group_relay') tracker.relaySeen = true
+          // `rt.roomInbox` in `hasRelayEvidence` and superseded if its `tool/result`
+          // errors); for programmatic `run_code` PTC dispatches, do NOT mark
+          // `relaySeen` on `-start` — wait for a non-error `tool/ptc-dispatch`
+          // completion (or drained inbox evidence).
+          if (promptOrchestrator && event.type === 'tool/call' && event.data?.name === 'group_relay') {
+            if (event.data?.callId !== undefined) (tracker.relayCallIds ??= new Set()).add(event.data.callId)
+            tracker.relaySeen = true
+          }
           syncRoomLines(tracker)
         } else if (event.type === 'tool/result' || event.type === 'tool/ptc-dispatch' || event.type === 'turn/end') {
           tracker.roomHeardActivity = true
-          // Only a non-error programmatic `group_relay` dispatch proves relay ran.
-          if (orchestratorEvent && event.type === 'tool/ptc-dispatch' && event.data?.name === 'group_relay'
-            && event.data?.isError !== true && event.data?.error === undefined) {
-            tracker.relaySeen = true
+          if (promptOrchestrator && event.type === 'tool/ptc-dispatch' && event.data?.name === 'group_relay') {
+            if (event.data?.isError === true || event.data?.error !== undefined) {
+              tracker.relayFailure = relayFailureFromEvent(event.data)
+            } else {
+              tracker.relaySeen = true
+              tracker.relayFailure = undefined
+            }
+          } else if (promptOrchestrator && event.type === 'tool/result') {
+            const callId = event.data?.message?.toolCallId ?? event.data?.callId
+            if (event.data?.name === 'group_relay' || (callId !== undefined && tracker.relayCallIds?.has(callId))) {
+              if (event.data?.isError === true || event.data?.message?.isError === true || event.data?.error !== undefined) {
+                tracker.relayFailure = relayFailureFromEvent(event.data)
+                tracker.relaySeen = false
+              } else {
+                tracker.relaySeen = true
+                tracker.relayFailure = undefined
+              }
+            }
           }
           syncRoomLines(tracker)
           // An orchestrator turn that FAILS before its `group_relay` never delivers the
           // Run's prompt: it stays an orphan in `rt.roomInbox` and no retry re-reads it.
           // Reporting `completed` with empty output would lie, so the Run fails with the
           // turn's error instead, and `finishRun` withdraws the orphaned post. Only the
-          // prompt-consuming turn (or its continuation) owns that blame: a stale
-          // pre-admission turn ending late on a rotated-out part, or any member Session
-          // error, leaves the prompt's own pipeline untouched. And once relay evidence
-          // exists — a seen dispatch, the drained inbox, or live round/member work — the
-          // prompt is already consumed and the error belongs to post-relay processing,
-          // which the round pipeline reports on its own.
+          // prompt-consuming turn (or its post-rotation continuation) owns that blame:
+          // a historical part, a pre-admission turn, or any member Session error leaves
+          // the prompt's own pipeline untouched. And once relay evidence exists — a seen
+          // dispatch, the drained inbox, or live round/member work — the prompt is
+          // already consumed and the error belongs to post-relay processing, which the
+          // round pipeline reports on its own.
           if (event.type === 'turn/end' && event.data?.reason?.kind === 'error' && orchestratorEvent
-            && orchestratorTurnOwnsPrompt(tracker, sid, turn, event.data?.turn) && !hasRelayEvidence(tracker, eventRoom)) {
+            && orchestratorTurnOwnsPrompt(tracker, eventRoom, sid, turn, event.data?.turn) && !hasRelayEvidence(tracker, eventRoom)) {
             const fail = turnFailure(event.data.reason.error)
             finishRun(tracker, 'failed', { error: { code: fail.code ?? 'bot/turn-failed', message: fail.message || 'The group turn failed before relaying the message' } })
             continue

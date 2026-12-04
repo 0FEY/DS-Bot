@@ -909,8 +909,10 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     assert.ok(archived.some(([sid]) => sid === 'r3'))
   }
 
-  // 2. P1-5: When saveForDelete() fails with EIO, the room still sits on disk and its live
-  //    group memory must NOT be moved to archive.
+  // 2. R2 P1-5 & R3 P1-3: When state.json write fails with real EIO during deleteRoom,
+  //    the room stays intact in memory AND on disk, a subsequent ordinary save keeps
+  //    the room on disk (does not silently drop it without archiving memory), live group
+  //    memory stays intact, and retrying deleteRoom after EIO clears succeeds cleanly.
   {
     const { stop, home } = start(TEAM_WITH_ROOM_PARTS)
     t.after(stop)
@@ -918,17 +920,71 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     const memoryDir = join(home, 'memory', 'groups', 'r1')
     mkdirSync(memoryDir, { recursive: true })
     writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before EIO\n')
-    const origSave = rt.save
-    rt.save = async () => { throw Object.assign(new Error('EIO: disk write error'), { code: 'EIO' }) }
+    const realWriteFile = fsp.writeFile
+    let failOnce = true
+    fsp.writeFile = async (file, ...rest) => {
+      if (failOnce && String(file).startsWith(join(home, 'state.json'))) {
+        failOnce = false
+        throw Object.assign(new Error('EIO: disk write error'), { code: 'EIO' })
+      }
+      return realWriteFile(file, ...rest)
+    }
+    syncBuiltinESMExports()
     try {
       await assert.rejects(rt.deleteRoom('r1'), /EIO: disk write error/)
     } finally {
-      rt.save = origSave
+      fsp.writeFile = realWriteFile
+      syncBuiltinESMExports()
     }
     await settle()
-    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact when saveForDelete throws EIO')
-    const archiveEntries = existsSync(join(home, 'memory', 'archive')) ? readdirSync(join(home, 'memory', 'archive')) : []
-    assert.equal(archiveEntries.some(entry => entry.startsWith('group-r1')), false)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory after state.json EIO')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact on EIO')
+    const archiveEntriesBefore = existsSync(join(home, 'memory', 'archive')) ? readdirSync(join(home, 'memory', 'archive')) : []
+    assert.equal(archiveEntriesBefore.some(entry => entry.startsWith('group-r1')), false)
+    // Next ordinary save must keep the room on disk rather than silently dropping it.
+    await rt.save()
+    const onDiskAfterOrdinarySave = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDiskAfterOrdinarySave.rooms?.r1, undefined, 'ordinary save after EIO must preserve r1 on disk')
+    // Retrying deleteRoom now succeeds, removes r1 from disk & memory, and archives memory.
+    await rt.deleteRoom('r1')
+    assert.equal(rt.roomOf('r1'), undefined)
+    const onDiskAfterRetry = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.equal(onDiskAfterRetry.rooms?.r1, undefined)
+    await until(() => (existsSync(join(home, 'memory', 'archive')) ? readdirSync(join(home, 'memory', 'archive')) : []).some(entry => entry.startsWith('group-r1')))
+    assert.equal(existsSync(memoryDir), false)
+  }
+
+  // 3. R3 P1-4: Losing the team write lock to another live host DURING deleteRoom's
+  //    archiveSession must make deleteRoom REJECT (never silently skip save and report
+  //    success while the room stays on disk), leaving memory and live group memory intact.
+  {
+    const { stop, home, ctx } = start(TEAM_WITH_ROOM_PARTS)
+    t.after(stop)
+    await rt.load()
+    const memoryDir = join(home, 'memory', 'groups', 'r1')
+    mkdirSync(memoryDir, { recursive: true })
+    writeFileSync(join(memoryDir, 'MEMORY.md'), '# Live memory before lock loss\n')
+    const realArchive = ctx.workspaceRegistry.archiveSession
+    let stoleLock = false
+    ctx.workspaceRegistry.archiveSession = async (sid, opts) => {
+      const result = await realArchive(sid, opts)
+      if (!stoleLock) {
+        stoleLock = true
+        // Simulate another live host taking over state.lock during archiveSession.
+        writeFileSync(join(home, 'state.lock'), JSON.stringify({
+          pid: process.pid,
+          host: hostname(),
+          id: 'other-host-took-lock',
+          since: Date.now(),
+        }))
+      }
+      return result
+    }
+    await assert.rejects(rt.deleteRoom('r1'), /lost the state lock|cannot save|cannot write/i)
+    assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain in memory when lock is lost')
+    const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+    assert.notEqual(onDisk.rooms?.r1, undefined, 'room must remain on disk when lock is lost')
+    assert.equal(existsSync(join(memoryDir, 'MEMORY.md')), true, 'live group memory must remain intact when lock is lost')
   }
 })
 
