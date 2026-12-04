@@ -19,6 +19,7 @@ import {
 } from '../src/host/constants.js'
 import { resumeGoal, reworkGoal, startGoal } from '../src/host/goals.js'
 import { assembleLlmStream, install as installModels } from '../src/host/models.js'
+import { redactor } from '../src/host/secrets.js'
 import weixinPlatform from '../src/host/im/platforms/weixin.js'
 import { failureText } from '../src/client/turn-error.js'
 import { fakeContext } from './fake-ctx.js'
@@ -973,4 +974,100 @@ test('#3003: toolErrorReason strips the Error: prefix even behind leading whites
   const paused = await pauseErrorOf(runPreStep(sid, { turn: 1, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
   assert.match(paused.message, /most recently: the disk is full/)
   assert.doesNotMatch(paused.message, /most recently: Error:/i, 'the prefix comes off even when whitespace precedes it')
+})
+
+test('#3080: run_code catching a child refusal then failing with an independent ReferenceError still counts as an error step', async (t) => {
+  const { rt, call, emit, runPreStep } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+
+  // First prove a real ToolCallError echo (as emitted by dsh-ptc-runtime-node) stays neutral.
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE + 1; i += 1) {
+    const callId = `ptc-tc-echo-${i}`
+    await emit(sid, { type: 'tool/call', data: { callId, name: 'run_code', arguments: `{"code":"tcEcho(${i})"}` } })
+    await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `tc-sub-${i}`, name: 'bash', arguments: { command: 'rm -rf /tmp/x' } } })
+    await emit(sid, ptcDispatchEvent({
+      parentCallId: callId, subCallId: `tc-sub-${i}`, name: 'bash', isError: true,
+      error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
+      text: 'Error: The user rejected the tool call.',
+    }))
+    await emit(sid, toolResultEvent(callId, {
+      isError: true, turn: 1, step: i,
+      error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' },
+      text: 'Error: code run failed (exception): ToolCallError: The user rejected the tool call.\n    at eval (<anonymous>:1:15)',
+    }))
+    await runPreStep(sid, { turn: 1, step: i + 1 })
+  }
+
+  // An aborted turn clears any unfinished ptcChildren tracking cleanly.
+  await emit(sid, { type: 'tool/call', data: { callId: 'ptc-aborted', name: 'run_code', arguments: '{"code":"aborted()"}' } })
+  await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: 'ptc-aborted', parentCallId: 'ptc-aborted', subCallId: 'aborted-sub', name: 'bash', arguments: {} } })
+  await emit(sid, ptcDispatchEvent({
+    parentCallId: 'ptc-aborted', subCallId: 'aborted-sub', name: 'bash', isError: true,
+    error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
+    text: 'Error: The user rejected the tool call.',
+  }))
+  await emit(sid, turnEndEvent(1, 'aborted'))
+
+  // Now the script catches the non-runaway refusal (even logging it to Captured output)
+  // and then fails with an independent ReferenceError: every step MUST count as an error.
+  await emit(sid, { type: 'turn/start', data: { turn: 2 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE; i += 1) {
+    const callId = `ptc-ref-${i}`
+    await emit(sid, { type: 'tool/call', data: { callId, name: 'run_code', arguments: `{"code":"catchThenRef(${i})"}` } })
+    await emit(sid, { type: 'tool/ptc-dispatch-start', data: { rootCallId: callId, parentCallId: callId, subCallId: `ref-sub-${i}`, name: 'bash', arguments: { command: `op-${i}` } } })
+    await emit(sid, ptcDispatchEvent({
+      parentCallId: callId, subCallId: `ref-sub-${i}`, name: 'bash', isError: true,
+      error: { name: 'ApprovalError', code: 'APPROVAL_REJECTED' },
+      text: 'Error: The user rejected the tool call.',
+    }))
+    await emit(sid, toolResultEvent(callId, {
+      isError: true, turn: 2, step: i,
+      error: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' },
+      text: 'Error: code run failed (exception): ReferenceError: foo is not defined\n    at eval (<anonymous>:4:5)\nCaptured output:\nThe user rejected the tool call.',
+    }))
+    if (i < CONSECUTIVE_TOOL_ERROR_PAUSE) await runPreStep(sid, { turn: 2, step: i + 1 })
+  }
+  const paused = await pauseErrorOf(runPreStep(sid, { turn: 2, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
+  assert.match(paused.message, /8 consecutive tool-error steps/)
+  assert.match(paused.message, /"run_code"/)
+  assert.match(paused.message, /ReferenceError: foo is not defined/)
+})
+
+test('#3080: pause note and Continue prompt redact secrets containing consecutive spaces before whitespace normalization', async (t) => {
+  const { rt, call, emit, runPreStep, delivered } = createBotHarness(t)
+  const botId = (await call('state', {})).value.mainBotId
+  const sid = rt.chatOf(botId)
+  // Build a synthetic secret containing consecutive spaces and wire the real repo redactor.
+  const spaceSecret = ['alpha', '  ', 'bravo', '  ', 'charlie99'].join('')
+  const collapsedSecret = spaceSecret.replace(/\s+/g, ' ')
+  rt.redactSecrets = redactor([{ name: 'SPACED_CRED', value: spaceSecret }])
+  // Sanity check: the repo redactor matches the raw form and would miss the collapsed form.
+  assert.equal(rt.redactSecrets(spaceSecret), '[secret:SPACED_CRED]')
+  assert.equal(rt.redactSecrets(collapsedSecret), collapsedSecret)
+
+  await emit(sid, { type: 'turn/start', data: { turn: 1 } })
+  for (let i = 1; i <= CONSECUTIVE_TOOL_ERROR_PAUSE; i += 1) {
+    await emit(sid, { type: 'tool/call', data: { callId: `sp-${i}`, name: 'bash', arguments: `{"command":"sp-${i}"}` } })
+    await emit(sid, toolResultEvent(`sp-${i}`, {
+      isError: true, turn: 1, step: i,
+      text: `  Error: auth failed for   ${spaceSecret}   on host`,
+    }))
+    if (i < CONSECUTIVE_TOOL_ERROR_PAUSE) await runPreStep(sid, { turn: 1, step: i + 1 })
+  }
+  const paused = await pauseErrorOf(runPreStep(sid, { turn: 1, step: CONSECUTIVE_TOOL_ERROR_PAUSE + 1 }))
+  assert.ok(!paused.message.includes(spaceSecret), 'pause message must not leak the raw spaced secret')
+  assert.ok(!paused.message.includes(collapsedSecret), 'pause message must not leak a whitespace-collapsed copy of the secret')
+  assert.match(paused.message, /most recently: auth failed for \[secret:SPACED_CRED\] on host/)
+
+  const bot = rt.botOf(botId)
+  bot.failures = { [sid]: { turn: 1, code: 'TURN_PAUSED_LOOP', message: 'paused' } }
+  rt.live.get(sid).turn = undefined
+  await rt.resumeBot(bot)
+  assert.equal(delivered.length, 1)
+  const continued = delivered[0].message.content[0].text
+  assert.ok(!continued.includes(spaceSecret), 'Continue prompt must not leak the raw spaced secret')
+  assert.ok(!continued.includes(collapsedSecret), 'Continue prompt must not leak a whitespace-collapsed copy of the secret')
+  assert.match(continued, /\[secret:SPACED_CRED\]/, 'the redacted placeholder reaches the Continue prompt')
 })

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { install as imagesInstall, assistantAnsweredMessages, formatOffloadedImageBlock, offloadTargets } from '../src/host/images.js'
+import { install as imagesInstall, assistantAnsweredMessages, formatOffloadedImageBlock, offloadedImageDeliveryHistory, offloadTargets } from '../src/host/images.js'
 import { install as servicesInstall } from '../src/host/deepseek-services.js'
 import { assembleLlmStream } from '../src/host/models.js'
 
@@ -201,7 +201,7 @@ test('assembleLlmStream forwards lifetime disposal signal to in-flight streams a
 // A request carrying an uploaded file must tell the model the attachment_id
 // read_document accepts: the file block's handle text names only the saved
 // private path. The llm/stream seam keeps the file block and adds a hint note.
-function streamBench(t, { prefs = {}, vision = true, bot = true, attachmentsService, fsService, deferredOwnership = false } = {}) {
+function streamBench(t, { prefs = {}, vision = true, bot = true, attachmentsService, fsService, sessionsService, deferredOwnership = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-files-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   const listeners = new Map()
@@ -209,7 +209,7 @@ function streamBench(t, { prefs = {}, vision = true, bot = true, attachmentsServ
   const ctx = {
     on: (name, listener) => { listeners.set(name, listener); return () => {} },
     effect: f => f(),
-    get: name => (name === 'attachments' ? attachmentsService : name === 'fs' ? fsService : undefined),
+    get: name => (name === 'attachments' ? attachmentsService : name === 'fs' ? fsService : name === 'sessions' ? sessionsService : undefined),
     llm: {
       listConfigurableProviders: () => [],
       providerRetryPolicy: () => ({ mode: 'normal', maxRetries: 1, retryableCodes: [], initialDelayMs: 1, maxDelayMs: 5, jitterRatio: 0 }),
@@ -1045,4 +1045,100 @@ test('formatOffloadedImageBlock drops degenerate dimensions, empty names, and ne
   )
   assert.match(proto.text, /Copy it to a writable path before editing\./)
   assert.doesNotMatch(proto.text, /ending in/)
+})
+
+test('#3073: first-turn offloaded image never claims the model previously saw it after a text-only assistant reply', async (t) => {
+  // Real DSH sequence for first-turn IMAGE_OFFLOAD_REQUIRED:
+  //   seq 0: user/message carrying img0 (offloaded on turn 1 before any reply) and img1 (seen on turn 1, offloaded later)
+  //   seq 1: image/offload targeting { seq: 0, imageIndexes: [0] } BEFORE any assistant/message
+  //   seq 2: assistant/message (replied seeing only text + img1, never img0)
+  //   seq 3: image/offload targeting { seq: 0, imageIndexes: [1] } AFTER the assistant/message
+  //   seq 4: user/message (turn 2 follow-up)
+  const img0 = {
+    type: 'image',
+    offloaded: true,
+    attachment: { attachmentId: 'sha256:first-turn-off', mediaType: 'image/png', bytes: 10, width: 4, height: 4, name: 'unseen.png' },
+  }
+  const img1 = {
+    type: 'image',
+    offloaded: true,
+    attachment: { attachmentId: 'sha256:seen-turn-one', mediaType: 'image/png', bytes: 10, width: 4, height: 4, name: 'seen.png' },
+  }
+  const userTurn1 = { role: 'user', content: [{ type: 'text', text: 'check both' }, img0, img1] }
+  const assistantTurn1 = { role: 'assistant', content: [{ type: 'text', text: 'I could only see the second image' }] }
+  const userTurn2 = { role: 'user', content: [{ type: 'text', text: 'what did the first one show?' }] }
+
+  const events = [
+    { seq: 0, type: 'user/message', data: userTurn1 },
+    { seq: 1, type: 'image/offload', data: { targets: [{ seq: 0, imageIndexes: [0] }] } },
+    { seq: 2, type: 'assistant/message', data: { message: assistantTurn1 } },
+    { seq: 3, type: 'image/offload', data: { targets: [{ seq: 0, imageIndexes: [1] }] } },
+    { seq: 4, type: 'user/message', data: userTurn2 },
+  ]
+  const derivedBySeq = new Map([
+    [0, userTurn1],
+    [2, assistantTurn1],
+    [4, userTurn2],
+  ])
+  const session = {
+    id: 's1',
+    baseSeq: 0,
+    seq: events.length,
+    surface: { nodes: [0, 2, 4] },
+    eventAt: seq => events[seq],
+    deriveEventMessage: event => derivedBySeq.get(event.seq) ?? null,
+  }
+
+  const history = offloadedImageDeliveryHistory(session)
+  assert.equal(history.get('0:0'), false, 'offloaded before first assistant reply -> never delivered inline')
+  assert.equal(history.get('0:1'), true, 'offloaded after first assistant reply -> was delivered inline')
+
+  const bench = streamBench(t, {
+    attachmentsService: { imageHostPath: att => `/tmp/norm/${att.name}` },
+    sessionsService: { get: id => (id === 's1' ? session : undefined) },
+  })
+  const messages = [userTurn1, assistantTurn1, userTurn2]
+  const nextUsed = await bench.drain(bench.options(messages))
+  assert.equal(nextUsed, false)
+  assert.equal(bench.streamCalls.length, 1)
+
+  const sentTurn1 = bench.streamCalls[0].messages[0].content
+  assert.match(sentTurn1[1].text, /is not included in this request: it was removed to fit request image limits/)
+  assert.doesNotMatch(sentTurn1[1].text, /was delivered to you as an image|really seen and stays valid/i)
+  assert.match(sentTurn1[2].text, /was delivered to you as an image on its original turn/)
+  assert.match(sentTurn1[2].text, /really seen and stays valid/)
+
+  // Even when an upstream middleware shallow-clones the message object (e.g. secret redaction),
+  // the block identity still resolves back to the session log so img0 never flips wording.
+  const clonedMessages = [{ ...userTurn1, content: [...userTurn1.content] }, assistantTurn1, userTurn2]
+  await bench.drain(bench.options(clonedMessages))
+  const clonedSent = bench.streamCalls.at(-1).messages[0].content
+  assert.equal(clonedSent[1].text, sentTurn1[1].text, 'first-turn-offloaded placeholder stays stable across turns and shallow message clones')
+  assert.equal(clonedSent[2].text, sentTurn1[2].text)
+
+  // Same contract for a tool/result image offloaded before the next assistant reply on turn 2.
+  const toolImg = {
+    type: 'image',
+    offloaded: true,
+    attachment: { attachmentId: 'sha256:tool-unseen', mediaType: 'image/png', bytes: 5, width: 2, height: 2, name: 'tool-unseen.png' },
+  }
+  const toolMsg = { role: 'tool', content: [toolImg] }
+  const assistantTurn2 = { role: 'assistant', content: [{ type: 'text', text: 'could not see tool image' }] }
+  const userTurn3 = { role: 'user', content: [{ type: 'text', text: 'retry?' }] }
+  events.push(
+    { seq: 5, type: 'tool/result', data: { message: toolMsg } },
+    { seq: 6, type: 'image/offload', data: { targets: [{ seq: 5, imageIndexes: [0] }] } },
+    { seq: 7, type: 'assistant/message', data: { message: assistantTurn2 } },
+    { seq: 8, type: 'user/message', data: userTurn3 },
+  )
+  derivedBySeq.set(5, toolMsg)
+  derivedBySeq.set(7, assistantTurn2)
+  derivedBySeq.set(8, userTurn3)
+  session.seq = events.length
+  session.surface.nodes.push(5, 7, 8)
+
+  await bench.drain(bench.options([userTurn1, assistantTurn1, userTurn2, toolMsg, assistantTurn2, userTurn3]))
+  const sentTool = bench.streamCalls.at(-1).messages[3].content[0]
+  assert.match(sentTool.text, /is not included in this request: it was removed to fit request image limits/)
+  assert.doesNotMatch(sentTool.text, /was delivered to you as an image|really seen/i)
 })
