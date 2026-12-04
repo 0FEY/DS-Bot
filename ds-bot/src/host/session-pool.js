@@ -793,7 +793,9 @@ export function install(rt) {
       const seed = buildForkSeed(source.events, boundary)
       const workspace = await forkWorkspace(source.header)
       assertActiveContext()
-      const recordedSelection = recordedModelSelection(source.projections?.values?.modelSelection, source.events)
+      // Derive the forked child's initial route solely from the seeded event prefix
+      // written to the child so historical forks never inherit a provider chosen after `atSeq`.
+      const recordedSelection = recordedModelSelection(undefined, seed)
       const composition = await composeAgent(source.projections?.values?.agentPreset ?? undefined, { fallbackSessionId: fromSessionId })
       assertActiveContext()
       const agents = ownerAgents()
