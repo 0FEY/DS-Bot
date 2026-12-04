@@ -1392,76 +1392,144 @@ test('Full mode getApp honors revoke, pendingRevoke spans provider cleanup, and 
     assert.match(res.content[0]?.text ?? '', /no longer has access/)
   }
 
-  // Part 2: revoke-app keeps pendingRevoke active across provider cleanup (cuaAccess.applications/revoke),
-  // blocking new getApp calls until the provider's stale grant is actually revoked.
+  // Part 2: revoke-app keeps pendingRevoke active across both cuaAccess.applications()
+  // AND cuaAccess.revoke(id), blocking new getApp calls until provider revoke actually finishes.
   {
     const notesGrant = { name: 'Notes', id: 'com.apple.Notes', path: '/System/Applications/Notes.app/Contents/MacOS/Notes', grantedAt: 1 }
-    const providerCleanupGate = deferred()
-    const providerEntered = deferred()
+    const revokeEntered = deferred()
+    const revokeRelease = deferred()
     let providerRevokedId
     const { rt, gate } = await boot(t, { level: 'background', apps: { 'com.apple.Notes': notesGrant } }, {
       cuaAccess: {
-        applications: async () => {
-          providerEntered.resolve()
-          await providerCleanupGate.promise
-          return {
-            allowedApps: [{ id: 'opaque-notes-id', name: 'Notes', executablePath: '/System/Applications/Notes.app/Contents/MacOS/Notes' }],
-            blockedApps: [],
-          }
-        },
+        applications: async () => ({
+          allowedApps: [{ id: 'opaque-notes-id', name: 'Notes', executablePath: '/System/Applications/Notes.app/Contents/MacOS/Notes' }],
+          blockedApps: [],
+        }),
         revoke: async (id) => {
           providerRevokedId = id
+          revokeEntered.resolve()
+          await revokeRelease.promise
         },
       },
     })
 
     const revoking = rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' })
-    await providerEntered.promise
+    await revokeEntered.promise
 
-    // Save has already completed, but provider cleanup has not finished yet.
-    const execDuringCleanup = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-during-cleanup', token: Symbol('tDuringCleanup') }
-    const gateRes = await gate(execDuringCleanup, async () => ({ kind: 'allow' }))
-    assert.equal(gateRes.kind, 'deny', 'new getApp must be refused while provider revoke cleanup is still pending')
+    // Save AND applications() have completed, but cuaAccess.revoke(id) is still in flight.
+    const execDuringRevoke = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-during-cleanup', token: Symbol('tDuringCleanup') }
+    const gateRes = await gate(execDuringRevoke, async () => ({ kind: 'allow' }))
+    assert.equal(gateRes.kind, 'deny', 'new getApp must be refused while cuaAccess.revoke() is still pending')
     assert.match(gateRes.reason, /no longer has access/)
 
-    providerCleanupGate.resolve()
+    revokeRelease.resolve()
     assert.equal(await revoking, true)
     assert.equal(providerRevokedId, 'opaque-notes-id')
   }
 
-  // Part 3: Concurrent global setEnabled(false) + setEnabled(true) during save still invalidates
-  // pre-disable approvedGates entries before dispatch.
+  // Part 3: Post-dispatch in-flight getApp in Full mode must still be refused by both
+  // computerConsent and consentAfterGetApp if revoke-app completes while getApp is in flight,
+  // and must not leave the revoked handle registered.
   {
-    const { ctx, rt, gate } = await boot(t, { level: 'full' })
+    const notesGrant = { name: 'Notes', id: 'com.apple.Notes', grantedAt: 1 }
+    const { ctx, rt, gate } = await boot(t, { level: 'full', apps: { 'com.apple.Notes': notesGrant } })
     const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
-    const exec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-global-race', token: Symbol('tGlobalRace') }
-    assert.equal((await gate(exec, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const consentHook = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+
+    // Subcase A: revoke completes before computerConsent runs inside in-flight getApp.
+    const execA = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-inflight-consent', token: Symbol('tInflightConsent') }
+    assert.equal((await gate(execA, async () => ({ kind: 'allow' }))).kind, 'allow')
+    let consentAnswer
+    const resA = await track(execA, async () => {
+      assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+      consentAnswer = await consentHook({
+        agent: { id: 'w1', session: { id: 'w1' } },
+        questions: [{
+          id: 'cua-app-access',
+          intent: { subject: { name: 'Notes', bundleId: 'com.apple.Notes', id: 'com.apple.Notes' } },
+        }],
+      }, async () => ({ answers: [] }))
+      return { isError: false, value: { appHandle: 'h-inflight-a', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
+    })
+    assert.equal(consentAnswer?.answers?.[0]?.selected?.[0], 'Deny', 'computerConsent must deny in-flight Full getApp after completed revoke')
+    assert.equal(resA.isError, true, 'consentAfterGetApp must refuse in-flight Full getApp after completed revoke')
+
+    // Subcase B: even if provider skipped computerConsent (cached grant), consentAfterGetApp
+    // refuses and drops the handle so subsequent calls on that handle cannot proceed.
+    const execB = { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'c-inflight-result', token: Symbol('tInflightResult') }
+    assert.equal((await gate(execB, async () => ({ kind: 'allow' }))).kind, 'allow')
+    const resB = await track(execB, async () => {
+      assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: 'com.apple.Notes' }), true)
+      return { isError: false, value: { appHandle: 'h-inflight-b', name: 'Notes', bundleId: 'com.apple.Notes', running: true } }
+    })
+    assert.equal(resB.isError, true)
+    assert.match(resB.content[0]?.text ?? '', /no longer has access|cancelled/)
+
+    // Verify the handle from the revoked in-flight getApp was not left usable.
+    const followUp = { name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-inflight-b', x: 1, y: 1 } }, agent: { id: 'w1' }, callId: 'c-after-inflight', token: Symbol('tAfterInflight') }
+    const followGate = await gate(followUp, async () => ({ kind: 'allow' }))
+    assert.equal(followGate.kind, 'deny', 'revoked in-flight getApp handle must not stay registered')
+    assert.match(followGate.reason, /revoked/i)
+  }
+
+  // Part 4: Global setEnabled(false) synchronously invalidates pre-disable approvals AND blocks
+  // new calls while queued/saving, keeps pre-disable approvals invalid after concurrent re-enable,
+  // and uses transactional save (never mutating memory or disk on save failure / dropped commit).
+  {
+    const { ctx, home, rt, gate } = await boot(t, { level: 'full' })
+    const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+    const preExec = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-global-pre', token: Symbol('tGlobalPre') }
+    assert.equal((await gate(preExec, async () => ({ kind: 'allow' }))).kind, 'allow')
 
     const realSave = rt.save
     const saveEntered = deferred()
     const saveRelease = deferred()
     let paused = false
-    rt.save = async (...args) => {
+    let saveSawUncommitted = false
+    rt.save = async (opts) => {
       if (!paused) {
         paused = true
+        // Before stage/commit runs, state on disk and in memory must still be enabled=true (no speculative write).
+        saveSawUncommitted = rt.computerView().enabled === false
         saveEntered.resolve()
         await saveRelease.promise
       }
-      return realSave.apply(rt, args)
+      return realSave.call(rt, opts)
     }
     try {
       const disabling = rt.computerEndpoint('set-enabled', { enabled: false })
+      // Synchronously — BEFORE saveEntered even fires — new calls must ALREADY be blocked!
+      const newCallWhileQueued = { name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-global-new', token: Symbol('tGlobalNew') }
+      const newGateRes = await gate(newCallWhileQueued, async () => ({ kind: 'allow' }))
+      assert.equal(newGateRes.kind, 'deny', 'new call entering while setEnabled(false) is queued must be refused')
+
       await saveEntered.promise
+      assert.equal(saveSawUncommitted, false, 'setEnabled(false) must not speculatively mutate state before transactional commit')
+
       const reenabling = rt.computerEndpoint('set-enabled', { enabled: true })
-
-      // Even before save completes, disabling must already have invalidated the pre-disable approval.
-      let executed = false
-      const midRes = await track(exec, async () => { executed = true; return { isError: false, content: [] } })
-      assert.equal(executed, false, 'concurrent global setEnabled(false/true) must refuse pre-disable approval')
-      assert.equal(midRes.isError, true)
-
       saveRelease.resolve()
       await Promise.all([disabling, reenabling])
+
+      // Even AFTER concurrent setEnabled(true) finishes re-enabling, the pre-disable approval is still refused!
+      assert.equal(rt.computerView().enabled, true)
+      let executed = false
+      const afterReenableRes = await track(preExec, async () => { executed = true; return { isError: false, content: [] } })
+      assert.equal(executed, false, 'pre-disable approved call must still be refused after concurrent re-enable')
+      assert.equal(afterReenableRes.isError, true)
+    } finally {
+      rt.save = realSave
+    }
+
+    // Save failure / dropped transaction commit must throw and keep both memory and disk enabled=true.
+    rt.save = async () => {}
+    try {
+      await assert.rejects(
+        rt.computerEndpoint('set-enabled', { enabled: false }),
+        { code: 'computer/no-transaction-commit' },
+      )
+      assert.equal(rt.computerView().enabled, true, 'dropped transaction commit must keep enabled=true in memory')
+      const onDisk = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+      assert.equal(onDisk.computer?.enabled, true, 'dropped transaction commit must keep enabled=true on disk')
     } finally {
       rt.save = realSave
     }

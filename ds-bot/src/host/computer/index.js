@@ -323,6 +323,7 @@ export function install(rt) {
   // tracks per-app revokes by key/alias without cancelling grants for unrelated apps.
   let revokeEpochSeq = 0
   let globalOffEpoch = 0
+  let pendingGlobalDisableCount = 0
   const botStopEpochs = new Map()
   const botTakeoverEpochs = new Map()
   const botOffEpochs = new Map()
@@ -1005,7 +1006,7 @@ export function install(rt) {
   }
   // Consent after a real getApp: the model only keeps the handle when the Bot may
   // use the app. A refusal drops the handle record and returns an error envelope.
-  const consentAfterGetApp = async (exec, result, flightConsent) => {
+  const consentAfterGetApp = async (exec, result, flightConsent, flight) => {
     const sessionId = exec.agent?.id
     const handle = nonEmpty(result?.appHandle)
     if (sessionId === undefined || handle === undefined) return undefined
@@ -1029,13 +1030,19 @@ export function install(rt) {
     })
     if (isProtectedApp({ name: app.name, id: app.id, path: app.path })) return refuse(`${bot.name} cannot use ${app.name}: that application is protected.`)
     if (identity.name === undefined && stableKey === undefined) return refuse(`${bot.name} cannot use an application without an identity.`)
-    if (exec.signal?.aborted) return refuse('The computer-use consent was cancelled before it could be used.')
+    if (exec.signal?.aborted) {
+      sessionApps.get(sessionId)?.delete(`handle:${handle}`)
+      return refuse('The computer-use consent was cancelled before it could be used.')
+    }
     const call = classify(exec.name, exec.arguments)
     const callKind = call?.kind ?? 'observe'
     const callMethod = call?.method ?? exec.name
     const levelReason = levelRefusalReason(bot.id, { kind: callKind, method: callMethod }, bot.name)
     if (levelReason !== undefined) return refuse(levelReason)
-    if (isAppRevoking(bot.id, app)) {
+    const revokedInFlight = isAppRevoking(bot.id, app)
+      || (flight?.anyRevokeEpoch !== undefined && botAnyRevokeEpochOf(bot.id) !== flight.anyRevokeEpoch)
+    if (revokedInFlight) {
+      sessionApps.get(sessionId)?.delete(`handle:${handle}`)
       return refuse(`${bot.name} no longer has access to ${app.name}.`)
     }
     if (levelOf(bot) === 'full') return undefined
@@ -1355,7 +1362,7 @@ export function install(rt) {
     const freshBot = rt.botOf(botId)
     const currentLevel = levelOf(freshBot)
     const kind = call?.kind ?? 'foreground'
-    if (enabled() && freshBot !== undefined && levelAllows(currentLevel, kind)) return undefined
+    if (enabled() && pendingGlobalDisableCount === 0 && freshBot !== undefined && levelAllows(currentLevel, kind)) return undefined
     const method = call?.method ?? 'the computer action'
     return `${freshBot?.name ?? fallbackName} is set to "${LEVEL_LABEL[currentLevel]}" for computer use, so it cannot run ${method} (${kind}). The user can change this in the Bot's Control card or in Settings → Computer use.`
   }
@@ -1506,12 +1513,13 @@ export function install(rt) {
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (bot === undefined || !rt.isBotSession(sessionId)) return next()
     if (pointerQuestion !== undefined) {
-      const allowed = enabled() && levelAllows(levelOf(bot), 'foreground')
+      const allowed = enabled() && pendingGlobalDisableCount === 0 && levelAllows(levelOf(bot), 'foreground')
       const choice = allowed ? (pointerQuestion.intent?.approve ?? ALLOW_LABEL) : (pointerQuestion.intent?.reject ?? DENY_LABEL)
       return { answers: [{ id: 'cua-mouse-control', selected: [choice] }] }
     }
     if (!enabled()) return next()
     const deny = () => ({ answers: [{ id: 'cua-app-access', selected: [DENY_LABEL] }] })
+    if (pendingGlobalDisableCount > 0) return deny()
     const legacy = question.intent === undefined && question.options?.some(option => option.label === LEGACY_ALLOW_LABEL)
     const allow = () => ({ answers: [{ id: 'cua-app-access', selected: [legacy ? LEGACY_ALLOW_LABEL : ALLOW_LABEL] }] })
     const flight = getAppScope.getStore()
@@ -1531,6 +1539,7 @@ export function install(rt) {
     if (!normName(app.name) || (legacy && flight?.sessionId !== sessionId)) return deny()
     if (isProtectedApp(app)) return deny()
     if (isAppRevoking(bot.id, app)) return deny()
+    if (flight?.sessionId === sessionId && flight.anyRevokeEpoch !== undefined && botAnyRevokeEpochOf(bot.id) !== flight.anyRevokeEpoch) return deny()
     if (levelOf(bot) === 'full') {
       if (legacy) flight.consent = { answer: 'full', path: app.path, legacy: true }
       return allow()
@@ -1697,7 +1706,7 @@ export function install(rt) {
     await rt.load()
     const sessionId = exec.agent?.id
     if (!isBotAt(sessionId) && !mountedByUs) return next()
-    if (!enabled()) return { kind: 'deny', reason: 'Computer use is off. The user can turn it on in Settings → Computer use.' }
+    if (!enabled() || pendingGlobalDisableCount > 0) return { kind: 'deny', reason: 'Computer use is off. The user can turn it on in Settings → Computer use.' }
     const bot = rt.botOf(rt.selfOf(sessionId))
     if (!isBotAt(sessionId)) {
       return { kind: 'deny', reason: 'Only Bots on the team can use the computer.' }
@@ -1726,7 +1735,7 @@ export function install(rt) {
     const gateAnyRevokeEpoch = botAnyRevokeEpochOf(bot.id)
     const gateRevokeEpochs = app !== undefined ? captureRevokeEpochs(bot.id, app) : undefined
     const gateAbort = new AbortController()
-    const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, abort: gateAbort, waitingAsk: false }
+    const gate = { botId: bot.id, sessionId, callId: exec.callId, appKey: app?.key, getApp: call.provider === 'cua' && call.method === 'getApp', abort: gateAbort, waitingAsk: false }
     const previousSignal = exec.signal
     const combinedSignal = previousSignal !== undefined ? AbortSignal.any([previousSignal, gateAbort.signal]) : gateAbort.signal
     const gateInterruptedReason = (gateSignal = gateAbort.signal) => {
@@ -1916,13 +1925,13 @@ export function install(rt) {
   const abortCalls = (botId, appKey) => {
     for (const call of inFlight.values()) {
       if (call.botId !== botId) continue
-      if (appKey !== undefined && call.appKey !== appKey) continue
+      if (appKey !== undefined && call.appKey !== appKey && call.getApp !== true) continue
       call.abort.abort(new Error('Stopped'))
     }
     for (const gate of pendingGates) {
       if (gate.botId !== botId) continue
       if (gate.waitingAsk) continue
-      if (appKey !== undefined && gate.appKey !== appKey) continue
+      if (appKey !== undefined && gate.appKey !== appKey && gate.getApp !== true) continue
       gate.abort.abort(new Error('Stopped'))
     }
   }
@@ -2017,13 +2026,23 @@ export function install(rt) {
       }
     }
     const abort = new AbortController()
-    const flight = { botId, sessionId, callId: exec.callId, appKey: app?.key, abort, kind: call.kind, method: call.method ?? exec.name }
+    const getApp = call.provider === 'cua' && call.method === 'getApp'
+    const flight = {
+      botId,
+      sessionId,
+      callId: exec.callId,
+      appKey: app?.key,
+      getApp,
+      anyRevokeEpoch: approved?.anyRevokeEpoch ?? botAnyRevokeEpochOf(botId),
+      abort,
+      kind: call.kind,
+      method: call.method ?? exec.name,
+    }
     const flightKey = gateKeyOf(exec) ?? Symbol('flight')
     inFlight.set(flightKey, flight)
     const previous = exec.signal
     exec.signal = previous !== undefined ? AbortSignal.any([previous, abort.signal]) : abort.signal
     const started = Date.now()
-    const getApp = call.provider === 'cua' && call.method === 'getApp'
     // The app name a NativeError APP_ACCESS_DENIED envelope carries: the real
     // provider throws `APP_ACCESS_DENIED: The user denied access to <name>. …` (no
     // HarnessError, so no durable info reaches tool/result). Returns undefined for a
@@ -2073,7 +2092,7 @@ export function install(rt) {
       // so a revoked app never asks again). DS Bot decides here by its own rules:
       // protected, an earlier deny, a This time or a grant, else the same card.
       if (getApp && payload !== null && typeof payload === 'object') {
-        const consent = await consentAfterGetApp(exec, payload, flight.consent)
+        const consent = await consentAfterGetApp(exec, payload, flight.consent, flight)
         if (consent?.envelope !== undefined) {
           noteStep(botId, { time: started, callId: exec.callId, app: consent.app, action: call.method ?? exec.name, kind: call.kind, ok: false, error: consent.reason })
           return consent.envelope
@@ -2324,33 +2343,77 @@ export function install(rt) {
   }
   const setEnabled = (value) => {
     const next = value === true
-    if (!next && rt.readOnly() === undefined) invalidateGlobalEnabled()
+    let countedDisable = false
+    if (!next && rt.readOnly() === undefined) {
+      countedDisable = true
+      pendingGlobalDisableCount += 1
+      invalidateGlobalEnabled()
+    }
     const run = enabledQueue.then(async () => {
-      await rt.load()
-      const readOnly = rt.readOnly()
-      if (readOnly !== undefined) throw new Error(readOnly)
-      if (!next) invalidateGlobalEnabled()
-      if (enabled() !== next) {
-        const previousEnabled = state.computer?.enabled
-        state.computer ??= {}
-        state.computer.enabled = next
-        try {
-          await rt.save()
-        } catch (error) {
-          if (previousEnabled === undefined) delete state.computer.enabled
-          else state.computer.enabled = previousEnabled
-          throw error
+      try {
+        await rt.load()
+        const readOnly = rt.readOnly()
+        if (readOnly !== undefined) throw new Error(readOnly)
+        if (!next) invalidateGlobalEnabled()
+        if (enabled() !== next) {
+          const hadComputer = Object.hasOwn(state, 'computer')
+          const previousComputer = state.computer
+          const computerIsObject = previousComputer !== null && typeof previousComputer === 'object'
+          const hadEnabled = computerIsObject && Object.hasOwn(previousComputer, 'enabled')
+          const previousEnabled = previousComputer?.enabled
+          let applied = false
+          let committed = false
+          const revert = () => {
+            if (!applied) return
+            applied = false
+            if (!hadComputer) {
+              delete state.computer
+              return
+            }
+            if (!computerIsObject) {
+              state.computer = previousComputer
+              return
+            }
+            if (hadEnabled) state.computer.enabled = previousEnabled
+            else delete state.computer.enabled
+          }
+          const applyNow = () => {
+            if (applied) return
+            applied = true
+            state.computer = computerIsObject ? previousComputer : {}
+            state.computer.enabled = next
+          }
+          const stage = () => {
+            applyNow()
+            return revert
+          }
+          const commit = () => {
+            committed = true
+            applyNow()
+          }
+          try {
+            await rt.save({ required: true, stage, commit, syncRename: true })
+          } catch (error) {
+            if (!committed) revert()
+            throw error
+          }
+          if (!committed) {
+            revert()
+            throw Object.assign(new Error('The computer-use enabled save did not run its transaction commit'), { code: 'computer/no-transaction-commit' })
+          }
         }
+        if (next) {
+          void ensureProvider()
+          setProviderStatus(providerStatus.state === 'off' ? { state: 'loading' } : providerStatus)
+        } else {
+          await teardownProvider()
+          setProviderStatus({ state: 'off' })
+        }
+        refreshComputer()
+        return rt.computerView()
+      } finally {
+        if (countedDisable) pendingGlobalDisableCount -= 1
       }
-      if (next) {
-        void ensureProvider()
-        setProviderStatus(providerStatus.state === 'off' ? { state: 'loading' } : providerStatus)
-      } else {
-        await teardownProvider()
-        setProviderStatus({ state: 'off' })
-      }
-      refreshComputer()
-      return rt.computerView()
     })
     enabledQueue = run.catch(() => {})
     return run
