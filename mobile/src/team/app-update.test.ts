@@ -4,6 +4,7 @@ import {
   androidApkName,
   checkAndroidUpdate,
   formatMegabytes,
+  isEligibleVersion,
   isNewerVersion,
   normalizeMirrorBase,
   parseGitHubDigest,
@@ -210,4 +211,39 @@ test('checkAndroidUpdate rejects insecure HTTP redirects during metadata fetch',
     checkAndroidUpdate({ currentVersion: '0.3.10', fetch: downgradeFetch }),
     /insecure address/i,
   )
+})
+
+test('channel switching allows stable->alpha opt-in and prevents same-core rollback when returning to stable', async () => {
+  assert.equal(isEligibleVersion('0.4.7-alpha.1', '0.4.6', 'stable'), false)
+  assert.equal(isEligibleVersion('0.4.7-alpha.1', '0.4.6', 'alpha'), true)
+  assert.equal(isEligibleVersion('0.4.7', '0.4.7-alpha.3', 'alpha'), false)
+  assert.equal(isEligibleVersion('0.4.7', '0.4.7-alpha.3', 'stable'), false)
+  assert.equal(isEligibleVersion('0.4.8', '0.4.7-alpha.3', 'stable'), true)
+
+  const releases = [
+    {
+      tag_name: 'v0.4.8-alpha.1',
+      prerelease: true,
+      html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.8-alpha.1',
+      assets: [
+        { name: androidApkName('0.4.8-alpha.1'), browser_download_url: 'https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.8-alpha.1/DS-Bot-0.4.8-alpha.1-android.apk', size: 50_000_000, digest: `sha256:${VALID_SHA}` },
+      ],
+    },
+    {
+      tag_name: 'v0.4.7',
+      prerelease: false,
+      html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.7',
+      assets: [
+        { name: androidApkName('0.4.7'), browser_download_url: 'https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.7/DS-Bot-0.4.7-android.apk', size: 50_000_000, digest: `sha256:${VALID_SHA}` },
+      ],
+    },
+  ]
+  const mockFetch: typeof globalThis.fetch = async () => new Response(JSON.stringify(releases), { status: 200 })
+
+  const optedIn = await checkAndroidUpdate({ currentVersion: '0.4.6', channel: 'alpha', fetch: mockFetch })
+  assert.equal(optedIn.status, 'available')
+  assert.equal(optedIn.release.version, '0.4.8-alpha.1')
+
+  const waitingForNextCore = await checkAndroidUpdate({ currentVersion: '0.4.7-alpha.3', channel: 'stable', fetch: mockFetch })
+  assert.equal(waitingForNextCore.status, 'up-to-date')
 })

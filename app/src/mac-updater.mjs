@@ -11,7 +11,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { accessSync, constants, createWriteStream, mkdirSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, join, posix } from 'node:path'
-import { isNewer, parseVersion, RELEASES_URL } from './updates.mjs'
+import { defaultUpdateChannel, isEligibleUpdate, isNewer, normalizeUpdateChannel, RELEASES_URL } from './updates.mjs'
 
 const DEFAULT_BUNDLE_ID = 'io.github.fei2411.dsbot'
 const SUMS_ASSET = 'SHA256SUMS.txt'
@@ -313,9 +313,11 @@ export function createMacUpdater({
   pid = process.pid,
   access = accessSync,
   stat = statSync,
+  channel,
 }) {
   const emitter = new EventEmitter()
   let feedUrl = RELEASES_URL
+  let activeChannel = normalizeUpdateChannel(channel) ?? defaultUpdateChannel(current)
   let pendingRelease = null
   let staged = null
   let activeDownload = null
@@ -503,8 +505,8 @@ export function createMacUpdater({
       const releases = await response.json()
       if (!Array.isArray(releases)) throw new Error('releases response is not an array')
 
-      const currentVersion = parseVersion(current)
-      const allowPrerelease = currentVersion !== null && currentVersion.pre !== null
+      const resolvedChannel = activeChannel
+      const allowPrerelease = resolvedChannel === 'alpha'
       const localHttp = allowLocalHttp()
       let found
 
@@ -512,7 +514,7 @@ export function createMacUpdater({
         if (release === null || typeof release !== 'object' || release.draft === true
           || (release.prerelease === true && !allowPrerelease)) continue
         const version = typeof release.tag_name === 'string' ? release.tag_name.replace(/^v/u, '') : ''
-        if (!isNewer(version, current)) continue
+        if (!isEligibleUpdate(version, current, resolvedChannel)) continue
         if (!Array.isArray(release.assets)) continue
         const assetName = `DS-Bot-${version}-mac-${arch}.zip`
         if (!isSafeSingleName(assetName)) continue
@@ -575,6 +577,15 @@ export function createMacUpdater({
   const updater = Object.assign(emitter, {
     autoDownload: true,
     autoInstallOnAppQuit: true,
+    allowPrerelease: activeChannel === 'alpha',
+    allowDowngrade: false,
+    setChannel(nextChannel) {
+      const normalized = normalizeUpdateChannel(nextChannel)
+      if (normalized !== null) {
+        activeChannel = normalized
+        updater.allowPrerelease = normalized === 'alpha'
+      }
+    },
     setFeedURL(options) {
       const next = typeof options === 'string' ? options : options?.url
       if (typeof next === 'string' && next.trim() !== '') feedUrl = next.trim()

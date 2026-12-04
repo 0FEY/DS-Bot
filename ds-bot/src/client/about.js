@@ -5,7 +5,7 @@ import { GitHubMark } from './connector-marks.js'
 import { whenText } from './feedback.js'
 import { dateLocale, hostText, t } from './i18n.js'
 import { CompassIcon, StarLineIcon } from './icons.js'
-import { SPRING_POP } from './motion.js'
+import { SPRING_POP, Segmented } from './motion.js'
 import { BotMark } from './mark.js'
 import { MAIN_LOOK } from './characters.js'
 import { showsDshRow } from './dsh-offer.js'
@@ -132,6 +132,16 @@ export function AboutPage({ useUpdate, actions, run, Section, Row, Switch = null
       ownRow !== null && Switch && typeof update.ownApp?.autoUpdate === 'boolean'
         ? h(Row, { label: t('Automatic updates') },
             h(Switch, { label: t('Automatic updates'), on: update.ownApp.autoUpdate, onChange: on => run(actions.setOwnAppAutoUpdate(on)) }))
+        : null,
+      ownRow !== null && typeof update.ownApp?.channel === 'string' && typeof actions.setOwnAppUpdateChannel === 'function'
+        ? h(Row, { label: t('Update channel') },
+            h(Segmented, { label: t('Update channel'), value: update.ownApp.channel === 'alpha' ? 'alpha' : 'stable' },
+              [['stable', t('Stable')], ['alpha', t('Alpha')]].map(([id, text]) => h('button', {
+                key: id,
+                type: 'button',
+                'aria-pressed': (update.ownApp.channel === 'alpha' ? 'alpha' : 'stable') === id,
+                onClick: () => run(actions.setOwnAppUpdateChannel(id)),
+              }, text))))
         : null,
       dsh?.current ? h(Row, { label: 'DeepSeek Harness', hint: dshHint(dsh, dshShown) }, dshControl) : null),
     h(Section, { key: 'links', title: t('Links') },

@@ -88,6 +88,13 @@ before(async () => {
             export const AUTO_CHECK_INTERVAL_MS = 21600000
             export const checkAndroidUpdate = (args) => globalThis.__updMocks.checkImpl(args)
             export const isNewerVersion = (a, b) => a !== b && a > b
+            export const isEligibleVersion = (a, b, ch = 'stable') => {
+              if (a === b) return false
+              if (ch === 'stable' && a.includes('-')) return false
+              return a > b
+            }
+            export const normalizeUpdateChannel = (v) => (v === 'alpha' || v === 'stable' ? v : null)
+            export const defaultUpdateChannel = (v) => (String(v || '').includes('-') ? 'alpha' : 'stable')
             export const normalizeMirrorBase = (raw) => {
               const trimmed = raw.trim().replace(/\\/+$/, '')
               if (!trimmed) return ''

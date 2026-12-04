@@ -135,6 +135,48 @@ export function parseVersion(version) {
   }
 }
 
+export function normalizeUpdateChannel(value) {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'stable' || normalized === 'alpha' ? normalized : null
+}
+
+export function defaultUpdateChannel(current) {
+  const parsed = parseVersion(current)
+  return parsed !== null && parsed.pre !== null ? 'alpha' : 'stable'
+}
+
+function compareCore(left, right) {
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return left[index] > right[index] ? 1 : -1
+  }
+  return 0
+}
+
+/**
+ * Decide whether `candidate` is a safe, monotonic update from `current` on `channel`.
+ * - Stable channel never installs prereleases; when switching back from an Alpha build
+ *   (e.g. `0.4.7-alpha.3`), it waits for a strictly higher core version (`0.4.8+`) so the
+ *   user never rolls back to an earlier baked commit promoted as `0.4.7`.
+ * - Alpha channel installs newer prereleases monotonically and likewise skips same-core
+ *   stable releases when already on a prerelease of that core.
+ */
+export function isEligibleUpdate(candidate, current, channel) {
+  const cand = parseVersion(candidate)
+  const cur = parseVersion(current)
+  if (cand === null || cur === null) return false
+  const resolved = normalizeUpdateChannel(channel) ?? defaultUpdateChannel(current)
+  if (resolved === 'stable') {
+    if (cand.pre !== null) return false
+    if (cur.pre !== null) return compareCore(cand.core, cur.core) > 0
+    return isNewer(candidate, current)
+  }
+  if (cur.pre !== null && cand.pre === null) {
+    return compareCore(cand.core, cur.core) > 0
+  }
+  return isNewer(candidate, current)
+}
+
 export function isNewer(candidate, current) {
   const newer = parseVersion(candidate)
   const older = parseVersion(current)
@@ -193,40 +235,45 @@ function stateHolder(log, initial = { phase: 'checking' }) {
 
 // `asset` names the release asset of this install (default: the macOS zip); a release without
 // it does not count.
-export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, open, feed = RELEASES_URL, log = console, asset, autoUpdate = true }) {
+export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, open, feed = RELEASES_URL, log = console, asset, autoUpdate = true, channel }) {
   const assetName = asset ?? (version => `DS-Bot-${version}-mac-${arch}.zip`)
   let auto = autoUpdate !== false
+  let activeChannel = normalizeUpdateChannel(channel) ?? defaultUpdateChannel(current)
   let timer = null
   let asked
+  let checkSeq = 0
   let latest = Promise.resolve(null)
-  const holder = stateHolder(log, { phase: auto ? 'checking' : 'idle', autoUpdate: auto })
-  const set = (next) => { holder.set({ ...next, autoUpdate: auto }) }
+  const holder = stateHolder(log, { phase: auto ? 'checking' : 'idle', autoUpdate: auto, channel: activeChannel })
+  const set = (next) => { holder.set({ ...next, autoUpdate: auto, channel: activeChannel }) }
   const run = ({ manual = false } = {}) => {
+    const seq = ++checkSeq
+    const channelForCheck = activeChannel
     set({ phase: 'checking' })
     latest = (async () => {
       try {
         const response = await fetch(feed, {
           headers: { accept: 'application/vnd.github+json', 'user-agent': `DS-Bot/${current}` },
         })
+        if (seq !== checkSeq) return null
         if (!response.ok) {
           log.error(`DS Bot: update check failed: HTTP ${String(response.status)}`)
           set({ phase: 'failed' })
           return null
         }
         const releases = await response.json()
+        if (seq !== checkSeq) return null
         if (!Array.isArray(releases)) {
           log.error('DS Bot: update check failed: releases response is not an array')
           set({ phase: 'failed' })
           return null
         }
-        const currentVersion = parseVersion(current)
-        const allowPrerelease = currentVersion !== null && currentVersion.pre !== null
+        const allowPrerelease = channelForCheck === 'alpha'
         let found
         for (const release of releases) {
           if (release === null || typeof release !== 'object' || release.draft === true
             || (release.prerelease === true && !allowPrerelease)) continue
           const version = typeof release.tag_name === 'string' ? release.tag_name.replace(/^v/u, '') : ''
-          if (!isNewer(version, current)) continue
+          if (!isEligibleUpdate(version, current, channelForCheck)) continue
           if (!Array.isArray(release.assets) || !release.assets.some(entry => entry?.name === assetName(version))) continue
           if (!isHttpsPage(release.html_url)) {
             log.error('DS Bot: update check failed: release page URL is not HTTPS')
@@ -245,16 +292,17 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
         if (!manual && auto && ask !== undefined && asked !== found.version) {
           const { version, page, notes } = found
           void Promise.resolve().then(() => {
-            if (!auto || asked === version) return false
+            if (seq !== checkSeq || !auto || asked === version) return false
             asked = version
             return notes ? ask(version, { notes }) : ask(version)
           })
-            .then(yes => (yes && auto ? open(page) : undefined))
+            .then(yes => (yes && auto && seq === checkSeq ? open(page) : undefined))
             .catch((error) => { log.error(`DS Bot: update ${version} not opened: ${error instanceof Error ? error.message : String(error)}`) })
         }
         set({ phase: 'available', version: found.version, page: found.page, ...(found.notes ? { notes: found.notes } : {}) })
         return found
       } catch (error) {
+        if (seq !== checkSeq) return null
         log.error(`DS Bot: update check failed: ${error instanceof Error ? error.message : String(error)}`)
         set({ phase: 'failed' })
         return null
@@ -287,11 +335,20 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
     else set(holder.state())
     return holder.state()
   }
+  const setChannel = (nextChannel) => {
+    const normalized = normalizeUpdateChannel(nextChannel)
+    if (normalized === null) throw new Error(`DS Bot: update channel must be "stable" or "alpha" (got ${String(nextChannel)})`)
+    if (normalized === activeChannel) return holder.state()
+    activeChannel = normalized
+    asked = undefined
+    run({ manual: true })
+    return holder.state()
+  }
   if (auto) {
     run({ manual: false })
     startTimer()
   }
-  return { stop: stopTimer, latest: () => latest, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate }
+  return { stop: stopTimer, latest: () => latest, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate, setChannel }
 }
 
 /**
@@ -320,19 +377,50 @@ export function watchReleases({ current, arch, fetch = globalThis.fetch, ask, op
  *   `check` runs the same check the timer does and does nothing while a check, a download or a
  *   ready install is on.
  */
-export function watchUpdates({ updater, beforeInstall, ask, feed, log = console, autoUpdate = true }) {
+export function watchUpdates({ updater, current, beforeInstall, ask, feed, log = console, autoUpdate = true, channel }) {
+  const currentVersion = typeof current === 'string' && current !== ''
+    ? current
+    : typeof updater?.currentVersion === 'string'
+      ? updater.currentVersion
+      : typeof updater?.currentVersion?.raw === 'string'
+        ? updater.currentVersion.raw
+        : typeof updater?.currentVersion?.version === 'string'
+          ? updater.currentVersion.version
+          : ''
   let auto = autoUpdate !== false
+  let activeChannel = normalizeUpdateChannel(channel) ?? defaultUpdateChannel(currentVersion)
   let timer = null
   let activeCancel = null
   let activeDownload = null
   let cancelling = null
   let manualDownload = false
   let autoInstallReady = false
+  let checkSeq = 0
+  const applyChannel = (target) => {
+    updater.allowPrerelease = target === 'alpha'
+    if (typeof updater.setChannel === 'function') {
+      updater.setChannel(target)
+    } else if ('channel' in updater) {
+      updater.channel = target === 'alpha' ? 'alpha' : 'latest'
+    }
+    // electron-updater's `channel` setter enables allowDowngrade as a side effect;
+    // keep downgrades strictly disabled so switching back to stable waits for a higher core.
+    updater.allowDowngrade = false
+  }
+  if (typeof updater.isUpdateAvailable === 'function' && currentVersion !== '' && !updater.__dsbEligibilityWrapped) {
+    const origIsUpdateAvailable = updater.isUpdateAvailable.bind(updater)
+    updater.isUpdateAvailable = async (updateInfo) => {
+      if (!isEligibleUpdate(updateInfo?.version, currentVersion, activeChannel)) return false
+      return origIsUpdateAvailable(updateInfo)
+    }
+    updater.__dsbEligibilityWrapped = true
+  }
   updater.autoDownload = auto
   updater.autoInstallOnAppQuit = auto
+  applyChannel(activeChannel)
   if (feed) updater.setFeedURL({ provider: 'generic', url: feed })
-  const holder = stateHolder(log, { phase: auto ? 'checking' : 'idle', autoUpdate: auto })
-  const set = (next) => { holder.set({ ...next, autoUpdate: auto }) }
+  const holder = stateHolder(log, { phase: auto ? 'checking' : 'idle', autoUpdate: auto, channel: activeChannel })
+  const set = (next) => { holder.set({ ...next, autoUpdate: auto, channel: activeChannel }) }
   const cancelBackgroundDownload = (cancel, downloadPromise) => {
     if (downloadPromise) {
       const wait = Promise.resolve(downloadPromise).catch(() => {})
@@ -403,9 +491,11 @@ export function watchUpdates({ updater, beforeInstall, ask, feed, log = console,
   // on `checking`, or the busy guard would also stop the timer's checks.
   const settled = (next) => { if (holder.state().phase === 'checking') set(next) }
   const run = () => {
+    const seq = ++checkSeq
     const prev = holder.state()
-    if (prev.phase !== 'checking' || prev.autoUpdate !== auto) set({ phase: 'checking' })
+    if (prev.phase !== 'checking' || prev.autoUpdate !== auto || prev.channel !== activeChannel) set({ phase: 'checking' })
     latest = updater.checkForUpdates().then((result) => {
+      if (seq !== checkSeq) return null
       const version = result?.updateInfo?.version
       activeCancel = result?.cancellationToken ?? null
       activeDownload = result?.downloadPromise ?? null
@@ -431,7 +521,13 @@ export function watchUpdates({ updater, beforeInstall, ask, feed, log = console,
       activeDownload = null
       settled({ phase: 'current' })
       return null
-    }, () => { activeCancel = null; activeDownload = null; settled({ phase: 'failed' }); return null })
+    }, () => {
+      if (seq !== checkSeq) return null
+      activeCancel = null
+      activeDownload = null
+      settled({ phase: 'failed' })
+      return null
+    })
   }
   const stopTimer = () => {
     if (timer === null) return
@@ -500,9 +596,32 @@ export function watchUpdates({ updater, beforeInstall, ask, feed, log = console,
     }
     return holder.state()
   }
+  const setChannel = (nextChannel) => {
+    const normalized = normalizeUpdateChannel(nextChannel)
+    if (normalized === null) throw new Error(`DS Bot: update channel must be "stable" or "alpha" (got ${String(nextChannel)})`)
+    if (normalized === activeChannel) return holder.state()
+    activeChannel = normalized
+    asked = undefined
+    pendingNotes = ''
+    if (activeCancel || activeDownload) {
+      const cancel = activeCancel
+      const dl = activeDownload
+      activeCancel = null
+      activeDownload = null
+      manualDownload = false
+      cancelBackgroundDownload(cancel, dl)
+    }
+    applyChannel(activeChannel)
+    const currentState = holder.state()
+    if (currentState.phase === 'downloaded' && currentVersion !== '' && !isEligibleUpdate(currentState.version, currentVersion, activeChannel)) {
+      set({ phase: 'idle' })
+    }
+    run()
+    return holder.state()
+  }
   if (auto) {
     run()
     startTimer()
   }
-  return { stop: stopTimer, latest: () => latest, install, download, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate }
+  return { stop: stopTimer, latest: () => latest, install, download, state: holder.state, subscribe: holder.subscribe, check, setAutoUpdate, setChannel }
 }

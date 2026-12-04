@@ -1830,6 +1830,9 @@ var init_zh = __esm({
       "Could not check for updates.": "没能检查更新。",
       "Update checks are off.": "已关闭更新检查。",
       "Automatic updates": "自动更新",
+      "Update channel": "更新通道",
+      Stable: "稳定版",
+      Alpha: "Alpha",
       "Automatic updates are off.": "自动更新已关闭。",
       "Checking for updates…": "正在检查更新…",
       "Downloading {version}…": "正在下载 {version}…",
@@ -5505,6 +5508,9 @@ var init_ja = __esm({
       "Could not check for updates.": "アップデートを確認できませんでした。",
       "Update checks are off.": "アップデート確認はオフになっています。",
       "Automatic updates": "自動アップデート",
+      "Update channel": "アップデートチャンネル",
+      "Stable": "安定版",
+      "Alpha": "Alpha",
       "Automatic updates are off.": "自動アップデートはオフです。",
       "Checking for updates…": "アップデートを確認中…",
       "Downloading {version}…": "{version} をダウンロード中…",
@@ -9775,6 +9781,9 @@ var init_ko = __esm({
       "Could not check for updates.": "업데이트를 확인하지 못했습니다.",
       "Update checks are off.": "업데이트 확인이 꺼져 있습니다.",
       "Automatic updates": "자동 업데이트",
+      "Update channel": "업데이트 채널",
+      Stable: "안정판",
+      Alpha: "Alpha",
       "Automatic updates are off.": "자동 업데이트가 꺼져 있습니다.",
       "Checking for updates…": "업데이트 확인 중…",
       "Downloading {version}…": "{version} 다운로드 중…",
@@ -14052,6 +14061,9 @@ var init_es = __esm({
       "Could not check for updates.": "No se pudo buscar actualizaciones.",
       "Update checks are off.": "La búsqueda de actualizaciones está desactivada.",
       "Automatic updates": "Actualizaciones automáticas",
+      "Update channel": "Canal de actualización",
+      Stable: "Estable",
+      Alpha: "Alpha",
       "Automatic updates are off.": "Las actualizaciones automáticas están desactivadas.",
       "Checking for updates…": "Buscando actualizaciones…",
       "Downloading {version}…": "Descargando {version}…",
@@ -18291,6 +18303,9 @@ var init_fr = __esm({
       "Could not check for updates.": "Impossible de vérifier les mises à jour.",
       "Update checks are off.": "La vérification des mises à jour est désactivée.",
       "Automatic updates": "Mises à jour automatiques",
+      "Update channel": "Canal de mise à jour",
+      "Stable": "Stable",
+      "Alpha": "Alpha",
       "Automatic updates are off.": "Les mises à jour automatiques sont désactivées.",
       "Checking for updates…": "Recherche de mises à jour…",
       "Downloading {version}…": "Téléchargement de {version}…",
@@ -22561,6 +22576,9 @@ var init_de = __esm({
       "Could not check for updates.": "Suche nach Updates fehlgeschlagen.",
       "Update checks are off.": "Automatische Update-Prüfung ist deaktiviert.",
       "Automatic updates": "Automatische Updates",
+      "Update channel": "Update-Kanal",
+      Stable: "Stabil",
+      Alpha: "Alpha",
       "Automatic updates are off.": "Automatische Updates sind deaktiviert.",
       "Checking for updates…": "Suche nach Updates…",
       "Downloading {version}…": "{version} wird heruntergeladen…",
@@ -34857,6 +34875,9 @@ function createUpdateController({
     },
     setOwnAppAutoUpdate: async (enabled) => {
       await getOwnAppUpdates()?.setAutoUpdate?.(enabled === true);
+    },
+    setOwnAppUpdateChannel: async (channel3) => {
+      await getOwnAppUpdates()?.setChannel?.(channel3);
     }
   };
   return { actions, start };
@@ -62806,6 +62827,20 @@ function AboutPage({ useUpdate, actions, run: run2, Section: Section2, Row: Row4
         Row4,
         { label: t("Automatic updates") },
         (0, import_react60.createElement)(Switch2, { label: t("Automatic updates"), on: update.ownApp.autoUpdate, onChange: (on) => run2(actions.setOwnAppAutoUpdate(on)) })
+      ) : null,
+      ownRow !== null && typeof update.ownApp?.channel === "string" && typeof actions.setOwnAppUpdateChannel === "function" ? (0, import_react60.createElement)(
+        Row4,
+        { label: t("Update channel") },
+        (0, import_react60.createElement)(
+          Segmented,
+          { label: t("Update channel"), value: update.ownApp.channel === "alpha" ? "alpha" : "stable" },
+          [["stable", t("Stable")], ["alpha", t("Alpha")]].map(([id, text]) => (0, import_react60.createElement)("button", {
+            key: id,
+            type: "button",
+            "aria-pressed": (update.ownApp.channel === "alpha" ? "alpha" : "stable") === id,
+            onClick: () => run2(actions.setOwnAppUpdateChannel(id))
+          }, text))
+        )
       ) : null,
       dsh?.current ? (0, import_react60.createElement)(Row4, { label: "DeepSeek Harness", hint: dshHint(dsh, dshShown) }, dshControl) : null
     ),
