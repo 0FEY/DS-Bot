@@ -891,8 +891,7 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
   assert.equal(bAgent.inbox.nextTurn.length, 1, 'old part retained original after flush failure')
   assert.ok(host.rt.state.switching.b !== undefined, 'switching marker kept for retry')
 
-  // Before retry runs, Chief delegates "check invoice B" separately onto Writer's foreground
-  // (foreground dispatch bypasses work A's workspace write lock) and s1 claims/logs invoice A.
+  // Before retry runs, Chief queues a separate assignment for Writer and s1 claims invoice A.
   await delegateTool.execute({ to: 'Writer', goal: 'check invoice B', deliver_to: 'user', when: 'queue' }, { agent: { id: 'a' } })
   const forwardedA = s1Agent.inbox.nextTurn.find(m => m.source?.transferId === origTransferId)
   assert.ok(forwardedA, 's1 has forwarded invoice A with matching transferId')
@@ -906,9 +905,15 @@ test('retrying a failed forward flush deduplicates admitted transferId while kee
   await host.rt.heldBack()
 
   assert.equal(s1Agent.calls.filter(([kind]) => kind === 'followup').length, followupsBefore, 'heldBack retry must not re-queue already-admitted invoice A')
-  assert.equal(s1Agent.inbox.nextTurn.some(m => (m.content?.[0]?.text ?? '').includes('check invoice B')), true, 'separate invoice B assignment stays queued on s1')
   assert.equal(bAgent.inbox.nextTurn.length, 0, 'old part inbox cleared after retry')
   assert.equal(host.rt.state.switching.b, undefined, 'switching marker cleared after retry')
+  // A was already admitted before flush failed. B waits for its turn on s1.
+  const invoiceB = () => s1Agent.inbox.nextTurn.filter(m => m.content?.[0]?.text?.includes('check invoice B'))
+  assert.equal(invoiceB().length, 0)
+  host.rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 's1', turn: 1, source: forwardedA.source })
+  host.rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 's1', turn: 1, info: forwardedA.source, text: 'Invoice A checked' })
+  await host.rt.kickScheduler()
+  assert.equal(invoiceB().length, 1, 'the separate assignment reaches s1 once A finishes')
 })
 
 test('three-part recovery delivers the newest payload for a shared transferId once and never overwrites it with an older retained original', async (t) => {

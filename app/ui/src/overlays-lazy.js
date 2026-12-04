@@ -9,11 +9,11 @@ import { reducedMotion, useLinger } from '../../../ds-bot/src/client/motion.js'
 import { openingModel } from '../../../ds-bot/src/client/opening-model.js'
 import { OverlayBoundary } from '../../../ds-bot/src/client/overlay-boundary.js'
 import { settingsOwnsKeyboard } from '../../../ds-bot/src/client/overlay-hooks.js'
-import { SettingsDialog } from './settings-entry-lazy.js'
-import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
+import { SettingsDialog, preloadSettingsDialog } from './settings-entry-lazy.js'
+import { createChunkLoader, createRetryableLazy, scheduleIdlePreload } from './retryable-lazy.js'
 
 // Matches browser-pane.js PANEL_LINGER_MS (kept inline so browser-pane.js stays lazy).
-const PANEL_LINGER_MS = 220
+const PANEL_LINGER_MS = 300
 const DIALOG_EXIT_MS = 160
 const MENU_EXIT_MS = 120
 
@@ -110,6 +110,96 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
     previous.current = current
     if (current) actions.followPanel?.(current)
   }, [current])
+
+  // Keep cold start minimal, then warm high-frequency overlays both on pointer/focus intent
+  // (80-200ms ahead of click) and in staggered idle slices after the first chat is ready so
+  // first-click opens synchronously without hitting React 19's 300ms Suspense reveal throttle.
+  const workspacePreloadRef = useRef(workspace?.preload)
+  workspacePreloadRef.current = workspace?.preload
+  useEffect(() => {
+    if (
+      globalThis.IS_REACT_ACT_ENVIRONMENT === true
+      || typeof document === 'undefined'
+      || typeof document.addEventListener !== 'function'
+    ) {
+      return undefined
+    }
+    const coreReady = () => (
+      LazyBotPanel.isLoaded?.() === true
+      && LazyInboxPane.isLoaded?.() === true
+      && LazyCommandPalette.isLoaded?.() === true
+      && LazyNewChat.isLoaded?.() === true
+      && LazyContextMenu.isLoaded?.() === true
+      && SettingsDialog.isLoaded?.() === true
+      && LazyMemoryDialog.isLoaded?.() === true
+      && LazyGroupSearch.isLoaded?.() === true
+    )
+    if (coreReady()) return undefined
+    let detached = false
+    const detach = () => {
+      if (detached) return
+      detached = true
+      document.removeEventListener('pointerover', onIntent, true)
+      document.removeEventListener('pointerdown', onIntent, true)
+      document.removeEventListener('focusin', onIntent, true)
+    }
+    const onIntent = (event) => {
+      if (coreReady()) {
+        detach()
+        return
+      }
+      const target = event?.target
+      if (!target || typeof target.closest !== 'function') return
+      if (target.closest('.bt-pill')) {
+        LazyBotPanel.preload?.()
+        LazyMemoryDialog.preload?.()
+        workspacePreloadRef.current?.()
+      } else if (target.closest('.bt-ib-trigger')) {
+        LazyInboxPane.preload?.()
+      } else if (target.closest('.bt-account, .bt-account-menu, .dsb-settings')) {
+        preloadSettingsDialog()
+      } else if (target.closest('.bt-side-top button, .bt-leftcol-foot-rail button')) {
+        LazyCommandPalette.preload?.()
+        LazyNewChat.preload?.()
+        LazyInboxPane.preload?.()
+      } else if (target.closest('.bt-head-search')) {
+        LazyGroupSearch.preload?.()
+      } else if (target.closest('.bt-update-btn')) {
+        LazyReleaseNotesDialog.preload?.()
+      } else if (event.type === 'pointerdown' && event.button === 2 && target.closest('.bt-row, .bt-tile, .bt-item')) {
+        LazyContextMenu.preload?.()
+      }
+    }
+    document.addEventListener('pointerover', onIntent, { capture: true, passive: true })
+    document.addEventListener('pointerdown', onIntent, { capture: true, passive: true })
+    document.addEventListener('focusin', onIntent, { capture: true, passive: true })
+    return detach
+  }, [])
+
+  const rosterReady = roster.ready === true
+  useEffect(() => {
+    if (!rosterReady) return undefined
+    const cancel1 = scheduleIdlePreload(() => {
+      LazyBotPanel.preload?.()
+      LazyInboxPane.preload?.()
+    }, 150, 500)
+    const cancel2 = scheduleIdlePreload(() => {
+      LazyCommandPalette.preload?.()
+      LazyNewChat.preload?.()
+      LazyContextMenu.preload?.()
+    }, 350, 700)
+    const cancel3 = scheduleIdlePreload(() => {
+      preloadSettingsDialog()
+      LazyMemoryDialog.preload?.()
+      LazyGroupSearch.preload?.()
+      workspacePreloadRef.current?.()
+    }, 600, 900)
+    return () => {
+      cancel1()
+      cancel2()
+      cancel3()
+    }
+  }, [rosterReady])
 
   const open = ui.details ? { id: ui.details, view: ui.view ?? 'details', renaming: ui.renaming, tab: ui.tab, side: ui.side, task: ui.task } : null
   const layout = frameLayout({
@@ -258,7 +348,7 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
 
   return h(Fragment, null,
     h(OverlayBoundary, { key: 'ds-bot:notifications', name: 'notifications', notify: false },
-      h(NotificationWatcher, { useSessions, useSessionStatus, useRoster, actions })),
+      h(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions })),
     opening ? h(OverlayBoundary, { name: 'opening', reset: opening.id, notify: false },
       createPortal(wrap(h(LazyOpeningCover, { model: opening, column: layout.column, onNewSession: actions?.recoverOpening, onRetry: actions?.retryOpening })), document.body)) : null,
     pane ? h(OverlayBoundary, {

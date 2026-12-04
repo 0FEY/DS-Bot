@@ -233,7 +233,8 @@ test('the split keeps one flat .md_markdown wrapper: no nested markdown divs, bl
   // Top-level blocks (headings, paragraphs, lists, pre) sit directly in the wrapper,
   // exactly as a single-parse render lays them out.
   const tags = [...root.children].map(node => node.tagName.toLowerCase())
-  assert.deepEqual(tags, ['p', 'h2', 'p', 'ul', 'div', 'h2', 'p', 'table', 'p'])
+  assert.deepEqual(tags, ['p', 'h2', 'p', 'ul', 'div', 'h2', 'p', 'div', 'p'])
+  assert.ok(root.children[7].classList.contains('md-table-wrap') && root.children[7].querySelector('table'), 'table is wrapped in a focusable scroll container')
   view.unmount()
 })
 
@@ -950,7 +951,7 @@ test('W6 review guard: parser-layer CJK strong has zero leaks, preserves U+200A/
     '',
     '前缀 **“重要”**内容，中文**重点！**后续，用户私用区 \uE000\uE001\u200A 与表情 ⚠️❤️1️⃣ 保留。',
     '',
-    '另一个段落包含\u200A窄空格和这是**“字面不加粗”**内容。',
+    '另一个段落包含\u200A窄空格和预算先写**「三星 Find 接入与认证：待报价」**，以及 foo**(bar)**baz。',
   ].join('\n')
   const specialSettled = mounted()
   specialSettled.render(h(MarkdownText, { text: specialDoc, streaming: false, labels }))
@@ -960,7 +961,7 @@ test('W6 review guard: parser-layer CJK strong has zero leaks, preserves U+200A/
   assert.ok(specialSettled.container.textContent.includes('⚠️❤️1️⃣'), 'emoji variation selectors preserved verbatim')
   assert.deepEqual(
     Array.from(specialSettled.container.querySelectorAll('strong')).map(el => el.textContent),
-    ['“重要”', '重点！'],
+    ['“重要”', '重点！', '「三星 Find 接入与认证：待报价」'],
   )
   specialSettled.unmount()
   const specialStreamed = mounted()
@@ -1014,7 +1015,7 @@ test('W6 review guard: parser-layer CJK strong has zero leaks, preserves U+200A/
   const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
   assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink must not truncate: ${autolink?.getAttribute('href')}`)
   const imgs = Array.from(leakSettled.container.querySelectorAll('img'))
-  assert.equal(imgs[0]?.getAttribute('alt'), '这是**「y」**', 'image alt keeps literal asterisks with zero sentinels')
+  assert.equal(imgs[0]?.getAttribute('alt'), '这是「y」', 'image alt bidirectional CJK strong flattens cleanly with zero sentinels')
   assert.equal(imgs[1]?.getAttribute('alt'), '中文重点！后续', 'image alt CJK strong flattens cleanly with zero sentinels')
   const texVals = Array.from(leakSettled.container.querySelectorAll('[data-tex]')).map(el => el.getAttribute('data-tex'))
   assert.ok(texVals.every(v => !/[\uE000-\uF8FF\u200A]/.test(v)), `math data-tex must never contain sentinels: ${JSON.stringify(texVals)}`)

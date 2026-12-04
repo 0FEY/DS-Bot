@@ -262,6 +262,140 @@ test('General settings use the effective review state and protect unavailable or
   })
 })
 
+test('New Bots settings save, reset, and show refusals for the team Agent preset', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+    const saves = []
+    let prefs = baseRoster.prefs
+    let refusal = ''
+    const actions = {
+      folders: async () => null,
+      presets: async () => ({ presets: [{ id: 'research', name: 'Research' }] }),
+      setPrefs: async (patch) => {
+        saves.push(patch)
+        if (refusal) throw new Error(refusal)
+        prefs = { ...prefs, ...patch }
+      },
+    }
+    const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+      page: 'general', roster: { ...baseRoster, prefs }, actions,
+    }))
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+    const presetButton = tree => findAll(tree, n => n.type === 'button' && n.props.className?.includes('bt-preset-trigger'))[0]
+    draw()
+    await settle()
+    const tree = draw()
+    const section = findAll(tree, n => n.type === 'section' && n.children.some(c => c.type === 'h3' && textOf(c) === 'New Bots'))[0]
+    assert.match(textOf(section), /Default model/)
+    const trigger = presetButton(section)
+    trigger.props.ref.current = { getBoundingClientRect: () => ({ top: 80, right: 360, bottom: 112, width: 200 }) }
+    trigger.props.onClick()
+    draw()
+    findAll(draw(), n => n.props.role === 'menuitemradio' && textOf(n) === 'Research')[0].props.onClick()
+    await settle()
+    assert.deepEqual(saves, [{ defaultBotPreset: 'research' }])
+    assert.equal(presetButton(draw()).props['aria-label'], 'Agent preset: Research')
+
+    const reset = () => findAll(draw(), n => n.type === 'button' && textOf(n) === 'Reset')[0].props.onClick()
+    refusal = 'Preset change refused by host'
+    await reset()
+    assert.equal(textOf(findAll(draw(), n => n.props.role === 'alert')[0]), refusal)
+    await settle()
+    assert.equal(presetButton(draw()).props['aria-label'], 'Agent preset: Research')
+    refusal = ''
+    await reset()
+    assert.equal(saves.at(-1).defaultBotPreset, null)
+    assert.match(presetButton(draw()).props['aria-label'], /^Agent preset: Default/)
+    harness.unmount()
+  })
+})
+
+test('Create Bot shows the inherited preset but only submits an explicit override', async () => {
+  const code = await loadBundle("export { CreateBot } from './src/client/create-bot.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { CreateBot } = mod.exports
+    const saves = []
+    const actions = {
+      presets: async () => ({ presets: [{ id: 'standard', name: 'Standard' }, { id: 'research', name: 'Research' }] }),
+      createBot: async (draft) => { saves.push(draft); return { id: 'new' } },
+    }
+    const draw = () => harness.render(harness.React.createElement(CreateBot, {
+      roster: { ...baseRoster, prefs: { defaultBotPreset: 'research' } }, actions, onCreated: () => {},
+    }))
+    const presetButton = tree => findAll(tree, n => n.type === 'button' && n.props.className?.includes('bt-preset-trigger'))[0]
+    const create = tree => findAll(tree, n => n.type === 'button' && textOf(n) === 'Create')[0].props.onClick()
+    const open = async () => {
+      draw()
+      await new Promise(resolve => setImmediate(resolve))
+      const tree = draw()
+      assert.equal(presetButton(tree).props['aria-label'], 'Agent preset: Research')
+      return tree
+    }
+    create(await open())
+    assert.equal(Object.hasOwn(saves[0], 'agentPreset'), false)
+    harness.unmount()
+
+    const trigger = presetButton(await open())
+    trigger.props.ref.current = { getBoundingClientRect: () => ({ top: 80, right: 360, bottom: 112, width: 200 }) }
+    trigger.props.onClick()
+    draw()
+    findAll(draw(), n => n.props.role === 'menuitemradio' && textOf(n).startsWith('DS Bot default'))[0].props.onClick()
+    create(draw())
+    assert.equal(saves[1].agentPreset, null)
+    harness.unmount()
+  })
+})
+
+test('Create Bot shows the host default when the inherited preset is unavailable', async () => {
+  const code = await loadBundle("export { CreateBot } from './src/client/create-bot.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { CreateBot } = mod.exports
+    const standard = { id: 'standard', name: 'Standard' }
+    const saves = []
+    for (const [presets, effective, note] of [
+      [[standard], { ...standard, usable: true }, 'The Bot runs on the default agent preset.'],
+      [[standard, { id: 'research', name: 'Research', broken: 'replaces the Bot prompt' }], { ...standard, usable: true }, 'The Bot runs on the default agent preset.'],
+      [[], { ...standard, usable: false, problem: 'No usable default preset' }, 'No usable default preset'],
+    ]) {
+      const actions = {
+        presets: async () => ({ presets, dsBotDefault: { ...standard, effective } }),
+        createBot: async (draft) => { saves.push(draft); return { id: 'new' } },
+      }
+      const draw = () => harness.render(harness.React.createElement(CreateBot, {
+        roster: { ...baseRoster, prefs: { defaultBotPreset: 'research' } }, actions, onCreated: () => {},
+      }))
+      const presetField = tree => findAll(tree, n => n.props?.className === 'bt-field' && n.children.some(c => c.props?.className === 'bt-field-label' && textOf(c) === 'Agent preset'))[0]
+      assert.match(textOf(presetField(draw())), /Loading…/)
+      await new Promise(resolve => setImmediate(resolve))
+      const tree = draw()
+      const field = presetField(tree)
+      assert.ok(findAll(field, n => n.type === 'button' && n.props['aria-label'] === 'Agent preset: DS Bot default (Standard)').length)
+      const hint = findAll(field, n => n.props?.className?.startsWith('bt-note'))[0]
+      assert.equal(textOf(hint), note)
+      assert.equal(hint.props.role, effective.usable ? undefined : 'alert')
+      findAll(tree, n => n.type === 'button' && textOf(n) === 'Create')[0].props.onClick()
+      assert.equal(Object.hasOwn(saves.at(-1), 'agentPreset'), false)
+      harness.unmount()
+    }
+  })
+})
+
 test('group settings distinguish user mentions from admin assignments', async () => {
   const code = await loadBundle(`
     export { GroupSettingsForm } from './src/client/group-settings.js'
@@ -1380,6 +1514,19 @@ test('search names a model by provider when two share a name, and offers no swit
   assert.deepEqual(titles, ['Switch Bots to DeepSeek Chat · Router…'])
   const local = [{ id: 'l', name: 'L', model: 'local-codex-cli/default' }]
   assert.equal(searchHits('deepseek chat', { roster: { bots: local, rooms: [], models } }).filter(hit => hit.kind === 'action').length, 0)
+})
+
+test('searchHits finds the team Agent preset setting in General', async () => {
+  const code = await loadBundle("export { searchHits } from './src/client/settings-palette.js'")
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => makeStatefulReact().React)
+  const { searchHits } = mod.exports
+  const extra = [{ id: 'agent-presets', label: 'Agent presets' }]
+  for (const query of ['new bot preset', 'agent preset']) {
+    const hit = searchHits(query, { roster: baseRoster, extra })[0]
+    assert.equal(hit?.title, 'Agent preset', query)
+    assert.equal(hit?.page, 'general', query)
+  }
 })
 
 test('searchHits indexes Engine settings subpages when DSH plugins/models sections exist and respects surfaceMode', async () => {

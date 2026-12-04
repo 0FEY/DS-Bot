@@ -11,7 +11,19 @@ const primitives = fileURLToPath(new URL('./ui/src/primitives.js', import.meta.u
 const lazySettingsEntry = fileURLToPath(new URL('./ui/src/settings-entry-lazy.js', import.meta.url))
 const lazySettingsPages = fileURLToPath(new URL('./ui/src/settings-pages-lazy.js', import.meta.url))
 const lazyClientDir = fileURLToPath(new URL('./ui/src/lazy-client/', import.meta.url))
+const APP_UI_SRC_CSS = /\/app\/ui\/src\/[^/]+\.css(?:\?.*)?$/
 
+// Scale static app/ui/src/*.css border-radius and px typography with --bt-r and --bt-fs
+// so Appearance → Corner radius and Font size affect desktop-owned chrome too.
+const scaleAppCss = {
+  name: 'ds-bot-scale-css',
+  enforce: 'pre',
+  transform(code, id) {
+    const norm = id.replaceAll('\\', '/')
+    if (!APP_UI_SRC_CSS.test(norm)) return null
+    return { code: scaleCss(code), map: null }
+  },
+}
 const appResolved = new Map([
   ['@deepseek-ai/dsh-llm/assistant-stream', fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/assistant-stream'))],
   ['@deepseek-ai/dsh-util-values', fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))],
@@ -81,6 +93,7 @@ const isEagerImporter = (importer) => {
 // tag creation on cold start, and guarantees zero missing/late CSS across every modal,
 // dialog, switch, panel, widget, and settings page.
 const EAGER_CSS_SPECS = [
+  ['ui/index.js', ['UI_CSS']],
   ['styles.js', ['SHELL_CSS']],
   ['settings-shell.js', ['SETTINGS_SHELL_CSS']],
   ['sidebar.js', ['SIDEBAR_CSS', 'RETURN_CSS']],
@@ -231,7 +244,7 @@ const ownPrimitives = {
 export default defineConfig({
   root: fileURLToPath(new URL('./ui', import.meta.url)),
   base: './',
-  plugins: [ownPrimitives, dsBotEagerCss],
+  plugins: [ownPrimitives, dsBotEagerCss, scaleAppCss],
   // The Bot views come from the plugin's interface code in ../ds-bot, which has no React
   // of its own.
   resolve: { dedupe: ['react', 'react-dom'] },

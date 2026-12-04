@@ -4,6 +4,9 @@
 // created or resumed with our loopback MCP server attached.
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { stripVTControlCharacters } from 'node:util'
+import { redactSecretsForLog } from '../../shared/secret-mask.js'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, launchOf, probeEnv, runProbeCommand, spawnAgent, terminateChild } from './discover.js'
 import { EFFORT_ORDER, acpMode, isMetaToolCall, sortEfforts } from './engines.js'
@@ -19,6 +22,23 @@ const TIMEOUT_ERROR = /timed out|timeout/i
 const MODEL_EFFORT_PROBE_REQUEST_MS = 5_000
 const MODEL_EFFORT_PROBE_BUDGET_MS = 20_000
 const CANCEL_ACK_TIMEOUT_MS = 3_000
+const STDERR_KEEP_CHARS = 4_000
+const STDERR_SUMMARY_LINES = 5
+const STDERR_SUMMARY_CHARS = 600
+const EXIT_DRAIN_GRACE_MS = 250
+
+function summarizeStderr(raw) {
+  if (typeof raw !== 'string' || raw === '') return ''
+  const lines = stripVTControlCharacters(raw)
+    .split(/\r?\n/)
+    .map(line => line.split('\r').at(-1).trim())
+    .filter(Boolean)
+  if (lines.length === 0) return ''
+  const joined = redactSecretsForLog(lines.slice(-STDERR_SUMMARY_LINES).join(' | '))
+  return joined.length > STDERR_SUMMARY_CHARS
+    ? `${joined.slice(0, STDERR_SUMMARY_CHARS - 1).trimEnd()}…`
+    : joined
+}
 
 const EFFORT_NAMES = { off: 'Off', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
 // Config arrays a session or the catalog applied, stamped with the shared
@@ -80,13 +100,13 @@ export class AcpEngine {
     this.listed = this.catalog.listed
     // The commands each agent session lists, by the agent's session id.
     this.commands = new Map()
-    // For CLIs whose commands follow their process cwd (`cwdPerProcess`): one
-    // worker AcpEngine per resolved workspace folder.
+    // Workers isolate either a CLI's process cwd or a session's MCP connection.
+    this.usesWorkers = Boolean(engine?.cwdPerProcess || engine?.sessionPerProcess)
     this.workers = new Map()
     this.sessionWorkers = new Map()
     this.pendingOpens = new Map()
     this.probeWorkers = new Set()
-    // Lifecycle state for a child worker owned by a `cwdPerProcess` coordinator:
+    // Lifecycle state for a child worker owned by this coordinator:
     // a worker stays alive iff !retired && (inFlight > 0 || committed.size > 0 || keepWarm).
     this.committed = new Map()
     this.inFlight = 0
@@ -137,7 +157,7 @@ export class AcpEngine {
   spawnWorker(cwd, { isolated = false } = {}) {
     return new AcpEngine(
       this.route,
-      { ...this.engine, cwdPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
+      { ...this.engine, cwdPerProcess: false, sessionPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
       {
         findExecutable: this.findExecutable,
         defaultEfforts: new Map(this.defaultEfforts),
@@ -180,30 +200,86 @@ export class AcpEngine {
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     this.bin = bin
     const spawnCwd = this.engine.spawnCwd && existsSync(this.engine.spawnCwd) ? this.engine.spawnCwd : undefined
-    const child = spawnAgent(bin, this.engine.args ?? [], {
+    let args = this.engine.args ?? []
+    if (this.engine.id === 'devin-cli' && args.length === 1 && args[0] === 'acp') {
+      // A shared Devin daemon retains the old bridge across launcher restarts.
+      // Older versions only run in-process and do not accept this flag.
+      const controller = this.launchProbe = new AbortController()
+      const help = launchOf(bin, ['acp', '--help'])
+      try {
+        const result = await runProbeCommand(help.file, help.args, {
+          env: probeEnv(this.engine.env ?? {}), spawnOptions: help.options, timeoutMs: 5_000, signal: controller.signal,
+        })
+        controller.signal.throwIfAborted()
+        const helpText = (result.stdout + result.stderr).trim()
+        if (!result.ok || !helpText) {
+          throw new Error(`Could not check Devin ACP options: ${result.error?.message ?? 'empty help output'}`)
+        }
+        if (/--process-model\b/u.test(helpText)) args = [...args, '--process-model=in-process']
+      } finally {
+        if (this.launchProbe === controller) this.launchProbe = undefined
+      }
+    }
+    const child = spawnAgent(bin, args, {
       ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
       env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
-      stdio: ['pipe', 'pipe', 'inherit'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
     this.child = child
+    let stderr = ''
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk) => {
+      stderr = `${stderr}${chunk}`.slice(-STDERR_KEEP_CHARS)
+    })
+    const readStderr = () => summarizeStderr(stderr)
+    this.lastStderr = readStderr
+    const exitError = (base) => {
+      const detail = readStderr()
+      return Object.assign(
+        new Error(detail === '' ? base : `${base}: ${detail}`),
+        { code: 'LOCAL_AGENT_EXIT' },
+      )
+    }
     const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
     wireProcess(child, peer)
+    let settledExit = false
+    let exitDrainTimer
     const gone = (error) => {
-      peer.close(error)
+      if (settledExit) return
+      settledExit = true
+      clearTimeout(exitDrainTimer)
       // A process close() let go of must not take the one that replaced it along.
-      if (this.child !== child) return
+      if (this.child !== child) {
+        peer.close(error)
+        return
+      }
       this.child = undefined
       this.peer = undefined
+      const runningWithoutPendingPrompt = []
       for (const session of this.sessions.values()) {
         session.dead = true
+        if (session.running && session.pendingPrompt === undefined) runningWithoutPendingPrompt.push(session)
+      }
+      peer.close(error)
+      for (const session of runningWithoutPendingPrompt) {
         session.push({ type: 'error', error })
       }
     }
-    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
+    const onProcessEnded = (code, signal) => {
+      gone(exitError(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`))
+    }
+    // Wait for `close` so buffered stdout JSON-RPC replies/errors and stderr lines drain
+    // first; cap the wait after `exit` in case a grandchild keeps a stdio descriptor open.
+    child.on('exit', (code, signal) => {
+      if (settledExit) return
+      exitDrainTimer = setTimeout(() => onProcessEnded(code, signal), EXIT_DRAIN_GRACE_MS)
+      exitDrainTimer.unref?.()
+    })
+    child.on('close', (code, signal) => onProcessEnded(code, signal))
     // A CLI that cannot start at all (a broken install, a missing interpreter)
     // raises 'error', never 'exit'; unheard it takes the host down.
-    child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
+    child.on('error', error => gone(exitError(`${this.engine.name} could not start: ${error.message}`)))
     peer.notificationHandler = (method, params) => this.onNotice(method, params)
     peer.requestHandler = (method, params) => this.onRequest(method, params)
     try {
@@ -530,11 +606,13 @@ export class AcpEngine {
 
   async openInWorker(dshSessionId, openArgs) {
     const ephemeral = openArgs.ephemeral === true
-    const existing = ephemeral ? this.activeWorker() : undefined
-    const key = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    const cwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    // Each new bridge needs a fresh Devin runtime, even when opens overlap.
+    const key = this.engine.sessionPerProcess ? Symbol(dshSessionId) : cwd
+    const existing = ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess ? this.activeWorker() : undefined
     let worker = existing ?? this.workers.get(key)
     if (worker === undefined) {
-      worker = this.spawnWorker(key)
+      worker = this.spawnWorker(this.engine.cwdPerProcess ? cwd : undefined)
       this.workers.set(key, worker)
     }
     const openToken = { forgotten: false }
@@ -560,7 +638,7 @@ export class AcpEngine {
         ? this.uncommitSession(prevWorker, dshSessionId, { forget: true })
         : undefined
       worker.committed.set(dshSessionId, { session, ephemeral })
-      if (!ephemeral) worker.keepWarm = true
+      if (!ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess) worker.keepWarm = true
       session._worker = worker
       this.sessionWorkers.set(dshSessionId, worker)
       this.caps.image = worker.caps.image
@@ -615,7 +693,7 @@ export class AcpEngine {
       } catch (error) {
         lastError = error
         const text = String(error?.message ?? error)
-        if (mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
+        if (peer.closeError !== undefined || error?.code === 'LOCAL_AGENT_EXIT' || mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
       }
     }
     throw lastError
@@ -624,16 +702,27 @@ export class AcpEngine {
   // Resumes an ACP session across the same MCP transport fallback ladder as newSession.
   async loadSession(peer, { cwd, mcp, resumeId, resumeOnly = false }) {
     const modes = this.mcpModes(mcp)
-    for (let i = 0; i < modes.length; i++) {
-      const mode = modes[i]
+    let index = 0
+    let busyRetries = 0
+    while (index < modes.length) {
+      const mode = modes[index]
       try {
         const reply = await peer.request('session/load', { cwd, mcpServers: serversFor(mcp, mode), sessionId: resumeId }, { timeout: 30_000 })
         if (mcp !== undefined) this.caps.mcpMode = mode
         return { reply, loaded: true }
       } catch (error) {
+        // A previous Devin process may still be releasing this saved session.
+        // Retry the same bridge; switching transports or sessions cannot release the lock.
+        if (this.engine.id === 'devin-cli' && error?.code === -32015) {
+          if (busyRetries >= 6) throw error
+          await delay(100 * 2 ** busyRetries)
+          busyRetries++
+          if (peer.closeError) throw peer.closeError
+          continue
+        }
         const text = String(error?.message ?? error)
-        if (AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
-        if (i === modes.length - 1) {
+        if (peer.closeError !== undefined || error?.code === 'LOCAL_AGENT_EXIT' || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
+        if (++index === modes.length) {
           if (resumeOnly) throw Object.assign(new Error('the saved local agent session could not be resumed'), { code: 'LOCAL_AGENT_SESSION_LOST' })
           return { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
         }
@@ -643,8 +732,9 @@ export class AcpEngine {
 
   // A new or resumed ACP session for one DS Bot Session.
   async open(dshSessionId, openArgs) {
-    if (this.engine.cwdPerProcess) return this.openInWorker(dshSessionId, openArgs)
+    if (this.usesWorkers) return this.openInWorker(dshSessionId, openArgs)
     const { cwd, mcp, resumeId, resumeOnly = false, preset, model } = openArgs
+    const hadWarmPeer = this.peer !== undefined || this.starting !== undefined
     // The catalog send-time sequence is minted synchronously, before the first
     // yield point: it orders the evidence this request's reply carries against
     // every other in-flight request and notification, whoever replies first.
@@ -718,6 +808,7 @@ export class AcpEngine {
       let modelReply
       if (modelKey !== '') {
         modelReply = await this.setOption(session, 'model', modelKey).catch((error) => {
+          if (peer.closeError !== undefined || this.peer === undefined || error?.code === 'LOCAL_AGENT_EXIT') throw error
           throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })
         })
       }
@@ -747,6 +838,9 @@ export class AcpEngine {
       return session
     } catch (error) {
       if (this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
+      if (hadWarmPeer && this.peer === undefined && !this.retired && openArgs._retriedDeadPeer !== true && error?.code === 'LOCAL_AGENT_EXIT') {
+        return this.open(dshSessionId, { ...openArgs, _retriedDeadPeer: true })
+      }
       throw error
     }
   }
@@ -954,8 +1048,24 @@ export class AcpEngine {
         const usage = usageOf(result?.usage, calls)
         session.push({ type: 'done', reason: result?.stopReason ?? 'end_turn', ...(usage ? { usage } : {}) })
       },
-      error => { if (!turn.cancelled) session.push({ type: 'error', error }) },
+      error => {
+        if (!turn.cancelled) {
+          const rawMsg = String(error?.message ?? error ?? '')
+          const detail = (this.peer !== peer || /^(?:internal error|request failed)$/i.test(rawMsg.trim()))
+            ? (this.lastStderr?.() ?? '')
+            : ''
+          const enriched = detail !== '' && !rawMsg.includes(detail)
+            ? Object.assign(new Error(`${rawMsg}: ${detail}`), {
+                ...(error?.code === undefined ? {} : { code: error.code }),
+                ...(error?.data === undefined ? {} : { data: error.data }),
+                ...(error?.status === undefined ? {} : { status: error.status }),
+              })
+            : error
+          session.push({ type: 'error', error: enriched })
+        }
+      },
     ).finally(() => {
+      if (session.pendingPrompt === reply) session.pendingPrompt = undefined
       if (session.promptTurn === turn) session.running = false
       signal?.removeEventListener('abort', onAbort)
     })
@@ -990,7 +1100,7 @@ export class AcpEngine {
 
   // A one-off session leaves the agent's list when it is done.
   async closeSession(session) {
-    if (this.engine.cwdPerProcess) {
+    if (this.usesWorkers) {
       const worker = this.workerOf(session)
       if (worker === undefined) return
       await worker.closeSession(session)
@@ -1014,7 +1124,7 @@ export class AcpEngine {
   // The adapter stopped reading this session: a later open starts a new queue, or
   // the pump that waits on this one would swallow its first event.
   forget(dshSessionId) {
-    if (this.engine.cwdPerProcess) {
+    if (this.usesWorkers) {
       const pending = this.pendingOpens.get(dshSessionId)
       if (pending !== undefined) {
         for (const token of pending) token.forgotten = true
@@ -1039,13 +1149,14 @@ export class AcpEngine {
   }
 
   async close({ forceKillAfterMs } = {}) {
+    this.launchProbe?.abort(new Error(`${this.engine.name} closed`))
     for (const pending of this.pendingOpens.values()) {
       for (const token of pending) token.forgotten = true
     }
     this.pendingOpens.clear()
     const toClose = new Set(this.probeWorkers)
     this.probeWorkers.clear()
-    for (const worker of [...this.workers.values()]) {
+    for (const worker of this.workers.values()) {
       this.detachWorker(worker)
       toClose.add(worker)
     }
@@ -1483,7 +1594,7 @@ export class AcpEngine {
     const epoch = this.catalogEpoch()
     const fresherModels = modelThoughtOptions => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models }, modelThoughtOptions }, workspace)
     if (this.engine.cwdPerProcess) {
-      const live = this.activeWorker()
+      const live = this.engine.sessionPerProcess ? undefined : this.activeWorker()
       if (live !== undefined) {
         live.inFlight += 1
         try {
@@ -1543,7 +1654,7 @@ export class AcpEngine {
     }
     const temp = new AcpEngine(
       this.route,
-      { ...this.engine, cwdPerProcess: false },
+      { ...this.engine, cwdPerProcess: false, sessionPerProcess: false },
       { findExecutable: this.findExecutable, defaultEfforts: new Map(this.defaultEfforts), sessionEfforts: this.sessionEfforts, cancelAckTimeoutMs: this.cancelAckTimeoutMs },
     )
     this.probeWorkers.add(temp)

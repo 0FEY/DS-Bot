@@ -421,29 +421,198 @@ test('post-commit route refresh or save failure never runs unmoved rollback and 
   assert.ok(refreshFail.archives.some(([id]) => id === 's1'), 'old part must still archive')
   assert.equal(refreshFail.rt.state.switching.s1, undefined)
 
-  // 2. Non-foreground rt.save fails right after the pointer and handoffPending were mutated:
-  //    must NOT delete state.switching.handoffPending or run unmoved rollback; heldBack finishes recovery.
+  // 2. A transactional non-foreground save that fails after stage() must undo the in-memory
+  //    pointer flip, retire the orphaned fresh part, and never leave a brain-split behind.
   const saveFail = makeHarness({ currentTokens: 95_000 })
   let saveCalls = 0
   const baseSave = saveFail.rt.save
   saveFail.rt.save = async (opts) => {
     saveCalls += 1
     // Call 1: runSwitch switching mark; Call 2: freshId WAL; Call 3: pointer flip save.
-    if (saveCalls === 3) throw new Error('transient disk save error on pointer flip')
+    if (saveCalls === 3) {
+      const undo = opts.stage?.()
+      undo?.()
+      throw new Error('transient disk save error on pointer flip')
+    }
     return baseSave(opts)
   }
   saveFail.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
   saveFail.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
   await saveFail.idle()
   await sleep(150)
-  assert.equal(saveFail.bot.sessionId, 's2')
-  assert.equal(saveFail.rt.state.switching.s1?.handoffPending, true, 'post-commit save error must preserve handoffPending instead of deleting state.switching')
-  assert.deepEqual(saveFail.archives, [], 'old part must not archive before handoff recovery completes')
+  assert.equal(saveFail.bot.sessionId, 's1', 'failed durable commit must roll the in-memory pointer back to the old part')
+  assert.equal(saveFail.bot.segments.length, 0, 'failed durable commit must not keep the old part in the segment history')
+  assert.ok(saveFail.archives.some(([id]) => id === 's2'), 'rolled-back fresh part must be archived as an orphan')
+  assert.ok(!saveFail.archives.some(([id]) => id === 's1'), 'old part must stay live after rollback')
+  assert.equal(saveFail.rt.state.switching.s1, undefined, 'successful orphan cleanup must clear the switch journal')
 
-  // heldBack finishes handoff delivery and archives the old part cleanly.
-  saveFail.rt.chatOwners.set('s2', 'b1')
-  await saveFail.rt.heldBack()
-  assert.ok(saveFail.followed.some(([id]) => id === 's2'), 'heldBack must deliver the pending handoff')
-  assert.ok(saveFail.archives.some(([id]) => id === 's1'), 'heldBack must archive the old part')
-  assert.equal(saveFail.rt.state.switching.s1, undefined)
+  // 3. A failure after commit (here fresh-part capability setup) keeps handoffPending;
+  //    heldBack() finishes delivery and retires the old part once the transient failure clears.
+  const postCommit = makeHarness({ currentTokens: 95_000 })
+  postCommit.rt.ensureCapabilities = async (id) => {
+    if (id === 's2') throw new Error('transient post-commit capability failure')
+  }
+  postCommit.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  postCommit.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  await postCommit.idle()
+  await sleep(150)
+  assert.equal(postCommit.bot.sessionId, 's2', 'post-commit failure must keep the committed part')
+  assert.equal(postCommit.rt.state.switching.s1?.handoffPending, true, 'post-commit failure must preserve handoffPending')
+  assert.ok(!postCommit.archives.some(([id]) => id === 's1'), 'old part must not archive before the pending handoff finishes')
+
+  postCommit.rt.ensureCapabilities = async () => {}
+  await postCommit.rt.heldBack()
+  assert.ok(postCommit.followed.some(([id]) => id === 's2'), 'heldBack must deliver the pending handoff')
+  assert.ok(postCommit.archives.some(([id]) => id === 's1'), 'heldBack must archive the old part')
+  assert.equal(postCommit.rt.state.switching.s1, undefined)
+})
+
+test('lightweight save mocks ignoring stage and commit still complete non-foreground moves', async () => {
+  const h = makeHarness({ currentTokens: 95_000 })
+  h.rt.save = async () => {}
+  h.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  h.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  await h.idle()
+  await sleep(150)
+  assert.equal(h.bot.sessionId, 's2', 'mocks that ignore transaction callbacks must still receive the post-save commit fallback')
+  assert.ok(h.followed.some(([id]) => id === 's2'), 'handoff delivery must continue after the fallback commit')
+})
+
+test('transactional moveOn snapshots pending cards, live task promotion, and refuses stale commit after concurrent deletion', async () => {
+  // 1. Pending questions/views move inside stage() (persisted with pointer) and roll back cleanly on save failure.
+  const cards = makeHarness({ currentTokens: 95_000 })
+  cards.rt.state.questions.s1 = { q1: { id: 'q1' } }
+  let stagedQuestionsOnS2 = false
+  let cardSaves = 0
+  const baseCardSave = cards.rt.save
+  cards.rt.save = async (opts) => {
+    cardSaves += 1
+    if (cardSaves === 3) {
+      const undo = opts.stage?.()
+      stagedQuestionsOnS2 = cards.rt.state.questions.s2?.q1?.id === 'q1' && cards.rt.state.questions.s1 === undefined
+      undo?.()
+      throw new Error('save failed during pending card migration')
+    }
+    return baseCardSave(opts)
+  }
+  cards.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  cards.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  await cards.idle()
+  await sleep(150)
+  assert.equal(stagedQuestionsOnS2, true, 'movePendingCards must happen inside stage() so pending cards persist atomically with pointer flip')
+  assert.equal(cards.rt.state.questions.s1?.q1?.id, 'q1', 'failed save must roll pending cards back to old part')
+  assert.equal(cards.rt.state.questions.s2, undefined)
+
+  // 2. If the bot is removed between stage() rollback and commit(), commit() must refuse stale resurrection and archive freshId.
+  const stale = makeHarness({ currentTokens: 95_000 })
+  let staleSaves = 0
+  const baseStaleSave = stale.rt.save
+  stale.rt.save = async (opts) => {
+    staleSaves += 1
+    if (staleSaves === 3) {
+      const undo = opts.stage?.()
+      undo?.()
+      delete stale.rt.state.bots.b1
+      opts.commit?.()
+      return
+    }
+    return baseStaleSave(opts)
+  }
+  stale.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  stale.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  await stale.idle()
+  await sleep(150)
+  assert.equal(stale.rt.state.bots.b1, undefined, 'commit must not resurrect a removed Bot')
+  assert.ok(stale.archives.some(([id]) => id === 's2'), 'stale fresh part must be archived instead of orphaned')
+})
+
+test('transactional moveOn preserves segment notes and freshId whenever staged disk state is not overwritten', async () => {
+  // 1. Stale commit where overwrite save SUCCEEDS: overwrite save must run BEFORE archiving freshId and deleting note.
+  const order = []
+  const ok = makeHarness({ currentTokens: 95_000 })
+  ok.bot.segments = [{ sessionId: 's0', endedAt: 1, note: 'Prior handoff note' }]
+  ok.rt.writeSegmentNote = async () => true
+  ok.rt.deleteSegmentNotes = async (ids) => { order.push(['delete-note', ...ids]) }
+  const origArchiveOk = ok.ctx.workspaceRegistry.archiveSession
+  ok.ctx.workspaceRegistry.archiveSession = async (id, opts) => {
+    order.push(['archive', id])
+    return origArchiveOk(id, opts)
+  }
+  let okSaves = 0
+  const baseOkSave = ok.rt.save
+  ok.rt.save = async (opts) => {
+    okSaves += 1
+    if (okSaves === 3) {
+      const undo = opts.stage?.()
+      undo?.()
+      delete ok.rt.state.bots.b1
+      opts.commit?.()
+      return
+    }
+    if (okSaves === 4) order.push(['overwrite-save', opts?.required === true])
+    return baseOkSave(opts)
+  }
+  ok.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  ok.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  await ok.idle()
+  await sleep(150)
+  assert.deepEqual(order.slice(0, 3), [
+    ['overwrite-save', true],
+    ['archive', 's2'],
+    ['delete-note', 's1'],
+  ], 'stale commit must durably overwrite disk before archiving freshId or deleting segment note')
+
+  // 2. Stale commit where overwrite save FAILS: keep both freshId and segment note intact and retain state.switching.
+  const failOrder = []
+  const failed = makeHarness({ currentTokens: 95_000 })
+  failed.bot.segments = [{ sessionId: 's0', endedAt: 1, note: 'Prior handoff note' }]
+  failed.rt.writeSegmentNote = async () => true
+  failed.rt.deleteSegmentNotes = async (ids) => { failOrder.push(['delete-note', ...ids]) }
+  let failSaves = 0
+  const baseFailSave = failed.rt.save
+  failed.rt.save = async (opts) => {
+    failSaves += 1
+    if (failSaves === 3) {
+      const undo = opts.stage?.()
+      undo?.()
+      delete failed.rt.state.bots.b1
+      opts.commit?.()
+      return
+    }
+    if (failSaves === 4) throw new Error('disk full on stale overwrite')
+    return baseFailSave(opts)
+  }
+  failed.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  failed.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  await failed.idle()
+  await sleep(150)
+  assert.equal(failOrder.length, 0, 'failed stale overwrite must NOT delete the segment note referenced on disk')
+  assert.equal(failed.archives.some(([id]) => id === 's2'), false, 'failed stale overwrite must NOT archive freshId referenced on disk')
+  assert.ok(failed.rt.state.switching.s1 !== undefined, 'failed stale overwrite must retain state.switching for recovery')
+
+  // 3. Save throws AFTER commit() already executed (e.g. post-rename stampAsync failure): must NOT delete the segment note.
+  const postCommitNotes = []
+  const postThrow = makeHarness({ currentTokens: 95_000 })
+  postThrow.bot.segments = [{ sessionId: 's0', endedAt: 1, note: 'Prior handoff note' }]
+  postThrow.rt.writeSegmentNote = async () => true
+  postThrow.rt.deleteSegmentNotes = async (ids) => { postCommitNotes.push(...ids) }
+  let postSaves = 0
+  const basePostSave = postThrow.rt.save
+  postThrow.rt.save = async (opts) => {
+    postSaves += 1
+    if (postSaves === 3) {
+      const undo = opts.stage?.()
+      undo?.()
+      opts.commit?.()
+      throw new Error('stampAsync failed after rename and commit')
+    }
+    return basePostSave(opts)
+  }
+  postThrow.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  postThrow.rt.noteCutOffTurn('s1', { withoutText: true, premature: false })
+  await postThrow.idle()
+  await sleep(150)
+  assert.deepEqual(postCommitNotes, [], 'rejection after commit() must NEVER delete the persisted segment note')
+  assert.equal(postThrow.bot.sessionId, 's2', 'commit() already moved the Bot pointer')
+  assert.ok(postThrow.rt.state.switching.s1 !== undefined, 'post-commit throw must retain state.switching for heldBack() recovery')
 })
