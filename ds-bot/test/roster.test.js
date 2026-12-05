@@ -142,13 +142,20 @@ function start(team, { home: existingHome, keepHome = false, inflight, models = 
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 // A greeting goes out after the team is saved, which can take longer than one settle() on a
-// busy machine.
-const until = async (check) => {
-  const end = Date.now() + 2000
-  while (!check()) {
-    if (Date.now() > end) throw new Error('until: the condition did not hold within 2 s')
-    await settle()
+// busy machine. The budget counts event-loop turns, not wall time: everything these tests
+// await (a save, a delivery, a model selection) costs a fixed number of event-loop turns, so
+// a heavily loaded Windows CI runner — where one 20 ms sleep can take seconds because disk
+// and CPU are contended — still finishes the chain inside the same number of polls, while a
+// genuinely stuck condition fails instead of hiding behind a clock frozen by sync disk I/O.
+const until = async (check, { turns = 500, stepMs = 20 } = {}) => {
+  const began = Date.now()
+  for (let turn = 0; turn < turns; turn += 1) {
+    if (check()) return
+    await new Promise(resolve => setTimeout(resolve, stepMs))
   }
+  if (check()) return
+  const wall = ((Date.now() - began) / 1000).toFixed(1)
+  throw new Error(`until: the condition did not hold within ${turns} event-loop turns (${(turns * stepMs / 1000).toFixed(0)} s at full speed; ${wall} s wall elapsed)`)
 }
 
 test('API-created Bots retain a non-user creator across persistence and receive no Main rights', async t => {

@@ -198,17 +198,25 @@ const gm = (s, senderId, text, { mentioned = true, chat = { key: 'g1', kind: 'gr
   chat, sender: { id: senderId, name: `User ${senderId}` }, text, mentioned, ...extra,
 })
 
+// The budget is a number of event-loop turns (`timeoutMs` worth of `stepMs` polls at full
+// speed), not a wall-clock deadline: everything these tests await costs a fixed number of
+// event-loop turns, so a heavily loaded Windows CI runner — where one 10 ms sleep can take
+// seconds because disk and CPU are contended — still finishes the chain inside the same
+// number of polls, while a genuinely stuck condition fails instead of hiding behind a
+// clock frozen by sync disk I/O.
 const waitFor = async (check, options = {}) => {
   const { timeoutMs = 10_000, stepMs = 10, label = 'condition was not reached' } = typeof options === 'number'
     ? { timeoutMs: options }
     : options
-  const deadline = Date.now() + timeoutMs
+  const turns = Math.max(1, Math.ceil(timeoutMs / stepMs))
+  const began = Date.now()
   let value = await check()
-  while (!value && Date.now() < deadline) {
+  for (let turn = 0; !value && turn < turns; turn += 1) {
     await delay(stepMs)
     value = await check()
   }
-  assert.ok(value, label)
+  const wall = ((Date.now() - began) / 1000).toFixed(1)
+  assert.ok(value, `${label} (after ${turns} event-loop turns, ${wall} s wall elapsed)`)
   return value
 }
 
@@ -5907,7 +5915,13 @@ test('withdrawing a failed postToRoom via synchronous DSH inbox.remove suppresse
   const failedWebWithReport = await tool('post_to_group', { group: 'Ops', message: '@Writer 失败的 Web 回报帖', report_back: true }, 'a')
   s.ctx.sessions.flush = origFlush
   assert.match(failedWebWithReport, /Could not post/)
-  await waitFor(() => chiefFollowups.length >= 1)
+  // R2 settles through a fire-and-forget chain: the withdrawal schedules settleRoomReports,
+  // whose SQLite settleWork wakes the caller's foreground work, which the scheduler pump then
+  // dispatches as Chief's followup. Nothing here is awaitable directly, and on a heavily
+  // loaded CI runner each event-loop turn can take far longer than wall-clock budgets allow.
+  await waitFor(() => chiefFollowups.length >= 1, {
+    label: 'the sibling IM report settles into exactly one Chief followup after the failed post is withdrawn',
+  })
   await s.flush()
   assert.equal(chiefFollowups.length, 1, 'withdrawn failed post must not deliver a bogus stopped report alongside R2')
   const r2Report = chiefFollowups[0]
