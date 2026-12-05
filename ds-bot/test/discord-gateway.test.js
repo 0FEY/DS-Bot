@@ -459,3 +459,56 @@ test('a group interaction is titled by its channel', async (t) => {
   assert.equal(actions[0].chat.kind, 'group')
   assert.equal(actions[0].chat.title, 'general', 'a group press names its channel like a group message does')
 })
+
+test('a blackholed close handshake on heartbeat loss still reconnects', async (t) => {
+  const fix = fixture(t, { heartbeatInterval: 20 })
+  const { socket, statuses } = await connectReady(t, fix)
+  fix.noAck.add(socket)
+  // Simulate a half-open TCP blackhole: close() never emits a 'close' event.
+  socket.close = (code, reason) => { socket.closeCalls.push({ code, reason }); socket.readyState = 2 }
+  assert.ok(await until(() => fix.sockets.length >= 2, 150), 'must reconnect even when close never fires')
+  assert.equal(socket.closeCalls[0]?.reason, 'Heartbeat lost')
+  assert.ok(statuses.some(s => s.state === 'connecting'))
+  // A late 'close' from the dead socket must not trigger a second reconnect.
+  const countBefore = fix.sockets.length
+  socket.emitClose(1006, 'late')
+  await sleep(60)
+  assert.equal(fix.sockets.length, countBefore)
+})
+
+test('a body-read abort on a non-2xx reply preserves the HTTP status and Retry-After header', async (t) => {
+  const aborted429 = () => ({
+    ok: false,
+    status: 429,
+    headers: new Headers({ 'retry-after': '4.5' }),
+    json: () => Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+  })
+  const fix = fixture(t, { routes: { 'POST /api/v10/channels/c1/messages': aborted429 } })
+  const { handle } = await connectReady(t, fix)
+  const err = await handle.send({ key: 'c1', kind: 'direct' }, { text: 'hi' }).then(() => null, e => e)
+  assert.equal(err?.status, 429)
+  assert.equal(err?.retryAfter, 4.5)
+  assert.notEqual(err?.unknown, true, 'a 429 is a definitive rejection, never unknown')
+  assert.equal(err?.permanent, false)
+})
+
+test('blank or boolean retry_after in body falls back to the Retry-After header', async (t) => {
+  const replies = [
+    { json: { message: 'rate limited', retry_after: '' }, headers: { 'retry-after': '3' } },
+    { json: { message: 'rate limited', retry_after: '   ' }, headers: { 'retry-after': '7' } },
+    { json: { message: 'rate limited', retry_after: false }, headers: { 'retry-after': '2.5' } },
+  ]
+  const fix = fixture(t, {
+    routes: {
+      'POST /api/v10/channels/c1/messages': () => {
+        const next = replies.shift()
+        return jsonResponse(next.json, 429, next.headers)
+      },
+    },
+  })
+  const { handle } = await connectReady(t, fix)
+  for (const expected of [3, 7, 2.5]) {
+    const err = await handle.send({ key: 'c1', kind: 'direct' }, { text: 'hi' }).then(() => null, e => e)
+    assert.equal(err?.retryAfter, expected)
+  }
+})

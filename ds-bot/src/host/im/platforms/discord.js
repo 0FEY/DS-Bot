@@ -23,6 +23,8 @@ const wsBase = env => String(env.config?.gateway ?? GATEWAY)
 // accident would otherwise make `retryAfter` NaN, and `Math.min(NaN, cap)` in the
 // send queue turned the wait into NaN — the retry timer fired never, or at once.
 const secondsOf = (value) => {
+  if (typeof value === 'boolean' || value === null || value === undefined) return undefined
+  if (typeof value === 'string' && value.trim() === '') return undefined
   const seconds = Number(value)
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined
 }
@@ -124,7 +126,7 @@ export default {
         signal: restSignal(options.background),
       })
       const body = await response.json().catch((error) => {
-        if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error
+        if (response.ok && (error?.name === 'AbortError' || error?.name === 'TimeoutError')) throw error
         return {}
       })
       if (!response.ok) throw errorOf(body, response.status, response.headers)
@@ -152,18 +154,32 @@ export default {
       return run
     }
 
-    const send = (target, packet) => {
-      if (target?.readyState !== 1) return
+    const dropSocket = (gen, target, reason) => {
+      if (stopped || generation !== gen || socket !== target) return
+      // A half-open TCP socket may never answer `close()` with a `'close'` event;
+      // advance the generation and schedule the reconnect directly so a dead peer
+      // cannot strand the connection in `ready`.
+      const nextGen = ++generation
+      clearTimeout(heartbeatTimer)
+      socket = undefined
+      try { target.close(4000, reason) } catch { /* already gone */ }
+      handlers.onStatus({ state: 'connecting' })
+      scheduleReconnect(nextGen)
+    }
+    const send = (gen, target, packet) => {
+      if (target?.readyState !== 1) return false
       // A write can throw on a half-dead transport. Letting it escape beat()
-      // crashed the process as an uncaught exception inside a timer, so the
-      // socket is closed instead and the close event drives the reconnect.
+      // crashed the process as an uncaught exception inside a timer, so drop the
+      // socket and move to the next generation instead.
       try {
         target.send(JSON.stringify(packet))
+        return true
       } catch {
-        try { target.close(4000, 'Send failed') } catch { /* already gone */ }
+        dropSocket(gen, target, 'Send failed')
+        return false
       }
     }
-    const heartbeat = (target) => send(target, { op: 1, d: sequence ?? null })
+    const heartbeat = (gen, target) => send(gen, target, { op: 1, d: sequence ?? null })
     const scheduleHeartbeat = (interval, gen, next) => {
       clearTimeout(heartbeatTimer)
       heartbeatAcked = true
@@ -173,11 +189,11 @@ export default {
         // live one for a heartbeat the dead one missed.
         if (stopped || generation !== gen || socket !== next) return
         if (!heartbeatAcked) {
-          try { next.close(4000, 'Heartbeat lost') } catch { /* already gone */ }
+          dropSocket(gen, next, 'Heartbeat lost')
           return
         }
         heartbeatAcked = false
-        heartbeat(next)
+        if (!heartbeat(gen, next) || stopped || generation !== gen || socket !== next) return
         heartbeatTimer = setTimeout(beat, interval)
         heartbeatTimer.unref?.()
       }
@@ -267,6 +283,7 @@ export default {
     // that throws. The generation check keeps a stale timer from opening a second
     // socket next to a live one.
     const scheduleReconnect = (gen) => {
+      if (stopped || generation !== gen) return
       clearTimeout(reconnectTimer)
       reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) open(sessionId !== undefined) }, retryDelay(reconnectAttempt++))
       reconnectTimer.unref?.()
@@ -306,20 +323,20 @@ export default {
         if (Number.isSafeInteger(packet.s)) sequence = packet.s
         if (packet.op === 10) {
           scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next)
-          send(next, resume && sessionId
+          send(gen, next, resume && sessionId
             ? { op: 6, d: { token, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token, intents: INTENTS, properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
           return
         }
         if (packet.op === 11) { heartbeatAcked = true; return }
-        if (packet.op === 1) { heartbeat(next); return }
+        if (packet.op === 1) { heartbeat(gen, next); return }
         if (packet.op === 7) {
-          try { next.close(4000, 'Reconnect requested') } catch { /* already gone */ }
+          dropSocket(gen, next, 'Reconnect requested')
           return
         }
         if (packet.op === 9) {
           if (packet.d !== true) { sessionId = undefined; resumeUrl = undefined; sequence = undefined }
-          try { next.close(4000, 'Invalid session') } catch { /* already gone */ }
+          dropSocket(gen, next, 'Invalid session')
           return
         }
         if (packet.op !== 0) return
@@ -458,7 +475,7 @@ async function request(env, fields, path) {
     signal: AbortSignal.timeout(fetchTimeoutOf(env, 30_000)),
   })
   const body = await response.json().catch((error) => {
-    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error
+    if (response.ok && (error?.name === 'AbortError' || error?.name === 'TimeoutError')) throw error
     return {}
   })
   if (!response.ok) throw errorOf(body, response.status, response.headers)
