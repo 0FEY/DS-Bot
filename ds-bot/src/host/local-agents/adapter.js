@@ -293,10 +293,9 @@ export class LocalAgentAdapter extends LlmAdapter {
 
   // Asks one CLI what it serves. Failed probes can be retried; the process
   // leaves unless a Session runs on it.
-  async probeModels(route, model) {
+  async probeModels(route, target) {
     const spec = this.specOf(route)
     if (spec === undefined) return []
-    const target = spec.modelScopedThoughtLevels ? model : undefined
     for (;;) {
       const workspace = this.modelCatalogCwds.get(route)
       const cache = this.modelCache.get(route)
@@ -321,7 +320,7 @@ export class LocalAgentAdapter extends LlmAdapter {
         await entry.promise
       }
       // A catalog probe may have stopped before it reached this model.
-      if (target === undefined || ((attempted || entry.target === target) && this.modelCatalogCwds.get(route) === workspace)) return this.listModels(route)
+      if (!spec.modelScopedThoughtLevels || target === undefined || ((attempted || entry.target === target) && this.modelCatalogCwds.get(route) === workspace)) return this.listModels(route)
     }
   }
 

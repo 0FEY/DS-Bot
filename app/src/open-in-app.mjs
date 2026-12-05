@@ -272,6 +272,29 @@ export function detectInstalledApps({
   return apps
 }
 
+let detectedAppsCache = null
+let detectedAppsExpiresAt = 0
+
+export function clearDetectedAppsCache() {
+  detectedAppsCache = null
+  detectedAppsExpiresAt = 0
+}
+
+/**
+ * Cached wrapper around `detectInstalledApps` for IPC handlers so switching chats or
+ * opening context menus does not re-run 80–150+ synchronous filesystem probes every time.
+ */
+export function detectInstalledAppsCached({ ttlMs = 30_000, force = false } = {}) {
+  const now = Date.now()
+  if (!force && detectedAppsCache !== null && now < detectedAppsExpiresAt) {
+    return detectedAppsCache
+  }
+  const apps = Object.freeze(detectInstalledApps().map(entry => Object.freeze(entry)))
+  detectedAppsCache = apps
+  detectedAppsExpiresAt = now + ttlMs
+  return apps
+}
+
 /**
  * Builds a safe, shell-free `spawn` specification for opening `targetPath` in `app`.
  */

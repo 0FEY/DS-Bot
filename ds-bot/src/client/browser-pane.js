@@ -4,36 +4,47 @@
 // Electron webviews kept in a body-level layer by bot-browsers.js; the panel
 // draws the strip and the toolbar and reports the rectangle the shown webview
 // covers.
-import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { BotMark } from './mark.js'
 import { STORAGE } from './storage.js'
-import { MIN_CHAT } from './frame-layout.js'
 import { chatRoom } from './chat-room.js'
 import { SPRING_LEAD, SPRING_POP, SPRING_SHAPE, SPRING_TAP, SPRING_TRAIL, reducedMotion, spring, stepMenuFocus, useLinger, useMorph } from './motion.js'
 import { FLIGHT_ENDS, INTENT_MS, createFlight, flightEnd, flightStart, planFlight, uniqueIds } from './mark-flight.js'
 import { DetailsDrawer } from './details-drawer.js'
 import { SideChatView } from './side-chat.js'
 import { panelHasStrip, sideChatsOf, stripMenuKeys } from './side-model.js'
-import { FolderIcon, SideIcon, TerminalIcon } from './icons.js'
+import { FileIcon, FolderIcon, SideIcon, TerminalIcon, CheckIcon } from './icons.js'
+import { CanvasIcon, ReaderIcon } from './side-app-icons.js'
 import { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost, useCookieImportFlow } from './cookie-import-ui.js'
+import { attachSideAppView, defaultWidthOf, getSideApp, isFileApp, menuSideApps, sideAppsVersion, subscribeSideApps, tabLabels, widthRangeOf } from './side-apps.js'
+import { focusTargetOnClose, openerBeforeOpen } from './panel-focus.js'
+import { CanvasView } from './canvas-app.js'
+import { ReaderView } from './reader-app.js'
 import { t } from './i18n.js'
 import { rectsOverlap } from './browser-overlap.js'
 import { browserPaneMode } from './browser-plugin-mode.js'
 import { ESCAPE_PRIORITY, topEscapePriority, useEscape, useInert } from './overlay-hooks.js'
 
+// Bind built-in file Side Apps lazily when the panel chunk loads, keeping Canvas
+// and Reader out of the cold-start graph while sharing one registry contract.
+attachSideAppView('canvas', {
+  icon: CanvasIcon,
+  label: ({ tab }) => t('Canvas: {path}', { path: tab.displayPath }),
+  render: ({ tab, mode, onMode, visible, actions }) => h(CanvasView, { key: `canvas:${tab.key}`, tab, mode, onMode, visible, actions }),
+})
+attachSideAppView('reader', {
+  icon: ReaderIcon,
+  label: ({ tab }) => t('Reader: {path}', { path: tab.displayPath }),
+  render: ({ tab, mode, onMode, visible, actions, openFile }) => h(ReaderView, { key: `reader:${tab.key}`, tab, mode, onMode, visible, actions, openFile }),
+})
+
 export { ImportCard, ImportMenu, PreviewCard, RemoteDebugCard, SafariPermissionCard, orderImportSources, siteMatchesHost }
 
 export const PANEL_LINGER_MS = 300
 const WIDTH_KEY = STORAGE.browserWidth
-// One width for the panel, shared by both views. The Bot page keeps it within
-// DETAILS_WIDTH..DETAILS_MAX, so a wider browser comes back to DETAILS_MAX and a
-// narrower one keeps its width; the browser takes any width from MIN_WIDTH.
-const DEFAULT_WIDTH = 520
-const DEFAULT_WORKSPACE_WIDTH = 440
+// One width for the unified panel, shared across tabs; each App's range lives in side-apps.js.
 const DETAILS_WIDTH = 320
-const DETAILS_MAX = 520
-const MIN_WIDTH = 360
 // How long the Bot's mark shows that it read the page.
 const READ_FLASH_MS = 2400
 const EMPTY_PAGE = { url: '', title: '', favicon: null, loading: false, canGoBack: false, canGoForward: false, error: null, excerpt: '' }
@@ -72,9 +83,7 @@ const savedWidth = () => {
 // `room` is what the panel and the conversation share: the viewport minus the
 // left column's footprint (frame-layout.js). The panel never takes the last
 // MIN_CHAT px of it; below that it covers the conversation instead.
-const widthRange = (view, room) => (view === 'browser' || view === 'workspace'
-  ? [MIN_WIDTH, room - MIN_CHAT]
-  : [DETAILS_WIDTH, Math.min(DETAILS_MAX, room - MIN_CHAT)])
+const widthRange = (view, room) => widthRangeOf(view, room)
 const fitWidth = (width, [low, high]) => Math.round(Math.max(low, Math.min(width, high)))
 const attrValue = value => String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 // The address as the bar shows it while not editing: no scheme, no trailing slash.
@@ -136,9 +145,10 @@ export function PanelMenu({ items, className, 'aria-label': label, icon: Trigger
       items.map((item, index) => (item.sep
         ? h('span', { key: `sep-${index}`, className: 'bt-pmenu-sep', role: 'separator' })
         : h('button', {
-          key: item.key, type: 'button', role: 'menuitem', className: 'bt-pmenu-item',
+          key: item.key, type: 'button', role: item.checked === undefined ? 'menuitem' : 'menuitemradio', 'aria-checked': item.checked, className: 'bt-pmenu-item',
+          'data-checked': item.checked || undefined,
           onClick: () => { setOpen(false); item.onPick() },
-        }, h(item.icon), h('span', null, item.label))))) : null)
+        }, h(item.icon), h('span', null, item.label), item.checked ? h('span', { className: 'bt-pmenu-check' }, h(CheckIcon)) : null)))) : null)
 }
 
 // The menu builders in side-model.js give keys; each maps to an icon, a label
@@ -155,12 +165,37 @@ export function menuItemFor(key, actions, subject) {
   }
 }
 
+export function sideAppMenuItems(subject, actions, onView, extraItems = []) {
+  const seen = new Set()
+  const out = []
+  for (const item of Array.isArray(extraItems) ? extraItems : []) {
+    if (!item) continue
+    if (item.key) seen.add(item.key)
+    out.push(item)
+  }
+  for (const app of menuSideApps()) {
+    const key = `side-app:${app.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      key,
+      icon: typeof app.icon === 'function' ? app.icon : FileIcon,
+      label: typeof app.label === 'function' ? app.label({ subject }) : (app.title ?? app.label ?? app.id),
+      onPick: () => {
+        if (typeof app.onOpen === 'function') app.onOpen({ subject, actions })
+        else onView(app.id)
+      },
+    })
+  }
+  return out
+}
+
 // A side chat tab names itself after its first question.
 const sideTitle = chat => chat?.entries?.[0]?.question?.trim() || t('Side chat')
 
 // The strip across the panel's top: the Bot's own tab first (the details view,
-// collapsed), then browser pages, side chats, task reader, and workspace tabs,
-// followed by browser-style `+` and right-pinned close.
+// collapsed), then browser pages, side chats, the task reader, workspace tabs and
+// file tabs, followed by browser-style `+` and right-pinned close.
 const syncStripOverflow = (box) => {
   if (!box?.dataset) return
   const maxScroll = Math.max(0, (box.scrollWidth ?? 0) - (box.clientWidth ?? 0))
@@ -175,9 +210,11 @@ const measureTabSpot = (box, node, isStickyBot) => {
   return { left, right: box.offsetWidth - left - node.offsetWidth, boxWidth: box.offsetWidth }
 }
 
-export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side, task, workspace, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
+export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids, active, sides, side, workspace, files = [], fileKey = null, customApp = undefined, hasSubjectDetails = true, canBrowse, reading, onView, actions, useBrowserPages }) {
   const browserId = browserOwner ?? bot?.id ?? subject
+  useSyncExternalStore(subscribeSideApps, sideAppsVersion, sideAppsVersion)
   const pages = useBrowserPages(map => map)
+  const labels = tabLabels(files)
   const wsTabs = workspace?.tabs ?? []
   const wsActive = workspace?.active ?? null
   const [tabMenu, setTabMenu] = useState(null)
@@ -210,8 +247,9 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     hasSubjectDetails ? (bot?.name ?? roomSubject?.name ?? '') : '',
     ids.map(tabId => `${tabId}:${tabLabel(pages[tabId] ?? EMPTY_PAGE)}`).join('\0'),
     sides.map(chat => `${chat.id}:${sideTitle(chat)}`).join('\0'),
-    task ? `${task.id}:${task.title}` : '',
     wsTabs.map(tab => `${tab.id}:${tab.label}`).join('\0'),
+    files.map(file => `${file.key}:${file.displayPath}`).join('\0'),
+    customApp?.id ?? '',
   ].join('\u0001')
   const syncObserved = () => {
     const observer = watcher.current
@@ -234,11 +272,15 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
       ? box.querySelector('.bt-ptab-bot')
       : view === 'side'
         ? box.querySelector(`[data-side="${attrValue(side)}"]`)
-        : view === 'task' && task
-          ? box.querySelector(`[data-task="${attrValue(task.id)}"]`)
-          : view === 'workspace' && wsActive !== null
-            ? box.querySelector(`[data-ws-tab="${attrValue(wsActive)}"]`)
-            : box.querySelector(`[data-tab="${attrValue(active)}"]`)
+        : view === 'workspace' && wsActive !== null
+          ? box.querySelector(`[data-ws-tab="${attrValue(wsActive)}"]`)
+          : isFileApp(view)
+            ? [...box.querySelectorAll('[data-file]')].find(node => node.dataset.file === fileKey) ?? null
+            : customApp && view === customApp.id
+              ? box.querySelector(`[data-side-app="${attrValue(customApp.id)}"]`)
+              : view === 'browser'
+                ? box.querySelector(`[data-tab="${attrValue(active)}"]`)
+                : null
     const sticky = view === 'details' && node !== null
     under.current = node
     isStickyBot.current = sticky
@@ -269,7 +311,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     const lead = capsule.animate([{ [ahead]: `${from[ahead]}px` }, { [ahead]: `${to[ahead]}px` }], { duration: SPRING_LEAD.duration, easing: SPRING_LEAD.easing })
     const trail = capsule.animate([{ [behind]: `${from[behind]}px` }, { [behind]: `${to[behind]}px` }], { duration: SPRING_TRAIL.duration, easing: SPRING_TRAIL.easing })
     return () => { lead.cancel(); trail.cancel() }
-  }, [view, active, side, wsActive, stripKey])
+  }, [view, active, side, wsActive, fileKey, stripKey])
   // A drag resizes the strip without a render; sibling tab widths can change too
   // (e.g. a title or font loading), shifting the active tab's offsetLeft.
   // Vertical wheel input over an overflowing strip also scrolls it horizontally.
@@ -325,7 +367,7 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true,
   }).map(key => menuItemFor(key, actions, key === 'browser' || key === 'new-tab' ? browserId : subject))
-  const extraItems = Array.isArray(workspace?.menuItems) ? workspace.menuItems.filter(Boolean) : []
+  const extraItems = sideAppMenuItems(subject, actions, onView, workspace?.menuItems)
   const items = extraItems.length > 0
     ? (baseItems.length > 0 ? [...baseItems, { sep: true }, ...extraItems] : extraItems)
     : baseItems
@@ -377,23 +419,6 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
             onClick: () => { void actions.closeSideChat(chat.id) },
           }, '×'))
       }),
-      task
-        ? h('div', {
-            key: `task:${task.id}`, role: 'presentation', 'data-task': task.id, 'data-selected': view === 'task' || undefined, className: 'bt-ptab-wrap bt-ptab-side',
-          },
-          h('button', {
-            type: 'button', role: 'tab', 'aria-selected': view === 'task', className: 'bt-ptab bt-ptab-btn',
-            title: task.title,
-            onClick: () => onView('task'),
-            onAuxClick: (event) => { if (event.button === 1) { event.preventDefault(); actions.closeTask?.() } },
-          },
-            h('span', { className: 'bt-task-dot', 'data-status': task.status, 'aria-hidden': true }),
-            h('span', { className: 'bt-ptab-title' }, task.title)),
-          h('button', {
-            type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close'), title: t('Close'),
-            onClick: () => { actions.closeTask?.() },
-          }, '×'))
-        : null,
       wsTabs.map((tab, tabIndex) => {
         const on = view === 'workspace' && tab.id === wsActive
         const closable = tab.closable !== false
@@ -426,6 +451,43 @@ export function PanelStrip({ bot, roomSubject, subject, browserOwner, view, ids,
               }, '×')
             : null)
       }),
+      files.map((file) => {
+        const on = isFileApp(view) && file.key === fileKey
+        const Icon = getSideApp(file.app)?.icon ?? FileIcon
+        const label = labels.get(file.key) ?? file.displayPath
+        return h('div', {
+          key: file.key, role: 'presentation', 'data-file': file.key, 'data-selected': on || undefined, className: 'bt-ptab-wrap bt-ptab-side',
+        },
+          h('button', {
+            type: 'button', role: 'tab', 'aria-selected': on, className: 'bt-ptab bt-ptab-btn',
+            title: file.displayPath,
+            onClick: () => actions.activateSideApp(subject, file.key),
+            onAuxClick: (event) => { if (event.button === 1) { event.preventDefault(); actions.closeSideAppTab(subject, file.key) } },
+          },
+            h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(Icon)),
+            h('span', { className: 'bt-ptab-title' }, label)),
+          h('button', {
+            type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close file tab'), title: t('Close file tab'),
+            onClick: () => { actions.closeSideAppTab(subject, file.key) },
+          }, '×'))
+      }),
+      customApp ? (() => {
+        const Icon = typeof customApp.icon === 'function' ? customApp.icon : FileIcon
+        const label = typeof customApp.label === 'function' ? customApp.label({ subject }) : (customApp.title ?? customApp.label ?? customApp.id)
+        return h('div', {
+          key: `side-app:${customApp.id}`, role: 'presentation', 'data-side-app': customApp.id, 'data-selected': view === customApp.id || undefined, className: 'bt-ptab-wrap bt-ptab-side',
+        },
+          h('button', {
+            type: 'button', role: 'tab', 'aria-selected': view === customApp.id, className: 'bt-ptab bt-ptab-btn', title: label,
+            onClick: () => onView(customApp.id),
+          },
+            h('span', { className: 'bt-ptab-globe', 'aria-hidden': true }, h(Icon)),
+            h('span', { className: 'bt-ptab-title' }, label)),
+          h('button', {
+            type: 'button', className: 'bt-ptab-x', 'aria-label': t('Close tab'), title: t('Close tab'),
+            onClick: () => { if (hasSubjectDetails) onView('details'); else actions.closePanel?.() },
+          }, '×'))
+      })() : null,
       h('span', { ref: ind, className: 'bt-ptab-ind', 'aria-hidden': true })),
     tabMenu ? (() => {
       const otherClosable = wsTabs.filter(item => item.id !== tabMenu.tabId && item.closable !== false)
@@ -739,7 +801,8 @@ export function BrowserView({ bot, ownerId, tabId, leaving, landed, actions, use
  * `id` is the Session id the panel follows and `side` the open chat's id. Without the
  * Desktop bridge the browser view never shows; side chats need no bridge.
  */
-export function BotPanel({ pane, leaving, covered, room, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace }) {
+export function BotPanel({ pane, leaving, covered, room, overlay, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer, workspace, fileTabs = [] }) {
+  useSyncExternalStore(subscribeSideApps, sideAppsVersion, sideAppsVersion)
   const bot = roster.byId[pane.id]
   const roomSubject = roster.roomsById?.[pane.id]
   const subjectId = bot?.id ?? roomSubject?.id ?? pane.id
@@ -751,12 +814,17 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   const canBrowse = Boolean(browserOwner && roster.browser === true && actions.browserShow)
   const sideChats = bot ? sideChatsOf(roster, bot.id) : []
   const sideChat = sideChats.find(chat => chat?.id === pane.side)
+  const fileTab = isFileApp(pane.view) ? fileTabs.find(tab => tab.key === pane.fileTab && tab.app === pane.view) : undefined
+  const registeredView = getSideApp(pane.view)
+  const customSideApp = registeredView?.source === 'plugin' && !registeredView.files && typeof registeredView.render === 'function' ? registeredView : undefined
   const view = pane.view === 'browser' && canBrowse ? 'browser'
     : pane.view === 'side' && sideChat !== undefined ? 'side'
-      : pane.view === 'workspace' && (hasWs || leaving) ? 'workspace'
-        : hasSubjectDetails ? 'details'
-          : hasWs ? 'workspace'
-            : 'details'
+      : fileTab !== undefined ? fileTab.app
+        : customSideApp !== undefined ? customSideApp.id
+          : pane.view === 'workspace' && (hasWs || leaving) ? 'workspace'
+            : hasSubjectDetails ? 'details'
+              : hasWs ? 'workspace'
+                : 'details'
   const tabState = useBrowserTabs(map => (browserOwner ? (map[browserOwner] ?? EMPTY_TABS) : EMPTY_TABS))
   const active = tabState.active
   const page = useBrowserPages(pages => (active ? pages[active] : null) ?? EMPTY_PAGE)
@@ -776,13 +844,14 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   const instant = dragging || resizing
   const [reading, setReading] = useState(false)
 
-  const defaultWidth = view === 'browser' ? DEFAULT_WIDTH : view === 'workspace' ? DEFAULT_WORKSPACE_WIDTH : DETAILS_WIDTH
+  // One shared width across every tab in the unified panel so switching tabs stays steady.
+  const defaultWidth = defaultWidthOf(view)
   const panelWidth = fitWidth(width ?? defaultWidth, widthRange(view, room))
-  // Once the browser or workspace has shown, the Bot page keeps its width (up to DETAILS_MAX).
+  // Once any wide tab (browser, workspace, Canvas, Reader, or plugin) has shown,
+  // keep that width across switches instead of shrinking back to DETAILS_WIDTH.
   useLayoutEffect(() => {
     if (width !== null) return
-    if (view === 'browser') setWidth(DEFAULT_WIDTH)
-    else if (view === 'workspace') setWidth(DEFAULT_WORKSPACE_WIDTH)
+    if (view !== 'details' && view !== 'side') setWidth(defaultWidthOf(view))
   }, [view, width])
   useLayoutEffect(() => { chatRoom.hold(instant) }, [instant])
   // A view switch that changes the width holds the guest back and pins both views to
@@ -807,6 +876,18 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   }, [view, panelWidth, leaving, overlay])
   const dragCleanup = useRef(null)
   useEscape(() => actions.closeOverlay(), !leaving, { priority: ESCAPE_PRIORITY.PANEL })
+  // Focus is not taken when the panel opens (the chat box keeps it). When the panel starts
+  // to leave, focus that is inside it goes back to what had it before, else to the
+  // conversation's own entry in the header; focus anywhere else stays put.
+  const opener = useRef(null)
+  useLayoutEffect(() => {
+    opener.current = openerBeforeOpen({ panel: root.current, active: typeof document === 'undefined' ? null : document.activeElement })
+  }, [])
+  useLayoutEffect(() => {
+    if (!leaving || typeof document === 'undefined') return
+    const target = focusTargetOnClose({ panel: root.current, active: document.activeElement, opener: opener.current, find: selector => document.querySelector(selector) })
+    target?.focus?.({ preventScroll: true })
+  }, [leaving])
   useEffect(() => () => { dragCleanup.current?.(); chatRoom.setRight(null); chatRoom.hold(false) }, [])
   // A `room` change (window resize, the left column moving) lands at once.
   const mounted = useRef(false)
@@ -840,15 +921,16 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
   useEffect(() => {
     if (pane.view === 'side' && sideChat === undefined) actions.setPanelView('details')
   }, [pane.view, sideChat])
+  // A file tab closed in another window, or one the panel never knew, folds back too.
   useEffect(() => {
-    if (pane.view === 'task') actions.closeTask?.()
-  }, [pane.view])
+    if (isFileApp(pane.view) && fileTab === undefined) actions.setPanelView('details')
+  }, [pane.view, fileTab])
   // In standalone desktop mode, close the panel if subject details, workspace tabs, and
   // browser tabs are all gone, or fold workspace back to details/browser when workspace tabs clear.
   useEffect(() => {
     if (leaving) return
     const hasBrowser = canBrowse && (pane.view === 'browser' || tabState.ids.length > 0)
-    if (workspace !== undefined && !hasSubjectDetails && !hasWs && !hasBrowser) {
+    if (workspace !== undefined && !hasSubjectDetails && !hasWs && !hasBrowser && customSideApp === undefined) {
       actions.closePanel?.()
       return
     }
@@ -856,7 +938,7 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     if (canBrowse && tabState.ids.length > 0) actions.setPanelView('browser')
     else if (hasSubjectDetails) actions.setPanelView('details')
     else actions.closePanel?.()
-  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length])
+  }, [leaving, workspace, pane.view, hasWs, hasSubjectDetails, canBrowse, tabState.ids.length, customSideApp])
   // The guest leaves the screen while the details view is up, and on close.
   useEffect(() => {
     if (view !== 'browser' || leaving) void actions.browserShow?.(null)
@@ -992,14 +1074,27 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     for (const name of ends) grip.addEventListener(name, onEnd)
   }
 
-  const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, false, wsTabs.length)
+  const hasStrip = panelHasStrip(canBrowse, tabState.ids.length, sideChats.length, false, fileTabs.length, wsTabs.length)
+    || customSideApp !== undefined
     || (workspace !== undefined && (!hasSubjectDetails || (leaving && (pane.view === 'workspace' || pane.view === 'browser'))))
+  const activeFileApp = fileTab ? getSideApp(fileTab.app) : undefined
+  const activeFileLabel = activeFileApp && typeof activeFileApp.label === 'function'
+    ? activeFileApp.label({ tab: fileTab })
+    : (activeFileApp?.label ?? fileTab?.displayPath)
+  const customAppLabel = customSideApp
+    ? (typeof customSideApp.label === 'function' ? customSideApp.label({ subject: pane.id, roster }) : (customSideApp.label ?? customSideApp.id))
+    : null
+  const viewLabel = view === 'browser' ? (bot ? t("{name}'s browser", { name: bot.name }) : t('Browser'))
+    : view === 'side' ? t('Side chat')
+      : fileTab ? activeFileLabel
+        : customSideApp ? customAppLabel
+          : view === 'workspace' ? (activeWsTab?.label || t('Workspace'))
+            : t('Conversation details')
+  const setMode = (mode) => actions.setSideAppMode(pane.id, fileTab.key, mode)
+  const openFile = (path) => actions.openSideApp(pane.id, { v: 1, app: 'reader', workspaceTag: fileTab.workspaceTag, displayPath: path, sessionId: fileTab.sessionId })
   return h('aside', {
     ref: root, className: 'bt-panel', 'data-view': view,
-    'aria-label': view === 'browser' ? (bot ? t("{name}'s browser", { name: bot.name }) : t('Browser'))
-      : view === 'side' ? t('Side chat')
-        : view === 'workspace' ? (activeWsTab?.label || t('Workspace'))
-          : t('Conversation details'),
+    'aria-label': viewLabel,
     'data-leaving': leaving || undefined, 'aria-hidden': leaving || covered || undefined, 'data-settling': settling || undefined,
     'data-instant': instant || undefined, 'data-dragging': dragging || undefined, 'data-overlay': overlay || undefined, style: { '--bt-panel-w': `${panelWidth}px` },
     onAnimationEnd: (event) => { if (event.target === event.currentTarget) setLanded(true) },
@@ -1009,8 +1104,8 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
     // pages underneath (the chat, the guest) see no pointer.
     dragging ? createPortal(h('div', { className: 'bt-drag-shield', 'aria-hidden': true }), document.body) : null,
     hasStrip ? h(PanelStrip, {
-      bot, roomSubject, subject: pane.id, browserOwner, view, ids: tabState.ids, active, sides: sideChats, side: pane.side, task: undefined,
-      workspace, hasSubjectDetails: hasSubjectDetails || workspace === undefined,
+      bot, roomSubject, subject: pane.id, browserOwner, view, ids: tabState.ids, active, sides: sideChats, side: pane.side,
+      workspace, files: fileTabs, fileKey: fileTab?.key ?? null, customApp: customSideApp, hasSubjectDetails: hasSubjectDetails || workspace === undefined,
       canBrowse, reading, onView: switchView, actions: panelActions, useBrowserPages,
     }) : null,
     hasWs
@@ -1021,15 +1116,20 @@ export function BotPanel({ pane, leaving, covered, room, overlay, roster, action
       ? (!hasWs ? h('div', { key: 'workspace-empty', className: 'bt-panel-view bt-panel-workspace' }) : null)
       : view === 'browser' && browserOwner
         ? h(BrowserView, { key: `browser:${active}`, bot, ownerId: browserOwner, tabId: active, leaving, landed: landed && !settling, actions, useBrowserPages, hold, browserSlot: roster.plugins?.slots?.browser })
-        : view === 'side' && sideChat
-          ? h('div', { key: `side:${sideChat.id}`, className: 'bt-panel-view' }, h(SideChatView, { subject: pane.id, chat: sideChat, roster, actions: panelActions }))
-          : (hasSubjectDetails || workspace === undefined)
-            ? h('div', { key: `details:${subjectId}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
-                h(DetailsDrawer, {
-                  sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
-                  roster, actions: panelActions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer,
-                }))
-            : null)
+        : fileTab && typeof activeFileApp?.render === 'function'
+          ? activeFileApp.render({ tab: fileTab, mode: fileTab.mode, onMode: setMode, visible: !leaving, actions: panelActions, openFile, roster, subject: pane.id })
+          : customSideApp
+            ? h('div', { key: `side-app:${customSideApp.id}`, className: 'bt-panel-view' }, customSideApp.render({ subject: pane.id, roster, actions: panelActions, visible: !leaving }))
+            : view === 'side' && sideChat
+              ? h('div', { key: `side:${sideChat.id}`, className: 'bt-panel-view' }, h(SideChatView, { subject: pane.id, chat: sideChat, roster, actions: panelActions }))
+              : (hasSubjectDetails || workspace === undefined)
+                ? h('div', { key: `details:${subjectId}:${pane.renaming ? 'rename' : ''}:${pane.tab ?? ''}`, className: 'bt-panel-view' },
+                    h(DetailsDrawer, {
+                      sessionId: pane.id, startRenaming: pane.renaming, startTab: pane.tab, hasStrip,
+                      extraMenuItems: workspace?.menuItems, onSelectSideApp: switchView,
+                      roster, actions: panelActions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer,
+                    }))
+                : null)
 }
 
 export const BROWSER_CSS = `
@@ -1057,7 +1157,8 @@ export const BROWSER_CSS = `
 .bt-ptab-globe{display:inline-flex}
 .bt-ptab-globe svg{width:14px;height:14px}
 .bt-ptab-title{max-width:140px;overflow:hidden;text-overflow:ellipsis}
-.bt-ptab-x{flex:none;width:18px;height:18px;padding:0;border:0;border-radius:5px;background:none;display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:13px;line-height:1;color:var(--bt-ink-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .12s ease,background-color .12s ease}
+.bt-ptab-x{position:relative;flex:none;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:none;display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:14px;line-height:1;color:var(--bt-ink-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .12s ease,background-color .12s ease,color .12s ease}
+.bt-ptab-x::after{content:"";position:absolute;inset:-3px}
 .bt-ptab-wrap:hover .bt-ptab-x,.bt-ptab-wrap:focus-within .bt-ptab-x,.bt-ptab-wrap[data-selected] .bt-ptab-x{opacity:1;pointer-events:auto}
 .bt-ptab-x:hover{background:var(--bt-active);color:var(--bt-ink)}
 .bt-ptab-new{position:relative;z-index:1;flex:none;width:28px;height:28px;margin:0 2px;border:0;border-radius:8px;background:none;color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background-color .12s ease,color .12s ease,transform .1s ease}
@@ -1274,6 +1375,7 @@ export const BROWSER_CSS = `
   .bt-ptabs{height:52px;--bt-ptab-h:44px}
   .bt-ptab-wrap,.bt-ptab{height:44px}
   .bt-ptab-x,.bt-bcard-x{opacity:1;pointer-events:auto;width:44px;height:44px}
+  .bt-ptab-x::after{inset:0}
   .bt-ptab-close{width:44px;height:44px}
 }
 @media (prefers-reduced-motion:reduce){.bt-ptabs,.bt-panel-view,.bt-bcard,.bt-ptab-name,.bt-browser-progress::after{animation:none}}

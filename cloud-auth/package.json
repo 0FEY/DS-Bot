@@ -1,0 +1,11 @@
+{
+  "name": "ds-bot-cloud-auth",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Open-source OAuth 2.0 cloud account service (Cloudflare Worker + D1) for DS Bot cloud services.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}

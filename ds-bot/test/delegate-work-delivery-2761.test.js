@@ -536,3 +536,169 @@ test('#2761: synchronous pre-enqueue failed settlement (not-found session & unre
     'async pre-enqueue failed settlement notifies waiting caller',
   )
 })
+
+test('#3061: a hung session activation cannot wedge the scheduler; delegation retries and dispatches', async (t) => {
+  const rig = await createRig(t, { retryInitialMs: 30 })
+  rig.rt.dispatchActivationTimeoutMs = 50
+  const originalResolve = rig.ctx.sessionController.resolveAgent
+  let hangWriter = true
+  rig.ctx.sessionController.resolveAgent = async (sessionId) => {
+    if (hangWriter && sessionId === 'dm-b') return new Promise(() => {})
+    return originalResolve(sessionId)
+  }
+
+  const receipt = await rig.delegate({ to: 'Writer', goal: 'Restart-proof wake regression', when: 'now' })
+  assert.match(receipt, /queued for retry/)
+  const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
+  assert.equal(work.status, 'queued')
+  assert.equal(rig.agents.get('dm-b').calls.length, 0)
+
+  hangWriter = false
+  await settle(
+    () => rig.agents.get('dm-b').calls.filter(([k]) => k === 'followup').length === 1,
+    1500,
+    'timed-out activation retries instead of wedging the scheduler',
+  )
+  assert.equal(rig.rt.coordDb.getWork(work.workId).status, 'running')
+})
+
+
+test('#3061: scanning a cold card continuation does not starve a healthy ready work', async (t) => {
+  const rig = await createRig(t)
+  rig.rt.dispatchActivationTimeoutMs = 40
+  rig.rt.dispatchActivationCancelTimeoutMs = 40
+  const writerGate = Promise.withResolvers()
+  const originalResolve = rig.rt.resolveAgent
+  rig.rt.resolveAgent = (sessionId, options) => (
+    sessionId === 'dm-b' ? writerGate.promise.then(() => originalResolve(sessionId, options)) : originalResolve(sessionId, options)
+  )
+
+  const { work: cardWork } = rig.rt.coordDb.createWork({ botId: 'b', kind: 'task', sessionId: 'dm-b' })
+  rig.rt.coordDb.updateWorkMeta(cardWork.workId, meta => ({
+    ...meta,
+    pendingDirectContinuations: [{
+      workId: cardWork.workId,
+      sessionId: 'dm-b',
+      idempotencyKey: 'card-cold-1',
+      continuationToken: 'card-token-1',
+      state: 'pending',
+      content: [{ type: 'text', text: 'Card answer' }],
+      source: { kind: 'ds-bot', idempotencyKey: 'card-cold-1' },
+    }],
+  }))
+  const { work: healthy } = rig.rt.coordDb.createWork({ botId: 'c', kind: 'task', sessionId: 'dm-c' })
+  rig.rt.coordDb.receiveMessage({
+    workId: healthy.workId,
+    kind: 'request',
+    senderBotId: 'a',
+    bodyPreview: 'Healthy work',
+    payload: { role: 'request', text: 'Healthy work' },
+    wake: true,
+  })
+
+  await rig.rt.kickScheduler()
+  assert.equal(rig.agents.get('dm-c').calls.filter(([kind]) => kind === 'followup').length, 1,
+    'healthy Bot dispatches without waiting behind the cold card continuation')
+  assert.equal(rig.agents.get('dm-b').calls.filter(([kind]) => kind === 'followup').length, 0,
+    'cold card continuation remains isolated until its own activation finishes')
+  writerGate.resolve()
+  await settle(() => rig.agents.get('dm-b').calls.filter(([kind]) => kind === 'followup').length === 1, 1000,
+    'releasing the cold activation still delivers the preserved card reply')
+})
+
+
+test('#3061: an activation-timeout card continuation rescans after silence and delivers', async (t) => {
+  const rig = await createRig(t, { retryInitialMs: 20 })
+  rig.rt.dispatchActivationTimeoutMs = 30
+  rig.rt.dispatchActivationCancelTimeoutMs = 30
+  rig.rt.schedulerRetryMaxMs = 30
+  const activationGate = Promise.withResolvers()
+  const originalResolve = rig.rt.resolveAgent
+  let resolveCalls = 0
+  rig.rt.resolveAgent = (sessionId, options) => {
+    if (sessionId !== 'dm-b') return originalResolve(sessionId, options)
+    resolveCalls += 1
+    return activationGate.promise.then(() => originalResolve(sessionId, options))
+  }
+
+  const { work: cardWork } = rig.rt.coordDb.createWork({ botId: 'b', kind: 'task', sessionId: 'dm-b' })
+  rig.rt.coordDb.updateWorkMeta(cardWork.workId, meta => ({
+    ...meta,
+    pendingDirectContinuations: [{
+      workId: cardWork.workId,
+      sessionId: 'dm-b',
+      idempotencyKey: 'card-timeout-retry-1',
+      continuationToken: 'card-timeout-token-1',
+      state: 'pending',
+      content: [{ type: 'text', text: 'Card answer after retry' }],
+      source: { kind: 'ds-bot', idempotencyKey: 'card-timeout-retry-1' },
+    }],
+  }))
+
+  await rig.rt.kickScheduler()
+  await settle(() => resolveCalls === 1, 1000, 'first cold card activation starts')
+  await settle(
+    () => rig.rt.coordDb.getWork(cardWork.workId).status !== 'running',
+    1000,
+    'activation timeout releases the uncommitted card claim',
+  )
+  await settle(() => resolveCalls >= 2, 1000, 'backoff rescan starts a second activation without any external event')
+  activationGate.resolve()
+  await settle(
+    () => rig.agents.get('dm-b').calls.filter(([kind]) => kind === 'followup').length === 1,
+    1000,
+    'the retried card continuation is delivered after the silent window',
+  )
+  const source = rig.agents.get('dm-b').calls.find(([kind]) => kind === 'followup')?.[1]?.source
+  assert.equal(source?.idempotencyKey, 'card-timeout-retry-1')
+})
+
+
+test('#3061: a stale delivery-status timeout cannot pause a newer claim', async (t) => {
+  const statusEntered = Promise.withResolvers()
+  let firstDeliveryKey
+  const rig = await createRig(t, {
+    deliveryStatusImpl: async ({ sessionId, idempotencyKey }) => {
+      if (sessionId === 'dm-b' && idempotencyKey === firstDeliveryKey) {
+        statusEntered.resolve()
+        return new Promise(() => {})
+      }
+      return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+    },
+  })
+  rig.rt.dispatchActivationTimeoutMs = 80
+
+  let failFirst = true
+  rig.agents.get('dm-b').onFollowup = (msg) => {
+    if (!failFirst) return
+    failFirst = false
+    firstDeliveryKey = msg?.source?.idempotencyKey
+    throw Object.assign(new Error('first followup EIO'), { code: 'EIO' })
+  }
+
+  const receiptPromise = rig.delegate({ to: 'Writer', goal: 'Race an old status query', when: 'now' })
+  await statusEntered.promise
+  const work = rig.rt.coordDb.listWorks({ botId: 'b', activeOnly: true }).find(w => w.kind === 'task')
+  assert.ok(firstDeliveryKey)
+  assert.equal(rig.rt.coordDb.getWork(work.workId).activeDeliveryKey, firstDeliveryKey)
+
+  // Simulate the user pausing and continuing the work while the old D2 query is stuck:
+  // SQLite now binds the work to a different claim token and delivery attempt.
+  rig.rt.coordDb.pauseWork(work.workId, { status: 'paused', reason: 'test_pause' })
+  rig.rt.coordDb.resumeWork(work.workId, { resumeChain: false, reason: 'test_resume' })
+  const newClaim = rig.rt.coordDb.claimReady({ workId: work.workId })
+  assert.ok(newClaim, 'resumed work can be claimed again')
+  const { deliveryKey: newDeliveryKey } = rig.rt.coordDb.beginDeliveryAttempt({
+    workId: work.workId,
+    claimToken: newClaim.claimToken,
+    throughSeq: newClaim.claimedInboxSeq,
+    sessionId: 'dm-b',
+  })
+  assert.notEqual(newDeliveryKey, firstDeliveryKey)
+
+  await receiptPromise
+  const latest = rig.rt.coordDb.getWork(work.workId)
+  assert.equal(latest.status, 'running', 'old status timeout must not pause the replacement claim')
+  assert.equal(latest.claimToken, newClaim.claimToken)
+  assert.equal(latest.activeDeliveryKey, newDeliveryKey)
+})

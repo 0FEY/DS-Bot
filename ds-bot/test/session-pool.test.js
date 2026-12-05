@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context, symbols } from '@deepseek-ai/cordis'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -18,6 +18,7 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { createRuntime } from '../index.js'
+import { SOURCE_KIND } from '../src/host/constants.js'
 
 const SessionPersistence = typeof Jsonl.apply === 'function' ? Jsonl : Jsonl.default
 
@@ -50,6 +51,8 @@ async function createRealDshHost(t, {
   existingHome,
   existingRootDir,
   extraProviders = [],
+  beforeMount,
+  afterRuntime,
 } = {}) {
   const baseDir = existingRootDir ?? mkdtempSync(join(tmpdir(), 'ds-bot-pool-'))
   if (!existingRootDir) tempDirs.push(baseDir)
@@ -213,6 +216,7 @@ async function createRealDshHost(t, {
   }
 
   const workspace = await root.workspaceRegistry.resolveByPath(teamDir) ?? await root.workspaceRegistry.create(teamDir, 'DS Bot')
+  await beforeMount?.(root)
 
   const mountPlugin = async (opts = {}) => {
     let mountedRt
@@ -226,6 +230,7 @@ async function createRealDshHost(t, {
           sessionIdleSweepMs: opts.sessionIdleSweepMs ?? sessionIdleSweepMs,
           memory: false,
         })
+        afterRuntime?.(mountedRt)
       },
     }
     const mountedFiber = root.plugin(plugin)
@@ -817,6 +822,33 @@ test('real DSH SessionController: idle unload restores cold SessionSummary via a
   } finally {
     root.agents.resume = origResume
   }
+
+  // 5. A bounded cold resume cancels the shared single-flight instead of letting one
+  // hung activation pin every later wake-up for the same Session.
+  let resumeCalls = 0
+  root.agents.resume = async (options) => {
+    resumeCalls += 1
+    if (resumeCalls > 1) return origResume(options)
+    return new Promise((resolve, reject) => {
+      if (options?.signal?.aborted) {
+        reject(options.signal.reason)
+        return
+      }
+      options?.signal?.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+    })
+  }
+  try {
+    await assert.rejects(
+      () => rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 30 }),
+      err => err?.code === 'session/activation-timeout' && /did not finish within 30ms/.test(err?.message ?? ''),
+      'bounded cold resume must time out explicitly',
+    )
+    const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+    assert.ok(recovered, 'a later retry starts a fresh activation instead of rejoining the hung one')
+    assert.equal(resumeCalls, 2, 'the timed-out single-flight did not pin the retry')
+  } finally {
+    root.agents.resume = origResume
+  }
 })
 
 test('real DSH SessionController: flush failure aborts unload safely, isCheckingContext holds eviction, idle activity sweep does not trigger keepCurrent, and learning preserves noted across idle unload', async (t) => {
@@ -949,6 +981,120 @@ test('real DSH SessionController: concurrent rt.save() / syncScopedTools during 
   await waitKickoffs(root, rt, seenPrompts, [rt.chatOf(nextBot.id)])
 })
 
+
+test('real DSH SessionController: cancelled cold activation is not handed out before rollback, and dispose clears hard-cancel timers', async (t) => {
+  const { root, fiber, rt, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let temporary
+  const offCreated = root.on('agent/created', async ({ agent }) => {
+    if (agent?.id !== sid || temporary !== undefined) return
+    temporary = agent
+    entered.resolve()
+    await gate.promise
+  })
+  t.after(() => offCreated())
+
+  const first = rt.resolveAgent(sid, { activationTimeoutMs: 2500, activationCancelTimeoutMs: 1500 })
+  const firstRejection = assert.rejects(first, err => err?.code === 'session/activation-timeout')
+  await entered.promise
+  assert.equal(root.agents.get(sid), temporary, 'DSH exposes the pre-announce registry entry during creation')
+  await firstRejection
+
+  await assert.rejects(
+    rt.resolveAgent(sid, { activationTimeoutMs: 500, activationCancelTimeoutMs: 1500 }),
+    err => err?.code === 'session/activation-stuck',
+    'a retry must fail boundedly instead of adopting the cancelling temporary Agent',
+  )
+  await assert.rejects(
+    rt.resolveAgent(sid, { activationTimeoutMs: 500, activationCancelTimeoutMs: 1500 }),
+    err => err?.code === 'session/activation-stuck',
+    'the stuck Session stays isolated instead of repeatedly waiting or fast-pathing the temporary Agent',
+  )
+  assert.equal(root.agents.get(sid), temporary, 'temporary Agent is still rolling back while the created listener is held')
+
+  gate.resolve()
+  await settle(() => root.agents.get(sid) === undefined, 3000, 'cancelled temporary Agent unregisters')
+  const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered)
+  assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
+
+  // P2: disposing the plugin fiber clears a not-yet-fired hard-cancel timer. The old
+  // activation is left to the owning DSH lifecycle instead of being aborted afterwards.
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  const origResume = root.agents.resume.bind(root.agents)
+  const orphanedResume = Promise.withResolvers()
+  orphanedResume.promise.catch(() => {})
+  let abortObserved = false
+  root.agents.resume = async (options) => {
+    options?.signal?.addEventListener('abort', () => { abortObserved = true }, { once: true })
+    return orphanedResume.promise
+  }
+  try {
+    const pending = rt.resolveAgent(sid, { activationTimeoutMs: 100, activationCancelTimeoutMs: 30 })
+    pending.catch(() => {})
+    await delay(0)
+    await fiber.dispose()
+    await delay(60)
+    assert.equal(abortObserved, false, 'dispose prevents a stale hard-cancel timer from firing')
+    orphanedResume.reject(new Error('test cleanup'))
+    await delay(0)
+  } finally {
+    root.agents.resume = origResume
+  }
+})
+
+test('real DSH SessionController: hot reload re-arms an inherited hard-cancel timer and unwedges activation', async (t) => {
+  const { root, fiber, rt, mountPlugin, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const origResume = root.agents.resume.bind(root.agents)
+  const entered = Promise.withResolvers()
+  let abortObserved = false
+  let rejectResume
+  root.agents.resume = async (options) => {
+    entered.resolve()
+    return new Promise((_, reject) => {
+      rejectResume = reject
+      options?.signal?.addEventListener('abort', () => {
+        abortObserved = true
+        reject(options.signal.reason)
+      }, { once: true })
+    })
+  }
+  try {
+    const first = rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 140 })
+    first.catch(() => {})
+    await entered.promise
+    await fiber.dispose()
+
+    const { fiber: fiber2, rt: rt2 } = await mountPlugin()
+    const second = rt2.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 140 })
+    await assert.rejects(second, err => err?.code === 'session/activation-timeout')
+    assert.equal(abortObserved, true, 'replacement runtime re-armed the inherited hard-cancel timer')
+    await assert.rejects(first, err => err?.code === 'session/activation-timeout')
+    await fiber2.dispose()
+  } finally {
+    rejectResume?.(new Error('test cleanup'))
+    root.agents.resume = origResume
+  }
+})
+
+
 test('real DSH SessionController: historical fork derives initial model route from the forked seed prefix, matching post-restart behavior (#3109)', async (t) => {
   const routedProviders = new Map()
   const trackRequests = (root) => {
@@ -1071,4 +1217,715 @@ test('real DSH SessionController: historical fork derives initial model route fr
     'pool-test',
     'early fork resumed after restart must also route to default provider A',
   )
+})
+
+test('real DSH SessionController: pre-write cold activation cancellation lets a retry start while the stale observation is still hung', async (t) => {
+  const { root, rt, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  const originalObserve = root.sessionQuery.observeSession
+  let observations = 0
+  root.sessionQuery.observeSession = async function (sessionId, ...rest) {
+    if (sessionId === sid) {
+      observations += 1
+      if (observations === 1) {
+        entered.resolve()
+        await gate.promise
+      }
+    }
+    return originalObserve.call(this, sessionId, ...rest)
+  }
+  t.after(() => { if (root.sessionQuery) root.sessionQuery.observeSession = originalObserve })
+
+  const first = rt.resolveAgent(sid, { activationTimeoutMs: 140, activationCancelTimeoutMs: 40 })
+  const firstRejection = assert.rejects(first, err => err?.code === 'session/activation-timeout')
+  let joinedOutcome
+  const joinedBeforeCancel = rt.resolveAgent(sid).then(
+    () => { joinedOutcome = 'resolved' },
+    error => { joinedOutcome = error.code },
+  )
+  await entered.promise
+  await firstRejection
+  await settle(() => joinedOutcome === 'session/activation-timeout', 500, 'pre-write cancellation settles a joined unbudgeted caller')
+  await joinedBeforeCancel
+
+  const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered, 'retry resumes immediately instead of waiting for the abandoned pre-write observation')
+  assert.ok(observations >= 2, 'retry issued its own cold observation')
+  gate.resolve()
+})
+
+test('real DSH SessionController: hot reload inherits unready activation ownership and never hands out the temporary Agent', async (t) => {
+  const { root, fiber, rt, mountPlugin, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let temporary
+  const offCreated = root.on('agent/created', async ({ agent }) => {
+    if (agent?.id !== sid || temporary !== undefined) return
+    temporary = agent
+    entered.resolve()
+    await gate.promise
+    throw new Error('simulated creation listener failure')
+  })
+  t.after(() => offCreated())
+
+  const first = rt.resolveAgent(sid, { activationTimeoutMs: 2000, activationCancelTimeoutMs: 2000 })
+  const firstRejection = assert.rejects(first)
+  await entered.promise
+  assert.equal(root.agents.get(sid), temporary, 'DSH exposes the pre-announce registry entry during creation')
+
+  await fiber.dispose()
+  const { rt: rt2 } = await mountPlugin()
+  const second = rt2.resolveAgent(sid, { activationTimeoutMs: 500, activationCancelTimeoutMs: 500 })
+  const early = await Promise.race([
+    second.then(() => 'resolved', () => 'rejected'),
+    delay(40).then(() => 'pending'),
+  ])
+  assert.equal(early, 'pending', 'replacement runtime must join/isolate activation instead of fast-pathing the temporary Agent')
+
+  gate.resolve()
+  await firstRejection
+  await assert.rejects(second)
+  await settle(() => root.agents.get(sid) === undefined, 3000, 'failed temporary Agent rolls back')
+  const recovered = await rt2.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered)
+  assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
+})
+
+test('real DSH SessionController: a caller joined before hard cancellation exits with activation-stuck while the temporary Agent stays isolated', async (t) => {
+  const { root, rt, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let temporary
+  let abortObserved = false
+  const offCreated = root.on('agent/created', async ({ agent, signal }) => {
+    if (agent?.id !== sid || temporary !== undefined) return
+    temporary = agent
+    entered.resolve()
+    signal?.addEventListener('abort', () => { abortObserved = true }, { once: true })
+    await gate.promise
+  })
+  t.after(() => offCreated())
+
+  const first = assert.rejects(
+    rt.resolveAgent(sid, { activationTimeoutMs: 1800, activationCancelTimeoutMs: 500 }),
+    err => err?.code === 'session/activation-timeout',
+  )
+  await entered.promise
+  let joinedOutcome
+  const joinedBeforeCancel = rt.resolveAgent(sid).then(
+    () => { joinedOutcome = 'resolved' },
+    error => { joinedOutcome = error.code },
+  )
+  await settle(() => abortObserved, 1200, 'hard cancellation reached the created listener')
+  await first
+  await settle(() => joinedOutcome === 'session/activation-stuck', 7000, 'joined unbudgeted caller exits boundedly with activation-stuck')
+  await joinedBeforeCancel
+  assert.equal(root.agents.get(sid), temporary, 'physical temporary Agent remains isolated while its created listener is held')
+
+  gate.resolve()
+  await settle(() => root.agents.get(sid) === undefined, 3000, 'cancelled temporary Agent unregisters')
+  const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered)
+  assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
+})
+
+test('real DSH cold snapshot: an unreadable earlier part never causes a second delivery key', { timeout: 15_000 }, async (t) => {
+  const host = await createRealDshHost(t, {})
+  const { root, rt, teamDir, baseDir, home } = host
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'EarlierPart', role: 'Tester', model: 'pool-test/m1' })
+  const sid = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  const { sessionId: oldSid } = await rt.createManagedSession({ cwd: teamDir })
+  rt.state.switching[oldSid] = { botId: bot.id, next: sid }
+  await rt.save()
+
+  const db = rt.coordDb
+  const workId = 'parked-earlier-part-r5'
+  const key = 'parked-earlier-part-key-r5'
+  const text = 'Unique request in previous part round five'
+  db.createWork({ kind: 'task', originKind: 'bot', workId, botId: bot.id, sessionId: oldSid })
+  db.receiveMessage({ workId, kind: 'request', bodyPreview: text, payload: { role: 'request', text }, wake: true })
+  const claim = db.claimReady({ workId })
+  db.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: oldSid, idempotencyKey: key })
+  root.agents.get(oldSid).send(createUserMessage({ content: [{ type: 'text', text }], source: {
+    kind: SOURCE_KIND, form: 'relay', role: 'request', idempotencyKey: key, transferId: key,
+    coordWorkId: workId, coordClaimToken: claim.claimToken, coordDeliveryKey: key, coordThroughSeq: claim.claimedInboxSeq,
+  } }), 'next-turn', false)
+  await root.sessions.flush(root.sessions.get(oldSid))
+  db.rebindSession(workId, sid)
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-earlier-part-r5-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  let block = true
+  const oldObservation = Promise.withResolvers()
+  t.after(() => oldObservation.resolve())
+  const reopenedHost = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount: fakeRoot => {
+      const observe = fakeRoot.sessionQuery.observeSession
+      fakeRoot.sessionQuery.observeSession = async function (id, opts, ...rest) {
+        if (id === oldSid && block && opts?.projectionMode === 'all') await oldObservation.promise
+        return observe.call(this, id, opts, ...rest)
+      }
+    },
+  })
+  const reopened = reopenedHost.rt
+  reopened.dispatchActivationTimeoutMs = 160
+  assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
+  assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
+
+  await reopened.adoptLiveWork()
+  const after = reopened.coordDb.getWork(workId)
+  assert.equal(after.status, 'running')
+  assert.equal(after.activeDeliveryKey, key, 'unknown earlier-part state preserves the original key')
+  assert.equal(reopenedHost.root.agents.get(sid), undefined, 'startup does not mint a replacement delivery')
+
+  block = false
+  oldObservation.resolve()
+  await reopened.heldBack()
+  const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
+      && e.data?.content?.some(b => b.text?.includes(text)))
+  await settle(() => reopened.coordDb.getWork(workId).status === 'done', 5000, 'original parked delivery settles')
+  assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key])
+})
+
+test('real DSH cold snapshot: a found earlier part hands on independently of startup recovery', { timeout: 15_000 }, async (t) => {
+  const host = await createRealDshHost(t, {})
+  const { root, rt, teamDir, baseDir, home } = host
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'EarlierPartFound', role: 'Tester', model: 'pool-test/m1' })
+  const sid = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  const { sessionId: oldSid } = await rt.createManagedSession({ cwd: teamDir })
+  rt.state.switching[oldSid] = { botId: bot.id, next: sid }
+  await rt.save()
+
+  const db = rt.coordDb
+  const workId = 'parked-earlier-part-found-r6'
+  const key = 'parked-earlier-part-found-key-r6'
+  const text = 'Unique request in previous part round six'
+  db.createWork({ kind: 'task', originKind: 'bot', workId, botId: bot.id, sessionId: oldSid })
+  db.receiveMessage({ workId, kind: 'request', bodyPreview: text, payload: { role: 'request', text }, wake: true })
+  const claim = db.claimReady({ workId })
+  db.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: oldSid, idempotencyKey: key })
+  root.agents.get(oldSid).send(createUserMessage({ content: [{ type: 'text', text }], source: {
+    kind: SOURCE_KIND, form: 'relay', role: 'request', idempotencyKey: key, transferId: key,
+    coordWorkId: workId, coordClaimToken: claim.claimToken, coordDeliveryKey: key, coordThroughSeq: claim.claimedInboxSeq,
+  } }), 'next-turn', false)
+  await root.sessions.flush(root.sessions.get(oldSid))
+  db.rebindSession(workId, sid)
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-earlier-part-found-r6-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  let block = true
+  let activationObservations = 0
+  const oldObservation = Promise.withResolvers()
+  t.after(() => { block = false; oldObservation.resolve() })
+  const reopenedHost = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount: fakeRoot => {
+      const observe = fakeRoot.sessionQuery.observeSession
+      fakeRoot.sessionQuery.observeSession = async function (id, opts, ...rest) {
+        // The cold inbox proof uses projectionMode=all and stays fast. Only the physical
+        // activation read (no projection option) is held, reproducing a stuck source part.
+        if (id === oldSid && block && opts === undefined) {
+          activationObservations += 1
+          await oldObservation.promise
+        }
+        return observe.call(this, id, opts, ...rest)
+      }
+    },
+  })
+  const reopened = reopenedHost.rt
+  reopened.dispatchActivationTimeoutMs = 160
+  reopened.dispatchActivationCancelTimeoutMs = 160
+  assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
+  assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
+
+  const pendingWorkId = 'unbound-during-held-part-r6'
+  reopened.coordDb.createWork({ workId: pendingWorkId, kind: 'task', originKind: 'bot', botId: bot.id, logicalAddress: `task:${pendingWorkId}`, meta: { pendingSessionBind: true } })
+  reopened.coordDb.receiveMessage({ workId: pendingWorkId, kind: 'request', bodyPreview: 'Bind during held-part recovery', payload: { role: 'request', text: 'Bind during held-part recovery' }, wake: true })
+
+  const startup = reopened.adoptLiveWork()
+  await settle(() => activationObservations > 0, 1500, 'held-part physical activation started')
+  await settle(() => reopened.isAdoptingLiveWork() === false, 1800, 'startup recovery finishes without waiting for the stuck source part')
+  await startup
+  await settle(() => reopened.coordDb.getWork(pendingWorkId).status === 'done', 2500, 'pendingSessionBind delegation completes while the old part is still stuck')
+  assert.equal(reopened.coordDb.getWork(pendingWorkId).sessionId, sid)
+  assert.equal(reopened.coordDb.getWork(workId).status, 'running')
+  assert.equal(reopened.coordDb.getWork(workId).activeDeliveryKey, key, 'stuck handoff preserves the original key')
+
+  block = false
+  oldObservation.resolve()
+  const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
+      && e.data?.content?.some(b => b.text?.includes(text)))
+  await settle(() => reopened.coordDb.getWork(workId).status === 'done', 5000, 'original parked delivery settles after activation is released')
+  await reopened.heldBack()
+  assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key], 'the original key is submitted exactly once')
+})
+
+test('real DSH cold snapshot: pending handoff capability activation is bounded and later targets are independent', { timeout: 12_000 }, async (t) => {
+  const original = await createRealDshHost(t, {})
+  const { root, rt, home, teamDir, baseDir } = original
+  await rt.adoptLiveWork()
+  async function prepare(label) {
+    const bot = await rt.createBot({ name: label, role: 'Test member', model: 'pool-test/m1' })
+    const target = rt.chatOf(bot.id)
+    await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, `${label} kickoff settled`)
+    const { sessionId: source } = await rt.createManagedSession({ cwd: teamDir })
+    const text = `Preserved request for ${label}`
+    root.agents.get(source).send(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', transferId: label } }), 'next-turn', false)
+    await root.sessions.flush(root.sessions.get(source))
+    return { bot, source, target, text }
+  }
+  const blocked = await prepare('Blocked Target')
+  const ready = await prepare('Already Indexed')
+  const late = await prepare('Later Handoff')
+  rt.state.capabilities ??= {}
+  rt.state.capabilities.items ??= {}
+  rt.state.capabilities.items['fixture-skill'] = { kind: 'skill', name: 'fixture-skill', content: 'Fixture instructions.', createdBy: blocked.bot.id, createdAt: 1, updatedAt: 1 }
+  rt.state.bots[blocked.bot.id].capabilities = ['fixture-skill']
+  const owner = ({ bot, target }) => ({ botId: bot.id, next: target })
+  rt.state.switching[blocked.source] = { ...owner(blocked), handoffPending: true, handoffMeta: { bare: true } }
+  rt.state.switching[ready.source] = owner(ready)
+  await rt.save()
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-r6-handoff-positive-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  const observationEntered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let block = true
+  const restarted = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount(r) {
+      const observe = r.sessionQuery.observeSession
+      r.sessionQuery.observeSession = async function (sid, opts, ...rest) {
+        if (block && sid === blocked.target && opts === undefined) {
+          observationEntered.resolve()
+          await release.promise
+        }
+        return observe.call(this, sid, opts, ...rest)
+      }
+    },
+  })
+  const { root: rr, rt: recovered } = restarted
+  const deliveries = entry => (rr.agents.get(entry.target)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.content?.some(b => b.text?.includes(entry.text)))
+  const handoffCommitted = entry => (rr.agents.get(entry.target)?.session.snapshotEvents() ?? [])
+    .some(e => e.type === 'user/message' && (e.data?.source ?? e.data?.message?.source)?.handoff === true)
+  const optionsSeen = []
+  const resolveAgent = recovered.resolveAgent
+  recovered.resolveAgent = (sid, options) => {
+    if (sid === blocked.target) optionsSeen.push(options ?? null)
+    return resolveAgent(sid, options)
+  }
+  recovered.dispatchActivationTimeoutMs = 80
+  recovered.dispatchActivationCancelTimeoutMs = 160
+  let initial
+  try {
+    await recovered.adoptLiveWork()
+    assert.equal(recovered.state.switching[blocked.source]?.handoffPending, true)
+    assert.deepEqual(recovered.state.bots[blocked.bot.id].capabilities, ['fixture-skill'])
+    initial = recovered.heldBack()
+    await Promise.race([
+      observationEntered.promise,
+      delay(1200).then(() => { throw new Error('blocked target activation never started') }),
+    ])
+    await settle(() => deliveries(ready).length === 1, 1000, 'independent target included in initial batch forwards while the blocked target is stuck')
+    recovered.state.switching[late.source] = owner(late)
+    await recovered.save()
+    const recheck = recovered.heldBack()
+    await settle(() => deliveries(late).length === 1, 1200, 'later independent target forwards without waiting for the blocked target')
+    assert.equal(deliveries(blocked).length, 0)
+    assert.deepEqual(optionsSeen[0], { activationTimeoutMs: 80, activationCancelTimeoutMs: 160 })
+    block = false
+    release.resolve()
+    await initial
+    await recheck
+    await recovered.heldBack()
+    await settle(() => handoffCommitted(blocked), 2500, 'blocked target handoff commits after its activation is released')
+    await recovered.heldBack()
+    await settle(() => deliveries(blocked).length === 1, 1500, 'blocked target forwards after its activation is released')
+    assert.equal(deliveries(ready).length, 1)
+    assert.equal(deliveries(late).length, 1)
+    assert.equal(deliveries(blocked).length, 1)
+  } finally {
+    block = false
+    release.resolve()
+    await initial
+  }
+})
+
+test('real DSH retarget during an unacknowledged forward does not duplicate the transferred input', { timeout: 15_000 }, async (t) => {
+  const { root, rt, teamDir, seenPrompts } = await createRealDshHost(t, {})
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Retarget Fixture', role: 'Tester', model: 'pool-test/m1' })
+  const target = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+  const { sessionId: source } = await rt.createManagedSession({ cwd: teamDir })
+  const sourceAgent = root.agents.get(source)
+  const text = 'Independent review request to run only once'
+  const transferId = 'handoff-retarget-original'
+  const hasSource = () => sourceAgent.inbox.nextTurn.some(m => m.source?.transferId === transferId)
+  const count = sid => (root.agents.get(sid)?.session.snapshotEvents() ?? []).filter(e => e.type === 'user/message' && e.data?.source?.transferId === transferId).length
+  const modelCalls = () => [...seenPrompts.values()].flat().filter(history => history.some(m => m.role === 'user' && m.text.includes(text))).length
+  sourceAgent.send(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', transferId } }), 'next-turn', false)
+  await root.sessions.flush(sourceAgent.session)
+  rt.state.bots[bot.id].segments = [{ sessionId: source, endedAt: Date.now() - 1000 }]
+  rt.state.switching[source] = { botId: bot.id }
+  await rt.save()
+
+  const flushEntered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.after(() => release.resolve())
+  const originalFlush = root.sessions.flush
+  let held = false
+  let firstFinished = false
+  root.sessions.flush = async function (session, ...args) {
+    const result = await originalFlush.call(this, session, ...args)
+    if (session.id === target && !held) {
+      held = true
+      flushEntered.resolve()
+      await release.promise
+    }
+    return result
+  }
+  const first = rt.heldBack().finally(() => { firstFinished = true })
+  try {
+    await Promise.race([flushEntered.promise, delay(2500).then(() => { throw new Error('target forward flush not reached') })])
+    await settle(() => count(target) === 1 && root.agents.get(target)?.status === 'idle', 2500, 'first target finished the original request')
+    assert.equal(modelCalls(), 1)
+    assert.equal(hasSource(), true, 'source keeps the original until the flush caller is released')
+    assert.equal(firstFinished, false)
+
+    const next = (await rt.recoverNewPart(bot.id, target, { manual: true, clean: true })).sessionId
+    await settle(() => rt.chatOf(bot.id) === next && next !== target && root.agents.get(next)?.status === 'idle', 2500, 'manual new part completed')
+    assert.equal(count(next), 0, 'the manual switch itself does not forward the old input')
+    const beforeRetry = modelCalls()
+    const second = rt.heldBack()
+    await delay(500)
+    assert.equal(count(next), 0, 'retargeted recovery waits for the in-flight forward instead of duplicating it')
+    assert.equal(modelCalls() - beforeRetry, 0, 'retargeted recovery does not start a duplicate model turn')
+
+    release.resolve()
+    await Promise.all([first, second])
+    assert.equal(hasSource(), false, 'the acknowledged first forward retires the source copy')
+    assert.equal(count(target), 1)
+    assert.equal(count(next), 0, 'the retargeted successor never receives the same transferId')
+    assert.equal(modelCalls(), 1, 'the transferred input reaches the model exactly once')
+  } finally {
+    release.resolve()
+    root.sessions.flush = originalFlush
+    await first
+  }
+})
+
+test('real DSH cold snapshot: queued legacy direct card waits for upgrade migration', { timeout: 10_000 }, async (t) => {
+  const { root, rt, home, baseDir } = await createRealDshHost(t, {})
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Legacy Card Fixture', role: 'Test member', model: 'pool-test/m1' })
+  const sid = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  const workId = 'task:r6-already-enqueued-legacy-card-positive'
+  const key = 'coord-direct:r6-parked-legacy-card-positive'
+  const continuation = 'r6-parked-legacy-card-positive-token'
+  const text = 'Fixture card text from the previous runtime'
+  const content = [{ type: 'text', text }]
+  const db = rt.coordDb
+  db.createWork({ workId, botId: bot.id, kind: 'task', sessionId: sid })
+  db.receiveMessage({ workId, kind: 'request', bodyPreview: 'Legacy task fixture', payload: { role: 'request', text: 'Legacy task fixture' }, wake: true })
+  const src = { kind: 'user-question-reply', coordWorkId: workId, coordDirectContinuation: true, idempotencyKey: key, coordContinuationToken: continuation }
+  const item = { workId, sessionId: sid, idempotencyKey: key, continuationToken: continuation, state: 'pending', content, source: src }
+  db.updateWorkMeta(workId, meta => ({ ...meta, pendingDirectContinuations: [item] }))
+  const claim = db.claimDirectContinuation({ workId, sessionId: sid, idempotencyKey: key, continuationToken: continuation })
+  assert.equal(claim.claimed, true)
+  root.agents.get(sid).send(createUserMessage({ content, source: { ...src, coordClaimToken: claim.claimToken, coordDeliveryKey: key } }), 'next-turn', false, { idempotencyKey: key })
+  await root.sessions.flush(root.sessions.get(sid))
+  db.updateWorkMeta(workId, meta => ({ ...meta, pendingDirectContinuations: [{ ...item, state: 'enqueued', claimToken: claim.claimToken }] }))
+  const pick = e => e.type === 'user/message' && e.data?.source?.idempotencyKey === key
+  assert.equal(root.agents.get(sid).session.snapshotEvents().filter(pick).length, 0)
+  assert.equal((await rt.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'queued')
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-r6-legacy-card-positive-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  const reopened = await createRealDshHost(t, { existingHome: snapshotHome, existingRootDir: snapshotDir })
+  const recovered = reopened.rt
+  const committed = () => (reopened.root.agents.get(sid)?.session.snapshotEvents() ?? []).filter(pick).length
+  const calls = () => [...reopened.seenPrompts.values()].flat().filter(history => history.some(m => m.role === 'user' && m.text.includes(text))).length
+  let targetActivations = 0
+  const resolveAgent = recovered.resolveAgent
+  recovered.resolveAgent = (sessionId, options) => {
+    if (sessionId === sid) targetActivations += 1
+    return resolveAgent(sessionId, options)
+  }
+  const migrationEntered = Promise.withResolvers()
+  const migration = recovered.reconcileTasksAfterRestart
+  recovered.reconcileTasksAfterRestart = (...args) => {
+    migrationEntered.resolve({
+      committed: committed(),
+      modelCalls: calls(),
+      targetActivations,
+      workStatus: recovered.coordDb.getWork(workId).status,
+    })
+    return migration(...args)
+  }
+  const startup = recovered.adoptLiveWork()
+  const timeout = label => delay(1800).then(() => { throw new Error(label) })
+  const atMigrationEntry = await Promise.race([migrationEntered.promise, timeout('legacy migration did not reach its gate')])
+  assert.equal(atMigrationEntry.committed, 0)
+  assert.equal(atMigrationEntry.modelCalls, 0)
+  assert.equal(atMigrationEntry.targetActivations, 0)
+  assert.equal(atMigrationEntry.workStatus, 'running')
+  await startup
+  assert.equal(recovered.coordDb.getWork(workId).status, 'stopped')
+  assert.equal(committed(), 0)
+  assert.equal(calls(), 0)
+})
+
+test('real DSH retired legacy task switching entry shares foreground heldBack ownership across B->C retarget', { timeout: 15_000 }, async (t) => {
+  const { root, rt, teamDir, seenPrompts } = await createRealDshHost(t, {})
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Migrated Retarget Fixture', role: 'Tester', model: 'pool-test/m1' })
+  const targetB = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(targetB)?.status === 'idle' && root.agents.get(targetB)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+
+  const { sessionId: sourceA } = await rt.createManagedSession({ cwd: teamDir })
+  const { sessionId: taskSource } = await rt.createManagedSession({ cwd: teamDir })
+  const { sessionId: taskTarget } = await rt.createManagedSession({ cwd: teamDir })
+  const task = {
+    id: 'legacy-retarget-task',
+    title: 'Retired legacy task',
+    status: 'running',
+    sessionId: taskTarget,
+    segments: [{ sessionId: taskSource, endedAt: Date.now() - 1500 }],
+  }
+  rt.state.bots[bot.id].segments = [{ sessionId: sourceA, endedAt: Date.now() - 1000 }]
+  ;(rt.state.bots[bot.id].tasks ??= []).push(task)
+  rt.state.switching[sourceA] = { botId: bot.id }
+  rt.state.switching[taskSource] = { botId: bot.id, next: taskTarget }
+  await rt.save()
+  const retired = await rt.reconcileTasksAfterRestart()
+  assert.equal(retired.retiredStateTasks, 1)
+  assert.equal(task.status, 'stopped')
+  assert.equal(rt.taskOwners.has(taskTarget), false)
+
+  const transferId = 'transfer-migrated-retarget-unique'
+  const marker = 'UNIQUE_MIGRATED_RETARGET_MARKER'
+  const sourceAgent = root.agents.get(sourceA)
+  sourceAgent.send(createUserMessage({
+    content: [{ type: 'text', text: marker }],
+    source: { kind: 'user', transferId },
+  }), 'next-turn', false, { idempotencyKey: transferId })
+  await root.sessions.flush(sourceAgent.session)
+
+  const flushEntered = Promise.withResolvers()
+  const releaseFlush = Promise.withResolvers()
+  t.after(() => releaseFlush.resolve())
+  let delayedFlush = false
+  const origFlush = root.sessions.flush.bind(root.sessions)
+  root.sessions.flush = async (session) => {
+    const result = await origFlush(session)
+    const hasMarker = session?.id === targetB
+      && session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.transferId === transferId)
+    if (!delayedFlush && hasMarker) {
+      delayedFlush = true
+      flushEntered.resolve()
+      await releaseFlush.promise
+    }
+    return result
+  }
+
+  let firstHeldBack
+  try {
+    firstHeldBack = rt.heldBack()
+    await Promise.race([
+      flushEntered.promise,
+      delay(5000).then(() => { throw new Error('initial B forward flush never entered') }),
+    ])
+    const countTransfer = sid => (root.agents.get(sid)?.session.snapshotEvents() ?? [])
+      .filter(e => e.type === 'user/message' && e.data?.source?.transferId === transferId).length
+    assert.equal(countTransfer(targetB), 1)
+    await settle(() => root.agents.get(targetB)?.status === 'idle', 5000, 'targetB turn settled before retarget')
+
+    const targetC = (await rt.recoverNewPart(bot.id, targetB, { manual: true, clean: true })).sessionId
+    await settle(() => rt.chatOf(bot.id) === targetC && targetC !== targetB && root.agents.get(targetC)?.status === 'idle', 2500, 'manual new part completed')
+
+    const secondHeldBack = rt.heldBack()
+    await delay(500)
+    assert.equal(countTransfer(targetC), 0, 'retargeted C must not receive a duplicate forward while A->B flush is in flight')
+
+    releaseFlush.resolve()
+    await Promise.all([firstHeldBack, secondHeldBack])
+    await rt.heldBack()
+
+    assert.equal(countTransfer(targetB), 1)
+    assert.equal(countTransfer(targetC), 0)
+    const modelCalls = [...seenPrompts.values()].flat()
+      .filter(history => history.some(m => m.role === 'user' && m.text.includes(marker))).length
+    assert.equal(modelCalls, 1)
+  } finally {
+    root.sessions.flush = origFlush
+    releaseFlush.resolve()
+    await firstHeldBack?.catch(() => {})
+  }
+})
+
+test('real DSH cold startup: heldBack automatically hands off to the new foreground key when legacy task migration rekeys a sampled source', { timeout: 20_000 }, async (t) => {
+  const warm = await createRealDshHost(t, {})
+  const { root, rt, home, baseDir, teamDir } = warm
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Cold Rekey Fixture', role: 'Tester', model: 'pool-test/m1' })
+  const dm = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(dm)?.status === 'idle' && root.agents.get(dm)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+
+  const { sessionId: sourceId } = await rt.createManagedSession({ cwd: teamDir })
+  const { sessionId: taskTarget } = await rt.createManagedSession({ cwd: teamDir })
+  const sourceAgent = root.agents.get(sourceId)
+  const transferId = 'cold-rekey-auto-handoff'
+  const text = 'Pending legacy task input must auto-forward after rekey'
+  sourceAgent.send(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', transferId } }), 'next-turn', false)
+  await root.sessions.flush(sourceAgent.session)
+
+  const taskId = 'cold-rekey-legacy-task'
+  ;(rt.state.bots[bot.id].tasks ??= []).push({
+    id: taskId,
+    sessionId: taskTarget,
+    title: 'Active legacy task',
+    status: 'running',
+    segments: [{ sessionId: sourceId, endedAt: Date.now() }],
+  })
+  rt.state.switching[sourceId] = { botId: bot.id, next: taskTarget }
+  await rt.save()
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-cold-rekey-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  const handOnHeldEntered = Promise.withResolvers()
+  const migrationMayStart = Promise.withResolvers()
+  const recoveryMayScan = Promise.withResolvers()
+  const migrated = Promise.withResolvers()
+  t.after(() => {
+    migrationMayStart.resolve()
+    recoveryMayScan.resolve()
+  })
+  let heldPaused = false
+  const reopened = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount: host => host.provide('schedule', { catalog: async () => [], list: async () => [] }),
+    afterRuntime(cold) {
+      const load = cold.load
+      cold.load = (...args) => {
+        const stack = new Error().stack
+        if (!heldPaused && stack?.split('\n')[2]?.includes('at handOnHeld')) {
+          heldPaused = true
+          handOnHeldEntered.resolve()
+          return recoveryMayScan.promise.then(() => load(...args))
+        }
+        return load(...args)
+      }
+      const maps = cold.adoptLiveTurnMaps
+      cold.adoptLiveTurnMaps = async (...args) => {
+        await migrationMayStart.promise
+        return maps?.(...args)
+      }
+      const migrate = cold.reconcileTasksAfterRestart
+      cold.reconcileTasksAfterRestart = async (...args) => {
+        const outcome = await migrate(...args)
+        migrated.resolve(outcome)
+        return outcome
+      }
+    },
+  })
+
+  const cold = reopened.rt
+  assert.equal(cold.schedulesPending(), false)
+  await Promise.race([
+    handOnHeldEntered.promise,
+    delay(5000).then(() => { throw new Error('startup recovery never entered handOnHeld') }),
+  ])
+  assert.equal(cold.state.bots[bot.id].tasks.find(x => x.id === taskId)?.status, 'running')
+  // Wait past the 3s startup timer so both startup entry points sample the legacy task key.
+  await delay(3300)
+  assert.equal(cold.taskOwners.has(taskTarget), true)
+
+  migrationMayStart.resolve()
+  const outcome = await Promise.race([
+    migrated.promise,
+    delay(5000).then(() => { throw new Error('startup did not retire legacy task') }),
+  ])
+  assert.equal(outcome.retiredStateTasks, 1)
+  assert.equal(cold.taskOwners.has(taskTarget), false)
+
+  recoveryMayScan.resolve()
+  await cold.adoptLiveWork()
+
+  const count = sid => (reopened.root.agents.get(sid)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.source?.transferId === transferId).length
+  const calls = () => [...reopened.seenPrompts.values()].flat()
+    .filter(history => history.some(m => m.role === 'user' && m.text.includes(text))).length
+
+  // Without calling heldBack() manually or sending a new message, DM must auto-receive strictly once.
+  await settle(
+    () => count(dm) === 1 && reopened.root.agents.get(dm)?.status === 'idle' && cold.state.switching[sourceId] === undefined,
+    5000,
+    'rekeyed heldBack source must auto-forward to foreground chat and clear state.switching',
+  )
+  const inbox = await cold.readSessionInbox(sourceId)
+  assert.equal(inbox.nextTurn.some(m => m.source?.transferId === transferId), false, 'source inbox copy must be cleared')
+  assert.equal(count(taskTarget), 0, 'retired task target must never receive a copy')
+  assert.equal(calls(), 1, 'forwarded input must reach the model strictly once')
 })

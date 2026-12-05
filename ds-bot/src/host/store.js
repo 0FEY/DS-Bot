@@ -1372,26 +1372,38 @@ export function install(rt) {
     { code: 'ELOCKLOST' },
   )
 
-  // Synchronous lease fence for state-adjacent durable writers such as coordination.sqlite.
-  // The lease is valid only for the exact state epoch and continuous lock ownership it was
-  // captured under; on filesystems where the lock itself is unusable, the state epoch is
-  // still enforced and the existing unlocked fallback remains.
-  const assertTeamWriteLease = (lease) => {
+  // Synchronous lease fence for state-adjacent durable writers such as coordination.sqlite,
+  // secrets.json, ledger books, and memory commits. The lease is valid only for the exact
+  // state epoch and continuous lock ownership it was captured under; on filesystems where
+  // the lock itself is unusable, the state epoch is still enforced and the existing unlocked
+  // fallback remains.
+  const assertTeamWriteLease = (lease, context) => {
+    const suffix = typeof context === 'string' && context !== '' ? ` (${context})` : ''
     if (stopped) {
-      throw Object.assign(new Error('The Bot team cannot be written after this host stopped.'), { code: 'ELOCKLOST' })
+      throw Object.assign(new Error(`The Bot team cannot be written after this host stopped${suffix}.`), { code: 'ELOCKLOST' })
     }
     const reason = readOnly()
     if (reason !== undefined) {
-      throw Object.assign(new Error(`This host cannot write the Bot team: ${reason}`), { code: 'bot/read-only' })
+      throw Object.assign(new Error(`This host cannot write the Bot team${suffix}: ${reason}`), { code: 'bot/read-only' })
     }
-    if (!lease) throw leaseLockLostError()
-    if (lease.epoch !== lockEpoch) throw adoptedSaveError()
+    if (!lease) {
+      throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+    }
+    if (lease.epoch !== lockEpoch) {
+      throw Object.assign(new Error(`This host cannot save the Bot team${suffix}: external team state replaced the pending change`), { code: 'ELOCKLOST' })
+    }
     if (lease.access === 'unlocked') {
-      if (!lockBroken) throw leaseLockLostError()
+      if (!lockBroken) {
+        throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+      }
       return
     }
-    if (lease.access !== 'locked') throw leaseLockLostError()
-    if (lease.serial !== lockLeaseSerial || lockBroken || !ownsLock()) throw leaseLockLostError()
+    if (lease.access !== 'locked') {
+      throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+    }
+    if (lease.serial !== lockLeaseSerial || lockBroken || !ownsLock()) {
+      throw Object.assign(new Error(`ds-bot lost the state lock to another dsh${suffix}`), { code: 'ELOCKLOST' })
+    }
   }
 
   ctx.effect(() => () => {

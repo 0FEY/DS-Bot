@@ -42,7 +42,7 @@ import { pickPreferredLanguageTag } from './locale-match.mjs'
 import { subframeNavigationAllowed } from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
 import { matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
-import { detectInstalledApps, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
+import { clearDetectedAppsCache, detectInstalledAppsCached, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
 
 const { rm } = disk.promises
 
@@ -1598,7 +1598,7 @@ function handleIpc() {
   }
   ipcMain.handle(IPC.openInAppList, async (event, target) => {
     assertWindow(event)
-    const detected = detectInstalledApps()
+    const detected = detectInstalledAppsCached()
     const req = normalizeWorkspaceTargetRequest(target)
     let safeDir = null
     if (req.sessionId || req.path) {
@@ -1623,10 +1623,19 @@ function handleIpc() {
       throw new Error('Invalid app or target path')
     }
     const resolved = await resolveHostWorkspaceTarget(req)
-    const detected = detectInstalledApps()
-    const chosen = detected.find(entry => entry.id === appId)
+    let detected = detectInstalledAppsCached()
+    let chosen = detected.find(entry => entry.id === appId)
+    if (!chosen) {
+      detected = detectInstalledAppsCached({ force: true })
+      chosen = detected.find(entry => entry.id === appId)
+    }
     if (!chosen) throw new Error(`App is not installed: ${appId}`)
-    await openInExternalApp(chosen, resolved.target, { isDirectory: resolved.isDirectory })
+    try {
+      await openInExternalApp(chosen, resolved.target, { isDirectory: resolved.isDirectory })
+    } catch (error) {
+      clearDetectedAppsCache()
+      throw error
+    }
     if (resolved.dir) openInAppStore.setDefault(resolved.dir, chosen.id)
     return { ok: true, defaultId: chosen.id }
   })

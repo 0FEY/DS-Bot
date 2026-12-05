@@ -334,6 +334,12 @@ export interface HostRuntime {
   closeLocalAgentSession: any
   /** @owner src/host/handoffs.js */
   closeWork: any
+  /** @owner src/host/cloud-auth.js */
+  cloudAuthEndpoint: any
+  /** @owner src/host/cloud-auth.js */
+  cloudAuthToken: any
+  /** @owner src/host/cloud-auth.js */
+  cloudAuthView: any
   /** @owner src/host/computer/index.js */
   computerEndpoint: any
   /** @owner src/host/computer/index.js */
@@ -803,6 +809,8 @@ export interface HostRuntime {
   /** @owner src/host/session-pool.js */
   isSessionDisposing: any
   /** @owner src/host/bot-tasks.js */
+  isStartupLegacyTaskWork: any
+  /** @owner src/host/bot-tasks.js */
   isSupersededPart: any
   /** @owner src/host/parts.js */
   isSwitchingPart: any
@@ -964,6 +972,8 @@ export interface HostRuntime {
   noteDefaultPresetPending: any
   /** @owner src/host/diagnostics.js */
   noteFailure: any
+  /** @owner src/host/dsh-adapter.js */
+  noteHeldPartDeliveryRecovery: any
   /** @owner src/host/turns.js */
   noteLocalAgentEvent: any
   /** @owner src/host/resume.js */
@@ -1083,6 +1093,8 @@ export interface HostRuntime {
   /** @owner src/host/phone.js */
   phoneEndpoint: any
   /** @owner src/host/phone.js */
+  phoneOnCloudAuthChanged: any
+  /** @owner src/host/phone.js */
   phoneServe: any
   /** @owner src/host/phone.js */
   phoneView: any
@@ -1112,6 +1124,8 @@ export interface HostRuntime {
   prepareRoomFolderCheck: any
   /** @owner src/host/secrets.js */
   prepareSecretEnvForSession: any
+  /** @owner src/host/models.js */
+  prepareStateCatalog: any
   /** @owner src/host/roster.js */
   presetProblem: any
   /** @owner src/host/privacy.js */
@@ -1506,6 +1520,12 @@ export interface HostRuntime {
   shouldMoveForeground: any
   /** @owner src/host/bot-tasks.js */
   shouldSpawnPeerTask: any
+  /** @owner src/host/side-app.js */
+  sideAppEndpoint: any
+  /** @owner src/host/side-app.js */
+  sideAppInternals: any
+  /** @owner src/host/side-app.js */
+  sideAppOpensView: any
   /** @owner src/host/side.js */
   sideAsk: any
   /** @owner src/host/side.js */
@@ -1526,6 +1546,10 @@ export interface HostRuntime {
   spawnBotHandoffTask: any
   /** @owner src/host/bot-tasks.js */
   startTask: any
+  /** @owner src/host/resume.js */
+  startupDispatchHoldReason: any
+  /** @owner src/host/bot-tasks.js */
+  startupLegacyTaskWorkMatcher: any
   /** @owner src/host/store.js */
   state: any
   /** @owner index.js */
@@ -1756,10 +1780,18 @@ export interface HostRuntime {
   // Documented external / host / test injection seams
   /** @externalHook test timing override in capabilities.js */
   capabilityEnsureTimeoutMs?: any
+  /** @externalHook test/host fetch override in cloud-auth.js */
+  cloudAuthFetch?: any
   /** @externalHook desktop/test PDF converter hook in workspace-panel.js */
   convertOfficeToPdf?: any
   /** @externalHook test backoff override in dsh-adapter.js */
   coordinationTransientRetryBackoffMs?: any
+  /** @externalHook test timing override in dsh-adapter.js */
+  dispatchActivationCancelTimeoutMs?: any
+  /** @externalHook test timing override in dsh-adapter.js and resume.js */
+  dispatchActivationTimeoutMs?: any
+  /** @externalHook test timing override in dsh-adapter.js */
+  dispatchFlushTimeoutMs?: any
   /** @externalHook test spawn override in dsh-update.js */
   dshSpawn?: any
   /** @externalHook optional event-driven router hook in api/routes.js */

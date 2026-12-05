@@ -570,30 +570,48 @@ export function install(rt) {
   const capabilityStatusesView = () => {
     // The returned view is shared and cached; callers must not mutate it.
     // Store adoption and in-place attachment/pack edits need no separate notification.
-    const key = JSON.stringify(Object.values(state.bots).map(bot => [bot.id,
-      (bot.capabilities ?? []).map(name => {
-        const item = own(library(), name)
-        return [name, item?.kind, item?.kind === 'pack' ? item.items : undefined]
-      }),
-    ]))
+    const lib = library()
+    const bots = Object.values(state.bots)
+    let key = `${bots.length}`
+    for (let i = 0; i < bots.length; i += 1) {
+      const bot = bots[i]
+      const caps = bot.capabilities
+      key += `\0${bot.id}`
+      if (Array.isArray(caps) && caps.length > 0) {
+        key += `:${caps.length}`
+        for (let j = 0; j < caps.length; j += 1) {
+          const name = caps[j]
+          const item = own(lib, name)
+          key += `\x01${name}\x02${item?.kind ?? ''}`
+          if (item?.kind === 'pack' && Array.isArray(item.items)) {
+            key += `\x03${item.items.join(',')}`
+          }
+        }
+      }
+    }
     if (statusesCache && statusesKey === key) return statusesCache
     const result = {}
-    for (const bot of Object.values(state.bots)) {
+    for (let i = 0; i < bots.length; i += 1) {
+      const bot = bots[i]
       const statuses = {}
-      for (const name of bot.capabilities ?? []) {
-        const item = own(library(), name)
-        if (!item) continue
-        if (item.kind !== 'pack') {
-          const status = statusFor(bot.id, name)
+      const caps = bot.capabilities
+      if (Array.isArray(caps)) {
+        for (let j = 0; j < caps.length; j += 1) {
+          const name = caps[j]
+          const item = own(lib, name)
+          if (!item) continue
+          if (item.kind !== 'pack') {
+            const status = statusFor(bot.id, name)
+            if (status) statuses[name] = status
+            continue
+          }
+          const children = (item.items ?? []).map(child => statusFor(bot.id, child)).filter(Boolean)
+          const status = children.find(status => status.state === 'error')
+            ?? children.find(status => status.state === 'needs-approval')
+            ?? children.find(status => status.state === 'connecting')
+            ?? children[0]
           if (status) statuses[name] = status
-          continue
         }
-        const children = (item.items ?? []).map(child => statusFor(bot.id, child)).filter(Boolean)
-        const status = children.find(status => status.state === 'error')
-          ?? children.find(status => status.state === 'needs-approval')
-          ?? children.find(status => status.state === 'connecting')
-          ?? children[0]
-        if (status) statuses[name] = status
       }
       result[bot.id] = statuses
     }
@@ -846,15 +864,16 @@ export function install(rt) {
     void run.then(() => stalled.delete(agent))
     rt.warn('ds-bot: capability mount for %s did not finish within %dms; continuing', sessionId, timeoutMs)
   }
-  async function ensureCapabilities(sessionId) {
+  async function ensureCapabilities(sessionId, options = {}) {
     await rt.load()
     const bot = botOfSession(sessionId)
     if (!bot) return
     if ((bot.capabilities ?? []).length === 0 && !loaded.get(sessionId)?.size && !mounts.get(agents.get(sessionId)?.deref())?.size) return
     let agent
     try {
-      agent = await rt.resolveAgent(sessionId)
+      agent = await rt.resolveAgent(sessionId, options)
     } catch (error) {
+      if (error?.code === 'session/activation-timeout' || error?.code === 'coordination/dispatch-timeout') throw error
       rt.warn('ds-bot: capability Agent for %s could not be resolved: %s', sessionId, rt.redactSecrets(String(error)))
       return
     }
@@ -1086,10 +1105,12 @@ export function install(rt) {
   })
   // Creation waits for these listeners, so a new Agent's first request already has its
   // tools and skill catalog. agent/pre-step is too late: a step assembles its tools first.
-  ctx.on('agent/created', async function prepareCapabilities({ agent }) {
+  ctx.on('agent/created', async function prepareCapabilities({ agent, signal }) {
     trackAgent(agent)
     try {
+      signal?.throwIfAborted?.()
       await rt.load()
+      signal?.throwIfAborted?.()
       const bot = botOfSession(agent.session.id)
       const sessionId = agent.session.id
       if ((bot?.capabilities ?? []).length > 0 || (loaded.get(sessionId)?.size ?? 0) > 0) await prepare(agent, sessionId)

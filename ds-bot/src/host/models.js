@@ -389,6 +389,9 @@ export function install(rt) {
   const readOnly = () => rt.readOnly?.() !== undefined
   const storeLoaded = () => rt.hasLoaded === undefined || rt.hasLoaded() === true
   let catalogCache = { at: 0, value: [] }
+  let catalogPending
+  let previewPending
+  let catalogPreview
   let catalogReads = 0
   let keptRead = 0
   let droppedAt = 0
@@ -420,6 +423,9 @@ export function install(rt) {
   const dropCatalog = () => {
     droppedAt = ++catalogReads
     catalogCache = { at: 0, value: [] }
+    catalogPending = undefined
+    previewPending = undefined
+    catalogPreview = undefined
     reasoningCache.clear()
   }
   // A key set or a sign-in may be the user's fix for a Bot's failed turn (turns.js); a
@@ -503,11 +509,13 @@ export function install(rt) {
     const route = splitRef(ref)
     const service = llm()
     if (service === undefined) return undefined
+    const generation = droppedAt
     const info = route === undefined ? undefined : await service.resolveModelInfo?.(route.provider, route.model).catch(() => undefined)
     const value = info?.reasoning === undefined ? undefined : {
       efforts: (info.reasoning.efforts ?? []).map(effort => ({ id: effort.id, name: effort.name ?? effort.id, ...(effort.description ? { description: effort.description } : {}) })),
       ...(info.reasoning.defaultEffort === undefined ? {} : { defaultEffort: info.reasoning.defaultEffort }),
     }
+    if (generation !== droppedAt || llm() === undefined) return value
     const at = Date.now()
     for (const [key, entry] of reasoningCache) {
       if (at - entry.at >= CATALOG_TTL_MS) reasoningCache.delete(key)
@@ -520,15 +528,53 @@ export function install(rt) {
   // that is about to be used asks for a `fresh` one. Entries for models a Bot uses
   // also carry their `reasoning`, so the picker can offer thinking levels.
   const catalog = async options => (await listedCatalog(options)).entries
-  // The catalog with the providers whose models could not be listed by the read it
-  // came from: what those serve is unknown, which is not the same as serving nothing.
+  const catalogReady = () => Date.now() - catalogCache.at < CATALOG_TTL_MS
+    && (catalogCache.value.length > 0 || catalogCache.failed?.size > 0)
+  const keptCatalog = () => ({ entries: answerable(catalogCache.value), failed: catalogCache.failed ?? new Set() })
+
+  // Fresh picker reads keep their own listing. Normal reads, including startup
+  // model sync and the state warmup, can share one complete read.
   async function listedCatalog({ fresh = false, localReasoning = true } = {}) {
-    const kept = () => ({ entries: answerable(catalogCache.value), failed: catalogCache.failed ?? new Set() })
-    if (!fresh && localReasoning && Date.now() - catalogCache.at < CATALOG_TTL_MS
-      && (catalogCache.value.length > 0 || catalogCache.failed?.size > 0)) return kept()
+    if (fresh || !localReasoning) return readCatalog(localReasoning)
+    if (catalogReady()) return keptCatalog()
+    if (catalogPending === undefined) {
+      const pending = readCatalog(true).finally(() => {
+        if (catalogPending === pending) catalogPending = undefined
+      })
+      catalogPending = pending
+    }
+    return catalogPending
+  }
+
+  const visibleCatalog = () => catalogPreview ?? catalogCache.value
+  async function prepareStateCatalog() {
+    if (catalogReady()) return
+    // Only a cold state needs a preview. A complete catalog stays visible
+    // during refresh and the preview never counts as a full cache hit.
+    while (catalogCache.at === 0 && llm() !== undefined) {
+      const generation = droppedAt
+      if (previewPending === undefined) {
+        const pending = readCatalog(false).then(({ entries }) => {
+          if (generation === droppedAt && catalogCache.at === 0 && llm() !== undefined) catalogPreview = entries
+        }).catch(error => {
+          if (previewPending === pending) previewPending = undefined
+          throw error
+        })
+        previewPending = pending
+      }
+      await previewPending
+      if (generation === droppedAt) break
+    }
+    if (!catalogReady() && catalogPending === undefined && llm() !== undefined) {
+      void listedCatalog().catch(error => rt.warn?.('ds-bot: model catalog warmup failed: %s', error))
+    }
+  }
+
+  // A failed provider listing is unknown, which is different from serving no models.
+  async function readCatalog(localReasoning) {
     // The host is gone: the last answer stands, and no service is read again.
     const service = llm()
-    if (service === undefined) return kept()
+    if (service === undefined) return keptCatalog()
     const read = ++catalogReads
     const entries = []
     const failed = new Set()
@@ -570,7 +616,8 @@ export function install(rt) {
       const reasoning = await reasoningOf(entry.ref)
       if (reasoning !== undefined) entry.reasoning = reasoning
     }))
-    if (localReasoning && read < keptRead && keptRead > droppedAt) return kept()
+    if (llm() === undefined) return keptCatalog()
+    if (localReasoning && read < keptRead && keptRead > droppedAt) return keptCatalog()
     if (read < droppedAt) {
       const live = new Set(llm()?.listProviders().map(provider => provider.id))
       return {
@@ -581,6 +628,8 @@ export function install(rt) {
     if (localReasoning) {
       keptRead = read
       catalogCache = { at: Date.now(), value: entries, failed }
+      catalogPreview = undefined
+      previewPending = undefined
     }
     return { entries: answerable(entries), failed }
   }
@@ -620,7 +669,7 @@ export function install(rt) {
   // Nor is a Bot given a local agent unasked: what it runs on changes only in its settings.
   const usableOf = entries => keyed(entries).filter(entry => !isLocal(entry.ref))
   // By the catalog as last listed, without waiting for a fresh one.
-  const isUsable = ref => keyed(catalogCache.value).some(entry => entry.ref === ref)
+  const isUsable = ref => keyed(visibleCatalog()).some(entry => entry.ref === ref)
   // The profile default model of DSH, when it is served and usable; else the first
   // usable model; else none.
   function pickDefault(entries) {
@@ -1297,7 +1346,7 @@ export function install(rt) {
         for (const sessionId of ownChatSessions(bot)) ownerOf.set(sessionId, bot.id)
         for (const sessionId of rt.groupSessionsOf?.(bot.id) ?? []) ownerOf.set(sessionId, bot.id)
       }
-      for (const sessionId of [...goneParts]) {
+      for (const sessionId of goneParts) {
         const botId = ownerOf.get(sessionId)
         if (botId === undefined) {
           goneParts.delete(sessionId)
@@ -1311,7 +1360,7 @@ export function install(rt) {
       }
     }
     if (missingRoomSessions.size > 0 && records !== undefined) {
-      for (const sessionId of [...missingRoomSessions]) {
+      for (const sessionId of missingRoomSessions) {
         if (!records.has(sessionId)) continue
         missingRoomSessions.delete(sessionId)
         roomRetry.set(sessionId, true)
@@ -1479,7 +1528,7 @@ export function install(rt) {
   Object.assign(rt, {
     // Work that starts while the host runs can ask whether the host is still there.
     hostClosing: () => llm() === undefined,
-    catalog, cachedCatalog: () => answerable(catalogCache.value), cachedDefault: () => pickDefault(catalogCache.value),
+    catalog, prepareStateCatalog, cachedCatalog: () => answerable(visibleCatalog()), cachedDefault: () => pickDefault(visibleCatalog()),
     defaultRef, defaultModel, defaultBotModel, defaultEffort, isUsable, resolveModel, desiredModel, reasoningOf, resolveEffort, desiredEffort,
     sessionModelScope, withSessionModelScope, selectSessionModel, applyModel, selectRoomSession, syncRoomSessions, waitForModel, syncModels, retryModel, reapplyModel, routeRefused, dropCatalog, assembleLlm, forgetSessionModel, noteProviderStreamDispatch,
   })
