@@ -6705,3 +6705,250 @@ test('PR #3128 R17 P1-2: stop-room-work after EIO rollback while native owner ru
   assert.equal(allCopies(freshInputs, freshMarker), 1, 'fresh message after stop must deliver normally')
   assert.equal((await witness.postBot('group-search', { roomId: room.id, query: freshMarker })).body.value.results.length, 1)
 })
+
+test('PR #3128 R18 P1-1: cold restart after EIO rollback and native turn exit BEFORE reconstructed ledger commits still recovers member delivery and group-search', { timeout: 30000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const copiesOf = (text, needle) => String(text).split(needle).length - 1
+  const allCopies = (events, needle) => events.reduce((n, ev) => n + copiesOf(textOf(ev.data), needle), 0)
+
+  const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+  const book = `group-${room.id}`
+  const rid = randomUUID()
+  const marker = `r18coldreconstruct${randomUUID().replaceAll('-', '')}`
+  const text = `@${writer.name} ${marker}`
+
+  const realAppendFile = fsPromises.appendFile
+  const firstAppendEntered = Promise.withResolvers()
+  const releaseFirstAppend = Promise.withResolvers()
+  const reconstructAppendEntered = Promise.withResolvers()
+  const releaseReconstructAppend = Promise.withResolvers()
+  let pendingAppendCount = 0
+  fsPromises.appendFile = async function (path, data, ...rest) {
+    if (
+      typeof path === 'string'
+      && path.startsWith(host.baseDir + sep)
+      && typeof data === 'string'
+      && data.includes(rid)
+      && data.includes('"dispatch":"pending"')
+    ) {
+      pendingAppendCount += 1
+      if (pendingAppendCount === 1) {
+        firstAppendEntered.resolve()
+        await releaseFirstAppend.promise
+        throw Object.assign(new Error('R18 P1-1 original ledger appendFile EIO'), { code: 'EIO' })
+      }
+      if (pendingAppendCount === 2) {
+        reconstructAppendEntered.resolve()
+        await releaseReconstructAppend.promise
+      }
+    }
+    return realAppendFile.call(this, path, data, ...rest)
+  }
+  syncBuiltinESMExports()
+
+  const enteredMaint = Promise.withResolvers()
+  const releaseMaint = Promise.withResolvers()
+  const reachedA = Promise.withResolvers()
+  const failA = Promise.withResolvers()
+  let failedA = false
+  const offStream = host.root.on('llm/stream', (options, next) => {
+    if (options.sessionId !== sid) return next()
+    const lastUser = (options.messages ?? []).findLast(m => m.role === 'user' && m.source?.kind === 'user')
+    if (lastUser?.source?.rpcId === rid && !failedA) {
+      return (async function* () {
+        reachedA.resolve()
+        await failA.promise
+        failedA = true
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MALFORMED_RESPONSE', message: 'R18 P1-1 pre-relay error' } } }
+      })()
+    }
+    return next()
+  }, { prepend: true })
+  const maint = agent.runMaintenance(() => {
+    enteredMaint.resolve()
+    return releaseMaint.promise
+  })
+  t.after(() => {
+    releaseFirstAppend.resolve()
+    releaseReconstructAppend.resolve()
+    fsPromises.appendFile = realAppendFile
+    syncBuiltinESMExports()
+    offStream()
+    releaseMaint.resolve()
+    failA.resolve()
+    host.holdGate.resolve()
+  })
+
+  await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  round.nudge()
+  await Promise.race([firstAppendEntered.promise, delay(5000).then(() => assert.fail('first appendFile not reached'))])
+  releaseMaint.resolve()
+  await maint
+  await Promise.race([reachedA.promise, delay(5000).then(() => assert.fail('turn A not reached'))])
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+
+  // Roll back the original ledger row while native turn is still active, then end opener round.
+  releaseFirstAppend.resolve()
+  host.holdGate.resolve()
+  await settle(() => pendingAppendCount === 1 && !host.rt.ledger.records(book).some(r => r.dispatch === 'pending' && r.rpcId === rid) && !host.rt.roomActive(room.id), 6000)
+
+  // Fail native turn and pause reconstructed ledger appendFile BEFORE it commits to disk.
+  failA.resolve()
+  await Promise.race([reconstructAppendEntered.promise, delay(5000).then(() => assert.fail('reconstruct appendFile not entered'))])
+  await agent.whenIdle()
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+  await host.rt.save()
+
+  // Deliberately snapshot crash disk WITHOUT flushing the paused reconstructed ledger append!
+  const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  assert.equal(cold.rt.ledger.records(book).filter(r => r.rpcId === rid && r.dispatch === 'pending').length, 0)
+  assert.equal((await cold.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === rid).length, 1)
+
+  await cold.root.sessionController.resolveAgent(sid)
+  assert.deepEqual((await cold.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  assert.deepEqual((await cold.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  await settle(() => !cold.rt.roomActive(room.id) && cold.rt.roomOf(room.id).sessions[writer.id] !== undefined, 6000)
+  const coldWriterSid = cold.rt.roomOf(room.id).sessions[writer.id]
+  const coldWriter = cold.root.get('agents')?.get(coldWriterSid)
+  if (coldWriter) { await coldWriter.whenIdle(); assert.equal(await cold.root.sessions.flush(coldWriter.session), true) }
+  await cold.rt.ledger.flush()
+
+  const coldWitness = await createRealDshWebHost(t, { baseDir: cold.snapshotCrashDisk() })
+  const coldDisk = await coldWitness.rt.readSessionEvidence(coldWriterSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  const coldInputs = coldDisk.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+  assert.equal(allCopies(coldInputs, marker), 1, 'cold crash before reconstructed append commits must still recover strictly 1 member input')
+  assert.equal((await coldWitness.postBot('group-search', { roomId: room.id, query: marker })).body.value.results.length, 1, 'cold recovered message must be searchable')
+  assert.equal((await coldWitness.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === rid).length, 1)
+
+  // Release original host's paused reconstruction as control -> must also recover strictly once.
+  releaseReconstructAppend.resolve()
+  await settle(() => {
+    const rec = host.rt.ledger.records(book).find(r => r.rpcId === rid && r.dispatch === 'pending')
+    return rec !== undefined
+      && host.rt.ledger.records(book).some(e => e.event === 'dispatched' && e.targetSeq === rec.seq && e.botId === writer.id && e.proof === 'native' && host.rt.ledger.isPersisted(book, e))
+      && !host.rt.roomActive(room.id)
+  }, 6000)
+})
+
+test('PR #3128 R18 P1-2: stop-room-work while native claim is paused carries self-contained identity cancellation even if original append rolls back', { timeout: 35000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const copiesOf = (text, needle) => String(text).split(needle).length - 1
+  const allCopies = (events, needle) => events.reduce((n, ev) => n + copiesOf(textOf(ev.data), needle), 0)
+
+  for (const rollBack of [false, true]) {
+    const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+    const book = `group-${room.id}`
+    const rid = randomUUID()
+    const marker = `r18stopclaim${randomUUID().replaceAll('-', '')}`
+    const text = `@${writer.name} ${marker}`
+
+    const realAppendFile = fsPromises.appendFile
+    const appendEntered = Promise.withResolvers()
+    const releaseAppend = Promise.withResolvers()
+    let eioCount = 0
+    fsPromises.appendFile = async function (path, data, ...rest) {
+      if (
+        typeof path === 'string'
+        && path.startsWith(host.baseDir + sep)
+        && typeof data === 'string'
+        && data.includes(rid)
+        && data.includes('"dispatch":"pending"')
+        && eioCount === 0
+      ) {
+        appendEntered.resolve()
+        await releaseAppend.promise
+        if (rollBack) {
+          eioCount += 1
+          throw Object.assign(new Error('R18 P1-2 one-shot source ledger EIO'), { code: 'EIO' })
+        }
+      }
+      return realAppendFile.call(this, path, data, ...rest)
+    }
+    syncBuiltinESMExports()
+
+    const enteredMaint = Promise.withResolvers()
+    const releaseMaint = Promise.withResolvers()
+    const atRequest = Promise.withResolvers()
+    const releaseNative = Promise.withResolvers()
+    const offReq = host.root.on('agent/request', async (payload, next) => {
+      if (payload?.agent?.id === sid) {
+        atRequest.resolve()
+        await releaseNative.promise
+      }
+      return next()
+    })
+    const maint = agent.runMaintenance(() => {
+      enteredMaint.resolve()
+      return releaseMaint.promise
+    })
+    t.after(() => {
+      releaseAppend.resolve()
+      releaseNative.resolve()
+      releaseMaint.resolve()
+      host.holdGate.resolve()
+      offReq()
+      fsPromises.appendFile = realAppendFile
+      syncBuiltinESMExports()
+    })
+
+    await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    round.nudge()
+    await Promise.race([appendEntered.promise, delay(5000).then(() => assert.fail('first appendFile not reached'))])
+    const original = host.rt.ledger.records(book).find(r => r.rpcId === rid && r.dispatch === 'pending')
+    assert.ok(original)
+    releaseMaint.resolve()
+    await maint
+    await Promise.race([atRequest.promise, delay(5000).then(() => assert.fail('native agent/request not reached'))])
+    assert.equal(host.rt.roomInbox.get(room.id)?.filter(p => p.rpcId === rid).length ?? 0, 0)
+
+    const stopPromise = host.postBot('stop-room-work', { roomId: room.id })
+    await settle(() => host.rt.ledger.records(book).some(r => r.event === 'dispatched' && r.targetSeq === original.seq && r.cancelled === true), 5000)
+    host.holdGate.resolve()
+    releaseAppend.resolve()
+    assert.deepEqual((await stopPromise).body, { ok: true, value: true })
+
+    // Persisted cancellation mark must carry self-contained rpcId even if original row rolled back.
+    const cancelById = host.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === rid && host.rt.ledger.isPersisted(book, r))
+    assert.equal(cancelById.length, 1, `rollBack=${rollBack}: cancellation mark must persist self-contained rpcId`)
+
+    // Release the already-claimed native turn without any retry -> member must receive 0 copies.
+    releaseNative.resolve()
+    await agent.whenIdle()
+    await settle(() => !host.rt.roomActive(room.id), 5000)
+    await host.root.sessions.flush(agent.session)
+    await host.rt.ledger.flush()
+
+    const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+    const writerSid = witness.rt.roomOf(room.id).sessions[writer.id]
+    if (writerSid) {
+      const disk = await witness.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+      assert.equal(allCopies(disk.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room'), marker), 0, `rollBack=${rollBack}: member must not receive cancelled message`)
+    }
+    assert.equal((await witness.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === rid).length, 1)
+
+    // Cold same-ID retry must also stay 0, while a brand-new message works normally.
+    await witness.root.sessionController.resolveAgent(sid)
+    assert.deepEqual((await witness.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    await delay(400)
+    const freshRid = randomUUID()
+    const freshMarker = `r18fresh${randomUUID().replaceAll('-', '')}`
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: freshRid, text: `@${writer.name} ${freshMarker}` })).body, { ok: true, value: true })
+    await agent.whenIdle()
+    await settle(() => !host.rt.roomActive(room.id) && host.rt.roomOf(room.id).sessions[writer.id] !== undefined, 6000)
+    const liveWriterSid = host.rt.roomOf(room.id).sessions[writer.id]
+    const liveWriter = host.root.get('agents')?.get(liveWriterSid)
+    if (liveWriter) { await liveWriter.whenIdle(); assert.equal(await host.root.sessions.flush(liveWriter.session), true) }
+    await host.rt.ledger.flush()
+    const freshWitness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+    const freshEv = await freshWitness.rt.readSessionEvidence(liveWriterSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    const freshInputs = freshEv.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+    assert.equal(allCopies(freshInputs, marker), 0)
+    assert.equal(allCopies(freshInputs, freshMarker), 1, `rollBack=${rollBack}: fresh message after stop must deliver once`)
+  }
+})

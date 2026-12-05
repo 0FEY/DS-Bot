@@ -1310,6 +1310,10 @@ export function install(rt) {
       return true
     }
     const nativePersisted = await confirmRoomNativeUserMessagePersisted(room, record, options)
+    if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) {
+      clearUnpersistedRoomSupersede(room.id, record.seq)
+      return false
+    }
     if (!nativePersisted) {
       noteUnpersistedRoomSupersede(room.id, record.seq)
       schedulePendingRoomLedgerRetry(room.id)
@@ -1348,7 +1352,7 @@ export function install(rt) {
       return false
     }
   }
-  const markRoomLedgerDispatched = (room, seq, { botId, all = false, skipped, cancelled = false } = {}) => {
+  const markRoomLedgerDispatched = (room, seq, { botId, all = false, skipped, cancelled = false, rpcId, messageId } = {}) => {
     if (room === undefined || !Number.isInteger(seq)) return
     const book = bookOf(room.id)
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return
@@ -1356,6 +1360,17 @@ export function install(rt) {
     if (dispatchedAll?.has(seq) === true) return
     if (!all && typeof botId === 'string' && botId !== '' && dispatchedBots?.get(seq)?.has(botId) === true) return
     const isNativeProof = typeof botId === 'string' && botId !== '' && !cancelled && !(typeof skipped === 'string' && skipped !== '')
+    let cancelRpcId
+    let cancelMessageId
+    if (cancelled) {
+      const target = rt.ledger?.record?.(book, seq)
+      const rawRpc = typeof rpcId === 'string' && rpcId.trim() !== '' ? rpcId.trim()
+        : (typeof target?.rpcId === 'string' && target.rpcId.trim() !== '' ? target.rpcId.trim() : undefined)
+      const rawMsg = typeof messageId === 'string' && messageId.trim() !== '' ? messageId.trim()
+        : (typeof target?.messageId === 'string' && target.messageId.trim() !== '' ? target.messageId.trim() : undefined)
+      cancelRpcId = rawRpc
+      cancelMessageId = rawMsg
+    }
     rt.ledger.append(book, {
       event: 'dispatched',
       targetSeq: seq,
@@ -1364,6 +1379,8 @@ export function install(rt) {
       ...(all ? { all: true } : {}),
       ...(typeof skipped === 'string' && skipped !== '' ? { skipped } : {}),
       ...(cancelled ? { cancelled: true } : {}),
+      ...(cancelRpcId !== undefined ? { rpcId: cancelRpcId } : {}),
+      ...(cancelMessageId !== undefined ? { messageId: cancelMessageId } : {}),
       time: Date.now(),
     })
   }
@@ -2024,6 +2041,135 @@ export function install(rt) {
       }
     }
     return fixed
+  }
+  // Reconstructs durable `dispatch: 'pending'` ledger handovers from persisted room session
+  // events when a native room turn ended (`turn/end`) with zero `group_relay`/`assistant/message`
+  // AND no ledger record exists on disk (e.g. crash after original append EIO rolled back before
+  // live reconstruction committed). Never touches active turns, `api:` runs, cancelled identities,
+  // or messages that already have any ledger row.
+  const reconstructOrphanedNativeRoomTurnsFromEvents = async (roomOrId, events, options = {}) => {
+    const room = typeof roomOrId === 'string' ? rt.roomOf(roomOrId) : roomOrId
+    if (
+      room === undefined
+      || disposed
+      || rt.deletingRooms?.has(room.id)
+      || rt.readOnly?.() !== undefined
+      || !Array.isArray(events)
+      || events.length === 0
+    ) return 0
+    const orphaned = []
+    let turnUsers = []
+    let turnHandled = false
+    for (const ev of events) {
+      if (ev === null || typeof ev !== 'object') continue
+      if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') {
+        const rpcId = typeof ev.data?.source?.rpcId === 'string' ? ev.data.source.rpcId.trim() : ''
+        const inboxId = typeof ev.data?.id === 'string' ? ev.data.id.trim() : ''
+        if (rpcId !== '' && !rpcId.startsWith('api:')) {
+          turnUsers.push({ ev, rpcId, inboxId })
+        }
+        continue
+      }
+      if (ev.type === 'tool/call' || ev.type === 'assistant/message') {
+        turnHandled = true
+        continue
+      }
+      if (ev.type === 'turn/end') {
+        if (!turnHandled && turnUsers.length > 0) orphaned.push(...turnUsers)
+        turnUsers = []
+        turnHandled = false
+      }
+    }
+    if (orphaned.length === 0) return 0
+    const book = bookOf(room.id)
+    const hasExistingLedgerIdentity = (rpcId, inboxId) => {
+      if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return false
+      const records = rt.ledger?.records?.(book) ?? []
+      return records.some(rec => (
+        rec !== null
+        && typeof rec === 'object'
+        && rec.event === undefined
+        && ((rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === rpcId)
+          || (inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === inboxId))
+      ))
+    }
+    const roomSid = rt.sessionOfRoom(room)
+    const liveRoomAgent = ctx.get?.('agents')?.get?.(roomSid)
+    let created = 0
+    for (const { ev, rpcId, inboxId } of orphaned) {
+      const identity = { inboxId: inboxId || undefined, rpcId }
+      if (hasExistingLedgerIdentity(rpcId, inboxId)) continue
+      if (isRoomIdentityCancelled(room, identity)) continue
+      if (findInFlightRoomDrain(room.id, identity) !== undefined) continue
+      const keys = roomIdentityKeysOf(identity)
+      if (reconstructingRoomLedger.get(room.id) !== undefined && keys.some(k => reconstructingRoomLedger.get(room.id).has(k))) continue
+      if (
+        liveRoomAgent?.status === 'running'
+        && (rt.roomInbox.get(room.id) ?? []).some(p => p?.botId === undefined && (p.rpcId === rpcId || (inboxId !== '' && p.messageId === inboxId)))
+      ) continue
+      const confirmed = Array.isArray(options.persistedEvents)
+        ? eventsHaveRoomNativeUserMessage(options.persistedEvents, identity)
+        : await confirmRoomNativeUserMessagePersisted(room, { rpcId, ...(inboxId !== '' ? { messageId: inboxId } : {}) }, options)
+      if (!confirmed) continue
+      if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) break
+      if (hasExistingLedgerIdentity(rpcId, inboxId) || isRoomIdentityCancelled(room, identity) || findInFlightRoomDrain(room.id, identity) !== undefined) continue
+      let inFlight = reconstructingRoomLedger.get(room.id)
+      if (inFlight !== undefined && keys.some(k => inFlight.has(k))) continue
+      if (inFlight === undefined) {
+        inFlight = new Set()
+        reconstructingRoomLedger.set(room.id, inFlight)
+      }
+      for (const k of keys) inFlight.add(k)
+      try {
+        const text = textOf(ev.data?.content)
+        const via = viaOf(ev.data?.source)
+        const rec = appendLine(room, {
+          who: 'User',
+          text,
+          ...(via ? { via } : {}),
+          rpcId,
+          ...(inboxId !== '' ? { messageId: inboxId } : {}),
+          ...(Number.isInteger(ev.seq) ? { eventSeq: ev.seq, eventSession: roomSid } : {}),
+          dispatch: 'pending',
+        })
+        noteSessionClaimedSeq(room.id, rec.seq)
+        const write = lineWrites.get(lineWriteKey(room, rec.seq)) ?? rt.ledger.written?.(book)
+        try {
+          if (write !== undefined) await write
+        } catch (error) {
+          clearSessionClaimedSeq(room.id, rec.seq)
+          rt.warn?.('ds-bot: cold reconstruction of orphaned native turn for %s failed: %s', room.id, error?.message ?? error)
+          continue
+        }
+        if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, rec) !== true) {
+          clearSessionClaimedSeq(room.id, rec.seq)
+          continue
+        }
+        const currentInbox = rt.roomInbox.get(room.id)
+        if (Array.isArray(currentInbox) && currentInbox.length > 0) {
+          const kept = currentInbox.filter(p => !(p?.botId === undefined && (p.rpcId === rpcId || (inboxId !== '' && p.messageId === inboxId))))
+          if (kept.length !== currentInbox.length) {
+            if (kept.length > 0) rt.roomInbox.set(room.id, kept)
+            else rt.roomInbox.delete(room.id)
+          }
+        }
+        clearFailedRoomLedgerHandover(room.id, identity)
+        if (isRoomIdentityCancelled(room, identity)) {
+          markRoomLedgerDispatched(room, rec.seq, { all: true, cancelled: true, rpcId, ...(inboxId !== '' ? { messageId: inboxId } : {}) })
+          try { await rt.ledger.written?.(book) } catch {}
+          continue
+        }
+        await supersedeRoomLedgerLine(room, rec, 'session-claimed', options)
+        created += 1
+      } finally {
+        const set = reconstructingRoomLedger.get(room.id)
+        if (set !== undefined) {
+          for (const k of keys) set.delete(k)
+          if (set.size === 0) reconstructingRoomLedger.delete(room.id)
+        }
+      }
+    }
+    return created
   }
   const findRoomLedgerRpc = (roomId, rpcId) => findRoomLedgerHandover(roomId, { rpcId })
   const roomLedgerGen = roomId => (
@@ -8074,8 +8220,17 @@ export function install(rt) {
     const records = hasBook ? (rt.ledger?.records?.(book) ?? []) : []
     const { dispatchedAll } = dispatchedStateOf(records)
     const toCancel = new Set()
-    const collectSeq = (seq) => {
+    const seqMeta = new Map()
+    const noteSeqMeta = (seq, { inboxId, rpcId } = {}) => {
       if (!Number.isInteger(seq)) return
+      const existing = seqMeta.get(seq) ?? {}
+      const nextRpc = existing.rpcId ?? (typeof rpcId === 'string' && rpcId.trim() !== '' ? rpcId.trim() : undefined)
+      const nextMsg = existing.messageId ?? (typeof inboxId === 'string' && inboxId.trim() !== '' ? inboxId.trim() : undefined)
+      if (nextRpc !== undefined || nextMsg !== undefined) seqMeta.set(seq, { rpcId: nextRpc, messageId: nextMsg })
+    }
+    const collectSeq = (seq, meta) => {
+      if (!Number.isInteger(seq)) return
+      if (meta !== undefined) noteSeqMeta(seq, meta)
       if (dispatchedAll?.has(seq) === true) return
       toCancel.add(seq)
     }
@@ -8095,7 +8250,7 @@ export function install(rt) {
         || record.dispatch !== 'pending'
         || !Number.isInteger(record.seq)
       ) continue
-      collectSeq(record.seq)
+      collectSeq(record.seq, { inboxId: record.messageId, rpcId: record.rpcId })
     }
     const activeRound = runningRound(room.id)
     if (activeRound !== undefined && Array.isArray(activeRound.slots)) {
@@ -8106,30 +8261,36 @@ export function install(rt) {
         }
       }
     }
+    const toCancelIdentities = new Map()
+    const collectIdentityCancel = ({ inboxId, rpcId } = {}) => {
+      const trimmedRpc = typeof rpcId === 'string' && rpcId.trim() !== '' ? rpcId.trim() : undefined
+      const trimmedMsg = typeof inboxId === 'string' && inboxId.trim() !== '' ? inboxId.trim() : undefined
+      if (trimmedRpc === undefined && trimmedMsg === undefined) return
+      clearFailedRoomLedgerHandover(room.id, { inboxId: trimmedMsg, rpcId: trimmedRpc })
+      if (isRoomIdentityCancelled(room, { inboxId: trimmedMsg, rpcId: trimmedRpc })) return
+      const key = trimmedRpc !== undefined ? `rpc:${trimmedRpc}` : `msg:${trimmedMsg}`
+      if (!toCancelIdentities.has(key)) toCancelIdentities.set(key, { inboxId: trimmedMsg, rpcId: trimmedRpc })
+    }
     const drains = inFlightRoomDrains.get(room.id)
     if (drains !== undefined) {
-      for (const entry of drains) collectSeq(entry.seq)
+      for (const entry of drains) {
+        if (Number.isInteger(entry.seq)) collectSeq(entry.seq, { inboxId: entry.inboxId, rpcId: entry.rpcId })
+        else collectIdentityCancel({ inboxId: entry.inboxId, rpcId: entry.rpcId })
+      }
     }
     const recovering = inFlightRecoveredDispatches.get(room.id)
     if (recovering !== undefined) {
       for (const seq of recovering) collectSeq(seq)
     }
-    const toCancelIdentities = new Map()
     const collectUserPostCancel = (post) => {
       if (post === null || typeof post !== 'object') return
       const seq = postLedgerSeqOf(post)
       if (Number.isInteger(seq)) {
-        collectSeq(seq)
+        collectSeq(seq, { inboxId: post.messageId, rpcId: post.rpcId })
         return
       }
       if (post.botId !== undefined) return
-      const rpcId = typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
-      const inboxId = typeof post.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
-      if (rpcId === undefined && inboxId === undefined) return
-      clearFailedRoomLedgerHandover(room.id, { inboxId, rpcId })
-      if (isRoomIdentityCancelled(room, { inboxId, rpcId })) return
-      const key = rpcId !== undefined ? `rpc:${rpcId}` : `msg:${inboxId}`
-      if (!toCancelIdentities.has(key)) toCancelIdentities.set(key, { inboxId, rpcId })
+      collectIdentityCancel({ inboxId: post.messageId, rpcId: post.rpcId })
     }
     for (const list of [laterPosts.get(room.id), rt.roomInbox.get(room.id)]) {
       for (const post of list ?? []) collectUserPostCancel(post)
@@ -8137,9 +8298,49 @@ export function install(rt) {
     for (const byRoom of inflightDequeuedPosts.values()) {
       for (const post of byRoom.get(room.id) ?? []) collectUserPostCancel(post)
     }
+    // Also cancel any live room-session user turn whose original ledger append rolled back
+    // (no ledger row in `records` and no `tool/call` / `assistant/message` yet), so `stop-room-work`
+    // before live or cold reconstruction commits cannot be undone on subsequent recovery.
+    const liveRoomSession = liveSessionOf(rt.sessionOfRoom(room))
+    const liveEvents = typeof liveRoomSession?.snapshotEvents === 'function' ? liveRoomSession.snapshotEvents() : undefined
+    if (Array.isArray(liveEvents) && liveEvents.length > 0) {
+      let turnUsers = []
+      let turnHandled = false
+      const unhandled = []
+      for (const ev of liveEvents) {
+        if (ev === null || typeof ev !== 'object') continue
+        if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') {
+          const rpcId = typeof ev.data?.source?.rpcId === 'string' ? ev.data.source.rpcId.trim() : ''
+          const inboxId = typeof ev.data?.id === 'string' ? ev.data.id.trim() : ''
+          if (rpcId !== '' && !rpcId.startsWith('api:')) turnUsers.push({ rpcId, inboxId })
+          continue
+        }
+        if (ev.type === 'tool/call' || ev.type === 'assistant/message') {
+          turnHandled = true
+          continue
+        }
+        if (ev.type === 'turn/end') {
+          if (!turnHandled && turnUsers.length > 0) unhandled.push(...turnUsers)
+          turnUsers = []
+          turnHandled = false
+        }
+      }
+      if (!turnHandled && turnUsers.length > 0) unhandled.push(...turnUsers)
+      for (const { rpcId, inboxId } of unhandled) {
+        const hasRow = records.some(rec => (
+          rec !== null
+          && typeof rec === 'object'
+          && rec.event === undefined
+          && ((rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === rpcId)
+            || (inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === inboxId))
+        ))
+        if (!hasRow) collectIdentityCancel({ inboxId, rpcId })
+      }
+    }
     let cancelled = 0
     for (const seq of toCancel) {
-      markRoomLedgerDispatched(room, seq, { all: true, cancelled: true })
+      const meta = seqMeta.get(seq)
+      markRoomLedgerDispatched(room, seq, { all: true, cancelled: true, ...meta })
       cancelled += 1
     }
     if (toCancelIdentities.size > 0 && hasBook) {
@@ -8403,11 +8604,11 @@ export function install(rt) {
       clearPendingRoomLedgerRetry(roomId)
       return 0
     }
-    const initial = pendingRoomLedgerDispatches(room)
+    let initial = pendingRoomLedgerDispatches(room)
     const hadUnpersistedSupersedes = hasUnpersistedRoomSupersedes(room.id)
     if (initial.length === 0 && !hadUnpersistedSupersedes) {
+      const idleAgent = agent ?? ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
       if (failedRoomLedgerHandovers.has(room.id)) {
-        const idleAgent = agent ?? ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
         if (idleAgent?.status !== 'running') {
           const handoff = handoffOrphanedRoomInboxLedgerPosts(room, { ownerSessionId: idleAgent?.id, agent: idleAgent, returnPromises: true })
           if (Array.isArray(handoff?.promises) && handoff.promises.length > 0) {
@@ -8416,8 +8617,27 @@ export function install(rt) {
         }
         if (failedRoomLedgerHandovers.has(room.id)) schedulePendingRoomLedgerRetry(room.id)
       }
-      if (!inFlightRecoveredDispatches.has(room.id) && !hasPendingRoomLedgerWork(room)) clearPendingRoomLedgerRetry(room.id)
-      return 0
+      if (idleAgent?.status !== 'running') {
+        const idleRoomSession = idleAgent?.session ?? liveSessionOf(rt.sessionOfRoom(room))
+        if (typeof idleRoomSession?.snapshotEvents === 'function') {
+          await reconstructOrphanedNativeRoomTurnsFromEvents(room, idleRoomSession.snapshotEvents(), { session: idleRoomSession })
+        } else if (typeof rt.readSessionEvidence === 'function') {
+          const roomSid = rt.sessionOfRoom(room)
+          if (typeof roomSid === 'string' && roomSid !== '') {
+            try {
+              const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+              if (evidence?.status === 'ok' && Array.isArray(evidence.events) && evidence.persisted === true) {
+                await reconstructOrphanedNativeRoomTurnsFromEvents(room, evidence.events, { persistedEvents: evidence.events })
+              }
+            } catch {}
+          }
+        }
+      }
+      initial = pendingRoomLedgerDispatches(room)
+      if (initial.length === 0) {
+        if (!inFlightRecoveredDispatches.has(room.id) && !hasPendingRoomLedgerWork(room)) clearPendingRoomLedgerRetry(room.id)
+        return 0
+      }
     }
     // Reconcile against native session events before re-dispatching so a crash between
     // native `user/message` flush and ledger `supersede` flush never double-dispatches.
@@ -8801,7 +9021,10 @@ export function install(rt) {
       return
     }
     const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
-    if (Array.isArray(events)) await reconcileRoomLedgerWithSessionEvents(roomId, events, { session: agent.session })
+    if (Array.isArray(events)) {
+      await reconcileRoomLedgerWithSessionEvents(roomId, events, { session: agent.session })
+      await reconstructOrphanedNativeRoomTurnsFromEvents(roomId, events, { session: agent.session })
+    }
     pruneCommittedRoomInbox(roomId, agent)
     await recoverPendingRoomLedgerDispatches(roomId, agent)
   })
