@@ -8,6 +8,30 @@ import { serviceOf } from './services.js'
 const SESSION_ID = /^[\w-]{1,128}$/
 const MAX_JOB_ID = 256
 const FEED_COALESCE_MS = 200
+const TERMINAL_STATUSES = new Set(['completed', 'killed', 'failed'])
+const NO_CHANNEL = Symbol('no-channel')
+
+function consumeSegments(segs, byteCount) {
+  const startAt = segs[0]?.at ?? 0
+  let endAt = startAt
+  let remaining = byteCount
+  while (remaining > 0 && segs.length > 0) {
+    const head = segs[0]
+    if (head.bytes <= remaining) {
+      endAt = head.at + head.bytes
+      remaining -= head.bytes
+      segs.shift()
+    } else {
+      endAt = head.at + remaining
+      head.at += remaining
+      head.bytes -= remaining
+      remaining = 0
+    }
+  }
+  return { startAt, endAt }
+}
+
+const stripEnd = ({ end: _end, ...chunk }) => chunk
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const notFound = message => Object.assign(new Error(message), { code: 'bot/not-found' })
@@ -165,20 +189,21 @@ export function install(rt) {
       const refreshed = (() => {
         try { return jobs.get(jobId, sessionId) } catch { return current }
       })()
-      const live = status => status === 'running' || status === 'stopping'
-      const settled = !live(refreshed?.status)
+      const isTerminal = status => TERMINAL_STATUSES.has(status)
+      const settled = isTerminal(refreshed?.status)
       let flushable = true
-      if (mask !== undefined && live(current?.status) && settled) {
+      if (mask !== undefined && !isTerminal(current?.status) && settled) {
         // The read snapshot predates settlement: bytes appended with the final chunk
         // are missing from it, so flushing the held-back suffix now could unmask half
         // a secret. Re-read once against the post-settlement ring, which never moves
         // again. When the re-read is unavailable, keep the stale snapshot but treat
         // the job as not flushable — withholding one extra poll beats a partial leak.
+        const refreshedEarliest = Number.isFinite(refreshed?.output?.earliest) ? refreshed.output.earliest : earliest
         let again
-        try { again = jobs.readAt(jobId, earliest, sessionId) } catch { again = undefined }
+        try { again = jobs.readAt(jobId, refreshedEarliest, sessionId) } catch { again = undefined }
         if (again) {
           read = again
-          earliest = Number.isFinite(refreshed?.output?.earliest) ? refreshed.output.earliest : earliest
+          earliest = refreshedEarliest
         } else {
           flushable = false
         }
@@ -192,77 +217,105 @@ export function install(rt) {
       let chunks
       let next
       if (mask === undefined) {
-        chunks = (Array.isArray(read?.chunks) ? read.chunks : [])
-          .filter(chunk => (Number.isFinite(chunk?.at) ? chunk.at : 0) + Buffer.byteLength(chunk?.text ?? '', 'utf8') > cursor)
-          .map(projectChunk)
+        chunks = (Array.isArray(read?.chunks) ? read.chunks : []).map(projectChunk)
         next = Number.isFinite(read?.next) ? read.next : cursor
       } else {
         // Vault-masked reads replay the whole retained stream (readAt from `earliest`)
-        // because a secret can span chunk boundaries, then keep only the slices whose
-        // source bytes end past `cursor`. Bytes still eligible to complete a secret
-        // stay in `pending`: they are emitted once later text disambiguates them, and
-        // `next` stops at `emittedEnd` so a follow-up read from the returned cursor
-        // neither duplicates emitted text nor loses the held-back bytes.
+        // because a secret can span chunk boundaries. Pending suffixes are tracked per
+        // channel so interleaved stderr/log chunks cannot break a split stdout secret
+        // or mislabel another stream's bytes. Because the wire cursor is a single byte
+        // offset, live reads hold back any slice ending past the earliest active pending
+        // start (`holdCursor`), guaranteeing incremental `from = prev.next` polls neither
+        // duplicate emitted text nor drop held-back bytes.
         const terminal = settled && flushable
         let missing = earliest > 0 || read.lossy === true
-        let pending = ''
-        let pendingChannel
-        let emittedEnd = earliest
+        const pendingByChannel = new Map()
+        const entries = []
         let lastEnd = earliest
-        chunks = []
         for (const chunk of Array.isArray(read?.chunks) ? read.chunks : []) {
           const rawText = typeof chunk?.text === 'string' ? chunk.text : ''
+          const rawBytes = Buffer.byteLength(rawText, 'utf8')
           const at = Number.isFinite(chunk?.at) ? chunk.at : lastEnd
-          const chunkEnd = at + Buffer.byteLength(rawText, 'utf8')
+          const chunkEnd = at + rawBytes
+          const channel = typeof chunk?.channel === 'string' ? chunk.channel : undefined
           if (chunk?.gapBefore === true) missing = true
           if (missing) {
             // Withheld bytes never cross a gap: prior pending text can no longer be
             // verified against bytes that are gone, so it must not leak out later.
-            pending = ''
-            pendingChannel = undefined
+            pendingByChannel.clear()
             if (chunkEnd > cursor) {
-              chunks.push({
+              entries.push({
                 at,
+                end: chunkEnd,
                 text: '[output withheld: earlier text unavailable]',
-                ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
+                ...(channel !== undefined ? { channel } : {}),
                 ...(chunk?.gapBefore === true ? { gapBefore: true } : {}),
               })
             }
           } else {
-            const combined = pending + rawText
-            const cut = mask.pendingAt?.(combined) ?? combined.length
-            const emit = combined.slice(0, cut)
-            pending = combined.slice(cut)
-            if (pending !== '') pendingChannel = typeof chunk?.channel === 'string' ? chunk.channel : pendingChannel
-            emittedEnd = chunkEnd - Buffer.byteLength(pending, 'utf8')
-            if (emittedEnd > cursor) {
-              chunks.push({
-                at,
+            const key = channel ?? NO_CHANNEL
+            let state = pendingByChannel.get(key)
+            if (state === undefined) {
+              state = { text: '', segs: [], channel }
+              pendingByChannel.set(key, state)
+            }
+            if (rawBytes > 0) {
+              state.text += rawText
+              state.segs.push({ at, bytes: rawBytes })
+            }
+            const cut = mask.pendingAt?.(state.text) ?? state.text.length
+            if (cut > 0) {
+              const emit = state.text.slice(0, cut)
+              state.text = state.text.slice(cut)
+              const { startAt, endAt } = consumeSegments(state.segs, Buffer.byteLength(emit, 'utf8'))
+              entries.push({
+                at: startAt,
+                end: endAt,
                 text: mask(emit),
-                ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
+                ...(channel !== undefined ? { channel } : {}),
               })
             }
+            if (state.text === '') pendingByChannel.delete(key)
           }
           lastEnd = chunkEnd
         }
         const streamEnd = Number.isFinite(read?.next) ? read.next : lastEnd
+        const maxEnd = Math.max(streamEnd, lastEnd)
         if (missing) {
+          chunks = entries.filter(entry => entry.end > cursor).sort((a, b) => a.at - b.at).map(stripEnd)
           next = Number.isFinite(read?.next) ? read.next : cursor
         } else if (terminal) {
-          // Terminal jobs never produce again: flush the held-back suffix through the
-          // mask so output ending on a secret (or a benign prefix of one, with no
-          // trailing newline) is completed rather than silently truncated.
-          if (pending !== '' && streamEnd > cursor) {
-            chunks.push({
-              at: emittedEnd,
-              text: mask(pending),
-              ...(pendingChannel !== undefined ? { channel: pendingChannel } : {}),
+          // Terminal jobs never produce again: flush each channel's held-back suffix
+          // through the mask so output ending on a secret (or a benign prefix of one,
+          // with no trailing newline) is completed rather than silently truncated.
+          for (const state of pendingByChannel.values()) {
+            if (state.text === '') continue
+            const startAt = state.segs[0]?.at ?? lastEnd
+            const tail = state.segs[state.segs.length - 1]
+            const endAt = tail ? tail.at + tail.bytes : maxEnd
+            entries.push({
+              at: startAt,
+              end: endAt,
+              text: mask(state.text),
+              ...(state.channel !== undefined ? { channel: state.channel } : {}),
             })
           }
-          pending = ''
+          pendingByChannel.clear()
+          chunks = entries.filter(entry => entry.end > cursor).sort((a, b) => a.at - b.at).map(stripEnd)
           next = streamEnd
         } else {
-          next = emittedEnd
+          let holdCursor = null
+          for (const state of pendingByChannel.values()) {
+            const startAt = state.segs[0]?.at
+            if (startAt !== undefined && (holdCursor === null || startAt < holdCursor)) holdCursor = startAt
+          }
+          if (holdCursor === null) {
+            chunks = entries.filter(entry => entry.end > cursor).sort((a, b) => a.at - b.at).map(stripEnd)
+            next = streamEnd
+          } else {
+            chunks = entries.filter(entry => entry.end > cursor && entry.end <= holdCursor).sort((a, b) => a.at - b.at).map(stripEnd)
+            next = holdCursor
+          }
         }
       }
       return {

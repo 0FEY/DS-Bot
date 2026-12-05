@@ -539,3 +539,157 @@ test('group job-read against the real LocalJobRegistry reproduces byte-exact hol
   assert.equal(read3.value.next, bytes('synthetic job value'))
   assert.equal(read3.value.job.output.total, bytes('synthetic job value'))
 })
+
+test('interleaved stderr never splits a stdout vault secret, mislabels channels, or duplicates bytes', async (t) => {
+  const env = startHarness({ group: true })
+  t.after(() => env.stop())
+  assert.equal((await env.call('secret-set', { name: 'JOB_KEY', purpose: 'private job purpose', value: 'synthetic job value' })).ok, true)
+  const job = env.jobs.store.get('job-1')
+  job.owner = 'gm1'
+  job.status = 'running'
+  job.chunks = [
+    { at: 0, text: 'hi ', channel: 'stdout' },
+    { at: 3, text: 'synthetic job val', channel: 'stdout' },
+    { at: 20, text: 'E', channel: 'stderr' },
+  ]
+  const live1 = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1' })
+  assert.equal(live1.ok, true)
+  assert.deepEqual(live1.value.chunks, [{ at: 0, text: 'hi ', channel: 'stdout' }])
+  assert.equal(live1.value.next, 3, 'stderr after held stdout stays behind holdCursor so single-cursor polling never duplicates it')
+
+  job.chunks.push({ at: 21, text: 'ue\n', channel: 'stdout' })
+  const live2 = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: live1.value.next })
+  assert.deepEqual(live2.value.chunks, [
+    { at: 3, text: '[secret]\n', channel: 'stdout' },
+    { at: 20, text: 'E', channel: 'stderr' },
+  ])
+  assert.equal(live2.value.next, 24)
+  assert.ok(!live2.value.text.includes('synthetic'))
+  assert.ok(!live2.value.text.includes('ue'))
+
+  // Single-shot read reproduces the exact same channel isolation and accurate `at` offsets.
+  const full = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: 0 })
+  assert.deepEqual(full.value.chunks, [
+    { at: 0, text: 'hi ', channel: 'stdout' },
+    { at: 3, text: '[secret]\n', channel: 'stdout' },
+    { at: 20, text: 'E', channel: 'stderr' },
+  ])
+  assert.equal(full.value.next, 24)
+
+  // Terminal poll after catch-up emits nothing.
+  job.status = 'completed'
+  const done = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: live2.value.next })
+  assert.deepEqual(done.value.chunks, [])
+  assert.equal(done.value.next, 24)
+})
+
+test('partial pending release across interleaved stderr keeps exact segment offsets', async (t) => {
+  const env = startHarness({ group: true })
+  t.after(() => env.stop())
+  assert.equal((await env.call('secret-set', { name: 'PARTIAL_KEY_1', purpose: 'segment test', value: 'abcy' })).ok, true)
+  assert.equal((await env.call('secret-set', { name: 'PARTIAL_KEY_2', purpose: 'segment test', value: 'bcde' })).ok, true)
+  const job = env.jobs.store.get('job-1')
+  job.owner = 'gm1'
+  job.status = 'running'
+  job.chunks = [
+    { at: 0, text: 'xxabc', channel: 'stdout' },
+    { at: 5, text: 'E', channel: 'stderr' },
+    { at: 6, text: 'd', channel: 'stdout' },
+  ]
+  const p1 = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: 0 })
+  assert.deepEqual(p1.value.chunks, [
+    { at: 0, text: 'xx', channel: 'stdout' },
+    { at: 2, text: 'a', channel: 'stdout' },
+  ])
+  assert.equal(p1.value.next, 3, 'pending `bcd` starts at offset 3 before stderr E, not 7 - 3 = 4')
+
+  job.chunks.push({ at: 7, text: 'e', channel: 'stdout' })
+  job.status = 'completed'
+  const p2 = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: p1.value.next })
+  assert.deepEqual(p2.value.chunks, [
+    { at: 3, text: '[secret]', channel: 'stdout' },
+    { at: 5, text: 'E', channel: 'stderr' },
+  ])
+  assert.equal(p2.value.next, 8)
+})
+
+test('terminal flush releases pending stdout and held stderr without new stdout chunks', async (t) => {
+  const env = startHarness({ group: true })
+  t.after(() => env.stop())
+  assert.equal((await env.call('secret-set', { name: 'JOB_KEY', purpose: 'p', value: 'synthetic job value' })).ok, true)
+  const job = env.jobs.store.get('job-1')
+  job.owner = 'gm1'
+  job.status = 'running'
+  job.chunks = [
+    { at: 0, text: 'synthetic', channel: 'stdout' },
+    { at: 9, text: 'warn\n', channel: 'stderr' },
+  ]
+  const live = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1' })
+  assert.deepEqual(live.value.chunks, [])
+  assert.equal(live.value.next, 0)
+
+  job.status = 'completed'
+  const fin = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: live.value.next })
+  assert.deepEqual(fin.value.chunks, [
+    { at: 0, text: 'synthetic', channel: 'stdout' },
+    { at: 9, text: 'warn\n', channel: 'stderr' },
+  ])
+  assert.equal(fin.value.next, 14)
+
+  const empty = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: fin.value.next })
+  assert.deepEqual(empty.value.chunks, [])
+  assert.equal(empty.value.next, 14)
+})
+
+test('unknown or missing job status fails closed and suppresses terminal flush, and fully-held chunks emit no empty entries', async (t) => {
+  const env = startHarness({ group: true })
+  t.after(() => env.stop())
+  assert.equal((await env.call('secret-set', { name: 'JOB_KEY', purpose: 'p', value: 'synthetic job value' })).ok, true)
+  const job = env.jobs.store.get('job-1')
+  job.owner = 'gm1'
+  job.chunks = [
+    { at: 0, text: 'ok ', channel: 'stdout' },
+    { at: 3, text: 'synth', channel: 'stdout' },
+  ]
+  for (const status of [undefined, 'paused', 'queued']) {
+    job.status = status
+    const res = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: 0 })
+    assert.deepEqual(res.value.chunks, [{ at: 0, text: 'ok ', channel: 'stdout' }], `status=${String(status)} must not flush or push empty chunk`)
+    assert.equal(res.value.next, 3)
+  }
+})
+
+test('real LocalJobRegistry masks stdout secret interleaved with stderr chunks', async (t) => {
+  const jobsCtx = new Context()
+  t.after(() => jobsCtx.fiber.dispose())
+  await jobsCtx.plugin(LocalJobRegistry)
+  jobsCtx.jobs.attachController('jobs.test')
+  const env = startHarness({ group: true, jobsService: jobsCtx.jobs })
+  t.after(() => env.stop())
+  assert.equal((await env.call('secret-set', { name: 'JOB_KEY', purpose: 'p', value: 'synthetic job value' })).ok, true)
+
+  const done = Promise.withResolvers()
+  let handle
+  const jobId = jobsCtx.jobs.start({
+    kind: 'bash',
+    label: 'interleaved bash',
+    run: (h) => {
+      handle = h
+      return { done: done.promise, cancel: () => done.resolve({ status: 'killed' }) }
+    },
+  })
+  handle.append('synthetic job val', { channel: 'stdout' })
+  handle.append('E', { channel: 'stderr' })
+  const r1 = await env.call('job-read', { sessionId: 'gm1', jobId })
+  assert.deepEqual(r1.value.chunks, [])
+  assert.equal(r1.value.next, 0)
+
+  handle.append('ue\n', { channel: 'stdout' })
+  const r2 = await env.call('job-read', { sessionId: 'gm1', jobId, from: r1.value.next })
+  assert.deepEqual(r2.value.chunks, [
+    { at: 0, text: '[secret]\n', channel: 'stdout' },
+    { at: 17, text: 'E', channel: 'stderr' },
+  ])
+  assert.equal(r2.value.next, bytes('synthetic job val') + bytes('E') + bytes('ue\n'))
+  done.resolve({ status: 'completed' })
+})
