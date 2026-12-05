@@ -6,6 +6,8 @@ export const JA = {
   'Checking whether this conversation log can be repaired…': 'この会話ログを修復できるか確認しています…',
   'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.': '元のログは読み取り専用で保持されています。DeepSeek Harness を終了して下のコマンドで .repaired コピーを作成し、そのコピーを --check で DSH 厳格検証して終了コード 0 を確認してから、元のログをバックアップして検証済み .repaired ファイルで置き換えた後に開き直してください。',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': '元のログは読み取り専用で保持されています。DeepSeek Harness を終了し、下のコマンドを実行して破損内容を確認してください。',
+  'The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.': '元のログは読み取り専用で保持されています。DS Bot を終了して下のコマンドで .repaired コピーを作成し、そのコピーを --check で厳格検証して終了コード 0 を確認してから、元のログをバックアップして検証済み .repaired ファイルで置き換えた後に開き直してください。',
+  'The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.': '元のログは読み取り専用で保持されています。DS Bot を終了し、下のコマンドを実行して破損内容を確認してください。',
   'Copy check command': '確認コマンドをコピー',
   'Copy verify command': '検証コマンドをコピー',
   'Copy repair command': '修復コマンドをコピー',

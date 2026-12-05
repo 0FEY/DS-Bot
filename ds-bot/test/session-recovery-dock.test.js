@@ -207,4 +207,51 @@ test('SessionRecoveryDock handles unrepairable, repaired-on-disk, standalone hos
   })
   assert.match(textOf(unverifiedTree), /This conversation log could not be read/)
   assert.equal(findAll(unverifiedTree, n => n.type === 'button' && textOf(n).includes('Copy check command')).length, 1)
+
+  // 6) Desktop mode copy names DS Bot (never internal DeepSeek Harness / DSH) and CSS keeps 12px breathing room.
+  const desktopUnrepairable = render({
+    sessionId: 'main-bot',
+    desktop: true,
+    useRoster: (sel) => sel({
+      ...rosterBase,
+      corruptSessions: {
+        'main-bot': {
+          sessionId: 'main-bot',
+          status: 'unrepairable',
+          repairable: false,
+          logPath: '/tmp/sessions/main-bot.v4.jsonl.zstd',
+          violationSummary: '1x parse-error',
+        },
+      },
+    }),
+    actions: {},
+  })
+  assert.match(textOf(desktopUnrepairable), /Quit DS Bot and run the command below/)
+  assert.doesNotMatch(textOf(desktopUnrepairable), /DeepSeek Harness/)
+
+  const desktopRepairable = render({
+    sessionId: 'main-bot',
+    desktop: true,
+    useRoster: (sel) => sel({
+      ...rosterBase,
+      corruptSessions: {
+        'main-bot': {
+          sessionId: 'main-bot',
+          status: 'repairable',
+          repairable: true,
+          logPath: '/tmp/sessions/main-bot.v4.jsonl.zstd',
+          violationSummary: '1x tool-result-outside-turn',
+        },
+      },
+    }),
+    actions: {},
+  })
+  assert.match(textOf(desktopRepairable), /Quit DS Bot, run the command below/)
+  assert.doesNotMatch(textOf(desktopRepairable), /DeepSeek Harness|strict DSH validation/)
+})
+
+test('SESSION_RECOVERY_CSS keeps breathing room between command block and footer buttons', () => {
+  const { SESSION_RECOVERY_CSS } = loadRecoveryDock()
+  assert.match(SESSION_RECOVERY_CSS, /\.bt-recovery-cmd\{[^}]*margin:8px 16px 12px/)
+  assert.match(SESSION_RECOVERY_CSS, /\.bt-q-raised\.bt-session-recovery \.bt-q-foot\{[^}]*padding:0 16px 12px/)
 })

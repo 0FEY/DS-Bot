@@ -6,6 +6,8 @@ export const ZH = {
   'Checking whether this conversation log can be repaired…': '正在检查此对话日志是否可修复…',
   'The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.': '原日志已只读保留。退出 DeepSeek Harness，运行下方命令生成 .repaired 副本，再用 --check 对该副本做 DSH 严格校验并确认退出码为 0，随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。',
   'The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.': '原日志已以只读方式保留。退出 DeepSeek Harness 后运行下方命令检查损坏详情。',
+  'The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.': '原日志已只读保留。退出 DS Bot，运行下方命令生成 .repaired 副本，再用 --check 对该副本做严格校验并确认退出码为 0，随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。',
+  'The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.': '原日志已以只读方式保留。退出 DS Bot 后运行下方命令检查损坏详情。',
   'Copy check command': '复制检查命令',
   'Copy verify command': '复制校验命令',
   'Copy repair command': '复制修复命令',

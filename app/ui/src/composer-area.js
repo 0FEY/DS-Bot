@@ -2524,7 +2524,7 @@ export const ComposerArea = memo(function ComposerArea({
   return h('div', { ref: composerRootRef, className: 'dsb-composer-root' },
     !viewingSubagent ? h(CardDock, null,
       dock('member', h(MemoMemberDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, useComputer, actions })),
-      dock('session-recovery', h(MemoSessionRecoveryDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })),
+      dock('session-recovery', h(MemoSessionRecoveryDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions, desktop: true })),
       dock('model-choice', h(MemoModelChoiceDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })),
       dock('question', h(MemoQuestionDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })),
       !isRoom ? dock('widget', h(MemoWidgetDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,

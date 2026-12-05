@@ -370,6 +370,8 @@ export interface HostRuntime {
   corruptSessionOf: any
   /** @owner src/host/session-recovery.js */
   corruptSessions: any
+  /** @owner src/host/session-recovery.js */
+  corruptSessionsView: any
   /** @owner src/host/agents.js */
   createAgentSession: any
   /** @owner src/host/roster.js */
@@ -726,6 +728,8 @@ export interface HostRuntime {
   inData: any
   /** @owner src/host/agents.js */
   indexAgents: any
+  /** @owner src/host/session-recovery.js */
+  inspectCorruptSession: any
   /** @owner src/host/session-pool.js */
   inspectSession: any
   /** @owner index.js */

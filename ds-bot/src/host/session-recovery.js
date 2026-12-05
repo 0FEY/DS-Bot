@@ -331,3 +331,25 @@ export function install(rt) {
     corruptSessionsView: () => Object.fromEntries(quarantined.entries()),
   })
 }
+
+export function sessionRecoveryRoutes(rt) {
+  return {
+    'session-recovery': {
+      readOnly: true,
+      handler: async ({ body, remote }) => {
+        if (remote) throw Object.assign(new Error('Session logs are read on the computer'), { code: 'bot/refused' })
+        const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : ''
+        if (!/^[\w-]{1,128}$/.test(sessionId)) throw Object.assign(new Error('Expected a valid Session id'), { code: 'bot/invalid' })
+        await rt.load()
+        const known = rt.selfOf(sessionId) !== undefined
+          || rt.chatOwners.has(sessionId)
+          || rt.roomOwners.has(sessionId)
+          || rt.groupOwners.has(sessionId)
+          || rt.pastOwners.has(sessionId)
+        if (!known) throw Object.assign(new Error('Unknown Session'), { code: 'bot/not-found' })
+        const record = await rt.inspectCorruptSession?.(sessionId)
+        return record ?? { sessionId, status: 'unknown', repairable: false, violations: [], violationSummary: 'none' }
+      },
+    },
+  }
+}

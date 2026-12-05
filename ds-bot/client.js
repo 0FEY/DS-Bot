@@ -54,6 +54,8 @@ var init_zh = __esm({
       "Checking whether this conversation log can be repaired…": "正在检查此对话日志是否可修复…",
       "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "原日志已只读保留。退出 DeepSeek Harness，运行下方命令生成 .repaired 副本，再用 --check 对该副本做 DSH 严格校验并确认退出码为 0，随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "原日志已以只读方式保留。退出 DeepSeek Harness 后运行下方命令检查损坏详情。",
+      "The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "原日志已只读保留。退出 DS Bot，运行下方命令生成 .repaired 副本，再用 --check 对该副本做严格校验并确认退出码为 0，随后备份原日志并用校验通过的 .repaired 文件替换原件，再重新打开。",
+      "The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.": "原日志已以只读方式保留。退出 DS Bot 后运行下方命令检查损坏详情。",
       "Copy check command": "复制检查命令",
       "Copy verify command": "复制校验命令",
       "Copy repair command": "复制修复命令",
@@ -3853,6 +3855,8 @@ var init_ja = __esm({
       "Checking whether this conversation log can be repaired…": "この会話ログを修復できるか確認しています…",
       "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了して下のコマンドで .repaired コピーを作成し、そのコピーを --check で DSH 厳格検証して終了コード 0 を確認してから、元のログをバックアップして検証済み .repaired ファイルで置き換えた後に開き直してください。",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "元のログは読み取り専用で保持されています。DeepSeek Harness を終了し、下のコマンドを実行して破損内容を確認してください。",
+      "The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "元のログは読み取り専用で保持されています。DS Bot を終了して下のコマンドで .repaired コピーを作成し、そのコピーを --check で厳格検証して終了コード 0 を確認してから、元のログをバックアップして検証済み .repaired ファイルで置き換えた後に開き直してください。",
+      "The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.": "元のログは読み取り専用で保持されています。DS Bot を終了し、下のコマンドを実行して破損内容を確認してください。",
       "Copy check command": "確認コマンドをコピー",
       "Copy verify command": "検証コマンドをコピー",
       "Copy repair command": "修復コマンドをコピー",
@@ -8106,6 +8110,8 @@ var init_ko = __esm({
       "Checking whether this conversation log can be repaired…": "이 대화 로그를 복구할 수 있는지 확인하는 중…",
       "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료하고 아래 명령으로 .repaired 사본을 만든 뒤, --check로 해당 사본의 DSH 엄격 검증을 통과(종료 코드 0 확인)한 다음 원본 로그를 백업하고 검증된 .repaired 파일로 교체 후 다시 여세요.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "원본 로그는 읽기 전용으로 보존되었습니다. DeepSeek Harness를 종료한 뒤 아래 명령을 실행해 손상 내역을 확인하세요.",
+      "The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "원본 로그는 읽기 전용으로 보존되었습니다. DS Bot을 종료하고 아래 명령으로 .repaired 사본을 만든 뒤, --check로 해당 사본의 엄격 검증을 통과(종료 코드 0 확인)한 다음 원본 로그를 백업하고 검증된 .repaired 파일로 교체 후 다시 여세요.",
+      "The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.": "원본 로그는 읽기 전용으로 보존되었습니다. DS Bot을 종료한 뒤 아래 명령을 실행해 손상 내역을 확인하세요.",
       "Copy check command": "검사 명령 복사",
       "Copy verify command": "검증 명령 복사",
       "Copy repair command": "복구 명령 복사",
@@ -12404,6 +12410,8 @@ var init_es = __esm({
       "Checking whether this conversation log can be repaired…": "Comprobando si se puede reparar el registro de esta conversación…",
       "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "El registro original se conservó en solo lectura. Sal de DeepSeek Harness, ejecuta el comando siguiente para generar una copia .repaired, verifica esa copia con --check mediante validación estricta de DSH hasta obtener código de salida 0, y luego respalda el registro original y reemplázalo por el archivo .repaired verificado antes de volver a abrir.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "El registro original se conservó en modo de solo lectura. Sal de DeepSeek Harness y ejecuta el comando siguiente para inspeccionar el daño.",
+      "The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "El registro original se conservó en solo lectura. Sal de DS Bot, ejecuta el comando siguiente para generar una copia .repaired, verifica esa copia con --check mediante validación estricta hasta obtener código de salida 0, y luego respalda el registro original y reemplázalo por el archivo .repaired verificado antes de volver a abrir.",
+      "The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.": "El registro original se conservó en modo de solo lectura. Sal de DS Bot y ejecuta el comando siguiente para inspeccionar el daño.",
       "Copy check command": "Copiar comando de comprobación",
       "Copy verify command": "Copiar comando de verificación",
       "Copy repair command": "Copiar comando de reparación",
@@ -16702,6 +16710,8 @@ var init_fr = __esm({
       "Checking whether this conversation log can be repaired…": "Vérification de la réparabilité du journal de cette conversation…",
       "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness, exécutez la commande ci-dessous pour créer une copie .repaired, vérifiez cette copie avec --check en validation stricte DSH (code de sortie 0 requis), puis sauvegardez le journal d’origine et remplacez-le par le fichier .repaired validé avant de rouvrir.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "Le journal d’origine a été conservé en lecture seule. Quittez DeepSeek Harness et exécutez la commande ci-dessous pour inspecter les dommages.",
+      "The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "Le journal d’origine a été conservé en lecture seule. Quittez DS Bot, exécutez la commande ci-dessous pour créer une copie .repaired, vérifiez cette copie avec --check en validation stricte (code de sortie 0 requis), puis sauvegardez le journal d’origine et remplacez-le par le fichier .repaired validé avant de rouvrir.",
+      "The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.": "Le journal d’origine a été conservé en lecture seule. Quittez DS Bot et exécutez la commande ci-dessous pour inspecter les dommages.",
       "Copy check command": "Copier la commande de vérification",
       "Copy verify command": "Copier la commande de validation",
       "Copy repair command": "Copier la commande de réparation",
@@ -20955,6 +20965,8 @@ var init_de = __esm({
       "Checking whether this conversation log can be repaired…": "Prüfe, ob dieses Gesprächsprotokoll repariert werden kann…",
       "The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe diese Kopie mit --check per strikter DSH-Validierung (Exit-Code 0 erforderlich), sichere dann das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die geprüfte .repaired-Datei.",
       "The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DeepSeek Harness und führe den folgenden Befehl aus, um den Schaden zu prüfen.",
+      "The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DS Bot, erstelle mit dem folgenden Befehl eine .repaired-Kopie, prüfe diese Kopie mit --check per strikter Validierung (Exit-Code 0 erforderlich), sichere dann das Originalprotokoll und ersetze es vor dem erneuten Öffnen durch die geprüfte .repaired-Datei.",
+      "The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.": "Das Originalprotokoll wurde schreibgeschützt erhalten. Beende DS Bot und führe den folgenden Befehl aus, um den Schaden zu prüfen.",
       "Copy check command": "Prüfbefehl kopieren",
       "Copy verify command": "Validierungsbefehl kopieren",
       "Copy repair command": "Reparaturbefehl kopieren",
@@ -84056,7 +84068,7 @@ var import_react99 = require("react");
 var FALLBACK_CHECK_CMD = "ds-bot repair-session --check <session.v4.jsonl.zstd>";
 var FALLBACK_VERIFY_CMD = "ds-bot repair-session --check <session.v4.jsonl.zstd>.repaired";
 var FALLBACK_REPAIR_CMD = "ds-bot repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired";
-function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
+function SessionRecoveryDock({ sessionId, useSession, useRoster, actions, desktop }) {
   const openState = useSession?.((state) => state?.openState);
   const openError = useSession?.((state) => state?.openError);
   const hostRecord = useRoster?.((state) => state?.corruptSessions?.[sessionId] ?? null) ?? null;
@@ -84113,8 +84125,9 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
   const verifyCmd = record?.directVerifyRepairedCommand || record?.verifyRepairedCommand || FALLBACK_VERIFY_CMD;
   const repairCmd = record?.directRecoveryCommand || record?.recoveryCommand || FALLBACK_REPAIR_CMD;
   const primaryCmd = repairable ? repairCmd : checkCmd;
+  const isDesktop = desktop ?? (typeof document !== "undefined" && Boolean(document.documentElement?.hasAttribute?.("data-dsb-desktop")));
   const title = repairable ? t("This conversation log needs offline repair") : t("This conversation log could not be read");
-  const detail = loading ? t("Checking whether this conversation log can be repaired…") : repairable ? t("The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.") : t("The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.");
+  const detail = loading ? t("Checking whether this conversation log can be repaired…") : repairable ? isDesktop ? t("The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.") : t("The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.") : isDesktop ? t("The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.") : t("The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.");
   const metaParts = [];
   if (record?.shell === "powershell") metaParts.push("PowerShell");
   if (record?.violationSummary && record.violationSummary !== "none") metaParts.push(record.violationSummary);
@@ -84157,7 +84170,8 @@ function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
 }
 var SESSION_RECOVERY_CSS = `
 .bt-session-recovery .bt-recovery-meta{margin-top:4px;font-size:12px;line-height:16px;color:var(--bt-ink-3);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
-.bt-session-recovery .bt-recovery-cmd{margin:8px 16px 0;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-main);color:var(--bt-ink);font:12px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+.bt-session-recovery .bt-recovery-cmd{margin:8px 16px 12px;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-main);color:var(--bt-ink);font:12px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+.bt-q-raised.bt-session-recovery .bt-q-foot{padding:0 16px 12px}
 `;
 
 // src/client/work-pause-card.js

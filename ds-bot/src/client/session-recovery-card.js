@@ -15,7 +15,7 @@ const FALLBACK_CHECK_CMD = 'ds-bot repair-session --check <session.v4.jsonl.zstd
 const FALLBACK_VERIFY_CMD = 'ds-bot repair-session --check <session.v4.jsonl.zstd>.repaired'
 const FALLBACK_REPAIR_CMD = 'ds-bot repair-session <session.v4.jsonl.zstd> <session.v4.jsonl.zstd>.repaired'
 
-export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions }) {
+export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions, desktop }) {
   const openState = useSession?.(state => state?.openState)
   const openError = useSession?.(state => state?.openError)
   const hostRecord = useRoster?.(state => state?.corruptSessions?.[sessionId] ?? null) ?? null
@@ -80,14 +80,20 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
   const repairCmd = record?.directRecoveryCommand || record?.recoveryCommand || FALLBACK_REPAIR_CMD
   const primaryCmd = repairable ? repairCmd : checkCmd
 
+  const isDesktop = desktop ?? (typeof document !== 'undefined' && Boolean(document.documentElement?.hasAttribute?.('data-dsb-desktop')))
+
   const title = repairable
     ? t('This conversation log needs offline repair')
     : t('This conversation log could not be read')
   const detail = loading
     ? t('Checking whether this conversation log can be repaired…')
     : repairable
-      ? t('The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.')
-      : t('The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.')
+      ? isDesktop
+        ? t('The original log was kept read-only. Quit DS Bot, run the command below to write a .repaired copy, verify that copy with --check so strict validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.')
+        : t('The original log was kept read-only. Quit DeepSeek Harness, run the command below to write a .repaired copy, verify that copy with --check so strict DSH validation exits 0, then back up the original log and replace it with the verified .repaired file before reopening.')
+      : isDesktop
+        ? t('The original log was kept read-only. Quit DS Bot and run the command below to inspect the damage.')
+        : t('The original log was kept read-only. Quit DeepSeek Harness and run the command below to inspect the damage.')
 
   const metaParts = []
   if (record?.shell === 'powershell') metaParts.push('PowerShell')
@@ -140,5 +146,6 @@ export function SessionRecoveryDock({ sessionId, useSession, useRoster, actions 
 
 export const SESSION_RECOVERY_CSS = `
 .bt-session-recovery .bt-recovery-meta{margin-top:4px;font-size:12px;line-height:16px;color:var(--bt-ink-3);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-wrap:anywhere}
-.bt-session-recovery .bt-recovery-cmd{margin:8px 16px 0;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-main);color:var(--bt-ink);font:12px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+.bt-session-recovery .bt-recovery-cmd{margin:8px 16px 12px;padding:8px 10px;border:1px solid var(--bt-line);border-radius:8px;background:var(--bt-main);color:var(--bt-ink);font:12px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all}
+.bt-q-raised.bt-session-recovery .bt-q-foot{padding:0 16px 12px}
 `

@@ -18,6 +18,7 @@ import { errorCode } from './errors.js'
 import { windowError } from './session-follow.js'
 import { createChannelRegistry } from './channel-registry.js'
 import { diagnosticsRoutes } from './diagnostics.js'
+import { sessionRecoveryRoutes } from './session-recovery.js'
 import { telemetryRoutes } from './telemetry.js'
 
 // Remaining inline `switch (endpoint)` cases in `handle()` below. Kept in exact parity with
@@ -714,7 +715,6 @@ export function install(rt) {
   READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
   READS.add('local-agent-quota')
-  READS.add('session-recovery')
 
   const registry = createChannelRegistry({
     inlineRoutes: INLINE_CHANNEL_ROUTES,
@@ -725,6 +725,7 @@ export function install(rt) {
   // Explicit single-place composition of domain route tables (#3140 Step 2).
   registerChannelRoutes('diagnostics', diagnosticsRoutes(rt))
   registerChannelRoutes('telemetry', telemetryRoutes(rt))
+  registerChannelRoutes('session-recovery', sessionRecoveryRoutes(rt))
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
@@ -1093,20 +1094,6 @@ export function install(rt) {
         case 'earlier':
           await rt.load()
           return ok(await rt.earlierPage(String(body.sessionId ?? ''), body.cursor ?? undefined, body.deliverables === true))
-        case 'session-recovery': {
-          if (remote) return fail('Session logs are read on the computer', 'bot/refused')
-          const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
-          if (!/^[\w-]{1,128}$/.test(sessionId)) return fail('Expected a valid Session id', 'bot/invalid')
-          await rt.load()
-          const known = rt.selfOf(sessionId) !== undefined
-            || rt.chatOwners.has(sessionId)
-            || rt.roomOwners.has(sessionId)
-            || rt.groupOwners.has(sessionId)
-            || rt.pastOwners.has(sessionId)
-          if (!known) return fail('Unknown Session', 'bot/not-found')
-          const record = await rt.inspectCorruptSession?.(sessionId)
-          return ok(record ?? { sessionId, status: 'unknown', repairable: false, violations: [], violationSummary: 'none' })
-        }
         case 'session-trace':
         case 'session-subagents': {
           const deadline = AbortSignal.timeout(30_000)
