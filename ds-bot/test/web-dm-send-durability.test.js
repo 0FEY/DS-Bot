@@ -2426,6 +2426,11 @@ test('PR #3128 R5 P1: disk snapshot with both persisted ledger and unremoved inb
   ledger.release()
   const crashDir = await Promise.race([beforeRemove.promise, delay(5000).then(() => assert.fail('before removal not reached'))])
 
+  // Fork the disk snapshot BEFORE starting any recovery host so both paths start from identical disk state.
+  const crashDirCopy = mkdtempSync(join(tmpdir(), 'ds-bot-3035-crash-copy-'))
+  tempDirs.push(crashDirCopy)
+  cpSync(crashDir, crashDirCopy, { recursive: true })
+
   // Restart #1: same-ID retry followed by a brand-new message via /api/bot/send.
   const restartedStreams = []
   const restarted = await createRealDshWebHost(t, {
@@ -2435,6 +2440,9 @@ test('PR #3128 R5 P1: disk snapshot with both persisted ledger and unremoved inb
       restartedStreams.push({ sessionId: options.sessionId, text: userText })
     },
   })
+  const restartedDisk = await restarted.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(restartedDisk.status, 'ok')
+  assert.equal(reconstructedDiskInbox(restartedDisk.events).some(m => m.id === message.id), true, 'crash snapshot must still contain unconsumed inbox item')
   assert.equal(restarted.rt.findRoomLedgerRpc(room.id, rid).persisted, true, 'persisted ledger must be present on restart')
   const beforeRows = (await restarted.postBot('room-chat', { roomId: room.id })).body.value.items
     .filter(it => it.kind === 'user' && it.requestId === rid)
@@ -2445,13 +2453,16 @@ test('PR #3128 R5 P1: disk snapshot with both persisted ledger and unremoved inb
     (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
     { ok: true, value: true },
   )
+  const { agent: restoredAgent } = await restarted.root.sessionController.resolveAgent(sid)
+  await restoredAgent.whenIdle()
+  await settle(() => !restarted.rt.roomActive(room.id), 5000, 'recovered dispatch round did not finish')
+
   const newRid = randomUUID()
   const newText = `NEW-PROMPT-R5-${randomUUID()}`
   assert.deepEqual(
     (await restarted.postBot('send', { sessionId: room.id, requestId: newRid, text: newText })).body,
     { ok: true, value: true },
   )
-  const { agent: restoredAgent } = await restarted.root.sessionController.resolveAgent(sid)
   await restoredAgent.whenIdle()
   await settle(() => !restarted.rt.roomActive(room.id), 5000, 'restarted round did not finish')
   await restarted.root.sessions.flush(restoredAgent.session)
@@ -2471,18 +2482,20 @@ test('PR #3128 R5 P1: disk snapshot with both persisted ledger and unremoved inb
   assert.equal(afterRid[0].durable, true)
   assert.equal(afterNew.length, 1, 'new message after restart must be delivered normally')
   assert.equal(afterNew[0].durable, true)
-  assert.ok(
-    restartedStreams.length > 0 && restartedStreams.every(call => call.text.includes(newText)),
-    'restarted host must only execute the new prompt, never replay a standalone turn for the committed inbox line',
+  assert.equal(
+    restartedStreams.filter(call => call.text.includes(newText)).length,
+    1,
+    'new prompt after restart must execute exactly once',
   )
 
-  // Restart #2 (from a fresh copy of the same crash snapshot): direct DSH wake bypassing /api/bot/send
+  // Restart #2 (from the pre-forked identical crash snapshot): direct DSH wake bypassing /api/bot/send
   // must ALSO prune/strip the stale inbox copy via agent/created + agent/pre-step.
-  const crashDirCopy = mkdtempSync(join(tmpdir(), 'ds-bot-3035-crash-copy-'))
-  tempDirs.push(crashDirCopy)
-  cpSync(crashDir, crashDirCopy, { recursive: true })
   const directHost = await createRealDshWebHost(t, { baseDir: crashDirCopy })
+  const directDisk = await directHost.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(directDisk.status, 'ok')
+  assert.equal(reconstructedDiskInbox(directDisk.events).some(m => m.id === message.id), true, 'direct wake snapshot must still contain unconsumed inbox item')
   const { agent: directAgent } = await directHost.root.sessionController.resolveAgent(sid)
+  await settle(() => !directHost.rt.roomActive(room.id), 5000, 'recovered direct wake dispatch round did not finish')
   const directNewRid = randomUUID()
   directAgent.followup(createUserMessage({
     content: [{ type: 'text', text: `DIRECT-WAKE-${randomUUID()}` }],
@@ -2499,4 +2512,310 @@ test('PR #3128 R5 P1: disk snapshot with both persisted ledger and unremoved inb
     .filter(it => it.kind === 'user' && it.requestId === rid)
   assert.equal(directRows.length, 1)
   assert.equal(directRows[0].durable, true)
+})
+
+function reconstructedDiskInbox(events) {
+  const boxes = { 'next-turn': [], 'next-step': [] }
+  for (const ev of events) {
+    const d = ev?.data
+    if (ev?.type === 'agent/inbox/spliced' && boxes[d?.target]) {
+      boxes[d.target].splice(d.start, d.removedCount ?? 0, ...(d.inserted ?? []))
+    }
+  }
+  return Object.values(boxes).flat()
+}
+
+async function setupActiveGroupForR6(t, onStream) {
+  const opener = `OPEN-R6-${randomUUID()}`
+  const host = await createRealDshWebHost(t, { holdStreamFor: opener, onStream })
+  const roster = (await host.postBot('state', {})).body.value
+  const chief = roster.bots.find(bot => bot.id === roster.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR6', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R6Durability', members: [chief.id, writer.id] })).body.value
+  const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  t.after(() => host.holdGate.resolve())
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: opener })).body,
+    { ok: true, value: true },
+  )
+  await host.holdStarted.promise
+  const { agent } = await host.root.sessionController.resolveAgent(sid)
+  await settle(() => agent.session.snapshotEvents().some(ev => ev.type === 'tool/result'), 5000, 'initial relay result')
+  await agent.whenIdle()
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+  await host.rt.save()
+  const round = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+  assert.ok(round)
+  return { host, room, sid, agent, round, chief, writer }
+}
+
+test('PR #3128 R6 P1-1: slow DSH native step (>2s) never flips ownership to ledger and late native user/message supersedes ledger row on disk', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const streamPrompts = []
+  const { host, room, sid, agent, round } = await setupActiveGroupForR6(t, (options) => {
+    const userText = (options.messages ?? []).filter(m => m.role === 'user').map(textOf).join('\n')
+    streamPrompts.push({ sid: options.sessionId, text: userText })
+  })
+  const countNativeUser = (targetAgent, targetRid) => targetAgent.session.snapshotEvents()
+    .filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === targetRid).length
+
+  const rid = randomUUID()
+  const text = `SLOW-DSH-R6-${randomUUID()}`
+  const ledger = interceptRoomLedgerWrite(host.rt, room.id, rid)
+  const maintenance = Promise.withResolvers()
+  const enteredMaintenance = Promise.withResolvers()
+  const nativeRequest = Promise.withResolvers()
+  const allowNativeAppend = Promise.withResolvers()
+  const off = host.root.on('agent/request', async (payload, next) => {
+    if (payload?.agent?.id === sid) {
+      nativeRequest.resolve()
+      await allowNativeAppend.promise
+    }
+    return next()
+  })
+  const maintained = agent.runMaintenance(async () => {
+    enteredMaintenance.resolve()
+    await maintenance.promise
+  })
+  t.after(() => {
+    maintenance.resolve()
+    allowNativeAppend.resolve()
+    ledger.release()
+    ledger.restore()
+    host.holdGate.resolve()
+    off()
+  })
+  await enteredMaintenance.promise
+
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+  await Promise.race([ledger.pausedEntered, delay(5000).then(() => assert.fail('ledger not reached'))])
+
+  // End maintenance so DSH enters pre-step and claims provisional ownership, then pause at agent/request
+  // before DSH appends native user/message.
+  maintenance.resolve()
+  await maintained
+  await Promise.race([nativeRequest.promise, delay(5000).then(() => assert.fail('native request not reached'))])
+  assert.equal(countNativeUser(agent, rid), 0, 'native user/message append must still be gated')
+  assert.equal(host.rt.findRoomLedgerRpc(room.id, rid).found, false, 'pre-step already took provisional ownership')
+
+  // Release the ledger write and wait >2s while DSH is still paused at agent/request:
+  // ownership MUST NOT flip back to ledger on a fixed timeout.
+  ledger.release()
+  await delay(2300)
+  assert.equal(countNativeUser(agent, rid), 0, 'native user/message is still gated after >2s')
+  assert.equal(host.rt.findRoomLedgerRpc(room.id, rid).found, false, 'fixed timeout must not flip DSH-claimed ownership back to ledger')
+
+  // Now allow DSH to proceed and commit its native user/message.
+  allowNativeAppend.resolve()
+  await agent.whenIdle()
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original room round should settle')
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+  await host.rt.ledger.flush()
+  await host.rt.save()
+
+  // Restart from a fresh persisted disk snapshot and assert raw store state BEFORE projection.
+  const resumed = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  const evidence = await resumed.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(evidence.status, 'ok')
+  const nativeCount = evidence.events.filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === rid).length
+  const ledgerLookup = resumed.rt.findRoomLedgerRpc(room.id, rid)
+  const rawBook = resumed.rt.ledger.records(`group-${room.id}`)
+  const originalLedgerRow = rawBook.find(rec => rec.rpcId === rid && rec.event === undefined)
+  assert.ok(originalLedgerRow, 'write-ahead ledger row should exist in raw book before supersede')
+  const supersedeCount = rawBook.filter(rec => rec.event === 'supersede' && rec.targetSeq === originalLedgerRow.seq).length
+  const published = (await resumed.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(it => it.kind === 'user' && it.requestId === rid)
+
+  assert.equal(nativeCount, 1, 'DSH native session must have exactly 1 user/message on disk')
+  assert.equal(ledgerLookup.found, false, 'ledger row must not remain active after DSH committed')
+  assert.equal(ledgerLookup.persisted, false, 'ledger row must not remain persisted-active after DSH committed')
+  assert.equal(supersedeCount, 1, 'late native user/message must persist a supersede control record on disk')
+  assert.equal(nativeCount + Number(ledgerLookup.persisted), 1, 'disk must retain strictly one active commit')
+  assert.equal(published.length, 1, 'room-chat must project exactly 1 user row')
+  assert.equal(published[0].durable, true)
+  assert.equal(streamPrompts.filter(entry => entry.text.includes(text)).length, 1, 'member execution must run strictly once')
+})
+
+test('PR #3128 R6 P1-2: crash after ledger write before callIn preserves targeted @Writer dispatch across HTTP retry and direct DSH wake', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const promptText = options => (options.messages ?? []).filter(m => m.role === 'user').map(textOf).join('\n')
+  const countNativeUser = (targetAgent, targetRid) => targetAgent.session.snapshotEvents()
+    .filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === targetRid).length
+
+  const originalStreams = []
+  const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t, (options) => {
+    originalStreams.push({ sid: options.sessionId, text: promptText(options) })
+  })
+  const rid = randomUUID()
+  const marker = `TARGET-R6-${randomUUID()}`
+  const text = `@${writer.name} ${marker}`
+  const ledger = interceptRoomLedgerWrite(host.rt, room.id, rid)
+  const beforeRemove = Promise.withResolvers()
+  const origRemove = agent.inbox.remove
+  const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } })
+  agent.inbox.remove = function (id) {
+    if (id === message.id) {
+      assert.equal(host.rt.findRoomLedgerRpc(room.id, rid).persisted, true)
+      assert.equal(round.slots.some(s => s.id === writer.id), false, 'crash must precede scheduling Writer')
+      beforeRemove.resolve(host.snapshotCrashDisk())
+    }
+    return origRemove.call(this, id)
+  }
+  t.after(() => {
+    ledger.release()
+    ledger.restore()
+    agent.inbox.remove = origRemove
+  })
+  agent.inbox.append('next-turn', message)
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+  await Promise.race([ledger.pausedEntered, delay(5000).then(() => assert.fail('ledger not reached'))])
+  ledger.release()
+  const crashDir = await Promise.race([beforeRemove.promise, delay(5000).then(() => assert.fail('before removal not reached'))])
+
+  // Fork BEFORE starting either recovery host so both paths start from the exact same disk cut.
+  const directDir = mkdtempSync(join(tmpdir(), 'ds-bot-r6-p1-2-direct-'))
+  tempDirs.push(directDir)
+  cpSync(crashDir, directDir, { recursive: true })
+
+  // Recovery Path A: HTTP same-ID retry followed by an unrelated non-@ message.
+  const resumedStreams = []
+  const restarted = await createRealDshWebHost(t, {
+    baseDir: crashDir,
+    onStream: options => resumedStreams.push({ sid: options.sessionId, text: promptText(options) }),
+  })
+  const state = await restarted.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(state.status, 'ok')
+  assert.equal(reconstructedDiskInbox(state.events).some(m => m.id === message.id), true, 'snapshot A must contain the unconsumed inbox item')
+  assert.equal(state.events.filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === rid).length, 0)
+
+  assert.deepEqual(
+    (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  const { agent: recovered } = await restarted.root.sessionController.resolveAgent(sid)
+  await recovered.whenIdle()
+  await settle(() => !restarted.rt.roomActive(room.id), 5000, 'retry should dispatch and settle recovered round')
+
+  const newRid = randomUUID()
+  const newText = `UNRELATED-R6-${randomUUID()}`
+  assert.deepEqual(
+    (await restarted.postBot('send', { sessionId: room.id, requestId: newRid, text: newText })).body,
+    { ok: true, value: true },
+  )
+  await recovered.whenIdle()
+  await settle(() => !restarted.rt.roomActive(room.id), 5000, 'new round should settle')
+
+  const countSessionPromptsWith = async (targetHost, targetSid, needle) => {
+    const { agent: memberAgent } = await targetHost.root.sessionController.resolveAgent(targetSid)
+    await memberAgent.whenIdle()
+    return memberAgent.session.snapshotEvents()
+      .filter(ev => ev.type === 'user/message' && textOf(ev.data).includes(needle)).length
+  }
+
+  const writerSid = restarted.rt.roomOf(room.id).sessions?.[writer.id]
+  const recoveredRows = (await restarted.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(item => item.kind === 'user' && item.requestId === rid)
+  assert.equal(recoveredRows.length, 1)
+  assert.equal(recoveredRows[0].durable, true)
+  assert.equal(countNativeUser(recovered, rid), 0, 'no DSH replay when ledger owns the message')
+  assert.equal([...recovered.inbox.nextStep, ...recovered.inbox.nextTurn].some(m => m.id === message.id), false)
+  assert.ok(writerSid, 'HTTP retry recovery must create and dispatch Writer room session')
+  assert.equal(
+    await countSessionPromptsWith(restarted, writerSid, marker),
+    1,
+    'HTTP retry recovery must dispatch targeted @Writer exactly once',
+  )
+
+  // Uninterrupted control on the original host.
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original uninterrupted round should settle')
+  assert.equal(round.slots.filter(s => s.id === writer.id && s.status === 'posted' && s.note === 'the user mentioned you').length, 1)
+  const originalWriterSid = host.rt.roomOf(room.id).sessions?.[writer.id]
+  assert.ok(originalWriterSid)
+  assert.equal(await countSessionPromptsWith(host, originalWriterSid, marker), 1)
+
+  // Recovery Path B: Direct DSH wake without HTTP send retry.
+  const directStreams = []
+  const direct = await createRealDshWebHost(t, {
+    baseDir: directDir,
+    onStream: options => directStreams.push({ sid: options.sessionId, text: promptText(options) }),
+  })
+  const directState = await direct.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(directState.status, 'ok')
+  assert.equal(reconstructedDiskInbox(directState.events).some(m => m.id === message.id), true, 'snapshot B must contain the unconsumed inbox item')
+  const { agent: directAgent } = await direct.root.sessionController.resolveAgent(sid)
+  assert.equal([...directAgent.inbox.nextStep, ...directAgent.inbox.nextTurn].some(m => m.id === message.id), false, 'agent/created prunes the original snapshot item')
+  await settle(() => !direct.rt.roomActive(room.id), 5000, 'recovered direct wake dispatch should settle')
+
+  const directRid = randomUUID()
+  directAgent.followup(createUserMessage({ content: [{ type: 'text', text: `DIRECT-R6-${randomUUID()}` }], source: { kind: 'user', rpcId: directRid } }))
+  await directAgent.whenIdle()
+  await settle(() => !direct.rt.roomActive(room.id), 5000, 'direct wake round should settle')
+
+  assert.equal(countNativeUser(directAgent, rid), 0)
+  assert.equal(countNativeUser(directAgent, directRid), 1)
+  const directItems = (await direct.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(it => it.kind === 'user' && it.requestId === rid)
+  assert.equal(directItems.length, 1)
+  assert.equal(directItems[0].durable, true)
+  const directWriterSid = direct.rt.roomOf(room.id).sessions?.[writer.id]
+  assert.deepEqual([!!originalWriterSid, !!writerSid, !!directWriterSid], [true, true, true], 'all three paths must dispatch targeted @Writer')
+  assert.equal(
+    await countSessionPromptsWith(direct, directWriterSid, marker),
+    1,
+    'direct DSH wake recovery must dispatch targeted @Writer exactly once',
+  )
+})
+
+test('PR #3128 R6 P2: pre-step stripping stale committed nextTurn head re-wakes fresh queued nextTurn input without stranding', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const countNativeUser = (targetAgent, targetRid) => targetAgent.session.snapshotEvents()
+    .filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === targetRid).length
+
+  const { host, room, sid, agent, round } = await setupActiveGroupForR6(t)
+  const staleRid = randomUUID()
+  const stale = createUserMessage({ content: [{ type: 'text', text: `COMMITTED-R6-${randomUUID()}` }], source: { kind: 'user', rpcId: staleRid } })
+  agent.inbox.append('next-turn', stale)
+  round.nudge()
+  await settle(
+    () => host.rt.findRoomLedgerRpc(room.id, staleRid).persisted && !agent.inbox.nextTurn.some(m => m.id === stale.id),
+    5000,
+    'first committed ledger handoff',
+  )
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original round should settle')
+  await agent.whenIdle()
+
+  const observed = []
+  const off = host.root.on('agent/pre-step', (payload, next) => {
+    if (payload.agent.id === sid) observed.push(payload.messages.map(m => m.source?.rpcId))
+    return next()
+  }, true)
+  t.after(off)
+
+  // Replay residual stale committed item to nextTurn head, then wake with a fresh nextTurn message.
+  agent.inbox.append('next-turn', stale)
+  const freshRid = randomUUID()
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: `FRESH-R6-${randomUUID()}` }], source: { kind: 'user', rpcId: freshRid } }))
+  await agent.whenIdle()
+  assert.equal(observed[0]?.includes(staleRid), true, 'pre-step must have seen the stale head first')
+  assert.equal(countNativeUser(agent, staleRid), 0, 'stale committed item must never land as native user/message')
+  assert.equal(countNativeUser(agent, freshRid), 1, 'fresh queued input must execute immediately on the first wake before agent goes idle')
+  assert.equal(agent.inbox.nextTurn.some(m => m.source?.rpcId === freshRid), false, 'fresh input must not remain stranded in nextTurn')
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'room round for fresh input should settle')
 })

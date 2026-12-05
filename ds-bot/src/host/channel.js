@@ -2569,16 +2569,17 @@ export function install(rt) {
     const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
     const resolveTarget = () => resolveSendTarget(ref)
     const sessionId = resolveTarget()
-    const pruneLiveRoomInbox = (sid) => {
-      if (typeof sid !== 'string' || sid === '' || typeof rt.pruneCommittedRoomInbox !== 'function') return
+    const reconcileCommittedRoomRetry = async (sid) => {
+      if (typeof sid !== 'string' || sid === '') return
       const roomId = rt.roomOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.roomId ?? rt.roomOf?.(sid)?.id
       if (roomId === undefined) return
       const liveRoomAgent = ctx.get?.('agents')?.get?.(sid)
-      if (liveRoomAgent !== undefined) rt.pruneCommittedRoomInbox(roomId, liveRoomAgent)
+      if (liveRoomAgent !== undefined) rt.pruneCommittedRoomInbox?.(roomId, liveRoomAgent)
+      await rt.recoverPendingRoomLedgerDispatches?.(roomId, liveRoomAgent)
     }
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
-      pruneLiveRoomInbox(admittedBefore.sessionId ?? sessionId)
+      await reconcileCommittedRoomRetry(admittedBefore.sessionId ?? sessionId)
       return {
         sessionId: admittedBefore.sessionId,
         requestId,
@@ -2651,7 +2652,7 @@ export function install(rt) {
         }
         try {
           if (beforeGroupPrompt?.(sessionId) === false) return false
-          pruneLiveRoomInbox(sessionId)
+          await reconcileCommittedRoomRetry(sessionId)
           beforePrompt?.()
           await ctx.sessionController.prompt({
             requestId,

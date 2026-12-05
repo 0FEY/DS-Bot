@@ -504,8 +504,10 @@ export function install(rt) {
     laterPosts.delete(roomId)
     stoppedFinishing.delete(roomId)
     inFlightRoomDrains.delete(roomId)
+    pendingSessionHandovers.delete(roomId)
     sessionClaimedSeqs.delete(roomId)
     sessionClaimedGen.delete(roomId)
+    inFlightRecoveredDispatches.delete(roomId)
     const handle = existingWritableDb()
     if (handle !== null) {
       const works = handle.listWorks({ kind: 'room_work', roomId, activeOnly: true, limit: 500 })
@@ -787,12 +789,16 @@ export function install(rt) {
     }
   }
 
-  // In-flight write-ahead drains per room and seq numbers whose write-ahead ledger row
-  // lost the ownership handover to DSH's native session turn.
+  // In-flight write-ahead drains per room, pending handovers whose round aborted while
+  // DSH was still running its claimed turn, seq numbers whose write-ahead ledger row
+  // lost the ownership handover to DSH's native session turn, and per-room recovery/rewake guards.
   const inFlightRoomDrains = new Map()
+  const pendingSessionHandovers = new Map()
   const sessionClaimedSeqs = new Map()
   const sessionClaimedGen = new Map()
   const sessionTurnWaiters = new Map()
+  const inFlightRecoveredDispatches = new Map()
+  const rewakeAfterStrippedPreStep = new Map()
 
   const supersededSeqsOf = (records) => {
     let set
@@ -803,6 +809,27 @@ export function install(rt) {
       }
     }
     return set
+  }
+  const dispatchedStateOf = (records) => {
+    let dispatchedAll
+    let dispatchedBots
+    for (const record of records ?? []) {
+      if (record?.event !== 'dispatched' || !Number.isInteger(record.targetSeq)) continue
+      if (record.all === true) {
+        dispatchedAll ??= new Set()
+        dispatchedAll.add(record.targetSeq)
+      }
+      if (typeof record.botId === 'string' && record.botId !== '') {
+        dispatchedBots ??= new Map()
+        let set = dispatchedBots.get(record.targetSeq)
+        if (set === undefined) {
+          set = new Set()
+          dispatchedBots.set(record.targetSeq, set)
+        }
+        set.add(record.botId)
+      }
+    }
+    return { dispatchedAll, dispatchedBots }
   }
   const bumpSessionClaimedGen = (roomId) => {
     if (typeof roomId !== 'string' || roomId === '') return
@@ -859,37 +886,96 @@ export function install(rt) {
     }
     return undefined
   }
+  const hasInFlightRoomDrainSeq = (roomId, seq) => {
+    if (!Number.isInteger(seq)) return false
+    const set = inFlightRoomDrains.get(roomId)
+    if (set === undefined) return false
+    for (const entry of set) {
+      if (entry.seq === seq) return true
+    }
+    return false
+  }
+  const trackPendingSessionHandover = (roomId, entry) => {
+    if (typeof roomId !== 'string' || roomId === '' || entry === undefined) return
+    let set = pendingSessionHandovers.get(roomId)
+    if (set === undefined) {
+      set = new Set()
+      pendingSessionHandovers.set(roomId, set)
+    }
+    set.add(entry)
+  }
+  const removePendingSessionHandover = (roomId, identity) => {
+    const set = pendingSessionHandovers.get(roomId)
+    if (set === undefined) return undefined
+    for (const entry of set) {
+      if (matchesHandoverIdentity(entry, identity)) {
+        set.delete(entry)
+        if (set.size === 0) pendingSessionHandovers.delete(roomId)
+        return entry
+      }
+    }
+    return undefined
+  }
+  const trackRecoveredDispatches = (roomId, seqs) => {
+    if (typeof roomId !== 'string' || roomId === '' || !Array.isArray(seqs) || seqs.length === 0) return
+    let set = inFlightRecoveredDispatches.get(roomId)
+    if (set === undefined) {
+      set = new Set()
+      inFlightRecoveredDispatches.set(roomId, set)
+    }
+    for (const seq of seqs) {
+      if (Number.isInteger(seq)) set.add(seq)
+    }
+  }
+  const untrackRecoveredDispatches = (roomId, seqs) => {
+    const set = inFlightRecoveredDispatches.get(roomId)
+    if (set === undefined) return
+    for (const seq of seqs ?? []) set.delete(seq)
+    if (set.size === 0) inFlightRecoveredDispatches.delete(roomId)
+  }
   const wakeSessionTurnWaiters = (sessionId) => {
     const waiters = sessionTurnWaiters.get(sessionId)
     if (waiters === undefined) return
-    for (const wake of waiters) wake()
+    for (const wake of [...waiters]) wake()
   }
-  const waitSessionTurnUpdate = (sessionId, signal, timeoutMs = 2_000) => new Promise((resolve) => {
-    if (signal?.aborted) { resolve(); return }
-    let done = false
-    let timer
-    const finish = () => {
-      if (done) return
-      done = true
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', finish)
-      const waiters = sessionTurnWaiters.get(sessionId)
-      if (waiters !== undefined) {
-        waiters.delete(finish)
-        if (waiters.size === 0) sessionTurnWaiters.delete(sessionId)
+  // Event-driven ownership waiter with NO fixed timeout: once `agent/pre-step` grants
+  // provisional ownership to DSH's native turn, only THAT target message's native
+  // `user/message` commit, that claimed turn's definitive end/abort, agent idle/disposal,
+  // or round abort can settle the wait. Unrelated `user/message` events never satisfy it.
+  const waitSessionHandover = (sessionId, agent, drainEntry, identity, signal) => {
+    const settled = () => (
+      drainEntry.userMessageLanded === true
+      || sessionHasRoomUserMessage(agent, identity)
+      || drainEntry.sessionAborted === true
+      || drainEntry.state === 'writing'
+      || agent?.status !== 'running'
+      || signal?.aborted === true
+    )
+    if (settled()) return Promise.resolve()
+    return new Promise((resolve) => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        if (!settled()) return
+        done = true
+        signal?.removeEventListener('abort', finish)
+        const waiters = sessionTurnWaiters.get(sessionId)
+        if (waiters !== undefined) {
+          waiters.delete(finish)
+          if (waiters.size === 0) sessionTurnWaiters.delete(sessionId)
+        }
+        resolve()
       }
-      resolve()
-    }
-    let waiters = sessionTurnWaiters.get(sessionId)
-    if (waiters === undefined) {
-      waiters = new Set()
-      sessionTurnWaiters.set(sessionId, waiters)
-    }
-    waiters.add(finish)
-    signal?.addEventListener('abort', finish, { once: true })
-    timer = setTimeout(finish, timeoutMs)
-    timer.unref?.()
-  })
+      let waiters = sessionTurnWaiters.get(sessionId)
+      if (waiters === undefined) {
+        waiters = new Set()
+        sessionTurnWaiters.set(sessionId, waiters)
+      }
+      waiters.add(finish)
+      signal?.addEventListener('abort', finish, { once: true })
+      finish()
+    })
+  }
   const sessionHasRoomUserMessage = (agent, { inboxId, rpcId } = {}) => {
     if ((typeof inboxId !== 'string' || inboxId === '') && (typeof rpcId !== 'string' || rpcId === '')) return false
     const events = typeof agent?.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
@@ -906,18 +992,44 @@ export function install(rt) {
     if (room === undefined || record === undefined || !Number.isInteger(record.seq)) return
     noteSessionClaimedSeq(room.id, record.seq)
     const book = bookOf(room.id)
-    rt.ledger.append(book, {
-      event: 'supersede',
-      targetSeq: record.seq,
-      ...(typeof record.rpcId === 'string' && record.rpcId !== '' ? { rpcId: record.rpcId } : {}),
-      ...(typeof record.messageId === 'string' && record.messageId !== '' ? { messageId: record.messageId } : {}),
-      reason,
-      time: Date.now(),
-    })
+    const alreadySuperseded = supersededSeqsOf(rt.ledger?.records?.(book))?.has(record.seq) === true
+    if (!alreadySuperseded) {
+      rt.ledger.append(book, {
+        event: 'supersede',
+        targetSeq: record.seq,
+        ...(typeof record.rpcId === 'string' && record.rpcId !== '' ? { rpcId: record.rpcId } : {}),
+        ...(typeof record.messageId === 'string' && record.messageId !== '' ? { messageId: record.messageId } : {}),
+        reason,
+        time: Date.now(),
+      })
+    }
     try {
       await rt.ledger.written?.(book)
     } catch (error) {
       rt.warn?.('ds-bot: could not persist room ledger supersede for %s#%d: %s', room.id, record.seq, error?.message ?? error)
+    }
+  }
+  const markRoomLedgerDispatched = (room, seq, { botId, all = false, skipped, cancelled = false } = {}) => {
+    if (room === undefined || !Number.isInteger(seq)) return
+    const book = bookOf(room.id)
+    if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return
+    const { dispatchedAll, dispatchedBots } = dispatchedStateOf(rt.ledger?.records?.(book))
+    if (dispatchedAll?.has(seq) === true) return
+    if (!all && typeof botId === 'string' && botId !== '' && dispatchedBots?.get(seq)?.has(botId) === true) return
+    rt.ledger.append(book, {
+      event: 'dispatched',
+      targetSeq: seq,
+      ...(typeof botId === 'string' && botId !== '' ? { botId } : {}),
+      ...(all ? { all: true } : {}),
+      ...(typeof skipped === 'string' && skipped !== '' ? { skipped } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
+      time: Date.now(),
+    })
+  }
+  const markSlotLedgerDispatched = (room, slot, extra = {}) => {
+    if (room === undefined || slot?.ledgerDispatchSeqs === undefined || slot.ledgerDispatchSeqs.size === 0) return
+    for (const seq of slot.ledgerDispatchSeqs) {
+      markRoomLedgerDispatched(room, seq, { botId: slot.id, ...extra })
     }
   }
 
@@ -999,6 +1111,65 @@ export function install(rt) {
     }
     if (pendingMatch !== undefined) return { found: true, persisted: false, record: pendingMatch }
     return { found: false, persisted: false }
+  }
+  const findRawActiveLedgerUserRecords = (roomId, { inboxId, rpcId } = {}) => {
+    if (typeof roomId !== 'string' || roomId === '') return []
+    const trimmedInboxId = typeof inboxId === 'string' ? inboxId.trim() : ''
+    const trimmedRpcId = typeof rpcId === 'string' ? rpcId.trim() : ''
+    if (trimmedInboxId === '' && trimmedRpcId === '') return []
+    const book = bookOf(roomId)
+    if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return []
+    const records = rt.ledger?.records?.(book) ?? []
+    const superseded = supersededSeqsOf(records)
+    const matches = []
+    for (const record of records) {
+      if (!isRoomLedgerUserHandoverRecord(record, trimmedInboxId, trimmedRpcId)) continue
+      if (Number.isInteger(record.seq) && superseded?.has(record.seq) === true) continue
+      matches.push(record)
+    }
+    return matches
+  }
+  const reconcileRoomLedgerWithSessionEvents = async (roomOrId, events) => {
+    const room = typeof roomOrId === 'string' ? rt.roomOf(roomOrId) : roomOrId
+    if (room === undefined || !Array.isArray(events) || events.length === 0) return 0
+    const book = bookOf(room.id)
+    if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return 0
+    const records = rt.ledger?.records?.(book) ?? []
+    if (records.length === 0) return 0
+    const superseded = supersededSeqsOf(records)
+    const activeUserRecords = records.filter(record => (
+      record !== null
+      && typeof record === 'object'
+      && record.kind === undefined
+      && record.botId === undefined
+      && record.session !== true
+      && record.event === undefined
+      && Number.isInteger(record.seq)
+      && superseded?.has(record.seq) !== true
+      && ((typeof record.rpcId === 'string' && record.rpcId.trim() !== '')
+        || (typeof record.messageId === 'string' && record.messageId.trim() !== ''))
+    ))
+    if (activeUserRecords.length === 0) return 0
+    const nativeInboxIds = new Set()
+    const nativeRpcIds = new Set()
+    for (const ev of events) {
+      if (ev?.type !== 'user/message' || ev.data?.source?.kind !== 'user') continue
+      if (typeof ev.data?.id === 'string' && ev.data.id.trim() !== '') nativeInboxIds.add(ev.data.id.trim())
+      if (typeof ev.data?.source?.rpcId === 'string' && ev.data.source.rpcId.trim() !== '') {
+        nativeRpcIds.add(ev.data.source.rpcId.trim())
+      }
+    }
+    if (nativeInboxIds.size === 0 && nativeRpcIds.size === 0) return 0
+    let fixed = 0
+    for (const record of activeUserRecords) {
+      const rpc = typeof record.rpcId === 'string' ? record.rpcId.trim() : ''
+      const msgId = typeof record.messageId === 'string' ? record.messageId.trim() : ''
+      if ((rpc !== '' && nativeRpcIds.has(rpc)) || (msgId !== '' && nativeInboxIds.has(msgId))) {
+        await supersedeRoomLedgerLine(room, record, 'session-claimed-reconcile')
+        fixed += 1
+      }
+    }
+    return fixed
   }
   const findRoomLedgerRpc = (roomId, rpcId) => findRoomLedgerHandover(roomId, { rpcId })
   const roomLedgerGen = roomId => (
@@ -3215,13 +3386,15 @@ export function install(rt) {
   // or visibly pause yielded/interrupted work as `needs_verification` instead of blindly stopping.
   rt.settleRoomBatches = async () => {
     const liveAgents = ctx.get?.('agents')
-    if (liveAgents !== undefined) {
-      for (const room of Object.values(rt.state?.rooms ?? {})) {
-        const roomSid = rt.sessionOfRoom(room)
-        if (typeof roomSid !== 'string' || roomSid === '') continue
-        const liveRoomAgent = liveAgents.get?.(roomSid)
-        if (liveRoomAgent !== undefined) pruneCommittedRoomInbox(room, liveRoomAgent)
+    for (const room of Object.values(rt.state?.rooms ?? {})) {
+      const roomSid = rt.sessionOfRoom(room)
+      const liveRoomAgent = typeof roomSid === 'string' && roomSid !== '' ? liveAgents?.get?.(roomSid) : undefined
+      if (liveRoomAgent !== undefined) {
+        const events = typeof liveRoomAgent.session?.snapshotEvents === 'function' ? liveRoomAgent.session.snapshotEvents() : undefined
+        if (Array.isArray(events)) await reconcileRoomLedgerWithSessionEvents(room, events)
+        pruneCommittedRoomInbox(room, liveRoomAgent)
       }
+      await recoverPendingRoomLedgerDispatches(room, liveRoomAgent)
     }
     const resumedSecrets = await rt.recoverGroupSecretAnswers?.()
     if (typeof rt.hasExistingCoordDb === 'function' && !rt.hasExistingCoordDb()) return
@@ -3723,8 +3896,14 @@ export function install(rt) {
     invitePosterId,
     dedupExcludeExchangeId,
     userOriginated = false,
+    ledgerDispatchSeq,
   } = {}) {
-    if (callees.length === 0) return { ok: true }
+    if (callees.length === 0) {
+      if (Number.isInteger(ledgerDispatchSeq)) {
+        markRoomLedgerDispatched(rt.roomOf(round.roomId), ledgerDispatchSeq, { all: true })
+      }
+      return { ok: true }
+    }
     // An invite (no explicit delegation call, no result, no resume) wakes its members
     // without any work row: register the input it carries when the round arms the slots,
     // so admission dedup sees the execution starting here (`scanGroupInvites`) however the
@@ -3780,6 +3959,10 @@ export function install(rt) {
       slot.note = note
       slot.batch = round.batches
       if (userOriginated === true) slot.userOriginated = true
+      if (Number.isInteger(ledgerDispatchSeq)) {
+        slot.ledgerDispatchSeqs ??= new Set()
+        slot.ledgerDispatchSeqs.add(ledgerDispatchSeq)
+      }
       if (workId !== undefined) slot.workId = workId
       if (effectiveBy === undefined) delete slot.by
       else slot.by = effectiveBy
@@ -3996,6 +4179,9 @@ export function install(rt) {
           if (agent.inbox.remove(line.id) === true && agent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
             void ctx.sessions.flush(agent.session).catch(() => {})
           }
+          if (existing.record?.dispatch === 'pending') {
+            void recoverPendingRoomLedgerDispatches(room, agent)
+          }
           continue
         }
         if (findInFlightRoomDrain(room.id, identity) !== undefined) continue
@@ -4005,6 +4191,8 @@ export function install(rt) {
           seq: existing.record?.seq,
           state: 'writing',
           userMessageLanded: false,
+          sessionAborted: false,
+          claimedTurn: undefined,
         }
         trackInFlightRoomDrain(room.id, drainEntry)
         let record
@@ -4036,6 +4224,7 @@ export function install(rt) {
               ...(line.eventSeq !== undefined ? { eventSeq: line.eventSeq } : {}),
               ...(line.eventSession !== undefined ? { eventSession: line.eventSession } : {}),
               ...(inboxId !== undefined ? { messageId: inboxId } : {}),
+              dispatch: 'pending',
             })
             drainEntry.seq = record.seq
             const write = lineWrites.get(lineWriteKey(room, record.seq)) ?? rt.ledger.written?.(book)
@@ -4056,12 +4245,12 @@ export function install(rt) {
           }
 
           // Commit Point A: reconcile ownership with DSH's native turn before drawing or
-          // scheduling members. If DSH claimed this inbox item while the ledger write was
-          // pending and emitted (or is emitting) `user/message`, supersede the ledger row
-          // durably and yield so the message executes and appears exactly once.
+          // scheduling members. Never flip ownership on a fixed timeout: wait until THIS
+          // target message lands as native `user/message`, OR the claimed DSH turn ends
+          // without emitting it, OR the round is aborted.
           if (drainEntry.state === 'session-won' && !drainEntry.userMessageLanded && !sessionHasRoomUserMessage(agent, identity)) {
             if (agent?.status === 'running' && typeof roomSid === 'string' && roomSid !== '') {
-              await waitSessionTurnUpdate(roomSid, signal)
+              await waitSessionHandover(roomSid, agent, drainEntry, identity, signal)
             }
           }
           const sessionOwns = drainEntry.userMessageLanded === true || sessionHasRoomUserMessage(agent, identity)
@@ -4071,13 +4260,30 @@ export function install(rt) {
             else if (existing.record !== undefined) await supersedeRoomLedgerLine(room, existing.record, 'session-claimed')
             continue
           }
+          if (drainEntry.state === 'session-won' && signal?.aborted === true && drainEntry.sessionAborted !== true && agent?.status === 'running') {
+            // Round aborted while DSH is still running its claimed turn: do NOT flip ownership
+            // back to ledger-won. Keep provisional suppression active so `session/event` persists
+            // `supersede` when DSH's `user/message` lands (or unhides if the turn ends empty).
+            if (Number.isInteger(drainEntry.seq)) {
+              trackPendingSessionHandover(room.id, {
+                seq: drainEntry.seq,
+                inboxId,
+                rpcId,
+                claimedTurn: drainEntry.claimedTurn,
+                record: record ?? existing.record,
+              })
+            }
+            break
+          }
           if (drainEntry.state === 'session-won' && Number.isInteger(drainEntry.seq)) {
-            // DSH aborted between pre-step and user/message append: unhide our persisted row.
+            // DSH definitively ended/rejected its turn without appending `user/message`: unhide our persisted row.
             clearSessionClaimedSeq(room.id, drainEntry.seq)
           }
           drainEntry.state = 'ledger-won'
 
-          // The ledger now durably owns this message on disk; dequeue from DSH inbox.
+          // The ledger now durably owns this message AND its `dispatch: 'pending'` responsibility
+          // on disk; dequeue from DSH inbox before drawing and dispatching to target members.
+          const activeRecord = record ?? existing.record
           const removed = agent.inbox.remove(line.id)
           if (removed && agent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
             void ctx.sessions.flush(agent.session).catch(() => {})
@@ -4098,7 +4304,12 @@ export function install(rt) {
           const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
           const speakers = addressedMembers(invite, members)
           const note = mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user'
-          callIn(round, speakers, note, undefined, { ordered: invite.ordered === true, inviteText: line.text ?? '', userOriginated: true })
+          callIn(round, speakers, note, undefined, {
+            ordered: invite.ordered === true,
+            inviteText: line.text ?? '',
+            userOriginated: true,
+            ...(Number.isInteger(activeRecord?.seq) ? { ledgerDispatchSeq: activeRecord.seq } : {}),
+          })
         } finally {
           untrackInFlightRoomDrain(room.id, drainEntry)
         }
@@ -4153,6 +4364,7 @@ export function install(rt) {
     const member = rt.botOf(slot.id)
     if (member === undefined || !room.members.includes(slot.id)) {
       slot.status = 'left'
+      markSlotLedgerDispatched(room, slot, { skipped: 'left' })
       await exitMemberRoomCalls(room, slot.id, { round, signal })
       return
     }
@@ -4172,6 +4384,7 @@ export function install(rt) {
     }
     if (session === undefined) {
       slot.status = 'left'
+      markSlotLedgerDispatched(room, slot, { skipped: 'left' })
       await exitMemberRoomCalls(room, member.id, { round, signal })
       return
     }
@@ -4226,6 +4439,7 @@ export function install(rt) {
       (turnNumber) => { finishedTurn = turnNumber },
       () => {
         slot.deliveredResultWake = true
+        markSlotLedgerDispatched(room, slot)
         consumeParentResults(slot.workId, consumedResultSeq, consumedFinished)
         if (slot.workId !== undefined && consumedResultSeq > 0) {
           rt.markWorkDeliveredPairs?.(slot.workId, consumedResultSeq, session.id)
@@ -4256,6 +4470,7 @@ export function install(rt) {
       consumeInvites(turnInvites)
     }
     if (reply?.left === true) {
+      markSlotLedgerDispatched(room, slot, { skipped: 'left' })
       clearPresented(room.id, member.id)
       if (slot.exchangeId !== undefined) explicitCallsByExchange.delete(slot.exchangeId)
       slot.status = 'left'
@@ -4705,10 +4920,13 @@ export function install(rt) {
     adoptedRoomMonitors.clear()
     laterPosts.clear()
     inFlightRoomDrains.clear()
+    pendingSessionHandovers.clear()
     sessionClaimedSeqs.clear()
     sessionClaimedGen.clear()
+    inFlightRecoveredDispatches.clear()
+    rewakeAfterStrippedPreStep.clear()
     for (const waiters of sessionTurnWaiters.values()) {
-      for (const wake of waiters) wake()
+      for (const wake of [...waiters]) wake()
     }
     sessionTurnWaiters.clear()
     const active = [...roundRuns.values()].flatMap(runs => [...runs])
@@ -4961,9 +5179,11 @@ export function install(rt) {
       // are never woken, however long the post queued, and nothing is scanned or merged
       // a second time (the admission-time merge is the single one).
       const admissionDuplicateIds = post.dedupAdmitted === true ? new Set((post.dedupDuplicateIds ?? []).filter(Boolean)) : undefined
-      const speakers = admissionDuplicateIds === undefined
+      const skipSpeakerIds = post.skipSpeakerIds
+      const speakers = (admissionDuplicateIds === undefined
         ? opened.speakers
-        : opened.speakers.filter(peer => !admissionDuplicateIds.has(peer.id))
+        : opened.speakers.filter(peer => !admissionDuplicateIds.has(peer.id)))
+        .filter(peer => !(skipSpeakerIds?.has?.(peer.id)))
       let admittedSpeakersForPost
       // The queued-relay marker clears whether or not any speaker survived: a post whose
       // every target was deduplicated (at admission or in `openRoomCall` below) opens NO
@@ -5047,17 +5267,24 @@ export function install(rt) {
           // `dedupeInviteSpeakers` again) — execute the post's task with no work row of
           // their own: register the invite with its poster identity so the original
           // poster's private-DM admission dedup sees the execution while it runs.
-          callIn(round, speakers, postNote ?? 'new message in the group', undefined, {
+          const userMentions = userPost(post) ? mentionsIn(post.text ?? '', everyone, post.references) : undefined
+          const fallbackNote = userMentions !== undefined
+            ? (userMentions.all || userMentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user')
+            : 'new message in the group'
+          callIn(round, speakers, postNote ?? fallbackNote, undefined, {
             ordered,
             inviteText: post.fullText ?? post.text ?? '',
             ...(poster !== undefined ? { invitePosterId: poster.id } : {}),
             ...(userPost(post) || post.goal === 'draft' || post.goal === 'resume' ? { userOriginated: true } : {}),
+            ...(Number.isInteger(post.ledgerDispatchSeq) ? { ledgerDispatchSeq: post.ledgerDispatchSeq } : {}),
           })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
             for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
           }
           if (poster !== undefined) expandScopedReports(room.id, poster.id, speakers)
         }
+      } else if (Number.isInteger(post.ledgerDispatchSeq)) {
+        markRoomLedgerDispatched(room, post.ledgerDispatchSeq, { all: true })
       }
       if (relayParentId !== undefined && speakers.length === 0) clearPendingChildRelay(relayParentId, post.exchangeId)
       if (post.reportBack && poster !== undefined) {
@@ -5153,15 +5380,21 @@ export function install(rt) {
       recordRoundOnReports(room, round, { aborted: signal.aborted })
       await rt.save()
     } finally {
+      const recoveredSeqs = posts.map(post => post.ledgerDispatchSeq).filter(Number.isInteger)
+      if (recoveredSeqs.length > 0) untrackRecoveredDispatches(room.id, recoveredSeqs)
       finalizing.delete(room.id)
       const later = laterPosts.get(room.id) ?? []
       const stopped = stoppedFinishing.delete(room.id)
       if (!signal.aborted && !stopped && !disposed && later.length > 0 && rt.roomOf(room.id) === room) {
         laterPosts.delete(room.id)
         startRound(room, later, agent)
-      } else if (!disposed) {
-        rt.publishFeed?.('live', {})
-        void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
+      } else {
+        const droppedLaterSeqs = later.map(post => post.ledgerDispatchSeq).filter(Number.isInteger)
+        if (droppedLaterSeqs.length > 0) untrackRecoveredDispatches(room.id, droppedLaterSeqs)
+        if (!disposed) {
+          rt.publishFeed?.('live', {})
+          void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
+        }
       }
     }
   }
@@ -6475,6 +6708,7 @@ export function install(rt) {
       for (const slot of running.slots) {
         if (slot.id === keepBotId || slot.status !== 'waiting') continue
         slot.status = 'cancelled'
+        markSlotLedgerDispatched(room, slot, { cancelled: true })
         if (slot.workId !== undefined) writableDb()?.stopWork(slot.workId, { reason: 'Stopped other room work' })
       }
       running.nudge?.()
@@ -6509,6 +6743,9 @@ export function install(rt) {
       }
     }
     const round = rt.roomActive(room.id)
+    for (const item of pendingRoomLedgerDispatches(room)) {
+      markRoomLedgerDispatched(room, item.record.seq, { all: true, cancelled: true })
+    }
     if (round) await attempt(async () => rt.stopRoomRound(room.id))
     const memberResults = await Promise.allSettled(room.members.map(botId => stopMemberWork(room.id, botId, { wake: false })))
     let stopped = false
@@ -6622,6 +6859,138 @@ export function install(rt) {
   }
   rt.greetRoom = greetRoom
 
+  const pendingRoomLedgerDispatches = (room) => {
+    if (room === undefined) return []
+    const book = bookOf(room.id)
+    if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return []
+    const records = rt.ledger?.records?.(book) ?? []
+    if (records.length === 0) return []
+    const superseded = supersededSeqsOf(records)
+    const { dispatchedAll, dispatchedBots } = dispatchedStateOf(records)
+    const recovering = inFlightRecoveredDispatches.get(room.id)
+    const activeRound = runningRound(room.id)
+    const laterSeqs = new Set((laterPosts.get(room.id) ?? []).map(post => post.ledgerDispatchSeq).filter(Number.isInteger))
+    const members = room.members.map(rt.botOf).filter(Boolean)
+    const pending = []
+    for (const record of records) {
+      if (
+        record === null
+        || typeof record !== 'object'
+        || record.kind !== undefined
+        || record.botId !== undefined
+        || record.session === true
+        || record.event !== undefined
+        || record.dispatch !== 'pending'
+        || !Number.isInteger(record.seq)
+      ) continue
+      if (isSeqSuperseded(room.id, record.seq, superseded)) continue
+      if (dispatchedAll?.has(record.seq) === true) continue
+      if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) continue
+      if (hasInFlightRoomDrainSeq(room.id, record.seq)) continue
+      if (recovering?.has(record.seq) === true) continue
+      if (laterSeqs.has(record.seq)) continue
+      const mentions = mentionsIn(record.text ?? '', members)
+      const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
+      const allSpeakers = addressedMembers(invite, members)
+      const doneBots = dispatchedBots?.get(record.seq)
+      const uncompletedSpeakers = doneBots === undefined
+        ? allSpeakers
+        : allSpeakers.filter(peer => !doneBots.has(peer.id))
+      if (uncompletedSpeakers.length === 0) {
+        markRoomLedgerDispatched(room, record.seq, { all: true })
+        continue
+      }
+      const activeSlots = activeRound?.slots ?? []
+      const remainingSpeakers = activeSlots.length === 0
+        ? uncompletedSpeakers
+        : uncompletedSpeakers.filter(peer => !activeSlots.some(slot => slot.id === peer.id && slot.ledgerDispatchSeqs?.has(record.seq)))
+      if (remainingSpeakers.length === 0) continue
+      const skipIds = new Set(doneBots ?? [])
+      for (const peer of uncompletedSpeakers) {
+        if (!remainingSpeakers.includes(peer)) skipIds.add(peer.id)
+      }
+      const note = mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user'
+      pending.push({
+        record,
+        invite,
+        speakers: remainingSpeakers,
+        skipSpeakerIds: skipIds.size > 0 ? skipIds : undefined,
+        note,
+      })
+    }
+    return pending
+  }
+
+  async function recoverPendingRoomLedgerDispatches(roomOrId, agent) {
+    const room = typeof roomOrId === 'string' ? rt.roomOf(roomOrId) : roomOrId
+    if (room === undefined || disposed || rt.deletingRooms?.has(room.id) || rt.readOnly?.() !== undefined) return 0
+    const initial = pendingRoomLedgerDispatches(room)
+    if (initial.length === 0) return 0
+    // Reconcile against native session events before re-dispatching so a crash between
+    // native `user/message` flush and ledger `supersede` flush never double-dispatches.
+    if (typeof agent?.session?.snapshotEvents === 'function') {
+      await reconcileRoomLedgerWithSessionEvents(room, agent.session.snapshotEvents())
+    } else if (typeof rt.readSessionEvidence === 'function') {
+      const roomSid = rt.sessionOfRoom(room)
+      if (typeof roomSid === 'string' && roomSid !== '') {
+        try {
+          const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+          if (evidence?.status === 'ok' && Array.isArray(evidence.events)) {
+            await reconcileRoomLedgerWithSessionEvents(room, evidence.events)
+          }
+        } catch {}
+      }
+    }
+    if (disposed || rt.deletingRooms?.has(room.id) || rt.readOnly?.() !== undefined) return 0
+    const pending = pendingRoomLedgerDispatches(room)
+    if (pending.length === 0) return 0
+    ensureRoomLog(room)
+    for (const { record } of pending) {
+      if (!room.log.some(line => line.seq === record.seq)) {
+        const line = cutLine(record)
+        const at = Number.isInteger(line.seq) ? room.log.findIndex(other => Number.isInteger(other.seq) && other.seq > line.seq) : -1
+        room.log = (at === -1 ? [...room.log, line] : [...room.log.slice(0, at), line, ...room.log.slice(at)]).slice(-ROOM_LOG_MAX)
+      }
+      if (Number.isInteger(record.seq) && record.seq > room.seq) room.seq = record.seq
+    }
+    const seqs = pending.map(item => item.record.seq)
+    trackRecoveredDispatches(room.id, seqs)
+    const recoveredPosts = pending.map(({ record, skipSpeakerIds }) => ({
+      logged: record.seq,
+      text: record.text ?? '',
+      ...(record.via ? { via: record.via } : {}),
+      ...(typeof record.rpcId === 'string' && record.rpcId !== '' ? { rpcId: record.rpcId } : {}),
+      ...(typeof record.messageId === 'string' && record.messageId !== '' ? { messageId: record.messageId } : {}),
+      ledgerDispatchSeq: record.seq,
+      ...(skipSpeakerIds !== undefined ? { skipSpeakerIds } : {}),
+    }))
+    const running = runningRound(room.id)
+    if (running !== undefined && !running.starting && !running.closed && !running.abort?.signal.aborted) {
+      for (const item of pending) {
+        callIn(running, item.speakers, item.note, undefined, {
+          ordered: item.invite.ordered === true,
+          inviteText: item.record.text ?? '',
+          userOriginated: true,
+          ledgerDispatchSeq: item.record.seq,
+        })
+      }
+      const activeRuns = [...(roundRuns.get(room.id) ?? [])]
+      if (activeRuns.length > 0) {
+        void Promise.allSettled(activeRuns).finally(() => untrackRecoveredDispatches(room.id, seqs))
+      } else {
+        untrackRecoveredDispatches(room.id, seqs)
+      }
+      return pending.length
+    }
+    if (finalizing.has(room.id) || running !== undefined) {
+      laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...recoveredPosts])
+      return pending.length
+    }
+    startRound(room, recoveredPosts, agent)
+    return pending.length
+  }
+  rt.recoverPendingRoomLedgerDispatches = recoverPendingRoomLedgerDispatches
+
   const roomIdForAgent = (agent) => {
     const id = agent?.id ?? agent?.session?.id
     if (typeof id !== 'string' || id === '') return undefined
@@ -6632,21 +7001,50 @@ export function install(rt) {
     return undefined
   }
 
-  // Prune any crash-surviving inbox entries whose room ledger handover already landed on disk
-  // before DSH releases queued input on resume (`agent/created` listeners are awaited serially).
+  // Reconcile any missing ledger `supersede`, prune crash-surviving inbox entries whose
+  // room ledger handover already landed on disk, and resume any persisted `dispatch: 'pending'`
+  // user invites before DSH releases queued input (`agent/created` listeners are awaited serially).
   ctx.on('agent/created', async ({ agent } = {}) => {
     if (agent === undefined) return
     await rt.load()
     const roomId = roomIdForAgent(agent)
-    if (roomId !== undefined) pruneCommittedRoomInbox(roomId, agent)
+    if (roomId === undefined) return
+    const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
+    if (Array.isArray(events)) await reconcileRoomLedgerWithSessionEvents(roomId, events)
+    pruneCommittedRoomInbox(roomId, agent)
+    await recoverPendingRoomLedgerDispatches(roomId, agent)
   })
 
   // Observe native room session user/message writes and turn endings so any concurrent
-  // `drainRoomInbox` write-ahead yields synchronously to the DSH turn.
+  // `drainRoomInbox` write-ahead yields synchronously to the DSH turn, and as defense-in-depth
+  // supersede any active matching ledger row if native `user/message` arrives after drain exit.
   ctx.on('session/event', (session, event) => {
     const sid = session?.id
     if (typeof sid !== 'string' || sid === '') return
     if (event?.type === 'turn/end') {
+      const room = rt.roomOf(sid)
+      if (room !== undefined) {
+        const endedTurn = Number.isInteger(event.data?.turn) ? event.data.turn : undefined
+        const drains = inFlightRoomDrains.get(room.id)
+        if (drains !== undefined) {
+          for (const entry of drains) {
+            if (entry.state === 'session-won' && !entry.userMessageLanded
+              && (endedTurn === undefined || !Number.isInteger(entry.claimedTurn) || endedTurn >= entry.claimedTurn)) {
+              entry.sessionAborted = true
+            }
+          }
+        }
+        const pendingHandovers = pendingSessionHandovers.get(room.id)
+        if (pendingHandovers !== undefined) {
+          for (const entry of [...pendingHandovers]) {
+            if (endedTurn === undefined || !Number.isInteger(entry.claimedTurn) || endedTurn >= entry.claimedTurn) {
+              pendingHandovers.delete(entry)
+              clearSessionClaimedSeq(room.id, entry.seq)
+            }
+          }
+          if (pendingHandovers.size === 0) pendingSessionHandovers.delete(room.id)
+        }
+      }
       wakeSessionTurnWaiters(sid)
       return
     }
@@ -6657,13 +7055,63 @@ export function install(rt) {
     const rpcId = typeof event.data?.source?.rpcId === 'string' && event.data.source.rpcId.trim() !== ''
       ? event.data.source.rpcId.trim()
       : undefined
-    const inflight = findInFlightRoomDrain(room.id, { inboxId, rpcId })
+    const identity = { inboxId, rpcId }
+    const inflight = findInFlightRoomDrain(room.id, identity)
     if (inflight !== undefined && inflight.state !== 'ledger-won') {
       inflight.state = 'session-won'
       inflight.userMessageLanded = true
       noteSessionClaimedSeq(room.id, inflight.seq)
     }
+    removePendingSessionHandover(room.id, identity)
+    // Defense-in-depth: if no active drain owns writing `supersede` (or the drain already
+    // finished/exited), immediately persist `supersede` for any active matching ledger row so
+    // disk never retains two active user commits for the same message identity.
+    if (inflight === undefined || inflight.state === 'ledger-won') {
+      for (const staleRecord of findRawActiveLedgerUserRecords(room.id, identity)) {
+        void supersedeRoomLedgerLine(room, staleRecord, 'session-claimed')
+      }
+    }
     wakeSessionTurnWaiters(sid)
+  })
+
+  // Observe room agent status transitions to wake ownership waiters on non-running exits
+  // and synchronously re-wake fresh queued inbox input when step-1 `agent/pre-step` stripped
+  // a stale committed head item (preventing DSH's empty-step exit from stranding later input).
+  ctx.on('agent/status', ({ agent, status } = {}) => {
+    if (agent === undefined) return
+    const sid = agent.id
+    if (typeof sid !== 'string' || sid === '') return
+    if (status !== 'running') {
+      const roomId = roomIdForAgent(agent)
+      const pendingHandovers = roomId !== undefined ? pendingSessionHandovers.get(roomId) : undefined
+      if (pendingHandovers !== undefined) {
+        const room = rt.roomOf(roomId)
+        for (const entry of [...pendingHandovers]) {
+          pendingHandovers.delete(entry)
+          if (sessionHasRoomUserMessage(agent, entry)) {
+            if (room !== undefined && entry.record !== undefined) {
+              void supersedeRoomLedgerLine(room, entry.record, 'session-claimed')
+            }
+          } else {
+            clearSessionClaimedSeq(roomId, entry.seq)
+          }
+        }
+        if (pendingHandovers.size === 0) pendingSessionHandovers.delete(roomId)
+      }
+      wakeSessionTurnWaiters(sid)
+    }
+    if (status !== 'idle') return
+    if (!rewakeAfterStrippedPreStep.delete(sid)) return
+    if (disposed || rt.readOnly?.() !== undefined) return
+    const roomId = roomIdForAgent(agent)
+    if (roomId !== undefined) pruneCommittedRoomInbox(roomId, agent)
+    const nextTurn = agent.inbox?.nextTurn ?? []
+    const nextStep = agent.inbox?.nextStep ?? []
+    const target = nextTurn.length > 0 ? 'next-turn' : (nextStep.length > 0 ? 'next-step' : undefined)
+    const tail = target === 'next-turn' ? nextTurn.at(-1) : (target === 'next-step' ? nextStep.at(-1) : undefined)
+    if (tail !== undefined && typeof agent.send === 'function' && agent.inbox?.remove?.(tail.id) === true) {
+      agent.send(tail, target, true)
+    }
   })
 
   // Commit Point B: mutual-exclusion gate on DSH's `agent/pre-step` boundary for group room
@@ -6700,6 +7148,7 @@ export function install(rt) {
       const inflight = findInFlightRoomDrain(roomId, { inboxId, rpcId })
       if (inflight !== undefined && inflight.state === 'writing') {
         inflight.state = 'session-won'
+        inflight.claimedTurn = Number.isInteger(payload.turn) ? payload.turn : undefined
         noteSessionClaimedSeq(roomId, inflight.seq)
         claimedInFlight.push({ inflight, inboxId, rpcId })
       }
@@ -6712,23 +7161,61 @@ export function install(rt) {
       return r !== '' && strippedRpcIds.has(r)
     }
 
+    const armRewakeIfPending = () => {
+      pruneCommittedRoomInbox(roomId, agent)
+      const hasPending = (agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0
+      if (hasPending) rewakeAfterStrippedPreStep.set(agent.id, true)
+    }
+
     if (strippedIds.size > 0 || strippedRpcIds.size > 0) {
       const remaining = payload.messages.filter(m => !matchesStripped(m))
       if (payload.step === 1 && remaining.length === 0) {
+        armRewakeIfPending()
         return { kind: 'enter', messages: [] }
       }
       payload.messages = remaining
     }
 
-    const decision = await next()
-    if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) {
+    const releaseClaimed = () => {
       for (const { inflight, inboxId, rpcId } of claimedInFlight) {
         if (inflight.state === 'session-won' && !inflight.userMessageLanded && !sessionHasRoomUserMessage(agent, { inboxId, rpcId })) {
           inflight.state = 'writing'
+          inflight.sessionAborted = true
           clearSessionClaimedSeq(roomId, inflight.seq)
         }
       }
+      if (claimedInFlight.length > 0 && typeof agent.id === 'string' && agent.id !== '') {
+        wakeSessionTurnWaiters(agent.id)
+      }
+    }
+
+    let decision
+    try {
+      decision = await next()
+    } catch (error) {
+      releaseClaimed()
+      throw error
+    }
+    if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) {
+      releaseClaimed()
       return decision
+    }
+    if (claimedInFlight.length > 0) {
+      let releasedAny = false
+      for (const { inflight, inboxId, rpcId } of claimedInFlight) {
+        const stillIncluded = decision.messages.some(m => (
+          isRoomUserMessage(m)
+          && ((inboxId !== undefined && m.id === inboxId)
+            || (rpcId !== undefined && typeof m.source?.rpcId === 'string' && m.source.rpcId.trim() === rpcId))
+        ))
+        if (!stillIncluded && inflight.state === 'session-won' && !inflight.userMessageLanded && !sessionHasRoomUserMessage(agent, { inboxId, rpcId })) {
+          inflight.state = 'writing'
+          inflight.sessionAborted = true
+          clearSessionClaimedSeq(roomId, inflight.seq)
+          releasedAny = true
+        }
+      }
+      if (releasedAny && typeof agent.id === 'string' && agent.id !== '') wakeSessionTurnWaiters(agent.id)
     }
     if (strippedIds.size === 0 && strippedRpcIds.size === 0) return decision
     const filtered = decision.messages.filter(m => !matchesStripped(m))
@@ -6736,6 +7223,7 @@ export function install(rt) {
     if (filtered.some(m => m?.source?.kind !== 'runtime-context')) {
       return { ...decision, messages: filtered }
     }
+    if (payload.step === 1) armRewakeIfPending()
     return { ...decision, messages: [] }
   })
 

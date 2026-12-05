@@ -122,6 +122,11 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: group rounds',
     'on session/event',
     'effect ds-bot: group step lines',
+    // groups.js: group inbox-to-ledger ownership handover, dispatch recovery, and pre-step backstop.
+    'on agent/created',
+    'on session/event',
+    'on agent/status',
+    'on agent/pre-step',
     'on llm/stream',
     'on agent/created',
     'on agent/disposed',
