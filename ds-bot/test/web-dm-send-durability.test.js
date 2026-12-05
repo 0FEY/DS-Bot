@@ -6952,3 +6952,478 @@ test('PR #3128 R18 P1-2: stop-room-work while native claim is paused carries sel
     assert.equal(allCopies(freshInputs, freshMarker), 1, `rollBack=${rollBack}: fresh message after stop must deliver once`)
   }
 })
+
+test('PR #3128 R19 P1-1: cold crash after assistant relay request (TOOL_NOT_STARTED) or mid-relay (TOOL_OUTCOME_UNKNOWN) recovers unreceived work and dedups already-received work by message identity', { timeout: 45000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const copiesOf = (text, needle) => String(text).split(needle).length - 1
+  const allCopies = (events, needle) => events.reduce((n, ev) => n + copiesOf(textOf(ev.data), needle), 0)
+  const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+
+  // Case A: crash after assistant/message (tool-call) persisted, before tools.execute starts (TOOL_NOT_STARTED).
+  {
+    const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+    const book = `group-${room.id}`
+    const rid = randomUUID()
+    const marker = `r19notstarted${randomUUID().replaceAll('-', '')}`
+    const text = `@${writer.name} ${marker}`
+
+    const realAppendFile = fsPromises.appendFile
+    const atAppend = Promise.withResolvers()
+    const releaseAppend = Promise.withResolvers()
+    let writesFailed = 0
+    fsPromises.appendFile = async function (path, line, ...rest) {
+      if (
+        typeof path === 'string'
+        && path.startsWith(host.baseDir + sep)
+        && typeof line === 'string'
+        && line.includes(rid)
+        && line.includes('"dispatch":"pending"')
+        && writesFailed === 0
+      ) {
+        atAppend.resolve()
+        await releaseAppend.promise
+        writesFailed += 1
+        throw Object.assign(new Error('R19 P1-1a one-shot EIO'), { code: 'EIO' })
+      }
+      return realAppendFile.call(this, path, line, ...rest)
+    }
+    syncBuiltinESMExports()
+
+    const realExecute = host.root.tools.execute
+    const atExecute = Promise.withResolvers()
+    const releaseExecute = Promise.withResolvers()
+    host.root.tools.execute = async function (input) {
+      if (input.agent?.id === sid && input.calls.some(c => c.name === 'group_relay' || c.name === 'run_code')) {
+        atExecute.resolve()
+        await releaseExecute.promise
+      }
+      return realExecute.call(this, input)
+    }
+
+    const enteredMaint = Promise.withResolvers()
+    const releaseMaint = Promise.withResolvers()
+    const maint = agent.runMaintenance(() => {
+      enteredMaint.resolve()
+      return releaseMaint.promise
+    })
+    t.after(() => {
+      releaseMaint.resolve()
+      releaseAppend.resolve()
+      releaseExecute.resolve()
+      host.holdGate.resolve()
+      fsPromises.appendFile = realAppendFile
+      syncBuiltinESMExports()
+      host.root.tools.execute = realExecute
+    })
+
+    await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maint not entered'))])
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    round.nudge()
+    await Promise.race([atAppend.promise, delay(5000).then(() => assert.fail('append not reached'))])
+    releaseMaint.resolve()
+    await maint
+    await Promise.race([atExecute.promise, delay(5000).then(() => assert.fail('tools.execute not reached'))])
+
+    releaseAppend.resolve()
+    host.holdGate.resolve()
+    await settle(() => writesFailed === 1 && !host.rt.ledger.records(book).some(r => r.dispatch === 'pending' && r.rpcId === rid) && !host.rt.roomActive(room.id), 6000)
+    assert.equal(await host.root.sessions.flush(agent.session), true)
+    await host.rt.ledger.flush()
+    await host.rt.save()
+
+    const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+    await cold.rt.load()
+    const { agent: coldAgent } = await cold.root.sessionController.resolveAgent(sid)
+    const tail = coldAgent.session.snapshotEvents().slice(coldAgent.session.snapshotEvents().findIndex(e => e.type === 'user/message' && e.data?.source?.rpcId === rid))
+    assert.equal(tail.find(e => e.type === 'tool/result')?.data?.error?.code, 'TOOL_NOT_STARTED')
+    assert.equal(tail.find(e => e.type === 'turn/end')?.data?.reason?.kind, 'interrupted')
+
+    assert.deepEqual((await cold.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    await settle(() => !cold.rt.roomActive(room.id) && cold.rt.roomOf(room.id).sessions[writer.id] !== undefined, 6000)
+    const coldWriterSid = cold.rt.roomOf(room.id).sessions[writer.id]
+    const coldWriter = cold.root.get('agents')?.get(coldWriterSid)
+    if (coldWriter) { await coldWriter.whenIdle(); assert.equal(await cold.root.sessions.flush(coldWriter.session), true) }
+    await cold.rt.ledger.flush()
+
+    const witness = await createRealDshWebHost(t, { baseDir: cold.snapshotCrashDisk() })
+    const diskEv = await witness.rt.readSessionEvidence(coldWriterSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(allCopies(roomInputs(diskEv.events), marker), 1, 'TOOL_NOT_STARTED crash must recover strictly 1 member input')
+    assert.equal((await witness.postBot('group-search', { roomId: room.id, query: marker })).body.value.results.length, 1)
+    assert.equal((await witness.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === rid).length, 1)
+
+    releaseExecute.resolve()
+    await agent.whenIdle()
+    await settle(() => !host.rt.roomActive(room.id), 5000)
+  }
+
+  // Case B1: crash mid-relay AFTER `tool/call` is on disk, BEFORE member receives (`TOOL_OUTCOME_UNKNOWN`) -> recovers strictly 1 member input.
+  {
+    const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+    const book = `group-${room.id}`
+    const rid = randomUUID()
+    const marker = `r19unknownunreceived${randomUUID().replaceAll('-', '')}`
+    const text = `@${writer.name} ${marker}`
+
+    const realAppendFile = fsPromises.appendFile
+    const atAppend = Promise.withResolvers()
+    const releaseAppend = Promise.withResolvers()
+    let writesFailed = 0
+    fsPromises.appendFile = async function (path, line, ...rest) {
+      if (
+        typeof path === 'string'
+        && path.startsWith(host.baseDir + sep)
+        && typeof line === 'string'
+        && line.includes(rid)
+        && line.includes('"dispatch":"pending"')
+        && writesFailed === 0
+      ) {
+        atAppend.resolve()
+        await releaseAppend.promise
+        writesFailed += 1
+        throw Object.assign(new Error('R19 P1-1b1 one-shot EIO'), { code: 'EIO' })
+      }
+      return realAppendFile.call(this, path, line, ...rest)
+    }
+    syncBuiltinESMExports()
+
+    const realLoad = host.rt.load
+    const inRelayLoad = Promise.withResolvers()
+    const releaseRelayLoad = Promise.withResolvers()
+    let armedRelayLoad = false
+    let caughtRelayLoad = false
+    host.rt.load = async function (...args) {
+      if (armedRelayLoad && !caughtRelayLoad) {
+        const evs = agent.session.snapshotEvents()
+        const idx = evs.findIndex(e => e.type === 'user/message' && e.data?.source?.rpcId === rid)
+        if (idx >= 0 && evs.slice(idx).some(e => e.type === 'tool/call' && (e.data?.name === 'group_relay' || e.data?.name === 'run_code'))) {
+          caughtRelayLoad = true
+          inRelayLoad.resolve()
+          await releaseRelayLoad.promise
+        }
+      }
+      return realLoad.apply(this, args)
+    }
+
+    const enteredMaint = Promise.withResolvers()
+    const releaseMaint = Promise.withResolvers()
+    const maint = agent.runMaintenance(() => {
+      enteredMaint.resolve()
+      return releaseMaint.promise
+    })
+    t.after(() => {
+      releaseMaint.resolve()
+      releaseAppend.resolve()
+      releaseRelayLoad.resolve()
+      host.holdGate.resolve()
+      host.rt.load = realLoad
+      fsPromises.appendFile = realAppendFile
+      syncBuiltinESMExports()
+    })
+
+    await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maint not entered'))])
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    round.nudge()
+    await Promise.race([atAppend.promise, delay(5000).then(() => assert.fail('append not reached'))])
+    releaseAppend.resolve()
+    host.holdGate.resolve()
+    await settle(() => writesFailed === 1 && !host.rt.ledger.records(book).some(r => r.dispatch === 'pending' && r.rpcId === rid) && !host.rt.roomActive(room.id), 6000)
+    armedRelayLoad = true
+    releaseMaint.resolve()
+    await maint
+    await Promise.race([inRelayLoad.promise, delay(6000).then(() => assert.fail('group_relay rt.load after tool/call not reached'))])
+    assert.equal(await host.root.sessions.flush(agent.session), true)
+    await host.rt.ledger.flush()
+    await host.rt.save()
+
+    const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+    await cold.rt.load()
+    const { agent: coldAgent } = await cold.root.sessionController.resolveAgent(sid)
+    const tail = coldAgent.session.snapshotEvents().slice(coldAgent.session.snapshotEvents().findIndex(e => e.type === 'user/message' && e.data?.source?.rpcId === rid))
+    assert.equal(tail.find(e => e.type === 'tool/result')?.data?.error?.code, 'TOOL_OUTCOME_UNKNOWN')
+
+    assert.deepEqual((await cold.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    await settle(() => !cold.rt.roomActive(room.id) && cold.rt.roomOf(room.id).sessions[writer.id] !== undefined, 6000)
+    const coldWriterSid = cold.rt.roomOf(room.id).sessions[writer.id]
+    const coldWriter = cold.root.get('agents')?.get(coldWriterSid)
+    if (coldWriter) { await coldWriter.whenIdle(); assert.equal(await cold.root.sessions.flush(coldWriter.session), true) }
+    await cold.rt.ledger.flush()
+
+    const witness = await createRealDshWebHost(t, { baseDir: cold.snapshotCrashDisk() })
+    const diskEv = await witness.rt.readSessionEvidence(coldWriterSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(allCopies(roomInputs(diskEv.events), marker), 1, 'TOOL_OUTCOME_UNKNOWN before member receipt must recover strictly 1 input')
+    assert.equal((await witness.postBot('group-search', { roomId: room.id, query: marker })).body.value.results.length, 1)
+    assert.equal((await witness.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === rid).length, 1)
+
+    releaseRelayLoad.resolve()
+    await agent.whenIdle()
+    await settle(() => !host.rt.roomActive(room.id), 5000)
+  }
+
+  // Case B2: crash mid-relay AFTER `tool/call` is on disk AND member already persisted `user/message`
+  // (`TOOL_OUTCOME_UNKNOWN`, no `tool/result` on disk) -> must deduplicate by `roomMessageIdentities`.
+  {
+    const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+    const book = `group-${room.id}`
+    const rid = randomUUID()
+    const marker = `r19outcomeunknown${randomUUID().replaceAll('-', '')}`
+    const text = `@${writer.name} ${marker}`
+
+    const realAppendFile = fsPromises.appendFile
+    const atAppend = Promise.withResolvers()
+    const releaseAppend = Promise.withResolvers()
+    let writesFailed = 0
+    fsPromises.appendFile = async function (path, line, ...rest) {
+      if (
+        typeof path === 'string'
+        && path.startsWith(host.baseDir + sep)
+        && typeof line === 'string'
+        && line.includes(rid)
+        && line.includes('"dispatch":"pending"')
+        && writesFailed === 0
+      ) {
+        atAppend.resolve()
+        await releaseAppend.promise
+        writesFailed += 1
+        throw Object.assign(new Error('R19 P1-1b2 one-shot EIO'), { code: 'EIO' })
+      }
+      return realAppendFile.call(this, path, line, ...rest)
+    }
+    syncBuiltinESMExports()
+
+    const realLoad = host.rt.load
+    const inRelayLoad = Promise.withResolvers()
+    const releaseRelayLoad = Promise.withResolvers()
+    let armedRelayLoad = false
+    let caughtRelayLoad = false
+    host.rt.load = async function (...args) {
+      if (armedRelayLoad && !caughtRelayLoad) {
+        const evs = agent.session.snapshotEvents()
+        const idx = evs.findIndex(e => e.type === 'user/message' && e.data?.source?.rpcId === rid)
+        if (idx >= 0 && evs.slice(idx).some(e => e.type === 'tool/call' && (e.data?.name === 'group_relay' || e.data?.name === 'run_code'))) {
+          caughtRelayLoad = true
+          inRelayLoad.resolve()
+          await releaseRelayLoad.promise
+        }
+      }
+      return realLoad.apply(this, args)
+    }
+
+    const enteredMaint = Promise.withResolvers()
+    const releaseMaint = Promise.withResolvers()
+    const maint = agent.runMaintenance(() => {
+      enteredMaint.resolve()
+      return releaseMaint.promise
+    })
+    t.after(() => {
+      releaseMaint.resolve()
+      releaseAppend.resolve()
+      releaseRelayLoad.resolve()
+      host.holdGate.resolve()
+      host.rt.load = realLoad
+      fsPromises.appendFile = realAppendFile
+      syncBuiltinESMExports()
+    })
+
+    await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maint not entered'))])
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    round.nudge()
+    await Promise.race([atAppend.promise, delay(5000).then(() => assert.fail('append not reached'))])
+    releaseAppend.resolve()
+    host.holdGate.resolve()
+    await settle(() => writesFailed === 1 && !host.rt.ledger.records(book).some(r => r.dispatch === 'pending' && r.rpcId === rid) && !host.rt.roomActive(room.id), 6000)
+    armedRelayLoad = true
+    releaseMaint.resolve()
+    await maint
+    await Promise.race([inRelayLoad.promise, delay(6000).then(() => assert.fail('group_relay rt.load after tool/call not reached'))])
+    assert.equal(await host.root.sessions.flush(agent.session), true)
+    await host.rt.ledger.flush()
+    await host.rt.save()
+
+    // Snapshot 1: room session has `tool/call` persisted with NO `tool/result` yet, and 0 pending ledger rows.
+    const crashDir = host.snapshotCrashDisk()
+
+    // Now let the original host finish delivering to `writer`, so `writer`'s real DSH session
+    // persists `user/message` (carrying `source.roomMessageIdentities`).
+    releaseRelayLoad.resolve()
+    await agent.whenIdle()
+    await settle(() => !host.rt.roomActive(room.id) && host.rt.roomOf(room.id).sessions[writer.id] !== undefined, 6000)
+    const writerSid = host.rt.roomOf(room.id).sessions[writer.id]
+    const writerAgent = host.root.get('agents')?.get(writerSid)
+    if (writerAgent) { await writerAgent.whenIdle(); assert.equal(await host.root.sessions.flush(writerAgent.session), true) }
+    await host.rt.save()
+
+    // Overlay ONLY `writer`'s persisted session + team state onto Snapshot 1, faithfully producing
+    // the real crash cut where `writer` already received the message while room `tool/result` did not flush.
+    const afterWriterDir = host.snapshotCrashDisk()
+    const copyWriterSession = async (srcDir, dstDir) => {
+      for (const entry of await fsPromises.readdir(srcDir, { withFileTypes: true })) {
+        const s = join(srcDir, entry.name)
+        const d = join(dstDir, entry.name)
+        if (entry.isDirectory()) {
+          if (entry.name === writerSid) {
+            await fsPromises.cp(s, d, { recursive: true, force: true })
+          } else {
+            await fsPromises.mkdir(d, { recursive: true })
+            await copyWriterSession(s, d)
+          }
+        } else if (entry.name.includes(writerSid)) {
+          await fsPromises.copyFile(s, d)
+        }
+      }
+    }
+    await copyWriterSession(join(afterWriterDir, 'dsh'), join(crashDir, 'dsh'))
+    await fsPromises.copyFile(join(afterWriterDir, 'bot-home', 'state.json'), join(crashDir, 'bot-home', 'state.json'))
+
+    const cold = await createRealDshWebHost(t, { baseDir: crashDir })
+    await cold.rt.load()
+    const { agent: coldAgent } = await cold.root.sessionController.resolveAgent(sid)
+    const tail = coldAgent.session.snapshotEvents().slice(coldAgent.session.snapshotEvents().findIndex(e => e.type === 'user/message' && e.data?.source?.rpcId === rid))
+    assert.equal(tail.find(e => e.type === 'tool/result')?.data?.error?.code, 'TOOL_OUTCOME_UNKNOWN')
+
+    assert.deepEqual((await cold.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    await delay(600)
+    await settle(() => !cold.rt.roomActive(room.id), 5000)
+    const coldWriter = cold.root.get('agents')?.get(writerSid)
+    if (coldWriter) { await coldWriter.whenIdle(); assert.equal(await cold.root.sessions.flush(coldWriter.session), true) }
+    await cold.rt.ledger.flush()
+
+    const witness = await createRealDshWebHost(t, { baseDir: cold.snapshotCrashDisk() })
+    const diskEv = await witness.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(allCopies(roomInputs(diskEv.events), marker), 1, 'TOOL_OUTCOME_UNKNOWN after member receipt must NOT duplicate delivery')
+    assert.equal((await witness.postBot('group-search', { roomId: room.id, query: marker })).body.value.results.length, 1)
+    assert.equal((await witness.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === rid).length, 1)
+  }
+})
+
+test('PR #3128 R19 P1-2: transient EIO during cold orphan reconstruction retains recovery obligation and self-recovers after disk heals without manual retry', { timeout: 30000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const copiesOf = (text, needle) => String(text).split(needle).length - 1
+  const allCopies = (events, needle) => events.reduce((n, ev) => n + copiesOf(textOf(ev.data), needle), 0)
+  const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+
+  const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+  const book = `group-${room.id}`
+  const rid = randomUUID()
+  const marker = `r19coldretry${randomUUID().replaceAll('-', '')}`
+  const text = `@${writer.name} ${marker}`
+
+  const realAppendFile = fsPromises.appendFile
+  const firstAppendEntered = Promise.withResolvers()
+  const releaseFirstAppend = Promise.withResolvers()
+  const warmReconstructEntered = Promise.withResolvers()
+  const releaseWarmReconstruct = Promise.withResolvers()
+  let warmPendingCount = 0
+  let coldBaseDir = ''
+  let coldDiskDown = true
+  let coldAttempts = 0
+  let coldFailures = 0
+
+  fsPromises.appendFile = async function (path, data, ...rest) {
+    if (typeof path === 'string' && typeof data === 'string' && data.includes(rid) && data.includes('"dispatch":"pending"')) {
+      if (path.startsWith(host.baseDir + sep)) {
+        warmPendingCount += 1
+        if (warmPendingCount === 1) {
+          firstAppendEntered.resolve()
+          await releaseFirstAppend.promise
+          throw Object.assign(new Error('R19 P1-2 warm original EIO'), { code: 'EIO' })
+        }
+        if (warmPendingCount === 2) {
+          warmReconstructEntered.resolve()
+          await releaseWarmReconstruct.promise
+        }
+      } else if (coldBaseDir !== '' && path.startsWith(coldBaseDir + sep)) {
+        coldAttempts += 1
+        if (coldDiskDown) {
+          coldFailures += 1
+          throw Object.assign(new Error('R19 P1-2 transient cold reconstruction EIO'), { code: 'EIO' })
+        }
+      }
+    }
+    return realAppendFile.call(this, path, data, ...rest)
+  }
+  syncBuiltinESMExports()
+
+  const enteredMaint = Promise.withResolvers()
+  const releaseMaint = Promise.withResolvers()
+  const reachedA = Promise.withResolvers()
+  const failA = Promise.withResolvers()
+  let failedA = false
+  const offStream = host.root.on('llm/stream', (options, next) => {
+    if (options.sessionId !== sid) return next()
+    const lastUser = (options.messages ?? []).findLast(m => m.role === 'user' && m.source?.kind === 'user')
+    if (lastUser?.source?.rpcId === rid && !failedA) {
+      return (async function* () {
+        reachedA.resolve()
+        await failA.promise
+        failedA = true
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MALFORMED_RESPONSE', message: 'R19 P1-2 pre-relay error' } } }
+      })()
+    }
+    return next()
+  }, { prepend: true })
+  const maint = agent.runMaintenance(() => {
+    enteredMaint.resolve()
+    return releaseMaint.promise
+  })
+  t.after(() => {
+    releaseFirstAppend.resolve()
+    releaseWarmReconstruct.resolve()
+    releaseMaint.resolve()
+    failA.resolve()
+    host.holdGate.resolve()
+    offStream()
+    fsPromises.appendFile = realAppendFile
+    syncBuiltinESMExports()
+  })
+
+  await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maint not entered'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  round.nudge()
+  await Promise.race([firstAppendEntered.promise, delay(5000).then(() => assert.fail('first append not reached'))])
+  releaseMaint.resolve()
+  await maint
+  await Promise.race([reachedA.promise, delay(5000).then(() => assert.fail('turn A not reached'))])
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+  releaseFirstAppend.resolve()
+  host.holdGate.resolve()
+  await settle(() => warmPendingCount === 1 && !host.rt.ledger.records(book).some(r => r.dispatch === 'pending' && r.rpcId === rid) && !host.rt.roomActive(room.id), 6000)
+
+  failA.resolve()
+  await Promise.race([warmReconstructEntered.promise, delay(5000).then(() => assert.fail('warm reconstruct not reached'))])
+  await agent.whenIdle()
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+  await host.rt.save()
+
+  coldBaseDir = host.snapshotCrashDisk()
+  const cold = await createRealDshWebHost(t, { baseDir: coldBaseDir })
+  await cold.root.sessionController.resolveAgent(sid)
+  await cold.rt.adoptLiveWork({ lazy: true })
+  await cold.rt.ledger.flush().catch(() => {})
+  assert.ok(coldFailures >= 2, `expected transient cold failures >= 2, got ${coldFailures}`)
+  assert.equal(cold.rt.ledger.records(book).filter(r => r.rpcId === rid && r.dispatch === 'pending').length, 0)
+
+  // Restore disk health WITHOUT any manual retry, new send, or restart -> must auto-recover!
+  coldDiskDown = false
+  await settle(() => (
+    coldAttempts - coldFailures >= 1
+    && !cold.rt.roomActive(room.id)
+    && cold.rt.roomOf(room.id).sessions[writer.id] !== undefined
+  ), 8000, 'cold host did not spontaneously reconstruct and dispatch after disk healed')
+
+  const coldWriterSid = cold.rt.roomOf(room.id).sessions[writer.id]
+  const coldWriter = cold.root.get('agents')?.get(coldWriterSid)
+  if (coldWriter) { await coldWriter.whenIdle(); assert.equal(await cold.root.sessions.flush(coldWriter.session), true) }
+  await cold.rt.ledger.flush()
+
+  const witness = await createRealDshWebHost(t, { baseDir: cold.snapshotCrashDisk() })
+  const diskEv = await witness.rt.readSessionEvidence(coldWriterSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(allCopies(roomInputs(diskEv.events), marker), 1, 'spontaneous cold recovery must deliver strictly once')
+  assert.equal((await witness.postBot('group-search', { roomId: room.id, query: marker })).body.value.results.length, 1)
+  assert.equal((await witness.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === rid).length, 1)
+
+  releaseWarmReconstruct.resolve()
+})

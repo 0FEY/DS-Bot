@@ -327,6 +327,7 @@ export function install(rt) {
     coordClaimToken,
     coordDeliveryKey,
     ledgerDispatchSeqs,
+    roomMessageIdentities,
     shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
@@ -340,6 +341,9 @@ export function install(rt) {
     const resolvedTransferId = transferId ?? (wake === false ? undefined : randomUUID())
     const validLedgerDispatchSeqs = Array.isArray(ledgerDispatchSeqs)
       ? ledgerDispatchSeqs.filter(Number.isInteger)
+      : []
+    const validRoomMessageIdentities = Array.isArray(roomMessageIdentities)
+      ? [...new Set(roomMessageIdentities.filter(key => typeof key === 'string' && key.trim() !== '').map(key => key.trim()))]
       : []
     const source = {
       kind: SOURCE_KIND,
@@ -377,6 +381,7 @@ export function install(rt) {
       ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
       ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
       ...(validLedgerDispatchSeqs.length > 0 ? { ledgerDispatchSeqs: validLedgerDispatchSeqs } : {}),
+      ...(validRoomMessageIdentities.length > 0 ? { roomMessageIdentities: validRoomMessageIdentities } : {}),
     }
     const targetSessionId = sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : undefined) ?? rt.chatOf(toId)
     const bookPeer = fromId !== undefined && from !== undefined
