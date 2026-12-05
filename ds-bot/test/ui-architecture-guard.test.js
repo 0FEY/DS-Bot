@@ -46,6 +46,7 @@ test('interactive and settled cards compose from ViewCard', () => {
 
 test('DS Bot has one card component: ViewCard', () => {
   check('cardComponents', 'Render every request card through ViewCard (ds-bot/src/client/ui/card.js; view-card.js adds show_view blueprints). Do not add ActionCard, SettledCard, deep-view WidgetCard or a second frame anywhere else; extend ViewCard instead.')
+  check('approvalCards', 'Draw tool approvals and app-access asks with ToolApprovalCard / AppAccessCard (ds-bot/src/client/approval-card.js) on every surface; do not hand-roll Allow once / Always allow / This time buttons.')
   check('cardFrames', "Do not draw the .bt-q card frame by hand; render ViewCard (ds-bot/src/client/ui/card.js) and put your content inside it.")
 })
 
@@ -67,6 +68,8 @@ test('guard detectors catch disallowed patterns and allow canonical carriers', (
   assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-q bt-model-key' })"), ["className:'bt-q'"])
   assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-q-list' })"), [])
   assert.deepEqual(checks.cardFrames('ds-bot/src/client/ui/card.js', "h('div', { className: 'bt-q' })"), [])
+  assert.deepEqual(checks.approvalCards('ds-bot/src/client/bot-tasks.js', "h('button', null, t('Allow once'))"), ['Allow once'])
+  assert.deepEqual(checks.approvalCards('ds-bot/src/client/approval-card.js', "label: t('Allow once')"), [])
   assert.deepEqual(checks.switches('ds-bot/src/client/foo.js', "h('button', { role: 'switch' })"), ["role:'switch'"])
   assert.deepEqual(checks.switches('ds-bot/src/client/ui/controls.js', "h('button', { role: 'switch' })"), [])
   assert.deepEqual(checks.sliders('ds-bot/src/client/foo.js', "h('input', { type: 'range' })"), ["type:'range'"])

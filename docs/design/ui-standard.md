@@ -288,6 +288,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 |---|---|---|
 | **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
 | **所有卡片（请求 / 审批 / 确认 / 表单 / 完成态）** | `ui/card.js`（`view-card.js` 接入 show_view 蓝图） | **`ViewCard`**：全产品唯一卡片。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key 都走它；`raised` 进输入框上方 Dock，`settled` 留在对话里。缺能力就扩展 `ViewCard`，不另造卡片 |
+| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都基于 `ViewCard`）：输入框上方 Dock、群灵动岛、成员详情、收件箱、后台任务都画同一张审批卡，不再各写按钮 |
 | **工具折叠行 / Dock 容器** | `ui/card.js` | `CardShell`、`CardDock` |
 | **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
 | **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |
@@ -332,4 +333,4 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 2026-11-06 | 设置 → 连接器页 | 两列分类卡片网格；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过淡光，打开页面时已连接行不动 |
 | 2026-11-22 | 设置总控台与浮层防线 | 设置改用 Overview 概览 + ⌘K 搜索 + 分类一页滚动锚点 + 外观实时预览（#2028）；全部浮层接入 `OverlayBoundary` 并启用 `react/rules-of-hooks` lint 门禁（#2027） |
 | 2026-11-28 | 统一交互载体与架构门禁 | 在 `ds-bot/src/client/ui/` 沉淀 6 类产品级唯一交互载体（灵动岛、卡片、滑块、对话框、弹出菜单、基础控件），插件与桌面端全面收口并新增 `ui-architecture-guard` CI 门禁 |
-| 2026-12-05 | 卡片只剩一个：`ViewCard` | show_view 蓝图改为在与提问、审批、密钥等同一个卡片外框里画内容；`ActionCard` / `SettledCard` / 手写 `.bt-q` 外框 / 私有卡片壳全部收进 `ViewCard`，门禁按「零存量」拦截第二种卡片 |
+| 2026-12-05 | 卡片只剩一个：`ViewCard` | show_view 蓝图改为在与提问、审批、密钥等同一个卡片外框里画内容；`ActionCard` / `SettledCard` / 手写 `.bt-q` 外框 / 私有卡片壳全部收进 `ViewCard`，门禁按「零存量」拦截第二种卡片；工具审批与应用授权在所有入口共用 `approval-card.js` |

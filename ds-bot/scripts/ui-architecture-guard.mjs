@@ -105,6 +105,8 @@ const CARD_SHELL_RE = /\bclassName\s*:[^\n;]*\b(bt-q-raised|bt-q-dock|bt-q-settl
 // `.bt-q` frame markup.
 const CARD_COMPONENT_RE = /\b(ActionCard|SettledCard|WidgetCard|CardFrame|SettledFrame)\b/g
 const CARD_FRAME_CLASS_RE = /\bclassName\s*:[^\n;]*?['"`\s](bt-q)(?=['"`\s])/g
+// The answer buttons of a tool approval or app-access ask; only approval-card.js draws them.
+const APPROVAL_ANSWER_RE = /\bt\(\s*['"](Allow once|Always allow|This time)['"]\s*\)/g
 const TOP_BANNER_RE = /\bdsb-conn-banner\b|\bbt-top-banner\b/g
 const CURVE_RE = /\bcubic-bezier\([^)]*\)/g
 
@@ -136,6 +138,10 @@ export const checks = {
   cardFrames: (file, text) => {
     if (!file.endsWith('.js') || file === 'ds-bot/src/client/ui/card.js') return []
     return [...text.matchAll(CARD_FRAME_CLASS_RE)].map(() => "className:'bt-q'")
+  },
+  approvalCards: (file, text) => {
+    if (!file.endsWith('.js') || file === 'ds-bot/src/client/approval-card.js') return []
+    return [...text.matchAll(APPROVAL_ANSWER_RE)].map(m => m[1])
   },
   topBanners: (file, text) => (
     file === 'ds-bot/src/client/ui/island.js' ? [] : [...text.matchAll(TOP_BANNER_RE)].map(m => m[0])
