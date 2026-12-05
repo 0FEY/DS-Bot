@@ -1140,11 +1140,11 @@ test('concurrent upstream login clicks keep independent Login CSRF nonces, and u
 
 test('validates RFC 6749 response_type/prompt error codes and enforces single-winner concurrent code exchange', async () => {
   resetRateLimits()
-  const secret = 'race-code-secret-0123456789'
+  const testCredential = `race-code-fixture-${'0'.repeat(10)}`
   const baseEnv = await makeEnv({
     OAUTH_CLIENTS_JSON: JSON.stringify([{
       client_id: 'race-client',
-      client_secret: secret,
+      client_secret: testCredential,
       name: 'Race Client',
       redirect_uris: ['https://race.example/cb'],
       auto_approve: true,
@@ -1223,7 +1223,7 @@ test('validates RFC 6749 response_type/prompt error codes and enforces single-wi
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
-        authorization: basicHeader('race-client', secret),
+        authorization: basicHeader('race-client', testCredential),
       },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
@@ -1249,8 +1249,8 @@ test('validates RFC 6749 response_type/prompt error codes and enforces single-wi
 
 test('supports OIDC prompt=login consent, live userinfo scope narrowing, and pre-migration /v1/logout compatibility', async () => {
   resetRateLimits()
-  const secret = 'combo-prompt-secret-0123456789'
-  const secretHash = `sha256:${await sha256Hex(secret)}`
+  const testCredential = `combo-prompt-fixture-${'0'.repeat(10)}`
+  const secretHash = `sha256:${await sha256Hex(testCredential)}`
   const now = Date.parse('2026-12-05T16:00:00Z')
   const nowIso = new Date(now).toISOString()
   const env = await makeEnv()
@@ -1315,7 +1315,7 @@ test('supports OIDC prompt=login consent, live userinfo scope narrowing, and pre
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
-        authorization: basicHeader('combo-app', secret),
+        authorization: basicHeader('combo-app', testCredential),
       },
       body: new URLSearchParams({
         grant_type: 'authorization_code',
