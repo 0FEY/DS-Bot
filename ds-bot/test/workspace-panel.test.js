@@ -69,6 +69,27 @@ function createRuntime(rootDir, { dshHome, workspaceChanges, subprocess, bots, l
   return { rt, localFeedEvents, sharedFeedEvents }
 }
 
+// The workspace-search endpoint is time-sliced: one call scans only inside its
+// `batchMs` budget and answers `done: false` with a `searchId` cursor — on a
+// loaded CI runner the first slice can return before a single entry is scanned,
+// so a lone call can come back `done: false` with zero entries even in a tiny
+// tree (issue #3248). Tests that need the complete result must keep paging the
+// cursor until `done: true`; only tests of the slicing behaviour itself may
+// assert on individual pages.
+async function searchAll(rt, params, { maxPages = 200, sessionId = 'b1' } = {}) {
+  const entries = []
+  let searchId = ''
+  let last = null
+  for (let page = 0; page < maxPages; page += 1) {
+    last = await rt.workspaceEndpoint('search', searchId === '' ? { sessionId, ...params } : { sessionId, ...params, searchId })
+    entries.push(...last.entries)
+    if (last.done) return { ...last, entries }
+    assert.ok(typeof last.searchId === 'string' && last.searchId !== '', 'a non-final batch must carry a searchId cursor')
+    searchId = last.searchId
+  }
+  assert.fail(`workspace search never finished within ${maxPages} pages`)
+}
+
 test('workspace-list and workspace-read enforce containment, skip symlink cycles & escapes, preserve whitespace paths, and classify formats', async (t) => {
   const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-work-'))
   const outsideDir = mkdtempSync(join(tmpdir(), 'dsb-wp-out-'))
@@ -1368,7 +1389,7 @@ test('workspace-search respects root and nested .gitignore, searches unexpanded 
   const { rt } = createRuntime(workDir, { dshHome })
   t.after(() => rt.terminalDispose())
 
-  const res = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'needle' })
+  const res = await searchAll(rt, { query: 'needle' })
   assert.equal(res.done, true)
   assert.equal(res.incomplete, false)
   const paths = res.entries.map(e => e.path)
@@ -1381,16 +1402,16 @@ test('workspace-search respects root and nested .gitignore, searches unexpanded 
   assert.equal(paths.includes('escape-needle.txt'), false, 'enforces workspace containment on symlinks')
 
   // Negation rule in .gitignore keeps important.log while ignoring debug.log.
-  const logRes = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: '.log' })
+  const logRes = await searchAll(rt, { query: '.log' })
   assert.deepEqual(logRes.entries.map(e => e.path), ['important.log'])
 
   // includeHidden: true surfaces dotfiles (still excluding .git).
-  const hiddenRes = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'needle', includeHidden: true })
+  const hiddenRes = await searchAll(rt, { query: 'needle', includeHidden: true })
   assert.ok(hiddenRes.entries.some(e => e.path === '.hidden-needle'))
   assert.equal(hiddenRes.entries.some(e => e.path === '.git/needle-git'), false)
 
   // Depth limit marks results as incomplete with reason 'depth'.
-  const shallow = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'needle', maxDepth: 1 })
+  const shallow = await searchAll(rt, { query: 'needle', maxDepth: 1 })
   assert.equal(shallow.done, true)
   assert.equal(shallow.incomplete, true)
   assert.ok(shallow.incompleteReasons.includes('depth'))
@@ -1460,7 +1481,7 @@ test('workspace-search refuses symlinked .gitignore outside workspace root and a
 
   const { rt } = createRuntime(workDir, { dshHome })
   t.after(() => rt.terminalDispose())
-  const res = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: 'visible-target' })
+  const res = await searchAll(rt, { query: 'visible-target' })
   if (symlinkCreated) {
     assert.deepEqual(
       res.entries.map(e => e.path),
@@ -1561,7 +1582,7 @@ test('isGitignored and workspace-search match git check-ignore across negated di
     const { rt } = createRuntime(repo, { dshHome })
     t.after(() => rt.terminalDispose())
     const expectedVisible = tc.files.filter(f => !tc.expectedIgnored[f]).sort()
-    const res = await rt.workspaceEndpoint('search', { sessionId: 'b1', query: '.' })
+    const res = await searchAll(rt, { query: '.' })
     const foundFiles = res.entries.filter(e => e.kind === 'file').map(e => e.path).sort()
     assert.deepEqual(foundFiles, expectedVisible, `${tc.name}: workspace-search must match non-ignored files`)
   }
@@ -1978,7 +1999,7 @@ test('workspace panel lists, reads, searches, resolves IPC targets, and opens te
   assert.equal(readAbs.path, 'docs/guide.md')
 
   // 4. Searching in the selected extra project finds its files.
-  const searchExtra = await rt.workspaceEndpoint('search', { sessionId: 'b1', root: realExtra, query: 'guide' })
+  const searchExtra = await searchAll(rt, { root: realExtra, query: 'guide' })
   assert.equal(searchExtra.entries.some(e => e.path === 'docs/guide.md'), true)
 
   // 5. Unlisted roots and outside absolute paths remain strictly refused.
