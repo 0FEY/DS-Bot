@@ -5135,15 +5135,18 @@ export function install(rt) {
     const current = folders.get(agent.session)
     if (current === undefined) return next()
     await rt.load()
-    // A group's own Session keeps its configured group folder (`room.workDir`) when
+    // A group's own Session works in its configured group folder (`room.workDir`) when
     // present and falls back to the team workspace only when no group folder is set
-    // or the group folder is missing on disk (#710).
+    // or the group folder is missing on disk (#710). A folder set after the Session
+    // started moves it there too: the group Session's cwd is the root the right
+    // column's file tree and terminal read, so leaving it in the team workspace shows
+    // the wrong folder (#2150).
     const room = rt.roomOf(agent.id)
     if (room !== undefined) {
       const wanted = rt.workDirOf({ roomId: room.id })
       if (wanted !== undefined) {
         if (await rt.isFolder(wanted)) {
-          if (current === wanted || await rt.isFolder(current)) return next()
+          if (current === wanted) return next()
           await folders.set(agent, wanted, context.signal)
             .catch(error => rt.warn('ds-bot: the group chat works in %s and could not change to %s: %s', current, wanted, error))
           return next()

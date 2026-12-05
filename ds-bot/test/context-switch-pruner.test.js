@@ -1092,6 +1092,75 @@ test('G-05: group own Session preserves configured room.workDir and only falls b
 })
 
 // -----------------------------------------------------------------------------
+// G-06 (#2150): a group that gets a folder later moves its own Session there, so the
+// right column's file tree and terminal root at the group's folder, not the team one.
+// -----------------------------------------------------------------------------
+test('G-06: group own Session moves to a room.workDir configured after the Session started', async (t) => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-g06-')))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const team = join(root, 'team')
+  const project = join(root, 'group-project')
+  mkdirSync(team, { recursive: true })
+  mkdirSync(project, { recursive: true })
+
+  const sets = []
+  const workingDirectory = {
+    get: session => session.header.cwd,
+    set: async (agent, dir) => {
+      sets.push([agent.id, dir])
+      agent.session.header.cwd = dir
+    },
+  }
+  const ctx = fakeContext({ services: { workingDirectory } })
+  const room = { id: 'r1', name: 'Ops', members: ['a'], workDir: project }
+  // The group was made before it had a folder, so its own Session still runs in the team folder.
+  const roomAgent = { id: 'r1', session: { id: 'r1', header: { cwd: team } } }
+  const rt = {
+    ctx,
+    home: root,
+    config: {},
+    state: { bots: {}, rooms: { r1: room }, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
+    live: new Map(),
+    liveOf: () => ({}),
+    load: async () => {},
+    save: async () => {},
+    warn: () => {},
+    readOnly: () => undefined,
+    botOf: () => undefined,
+    roomOf: id => (id === 'r1' ? room : undefined),
+    selfOf: () => undefined,
+    chatOf: () => undefined,
+    sessionOfRoom: () => 'r1',
+    isBotSession: () => false,
+    chatOwners: new Map(),
+    groupOwners: new Map(),
+    pastOwners: new Map(),
+    roomOwners: new Map([['r1', 'r1']]),
+    teamTools: [],
+    workDirOf: place => (place?.roomId === 'r1' ? room.workDir : undefined),
+    teamFolder: () => team,
+    keepTeamFolder: async () => { mkdirSync(team, { recursive: true }); return team },
+    isFolder: async dir => {
+      try {
+        const { statSync } = await import('node:fs')
+        return statSync(dir).isDirectory()
+      } catch {
+        return false
+      }
+    },
+    roomFolderNotice: async () => {},
+  }
+  installParts(rt)
+  const assemble = ctx.listeners.get('system-prompt/assemble').at(-1)
+
+  let nextCalled = false
+  await assemble({ contexts: [] }, { agent: roomAgent, signal: AbortSignal.timeout(5_000) }, async () => { nextCalled = true })
+  assert.equal(nextCalled, true)
+  assert.deepEqual(sets, [['r1', project]], 'the group Session must move to its configured folder')
+  assert.equal(roomAgent.session.header.cwd, project)
+})
+
+// -----------------------------------------------------------------------------
 // F7: Unified isWakingSource in HANDOFF_ACK & forward(), plus schedulesPending()
 // -----------------------------------------------------------------------------
 test('F7: bare HANDOFF_ACK never swallows REPLY_KIND, schedule, tool-jobs, subagent-settled, or agent-message, handles null source, and forward() wakes them', async (t) => {
