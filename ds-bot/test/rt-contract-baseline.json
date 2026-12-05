@@ -47,6 +47,8 @@
     "dshSpawn": "test spawn override in dsh-update.js",
     "eventsIngest": "optional event-driven router hook in api/routes.js",
     "hostIpc": "desktop Electron host IPC bridge in workspace-panel.js",
+    "imRemoveDrainProbe": "test write-drain sync-point hook in im/index.js",
+    "imRuntimeWriteBarrier": "test write-barrier hook in im/index.js",
     "memorySnapshotBytes": "test/host memory snapshot size hook in parts.js",
     "openConfigFile": "desktop Electron host opener in engine-settings.js",
     "openUiPluginsDir": "desktop Electron host opener in engine-settings.js",

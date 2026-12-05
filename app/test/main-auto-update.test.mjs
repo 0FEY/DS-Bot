@@ -50,13 +50,13 @@ test('saved autoUpdate=false skips startup check, lets manual check/download run
   assert.equal(updaterState.autoDownload, false)
   assert.equal(updaterState.autoInstallOnAppQuit, false)
   const initial = await state.ipc.get('ds-bot:app-update-state')(winEvent(win))
-  assert.deepEqual(initial, { phase: 'idle', autoUpdate: false })
+  assert.deepEqual(initial, { phase: 'idle', autoUpdate: false, channel: 'stable' })
 
   // Manual check finds the version without auto-downloading.
   await state.ipc.get('ds-bot:app-update-check')(winEvent(win))
   await waitFor(() => updaterState.checks === 1, 'run manual check')
   const available = await state.ipc.get('ds-bot:app-update-state')(winEvent(win))
-  assert.deepEqual(available, { phase: 'available', version: '9.9.9', canDownload: true, autoUpdate: false })
+  assert.deepEqual(available, { phase: 'available', version: '9.9.9', canDownload: true, autoUpdate: false, channel: 'stable' })
   assert.equal(updaterState.downloads, 0)
   assert.deepEqual(windowCards(win), [], 'manual check does not pop an update card')
 
@@ -64,16 +64,25 @@ test('saved autoUpdate=false skips startup check, lets manual check/download run
   await state.ipc.get('ds-bot:app-update-download')(winEvent(win))
   await waitFor(() => updaterState.downloads === 1, 'run manual download')
   const downloaded = await state.ipc.get('ds-bot:app-update-state')(winEvent(win))
-  assert.deepEqual(downloaded, { phase: 'downloaded', version: '9.9.9', autoInstall: false, autoUpdate: false })
+  assert.deepEqual(downloaded, { phase: 'downloaded', version: '9.9.9', autoInstall: false, autoUpdate: false, channel: 'stable' })
   assert.deepEqual(windowCards(win), [])
 
   // Turning automatic updates back on persists and updates electron-updater flags, while keeping
   // autoInstall honest (false because the download happened while autoInstallOnAppQuit was off).
   const enabled = await state.ipc.get('ds-bot:app-update-auto')(winEvent(win), true)
-  assert.deepEqual(enabled, { phase: 'downloaded', version: '9.9.9', autoInstall: false, autoUpdate: true })
+  assert.deepEqual(enabled, { phase: 'downloaded', version: '9.9.9', autoInstall: false, autoUpdate: true, channel: 'stable' })
   assert.equal(updaterState.autoDownload, true)
   assert.equal(updaterState.autoInstallOnAppQuit, true)
   assert.deepEqual(JSON.parse(readFileSync(join(paths.userData, 'update-prefs.json'), 'utf8')), { autoUpdate: true })
+
+  // Switching update channel persists alongside autoUpdate and rejects invalid values.
+  const switchedAlpha = await state.ipc.get('ds-bot:app-update-channel')(winEvent(win), 'alpha')
+  assert.equal(switchedAlpha.channel, 'alpha')
+  assert.deepEqual(JSON.parse(readFileSync(join(paths.userData, 'update-prefs.json'), 'utf8')), { autoUpdate: true, channel: 'alpha' })
+  assert.throws(() => state.ipc.get('ds-bot:app-update-channel')(winEvent(win), 'beta'), /stable.*alpha/u)
+  const switchedStable = await state.ipc.get('ds-bot:app-update-channel')(winEvent(win), 'stable')
+  assert.equal(switchedStable.channel, 'stable')
+  assert.deepEqual(JSON.parse(readFileSync(join(paths.userData, 'update-prefs.json'), 'utf8')), { autoUpdate: true, channel: 'stable' })
 
   // Turning it off while a prompt is queued clears the queued prompt before the window returns.
   win.close()
@@ -81,9 +90,9 @@ test('saved autoUpdate=false skips startup check, lets manual check/download run
   updater.emit('update-downloaded', { version: '10.0.0' })
   await new Promise(resolve => { setTimeout(resolve, 20) })
   const disabled = await state.ipc.get('ds-bot:app-update-auto')(winEvent(win), false)
-  assert.deepEqual(disabled, { phase: 'downloaded', version: '10.0.0', autoInstall: false, autoUpdate: false })
+  assert.deepEqual(disabled, { phase: 'downloaded', version: '10.0.0', autoInstall: false, autoUpdate: false, channel: 'stable' })
   assert.equal(updaterState.autoInstallOnAppQuit, false)
-  assert.deepEqual(JSON.parse(readFileSync(join(paths.userData, 'update-prefs.json'), 'utf8')), { autoUpdate: false })
+  assert.deepEqual(JSON.parse(readFileSync(join(paths.userData, 'update-prefs.json'), 'utf8')), { autoUpdate: false, channel: 'stable' })
 
   trayMenu()[0].click()
   await waitFor(() => win.visible === true, 'show the window again')

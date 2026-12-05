@@ -218,15 +218,16 @@ test('an agent that is already signed in shows Signed in without a Sign in butto
   assert.equal(text(path), '/bench/bin/devin')
 })
 
-test('OpenCode has no sign-in check or Sign in button', () => {
-  assert.equal(ENGINES['local-opencode'].signedIn, undefined)
+test('OpenCode reports a sign-in check and shows its Sign in button (#2918)', () => {
+  assert.notEqual(ENGINES['local-opencode'].signedIn, undefined)
+  // A probe answers true or null; "not signed in" is null, which shows Sign in and no state.
   props = {
-    agent: { route: 'local-opencode', name: 'OpenCode', path: '/opt/homebrew/bin/opencode', version: 'opencode v2.2.5', signIn: undefined, signedIn: null },
+    agent: { route: 'local-opencode', name: 'OpenCode', path: '/opt/homebrew/bin/opencode', version: 'opencode v2.2.5', signIn: 'opencode auth login', signedIn: null },
     Row,
   }
   render()
-  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 0, 'no Sign in button for OpenCode')
-  assert.equal(collect(n => String(n.props?.className ?? '').includes('bt-la-state')).length, 0, 'no Found tag or sign-in state for OpenCode')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 1, 'shows Sign in when signed out')
+  assert.equal(collect(n => String(n.props?.className ?? '').includes('bt-la-state')).length, 0, 'no state label when signedIn is null')
   assert.equal(shortVersion('opencode v2.2.5'), 'v2.2.5')
   assert.equal(shortVersion('codex-cli 0.166.0'), '0.166.0')
   assert.equal(shortVersion('1.5.9'), '1.5.9')
@@ -743,7 +744,7 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
   const saved = { ...ENGINES }
   for (const route of Object.keys(ENGINES)) delete ENGINES[route]
   ENGINES['local-devin-cli'] = { ...saved['local-devin-cli'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
-  ENGINES['local-opencode'] = { ...saved['local-opencode'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
+  ENGINES['local-minimax-code'] = { ...saved['local-minimax-code'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
   t.after(() => {
     for (const route of Object.keys(ENGINES)) delete ENGINES[route]
     Object.assign(ENGINES, saved)
@@ -769,12 +770,12 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
   })
 
   const devinOf = res => res.detected.find(entry => entry.route === 'local-devin-cli').signedIn
-  const opencodeOf = res => res.detected.find(entry => entry.route === 'local-opencode').signedIn
+  const probeLessOf = res => res.detected.find(entry => entry.route === 'local-minimax-code').signedIn
 
-  // Initial inconclusive null is cached for 20s (not 60s), and probe-less CLIs (OpenCode) never invoke probeSignIn.
+  // Initial inconclusive null is cached for 20s (not 60s), and probe-less CLIs (MiniMax Code) never invoke probeSignIn.
   let list = await rt.localAgentsEndpoint('local-agents', {})
   assert.equal(devinOf(list), null)
-  assert.equal(opencodeOf(list), null)
+  assert.equal(probeLessOf(list), null)
   assert.equal(calls, 1)
 
   clock += 19_000

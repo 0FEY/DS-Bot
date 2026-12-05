@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
-import { cleanVersion, IN_PLACE_IDLE_TIMEOUT_MS, install, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
+import { cleanVersion, IN_PLACE_IDLE_TIMEOUT_MS, install, isEligiblePluginUpdate, newer, ROLLBACK_REPAIR_TIMEOUT_MS, sourceOf } from '../src/host/update.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const flush = async () => { for (let index = 0; index < 14; index += 1) await Promise.resolve() }
@@ -1431,4 +1431,40 @@ test('disposal does not deadlock on pluginManager.installBundle HMR reconciliati
   assert.equal(runCalls, 0, 'late already-installed refusal after disposal must never start upgradeInPlace')
   rmSync(profileDir, { recursive: true, force: true, maxRetries: 5 })
   rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+})
+
+test('plugin update channel supports alpha dist-tag and guards against same-core rollback', async () => {
+  assert.equal(isEligiblePluginUpdate('0.4.7-alpha.1', '0.4.6', 'stable'), false)
+  assert.equal(isEligiblePluginUpdate('0.4.7-alpha.1', '0.4.6', 'alpha'), true)
+  assert.equal(isEligiblePluginUpdate('0.4.7', '0.4.7-alpha.3', 'alpha'), false)
+  assert.equal(isEligiblePluginUpdate('0.4.7', '0.4.7-alpha.3', 'stable'), false)
+  assert.equal(isEligiblePluginUpdate('0.4.8', '0.4.7-alpha.3', 'stable'), true)
+
+  const { rt, fetched } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateChannel: 'alpha', updateRegistry: 'https://registry.example' },
+    answers: {
+      [`https://registry.example/${PKG.name}/alpha`]: { version: '9.1.0-alpha.2' },
+      [`https://registry.example/${PKG.name}/latest`]: { version: '9.0.0' },
+    },
+  })
+  const view = await rt.updateCheck({ fresh: true })
+  assert.equal(view.channel, 'alpha')
+  assert.equal(view.latest, '9.1.0-alpha.2')
+  assert.equal(view.available, true)
+  assert.ok(fetched.includes(`https://registry.example/${PKG.name}/alpha`))
+
+  // When stable channel sees an older latest and alpha tag exists, stable ignores alpha completely.
+  const { rt: stableRt, fetched: stableFetched } = start({
+    source: `${PKG.name}@^${PKG.version}`,
+    config: { updateChannel: 'stable', updateRegistry: 'https://registry.example' },
+    answers: {
+      [`https://registry.example/${PKG.name}/alpha`]: { version: '9.1.0-alpha.2' },
+      [`https://registry.example/${PKG.name}/latest`]: { version: PKG.version },
+    },
+  })
+  const stableView = await stableRt.updateCheck({ fresh: true })
+  assert.equal(stableView.channel, 'stable')
+  assert.equal(stableView.available, false)
+  assert.equal(stableFetched.includes(`https://registry.example/${PKG.name}/alpha`), false)
 })

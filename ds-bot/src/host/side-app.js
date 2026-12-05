@@ -13,6 +13,18 @@ import { output } from './tools.js'
 import { within } from './folders.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
+const SIDE_APP_ENDPOINTS = ['side-app-open', 'side-app-read', 'side-app-diff', 'side-app-preview', 'side-app-opened', 'side-app-bytes']
+
+export function sideAppRoutes(rt) {
+  return Object.fromEntries(SIDE_APP_ENDPOINTS.map(endpoint => [endpoint, {
+    readOnly: true,
+    handler: async ({ body }) => {
+      await rt.load()
+      return await rt.sideAppEndpoint(endpoint, body)
+    },
+  }]))
+}
+
 export const CANVAS_EXTENSIONS = new Set(['.html', '.htm'])
 export const READER_EXTENSIONS = new Set(['.md', '.markdown', '.mdx'])
 export const TEXT_LIMIT = 4 * 1024 * 1024

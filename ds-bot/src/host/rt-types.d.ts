@@ -242,6 +242,8 @@ export interface HostRuntime {
   changesAvailable: any
   /** @owner src/host/channel.js */
   channelCall: any
+  /** @owner src/host/channel.js */
+  channelRoutes: any
   /** @owner src/host/chatgpt.js */
   chatgpt: any
   /** @owner src/host/chatgpt.js */
@@ -1236,6 +1238,8 @@ export interface HostRuntime {
   refreshShellShadows: any
   /** @owner src/host/builtin-packs.js */
   refreshToolScopeForSession: any
+  /** @owner src/host/channel.js */
+  registerChannelRoutes: any
   /** @owner src/host/dsh-adapter.js */
   registerPromptGate: any
   /** @owner src/host/privacy.js */
@@ -1768,6 +1772,10 @@ export interface HostRuntime {
   eventsIngest?: any
   /** @externalHook desktop Electron host IPC bridge in workspace-panel.js */
   hostIpc?: any
+  /** @externalHook test write-drain sync-point hook in im/index.js */
+  imRemoveDrainProbe?: any
+  /** @externalHook test write-barrier hook in im/index.js */
+  imRuntimeWriteBarrier?: any
   /** @externalHook test/host memory snapshot size hook in parts.js */
   memorySnapshotBytes?: any
   /** @externalHook desktop Electron host opener in engine-settings.js */
