@@ -4,7 +4,6 @@
 // suppresses completion notices. Human cancellation passes `'cancelled by the user'`,
 // matching `@deepseek-ai/dsh-api-job-controller`.
 import { serviceOf } from './services.js'
-import { streamVaultText } from './secrets.js'
 
 const SESSION_ID = /^[\w-]{1,128}$/
 const MAX_JOB_ID = 256
@@ -153,7 +152,7 @@ export function install(rt) {
         throw notFound(String(error?.message ?? error))
       }
       if (!current) throw notFound('Job not found')
-      const earliest = Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0
+      let earliest = Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0
       const cursor = from ?? earliest
       const mask = rt.groupVaultMask?.(sessionId)
       let read
@@ -166,27 +165,113 @@ export function install(rt) {
       const refreshed = (() => {
         try { return jobs.get(jobId, sessionId) } catch { return current }
       })()
-      const project = mask === undefined ? undefined : streamVaultText(() => mask)
-      let missing = earliest > 0 || read.lossy === true
-      const chunks = (Array.isArray(read?.chunks) ? read.chunks : []).flatMap(chunk => {
-        if (project === undefined) return [chunk]
-        missing ||= chunk.gapBefore === true
-        const text = missing ? '[output withheld: earlier text unavailable]'
-          : project({ type: 'text-delta', index: 0, text: chunk.text ?? '' }).text
-        return chunk.at + Buffer.byteLength(chunk.text ?? '') <= cursor ? [] : [{ ...chunk, text }]
+      const live = status => status === 'running' || status === 'stopping'
+      const settled = !live(refreshed?.status)
+      let flushable = true
+      if (mask !== undefined && live(current?.status) && settled) {
+        // The read snapshot predates settlement: bytes appended with the final chunk
+        // are missing from it, so flushing the held-back suffix now could unmask half
+        // a secret. Re-read once against the post-settlement ring, which never moves
+        // again. When the re-read is unavailable, keep the stale snapshot but treat
+        // the job as not flushable — withholding one extra poll beats a partial leak.
+        let again
+        try { again = jobs.readAt(jobId, earliest, sessionId) } catch { again = undefined }
+        if (again) {
+          read = again
+          earliest = Number.isFinite(refreshed?.output?.earliest) ? refreshed.output.earliest : earliest
+        } else {
+          flushable = false
+        }
+      }
+      const projectChunk = chunk => ({
+        at: Number.isFinite(chunk?.at) ? chunk.at : 0,
+        text: typeof chunk?.text === 'string' ? chunk.text : '',
+        ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
+        ...(chunk?.gapBefore === true ? { gapBefore: true } : {}),
       })
+      let chunks
+      let next
+      if (mask === undefined) {
+        chunks = (Array.isArray(read?.chunks) ? read.chunks : [])
+          .filter(chunk => (Number.isFinite(chunk?.at) ? chunk.at : 0) + Buffer.byteLength(chunk?.text ?? '', 'utf8') > cursor)
+          .map(projectChunk)
+        next = Number.isFinite(read?.next) ? read.next : cursor
+      } else {
+        // Vault-masked reads replay the whole retained stream (readAt from `earliest`)
+        // because a secret can span chunk boundaries, then keep only the slices whose
+        // source bytes end past `cursor`. Bytes still eligible to complete a secret
+        // stay in `pending`: they are emitted once later text disambiguates them, and
+        // `next` stops at `emittedEnd` so a follow-up read from the returned cursor
+        // neither duplicates emitted text nor loses the held-back bytes.
+        const terminal = settled && flushable
+        let missing = earliest > 0 || read.lossy === true
+        let pending = ''
+        let pendingChannel
+        let emittedEnd = earliest
+        let lastEnd = earliest
+        chunks = []
+        for (const chunk of Array.isArray(read?.chunks) ? read.chunks : []) {
+          const rawText = typeof chunk?.text === 'string' ? chunk.text : ''
+          const at = Number.isFinite(chunk?.at) ? chunk.at : lastEnd
+          const chunkEnd = at + Buffer.byteLength(rawText, 'utf8')
+          if (chunk?.gapBefore === true) missing = true
+          if (missing) {
+            // Withheld bytes never cross a gap: prior pending text can no longer be
+            // verified against bytes that are gone, so it must not leak out later.
+            pending = ''
+            pendingChannel = undefined
+            if (chunkEnd > cursor) {
+              chunks.push({
+                at,
+                text: '[output withheld: earlier text unavailable]',
+                ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
+                ...(chunk?.gapBefore === true ? { gapBefore: true } : {}),
+              })
+            }
+          } else {
+            const combined = pending + rawText
+            const cut = mask.pendingAt?.(combined) ?? combined.length
+            const emit = combined.slice(0, cut)
+            pending = combined.slice(cut)
+            if (pending !== '') pendingChannel = typeof chunk?.channel === 'string' ? chunk.channel : pendingChannel
+            emittedEnd = chunkEnd - Buffer.byteLength(pending, 'utf8')
+            if (emittedEnd > cursor) {
+              chunks.push({
+                at,
+                text: mask(emit),
+                ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
+              })
+            }
+          }
+          lastEnd = chunkEnd
+        }
+        const streamEnd = Number.isFinite(read?.next) ? read.next : lastEnd
+        if (missing) {
+          next = Number.isFinite(read?.next) ? read.next : cursor
+        } else if (terminal) {
+          // Terminal jobs never produce again: flush the held-back suffix through the
+          // mask so output ending on a secret (or a benign prefix of one, with no
+          // trailing newline) is completed rather than silently truncated.
+          if (pending !== '' && streamEnd > cursor) {
+            chunks.push({
+              at: emittedEnd,
+              text: mask(pending),
+              ...(pendingChannel !== undefined ? { channel: pendingChannel } : {}),
+            })
+          }
+          pending = ''
+          next = streamEnd
+        } else {
+          next = emittedEnd
+        }
+      }
       return {
         job: projectJob(sessionId, refreshed),
         from: cursor,
-        next: Number.isFinite(read?.next) ? read.next : cursor,
+        next,
         lossy: read.lossy === true || cursor < earliest,
         text: chunksText(chunks),
-        chunks: chunks.map(chunk => ({
-          at: Number.isFinite(chunk?.at) ? chunk.at : 0,
-          text: typeof chunk?.text === 'string' ? chunk.text : '',
-          ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
-          ...(chunk?.gapBefore === true ? { gapBefore: true } : {}),
-        })),
+        chunks,
       }
     }
 
