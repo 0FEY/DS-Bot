@@ -2,14 +2,16 @@ import { chmodSync, lstatSync, unlinkSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createConnection, type AddressInfo } from 'node:net'
 import { isAbsolute } from 'node:path'
+import { AccountAuthenticator, type AccountAuthConfig } from './auth.ts'
 import { Gateway, type GatewayOptions } from './gateway.ts'
 import { DeviceStore } from './store.ts'
 import { LINK_PATH } from '../src/frames.ts'
 import { serveWeb } from './web.ts'
 
 export { LINK_PATH }
+export type { AccountAuthConfig, AuthMode } from './auth.ts'
 
-export interface RelayServerOptions extends Omit<GatewayOptions, 'store' | 'serverVersion'> {
+export interface RelayServerOptions extends Omit<GatewayOptions, 'store' | 'serverVersion' | 'accountAuth'> {
   port?: number
   host?: string
   /**
@@ -23,6 +25,7 @@ export interface RelayServerOptions extends Omit<GatewayOptions, 'store' | 'serv
   socketMode?: number
   dataFile?: string
   webDir?: string
+  accountAuth?: AccountAuthConfig
 }
 
 export interface RelayServer {
@@ -112,7 +115,7 @@ function removeOwnSocket(socketPath: string, expectedIno: number): void {
 }
 
 export async function startRelayServer(options: RelayServerOptions = {}): Promise<RelayServer> {
-  const { port: listenPort, host, socketPath, socketMode, dataFile, webDir, ...limits } = options
+  const { port: listenPort, host, socketPath, socketMode, dataFile, webDir, accountAuth: authConfig, ...limits } = options
   if (socketPath) {
     validateSocketPath(socketPath)
     if (!limits.trustProxy) {
@@ -120,17 +123,28 @@ export async function startRelayServer(options: RelayServerOptions = {}): Promis
     }
     await prepareSocketPath(socketPath)
   }
+  const accountAuth = authConfig ? new AccountAuthenticator(authConfig) : undefined
   const lastSeenTouchMs = limits.deviceTtlMs !== undefined
     ? Math.min(DEFAULT_LAST_SEEN_TOUCH_MS, Math.max(0, Math.floor(limits.deviceTtlMs / 2)))
     : undefined
   const store = new DeviceStore(dataFile, lastSeenTouchMs !== undefined ? { lastSeenTouchMs } : undefined)
-  const gateway = new Gateway({ ...limits, store, serverVersion: VERSION })
+  const gateway = new Gateway({ ...limits, store, serverVersion: VERSION, accountAuth })
   const server = createServer((req, res) => {
-    if (req.method === 'GET' && req.url === '/healthz') {
+    const pathname = (req.url ?? '').split('?')[0]
+    if (req.method === 'GET' && pathname === '/healthz') {
       res.writeHead(200, { 'content-type': 'text/plain' }).end('ok\n')
       return
     }
-    if (webDir && serveWeb(req, res, webDir)) return
+    if (req.method === 'GET' && pathname === '/v1/auth-info') {
+      const info = accountAuth?.info() ?? { authMode: 'off' }
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      }).end(JSON.stringify(info))
+      return
+    }
+    if (webDir && serveWeb(req, res, webDir, { authOrigin: accountAuth?.authOrigin })) return
     res.writeHead(404).end()
   })
   server.on('upgrade', (req, socket, head) => {

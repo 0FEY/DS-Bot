@@ -42,6 +42,7 @@
   },
   "externalHooks": {
     "capabilityEnsureTimeoutMs": "test timing override in capabilities.js",
+    "cloudAuthFetch": "test/host fetch override in cloud-auth.js",
     "convertOfficeToPdf": "desktop/test PDF converter hook in workspace-panel.js",
     "coordinationTransientRetryBackoffMs": "test backoff override in dsh-adapter.js",
     "dshSpawn": "test spawn override in dsh-update.js",

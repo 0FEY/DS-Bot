@@ -96,6 +96,7 @@ export const TEAM_COMPUTER_PREFIX_EXCEPTIONS = new Set(['computer-stop', 'comput
 // itself stays in charge of that control.
 export const COMPUTER_ONLY_PREFIXES = Object.freeze([
   'phone-',
+  'cloud-auth-',
   'session-',
   'job-',
   'api-',
@@ -126,6 +127,7 @@ export function isClassifiedEndpoint(endpoint) {
 export function computerOnlyError(endpoint) {
   if (!isComputerOnlyEndpoint(endpoint)) return undefined
   if (endpoint.startsWith('phone-')) return { code: 'bot/refused', message: 'Phones are paired and removed on the computer', details: {} }
+  if (endpoint.startsWith('cloud-auth-')) return { code: 'bot/refused', message: 'DS Bot account is managed on the computer', details: {} }
   if (endpoint.startsWith('session-')) return { code: 'bot/refused', message: 'Session logs are read on the computer', details: {} }
   if (endpoint.startsWith('job-')) return { code: 'bot/refused', message: 'Background jobs are available on the computer', details: {} }
   if (endpoint.startsWith('api-')) return { code: 'bot/refused', message: 'External API settings and tokens are managed on the computer', details: {} }
