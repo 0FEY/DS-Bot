@@ -232,3 +232,104 @@ test('ComposerVoice renders inline recording bar with waveform, timer, Cancel/St
     delete win.webkitSpeechRecognition
   }
 })
+
+// The desktop app ships no browser speech service, so its microphone must use the
+// host's recognizer or say what is missing — it must never hand the recording to
+// `webkitSpeechRecognition`, whose only answer there is "Couldn't hear that" (#2425).
+const micProps = (speech, extra = {}) => ({
+  sessionId: 'b1',
+  actions: { hasPluginMic: () => false, speech, openVoice() {}, openSettings() {}, ...extra },
+  inputActions: { captureInsertion: () => ({ start: 0, end: 0 }), insertText() {} },
+  useRoster: s => s({ byId: { b1: { id: 'b1', name: 'Chief' } }, roomsById: {} }),
+  useInput: s => s({ phase: 'plain', draft: '', attachmentIds: [], queue: [] }),
+  useUi: s => s({}),
+  useWork: s => s({ bots: {} }),
+})
+
+test('ComposerVoice keeps the browser recognizer off in the desktop app when the host provider is unprepared', async () => {
+  let recCount = 0
+  win.webkitSpeechRecognition = class FakeRecognition {
+    constructor() { recCount += 1 }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+  win.dsBotApp = {}
+  const inst = mount(micProps(() => ({
+    catalog: async () => ({
+      ok: true,
+      value: {
+        providers: [{ id: 'sensevoice-local', preparation: { phase: 'unprepared' } }],
+        selection: { providerId: 'sensevoice-local' },
+      },
+    }),
+  })))
+  try {
+    let tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(recCount, 0, 'the browser recognizer never runs in the desktop app')
+    assert.ok(
+      all(tree, n => n.props?.className === 'bt-mic-note bt-mic-note-action')[0],
+      'the microphone points at voice setup instead of pretending nothing was heard',
+    )
+  } finally {
+    inst.unmount()
+    delete win.webkitSpeechRecognition
+    delete win.dsBotApp
+  }
+})
+
+test('ComposerVoice keeps the browser recognizer off in the desktop app when the host speech Remote is missing', async () => {
+  let recCount = 0
+  win.webkitSpeechRecognition = class FakeRecognition {
+    constructor() { recCount += 1 }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+  win.dsBotApp = {}
+  const inst = mount(micProps(() => undefined))
+  try {
+    let tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
+    await tick()
+    tree = inst.render()
+    assert.equal(recCount, 0, 'no browser recognizer is started without a host speech Remote')
+    assert.ok(
+      all(tree, n => n.props?.className === 'bt-mic-note bt-mic-note-action')[0],
+      'the microphone points at voice setup',
+    )
+  } finally {
+    inst.unmount()
+    delete win.webkitSpeechRecognition
+    delete win.dsBotApp
+  }
+})
+
+test('ComposerVoice reports an unreachable browser speech service instead of a missed utterance', async () => {
+  let last = null
+  win.webkitSpeechRecognition = class FakeRecognition {
+    constructor() { last = this }
+    start() {}
+    stop() {}
+    abort() {}
+  }
+  const inst = mount(micProps(() => undefined))
+  try {
+    let tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-mic')[0].props.onClick()
+    tree = inst.render()
+    assert.ok(last, 'a plain browser still starts its own recognizer')
+    last.onerror({ error: 'network' })
+    tree = inst.render()
+    const note = all(tree, n => n.props?.className === 'bt-mic-note')[0]
+    assert.ok(note, 'the failure is shown')
+    assert.equal(note.children[0], 'Dictation is not available in this browser')
+  } finally {
+    inst.unmount()
+    delete win.webkitSpeechRecognition
+  }
+})

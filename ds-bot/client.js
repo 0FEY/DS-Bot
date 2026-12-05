@@ -84118,6 +84118,11 @@ function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
 var import_react101 = require("react");
 var import_react_dom18 = require("react-dom");
 var speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition;
+var desktopShell = () => {
+  const scope = typeof window === "undefined" ? globalThis : window;
+  return Boolean(scope?.dsBotApp ?? scope?.dshDesktop ?? globalThis.dsBotApp ?? globalThis.dshDesktop);
+};
+var browserDictationUsable = () => speechApi() !== void 0 && !desktopShell();
 var keepComposerFocus = (event) => event.preventDefault();
 var WORD_EDGE = /[\p{L}\p{N}]/u;
 var NON_SPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
@@ -84171,7 +84176,8 @@ function useDictation(onText) {
     };
     engine.onerror = (event) => {
       if (event.error === "aborted" || event.error === "no-speech") return;
-      setNote(event.error === "not-allowed" || event.error === "service-not-allowed" ? t("Microphone access is blocked") : t("Couldn't hear that"));
+      const unreachable = event.error === "network" || event.error === "language-not-supported";
+      setNote(event.error === "not-allowed" || event.error === "service-not-allowed" ? t("Microphone access is blocked") : unreachable ? t("Dictation is not available in this browser") : t("Couldn't hear that"));
       onError?.(event.error);
     };
     engine.onend = () => {
@@ -84348,6 +84354,8 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
         const beforeChar = at2 && at2.start > 0 ? value[at2.start - 1] ?? "" : "";
         const afterChar = at2 && at2.end < value.length ? value[at2.end] ?? "" : "";
         inputActions.insertText(spacedDictation(text, beforeChar, afterChar), at2);
+      } else if (!text && !limitReached && mounted2.current && !ctl.signal.aborted) {
+        setHostNote(t("Couldn't hear that"));
       }
       if (limitReached && mounted2.current) setHostNote(t("That was too long to recognize"));
     }).catch((error) => {
@@ -84372,7 +84380,11 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
     }
     const speech = actions.speech?.();
     if (!speech) {
-      dictation.start();
+      if (browserDictationUsable()) {
+        dictation.start();
+        return;
+      }
+      setMissingModel(true);
       return;
     }
     const gen = ++hostGen.current;
@@ -84380,7 +84392,7 @@ function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voi
     void speechCatalog(speech).then(async ({ catalog, usable }) => {
       if (!mounted2.current || hostGen.current !== gen) return;
       if (!usable) {
-        if (speechApi()) {
+        if (browserDictationUsable()) {
           dictation.start();
           return;
         }

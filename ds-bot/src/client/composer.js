@@ -23,6 +23,19 @@ import { openCapture, speechCatalog, transcribeWave } from './speech.js'
 // empty (the send button is disabled then).
 
 export const speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition
+// A window that hosts DS Bot's own frontend: the desktop app's renderer sets
+// `dsBotApp`, DSH Desktop sets `dshDesktop`. Neither ships a browser speech service
+// (Electron has no Google speech key), so the browser's own recognizer cannot
+// transcribe anything there.
+const desktopShell = () => {
+  const scope = typeof window === 'undefined' ? globalThis : window
+  return Boolean(scope?.dsBotApp ?? scope?.dshDesktop ?? globalThis.dsBotApp ?? globalThis.dshDesktop)
+}
+// Whether the microphone may fall back to the browser's own recognizer. It is the
+// only engine in a plain browser without the host's speech Remote, and never the
+// right one in the desktop app: there it records nothing and answers "Couldn't hear
+// that" whatever was said (#2425).
+const browserDictationUsable = () => speechApi() !== undefined && !desktopShell()
 const keepComposerFocus = event => event.preventDefault()
 const WORD_EDGE = /[\p{L}\p{N}]/u
 const NON_SPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u
@@ -74,7 +87,12 @@ export function useDictation(onText) {
     }
     engine.onerror = (event) => {
       if (event.error === 'aborted' || event.error === 'no-speech') return
-      setNote(event.error === 'not-allowed' || event.error === 'service-not-allowed' ? t('Microphone access is blocked') : t("Couldn't hear that"))
+      // A browser with no reachable speech service (the desktop app's engine is one)
+      // fails as 'network'; that is not "nothing was heard" (#2425).
+      const unreachable = event.error === 'network' || event.error === 'language-not-supported'
+      setNote(event.error === 'not-allowed' || event.error === 'service-not-allowed'
+        ? t('Microphone access is blocked')
+        : unreachable ? t('Dictation is not available in this browser') : t("Couldn't hear that"))
       onError?.(event.error)
     }
     engine.onend = () => { setListening(false); recognition.current = null; onEnd?.() }
@@ -241,6 +259,11 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
           const beforeChar = at && at.start > 0 ? value[at.start - 1] ?? '' : ''
           const afterChar = at && at.end < value.length ? value[at.end] ?? '' : ''
           inputActions.insertText(spacedDictation(text, beforeChar, afterChar), at)
+        } else if (!text && !limitReached && mounted.current && !ctl.signal.aborted) {
+          // The service answered with an empty transcript for what it received: that
+          // is the recording, not the microphone or the service, so say so instead of
+          // finishing silently (#2425).
+          setHostNote(t("Couldn't hear that"))
         }
         if (limitReached && mounted.current) setHostNote(t('That was too long to recognize'))
       })
@@ -261,7 +284,14 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     if (hostListening && hostCapture.current) { finishHostDictation(false); return }
     const speech = actions.speech?.()
     if (!speech) {
-      dictation.start()
+      // No host recognizer: in a plain browser the browser's own engine is all there
+      // is, but the desktop app has none that works — say what is missing instead of
+      // starting one that can only answer "Couldn't hear that" (#2425).
+      if (browserDictationUsable()) {
+        dictation.start()
+        return
+      }
+      setMissingModel(true)
       return
     }
     const gen = ++hostGen.current
@@ -270,7 +300,10 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
       .then(async ({ catalog, usable }) => {
         if (!mounted.current || hostGen.current !== gen) return
         if (!usable) {
-          if (speechApi()) {
+          // The selected provider is not prepared: the browser's engine cannot stand
+          // in for it in the desktop app, so point at the settings page that prepares
+          // the provider or moves the selection (#2425).
+          if (browserDictationUsable()) {
             dictation.start()
             return
           }
