@@ -10473,3 +10473,522 @@ test('PR #3128 R31 P1-3: second stop-room-work cancels confirmed user request st
     assert.equal(textOf(wF2[0].data).includes(ref1), false, `${stage}: F2 must not leak ref1`)
   }
 })
+
+test('PR #3128 R32 P1-1: late external Bot postToRoom during partial head D cannot bypass D(Third) or Q1 whether its write settles before or after D closes', { timeout: 90000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+
+  for (const mode of ['write-after-close', 'write-while-open']) {
+    const host = await createRealDshWebHost(t, { withSessionReferences: true })
+    const roster = (await host.postBot('state', {})).body.value
+    const chief = roster.bots.find(bot => bot.id === roster.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: 'WriterR32P1', role: 'Writer' })).body.value
+    const third = (await host.postBot('create-bot', { name: 'ThirdR32P1', role: 'Reader' })).body.value
+    const refSource = (await host.postBot('create-bot', { name: 'RefR32P1', role: 'Source' })).body.value
+    const refSid = (await host.postBot('state', {})).body.value.bots.find(b => b.id === refSource.id).sessionId
+    const room = (await host.postBot('create-room', { name: 'R32LatePost', members: [chief.id, writer.id, third.id] })).body.value
+    const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+    const book = `group-${room.id}`
+
+    const tag = mode.replaceAll('-', '')
+    const refD = `r32p1ref${tag}${randomUUID().replaceAll('-', '')}`
+    assert.deepEqual((await host.postBot('send', { sessionId: refSid, requestId: randomUUID(), text: refD })).body, { ok: true, value: true })
+    const { agent: refAgent } = await host.root.sessionController.resolveAgent(refSid)
+    await refAgent.whenIdle()
+    assert.equal(await host.root.sessions.flush(refAgent.session), true)
+
+    // Warm Third's member session and evict it to cold storage so recovery uses cold receipt checks.
+    const handles = new Map()
+    const registry = host.root.get('agents')
+    const origCreate = registry.create
+    const origResume = registry.resume
+    registry.create = async function (...args) {
+      const handle = await origCreate.apply(this, args)
+      handles.set(handle.agent.id, handle)
+      return handle
+    }
+    registry.resume = async function (...args) {
+      const handle = await origResume.apply(this, args)
+      handles.set(handle.agent.id, handle)
+      return handle
+    }
+    t.after(() => {
+      registry.create = origCreate
+      registry.resume = origResume
+    })
+
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: `@${third.name} warm-r32-${tag}` })).body, { ok: true, value: true })
+    await settle(() => host.rt.roomOf(room.id).sessions?.[third.id] !== undefined && !host.rt.roomActive(room.id), 6000, 'warm Third')
+    const thirdSid = host.rt.roomOf(room.id).sessions[third.id]
+    const thirdHandle = handles.get(thirdSid)
+    assert.ok(thirdHandle, 'captured Third handle')
+    await thirdHandle.agent.whenIdle()
+    assert.equal(await host.root.sessions.flush(thirdHandle.agent.session), true)
+    await thirdHandle.dispose()
+
+    const ridB = randomUUID()
+    const ridD = randomUUID()
+    const markerB = `r32b${tag}${randomUUID().replaceAll('-', '')}`
+    const markerP = `r32p${tag}${randomUUID().replaceAll('-', '')}`
+    const markerD = `r32d${tag}${randomUUID().replaceAll('-', '')}`
+    const markerQ1 = `r32q1${tag}${randomUUID().replaceAll('-', '')}`
+    const markerQ3 = `r32q3${tag}${randomUUID().replaceAll('-', '')}`
+    const textD = `@${writer.name} @${third.name} ${markerD} ${formatSessionReferenceMention({ sessionId: refSid, label: 'RefD' })}`
+
+    const atB = Promise.withResolvers()
+    const goB = Promise.withResolvers()
+    const atFinalB = Promise.withResolvers()
+    const goFinalB = Promise.withResolvers()
+    const atDWriter = Promise.withResolvers()
+    const goDWriter = Promise.withResolvers()
+    const atQ3Write = Promise.withResolvers()
+    const goQ3Write = Promise.withResolvers()
+
+    let afterB = false
+    let failedP = false
+    let readFaultActive = true
+    let readFaultTimer
+    let readFaultHits = 0
+    let heldQ3Write = false
+    const deliveryOrder = []
+    const currentSection = text => text.split(/Earlier in the group, before this round \(context only\):|This round so far/).at(-1) ?? text
+
+    const origDeliver = host.rt.deliver
+    const origGoalDrive = host.rt.goalDrive
+    const origSave = host.rt.save
+    const origReadEvidence = host.rt.readSessionEvidence
+    const origQueryDelivery = host.rt.queryDeliveryStatus
+    const origWritten = host.rt.ledger.written
+
+    host.rt.deliver = async function (args) {
+      if (args.roomId === room.id) {
+        if (!afterB && args.toId === writer.id && args.text.includes(markerB)) {
+          atB.resolve()
+          await goB.promise
+        } else if (afterB) {
+          const cur = currentSection(args.text)
+          if (args.toId === writer.id && cur.includes(markerD)) {
+            deliveryOrder.push('D_writer')
+            atDWriter.resolve()
+            await goDWriter.promise
+          } else if (args.toId === third.id && cur.includes(markerD)) {
+            deliveryOrder.push('D_third')
+          } else if (args.toId === third.id && cur.includes(markerQ1)) {
+            deliveryOrder.push('Q1')
+          } else if (args.toId === chief.id && cur.includes(markerQ3)) {
+            deliveryOrder.push('Q3')
+          }
+        }
+      }
+      return origDeliver.call(this, args)
+    }
+    host.rt.goalDrive = async function (r, turn, ...rest) {
+      if (r.id === room.id && !afterB && turn.userIdentities?.has(`rpc:${ridB}`)) {
+        afterB = true
+        atFinalB.resolve()
+        await goFinalB.promise
+      }
+      return origGoalDrive.call(this, r, turn, ...rest)
+    }
+    host.rt.save = async function (...args) {
+      const starting = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id && r.starting)
+      if (afterB && starting && !failedP && (starting.userIdentities?.size ?? 0) === 0) {
+        failedP = true
+        throw Object.assign(new Error('r32 opening EIO P'), { code: 'EIO' })
+      }
+      return origSave.apply(this, args)
+    }
+    if (mode === 'write-after-close') {
+      host.rt.ledger.written = function (b) {
+        const pending = origWritten.call(this, b)
+        if (!heldQ3Write && b === book && host.rt.ledger.records(book).at(-1)?.text?.includes(markerQ3)) {
+          heldQ3Write = true
+          atQ3Write.resolve()
+          return Promise.resolve(pending).then(() => goQ3Write.promise)
+        }
+        return pending
+      }
+    }
+    const shouldFailThirdRead = (targetSid) => {
+      if (!afterB || targetSid !== thirdSid || !readFaultActive) return false
+      const dRec = host.rt.ledger.records(book).find(r => r.dispatch === 'pending' && r.rpcId === ridD)
+      if (
+        dRec !== undefined
+        && readFaultTimer === undefined
+        && host.rt.ledger.records(book).some(r => r.event === 'dispatched' && r.targetSeq === dRec.seq && r.botId === writer.id && r.proof === 'native' && host.rt.ledger.isPersisted(book, r))
+      ) {
+        readFaultTimer = setTimeout(() => { readFaultActive = false }, 700)
+        readFaultTimer.unref?.()
+      }
+      return readFaultActive
+    }
+    host.rt.readSessionEvidence = async function (targetSid, ...rest) {
+      if (shouldFailThirdRead(targetSid)) {
+        readFaultHits += 1
+        return { status: 'error', error: Object.assign(new Error('r32 unreadable third'), { code: 'EIO' }) }
+      }
+      return origReadEvidence.call(this, targetSid, ...rest)
+    }
+    host.rt.queryDeliveryStatus = async function (targetSid, ...rest) {
+      if (shouldFailThirdRead(targetSid)) {
+        readFaultHits += 1
+        throw Object.assign(new Error('r32 unreadable third'), { code: 'EIO' })
+      }
+      return origQueryDelivery.call(this, targetSid, ...rest)
+    }
+    t.after(() => {
+      clearTimeout(readFaultTimer)
+      goB.resolve()
+      goFinalB.resolve()
+      goDWriter.resolve()
+      goQ3Write.resolve()
+      host.rt.deliver = origDeliver
+      host.rt.goalDrive = origGoalDrive
+      host.rt.save = origSave
+      host.rt.readSessionEvidence = origReadEvidence
+      host.rt.queryDeliveryStatus = origQueryDelivery
+      host.rt.ledger.written = origWritten
+    })
+
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridB, text: `@${writer.name} ${markerB}` })).body, { ok: true, value: true })
+    await Promise.race([atB.promise, delay(6000).then(() => assert.fail(`${mode}: B deliver not reached`))])
+    const { agent } = await host.root.sessionController.resolveAgent(sid)
+    await agent.whenIdle()
+    goB.resolve()
+    await Promise.race([atFinalB.promise, delay(6000).then(() => assert.fail(`${mode}: B finalizing not reached`))])
+
+    const waitRelay = async (fn, label) => {
+      const before = agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length
+      await fn()
+      await settle(() => agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length > before, 6000, label)
+      await agent.whenIdle()
+    }
+    await waitRelay(() => host.rt.postToRoom(host.rt.roomOf(room.id), host.rt.botOf(chief.id), markerP, { externalPost: true, route: { kind: 'call', to: [writer.id] } }), 'P relay')
+    await waitRelay(async () => assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridD, text: textD })).body, { ok: true, value: true }), 'D relay')
+    await waitRelay(() => host.rt.postToRoom(host.rt.roomOf(room.id), host.rt.botOf(writer.id), markerQ1, { externalPost: true, route: { kind: 'call', to: [third.id] } }), 'Q1 relay')
+    assert.equal(await host.root.sessions.flush(agent.session), true)
+
+    goFinalB.resolve()
+    await Promise.race([atDWriter.promise, delay(8000).then(() => assert.fail(`${mode}: D(Writer) did not start`))])
+
+    const q3Promise = host.rt.postToRoom(host.rt.roomOf(room.id), host.rt.botOf(writer.id), markerQ3, { externalPost: true, route: { kind: 'call', to: [chief.id] } })
+    if (mode === 'write-after-close') {
+      await Promise.race([atQ3Write.promise, delay(6000).then(() => assert.fail('Q3 write pause not reached'))])
+      goDWriter.resolve()
+      await settle(() => readFaultTimer !== undefined && !host.rt.roomActive(room.id), 6000, 'partial D did not close')
+      assert.equal(readFaultActive, true, 'Third must still be unreadable before Q3 resumes')
+      goQ3Write.resolve()
+      await q3Promise
+    } else {
+      await q3Promise
+      assert.deepEqual(deliveryOrder, ['D_writer'], 'Q3 must not jump ahead while partial D is still running')
+      goDWriter.resolve()
+    }
+
+    await settle(() => !readFaultActive && !host.rt.roomActive(room.id) && deliveryOrder.includes('Q3') && deliveryOrder.includes('Q1') && deliveryOrder.includes('D_third'), 15000, `${mode}: sequence did not finish (seen=${deliveryOrder.join(',')})`)
+    assert.deepEqual(deliveryOrder, ['D_writer', 'D_third', 'Q1', 'Q3'], `${mode}: strict FIFO must hold Q3 behind D(Third) and Q1`)
+    assert.ok(readFaultHits > 0, `${mode}: read fault must have been exercised`)
+
+    for (const bot of [chief, writer, third]) {
+      const mSid = host.rt.roomOf(room.id).sessions[bot.id]
+      const mAgent = host.root.get('agents')?.get(mSid)
+      if (mAgent) { await mAgent.whenIdle(); assert.equal(await host.root.sessions.flush(mAgent.session), true) }
+    }
+    await host.rt.ledger.flush()
+
+    const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
+    const wEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[writer.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomInputs(wEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridD}`)).length, 1, `${mode}: Writer must have 1 durable D`)
+    const tEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[third.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    const tInputs = roomInputs(tEv.events)
+    const idxD = tInputs.findIndex(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridD}`) && textOf(ev.data).includes(refD))
+    const idxQ1 = tInputs.findIndex(ev => currentSection(textOf(ev.data)).includes(markerQ1))
+    assert.ok(idxD >= 0 && idxQ1 > idxD, `${mode}: Third must persist D with ref before Q1 (D=${idxD}, Q1=${idxQ1})`)
+    const cEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[chief.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    const cQ3 = roomInputs(cEv.events).filter(ev => currentSection(textOf(ev.data)).includes(markerQ3))
+    assert.equal(cQ3.length, 1, `${mode}: Chief must persist Q3 once`)
+    assert.equal(textOf(cQ3[0].data).includes(refD), false, `${mode}: Q3 must not leak D reference snapshot`)
+  }
+})
+
+test('PR #3128 R32 P1-2: stop-room-work retries transient cancel EIO, reports persistent cancel EIO honestly without pruning unpersisted inbox proof, and never leaks cancelled peers', { timeout: 90000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+  const inInbox = (agent, rid) => [...(agent.inbox.nextStep ?? []), ...(agent.inbox.nextTurn ?? [])].some(m => m?.source?.rpcId === rid)
+
+  for (const mode of ['transient-first-eio', 'persistent-first-eio']) {
+    const host = await createRealDshWebHost(t, { withSessionReferences: true })
+    const roster = (await host.postBot('state', {})).body.value
+    const chief = roster.bots.find(bot => bot.id === roster.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: 'WriterR32P2', role: 'Writer' })).body.value
+    const room = (await host.postBot('create-room', { name: 'R32CancelEio', members: [chief.id, writer.id] })).body.value
+    const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+    const book = `group-${room.id}`
+
+    const ridOld = randomUUID()
+    const ridF1 = randomUUID()
+    const ridF2 = randomUUID()
+    const textF1 = `@${chief.name} r32p2-f1-${mode}-${randomUUID()}`
+    const textF2 = `@${chief.name} r32p2-f2-${mode}-${randomUUID()}`
+
+    const atOld = Promise.withResolvers()
+    const goOld = Promise.withResolvers()
+    const realSave = host.rt.save
+    let pausedOld = false
+    host.rt.save = async function (...args) {
+      if (!pausedOld && [...host.rt.roomProgress.values()].some(r => r.starting && r.userIdentities?.has(`rpc:${ridOld}`))) {
+        pausedOld = true
+        atOld.resolve()
+        await goOld.promise
+      }
+      return realSave.apply(this, args)
+    }
+    const origAppendFile = fsPromises.appendFile
+    let failF1 = false
+    let f1EioHits = 0
+    fsPromises.appendFile = async function (path, data, ...rest) {
+      if (failF1 && String(path).endsWith(`/${book}.jsonl`) && String(data).includes(ridF1) && String(data).includes('"cancelled":true')) {
+        f1EioHits += 1
+        if (mode === 'transient-first-eio') failF1 = false
+        throw Object.assign(new Error(`r32 cancel EIO ${mode}`), { code: 'EIO' })
+      }
+      return origAppendFile.call(this, path, data, ...rest)
+    }
+    syncBuiltinESMExports()
+    t.after(() => {
+      goOld.resolve()
+      host.rt.save = realSave
+      fsPromises.appendFile = origAppendFile
+      syncBuiltinESMExports()
+    })
+
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridOld, text: `@${writer.name} old-r32p2` })).body, { ok: true, value: true })
+    await Promise.race([atOld.promise, delay(6000).then(() => assert.fail('old opening not paused'))])
+    const { agent } = await host.root.sessionController.resolveAgent(sid)
+    await agent.whenIdle()
+    assert.deepEqual((await host.postBot('stop-room-work', { roomId: room.id })).body, { ok: true, value: true })
+
+    const anchorsBefore = host.rt.ledger.records(book).filter(r => r.event === 'anchor').length
+    const botWait = host.rt.postToRoom(host.rt.roomOf(room.id), host.rt.botOf(writer.id), `block-r32p2-${randomUUID()}`, { externalPost: true, route: { kind: 'call', to: [chief.id] } })
+    await settle(() => host.rt.ledger.records(book).filter(r => r.event === 'anchor').length > anchorsBefore && (host.rt.roomInbox.get(room.id)?.length ?? 0) === 0, 6000, 'botWait blocks native relay')
+
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridF1, text: textF1 })).body, { ok: true, value: true })
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridF2, text: textF2 })).body, { ok: true, value: true })
+    assert.equal(inInbox(agent, ridF1), true)
+    assert.equal(inInbox(agent, ridF2), true)
+    assert.equal(await host.root.sessions.flush(agent.session), true)
+
+    failF1 = true
+    const stop2 = await host.postBot('stop-room-work', { roomId: room.id })
+    assert.ok(f1EioHits >= 1, `${mode}: F1 EIO must have fired`)
+
+    if (mode === 'transient-first-eio') {
+      assert.deepEqual(stop2.body, { ok: true, value: true }, 'transient first cancel EIO must self-heal via retry')
+      assert.equal(inInbox(agent, ridF1), false, 'F1 pruned after retry persisted tombstone')
+      assert.equal(inInbox(agent, ridF2), false, 'F2 pruned after persisted tombstone')
+      goOld.resolve()
+      await botWait
+      await agent.whenIdle()
+      await settle(() => !host.rt.roomActive(room.id), 6000)
+      await host.rt.ledger.flush()
+      const diskRows = readFileSync(join(host.home, 'ledger', `${book}.jsonl`), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+      for (const rid of [ridF1, ridF2]) {
+        assert.equal(diskRows.filter(r => r.event === 'dispatched' && r.all === true && r.cancelled === true && r.rpcId === rid).length, 1, `durable tombstone for ${rid}`)
+        assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text: rid === ridF1 ? textF1 : textF2 })).body, { ok: true, value: true })
+      }
+      const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
+      for (const rid of [ridF1, ridF2]) {
+        assert.deepEqual((await witness.postBot('send', { sessionId: room.id, requestId: rid, text: rid === ridF1 ? textF1 : textF2 })).body, { ok: true, value: true })
+      }
+      const chiefSid = host.rt.roomOf(room.id).sessions?.[chief.id]
+      if (chiefSid !== undefined) {
+        const cEv = await witness.rt.readSessionEvidence(chiefSid, AbortSignal.timeout(5000), { preferPersisted: true })
+        for (const rid of [ridF1, ridF2]) {
+          assert.equal(roomInputs(cEv.events ?? []).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${rid}`)).length, 0)
+        }
+      }
+    } else {
+      // Persistent EIO on F1: stop must return error (F2 success never masks F1), F2 is pruned & tombstoned,
+      // and F1 MUST remain in agent.inbox so its confirmation proof is never destroyed.
+      assert.equal(stop2.body.ok, false, 'persistent F1 cancel EIO must fail stop-room-work honestly')
+      assert.equal(inInbox(agent, ridF2), false, 'persisted F2 must still be pruned')
+      assert.equal(inInbox(agent, ridF1), true, 'unpersisted F1 must remain in native inbox as confirmation proof')
+      await host.rt.ledger.flush()
+      assert.equal(await host.root.sessions.flush(agent.session), true)
+      const diskRowsBeforeHeal = readFileSync(join(host.home, 'ledger', `${book}.jsonl`), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+      assert.equal(diskRowsBeforeHeal.filter(r => r.event === 'dispatched' && r.all === true && r.cancelled === true && r.rpcId === ridF2).length, 1)
+      assert.equal(diskRowsBeforeHeal.filter(r => r.event === 'dispatched' && r.all === true && r.cancelled === true && r.rpcId === ridF1).length, 0)
+
+      // Cold witness before disk heals: F1 same-ID retry MUST stay idempotent (NOT bot/unavailable), F2 stays cancelled.
+      const witnessBeforeHeal = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
+      assert.deepEqual((await witnessBeforeHeal.postBot('send', { sessionId: room.id, requestId: ridF1, text: textF1 })).body, { ok: true, value: true })
+      assert.deepEqual((await witnessBeforeHeal.postBot('send', { sessionId: room.id, requestId: ridF2, text: textF2 })).body, { ok: true, value: true })
+
+      // Once disk heals, retrying stop-room-work persists F1's tombstone, prunes F1, and keeps 0 deliveries.
+      failF1 = false
+      assert.deepEqual((await host.postBot('stop-room-work', { roomId: room.id })).body, { ok: true, value: true })
+      assert.equal(inInbox(agent, ridF1), false, 'F1 pruned once retried stop persists tombstone')
+      goOld.resolve()
+      await botWait
+      await agent.whenIdle()
+      await settle(() => !host.rt.roomActive(room.id), 6000)
+      await host.rt.ledger.flush()
+      const diskRowsAfterHeal = readFileSync(join(host.home, 'ledger', `${book}.jsonl`), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+      assert.equal(diskRowsAfterHeal.filter(r => r.event === 'dispatched' && r.all === true && r.cancelled === true && r.rpcId === ridF1).length, 1)
+      assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridF1, text: textF1 })).body, { ok: true, value: true })
+      const chiefSid = host.rt.roomOf(room.id).sessions?.[chief.id]
+      if (chiefSid !== undefined) {
+        const cEv = await host.rt.readSessionEvidence(chiefSid, AbortSignal.timeout(5000), { preferPersisted: true })
+        assert.equal(roomInputs(cEv.events ?? []).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridF1}`) || ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridF2}`)).length, 0)
+      }
+    }
+  }
+})
+
+test('PR #3128 R32 P1-3: second stop-room-work cancels confirmed user message already claimed from DSH inbox while paused in prepended agent/pre-step and preserves post-stop deferred images (#1894)', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+  const pngBase64 = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f80f00000101000518d84e0000000049454e44ae426082', 'hex').toString('base64')
+
+  const host = await createRealDshWebHost(t, { withSessionReferences: true })
+  const roster = (await host.postBot('state', {})).body.value
+  const chief = roster.bots.find(bot => bot.id === roster.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR32P3', role: 'Writer' })).body.value
+  const refSource = (await host.postBot('create-bot', { name: 'RefR32P3', role: 'Source' })).body.value
+  const refSid = (await host.postBot('state', {})).body.value.bots.find(b => b.id === refSource.id).sessionId
+  const room = (await host.postBot('create-room', { name: 'R32ClaimGap', members: [chief.id, writer.id] })).body.value
+  const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  const book = `group-${room.id}`
+
+  const refMarker = `r32p3ref-${randomUUID()}`
+  assert.deepEqual((await host.postBot('send', { sessionId: refSid, requestId: randomUUID(), text: refMarker })).body, { ok: true, value: true })
+  const { agent: refAgent } = await host.root.sessionController.resolveAgent(refSid)
+  await refAgent.whenIdle()
+  assert.equal(await host.root.sessions.flush(refAgent.session), true)
+
+  const ridOld = randomUUID()
+  const ridF = randomUUID()
+  const ridPost = randomUUID()
+  const markerBot = `r32p3bot-${randomUUID()}`
+  const markerF = `r32p3f-${randomUUID()}`
+  const markerPost = `r32p3post-${randomUUID()}`
+  const textF = `@${chief.name} ${markerF} ${formatSessionReferenceMention({ sessionId: refSid, label: 'Ref' })}`
+
+  const atOld = Promise.withResolvers()
+  const goOld = Promise.withResolvers()
+  const atClaimed = Promise.withResolvers()
+  const goClaimed = Promise.withResolvers()
+  const atBotDeliver = Promise.withResolvers()
+  const goBotDeliver = Promise.withResolvers()
+
+  const realSave = host.rt.save
+  const realDeliver = host.rt.deliver
+  const realImages = host.rt.imagesForGroup
+  let pausedOld = false
+  let imageReadCount = 0
+  host.rt.save = async function (...args) {
+    if (!pausedOld && [...host.rt.roomProgress.values()].some(r => r.starting && r.userIdentities?.has(`rpc:${ridOld}`))) {
+      pausedOld = true
+      atOld.resolve()
+      await goOld.promise
+    }
+    return realSave.apply(this, args)
+  }
+  host.rt.deliver = async function (args) {
+    if (args.roomId === room.id && args.toId === chief.id && args.text.includes(markerBot) && !args.roomMessageIdentities?.includes(`rpc:${ridF}`)) {
+      atBotDeliver.resolve()
+      await goBotDeliver.promise
+    }
+    return realDeliver.call(this, args)
+  }
+  host.rt.imagesForGroup = async function (images, targetSid) {
+    if (targetSid === sid) {
+      imageReadCount += 1
+      return ['[image: r32 deferred pixel]']
+    }
+    return realImages.call(this, images, targetSid)
+  }
+  const offPreStep = host.root.on('agent/pre-step', async (payload, next) => {
+    if (payload.agent?.id === sid && payload.messages?.some(m => m?.source?.rpcId === ridF)) {
+      atClaimed.resolve()
+      await goClaimed.promise
+    }
+    return next()
+  }, true)
+  t.after(() => {
+    goOld.resolve()
+    goClaimed.resolve()
+    goBotDeliver.resolve()
+    offPreStep()
+    host.rt.save = realSave
+    host.rt.deliver = realDeliver
+    host.rt.imagesForGroup = realImages
+  })
+
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridOld, text: `@${writer.name} old-r32p3` })).body, { ok: true, value: true })
+  await Promise.race([atOld.promise, delay(6000).then(() => assert.fail('old opening not paused'))])
+  const { agent } = await host.root.sessionController.resolveAgent(sid)
+  await agent.whenIdle()
+  assert.deepEqual((await host.postBot('stop-room-work', { roomId: room.id })).body, { ok: true, value: true })
+
+  const anchorsBefore = host.rt.ledger.records(book).filter(r => r.event === 'anchor').length
+  const botPost = host.rt.postToRoom(host.rt.roomOf(room.id), host.rt.botOf(writer.id), markerBot, { externalPost: true, route: { kind: 'call', to: [chief.id] } })
+  await settle(() => host.rt.ledger.records(book).filter(r => r.event === 'anchor').length > anchorsBefore && (host.rt.roomInbox.get(room.id)?.length ?? 0) === 0, 6000, 'botPost waiting')
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridF, text: textF })).body, { ok: true, value: true })
+
+  goOld.resolve()
+  await Promise.race([atClaimed.promise, delay(6000).then(() => assert.fail('F not claimed into prepended pre-step'))])
+  await Promise.race([atBotDeliver.promise, delay(6000).then(() => assert.fail('bot round not active'))])
+
+  // Verify F is in the claim gap: out of inbox, no user/message yet, not in roomInbox.
+  assert.equal([...(agent.inbox.nextStep ?? []), ...(agent.inbox.nextTurn ?? [])].some(m => m?.source?.rpcId === ridF), false)
+  assert.equal(agent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.rpcId === ridF), false)
+  assert.equal((host.rt.roomInbox.get(room.id) ?? []).some(m => m?.rpcId === ridF), false)
+
+  assert.deepEqual((await host.postBot('stop-room-work', { roomId: room.id })).body, { ok: true, value: true })
+  const diskBeforeRelease = readFileSync(join(host.home, 'ledger', `${book}.jsonl`), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
+  assert.equal(diskBeforeRelease.filter(r => r.event === 'dispatched' && r.all === true && r.cancelled === true && r.rpcId === ridF).length, 1, 'stop must persist tombstone for claimed-not-yet-landed F')
+
+  goBotDeliver.resolve()
+  goClaimed.resolve()
+  await botPost
+  await agent.whenIdle()
+  await settle(() => !host.rt.roomActive(room.id), 6000)
+
+  assert.equal(agent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.rpcId === ridF), false, 'stripped F must never write user/message')
+
+  // Fresh post-stop user request with a deferred image (#1894) must still execute normally once.
+  const attachmentsSvc = host.root.get('attachments')
+  const origAdmit = attachmentsSvc.admitPromptContent
+  attachmentsSvc.admitPromptContent = async content => content.map(block => (
+    block?.type === 'image'
+      ? { type: 'image', attachment: { attachmentId: 'sha256:r32deferred', mediaType: block.mediaType ?? 'image/png', name: block.name ?? 'r32.png' } }
+      : block
+  ))
+  t.after(() => { attachmentsSvc.admitPromptContent = origAdmit })
+  const staged = await host.postBot('stage-image', { mediaType: 'image/png', data: pngBase64, name: 'r32.png' })
+  assert.equal(staged.body.ok, true)
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridPost, text: `@${chief.name} ${markerPost}`, images: [staged.body.value.id] })).body, { ok: true, value: true })
+  await settle(() => !host.rt.roomActive(room.id) && host.rt.ledger.records(book).some(r => r.event === 'round' && r.userIdentities?.includes(`rpc:${ridPost}`)), 8000, 'post-stop deferred image request did not complete')
+  assert.equal(imageReadCount, 1, 'post-stop deferred image must still be read (#1894)')
+
+  // Live and cold same-ID retries of cancelled F must stay idempotent with 0 deliveries.
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridF, text: textF })).body, { ok: true, value: true })
+  const chiefSid = host.rt.roomOf(room.id).sessions[chief.id]
+  const chiefAgent = host.root.get('agents')?.get(chiefSid)
+  if (chiefAgent) { await chiefAgent.whenIdle(); assert.equal(await host.root.sessions.flush(chiefAgent.session), true) }
+  await host.rt.ledger.flush()
+
+  const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
+  assert.deepEqual((await witness.postBot('send', { sessionId: room.id, requestId: ridF, text: textF })).body, { ok: true, value: true })
+  const cEv = await witness.rt.readSessionEvidence(chiefSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  const cInputs = roomInputs(cEv.events ?? [])
+  assert.equal(cInputs.filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridF}`) || textOf(ev.data).includes(markerF) || textOf(ev.data).includes(refMarker)).length, 0, 'cancelled claimed F must have 0 durable deliveries')
+  assert.equal(cInputs.filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridPost}`) && textOf(ev.data).includes('[image: r32 deferred pixel]')).length, 1, 'post-stop request with deferred image must deliver once')
+})

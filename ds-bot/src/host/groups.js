@@ -514,6 +514,7 @@ export function install(rt) {
     failedRoomLedgerHandovers.delete(roomId)
     pendingColdRoomReconstructions.delete(roomId)
     reconstructingRoomLedger.delete(roomId)
+    inFlightPreStepRoomMessages.delete(roomId)
     clearPendingRoomLedgerRetry(roomId)
     activeRoomLedgerRecoveries.delete(roomId)
     const handle = existingWritableDb()
@@ -1003,7 +1004,104 @@ export function install(rt) {
     if (typeof botId === 'string' && botId !== '' && cancelledBots?.get(seq)?.has(botId) === true) return true
     return false
   }
-  const cancelledIdentitiesOf = (records) => {
+  const isRoomLedgerSeqCancelPersisted = (roomOrId, seq) => {
+    const roomId = typeof roomOrId === 'string' ? roomOrId : roomOrId?.id
+    if (typeof roomId !== 'string' || roomId === '' || !Number.isInteger(seq)) return false
+    const book = bookOf(roomId)
+    if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return false
+    const records = rt.ledger?.records?.(book) ?? []
+    for (const record of records) {
+      if (record?.event !== 'dispatched' || record.targetSeq !== seq || record.all !== true || record.cancelled !== true) continue
+      if (typeof rt.ledger?.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) continue
+      return true
+    }
+    return false
+  }
+  const inFlightPreStepRoomMessages = new Map()
+  const trackInFlightPreStep = (roomId, entries) => {
+    if (typeof roomId !== 'string' || roomId === '' || !Array.isArray(entries) || entries.length === 0) return
+    let set = inFlightPreStepRoomMessages.get(roomId)
+    if (set === undefined) {
+      set = new Set()
+      inFlightPreStepRoomMessages.set(roomId, set)
+    }
+    for (const entry of entries) set.add(entry)
+  }
+  const untrackInFlightPreStep = (roomId, entries) => {
+    const set = inFlightPreStepRoomMessages.get(roomId)
+    if (set === undefined) return
+    for (const entry of entries) set.delete(entry)
+    if (set.size === 0) inFlightPreStepRoomMessages.delete(roomId)
+  }
+  const collectUnlandedSessionInboxUserMessages = (events) => {
+    if (!Array.isArray(events) || events.length === 0) return []
+    const pending = { 'next-turn': [], 'next-step': [] }
+    const claimed = new Map()
+    const landedKeys = new Set()
+    const keyOfMsg = (msg) => {
+      const inboxId = typeof msg?.id === 'string' && msg.id !== '' ? msg.id : undefined
+      const rpcId = typeof msg?.source?.rpcId === 'string' && msg.source.rpcId.trim() !== '' ? msg.source.rpcId.trim() : undefined
+      if (inboxId === undefined && rpcId === undefined) return undefined
+      return { key: rpcId !== undefined ? `rpc:${rpcId}` : `msg:${inboxId}`, inboxId, rpcId }
+    }
+    for (const ev of events) {
+      if (ev?.type === 'turn/end') {
+        claimed.clear()
+        continue
+      }
+      if (ev?.type === 'user/message') {
+        const inboxId = typeof ev.data?.id === 'string' && ev.data.id !== ''
+          ? ev.data.id
+          : (typeof ev.data?.message?.id === 'string' && ev.data.message.id !== '' ? ev.data.message.id : undefined)
+        const rpcId = typeof ev.data?.source?.rpcId === 'string' && ev.data.source.rpcId.trim() !== ''
+          ? ev.data.source.rpcId.trim()
+          : undefined
+        if (inboxId !== undefined) {
+          landedKeys.add(`msg:${inboxId}`)
+          claimed.delete(`msg:${inboxId}`)
+        }
+        if (rpcId !== undefined) {
+          landedKeys.add(`rpc:${rpcId}`)
+          claimed.delete(`rpc:${rpcId}`)
+        }
+        continue
+      }
+      if (ev?.type === 'agent/inbox/spliced' && ev.data) {
+        const lane = pending[ev.data.target]
+        if (lane === undefined) continue
+        const start = ev.data.start
+        const removedCount = ev.data.removedCount === undefined ? 0 : ev.data.removedCount
+        const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+        if (
+          Number.isSafeInteger(start) && start >= 0 && start <= lane.length
+          && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= lane.length
+        ) {
+          const removed = lane.splice(start, removedCount, ...inserted)
+          if (inserted.length === 0 && ev.data.outcome !== 'canceled') {
+            for (const msg of removed) {
+              if (msg?.source?.kind !== 'user') continue
+              const info = keyOfMsg(msg)
+              if (info !== undefined) claimed.set(info.key, { inboxId: info.inboxId, rpcId: info.rpcId })
+            }
+          }
+        }
+      }
+    }
+    const out = new Map()
+    for (const msg of [...pending['next-turn'], ...pending['next-step']]) {
+      if (msg?.source?.kind !== 'user') continue
+      const info = keyOfMsg(msg)
+      if (info === undefined) continue
+      if ((info.inboxId !== undefined && landedKeys.has(`msg:${info.inboxId}`)) || (info.rpcId !== undefined && landedKeys.has(`rpc:${info.rpcId}`))) continue
+      out.set(info.key, { inboxId: info.inboxId, rpcId: info.rpcId })
+    }
+    for (const [k, info] of claimed) {
+      if ((info.inboxId !== undefined && landedKeys.has(`msg:${info.inboxId}`)) || (info.rpcId !== undefined && landedKeys.has(`rpc:${info.rpcId}`))) continue
+      out.set(k, info)
+    }
+    return [...out.values()]
+  }
+  const cancelledIdentitiesOf = (records, { persistedOnly = false, book } = {}) => {
     let rpcIds
     let messageIds
     if (!Array.isArray(records) || records.length === 0) return { rpcIds, messageIds }
@@ -1016,6 +1114,7 @@ export function install(rt) {
         continue
       }
       if (record.event !== 'dispatched' || record.all !== true || record.cancelled !== true) continue
+      if (persistedOnly && typeof rt.ledger?.isPersisted === 'function' && rt.ledger.isPersisted(book, record) !== true) continue
       const addId = (rpc, msg) => {
         if (typeof rpc === 'string' && rpc.trim() !== '') {
           rpcIds ??= new Set()
@@ -1034,7 +1133,7 @@ export function install(rt) {
     }
     return { rpcIds, messageIds }
   }
-  const isRoomIdentityCancelled = (roomOrId, { inboxId, rpcId } = {}) => {
+  const isRoomIdentityCancelled = (roomOrId, { inboxId, rpcId, persistedOnly = false } = {}) => {
     const roomId = typeof roomOrId === 'string' ? roomOrId : roomOrId?.id
     if (typeof roomId !== 'string' || roomId === '') return false
     const trimmedRpc = typeof rpcId === 'string' ? rpcId.trim() : ''
@@ -1042,11 +1141,14 @@ export function install(rt) {
     if (trimmedRpc === '' && trimmedMsg === '') return false
     const book = bookOf(roomId)
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return false
-    const { rpcIds, messageIds } = cancelledIdentitiesOf(rt.ledger?.records?.(book))
+    const { rpcIds, messageIds } = cancelledIdentitiesOf(rt.ledger?.records?.(book), { persistedOnly, book })
     if (trimmedRpc !== '' && rpcIds?.has(trimmedRpc) === true) return true
     if (trimmedMsg !== '' && messageIds?.has(trimmedMsg) === true) return true
     return false
   }
+  const isRoomIdentityCancelPersisted = (roomOrId, { inboxId, rpcId } = {}) => (
+    isRoomIdentityCancelled(roomOrId, { inboxId, rpcId, persistedOnly: true })
+  )
   const isRoomLedgerSeqClosed = (roomOrId, seq, botId) => {
     const roomId = typeof roomOrId === 'string' ? roomOrId : roomOrId?.id
     if (typeof roomId !== 'string' || roomId === '' || !Number.isInteger(seq)) return false
@@ -2486,7 +2588,7 @@ export function install(rt) {
           ? message.source.rpcId.trim()
           : undefined
         if (inboxId === undefined && rpcId === undefined) continue
-        if (findRoomLedgerHandover(room.id, { inboxId, rpcId }).persisted !== true && !isRoomIdentityCancelled(room, { inboxId, rpcId })) continue
+        if (findRoomLedgerHandover(room.id, { inboxId, rpcId }).persisted !== true && !isRoomIdentityCancelPersisted(room, { inboxId, rpcId })) continue
         if (agent.inbox.remove(message.id) === true) removed += 1
       }
     }
@@ -6360,16 +6462,30 @@ export function install(rt) {
       return true
     })) return true
     if (pendingColdRoomReconstructions.has(room.id)) {
-      if ((laterPosts.get(room.id)?.length ?? 0) > 0) return true
       const liveSession = liveSessionOf(rt.sessionOfRoom(room))
       const events = typeof liveSession?.snapshotEvents === 'function' ? liveSession.snapshotEvents() : undefined
-      if (Array.isArray(events) && events.length > 0) {
+      if (!Array.isArray(events)) return true
+      if (events.length > 0) {
+        const book = bookOf(room.id)
+        const records = typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)
+          ? []
+          : (rt.ledger?.records?.(book) ?? [])
         const unhandled = collectUnhandledNativeRoomTurns(events, { includeOpenTurn: false, includeAsyncRelayed: true })
         for (const turn of unhandled) {
           const keys = roomIdentityKeysOf({ inboxId: turn.inboxId, rpcId: turn.rpcId })
           if (keys.length === 0) continue
           if (keys.some(k => incomingKeys.has(k))) continue
           if (isRoomIdentityCancelled(room, { inboxId: turn.inboxId, rpcId: turn.rpcId })) continue
+          if (turn.asyncRelay === true && isAsyncRelayCoveredByCompletedRound(records, { rpcId: turn.rpcId, inboxId: turn.inboxId, relayAnchor: turn.relayAnchor })) continue
+          const hasLedgerRow = records.some(rec => (
+            rec !== null
+            && typeof rec === 'object'
+            && rec.event === undefined
+            && rec.session !== true
+            && ((turn.rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === turn.rpcId)
+              || (turn.inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === turn.inboxId))
+          ))
+          if (hasLedgerRow) continue
           return true
         }
       }
@@ -6393,6 +6509,10 @@ export function install(rt) {
     const claimed = [...rt.roomProgress.values()].some(other => other.roomId === room.id
       && other.closed !== true && other.abort?.signal.aborted !== true)
     if (claimed) return
+    if (hasBlockingPendingLedgerHead(room, posts)) {
+      schedulePendingRoomLedgerRetry(room.id)
+      return
+    }
     laterPosts.delete(room.id)
     startRound(room, later, resolved)
   }
@@ -6741,6 +6861,7 @@ export function install(rt) {
     failedRoomLedgerHandovers.clear()
     pendingColdRoomReconstructions.clear()
     reconstructingRoomLedger.clear()
+    inFlightPreStepRoomMessages.clear()
     rewakeAfterStrippedPreStep.clear()
     for (const roomId of [...pendingRoomLedgerRetries.keys()]) clearPendingRoomLedgerRetry(roomId)
     activeRoomLedgerRecoveries.clear()
@@ -7359,10 +7480,11 @@ export function install(rt) {
       const recoveredSeqSet = recoveredSeqs.length > 0 ? new Set(recoveredSeqs) : undefined
       const hasUnfinishedRecoveredSeq = recoveredSeqSet !== undefined
         && pendingRoomLedgerDispatches(room).some(item => recoveredSeqSet.has(item.record.seq))
-      if (!signal.aborted && !stopped && !disposed && !hasUnfinishedRecoveredSeq && later.length > 0 && rt.roomOf(room.id) === room) {
+      const blockedByPendingHead = hasUnfinishedRecoveredSeq || (!signal.aborted && !stopped && later.length > 0 && hasBlockingPendingLedgerHead(room, later))
+      if (!signal.aborted && !stopped && !disposed && !blockedByPendingHead && later.length > 0 && rt.roomOf(room.id) === room) {
         laterPosts.delete(room.id)
         startRound(room, later, agent)
-      } else if (!signal.aborted && !stopped && roomAlive && hasUnfinishedRecoveredSeq) {
+      } else if (!signal.aborted && !stopped && roomAlive && blockedByPendingHead) {
         // Keep `laterPosts` intact in FIFO order behind partially delivered recovered record(s)
         // whose remaining member(s) are still pending/unreadable, and retry them before draining.
         schedulePendingRoomLedgerRetry(room.id, { resetBackoff: true })
@@ -7949,8 +8071,9 @@ export function install(rt) {
         // `record.seq` is the number this line took; it is the seq the caller reports, and it
         // is known even when the write later fails (which throws and reports nothing).
         const record = appendLine(room, { who: sender.name, botId: sender.id, text: line, route: postExtra.route, ...(files.length > 0 ? { files } : {}), ...(postExtra.externalPost === true && Number.isInteger(postExtra.length) ? { overflow: true } : {}), ...(presented.length > 0 ? { presented } : {}), ...(postExtra.claims === undefined ? {} : { claims: postExtra.claims }), ...(postExtra.changes === undefined ? {} : { changes: postExtra.changes }), ...(postExtra.duration === undefined ? {} : { duration: postExtra.duration }), ...(postExtra.late !== true && postExtra.progress !== true ? { openingPost: true } : {}) }, undefined, { externalPost: postExtra.externalPost === true, called })
+        const write = lineWrites.get(lineWriteKey(room, record.seq)) ?? rt.ledger.written?.(bookOf(room.id))
         try {
-          await rt.ledger.written?.(bookOf(room.id))
+          await write
         } catch (error) {
           // The receipt was queued before this write; a line the book did not keep has no
           // delivery to report, so its receipt goes with it.
@@ -7986,7 +8109,15 @@ export function install(rt) {
           // line reached no round to be delivered by.
           return undefined
         }
-        if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true)) {
+        const deferExternalToNextRound = postExtra.externalPost === true
+          && !isVisibleRoute(postExtra.route)
+          && live !== undefined
+          && (
+            !canRoundAdmitNewUserLine(live)
+            || (laterPosts.get(room.id)?.length ?? 0) > 0
+            || hasBlockingPendingLedgerHead(room)
+          )
+        if (!noticeOnly && (running.closed || live === undefined || live !== running || live.closed === true || deferExternalToNextRound)) {
           // A post that would join a round that has ended belongs to the next one, which calls
           // its members at the line: one already closed cannot.
           await holdForNextRound(room, [{
@@ -8770,7 +8901,7 @@ export function install(rt) {
   // active/waiting slots, in-flight drains, in-flight recovered dispatches, `laterPosts`,
   // and `roomInbox` entries (unlike `pendingRoomLedgerDispatches`, which only lists items
   // currently eligible for recovery).
-  const cancelAllPendingRoomLedgerDispatches = (room, { extraRoomEvents } = {}) => {
+  const cancelAllPendingRoomLedgerDispatches = (room, { extraRoomEvents, cancelWrites } = {}) => {
     if (room === undefined) return 0
     pendingColdRoomReconstructions.delete(room.id)
     const book = bookOf(room.id)
@@ -8872,14 +9003,28 @@ export function install(rt) {
         }
       }
     }
+    const preStepSet = inFlightPreStepRoomMessages.get(room.id)
+    if (preStepSet !== undefined) {
+      for (const { inboxId, rpcId } of preStepSet) {
+        const matchedSeq = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId, rpcId })?.seq
+        if (Number.isInteger(matchedSeq)) collectSeq(matchedSeq, { inboxId, rpcId })
+        else collectIdentityCancel({ inboxId, rpcId })
+      }
+    }
     // Also cancel any live room-session user turn whose original ledger append rolled back
-    // (no ledger row in `records` and no `tool/call` / `assistant/message` yet), so `stop-room-work`
-    // before live or cold reconstruction commits cannot be undone on subsequent recovery.
+    // (no ledger row in `records` and no `tool/call` / `assistant/message` yet), as well as
+    // any confirmed user message still pending in or already claimed from DSH's native inbox
+    // before its `user/message` event lands.
     const liveRoomSession = liveSessionOf(rt.sessionOfRoom(room))
     const sessionEvents = typeof liveRoomSession?.snapshotEvents === 'function'
       ? liveRoomSession.snapshotEvents()
       : (Array.isArray(extraRoomEvents) ? extraRoomEvents : undefined)
     if (Array.isArray(sessionEvents) && sessionEvents.length > 0) {
+      for (const { inboxId, rpcId } of collectUnlandedSessionInboxUserMessages(sessionEvents)) {
+        const matchedSeq = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId, rpcId })?.seq
+        if (Number.isInteger(matchedSeq)) collectSeq(matchedSeq, { inboxId, rpcId })
+        else collectIdentityCancel({ inboxId, rpcId })
+      }
       const unhandled = collectUnhandledNativeRoomTurns(sessionEvents, { includeOpenTurn: true, includeAsyncRelayed: true })
       for (const { rpcId, inboxId, asyncRelay, relayAnchor } of unhandled) {
         if (asyncRelay === true && isAsyncRelayCoveredByCompletedRound(records, { rpcId, inboxId, relayAnchor })) continue
@@ -8898,6 +9043,8 @@ export function install(rt) {
     for (const seq of toCancel) {
       const meta = seqMeta.get(seq)
       markRoomLedgerDispatched(room, seq, { all: true, cancelled: true, ...meta })
+      const w = rt.ledger.written?.(book)
+      if (w !== undefined) cancelWrites?.push({ write: w, seq })
       cancelled += 1
     }
     if (toCancelIdentities.size > 0 && hasBook) {
@@ -8910,6 +9057,8 @@ export function install(rt) {
           ...(inboxId !== undefined ? { messageId: inboxId } : {}),
           time: Date.now(),
         })
+        const w = rt.ledger.written?.(book)
+        if (w !== undefined) cancelWrites?.push({ write: w, inboxId, rpcId })
         cancelled += 1
       }
     }
@@ -8935,9 +9084,6 @@ export function install(rt) {
       const kept = stripCancelledLedgerPosts(currentInbox)
       if (kept.length > 0) rt.roomInbox.set(room.id, kept)
       else rt.roomInbox.delete(room.id)
-    }
-    if (cancelled > 0 && liveRoomAgent !== undefined) {
-      pruneCommittedRoomInbox(room, liveRoomAgent)
     }
     return cancelled
   }
@@ -8987,7 +9133,8 @@ export function install(rt) {
         }
       }
     }
-    let cancelledDispatches = cancelAllPendingRoomLedgerDispatches(room, { extraRoomEvents: coldRoomEvents })
+    const cancelWrites = []
+    let cancelledDispatches = cancelAllPendingRoomLedgerDispatches(room, { extraRoomEvents: coldRoomEvents, cancelWrites })
     if (round) await attempt(async () => rt.stopRoomRound(room.id))
     const memberResults = await Promise.allSettled(room.members.map(botId => stopMemberWork(room.id, botId, { wake: false })))
     let stopped = false
@@ -9010,9 +9157,45 @@ export function install(rt) {
     stopRoomReports(room.id)
     await cancelRoomQueues(room)
     clearPendingRoomLedgerRetry(room.id)
-    cancelledDispatches += cancelAllPendingRoomLedgerDispatches(room, { extraRoomEvents: coldRoomEvents })
-    if (cancelledDispatches > 0) {
+    cancelledDispatches += cancelAllPendingRoomLedgerDispatches(room, { extraRoomEvents: coldRoomEvents, cancelWrites })
+    const isCancelEntryPersisted = (entry) => (
+      Number.isInteger(entry.seq)
+        ? isRoomLedgerSeqCancelPersisted(room, entry.seq)
+        : isRoomIdentityCancelPersisted(room, { inboxId: entry.inboxId, rpcId: entry.rpcId })
+    )
+    const settleCancelWrites = async (entries) => {
+      if (entries.length === 0) return []
+      const settled = await Promise.allSettled(entries.map(entry => entry.write))
+      const unresolved = []
+      for (let i = 0; i < entries.length; i += 1) {
+        if (settled[i].status === 'rejected' && !isCancelEntryPersisted(entries[i])) {
+          unresolved.push({ entry: entries[i], reason: settled[i].reason })
+        }
+      }
+      return unresolved
+    }
+    if (cancelWrites.length > 0) {
+      const unresolvedCancels = await settleCancelWrites(cancelWrites)
+      if (unresolvedCancels.length > 0) {
+        const retryWrites = []
+        cancelledDispatches += cancelAllPendingRoomLedgerDispatches(room, { extraRoomEvents: coldRoomEvents, cancelWrites: retryWrites })
+        const retryUnresolved = await settleCancelWrites(retryWrites)
+        const stillUnresolved = unresolvedCancels.filter(({ entry }) => !isCancelEntryPersisted(entry))
+        const reported = retryUnresolved.length > 0 ? retryUnresolved : stillUnresolved
+        for (const { reason } of reported) {
+          rt.warn('ds-bot: persisting room cancel record in %s failed: %s', room.name, reason)
+          failures.push(reason)
+        }
+      }
+    } else if (cancelledDispatches > 0) {
       await attempt(async () => rt.ledger.written?.(bookOf(room.id)))
+    }
+    const postStopRoomAgent = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+    if (postStopRoomAgent !== undefined) {
+      const pruned = pruneCommittedRoomInbox(room, postStopRoomAgent)
+      if (pruned > 0 && postStopRoomAgent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
+        await attempt(async () => ctx.sessions.flush(postStopRoomAgent.session))
+      }
     }
     rt.goalUserStopped?.(room.id)
     void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
@@ -10106,19 +10289,27 @@ export function install(rt) {
     const strippedIds = new Set()
     const strippedRpcIds = new Set()
     const claimedInFlight = []
+    const trackedPreStep = []
 
     for (const message of payload.messages) {
-      if (!isRoomUserMessage(message)) continue
+      if (message?.source?.kind !== 'user') continue
       const inboxId = typeof message.id === 'string' && message.id !== '' ? message.id : undefined
       const rpcId = typeof message.source?.rpcId === 'string' && message.source.rpcId.trim() !== ''
         ? message.source.rpcId.trim()
         : undefined
       if (inboxId === undefined && rpcId === undefined) continue
-      if (findRoomLedgerHandover(roomId, { inboxId, rpcId }).persisted === true) {
+      if (isRoomIdentityCancelled(roomId, { inboxId, rpcId })) {
         if (inboxId !== undefined) strippedIds.add(inboxId)
         if (rpcId !== undefined) strippedRpcIds.add(rpcId)
         continue
       }
+      if (isRoomUserMessage(message) && findRoomLedgerHandover(roomId, { inboxId, rpcId }).persisted === true) {
+        if (inboxId !== undefined) strippedIds.add(inboxId)
+        if (rpcId !== undefined) strippedRpcIds.add(rpcId)
+        continue
+      }
+      trackedPreStep.push({ inboxId, rpcId })
+      if (!isRoomUserMessage(message)) continue
       const inflight = findInFlightRoomDrain(roomId, { inboxId, rpcId })
       if (inflight !== undefined && inflight.state === 'writing') {
         inflight.state = 'session-won'
@@ -10129,7 +10320,7 @@ export function install(rt) {
     }
 
     const matchesStripped = (message) => {
-      if (!isRoomUserMessage(message)) return false
+      if (message?.source?.kind !== 'user') return false
       if (typeof message.id === 'string' && strippedIds.has(message.id)) return true
       const r = typeof message.source?.rpcId === 'string' ? message.source.rpcId.trim() : ''
       return r !== '' && strippedRpcIds.has(r)
@@ -10163,16 +10354,31 @@ export function install(rt) {
       }
     }
 
+    trackInFlightPreStep(roomId, trackedPreStep)
     let decision
     try {
       decision = await next()
     } catch (error) {
       releaseClaimed()
       throw error
+    } finally {
+      untrackInFlightPreStep(roomId, trackedPreStep)
     }
     if (decision?.kind !== 'enter' || !Array.isArray(decision.messages)) {
       releaseClaimed()
       return decision
+    }
+    for (const message of decision.messages) {
+      if (message?.source?.kind !== 'user') continue
+      const inboxId = typeof message.id === 'string' && message.id !== '' ? message.id : undefined
+      const rpcId = typeof message.source?.rpcId === 'string' && message.source.rpcId.trim() !== ''
+        ? message.source.rpcId.trim()
+        : undefined
+      if (inboxId === undefined && rpcId === undefined) continue
+      if (isRoomIdentityCancelled(roomId, { inboxId, rpcId })) {
+        if (inboxId !== undefined) strippedIds.add(inboxId)
+        if (rpcId !== undefined) strippedRpcIds.add(rpcId)
+      }
     }
     if (claimedInFlight.length > 0) {
       let releasedAny = false
@@ -10197,7 +10403,7 @@ export function install(rt) {
     if (filtered.some(m => m?.source?.kind !== 'runtime-context')) {
       return { ...decision, messages: filtered }
     }
-    if (payload.step === 1) armRewakeIfPending()
+    armRewakeIfPending()
     return { ...decision, messages: [] }
   })
 
