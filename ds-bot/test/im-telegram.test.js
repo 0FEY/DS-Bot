@@ -493,6 +493,13 @@ test('over-limit formatted or escaped answers emit valid HTML and non-empty plai
   const emojiPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 85)
   assert.ok(emojiPatch, 'editMessageText called for over-limit emoji answer')
   assert.equal(pointCount(emojiPatch.params.text), 4096, 'keeps full 4096 emoji code points instead of halving to 2048')
+
+  // Case 4: short answer padded with >4096 trailing spaces trims trailing whitespace rather than sending blank spaces.
+  const paddedAnswer = `— Saved${' '.repeat(4096)}`
+  await handle.edit({ key: '5' }, 87, { text: `${card}\n${paddedAnswer}`, sentLength: card.length })
+  const paddedPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 87)
+  assert.ok(paddedPatch, 'editMessageText called for whitespace-padded answer')
+  assert.equal(paddedPatch.params.text, '— Saved', 'recovers non-blank answer instead of sending 4096 spaces')
 })
 
 test('trimming a formatted card down to tag-only budget strips empty tags without a stray leading newline', async (t) => {

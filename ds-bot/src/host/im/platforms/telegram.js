@@ -440,21 +440,26 @@ const escapedPoints = ch => (ch === '&' ? 5 : ch === '<' || ch === '>' ? 4 : 1)
 function plainTailPair(tail, limit) {
   const plain = toPlain(tail)
   if (plain.trim() === '') return null
-  const chars = Array.from(plain)
-  const kept = []
-  let htmlLen = 0
-  let textLen = 0
-  for (let i = chars.length - 1; i >= 0; i -= 1) {
-    const ch = chars[i]
-    const escLen = escapedPoints(ch)
-    if (htmlLen + escLen > limit || textLen + 1 > limit) break
-    kept.push(ch)
-    htmlLen += escLen
-    textLen += 1
+  const sliceTail = (source) => {
+    const chars = Array.from(source)
+    const kept = []
+    let htmlLen = 0
+    let textLen = 0
+    for (let i = chars.length - 1; i >= 0; i -= 1) {
+      const ch = chars[i]
+      const escLen = escapedPoints(ch)
+      if (htmlLen + escLen > limit || textLen + 1 > limit) break
+      kept.push(ch)
+      htmlLen += escLen
+      textLen += 1
+    }
+    kept.reverse()
+    const text = kept.join('')
+    return { html: kept.map(escapeHtmlChar).join(''), text }
   }
-  kept.reverse()
-  const text = kept.join('')
-  return { html: kept.map(escapeHtmlChar).join(''), text }
+  const suffix = sliceTail(plain)
+  if (suffix.text.trim() !== '') return suffix
+  return sliceTail(plain.trimEnd())
 }
 
 // The {html, text} pair an edit has to write. `send` spreads a long reply over several
