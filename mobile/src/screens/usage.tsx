@@ -3,7 +3,7 @@ import { ActivityIndicator, AppState, Image, Pressable, RefreshControl, ScrollVi
 import { useIsFocused } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { SvgXml } from 'react-native-svg'
-import { matchProviderId, providerLogoSpec, providerSvgXml } from '../../../ds-bot/src/client/provider-logo-data.js'
+import { matchProviderId, providerLogoSpec, providerSvgXml } from '../../../ds-bot/src/shared/provider-logo-data.js'
 import { useInSheet } from '../nav/sheet.tsx'
 import { useTeam } from '../team/context.tsx'
 import { compact, percent, rankUsage, usageActivity, usageChart, usageRanges, usageReport, type UsageBucket, type UsageRange, type UsageReport, type UsageView } from '../team/usage.ts'

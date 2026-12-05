@@ -150,16 +150,33 @@ export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
   if (pairs.length === 0) return Object.assign(text => text, { pendingAt: text => text.length })
   const seenNeedles = new Set()
   const unique = []
+  const byFirstChar = new Map()
+  let minNeedleLen = Infinity
+  let maxNeedleLen = 0
   for (const [needle, label, short] of pairs) {
     if (seenNeedles.has(needle)) continue
     seenNeedles.add(needle)
-    unique.push([needle, label, short])
+    const entry = [needle, label, short]
+    unique.push(entry)
+    const len = needle.length
+    if (len < minNeedleLen) minNeedleLen = len
+    if (len > maxNeedleLen) maxNeedleLen = len
+    const code = needle.charCodeAt(0)
+    let bucket = byFirstChar.get(code)
+    if (bucket === undefined) {
+      bucket = []
+      byFirstChar.set(code, bucket)
+    }
+    bucket.push(needle)
   }
   const mask = (text) => {
     if (typeof text !== 'string') return text
+    const textLen = text.length
+    if (textLen < minNeedleLen) return text
     const hits = []
-    for (const entry of unique) {
-      if (text.includes(entry[0])) hits.push(entry)
+    for (let i = 0; i < unique.length; i += 1) {
+      const entry = unique[i]
+      if (entry[0].length <= textLen && text.includes(entry[0])) hits.push(entry)
     }
     if (hits.length === 0) return text
     const positions = hits.map(entry => findNextMatch(text, entry, 0))
@@ -189,21 +206,50 @@ export function redactor(entries, { anonymous = false, metadata = [] } = {}) {
     }
     return cursor === 0 ? text : out + text.slice(cursor)
   }
-  mask.pendingAt = text => {
-    let hold = text.length
-    for (const [needle] of unique) {
-      for (let i = Math.max(0, text.length - needle.length); i < hold; i++) {
-        if (needle.startsWith(text.slice(i))) hold = i
-      }
+  const suffixMatchesPrefix = (needle, text, start, rem) => {
+    for (let k = 1; k < rem; k += 1) {
+      if (needle.charCodeAt(k) !== text.charCodeAt(start + k)) return false
     }
-    // A complete match can overlap the withheld suffix. Do not emit its prefix.
-    for (let previous = -1; previous !== hold;) {
-      previous = hold
-      for (const [needle] of unique) {
-        for (let i = Math.max(0, hold - needle.length + 1); i < hold; i++) {
-          if (text.startsWith(needle, i) && i + needle.length >= hold) hold = i
+    return true
+  }
+  mask.pendingAt = text => {
+    const textLen = text.length
+    let hold = textLen
+    const start = Math.max(0, textLen - maxNeedleLen)
+    outer: for (let i = start; i < textLen; i += 1) {
+      const bucket = byFirstChar.get(text.charCodeAt(i))
+      if (bucket === undefined) continue
+      const rem = textLen - i
+      for (let b = 0; b < bucket.length; b += 1) {
+        const needle = bucket[b]
+        if (needle.length >= rem && suffixMatchesPrefix(needle, text, i, rem)) {
+          hold = i
+          break outer
         }
       }
+    }
+    // When no needle prefix matches any suffix of `text`, no complete needle can end at
+    // or cross `textLen` either (any exact match ending at `textLen` would have matched above).
+    if (hold === textLen) return hold
+    // A complete match can overlap the withheld suffix. Do not emit its prefix.
+    while (hold > 0) {
+      const scanStart = Math.max(0, hold - maxNeedleLen + 1)
+      let nextHold = hold
+      overlap: for (let i = scanStart; i < hold; i += 1) {
+        const bucket = byFirstChar.get(text.charCodeAt(i))
+        if (bucket === undefined) continue
+        const minSpan = hold - i
+        for (let b = 0; b < bucket.length; b += 1) {
+          const needle = bucket[b]
+          // Strictly cross `hold` (`i + needle.length > hold`), matching `i >= hold - needle.length + 1`.
+          if (needle.length > minSpan && text.startsWith(needle, i)) {
+            nextHold = i
+            break overlap
+          }
+        }
+      }
+      if (nextHold === hold) break
+      hold = nextHold
     }
     return hold
   }
@@ -411,6 +457,33 @@ export function install(rt) {
     redact = redactor(entries)
     redactAnonymous = redactor(entries, { anonymous: true })
     redactedMessages = new WeakMap()
+    vaultMaskCache.clear()
+    vaultNameMaskCache.clear()
+  }
+  const MAX_VAULT_MASK_CACHE = 128
+  const vaultMaskCache = new Map()
+  const vaultNameMaskCache = new Map()
+  const secretRequestsSignature = (botId) => {
+    const all = state.secretRequests
+    if (!all) return ''
+    if (botId !== undefined) {
+      const list = all[botId]
+      if (!Array.isArray(list) || list.length === 0) return ''
+      return JSON.stringify(list.map(req => [req?.name ?? '', req?.purpose ?? '']))
+    }
+    const entries = []
+    for (const [k, list] of Object.entries(all)) {
+      if (!Array.isArray(list) || list.length === 0) continue
+      entries.push([k, list.map(req => [req?.name ?? '', req?.purpose ?? ''])])
+    }
+    return entries.length === 0 ? '' : JSON.stringify(entries)
+  }
+  const cacheSetBounded = (cache, key, value) => {
+    if (cache.size >= MAX_VAULT_MASK_CACHE) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
+    }
+    cache.set(key, value)
   }
   const trackEphemeralPlaintext = (value, label, { id, expiresAt } = {}) => {
     if (typeof value !== 'string' || value.length < MIN_VALUE) return
@@ -512,7 +585,10 @@ export function install(rt) {
   // that host owns secrets.json, so this host neither chmods nor writes backups and
   // re-reads before resolving or changing keys.
   let loadedReadOnly = false
-  const readOnlyNow = () => rt.readOnly() !== undefined || rt.hasLoaded?.() === false
+  const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
+  const readOnlyNow = () => rt.readOnly() !== undefined
+    || rt.hasLoaded?.() === false
+    || (typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined)
   // An existing secrets file that cannot be read is not an empty one: writing over it
   // would lose every key in it. While `blocked` holds the reason nothing is written,
   // and each load reads the file again (a busy file may only be briefly unreadable).
@@ -719,8 +795,26 @@ export function install(rt) {
   const persist = () => {
     if (blocked !== undefined) return Promise.reject(new Error(`The secrets file ${path} could not be read (${blocked}). DS Bot does not change it; fix or move the file and reload.`))
     const readOnly = rt.readOnly()
-    if (readOnly !== undefined) return Promise.reject(new Error(readOnly))
+    if (readOnly !== undefined) return Promise.reject(Object.assign(new Error(readOnly), { code: 'bot/read-only' }))
     if (store.mode === 'encrypted' && (store.locked || store.passphrase === null)) return Promise.reject(new Error(LOCKED))
+    const useLease = leaseAware()
+    let lease
+    if (useLease) {
+      lease = rt.teamWriteLease()
+      try {
+        rt.assertTeamWriteLease(lease, 'secrets.json')
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
+    const assertLease = () => {
+      if (useLease) {
+        rt.assertTeamWriteLease(lease, 'secrets.json')
+      } else {
+        const currentReadOnly = rt.readOnly()
+        if (currentReadOnly !== undefined) throw Object.assign(new Error(currentReadOnly), { code: 'bot/read-only' })
+      }
+    }
     const payload = { version: 1, secrets: [...secrets.values()], ...(groupTombstones.length > 0 ? { groupTombstones } : {}) }
     let snapshot
     try {
@@ -729,12 +823,14 @@ export function install(rt) {
       return Promise.reject(error)
     }
     const job = writing.then(async () => {
+      assertLease()
       await mkdir(home, { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
         await writeFile(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
         await chmod(temp, 0o600)
-        await replaceFile(temp, path)
+        assertLease()
+        await replaceFile(temp, path, assertLease, { sync: useLease })
         seenStamp = fileStamp()
       } catch (error) {
         await unlink(temp).catch(() => {})
@@ -750,7 +846,7 @@ export function install(rt) {
     if (usedTimer !== null) return
     usedTimer = setTimeout(() => {
       usedTimer = null
-      if (loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) return
+      if (loadedReadOnly || readOnlyNow() || blocked !== undefined) return
       void mutate(() => persist()).catch(() => {})
     }, USED_SAVE_MS)
     usedTimer.unref?.()
@@ -1771,9 +1867,22 @@ export function install(rt) {
   const vaultProjectionMask = (botId, values = redactionEntries, earlier = [], { storage = false, roomId } = {}) => {
     if (store.locked || blocked !== undefined) return storage ? undefined
       : value => typeof value !== 'string' || value === '' ? value : '[hidden until vault unlocks]'
+    const cacheable = values === redactionEntries && earlier.length === 0
+    if (cacheable) {
+      const key = `${botId ?? ''}\x03${roomId ?? ''}\x03${secretRequestsSignature(botId)}`
+      const cached = vaultMaskCache.get(key)
+      if (cached !== undefined && cached.tombstones === groupTombstones) return cached.mask
+      const historical = matchedGroupTombstones(botId, roomId)
+      const metadata = groupVaultMetadata(botId, roomId)
+      const compiled = metadata.length === 0 && historical.length === 0
+        ? redactAnonymous
+        : redactor([...values, ...historical], { anonymous: true, metadata })
+      cacheSetBounded(vaultMaskCache, key, { mask: compiled, tombstones: groupTombstones })
+      return compiled
+    }
     const historical = matchedGroupTombstones(botId, roomId)
     const metadata = [...earlier, ...groupVaultMetadata(botId, roomId)]
-    return metadata.length === 0 && values === redactionEntries ? redactAnonymous
+    return metadata.length === 0 && historical.length === 0 && values === redactionEntries ? redactAnonymous
       : redactor([...values, ...historical], { anonymous: true, metadata })
   }
   const groupVaultMask = (sessionId, values, earlier, options) => isGroupSession(sessionId)
@@ -1793,7 +1902,14 @@ export function install(rt) {
   const redactGroupVaultArgument = (sessionId, value) => {
     if (!isGroupSession(sessionId)) return value
     if (store.locked || blocked !== undefined) return '[hidden until vault unlocks]'
-    const names = redactor([], { anonymous: true, metadata: groupVaultMetadata(rt.selfOf(sessionId)).map(({ name }) => ({ name })) })
+    const botId = rt.selfOf(sessionId)
+    const key = `${botId ?? ''}\x03${secretRequestsSignature(botId)}`
+    let cached = vaultNameMaskCache.get(key)
+    let names = cached !== undefined && cached.tombstones === groupTombstones ? cached.mask : undefined
+    if (names === undefined) {
+      names = redactor([], { anonymous: true, metadata: groupVaultMetadata(botId).map(({ name }) => ({ name })) })
+      cacheSetBounded(vaultNameMaskCache, key, { mask: names, tombstones: groupTombstones })
+    }
     const hasSensitiveKey = value => value !== null && typeof value === 'object'
       && Object.keys(value).some(key => names(key) !== key || hasSensitiveKey(value[key]))
     return hasSensitiveKey(value) ? '[secret]' : redactGroupVault(sessionId, value)

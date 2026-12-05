@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import { Avatar } from '../../../../ds-bot/src/client/avatar/engine.js'
 import { rigFor } from '../../../../ds-bot/src/client/avatar/rig.js'
 import { pathsOf, shapesOf } from '../../../../ds-bot/src/client/avatar/render.js'
-import { SHAPES } from '../../../../ds-bot/src/client/characters.js'
+import { SHAPES } from '../../../../ds-bot/src/shared/characters.js'
 import { Gradient, PaintRecorder, paintShapes, type Node, type Op } from './paint.ts'
 
 type Rig = NonNullable<ReturnType<typeof rigFor>>

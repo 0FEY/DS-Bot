@@ -27,7 +27,7 @@ import { Composer, type Photo } from './chat/composer.tsx'
 import { DocumentView } from './chat/document-view'
 import { Actions, Item, keysOf, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
-import { isComputerHandoff } from '../../../ds-bot/src/client/mark-states.js'
+import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
 import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a

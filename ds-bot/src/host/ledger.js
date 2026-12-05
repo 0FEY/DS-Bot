@@ -10,7 +10,7 @@
 // queue per book. A window that only reads the team follows the file another host
 // writes: it reads a book again when the file has grown.
 import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { appendFile, link, mkdir, open as openFile, readdir, readFile, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, link, mkdir, open as openFile, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
@@ -276,7 +276,16 @@ export const parseBook = (text) => {
 export function install(rt) {
   const dir = join(rt.home, 'ledger')
   const pathOf = book => join(dir, bookFile(book))
-  const writes = () => rt.readOnly?.() === undefined
+  const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
+  const writes = () => rt.readOnly?.() === undefined && (!leaseAware() || rt.teamWriteLease() !== undefined)
+  const assertWriteLease = (lease, context) => {
+    if (leaseAware()) {
+      rt.assertTeamWriteLease(lease, context)
+      return
+    }
+    const readOnly = rt.readOnly?.()
+    if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
+  }
 
   /** @type {Map<string, { records: object[], bySeq: Map<number, object>, size: number, bytes: number, ino: number, dev: number, readOnly: boolean, torn: boolean, view?: object }>} */
   const books = new Map()
@@ -475,7 +484,10 @@ export function install(rt) {
           const payload = records.map(record => `${JSON.stringify(record)}\n`).join('')
           let outcome = 'failed'
           try {
+            const lease = leaseAware() ? rt.teamWriteLease() : undefined
+            assertWriteLease(lease, `ledger:${book}`)
             mkdirSync(dir, { recursive: true })
+            assertWriteLease(lease, `ledger:${book}`)
             outcome = createExclusiveSync(pathOf(book), payload)
           } catch (error) {
             rt.warn('ds-bot: ledger %s could not be started from earlier messages: %s', book, error?.message ?? error)
@@ -714,6 +726,7 @@ export function install(rt) {
           records = imported
           if (fullWritable) {
             ranImport = true
+            const importLease = leaseAware() ? rt.teamWriteLease() : undefined
             const payload = records.map(record => `${JSON.stringify(record)}\n`).join('')
             const importRun = (writing.get(book) ?? Promise.resolve()).then(async () => {
               if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedFull(books.get(book))) {
@@ -735,6 +748,7 @@ export function install(rt) {
                   err.code = 'ESUPERSEDED'
                   throw err
                 }
+                assertWriteLease(importLease, `ledger:${book}`)
               }
               guard()
               try {
@@ -744,7 +758,7 @@ export function install(rt) {
                   return
                 }
               } catch (writeError) {
-                if (writeError?.code === 'ESUPERSEDED') {
+                if (writeError?.code === 'ESUPERSEDED' || writeError?.code === 'ELOCKLOST' || writeError?.code === 'bot/read-only') {
                   importAborted = true
                   return
                 }
@@ -832,19 +846,24 @@ export function install(rt) {
   // Appends a record: in memory at once, on disk in order.
   function append(book, record) {
     const entry = open(book)
-    if (entry.pendingImport !== undefined && books.get(book) !== entry && writes()) {
+    const canWrite = writes()
+    if (entry.pendingImport !== undefined && books.get(book) !== entry && canWrite) {
       setBook(book, entry)
     }
     entry.records.push(record)
     noteAdded(book, [record])
     if (Number.isInteger(record.seq)) entry.bySeq.set(record.seq, record)
     if (entry.view !== undefined) note(entry.view, record, entry.records.length - 1)
-    if (!writes()) return record
+    const useLease = leaseAware()
+    if (!canWrite && !useLease) return record
+    const lease = useLease ? rt.teamWriteLease() : undefined
     let addedBytes = 0
+    let touchedDisk = false
     const run = (writing.get(book) ?? Promise.resolve()).then(async () => {
+      assertWriteLease(lease, `ledger:${book}`)
       if (entry.pendingImport !== undefined) {
         await mkdir(dir, { recursive: true })
-        const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport)
+        const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport, () => assertWriteLease(lease, `ledger:${book}`))
         if (outcome === 'contended') {
           const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
           err.code = 'EBUSY'
@@ -861,6 +880,8 @@ export function install(rt) {
         }
         entry.pendingImport = undefined
       }
+      await mkdir(dir, { recursive: true })
+      assertWriteLease(lease, `ledger:${book}`)
       // Construct the line inside the serialized queue so if a prior write failed
       // and set `entry.torn = true`, this write prepends `\n` instead of fusing lines.
       const line = `${entry.torn ? '\n' : ''}${JSON.stringify(record)}\n`
@@ -869,7 +890,7 @@ export function install(rt) {
       entry.size = (entry.size < 0 ? 0 : entry.size) + addedBytes
       entry.bytes += addedBytes
       if (books.get(book) === entry) totalBytes += addedBytes
-      await mkdir(dir, { recursive: true })
+      touchedDisk = true
       await appendFile(pathOf(book), line, 'utf8')
     })
     const current = run.catch((error) => {
@@ -883,8 +904,10 @@ export function install(rt) {
       entry.view = undefined
       // An earlier record may hold the same seq; range walks bySeq, so it must find that one.
       if (Number.isInteger(record.seq) && entry.bySeq.get(record.seq) === record) entry.bySeq = index(entry.records)
-      entry.torn = true
-      entry.size = -1
+      if (touchedDisk) {
+        entry.torn = true
+        entry.size = -1
+      }
       const nextBytes = Math.max(0, entry.bytes - addedBytes)
       totalBytes += nextBytes - entry.bytes
       entry.bytes = nextBytes
@@ -914,7 +937,8 @@ export function install(rt) {
   // Prepends earlier records before what the book already holds, once, oldest first.
   function prepend(book, records) {
     const entry = open(book)
-    if (entry.pendingImport !== undefined && books.get(book) !== entry && writes()) {
+    const canWrite = writes()
+    if (entry.pendingImport !== undefined && books.get(book) !== entry && canWrite) {
       setBook(book, entry)
     }
     const added = []
@@ -933,7 +957,9 @@ export function install(rt) {
     entry.records = [...added, ...entry.records]
     entry.view = undefined
     for (const record of added) entry.bySeq.set(record.seq, record)
-    if (!writes()) return added.length
+    const useLease = leaseAware()
+    if (rt.readOnly?.() !== undefined || (!canWrite && !useLease)) return added.length
+    const lease = useLease ? rt.teamWriteLease() : undefined
     // What this rewrite writes is read from live memory inside the serialized queue,
     // minus the records added after this call: a later append or prepend is written by
     // its own queued write and must not land twice, while an append queued before this
@@ -944,11 +970,13 @@ export function install(rt) {
     const { excluded, untrack } = trackRewrite(book)
     let wasTorn = false
     let deltaBytes = 0
+    let touchedDisk = false
     const run = (writing.get(book) ?? Promise.resolve()).then(async () => {
       try {
+        assertWriteLease(lease, `ledger:${book}`)
         if (entry.pendingImport !== undefined) {
           await mkdir(dir, { recursive: true })
-          const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport)
+          const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport, () => assertWriteLease(lease, `ledger:${book}`))
           if (outcome === 'contended') {
             const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
             err.code = 'EBUSY'
@@ -958,18 +986,26 @@ export function install(rt) {
         }
         wasTorn = entry.torn
         const snapshot = entry.records.filter(record => !excluded.has(record)).map(record => `${JSON.stringify(record)}\n`).join('')
+        await mkdir(dir, { recursive: true })
+        assertWriteLease(lease, `ledger:${book}`)
+        const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+        try {
+          // Flushed before the rename: after a crash or power loss, a renamed file whose
+          // data never reached the disk can come back empty (#2238).
+          await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
+          assertWriteLease(lease, `ledger:${book}`)
+          await replaceFile(temp, pathOf(book), () => assertWriteLease(lease, `ledger:${book}`), { sync: useLease })
+        } catch (error) {
+          await unlink(temp).catch(() => {})
+          throw error
+        }
+        touchedDisk = true
         entry.torn = false
         const nextBytes = Buffer.byteLength(snapshot)
         deltaBytes = nextBytes - entry.bytes
         if (books.get(book) === entry) totalBytes += deltaBytes
         entry.size = nextBytes
         entry.bytes = nextBytes
-        await mkdir(dir, { recursive: true })
-        const temp = `${pathOf(book)}.${process.pid}.tmp`
-        // Flushed before the rename: after a crash or power loss, a renamed file whose
-        // data never reached the disk can come back empty (#2238).
-        await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
-        await rename(temp, pathOf(book))
       } finally {
         untrack()
       }
@@ -984,7 +1020,7 @@ export function install(rt) {
       // bySeq and must not keep a seq of a record that is no longer there.
       entry.bySeq = index(entry.records)
       if (wasTorn) entry.torn = true
-      entry.size = -1
+      if (touchedDisk) entry.size = -1
       const rolledBytes = Math.max(0, entry.bytes - deltaBytes)
       totalBytes += rolledBytes - entry.bytes
       entry.bytes = rolledBytes
@@ -1011,6 +1047,17 @@ export function install(rt) {
   // written); returns false on write failure, read-only transition, or concurrent drop(book).
   async function mergeRecords(book, incoming, transform) {
     if (!writes()) return false
+    const useLease = leaseAware()
+    const lease = useLease ? rt.teamWriteLease() : undefined
+    const leaseOk = () => {
+      try {
+        assertWriteLease(lease, `ledger:${book}`)
+        return true
+      } catch {
+        return false
+      }
+    }
+    if (!leaseOk()) return false
     const list = Array.isArray(incoming) ? incoming.filter(record => record !== null && typeof record === 'object') : []
     if (list.length === 0 && transform === undefined) return true
     // Track the drop generation at call time and register this rewrite while it waits in
@@ -1021,14 +1068,14 @@ export function install(rt) {
     const { excluded, untrack } = trackRewrite(book)
     const run = (writing.get(book) ?? Promise.resolve()).then(async () => {
       try {
-        if (!writes() || (dropGen.get(book) ?? 0) !== gen) return false
+        if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
         let diskText
         try {
           diskText = await readFile(pathOf(book), 'utf8')
         } catch (error) {
           if (error?.code !== 'ENOENT') throw error
         }
-        if (!writes() || (dropGen.get(book) ?? 0) !== gen) return false
+        if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
         const existingOnDisk = diskText !== undefined
         // What this rewrite covers is read inside the serialized queue, where the write
         // steps of everything called before it have already run or rolled back: the live
@@ -1097,7 +1144,7 @@ export function install(rt) {
           if (merged.length === 0) return true
           const snapshot = merged.map(record => `${JSON.stringify(record)}\n`).join('')
           await mkdir(dir, { recursive: true })
-          if (!writes() || (dropGen.get(book) ?? 0) !== gen) return false
+          if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
           const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
           // Commit memory in place, positionally, atomically with the rename: the merged
           // sequence (incoming legacy records ahead of the transformed coverage) takes the
@@ -1163,7 +1210,8 @@ export function install(rt) {
               error.code = 'ESUPERSEDED'
               throw error
             }
-            if (!writes() || (dropGen.get(book) ?? 0) !== gen) superseded()
+            if ((dropGen.get(book) ?? 0) !== gen) superseded()
+            assertWriteLease(lease, `ledger:${book}`)
             const liveNow = books.get(book)
             if (liveAtRead !== undefined && liveNow !== liveAtRead) superseded()
             if (liveAtRead === undefined && liveNow !== undefined) {
@@ -1176,7 +1224,7 @@ export function install(rt) {
             // Flushed before the rename: after a crash or power loss, a renamed file whose
             // data never reached the disk can come back empty (#2238).
             await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
-            if (!writes() || (dropGen.get(book) ?? 0) !== gen) {
+            if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) {
               await unlink(temp).catch(() => {})
               return false
             }
@@ -1192,7 +1240,7 @@ export function install(rt) {
               continue
             }
             await unlink(temp).catch(() => {})
-            if (error?.code === 'ESUPERSEDED' || error?.code === 'EREMERGE') return false
+            if (error?.code === 'ESUPERSEDED' || error?.code === 'EREMERGE' || error?.code === 'ELOCKLOST' || error?.code === 'bot/read-only') return false
             throw error
           }
           if (!committed) commitMemory()
@@ -1229,7 +1277,11 @@ export function install(rt) {
     }
     lastWrite.delete(book)
     if (!writes()) return
-    const run = (writing.get(book) ?? Promise.resolve()).then(() => rm(pathOf(book), { force: true }))
+    const lease = leaseAware() ? rt.teamWriteLease() : undefined
+    const run = (writing.get(book) ?? Promise.resolve()).then(() => {
+      assertWriteLease(lease, `ledger:${book}`)
+      return rm(pathOf(book), { force: true })
+    })
     const current = run.catch(() => {}).finally(() => {
       if (writing.get(book) === current) {
         writing.delete(book)

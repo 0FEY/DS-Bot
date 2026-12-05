@@ -1,5 +1,5 @@
 import type { Bot, InboxItem, Question, Room, ShownView, TeamState } from '../connection.ts'
-import { inboxSummary } from '../../../ds-bot/src/client/inbox-text.js'
+import { inboxSummary } from '../../../ds-bot/src/shared/inbox-text.js'
 import { t } from '../ui/i18n.ts'
 
 export type PendingGroup = 'decide' | 'fix' | 'suggest'
