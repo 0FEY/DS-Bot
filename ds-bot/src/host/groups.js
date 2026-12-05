@@ -1251,9 +1251,11 @@ export function install(rt) {
         && !rt.deletingRooms?.has(room.id)
         && rt.readOnly?.() === undefined
         && ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))?.status !== 'running'
-        && pendingRoomLedgerDispatches(room).length > 0
       ) {
-        schedulePendingRoomLedgerRetry(room.id)
+        handoffOrphanedRoomInboxLedgerPosts(room)
+        if (pendingRoomLedgerDispatches(room).length > 0) {
+          schedulePendingRoomLedgerRetry(room.id)
+        }
       }
       return true
     } catch (error) {
@@ -2070,10 +2072,39 @@ export function install(rt) {
     if (room !== undefined) ensureRoomLog(room)
     const records = rt.ledger.records(bookOf(roomId))
     const superseded = supersededSeqsOf(records)
+    const representedRpcIds = new Set()
+    const representedMessageIds = new Set()
+    const active = []
+    for (const record of records) {
+      if (record === null || typeof record !== 'object' || record.event !== undefined) continue
+      if (isSeqSuperseded(roomId, record.seq, superseded)) continue
+      active.push(record)
+      if (typeof record.rpcId === 'string' && record.rpcId.trim() !== '') representedRpcIds.add(record.rpcId.trim())
+      if (typeof record.messageId === 'string' && record.messageId.trim() !== '') representedMessageIds.add(record.messageId.trim())
+    }
+    // If a native room turn ended before `group_relay` -> `say`, no `session: true` copy was
+    // written to the ledger, leaving the superseded user handover row as the sole ledger text.
+    // Retain one copy per unique message identity so `group-search` stays consistent with `room-chat`.
+    for (const record of records) {
+      if (
+        record === null
+        || typeof record !== 'object'
+        || record.event !== undefined
+        || record.kind !== undefined
+        || record.botId !== undefined
+        || record.session === true
+        || !isSeqSuperseded(roomId, record.seq, superseded)
+      ) continue
+      const rpc = typeof record.rpcId === 'string' ? record.rpcId.trim() : ''
+      const msgId = typeof record.messageId === 'string' ? record.messageId.trim() : ''
+      if ((rpc !== '' && representedRpcIds.has(rpc)) || (msgId !== '' && representedMessageIds.has(msgId))) continue
+      active.push(record)
+      if (rpc !== '') representedRpcIds.add(rpc)
+      if (msgId !== '') representedMessageIds.add(msgId)
+    }
+    active.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
     return searchGroupBook(
-      records
-        .filter(record => record.event === undefined && !isSeqSuperseded(roomId, record.seq, superseded))
-        .map(line => projectRoomLine(room, line)),
+      active.map(line => projectRoomLine(room, line)),
       query,
       page,
     )
@@ -4320,6 +4351,32 @@ export function install(rt) {
     const droppedByEarlier = Math.max(0, earlierAll.length - earlier.length)
     const omittedCount = droppedByDelta + droppedByEarlier
     const current = lines.filter(line => line.seq >= round.startSeq)
+    // Guarantee every ledger-dispatched user message this turn is about to seal as
+    // `proof: 'native'` is actually present in the member's prompt context, even if a newer
+    // message already advanced `room.seen[member.id]` past its ledger seq.
+    if (slot.ledgerDispatchSeqs instanceof Set && slot.ledgerDispatchSeqs.size > 0) {
+      const book = bookOf(room.id)
+      const present = [...earlier, ...current]
+      const hasLineFor = (rec) => present.some(line => (
+        line.seq === rec.seq
+        || (typeof rec.rpcId === 'string' && rec.rpcId !== '' && line.rpcId === rec.rpcId)
+        || (typeof rec.messageId === 'string' && rec.messageId !== '' && line.messageId === rec.messageId)
+        || (Number.isInteger(rec.eventSeq) && line.eventSeq === rec.eventSeq && line.eventSession === rec.eventSession)
+      ))
+      const missing = []
+      for (const seq of [...slot.ledgerDispatchSeqs].filter(Number.isInteger).sort((a, b) => a - b)) {
+        const rec = rt.ledger?.record?.(book, seq)
+          ?? (room.log ?? []).find(line => line.seq === seq)
+        if (rec === undefined || rec.event !== undefined || hasLineFor(rec)) continue
+        const line = cutLine(rec)
+        missing.push(line)
+        present.push(line)
+      }
+      if (missing.length > 0) {
+        current.push(...missing)
+        current.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+      }
+    }
     const owed = results.filter(result => ![...earlier, ...current].some(line => line.seq === result.seq))
     const spokeThisRound = (room.seen[member.id] ?? 0) >= round.startSeq
     const overrideInstructions = slot.resultOnly
@@ -5361,14 +5418,20 @@ export function install(rt) {
         } finally {
           untrackInFlightRoomDrain(room.id, drainEntry)
           if (
-            drainEntry.state === 'session-won'
-            && !disposed
+            !disposed
             && !rt.deletingRooms?.has(room.id)
             && rt.readOnly?.() === undefined
             && agent?.status !== 'running'
-            && pendingRoomLedgerDispatches(room).length > 0
           ) {
-            schedulePendingRoomLedgerRetry(room.id)
+            handoffOrphanedRoomInboxLedgerPosts(room)
+            if (drainEntry.state === 'session-won' && pendingRoomLedgerDispatches(room).length > 0) {
+              schedulePendingRoomLedgerRetry(room.id)
+            } else if (
+              (drainEntry.state === 'session-won' || sessionHasRoomUserMessage(agent, identity))
+              && findMatchingRoomLedgerDispatchRecord(room.id, identity) === undefined
+            ) {
+              void recoverOrphanedNativeRoomInbox(room, agent)
+            }
           }
         }
       }
@@ -7952,7 +8015,8 @@ export function install(rt) {
     }
     const currentInbox = rt.roomInbox.get(room.id)
     if (currentInbox !== undefined) {
-      const kept = stripCancelledLedgerPosts(currentInbox)
+      const roomAgentRunning = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))?.status === 'running'
+      const kept = stripCancelledLedgerPosts(currentInbox).filter(post => !(post?.botId === undefined && !roomAgentRunning))
       if (kept.length > 0) rt.roomInbox.set(room.id, kept)
       else rt.roomInbox.delete(room.id)
     }
@@ -8184,6 +8248,11 @@ export function install(rt) {
     const hadUnpersistedSupersedes = hasUnpersistedRoomSupersedes(room.id)
     if (initial.length === 0 && !hadUnpersistedSupersedes) {
       if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
+      const idleAgent = agent ?? ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+      if (idleAgent?.status !== 'running') {
+        const recoveredOrphans = await recoverOrphanedNativeRoomInbox(room, idleAgent)
+        if (recoveredOrphans > 0) return recoveredOrphans
+      }
       return 0
     }
     // Reconcile against native session events before re-dispatching so a crash between
@@ -8410,13 +8479,19 @@ export function install(rt) {
     if (room === undefined || disposed || rt.deletingRooms?.has(room.id) || rt.readOnly?.() !== undefined) return 0
     const inbox = rt.roomInbox.get(room.id)
     if (!Array.isArray(inbox) || inbox.length === 0) return 0
+    const book = bookOf(room.id)
     let released = 0
     const kept = []
     for (const post of inbox) {
       const matched = post?.botId === undefined
         ? findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId })
         : undefined
-      if (matched !== undefined) {
+      // Only release the native queue copy once the ledger dispatch record is durably persisted
+      // on disk; if an uncommitted ledger append fails with EIO and rolls back, the post must stay
+      // intact in `rt.roomInbox` so dispatch responsibility is never lost.
+      const persisted = matched !== undefined
+        && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, matched) === true)
+      if (persisted) {
         released += 1
         continue
       }
@@ -8427,6 +8502,52 @@ export function install(rt) {
     else rt.roomInbox.delete(room.id)
     schedulePendingRoomLedgerRetry(room.id)
     return released
+  }
+
+  // Fallback for a native room turn that ended before `group_relay` AND whose candidate ledger
+  // append rolled back (e.g. EIO): if the room agent is no longer running and no in-flight drain
+  // or ledger row owns an orphaned user post left in `rt.roomInbox`, hand it to the room round
+  // directly so member delivery never depends on a future unrelated message.
+  const recoverOrphanedNativeRoomInbox = async (roomOrId, agent) => {
+    const room = typeof roomOrId === 'string' ? rt.roomOf(roomOrId) : roomOrId
+    if (room === undefined || disposed || rt.deletingRooms?.has(room.id) || rt.readOnly?.() !== undefined) return 0
+    const liveRoomAgent = agent ?? ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+    if (liveRoomAgent?.status === 'running') return 0
+    const inbox = rt.roomInbox.get(room.id)
+    if (!Array.isArray(inbox) || inbox.length === 0) return 0
+    const orphaned = []
+    const kept = []
+    for (const post of inbox) {
+      if (post?.botId !== undefined) {
+        kept.push(post)
+        continue
+      }
+      const identity = {
+        inboxId: typeof post?.messageId === 'string' && post.messageId !== '' ? post.messageId : undefined,
+        rpcId: typeof post?.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined,
+      }
+      if (findInFlightRoomDrain(room.id, identity) !== undefined) {
+        kept.push(post)
+        continue
+      }
+      if (findMatchingRoomLedgerDispatchRecord(room.id, identity) !== undefined) {
+        kept.push(post)
+        continue
+      }
+      orphaned.push(post)
+    }
+    if (orphaned.length === 0) return 0
+    if (kept.length > 0) rt.roomInbox.set(room.id, kept)
+    else rt.roomInbox.delete(room.id)
+    const running = runningRound(room.id)
+    if (running !== undefined && !running.starting && !running.closed && !running.abort?.signal.aborted) {
+      await joinRound(room, running, orphaned, liveRoomAgent)
+    } else if (finalizing.has(room.id) || running !== undefined) {
+      laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...orphaned])
+    } else {
+      startRound(room, orphaned, liveRoomAgent)
+    }
+    return orphaned.length
   }
 
   // Reconcile any missing ledger `supersede`, prune crash-surviving inbox entries whose
