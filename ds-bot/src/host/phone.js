@@ -491,7 +491,7 @@ export function install(rt) {
       identity: identity(),
       accessToken: data.accessToken,
       ...(allowCloudToken ? { getAccountToken: (opts) => rt.cloudAuthToken?.(opts) } : {}),
-      onAuthError: () => { rt.publishLive?.() },
+      onAuthError: () => { rt.notifyLive?.() },
       name: hostname(),
       admits: (deviceId, key) => registry.admits(deviceId, key),
       authorize: (deviceId, key, hello) => registry.authorize(deviceId, key, hello),
@@ -502,7 +502,7 @@ export function install(rt) {
         readyCount = count
         reconcileFeed()
       },
-      onStatus: () => { rt.publishLive?.() },
+      onStatus: () => { rt.notifyLive?.() },
     })
     linkServer = serverUrl()
     link.start()

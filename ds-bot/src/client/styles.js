@@ -1081,6 +1081,7 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-cloud-name{font-size:14px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-cloud-sub{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .bt-cloud-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.bt-cloud-loading{display:inline-flex;align-items:center;min-height:28px}
 .bt-cloud-provider-btn{display:inline-flex;align-items:center;gap:6px}
 .bt-cloud-icon{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px}
 .bt-cloud-icon svg{width:15px;height:15px}

@@ -16,6 +16,7 @@ import { listClassicSubagents, readClassicTrace } from './classic-session.js'
 import { errorCode } from './errors.js'
 import { windowError } from './session-follow.js'
 import { createChannelRegistry } from './channel-registry.js'
+import { cloudAuthRoutes } from './cloud-auth.js'
 import { diagnosticsRoutes } from './diagnostics.js'
 import { telemetryRoutes } from './telemetry.js'
 
@@ -722,6 +723,7 @@ export function install(rt) {
   // Explicit single-place composition of domain route tables (#3140 Step 2).
   registerChannelRoutes('diagnostics', diagnosticsRoutes(rt))
   registerChannelRoutes('telemetry', telemetryRoutes(rt))
+  registerChannelRoutes('cloud-auth', cloudAuthRoutes(rt))
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
@@ -1508,11 +1510,6 @@ export function install(rt) {
         case 'phone-pair-cancel':
         case 'phone-remove':
           return ok(await rt.phoneEndpoint(endpoint, body))
-        case 'cloud-auth-status':
-        case 'cloud-auth-start':
-        case 'cloud-auth-cancel':
-        case 'cloud-auth-signout':
-          return ok(await rt.cloudAuthEndpoint(endpoint, body))
         case 'api-set':
         case 'api-token-create':
         case 'api-token-update':

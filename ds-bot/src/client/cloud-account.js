@@ -8,6 +8,12 @@ const PROVIDER_LABELS = {
   zhihu: 'Zhihu',
 }
 
+const FALLBACK_PROVIDERS = [
+  { id: 'google', label: 'Google' },
+  { id: 'github', label: 'GitHub' },
+  { id: 'zhihu', label: 'Zhihu' },
+]
+
 function GoogleIcon() {
   return h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'currentColor', 'aria-hidden': true },
     h('path', { d: 'M15.545 6.558a9.42 9.42 0 0 1 .139 1.626c0 2.434-.87 4.492-2.384 5.885h.002C11.978 15.292 10.158 16 8 16A8 8 0 1 1 8 0a7.689 7.689 0 0 1 5.352 2.082l-2.284 2.284A4.347 4.347 0 0 0 8 3.166c-2.087 0-3.86 1.408-4.492 3.304a4.792 4.792 0 0 0 0 3.063h.003c.635 1.893 2.405 3.301 4.492 3.301 1.078 0 2.004-.276 2.722-.764h-.003a3.702 3.702 0 0 0 1.599-2.431H8v-3.08h7.545z' }))
@@ -38,6 +44,10 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
   const readOnly = Boolean(roster?.readOnly)
   const initial = roster?.cloudAuth ?? null
   const [status, setStatus] = useState(initial)
+  const [statusReady, setStatusReady] = useState(() => (
+    (Array.isArray(initial?.providers) && initial.providers.length > 0)
+    || typeof actions?.cloudAuthStatus !== 'function'
+  ))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
@@ -45,14 +55,32 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
   const live = useRef(false)
 
   useEffect(() => {
-    if (roster?.cloudAuth) setStatus(roster.cloudAuth)
+    if (!roster?.cloudAuth) return
+    setStatus(prev => ({
+      ...roster.cloudAuth,
+      providers: roster.cloudAuth.providers ?? prev?.providers ?? null,
+    }))
+    if (Array.isArray(roster.cloudAuth.providers) && roster.cloudAuth.providers.length > 0) {
+      setStatusReady(true)
+    }
   }, [roster?.cloudAuth])
 
   useEffect(() => {
     live.current = true
-    void actions.cloudAuthStatus?.().then((next) => {
-      if (live.current && next) setStatus(next)
-    }, () => {})
+    if (typeof actions?.cloudAuthStatus !== 'function') {
+      setStatusReady(true)
+      return () => {
+        live.current = false
+        clearTimeout(copyTimer.current)
+      }
+    }
+    void actions.cloudAuthStatus().then((next) => {
+      if (!live.current) return
+      if (next) setStatus(next)
+      setStatusReady(true)
+    }, () => {
+      if (live.current) setStatusReady(true)
+    })
     return () => {
       live.current = false
       clearTimeout(copyTimer.current)
@@ -128,13 +156,9 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
 
   const signedIn = Boolean(status?.signedIn && status?.user)
   const user = status?.user ?? null
-  const providers = Array.isArray(status?.providers) && status.providers.length > 0
-    ? status.providers
-    : [
-      { id: 'google', label: 'Google' },
-      { id: 'github', label: 'GitHub' },
-      { id: 'zhihu', label: 'Zhihu' },
-    ]
+  const hasProviders = Array.isArray(status?.providers) && status.providers.length > 0
+  const loadingProviders = !statusReady && !hasProviders
+  const providers = hasProviders ? status.providers : FALLBACK_PROVIDERS
   const displayError = error || (status?.error ? hostText(status.error) : '')
 
   return h('div', { className: 'bt-cloud-account' },
@@ -185,12 +209,14 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
             className: status?.sessionExpired ? 'bt-phone-warn' : '',
           },
           h('div', { className: 'bt-cloud-actions' },
-            providers.map(entry => h('button', {
-              key: entry.id,
-              type: 'button',
-              className: 'bt-soft bt-soft-sm bt-cloud-provider-btn',
-              disabled: busy || readOnly,
-              onClick: () => start(entry.id),
-            }, h(ProviderIcon, { id: entry.id }), h('span', null, providerLabel(entry.id, entry.label)))))),
+            loadingProviders
+              ? h('span', { className: 'bt-set-hint bt-cloud-loading', 'aria-live': 'polite' }, t('Loading…'))
+              : providers.map(entry => h('button', {
+                key: entry.id,
+                type: 'button',
+                className: 'bt-soft bt-soft-sm bt-cloud-provider-btn',
+                disabled: busy || readOnly,
+                onClick: () => start(entry.id),
+              }, h(ProviderIcon, { id: entry.id }), h('span', null, providerLabel(entry.id, entry.label)))))),
       displayError ? h('div', { className: 'bt-connector-error bt-cloud-error', role: 'alert' }, displayError) : null))
 }

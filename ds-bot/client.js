@@ -38509,6 +38509,7 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-cloud-name{font-size:14px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-cloud-sub{display:flex;align-items:center;flex-wrap:wrap;gap:6px}
 .bt-cloud-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.bt-cloud-loading{display:inline-flex;align-items:center;min-height:28px}
 .bt-cloud-provider-btn{display:inline-flex;align-items:center;gap:6px}
 .bt-cloud-icon{display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px}
 .bt-cloud-icon svg{width:15px;height:15px}
@@ -65376,6 +65377,11 @@ var PROVIDER_LABELS = {
   github: "GitHub",
   zhihu: "Zhihu"
 };
+var FALLBACK_PROVIDERS = [
+  { id: "google", label: "Google" },
+  { id: "github", label: "GitHub" },
+  { id: "zhihu", label: "Zhihu" }
+];
 function GoogleIcon() {
   return (0, import_react65.createElement)(
     "svg",
@@ -65407,19 +65413,37 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
   const readOnly = Boolean(roster?.readOnly);
   const initial = roster?.cloudAuth ?? null;
   const [status, setStatus] = (0, import_react65.useState)(initial);
+  const [statusReady, setStatusReady] = (0, import_react65.useState)(() => Array.isArray(initial?.providers) && initial.providers.length > 0 || typeof actions?.cloudAuthStatus !== "function");
   const [busy, setBusy] = (0, import_react65.useState)(false);
   const [error, setError] = (0, import_react65.useState)("");
   const [copied, setCopied] = (0, import_react65.useState)(false);
   const copyTimer = (0, import_react65.useRef)(null);
   const live = (0, import_react65.useRef)(false);
   (0, import_react65.useEffect)(() => {
-    if (roster?.cloudAuth) setStatus(roster.cloudAuth);
+    if (!roster?.cloudAuth) return;
+    setStatus((prev) => ({
+      ...roster.cloudAuth,
+      providers: roster.cloudAuth.providers ?? prev?.providers ?? null
+    }));
+    if (Array.isArray(roster.cloudAuth.providers) && roster.cloudAuth.providers.length > 0) {
+      setStatusReady(true);
+    }
   }, [roster?.cloudAuth]);
   (0, import_react65.useEffect)(() => {
     live.current = true;
-    void actions.cloudAuthStatus?.().then((next) => {
-      if (live.current && next) setStatus(next);
+    if (typeof actions?.cloudAuthStatus !== "function") {
+      setStatusReady(true);
+      return () => {
+        live.current = false;
+        clearTimeout(copyTimer.current);
+      };
+    }
+    void actions.cloudAuthStatus().then((next) => {
+      if (!live.current) return;
+      if (next) setStatus(next);
+      setStatusReady(true);
     }, () => {
+      if (live.current) setStatusReady(true);
     });
     return () => {
       live.current = false;
@@ -65499,11 +65523,9 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
   };
   const signedIn = Boolean(status?.signedIn && status?.user);
   const user = status?.user ?? null;
-  const providers = Array.isArray(status?.providers) && status.providers.length > 0 ? status.providers : [
-    { id: "google", label: "Google" },
-    { id: "github", label: "GitHub" },
-    { id: "zhihu", label: "Zhihu" }
-  ];
+  const hasProviders = Array.isArray(status?.providers) && status.providers.length > 0;
+  const loadingProviders = !statusReady && !hasProviders;
+  const providers = hasProviders ? status.providers : FALLBACK_PROVIDERS;
   const displayError = error || (status?.error ? hostText(status.error) : "");
   return (0, import_react65.createElement)(
     "div",
@@ -65573,7 +65595,7 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
         (0, import_react65.createElement)(
           "div",
           { className: "bt-cloud-actions" },
-          providers.map((entry) => (0, import_react65.createElement)("button", {
+          loadingProviders ? (0, import_react65.createElement)("span", { className: "bt-set-hint bt-cloud-loading", "aria-live": "polite" }, t("Loading…")) : providers.map((entry) => (0, import_react65.createElement)("button", {
             key: entry.id,
             type: "button",
             className: "bt-soft bt-soft-sm bt-cloud-provider-btn",

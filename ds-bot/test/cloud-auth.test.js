@@ -124,7 +124,7 @@ test('desktop cloud-auth loopback PKCE sign-in unlocks an auth-required Relay an
     load: async () => {},
     readOnly: () => undefined,
     feedTap: () => () => {},
-    publishLive: () => {},
+    notifyLive: () => {},
     loadSecrets: async () => {},
     secretValue: (name) => secretBag.get(name),
     secretEndpoint: async (endpoint, body) => {
@@ -138,7 +138,8 @@ test('desktop cloud-auth loopback PKCE sign-in unlocks an auth-required Relay an
     phone.install(rt)
     rt.phoneServe(async () => ({ ok: true, value: {} }))
 
-    // 1. Check providers discovery
+    // 1. Check providers discovery (un-fetched view must not forge fallback providers)
+    assert.equal(rt.cloudAuthView().providers, null)
     const status = await rt.cloudAuthEndpoint('cloud-auth-status', { refresh: true })
     assert.equal(status.signedIn, false)
     assert.deepEqual(status.providers.map(p => p.id), ['google', 'github'])

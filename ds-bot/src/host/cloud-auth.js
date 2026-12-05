@@ -135,7 +135,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
 
   const notifyChanged = () => {
     rt.phoneOnCloudAuthChanged?.()
-    rt.publishLive?.()
+    rt.notifyLive?.()
   }
 
   const fetchProviders = async (force = false) => {
@@ -231,16 +231,15 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
     read()
     const base = issuer()
     const user = data.user && typeof data.user === 'object' ? data.user : null
-    const providers = providersCache.issuer === base && providersCache.items !== null
-      ? providersCache.items
-      : CLOUD_AUTH_PROVIDERS.map(id => ({ id, label: id === 'github' ? 'GitHub' : id === 'zhihu' ? 'Zhihu' : 'Google' }))
+    const cached = providersCache.issuer === base && providersCache.items !== null
+    const providers = cached ? providersCache.items : null
     return {
       issuer: base,
       signedIn: user !== null && !sessionExpired,
       sessionExpired,
       user,
       providers,
-      providersReachable: providersCache.issuer === base ? providersCache.reachable : true,
+      providersReachable: cached ? providersCache.reachable : true,
       pending: pending ? { provider: pending.provider, authorizeUrl: pending.authorizeUrl, startedAt: pending.startedAt } : null,
       ...(lastError ? { error: lastError } : {}),
     }
@@ -424,4 +423,17 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
   }
 
   rt.ctx.effect(() => () => closePending(), 'ds-bot: cloud auth')
+}
+
+export function cloudAuthRoutes(rt) {
+  const forward = (endpoint) => ({
+    readOnly: endpoint === 'cloud-auth-status',
+    handler: async ({ body }) => await rt.cloudAuthEndpoint(endpoint, body),
+  })
+  return {
+    'cloud-auth-status': forward('cloud-auth-status'),
+    'cloud-auth-start': forward('cloud-auth-start'),
+    'cloud-auth-cancel': forward('cloud-auth-cancel'),
+    'cloud-auth-signout': forward('cloud-auth-signout'),
+  }
 }
