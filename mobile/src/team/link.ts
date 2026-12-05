@@ -436,8 +436,10 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           if (reconnectAfterConnect || (budget !== undefined && !authFailed && !rejected(failure))) {
             reconnectAfterConnect = false
             failStreak = 0
-            clearTimeout(timer)
-            void connect()
+            // Never re-enter connect() from inside this dial: the outer finally would reset
+            // `connecting` while the retry is still in flight and a second trigger could then
+            // start a parallel dial, leaving one client unreachable and never closed.
+            later(() => void connect(), 0)
           } else {
             scheduleReconnect(authFailed)
           }
@@ -506,8 +508,10 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       const client = clientRef.current
       if (client === undefined) {
         clearTimeout(timer)
-        // The app is awake again: bound this dial, as waking is when a dial stalls.
-        resumeBudget = RESUME_CONNECT_MS
+        // The app is awake again: bound this dial, as waking is when a dial stalls. A dial
+        // already in flight keeps the budget it started with, so re-arming here would also
+        // shrink the retry that follows its failure.
+        if (!connecting) resumeBudget = RESUME_CONNECT_MS
         void connect()
         return
       }
