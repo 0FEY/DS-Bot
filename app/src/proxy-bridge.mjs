@@ -114,12 +114,13 @@ function readExact(socket, count, timeoutMs) {
   })
 }
 
-// Reads one byte at a time in paused mode so consumption stops exactly at the end of the
-// CRLFCRLF terminator and not a single byte of the tunneled protocol is pulled out of the
-// socket's internal buffer (see readExact for why that matters).
+// Reads one byte at a time in paused mode into a preallocated growing buffer (avoiding
+// O(H^2) Buffer.concat copies while never pulling a single byte of the tunneled protocol
+// out of the socket's internal buffer and never touching socket.unshift()).
 function readHeaderBlock(socket, timeoutMs) {
   return new Promise((resolve, reject) => {
-    let buf = Buffer.alloc(0)
+    let buf = Buffer.allocUnsafe(2048)
+    let len = 0
     const timer = setTimeout(() => {
       cleanup()
       reject(new Error('Upstream proxy CONNECT timed out'))
@@ -127,8 +128,13 @@ function readHeaderBlock(socket, timeoutMs) {
     const drain = () => {
       let chunk
       while ((chunk = socket.read(1)) !== null) {
-        buf = Buffer.concat([buf, chunk])
-        const len = buf.length
+        if (len === buf.length) {
+          const grown = Buffer.allocUnsafe(Math.min(buf.length * 2, MAX_UPSTREAM_HEADER_BYTES + 1))
+          buf.copy(grown, 0, 0, len)
+          buf = grown
+        }
+        buf[len] = chunk[0]
+        len += 1
         if (len >= 4
           && buf[len - 4] === 0x0d && buf[len - 3] === 0x0a
           && buf[len - 2] === 0x0d && buf[len - 1] === 0x0a) {
@@ -389,6 +395,57 @@ export async function createProxyBridge({
     && isLoopbackHost(candidate.host)
     && Number(candidate.port) === bridgePort
 
+  const SYSTEM_PROXY_TTL_MS = 5_000
+  const SYSTEM_PROXY_LOOKUP_TIMEOUT_MS = 10_000
+  const MAX_SYSTEM_PROXY_CACHE = 256
+  const systemProxyCache = new Map()
+  const systemProxyInFlight = new Map()
+  const systemProxyCacheKeyOf = (targetUrl, protocol, targetHost, targetPort) => {
+    try {
+      const parsed = new URL(targetUrl)
+      return `${protocol}//${targetHost}:${targetPort}${parsed.pathname}`
+    } catch {
+      return `${protocol}//${targetHost}:${targetPort}`
+    }
+  }
+  const invalidateSystemProxyCache = (cacheKey) => {
+    if (cacheKey) systemProxyCache.delete(cacheKey)
+  }
+  const lookupSystemProxy = async (targetUrl, cacheKey) => {
+    const now = Date.now()
+    const cached = systemProxyCache.get(cacheKey)
+    if (cached !== undefined && now < cached.expiresAt) return cached.value
+    const pending = systemProxyInFlight.get(cacheKey)
+    if (pending !== undefined) return pending
+    const promise = (async () => {
+      let pacResult = 'DIRECT'
+      let timer
+      try {
+        pacResult = await Promise.race([
+          resolveSystemProxy(targetUrl),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('System proxy lookup timed out')), SYSTEM_PROXY_LOOKUP_TIMEOUT_MS)
+          }),
+        ])
+      } catch (error) {
+        log?.warn?.(`DS Bot: system proxy lookup failed: ${error instanceof Error ? error.message : String(error)}`)
+        return pacResult
+      } finally {
+        clearTimeout(timer)
+      }
+      if (systemProxyCache.size >= MAX_SYSTEM_PROXY_CACHE) {
+        const oldest = systemProxyCache.keys().next().value
+        if (oldest !== undefined) systemProxyCache.delete(oldest)
+      }
+      systemProxyCache.set(cacheKey, { value: pacResult, expiresAt: Date.now() + SYSTEM_PROXY_TTL_MS })
+      return pacResult
+    })().finally(() => {
+      systemProxyInFlight.delete(cacheKey)
+    })
+    systemProxyInFlight.set(cacheKey, promise)
+    return promise
+  }
+
   const resolveCandidates = async (targetUrl, targetHost, targetPort, protocol) => {
     const prefs = getPrefs?.() ?? { mode: 'system', url: '', bypass: '' }
     if (prefs.mode === 'direct') return [{ type: 'direct' }]
@@ -414,14 +471,12 @@ export async function createProxyBridge({
         return [chosen]
       }
     }
-    let pacResult = 'DIRECT'
-    try {
-      pacResult = await resolveSystemProxy(targetUrl)
-    } catch (error) {
-      log?.warn?.(`DS Bot: system proxy lookup failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
+    const cacheKey = systemProxyCacheKeyOf(targetUrl, protocol, targetHost, targetPort)
+    const pacResult = await lookupSystemProxy(targetUrl, cacheKey)
     const candidates = parsePacProxyList(pacResult).filter(candidate => !isSelfProxy(candidate))
-    return candidates.length > 0 ? candidates : [{ type: 'direct' }]
+    const resolved = candidates.length > 0 ? candidates : [{ type: 'direct' }]
+    resolved._systemProxyCacheKey = cacheKey
+    return resolved
   }
 
   const server = http.createServer((req, res) => {
@@ -531,7 +586,10 @@ export async function createProxyBridge({
         }
       }
       if (closed || aborted || res.destroyed) { upstreamReq?.destroy(); upstreamSocket?.destroy(); return }
-      if (!upstreamReq) throw lastError ?? new Error('No proxy candidate succeeded')
+      if (!upstreamReq) {
+        invalidateSystemProxyCache(candidates._systemProxyCacheKey)
+        throw lastError ?? new Error('No proxy candidate succeeded')
+      }
 
       // ClientRequest ignores options.timeout when agent is unset with a custom
       // createConnection, so arm the socket timeout explicitly (disarmed on response).
@@ -584,7 +642,13 @@ export async function createProxyBridge({
     void (async () => {
       const targetUrl = `https://${formatHost(authority.host)}:${String(authority.port)}`
       const candidates = await resolveCandidates(targetUrl, authority.host, authority.port, 'https:')
-      const { socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs)
+      let upstream
+      try {
+        ;({ socket: upstream } = await dialWithFallback(candidates, authority.host, authority.port, timeoutMs))
+      } catch (error) {
+        invalidateSystemProxyCache(candidates._systemProxyCacheKey)
+        throw error
+      }
       trackSocket(upstream)
       if (closed || clientSocket.destroyed) {
         upstream.destroy()

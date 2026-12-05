@@ -1255,6 +1255,13 @@ export function buildSessionRowParts(log, { roster, sessionId, classic = false }
   if (suppressedCommittedKeys === null) {
     return { committed: committed.rows, live }
   }
+  let sig = 'R:'
+  for (const k of suppressedCommittedKeys.reasoning) sig += `${k}\0`
+  sig += '|A:'
+  for (const k of suppressedCommittedKeys.activity) sig += `${k}\0`
+  if (committed._suppressedSig === sig && committed._suppressedRows !== undefined) {
+    return { committed: committed._suppressedRows, live }
+  }
   const adjusted = committed.rows.map((row) => {
     const clearReasoning = suppressedCommittedKeys.reasoning.has(row.key)
     const clearActivity = suppressedCommittedKeys.activity.has(row.key)
@@ -1265,6 +1272,8 @@ export function buildSessionRowParts(log, { roster, sessionId, classic = false }
       ...(clearActivity ? { activity: [] } : {}),
     }
   })
+  committed._suppressedSig = sig
+  committed._suppressedRows = adjusted
   return { committed: adjusted, live }
 }
 

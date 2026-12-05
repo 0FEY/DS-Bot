@@ -275,6 +275,23 @@ export function homeLock(path, {
   let timer
   let ownStart
   let startKnown = false
+  let cachedReadSig
+  let cachedReadValue
+
+  const statSig = (filePath) => {
+    try {
+      const st = statSync(filePath, { bigint: true })
+      // Guard against same-tick in-place overwrites on coarse-granularity filesystems
+      // (e.g. Windows 15.6ms ticks, Linux jiffies, or 1s-resolution mounts): only trust
+      // the stat fingerprint once the file's latest metadata/content timestamp is at least
+      // 2 seconds old.
+      const latestMs = Math.max(Number(st.ctimeNs / 1_000_000n), Number(st.mtimeNs / 1_000_000n))
+      if (now() - latestMs < 2_000) return undefined
+      return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
+    } catch {
+      return undefined
+    }
+  }
 
   // undefined: no lock file; null: a file that does not parse (being written right now).
   const readAt = (filePath) => {
@@ -285,6 +302,19 @@ export function homeLock(path, {
     }
   }
   const read = () => readAt(path)
+  const readCached = () => {
+    const sig = statSig(path)
+    if (sig !== undefined && sig === cachedReadSig) return cachedReadValue
+    const value = readAt(path)
+    if (sig !== undefined && value !== null && value !== undefined) {
+      cachedReadSig = sig
+      cachedReadValue = value
+    } else {
+      cachedReadSig = undefined
+      cachedReadValue = undefined
+    }
+    return value
+  }
   const statAt = (filePath) => {
     try { return statSync(filePath) } catch { return undefined }
   }
@@ -354,7 +384,7 @@ export function homeLock(path, {
   }
   const live = holder => liveAt(path, holder)
   const owns = () => {
-    const current = read()
+    const current = readCached()
     return current?.token === token && current?.released !== true
   }
 
@@ -365,6 +395,7 @@ export function homeLock(path, {
     }
     const time = new Date(now())
     try { utimesSync(path, time, time) } catch {}
+    cachedReadSig = undefined
   }
   const stop = () => {
     if (timer !== undefined) clearInterval(timer)
@@ -456,6 +487,8 @@ export function homeLock(path, {
       tombstoned = false
     }
     if (!createExclusiveFile(path, makeRecord())) return false
+    cachedReadSig = undefined
+    cachedReadValue = undefined
     activateHeld()
     return true
   }
@@ -655,6 +688,8 @@ export function homeLock(path, {
   }
 
   function release() {
+    cachedReadSig = undefined
+    cachedReadValue = undefined
     stop()
     if (tombstoned) {
       held.delete(release)

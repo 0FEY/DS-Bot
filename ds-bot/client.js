@@ -25997,6 +25997,13 @@ function characterStandaloneSvg(shape, color, { dark = false, size = 32 } = {}) 
 function createSource(initial) {
   let value = initial;
   const listeners4 = /* @__PURE__ */ new Set();
+  let notifyScheduled = false;
+  let notifyGen = 0;
+  const flushNotify = (gen) => {
+    if (gen !== notifyGen) return;
+    notifyScheduled = false;
+    for (const listener of Array.from(listeners4)) listener();
+  };
   return {
     getSnapshot: () => value,
     subscribe: (listener) => {
@@ -26009,7 +26016,21 @@ function createSource(initial) {
       const resolved = typeof next === "function" ? next(value) : next;
       if (resolved === value) return;
       value = resolved;
-      for (const listener of [...listeners4]) listener();
+      notifyScheduled = false;
+      notifyGen += 1;
+      for (const listener of Array.from(listeners4)) listener();
+    },
+    // Synchronously updates the snapshot while coalescing listener broadcasts within the
+    // same microtask (eliminates O(N^2)/O(N^3) selector storms when hundreds of mounted
+    // cells report turn metadata in one React commit).
+    setBatched(next) {
+      const resolved = typeof next === "function" ? next(value) : next;
+      if (resolved === value) return;
+      value = resolved;
+      if (listeners4.size === 0 || notifyScheduled) return;
+      notifyScheduled = true;
+      const gen = notifyGen;
+      queueMicrotask(() => flushNotify(gen));
     }
   };
 }
@@ -26314,11 +26335,56 @@ function writeSidebar(value, storage = globalThis.localStorage) {
 var ALL_WORDS = ["all", "everyone", "所有人", "全体"];
 var USER_NAMES = ["user", "you"];
 var speakerOf = (line) => line.botId !== void 0 && USER_NAMES.includes(String(line.who ?? "").trim().toLowerCase()) ? `Bot "${line.who}"` : line.who;
-var NAME_GOES_ON = /^(?:[a-z0-9_\-/\\]|\.[a-z0-9_-])/i;
-var ADDRESS_BEFORE = /[a-z0-9_./]/i;
+var isWordAscii = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 45;
+var isGoesOnAt = (text, pos) => {
+  if (pos >= text.length) return false;
+  const c = text.charCodeAt(pos);
+  if (isWordAscii(c) || c === 47 || c === 92) return true;
+  if (c === 46 && pos + 1 < text.length) return isWordAscii(text.charCodeAt(pos + 1));
+  return false;
+};
+var isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
 var LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
-var fitsAt = (text, at2, word) => text.slice(at2, at2 + word.length).toLowerCase() === word.toLowerCase() && !NAME_GOES_ON.test(text.slice(at2 + word.length));
+var ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
+var asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
+var fitsAtLower = (text, at2, lower, len2, first) => {
+  if (at2 + len2 > text.length) return false;
+  const c0 = text.charCodeAt(at2);
+  if (c0 < 128 && first < 128 && asciiLower(c0) !== first) return false;
+  if (isGoesOnAt(text, at2 + len2)) return false;
+  return text.slice(at2, at2 + len2).toLowerCase() === lower;
+};
 var overlaps = (spans, start, end) => spans.some((span) => start < span.end && span.start < end);
+var sortedBotsCache = /* @__PURE__ */ new WeakMap();
+function sortedBotEntries(bots) {
+  if (!Array.isArray(bots) || bots.length === 0) return [];
+  const cached = sortedBotsCache.get(bots);
+  if (cached !== void 0 && cached.sourceLen === bots.length) {
+    let valid = true;
+    const entries3 = cached.entries;
+    if (cached.validCount === bots.length) {
+      for (let i = 0; i < entries3.length; i += 1) {
+        const entry = entries3[i];
+        if (bots[entry.index] !== entry.bot || entry.bot?.name !== entry.name) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) return entries3;
+    }
+  }
+  const entries2 = [];
+  for (let i = 0; i < bots.length; i += 1) {
+    const bot = bots[i];
+    const name = bot?.name;
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    entries2.push({ bot, name, lower, len: name.length, first: lower.charCodeAt(0), index: i });
+  }
+  entries2.sort((a, b2) => b2.len - a.len);
+  sortedBotsCache.set(bots, { sourceLen: bots.length, validCount: entries2.length, entries: entries2 });
+  return entries2;
+}
 function nameProblem(name) {
   const text = String(name ?? "").trim();
   if (text === "") return "A Bot needs a name";
@@ -26328,12 +26394,13 @@ function nameProblem(name) {
   return void 0;
 }
 function referenceSpans(text, labels2 = []) {
+  if (!labels2 || labels2.length === 0 || text.indexOf("@") === -1) return [];
   const spans = [];
   for (const label of [...labels2].sort((a, b2) => b2.length - a.length)) {
     const mention = `@${label}`;
     for (let at2 = text.indexOf(mention); at2 !== -1; at2 = text.indexOf(mention, at2 + 1)) {
       const end = at2 + mention.length;
-      if (at2 > 0 && ADDRESS_BEFORE.test(text[at2 - 1]) || NAME_GOES_ON.test(text.slice(end)) || overlaps(spans, at2, end)) continue;
+      if (at2 > 0 && isAddressBefore(text.charCodeAt(at2 - 1)) || isGoesOnAt(text, end) || overlaps(spans, at2, end)) continue;
       spans.push({ start: at2, end, label });
       break;
     }
@@ -26342,16 +26409,48 @@ function referenceSpans(text, labels2 = []) {
 }
 function mentionSpans(text, bots, { references = [] } = {}) {
   const value = String(text ?? "");
-  const skip = [
-    ...[...value.matchAll(LITERAL)].map((match) => ({ start: match.index, end: match.index + match[0].length })),
-    ...referenceSpans(value, references)
-  ];
-  const byLength = bots.filter((bot) => bot?.name).sort((a, b2) => b2.name.length - a.name.length);
+  let at2 = value.indexOf("@");
+  if (at2 === -1) return [];
+  const skip = [];
+  if (value.indexOf("`") !== -1 || value.indexOf("](") !== -1) {
+    LITERAL.lastIndex = 0;
+    for (let match = LITERAL.exec(value); match !== null; match = LITERAL.exec(value)) {
+      skip.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+  if (references.length > 0) {
+    const refs = referenceSpans(value, references);
+    for (let i = 0; i < refs.length; i += 1) skip.push(refs[i]);
+    if (skip.length > 1) skip.sort((a, b2) => a.start - b2.start);
+  }
+  const byLength = sortedBotEntries(bots);
   const spans = [];
-  for (let at2 = value.indexOf("@"); at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
-    if (at2 > 0 && ADDRESS_BEFORE.test(value[at2 - 1]) || overlaps(skip, at2, at2 + 1)) continue;
-    const bot = byLength.find((candidate) => fitsAt(value, at2 + 1, candidate.name));
-    const all = bot ? void 0 : ALL_WORDS.find((word) => fitsAt(value, at2 + 1, word));
+  let skipIdx = 0;
+  for (; at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
+    if (at2 > 0 && isAddressBefore(value.charCodeAt(at2 - 1))) continue;
+    while (skipIdx < skip.length && skip[skipIdx].end <= at2) skipIdx += 1;
+    if (skipIdx < skip.length && skip[skipIdx].start <= at2) {
+      at2 = skip[skipIdx].end - 1;
+      continue;
+    }
+    let bot;
+    for (let i = 0; i < byLength.length; i += 1) {
+      const c = byLength[i];
+      if (fitsAtLower(value, at2 + 1, c.lower, c.len, c.first)) {
+        bot = c.bot;
+        break;
+      }
+    }
+    let all;
+    if (!bot) {
+      for (let i = 0; i < ALL_ENTRIES.length; i += 1) {
+        const entry = ALL_ENTRIES[i];
+        if (fitsAtLower(value, at2 + 1, entry.lower, entry.len, entry.first)) {
+          all = entry.word;
+          break;
+        }
+      }
+    }
     if (!bot && !all) continue;
     const end = at2 + 1 + (bot ? bot.name.length : all.length);
     spans.push(bot ? { start: at2, end, bot } : { start: at2, end, all: true });
@@ -30632,7 +30731,7 @@ function* rigSteps(model, { view = VIEW, cell = model.cell ?? 0.05 } = {}) {
     const { p, n } = surfaceAt(model.sdf, x, y);
     const u = norm(cross([0, 1, 0], n));
     const v = cross(n, u);
-    return { p, u, v, size: model.eye ?? 1, w: 10, h: 23 };
+    return { p, n, u, v, size: model.eye ?? 1, w: 10, h: 23 };
   });
   const box = (wx, wy) => [50 + (wx - cx) * scale, 50 - (wy - cy) * scale];
   const outline2 = loops.map((loop2) => {
@@ -30895,7 +30994,7 @@ function shapesOf(rig, frame3, scratch = {}) {
   const glance = [s * sx * (gx * Math.cos(lean) + gy * Math.sin(lean)), s * sy * (gy * Math.cos(lean) - gx * Math.sin(lean))];
   rig.eyes.forEach((eye2, index) => {
     const { p } = eye2;
-    const { n, u, v } = surfaceFrame(sdf, p);
+    const { n, u, v } = eye2.n && eye2.u && eye2.v ? eye2 : surfaceFrame(sdf, p);
     const facing = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
     if (facing <= 0.02) return;
     const ux = R[0] * u[0] + R[1] * u[1] + R[2] * u[2];
@@ -34667,7 +34766,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     dismissToast: (token) => ui.set((state) => state.toast && (token === void 0 || state.toast.token === token) ? { ...state, toast: null } : state),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === void 0 || !Number.isFinite(turn) || !Number.isFinite(time)) return;
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set;
+      update((state) => {
         const turns2 = state[sessionId] ?? {};
         const entry = turns2[turn] ?? {};
         const next = key === "first" && entry.first !== void 0 ? Math.min(entry.first, time) : time;
@@ -34677,7 +34777,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     },
     noteTurnPeer: (sessionId, turn, peerId) => {
       if (sessionId === void 0 || !Number.isFinite(turn)) return;
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set;
+      update((state) => {
         const turns2 = state[sessionId] ?? {};
         const entry = turns2[turn] ?? {};
         if (entry.peer === peerId) return state;
@@ -55540,6 +55641,37 @@ var sizes = null;
 var sized = /* @__PURE__ */ new WeakMap();
 var sizeRefs = /* @__PURE__ */ new WeakMap();
 var watchedScrollerOf = /* @__PURE__ */ new WeakMap();
+var nearObservers = /* @__PURE__ */ new WeakMap();
+function watchNearViewport(scroller, node, onChange) {
+  if (typeof IntersectionObserver !== "function") {
+    onChange(true);
+    return () => {
+    };
+  }
+  let entry = nearObservers.get(scroller);
+  if (!entry) {
+    const listeners4 = /* @__PURE__ */ new Map();
+    const observer2 = new IntersectionObserver((records) => {
+      for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i];
+        const cb = listeners4.get(rec.target);
+        if (cb) cb(rec.isIntersecting);
+      }
+    }, { root: scroller, rootMargin: "250px 0px" });
+    entry = { observer: observer2, listeners: listeners4 };
+    nearObservers.set(scroller, entry);
+  }
+  entry.listeners.set(node, onChange);
+  entry.observer.observe(node);
+  return () => {
+    entry.listeners.delete(node);
+    entry.observer.unobserve(node);
+    if (entry.listeners.size === 0) {
+      entry.observer.disconnect();
+      nearObservers.delete(scroller);
+    }
+  };
+}
 function ensureSizeObserver() {
   if (sizes || typeof ResizeObserver !== "function") return sizes;
   sizes = new ResizeObserver((entries2) => {
@@ -55705,8 +55837,29 @@ function ReplyGuide({ box, active }) {
       return void 0;
     }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)));
-    const stops = [watchSize(node, check, own), watchSize(own, check)];
-    return () => stops.forEach((stop) => stop());
+    if (typeof IntersectionObserver !== "function") {
+      const stops = [watchSize(node, check, own), watchSize(own, check)];
+      return () => stops.forEach((stop) => stop());
+    }
+    let sizeStops = null;
+    const stopNear = watchNearViewport(own, node, (isNear) => {
+      if (isNear) {
+        if (sizeStops === null) sizeStops = [watchSize(node, check, own), watchSize(own, check)];
+      } else {
+        if (sizeStops !== null) {
+          sizeStops.forEach((stop) => stop());
+          sizeStops = null;
+        }
+        setLong(false);
+      }
+    });
+    return () => {
+      stopNear();
+      if (sizeStops !== null) {
+        sizeStops.forEach((stop) => stop());
+        sizeStops = null;
+      }
+    };
   }, [active]);
   (0, import_react48.useEffect)(() => {
     if (!long || !scroller) {
@@ -57288,8 +57441,11 @@ function syncGroupChains(flow) {
     else delete curr.dataset.chainPrev;
     if (chainNext) curr.dataset.chainNext = "";
     else delete curr.dataset.chainNext;
-    syncHostAncestors(curr);
-    const turn = curr.closest("[data-bt-group-key]");
+    let turn = curr.closest("[data-bt-group-key]");
+    if (!turn) {
+      syncHostAncestors(curr);
+      turn = curr.closest("[data-bt-group-key]");
+    }
     if (turn) {
       if (chainPrev) turn.dataset.btChainPrev = "";
       else delete turn.dataset.btChainPrev;
@@ -58177,13 +58333,39 @@ function Nothing() {
   return null;
 }
 var SEPARATOR_GAP_MS = 30 * 60 * 1e3;
-function nextTurnStart(turns2, turn) {
-  let next;
+var turnStartIndexCache = /* @__PURE__ */ new WeakMap();
+function turnStartIndexOf(turns2) {
+  let cached = turnStartIndexCache.get(turns2);
+  if (cached !== void 0) return cached;
+  const ordered = [];
   for (const key in turns2) {
-    const candidate = Number(key);
-    if (candidate > turn && turns2[key].first !== void 0 && (next === void 0 || candidate < next)) next = candidate;
+    const first = turns2[key]?.first;
+    if (first !== void 0) ordered.push([Number(key), first]);
   }
-  return next === void 0 ? void 0 : turns2[next].first;
+  ordered.sort((a, b2) => a[0] - b2[0]);
+  const nextByTurn = /* @__PURE__ */ new Map();
+  for (let i = 0; i < ordered.length - 1; i += 1) {
+    nextByTurn.set(ordered[i][0], ordered[i + 1][1]);
+  }
+  cached = { ordered, nextByTurn };
+  turnStartIndexCache.set(turns2, cached);
+  return cached;
+}
+function nextTurnStart(turns2, turn) {
+  if (!turns2 || !Number.isFinite(turn) && turn !== -Infinity) return void 0;
+  const { ordered, nextByTurn } = turnStartIndexOf(turns2);
+  if (ordered.length === 0) return void 0;
+  if (turn === -Infinity) return ordered[0][1];
+  const direct = nextByTurn.get(turn);
+  if (direct !== void 0) return direct;
+  let lo = 0;
+  let hi = ordered.length;
+  while (lo < hi) {
+    const mid = lo + hi >>> 1;
+    if (ordered[mid][0] <= turn) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < ordered.length ? ordered[lo][1] : void 0;
 }
 function openingTurn(turns2, firstTurns, hiddenTurns) {
   if (!turns2 || !firstTurns) return null;
