@@ -25804,7 +25804,7 @@ var call = async (endpoint, payload, signal) => {
   return result.value;
 };
 
-// src/client/inks.js
+// src/shared/inks.js
 var INKS = {
   deepseek: ["#4D6BFE", "#6A84FF"],
   charcoal: ["#141416", "#F1F2F4"],
@@ -25836,7 +25836,7 @@ var inkFill = (color) => isHex(color) ? color : `var(--bt-ink-${inkName(color)})
 var inkText = (color) => color === "black" ? "var(--bt-ink-gray)" : inkFill(color);
 var paintCss = (color) => GRADIENTS[color] ? `linear-gradient(135deg,${GRADIENTS[color].map(([offset, value]) => `${value} ${offset * 100}%`).join(",")})` : inkFill(color);
 
-// src/client/lru.js
+// src/shared/lru.js
 function lruGet(map, key) {
   if (!map.has(key)) return void 0;
   const value = map.get(key);
@@ -25850,7 +25850,7 @@ function lruSet(map, key, value, max) {
   while (map.size > max) map.delete(map.keys().next().value);
 }
 
-// src/client/characters.js
+// src/shared/characters.js
 var CHARACTERS = {
   whale: { label: "Whale", body: "M65.3 20.9l5.1 .1 4.8 .9 4.8 1.7 4.3 2.3 3.8 3.1 3 3.4 2.3 3.8 1.6 4.3 .9 4.3 0 4.8-.8 4.8-1.4 4.3-2.3 4.3-3.2 4.3-3.4 3.3-4.3 3.1-7.2 3.5-7.6 1.7-7.2 .1-9.6-1.6-3.3-1-2.9-1.7-8.8-8.9-6-4.7-3.3-.5-7.7 1.1-4.8-.1-4.7-1.2-1.9-1.2-1-1-.5-1.5 .4-1.4 1.1-1.3 1.9-1.3 4.7-1.5 7.7-.6 1.1-.5 .7-1 0-1.4-2.8-7.2-1.2-5.3-.1-4.3 .4-1.4 .9-1.2 1.9-.2 2 1 2.2 2.3 2.2 3.4 3.2 7.6 1.9 9.7 .5-.1 1.1-7.2 1.8-4.8 3.2-5.2 3.9-4.3 4.9-3.9 5.6-2.9 5.8-1.9z", paints: [["M93.3 55.8l1-.3 .1 1.2-2.4 5.3-3.4 4.8-3.8 3.8-4.8 3.4-5.7 2.8-4.8 1.5-4.8 .4 20.1-17.4 5.2-3.7z", "#fff", 1]], shade: "M88.6 29.5l2.4 2.9 1.9 2.8 2.4 6.3 .5 3.3 .1 5.3-1.5 6.6-1.9 4.3-2 3.3-4.8 5.4-5.7 4.3-7.2 3.3-6.2 1.5-6.7 .1-3.3-.2-9.6-1.8-3.3-1.5-2.4-1.9-8.6-8.9-5.3-3.9-3.3-.1-2.9 .2-3.3 .8-5.8 0-4.3-1-2.9-1.9 .6-.6 3.8-1.3 10.5-2.5 4.3 .9 1.4-.1 2.2-1.7 .5-1.4-.3-1.5-1.2-1.4-2.2-1.4-1.2-1.9-.6-12 .4-3.3 .5-.5 2.9 3.8 2.4 4.8 1.9 5.7 .7 5.8 .7 2.8 2.1 2.4 2.7 5.5 3.8 4.3 2.9 2.2 3.3 1 3.4-.4 6.2-3 7.1-4.5 7.3-5.6 6.6-5.9 5.9-6.5 3.7-5.3 1.7-4.2 .1-2.9z", light: "M55.6 22.8l1.9-.3 1.5 .3 .6 1 .1 .9-2 4.3-3.8 5.3-5.8 6.2-5.4 4.4-4.8 2.3-1.4 0-1.2-.5-.8-1.9 .5-3.3 2.5-4.8 3.3-4.3 2.4-2.4 5.3-3.9zM19.3 28.1l-1.4 2 .3-1.1zM21.7 49.1l.6 .5-.3 .5-.8 0zM35.8 52l1.2-.4 .9 .7 .7 1.6-.4 .9-1.2 .1-2.6-.5zM7.2 52.9l-2.9 2.9 1.2-1.6z", eyes: [[72.5, 48.4, 9.3, 23, -15.8], [85.6, 43.4, 7, 22.9, -21.2]] },
   star: { label: "Star", body: "M40.1 4.4l1.5-.4 1.9 .1 5.2 1.1 1.9 .9 13.2 14.9 17.1-.8 5.2 1.1 1.8 .9 1.7 1.6 .7 2.4-.4 1.9-9.7 23.6 5.6 23.7 .1 1.9-.6 1.4-2.1 1.8-2.3 .5-19.9-1.8-16.6 15.5-1.9 1-1.9 .3-7-1.5-2.6-2.1-.9-2.4-2.8-24.1-16-13.6-1.1-1.5-.5-1.9 .4-1.9 1.2-1.5 18.9-13.6 7.1-24.6 1-1.7z", eyes: [[53.9, 53.4, 7.2, 18.8, -10], [65.1, 49.2, 7.2, 18.8, -10]] },
@@ -31139,8 +31139,10 @@ var systemReducedMotion = () => typeof window !== "undefined" && window.matchMed
 var reducedMotion = () => effectsTier() === "off" || systemReducedMotion();
 var reducedEffects = () => effectsTier() !== "full" || systemReducedMotion();
 
-// src/client/motion-rest.js
+// src/shared/motion-rest.js
 var REST_MS = 3e4;
+
+// src/client/motion-rest.js
 var INPUTS = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"];
 var CHANGES = ["animationstart", "animationcancel", "animationend"];
 var isLoop = (animation) => animation?.effect?.getTiming?.().iterations === Infinity;
@@ -31855,7 +31857,7 @@ var LiveMark = class {
   }
 };
 
-// src/client/mark-states.js
+// src/shared/mark-states.js
 var MARK_STATES = ["idle", "thinking", "searching", "working", "sending", "orbit", "waiting", "background", "alert", "failed", "done", "replied"];
 var RUNNING_STATES = /* @__PURE__ */ new Set(["thinking", "searching", "working", "sending", "orbit", "done"]);
 var BETWEEN = /* @__PURE__ */ new Set(["waiting", "background", "failed", "replied"]);
@@ -42035,7 +42037,7 @@ function orderedTeamEntries(roster, updatedAtOf) {
   });
 }
 
-// src/client/agent-logos.js
+// src/shared/agent-logos.js
 var AGENT_LOGOS = {
   "claude-code": {
     "kind": "path",
@@ -42114,7 +42116,7 @@ var AGENT_LOGOS = {
   }
 };
 
-// src/client/agent-routes.js
+// src/shared/agent-routes.js
 var PREFIX = "local-";
 var CUSTOM_PREFIX = `${PREFIX}acp-`;
 var PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -70974,7 +70976,7 @@ var PRIVACY_CSS = `
 .bt-priv-confirm{height:36px;padding:0 18px}
 `;
 
-// src/client/provider-logo-data.js
+// src/shared/provider-logo-data.js
 var MODEL_MATCHERS = [
   ["deepseek", /(?<![a-z0-9])deepseek|deep[\s_-]?seek/i],
   ["anthropic", /(?<![a-z0-9])(?:anthropic|claude|(?:sonnet|opus|haiku)[-_.\s]?\d)/i],
@@ -74853,7 +74855,7 @@ function DeepSeekServicesPage({ actions, run: run2, Section: Section2, Row: Row4
   );
 }
 
-// src/client/usage-data.js
+// src/shared/usage-data.js
 var HOUR = 0;
 var OWNER = 1;
 var MODEL = 2;
@@ -81003,7 +81005,7 @@ function installFrameWatch(frame3) {
   };
 }
 
-// src/client/learning-card-model.js
+// src/shared/learning-card-model.js
 function proposalPlacement(proposal, turns2) {
   const settled = proposal?.outcome !== void 0;
   if (!Number.isFinite(proposal?.at) || typeof turns2?.values !== "function") return { kind: settled ? "none" : "dock" };
@@ -85048,7 +85050,7 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
   );
 }
 
-// src/client/inbox-text.js
+// src/shared/inbox-text.js
 var INBOX_SECTIONS = [["decide", "Your call"], ["fix", "Needs a fix"], ["suggest", "Suggestions"]];
 var TAGS = {
   approval: "Approval",
