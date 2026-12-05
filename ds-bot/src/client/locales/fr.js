@@ -2872,6 +2872,7 @@ export const FR = {
   "Allow model selection": "Autoriser la sélection de modèle",
   "Default provider": "Fournisseur par défaut",
   "Default preset": "Préréglage par défaut",
+  "Default permissions": "Autorisations par défaut",
   "Reasoning effort": "Effort de raisonnement",
   "Target language": "Langue cible",
   "Max turns": "Tours max",

@@ -2699,6 +2699,7 @@ export const ZH = {
   "Allow model selection": "允许选择模型",
   "Default provider": "默认提供方",
   "Default preset": "默认预设",
+  "Default permissions": "默认权限",
   "Reasoning effort": "推理强度",
   "Target language": "目标语言",
   "Max turns": "最大轮数",

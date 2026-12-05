@@ -2754,6 +2754,7 @@ var init_zh = __esm({
       "Allow model selection": "允许选择模型",
       "Default provider": "默认提供方",
       "Default preset": "默认预设",
+      "Default permissions": "默认权限",
       "Reasoning effort": "推理强度",
       "Target language": "目标语言",
       "Max turns": "最大轮数",
@@ -6709,6 +6710,7 @@ var init_ja = __esm({
       "Allow model selection": "モデル選択を許可",
       "Default provider": "デフォルトプロバイダー",
       "Default preset": "デフォルトプリセット",
+      "Default permissions": "デフォルトの権限",
       "Reasoning effort": "推論強度",
       "Target language": "翻訳先言語",
       "Max turns": "最大ターン数",
@@ -10997,6 +10999,7 @@ var init_ko = __esm({
       "Allow model selection": "모델 선택 허용",
       "Default provider": "기본 제공자",
       "Default preset": "기본 프리셋",
+      "Default permissions": "기본 권한",
       "Reasoning effort": "추론 강도",
       "Target language": "대상 언어",
       "Max turns": "최대 턴 수",
@@ -15286,6 +15289,7 @@ var init_es = __esm({
       "Allow model selection": "Permitir selección de modelo",
       "Default provider": "Proveedor predeterminado",
       "Default preset": "Preajuste predeterminado",
+      "Default permissions": "Permisos predeterminados",
       "Reasoning effort": "Nivel de razonamiento",
       "Target language": "Idioma de destino",
       "Max turns": "Turnos máximos",
@@ -19531,6 +19535,7 @@ var init_fr = __esm({
       "Allow model selection": "Autoriser la sélection de modèle",
       "Default provider": "Fournisseur par défaut",
       "Default preset": "Préréglage par défaut",
+      "Default permissions": "Autorisations par défaut",
       "Reasoning effort": "Effort de raisonnement",
       "Target language": "Langue cible",
       "Max turns": "Tours max",
@@ -23819,6 +23824,7 @@ var init_de = __esm({
       "Allow model selection": "Modellauswahl zulassen",
       "Default provider": "Standardanbieter",
       "Default preset": "Standardvoreinstellung",
+      "Default permissions": "Standardberechtigungen",
       "Reasoning effort": "Denkaufwand",
       "Target language": "Zielsprache",
       "Max turns": "Max. Runden",
@@ -38583,6 +38589,8 @@ button:hover .bt-you{background:color-mix(in srgb,var(--bt-ink) 9%,var(--bt-side
 body[data-ds-dark-theme] .bt-menu{background:color-mix(in srgb,var(--bt-card) 96%,var(--bt-ink) 4%)}
 .bt-menu button{display:flex;align-items:center;gap:4px;width:100%;min-height:30px;text-align:left;border:0;background:none;border-radius:6px;padding:6px 8px;font:inherit;font-size:13px;line-height:18px;color:var(--bt-ink);cursor:pointer;box-sizing:border-box}
 .bt-menu button:hover{background:var(--bt-hover)}
+.bt-menu button[data-danger]{color:var(--bt-danger)}
+.bt-menu button[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-menu button svg{flex:none;width:16px;height:16px;margin:0 1px}
 .bt-menu .bt-danger{color:var(--bt-danger)}
 .bt-menu-sep{height:.5px;flex:none;background:var(--bt-line-2);margin:4px 8px}
@@ -38671,6 +38679,7 @@ body[data-ds-dark-theme] .bt-palette{background:color-mix(in srgb,var(--bt-card)
 .bt-sel:disabled{opacity:.45;cursor:default}
 .bt-sel:focus-visible{outline:none;border-color:var(--bt-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--bt-accent) 22%,transparent)}
 .bt-sel[data-placeholder] .bt-sel-label{color:var(--bt-ink-3)}
+.bt-sel[data-danger]{color:var(--bt-danger)}
 .bt-sel-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-sel-caret{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-ink-3);transition:color .12s ease,${spring(SPRING_SHAPE, "transform")}}
 .bt-sel:hover:not(:disabled) .bt-sel-caret,.bt-sel[aria-expanded=true] .bt-sel-caret{color:var(--bt-ink-2)}
@@ -38691,6 +38700,8 @@ body[data-ds-dark-theme] .bt-menu.bt-sel-menu{background:color-mix(in srgb,var(-
 .bt-menu button.bt-sel-opt{flex:none;justify-content:space-between;gap:8px;min-height:30px;padding:6px 8px}
 .bt-menu.bt-sel-menu[data-compact] button.bt-sel-opt{min-height:28px;padding:4px 8px}
 .bt-menu button.bt-sel-opt[aria-selected=true]{font-weight:500}
+.bt-menu button.bt-sel-opt[data-danger],.bt-menu button.bt-sel-opt[data-danger] .bt-sel-tick{color:var(--bt-danger)}
+.bt-menu button.bt-sel-opt[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-menu button.bt-sel-opt:disabled{opacity:.38;color:var(--bt-ink-3);cursor:default}
 .bt-menu button.bt-sel-opt:disabled:hover{background:none}
 .bt-sel-tick{flex:none;width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-accent)}
@@ -38700,6 +38711,7 @@ button.bt-select{display:inline-flex;align-items:center;line-height:18px;white-s
 .bt-set-control>.bt-model-trigger:not([data-wide]){min-width:148px;min-height:34px;padding:5px 10px 5px 12px;justify-content:space-between;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-hover);box-shadow:none;font-size:13px}
 .bt-set-control>.bt-model-trigger:not([data-wide]):hover,.bt-set-control>.bt-model-trigger:not([data-wide])[aria-expanded=true]{background:var(--bt-active)}
 .bt-select:hover:not(:disabled){background-color:var(--bt-active)}
+.bt-select[data-danger]{color:var(--bt-danger)}
 .bt-select:disabled{opacity:.45;cursor:default}
 /* The open list is drawn by the system, which follows color-scheme rather than the theme's colors. */
 body[data-ds-dark-theme] .bt-select{color-scheme:dark}
@@ -40510,6 +40522,7 @@ function SelectMenu({
         type: "button",
         role: "option",
         className: "bt-sel-opt",
+        "data-danger": option.danger ? "" : void 0,
         "aria-selected": isSelected,
         disabled: option.disabled === true,
         title: option.title,
@@ -40550,6 +40563,7 @@ function SelectMenu({
         className: triggerClass,
         "data-variant": variant === "compact" ? "compact" : void 0,
         "data-placeholder": isPlaceholder ? "" : void 0,
+        "data-danger": selected?.danger ? "" : void 0,
         "data-value": value === void 0 || value === null ? "" : String(value),
         "data-tour": dataTour,
         "aria-haspopup": "listbox",
@@ -62076,6 +62090,7 @@ function PreferenceSelect({ label, value, options, disabled, pick: pick2 }) {
       type: "button",
       className: "bt-select",
       "aria-label": label,
+      "data-danger": selected?.danger ? "" : void 0,
       "aria-haspopup": "menu",
       "aria-expanded": menu.isOpen,
       disabled: disabled || options.length === 0,
@@ -62105,6 +62120,7 @@ function PreferenceSelect({ label, value, options, disabled, pick: pick2 }) {
       type: "button",
       role: "menuitemradio",
       "aria-checked": option.id === value,
+      "data-danger": option.danger ? "" : void 0,
       onClick: () => choose(option.id)
     }, (0, import_react59.createElement)("span", { className: "bt-menu-label" }, option.label), option.id === value ? (0, import_react59.createElement)(CheckIcon) : null))), document.body) : null
   );
@@ -62191,7 +62207,7 @@ function permissionOptions(catalog, translate) {
     const builtin = builtins[value];
     const title = name ?? value;
     const label = builtin && (title === value || title === builtin[1]) ? translate(builtin[0]) : /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(title) ? title.split("-").map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : title;
-    return { id: value, label };
+    return value === "danger-full-access" ? { id: value, label, danger: true } : { id: value, label };
   });
 }
 function PermissionPreference({ preferences }) {
@@ -62238,8 +62254,7 @@ function PermissionPreference({ preferences }) {
     import_react59.Fragment,
     null,
     (0, import_react59.createElement)(PreferenceRow, {
-      title: tr2("title"),
-      description: tr2("description"),
+      title: t("Default permissions"),
       value,
       options,
       disabled: snapshot.status !== "ready" || !snapshot.writable || catalog === null,
@@ -75268,7 +75283,7 @@ var SEARCH_ENTRIES = [
   { id: "memory-review", label: "Automatic memory review", group: "General", page: "general", icon: "general", expandAdvanced: true, requiresMemoryReview: true, keywords: "model memory review provider 自动审查 记忆 模型" },
   { id: "background", label: "Background work", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "background commands after seconds timeout 后台 命令 超时 秒" },
   { id: "notifications", label: "Notifications", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "notify alert desktop badge mute system notifications 通知 提醒 桌面通知 角标 静音" },
-  { id: "permission", label: "Permissions", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "permission default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批" },
+  { id: "permission", label: "Default permissions", group: "General", page: "general", icon: "general", keywords: "permission permissions default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批" },
   { id: "mode", label: "Classic Agent mode", group: "General", page: "general", icon: "general", requiresSurface: true, keywords: "bot mode agent mode surface 经典模式 切换" },
   { id: "shortcuts", label: "Keyboard shortcuts", group: "General", page: "shortcuts", icon: "shortcuts", keywords: "shortcut hotkey keybind keyboard browser inbox switch bot mode 快捷键 热键 按键 绑定 浏览器 经典模式 收件箱 切换" },
   { id: "appearance", label: "Appearance", group: "Appearance", page: "appearance", icon: "appearance", keywords: "theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表" },
@@ -77082,7 +77097,7 @@ var isMac2 = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(n
 var NAV_GROUPS = [
   { id: "overview", label: "Overview", icon: "overview", pages: [["overview", "Overview"]], section: "top" },
   { id: "account", label: "Account", icon: "account", pages: [["account", "Account"]], section: "main" },
-  { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], section: "main" },
+  { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], tabbed: true, section: "main" },
   { id: "appearance", label: "Appearance", icon: "appearance", pages: [["appearance", "Appearance"]], section: "main" },
   {
     id: "models",
@@ -77126,6 +77141,7 @@ var GROUP_ALIASES = { team: "bots", connect: "connectors", tools: "computer", gu
 var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
 var DIAGNOSTIC_TARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
 var LOOK_ITEMS = ["appearance", "font-size"];
+var NEW_BOT_ITEMS = ["permission"];
 var BASIC_ITEMS = ["language", "composer-enter"];
 var PRIVACY_ITEMS = ["session-log-deepseek"];
 var lookRows = (dsh) => LOOK_ITEMS.filter((id) => (dsh?.items ?? []).some((row) => row.id === id)).map((id) => dshItem(dsh, id));
@@ -77172,8 +77188,9 @@ function SecondsField({ label, value, save, disabled = false }) {
 }
 function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
   const items = (dsh?.items ?? []).map((row) => row.id).filter((id) => id !== "");
+  const newBotDsh = NEW_BOT_ITEMS.filter((id) => items.includes(id));
   const basicDsh = BASIC_ITEMS.filter((id) => items.includes(id));
-  const more = items.filter((id) => !LOOK_ITEMS.includes(id) && !BASIC_ITEMS.includes(id) && !PRIVACY_ITEMS.includes(id));
+  const more = items.filter((id) => !LOOK_ITEMS.includes(id) && !NEW_BOT_ITEMS.includes(id) && !BASIC_ITEMS.includes(id) && !PRIVACY_ITEMS.includes(id));
   const prefs = roster.prefs ?? {};
   const readOnly = Boolean(roster?.readOnly);
   const inAgentMode = Boolean(actions.setSurface && actions.surfaceMode?.() === "agent");
@@ -77223,7 +77240,8 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
           disabled: readOnly
         }),
         prefs.defaultBotPreset ? (0, import_react87.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => run2(actions.setPrefs({ defaultBotPreset: null })) }, t("Reset")) : null
-      )
+      ),
+      ...newBotDsh.map((id) => dshItem(dsh, id))
     ),
     (0, import_react87.createElement)(
       SettingSection,
@@ -77830,13 +77848,15 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     if (hit.page === "dsh") go("dsh", hit.dshId);
     else go(hit.page, hit.target);
   };
-  const parts = !section && depth === 0 && activeGroup.pages.length > 1 ? activeGroup.pages : null;
-  const partKeys = parts ? parts.map(([key]) => key) : [];
+  const domainPages = !section && depth === 0 && activeGroup.pages.length > 1 ? activeGroup.pages : null;
+  const tabbed = Boolean(domainPages && activeGroup.tabbed);
+  const parts = domainPages && !tabbed ? domainPages : null;
+  const partKeys = domainPages ? domainPages.map(([key]) => key) : [];
   const [spied, setSpied] = (0, import_react87.useState)(null);
-  const activePart = parts ? partKeys.includes(spied) ? spied : shown : null;
-  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-current="location"]', syncKey: layoutSyncKey });
+  const activePart = parts ? partKeys.includes(spied) ? spied : shown : tabbed ? shown : null;
+  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-selected="true"], [aria-current="location"]', syncKey: layoutSyncKey });
   (0, import_react87.useEffect)(() => {
-    anchors.box.current?.querySelector?.("[aria-current=location]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    anchors.box.current?.querySelector?.('[aria-selected="true"], [aria-current=location]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [activePart]);
   const pageKey = parts ? `group:${activeGroup.id}` : `${shown}:${bot?.id ?? (creatingBot ? "new" : null) ?? room2?.id ?? section?.id ?? providerRoute ?? (enginePlugins ? "dsh" : shown === "schedules" ? id ?? "" : "")}`;
   const anchored = (0, import_react87.useRef)(null);
@@ -78025,6 +78045,12 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   };
   const goPart = (key) => {
     if (tourRef.current) dismissTour();
+    if (tabbed) {
+      userScrolled.current = false;
+      pendingAdvancedScroll.current = false;
+      if (key !== shown) actions.openSettings(key);
+      return;
+    }
     userScrolled.current = true;
     pendingAdvancedScroll.current = false;
     heading.current = key;
@@ -78040,7 +78066,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     }
   };
   const onAnchorKeyDown = (event) => {
-    if (!parts) return;
+    if (!domainPages) return;
     const currentIndex = partKeys.indexOf(activePart ?? shown);
     if (currentIndex < 0) return;
     let nextIndex = -1;
@@ -78062,7 +78088,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   if (shown === "usage" && !usageOpened) setUsageOpened(true);
   const errorLine = error ? (0, import_react87.createElement)(
     "div",
-    { className: parts ? "bt-error bt-set-error-pin" : "bt-error", role: "alert", style: parts ? void 0 : { padding: 0 } },
+    { className: domainPages ? "bt-error bt-set-error-pin" : "bt-error", role: "alert", style: domainPages ? void 0 : { padding: 0 } },
     (0, import_react87.createElement)("span", null, error),
     paletteFailures >= 2 ? (0, import_react87.createElement)("button", {
       type: "button",
@@ -78221,7 +78247,24 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     }
     return (0, import_react87.createElement)(
       "div",
-      { key: pageKey, className: "bt-settings-scroll bt-settings-page", "data-move": depthRef.current.move, "data-page": shown },
+      {
+        key: pageKey,
+        ref: scrollRef,
+        role: tabbed ? "tabpanel" : void 0,
+        id: tabbed ? `bt-tabpanel-${shown}` : void 0,
+        "aria-labelledby": tabbed ? `bt-anchor-${shown}` : void 0,
+        className: tabbed ? "bt-settings-scroll bt-settings-page bt-settings-parts" : "bt-settings-scroll bt-settings-page",
+        "data-move": depthRef.current.move,
+        "data-page": shown,
+        onWheel: takeOver,
+        onTouchMove: takeOver,
+        onKeyDown: (event) => {
+          if (SCROLL_KEYS.has(event.key)) takeOver();
+        },
+        onPointerDown: (event) => {
+          if (event.target === event.currentTarget) takeOver();
+        }
+      },
       errorLine,
       (0, import_react87.createElement)(
         PageBoundary,
@@ -78306,7 +78349,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         { className: "bt-settings-main" },
         (0, import_react87.createElement)(
           "div",
-          { className: "bt-settings-head", "data-parts": parts ? "" : void 0 },
+          { className: "bt-settings-head", "data-parts": domainPages ? "" : void 0 },
           back ? (0, import_react87.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": back, title: back, onClick: goBack }, (0, import_react87.createElement)(ChevronLeftIcon)) : null,
           (0, import_react87.createElement)("h2", { key: bot?.id ?? (creatingBot ? "new" : null) ?? room2?.id ?? section?.id ?? providerRoute ?? (enginePlugins ? "dsh" : activeGroup.id) }, bot?.name ?? room2?.name ?? label),
           (0, import_react87.createElement)(
@@ -78320,21 +78363,26 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
             }, (0, import_react87.createElement)(CompassIcon), t("Guide")) : null
           )
         ),
-        parts ? (0, import_react87.createElement)(
-          "nav",
+        domainPages ? (0, import_react87.createElement)(
+          tabbed ? "div" : "nav",
           {
             ref: anchors.box,
+            role: tabbed ? "tablist" : void 0,
             className: "bt-settings-anchors",
-            "aria-label": t("On this page"),
+            "aria-label": tabbed ? t(activeGroup.label) : t("On this page"),
             onKeyDown: onAnchorKeyDown
           },
           (0, import_react87.createElement)("span", { ref: anchors.thumb, className: "bt-thumb", "aria-hidden": true }),
-          parts.map(([key, partLabel2]) => (0, import_react87.createElement)("button", {
+          domainPages.map(([key, partLabel2]) => (0, import_react87.createElement)("button", {
             key,
             id: `bt-anchor-${key}`,
             type: "button",
+            role: tabbed ? "tab" : void 0,
+            tabIndex: tabbed ? activePart === key ? 0 : -1 : void 0,
             className: "bt-anchor",
-            "aria-current": activePart === key ? "location" : void 0,
+            "aria-selected": tabbed ? activePart === key : void 0,
+            "aria-controls": tabbed && activePart === key ? `bt-tabpanel-${key}` : void 0,
+            "aria-current": !tabbed && activePart === key ? "location" : void 0,
             onClick: () => goPart(key)
           }, t(partLabel2), beta(key)))
         ) : null,
