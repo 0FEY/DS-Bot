@@ -158,15 +158,20 @@ test('ensureLocale retries transient failures with incrementing ?retry=N busting
 
 test('every literal the client translates has an entry in all supported locales', async () => {
   await loadAllLocales()
-  const dir = new URL('../src/client/', import.meta.url)
+  const dirs = [
+    new URL('../src/client/', import.meta.url),
+    new URL('../src/shared/', import.meta.url),
+  ]
   const missing = []
   const locales = ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']
-  for (const name of readdirSync(dir).filter(file => file.endsWith('.js'))) {
-    const text = readFileSync(new URL(name, dir), 'utf8')
-    for (const match of text.matchAll(/\bt\(\s*(['"])((?:\\.|(?!\1).)*)\1/g)) {
-      const key = match[2].replace(/\\'/g, "'")
-      for (const loc of locales) {
-        if (!Object.hasOwn(DICTIONARY[loc] ?? {}, key)) missing.push(`${loc}:${name}: ${key}`)
+  for (const dir of dirs) {
+    for (const name of readdirSync(dir).filter(file => file.endsWith('.js'))) {
+      const text = readFileSync(new URL(name, dir), 'utf8')
+      for (const match of text.matchAll(/\bt\(\s*(['"])((?:\\.|(?!\1).)*)\1/g)) {
+        const key = match[2].replace(/\\'/g, "'")
+        for (const loc of locales) {
+          if (!Object.hasOwn(DICTIONARY[loc] ?? {}, key)) missing.push(`${loc}:${name}: ${key}`)
+        }
       }
     }
   }
