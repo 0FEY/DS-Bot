@@ -1357,6 +1357,13 @@ export function install(rt) {
       const match = startupLegacyWorkMatch(work)
       return match.task || match.handoff
     },
+    startupLegacyTaskWorkMatcher: () => {
+      const markers = startupLegacyTaskMarkers()
+      return (work) => {
+        const match = startupLegacyWorkMatch(work, markers)
+        return match.task || match.handoff
+      }
+    },
     retireTasks,
     stopRetiringTasks,
     retireSettledTasksAfterIdle: () => {},

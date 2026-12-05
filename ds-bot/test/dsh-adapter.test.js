@@ -1979,6 +1979,111 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
   })
 
 
+  it('retries a pre-wake startup adoption activation timeout instead of pausing for verification', async () => {
+    const home = makeHome()
+    const agent = makeFakeAgent('sess-adopt-timeout')
+    agent.inbox.nextTurn.push({ id: 'm-adopt-timeout', content: [{ type: 'text', text: 'wake me' }], source: { kind: SOURCE_KIND, idempotencyKey: 'dk-adopt-timeout' } })
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-adopt-timeout', agent]]) })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: {}, rooms: {}, works: {} },
+      readOnly: () => undefined,
+      warn: () => {},
+      dispatchActivationTimeoutMs: 20,
+      schedulerRetryInitialMs: 10,
+      schedulerRetryMaxMs: 20,
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    rt.coordDb.createWork({ workId: 'w-adopt-timeout', botId: 'botA', kind: 'task', sessionId: 'sess-adopt-timeout' })
+    rt.coordDb.receiveMessage({ workId: 'w-adopt-timeout', kind: 'request', bodyPreview: 'wake me', payload: { role: 'request', text: 'wake me' }, wake: true })
+    const claim = rt.coordDb.claimReady({ workId: 'w-adopt-timeout' })
+    rt.coordDb.beginDeliveryAttempt({ workId: 'w-adopt-timeout', claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-adopt-timeout', idempotencyKey: 'dk-adopt-timeout' })
+
+    const activationGate = Promise.withResolvers()
+    let resolveCalls = 0
+    rt.resolveAgent = async () => {
+      resolveCalls += 1
+      await activationGate.promise
+      return agent
+    }
+    const first = await rt.adoptActiveDelivery(rt.coordDb.getWork('w-adopt-timeout'), 'sess-adopt-timeout', { status: 'queued' })
+    assert.equal(first.retrying, true)
+    assert.equal(rt.coordDb.getWork('w-adopt-timeout').status, 'running', 'pre-wake timeout must not pause as needs_verification')
+    assert.equal(await eventually(() => resolveCalls >= 2), true, 'held adoption retry starts without an external event')
+    activationGate.resolve()
+    assert.equal(await eventually(() => agent.followups.length === 1), true, 'retry wakes the parked delivery exactly once')
+    assert.equal(rt.coordDb.getWork('w-adopt-timeout').status, 'running')
+    ctx.dispose()
+  })
+
+
+  it('startup early dispatch skips pending session binds and group room work', async () => {
+    const home = makeHome()
+    const stuckStatusEntered = Promise.withResolvers()
+    const releaseStatus = Promise.withResolvers()
+    const ctx = makeFakeCtx({
+      nativeDeliveryStatus: async ({ sessionId }) => {
+        if (sessionId === 'sess-stuck-bind-test') {
+          stuckStatusEntered.resolve()
+          await releaseStatus.promise
+        }
+        return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+      },
+    })
+    let legacyMarkerBuilds = 0
+    const rt = {
+      ctx,
+      home,
+      state: { bots: {}, rooms: {}, works: {} },
+      load: async () => {},
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      resolveLogicalSession: () => undefined,
+      chatOf: botId => (botId === 'botBind' ? 'sess-bot-bind' : undefined),
+      startupLegacyTaskWorkMatcher: () => {
+        legacyMarkerBuilds += 1
+        return () => false
+      },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    installResume(rt)
+    rt.reconcileTasksAfterRestart = async () => {}
+    rt.settleRoomBatches = async () => {}
+    rt.reconcileApiRuns = async () => {}
+
+    rt.coordDb.createWork({ workId: 'w-pending-bind-startup', botId: 'botBind', kind: 'task', logicalAddress: 'task:pending-bind-startup', meta: { pendingSessionBind: true } })
+    rt.coordDb.receiveMessage({ workId: 'w-pending-bind-startup', kind: 'request', bodyPreview: 'bind later', payload: { role: 'request', text: 'bind later' }, wake: true })
+    rt.coordDb.createWork({ workId: 'w-group-room-startup', botId: 'botGroup', kind: 'room_work', logicalAddress: 'room:room-1:botGroup', sessionId: 'sess-group-room', roomId: 'room-1', originKind: 'group' })
+    rt.coordDb.receiveMessage({ workId: 'w-group-room-startup', kind: 'request', bodyPreview: 'group relay', payload: { role: 'request', text: 'group relay' }, wake: true })
+    rt.coordDb.createWork({ workId: 'w-slow-interrupted-startup', botId: 'botSlow', kind: 'task', logicalAddress: 'task:slow-startup', sessionId: 'sess-stuck-bind-test' })
+    rt.coordDb.receiveMessage({ workId: 'w-slow-interrupted-startup', kind: 'request', bodyPreview: 'slow', payload: { role: 'request', text: 'slow' }, wake: true })
+    const claim = rt.coordDb.claimReady({ workId: 'w-slow-interrupted-startup' })
+    rt.coordDb.beginDeliveryAttempt({ workId: 'w-slow-interrupted-startup', claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-stuck-bind-test', idempotencyKey: 'dk-slow-startup' })
+
+    const originalYield = rt.coordDb.yieldWork
+    let groupRawYielded = false
+    rt.coordDb.yieldWork = (args) => {
+      if (args?.workId === 'w-group-room-startup' && args?.nextStatus === 'waiting') groupRawYielded = true
+      return originalYield(args)
+    }
+
+    const startup = rt.adoptLiveWork()
+    await stuckStatusEntered.promise
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.notEqual(rt.coordDb.getWork('w-pending-bind-startup').status, 'failed', 'pendingSessionBind work is not force-failed before binding recovery')
+    assert.equal(groupRawYielded, false, 'group room_work is not raw-claimed before group relay reconciliation')
+    releaseStatus.resolve()
+    await startup
+    assert.equal(rt.coordDb.getWork('w-pending-bind-startup').sessionId, 'sess-bot-bind', 'binding recovery binds the interrupted delegation')
+    assert.equal(legacyMarkerBuilds, 1, 'startup legacy markers are built once outside the queued-work loop')
+    ctx.dispose()
+  })
+
+
   it('isolates the startup first delivery-status query so a hung work cannot starve a healthy dispatch', async () => {
     const home = makeHome()
     const healthyAgent = makeFakeAgent('sess-healthy')

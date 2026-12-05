@@ -570,12 +570,19 @@ export function install(rt) {
       : Object.assign(new Error(`Session activation for ${sessionId} was cancelled`), { code: 'session/activation-cancelled', sessionId })
   }
 
+  const REGISTRY_EXIT_WAIT_TIMEOUT_MS = 5_000
+  const REGISTRY_EXIT_POLL_MS = 50
   const registryExitWait = async (sessionId, stale) => {
+    const deadline = Date.now() + REGISTRY_EXIT_WAIT_TIMEOUT_MS
     for (;;) {
       const agents = ownerAgents()
       if (agents?.get?.(sessionId) !== stale) return
+      if (Date.now() >= deadline) {
+        rt.warn?.('ds-bot: timed out waiting for cancelled session activation %s to leave the agent registry', sessionId)
+        return
+      }
       await new Promise((resolve) => {
-        const timer = setTimeout(resolve, 20)
+        const timer = setTimeout(resolve, REGISTRY_EXIT_POLL_MS)
         timer.unref?.()
       })
     }
@@ -656,7 +663,12 @@ export function install(rt) {
       owned.set(sessionId, handle)
       resumedCount += 1
       if (!stopped) touchSession(sessionId)
-      assertActiveContext()
+      try {
+        assertActiveContext()
+      } catch (error) {
+        if (error?.code === 'plugin/disposed') return handle.agent
+        throw error
+      }
       return handle.agent
     } catch (error) {
       if (error?.code === 'plugin/disposed' || error?.code === 'session/not-found' || error?.code === 'session/subagent-owned') {
@@ -762,7 +774,7 @@ export function install(rt) {
       const activationCancelTimeoutMs = Number(options.activationCancelTimeoutMs)
       if (Number.isFinite(activationCancelTimeoutMs) && activationCancelTimeoutMs > 0) {
         const deadline = pending.startedAt + activationCancelTimeoutMs
-        if (pending.cancelDeadline === undefined || deadline < pending.cancelDeadline) {
+        if (pending.cancelTimer === undefined || pending.cancelDeadline === undefined || deadline < pending.cancelDeadline) {
           clearTimeout(pending.cancelTimer)
           pending.cancelDeadline = deadline
           pending.cancelTimer = setTimeout(() => {
@@ -1364,7 +1376,11 @@ export function install(rt) {
       // maps across in-place plugin hot reloads so the replacement runtime adopts
       // handles and keeps viewed chats protected until their follow streams close.
       lastActiveAt.clear()
-      for (const entry of resuming.values()) clearTimeout(entry.cancelTimer)
+      for (const entry of resuming.values()) {
+        clearTimeout(entry.cancelTimer)
+        entry.cancelTimer = undefined
+        entry.cancelDeadline = undefined
+      }
       // In-progress activations stay visible to the replacement runtime through
       // the host-shared map; their cancel timers are runtime-local and may be
       // re-armed by the next resolver. Cancelling entries stay owned by the old

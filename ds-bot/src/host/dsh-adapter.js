@@ -476,6 +476,10 @@ export function install(rt) {
   const activeWorkClaims = new Map()
   /** @type {Map<string, Map<string, {work:object, deliveryStatus:object}>>} sessionId -> workId -> parked startup adoption waiting for the active turn */
   const heldAdoptions = new Map()
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} sessionId -> delayed adoption retry timer */
+  const heldAdoptionRetryTimers = new Map()
+  /** @type {Map<string, number>} workId -> pre-wake activation retry count */
+  const adoptionActivationRetryAttempts = new Map()
   /** @type {Map<string, number>} works whose live claim is intentionally held while cancellation finishes */
   const stoppingWorkIds = new Map()
   /** @type {Map<string, {reason:string, at:number}>} fallback D4 yielded sessions */
@@ -520,11 +524,28 @@ export function install(rt) {
     return true
   }
 
-  function rememberHeldAdoption(sessionId, work, deliveryStatus) {
+  function rememberHeldAdoption(sessionId, work, deliveryStatus, { retryAfter } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof work?.workId !== 'string' || work.workId === '') return
     let byWork = heldAdoptions.get(sessionId)
     if (byWork === undefined) heldAdoptions.set(sessionId, byWork = new Map())
-    byWork.set(work.workId, { work: { ...work }, deliveryStatus })
+    byWork.set(work.workId, { work: { ...work }, deliveryStatus, retryAfter })
+  }
+
+  const heldAdoptionRetryDelayMs = (workId) => {
+    const initialMs = Math.max(10, Number(rt.schedulerRetryInitialMs) || SCHEDULER_RETRY_INITIAL_MS)
+    const maxMs = Math.max(initialMs, Number(rt.schedulerRetryMaxMs) || SCHEDULER_RETRY_MAX_MS)
+    const attempt = Math.max(1, adoptionActivationRetryAttempts.get(workId) ?? 1)
+    return Math.min(initialMs * (2 ** (attempt - 1)), maxMs)
+  }
+
+  function scheduleHeldAdoptionRetry(sessionId, delayMs) {
+    if (disposed || heldAdoptionRetryTimers.has(sessionId)) return
+    const timer = setTimeout(() => {
+      heldAdoptionRetryTimers.delete(sessionId)
+      if (!disposed) retryHeldAdoptions(sessionId)
+    }, Math.max(1, delayMs))
+    timer.unref?.()
+    heldAdoptionRetryTimers.set(sessionId, timer)
   }
 
   function retryHeldAdoptions(sessionId) {
@@ -544,10 +565,19 @@ export function install(rt) {
         const key = held.work.activeDeliveryKey
         if (!current || current.status !== 'running' || current.claimToken !== held.work.claimToken || current.activeDeliveryKey !== key) {
           byWork.delete(workId)
+          adoptionActivationRetryAttempts.delete(workId)
+          continue
+        }
+        const waitMs = Number.isFinite(held.retryAfter) ? held.retryAfter - Date.now() : 0
+        if (waitMs > 0) {
+          scheduleHeldAdoptionRetry(sessionId, waitMs)
           continue
         }
         byWork.delete(workId)
         void adoptActiveDelivery(current, sessionId, held.deliveryStatus)
+          .then((result) => {
+            if (result?.adopted === true || result?.woken === true) adoptionActivationRetryAttempts.delete(workId)
+          })
           .catch(error => rt.warn?.('ds-bot: adopting held delivery for %s on %s failed: %s', workId, sessionId, error?.message ?? error))
       }
       if (byWork.size === 0 && heldAdoptions.get(sessionId) === byWork) heldAdoptions.delete(sessionId)
@@ -1157,6 +1187,9 @@ export function install(rt) {
   /** @type {ReturnType<typeof setTimeout> | null} */
   let retryTimer = null
   let retryDelayMs = 0
+  /** @type {ReturnType<typeof setTimeout> | null} */
+  let pendingContinuationRetryTimer = null
+  let pendingContinuationRetryDelayMs = 0
   /** @type {ReturnType<typeof setInterval> | null} */
   let reconcileTimer = null
   const idleWatchers = new Set()
@@ -1178,6 +1211,14 @@ export function install(rt) {
   const activationTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || DISPATCH_ACTIVATION_TIMEOUT_MS)
   const flushTimeoutMs = () => Math.max(1, Number(rt.dispatchFlushTimeoutMs) || DISPATCH_FLUSH_TIMEOUT_MS)
   const activationCancelTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationCancelTimeoutMs) || DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS)
+  // Cold activation and capability mounting are separate budgets: activation may
+  // consume its whole timeout without starving the independently bounded mount.
+  const capabilityCheckTimeoutMs = () => {
+    const configuredMount = Number(rt.capabilityEnsureTimeoutMs)
+    const mountBudgetMs = Number.isFinite(configuredMount) ? Math.max(1, configuredMount) : 15_000
+    return activationTimeoutMs() + mountBudgetMs
+  }
+  const isActivationClassDispatchError = error => error?.code === 'coordination/dispatch-timeout' || error?.code === 'session/activation-timeout'
   const isCurrentCoordHandle = (db) => {
     if (!db) return false
     if (typeof rt.existingCoordDb === 'function') {
@@ -1604,6 +1645,30 @@ export function install(rt) {
     return claimRecord
   }
 
+  const clearPendingContinuationRetryTimer = () => {
+    if (pendingContinuationRetryTimer !== null) {
+      clearTimeout(pendingContinuationRetryTimer)
+      pendingContinuationRetryTimer = null
+    }
+  }
+
+  // Activation timeouts fire before the card reply is committed. They leave no ready
+  // row behind, so the scan needs its own bounded backoff instead of waiting for an
+  // external turn/scheduler event; the periodic reconciler is the durable fallback.
+  const schedulePendingContinuationRetry = () => {
+    if (disposed || rt.readOnly?.() !== undefined || pendingContinuationRetryTimer !== null) return
+    const initialMs = Math.max(10, Number(rt.schedulerRetryInitialMs) || SCHEDULER_RETRY_INITIAL_MS)
+    const maxMs = Math.max(initialMs, Number(rt.schedulerRetryMaxMs) || SCHEDULER_RETRY_MAX_MS)
+    const delay = Math.min(Math.max(pendingContinuationRetryDelayMs, initialMs), maxMs)
+    pendingContinuationRetryDelayMs = Math.min(delay * 2, maxMs)
+    pendingContinuationRetryTimer = setTimeout(() => {
+      pendingContinuationRetryTimer = null
+      if (disposed) return
+      void scanPendingDirectContinuations()
+    }, delay)
+    pendingContinuationRetryTimer.unref?.()
+  }
+
   const PENDING_DIRECT_CONTINUATIONS = 'pendingDirectContinuations'
   const pendingContinuationsOf = work => (
     Array.isArray(work?.meta?.[PENDING_DIRECT_CONTINUATIONS])
@@ -1757,7 +1822,7 @@ export function install(rt) {
           Promise.resolve().then(() => rt.ensureCapabilities?.(item.sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
           'capability check',
           item.sessionId,
-          activationTimeoutMs(),
+          capabilityCheckTimeoutMs(),
         )
         if (!hasDispatchLease(coordDb, dispatchLease)) {
           releaseUncommittedClaim(coordDb, claim)
@@ -1804,6 +1869,7 @@ export function install(rt) {
         if (!enqueued) {
           releaseUncommittedClaim(coordDb, claim)
           if (isStopped(coordDb) || isWriteLeaseLossError(error)) return { sent: false, held: false, stopped: true }
+          if (isActivationClassDispatchError(error)) schedulePendingContinuationRetry()
         } else {
           if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
             releaseClaimRecord(item.sessionId, claim)
@@ -1828,6 +1894,7 @@ export function install(rt) {
       } catch (markError) {
         if (!isWriteLeaseLossError(markError)) throw markError
       }
+      pendingContinuationRetryDelayMs = 0
       return { sent: true, held: false }
     })().finally(() => {
       if (continuationPumps.get(pumpKey) === run) continuationPumps.delete(pumpKey)
@@ -2338,6 +2405,8 @@ export function install(rt) {
     }
     if (isStopped(coordDb)) return { swept: 0, kicked: false }
     restoreTransientRetries()
+    for (const sessionId of heldAdoptions.keys()) retryHeldAdoptions(sessionId)
+    void scanPendingDirectContinuations()
     let recoveredRunning = 0
     if (pumping === null) {
       try {
@@ -2554,7 +2623,7 @@ export function install(rt) {
         Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
         'capability check',
         sessionId,
-        activationTimeoutMs(),
+        capabilityCheckTimeoutMs(),
       )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
@@ -3741,7 +3810,7 @@ export function install(rt) {
         Promise.resolve().then(() => rt.ensureCapabilities?.(sessionId, { activationTimeoutMs: activationTimeoutMs(), activationCancelTimeoutMs: activationCancelTimeoutMs() })),
         'capability check',
         sessionId,
-        activationTimeoutMs(),
+        capabilityCheckTimeoutMs(),
       )
       if (!hasDispatchLease(coordDb, dispatchLease)) {
         releaseClaimRecord(sessionId, claimRecord)
@@ -3879,6 +3948,15 @@ export function install(rt) {
       releaseClaimRecord(sessionId, claimRecord)
       if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(error)) {
         return { adopted: false, woken: false }
+      }
+      if (isActivationClassDispatchError(error)) {
+        const attempts = (adoptionActivationRetryAttempts.get(work.workId) ?? 0) + 1
+        adoptionActivationRetryAttempts.set(work.workId, attempts)
+        const retryDelayMs = heldAdoptionRetryDelayMs(work.workId)
+        rememberHeldAdoption(sessionId, work, deliveryStatus, { retryAfter: Date.now() + retryDelayMs })
+        scheduleHeldAdoptionRetry(sessionId, retryDelayMs)
+        rt.warn?.('ds-bot: adopting queued delivery for %s on %s hit a transient activation timeout; retrying: %s', work.workId, sessionId, error?.message ?? error)
+        return { adopted: false, woken: false, retrying: true, error }
       }
       rt.warn?.('ds-bot: adopting queued delivery for %s on %s failed: %s', work.workId, sessionId, error?.message ?? error)
       let outcome
@@ -4080,6 +4158,10 @@ export function install(rt) {
     activeClaims.clear()
     activeWorkClaims.clear()
     heldAdoptions.clear()
+    adoptionActivationRetryAttempts.clear()
+    for (const timer of heldAdoptionRetryTimers.values()) clearTimeout(timer)
+    heldAdoptionRetryTimers.clear()
+    clearPendingContinuationRetryTimer()
     stoppingWorkIds.clear()
     fallbackYieldedSessions.clear()
     recentFallbackYieldTurns.clear()

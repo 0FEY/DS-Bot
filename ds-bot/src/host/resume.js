@@ -980,7 +980,8 @@ export function install(rt) {
           // starve one another. Await the adoption itself here as well: `adoptLiveWork`
           // must not finish while the Session claim or parked wake is still unattached.
           try {
-            await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+            const adoption = await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+            if (adoption?.retrying === true) liveTaskSessions.add(sessionId)
           } catch (error) {
             rt.warn?.('ds-bot: adopting active delivery for %s failed: %s', work.workId, error?.message ?? error)
           }
@@ -1001,8 +1002,20 @@ export function install(rt) {
 
       const interrupted = coordDb.listInterruptedWorks()
       const interruptedWorkIds = new Set(interrupted.map(work => work.workId))
-      const readyBeforeInterruptedRecovery = coordDb.listWorks({ statuses: ['queued'], limit: null })
-        .filter(work => !interruptedWorkIds.has(work.workId) && rt.isStartupLegacyTaskWork?.(work) !== true)
+      const queuedBeforeInterruptedRecovery = coordDb.listWorks({ statuses: ['queued'], limit: null })
+      const isStartupLegacyTaskWork = rt.startupLegacyTaskWorkMatcher?.() ?? (work => rt.isStartupLegacyTaskWork?.(work) === true)
+      const startupLegacyWorkIds = new Set(
+        queuedBeforeInterruptedRecovery
+          .filter(work => isStartupLegacyTaskWork(work) === true)
+          .map(work => work.workId),
+      )
+      const readyBeforeInterruptedRecovery = queuedBeforeInterruptedRecovery
+        .filter(work => !interruptedWorkIds.has(work.workId)
+          && startupLegacyWorkIds.has(work.workId) !== true
+          && work.meta?.pendingSessionBind !== true
+          && typeof work.sessionId === 'string'
+          && work.sessionId !== ''
+          && !(work.kind === 'room_work' && (work.originKind === 'group' || work.originKind === 'group_report')))
         .map(work => work.workId)
       const deliveryReconciliations = []
       for (const work of interrupted) {
@@ -1072,7 +1085,10 @@ export function install(rt) {
       // scheduler pass before waiting for the slowest D2 probe. Rows requeued or
       // retired by startup recovery itself stay behind reconciliation: dispatching
       // them here can settle a legacy task before its upgrade migration runs.
-      await Promise.all(readyBeforeInterruptedRecovery.map(workId => rt.kickScheduler?.({ workId })))
+      if (readyBeforeInterruptedRecovery.length > 0) {
+        void Promise.all(readyBeforeInterruptedRecovery.map(workId => rt.kickScheduler?.({ workId })))
+          .catch(error => rt.warn?.('ds-bot: early startup dispatch failed: %s', error?.message ?? error))
+      }
       await Promise.allSettled(deliveryReconciliations)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       const foreground = await foregroundRecoveries(coordDb)

@@ -607,6 +607,53 @@ test('#3061: scanning a cold card continuation does not starve a healthy ready w
 })
 
 
+test('#3061: an activation-timeout card continuation rescans after silence and delivers', async (t) => {
+  const rig = await createRig(t, { retryInitialMs: 20 })
+  rig.rt.dispatchActivationTimeoutMs = 30
+  rig.rt.dispatchActivationCancelTimeoutMs = 30
+  rig.rt.schedulerRetryMaxMs = 30
+  const activationGate = Promise.withResolvers()
+  const originalResolve = rig.rt.resolveAgent
+  let resolveCalls = 0
+  rig.rt.resolveAgent = (sessionId, options) => {
+    if (sessionId !== 'dm-b') return originalResolve(sessionId, options)
+    resolveCalls += 1
+    return activationGate.promise.then(() => originalResolve(sessionId, options))
+  }
+
+  const { work: cardWork } = rig.rt.coordDb.createWork({ botId: 'b', kind: 'task', sessionId: 'dm-b' })
+  rig.rt.coordDb.updateWorkMeta(cardWork.workId, meta => ({
+    ...meta,
+    pendingDirectContinuations: [{
+      workId: cardWork.workId,
+      sessionId: 'dm-b',
+      idempotencyKey: 'card-timeout-retry-1',
+      continuationToken: 'card-timeout-token-1',
+      state: 'pending',
+      content: [{ type: 'text', text: 'Card answer after retry' }],
+      source: { kind: 'ds-bot', idempotencyKey: 'card-timeout-retry-1' },
+    }],
+  }))
+
+  await rig.rt.kickScheduler()
+  await settle(() => resolveCalls === 1, 1000, 'first cold card activation starts')
+  await settle(
+    () => rig.rt.coordDb.getWork(cardWork.workId).status !== 'running',
+    1000,
+    'activation timeout releases the uncommitted card claim',
+  )
+  await settle(() => resolveCalls >= 2, 1000, 'backoff rescan starts a second activation without any external event')
+  activationGate.resolve()
+  await settle(
+    () => rig.agents.get('dm-b').calls.filter(([kind]) => kind === 'followup').length === 1,
+    1000,
+    'the retried card continuation is delivered after the silent window',
+  )
+  const source = rig.agents.get('dm-b').calls.find(([kind]) => kind === 'followup')?.[1]?.source
+  assert.equal(source?.idempotencyKey, 'card-timeout-retry-1')
+})
+
+
 test('#3061: a stale delivery-status timeout cannot pause a newer claim', async (t) => {
   const statusEntered = Promise.withResolvers()
   let firstDeliveryKey

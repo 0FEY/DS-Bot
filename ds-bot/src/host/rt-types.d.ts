@@ -803,6 +803,8 @@ export interface HostRuntime {
   /** @owner src/host/session-pool.js */
   isSessionDisposing: any
   /** @owner src/host/bot-tasks.js */
+  isStartupLegacyTaskWork: any
+  /** @owner src/host/bot-tasks.js */
   isSupersededPart: any
   /** @owner src/host/parts.js */
   isSwitchingPart: any
@@ -1526,6 +1528,8 @@ export interface HostRuntime {
   spawnBotHandoffTask: any
   /** @owner src/host/bot-tasks.js */
   startTask: any
+  /** @owner src/host/bot-tasks.js */
+  startupLegacyTaskWorkMatcher: any
   /** @owner src/host/store.js */
   state: any
   /** @owner index.js */
@@ -1760,6 +1764,12 @@ export interface HostRuntime {
   convertOfficeToPdf?: any
   /** @externalHook test backoff override in dsh-adapter.js */
   coordinationTransientRetryBackoffMs?: any
+  /** @externalHook test timing override in dsh-adapter.js */
+  dispatchActivationCancelTimeoutMs?: any
+  /** @externalHook test timing override in dsh-adapter.js and resume.js */
+  dispatchActivationTimeoutMs?: any
+  /** @externalHook test timing override in dsh-adapter.js */
+  dispatchFlushTimeoutMs?: any
   /** @externalHook test spawn override in dsh-update.js */
   dshSpawn?: any
   /** @externalHook optional event-driven router hook in api/routes.js */

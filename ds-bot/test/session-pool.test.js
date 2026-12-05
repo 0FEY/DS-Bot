@@ -1042,6 +1042,49 @@ test('real DSH SessionController: cancelled cold activation is not handed out be
   }
 })
 
+test('real DSH SessionController: hot reload re-arms an inherited hard-cancel timer and unwedges activation', async (t) => {
+  const { root, fiber, rt, mountPlugin, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const origResume = root.agents.resume.bind(root.agents)
+  const entered = Promise.withResolvers()
+  let abortObserved = false
+  let rejectResume
+  root.agents.resume = async (options) => {
+    entered.resolve()
+    return new Promise((_, reject) => {
+      rejectResume = reject
+      options?.signal?.addEventListener('abort', () => {
+        abortObserved = true
+        reject(options.signal.reason)
+      }, { once: true })
+    })
+  }
+  try {
+    const first = rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 140 })
+    first.catch(() => {})
+    await entered.promise
+    await fiber.dispose()
+
+    const { fiber: fiber2, rt: rt2 } = await mountPlugin()
+    const second = rt2.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 140 })
+    await assert.rejects(second, err => err?.code === 'session/activation-timeout')
+    assert.equal(abortObserved, true, 'replacement runtime re-armed the inherited hard-cancel timer')
+    await assert.rejects(first, err => err?.code === 'session/activation-timeout')
+    await fiber2.dispose()
+  } finally {
+    rejectResume?.(new Error('test cleanup'))
+    root.agents.resume = origResume
+  }
+})
+
+
 test('real DSH SessionController: historical fork derives initial model route from the forked seed prefix, matching post-restart behavior (#3109)', async (t) => {
   const routedProviders = new Map()
   const trackRequests = (root) => {
