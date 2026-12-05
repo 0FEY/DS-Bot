@@ -3269,6 +3269,7 @@ export const ES = {
   "Max output": "Salida máxima",
   "Model id": "ID del modelo",
   "Model ids, e.g. gpt-5, o3": "ID de modelos, p. ej. gpt-5, o3",
+  "At most {max} models can be kept": "Se pueden conservar como máximo {max} modelos",
   "No model matches": "Ningún modelo coincide",
   "Reasoning": "Razonamiento",
   "Reasoning levels": "Niveles de razonamiento",

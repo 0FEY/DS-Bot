@@ -573,14 +573,20 @@ test('saving normalizes incoming reasoningEfforts and never resurrects stale eff
   assert.doesNotThrow(() => PiAiConfig({ providers: { relay: { api: 'openai-responses', baseURL: 'https://relay.example/v1', models } } }))
 })
 
-test('built-in pi-ai providers expose reasoningLevels and installed catalog reasoning metadata', async () => {
+test('built-in pi-ai providers expose reasoningLevels, cache native catalog reasoning across false overrides, and reject >MAX_MODELS on custom create', async () => {
+  let resolveCalls = 0
+  let currentUser = { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' }, google: { apiKeyEnv: 'GEMINI_API_KEY' } } }
   const { rt } = dsh({
-    user: { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' }, google: { apiKeyEnv: 'GEMINI_API_KEY' } } },
+    user: currentUser,
     catalog: {
       anthropic: ['claude-haiku-4-5'],
       google: ['gemini-2.5-pro'],
     },
     resolveModelInfo: async (provider, id) => {
+      resolveCalls += 1
+      // Mirror real DSH: an explicit reasoningEfforts: false override suppresses reasoning in resolveModelInfo.
+      const override = currentUser.providers?.[provider]?.modelOverrides?.[id]
+      if (override?.reasoningEfforts === false) return {}
       if (provider === 'anthropic' && id === 'claude-haiku-4-5') {
         return { reasoning: { efforts: [{ id: 'off' }, { id: 'minimal' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }] } }
       }
@@ -593,10 +599,34 @@ test('built-in pi-ai providers expose reasoningLevels and installed catalog reas
   const anthropic = await rt.providerDetail('anthropic')
   assert.deepEqual(anthropic.models.reasoningLevels, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(anthropic.models.levelsOnly, false)
+  assert.equal(anthropic.models.maxModels, 500)
   assert.deepEqual(anthropic.models.installed[0].reasoningEfforts, { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' })
+  assert.equal(resolveCalls, 1)
+
+  // Repeat read reuses the native catalog cache without re-querying resolveModelInfo.
+  await rt.providerDetail('anthropic')
+  assert.equal(resolveCalls, 1)
+
+  // Saving reasoningEfforts: false and reloading still exposes native catalog reasoning so turning it back on restores native levels.
+  currentUser.providers.anthropic.modelOverrides = { 'claude-haiku-4-5': { reasoningEfforts: false } }
+  const afterDisable = await rt.saveProvider({
+    provider: 'anthropic',
+    revision: anthropic.revision,
+    patch: { modelOverrides: { 'claude-haiku-4-5': { reasoningEfforts: false } } },
+  })
+  assert.deepEqual(afterDisable.models.overrides, { 'claude-haiku-4-5': { reasoningEfforts: false } })
+  assert.deepEqual(afterDisable.models.installed[0].reasoningEfforts, { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' })
+  assert.equal(resolveCalls, 1)
 
   const google = await rt.providerDetail('google')
   assert.deepEqual(google.models.reasoningLevels, ['minimal', 'low', 'medium', 'high'])
   assert.equal(google.models.levelsOnly, true)
   assert.deepEqual(google.models.installed[0].reasoningEfforts, { low: 'low', medium: 'medium', high: 'high' })
+
+  // Creating a custom provider with >500 models refuses explicitly rather than silently truncating.
+  const tooMany = Array.from({ length: 501 }, (_, i) => ({ id: `m-${i}` }))
+  await assert.rejects(
+    rt.addProvider({ custom: true, provider: 'overflow', api: 'openai-completions', baseURL: 'https://overflow.example/v1', key: 'sk-test', models: tooMany }),
+    /At most 500 models can be kept/,
+  )
 })

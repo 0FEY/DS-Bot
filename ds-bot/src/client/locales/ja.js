@@ -3236,6 +3236,7 @@ export const JA = {
   "Max output": "最大出力",
   "Model id": "モデル ID",
   "Model ids, e.g. gpt-5, o3": "モデル ID（カンマ区切りで複数可、例: gpt-5, o3）",
+  "At most {max} models can be kept": "保持できるモデルは最大 {max} 件です",
   "No model matches": "一致するモデルはありません",
   "Reasoning": "推論",
   "Reasoning levels": "推論レベル",

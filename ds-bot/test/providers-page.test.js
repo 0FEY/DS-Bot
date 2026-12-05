@@ -1071,11 +1071,72 @@ test('built-in pi-ai catalog providers show Reasoning controls, persist false wh
   // Turning it back on restores inherited state (clears override) and swiping adds Extra high / Max.
   click(sw())
   assert.equal(sw().props['aria-checked'], true)
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Off', 'Low', 'Medium', 'High'])
+  click('Save')
+  await settle()
+  assert.equal(calls.save[1].patch.modelOverrides, null)
+
   swipe(() => byClass('bt-pv-levels')[0], () => all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button'), ['Extra high', 'Max'])
   assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Off', 'Low', 'Medium', 'High', 'Extra high', 'Max'])
   click('Save')
   await settle()
-  assert.deepEqual(plain(calls.save[1].patch.modelOverrides), {
+  assert.deepEqual(plain(calls.save[2].patch.modelOverrides), {
     'claude-haiku-4-5': { reasoningEfforts: { off: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } },
   })
+})
+
+test('built-in google provider preserves host levelsOnly and hides API value wire inputs even when api is empty', async () => {
+  const googleDetail = {
+    id: 'google', name: 'Google', family: 'pi-ai', declared: false, revision: 1, writable: true, removable: false,
+    key: { ref: 'GEMINI_API_KEY', configured: true, writable: true, masked: 'AIza…1234' }, env: [],
+    fields: ['baseURL', 'models', 'modelOverrides', 'retryPolicy'],
+    displayName: { value: '', placeholder: 'Google' },
+    baseURL: { value: '', placeholder: 'https://generativelanguage.googleapis.com/v1beta', env: [] },
+    api: { value: '', choices: ['openai-completions', 'openai-responses', 'anthropic-messages', 'google-generative-ai'] },
+    models: {
+      user: null,
+      overrides: null,
+      inherited: [],
+      installed: [
+        { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', contextWindow: 1000000, maxTokens: 65536, input: ['text', 'image'], reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+      ],
+      served: [],
+      defaults: { contextWindow: 128000, maxTokens: 16384, input: ['text'] },
+      reasoningLevels: ['minimal', 'low', 'medium', 'high'],
+      levelsOnly: true,
+      listable: false,
+    },
+    retry: null,
+  }
+  await open('provider:google', { detail: googleDetail, roster: teamRoster([]) })
+  click(byClass('bt-pv-model-main')[0])
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button').map(textOf), ['Minimal', 'Low', 'Medium', 'High'])
+  assert.equal(byClass('bt-pv-wires').length, 0)
+})
+
+test('batch model add pauses with an inline alert instead of silently dropping models when exceeding maxModels', async () => {
+  const detail = relayDetail({
+    models: {
+      ...relayDetail().models,
+      user: [{ id: 'm-1' }],
+      served: [],
+      maxModels: 3,
+      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    },
+  })
+  await open('provider:relay', { detail, roster: teamRoster([]) })
+  click('Add')
+  const addBtn = () => all(byClass('bt-pv-add')[0]).find(node => node.type === 'button' && textOf(node) === 'Add')
+  type(input('Model id'), 'm-2, m-3, m-4')
+  click(addBtn())
+  assert.equal(all().filter(node => node.props?.role === 'alert').map(textOf).some(text => text.includes('At most 3 models can be kept')), true)
+  // User input stays intact so they can trim or adjust without losing text.
+  assert.equal(input('Model id').props.value, 'm-2, m-3, m-4')
+  assert.equal(byClass('bt-pv-model').length, 1)
+
+  // Editing clears the alert and adding within cap succeeds.
+  type(input('Model id'), 'm-2, m-3')
+  assert.equal(all().filter(node => node.props?.role === 'alert').length, 0)
+  click(addBtn())
+  assert.equal(byClass('bt-pv-model').length, 3)
 })

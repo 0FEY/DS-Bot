@@ -3039,6 +3039,7 @@ var init_zh = __esm({
       "Max output": "最大输出",
       "Model id": "模型 ID",
       "Model ids, e.g. gpt-5, o3": "模型 ID，可逗号分隔批量输入，如 gpt-5, o3",
+      "At most {max} models can be kept": "最多只能保留 {max} 个模型",
       "No model matches": "没有匹配的模型",
       "Reasoning": "推理",
       "Reasoning levels": "推理档位",
@@ -7125,6 +7126,7 @@ var init_ja = __esm({
       "Max output": "最大出力",
       "Model id": "モデル ID",
       "Model ids, e.g. gpt-5, o3": "モデル ID（カンマ区切りで複数可、例: gpt-5, o3）",
+      "At most {max} models can be kept": "保持できるモデルは最大 {max} 件です",
       "No model matches": "一致するモデルはありません",
       "Reasoning": "推論",
       "Reasoning levels": "推論レベル",
@@ -11464,6 +11466,7 @@ var init_ko = __esm({
       "Max output": "최대 출력",
       "Model id": "모델 ID",
       "Model ids, e.g. gpt-5, o3": "모델 ID (쉼표로 여러 개 입력 가능, 예: gpt-5, o3)",
+      "At most {max} models can be kept": "모델은 최대 {max}개까지 유지할 수 있습니다",
       "No model matches": "일치하는 모델이 없습니다",
       "Reasoning": "추론",
       "Reasoning levels": "추론 수준",
@@ -15804,6 +15807,7 @@ var init_es = __esm({
       "Max output": "Salida máxima",
       "Model id": "ID del modelo",
       "Model ids, e.g. gpt-5, o3": "ID de modelos, p. ej. gpt-5, o3",
+      "At most {max} models can be kept": "Se pueden conservar como máximo {max} modelos",
       "No model matches": "Ningún modelo coincide",
       "Reasoning": "Razonamiento",
       "Reasoning levels": "Niveles de razonamiento",
@@ -20100,6 +20104,7 @@ var init_fr = __esm({
       "Max output": "Sortie maximale",
       "Model id": "ID du modèle",
       "Model ids, e.g. gpt-5, o3": "ID des modèles, p. ex. gpt-5, o3",
+      "At most {max} models can be kept": "Au plus {max} modèles peuvent être conservés",
       "No model matches": "Aucun modèle ne correspond",
       "Reasoning": "Raisonnement",
       "Reasoning levels": "Niveaux de raisonnement",
@@ -24439,6 +24444,7 @@ var init_de = __esm({
       "Max output": "Max. Ausgabe",
       "Model id": "Modell-ID",
       "Model ids, e.g. gpt-5, o3": "Modell-IDs, z. B. gpt-5, o3",
+      "At most {max} models can be kept": "Höchstens {max} Modelle können behalten werden",
       "No model matches": "Kein Modell passt",
       "Reasoning": "Reasoning",
       "Reasoning levels": "Reasoning-Stufen",
@@ -74551,6 +74557,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
   const [picker, setPicker] = (0, import_react83.useState)(null);
   const [asking, setAsking] = (0, import_react83.useState)(false);
   const [askError, setAskError] = (0, import_react83.useState)("");
+  const [addError, setAddError] = (0, import_react83.useState)("");
   const [filter, setFilter] = (0, import_react83.useState)("");
   const [showAll, setShowAll] = (0, import_react83.useState)(false);
   const [focusContext, setFocusContext] = (0, import_react83.useState)(null);
@@ -74605,15 +74612,22 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
   };
   const defaultEfforts = starterEfforts(detail.models?.reasoningLevels, detail.models?.levelsOnly === true);
   const installedIds = new Set((detail.models?.installed ?? []).map((model) => model.id));
+  const maxModels = detail.models?.maxModels ?? 500;
   const addRow2 = (raw) => {
     const ids = parseModelIds(raw);
     if (ids.length === 0) return false;
     const have = new Set(view.rows.map((row) => row.id));
     const added = ids.filter((id) => !have.has(id));
     if (added.length === 0) {
+      setAddError("");
       if (ids.length === 1) setOpen(ids[0]);
       return true;
     }
+    if (view.rows.length + added.length > maxModels) {
+      setAddError(t("At most {max} models can be kept", { max: maxModels }));
+      return false;
+    }
+    setAddError("");
     setList([
       ...materialize(detail, draft, view.rows),
       ...added.map((id) => ({ id, ...defaultEfforts && !installedIds.has(id) ? { reasoningEfforts: { ...defaultEfforts } } : {} }))
@@ -74680,7 +74694,12 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
   const body = picker !== null ? (0, import_react83.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker }) : (0, import_react83.createElement)(
     "div",
     { key: "list" },
-    adding && editable ? (0, import_react83.createElement)(AddModel, { onAdd: (id) => addRow2(id), onClose: () => setAdding(false) }) : null,
+    adding && editable ? (0, import_react83.createElement)(AddModel, { onAdd: (id) => addRow2(id), onEdit: () => {
+      if (addError) setAddError("");
+    }, onClose: () => {
+      setAdding(false);
+      setAddError("");
+    }, error: addError }) : null,
     long ? (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-filter" },
@@ -74750,10 +74769,14 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     (0, import_react83.createElement)("div", { ref: box, className: "bt-set-card bt-pv-card" }, body)
   );
 }
-function AddModel({ onAdd, onClose }) {
+function AddModel({ onAdd, onEdit, onClose, error = "" }) {
   const [value, setValue] = (0, import_react83.useState)("");
   const submit = () => {
     if (onAdd(value)) setValue("");
+  };
+  const change = (next) => {
+    setValue(next);
+    onEdit?.();
   };
   const onPaste = (event) => {
     const pasted = event.clipboardData?.getData?.("text");
@@ -74762,36 +74785,41 @@ function AddModel({ onAdd, onClose }) {
     const normalized2 = pasted.trim().replace(/\s*[\r\n]+\s*/gu, ", ");
     const start = event.currentTarget?.selectionStart ?? value.length;
     const end = event.currentTarget?.selectionEnd ?? value.length;
-    setValue(value.slice(0, start) + normalized2 + value.slice(end));
+    change(value.slice(0, start) + normalized2 + value.slice(end));
   };
   return (0, import_react83.createElement)(
     "div",
-    { className: "bt-pv-add" },
-    (0, import_react83.createElement)("input", {
-      className: "bt-input bt-pv-mono",
-      autoFocus: true,
-      value,
-      spellCheck: false,
-      autoComplete: "off",
-      placeholder: t("Model ids, e.g. gpt-5, o3"),
-      "aria-label": t("Model id"),
-      onChange: (event) => setValue(event.target.value),
-      onPaste,
-      onKeyDown: (event) => {
-        if (event.nativeEvent?.isComposing) return;
-        if (event.key === "Enter") {
-          event.preventDefault();
-          submit();
+    null,
+    (0, import_react83.createElement)(
+      "div",
+      { className: "bt-pv-add" },
+      (0, import_react83.createElement)("input", {
+        className: "bt-input bt-pv-mono",
+        autoFocus: true,
+        value,
+        spellCheck: false,
+        autoComplete: "off",
+        placeholder: t("Model ids, e.g. gpt-5, o3"),
+        "aria-label": t("Model id"),
+        onChange: (event) => change(event.target.value),
+        onPaste,
+        onKeyDown: (event) => {
+          if (event.nativeEvent?.isComposing) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            submit();
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onClose();
+          }
         }
-        if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
-        }
-      }
-    }),
-    (0, import_react83.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: parseModelIds(value).length === 0, onClick: submit }, t("Add")),
-    (0, import_react83.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Close"), onClick: onClose }, (0, import_react83.createElement)(CloseIcon))
+      }),
+      (0, import_react83.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: parseModelIds(value).length === 0, onClick: submit }, t("Add")),
+      (0, import_react83.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Close"), onClick: onClose }, (0, import_react83.createElement)(CloseIcon))
+    ),
+    error ? (0, import_react83.createElement)("div", { className: "bt-pv-row-note", "data-error": "", role: "alert" }, error) : null
   );
 }
 function DragList({ listRef, rows: rows2, open, draggable, detail, editable, onToggle, onMove, onContext, renderEditor }) {
@@ -76106,23 +76134,26 @@ function ProviderEditor({ kind, id, actions, roster }) {
         customFields ? keyField : null
       )
     ) : null,
-    detail.family !== void 0 ? (0, import_react85.createElement)(ModelsEditor, {
-      key: `models-${epoch}`,
-      detail: {
-        ...detail,
-        isCustom: customFields,
-        models: {
-          ...detail.models,
-          listable: customFields ? draft.baseURL.trim() !== "" : detail.models?.listable,
-          levelsOnly: api === GEMINI,
-          reasoningLevels: api === GEMINI ? (detail.models?.reasoningLevels ?? []).filter((level) => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels
-        }
-      },
-      draft,
-      update: setDraft,
-      disabled: !writable && !customFields,
-      discover
-    }) : null,
+    detail.family !== void 0 ? (() => {
+      const isGemini = api === GEMINI || detail.models?.levelsOnly === true;
+      return (0, import_react85.createElement)(ModelsEditor, {
+        key: `models-${epoch}`,
+        detail: {
+          ...detail,
+          isCustom: customFields,
+          models: {
+            ...detail.models,
+            listable: customFields ? draft.baseURL.trim() !== "" : detail.models?.listable,
+            levelsOnly: isGemini,
+            reasoningLevels: isGemini ? (detail.models?.reasoningLevels ?? []).filter((level) => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels
+          }
+        },
+        draft,
+        update: setDraft,
+        disabled: !writable && !customFields,
+        discover
+      });
+    })() : null,
     detail.retry ? (0, import_react85.createElement)(
       "section",
       { className: "bt-set-section" },

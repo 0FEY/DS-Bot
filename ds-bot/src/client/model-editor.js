@@ -484,6 +484,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   const [picker, setPicker] = useState(null)
   const [asking, setAsking] = useState(false)
   const [askError, setAskError] = useState('')
+  const [addError, setAddError] = useState('')
   const [filter, setFilter] = useState('')
   const [showAll, setShowAll] = useState(false)
   // "Custom…" on a row's context window opens its form at that field.
@@ -535,15 +536,22 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   }
   const defaultEfforts = starterEfforts(detail.models?.reasoningLevels, detail.models?.levelsOnly === true)
   const installedIds = new Set((detail.models?.installed ?? []).map(model => model.id))
+  const maxModels = detail.models?.maxModels ?? 500
   const addRow = (raw) => {
     const ids = parseModelIds(raw)
     if (ids.length === 0) return false
     const have = new Set(view.rows.map(row => row.id))
     const added = ids.filter(id => !have.has(id))
     if (added.length === 0) {
+      setAddError('')
       if (ids.length === 1) setOpen(ids[0])
       return true
     }
+    if (view.rows.length + added.length > maxModels) {
+      setAddError(t('At most {max} models can be kept', { max: maxModels }))
+      return false
+    }
+    setAddError('')
     setList([
       ...materialize(detail, draft, view.rows),
       ...added.map(id => ({ id, ...(defaultEfforts && !installedIds.has(id) ? { reasoningEfforts: { ...defaultEfforts } } : {}) })),
@@ -604,7 +612,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
   const body = picker !== null
     ? h(ModelPicker, { key: 'picker', candidates: picker, rows: view.rows, catalogMode: view.mode === 'catalog' && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker })
     : h('div', { key: 'list' },
-        adding && editable ? h(AddModel, { onAdd: id => addRow(id), onClose: () => setAdding(false) }) : null,
+        adding && editable ? h(AddModel, { onAdd: id => addRow(id), onEdit: () => { if (addError) setAddError('') }, onClose: () => { setAdding(false); setAddError('') }, error: addError }) : null,
         long ? h('div', { className: 'bt-pv-filter' },
           h('label', { className: 'bt-pv-search' }, h(SearchIcon),
             h('input', { value: filter, placeholder: t('Filter {count} models', { count: view.rows.length }), 'aria-label': t('Filter models'), spellCheck: false, onChange: event => setFilter(event.target.value) }))) : null,
@@ -641,9 +649,10 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     h('div', { ref: box, className: 'bt-set-card bt-pv-card' }, body))
 }
 
-function AddModel({ onAdd, onClose }) {
+function AddModel({ onAdd, onEdit, onClose, error = '' }) {
   const [value, setValue] = useState('')
   const submit = () => { if (onAdd(value)) setValue('') }
+  const change = (next) => { setValue(next); onEdit?.() }
   const onPaste = (event) => {
     const pasted = event.clipboardData?.getData?.('text')
     if (typeof pasted !== 'string' || !/[\r\n]/u.test(pasted)) return
@@ -651,22 +660,24 @@ function AddModel({ onAdd, onClose }) {
     const normalized = pasted.trim().replace(/\s*[\r\n]+\s*/gu, ', ')
     const start = event.currentTarget?.selectionStart ?? value.length
     const end = event.currentTarget?.selectionEnd ?? value.length
-    setValue(value.slice(0, start) + normalized + value.slice(end))
+    change(value.slice(0, start) + normalized + value.slice(end))
   }
-  return h('div', { className: 'bt-pv-add' },
-    h('input', {
-      className: 'bt-input bt-pv-mono', autoFocus: true, value, spellCheck: false, autoComplete: 'off',
-      placeholder: t('Model ids, e.g. gpt-5, o3'), 'aria-label': t('Model id'),
-      onChange: event => setValue(event.target.value),
-      onPaste,
-      onKeyDown: (event) => {
-        if (event.nativeEvent?.isComposing) return
-        if (event.key === 'Enter') { event.preventDefault(); submit() }
-        if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose() }
-      },
-    }),
-    h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: parseModelIds(value).length === 0, onClick: submit }, t('Add')),
-    h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close'), onClick: onClose }, h(CloseIcon)))
+  return h('div', null,
+    h('div', { className: 'bt-pv-add' },
+      h('input', {
+        className: 'bt-input bt-pv-mono', autoFocus: true, value, spellCheck: false, autoComplete: 'off',
+        placeholder: t('Model ids, e.g. gpt-5, o3'), 'aria-label': t('Model id'),
+        onChange: event => change(event.target.value),
+        onPaste,
+        onKeyDown: (event) => {
+          if (event.nativeEvent?.isComposing) return
+          if (event.key === 'Enter') { event.preventDefault(); submit() }
+          if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose() }
+        },
+      }),
+      h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: parseModelIds(value).length === 0, onClick: submit }, t('Add')),
+      h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close'), onClick: onClose }, h(CloseIcon))),
+    error ? h('div', { className: 'bt-pv-row-note', 'data-error': '', role: 'alert' }, error) : null)
 }
 
 // Rows that drag by their handle (or move with the arrow keys on it) and slide aside for
