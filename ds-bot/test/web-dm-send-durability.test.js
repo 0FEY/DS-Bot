@@ -3584,3 +3584,413 @@ test('PR #3128 R7 P1-2: stop-room-work durably cancels waiting ledger-owned invi
   await coldMember.whenIdle()
   assert.equal(countMemberReceipts(coldMember), 0, 'cold restart must respect persisted cancelled marker')
 })
+
+function replayDiskInboxMessages(events) {
+  const lanes = { 'next-turn': [], 'next-step': [] }
+  for (const ev of events ?? []) {
+    if (ev?.type === 'agent/inbox/spliced' && lanes[ev.data?.target]) {
+      lanes[ev.data.target].splice(ev.data.start, ev.data.removedCount ?? 0, ...(ev.data.inserted ?? []))
+    }
+  }
+  return [...lanes['next-step'], ...lanes['next-turn']]
+}
+
+test('PR #3128 R8 P1-1a: stop-room-work blocks an in-flight ledger invite paused in async deliver admission before enqueue and skips onDelivered', { timeout: 15000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, agent, round, writer } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `STOPPED-AT-ADMISSION-R8-${randomUUID()}`
+  const text = `@${writer.name} ${marker}`
+
+  const atAdmission = Promise.withResolvers()
+  const proceed = Promise.withResolvers()
+  const origDeliver = host.rt.deliver
+  const origEnsure = host.rt.ensureCapabilities
+  let writerSid
+  host.rt.deliver = async function (args) {
+    if (args.role === 'room' && args.roomId === room.id && args.toId === writer.id && args.text.includes(marker) && writerSid === undefined) {
+      writerSid = args.sessionId
+      host.rt.ensureCapabilities = async function (sid, ...rest) {
+        if (sid === writerSid) {
+          host.rt.ensureCapabilities = origEnsure
+          atAdmission.resolve()
+          await proceed.promise
+        }
+        return origEnsure.call(this, sid, ...rest)
+      }
+    }
+    return origDeliver.call(this, args)
+  }
+  t.after(() => {
+    proceed.resolve()
+    host.rt.deliver = origDeliver
+    host.rt.ensureCapabilities = origEnsure
+  })
+
+  agent.inbox.append('next-turn', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } }))
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+
+  await Promise.race([
+    atAdmission.promise,
+    delay(5000).then(() => assert.fail('delivery must reach async capability admission before stop')),
+  ])
+
+  const { agent: target } = await host.root.sessionController.resolveAgent(writerSid)
+  const countTargetReceipts = () => target.session.snapshotEvents()
+    .filter(ev => ev.type === 'user/message' && textOf(ev.data).includes(marker)).length
+  assert.equal(countTargetReceipts(), 0)
+  assert.equal(target.status, 'idle')
+
+  const seq = host.rt.findRoomLedgerRpc(room.id, rid).record.seq
+  const stopped = await host.postBot('stop-room-work', { roomId: room.id })
+  assert.deepEqual(stopped.body, { ok: true, value: true })
+
+  const book = `group-${room.id}`
+  const tombstone = host.rt.ledger.records(book).find(rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.all === true && rec.cancelled === true)
+  assert.ok(tombstone && host.rt.ledger.isPersisted(book, tombstone), 'stop-room-work must persist cancelled control record before returning')
+  assert.equal(countTargetReceipts(), 0, 'target must not execute before stop returns')
+
+  // Release the paused delivery without retrying or sending any new message.
+  proceed.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'stopped round must settle')
+  await target.whenIdle()
+  assert.equal(await host.root.sessions.flush(target.session), true)
+
+  assert.equal(countTargetReceipts(), 0, 'blocked delivery must never enqueue a member user/message after stop')
+  assert.equal(
+    host.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.botId === writer.id && rec.cancelled !== true),
+    false,
+    'blocked delivery must never run onDelivered side effects',
+  )
+})
+
+test('PR #3128 R8 P1-1b: stop-room-work cancels a parked member inbox recovery wake before waking and prunes the cancelled inbox entry', { timeout: 15000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, agent, round, writer } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `PARKED-STOP-R8-${randomUUID()}`
+  const text = `@${writer.name} ${marker}`
+
+  const diskCut = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const maintained = Promise.withResolvers()
+  const origDeliver = host.rt.deliver
+  let intercepted = false
+  host.rt.deliver = async function (args) {
+    if (intercepted || args.roomId !== room.id || args.toId !== writer.id || args.role !== 'room' || !args.text.includes(marker)) {
+      return origDeliver.call(this, args)
+    }
+    intercepted = true
+    try {
+      const writerSid = args.sessionId
+      const { agent: member } = await host.root.sessionController.resolveAgent(writerSid)
+      assert.equal(member.status, 'idle')
+      const gate = member.runMaintenance(() => maintained.promise)
+      await origDeliver.call(this, args)
+      assert.equal(member.session.snapshotEvents().filter(e => e.type === 'user/message' && textOf(e.data).includes(marker)).length, 0)
+      assert.equal(member.inbox.nextTurn.filter(e => textOf(e).includes(marker)).length, 1)
+      assert.equal(await host.root.sessions.flush(member.session), true)
+      await host.rt.save()
+      diskCut.resolve({ snapshot: host.snapshotCrashDisk(), writerSid, key: args.idempotencyKey })
+      await release.promise
+      maintained.resolve()
+      await gate
+      return args.exchangeId
+    } catch (error) {
+      diskCut.reject(error)
+      throw error
+    }
+  }
+  t.after(() => {
+    release.resolve()
+    maintained.resolve()
+    host.rt.deliver = origDeliver
+  })
+
+  agent.inbox.append('next-turn', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } }))
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+  const { snapshot, writerSid, key } = await Promise.race([
+    diskCut.promise,
+    delay(5000).then(() => assert.fail('parked inbox snapshot not reached')),
+  ])
+  release.resolve()
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original host round should settle')
+
+  // Restart from the parked inbox-only snapshot, pause queued-recovery wake inside ensureCapabilities,
+  // invoke stop-room-work, then release recovery wake: member must NOT wake and inbox entry must be pruned.
+  const restored = await createRealDshWebHost(t, { baseDir: snapshot })
+  const beforeDisk = await restored.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(beforeDisk.status, 'ok')
+  assert.equal(replayDiskInboxMessages(beforeDisk.events).filter(m => m.source?.idempotencyKey === key).length, 1)
+  assert.equal(beforeDisk.events.filter(e => e.type === 'user/message' && e.data.source?.idempotencyKey === key).length, 0)
+
+  const book = `group-${room.id}`
+  const seq = restored.rt.ledger.records(book).find(rec => rec.rpcId === rid && rec.event === undefined).seq
+  const wakePaused = Promise.withResolvers()
+  const releaseWake = Promise.withResolvers()
+  const restoredEnsure = restored.rt.ensureCapabilities
+  restored.rt.ensureCapabilities = async function (sid, ...rest) {
+    if (sid === writerSid) {
+      restored.rt.ensureCapabilities = restoredEnsure
+      wakePaused.resolve()
+      await releaseWake.promise
+    }
+    return restoredEnsure.call(this, sid, ...rest)
+  }
+  t.after(() => {
+    releaseWake.resolve()
+    restored.rt.ensureCapabilities = restoredEnsure
+  })
+
+  const retryPromise = restored.postBot('send', { sessionId: room.id, requestId: rid, text })
+  await Promise.race([
+    wakePaused.promise,
+    delay(5000).then(() => assert.fail('queued recovery wake must pause in ensureCapabilities')),
+  ])
+
+  const stopped = await restored.postBot('stop-room-work', { roomId: room.id })
+  assert.deepEqual(stopped.body, { ok: true, value: true })
+  const tombstone = restored.rt.ledger.records(book).find(rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.all === true && rec.cancelled === true)
+  assert.ok(tombstone && restored.rt.ledger.isPersisted(book, tombstone), 'stop-room-work must persist cancelled tombstone')
+
+  releaseWake.resolve()
+  assert.deepEqual((await retryPromise).body, { ok: true, value: true })
+  await settle(() => !restored.rt.roomActive(room.id), 5000, 'stopped recovery must remain idle')
+
+  const { agent: target } = await restored.root.sessionController.resolveAgent(writerSid)
+  await target.whenIdle()
+  assert.equal(await restored.root.sessions.flush(target.session), true)
+  const receipts = target.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data.source?.idempotencyKey === key)
+  const remainingInbox = [...target.inbox.nextTurn, ...target.inbox.nextStep].filter(m => m.source?.idempotencyKey === key)
+  assert.equal(receipts.length, 0, 'cancelled parked inbox entry must never wake or execute')
+  assert.equal(remainingInbox.length, 0, 'cancelled parked inbox entry must be pruned from member inbox')
+  assert.equal(
+    restored.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.botId === writer.id && rec.cancelled !== true),
+    false,
+    'cancelled queued recovery must not write non-cancelled dispatched marker',
+  )
+})
+
+test('PR #3128 R8 P1-2: transient EIO on member receipt evidence fails closed as unknown, backfills after recovery, enforces live shouldEnqueue dedup, and executes once when truly unreceived', { timeout: 20000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, agent, round, writer } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `EIO-CONSUMED-R8-${randomUUID()}`
+  const text = `@${writer.name} ${marker}`
+  const receiptsOf = events => events.filter(e => e.type === 'user/message' && textOf(e.data).includes(marker))
+
+  // Capture BOTH:
+  // 1) `unreceivedSnapshot`: ledger persisted `dispatch: 'pending'` BEFORE writer ever received the invite
+  // 2) `consumedSnapshot`: writer executed & flushed on disk BEFORE `onDelivered` wrote `dispatched`
+  const unreceivedCut = Promise.withResolvers()
+  const consumedCut = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const origDeliver = host.rt.deliver
+  let intercepted = false
+  host.rt.deliver = async function (args) {
+    if (!intercepted && args.roomId === room.id && args.toId === writer.id && args.role === 'room' && args.text.includes(marker)) {
+      intercepted = true
+      const writerSid = args.sessionId
+      await host.rt.save()
+      unreceivedCut.resolve({ snapshot: host.snapshotCrashDisk(), writerSid, key: args.idempotencyKey })
+      const result = await origDeliver.call(this, args)
+      try {
+        const { agent: member } = await host.root.sessionController.resolveAgent(writerSid)
+        await settle(() => receiptsOf(member.session.snapshotEvents()).length === 1, 5000, 'writer receipt')
+        await member.whenIdle()
+        assert.equal(await host.root.sessions.flush(member.session), true)
+        await host.rt.save()
+        consumedCut.resolve({ snapshot: host.snapshotCrashDisk(), writerSid, key: args.idempotencyKey })
+      } catch (error) {
+        consumedCut.reject(error)
+      }
+      await release.promise
+      return result
+    }
+    return origDeliver.call(this, args)
+  }
+  t.after(() => {
+    release.resolve()
+    host.rt.deliver = origDeliver
+  })
+
+  agent.inbox.append('next-turn', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } }))
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+
+  const unreceived = await Promise.race([
+    unreceivedCut.promise,
+    delay(5000).then(() => assert.fail('unreceived snapshot not reached')),
+  ])
+  const consumed = await Promise.race([
+    consumedCut.promise,
+    delay(5000).then(() => assert.fail('consumed snapshot not reached')),
+  ])
+  release.resolve()
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original host round should settle')
+
+  // Fork `consumed.snapshot` so we can also test defense-in-depth `shouldEnqueue(agent)` live dedup.
+  const defenseDir = mkdtempSync(join(tmpdir(), 'ds-bot-r8-p1-2-defense-'))
+  tempDirs.push(defenseDir)
+  cpSync(consumed.snapshot, defenseDir, { recursive: true })
+
+  // Part A: Consumed on disk + transient EIO -> fail closed (`unknown`, ledger stays pending, count stays 1)
+  //         -> clear EIO -> re-check backfills `dispatched` and count stays strictly 1.
+  const restored = await createRealDshWebHost(t, { baseDir: consumed.snapshot })
+  const book = `group-${room.id}`
+  const seq = restored.rt.ledger.records(book).find(rec => rec.rpcId === rid && rec.event === undefined).seq
+  assert.equal(restored.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq), false)
+  assert.equal(restored.root.get('agents')?.get(consumed.writerSid), undefined)
+
+  const origRead = restored.rt.readSessionEvidence
+  const origQuery = restored.rt.queryDeliveryStatus
+  const ioErr = Object.assign(new Error('transient member evidence EIO'), { code: 'EIO' })
+  let readErrors = 0
+  let queryErrors = 0
+  restored.rt.readSessionEvidence = async (sid, ...rest) => (
+    sid === consumed.writerSid ? (++readErrors, { status: 'error', error: ioErr }) : origRead(sid, ...rest)
+  )
+  restored.rt.queryDeliveryStatus = async (sid, ...rest) => {
+    if (sid === consumed.writerSid) { ++queryErrors; throw ioErr }
+    return origQuery(sid, ...rest)
+  }
+  t.after(() => {
+    restored.rt.readSessionEvidence = origRead
+    restored.rt.queryDeliveryStatus = origQuery
+  })
+
+  assert.deepEqual(
+    (await restored.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !restored.rt.roomActive(room.id), 5000, 'EIO retry should not start duplicate work')
+  assert.ok(readErrors > 0 && queryErrors > 0, 'both member evidence readers must have been attempted')
+  assert.equal(
+    restored.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq),
+    false,
+    'unknown evidence must keep ledger dispatch pending without writing dispatched',
+  )
+  assert.equal(restored.root.get('agents')?.get(consumed.writerSid), undefined, 'EIO retry must not hydrate or enqueue onto member')
+
+  // Clear EIO -> next reconciliation must backfill `dispatched` without executing a second time.
+  restored.rt.readSessionEvidence = origRead
+  restored.rt.queryDeliveryStatus = origQuery
+  assert.deepEqual(
+    (await restored.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !restored.rt.roomActive(room.id), 5000, 'post-EIO reconciliation should settle')
+  assert.equal(
+    restored.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.botId === writer.id),
+    true,
+    'after EIO clears, recovery must backfill dispatched on disk',
+  )
+  const { agent: targetAfterBackfill } = await restored.root.sessionController.resolveAgent(consumed.writerSid)
+  await targetAfterBackfill.whenIdle()
+  assert.equal(await restored.root.sessions.flush(targetAfterBackfill.session), true)
+  const finalConsumed = receiptsOf(targetAfterBackfill.session.snapshotEvents())
+  assert.equal(finalConsumed.length, 1, 'member user/message must stay strictly 1 after EIO and recovery backfill')
+  assert.deepEqual(finalConsumed.map(e => e.data.source.idempotencyKey), [consumed.key])
+
+  // Part B: Control case — genuinely UNRECEIVED on disk: EIO defers (0 receipts, pending),
+  //         clearing EIO dispatches and executes strictly ONCE (1 receipt, dispatched).
+  const unreceivedHost = await createRealDshWebHost(t, { baseDir: unreceived.snapshot })
+  const unreceivedSeq = unreceivedHost.rt.ledger.records(book).find(rec => rec.rpcId === rid && rec.event === undefined).seq
+  const origUnrecvRead = unreceivedHost.rt.readSessionEvidence
+  const origUnrecvQuery = unreceivedHost.rt.queryDeliveryStatus
+  unreceivedHost.rt.readSessionEvidence = async (sid, ...rest) => (
+    sid === unreceived.writerSid ? { status: 'error', error: ioErr } : origUnrecvRead(sid, ...rest)
+  )
+  unreceivedHost.rt.queryDeliveryStatus = async (sid, ...rest) => {
+    if (sid === unreceived.writerSid) throw ioErr
+    return origUnrecvQuery(sid, ...rest)
+  }
+  t.after(() => {
+    unreceivedHost.rt.readSessionEvidence = origUnrecvRead
+    unreceivedHost.rt.queryDeliveryStatus = origUnrecvQuery
+  })
+
+  assert.deepEqual(
+    (await unreceivedHost.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !unreceivedHost.rt.roomActive(room.id), 5000, 'EIO on unreceived should defer')
+  assert.equal(
+    unreceivedHost.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === unreceivedSeq),
+    false,
+    'unreceived invite must stay pending while EIO blocks verification',
+  )
+
+  unreceivedHost.rt.readSessionEvidence = origUnrecvRead
+  unreceivedHost.rt.queryDeliveryStatus = origUnrecvQuery
+  assert.deepEqual(
+    (await unreceivedHost.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !unreceivedHost.rt.roomActive(room.id), 5000, 'recovery after EIO clears should run once and settle')
+  const { agent: unrecvTarget } = await unreceivedHost.root.sessionController.resolveAgent(unreceived.writerSid)
+  await unrecvTarget.whenIdle()
+  assert.equal(await unreceivedHost.root.sessions.flush(unrecvTarget.session), true)
+  const unrecvReceipts = receiptsOf(unrecvTarget.session.snapshotEvents())
+  assert.equal(unrecvReceipts.length, 1, 'genuinely unreceived invite must execute strictly once after EIO clears')
+  assert.equal(
+    unreceivedHost.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === unreceivedSeq && rec.botId === writer.id),
+    true,
+    'genuinely unreceived invite must mark dispatched after executing once',
+  )
+
+  // Part C: Defense-in-depth `shouldEnqueue(agent)` boundary — even if pre-checks falsely report `not_found`,
+  //         resolving the live target agent inside `deliver` catches the existing stable key and blocks duplicate enqueue.
+  const defenseHost = await createRealDshWebHost(t, { baseDir: defenseDir })
+  const defenseSeq = defenseHost.rt.ledger.records(book).find(rec => rec.rpcId === rid && rec.event === undefined).seq
+  const origDefenseRead = defenseHost.rt.readSessionEvidence
+  const origDefenseQuery = defenseHost.rt.queryDeliveryStatus
+  defenseHost.rt.readSessionEvidence = async (sid, ...rest) => (
+    sid === consumed.writerSid ? { status: 'not_found', events: [], persisted: true, source: 'persisted' } : origDefenseRead(sid, ...rest)
+  )
+  defenseHost.rt.queryDeliveryStatus = async (sid, ...rest) => (
+    sid === consumed.writerSid ? { status: 'not_found', consumed: false } : origDefenseQuery(sid, ...rest)
+  )
+  t.after(() => {
+    defenseHost.rt.readSessionEvidence = origDefenseRead
+    defenseHost.rt.queryDeliveryStatus = origDefenseQuery
+  })
+
+  assert.deepEqual(
+    (await defenseHost.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !defenseHost.rt.roomActive(room.id), 5000, 'defense-in-depth round should settle without re-executing')
+  const { agent: defenseTarget } = await defenseHost.root.sessionController.resolveAgent(consumed.writerSid)
+  await defenseTarget.whenIdle()
+  assert.equal(await defenseHost.root.sessions.flush(defenseTarget.session), true)
+  assert.equal(
+    receiptsOf(defenseTarget.session.snapshotEvents()).length,
+    1,
+    'shouldEnqueue live-agent boundary must block duplicate enqueue even if cold pre-check missed the receipt',
+  )
+  assert.equal(
+    defenseHost.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === defenseSeq && rec.botId === writer.id),
+    true,
+    'shouldEnqueue live-agent dedup must backfill dispatched on disk',
+  )
+})

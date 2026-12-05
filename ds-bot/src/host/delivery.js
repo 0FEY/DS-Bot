@@ -439,6 +439,7 @@ export function install(rt) {
           await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
             await rt.ensureCapabilities?.(targetSessionId)
             const agent = await resolveAgent(targetSessionId)
+            if (shouldEnqueue?.(agent) === false) return exchangeId
             if (typeof agent.appendNote === 'function') {
               agent.appendNote(message, { idempotencyKey: idemKey })
               enqueued = true
@@ -450,7 +451,7 @@ export function install(rt) {
         await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
           await rt.ensureCapabilities?.(targetSessionId)
           const agent = await resolveAgent(targetSessionId)
-          if (shouldEnqueue?.() === false) return exchangeId
+          if (shouldEnqueue?.(agent) === false) return exchangeId
           if (steer) agent.steer(message, { idempotencyKey: idemKey })
           else agent.followup(message, { idempotencyKey: idemKey })
           enqueued = true

@@ -319,7 +319,9 @@ export function install(rt) {
         }
         throw error
       }
-      const events = page.records.map(record => record.event)
+      const events = Array.isArray(page?.records)
+        ? page.records.map(record => record.event)
+        : (Array.isArray(page?.events) ? page.events : [])
       if (throughSeq === undefined) {
         const pinned = Number.isInteger(page.cursor) ? page.cursor : events.at(-1)?.seq
         if (pinned !== undefined) throughSeq = pinned
