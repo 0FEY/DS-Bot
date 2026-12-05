@@ -1216,7 +1216,6 @@ export function install(rt) {
     if (work.visibility !== 'room' || work.privacyScoped === true) return false
     if (isPrivateBot(rt.botOf(work.botId))) return false
     if (isPrivateBot(rt.botOf(work.meta?.callerBotId))) return false
-    if (rt.privacy?.isPrivacyScopedWork?.(work) === true) return false
     return true
   }
 

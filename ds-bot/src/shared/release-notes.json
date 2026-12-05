@@ -1,5 +1,33 @@
 [
   {
+    "version": "0.4.7",
+    "date": "2026-12-04",
+    "notes": {
+      "zh": {
+        "intro": "更稳更快，新增托盘状态、排版升级与多项体验改进。",
+        "items": [
+          "系统托盘直接显示近期 Bot 状态与快捷操作，不切窗口也能一眼看清",
+          "聊天排版升级，中文粗体更准确，引用和批注更紧凑，右侧支持音视频预览",
+          "设置里可为新建 Bot 指定默认预设，对话内输入 /new-part 可随时开启干净新段",
+          "侧栏显示等待耗时，折叠分组优先露出待处理 Bot，群内密钥请求自动收进私密收件箱",
+          "电脑操控新增「完全权限」选项，支持关闭语音听写，外部 API 支持收发图片与文件",
+          "界面响应更快更省内存，修复恢复对话报错、macOS 弹窗报错与聊天图片无法复制等问题"
+        ]
+      },
+      "en": {
+        "intro": "Faster and steadier, with tray Bot status, richer Markdown, and cleaner controls.",
+        "items": [
+          "System tray now shows recent Bot status and quick actions at a glance",
+          "Richer Markdown typography, compact quote chips, and right-panel video and audio preview",
+          "Set a default agent preset for new Bots in Settings, or type /new-part for a fresh part",
+          "Sidebar shows wait times, collapsed groups surface alerts first, and group secrets go to the private Inbox",
+          "Added Full access to Computer use permissions, a dictation toggle, and API image and file attachments",
+          "Faster UI and lower memory use, plus fixes for chat resume failures, macOS error popups, and copying chat images"
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.6",
     "date": "2026-12-03",
     "notes": {

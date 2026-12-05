@@ -1,0 +1,871 @@
+name: Alpha Release
+
+# Twice-daily semantic Alpha pre-release built from dev at 02:00 UTC (10:00 CST) and
+# 10:30 UTC (18:30 CST). Replaces the unversioned rolling nightly tag so desktop, mobile,
+# and plugin users on the Alpha channel get real in-app automatic updates without touching
+# stable users (`Latest` and `main` are never modified here).
+#
+# Exits early with zero wasted runner minutes when dev has no new commits since the last
+# Alpha release (or since main when no Alpha has been cut yet). Versions are stamped onto
+# an isolated detached commit parented on dev so `dev` history stays clean and conflict-free.
+#
+# npm Trusted Publishing: `publish-npm` publishes `ds-bot@X.Y.Z-alpha.N` under the npm `alpha`
+# dist-tag using GitHub OIDC (`id-token: write`). Register `alpha-release.yml` alongside
+# `release.yml` on npmjs.com: package ds-bot → Settings → Trusted Publisher → GitHub Actions.
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+    - cron: '30 10 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build an Alpha pre-release even when dev has no new commits
+        type: boolean
+        default: false
+      build_android:
+        description: Force rebuilding the Android APK even if mobile files did not change
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpha-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan Alpha release from dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      dev_sha: ${{ steps.plan.outputs.dev_sha }}
+      short_sha: ${{ steps.plan.outputs.short_sha }}
+      build_android: ${{ steps.plan.outputs.build_android }}
+      android_fallback_version: ${{ steps.plan.outputs.android_fallback_version }}
+      android_fallback_size: ${{ steps.plan.outputs.android_fallback_size }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Compute next semantic Alpha version and change scope
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+          FORCE_ANDROID: ${{ inputs.build_android }}
+        run: |
+          set -euo pipefail
+          git fetch origin main dev --tags --force
+
+          dev_sha="$(git rev-parse origin/dev)"
+          short_sha="$(git rev-parse --short=8 "$dev_sha")"
+          main_tag="$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' origin/main)"
+
+          git tag --list 'v*' > "$RUNNER_TEMP/tags.txt"
+          plan_json="$(node scripts/alpha-version.mjs next --main-tag "$main_tag" --tags-file "$RUNNER_TEMP/tags.txt")"
+          version="$(node -p "JSON.parse(process.argv[1]).version" "$plan_json")"
+          tag="$(node -p "JSON.parse(process.argv[1]).tag" "$plan_json")"
+          prev_alpha_tag="$(node -p "JSON.parse(process.argv[1]).latestAlphaTag || ''" "$plan_json")"
+
+          # Resolve the clean dev commit represented by the previous Alpha tag (its parent when stamped
+          # on a detached bump commit, or the commit itself if tagged directly on dev).
+          prev_alpha_source=""
+          if [ -n "$prev_alpha_tag" ] && git rev-parse --verify "refs/tags/${prev_alpha_tag}^{commit}" >/dev/null 2>&1; then
+            tagged_sha="$(git rev-parse "refs/tags/${prev_alpha_tag}^{commit}")"
+            if git merge-base --is-ancestor "$tagged_sha" "$dev_sha"; then
+              prev_alpha_source="$tagged_sha"
+            elif git rev-parse --verify "${tagged_sha}^" >/dev/null 2>&1 && git merge-base --is-ancestor "${tagged_sha}^" "$dev_sha"; then
+              prev_alpha_source="$(git rev-parse "${tagged_sha}^")"
+            fi
+          fi
+
+          # Also check main head so we skip when dev has no commits ahead of main either.
+          commits_ahead_main="$(git rev-list --count origin/main.."$dev_sha")"
+          should_run=true
+          if [ "$FORCE" != "true" ]; then
+            if [ "$commits_ahead_main" -eq 0 ]; then
+              should_run=false
+              echo "origin/dev ($short_sha) has 0 commits ahead of origin/main; skipping Alpha release." | tee -a "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$prev_alpha_source" ] && [ "$prev_alpha_source" = "$dev_sha" ]; then
+              if gh release view "$prev_alpha_tag" >/dev/null 2>&1; then
+                should_run=false
+                echo "origin/dev ($short_sha) has no new commits since $prev_alpha_tag; skipping Alpha release." | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                # Previous run pushed the tag but failed before publishing the GitHub Release;
+                # reuse the exact tag so the retry/next run heals cleanly instead of wedging.
+                tag="$prev_alpha_tag"
+                version="${prev_alpha_tag#v}"
+                echo "Orphaned tag $prev_alpha_tag for $short_sha has no GitHub Release; resuming publish for $tag." | tee -a "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
+          fi
+
+          build_android=false
+          android_fallback_version=""
+          android_fallback_size=""
+          if [ "$should_run" = "true" ]; then
+            build_android=true
+            if [ "$FORCE_ANDROID" != "true" ]; then
+              if candidates="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '[.[] | {tag_name, draft, prerelease, assets: [.assets[]? | {name, size}]}]' \
+                | node -e '
+                  const fs = require("node:fs");
+                  const releases = JSON.parse(fs.readFileSync(0, "utf8") || "[]");
+                  for (const rel of releases) {
+                    if (!rel || rel.draft || !rel.prerelease) continue;
+                    const t = String(rel.tag_name || "");
+                    if (!/^v\d+\.\d+\.\d+-alpha\.\d+$/u.test(t)) continue;
+                    const ver = t.slice(1);
+                    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+                    const apk = assets.find(a => a?.name === `DS-Bot-${ver}-android.apk` && Number(a.size) > 0);
+                    const sums = assets.find(a => a?.name === "SHA256SUMS.txt");
+                    if (apk && sums) console.log(`${t}\t${ver}\t${apk.size}`);
+                  }
+                ')"; then
+                while IFS=$'\t' read -r apk_tag apk_ver apk_size; do
+                  [ -z "$apk_tag" ] && continue
+                  if ! git rev-parse --verify "refs/tags/${apk_tag}^{commit}" >/dev/null 2>&1; then
+                    continue
+                  fi
+                  apk_base="$(git rev-parse "refs/tags/${apk_tag}^{commit}")"
+                  if ! git merge-base --is-ancestor "$apk_base" "$dev_sha" 2>/dev/null; then
+                    if git rev-parse --verify "${apk_base}^" >/dev/null 2>&1 && git merge-base --is-ancestor "${apk_base}^" "$dev_sha" 2>/dev/null; then
+                      apk_base="$(git rev-parse "${apk_base}^")"
+                    else
+                      continue
+                    fi
+                  fi
+                  changed="$(git -c core.quotepath=false diff --name-only "${apk_base}..${dev_sha}" | grep -Ev '^ds-bot/src/shared/release-notes(-generated\.js|\.json)$' || true)"
+                  if ! grep -qE '^(mobile/|link/|\.github/gradle/|ds-bot/src/shared/|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)' <<< "$changed"; then
+                    build_android=false
+                    android_fallback_version="$apk_ver"
+                    android_fallback_size="$apk_size"
+                    echo "No mobile changes since $apk_tag (signed APK present); reusing Android APK from $apk_tag."
+                  fi
+                  break
+                done <<< "$candidates"
+              fi
+            fi
+
+            mkdir -p "$RUNNER_TEMP/notes"
+            DEV_SHA="$dev_sha" SHORT_SHA="$short_sha" ALPHA_VERSION="$version" ALPHA_TAG="$tag" \
+            MAIN_TAG="$main_tag" PREV_ALPHA_TAG="$prev_alpha_tag" PREV_ALPHA_SOURCE="$prev_alpha_source" \
+            BUILD_ANDROID="$build_android" \
+            node --input-type=module -e '
+              import { execFileSync } from "node:child_process";
+              import { writeFileSync } from "node:fs";
+              import { formatAlphaSourceMarker } from "./scripts/alpha-version.mjs";
+
+              const devSha = process.env.DEV_SHA;
+              const shortSha = process.env.SHORT_SHA;
+              const version = process.env.ALPHA_VERSION;
+              const mainTag = process.env.MAIN_TAG;
+              const prevAlphaTag = process.env.PREV_ALPHA_TAG || "";
+              const prevAlphaSource = process.env.PREV_ALPHA_SOURCE || "";
+              const buildAndroid = process.env.BUILD_ANDROID === "true";
+
+              const logRange = prevAlphaSource ? `${prevAlphaSource}..${devSha}` : `${mainTag}..${devSha}`;
+              let recentCommits = [];
+              try {
+                const raw = execFileSync("git", ["log", "--no-merges", "--max-count=40", "--pretty=format:- `%h` %s", logRange], { encoding: "utf8" }).trim();
+                if (raw) recentCommits = raw.split(/\r?\n/u);
+              } catch {}
+
+              const lines = [
+                formatAlphaSourceMarker(devSha),
+                "",
+                `> **Alpha pre-release** built from \`dev\` @ \`${shortSha}\`. Enable **Alpha** in Settings → About → Update channel to receive automatic Alpha updates; stable users are unaffected.`,
+                "",
+                `- **Version**: \`v${version}\``,
+                `- **Source commit**: \`${devSha}\``,
+                `- **Base stable**: \`${mainTag}\`${prevAlphaTag ? ` · **Previous Alpha**: \`${prevAlphaTag}\`` : ""}`,
+                `- **Android APK**: ${buildAndroid ? "Rebuilt for this Alpha" : "Unchanged (reusing previous signed APK)"}`,
+                "",
+                `### Changes since ${prevAlphaTag || mainTag}`,
+                ...(recentCommits.length > 0 ? recentCommits : ["- Forced rebuild with no new commits."]),
+              ];
+              writeFileSync(`${process.env.RUNNER_TEMP}/notes/alpha-notes.md`, `${lines.join("\n")}\n`);
+            '
+          fi
+
+          {
+            echo "should_run=$should_run"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "dev_sha=$dev_sha"
+            echo "short_sha=$short_sha"
+            echo "build_android=$build_android"
+            echo "android_fallback_version=$android_fallback_version"
+            echo "android_fallback_size=$android_fallback_size"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Upload Alpha release notes draft
+        if: steps.plan.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-notes
+          path: ${{ runner.temp }}/notes/alpha-notes.md
+          retention-days: 3
+          if-no-files-found: error
+
+  pack-plugin:
+    name: Check & pack ds-bot plugin (Alpha)
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: ds-bot
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            ds-bot/package-lock.json
+            link/package-lock.json
+      - name: Stamp Alpha version
+        env:
+          ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+        run: node ../scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+      - name: Install the phone link's packages
+        run: npm ci --no-fund --no-audit --prefix ../link
+      - run: npm ci --no-fund --no-audit
+      - name: Restore DSH test harness
+        id: harness-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ds-bot/dev/harness/node_modules
+          key: dsh-harness-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('ds-bot/dev/harness/package.json', 'ds-bot/dev/harness/package-lock.json') }}
+      - name: Install DSH test harness
+        if: steps.harness-cache.outputs.cache-hit != 'true'
+        run: npm run harness
+      - run: npm test
+      - run: npm run lint
+      - name: Pack plugin tarball
+        run: npm pack
+      - name: Upload plugin tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-plugin
+          path: ds-bot/ds-bot-*.tgz
+          retention-days: 3
+          if-no-files-found: error
+
+  app-windows:
+    name: Desktop app installer (Windows · Alpha)
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Stamp Alpha version
+        env:
+          ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+        run: node ../scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+      - name: Name the download cache
+        id: downloads-key
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          BUILDER_HASH: ${{ hashFiles('app/electron-builder.yml') }}
+        run: |
+          prefix="electron-downloads-${RUNNER_OS}-${RUNNER_ARCH}-$(node -p "const d = require('./package.json').devDependencies; 'electron-' + d.electron + '-builder-' + d['electron-builder']")-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${BUILDER_HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore Electron and the build tools
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: ${{ steps.downloads-key.outputs.key }}
+          restore-keys: ${{ steps.downloads-key.outputs.prefix }}
+      - run: npm ci --no-fund --no-audit
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - run: node scripts/seed-electron-checksums.mjs
+      - name: Restore the locked runtime archives
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/build/runtime-cache
+          key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
+      - run: npm run dist
+      - name: Check the packaged app
+        run: node scripts/check-packed.mjs
+      - name: Verify Alpha update metadata
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          ls -l "dist-pack/DS-Bot-$version-win-x64.exe" "dist-pack/DS-Bot-$version-win-x64.exe.blockmap" dist-pack/alpha.yml
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-win-x64
+          path: |
+            app/dist-pack/DS-Bot-*-win-x64.exe
+            app/dist-pack/DS-Bot-*-win-x64.exe.blockmap
+            app/dist-pack/alpha.yml
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0
+
+  app-macos-arm64:
+    name: Desktop app zip (macOS arm64 · Alpha)
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Stamp Alpha version
+        env:
+          ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+        run: node ../scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+      - name: Name the download cache
+        id: downloads-key
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          BUILDER_HASH: ${{ hashFiles('app/electron-builder.yml') }}
+        run: |
+          prefix="electron-downloads-${RUNNER_OS}-${RUNNER_ARCH}-$(node -p "const d = require('./package.json').devDependencies; 'electron-' + d.electron + '-builder-' + d['electron-builder']")-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${BUILDER_HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore Electron and the build tools
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: ${{ steps.downloads-key.outputs.key }}
+          restore-keys: ${{ steps.downloads-key.outputs.prefix }}
+      - run: npm ci --no-fund --no-audit
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - run: node scripts/seed-electron-checksums.mjs
+      - name: Restore the locked runtime archives
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/build/runtime-cache
+          key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
+      - run: npm run dist
+        env:
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: '5'
+      - name: Check packaged binary architecture
+        run: |
+          exe="dist-pack/mac-arm64/DS Bot.app/Contents/MacOS/DS Bot"
+          file -b "$exe" | grep -F "arm64"
+      - name: Check the packaged app
+        run: node scripts/check-packed.mjs
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-mac-arm64
+          path: app/dist-pack/DS-Bot-*-mac-arm64.zip
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0
+
+  app-macos-x64:
+    name: Desktop app zip (macOS x64 · Alpha)
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true'
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Stamp Alpha version
+        env:
+          ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+        run: node ../scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+      - name: Name the download cache
+        id: downloads-key
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          BUILDER_HASH: ${{ hashFiles('app/electron-builder.yml') }}
+        run: |
+          prefix="electron-downloads-${RUNNER_OS}-${RUNNER_ARCH}-$(node -p "const d = require('./package.json').devDependencies; 'electron-' + d.electron + '-builder-' + d['electron-builder']")-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${BUILDER_HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore Electron and the build tools
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: ${{ steps.downloads-key.outputs.key }}
+          restore-keys: ${{ steps.downloads-key.outputs.prefix }}
+      - run: npm ci --no-fund --no-audit
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - run: node scripts/seed-electron-checksums.mjs
+      - name: Restore the locked runtime archives
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/build/runtime-cache
+          key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
+      - run: npm run dist
+        env:
+          ELECTRON_BUILDER_COMPRESSION_LEVEL: '5'
+      - name: Check packaged binary architecture
+        run: |
+          exe="dist-pack/mac/DS Bot.app/Contents/MacOS/DS Bot"
+          file -b "$exe" | grep -F "x86_64"
+      - name: Check the packaged app
+        run: node scripts/check-packed.mjs
+      - name: Upload zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-mac-x64
+          path: app/dist-pack/DS-Bot-*-mac-x64.zip
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0
+
+  app-linux:
+    name: Desktop app packages (Linux x64 · Alpha)
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Stamp Alpha version
+        env:
+          ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+        run: node ../scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+      - name: Name the download cache
+        id: downloads-key
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          BUILDER_HASH: ${{ hashFiles('app/electron-builder.yml') }}
+        run: |
+          prefix="electron-downloads-${RUNNER_OS}-${RUNNER_ARCH}-$(node -p "const d = require('./package.json').devDependencies; 'electron-' + d.electron + '-builder-' + d['electron-builder']")-"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=${prefix}${BUILDER_HASH}" >> "$GITHUB_OUTPUT"
+      - name: Restore Electron and the build tools
+        id: downloads
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: ${{ steps.downloads-key.outputs.key }}
+          restore-keys: ${{ steps.downloads-key.outputs.prefix }}
+      - run: npm ci --no-fund --no-audit
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - run: node scripts/seed-electron-checksums.mjs
+      - name: Restore the locked runtime archives
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: app/build/runtime-cache
+          key: runtime-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/scripts/primary-runtime.lock.json') }}
+      - run: npm run dist
+      - name: Check the packaged app
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          xvfb-run -a node scripts/check-packed.mjs
+      - name: Verify Alpha Linux assets
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          ls -l "dist-pack/DS-Bot-$version-linux-x86_64.AppImage" "dist-pack/DS-Bot-$version-linux-amd64.deb" dist-pack/alpha-linux.yml
+      - name: Upload Linux packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-linux-x64
+          path: |
+            app/dist-pack/DS-Bot-*-linux-x86_64.AppImage
+            app/dist-pack/DS-Bot-*-linux-amd64.deb
+            app/dist-pack/alpha-linux.yml
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0
+
+  app-android:
+    name: Phone app (Android · Alpha)
+    needs: plan
+    if: needs.plan.outputs.should_run == 'true' && needs.plan.outputs.build_android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            mobile/package-lock.json
+            link/package-lock.json
+      - name: Stamp Alpha version
+        env:
+          ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+        run: node ../scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci --no-fund --no-audit --prefix ../link
+      - run: npm ci --no-fund --no-audit
+      - run: npm run typecheck
+      - run: npm test
+      - run: npx expo prebuild --platform android --no-install
+      - name: Install ccache
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ccache
+          fi
+          echo "CCACHE_BIN=$(command -v ccache)" >> "$GITHUB_ENV"
+      - name: Restore Android C++ ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: android-ccache-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/package-lock.json', 'mobile/app.json', 'mobile/plugins/**', '.github/gradle/ccache.init.gradle') }}
+          restore-keys: android-ccache-v2-${{ runner.os }}-${{ runner.arch }}-
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+      - name: Build the signed Alpha APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: 'true'
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: include_file_mtime,include_file_ctime,time_macros
+          CCACHE_MAXSIZE: 600M
+        run: |
+          export CCACHE_DIR="$HOME/.ccache"
+          mkdir -p "$CCACHE_DIR"
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::The ANDROID_KEYSTORE_BASE64 secret is missing, so the Alpha APK cannot be signed for in-place updates."
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+          export DSBOT_ANDROID_KEYSTORE="$RUNNER_TEMP/upload.jks" DSBOT_ANDROID_KEYSTORE_PASSWORD="$KEYSTORE_PASSWORD" DSBOT_ANDROID_KEY_ALIAS="$KEY_ALIAS"
+          (cd android && ./gradlew assembleRelease --no-daemon --build-cache --console=plain -PreactNativeArchitectures=arm64-v8a,armeabi-v7a --init-script "$GITHUB_WORKSPACE/.github/gradle/ccache.init.gradle")
+          ccache -s || true
+          rm -f "$RUNNER_TEMP/upload.jks"
+          version="$(node -p "require('../ds-bot/package.json').version")"
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/DS-Bot-$version-android.apk"
+      - name: Check the signature
+        run: |
+          if unzip -l dist/DS-Bot-*-android.apk | grep -Eq 'lib/(x86|x86_64)/'; then
+            echo "::error::Alpha APK contains x86 simulator binaries."
+            exit 1
+          fi
+          apksigner="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner"
+          zipalign="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/zipalign"
+          "$zipalign" -c -P 16 4 dist/DS-Bot-*-android.apk
+          certs="$("$apksigner" verify --min-sdk-version 21 --verbose --print-certs dist/DS-Bot-*-android.apk)"
+          for scheme in 'v1 scheme (JAR signing): true' 'v2 scheme (APK Signature Scheme v2): true' 'v3 scheme (APK Signature Scheme v3): true'; do
+            if ! echo "$certs" | grep -Fq "Verified using $scheme"; then
+              echo "::error::The APK is missing signature $scheme."
+              exit 1
+            fi
+          done
+          if echo "$certs" | grep -q 'CN=Android Debug'; then
+            echo "::error::The Alpha APK is signed with the debug key."
+            exit 1
+          fi
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-android
+          path: mobile/dist/DS-Bot-*-android.apk
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Tag & publish Alpha pre-release
+    needs: [plan, pack-plugin, app-windows, app-macos-arm64, app-linux, app-android]
+    if: >-
+      ${{ !cancelled() &&
+          needs.plan.outputs.should_run == 'true' &&
+          needs.pack-plugin.result == 'success' &&
+          needs.app-windows.result == 'success' &&
+          needs.app-macos-arm64.result == 'success' &&
+          needs.app-linux.result == 'success' &&
+          (needs.app-android.result == 'success' || (needs.plan.outputs.build_android == 'false' && needs.app-android.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+      ALPHA_TAG: ${{ needs.plan.outputs.tag }}
+      DEV_SHA: ${{ needs.plan.outputs.dev_sha }}
+      BUILD_ANDROID: ${{ needs.plan.outputs.build_android }}
+      ANDROID_FALLBACK_VERSION: ${{ needs.plan.outputs.android_fallback_version }}
+      ANDROID_FALLBACK_SIZE: ${{ needs.plan.outputs.android_fallback_size }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Download primary Alpha artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: alpha-notes
+          path: ${{ runner.temp }}/notes
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-plugin
+          path: ${{ runner.temp }}/packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-win-x64
+          path: ${{ runner.temp }}/packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-mac-arm64
+          path: ${{ runner.temp }}/packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-linux-x64
+          path: ${{ runner.temp }}/packages
+      - name: Download Android Alpha artifact
+        if: needs.plan.outputs.build_android == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: alpha-android
+          path: ${{ runner.temp }}/packages
+      - name: Stamp detached commit and push Alpha tag
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/$ALPHA_TAG" >/dev/null 2>&1; then
+            git fetch origin "refs/tags/$ALPHA_TAG:refs/tags/$ALPHA_TAG" --force
+            existing_sha="$(git rev-parse "refs/tags/$ALPHA_TAG^{commit}")"
+            existing_parent="$(git rev-parse "${existing_sha}^" 2>/dev/null || true)"
+            if [ "$existing_sha" != "$DEV_SHA" ] && [ "$existing_parent" != "$DEV_SHA" ]; then
+              echo "::error::Tag $ALPHA_TAG already exists on remote pointing to $existing_sha (parent ${existing_parent:-none}), not $DEV_SHA."
+              exit 1
+            fi
+            echo "Tag $ALPHA_TAG already exists on remote for $DEV_SHA; reusing idempotently."
+          else
+            node scripts/alpha-version.mjs stamp "$ALPHA_VERSION"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add ds-bot/package.json ds-bot/package-lock.json app/package.json app/package-lock.json
+            git commit -m "release: $ALPHA_TAG" -m "Alpha-Source-Sha: $DEV_SHA"
+            git tag "$ALPHA_TAG" HEAD
+            git push origin "refs/tags/$ALPHA_TAG"
+          fi
+      - name: Build download table and SHA256SUMS.txt
+        working-directory: app
+        run: |
+          set -euo pipefail
+          args=("$ALPHA_VERSION" "$RUNNER_TEMP/packages" "$RUNNER_TEMP/attach" "$RUNNER_TEMP/notes/alpha-notes.md")
+          args+=(--pending mac-x64.zip --write-manifest "$RUNNER_TEMP/manifest/alpha-manifest.json")
+          if [ "$BUILD_ANDROID" = "false" ] && [ -n "$ANDROID_FALLBACK_VERSION" ]; then
+            ext="android.apk=$ANDROID_FALLBACK_VERSION"
+            if [ -n "$ANDROID_FALLBACK_SIZE" ]; then ext="${ext}:${ANDROID_FALLBACK_SIZE}"; fi
+            args+=(--external-package "$ext")
+          fi
+          node scripts/release-notes.mjs "${args[@]}" > "$RUNNER_TEMP/body.md"
+          ls -lh "$RUNNER_TEMP/packages" "$RUNNER_TEMP/attach"
+          cat "$RUNNER_TEMP/body.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Alpha manifest for async macOS x64 attachment
+        uses: actions/upload-artifact@v4
+        with:
+          name: alpha-manifest
+          path: ${{ runner.temp }}/manifest/alpha-manifest.json
+          retention-days: 3
+          if-no-files-found: error
+      - name: Create GitHub Pre-release and upload assets
+        working-directory: app
+        run: |
+          set -euo pipefail
+          if gh release view "$ALPHA_TAG" >/dev/null 2>&1; then
+            echo "Release $ALPHA_TAG already exists; updating notes and re-uploading assets idempotently."
+            gh release edit "$ALPHA_TAG" \
+              --prerelease \
+              --latest=false \
+              --title "$ALPHA_TAG (Alpha)" \
+              --notes-file "$RUNNER_TEMP/body.md"
+          else
+            gh release create "$ALPHA_TAG" \
+              --prerelease \
+              --latest=false \
+              --title "$ALPHA_TAG (Alpha)" \
+              --notes-file "$RUNNER_TEMP/body.md"
+          fi
+          node scripts/release-upload.mjs "$ALPHA_TAG" "$RUNNER_TEMP"/packages/* "$RUNNER_TEMP"/attach/*
+
+  publish-npm:
+    name: Publish ds-bot@alpha to npm
+    needs: [plan, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted Publishing needs npm 11.5.1 or later.
+      - run: npm install -g npm@11.6.2 --no-fund --no-audit
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-plugin
+          path: ${{ runner.temp }}/packages
+      - name: Publish Alpha tarball to npm (@alpha)
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/packages/ds-bot-${ALPHA_VERSION}.tgz"
+          if [ ! -f "$tgz" ]; then
+            echo "::error::Expected Alpha tarball $tgz not found."
+            exit 1
+          fi
+          if npm view "ds-bot@${ALPHA_VERSION}" version >/dev/null 2>&1; then
+            echo "ds-bot@${ALPHA_VERSION} is already published on npm; skipping duplicate publish."
+          else
+            echo "Publishing ds-bot@${ALPHA_VERSION} under npm dist-tag alpha"
+            npm publish "$tgz" --provenance --access public --tag alpha
+          fi
+
+  publish-macos-x64:
+    name: Attach macOS x64 zip to Alpha pre-release
+    needs: [plan, publish, app-macos-x64]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.app-macos-x64.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ALPHA_VERSION: ${{ needs.plan.outputs.version }}
+      ALPHA_TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.dev_sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-manifest
+          path: ${{ runner.temp }}/manifest
+      - uses: actions/download-artifact@v4
+        with:
+          name: alpha-mac-x64
+          path: ${{ runner.temp }}/packages
+      - name: Read current Alpha release notes
+        run: gh release view "$ALPHA_TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+      - name: Refresh download table and SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          node scripts/release-notes.mjs \
+            "$ALPHA_VERSION" \
+            "$RUNNER_TEMP/packages" \
+            "$RUNNER_TEMP/attach" \
+            "$RUNNER_TEMP/notes.md" \
+            --merge-manifest "$RUNNER_TEMP/manifest/alpha-manifest.json" > "$RUNNER_TEMP/body.md"
+          cat "$RUNNER_TEMP/body.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload macOS x64 zip and updated SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          node scripts/release-upload.mjs "$ALPHA_TAG" "$RUNNER_TEMP"/attach/*
+          node scripts/release-upload.mjs "$ALPHA_TAG" "$RUNNER_TEMP"/packages/*
+          gh release edit "$ALPHA_TAG" --notes-file "$RUNNER_TEMP/body.md"

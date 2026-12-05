@@ -554,16 +554,42 @@ test('IM runtime forwards captionless video and notifies Bot when >20MB Telegram
       },
     },
   })
+  const agents = new Map()
+  const agentOf = (id) => {
+    if (!agents.has(id)) {
+      const promptEvents = []
+      agents.set(id, {
+        id,
+        session: { id, requestHeader: () => undefined, promptEvents, snapshotEvents() { return [...this.promptEvents] } },
+        followup() {},
+        cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      })
+    }
+    return agents.get(id)
+  }
   Object.assign(ctx, {
     llm: { listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
-      prompt: async (request) => { prompts.push(request); return { ok: true } },
-      resolveAgent: async sessionId => ({ agent: { id: sessionId, session: { id: sessionId, requestHeader: () => undefined }, followup() {}, cancel() {}, inbox: { nextStep: [], nextTurn: [], remove: () => false }, async whenIdle() {} } }),
+      prompt: async (request) => {
+        prompts.push(request)
+        // Record the admission on the receiving session the way a live DSH
+        // Session exposes it, so confirmSessionFlushed verifies durability.
+        agentOf(request.sessionId).session.promptEvents.push({
+          type: 'user/message',
+          data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } },
+        })
+        return { ok: true }
+      },
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
     },
-    sessions: { flush: async () => {} },
+    sessions: { flush: async () => true },
   })
+  const ctxGet = ctx.get
+  ctx.get = name => (name === 'agents' ? agents : ctxGet(name))
   const rt = createRuntime(ctx, { home })
   rt.config.im = { telegram: { api: api.api } }
   t.after(async () => {

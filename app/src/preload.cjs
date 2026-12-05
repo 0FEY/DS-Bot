@@ -838,6 +838,7 @@ function updatesBridge() {
     open: () => ipcRenderer.invoke('ds-bot:app-update-open'),
     download: () => ipcRenderer.invoke('ds-bot:app-update-download'),
     setAutoUpdate: enabled => ipcRenderer.invoke('ds-bot:app-update-auto', enabled === true),
+    setChannel: channel => ipcRenderer.invoke('ds-bot:app-update-channel', channel),
     subscribe(listener) {
       listeners.add(listener)
       return () => { listeners.delete(listener) }

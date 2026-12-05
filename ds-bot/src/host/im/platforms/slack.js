@@ -35,6 +35,7 @@ const teardown = (socket, code, reason) => {
 
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
+const CHANNEL_TITLES_MAX = 500
 // How long a fresh socket gets to deliver the Socket Mode `hello` envelope.
 // Without this deadline a server that accepts the connection but never speaks
 // held the adapter open forever: no close event, no reconnect, no status.
@@ -134,6 +135,41 @@ export default {
     let reconnectAttempt = 0
     let selfId = ''
 
+    // Slack's events carry the channel id, never the channel's name. It is
+    // read once per channel through conversations.info and kept for the life
+    // of the connection: with an empty title the settings page fell back to
+    // "Direct message" for every channel the bot was bound in (#3182). The
+    // cache holds the pending read too, so two mentions of the same channel
+    // arriving back to back share one lookup. A lookup that fails — missing
+    // channels:read scope, a 5xx, a timeout — or comes back without a name is
+    // forgotten rather than cached, so the next message retries and the real
+    // name replaces the fallback once scope or network recovers; the caller
+    // falls back to the channel id for that one message, which never renders
+    // as "Direct message".
+    const channelTitles = new Map()
+    const channelTitle = async (id) => {
+      if (!id) return ''
+      const known = channelTitles.get(id)
+      if (known) {
+        channelTitles.delete(id)
+        channelTitles.set(id, known)
+        return known
+      }
+      const pending = api('conversations.info', { channel: id }, 'get').then((info) => {
+        const name = typeof info?.channel?.name === 'string' ? info.channel.name : ''
+        if (!name && channelTitles.get(id) === pending) channelTitles.delete(id)
+        return name
+      }, () => {
+        if (channelTitles.get(id) === pending) channelTitles.delete(id)
+        return ''
+      })
+      channelTitles.set(id, pending)
+      if (channelTitles.size > CHANNEL_TITLES_MAX) {
+        channelTitles.delete(channelTitles.keys().next().value)
+      }
+      return pending
+    }
+
     // A send invoked after stop() must not touch the wire and carries `stopped`
     // so the core drops it. An in-flight send interrupted by stop() (e.g. while
     // saving settings or reading a stalled 503 body) rejects retryably WITHOUT
@@ -141,7 +177,7 @@ export default {
     // restarted connection instead of dropping the reply.
     const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
     const interruptedByStopError = () => new Error('Slack connection stopped before delivery')
-    const api = (method, params) => call(env, { botToken }, method, params, stopping.signal)
+    const api = (method, params, encoding) => call(env, { botToken }, method, params, stopping.signal, encoding)
     const openUrl = async () => fetchWithDeadline(env.fetch, `${apiBase(env)}apps.connections.open`, {
       method: 'POST',
       headers: { authorization: `Bearer ${appToken}` },
@@ -152,6 +188,17 @@ export default {
       if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
       return body.url
     }, fetchTimeoutOf(env))
+
+    // Inbound envelopes are processed one at a time in socket order. A group
+    // mention now awaits its channel's name and downloads await their files,
+    // and without the queue a plain direct message that arrived after them
+    // would reach the core first, scrambling the order Slack delivered.
+    let inbound = Promise.resolve()
+    const enqueueInbound = (work) => {
+      const run = inbound.then(work)
+      inbound = run.catch(() => {})
+      return run
+    }
 
     const onEvent = async (event) => {
       // Bots and message subtypes (joins, edits) are not user messages.
@@ -171,9 +218,18 @@ export default {
         else files.push({ name: String(file.name ?? 'file'), data: bytes })
       }
       if (stopped) return
+      // DM channels (`D…`) have no name worth one API call — conversations.info
+      // answers them without one — so a direct chat keeps the empty title the
+      // settings page reads as a direct message. A group channel is titled by
+      // its real name, or by its id when the name cannot be read.
+      const key = String(event.channel ?? '')
+      const title = direct || key.startsWith('D')
+        ? ''
+        : (await channelTitle(key)) || key
+      if (stopped) return
       const text = String(event.text ?? '').replaceAll(`<@${selfId}>`, '').trim()
       await handlers.onMessage({
-        chat: { key: String(event.channel ?? ''), kind: direct ? 'direct' : 'group', title: '' },
+        chat: { key, kind: direct ? 'direct' : 'group', title },
         sender: { id: String(event.user ?? ''), name: String(event.user ?? '') },
         text, images, files, mentioned,
         messageId: String(event.ts ?? ''),
@@ -184,8 +240,19 @@ export default {
       if (payload.type !== 'block_actions') return
       const action = payload.actions?.[0]
       if (action === undefined) return
+      // A button pressed in a channel carries its id (and usually its name),
+      // one pressed in a modal only the container's channel_id. The id prefix
+      // is the reliable kind: D opens a direct message, C/G a channel —
+      // hardcoding `direct` routed answers to a group press as if it were a DM.
+      const key = String(payload.channel?.id ?? payload.container?.channel_id ?? '')
+      const group = /^[CG]/.test(key)
+      const named = typeof payload.channel?.name === 'string' ? payload.channel.name : ''
+      const title = group
+        ? (named !== '' ? named : (await channelTitle(key)) || key)
+        : ''
+      if (stopped) return
       await handlers.onAction({
-        chat: { key: String(payload.channel?.id ?? ''), kind: 'direct', title: '' },
+        chat: { key, kind: group ? 'group' : 'direct', title },
         sender: { id: String(payload.user?.id ?? ''), name: String(payload.user?.name ?? payload.user?.id ?? '') },
         data: String(action.value ?? action.action_id ?? ''),
         messageId: String(payload.message?.ts ?? ''),
@@ -280,9 +347,9 @@ export default {
         }
         if (packet.type === 'disconnect') { next.close(4000); return }
         if (packet.type === 'events_api' && packet.payload?.type === 'event_callback') {
-          void onEvent(packet.payload.event ?? {}).catch(error => env.log?.warn?.('ds-bot im: slack event failed: %s', error?.message ?? error))
+          void enqueueInbound(() => onEvent(packet.payload.event ?? {})).catch(error => env.log?.warn?.('ds-bot im: slack event failed: %s', error?.message ?? error))
         } else if (packet.type === 'interactive') {
-          void onInteractive(packet.payload ?? {}).catch(error => env.log?.warn?.('ds-bot im: slack action failed: %s', error?.message ?? error))
+          void enqueueInbound(() => onInteractive(packet.payload ?? {})).catch(error => env.log?.warn?.('ds-bot im: slack action failed: %s', error?.message ?? error))
         }
       })
       next.addEventListener('close', () => {
@@ -469,6 +536,7 @@ export default {
         stopped = true
         stopping.abort()
         generation += 1
+        channelTitles.clear()
         clearTimeout(reconnectTimer)
         clearTimeout(helloTimer)
         helloTimer = undefined
@@ -480,14 +548,20 @@ export default {
   },
 }
 
-async function call(env, fields, method, params, signal) {
-  return await fetchWithDeadline(env.fetch, `${apiBase(env)}${method}`, {
-    method: 'POST',
+// Slack speaks JSON on the POST methods that write (chat.postMessage and its
+// kin), but conversations.info — like the other read-only GET-style methods —
+// accepts only query parameters or an application/x-www-form-urlencoded POST
+// body and answers a JSON body with invalid_content_type or missing arguments.
+async function call(env, fields, method, params, signal, encoding) {
+  const get = encoding === 'get'
+  const url = `${apiBase(env)}${method}${get ? `?${new URLSearchParams(params)}` : ''}`
+  return await fetchWithDeadline(env.fetch, url, {
+    method: get ? 'GET' : 'POST',
     headers: {
       authorization: `Bearer ${String(fields.botToken ?? fields.appToken ?? '').trim()}`,
-      'content-type': 'application/json; charset=utf-8',
+      ...(get ? {} : { 'content-type': 'application/json; charset=utf-8' }),
     },
-    body: JSON.stringify(params),
+    ...(get ? {} : { body: JSON.stringify(params) }),
     ...(signal !== undefined ? { signal } : {}),
   }, async (response, deadlineSignal) => {
     let value

@@ -14,7 +14,7 @@
 //   POST api/bot `session-page` { sessionId, parent?, mode?, beforeSeq?, throughSeq?, maxMessages? }
 // Reading never wakes a Session: the follow is passive.
 import { REMOTE_CORRUPT_SESSION_MESSAGE } from '../shared/session-corruption.js'
-import { errorCode } from './channel.js'
+import { errorCode } from './errors.js'
 import { redactDeep, streamVaultText } from './secrets.js'
 import { CLASSIC_STATS_KEYS, classicStatsValue, requireClassicSession } from './classic-session.js'
 import { ROUTE, VAULT_SHELL_TOOL } from './constants.js'
