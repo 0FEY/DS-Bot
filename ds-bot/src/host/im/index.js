@@ -3321,13 +3321,7 @@ export function install(rt) {
           // Whatever survives a crash, `recoverInterruptedSwap` in start()
           // never lets a runner poll one account's cursor with another
           // account's credentials.
-          const connSnapshot = JSON.parse(JSON.stringify(conn))
           const preExistingIntent = conn.pendingAccountSwap !== undefined ? { ...conn.pendingAccountSwap } : undefined
-          const restoreConnection = ({ keepIntent } = {}) => {
-            for (const key of Object.keys(conn)) delete conn[key]
-            Object.assign(conn, JSON.parse(JSON.stringify(connSnapshot)))
-            if (keepIntent !== undefined) conn.pendingAccountSwap = { ...keepIntent }
-          }
           // The intent marker may only leave memory AND disk when the rollback
           // is COMPLETE AND there was no pre-existing interrupted-swap gate
           // before this attempt. When a prior gate existed, rolling this failed
@@ -3336,17 +3330,18 @@ export function install(rt) {
           // rolled back would drop the first swap's unverifiable-credential fence.
           const clearSwapIntent = async ({ rollbackComplete, intentSnapshot } = {}) => {
             if (rollbackComplete === true) {
-              const previousIntent = conn.pendingAccountSwap
               const restoreTarget = preExistingIntent !== undefined ? { ...preExistingIntent } : undefined
               let committed = false
               try {
                 await rt.save({
                   required: true,
                   stage: () => {
+                    const hadIntent = Object.hasOwn(conn, 'pendingAccountSwap')
+                    const prev = conn.pendingAccountSwap
                     if (restoreTarget !== undefined) conn.pendingAccountSwap = { ...restoreTarget }
                     else delete conn.pendingAccountSwap
                     return () => {
-                      if (previousIntent !== undefined) conn.pendingAccountSwap = previousIntent
+                      if (hadIntent) conn.pendingAccountSwap = prev
                       else delete conn.pendingAccountSwap
                     }
                   },
@@ -3369,16 +3364,36 @@ export function install(rt) {
             // process or after a restart.
             if (intentSnapshot !== undefined) conn.pendingAccountSwap = { ...intentSnapshot }
           }
-          // Phase 1 — the intent marker. If even this cannot persist, nothing
-          // has mutated yet and the swap is simply rejected.
-          conn.pendingAccountSwap = {
+          // Phase 1 — the intent marker, committed transactionally so a queued
+          // ordinary `rt.save()` during a failing Phase 1 never persists the
+          // new intent over a pre-existing gate (or onto a clean connection).
+          const intentSnapshot = {
             account: account?.id !== undefined ? String(account.id) : null,
             accountEpoch: (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1,
             at: Date.now(),
           }
-          const intentSnapshot = { ...conn.pendingAccountSwap }
+          let phase1Committed = false
           try {
-            await rt.save({ required: true })
+            await rt.save({
+              required: true,
+              stage: () => {
+                const hadIntent = Object.hasOwn(conn, 'pendingAccountSwap')
+                const prev = conn.pendingAccountSwap
+                conn.pendingAccountSwap = { ...intentSnapshot }
+                return () => {
+                  if (hadIntent) conn.pendingAccountSwap = prev
+                  else delete conn.pendingAccountSwap
+                }
+              },
+              commit: () => {
+                phase1Committed = true
+                conn.pendingAccountSwap = { ...intentSnapshot }
+              },
+              syncRename: true,
+            })
+            if (!phase1Committed) {
+              throw new Error('account swap intent did not execute its transaction commit')
+            }
           } catch (error) {
             if (preExistingIntent !== undefined) conn.pendingAccountSwap = { ...preExistingIntent }
             else delete conn.pendingAccountSwap
@@ -3402,12 +3417,32 @@ export function install(rt) {
             throw error
           }
           // Phase 3 — the one durable point of the swap, committed through
-          // store.js's transactional stage/commit/syncRename contract so no
-          // queued ordinary `rt.save()` can ever snapshot the new account +
-          // `pendingCursorReset` before the atomic rename actually succeeds.
-          const preCommitSnapshot = JSON.parse(JSON.stringify(conn))
+          // store.js's transactional stage/commit/syncRename contract with
+          // strictly field-scoped staging and rollback: only swap-owned fields
+          // are touched, so concurrent updates to unrelated connection fields
+          // (such as `im-unpair`, `paired`, or `chats`) are never overwritten.
           const nextEpoch = (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1
           const applyPhase3Fields = () => {
+            const hadAccountEpoch = Object.hasOwn(conn, 'accountEpoch')
+            const prevAccountEpoch = conn.accountEpoch
+            const hadAccount = Object.hasOwn(conn, 'account')
+            const prevAccount = conn.account
+            const hadPendingCursorReset = Object.hasOwn(conn, 'pendingCursorReset')
+            const prevPendingCursorReset = conn.pendingCursorReset
+            const hadSeenInbound = Object.hasOwn(conn, 'seenInbound')
+            const prevSeenInbound = conn.seenInbound
+            const hadBotId = Object.hasOwn(conn, 'botId')
+            const prevBotId = conn.botId
+            const hadPastBotIds = Object.hasOwn(conn, 'pastBotIds')
+            const prevPastBotIds = Array.isArray(conn.pastBotIds) ? [...conn.pastBotIds] : conn.pastBotIds
+            const hadEnabled = Object.hasOwn(conn, 'enabled')
+            const prevEnabled = conn.enabled
+            const prevSettings = []
+            for (const field of platform.fields) {
+              if (!field.secret && fields[field.key] !== undefined) {
+                prevSettings.push({ key: field.key, had: Object.hasOwn(conn.settings, field.key), value: conn.settings[field.key] })
+              }
+            }
             conn.accountEpoch = nextEpoch
             conn.account = account
             conn.pendingCursorReset = true
@@ -3417,20 +3452,33 @@ export function install(rt) {
             conn.seenInbound = []
             mutationsStaged = false
             applyStagedMutations()
-          }
-          const revertPhase3Fields = () => {
-            for (const key of Object.keys(conn)) delete conn[key]
-            Object.assign(conn, JSON.parse(JSON.stringify(preCommitSnapshot)))
-            mutationsStaged = false
+            return () => {
+              if (hadAccountEpoch) conn.accountEpoch = prevAccountEpoch
+              else delete conn.accountEpoch
+              if (hadAccount) conn.account = prevAccount
+              else delete conn.account
+              if (hadPendingCursorReset) conn.pendingCursorReset = prevPendingCursorReset
+              else delete conn.pendingCursorReset
+              if (hadSeenInbound) conn.seenInbound = prevSeenInbound
+              else delete conn.seenInbound
+              if (hadBotId) conn.botId = prevBotId
+              else delete conn.botId
+              if (hadPastBotIds) conn.pastBotIds = prevPastBotIds
+              else delete conn.pastBotIds
+              if (hadEnabled) conn.enabled = prevEnabled
+              else delete conn.enabled
+              for (const item of prevSettings) {
+                if (item.had) conn.settings[item.key] = item.value
+                else delete conn.settings[item.key]
+              }
+              mutationsStaged = false
+            }
           }
           let phase3Committed = false
           try {
             await rt.save({
               required: true,
-              stage: () => {
-                applyPhase3Fields()
-                return revertPhase3Fields
-              },
+              stage: () => applyPhase3Fields(),
               commit: () => {
                 phase3Committed = true
                 applyPhase3Fields()
@@ -3443,10 +3491,13 @@ export function install(rt) {
               throw new Error('account swap commit did not execute its transaction commit')
             }
           } catch (error) {
-            // The commit never landed: keep `pendingAccountSwap` in memory while
-            // restoring the snapshot and rolling credentials back so no concurrent
-            // `rt.save()` can ever drop the disk gate before rollback completes.
-            restoreConnection({ keepIntent: intentSnapshot })
+            // The commit never landed: stage rollback already restored only
+            // swap-owned fields without touching concurrent updates to other
+            // fields (like `paired` or `chats`). Restore only `conn.secrets`
+            // while keeping `pendingAccountSwap` in memory until secret rollback
+            // completes.
+            conn.secrets = { ...previousSecrets }
+            conn.pendingAccountSwap = { ...intentSnapshot }
             const rollbackComplete = await rollbackSecrets()
             await clearSwapIntent({ rollbackComplete, intentSnapshot })
             throw error
@@ -3464,18 +3515,35 @@ export function install(rt) {
             rt.warn('ds-bot: im connection %s is committed to its new account but the cursor reset failed (%s); polling stays parked until it lands', conn.id, error)
             throw error
           }
-          // The reset is durable: the markers have done their job. They leave
-          // memory and disk together — a save failure restores them so memory
-          // never claims a completion the disk cannot prove.
-          const intentMarker = conn.pendingAccountSwap
-          delete conn.pendingCursorReset
-          delete conn.pendingAccountSwap
-          try {
-            await rt.save()
-          } catch (error) {
-            conn.pendingCursorReset = true
-            if (intentMarker !== undefined) conn.pendingAccountSwap = intentMarker
-            throw error
+          // The reset is durable: the markers leave memory and disk together
+          // via a required transactional save so a save failure never leaves
+          // memory claiming a completion the disk cannot prove.
+          let phase4Committed = false
+          await rt.save({
+            required: true,
+            stage: () => {
+              const hadReset = Object.hasOwn(conn, 'pendingCursorReset')
+              const prevReset = conn.pendingCursorReset
+              const hadIntent = Object.hasOwn(conn, 'pendingAccountSwap')
+              const prevIntent = conn.pendingAccountSwap
+              delete conn.pendingCursorReset
+              delete conn.pendingAccountSwap
+              return () => {
+                if (hadReset) conn.pendingCursorReset = prevReset
+                else delete conn.pendingCursorReset
+                if (hadIntent) conn.pendingAccountSwap = prevIntent
+                else delete conn.pendingAccountSwap
+              }
+            },
+            commit: () => {
+              phase4Committed = true
+              delete conn.pendingCursorReset
+              delete conn.pendingAccountSwap
+            },
+            syncRename: true,
+          })
+          if (!phase4Committed) {
+            throw new Error('account swap completion did not execute its transaction commit')
           }
         } finally {
           swappingConnections.delete(conn.id)

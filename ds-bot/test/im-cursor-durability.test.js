@@ -3478,15 +3478,15 @@ test('host R6 P1-1: a failed marker-completion save keeps the swap recoverable i
   const realCheck = s.fake.check
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
   s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
-  // Fail exactly the completion save: the reset already landed, the markers
-  // are deleted in memory, and only this save would prove the completion.
+  // Fail exactly the Phase 4 transactional completion save: the reset already
+  // landed, and only this transactional save would drop the markers.
   const realSave = s.rt.save
   let failCompletion = true
-  s.rt.save = async (...args) => {
-    if (failCompletion && one.account?.id === 'bot2' && one.pendingCursorReset === undefined) {
+  s.rt.save = async (opts, ...rest) => {
+    if (failCompletion && typeof opts?.stage === 'function' && one.account?.id === 'bot2' && one.pendingCursorReset === true) {
       throw new Error('state file is read-only')
     }
-    return realSave(...args)
+    return realSave(opts, ...rest)
   }
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } }),
@@ -4209,34 +4209,36 @@ test('host R9 P1-4: !card redelivery claimed and canceled during card settle ref
     flush: async () => true,
   }
   assert.equal(await s.rt.confirmSessionFlushed(sid, reqId), true)
-  // Intercept findAdmittedForSend so right after the first confirmation succeeds,
-  // before outer persistInboundSeen runs, the inbox entry is claimed and canceled.
-  const realFind = s.rt.findAdmittedForSend
-  let claimedAfterConfirm = false
-  s.rt.findAdmittedForSend = async (args) => {
-    const res = await realFind(args)
-    if (!claimedAfterConfirm && args?.requestId === reqId && res?.admitted === true && res?.durable === true) {
-      claimedAfterConfirm = true
-      queueMicrotask(() => {
+  // Intercept isDurableProofStillValid so the FIRST (internal) check inside
+  // confirmStaleActionReceipt succeeds and returns true, and immediately AFTER
+  // that internal check passes — before outer persistInboundSeen runs — the
+  // inbox entry is claimed and canceled without writing user/message.
+  const realValid = s.rt.isDurableProofStillValid
+  let proofChecks = 0
+  s.rt.isDurableProofStillValid = (checkSid, checkReqId, checkUm) => {
+    const ok = realValid(checkSid, checkReqId, checkUm)
+    if (checkReqId === reqId) {
+      proofChecks += 1
+      if (proofChecks === 1 && ok === true) {
         fakeAgent.inbox.nextTurn = []
         fakeAgent.status = 'idle'
         events.push(
           { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
           { type: 'turn/end', data: {} },
         )
-      })
+      }
     }
-    return res
+    return ok
   }
   await assert.rejects(
     dm(s, 'u1', '!card V1 ok', { messageId: 'r9-card-race' }),
     err => err?.durable === false,
-    '!card redelivery must reject retryably when its inbox proof is claimed and canceled before persistInboundSeen',
+    '!card redelivery must reject retryably when its inbox proof is claimed and canceled after internal check and before persistInboundSeen',
   )
-  assert.equal(claimedAfterConfirm, true)
+  assert.ok(proofChecks >= 2, 'outer re-verification must run after internal confirmation passes')
   assert.equal((conn.seenInbound ?? []).includes(inboundKey), false,
     'seenInbound must not record a claimed/canceled !card answer')
-  s.rt.findAdmittedForSend = realFind
+  s.rt.isDurableProofStillValid = realValid
   s.ctx.get = realGet
 })
 
@@ -4258,4 +4260,84 @@ test('host R9 P2: removing an unbound re-discovered group demotes old current pr
   const entries = (one.removedChatTargets ?? []).filter(item => item?.chatKey === 'grp-r9' && item?.kind === 'group')
   assert.equal(entries.length, 16, 'unbound removal still trims per-chat history to 16')
   assert.equal(entries.some(item => item.current === true), false, 'stale current:true protection is demoted on unbound removal')
+})
+
+// R10 P1-1: Phase 3 field-scoped stage/revert must never clobber concurrent
+// updates to unrelated connection fields such as `im-unpair`.
+test('host R10 P1-1: concurrent im-unpair during queued Phase 3 swap is preserved on disk and memory', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u-drop', name: 'Drop Me', at: 1 })
+  await s.rt.save()
+
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  const realSave = s.rt.save
+  let phase3EnteredResolve
+  const phase3Entered = new Promise(resolve => { phase3EnteredResolve = resolve })
+  let releasePhase3
+  const phase3Gate = new Promise(resolve => { releasePhase3 = resolve })
+  let parked = false
+  s.rt.save = async (opts, ...rest) => {
+    if (!parked && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
+      parked = true
+      phase3EnteredResolve()
+      await phase3Gate
+    }
+    return realSave(opts, ...rest)
+  }
+  const swapPromise = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
+  await phase3Entered
+  // Unpair while Phase 3 is queued — must survive both stage/revert and commit.
+  await s.rt.imEndpoint('im-unpair', { id: conn.id, senderId: 'u-drop' })
+  releasePhase3()
+  await swapPromise
+  s.rt.save = realSave
+
+  assert.equal(one.account?.id, 'bot2')
+  assert.equal(one.paired.some(p => p.id === 'u-drop'), false, 'unpaired user must stay removed in memory')
+  const onDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.equal(onDisk.paired.some(p => p.id === 'u-drop'), false, 'unpaired user must stay removed on disk')
+})
+
+// R10 P1-2: Phase 1 transactional save must never let an ordinary queued rt.save()
+// overwrite a pre-existing swap gate on disk when Phase 1 fails.
+test('host R10 P1-2: queued ordinary save during failing Phase 1 never overwrites pre-existing gate on disk', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  const preIntent = { account: 'bot2', accountEpoch: 1, at: 100 }
+  one.pendingAccountSwap = { ...preIntent }
+  await s.rt.save()
+
+  s.fake.check = async () => ({ account: { id: 'bot3', name: '@thirdbot' } })
+  const realSave = s.rt.save
+  let phase1EnteredResolve
+  const phase1Entered = new Promise(resolve => { phase1EnteredResolve = resolve })
+  let releasePhase1
+  const phase1Gate = new Promise(resolve => { releasePhase1 = resolve })
+  let intercepted = false
+  s.rt.save = async (opts, ...rest) => {
+    if (!intercepted && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
+      intercepted = true
+      phase1EnteredResolve()
+      await phase1Gate
+      throw new Error('phase 1 disk full')
+    }
+    return realSave(opts, ...rest)
+  }
+  const swapPromise = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-third' } })
+  await phase1Entered
+  await realSave()
+  const midDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.deepEqual(midDisk.pendingAccountSwap, preIntent, 'ordinary save during failing Phase 1 must keep bot2 gate on disk')
+  releasePhase1()
+  await assert.rejects(swapPromise, /phase 1 disk full/)
+  s.rt.save = realSave
+  assert.deepEqual(one.pendingAccountSwap, preIntent, 'memory keeps bot2 gate')
+  const finalDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.deepEqual(finalDisk.pendingAccountSwap, preIntent, 'disk keeps bot2 gate')
 })
