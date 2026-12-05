@@ -394,27 +394,35 @@ export function install(rt, { fetchFn } = {}) {
     }
   }
 
-  const reconcileFeed = () => {
+  const forwardFeedEvent = (running, event, payload) => {
+    if (event === 'terminal' || event === 'terminal-exit' || event === 'jobs' || event === 'workspace-changed') return
+    if (readyCount > 0) {
+      if (event === 'live') {
+        running.emit(event, remoteState(payload, { browser: true }), (targetDeviceId) => {
+          const target = registry.list().find(entry => entry.deviceId === targetDeviceId)
+          return remoteState(payload, { browser: target?.kind !== 'phone' })
+        })
+      } else {
+        running.emit(event, payload)
+      }
+    }
+    if (event === 'notice') enqueueOfflinePushes(payload)
+  }
+
+  const reconcileFeed = (replay = false) => {
     const running = link
     const wantFeed = running !== null && (readyCount > 0 || hasPushDevices())
     if (wantFeed && feedUntap === null) {
-      feedUntap = rt.feedTap((event, payload) => {
-        if (event === 'terminal' || event === 'terminal-exit' || event === 'jobs' || event === 'workspace-changed') return
-        if (readyCount > 0) {
-          if (event === 'live') {
-            running.emit(event, remoteState(payload, { browser: true }), (targetDeviceId) => {
-              const target = registry.list().find(entry => entry.deviceId === targetDeviceId)
-              return remoteState(payload, { browser: target?.kind !== 'phone' })
-            })
-          } else {
-            running.emit(event, payload)
-          }
-        }
-        if (event === 'notice') enqueueOfflinePushes(payload)
-      })
+      feedUntap = rt.feedTap((event, payload) => forwardFeedEvent(running, event, payload))
     } else if (!wantFeed && feedUntap !== null) {
       feedUntap()
       feedUntap = null
+    }
+    // A device that (re)connects mid-turn missed the stream frames already published.
+    // Replaying the feed opening re-sends the accumulated reply text to every connected
+    // device; the ones already tracking it rebuild the same text, the newcomer catches up.
+    if (replay && running !== null && readyCount > 0 && typeof rt.replayFeed === 'function') {
+      rt.replayFeed((event, payload) => forwardFeedEvent(running, event, payload))
     }
   }
 
@@ -578,8 +586,9 @@ export function install(rt, { fetchFn } = {}) {
       // Feed events ride the link while a phone is connected, and also when an
       // offline phone has an E2E push subscription registered.
       onReadyCount: count => {
+        const joined = count > readyCount
         readyCount = count
-        reconcileFeed()
+        reconcileFeed(joined)
       },
       onStatus: () => { rt.notifyLive?.() },
     })

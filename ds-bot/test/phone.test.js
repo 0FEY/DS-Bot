@@ -21,7 +21,9 @@ const TEAM = {
   questions: {},
 }
 
-const server = await startRelayServer()
+// Every test pairs fresh devices off one shared loopback Server; the per-address
+// registration cap exists for the public relay, not for a test file's own pairings.
+const server = await startRelayServer({ maxNewDevicesPerHour: 1000 })
 after(() => server.close())
 
 function open(home) {
@@ -614,4 +616,65 @@ test('paired phones and browsers cannot opt into IM-only Antigravity artifacts (
     assert.equal(result.error?.message, 'Image outside workspace', key)
     await client.close()
   }
+})
+
+test('a phone reconnecting mid-stream replays the in-flight reply baseline', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-stream-replay-'))
+  const ctx = fakeContext()
+  let tap
+  let replay
+  const rt = {
+    home,
+    ctx,
+    state: { revision: 0 },
+    load: async () => {},
+    readOnly: () => undefined,
+    feedTap: listener => { tap = listener; return () => { tap = undefined } },
+    replayFeed: listener => { replay = listener },
+  }
+  installPhone(rt)
+  rt.phoneServe(async () => ({ ok: true, value: { revision: 0 } }))
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.phoneEndpoint('phone-set', { server: server.url, on: true })
+  await until(async () => rt.phoneView(), view => view.status === 'online')
+
+  const paired = await rt.phoneEndpoint('phone-pair', {})
+  const offer = parsePairingUri(paired.pairing.uri)
+  const first = phone(offer, { pairingCode: offer.code, name: 'Pixel' })
+  await first.client.connect()
+  await until(async () => tap, callback => typeof callback === 'function')
+
+  // The turn starts while the phone is connected: it sees the live frames.
+  const firstEvents = []
+  const offFirst = first.client.onEvent(event => firstEvents.push(event))
+  tap('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', phase: 'start' })
+  tap('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'Hel' })
+  await until(async () => firstEvents.length >= 2, Boolean)
+  offFirst()
+  await first.client.close()
+
+  // The link drops mid-reply: everything streamed meanwhile is invisible to the phone.
+  tap('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'lo, ' })
+
+  // Reconnecting replays the accumulated reply, so the phone sees the whole text so far.
+  const second = phone(offer, { name: 'Pixel' }, first.keys, first.token)
+  const events = []
+  const offSecond = second.client.onEvent(event => events.push(event))
+  await second.client.connect()
+  const replayed = []
+  if (typeof replay === 'function') {
+    replay('hello', { revision: 0 })
+    replay('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', phase: 'start' })
+    replay('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'Hel' })
+    replay('stream', { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', text: 'lo, ' })
+    replayed.push('done')
+  }
+  assert.equal(replayed.length, 1, 'the link must invite a feed replay when a device connects')
+  await until(async () => events.filter(entry => entry.event === 'stream').length >= 3, Boolean)
+  const streams = events.filter(entry => entry.event === 'stream')
+  assert.deepEqual(streams[0].data, { botId: 'm1', sessionId: 'm1c', attemptId: 'a1', phase: 'start' })
+  assert.deepEqual(streams[1].data.text, 'Hel')
+  assert.deepEqual(streams[2].data.text, 'lo, ')
+  offSecond()
+  await second.client.close()
 })

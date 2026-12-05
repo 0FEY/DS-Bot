@@ -912,23 +912,35 @@ function BlockedCard({ bot, p }: { bot: Bot; p: ReturnType<typeof useTheme>['p']
   )
 }
 
-// The turn being streamed by the model, per attempt id. It holds its own state so a
-// token redraws this one bubble, not the whole chat; the real item lands with the
-// 'message' event when the turn's text is saved.
+// The turn being streamed by the model, per attempt id. The accumulation lives outside
+// the component: leaving the chat and coming back mid-turn remounts it, and a feed
+// delta meanwhile would otherwise start the reply over from that point. A `hello`
+// rebuilds everything from the replay, so it clears every session, not only this one.
+const streamingAttempts = new Map<string, Map<string, string>>()
+const streamingTextOf = (sessionId: string): string => [...(streamingAttempts.get(sessionId) ?? new Map()).values()].filter(part => part !== '').join('\n\n')
+
 function Streaming({ sessionId, p, flat, maxWidth, inRoom }: { sessionId: string; p: ReturnType<typeof useTheme>['p']; flat: boolean; maxWidth: number; inRoom: boolean }) {
   const { onFeed } = useTeam()
-  const [text, setText] = useState('')
+  const [text, setText] = useState(() => streamingTextOf(sessionId))
   useEffect(() => {
+    setText(streamingTextOf(sessionId))
     if (onFeed === undefined) return
-    const attempts = new Map<string, string>()
     return onFeed((event, data) => {
-      if (event === 'hello') { attempts.clear(); setText(''); return }
-      if (event !== 'stream' || data?.sessionId !== sessionId) return
+      if (event === 'hello') { streamingAttempts.clear(); setText(''); return }
+      if (event !== 'stream' || typeof data?.attemptId !== 'string' || typeof data?.sessionId !== 'string') return
+      let attempts = streamingAttempts.get(data.sessionId)
+      if (attempts === undefined) {
+        attempts = new Map()
+        streamingAttempts.set(data.sessionId, attempts)
+      }
       if (data.phase === 'start') attempts.set(data.attemptId, '')
       else if (typeof data.text === 'string') attempts.set(data.attemptId, (attempts.get(data.attemptId) ?? '') + data.text)
-      else if (data.phase === 'end') attempts.delete(data.attemptId)
+      else if (data.phase === 'end') {
+        attempts.delete(data.attemptId)
+        if (attempts.size === 0) streamingAttempts.delete(data.sessionId)
+      }
       // Each attempt is its own reply part; the saved message shows them as separate bubbles.
-      setText([...attempts.values()].filter(part => part !== '').join('\n\n'))
+      if (data.sessionId === sessionId) setText(streamingTextOf(sessionId))
     })
   }, [onFeed, sessionId])
   return text === '' ? null : <Item item={{ kind: 'bot', text }} p={p} flat={flat} maxWidth={maxWidth} inRoom={inRoom} sessionId={sessionId} />

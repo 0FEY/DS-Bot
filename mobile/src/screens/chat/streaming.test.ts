@@ -6,7 +6,7 @@ import ts from 'typescript'
 
 test('Streaming clears all attempts on hello before rebuilding from replay', () => {
   const source = readFileSync(new URL('../Chat.tsx', import.meta.url), 'utf8')
-  const component = source.slice(source.indexOf('function Streaming('), source.indexOf('\nconst type ='))
+  const component = source.slice(source.indexOf('// The turn being streamed'), source.indexOf('\nconst type ='))
   const { outputText } = ts.transpileModule(component, { compilerOptions: { jsx: ts.JsxEmit.React } })
   let listener: (event: string, data?: any) => void = () => {}
   let text = ''
@@ -20,6 +20,14 @@ test('Streaming clears all attempts on hello before rebuilding from replay', () 
   emit({ phase: 'start' })
   emit({ text: 'Before' })
   assert.equal(text, 'Before')
+  // Leaving the chat mid-turn remounts Streaming: the text so far survives in the
+  // module-level accumulation and later frames still append to it.
+  text = ''
+  listener = () => {}
+  render({ sessionId: 's1' })
+  assert.equal(text, 'Before')
+  emit({ text: 'After' })
+  assert.equal(text, 'BeforeAfter')
   listener('hello', {})
   assert.equal(text, '')
   emit({ phase: 'start' })

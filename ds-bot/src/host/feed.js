@@ -185,6 +185,12 @@ export function install(rt) {
     try { replay(listener) } catch { /* isolate subscriber errors */ }
     return untap
   }
+  // A link that fans the feed out to its own clients (the phone link) asks for the same
+  // opening a subscribeFeed listener gets, so a client joining mid-turn receives the
+  // reply streamed so far instead of nothing until the turn lands.
+  rt.replayFeed = (listener) => {
+    try { replay(listener) } catch { /* isolate subscriber errors */ }
+  }
   const listening = () => clients.size > 0 || taps.size > 0 || localReplayActive()
   const offSaved = rt.onSaved(() => {
     if (listening()) publish('revision', { revision: state.revision })
