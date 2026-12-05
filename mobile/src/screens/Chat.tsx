@@ -24,8 +24,9 @@ import { ActionRow, Dock, ViewJumpStrip } from './chat/dock.tsx'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type Photo } from './chat/composer.tsx'
+import { keysOf, reconcileOutbox, type Outgoing } from './chat/rows.ts'
 import { DocumentView } from './chat/document-view'
-import { Actions, Item, keysOf, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
+import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/client/mark-states.js'
 import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
@@ -112,23 +113,18 @@ export function prefetchChat(call: (endpoint: string, payload?: unknown) => Prom
 
 // Messages the phone sent that the chat has not shown back yet, per chat. They live
 // outside the screen so a send keeps going, and stays visible, across chat switches.
-// `agentId` with no `sessionId`: a DSH Agent whose Sessions are all archived.
-interface Outgoing { item: ChatItem; photos: Photo[]; sessionId: string; agentId?: string; known?: Set<string> }
 const outbox = new Map<string, Outgoing[]>()
 const outboxListeners = new Set<() => void>()
 const EMPTY: Outgoing[] = []
 const outboxOf = (key: string) => outbox.get(key) ?? EMPTY
 function setOutbox(key: string, update: (list: Outgoing[]) => Outgoing[]) {
-  const next = update(outboxOf(key))
+  const prev = outboxOf(key)
+  const next = update(prev)
+  if (next === prev) return
   if (next.length === 0) outbox.delete(key); else outbox.set(key, next)
   for (const listener of outboxListeners) listener()
 }
 const subscribeOutbox = (listener: () => void) => { outboxListeners.add(listener); return () => { outboxListeners.delete(listener) } }
-
-// The same message as the phone sent: the text the computer keeps (trimmed) and as many photos.
-const sameMessage = (item: ChatItem, sent: ChatItem) =>
-  item.kind === 'user' && (item.text ?? '').trim() === (sent.text ?? '').trim()
-  && (item.imageRefs?.length ?? item.images ?? 0) === (sent.localImages?.length ?? 0)
 
 // The shared chat body for both shells: an inverted list (newest at the bottom, older
 // pages load as it scrolls up), the pending dock and the composer. `header` is the
@@ -447,25 +443,28 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const pending = useSyncExternalStore(subscribeOutbox, () => outboxOf(chatKey))
   const deliver = useCallback(async (key: string, entry: Outgoing) => {
     const localId = entry.item.localId!
-    const mark = (local: ChatItem['local'], known?: Set<string>) => setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, item: { ...o.item, local }, known: known ?? o.known } : o))
+    const mark = (local: ChatItem['local']) => setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, item: { ...o.item, local } } : o))
     mark('sending')
     try {
       const images: string[] = []
       for (const photo of entry.photos) images.push(((await call('stage-image', { mediaType: photo.mediaType, data: photo.data })) as { id: string }).id)
       const target = entry.sessionId !== '' || entry.agentId === undefined ? entry.sessionId : await agentSession(call, entry.agentId)
+      // A poll can show the host's copy before send returns. Keep the first
+      // attempt's baseline across retries, including a lost acknowledgment.
+      if (entry.known === undefined) {
+        const before = pages.get(key)?.page ?? await readChat(call, kind, id)
+        const known = new Set(keysOf(before.items))
+        setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, known } : o))
+      }
       await call('send', { sessionId: target, text: entry.item.text ?? '', requestId: localId, ...(images.length > 0 ? { images } : {}) })
-      // What the chat already holds, so only a new row of the same text counts as this one.
-      const kept = pages.get(key)
-      const all = [...(kept?.older ?? []), ...(kept?.page.items ?? [])]
-      const keys = keysOf(all)
-      mark('sending', new Set(all.map((item, index) => keys[index])))
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
       if (key === latestKey.current) void latest.current(generation.current)
     } catch (failure) {
+      if (!outboxOf(key).some(o => o.item.localId === localId)) return
       mark('failed')
       if (key === latestKey.current) setLoadError(failure instanceof Error ? failure.message : String(failure))
     }
-  }, [call])
+  }, [call, kind, id])
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
   const send = async (text: string, photos: Photo[]) => {
@@ -491,19 +490,20 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
 
   // Chronological rows (oldest first) with stable keys and the desktop's time stamps.
   const items = useMemo(() => [...older, ...(page?.items ?? [])], [page, older])
-  // A sent message leaves the outbox once the chat shows a new row with its text.
+  // Only the latest page can echo a send. Loading older history must not settle it.
+  const visiblePending = useMemo(() => {
+    if (pending.length === 0 || page === null) return pending
+    return reconcileOutbox(pending, page.items)
+  }, [pending, page])
   useEffect(() => {
-    if (pending.length === 0) return
-    const keys = keysOf(items)
-    const shown = pending.filter(o => o.known !== undefined && items.some((item, index) => !o.known!.has(keys[index]) && sameMessage(item, o.item)))
-    if (shown.length > 0) setOutbox(chatKey, list => list.filter(o => !shown.includes(o)))
-  }, [items, pending, chatKey])
+    if (visiblePending !== pending) setOutbox(chatKey, list => list === pending ? visiblePending : list)
+  }, [chatKey, pending, visiblePending])
   const rows = useMemo<Row[]>(() => {
-    const all = [...items, ...pending.map(o => o.item)]
+    const all = [...items, ...visiblePending.map(o => o.item)]
     const keys = keysOf(all)
     // Inverted list: index 0 sits at the bottom, so the newest row comes first.
     return all.map((item, index) => ({ item, key: keys[index], stamp: room !== undefined || item.local !== undefined ? undefined : stampOf(all, index) })).reverse()
-  }, [items, pending, room !== undefined])
+  }, [items, visiblePending, room !== undefined])
   const { inline: inlineViews, dock: dockViews, inlineByKey } = useMemo(
     () => splitChatViews(rows, shownViews),
     [rows, shownViews],
