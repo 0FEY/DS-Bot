@@ -44,12 +44,13 @@ export function install(rt, deps = {}) {
   let startedAt = null
   // Lifecycle state machine: every start/stop/dispose transition is serialized
   // through `lifecycle` so a stop can never run concurrently with an in-flight
-  // start. `generation` bumps with every queued transition and fences the
-  // post-listen continuation: a start superseded while binding is abandoned
-  // instead of adopted. `disposed` is terminal — once set, no transition ever
-  // starts the server again.
+  // start. Supersession is fenced by DESIRED STATE, not by a generation counter:
+  // a start re-reads the live config before binding and again before adopting,
+  // so a redundant reconcile recognizes the adopted server as its own and leaves
+  // it untouched instead of tearing down and re-binding the same port.
+  // `disposed` is terminal — once set, no transition ever starts the server
+  // again.
   let lifecycle = Promise.resolve()
-  let generation = 0
   let disposed = false
   // The currently binding server and its cancel handle, if any. Cancelling
   // abandons the listen continuation immediately AND closes the socket so the
@@ -159,11 +160,13 @@ export function install(rt, deps = {}) {
   }
 
   // INTERNAL — only runs inside a serialized lifecycle step. Binds, then fences
-  // the adoption: when the transition was disposed or superseded (generation
-  // bump) while listen was in flight — or when the host went read-only — the
-  // temporary server is closed and NEITHER the listeners NOR api-endpoint.json
-  // are attached/written.
-  async function startServerLocked(host, port, gen) {
+  // the adoption against the DESIRED state read live after the bind: the server
+  // is adopted when the current config still wants exactly this bind. Any drift
+  // while listen was in flight — disposal, cancellation, read-only takeover, or
+  // a host/port change (including a disable) — abandons the temporary server
+  // instead, so it never serves a state the user already left behind and never
+  // writes api-endpoint.json for it.
+  async function startServerLocked(host, port) {
     const nextServer = createHttpServer((req, res) => {
       void onRequest(req, res)
     })
@@ -197,27 +200,25 @@ export function install(rt, deps = {}) {
         listenOutcome,
         cancelPromise.then(() => ({ status: 'cancelled' })),
       ])
-      const stale = disposed || token.cancelled || gen !== generation
-      if (stale) {
-        // Superseded or disposed mid-bind: abandon without adopting. No
-        // endpoint file is written and no listeners are attached.
-        await closeQuietly(nextServer)
-        // When cancel won the race listen may still be pending — and a closed
-        // server re-binds if a late listen() lands on it — so close it again
-        // once that late bind settles. Subscribing here (never in the adopt
-        // path) keeps this re-close from racing a successful adoption.
-        void listenOutcome.then((late) => {
-          if (late.status === 'listening') void closeQuietly(nextServer)
-        })
-        return
-      }
-      if (outcome.status === 'error') throw outcome.error
-      if (rt.readOnly?.() !== undefined) {
+      const addr = outcome.status === 'listening' ? nextServer.address() : null
+      const actualPort = typeof addr === 'object' && addr !== null ? addr.port : null
+      const latest = auth.reloadConfig()
+      const gone = disposed || token.cancelled || rt.readOnly?.() !== undefined
+      if (gone || !latest.enabled) {
         await closeQuietly(nextServer)
         return
       }
-      const addr = nextServer.address()
-      const actualPort = typeof addr === 'object' && addr !== null ? addr.port : port
+      if (outcome.status !== 'listening') {
+        // A bind failure is worth reporting only when the desired state is
+        // still exactly this bind; a superseding transition owns its own error.
+        if (outcome.status === 'error' && latest.host === host && latest.port === port) throw outcome.error
+        await closeQuietly(nextServer)
+        return
+      }
+      if (latest.host !== host || (latest.port !== 0 && latest.port !== actualPort)) {
+        await closeQuietly(nextServer)
+        return
+      }
       server = nextServer
       boundHost = host
       boundPort = actualPort
@@ -231,11 +232,9 @@ export function install(rt, deps = {}) {
   }
 
   // Serializes one lifecycle transition behind every already-queued one. The
-  // generation bump fences any start that is still binding: it must not be
-  // adopted once a newer transition exists. The returned promise settles only
-  // after this transition (and everything before it) has finished.
+  // returned promise settles only after this transition (and everything before
+  // it) has finished.
   function enqueue(step) {
-    generation += 1
     lifecycle = lifecycle.then(step).catch(() => {})
     return lifecycle
   }
@@ -254,23 +253,31 @@ export function install(rt, deps = {}) {
       const sameBind = server !== null && boundHost === cfg.host && (cfg.port === 0 || boundPort === cfg.port)
       if (sameBind) return
       await stopServerLocked()
+      // The stop awaited, so disposal, a read-only takeover, or another queued
+      // reconcile's config write may have landed meanwhile. Re-read everything
+      // instead of binding a stale — or already terminal — target.
+      if (disposed || rt.readOnly?.() !== undefined) return
+      const latest = auth.reloadConfig()
+      if (!latest.enabled) return
       try {
-        await startServerLocked(cfg.host, cfg.port, generation)
+        await startServerLocked(latest.host, latest.port)
       } catch (error) {
         lastError = error?.code === 'EADDRINUSE'
-          ? `Port ${cfg.port} on ${cfg.host} is already in use`
+          ? `Port ${latest.port} on ${latest.host} is already in use`
           : (error?.message ?? String(error))
-        rt.warn?.('ds-bot: external API server could not bind %s:%s: %s', cfg.host, cfg.port, lastError)
+        rt.warn?.('ds-bot: external API server could not bind %s:%s: %s', latest.host, latest.port, lastError)
       }
     })
   }
 
   // Terminal transition: marks the instance dead, abandons any in-flight bind
-  // (cancelling settles the listen race at once even when listen itself hangs,
-  // and the abandoned continuation closes the socket so the port is freed),
-  // then queues the teardown behind everything already in flight. When the
-  // returned promise settles, the port is released and api-endpoint.json is
-  // gone — no continuation can restart the server afterwards.
+  // (cancelling settles the listen race at once even when listen itself hangs),
+  // then queues the teardown behind everything already in flight. Because the
+  // start step awaits the abandoned server's close — and close() cancels even a
+  // suspended bind in a real node:http server — the returned promise settles
+  // only after the port is released and api-endpoint.json is gone. No
+  // continuation can restart the server afterwards: every post-await fence
+  // re-checks `disposed` before anything starts again.
   function disposeInstance() {
     if (disposed) return lifecycle
     disposed = true
