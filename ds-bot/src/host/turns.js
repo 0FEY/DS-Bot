@@ -309,7 +309,12 @@ export function install(rt) {
   const roomProgress = new Map()
   /** @type {Map<string, {text:string, botId?:string, name?:string, reportBack?:boolean, kickoff?:boolean, references?:{labels:string[], text:string}[]}[]>} messages a room's next relay posts */
   const roomInbox = new Map()
-  const queueRoomMessage = (roomId, item) => roomInbox.set(roomId, [...(roomInbox.get(roomId) ?? []), item])
+  const queueRoomMessage = (roomId, item) => {
+    const stamped = item && typeof item === 'object' && !Number.isInteger(item.stopGen)
+      ? { ...item, stopGen: rt.roomStopGenOf?.(roomId) ?? 0 }
+      : item
+    roomInbox.set(roomId, [...(roomInbox.get(roomId) ?? []), stamped])
+  }
   // Member turns of a group round the user stopped: what they end with stays out of the group.
   const stoppedRoomTurns = new Set()
   // Running DSH subagents spawned by each Bot Session: parentSessionId -> Map<childId, {childId, label?, since}>.
@@ -2082,6 +2087,7 @@ export function install(rt) {
             ...(source.fromPart ? { fromPart: source.fromPart } : {}),
             ...(source.logged !== undefined ? { logged: source.logged } : {}),
             ...(source.called ? { called: true } : {}),
+            ...(Number.isInteger(source.stopGen) ? { stopGen: source.stopGen } : {}),
           })
           rt.roomRelayTaken?.(roomId, source.exchangeId)
         } else if (source?.kind === SOURCE_KIND && source.role === 'kickoff' && rt.roomOf(id)) {

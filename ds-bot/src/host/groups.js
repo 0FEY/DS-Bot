@@ -3423,6 +3423,18 @@ export function install(rt) {
       roomStopGen.set(roomId, (roomStopGen.get(roomId) ?? 0) + 1)
     }
   }
+  rt.roomStopGenOf = roomId => roomStopGen.get(roomId) ?? 0
+  const isPostStoppedByRoomGen = (room, post) => {
+    if (post === null || typeof post !== 'object') return false
+    if (stoppedDequeuedPosts.has(post) || isStoppedRelay(post)) return true
+    if (post.botId === undefined && post.kickoff !== true) {
+      const rpcId = typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
+      const inboxId = typeof post.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
+      return isRoomIdentityCancelled(room, { inboxId, rpcId })
+    }
+    const currentGen = roomStopGen.get(room.id) ?? 0
+    return isBotPendingPost(post) && Number.isInteger(post.stopGen) && post.stopGen < currentGen
+  }
   const noteDequeuedPosts = (roundKey, roomId, posts) => {
     if (roundKey === undefined || roundKey === null || !Array.isArray(posts) || posts.length === 0) return
     let byRoom = inflightDequeuedPosts.get(roundKey)
@@ -6311,7 +6323,9 @@ export function install(rt) {
   // opens right away when nothing else is running. The line is already on the book, so the
   // post carries `logged` and the relay says it without numbering it again.
   const holdForNextRound = async (room, posts) => {
-    laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+    const gen = roomStopGen.get(room.id) ?? 0
+    const stamped = posts.map(post => (post && typeof post === 'object' && !Number.isInteger(post.stopGen) ? { ...post, stopGen: gen } : post))
+    laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...stamped])
     const open = [...rt.roomProgress.values()].find(other => other.roomId === room.id
       && other.closed !== true && other.abort?.signal.aborted !== true)
     if (open !== undefined || typeof rt.resolveAgent !== 'function') return
@@ -6497,18 +6511,8 @@ export function install(rt) {
   }
 
   async function joinRound(room, running, posts, agent) {
-    const stopGenAtEntry = roomStopGen.get(room.id) ?? 0
-    const filterJoinPosts = (list, stoppedContext) => list.filter((post) => {
-      if (stoppedDequeuedPosts.has(post) || isStoppedRelay(post)) return false
-      if (stoppedContext && isBotPendingPost(post)) return false
-      if (post?.botId === undefined && post?.kickoff !== true) {
-        const rpcId = typeof post?.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
-        const inboxId = typeof post?.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
-        if (isRoomIdentityCancelled(room, { inboxId, rpcId })) return false
-      }
-      return true
-    })
-    posts = filterJoinPosts(posts, false)
+    const filterJoinPosts = list => list.filter(post => !isPostStoppedByRoomGen(room, post))
+    posts = filterJoinPosts(posts)
     if (posts.length === 0) return
     // The posts left every scanned queue the moment `group_relay` dequeued them, but the
     // round that decides them admits nothing durable before this function returns: they are
@@ -6519,10 +6523,7 @@ export function install(rt) {
     let round
     try {
       round = running.starting ? await running.ready : running
-      const stoppedWhileWaiting = running.abort?.signal.aborted === true
-        || round?.abort?.signal.aborted === true
-        || (roomStopGen.get(room.id) ?? 0) !== stopGenAtEntry
-      posts = filterJoinPosts(posts, stoppedWhileWaiting)
+      posts = filterJoinPosts(posts)
       if (posts.length === 0) {
         sweepDequeuedPosts(running)
         return
@@ -6540,7 +6541,7 @@ export function install(rt) {
         if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
         else {
           const resolvedAgent = agent ?? await rt.resolveAgent(rt.sessionOfRoom(room))
-          posts = filterJoinPosts(posts, (roomStopGen.get(room.id) ?? 0) !== stopGenAtEntry)
+          posts = filterJoinPosts(posts)
           if (posts.length === 0 || disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room) return
           const live = runningRound(room.id)
           if (live !== undefined) return joinRound(room, live, posts, resolvedAgent)
@@ -6571,7 +6572,7 @@ export function install(rt) {
     try {
     const members = room.members.map(rt.botOf).filter(Boolean)
     for (const post of posts) {
-      if (post.logged !== undefined || isStoppedRelay(post) || stoppedDequeuedPosts.has(post)) continue
+      if (post.logged !== undefined || isPostStoppedByRoomGen(room, post)) continue
       const resumedIds = post.resumedWorkIds ?? takePendingResumedWorks(post.exchangeId)
       if (post.resumedPause === true || resumedIds !== undefined) {
         for (const wId of resumedIds ?? []) {
@@ -6822,15 +6823,29 @@ export function install(rt) {
             if (hasPendingRoomLedgerWork(room)) schedulePendingRoomLedgerRetry(room.id)
             else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
           } else {
+            const roomAlive = !disposed
+              && !rt.deletingRooms?.has(room.id)
+              && rt.roomOf(room.id) === room
+              && rt.readOnly?.() === undefined
             if (runningRound(room.id) === undefined && !finalizing.has(room.id)) {
               const later = laterPosts.get(room.id) ?? []
               if (later.length > 0) {
-                const droppedLaterSeqs = later.map(post => post?.ledgerDispatchSeq).filter(Number.isInteger)
-                if (droppedLaterSeqs.length > 0) {
-                  untrackRecoveredDispatches(room.id, droppedLaterSeqs)
-                  const keptLater = later.filter(post => !Number.isInteger(post?.ledgerDispatchSeq))
-                  if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
-                  else laterPosts.delete(room.id)
+                const currentStopGen = roomStopGen.get(room.id) ?? 0
+                const postStopLater = roomAlive && currentStopGen > 0
+                  ? later.filter(post => !isPostStoppedByRoomGen(room, post) && Number.isInteger(post?.stopGen) && post.stopGen >= currentStopGen)
+                  : []
+                const postStopSet = new Set(postStopLater)
+                const droppedLaterSeqs = later
+                  .filter(post => !postStopSet.has(post))
+                  .map(post => post?.ledgerDispatchSeq)
+                  .filter(Number.isInteger)
+                if (droppedLaterSeqs.length > 0) untrackRecoveredDispatches(room.id, droppedLaterSeqs)
+                const keptLater = later.filter(post => !postStopSet.has(post) && !isPostStoppedByRoomGen(room, post) && !Number.isInteger(post?.ledgerDispatchSeq))
+                if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
+                else laterPosts.delete(room.id)
+                if (postStopLater.length > 0) {
+                  startRound(room, postStopLater, agent)
+                  return
                 }
               }
             }
@@ -6853,11 +6868,10 @@ export function install(rt) {
       ? dispatchedStateOf(rt.ledger?.records?.(bookOf(room.id)) ?? [])
       : undefined
     const filtered = queued.filter((post) => {
-      if (isStoppedRelay(post) || stoppedDequeuedPosts.has(post)) return false
+      if (isPostStoppedByRoomGen(room, post)) return false
       if (post.botId === undefined && post.kickoff !== true) {
         const rpcId = typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
         const inboxId = typeof post.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
-        if (isRoomIdentityCancelled(room, { inboxId, rpcId })) return false
         if (Number.isInteger(post.ledgerDispatchSeq) && dispatchedState?.dispatchedAll?.has(post.ledgerDispatchSeq) === true) return false
         if (post.logged === undefined && findRoomLedgerHandover(room.id, { inboxId, rpcId }).persisted === true) return false
       }
@@ -6902,6 +6916,13 @@ export function install(rt) {
 
     for (const post of posts.filter(item => !item.kickoff && !event(item) && item.logged === undefined)) {
       const readings = post.images === undefined ? [] : await rt.imagesForGroup(post.images, rt.sessionOfRoom(room))
+      if (signal.aborted || disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room) {
+        for (const item of posts) {
+          const droppedParent = item?.parentWorkId ?? item?.parentBatchKey
+          if (droppedParent !== undefined) clearPendingChildRelay(droppedParent, item.exchangeId)
+        }
+        return
+      }
       const text = [post.text, ...readings, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
       const who = post.botId ? rt.botOf(post.botId)?.name ?? post.name ?? 'Bot' : 'User'
       const presented = presentedFiles(post.presented)
@@ -6930,6 +6951,13 @@ export function install(rt) {
       post._afterSeq = room.seq + 1
     }
     await rt.save()
+    if (signal.aborted || disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room) {
+      for (const item of posts) {
+        const droppedParent = item?.parentWorkId ?? item?.parentBatchKey
+        if (droppedParent !== undefined) clearPendingChildRelay(droppedParent, item.exchangeId)
+      }
+      return
+    }
 
     const userPosts = posts.filter(userPost)
     const hasUserPost = userPosts.length > 0
@@ -7260,25 +7288,40 @@ export function install(rt) {
       finalizing.delete(room.id)
       const later = laterPosts.get(room.id) ?? []
       const stopped = stoppedFinishing.delete(room.id)
-      if (!signal.aborted && !stopped && !disposed && later.length > 0 && rt.roomOf(room.id) === room) {
+      const roomAlive = !disposed
+        && !rt.deletingRooms?.has(room.id)
+        && rt.roomOf(room.id) === room
+        && rt.readOnly?.() === undefined
+      const recoveredSeqSet = recoveredSeqs.length > 0 ? new Set(recoveredSeqs) : undefined
+      const hasUnfinishedRecoveredSeq = recoveredSeqSet !== undefined
+        && pendingRoomLedgerDispatches(room).some(item => recoveredSeqSet.has(item.record.seq))
+      if (!signal.aborted && !stopped && !disposed && !hasUnfinishedRecoveredSeq && later.length > 0 && rt.roomOf(room.id) === room) {
         laterPosts.delete(room.id)
         startRound(room, later, agent)
+      } else if (!signal.aborted && !stopped && roomAlive && hasUnfinishedRecoveredSeq) {
+        // Keep `laterPosts` intact in FIFO order behind partially delivered recovered record(s)
+        // whose remaining member(s) are still pending/unreadable, and retry them before draining.
+        schedulePendingRoomLedgerRetry(room.id, { resetBackoff: true })
+        rt.publishFeed?.('live', {})
+        void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
       } else {
-        const droppedLaterSeqs = later.map(post => post?.ledgerDispatchSeq).filter(Number.isInteger)
-        if (droppedLaterSeqs.length > 0) {
-          untrackRecoveredDispatches(room.id, droppedLaterSeqs)
-          const keptLater = later.filter(post => !Number.isInteger(post?.ledgerDispatchSeq))
-          if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
-          else laterPosts.delete(room.id)
-        }
-        if (!disposed) {
-          if (
-            !signal.aborted
-            && !stopped
-            && !rt.deletingRooms?.has(room.id)
-            && rt.roomOf(room.id) === room
-            && rt.readOnly?.() === undefined
-          ) {
+        const currentStopGen = roomStopGen.get(room.id) ?? 0
+        const postStopLater = roomAlive && (signal.aborted || stopped) && currentStopGen > 0
+          ? later.filter(post => !isPostStoppedByRoomGen(room, post) && Number.isInteger(post?.stopGen) && post.stopGen >= currentStopGen)
+          : []
+        const postStopSet = new Set(postStopLater)
+        const droppedLaterSeqs = later
+          .filter(post => !postStopSet.has(post))
+          .map(post => post?.ledgerDispatchSeq)
+          .filter(Number.isInteger)
+        if (droppedLaterSeqs.length > 0) untrackRecoveredDispatches(room.id, droppedLaterSeqs)
+        const keptLater = later.filter(post => !postStopSet.has(post) && !isPostStoppedByRoomGen(room, post) && !Number.isInteger(post?.ledgerDispatchSeq))
+        if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
+        else laterPosts.delete(room.id)
+        if (postStopLater.length > 0) {
+          startRound(room, postStopLater, agent)
+        } else if (!disposed) {
+          if (!signal.aborted && !stopped && roomAlive) {
             if (hasPendingRoomLedgerWork(room)) schedulePendingRoomLedgerRetry(room.id)
             else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
           } else {
@@ -8013,7 +8056,7 @@ export function install(rt) {
     try {
       const msg = createUserMessage({
         content: [{ type: 'text', text: `[Group post from ${sender.name}]\n${text}` }, ...files.map(attachment => ({ type: 'file', attachment }))],
-        source: { kind: SOURCE_KIND, form: 'relay', role: 'post', exchangeId, senderName: sender.name, senderSessionId: sender.id, roomId: room.id, ...(openingBotPost ? { openingPost: true } : {}), ...postExtra },
+        source: { kind: SOURCE_KIND, form: 'relay', role: 'post', exchangeId, stopGen: roomStopGen.get(room.id) ?? 0, senderName: sender.name, senderSessionId: sender.id, roomId: room.id, ...(openingBotPost ? { openingPost: true } : {}), ...postExtra },
       })
       agent.followup(msg)
       enqueued = true

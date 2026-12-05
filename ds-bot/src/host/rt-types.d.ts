@@ -1394,6 +1394,8 @@ export interface HostRuntime {
   roomsOf: any
   /** @owner src/host/groups.js */
   roomStepText: any
+  /** @owner src/host/groups.js */
+  roomStopGenOf: any
   /** @owner src/host/turns.js */
   roomWaiters: any
   /** @owner src/host/turns.js */
