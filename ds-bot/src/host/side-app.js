@@ -268,6 +268,8 @@ export function install(rt) {
       throw forbidden('This filesystem gives no reliable file identity, so the file cannot be bound to its authorization')
     }
 
+    const anchorReal = (await rt.realBeyond?.(anchor).catch(() => undefined)) ?? (await rt.real?.(anchor).catch(() => undefined)) ?? anchor
+
     // The strong proof: where /proc names objects, the opened object itself is
     // containment- and data-root-proven, whatever state the original path is in.
     // A deleted or unresolvable object path fails this branch only — the identity
@@ -276,7 +278,7 @@ export function install(rt) {
       try {
         const objectPath = await readlink(`/proc/self/fd/${handle.fd}`)
         const objectReal = (await rt.realBeyond?.(objectPath).catch(() => undefined)) ?? (await rt.real?.(objectPath).catch(() => undefined)) ?? objectPath
-        if (!within(objectReal, anchor)) throw forbidden('That path leaves the working folder')
+        if (!within(objectReal, anchorReal)) throw forbidden('That path leaves the working folder')
         if (await rt.inData?.(objectReal)) throw forbidden('That path is inside DeepSeek Harness or team data, which cannot be opened here')
       } catch (error) {
         if (error?.code === 'bot/forbidden') throw error
@@ -289,7 +291,7 @@ export function install(rt) {
     // the containment and data-root rules. A path swapped out from under the open
     // can satisfy at most one side of the pair.
     const folded = (await rt.realBeyond?.(realPath).catch(() => undefined)) ?? (await rt.real?.(realPath).catch(() => undefined)) ?? undefined
-    if (folded === undefined || !within(folded, anchor)) throw forbidden('That path leaves the working folder')
+    if (folded === undefined || !within(folded, anchorReal)) throw forbidden('That path leaves the working folder')
     if (await rt.inData?.(folded)) throw forbidden('That path is inside DeepSeek Harness or team data, which cannot be opened here')
     const probe = await lstat(folded, { bigint: true }).catch(() => undefined)
     const probeIdentity = probe !== undefined && probe.isFile() ? identityOf(probe) : undefined

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
@@ -181,15 +181,16 @@ test('a delegation queued behind a folder write lock says why it waits', async (
   const { rt, ctx, tool, stop } = await start()
   t.after(stop)
   // Give the team a folder so delegated work is writable there, and hold it with another work.
-  ctx.workspaceRegistry = { get: () => ({ id: 'w-team', path: '/team-folder' }) }
+  const teamFolder = resolve('/team-folder')
+  ctx.workspaceRegistry = { get: () => ({ id: 'w-team', path: teamFolder }) }
   rt.state.workspaceId = 'w-team'
-  const holder = rt.coordDb.createWork({ botId: 'c', kind: 'task', workspaceDir: '/team-folder', workspaceMode: 'write' }).work
+  const holder = rt.coordDb.createWork({ botId: 'c', kind: 'task', workspaceDir: teamFolder, workspaceMode: 'write' }).work
   rt.coordDb.receiveMessage({ workId: holder.workId, kind: 'request', bodyPreview: 'long job' })
   assert.equal(rt.coordDb.claimReady({ respectWorkspaceLock: true }).work.workId, holder.workId, 'the folder is held')
 
   const out = await tool('delegate_work', { to: 'Writer', goal: '整理发布说明' }, 'a')
   assert.match(out, /^(Delegated|Queued)/, 'the receipt still says what it always said')
-  assert.match(out, /write lock on \/team-folder/, 'and now says why it is not running yet')
+  assert.ok(out.includes(`write lock on ${teamFolder}`), 'and now says why it is not running yet')
   assert.match(out, /held by Reviewer/, 'naming the Bot that holds the folder by its display name')
   assert.doesNotMatch(out, /is busy/, 'the target is idle, so the receipt must not claim it is busy')
   assert.doesNotMatch(out, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/, 'a Session id stays on the host')

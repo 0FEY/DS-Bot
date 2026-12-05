@@ -2091,10 +2091,10 @@ test('host R4 P2-2: im-remove concurrent with an in-flight disk write leaves no 
   const conn = await add(s)
   await until(() => s.fake.connects >= 1)
   const file = join(s.home, 'im', `${conn.id}.json`)
-  const entered = Promise.withResolvers()
+  let entered = false
   const release = Promise.withResolvers()
   s.rt.imRuntimeWriteBarrier = async () => {
-    entered.resolve()
+    entered = true
     await release.promise
   }
   t.after(() => {
@@ -2104,7 +2104,7 @@ test('host R4 P2-2: im-remove concurrent with an in-flight disk write leaves no 
   s.fake.env.runtime.set({ cursor: 'cur-barrier' })
   // Deterministic sync point: the write is provably in flight — temp written,
   // rename not done — before the removal even starts.
-  await entered.promise
+  await until(() => entered)
   // Second deterministic sync point: the removal must be provably INSIDE its
   // write-drain wait — blocked behind the in-flight write — before the write
   // is released. A fixed delay only guesses at that; the drain probe is the
@@ -2534,7 +2534,7 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
   // Park the NEXT write at the barrier, then queue one more behind it: the
   // second write provably chains before the swap's reset write, so it is the
   // exact write that used to serialize the half-cleared memory.
-  const firstParked = Promise.withResolvers()
+  let firstParked = false
   const releaseFirst = Promise.withResolvers()
   let barrierCalls = 0
   let resetWriteEntered = 0
@@ -2544,7 +2544,7 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
     barrierCalls += 1
     const snapshot = JSON.parse(readFileSync(temp, 'utf8'))
     if (barrierCalls === 1) {
-      firstParked.resolve()
+      firstParked = true
       await releaseFirst.promise
       return
     }
@@ -2563,7 +2563,7 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
     try { chmodSync(imDir, 0o755) } catch {}
   })
   s.fake.env.runtime.set({ offset: 93 })
-  await firstParked.promise
+  await until(() => firstParked)
   // A further mutation chains its own write behind the parked one BEFORE the
   // swap starts — the write that must never see a half-reset memory state.
   s.fake.env.runtime.set({ offset: 94 })

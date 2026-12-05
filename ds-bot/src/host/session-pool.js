@@ -771,7 +771,6 @@ export function install(rt) {
               { code: 'session/activation-timeout', sessionId, timeoutMs: activationTimeoutMs },
             ))
           }, activationTimeoutMs)
-          timer.unref?.()
         }),
       ]).finally(() => clearTimeout(timer))
     }
@@ -858,7 +857,6 @@ export function install(rt) {
             }
             if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
           }, Math.max(1, deadline - Date.now()))
-          pending.cancelTimer.unref?.()
         }
       }
       const agent = await waitBounded(ensureActivationWaiterPromise(pending))

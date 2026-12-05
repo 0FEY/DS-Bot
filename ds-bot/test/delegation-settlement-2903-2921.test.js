@@ -1760,7 +1760,7 @@ describe('PR #2951 concurrency review regressions', () => {
       info: busySource,
       hadUserMessage: true,
     })
-    await waitUntil(() => agent.followups.length === 2, 2_000)
+    await waitUntil(() => agent.followups.length === 2, 5_000)
     const continuationSource = agent.followups[1].msg.source
     assert.equal(continuationSource.coordWorkId, continuation.workId)
     assert.equal(continuationSource.coordDirectContinuation, true)

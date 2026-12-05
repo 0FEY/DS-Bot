@@ -1304,7 +1304,6 @@ export function install(rt) {
       Promise.resolve(promise),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(dispatchStageTimeout(stage, sessionId, timeoutMs)), timeoutMs)
-        timer.unref?.()
       }),
     ]).finally(() => clearTimeout(timer))
   }
@@ -1320,7 +1319,6 @@ export function install(rt) {
           controller.abort(error)
           reject(error)
         }, timeoutMs)
-        timer.unref?.()
       }),
     ]).finally(() => clearTimeout(timer))
   }
