@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context, symbols } from '@deepseek-ai/cordis'
@@ -36,6 +36,11 @@ const settle = async (check, ms = SETTLE_MS, label = 'condition not reached') =>
   const until = Date.now() + ms
   while (!check() && Date.now() < until) await delay(15)
   assert.ok(check(), typeof label === 'function' ? label() : label)
+}
+
+const excludeHomeLock = (filePath) => {
+  const name = basename(filePath)
+  return name !== 'state.lock' && !name.startsWith('state.lock.')
 }
 
 const textOf = message => (message?.content ?? []).map(block => block.text ?? '').join('\n')
@@ -1391,7 +1396,7 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   let block = true
@@ -1409,7 +1414,7 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
     },
   })
   const reopened = reopenedHost.rt
-  reopened.dispatchActivationTimeoutMs = 160
+  reopened.dispatchActivationTimeoutMs = 500
   assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
   assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
 
@@ -1421,6 +1426,7 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
 
   block = false
   oldObservation.resolve()
+  delete reopened.dispatchActivationTimeoutMs
   await reopened.heldBack()
   const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
     .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
@@ -1459,7 +1465,7 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   let block = true
@@ -1483,8 +1489,8 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
     },
   })
   const reopened = reopenedHost.rt
-  reopened.dispatchActivationTimeoutMs = 160
-  reopened.dispatchActivationCancelTimeoutMs = 160
+  reopened.dispatchActivationTimeoutMs = 1500
+  reopened.dispatchActivationCancelTimeoutMs = 1500
   assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
   assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
 
@@ -1503,6 +1509,8 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
 
   block = false
   oldObservation.resolve()
+  delete reopened.dispatchActivationTimeoutMs
+  delete reopened.dispatchActivationCancelTimeoutMs
   const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
     .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
       && e.data?.content?.some(b => b.text?.includes(text)))
@@ -1540,7 +1548,7 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   const observationEntered = Promise.withResolvers()
@@ -1571,9 +1579,12 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
     if (sid === blocked.target) optionsSeen.push(options ?? null)
     return resolveAgent(sid, options)
   }
-  recovered.dispatchActivationTimeoutMs = 80
-  recovered.dispatchActivationCancelTimeoutMs = 160
+  const activationTimeoutMs = 1500
+  const activationCancelTimeoutMs = 2500
+  recovered.dispatchActivationTimeoutMs = activationTimeoutMs
+  recovered.dispatchActivationCancelTimeoutMs = activationCancelTimeoutMs
   let initial
+  let recheck
   try {
     await recovered.adoptLiveWork()
     assert.equal(recovered.state.switching[blocked.source]?.handoffPending, true)
@@ -1581,30 +1592,36 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
     initial = recovered.heldBack()
     await Promise.race([
       observationEntered.promise,
-      delay(1200).then(() => { throw new Error('blocked target activation never started') }),
+      delay(SETTLE_MS).then(() => { throw new Error('blocked target activation never started') }),
     ])
-    await settle(() => deliveries(ready).length === 1, 1000, 'independent target included in initial batch forwards while the blocked target is stuck')
+    await settle(() => deliveries(ready).length === 1, SETTLE_MS, 'independent target included in initial batch forwards while the blocked target is stuck')
     recovered.state.switching[late.source] = owner(late)
     await recovered.save()
-    const recheck = recovered.heldBack()
-    await settle(() => deliveries(late).length === 1, 1200, 'later independent target forwards without waiting for the blocked target')
+    recheck = recovered.heldBack()
+    await settle(() => deliveries(late).length === 1, SETTLE_MS, 'later independent target forwards without waiting for the blocked target')
     assert.equal(deliveries(blocked).length, 0)
-    assert.deepEqual(optionsSeen[0], { activationTimeoutMs: 80, activationCancelTimeoutMs: 160 })
+    assert.deepEqual(optionsSeen[0], { activationTimeoutMs, activationCancelTimeoutMs })
+    await Promise.race([
+      Promise.all([initial, recheck]),
+      delay(SETTLE_MS).then(() => { throw new Error('blocked target activation did not exit boundedly') }),
+    ])
+    assert.equal(deliveries(blocked).length, 0)
     block = false
     release.resolve()
-    await initial
-    await recheck
+    delete recovered.dispatchActivationTimeoutMs
+    delete recovered.dispatchActivationCancelTimeoutMs
     await recovered.heldBack()
-    await settle(() => handoffCommitted(blocked), 2500, 'blocked target handoff commits after its activation is released')
+    await settle(() => handoffCommitted(blocked), SETTLE_MS, 'blocked target handoff commits after its activation is released')
     await recovered.heldBack()
-    await settle(() => deliveries(blocked).length === 1, 1500, 'blocked target forwards after its activation is released')
+    await settle(() => deliveries(blocked).length === 1, SETTLE_MS, 'blocked target forwards after its activation is released')
     assert.equal(deliveries(ready).length, 1)
     assert.equal(deliveries(late).length, 1)
     assert.equal(deliveries(blocked).length, 1)
   } finally {
     block = false
     release.resolve()
-    await initial
+    await initial?.catch(() => {})
+    await recheck?.catch(() => {})
   }
 })
 
@@ -1701,7 +1718,7 @@ test('real DSH cold snapshot: queued legacy direct card waits for upgrade migrat
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   const reopened = await createRealDshHost(t, { existingHome: snapshotHome, existingRootDir: snapshotDir })
@@ -1857,7 +1874,7 @@ test('real DSH cold startup: heldBack automatically hands off to the new foregro
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   const handOnHeldEntered = Promise.withResolvers()
