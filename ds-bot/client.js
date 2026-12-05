@@ -26027,7 +26027,7 @@ var call = async (endpoint, payload, signal) => {
   return result.value;
 };
 
-// src/client/inks.js
+// src/shared/inks.js
 var INKS = {
   deepseek: ["#4D6BFE", "#6A84FF"],
   charcoal: ["#141416", "#F1F2F4"],
@@ -26059,7 +26059,7 @@ var inkFill = (color) => isHex(color) ? color : `var(--bt-ink-${inkName(color)})
 var inkText = (color) => color === "black" ? "var(--bt-ink-gray)" : inkFill(color);
 var paintCss = (color) => GRADIENTS[color] ? `linear-gradient(135deg,${GRADIENTS[color].map(([offset, value]) => `${value} ${offset * 100}%`).join(",")})` : inkFill(color);
 
-// src/client/lru.js
+// src/shared/lru.js
 function lruGet(map, key) {
   if (!map.has(key)) return void 0;
   const value = map.get(key);
@@ -26073,7 +26073,7 @@ function lruSet(map, key, value, max) {
   while (map.size > max) map.delete(map.keys().next().value);
 }
 
-// src/client/characters.js
+// src/shared/characters.js
 var CHARACTERS = {
   whale: { label: "Whale", body: "M65.3 20.9l5.1 .1 4.8 .9 4.8 1.7 4.3 2.3 3.8 3.1 3 3.4 2.3 3.8 1.6 4.3 .9 4.3 0 4.8-.8 4.8-1.4 4.3-2.3 4.3-3.2 4.3-3.4 3.3-4.3 3.1-7.2 3.5-7.6 1.7-7.2 .1-9.6-1.6-3.3-1-2.9-1.7-8.8-8.9-6-4.7-3.3-.5-7.7 1.1-4.8-.1-4.7-1.2-1.9-1.2-1-1-.5-1.5 .4-1.4 1.1-1.3 1.9-1.3 4.7-1.5 7.7-.6 1.1-.5 .7-1 0-1.4-2.8-7.2-1.2-5.3-.1-4.3 .4-1.4 .9-1.2 1.9-.2 2 1 2.2 2.3 2.2 3.4 3.2 7.6 1.9 9.7 .5-.1 1.1-7.2 1.8-4.8 3.2-5.2 3.9-4.3 4.9-3.9 5.6-2.9 5.8-1.9z", paints: [["M93.3 55.8l1-.3 .1 1.2-2.4 5.3-3.4 4.8-3.8 3.8-4.8 3.4-5.7 2.8-4.8 1.5-4.8 .4 20.1-17.4 5.2-3.7z", "#fff", 1]], shade: "M88.6 29.5l2.4 2.9 1.9 2.8 2.4 6.3 .5 3.3 .1 5.3-1.5 6.6-1.9 4.3-2 3.3-4.8 5.4-5.7 4.3-7.2 3.3-6.2 1.5-6.7 .1-3.3-.2-9.6-1.8-3.3-1.5-2.4-1.9-8.6-8.9-5.3-3.9-3.3-.1-2.9 .2-3.3 .8-5.8 0-4.3-1-2.9-1.9 .6-.6 3.8-1.3 10.5-2.5 4.3 .9 1.4-.1 2.2-1.7 .5-1.4-.3-1.5-1.2-1.4-2.2-1.4-1.2-1.9-.6-12 .4-3.3 .5-.5 2.9 3.8 2.4 4.8 1.9 5.7 .7 5.8 .7 2.8 2.1 2.4 2.7 5.5 3.8 4.3 2.9 2.2 3.3 1 3.4-.4 6.2-3 7.1-4.5 7.3-5.6 6.6-5.9 5.9-6.5 3.7-5.3 1.7-4.2 .1-2.9z", light: "M55.6 22.8l1.9-.3 1.5 .3 .6 1 .1 .9-2 4.3-3.8 5.3-5.8 6.2-5.4 4.4-4.8 2.3-1.4 0-1.2-.5-.8-1.9 .5-3.3 2.5-4.8 3.3-4.3 2.4-2.4 5.3-3.9zM19.3 28.1l-1.4 2 .3-1.1zM21.7 49.1l.6 .5-.3 .5-.8 0zM35.8 52l1.2-.4 .9 .7 .7 1.6-.4 .9-1.2 .1-2.6-.5zM7.2 52.9l-2.9 2.9 1.2-1.6z", eyes: [[72.5, 48.4, 9.3, 23, -15.8], [85.6, 43.4, 7, 22.9, -21.2]] },
   star: { label: "Star", body: "M40.1 4.4l1.5-.4 1.9 .1 5.2 1.1 1.9 .9 13.2 14.9 17.1-.8 5.2 1.1 1.8 .9 1.7 1.6 .7 2.4-.4 1.9-9.7 23.6 5.6 23.7 .1 1.9-.6 1.4-2.1 1.8-2.3 .5-19.9-1.8-16.6 15.5-1.9 1-1.9 .3-7-1.5-2.6-2.1-.9-2.4-2.8-24.1-16-13.6-1.1-1.5-.5-1.9 .4-1.9 1.2-1.5 18.9-13.6 7.1-24.6 1-1.7z", eyes: [[53.9, 53.4, 7.2, 18.8, -10], [65.1, 49.2, 7.2, 18.8, -10]] },
@@ -26226,6 +26226,13 @@ function characterStandaloneSvg(shape, color, { dark = false, size = 32 } = {}) 
 function createSource(initial) {
   let value = initial;
   const listeners5 = /* @__PURE__ */ new Set();
+  let notifyScheduled = false;
+  let notifyGen = 0;
+  const flushNotify = (gen) => {
+    if (gen !== notifyGen) return;
+    notifyScheduled = false;
+    for (const listener of Array.from(listeners5)) listener();
+  };
   return {
     getSnapshot: () => value,
     subscribe: (listener) => {
@@ -26238,7 +26245,21 @@ function createSource(initial) {
       const resolved = typeof next === "function" ? next(value) : next;
       if (resolved === value) return;
       value = resolved;
-      for (const listener of [...listeners5]) listener();
+      notifyScheduled = false;
+      notifyGen += 1;
+      for (const listener of Array.from(listeners5)) listener();
+    },
+    // Synchronously updates the snapshot while coalescing listener broadcasts within the
+    // same microtask (eliminates O(N^2)/O(N^3) selector storms when hundreds of mounted
+    // cells report turn metadata in one React commit).
+    setBatched(next) {
+      const resolved = typeof next === "function" ? next(value) : next;
+      if (resolved === value) return;
+      value = resolved;
+      if (listeners5.size === 0 || notifyScheduled) return;
+      notifyScheduled = true;
+      const gen = notifyGen;
+      queueMicrotask(() => flushNotify(gen));
     }
   };
 }
@@ -26736,11 +26757,56 @@ function writeSidebar(value, storage = globalThis.localStorage) {
 var ALL_WORDS = ["all", "everyone", "所有人", "全体"];
 var USER_NAMES = ["user", "you"];
 var speakerOf = (line) => line.botId !== void 0 && USER_NAMES.includes(String(line.who ?? "").trim().toLowerCase()) ? `Bot "${line.who}"` : line.who;
-var NAME_GOES_ON = /^(?:[a-z0-9_\-/\\]|\.[a-z0-9_-])/i;
-var ADDRESS_BEFORE = /[a-z0-9_./]/i;
+var isWordAscii = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 45;
+var isGoesOnAt = (text, pos) => {
+  if (pos >= text.length) return false;
+  const c = text.charCodeAt(pos);
+  if (isWordAscii(c) || c === 47 || c === 92) return true;
+  if (c === 46 && pos + 1 < text.length) return isWordAscii(text.charCodeAt(pos + 1));
+  return false;
+};
+var isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
 var LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
-var fitsAt = (text, at2, word) => text.slice(at2, at2 + word.length).toLowerCase() === word.toLowerCase() && !NAME_GOES_ON.test(text.slice(at2 + word.length));
+var ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
+var asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
+var fitsAtLower = (text, at2, lower, len2, first) => {
+  if (at2 + len2 > text.length) return false;
+  const c0 = text.charCodeAt(at2);
+  if (c0 < 128 && first < 128 && asciiLower(c0) !== first) return false;
+  if (isGoesOnAt(text, at2 + len2)) return false;
+  return text.slice(at2, at2 + len2).toLowerCase() === lower;
+};
 var overlaps = (spans, start, end) => spans.some((span) => start < span.end && span.start < end);
+var sortedBotsCache = /* @__PURE__ */ new WeakMap();
+function sortedBotEntries(bots) {
+  if (!Array.isArray(bots) || bots.length === 0) return [];
+  const cached = sortedBotsCache.get(bots);
+  if (cached !== void 0 && cached.sourceLen === bots.length) {
+    let valid = true;
+    const entries3 = cached.entries;
+    if (cached.validCount === bots.length) {
+      for (let i = 0; i < entries3.length; i += 1) {
+        const entry = entries3[i];
+        if (bots[entry.index] !== entry.bot || entry.bot?.name !== entry.name) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) return entries3;
+    }
+  }
+  const entries2 = [];
+  for (let i = 0; i < bots.length; i += 1) {
+    const bot = bots[i];
+    const name = bot?.name;
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    entries2.push({ bot, name, lower, len: name.length, first: lower.charCodeAt(0), index: i });
+  }
+  entries2.sort((a, b2) => b2.len - a.len);
+  sortedBotsCache.set(bots, { sourceLen: bots.length, validCount: entries2.length, entries: entries2 });
+  return entries2;
+}
 function nameProblem(name) {
   const text = String(name ?? "").trim();
   if (text === "") return "A Bot needs a name";
@@ -26750,12 +26816,13 @@ function nameProblem(name) {
   return void 0;
 }
 function referenceSpans(text, labels2 = []) {
+  if (!labels2 || labels2.length === 0 || text.indexOf("@") === -1) return [];
   const spans = [];
   for (const label of [...labels2].sort((a, b2) => b2.length - a.length)) {
     const mention = `@${label}`;
     for (let at2 = text.indexOf(mention); at2 !== -1; at2 = text.indexOf(mention, at2 + 1)) {
       const end = at2 + mention.length;
-      if (at2 > 0 && ADDRESS_BEFORE.test(text[at2 - 1]) || NAME_GOES_ON.test(text.slice(end)) || overlaps(spans, at2, end)) continue;
+      if (at2 > 0 && isAddressBefore(text.charCodeAt(at2 - 1)) || isGoesOnAt(text, end) || overlaps(spans, at2, end)) continue;
       spans.push({ start: at2, end, label });
       break;
     }
@@ -26764,16 +26831,48 @@ function referenceSpans(text, labels2 = []) {
 }
 function mentionSpans(text, bots, { references = [] } = {}) {
   const value = String(text ?? "");
-  const skip = [
-    ...[...value.matchAll(LITERAL)].map((match) => ({ start: match.index, end: match.index + match[0].length })),
-    ...referenceSpans(value, references)
-  ];
-  const byLength = bots.filter((bot) => bot?.name).sort((a, b2) => b2.name.length - a.name.length);
+  let at2 = value.indexOf("@");
+  if (at2 === -1) return [];
+  const skip = [];
+  if (value.indexOf("`") !== -1 || value.indexOf("](") !== -1) {
+    LITERAL.lastIndex = 0;
+    for (let match = LITERAL.exec(value); match !== null; match = LITERAL.exec(value)) {
+      skip.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+  if (references.length > 0) {
+    const refs = referenceSpans(value, references);
+    for (let i = 0; i < refs.length; i += 1) skip.push(refs[i]);
+    if (skip.length > 1) skip.sort((a, b2) => a.start - b2.start);
+  }
+  const byLength = sortedBotEntries(bots);
   const spans = [];
-  for (let at2 = value.indexOf("@"); at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
-    if (at2 > 0 && ADDRESS_BEFORE.test(value[at2 - 1]) || overlaps(skip, at2, at2 + 1)) continue;
-    const bot = byLength.find((candidate) => fitsAt(value, at2 + 1, candidate.name));
-    const all = bot ? void 0 : ALL_WORDS.find((word) => fitsAt(value, at2 + 1, word));
+  let skipIdx = 0;
+  for (; at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
+    if (at2 > 0 && isAddressBefore(value.charCodeAt(at2 - 1))) continue;
+    while (skipIdx < skip.length && skip[skipIdx].end <= at2) skipIdx += 1;
+    if (skipIdx < skip.length && skip[skipIdx].start <= at2) {
+      at2 = skip[skipIdx].end - 1;
+      continue;
+    }
+    let bot;
+    for (let i = 0; i < byLength.length; i += 1) {
+      const c = byLength[i];
+      if (fitsAtLower(value, at2 + 1, c.lower, c.len, c.first)) {
+        bot = c.bot;
+        break;
+      }
+    }
+    let all;
+    if (!bot) {
+      for (let i = 0; i < ALL_ENTRIES.length; i += 1) {
+        const entry = ALL_ENTRIES[i];
+        if (fitsAtLower(value, at2 + 1, entry.lower, entry.len, entry.first)) {
+          all = entry.word;
+          break;
+        }
+      }
+    }
     if (!bot && !all) continue;
     const end = at2 + 1 + (bot ? bot.name.length : all.length);
     spans.push(bot ? { start: at2, end, bot } : { start: at2, end, all: true });
@@ -31080,7 +31179,7 @@ function* rigSteps(model, { view = VIEW, cell = model.cell ?? 0.05 } = {}) {
     const { p, n } = surfaceAt(model.sdf, x, y);
     const u = norm(cross([0, 1, 0], n));
     const v = cross(n, u);
-    return { p, u, v, size: model.eye ?? 1, w: 10, h: 23 };
+    return { p, n, u, v, size: model.eye ?? 1, w: 10, h: 23 };
   });
   const box = (wx, wy) => [50 + (wx - cx) * scale, 50 - (wy - cy) * scale];
   const outline2 = loops.map((loop2) => {
@@ -31343,7 +31442,7 @@ function shapesOf(rig, frame3, scratch = {}) {
   const glance = [s * sx * (gx * Math.cos(lean) + gy * Math.sin(lean)), s * sy * (gy * Math.cos(lean) - gx * Math.sin(lean))];
   rig.eyes.forEach((eye2, index) => {
     const { p } = eye2;
-    const { n, u, v } = surfaceFrame(sdf, p);
+    const { n, u, v } = eye2.n && eye2.u && eye2.v ? eye2 : surfaceFrame(sdf, p);
     const facing = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
     if (facing <= 0.02) return;
     const ux = R[0] * u[0] + R[1] * u[1] + R[2] * u[2];
@@ -31581,8 +31680,10 @@ var systemReducedMotion = () => typeof window !== "undefined" && window.matchMed
 var reducedMotion = () => effectsTier() === "off" || systemReducedMotion();
 var reducedEffects = () => effectsTier() !== "full" || systemReducedMotion();
 
-// src/client/motion-rest.js
+// src/shared/motion-rest.js
 var REST_MS = 3e4;
+
+// src/client/motion-rest.js
 var INPUTS = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"];
 var CHANGES = ["animationstart", "animationcancel", "animationend"];
 var isLoop = (animation) => animation?.effect?.getTiming?.().iterations === Infinity;
@@ -32297,7 +32398,7 @@ var LiveMark = class {
   }
 };
 
-// src/client/mark-states.js
+// src/shared/mark-states.js
 var MARK_STATES = ["idle", "thinking", "searching", "working", "sending", "orbit", "waiting", "background", "alert", "failed", "done", "replied"];
 var RUNNING_STATES = /* @__PURE__ */ new Set(["thinking", "searching", "working", "sending", "orbit", "done"]);
 var BETWEEN = /* @__PURE__ */ new Set(["waiting", "background", "failed", "replied"]);
@@ -35198,7 +35299,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     dismissToast: (token) => ui.set((state) => state.toast && (token === void 0 || state.toast.token === token) ? { ...state, toast: null } : state),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === void 0 || !Number.isFinite(turn) || !Number.isFinite(time)) return;
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set;
+      update((state) => {
         const turns2 = state[sessionId] ?? {};
         const entry = turns2[turn] ?? {};
         const next = key === "first" && entry.first !== void 0 ? Math.min(entry.first, time) : time;
@@ -35208,7 +35310,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     },
     noteTurnPeer: (sessionId, turn, peerId) => {
       if (sessionId === void 0 || !Number.isFinite(turn)) return;
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set;
+      update((state) => {
         const turns2 = state[sessionId] ?? {};
         const entry = turns2[turn] ?? {};
         if (entry.peer === peerId) return state;
@@ -42560,7 +42663,7 @@ function orderedTeamEntries(roster, updatedAtOf) {
   });
 }
 
-// src/client/agent-logos.js
+// src/shared/agent-logos.js
 var AGENT_LOGOS = {
   "claude-code": {
     "kind": "path",
@@ -42639,7 +42742,7 @@ var AGENT_LOGOS = {
   }
 };
 
-// src/client/agent-routes.js
+// src/shared/agent-routes.js
 var PREFIX = "local-";
 var CUSTOM_PREFIX = `${PREFIX}acp-`;
 var PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -56119,6 +56222,37 @@ var sizes = null;
 var sized = /* @__PURE__ */ new WeakMap();
 var sizeRefs = /* @__PURE__ */ new WeakMap();
 var watchedScrollerOf = /* @__PURE__ */ new WeakMap();
+var nearObservers = /* @__PURE__ */ new WeakMap();
+function watchNearViewport(scroller, node, onChange) {
+  if (typeof IntersectionObserver !== "function") {
+    onChange(true);
+    return () => {
+    };
+  }
+  let entry = nearObservers.get(scroller);
+  if (!entry) {
+    const listeners5 = /* @__PURE__ */ new Map();
+    const observer2 = new IntersectionObserver((records) => {
+      for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i];
+        const cb = listeners5.get(rec.target);
+        if (cb) cb(rec.isIntersecting);
+      }
+    }, { root: scroller, rootMargin: "250px 0px" });
+    entry = { observer: observer2, listeners: listeners5 };
+    nearObservers.set(scroller, entry);
+  }
+  entry.listeners.set(node, onChange);
+  entry.observer.observe(node);
+  return () => {
+    entry.listeners.delete(node);
+    entry.observer.unobserve(node);
+    if (entry.listeners.size === 0) {
+      entry.observer.disconnect();
+      nearObservers.delete(scroller);
+    }
+  };
+}
 function ensureSizeObserver() {
   if (sizes || typeof ResizeObserver !== "function") return sizes;
   sizes = new ResizeObserver((entries2) => {
@@ -56284,8 +56418,29 @@ function ReplyGuide({ box, active }) {
       return void 0;
     }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)));
-    const stops = [watchSize(node, check, own), watchSize(own, check)];
-    return () => stops.forEach((stop) => stop());
+    if (typeof IntersectionObserver !== "function") {
+      const stops = [watchSize(node, check, own), watchSize(own, check)];
+      return () => stops.forEach((stop) => stop());
+    }
+    let sizeStops = null;
+    const stopNear = watchNearViewport(own, node, (isNear) => {
+      if (isNear) {
+        if (sizeStops === null) sizeStops = [watchSize(node, check, own), watchSize(own, check)];
+      } else {
+        if (sizeStops !== null) {
+          sizeStops.forEach((stop) => stop());
+          sizeStops = null;
+        }
+        setLong(false);
+      }
+    });
+    return () => {
+      stopNear();
+      if (sizeStops !== null) {
+        sizeStops.forEach((stop) => stop());
+        sizeStops = null;
+      }
+    };
   }, [active]);
   (0, import_react50.useEffect)(() => {
     if (!long || !scroller) {
@@ -57867,8 +58022,11 @@ function syncGroupChains(flow) {
     else delete curr.dataset.chainPrev;
     if (chainNext) curr.dataset.chainNext = "";
     else delete curr.dataset.chainNext;
-    syncHostAncestors(curr);
-    const turn = curr.closest("[data-bt-group-key]");
+    let turn = curr.closest("[data-bt-group-key]");
+    if (!turn) {
+      syncHostAncestors(curr);
+      turn = curr.closest("[data-bt-group-key]");
+    }
     if (turn) {
       if (chainPrev) turn.dataset.btChainPrev = "";
       else delete turn.dataset.btChainPrev;
@@ -58756,13 +58914,39 @@ function Nothing() {
   return null;
 }
 var SEPARATOR_GAP_MS = 30 * 60 * 1e3;
-function nextTurnStart(turns2, turn) {
-  let next;
+var turnStartIndexCache = /* @__PURE__ */ new WeakMap();
+function turnStartIndexOf(turns2) {
+  let cached = turnStartIndexCache.get(turns2);
+  if (cached !== void 0) return cached;
+  const ordered = [];
   for (const key in turns2) {
-    const candidate = Number(key);
-    if (candidate > turn && turns2[key].first !== void 0 && (next === void 0 || candidate < next)) next = candidate;
+    const first = turns2[key]?.first;
+    if (first !== void 0) ordered.push([Number(key), first]);
   }
-  return next === void 0 ? void 0 : turns2[next].first;
+  ordered.sort((a, b2) => a[0] - b2[0]);
+  const nextByTurn = /* @__PURE__ */ new Map();
+  for (let i = 0; i < ordered.length - 1; i += 1) {
+    nextByTurn.set(ordered[i][0], ordered[i + 1][1]);
+  }
+  cached = { ordered, nextByTurn };
+  turnStartIndexCache.set(turns2, cached);
+  return cached;
+}
+function nextTurnStart(turns2, turn) {
+  if (!turns2 || !Number.isFinite(turn) && turn !== -Infinity) return void 0;
+  const { ordered, nextByTurn } = turnStartIndexOf(turns2);
+  if (ordered.length === 0) return void 0;
+  if (turn === -Infinity) return ordered[0][1];
+  const direct = nextByTurn.get(turn);
+  if (direct !== void 0) return direct;
+  let lo = 0;
+  let hi = ordered.length;
+  while (lo < hi) {
+    const mid = lo + hi >>> 1;
+    if (ordered[mid][0] <= turn) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < ordered.length ? ordered[lo][1] : void 0;
 }
 function openingTurn(turns2, firstTurns, hiddenTurns) {
   if (!turns2 || !firstTurns) return null;
@@ -71542,7 +71726,7 @@ var PRIVACY_CSS = `
 .bt-priv-confirm{height:36px;padding:0 18px}
 `;
 
-// src/client/provider-logo-data.js
+// src/shared/provider-logo-data.js
 var MODEL_MATCHERS = [
   ["deepseek", /(?<![a-z0-9])deepseek|deep[\s_-]?seek/i],
   ["anthropic", /(?<![a-z0-9])(?:anthropic|claude|(?:sonnet|opus|haiku)[-_.\s]?\d)/i],
@@ -75421,7 +75605,7 @@ function DeepSeekServicesPage({ actions, run: run2, Section: Section2, Row: Row4
   );
 }
 
-// src/client/usage-data.js
+// src/shared/usage-data.js
 var HOUR = 0;
 var OWNER = 1;
 var MODEL = 2;
@@ -81571,7 +81755,7 @@ function installFrameWatch(frame3) {
   };
 }
 
-// src/client/learning-card-model.js
+// src/shared/learning-card-model.js
 function proposalPlacement(proposal, turns2) {
   const settled = proposal?.outcome !== void 0;
   if (!Number.isFinite(proposal?.at) || typeof turns2?.values !== "function") return { kind: settled ? "none" : "dock" };
@@ -85731,7 +85915,7 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
   );
 }
 
-// src/client/inbox-text.js
+// src/shared/inbox-text.js
 var INBOX_SECTIONS = [["decide", "Your call"], ["fix", "Needs a fix"], ["suggest", "Suggestions"]];
 var TAGS = {
   approval: "Approval",
