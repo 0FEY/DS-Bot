@@ -835,10 +835,6 @@ test('workspace-watch async ENOSPC awaits the initial poll baseline scan before 
   const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-asyncbase-dsh-'))
   mkdirSync(join(workDir, 'src'), { recursive: true })
   writeFileSync(join(workDir, 'a.txt'), 'v1')
-  t.after(() => {
-    rmSync(workDir, { recursive: true, force: true })
-    rmSync(dshHome, { recursive: true, force: true })
-  })
 
   // Real Linux `ENOSPC` arrives asynchronously through the watcher's 'error' event, NOT as
   // a synchronous throw from fs.watch. Simulate that exactly: the root watcher attaches
@@ -846,10 +842,26 @@ test('workspace-watch async ENOSPC awaits the initial poll baseline scan before 
   // baseline scan was NOT awaited, `watch` resolved while the scan was still capturing,
   // so a file written right after `watch` resolved landed INSIDE the baseline snapshot
   // and never emitted `workspace-changed`.
-  const realWork = await fsp.realpath(workDir)
-  const origReaddir = fsp.readdir
-  let scanWaiting = false
+  let rt
+  let origReaddir
   let releaseScan
+  t.after(async () => {
+    try {
+      releaseScan?.()
+      await rt?.terminalDispose()
+    } finally {
+      if (origReaddir) {
+        fsp.readdir = origReaddir
+        syncBuiltinESMExports()
+      }
+      rmSync(workDir, { recursive: true, force: true })
+      rmSync(dshHome, { recursive: true, force: true })
+    }
+  })
+
+  const realWork = await fsp.realpath(workDir)
+  origReaddir = fsp.readdir
+  let scanWaiting = false
   const scanGate = new Promise((resolve) => { releaseScan = resolve })
   fsp.readdir = async (path, ...rest) => {
     if (String(path) === realWork) {
@@ -859,16 +871,9 @@ test('workspace-watch async ENOSPC awaits the initial poll baseline scan before 
     return origReaddir(path, ...rest)
   }
   syncBuiltinESMExports()
-  t.after(() => {
-    fsp.readdir = origReaddir
-    syncBuiltinESMExports()
-  })
 
-  const { rt, localFeedEvents } = createRuntime(workDir, { dshHome })
-  t.after(async () => {
-    releaseScan?.()
-    await rt.terminalDispose()
-  })
+  let localFeedEvents
+  ;({ rt, localFeedEvents } = createRuntime(workDir, { dshHome }))
   rt.watchPlatform = 'linux'
   rt.workspaceWatchDebounceMs = 20
   rt.workspaceWatchPollMs = 30
