@@ -31,6 +31,7 @@ const { outputFiles } = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
+  nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))],
   external: ['react', 'react-dom'],
   plugins: [{
     name: 'tool-cards-parity-stubs',
@@ -40,6 +41,7 @@ const { outputFiles } = await build({
       bundler.onResolve({ filter: /(dsh-primitives|primitives)\.js$/ }, () => ({ path: 'primitives.js', namespace: 'tcp-stub' }))
       bundler.onLoad({ filter: /.*/, namespace: 'tcp-stub' }, () => ({
         contents: `
+          export const MarkdownText = ({ text }) => text
           export const writeClipboard = async (text) => { globalThis.__copied.push(text); return true }
           export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
           export const fileSizeText = bytes => (Number.isFinite(bytes) ? (bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : bytes + ' B') : '')
@@ -114,6 +116,9 @@ function createHarness() {
         active.e.push({ i, fn, deps, prev })
       }
     },
+    createContext: value => ({ _current: value, Provider: ({ children }) => children }),
+    useContext: ctx => ctx._current,
+    useId: () => 'tcp-id',
     useSyncExternalStore: (_sub, getSnap) => getSnap(),
   }
 

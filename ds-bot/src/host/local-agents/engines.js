@@ -7,7 +7,9 @@ import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } from 'node:path'
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
+import { probeAntigravityQuota } from './quota.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
+import { isBundledExecutable } from './discover.js'
 
 export const KINDS = ['acp', 'codex', 'claude']
 export const PROFILE_SEPARATOR = '@'
@@ -35,6 +37,8 @@ const QODER_CN_SIGN_IN = { file: ['.qoder-cn', '.auth', 'user'] }
 const CLIS = {
   'devin-cli': {
     name: 'Devin CLI', kind: 'acp', command: 'devin', args: ['acp'], version: ['--version'], signIn: 'devin auth login',
+    // A warm Devin runtime keeps the original MCP bridge even after session/load.
+    sessionPerProcess: true,
     // `devin auth status` fetches remote team settings and can time out offline;
     // `devin auth logout` deletes credentials.toml, which requires top-level `windsurf_api_key`.
     signedIn: {
@@ -77,6 +81,7 @@ const CLIS = {
   'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
   'antigravity': {
     name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy acp --login',
+    quota: { minVersion: '1.5.20', probe: probeAntigravityQuota },
     // Antigravity stores OAuth credentials via go-keyring: macOS Keychain
     // (`gemini` / `antigravity`) on macOS and Windows Credential Manager
     // (`gemini:antigravity`) on Windows. When the OS keyring is unavailable or
@@ -103,19 +108,39 @@ const CLIS = {
     // models.availableModels. The ACP reply can be a partial snapshot while the CLI
     // is still fetching its catalog (#2145), so the probe merges both sources.
     modelsArgs: ['models'],
+    // Dynamic ACP MCP servers in agy hit a 16 KiB eager schema ceiling and hard-
+    // disable tools past the cap (#2212). Keeping tools/list under 13.5 KiB leaves
+    // headroom for Go JSON escaping while exposing deferred tools progressively.
+    mcpSchemaBudget: 13_500,
     cwdPerProcess: true,
+    // A shared agy process can route a session's team tool through another bridge.
+    sessionPerProcess: true,
     modes: {
       'read-only': ['default'],
       'workspace-write': ['accept-edits'],
       'danger-full-access': ['auto'],
     },
   },
-  'opencode': { name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true },
+  // `opencode auth logout` leaves an empty object in auth.json, so the file alone is not proof of a session.
+  // 2.x keeps its login in its own SQLite database; `auth.json` is a v1 leftover it neither
+  // writes nor deletes, so the probe reads the database first and only falls back to the file
+  // when no 2.x database exists. See probeOpenCodeAuth.
+  'opencode': {
+    name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true,
+    signedIn: { openCodeAuth: true },
+  },
   'cline': { name: 'Cline', kind: 'acp', command: 'cline', args: ['--acp'], version: ['--version'], signIn: 'cline auth', env: { CLINE_SESSION_BACKEND_MODE: 'local' } },
   'kilo': { name: 'Kilo CLI', kind: 'acp', command: 'kilo', commands: ['kilo', 'kilocode'], args: ['acp'], version: ['--version'], signIn: 'kilo auth' },
   'goose': { name: 'Goose', kind: 'acp', command: 'goose', args: ['acp'], version: ['--version'], signIn: 'goose configure' },
-  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok' },
-  'kimi-cli': { name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login' },
+  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', signedIn: { grokAuth: true } },
+  // One route over two installs: Kimi Code 2.x reads KIMI_CODE_HOME then ~/.kimi-code, and
+  // Kimi CLI 1.x keeps its login in KIMI_SHARE_DIR (~/.kimi). See probeKimiAuth.
+  'kimi-cli': {
+    name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login',
+    // A warm Kimi process keeps the old MCP endpoint on session/load (#3119).
+    sessionPerProcess: true,
+    signedIn: { kimiAuth: true },
+  },
   'qwen-code': { name: 'Qwen Code', kind: 'acp', command: 'qwen', args: ['--acp'], version: ['--version'], signIn: 'qwen', signedIn: { file: ['.qwen', 'oauth_creds.json'] } },
   'codebuddy': {
     name: 'CodeBuddy Code', kind: 'acp', command: 'codebuddy', commands: ['codebuddy', 'codebuddy-code'], args: ['--acp'], version: ['--version'], signIn: 'codebuddy',
@@ -166,8 +191,11 @@ function quotePowerShellSingle(value) {
 // Isolated profile specs include their config directory environment variable so the user
 // signs into that profile instead of the default global account.
 export function signInFor(spec, path, { platform = process.platform } = {}) {
-  const base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
-  if (!base) return undefined
+  let base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
+  if (!base || (typeof path === 'string' && hasControlChars(path))) return undefined
+  if (platform === 'win32' && isBundledExecutable(spec.command, path)) {
+    base = `& ${quotePowerShellSingle(path)}${base.slice(spec.command.length)}`
+  }
   if (spec?.profile === true && spec.profileEnvKey && spec.profileDir) {
     const key = String(spec.profileEnvKey)
     if (!ENV_KEY_RE.test(key) || hasControlChars(String(spec.profileDir))) return undefined
@@ -337,6 +365,38 @@ export function validateProfileEnv(raw) {
     clean[key] = rawValue
   }
   return clean
+}
+
+// A configured folder can be gone (deleted, or a drive that is not mounted), and a CLI cannot start
+// in one: take the first candidate that really is a folder, and the last one when none is, so the
+// caller still gets a usable path instead of an ENOENT from spawn.
+export async function firstExistingFolder(candidates, isFolder) {
+  const list = (candidates ?? []).filter(folder => typeof folder === 'string' && folder !== '')
+  if (list.length === 0) return undefined
+  if (typeof isFolder !== 'function') return list[0]
+  for (const folder of list) {
+    if (await isFolder(folder).catch(() => false)) return folder
+  }
+  return list.at(-1)
+}
+
+// Where a local Agent's CLI starts: the folder DS Bot gives the Session, unless that folder is gone
+// (deleted, or a drive that is not mounted) — then where the Session really is, then the caller's
+// fallbacks. A path that does not exist would make `spawn` fail with ENOENT mid-turn.
+export async function cliStartFolder({
+  sessionId,
+  session,
+  resolveSession,
+  readSessionHeader,
+  sessionFolder,
+  isFolder,
+  fallbacks = [],
+}) {
+  const cold = session === undefined && typeof readSessionHeader === 'function'
+  const header = cold ? await readSessionHeader(sessionId) : session?.header
+  if (session === undefined && !cold && typeof resolveSession === 'function') session = await resolveSession(sessionId)
+  const folder = sessionFolder?.(cold ? { id: sessionId, header } : session)
+  return firstExistingFolder([folder, header?.cwd, ...fallbacks], isFolder)
 }
 
 export function profileEnvFor(baseRoute, profileDir, extraEnv = {}, { platform = process.platform } = {}) {
@@ -559,7 +619,7 @@ export function validateCustom({ name, command, args }) {
 export const MODES = {
   'read-only': { acp: ['ask', 'plan', 'read-only', 'readonly'], claude: 'plan', codex: 'read-only' },
   'workspace-write': { acp: ['accept-edits', 'accept_edits', 'acceptEdits'], claude: 'acceptEdits', codex: 'workspace-write' },
-  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve'], claude: 'bypassPermissions', codex: 'danger-full-access' },
+  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve', 'full_access'], claude: 'bypassPermissions', codex: 'danger-full-access' },
 }
 export const acpMode = (preset, advertised, modes) => {
   const wanted = modes?.[preset] ?? MODES[preset]?.acp ?? []

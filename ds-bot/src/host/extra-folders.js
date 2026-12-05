@@ -26,13 +26,15 @@ export function install(rt) {
     const own = room?.workDir !== undefined ? [] : rt.botOf(botId)?.extraDirs ?? []
     return [...new Set([...own, ...(room?.extraDirs ?? [])])]
   }
-  // A Bot on a local agent CLI changes files through the CLI, which keeps its own
-  // permissions and never asks DSH to escalate, so extra folders do nothing there.
+  // A Bot on a local agent CLI manages its own file permissions through the CLI rather
+  // than DSH's sandbox escalation, so DS Bot's auto-approval and "Always allow" grants
+  // apply only to model-backed Sessions, while extra folders still reach the CLI prompt,
+  // Claude's `--add-dir`, and the workspace right panel.
   const onLocalAgent = bot => !['model', undefined].includes(rt.engineOfBot?.(bot))
   // A group's own Session only relays and has none.
   const extraDirsOfSession = (sessionId) => {
     const botId = sessionId === undefined ? undefined : rt.selfOf(sessionId)
-    if (botId === undefined || onLocalAgent(rt.botOf(botId))) return []
+    if (botId === undefined) return []
     return extraDirsOf({ botId, roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId })
   }
 
@@ -78,6 +80,8 @@ export function install(rt) {
   // Whether every path the call changes lies in the Session's own folder or in one of its
   // extra folders. Only a Session that may write its own folder writes the others too.
   async function covered(call, sessionId) {
+    const botId = sessionId === undefined ? undefined : rt.selfOf(sessionId)
+    if (botId !== undefined && onLocalAgent(rt.botOf(botId))) return false
     const extras = extraDirsOfSession(sessionId)
     const policy = ctx.get?.('sandboxPolicy')?.resolve?.({ session: call.session })
     const base = rt.sessionFolder(call.session)
@@ -115,6 +119,19 @@ export function install(rt) {
   const sectionFor = (sessionId, agent) => {
     const extras = extraDirsOfSession(sessionId)
     if (extras.length === 0) return ''
+    const bot = sessionId === undefined ? undefined : rt.botOf(rt.selfOf(sessionId))
+    if (bot !== undefined && onLocalAgent(bot)) {
+      const cap = rt.localAgentCapability?.(bot)
+      const note = cap?.engineKind === 'claude'
+        ? 'Use full paths for files there. These folders are also passed to your CLI workspace via --add-dir.'
+        : 'Use full paths for files there. Your local agent CLI applies its own file permissions when working in these folders.'
+      return [
+        '## Your extra folders',
+        `Besides your working folder, you also work in ${extras.length === 1 ? 'this folder' : 'these folders'}:`,
+        ...extras.map(dir => `- ${dir}`),
+        note,
+      ].join('\n')
+    }
     const fileTools = patchParserAvailable ? 'write, edit or apply_patch' : 'write or edit'
     const workingDirHint = hasWorkingDirectoryTool(agent) ? ' working_directory can take this conversation into one of these folders.' : ''
     return [

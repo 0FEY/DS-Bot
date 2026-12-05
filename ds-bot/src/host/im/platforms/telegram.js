@@ -61,7 +61,11 @@ export default {
         if (download) {
           if (!response.ok) {
             await discardBody(response)
-            throw Object.assign(new Error(`Telegram answered ${response.status}`), { status: response.status, permanent: response.status >= 400 && response.status < 500 })
+            // 429 (and any 5xx/network failure further down) can succeed on a
+            // retry: only a genuine client error is permanent. Marking 429
+            // permanent stripped the attachment and advanced the offset past
+            // a message that a retry would have delivered whole.
+            throw Object.assign(new Error(`Telegram answered ${response.status}`), { status: response.status, permanent: response.status >= 400 && response.status < 500 && response.status !== 429 })
           }
           const got = await readCappedBytes(response, limit)
           if (got.overLimit || got.bytes === undefined) {
@@ -117,11 +121,25 @@ export default {
       }
       try {
         const file = await call('getFile', { file_id: item.file_id })
-        if (!file?.file_path) throw new Error('Telegram did not return a file path')
+        // A successful getFile without the optional file_path is not a
+        // transient failure: Telegram documented the field as absent when the
+        // file cannot be downloaded, so retrying the identical call can never
+        // produce it. Degrading to the user-facing note here keeps the
+        // message's text flowing instead of wedging every later update behind
+        // an attachment that will never arrive.
+        if (!file?.file_path) throw Object.assign(new Error('Telegram did not return a file path'), { permanent: true })
         const data = await call(file.file_path, {}, { download: true, timeout: 60_000, limit: kind === 'photo' ? IMAGE_LIMIT : FILE_LIMIT })
         return { file, data }
       } catch (error) {
         if (error?.stopped || stopped) throw error
+        // A download that can succeed on a second try — a network drop, a
+        // timeout, a rate limit or a server-side 5xx — must fail the whole
+        // update so the batch loop holds the offset and the message is retried
+        // complete. Only genuine permanent failures (4xx, oversize) degrade to
+        // the user-facing note.
+        const permanent = error?.permanent === true
+          || (typeof error?.status === 'number' && error.status >= 400 && error.status < 500 && error.status !== 429)
+        if (!permanent) throw error
         const why = reason(error)
         env.log?.warn?.('ds-bot im: telegram %s not fetched: %s', kind, why)
         const detail = /file is too big/i.test(why)
@@ -135,7 +153,8 @@ export default {
       const images = []
       const files = []
       const notes = []
-      const photo = Array.isArray(message.photo) && message.photo.length > 0 ? message.photo.reduce((a, b) => ((b.file_size ?? 0) > (a.file_size ?? 0) ? b : a)) : undefined
+      const photoItems = Array.isArray(message.photo) ? message.photo.filter(item => item !== null && typeof item === 'object') : []
+      const photo = photoItems.length > 0 ? photoItems.reduce((a, b) => ((b?.file_size ?? 0) > (a?.file_size ?? 0) ? b : a)) : undefined
       if (photo?.file_id !== undefined) {
         const got = await fetchMedia(photo, 'photo')
         if (got.data !== undefined) images.push({ mediaType: 'image/jpeg', data: Buffer.from(got.data).toString('base64') })
@@ -164,14 +183,22 @@ export default {
 
     const onUpdate = async (update) => {
       if (update.message !== undefined) {
+        // A null or non-object payload cannot even be identified: skip the
+        // piecewise instead of throwing — one malformed frame must never wedge
+        // every valid update behind it.
+        if (update.message === null || typeof update.message !== 'object') {
+          env.log?.warn?.('ds-bot im: telegram skipped a malformed message frame')
+          return
+        }
         const message = update.message
-        const chat = message.chat ?? {}
+        const chat = (message.chat !== null && typeof message.chat === 'object') ? message.chat : {}
         const kind = chat.type === 'private' ? 'direct' : 'group'
-        const from = message.from ?? {}
+        const from = (message.from !== null && typeof message.from === 'object') ? message.from : {}
         const raw = String(message.text ?? message.caption ?? '')
+        const entities = Array.isArray(message.entities) ? message.entities : []
         const mentioned = kind === 'group' && (
           (selfName !== '' && raw.includes(selfName))
-          || (message.entities ?? []).some(entity => entity.type === 'mention' && raw.slice(entity.offset, entity.offset + entity.length) === selfName)
+          || entities.some(entity => entity?.type === 'mention' && raw.slice(entity.offset, entity.offset + entity.length) === selfName)
           || message.reply_to_message?.from?.is_bot === true && selfName !== '' && message.reply_to_message?.from?.username === selfName.slice(1)
           || /^\/\w+@/.test(raw) && raw.toLowerCase().includes(selfName.toLowerCase())
         )
@@ -189,21 +216,33 @@ export default {
         return
       }
       if (update.callback_query !== undefined) {
+        if (update.callback_query === null || typeof update.callback_query !== 'object') {
+          env.log?.warn?.('ds-bot im: telegram skipped a malformed callback frame')
+          return
+        }
         const query = update.callback_query
-        const message = query.message ?? {}
-        const chat = message.chat ?? {}
-        const from = query.from ?? {}
+        const message = (query.message !== null && typeof query.message === 'object') ? query.message : {}
+        const chat = (message.chat !== null && typeof message.chat === 'object') ? message.chat : {}
+        const from = (query.from !== null && typeof query.from === 'object') ? query.from : {}
         await call('answerCallbackQuery', { callback_query_id: query.id }).catch(() => {})
+        // Answering the callback was another network round trip: the adapter may
+        // have been stopped while it was in flight, and delivering the action now
+        // must not look like a failure (which would wedge this update's retry).
+        if (stopped) throw stoppedError()
         await handlers.onAction({
           chat: { key: String(chat.id), kind: chat.type === 'private' ? 'direct' : 'group', title: chat.title ?? nameOf(from) },
           sender: { id: String(from.id ?? ''), name: nameOf(from) },
           data: String(query.data ?? ''),
           messageId: message.message_id,
+          // The platform's own callback id: the host dedupes redelivered actions
+          // by it and derives the card answer's idempotency request id from it.
+          id: query.id === undefined || query.id === null ? undefined : String(query.id),
         })
       }
     }
 
     let attempt = 0
+    let deliveryFailures = 0
     let ready = false
     // The first getMe is part of the poll loop: a network failure there is a retry,
     // not the end of the connection (#1119). A refused token stops instead.
@@ -217,12 +256,63 @@ export default {
             handlers.onStatus({ state: 'ready', account: { id: String(me.id), name: selfName || String(me.id) } })
           }
           const updates = await call('getUpdates', { offset: env.runtime.get().offset ?? 0, timeout: POLL_TIMEOUT, allowed_updates: UPDATES }, { timeout: (POLL_TIMEOUT + 15) * 1000 })
-          for (const update of Array.isArray(updates) ? updates : []) {
+          // A getupdates answer that is not an array of update objects is a
+          // malformed transport frame, not an idle poll: nothing in it can be
+          // trusted, so it is retried like a network failure rather than treated
+          // as an empty batch.
+          if (!Array.isArray(updates)) throw Object.assign(new Error('Telegram answered a malformed update list'), { malformed: true })
+          let batchComplete = true
+          for (const update of updates) {
+            if (stopped) return
+            // A non-object frame cannot even be identified by update_id: skip it
+            // so one malformed entry never wedges the whole batch. Any object
+            // without a numeric update_id never moves the offset, so it cannot
+            // be confirmed either — same treatment.
+            if (update === null || typeof update !== 'object') {
+              env.log?.warn?.('ds-bot im: telegram skipped a malformed update frame')
+              continue
+            }
+            // Delivery errors are handled entirely inside this batch loop and
+            // NEVER escape into the outer getUpdates transport error handler,
+            // where error.permanent or a 409 status would fatally stop the whole
+            // Telegram connection for what is a problem of one update.
+            //
+            // The offset moves only past an update that was delivered: a
+            // retryable failure breaks out of the batch with the offset
+            // unadvanced, and the next poll re-reads this update (and everything
+            // behind it) after a bounded backoff. A delivery failure the host
+            // marks permanent — one that can never succeed no matter how often
+            // the identical update is retried, like a corrupt target session —
+            // is logged and skipped past instead of head-of-line blocking every
+            // later update forever. Updates the handler ignores (no message, no
+            // callback) resolve like any other, so an unsupported update can
+            // never block the queue either.
+            try {
+              await onUpdate(update)
+            } catch (error) {
+              if (error?.stopped === true || stopped) return
+              if (error?.permanent === true) {
+                env.log?.warn?.('ds-bot im: telegram update %s can never be delivered, skipping: %s', update.update_id, reason(error))
+              } else {
+                env.log?.warn?.('ds-bot im: telegram update failed, will retry: %s', reason(error))
+                deliveryFailures += 1
+                batchComplete = false
+                await retryWait(retryDelay(deliveryFailures - 1))
+                if (stopped) return
+                break
+              }
+            }
+            if (stopped) return
             if (typeof update.update_id === 'number') env.runtime.set({ offset: update.update_id + 1 })
-            await onUpdate(update).catch(error => env.log?.warn?.('ds-bot im: telegram update failed: %s', reason(error)))
           }
-          attempt = 0
-          handlers.onStatus({ state: 'ready' })
+          if (batchComplete) {
+            // The failure counter resets only once a whole batch landed; a host
+            // that keeps refusing backs off further with every retry instead of
+            // re-polling in a tight loop.
+            deliveryFailures = 0
+            attempt = 0
+            handlers.onStatus({ state: 'ready' })
+          }
         } catch (error) {
           if (error.stopped || stopped) return
           if (error.status === 409) {

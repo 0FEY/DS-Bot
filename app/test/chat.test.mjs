@@ -13,11 +13,11 @@ const assistantStream = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-llm/
 const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-values'))
 const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
 const stubs = {
-  'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
+  'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const AgentActivityRow = ({ items, live }) => ({ type: "agent-activity", props: { items, live, children: items ?? [] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
   'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetDock = () => null\nexport const AnsweredReply = () => null\nexport const ViewCard = () => null\n',
   'model-menu.js': 'export const ModelChoiceDock = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
-  'primitives.js': 'export const FishLogo = ({ size, className }) => ({ type: "fish-logo", props: { size, className, children: [] } })\nexport const MarkdownText = ({ text }) => ({ type: "markdown", props: { text, children: [text] } })\nexport const writeClipboard = async () => true\nexport const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ""))?.[1] ?? ""\nexport const fileSizeText = bytes => (Number.isFinite(bytes) ? `${bytes} B` : "")\n',
+  'primitives.js': 'export const FishLogo = ({ size, className }) => ({ type: "fish-logo", props: { size, className, children: [] } })\nexport const MarkdownText = ({ text }) => ({ type: "markdown", props: { text, children: [text] } })\nexport const JsonBlock = ({ value }) => ({ type: "json-block", props: { value, children: [] } })\nexport const writeClipboard = async () => true\nexport const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ""))?.[1] ?? ""\nexport const fileSizeText = bytes => (Number.isFinite(bytes) ? `${bytes} B` : "")\n',
 }
 const { outputFiles } = await build({
   entryPoints: [fileURLToPath(new URL('../ui/src/chat.js', import.meta.url))],
@@ -78,7 +78,14 @@ const react = {
   },
   useRef: initial => slot(() => ({ current: initial === null ? field : initial })),
   useEffect: effect, useLayoutEffect: effect,
-  useMemo: make => make(),
+  useMemo: (make, deps) => {
+    const cell = slot(() => ({}))
+    if (!cell.deps || !deps || deps.some((value, index) => !Object.is(value, cell.deps[index]))) {
+      cell.deps = deps
+      cell.value = make()
+    }
+    return cell.value
+  },
   useCallback: fn => fn,
   useId: () => slot(() => ({ id: 'card-id' })).id,
   useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
@@ -213,13 +220,14 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 // Mounts a Bot's chat with `prefs` in the roster, types a draft, and returns the
 // send log plus the rendered tree accessor.
-const view = (prefs, ready = true, question, { ui = {} } = {}) => {
+const view = (prefs, ready = true, question, { ui = {}, uiActions = {} } = {}) => {
   const listeners = new Set()
   const sent = []
   const answered = []
   const roster = { ready, prefs, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, questions: question ? { b1: question } : {} }
   const team = {
     actions: {
+      ...uiActions,
       noteSent() {},
       send: async (sessionId, text) => { sent.push([sessionId, text]) },
       speech: () => undefined,
@@ -251,12 +259,101 @@ const view = (prefs, ready = true, question, { ui = {} } = {}) => {
 
 test('with Enter sending on, a plain Enter sends the draft and clears it', async () => {
   const { sent, tree } = view({ enterToSend: true })
+  assert.equal(all(tree(), node => node.props?.role === 'tablist').length, 0)
+  assert.equal(new URL(sse.get('b1').url, 'http://localhost').searchParams.has('stats'), false)
   const event = enter()
   textarea(tree()).props.onKeyDown(event)
   await tick()
   assert.equal(event.prevented, true)
   assert.deepEqual(plain(sent), [['b1', 'hi']])
   assert.equal(textarea(tree()).props.value, '')
+})
+
+test('DM jump reopens the session once after its initial load fails', async () => {
+  const ui = { messageJump: null }
+  const notices = []
+  const scrolled = []
+  const highlights = []
+  const fetch = sandbox.fetch
+  let opens = 0
+  sandbox.fetch = (url, ...args) => {
+    if (new URL(url, 'http://localhost').searchParams.get('id') === 'b1') opens += 1
+    return fetch(url, ...args)
+  }
+  field.querySelectorAll = () => []
+  const { tree, pushFrame, unmount } = view({}, true, undefined, {
+    ui,
+    uiActions: {
+      notice: text => notices.push(text),
+      finishMessageJump: jump => {
+        assert.equal(jump, ui.messageJump)
+        ui.messageJump = null
+      },
+    },
+  })
+  try {
+    assert.equal(opens, 1)
+    const first = sse.get('b1')
+    first.close()
+    await tick()
+    const failedTree = tree()
+    assert.ok(all(failedTree, node => node.props?.className === 'dsb-session-error').length)
+    ui.messageJump = { sessionId: 'b1', role: 'response', messageId: 'event:2' }
+    tree()
+    await tick()
+    assert.equal(opens, 2, 'the jump must reopen the failed initial session')
+    assert.notEqual(sse.get('b1'), first)
+    pushFrame({
+      type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 2, hasMore: false,
+      records: [
+        { event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+        { event: { type: 'assistant/message', seq: 2, time: 110, data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Recovered reply' }] } } } },
+      ],
+    })
+    await tick()
+    field.querySelectorAll = () => [{
+      getAttribute: name => ({ 'data-bt-message-session': 'b1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'event:2' })[name],
+      scrollIntoView: ({ block }) => scrolled.push(block),
+      classList: { add: name => highlights.push(name), remove() {} },
+    }]
+    assert.match(JSON.stringify(tree()), /Recovered reply/)
+    await tick()
+    await tick()
+    assert.equal(opens, 2)
+    assert.equal(ui.messageJump, null)
+    assert.deepEqual(scrolled, ['center'])
+    assert.deepEqual(highlights, ['bt-message-jump'])
+    assert.deepEqual(notices, [])
+  } finally {
+    unmount()
+    sandbox.fetch = fetch
+    delete field.querySelectorAll
+  }
+})
+
+test('DM jump reports a missing result when no earlier history remains', async () => {
+  const ui = { messageJump: null }
+  const notices = []
+  field.querySelectorAll = () => []
+  const { tree, pushFrame, unmount } = view({}, true, undefined, {
+    ui,
+    uiActions: { notice: text => notices.push(text), finishMessageJump: () => { ui.messageJump = null } },
+  })
+  try {
+    pushFrame({
+      type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 1, hasMore: false,
+      records: [{ event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } }],
+    })
+    await tick()
+    tree()
+    ui.messageJump = { sessionId: 'b1', role: 'response', messageId: 'event:2' }
+    tree()
+    assert.equal(ui.messageJump, null)
+    assert.deepEqual(notices, ['Message not found in history'])
+  } finally {
+    unmount()
+    delete field.querySelectorAll
+  }
 })
 
 test('with Enter sending off, a plain Enter is a newline and the send button sends', async () => {
@@ -393,6 +490,7 @@ test('group chat adapts room-chat bot/event items to post/relay and preserves ea
   let latestItems = [
     { id: '3', kind: 'bot', botId: 'b1', name: 'Alpha', color: 'blue', text: 'First', time: 300 },
     { id: '4', kind: 'event', event: 'done', botId: 'b1', name: 'Alpha', color: 'blue', time: 400 },
+    { id: '5', kind: 'event', event: 'failed', botId: 'b2', name: 'Beta', color: 'green', code: 'INVALID_REQUEST', status: 400, requestId: 'req-400', text: '400 {"error":{"message":"Unknown parameter"}}', time: 500 },
   ]
   const earlierItems = [
     { id: '1', kind: 'user', text: 'Older prompt', time: 100 },
@@ -406,29 +504,32 @@ test('group chat adapts room-chat bot/event items to post/relay and preserves ea
   try {
     await tick()
     let { tree, main } = room.rowsOf()
-    assert.deepEqual(plain(main.map(i => [i.id, i.kind])), [['3', 'post'], ['4', 'relay']])
+    assert.deepEqual(plain(main.map(i => [i.id, i.kind])), [['3', 'post'], ['4', 'relay'], ['5', 'relay']])
     assert.equal(main[0].botId, 'b1')
     assert.equal(main[1].reply.kind, 'done')
+    assert.equal(main[2].reply.kind, 'failed')
+    assert.equal(main[2].reply.status, 400)
+    assert.equal(main[2].reply.requestId, 'req-400')
 
-    // User loads earlier page: items become [1, 2, 3, 4] and cursor becomes null.
+    // User loads earlier page: items become [1, 2, 3, 4, 5] and cursor becomes null.
     const loadEarlierBtn = all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft')[0]
     assert.ok(loadEarlierBtn, 'Load earlier button should show while cursor is present')
     loadEarlierBtn.props.onClick()
     await tick()
     ;({ tree, main } = room.rowsOf())
-    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4'])
+    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5'])
     assert.equal(all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft').length, 0, 'cursor is null after loading all history')
 
     // A room SSE event arrives with a new reply on the newest page -> earlier items [1, 2]
     // and cursor (null) MUST be preserved, not overwritten.
     latestItems = [
       ...latestItems,
-      { id: '5', kind: 'bot', botId: 'b2', name: 'Beta', color: 'green', text: 'New reply', time: 500 },
+      { id: '6', kind: 'bot', botId: 'b2', name: 'Beta', color: 'green', text: 'New reply', time: 600 },
     ]
     room.emit('room', { roomId: 'r1' })
     await tick()
     ;({ tree, main } = room.rowsOf())
-    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5'])
+    assert.deepEqual(plain(main.map(i => i.id)), ['1', '2', '3', '4', '5', '6'])
     assert.equal(all(tree, child => child.type === 'button' && child.props?.className === 'bt-soft').length, 0, 'SSE refresh must not rewind cursor')
   } finally {
     room.unmount()
@@ -482,7 +583,7 @@ test('a synthetic group message jump pages within the searched part until it fin
       cursors.push(body.cursor?.beforeSeq)
       const older = body.cursor?.beforeSeq === 10
       field.querySelectorAll = () => older && found ? [newer, otherSession, row('line:1')] : [newer, otherSession]
-      const next = body.cursor === undefined ? { part: 1, beforeSeq: 10 } : { part: 0 }
+      const next = body.cursor === undefined ? { part: 1, beforeSeq: 10 } : null
       const id = older ? 'line:1' : 'line:2'
       return { roomId: 'r1', items: older && !found ? [] : [{ id, messageId: id, sessionId: 'r1', kind: 'bot', botId: 'b1', text: snippet }], cursor: next }
     }, ui, {
@@ -504,6 +605,225 @@ test('a synthetic group message jump pages within the searched part until it fin
     }
   }
 })
+
+test('group jump crosses empty parts and finds a reply anchored to an older part', async () => {
+  const calls = []
+  const notices = []
+  const scrolled = []
+  const target = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1', sessionIds: ['r1', 'old-part'] }
+  const ui = { messageJump: target }
+  const row = {
+    getAttribute: name => ({ 'data-bt-message-session': 'old-part', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:1' })[name],
+    scrollIntoView: () => scrolled.push('line:1'),
+    classList: { add() {}, remove() {} },
+  }
+  field.querySelectorAll = () => []
+  const room = mountRoom(async (_name, body) => {
+    calls.push(body.cursor ?? null)
+    if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 2, beforeSeq: 10 } }
+    if (body.cursor.beforeSeq === 10) return { roomId: 'r1', items: [], cursor: { part: 1 } }
+    if (body.cursor.part === 1) return { roomId: 'r1', items: [], cursor: { part: 0 } }
+    field.querySelectorAll = () => [row]
+    return { roomId: 'r1', items: [{ id: '1', messageId: 'line:1', sessionId: 'old-part', kind: 'bot', botId: 'b1', text: 'Earlier' }], cursor: null }
+  }, ui, {
+    notice: text => notices.push(text),
+    finishMessageJump: jump => { assert.equal(jump, target); ui.messageJump = null },
+  })
+  try {
+    for (let i = 0; i < 12 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+    await tick()
+    await tick()
+    assert.deepEqual(plain(calls), [null, { part: 2, beforeSeq: 10 }, { part: 1 }, { part: 0 }])
+    assert.deepEqual(scrolled, ['line:1'])
+    assert.deepEqual(notices, [])
+    assert.equal(ui.messageJump, null)
+  } finally {
+    room.unmount()
+    delete field.querySelectorAll
+  }
+})
+
+test('group jump reports exhausted history, failed pages, and the 20 page limit distinctly', async () => {
+  for (const scenario of ['missing', 'failed', 'limit', 'stalled']) {
+    const calls = []
+    const notices = []
+    const target = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+    const ui = { messageJump: target }
+    field.querySelectorAll = () => []
+    const room = mountRoom(async (_name, body) => {
+      calls.push(body.cursor ?? null)
+      if (scenario === 'failed' && body.cursor) throw new Error('network')
+      const index = calls.length
+      const cursor = scenario === 'missing' ? null : scenario === 'stalled' ? { part: 0, beforeSeq: 10 } : { part: 0, beforeSeq: 1000 - index }
+      return { roomId: 'r1', items: [], cursor }
+    }, ui, { notice: text => notices.push(text), finishMessageJump: () => { ui.messageJump = null } })
+    try {
+      for (let i = 0; i < 80 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+      assert.equal(ui.messageJump, null, scenario)
+      assert.equal(notices.length, 1, scenario)
+      if (scenario === 'missing') assert.equal(notices[0], 'Message not found in history')
+      if (scenario === 'failed' || scenario === 'stalled') assert.equal(notices[0], 'Could not load earlier messages')
+      if (scenario === 'limit') {
+        assert.equal(notices[0], 'Message is further back; scroll up to load more')
+        assert.equal(calls.length, 21, 'one initial page and at most 20 automatic earlier pages')
+      }
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  }
+})
+
+test('a newer jump or leaving the chat cancels the old jump without a stale notice', async () => {
+  for (const mode of ['replace', 'leave']) {
+    const notices = []
+    const scrolled = []
+    let resolvePage
+    const first = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+    const second = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:2' }
+    const ui = { messageJump: first }
+    field.querySelectorAll = () => []
+    const room = mountRoom(async (_name, body) => {
+      if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 0, beforeSeq: 10 } }
+      return new Promise(resolve => { resolvePage = resolve })
+    }, ui, { notice: text => notices.push(text), finishMessageJump: jump => { if (ui.messageJump === jump) ui.messageJump = null } })
+    try {
+      for (let i = 0; i < 5 && !resolvePage; i += 1) { await tick(); room.rowsOf() }
+      assert.equal(typeof resolvePage, 'function')
+      ui.messageJump = mode === 'replace' ? second : null
+      room.rowsOf()
+      if (mode === 'replace') {
+        field.querySelectorAll = () => [{
+          getAttribute: name => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:2' })[name],
+          scrollIntoView: () => scrolled.push('line:2'), classList: { add() {}, remove() {} },
+        }]
+      }
+      resolvePage({ roomId: 'r1', items: [], cursor: null })
+      for (let i = 0; i < 5 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+      await tick()
+      await tick()
+      assert.deepEqual(notices, [], mode)
+      assert.deepEqual(scrolled, mode === 'replace' ? ['line:2'] : [], mode)
+      assert.equal(ui.messageJump, null)
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  }
+})
+
+test('a failed page requested by an older jump does not fail its replacement', async () => {
+  let rejectOld
+  let loads = 0
+  const notices = [], scrolled = []
+  const first = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+  const second = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:2' }
+  const ui = { messageJump: first }
+  field.querySelectorAll = () => []
+  const room = mountRoom(async (_name, body) => {
+    if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 0, beforeSeq: 10 } }
+    loads += 1
+    if (loads === 1) return new Promise((_resolve, reject) => { rejectOld = reject })
+    field.querySelectorAll = () => [{
+      getAttribute: name => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:2' })[name],
+      scrollIntoView: () => scrolled.push('line:2'), classList: { add() {}, remove() {} },
+    }]
+    return { roomId: 'r1', items: [], cursor: null }
+  }, ui, { notice: text => notices.push(text), finishMessageJump: jump => { if (ui.messageJump === jump) ui.messageJump = null } })
+  try {
+    for (let i = 0; i < 5 && !rejectOld; i += 1) { await tick(); room.rowsOf() }
+    assert.equal(typeof rejectOld, 'function')
+    ui.messageJump = second
+    room.rowsOf()
+    rejectOld(new Error('old request failed'))
+    for (let i = 0; i < 10 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+    await tick(); await tick()
+    assert.deepEqual(notices, [])
+    assert.deepEqual(scrolled, ['line:2'])
+    assert.equal(loads, 2)
+  } finally {
+    room.unmount()
+    delete field.querySelectorAll
+  }
+})
+
+for (const scenario of [
+  { name: 'a new jump retries after a previous jump failed', firstJump: true },
+  { name: 'a first jump retries when manual paging fails in flight', jumpDuringLoad: true },
+  { name: 'a mounted result is highlighted without a request after paging failed', mounted: true },
+]) {
+  test(scenario.name, async () => {
+    const cursor = { part: 0, beforeSeq: 10 }
+    const result = { id: '1', kind: 'bot', botId: 'b1', text: 'Result', messageId: 'line:1' }
+    const target = { sessionId: 'r1', group: true, role: 'response', messageId: result.messageId }
+    const requests = []
+    const notices = []
+    const scrolled = []
+    const highlights = []
+    let rejectPage
+    let mounted = scenario.mounted === true
+    const row = {
+      getAttribute: key => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': result.messageId })[key],
+      scrollIntoView: options => scrolled.push(options.block),
+      classList: { add: value => highlights.push(value), remove() {} },
+    }
+    const ui = { messageJump: null }
+    field.querySelectorAll = () => mounted ? [row] : []
+    const room = mountRoom(async (name, body) => {
+      assert.equal(name, 'room-chat')
+      requests.push(body.cursor ?? null)
+      if (!body.cursor) return { roomId: 'r1', items: mounted ? [result] : [], cursor }
+      if (requests.length === 2) return new Promise((_resolve, reject) => { rejectPage = reject })
+      mounted = true
+      return { roomId: 'r1', items: [result], cursor: null }
+    }, ui, {
+      notice: text => notices.push(text),
+      finishMessageJump: jump => {
+        assert.equal(jump, ui.messageJump)
+        ui.messageJump = null
+      },
+    })
+    try {
+      await tick()
+      if (scenario.firstJump) ui.messageJump = { ...target }
+      const { tree } = room.rowsOf()
+      if (!scenario.firstJump) {
+        const [loadEarlier] = all(tree, node => node.type === 'button' && node.props.children.includes('Load earlier'))
+        assert.ok(loadEarlier)
+        void loadEarlier.props.onClick()
+      }
+      assert.deepEqual(plain(requests), [null, cursor])
+      if (scenario.jumpDuringLoad) {
+        ui.messageJump = { ...target }
+        room.rowsOf()
+      }
+      rejectPage(new Error('network'))
+      await tick()
+      room.rowsOf()
+      if (!scenario.jumpDuringLoad) {
+        assert.equal(ui.messageJump, null)
+        assert.deepEqual(notices, scenario.firstJump ? ['Could not load earlier messages'] : [])
+        assert.deepEqual(plain(requests), [null, cursor], 'an idle jump must stop after its own page fails')
+        room.rowsOf()
+        notices.length = 0
+        ui.messageJump = { ...target }
+        room.rowsOf()
+      }
+      await tick()
+      room.rowsOf()
+      await tick()
+      await tick()
+      assert.deepEqual(plain(requests), scenario.mounted ? [null, cursor] : [null, cursor, cursor])
+      assert.deepEqual(notices, [])
+      assert.deepEqual(scrolled, ['center'])
+      assert.deepEqual(highlights, ['bt-message-jump'])
+      assert.equal(ui.messageJump, null)
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  })
+}
 
 test('group chat pending dedup does not drop repeated short messages like "继续" against older history or other copies', async () => {
   let serverItems = [
@@ -655,8 +975,12 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-thumb').length, 1)
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-chip').length, 1)
 
-    // Attachment-only send is enabled even with empty text; failure restores both attachments cleanly!
+    // Attachment-only send is gated while uploading, then enabled once staged; failure restores both attachments cleanly!
     failSendOnce = true
+    assert.equal(sendButton(tree).props.disabled, true, 'send is gated while attachments are uploading')
+    await tick()
+    await tick()
+    tree = dm.render()
     assert.equal(sendButton(tree).props.disabled, false)
     sendButton(tree).props.onClick()
     await tick()
@@ -802,6 +1126,8 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
       clipboardData: { items: [{ kind: 'file', getAsFile: () => imageFile }], getData: () => '' },
       preventDefault() {},
     })
+    await tick()
+    await tick()
     tree = inst.render()
     assert.equal(createdUrls.length, 1)
     sendButton(tree).props.onClick()
@@ -845,11 +1171,15 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     // Send 1 file-only message and 1 image-only message (both with empty text '').
     let tree = room.rowsOf().tree
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [fileA], value: '' } })
+    await tick()
+    await tick()
     sendButton(room.rowsOf().tree).props.onClick()
     await tick()
     await tick()
     tree = room.rowsOf().tree
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [imgA], value: '' } })
+    await tick()
+    await tick()
     sendButton(room.rowsOf().tree).props.onClick()
     await tick()
     await tick()
@@ -896,6 +1226,8 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     await tick()
     const fastImg = { name: 'fast-sse.png', type: 'image/png', size: 4, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }
     all(fast.render(), n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [fastImg], value: '' } })
+    await tick()
+    await tick()
     sendButton(fast.render()).props.onClick()
     await tick()
     // SSE echoes the image BEFORE fastResolve() and WITHOUT any intermediate fast.render()!
@@ -956,6 +1288,43 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
   }
 
   const view = mount({ sessionId: 'agent-s1', team })
+  const calls = []
+  const setTimeout = sandbox.setTimeout
+  const clearTimeout = sandbox.clearTimeout
+  const cursorTimers = new Set()
+  sandbox.setTimeout = (callback, delay) => {
+    if (delay === 500) { queueMicrotask(callback); return 0 }
+    if (delay !== 300) return setTimeout(callback, delay)
+    cursorTimers.add(callback)
+    return callback
+  }
+  sandbox.clearTimeout = timer => { cursorTimers.delete(timer); clearTimeout(timer) }
+  let holdTrace = () => false
+  let finishTraceReload
+  let traceSignal
+  let newestTurn = 2
+  sandbox.__testCall = async (endpoint, payload, signal) => {
+    calls.push([endpoint, plain(payload)])
+    if (endpoint === 'session-subagents') return { sessionId: 'agent-s1', descendants: [
+      { id: 'child', parentId: 'agent-s1', depth: 1, title: 'Inspect', mode: 'continuable', status: 'running', transcriptAvailable: true },
+      { id: 'nested', parentId: 'child', depth: 2, title: 'Check', mode: 'one-shot', status: 'inactive', transcriptAvailable: true },
+      { id: 'external', parentId: 'agent-s1', depth: 1, external: true, transcriptAvailable: false },
+    ] }
+    if (endpoint === 'session-trace') {
+      const last = payload.beforeSeq ? 1 : newestTurn
+      const first = Math.max(1, last - 199)
+      const steps = Array.from({ length: last - first + 1 }, (_, i) => ({ turn: first + i, step: 1 }))
+      const selected = { turn: payload.turn ?? last, step: 1 }
+      const result = { sessionId: 'agent-s1', steps, nextBeforeSeq: payload.beforeSeq ? null : 16, selected,
+        prompt: { header: { model: `turn-${selected.turn}` }, omitted: { messages: 1 }, messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'Recorded prompt text' }] }] } }
+      if (holdTrace(payload)) return new Promise(resolve => {
+        traceSignal = signal
+        finishTraceReload = () => resolve(result)
+      })
+      return result
+    }
+    return defaultCall()
+  }
   try {
     let tree = view.render()
     await tick()
@@ -995,8 +1364,207 @@ test('DSH Agent blank session renders AgentEmptyHero with workspace folder and f
     assert.equal(menuItems.length, 3, 'DSH Agent + menu offers Add files, Files, and Terminal')
     menuItems[2].props.onClick()
     assert.equal(openedTerminals.length, 1)
+
+    assert.equal(new URL(sse.get('agent-s1').url, 'http://localhost').searchParams.get('stats'), '1')
+    assert.equal(calls.some(([endpoint]) => endpoint === 'session-trace'), false, 'trace is loaded on demand')
+    sse.get('agent-s1').push('classic-stats', { kind: 'snapshot', sessionId: 'agent-s1', asOfSeq: 4,
+      values: { tokenUsage: { outputTokens: 12 }, contextPressure: { percent: 32 } } })
+    sse.get('agent-s1').push('classic-stats', { kind: 'delta', sessionId: 'agent-s1', asOfSeq: 5,
+      values: { tokenUsage: { outputTokens: 25 } } })
+    await tick()
+    tree = view.render()
+    const stats = all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats')[0]
+    assert.ok(all(stats, n => n.type === 'dd').some(n => n.props.children[0] === '25'))
+    assert.ok(all(stats, n => n.type === 'dd').some(n => n.props.children[0] === '32%'))
+    assert.doesNotMatch(JSON.stringify(stats), /cost|currency/i)
+
+    const conversation = () => all(tree, n => n.props?.className === 'dsb-classic-conversation')[0]
+    const transcript = () => all(conversation(), n => n.props?.className === 'dsb-scroll')[0]
+    const selectTab = label => all(tree, n => n.props.role === 'tab' && n.props.children[0] === label)[0].props.onClick()
+    let savedTop = 1500
+    const scroller = {
+      get scrollTop() { return conversation().props.hidden ? 0 : savedTop },
+      set scrollTop(value) { if (!conversation().props.hidden) savedTop = value },
+      get scrollHeight() { return conversation().props.hidden ? 0 : 2000 },
+      get clientHeight() { return conversation().props.hidden ? 0 : 500 },
+      querySelector: () => ({}),
+    }
+    const resizeCallbacks = new Set()
+    const simulateResize = () => { for (const resize of resizeCallbacks) resize() }
+    sandbox.ResizeObserver = class {
+      constructor(resize) { this.resize = resize }
+      observe() { resizeCallbacks.add(this.resize) }
+      disconnect() { resizeCallbacks.delete(this.resize) }
+    }
+    const scrollerRef = transcript().props.ref
+    scrollerRef.current = scroller
+    // Install the observer with the DOM stand-in attached.
+    tree = view.render()
+    assert.equal(resizeCallbacks.size, 1)
+    scroller.scrollTop = 100
+    transcript().props.onScroll()
+    tree = view.render()
+    assert.equal(transcript().props['data-bt-following-tail'], 'false')
+    selectTab('Prompt trace')
+    tree = view.render()
+    assert.equal(conversation().props.inert, true)
+    simulateResize()
+    selectTab('Conversation')
+    tree = view.render()
+    simulateResize()
+    tree = view.render()
+    assert.equal(conversation().props.inert, false)
+    assert.equal(transcript().props.ref, scrollerRef)
+    assert.equal(scroller.scrollTop, 100)
+    assert.equal(transcript().props['data-bt-following-tail'], 'false')
+
+    selectTab('Prompt trace')
+    view.render()
+    await tick()
+    tree = view.render()
+    assert.ok(all(tree, n => n.type === 'pre' && n.props.children[0] === 'Recorded prompt text').length)
+    assert.ok(all(tree, n => n.type === 'p' && /omitted/.test(n.props.children[0])).length)
+
+    const tracePanel = () => all(tree, n => n.props?.className === 'dsb-classic-trace')[0]
+    const stepSelector = () => all(tracePanel(), n => n.type === 'select')[0]
+    const loadingTrace = () => all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length
+    const hasModel = model => all(tracePanel(), n => n.type === 'pre' && n.props.children[0] === JSON.stringify({ model }, null, 2)).length
+    const chooseStep = value => stepSelector().props.onChange({ target: { value } })
+    const updateTranscript = async cursor => {
+      sse.get('agent-s1').push('frame', {
+        type: 'snapshot', header: { id: 'agent-s1', cwd: '/tmp/project-alpha' },
+        records: [], cursor, hasMore: false, activeAttempt: null,
+      })
+      await tick()
+      await tick()
+      view.render()
+      view.render()
+      for (const callback of cursorTimers) callback()
+      cursorTimers.clear()
+      view.render()
+      tree = view.render()
+    }
+    stepSelector().props.onChange({ target: { value: '2:1' } })
+    view.render()
+    await tick()
+    tree = view.render()
+    holdTrace = payload => payload.turn === 2
+    await updateTranscript(2)
+    assert.equal(typeof finishTraceReload, 'function', 'a transcript update reloads the selected step')
+    assert.ok(all(tracePanel(), n => n.props.role === 'status' && n.props.children[0] === 'Loading…').length)
+    assert.ok(all(tracePanel(), n => n.type === 'summary' && n.props.children[0] === 'Request configuration').length,
+      'the recorded configuration stays mounted while refreshing the selected step')
+    assert.equal(hasModel('turn-2'), 1)
+    const finishOldTurn = finishTraceReload
+    const oldTurnSignal = traceSignal
+    selectTab('Conversation')
+    tree = view.render()
+    assert.equal(oldTurnSignal.aborted, true)
+    holdTrace = payload => payload.turn === 1 || payload.beforeSeq === 16
+    selectTab('Prompt trace')
+    view.render()
+    await tick()
+    tree = view.render()
+    stepSelector().props.onChange({ target: { value: '1:1' } })
+    tree = view.render()
+    assert.equal(stepSelector().props.value, '1:1')
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-2'), 0)
+    assert.equal(hasModel('turn-1'), 0)
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+    assert.equal(hasModel('turn-1'), 1)
+    finishOldTurn()
+    await tick()
+    tree = view.render()
+    assert.equal(hasModel('turn-2'), 0, 'an aborted response cannot overwrite the selected step')
+    assert.equal(hasModel('turn-1'), 1)
+
+    newestTurn = 200
+    holdTrace = () => false
+    await updateTranscript(200)
+    await tick()
+    tree = view.render()
+    assert.equal(all(stepSelector(), n => n.type === 'option').length, 201)
+    newestTurn = 201
+    holdTrace = () => true
+    const disconnected = sse.get('agent-s1')
+    disconnected.close()
+    await tick()
+    assert.notEqual(sse.get('agent-s1'), disconnected)
+    await updateTranscript(201)
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-1'), 1, 'the same explicit selection remains visible during a reload')
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+    const option = value => all(stepSelector(), n => n.type === 'option' && n.props.value === value)
+    assert.equal(stepSelector().props.value, '1:1')
+    assert.equal(option('1:1').length, 1)
+    assert.equal(option('1:1')[0].props.children[0], 'Turn 1 · Step 1')
+    assert.equal(option('201:1').length, 1)
+    assert.equal(option('')[0].props.children[0], 'Latest step')
+    assert.equal(hasModel('turn-1'), 1)
+    chooseStep('')
+    tree = view.render()
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-1'), 0)
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1' }])
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+    assert.equal(hasModel('turn-201'), 1)
+
+    all(tree, n => n.type === 'button' && n.props.children[0] === 'Older steps')[0].props.onClick()
+    tree = view.render()
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-201'), 0, 'changing pages also hides the previous prompt')
+    finishTraceReload()
+    await tick()
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1', beforeSeq: 16 }])
+    tree = view.render()
+    assert.equal(stepSelector().props.value, '1:1', 'the historical page identifies its step, not global latest')
+    assert.equal(hasModel('turn-1'), 1)
+    const traceRequestCount = () => calls.filter(([endpoint]) => endpoint === 'session-trace').length
+    const olderCount = traceRequestCount()
+    newestTurn = 202
+    await updateTranscript(202)
+    assert.equal(traceRequestCount(), olderCount, 'a newer snapshot does not refresh a fixed historical page')
+    assert.equal(hasModel('turn-1'), 1)
+    chooseStep('')
+    tree = view.render()
+    assert.equal(loadingTrace(), 1)
+    assert.equal(hasModel('turn-1'), 0)
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1' }])
+    const rootSignal = traceSignal
+    const finishRoot = finishTraceReload
+    assert.equal(all(tree, n => n.type === 'option' && n.props.value === 'external')[0].props.disabled, true)
+    const bar = all(tree, n => n.props.className === 'dsb-classic-session-bar')[0]
+    all(bar, n => n.type === 'select')[0].props.onChange({ target: { value: 'nested' } })
+    tree = view.render()
+    assert.equal(tracePanel().props.hidden, true)
+    assert.equal(rootSignal.aborted, true, 'opening a child cancels the visible root trace read')
+    const follow = new URL(sse.get('nested').url, 'http://localhost').searchParams
+    assert.equal(follow.get('parent'), 'child')
+    assert.equal(follow.get('mode'), 'one-shot')
+    assert.equal(follow.has('stats'), false)
+    assert.equal(all(tree, n => n.type === 'footer' && n.props.className === 'dsb-classic-stats').length, 0)
+    finishRoot()
+    await tick()
+    selectTab('Prompt trace')
+    tree = view.render()
+    assert.deepEqual(calls.at(-1), ['session-trace', { sessionId: 'agent-s1' }])
+    finishTraceReload()
+    await tick()
+    tree = view.render()
+    assert.equal(hasModel('turn-202'), 1)
   } finally {
     view.unmount()
+    delete sandbox.ResizeObserver
+    sandbox.setTimeout = setTimeout
+    sandbox.clearTimeout = clearTimeout
+    sandbox.__testCall = defaultCall
   }
 })
 

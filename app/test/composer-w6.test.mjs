@@ -475,10 +475,11 @@ test('W6 PR C: running Enter defaults to queue, setting flips to steer, Cmd/Ctrl
     actions,
     classicCatalog: { skills: [{ name: 'review', description: 'Code review' }] },
   })
-  assert.ok(dmCmds.some(c => c.code === '/side'), 'Bot DM slash menu should expose /side')
+  const sideCmd = dmCmds.find(c => c.code === '/side')
+  assert.ok(sideCmd, 'Bot DM slash menu should expose /side')
+  assert.equal(sideCmd.kind, 'insert', 'Bot DM /side menu item inserts /side prefix so user can type a side question')
+  assert.equal(sideCmd.insertText, '/side ')
   assert.ok(dmCmds.some(c => c.code === '/review' && c.kind === 'insert'), 'Bot slash menu should include skills')
-  dmCmds.find(c => c.code === '/side').run()
-  assert.deepEqual(ran[0], ['side', 'b1'])
 
   const dmFiles = buildComposerMenuItems({
     mode: 'mention',
@@ -561,11 +562,10 @@ test('W6 PR C: running Enter defaults to queue, setting flips to steer, Cmd/Ctrl
   assert.deepEqual(ran.at(-1), ['goal', 'r1'])
 })
 
-test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediately stops auto-following without snapping back', () => {
-  const scrollerNode = { scrollTop: 950, scrollHeight: 1000, clientHeight: 500 }
+function mountRoomTranscript(scrollerNode) {
   const scrollerRef = { current: scrollerNode }
   const roster = makeRoster()
-  const inst = mount(Transcript, {
+  const props = {
     sessionId: 'r1',
     activeSessionId: 'r1',
     viewedSessionId: 'r1',
@@ -595,8 +595,14 @@ test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediate
       useWork: s => s({ bots: {}, approvals: [] }),
     },
     feed: { on: () => () => {} },
-  })
+  }
+  const instance = mount(Transcript, props)
+  return { render: overrides => instance.render({ ...props, ...overrides }) }
+}
 
+test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediately stops auto-following without snapping back', () => {
+  const scrollerNode = { scrollTop: 950, scrollHeight: 1000, clientHeight: 500 }
+  const inst = mountRoomTranscript(scrollerNode)
   let tree = inst.render()
   let scrollerEl = all(tree, n => n.props?.className === 'dsb-scroll')[0]
   assert.equal(scrollerEl.props['data-bt-following-tail'], 'true')
@@ -679,6 +685,101 @@ test('W6 PR C: streaming upward scroll intent (wheel, touch, keyboard) immediate
   assert.equal(scrollerEl.props['data-bt-following-tail'], 'true', 'wheel on unscrollable transcript must not falsely break follow')
 })
 
+test('chat follows layout growth without overriding deliberate scroll-away', (t) => {
+  const observed = new Set()
+  let resized
+  sandbox.ResizeObserver = class {
+    constructor(callback) { resized = callback }
+    observe(node) { observed.add(node) }
+    disconnect() { observed.clear() }
+  }
+  t.after(() => { delete sandbox.ResizeObserver })
+
+  const column = {}
+  let top = 0
+  const scrollerNode = {
+    scrollHeight: 1000,
+    clientHeight: 500,
+    get scrollTop() { return top },
+    set scrollTop(value) { top = Math.max(0, Math.min(value, this.scrollHeight - this.clientHeight)) },
+    querySelector: () => column,
+  }
+  const inst = mountRoomTranscript(scrollerNode)
+  let viewedSessionId = 'r1'
+  const render = () => inst.render({ activeSessionId: viewedSessionId, viewedSessionId })
+  const findScroller = tree => all(tree, n => n.props?.className === 'dsb-scroll')[0]
+  const renderScroller = () => findScroller(render())
+  let scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 500)
+
+  scrollerNode.scrollHeight = 1220
+  // A queued scroll from the initial jump may arrive before ResizeObserver.
+  scroller.props.onScroll()
+  resized?.()
+  scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 720)
+  assert.equal(scroller.props['data-bt-following-tail'], 'true')
+  assert.deepEqual(observed, new Set([column, scrollerNode]))
+
+  // A smaller viewport can uncover the tail without a scroll event or a re-render.
+  scrollerNode.clientHeight = 400
+  resized()
+  assert.equal(scrollerNode.scrollTop, 820)
+
+  // A scrollbar drag does not need a wheel, touch or key event to stop following.
+  scrollerNode.scrollTop = 620
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 1500
+  resized()
+  scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 620)
+  assert.equal(scroller.props['data-bt-following-tail'], 'false')
+
+  scrollerNode.scrollTop = 1100
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 1600
+  resized()
+  assert.equal(scrollerNode.scrollTop, 1200)
+  assert.equal(renderScroller().props['data-bt-following-tail'], 'true')
+
+  scroller.props.onWheel({ deltaY: -150, target: scrollerNode })
+  scrollerNode.scrollTop = 1050
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 500
+  scrollerNode.scrollTop = 1050 // The browser clamps to the end of the smaller range.
+  scroller.props.onScroll()
+  resized()
+  assert.equal(scrollerNode.scrollTop, 100)
+  assert.equal(renderScroller().props['data-bt-following-tail'], 'false')
+
+  scrollerNode.scrollHeight = 400
+  scrollerNode.scrollTop = 100 // The whole conversation now fits.
+  resized()
+  const tree = render()
+  assert.equal(findScroller(tree).props['data-bt-following-tail'], 'true')
+  assert.equal(all(tree, n => n.props?.className === 'bt-to-bottom').length, 0)
+
+  scrollerNode.scrollHeight = 650
+  resized()
+  assert.equal(scrollerNode.scrollTop, 250)
+
+  scroller.props.onWheel({ deltaY: -50, target: scrollerNode })
+  scrollerNode.scrollTop = 200
+  scroller.props.onScroll()
+  scrollerNode.scrollHeight = 400
+  scrollerNode.scrollTop = 200
+  scroller.props.onScroll() // A clamped scroll can also arrive before the resize notification.
+  assert.equal(renderScroller().props['data-bt-following-tail'], 'true')
+
+  scrollerNode.scrollHeight = 470
+  viewedSessionId = 'r1-next-part'
+  scroller = renderScroller()
+  assert.equal(scrollerNode.scrollTop, 70)
+  scrollerNode.scrollHeight = 700
+  scroller.props.onScroll()
+  assert.equal(scrollerNode.scrollTop, 300, 'a part switch must record the new scroll range before the next growth')
+})
+
 test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore re-triggers upload only for unstaged items', async () => {
   clearFailedSends()
   const stagedCalls = []
@@ -713,7 +814,7 @@ test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore 
     canOpenFiles: () => false,
     canOpenTerminal: () => false,
   }
-  let rejectSend
+  let rejectSend = null
   const roster = makeRoster()
   const addFilesRef = { current: null }
   const inst = mount(Composer, {
@@ -742,43 +843,70 @@ test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore 
   assert.equal(imgAttempts, 1)
   assert.equal(fileAttempts, 1)
 
-  // Click Send while both are still uploading; then user starts typing the next message so failure goes to FailedSendBar.
-  const sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  // Clicking Send while uploading is blocked and surfaces an inline notice instead of dispatching onSend.
+  let sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  assert.equal(sendBtn.props.disabled, true, 'Send button must stay disabled while attachments are uploading')
+  sendBtn.props.onClick()
+  tree = inst.render()
+  assert.equal(rejectSend, null, 'onSend must not run while attachments are uploading')
+  assert.ok(JSON.stringify(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Still uploading'))
+
+  // If an upload fails, Send stays blocked with an error notice until retried or removed.
+  failPendingUpload()
+  resolveReadyUpload()
+  await tick()
+  await tick()
+  tree = inst.render()
+  sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  assert.equal(sendBtn.props.disabled, true, 'Send button must stay disabled when an attachment failed to upload')
+  sendBtn.props.onClick()
+  tree = inst.render()
+  assert.equal(rejectSend, null, 'onSend must not run when an attachment failed')
+  assert.ok(JSON.stringify(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Remove or retry failed attachments'))
+
+  // Retry the failed image, settle it, then click Send and type a next draft before onSend fails.
+  const retryBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-retry')[0]
+  assert.ok(retryBtn, 'failed image shows retry button')
+  retryBtn.props.onClick()
+  await tick()
+  tree = inst.render()
+  assert.equal(imgAttempts, 2)
+  resolveRestoredUpload()
+  await tick()
+  await tick()
+  tree = inst.render()
+  sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
+  assert.equal(sendBtn.props.disabled, false, 'Send button enables once all attachments are ready')
   sendBtn.props.onClick()
   tree = inst.render()
   const ta = all(tree, n => n.type === 'textarea')[0]
   ta.props.onChange({ target: { value: 'next draft', selectionStart: 10 } })
   tree = inst.render()
 
-  // Settle docFile as ready while imgFile is still uploading, then reject onSend.
-  resolveReadyUpload()
-  await tick()
-  await tick()
   rejectSend(new Error('Send failed'))
   await tick()
   await tick()
   tree = inst.render()
-  // Even if the superseded first upload rejects later, FailedSendBar must already have normalized it.
-  failPendingUpload()
-  await tick()
 
-  // FailedSendBar snapshot must have settled ready status for docFile and error (never 'uploading') for imgFile.
+  // FailedSendBar snapshot must never store stale uploading status and preserves settled ready attachments.
   const savedEntries = pendingFailedByChat.get('b1') ?? []
   assert.equal(savedEntries.length, 1)
   const [savedImg, savedDoc] = savedEntries[0].items
-  assert.equal(savedImg.status, 'error', 'FailedSendBar must never store stale uploading status')
-  assert.equal(savedImg.stagedId, null)
+  assert.equal(savedImg.status, 'ready')
+  assert.equal(savedImg.stagedId, 'img-restored-2')
   assert.equal(savedDoc.status, 'ready', 'FailedSendBar must preserve already-settled ready attachment')
   assert.equal(savedDoc.stagedId, 'file-ready-1')
 
   // Clicking "Restore to input" re-triggers upload ONLY for the unstaged image, not the already-staged file.
+  savedImg.status = 'error'
+  savedImg.stagedId = null
   const restoreBtn = all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Restore failed message to input')[0]
   assert.ok(restoreBtn, 'FailedSendBar should render Restore button')
   restoreBtn.props.onClick()
   tree = inst.render()
   await tick()
   tree = inst.render()
-  assert.equal(imgAttempts, 2, 'restoreFailedSend must re-trigger upload for unstaged attachment')
+  assert.equal(imgAttempts, 3, 'restoreFailedSend must re-trigger upload for unstaged attachment')
   assert.equal(fileAttempts, 1, 'restoreFailedSend must NOT re-upload an already-ready staged attachment')
   const restoredThumb = all(tree, n => n.props?.className === 'dsb-attach-thumb')[0]
   assert.equal(restoredThumb.props['data-status'], 'uploading')

@@ -63,6 +63,23 @@ test('a theme id does not reach the native theme', () => {
   assert.equal(nativeThemeSource(null), undefined)
 })
 
+test('the Settings scrim dims without backdrop blur over macOS window material (#2619)', () => {
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const rule = /html\[data-windows-titlebar\] body\[data-bt-os=macos\]\[data-bt-material=on\] \.bt-settings-layer>\.bt-scrim\{([^}]*)\}/u.exec(css)
+  assert.ok(rule, 'the vibrancy override is scoped to the Settings scrim with window material on')
+  assert.match(rule[1], /(?:^|;)\s*-webkit-backdrop-filter:\s*none;/u)
+  assert.match(rule[1], /(?:^|;)\s*backdrop-filter:\s*none;/u)
+  assert.doesNotMatch(rule[1], /\b(?:background|opacity|animation)\b/u)
+})
+
+test('the frameless sidebar drag strip reserves space outside its bounds for the toggle', () => {
+  const css = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const rule = /html\[data-windows-titlebar\] body \.bt-leftcol:not\(\[data-left=rail\]\) \.bt-side-top\{([^}]*)\}/u.exec(css)
+  assert.ok(rule)
+  assert.match(rule[1], /(?:^|;)margin-left:calc\(var\(--bt-caption-start,0px\) \+ 34px\)(?:;|$)/u)
+  assert.match(rule[1], /(?:^|;)padding-left:0(?:;|$)/u)
+})
+
 test('modal cards, pickers and app-shell dialogs keep a top drag strip in frameless windows', () => {
   const cardCss = readFileSync(new URL('../src/page-card.css', import.meta.url), 'utf8')
   const cardStrip = /:is\(html\[data-windows-titlebar\],html\[data-frame=band\]\):not\(\[data-fullscreen\]\) \.dsb-card-layer::before\{([^}]*)\}/u.exec(cardCss)
@@ -94,8 +111,8 @@ test('modal cards, pickers and app-shell dialogs keep a top drag strip in framel
   assert.match(shellStrip[2], /-webkit-app-region:drag/)
   assert.match(shellStrip[2], /app-region:drag/)
 
-  assert.match(appCss, /\.dsb-lightbox>\.dsb-lightbox-close\{[^}]*z-index:2[^}]*-webkit-app-region:no-drag/)
-  assert.match(appCss, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) \.dsb-lightbox>\.dsb-lightbox-close\{top:calc\(var\(--bt-titlebar-h,var\(--dsb-band\)\) \+ 12px\)\}/)
+  assert.match(appCss, /\.dsb-lightbox>:is\(\.dsb-lightbox-close,\.dsb-lightbox-save\)\{[^}]*z-index:3[^}]*-webkit-app-region:no-drag/)
+  assert.match(appCss, /html\[data-windows-titlebar\]:not\(\[data-fullscreen\]\) \.dsb-lightbox>:is\(\.dsb-lightbox-close,\.dsb-lightbox-save\)\{top:calc\(var\(--bt-titlebar-h,var\(--dsb-band\)\) \+ 12px\)\}/)
 })
 
 test('side panels and panes do not double-offset Windows caption buttons horizontally below the caption band', () => {
@@ -122,4 +139,16 @@ test('side panels and panes do not double-offset Windows caption buttons horizon
   const cardCss = readFileSync(new URL('../src/page-card.css', import.meta.url), 'utf8')
   assert.match(startCss, /\.band\{[^}]*height:52px/)
   assert.match(cardCss, /--dsb-card-top:var\(--bt-titlebar-h,52px\)/)
+})
+
+test('floating header pill keeps optical vertical balance with synced fade mask and scroll clearances', () => {
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  assert.match(appCss, /\.dsb-head\{[^}]*padding:16px 0 0/)
+  assert.match(appCss, /\.dsb-head::before\{[^}]*height:calc\(84px \+ env\(safe-area-inset-top,0px\)\);background:linear-gradient\(to bottom,var\(--bt-main\) 0%,var\(--bt-main\) calc\(34px \+ env\(safe-area-inset-top,0px\)\),color-mix\(in srgb,var\(--bt-main\) 78%,transparent\) calc\(59px \+ env\(safe-area-inset-top,0px\)\),color-mix\(in srgb,var\(--bt-main\) 0%,transparent\) 100%\)/)
+  assert.match(appCss, /\.dsb-head\{padding-top:calc\(16px \+ env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(appCss, /\.dsb-scroll\{padding:calc\(76px \+ env\(safe-area-inset-top,0px\)\)/)
+  assert.match(appCss, /body\[data-bt-goal\] \.dsb-main:not\(\[data-classic\]\) \.dsb-scroll\{padding-top:calc\(102px \+ env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(appCss, /body\[data-bt-goal="2"\] \.dsb-main:not\(\[data-classic\]\) \.dsb-scroll\{padding-top:calc\(132px \+ env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(appCss, /\.dsb-head-conn\{[^}]*top:calc\(16px \+ env\(safe-area-inset-top,0px\)\)/)
+  assert.match(appCss, /\.dsb-mobile-menu\{[^}]*top:calc\(18px \+ env\(safe-area-inset-top,0px\)\)/)
 })

@@ -19,6 +19,8 @@ test('the desktop main process installs the macOS TOS guard at startup', async (
     assert.equal(socket.setTypeOfService(1), socket)
     socket._handle.setTypeOfService = () => -constants.errno.EACCES
     assert.throws(() => socket.setTypeOfService(2), { code: 'EACCES', syscall: 'setTypeOfService' })
+    socket._handle.setTypeOfService = () => { throw new Error('setTypeOfService EINVAL') }
+    assert.equal(socket.setTypeOfService(3), socket)
   } finally {
     socket._handle = null
     socket.destroy()

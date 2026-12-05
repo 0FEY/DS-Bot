@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { SystemPointerRequest as CuaSystemPointerRequest } from '@deepseek-ai/dsh-cua/protocol'
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -7,8 +8,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { z } from 'zod'
 import { createRuntime } from '../index.js'
-import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TASK_HIDDEN_TEAM_TOOLS, TEAM_TOOLS } from '../src/host/constants.js'
+import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TASK_HIDDEN_TEAM_TOOLS, TEAM_TOOLS, VAULT_SHELL_TOOL } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { BUILTIN_PACKS } from '../src/host/builtin-packs.js'
 import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
@@ -406,8 +408,35 @@ test('team tools retry without a step, without registering successful tools twic
     return register(tool)
   }
   await until(() => scopedNames(host, 'a').includes('list_bots'), 5000)
-  const mainExpected = TEAM_TOOLS.filter(name => !['read_browser', 'read_document', 'group_relay', ...CATALOG_PACK_TOOLS].includes(name))
+  const mainExpected = TEAM_TOOLS.filter(name => !['read_browser', 'read_document', 'group_relay', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name))
   for (const name of mainExpected) assert.equal(scopedNames(host, 'a').filter(n => n === name).length, 1)
+})
+
+// #3097: a name another scope already holds cannot be freed by waiting, so it must not keep the
+// retry timer alive. The next prompt assembly tries again once that scope lets go.
+test('a tool another scope already holds does not keep the retry timer running', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state', {})
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const agent = host.agentOf('a')
+  const register = agent.ctx.tools.register
+  let attempts = 0
+  agent.ctx.tools.register = () => {
+    attempts++
+    throw new Error('tool "list_bots" is already registered')
+  }
+  agent.ctx.effect = execute => { execute() }
+  await host.agentCreated('a')
+  const initial = attempts
+  assert.ok(initial > 0, 'the first pass tried to register')
+  for (let i = 0; i < 10; i++) t.mock.timers.tick(1000)
+  assert.equal(attempts, initial * 2, 'one retry, then the timer stays off')
+
+  // The next assembly is what picks the tool up once the other scope lets go.
+  agent.ctx.tools.register = register
+  await host.agentCreated('a')
+  assert.equal(scopedNames(host, 'a').includes('list_bots'), true, 'a later assembly registers it')
 })
 
 test('team tool retries stop at a bound and are cleaned up with their scope', async (t) => {
@@ -452,7 +481,7 @@ test('a Bot Session gets its eligible team tools in its own scope', async (t) =>
   t.after(host.stop)
   await host.call('state', {})
   await host.agentCreated('a')
-  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', ...CATALOG_PACK_TOOLS].includes(name)).sort()
+  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name)).sort()
   assert.deepEqual(scopedNames(host, 'a').sort(), expected)
 })
 
@@ -569,6 +598,7 @@ test('a group Session made for a member has the scoped tools before its first st
   host.emit('r1', 'user/message', { content: [{ type: 'text', text: 'launch moved' }], source: { kind: 'user' } })
   void host.tool('group_relay', {}, 'r1', { callId: 'r1', signal: stop.signal }).catch(() => {})
   await until(() => hasShowView(host, 's1'), 5000)
+  assert.ok(scopedNames(host, 's1').includes(VAULT_SHELL_TOOL))
   assert.ok(denied(host, 's1'), 'the blocking question tool is denied in the group scope')
 })
 
@@ -739,7 +769,7 @@ test("a Bot's own Session the creation path missed gets the whole scope at the a
   await host.call('state', {})
   const agent = host.agentOf('a')
   const assembled = await assemble(host, agent, { tools: [{ name: 'read' }], sections: [] })
-  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', ...CATALOG_PACK_TOOLS].includes(name)).sort()
+  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name)).sort()
   assert.deepEqual(scopedNames(host, 'a').sort(), expected)
   assert.deepEqual(assembled.tools.map(tool => tool.name).sort(), ['read', ...expected].sort())
   // The hidden DSH tools are masked and filtered as on the creation path: none
@@ -907,6 +937,88 @@ test('the real DSH loop normalizes connector parameters after tool assembly', as
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }))
   await idle
   assert.deepEqual(seen.tools.find(tool => tool.name === 'mcp__drupal__entity_list').parameters.properties.sort_order, { type: 'string', enum: ['ASC', 'DESC'] })
+})
+
+test('the real DSH loop strips recursive $ref/$defs from cua, Notion MCP, and built-in tool schemas before llm/stream (#2657)', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state', {})
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  await mountAgentLoopTestDependencies(root)
+  let seen
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } } }
+    async *stream(options) { seen = options; yield { type: 'finish', reason: { kind: 'stop' } } }
+  }
+  root.llm.registerAdapter(['schema-test'], new Adapter())
+  const listener = host.ctx.listeners.get('llm/stream').find(fn => /plainConnectorSchemas/.test(String(fn)))
+  root.on('llm/stream', listener)
+  host.ctx.llm.stream = options => root.llm.stream(options)
+
+  const cuaParameters = { ...z.record(z.string(), z.json()).parse(z.toJSONSchema(CuaSystemPointerRequest)), type: 'object' }
+  const notionParameters = {
+    type: 'object',
+    $defs: {
+      Filter: {
+        type: 'object',
+        properties: {
+          property: { type: 'string' },
+          and: { type: 'array', items: { $ref: '#/$defs/Filter' } },
+        },
+      },
+    },
+    properties: {
+      data_source_id: { type: 'string' },
+      filter: { $ref: '#/$defs/Filter' },
+    },
+    required: ['data_source_id'],
+  }
+  const plainReadParameters = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+  root.tools.register({
+    name: 'cua', description: 'Computer Use', parameters: cuaParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  root.tools.register({
+    name: 'mcp__notion__notion-query-data-sources', description: 'Query Notion', parameters: notionParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  root.tools.register({
+    name: 'read_plain_probe', description: 'Plain probe', parameters: plainReadParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  for (const tool of rt.teamTools) {
+    if (!tool?.name || tool.name === 'show_view') continue
+    root.tools.register({
+      name: tool.name,
+      description: tool.description ?? tool.name,
+      parameters: tool.parameters ?? { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: () => [] },
+      execute: async () => '',
+    })
+  }
+  await mountAgentLoopTestHarness(root)
+  const agent = await root.agentLoop.create(SessionId('schema-cua-session'), { provider: 'schema-test', model: 'gemini-4' })
+  const idle = new Promise(resolve => {
+    const off = root.on('agent/status', ({ agent: subject, status }) => { if (subject === agent && status === 'idle') { off(); resolve() } })
+  })
+  agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }))
+  await idle
+
+  assert.ok(seen?.tools?.length > 0, 'tools reached llm/stream')
+  for (const tool of seen.tools) {
+    const serialized = JSON.stringify(tool.parameters)
+    assert.equal(serialized.includes('"$ref"'), false, `${tool.name} has no $ref`)
+    assert.equal(serialized.includes('"$defs"'), false, `${tool.name} has no $defs`)
+    assert.equal(serialized.includes('"definitions"'), false, `${tool.name} has no definitions`)
+  }
+  const cua = seen.tools.find(tool => tool.name === 'cua')
+  assert.equal(cua.parameters.oneOf.length, cuaParameters.oneOf.length, 'cua keeps every operation branch')
+  const setValue = cua.parameters.oneOf.find(branch => branch.properties?.method?.const === 'setValue')
+  assert.ok(Array.isArray(setValue.properties.params.properties.value.anyOf), 'cua setValue.value inlines z.json()')
+  const notion = seen.tools.find(tool => tool.name === 'mcp__notion__notion-query-data-sources')
+  assert.equal(notion.parameters.type, 'object')
+  assert.deepEqual(notion.parameters.properties.filter, {})
 })
 
 test('reapplying a connector mask keeps tools that the current scope already hides', async (t) => {

@@ -6,6 +6,7 @@
 // the group like a message from the user (see reminderText). DSH 0.2.0 mounts the service only with its Automation tasks bundle on, so
 // the service is optional and every endpoint reports whether it is there.
 
+import { redactDeep } from './secrets.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const MAX_TITLE = 120
@@ -117,6 +118,19 @@ function requestOf(record) {
 const hostWide = service => typeof service.edit === 'function'
 // The existing Session a task delivers to; a task that opens new Sessions has none.
 const sessionOf = entry => entry.target === undefined ? entry.sessionId : entry.target.kind === 'session' ? entry.target.sessionId : undefined
+const scheduleCoordinates = new Set(['id', 'sessionId', 'botId', 'roomId', 'kind', 'state', 'status',
+  'involvedSessionIds', 'scheduledAt', 'createdAt', 'updatedAt', 'deliveryFloorEndsAt'])
+
+function projectSchedule(task, mask) {
+  return Object.fromEntries(Object.entries(task).map(([key, value]) => {
+    if (scheduleCoordinates.has(key)) return [key, value]
+    if (key === 'target' && value?.kind === 'session') {
+      const { kind, sessionId, ...fields } = value
+      return [key, { kind, sessionId, ...redactDeep(fields, mask) }]
+    }
+    return [key, redactDeep(value, mask)]
+  }))
+}
 const TIMING_KINDS = { at: 'at', every_seconds: 'every', daily: 'daily', weekly: 'weekly' }
 const OWN_TASK_TOOLS = ['schedule_edit', 'schedule_view']
 // DSH 0.2.2's list page: 100 by default, at most 500.
@@ -290,12 +304,71 @@ export function install(rt) {
     return room === undefined ? undefined : rt.sessionOfRoom(room)
   }
   const known = owner => owner !== undefined && (owner.botId === undefined ? rt.roomOf(owner.roomId) !== undefined : rt.botOf(owner.botId) !== undefined)
+  const roomOfSchedule = (entry) => {
+    const id = sessionOf(entry)
+    return id === undefined ? undefined : (ownerOf(id) ?? rt.taskOwners?.get(id))?.roomId
+  }
+  async function roomsMatchingSchedules(mask) {
+    const schedule = service
+    try {
+      if (schedule === null) {
+        return schedulesPending() || await findScheduleTarget(pluginManagerOf()) !== null ? Object.keys(state.rooms) : []
+      }
+      const rooms = new Set()
+      for (const entry of await schedule.catalog()) {
+        const roomId = roomOfSchedule(entry)
+        if (roomId !== undefined && redactDeep(entry, mask) !== entry) rooms.add(roomId)
+      }
+      return [...rooms]
+    } catch {
+      return Object.keys(state.rooms)
+    }
+  }
 
-  // A Host-wide task delivering to this team Session, or nothing.
+  const projectScheduleContent = (sessionId, content, mask = rt.groupVaultMask(sessionId), locked = rt.groupVaultUnavailable()) => {
+    if (mask === undefined || !Array.isArray(content)) return content
+    const projectText = (text) => {
+      if (locked) return mask(text)
+      return text.split('\n').map((line) => {
+        const json = /^(\w+_json: )(.*)$/.exec(line)
+        if (json !== null) {
+          try {
+            const value = JSON.parse(json[2])
+            const masked = redactDeep(value, mask)
+            return masked === value ? line : json[1] + JSON.stringify(masked)
+          } catch { /* DSH's ordinary text fallback still needs masking. */ }
+        }
+        return mask(line)
+      }).join('\n')
+    }
+    return content.map(block => block?.type === 'text' && typeof block.text === 'string'
+      ? { ...block, text: projectText(block.text) }
+      : redactDeep(block, mask))
+  }
+
+  async function projectScheduledStep(sessionId, decision) {
+    if (!decision?.messages?.some(message => message.source?.kind === 'schedule')) return decision
+    if (rt.groupVaultMask(sessionId) === undefined) return decision
+    await rt.loadSecrets()
+    return { ...decision, messages: decision.messages.map(message => message.source?.kind === 'schedule'
+      ? { ...message, content: projectScheduleContent(sessionId, message.content) }
+      : message) }
+  }
+
+  // A Host-wide task delivering to this team Session (or already migrated from an earlier
+  // part / retired task session onto that owner's current Session), or nothing.
   const teamTask = async (id, sessionId) => {
-    if (ownerOf(sessionId) === undefined) return undefined
+    const owner = ownerOf(sessionId)
+    if (owner === undefined) return undefined
     const entry = (await service.catalog()).find(task => task.id === id)
-    return entry === undefined || sessionOf(entry) !== sessionId ? undefined : entry
+    if (entry === undefined) return undefined
+    const actual = sessionOf(entry)
+    if (actual === sessionId) return entry
+    const current = currentSessionOf(owner, sessionId)
+      ?? (owner.botId !== undefined && owner.roomId !== undefined
+        ? rt.roomOf(owner.roomId)?.sessions?.[owner.botId]
+        : undefined)
+    return current !== undefined && actual === current ? entry : undefined
   }
 
   async function schedulesView({ remote = false } = {}) {
@@ -347,6 +420,7 @@ export function install(rt) {
         ...(pending ? { pending: true } : {}),
       }
     }
+    await rt.loadSecrets()
     const now = Date.now()
     const tasks = []
     for (const entry of await service.catalog()) {
@@ -358,7 +432,9 @@ export function install(rt) {
       // the status but not this state, so it is derived the same way here.
       const state = entry.status === 'active' ? (now >= Date.parse(entry.scheduledAt) ? 'overdue' : 'scheduled')
         : entry.status === 'paused' ? 'paused' : 'finished'
-      tasks.push({ ...entry, sessionId, ...owner, state })
+      const task = { ...entry, sessionId, ...owner, state }
+      const mask = rt.groupVaultMask(sessionId)
+      tasks.push(mask === undefined ? task : projectSchedule(task, mask))
     }
     // DSH 0.2.1 keeps tasks by Session and has no pause.
     return { available: true, canPause: hostWide(service), tasks }
@@ -727,5 +803,23 @@ export function install(rt) {
     }
   })
 
-  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending })
+  async function blockedScheduleSessionIds() {
+    const blocked = new Set()
+    const schedule = service
+    if (schedule !== null) {
+      for (const entry of await schedule.catalog()) {
+        if (entry.status === 'active' || entry.executionActive === true) {
+          const id = sessionOf(entry)
+          if (id !== undefined) blocked.add(id)
+        }
+        if (entry.executionActive === true) {
+          for (const id of entry.involvedSessionIds ?? []) blocked.add(id)
+        }
+      }
+    }
+    return blocked
+  }
+
+  Object.assign(rt, { scheduleEndpoint: (endpoint, body, meta) => endpoints[endpoint](body ?? {}, meta ?? {}), moveSchedules, schedulesPending,
+    blockedScheduleSessionIds, roomsMatchingSchedules, projectScheduleContent, projectScheduledStep })
 }

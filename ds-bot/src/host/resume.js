@@ -5,9 +5,10 @@
 // write to SQLite and never kick the scheduler.
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { isWorkTool, STEER_CUT } from './constants.js'
+import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
 import { isActiveTask } from './threads.js'
+import { terminalWorkResultText } from './work-result.js'
 
 export const RESUME_DELAY_MS = 3000
 
@@ -16,6 +17,54 @@ export const resumeText = record => [
   record?.approval ? `You were waiting for the user's approval to run ${record.approval.tool || 'a tool'}${record.approval.reason ? ` (${record.approval.reason})` : ''}; that request is gone, so ask again if you still need it.` : '',
   'Check what is already done (files, commands, messages) before you repeat anything, then finish the task and give your reply.',
 ].filter(Boolean).join(' ')
+
+const isHostInterrupted = status => status.status === 'aborted'
+  && (status.turnEndKind === 'interrupted' || status.cancelCause === 'interrupted' || status.cancelCause === 'disposed')
+
+// What an orphan approval wait was asking for, as the continuation names it: the tool, the reason
+// the user was shown, and which Session it belonged to. A wait without a tool says nothing useful,
+// so it is skipped; a privacy approval keeps its reason out of the model's context, the same way
+// its audit entry does. The reason is collapsed and redacted BEFORE it is shortened: a secret that
+// straddles the cut would otherwise never match.
+export const approvalOfWait = (wait, redact = value => value) => {
+  const tool = typeof wait?.meta?.tool === 'string' ? wait.meta.tool.trim() : ''
+  if (tool === '') return undefined
+  const privacy = wait?.meta?.privacy === true
+  const raw = !privacy && typeof wait?.meta?.reason === 'string' ? wait.meta.reason.replace(/\s+/g, ' ').trim() : ''
+  const safe = raw === '' ? '' : redact(raw)
+  const reason = safe === '' ? '' : safe.slice(0, 200)
+  // A subagent's approval belongs to the Session that owns it: that is the one a restart resumes,
+  // and the work id outlives the child. Both keys are written when the wait is opened.
+  const owner = typeof wait?.meta?.ownerSessionId === 'string' && wait.meta.ownerSessionId !== '' ? wait.meta.ownerSessionId : undefined
+  const asked = typeof wait?.meta?.sessionId === 'string' && wait.meta.sessionId !== '' ? wait.meta.sessionId : undefined
+  const sessionId = owner ?? asked
+  return { tool, ...(reason === '' ? {} : { reason }), ...(sessionId === undefined ? {} : { sessionId }) }
+}
+
+// The approvals one work lost, as a single line: a turn can wait on several at once, and a work's
+// fixed id outlives the Session that asked, so a record only counts for the Session being resumed.
+export const orphanApprovalFor = (records, sessionId) => {
+  const kept = (records ?? []).filter(item => item?.sessionId === undefined || sessionId === undefined || item.sessionId === sessionId)
+  if (kept.length === 0) return undefined
+  const tools = [...new Set(kept.map(item => item.tool))]
+  const reason = kept.find(item => item.reason !== undefined)?.reason
+  return { tool: tools.join(', '), ...(reason === undefined ? {} : { reason }) }
+}
+
+// A work that was waiting on an approval when the host stopped gets one more sentence: the
+// request is gone, so the Bot asks again instead of guessing it was answered.
+export const continuationFor = approval => ({ role: 'resume', text: resumeText({ approval }), source: { resumed: true } })
+
+// The shapes a host shutdown reaches an approval with: DSH cancels an agent with
+// `{ kind: 'disposed' }`, and a nested abort carries that kind one level down. `interrupted` is
+// deliberately absent — it only appears on session-repair `turn/end` reasons, never on the signal
+// an approval sees (see `shutdownReason` for the turn/end side).
+export const hostShutdownSignal = reason => reason?.kind === 'disposed'
+  || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
+const isResumeContinuation = source => source?.kind === SOURCE_KIND && source.role === 'resume' && source.resumed === true
+const isForegroundInput = source => source?.kind === 'user' || isResumeContinuation(source)
+const shutdownReason = reason => reason?.kind === 'interrupted'
+  || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
 
 // Pure session-event helpers retained for diagnostics and unit tests.
 export function turnsOf(events) {
@@ -123,6 +172,7 @@ export function install(rt) {
   const apiRunsPath = join(home, 'api-runs.json')
   /** @type {{ promise: Promise<void>, skipped: boolean } | null} */
   let adopting = null
+  let startupRecovery = null
   let migratedLegacy = false
   let disposed = false
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
@@ -548,6 +598,81 @@ export function install(rt) {
     return true
   }
 
+  // The composer sends through DSH directly, so it has no delivery key in SQLite.
+  // Keep only a Session/turn pointer, and verify the original input in DSH after a crash.
+  const pendingForegroundInputs = new Set()
+  rt.ctx?.on?.('session/event', (session, event) => {
+    if (disposed || typeof rt.ctx.sessionController?.page !== 'function' || rt.readOnly?.() !== undefined) return
+    const sessionId = session?.id
+    const starting = event.type === 'turn/start' && pendingForegroundInputs.delete(sessionId)
+    const opened = event.type === 'user/message' && isForegroundInput(event.data?.source)
+    const ended = event.type === 'turn/end' && !shutdownReason(event.data?.reason)
+    if (!starting && !opened && !ended) return
+    const botId = rt.chatOwners?.get(sessionId)
+    if (botId === undefined || rt.chatOf?.(botId) !== sessionId) return
+    const turn = event.data?.turn ?? (ended ? rt.latestTurnOf?.(sessionId) : rt.live?.get(sessionId)?.turn)
+    if (!Number.isInteger(turn)) {
+      if (opened) pendingForegroundInputs.add(sessionId)
+      return
+    }
+    try {
+      const db = ended ? rt.existingCoordDb?.() : rt.coordDb
+      if (!db || db.readonly || db.isClosed()) return
+      if (!ended && !db.getForegroundWork(botId)) {
+        const bot = rt.state?.bots?.[botId]
+        db.ensureForegroundWork({ botId, sessionId, workspaceDir: bot?.workDir, privacyScoped: bot?.private === true || bot?.privacy === true })
+      }
+      db.noteForegroundTurn(botId, sessionId, turn, { ended })
+    } catch (error) {
+      rt.warn?.('ds-bot: recording foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+    }
+  })
+
+  async function foregroundRecoveries(coordDb) {
+    const recoveries = []
+    if (typeof rt.ctx?.sessionController?.page !== 'function' || typeof rt.eventsBackwards !== 'function') return recoveries
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) break
+      const tracked = coordDb.getForegroundWork(bot.id)?.meta?.directTurn
+      if (!tracked || rt.chatOf?.(bot.id) !== tracked.sessionId || rt.live?.get(tracked.sessionId)?.turn !== undefined) continue
+      const { sessionId, turn } = tracked
+      try {
+        let userInput = false
+        let resumeInput = false
+        let endedTurn
+        let foundStart = false
+        const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+        for await (const event of rt.eventsBackwards(sessionId, signal, HISTORY_SCAN_PAGES)) {
+          if (event.type === 'session/end-seed' && event.data?.inherited === true) break
+          if (event.type === 'turn/end') {
+            if (foundStart || !shutdownReason(event.data?.reason)) break
+            endedTurn = event.data?.turn
+          } else if (event.type === 'user/message') {
+            if (event.data?.source?.kind === 'user') userInput = true
+            else if (isResumeContinuation(event.data?.source)) resumeInput = true
+          } else if (event.type === 'turn/start') {
+            if (foundStart || event.data?.turn !== turn || (endedTurn !== undefined && endedTurn !== turn)) break
+            foundStart = true
+          }
+          if (foundStart && (userInput || resumeInput)) {
+            const status = await rt.queryDeliveryStatus(sessionId, { turn }, { signal })
+            if (status.consumed === true && isHostInterrupted(status) && status.interruptedTools?.length === 0) {
+              recoveries.push({ botId: bot.id, sessionId, turn, repeatedRestart: !userInput })
+            }
+            break
+          }
+        }
+      } catch (error) {
+        if (rt.isCorruptSessionError?.(error)) {
+          await rt.noteCorruptSession?.(sessionId, error)
+        } else {
+          rt.warn?.('ds-bot: checking interrupted foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+        }
+      }
+    }
+    return recoveries
+  }
+
   // Single startup/reload reconciler:
   // 1. Adopts live running DSH agents into `turns.js` UI maps (safe in read-only windows too).
   // 2. When holding `state.lock` (RW): runs idempotent legacy migration, ensures foreground works,
@@ -560,6 +685,14 @@ export function install(rt) {
       return current.promise.then(() => (current.skipped ? adoptLiveWork({ lazy: false }) : undefined))
     }
     const run = { promise: null, skipped: false }
+    const recovery = {
+      legacyTaskWorkMatcher: undefined,
+      legacyTasksRecovered: false,
+      roomRelayRecovered: false,
+      pendingBindsRecovered: false,
+    }
+    run.recovery = recovery
+    startupRecovery = recovery
     adopting = run
     run.promise = (async () => {
       await rt.load()
@@ -600,8 +733,13 @@ export function install(rt) {
         rt.warn?.('ds-bot: replaying undelivered legacy replies failed: %s', error?.message ?? error)
       }
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-      rt.reconcileLostWorks?.()
+      // Defer scheduler kick until post-recovery sweep completes below (`kickScheduler()`),
+      // so abandoning lost works never dispatches unrelated queued tasks mid-recovery.
+      rt.reconcileLostWorks?.({ kick: false })
 
+      // Approvals this startup cancels, by work: their continuation names what was lost.
+      const orphanApprovals = new Map()
+      const continuationOf = (workId, sessionId) => continuationFor(orphanApprovalFor(orphanApprovals.get(workId), sessionId))
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
       // a host restart; otherwise their `required=1` wait would permanently deadlock the work.
       try {
@@ -610,7 +748,7 @@ export function install(rt) {
             .filter(item => item?.answerable !== false && typeof item?.id === 'string')
             .map(item => item.id),
         )
-        const openApprovalWaits = coordDb.listWaits({ kind: 'approval', status: 'open', limit: 500 })
+        const openApprovalWaits = coordDb.listWaits({ kind: 'approval', status: 'open', limit: null })
         if (openApprovalWaits.length > 0) {
           coordDb.transaction(() => {
             for (const wait of openApprovalWaits) {
@@ -620,6 +758,14 @@ export function install(rt) {
                     ? wait.targetId.slice('approval:'.length)
                     : undefined)
               if (apprId !== undefined && liveApprovalIds.has(apprId)) continue
+              // Remember what this work was waiting for: its restart continuation names it. A turn
+              // can wait on several, and a work id outlives the Session that asked, so keep them all.
+              const lost = approvalOfWait(wait, value => rt.redactSecrets?.(value) ?? value)
+              if (lost !== undefined) {
+                const list = orphanApprovals.get(wait.workId) ?? []
+                list.push(lost)
+                orphanApprovals.set(wait.workId, list)
+              }
               coordDb.resolveWait({
                 waitId: wait.waitId,
                 status: 'cancelled',
@@ -673,12 +819,244 @@ export function install(rt) {
         if (agent?.status === 'running') liveTaskSessions.add(sid)
       }
 
+      const deliveryStatusTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
+      const queryStartupDeliveryStatus = async (sessionId, query) => {
+        const timeoutMs = deliveryStatusTimeoutMs()
+        const controller = new AbortController()
+        let timer
+        return Promise.race([
+          rt.queryDeliveryStatus(sessionId, query, { signal: controller.signal }),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const error = Object.assign(
+                new Error(`Delivery status check for ${sessionId} did not finish within ${timeoutMs}ms`),
+                { code: 'coordination/dispatch-timeout', sessionId, timeoutMs },
+              )
+              controller.abort(error)
+              reject(error)
+            }, timeoutMs)
+            timer.unref?.()
+          }),
+        ]).finally(() => clearTimeout(timer))
+      }
+      const reconcileInterruptedDelivery = async (work, sessionId, query) => {
+        let deliveryStatus
+        try {
+          deliveryStatus = await queryStartupDeliveryStatus(sessionId, query)
+        } catch (error) {
+          if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+          const corrupt = rt.isCorruptSessionError?.(error)
+            ? await rt.noteCorruptSession?.(sessionId, error)
+            : undefined
+          if (corrupt === undefined) {
+            rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          }
+          coordDb.transaction(() => {
+            const current = coordDb.getWork(work.workId)
+            if (!current || current.status !== work.status
+              || current.claimToken !== work.claimToken
+              || current.activeDeliveryKey !== work.activeDeliveryKey) {
+              return
+            }
+            coordDb.pauseWork(work.workId, {
+              status: 'needs_verification',
+              reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
+              detail: {
+                sessionId,
+                ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
+                query,
+                code: error?.code ?? null,
+                message: String(error?.message ?? error),
+              },
+            })
+          })
+          return
+        }
+        if (deliveryStatus?.status === 'not_found' && !deliveryStatus.truncated) {
+          // The original may still be parked in an earlier part for its switch retry. A failed
+          // or timed-out earlier-part read is unknown, never proof that the original is absent.
+          let held = 'unknown'
+          try {
+            held = await rt.hasHeldPartDelivery?.(sessionId, work) ?? 'unknown'
+          } catch (error) {
+            rt.warn?.('ds-bot: checking earlier parts for %s failed: %s', work.workId, error?.message ?? error)
+          }
+          // A concurrent part retry may already have moved the original claim
+          // since the status query. Let that delivery finish with its original key.
+          if (held === 'found' || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+            liveTaskSessions.add(sessionId)
+            if (held === 'found') {
+              rt.noteHeldPartDeliveryRecovery?.(work, sessionId)
+              // The physical earlier-part handoff has its own activation budget and keeps
+              // ownership of the original key. Startup must only establish that ownership;
+              // waiting for a cold source Session here would hold unrelated binding, group,
+              // and scheduler recovery hostage behind one stuck part.
+              void rt.heldBack().catch(error => {
+                rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
+              })
+            }
+            return
+          }
+          // An unreadable earlier part is not evidence that the original is gone:
+          // keep its exact key under recovery ownership until a bounded re-check
+          // proves it absent or the part handoff reattaches that delivery.
+          if (held === 'unknown') {
+            liveTaskSessions.add(sessionId)
+            rt.noteHeldPartDeliveryRecovery?.(work, sessionId)
+            return
+          }
+        }
+        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+        const reconciled = coordDb.transaction(() => {
+          // Re-verify inside the write transaction that the work still holds the exact
+          // status + claimToken + activeDeliveryKey snapshot we queried before `await queryDeliveryStatus`.
+          // Otherwise a slow D2 query for an earlier completed turn could overwrite and
+          // prematurely settle a newer running claim/turn on the same work.
+          const current = coordDb.getWork(work.workId)
+          if (!current || current.status !== work.status
+            || current.claimToken !== work.claimToken
+            || current.activeDeliveryKey !== work.activeDeliveryKey) {
+            return { action: 'stale_snapshot', work: current ?? work }
+          }
+          let reconcileResultMeta
+          if (work.kind !== 'foreground' && (deliveryStatus?.status === 'completed' || deliveryStatus?.status === 'failed')) {
+            const senderName = rt.botOf?.(work.botId)?.name ?? 'The other Bot'
+            const parentWork = work.parentWorkId ? coordDb.getWork(work.parentWorkId) : undefined
+            const grandAsker = parentWork && parentWork.kind !== 'foreground'
+              ? rt.botOf?.(coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)?.name
+              : undefined
+            const renderedText = terminalWorkResultText({
+              outcome: deliveryStatus.status === 'completed' ? 'done' : 'failed',
+              workRef: work.workRef,
+              senderName,
+              grandAsker,
+              body: typeof deliveryStatus.assistantText === 'string' ? deliveryStatus.assistantText : '',
+              failure: deliveryStatus.error,
+              includeBody: deliveryStatus.status === 'completed',
+            })
+            reconcileResultMeta = {
+              role: 'reply',
+              replyTo: work.workId,
+              ...(work.workRef ? { workRef: work.workRef } : {}),
+              senderName,
+              renderedText,
+              source: {
+                replyTo: work.workId,
+                ...(work.workRef ? { workRef: work.workRef } : {}),
+                senderName,
+              },
+            }
+          }
+          const result = coordDb.reconcileDeliveryStatus({
+            workId: work.workId,
+            deliveryStatus,
+            autoSettle: true,
+            expectedClaimToken: work.claimToken,
+            expectedDeliveryKey: work.activeDeliveryKey,
+            ...(reconcileResultMeta !== undefined ? { resultMeta: reconcileResultMeta } : {}),
+          })
+          // A direct task turn can have consumed its entire inbox before shutdown.
+          // Commit its continuation with the requeue so startup sees a runnable task —
+          // unless that interrupted turn was already a restart continuation, in which
+          // case pause visibly as `needs_verification` to stop an endless restart loop.
+          if (work.kind === 'task' && work.originKind !== 'api' && result.action === 'requeue' && deliveryStatus.consumed === true
+            && isHostInterrupted(deliveryStatus)
+            && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            const latestConsumed = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: Infinity }).at(-1)
+            const alreadyResumed = latestConsumed?.payload?.role === 'resume' && latestConsumed?.payload?.source?.resumed === true
+            if (alreadyResumed) {
+              const paused = coordDb.pauseWork(work.workId, {
+                status: 'needs_verification',
+                reason: 'repeated_restart_interruption',
+                detail: {
+                  sessionId,
+                  turn: deliveryStatus.turn ?? null,
+                },
+              })
+              return { action: 'needs_verification', work: paused.work }
+            }
+            coordDb.receiveMessage({
+              workId: work.workId,
+              kind: 'request',
+              payload: continuationOf(work.workId, sessionId),
+            })
+          }
+          return result
+        })
+        // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
+        // turn aborted before consuming anything) — and clears `active_delivery_key` /
+        // `active_turn` while doing so. Emptiness must therefore be judged on the work as
+        // it was BEFORE reconciliation cleared its delivery evidence: a work that once
+        // carried a delivery key or turn, or whose delivery consumed anything, is never a
+        // shell, whatever the reconciled row now looks like. For a genuinely bare shell the
+        // requeue would be a contentless ghost turn, so it is dropped silently instead; a
+        // genuinely completed shell still settles through `autoSettle` above with its
+        // recovered D2 reply text.
+        if (reconciled.action === 'stale_snapshot') return
+        const hadDeliveryEvidence = deliveryStatus?.consumed === true
+          || (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '')
+          || Number.isInteger(work.activeTurn)
+        if (reconciled.action === 'requeue' && !hadDeliveryEvidence && emptyWorkShell(coordDb, reconciled.work ?? work)) {
+          dropEmptyShell(coordDb, reconciled.work ?? work)
+          return
+        }
+        if (reconciled.action === 'adopt_live') {
+          liveTaskSessions.add(sessionId)
+          // Reconciliation tasks are already parallel, so their first D2 reads cannot
+          // starve one another. Await the adoption itself here as well: `adoptLiveWork`
+          // must not finish while the Session claim or parked wake is still unattached.
+          try {
+            const adoption = await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+            if (adoption?.retrying === true) liveTaskSessions.add(sessionId)
+          } catch (error) {
+            rt.warn?.('ds-bot: adopting active delivery for %s failed: %s', work.workId, error?.message ?? error)
+          }
+        } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
+          if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
+            rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
+          }
+          if (reconciled.settled) {
+            rt.emitWorkSettled?.({
+              outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,
+              ...reconciled,
+            })
+          }
+        } else if (reconciled.action === 'yielded' || deliveryStatus?.consumed === true) {
+          rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
+        }
+      }
+
       const interrupted = coordDb.listInterruptedWorks()
+      const interruptedWorkIds = new Set(interrupted.map(work => work.workId))
+      const queuedBeforeInterruptedRecovery = coordDb.listWorks({ statuses: ['queued'], limit: null })
+      const isStartupLegacyTaskWork = rt.startupLegacyTaskWorkMatcher?.() ?? (work => rt.isStartupLegacyTaskWork?.(work) === true)
+      recovery.legacyTaskWorkMatcher = isStartupLegacyTaskWork
+      const startupLegacyWorkIds = new Set(
+        queuedBeforeInterruptedRecovery
+          .filter(work => isStartupLegacyTaskWork(work) === true)
+          .map(work => work.workId),
+      )
+      const readyBeforeInterruptedRecovery = queuedBeforeInterruptedRecovery
+        .filter(work => !interruptedWorkIds.has(work.workId)
+          && startupLegacyWorkIds.has(work.workId) !== true
+          && work.meta?.pendingSessionBind !== true
+          && typeof work.sessionId === 'string'
+          && work.sessionId !== ''
+          && !(work.kind === 'room_work' && (work.originKind === 'group' || work.originKind === 'group_report')))
+        .map(work => work.workId)
+      const deliveryReconciliations = []
       for (const work of interrupted) {
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
         // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
         // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
         if (work.kind === 'room_work' && work.originKind === 'group') continue
+        // Works already owned by an active in-process `dsh-adapter` claim are live dispatches
+        // from this process, not interrupted leftovers from a previous process.
+        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          const liveSid = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+          if (liveSid) liveTaskSessions.add(liveSid)
+          continue
+        }
         const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
         if (!sessionId) {
           if (work.kind !== 'foreground') {
@@ -719,77 +1097,110 @@ export function install(rt) {
           continue
         }
 
-        let deliveryStatus
-        try {
-          deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
-        } catch (error) {
-          if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-          rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
-          coordDb.pauseWork(work.workId, {
-            status: 'needs_verification',
-            reason: 'delivery_status_unreadable',
-            detail: {
-              sessionId,
-              query,
-              code: error?.code ?? null,
-              message: String(error?.message ?? error),
-            },
-          })
-          continue
-        }
-        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-        const reconciled = coordDb.reconcileDeliveryStatus({
-          workId: work.workId,
-          deliveryStatus,
-          autoSettle: true,
-        })
-        // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
-        // turn aborted before consuming anything) — and clears `active_delivery_key` /
-        // `active_turn` while doing so. Emptiness must therefore be judged on the work as
-        // it was BEFORE reconciliation cleared its delivery evidence: a work that once
-        // carried a delivery key or turn, or whose delivery consumed anything, is never a
-        // shell, whatever the reconciled row now looks like. For a genuinely bare shell the
-        // requeue would be a contentless ghost turn, so it is dropped silently instead; a
-        // genuinely completed shell still settles through `autoSettle` above with its
-        // recovered D2 reply text.
-        const hadDeliveryEvidence = deliveryStatus?.consumed === true
-          || (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '')
-          || Number.isInteger(work.activeTurn)
-        if (reconciled.action === 'requeue' && !hadDeliveryEvidence && emptyWorkShell(coordDb, reconciled.work ?? work)) {
-          dropEmptyShell(coordDb, reconciled.work ?? work)
-          continue
-        }
-        if (reconciled.action === 'adopt_live') {
-          liveTaskSessions.add(sessionId)
-          await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
-        } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
-          if (reconciled.settled) {
-            rt.emitWorkSettled?.({
-              outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,
-              ...reconciled,
-            })
-          }
-        }
+        // Task retirement must never archive a Session while its interrupted delivery is
+        // still being identified for adoption. Marking it before the first awaited D2 read
+        // is deliberately conservative: a non-live outcome only delays archival to a later
+        // restart, while a missing mark can retire the Session underneath its resumed turn.
+        liveTaskSessions.add(sessionId)
+        const task = reconcileInterruptedDelivery(work, sessionId, query)
+          .catch(error => rt.warn?.('ds-bot: reconciling interrupted delivery for %s failed: %s', work.workId, error?.message ?? error))
+        deliveryReconciliations.push(task)
       }
 
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Give work that was already ready before interrupted recovery an immediate
+      // scheduler pass before waiting for the slowest D2 probe. Rows requeued or
+      // retired by startup recovery itself stay behind reconciliation: dispatching
+      // them here can settle a legacy task before its upgrade migration runs.
+      if (readyBeforeInterruptedRecovery.length > 0) {
+        void Promise.all(readyBeforeInterruptedRecovery.map(workId => rt.kickScheduler?.({ workId })))
+          .catch(error => rt.warn?.('ds-bot: early startup dispatch failed: %s', error?.message ?? error))
+      }
+      await Promise.allSettled(deliveryReconciliations)
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      const foreground = await foregroundRecoveries(coordDb)
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      for (const { botId, sessionId, turn, repeatedRestart } of foreground) {
+        if (rt.chatOf(botId) !== sessionId || rt.live?.get(sessionId)?.turn !== undefined
+          || (rt.latestTurnOf?.(sessionId) ?? 0) > turn || rt.isSwitchingPart?.(sessionId)) continue
+        const work = coordDb.getForegroundWork(botId)
+        if (!work || !['idle', 'queued'].includes(work.status)
+          || coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length > 0) continue
+        if (repeatedRestart) {
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+          const botName = rt.botOf?.(botId)?.name ?? botId
+          rt.warn?.('ds-bot: stopped auto-resuming %s (%s) after repeated restart interruption on turn %d', botName, sessionId, turn)
+          rt.noteFailure?.({
+            level: 'warn',
+            source: 'resume',
+            code: 'RESTART_INTERRUPTED_AGAIN',
+            text: 'work was cut off by a restart again, so automatic resume stopped; ask the Bot to continue when ready',
+            bot: botName,
+            where: 'own chat',
+            sessionId,
+          })
+          continue
+        }
+        coordDb.transaction(() => {
+          coordDb.receiveMessage({
+            workId: work.workId,
+            kind: 'request',
+            dedupKey: `restart:${sessionId}:${turn}`,
+            payload: continuationOf(work.workId, sessionId),
+          })
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+        })
+      }
       await rt.reconcileTasksAfterRestart?.(liveTaskSessions)
+      recovery.legacyTasksRecovered = true
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.()
+      recovery.roomRelayRecovered = true
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileApiRuns?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Recover any delegation interrupted mid-`spawnBotHandoffTask` before session binding finished:
+      // the previous process is gone so its foreground turn is no longer active; bind to the callee's
+      // current chat session atomically so the generic sweep does not fail it as unresolvable.
+      try {
+        const pendingBinds = coordDb.listWorks({ limit: null }).filter(w =>
+          w && !['done', 'failed', 'stopped'].includes(w.status) && w.meta?.pendingSessionBind === true && !w.sessionId
+        )
+        for (const w of pendingBinds) {
+          const fallbackSid = rt.resolveLogicalSession?.(w.logicalAddress) ?? rt.chatOf?.(w.botId)
+          if (typeof fallbackSid === 'string' && fallbackSid !== '') {
+            coordDb.rebindSession(w.workId, fallbackSid, { enqueue: true, reason: 'restart_pending_bind_recovered' })
+          }
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: recovering unbound delegations on startup failed: %s', error?.message ?? error)
+      }
+      recovery.pendingBindsRecovered = true
       // Invariant sweep, always last before the scheduler wakes: no live work may sit in
       // `waiting` with zero open required waits. Every wait-closing path repairs its waiter
       // atomically now, but a database recovered from a crash before those repairs existed
       // (or killed between them) self-heals here instead of deadlocking silently forever.
       try {
-        coordDb.sweepStarvedWaitingWorks?.()
+        const busySessionIds = new Set()
+        const agents = rt.ctx?.get?.('agents')
+        for (const work of coordDb.listWorks({ statuses: ['running', 'waiting', 'idle'], limit: null })) {
+          const sid = work.sessionId
+          if (!sid || busySessionIds.has(sid)) continue
+          const agentStatus = agents?.get?.(sid)?.status
+          if ((agentStatus !== undefined && agentStatus !== 'idle')
+            || (rt.runningJobs?.(sid)?.length ?? 0) > 0
+            || rt.hasSubagents?.(sid) === true
+            || rt.waitsForApproval?.(sid) === true) {
+            busySessionIds.add(sid)
+          }
+        }
+        coordDb.sweepStarvedWaitingWorks?.({ busySessionIds })
       } catch (error) {
         rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
       }
       await rt.kickScheduler?.()
     })().finally(() => {
+      if (startupRecovery === recovery) startupRecovery = null
       if (adopting === run) adopting = null
     })
     return run.promise
@@ -836,14 +1247,21 @@ export function install(rt) {
 
   // Compatibility helpers backed by `rt.coordDb` + process-local pending direct deliveries (zero `inflight.json`).
   const existingCoordDb = () => (typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : (rt.coordDb && !rt.coordDb.isClosed?.() ? rt.coordDb : null))
+  const activeWorksForSession = (coordDb, sessionId) => {
+    if (typeof coordDb.listWorksBySessionId === 'function') {
+      return coordDb.listWorksBySessionId(sessionId, { activeOnly: true, limit: null })
+    }
+    const single = coordDb.getWorkBySessionId?.(sessionId)
+    return single && !['done', 'failed', 'stopped'].includes(single.status) ? [single] : []
+  }
   const hasPendingRecovery = (sessionId) => {
     if (!sessionId) return false
     if ((pendingDirectBySession.get(sessionId)?.size ?? 0) > 0) return true
     const coordDb = existingCoordDb()
     if (!coordDb || coordDb.isClosed()) return false
-    const work = coordDb.getWorkBySessionId(sessionId)
-    if (!work) return false
-    return work.status === 'queued' || work.status === 'running' || work.activeDeliveryKey !== null
+    return activeWorksForSession(coordDb, sessionId).some(
+      work => work.status === 'queued' || work.status === 'running' || work.activeDeliveryKey !== null,
+    )
   }
   const hasPendingTaskReport = (taskId) => {
     if (!taskId) return false
@@ -869,8 +1287,7 @@ export function install(rt) {
     }
     const coordDb = existingCoordDb()
     if (coordDb && !coordDb.isClosed()) {
-      const work = coordDb.getWorkBySessionId(sessionId)
-      if (work && !['done', 'failed', 'stopped'].includes(work.status)) {
+      for (const work of activeWorksForSession(coordDb, sessionId)) {
         for (const msg of coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false })) {
           out.push({
             ...msg,
@@ -882,8 +1299,24 @@ export function install(rt) {
     return out
   }
 
+  const startupDispatchHoldReason = (work) => {
+    const recovery = startupRecovery
+    if (recovery === null || work === undefined || work === null) return undefined
+    if (work.meta?.pendingSessionBind === true && !recovery.pendingBindsRecovered) return 'startup_pending_session_bind'
+    if (work.kind === 'room_work'
+      && (work.originKind === 'group' || work.originKind === 'group_report')
+      && !recovery.roomRelayRecovered) return 'startup_group_relay_recovery'
+    if (!recovery.legacyTasksRecovered) {
+      if (recovery.legacyTaskWorkMatcher === undefined) return 'startup_recovery_classifier_pending'
+      if (recovery.legacyTaskWorkMatcher(work) === true) return 'startup_legacy_task_recovery'
+    }
+    return undefined
+  }
+
   Object.assign(rt, {
     adoptLiveWork,
+    isAdoptingLiveWork: () => adopting !== null,
+    startupDispatchHoldReason,
     migrateLegacyToCoordDb,
     hasPendingRecovery,
     hasPendingTaskReport,

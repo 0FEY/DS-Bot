@@ -3,18 +3,20 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { AcpEngine, stdioBridgePath } from '../src/host/local-agents/acp.js'
+import { AcpEngine } from '../src/host/local-agents/acp.js'
+import { stdioBridgePath } from '../src/host/local-agents/mcp-bridge.js'
 import { CodexEngine, unwrapShellCommand } from '../src/host/local-agents/codex.js'
 import { JsonRpcPeer, wireProcess } from '../src/host/local-agents/jsonrpc.js'
 import { ClaudeEngine } from '../src/host/local-agents/claude.js'
 import { LoopbackMcp, flattenSchema } from '../src/host/local-agents/mcp.js'
-import { cleanEnv } from '../src/host/local-agents/discover.js'
+import { cleanEnv, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { ENGINES, validateCustom, isLocalAgentRoute, cliMode, acpMode, sortEfforts, isMetaToolCall, localTeamCall } from '../src/host/local-agents/engines.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { AGENT_BADGES, agentAvatar, badgeOf, isLocalRoute } from '../src/client/agent-routes.js'
@@ -32,7 +34,7 @@ const system = (id, text) => ({ id, role: 'system', content: [{ type: 'text', te
 const toolResult = (id, callId, text, isError = false) => ({ id, role: 'tool', content: [{ type: 'text', text }], toolCallId: callId, isError, source: { kind: 'tool', callId } })
 
 // An adapter wired to the fake CLIs: every engine route spawns `node fixture`.
-function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor } = {}) {
+function makeAdapter({ records = {}, preset = 'workspace-write', review = false, acp = FIXTURES.acp, acpArgs = [], cancelAckTimeoutMs, codex = FIXTURES.codex, codexArgs = [], claude = FIXTURES.claude, claudeArgs = [], cwdFor, attachments, fs, rt, freshMemoryView, secretEnvForSession, idleCloseMs, activeToolCloseMs, toolsFor, switchOnResumeLost, setTimeout, clearTimeout } = {}) {
   const files = { acp, codex, claude }
   const spawned = []
   const adapter = new LocalAgentAdapter({
@@ -43,6 +45,9 @@ function makeAdapter({ records = {}, preset = 'workspace-write', review = false,
     secretEnvForSession,
     idleCloseMs,
     activeToolCloseMs,
+    ...(switchOnResumeLost !== undefined ? { switchOnResumeLost } : {}),
+    setTimeout,
+    clearTimeout,
     customAgents: () => [{ id: 'fake', name: 'Fake ACP', command: 'x', args: [] }, { id: 'fake2', name: 'Fake ACP 2', command: 'x', args: [] }],
     findExecutable: path => path,
     spawnEngine: (kind, route, spec) => {
@@ -62,6 +67,69 @@ function makeAdapter({ records = {}, preset = 'workspace-write', review = false,
   })
   adapter._spawned = spawned
   return adapter
+}
+
+// A manually stepped clock for a Session's idle watchdog (#2716): the adapter
+// takes setTimeout/clearTimeout deps for the watchdog, so a test can fire the
+// watchdog in exact steps instead of racing wall-clock timers against the CPU
+// jitter of a loaded CI runner. Only the watchdog's timers ride this clock;
+// everything else (the CLI child, IPC, the stream) stays real.
+function makeFakeClock() {
+  let now = 0
+  // A Map keeps insertion order, so timers due at the same time fire in the
+  // order they were armed — like the real event loop.
+  const pending = new Map() // handle -> {at, fn}
+  const clock = {
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      const handle = {}
+      pending.set(handle, { at: now + ms, fn })
+      return handle
+    },
+    clearTimeout: (handle) => { pending.delete(handle) },
+    // Step the clock and fire every timer due up to `now + ms`.
+    advance(ms) {
+      const target = now + ms
+      for (;;) {
+        let due
+        for (const [handle, entry] of pending) {
+          if (entry.at <= target && (due === undefined || entry.at < pending.get(due).at)) due = handle
+        }
+        if (due === undefined) break
+        const entry = pending.get(due)
+        pending.delete(due)
+        now = Math.max(now, entry.at)
+        entry.fn()
+      }
+      now = target
+    },
+  }
+  return clock
+}
+
+// Delivering one injected CLI line to live.push() is a chain of promise
+// continuations in the session pump (the waiter resolves, the pump loop turns,
+// the event lands); it never needs a real timer, so flushing the microtask
+// queue a few times is a deterministic hand-off, unlike any wall-clock delay.
+async function flushPump() {
+  for (let i = 0; i < 3; i += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+// Collect the stream of a turn whose CLI goes silent inside a tool call,
+// flagging when the tool activity first reaches the stream consumer.
+function watchStall(stream) {
+  const flag = { toolStarted: false }
+  const outcome = (async () => {
+    try {
+      for await (const chunk of stream) {
+        if (chunk.type === 'reasoning-delta' && chunk.text.includes('▸ Bash')) flag.toolStarted = true
+      }
+      return {}
+    } catch (error) {
+      return { error }
+    }
+  })()
+  return { flag, outcome }
 }
 
 // Wait for the agent process behind a live session to exit.
@@ -136,6 +204,74 @@ test('a first turn replays the conversation, a later one sends only the delta', 
   assert.equal(records.s1.handedId, 'm2')
 })
 
+test('ACP prompts omit the DSH skill catalog and runtime context on replay and deltas', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-cli-prompt-'))
+  const recordPath = join(dir, 'record.jsonl')
+  const adapter = makeAdapter({ acpArgs: ['--record', recordPath], cwdFor: async () => dir })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const context = (id, kind, text) => ({ ...user(id, text), source: { kind, form: 'snapshot' } })
+  const privateContext = suffix => [
+    context(`skill-${suffix}`, 'skill-catalog', `<available_skills>Call the DSH skill tool ${'skills '.repeat(400)}</available_skills>`),
+    context(`runtime-${suffix}`, 'runtime-context', 'Current DSH file policy: workspace-write.'),
+  ]
+  const send = messages => collect(adapter.stream(options('s1', messages)))
+  const [firstCatalog, firstRuntime] = privateContext('first')
+  const firstMessages = [
+    system('sys', 'Bot identity and team rules'),
+    firstCatalog,
+    user('m1', 'first user request'),
+    firstRuntime,
+  ]
+  await send(firstMessages)
+  await send([
+    ...firstMessages,
+    ...privateContext('next'),
+    context('time', 'ds-bot-time-context', 'Current local time: noon'),
+    context('update', 'ds-bot-memory-update', 'Remember the release checklist'),
+    user('m2', 'follow-up user request'),
+  ])
+  const prompts = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    .filter(entry => entry.method === 'session/prompt')
+    .map(entry => entry.params.prompt.map(block => block.text).join('\n'))
+  assert.equal(prompts.length, 2)
+  const [replay, delta] = prompts
+  assert.match(replay, /Bot identity and team rules/)
+  assert.match(replay, /first user request/)
+  assert.match(delta, /Current local time: noon/)
+  assert.match(delta, /Remember the release checklist/)
+  assert.match(delta, /follow-up user request/)
+  assert.deepEqual(prompts.map(prompt => prompt.match(/available_skills|Current DSH file policy/g) ?? []), [[], []])
+
+  const digest = await collect(adapter.stream(options('s1', firstMessages, { purpose: 'compaction' })))
+  assert.match(digest.text, /first user request/)
+  assert.doesNotMatch(digest.text, /available_skills|Current DSH file policy/)
+})
+
+test('ACP resumes from an older cursor without sending staged DSH-only context', async (t) => {
+  const records = {
+    s1: {
+      cliSessionId: 'old-acp-session',
+      handedId: 'runtime',
+      pendingContext: [
+        { id: 'runtime', kind: 'runtime-context', key: 'runtime-context', text: 'staged DSH runtime' },
+        { id: 'catalog', kind: 'skill-catalog', key: 'skill-catalog', text: 'staged DSH catalog' },
+        { id: 'memory', kind: 'ds-bot-memory-update', text: 'DS Bot memory' },
+      ],
+    },
+  }
+  const adapter = makeAdapter({ records })
+  t.after(() => adapter.dispose())
+  const out = await collect(adapter.stream(options('s1', [
+    user('m1', 'already delivered'),
+    { ...user('runtime', 'old DSH runtime'), source: { kind: 'runtime-context' } },
+    user('m2', 'new input'),
+  ])))
+  assert.match(out.text, /^ok: DS Bot memory\s+new input$/)
+})
+
 test('each DS Bot Session maps to its own CLI session', async (t) => {
   const records = {}
   const adapter = makeAdapter({ records })
@@ -156,6 +292,209 @@ test('the MCP bridge suspends the turn and the next stream answers it', async (t
   assert.equal(second.finish.kind, 'stop')
   assert.match(second.text, /tool said: Kai says hi back/)
 })
+
+test('Devin idle resume reconnects team tools without interrupting a session in the same workspace', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsb-devin-resume-'))
+  const records = {}
+  const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--keep-loaded-mcp'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const send = (sessionId, messages) => collect(adapter.stream(options(sessionId, messages, { provider: 'local-devin-cli' })))
+  const first = [user('m1', 'hello')]
+  await send('a', first)
+  await send('b', first)
+  const a = adapter.live.get('a')
+  const b = adapter.live.get('b')
+  const savedId = records.a.cliSessionId
+  const childOf = live => (live.engine.workerOf(live.engineSession) ?? live.engine).child
+  const bProcess = childOf(b)
+
+  await adapter.closeLive(a, { idle: true })
+  assert.equal(a.mcp.server.listening, false)
+  for (const id of ['a', 'b']) {
+    const messages = [...first, user('m2', 'call-tool')]
+    const call = await send(id, messages)
+    assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+    const result = await send(id, [...messages, toolResult('m3', call.calls[0].id, `reply for ${id}`)])
+    assert.equal(result.text, `tool said: reply for ${id}`)
+  }
+  assert.equal(records.a.cliSessionId, savedId)
+  assert.equal(adapter.live.get('a').engineSession.resumed, true)
+  assert.equal(childOf(adapter.live.get('b')), bProcess)
+})
+
+test('Kimi ACP uses a process per session', () => {
+  assert.equal(ENGINES['local-kimi-cli'].sessionPerProcess, true)
+  assert.notEqual(ENGINES['local-kimi-cli'].cwdPerProcess, true)
+})
+
+for (const transport of ['HTTP', 'stdio']) {
+  test(`Kimi idle resume reconnects ${transport} team tools without interrupting another session (#3119)`, async t => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-kimi-resume-'))
+    const records = {}
+    const acpArgs = ['--keep-loaded-mcp', ...(transport === 'stdio' ? ['--no-http-mcp'] : [])]
+    const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-kimi-cli' })))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const exited = async (child) => {
+      if (child.exitCode === null && child.signalCode === null) {
+        await once(child, 'exit', { signal: AbortSignal.timeout(5000) })
+      }
+    }
+    const closeIdle = async (live) => {
+      const closed = once(live.mcp.server, 'close', { signal: AbortSignal.timeout(5000) })
+      await adapter.closeLive(live, { idle: true })
+      await closed
+      assert.equal(live.mcp.server.listening, false)
+    }
+
+    const first = [user('m1', 'call-tool')]
+    const [aHistory, bHistory] = await Promise.all([
+      useTool('a', first, 'm2', 'first result A'),
+      useTool('b', first, 'm2', 'first result B'),
+    ])
+    const a = adapter.live.get('a')
+    const b = adapter.live.get('b')
+    const engine = a.engine
+    const aWorker = engine.workerOf(a.engineSession) ?? engine
+    const bWorker = engine.workerOf(b.engineSession) ?? engine
+    const aChild = aWorker.child
+    const bChild = bWorker.child
+    const savedId = records.a.cliSessionId
+    assert.equal(b.engine, engine)
+    assert.notEqual(a.mcp.url, b.mcp.url)
+    const foreignToken = await fetch(b.mcp.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${a.mcp.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(foreignToken.status, 401)
+    await foreignToken.arrayBuffer()
+
+    await closeIdle(a)
+    await useTool('b', [...bHistory, user('m3', 'call-tool')], 'm4', 'B while A is idle')
+    await useTool('a', [...aHistory, user('m3', 'call-tool')], 'm4', 'A after resume')
+    const resumed = adapter.live.get('a')
+    const resumedWorker = engine.workerOf(resumed.engineSession)
+    const resumedChild = resumedWorker.child
+    assert.notEqual(aChild.pid, bChild.pid)
+    await exited(aChild)
+    assert.notEqual(resumedChild.pid, aChild.pid)
+    assert.equal(resumed.engineSession.resumed, true)
+    assert.equal(records.a.cliSessionId, savedId)
+    assert.notEqual(resumed.mcp.url, a.mcp.url)
+    assert.equal(engine.workerOf(b.engineSession), bWorker)
+    assert.equal(bWorker.child, bChild)
+    assert.equal(bChild.exitCode, null)
+    assert.equal(bChild.signalCode, null)
+
+    const side = await engine.open('side', { cwd, ephemeral: true })
+    const sideChild = engine.workerOf(side).child
+    assert.ok(![resumedChild.pid, bChild.pid].includes(sideChild.pid))
+    assert.equal(engine.workers.size, 3)
+    await engine.closeSession(side)
+    await exited(sideChild)
+    assert.equal(engine.workers.size, 2)
+
+    const listing = engine.listModels({ cwd })
+    assert.equal(engine.probeWorkers.size, 1)
+    const probe = [...engine.probeWorkers][0]
+    const probeChild = probe.child
+    assert.ok(![resumedChild.pid, bChild.pid].includes(probeChild.pid))
+    assert.ok((await listing).length > 0)
+    await exited(probeChild)
+    assert.equal(engine.probeWorkers.size, 0)
+    assert.equal(engine.workers.size, 2)
+    assert.equal(engine.workerOf(resumed.engineSession).child, resumedChild)
+    assert.equal(engine.workerOf(b.engineSession).child, bChild)
+
+    await closeIdle(resumed)
+    await closeIdle(b)
+    await Promise.all([exited(resumedChild), exited(bChild)])
+    assert.equal(engine.workers.size, 0)
+  })
+}
+
+for (const busy of ['once', 'always']) {
+  test(`Devin ACP retries the same session and bridge when the saved session is busy: ${busy}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-busy-'))
+    const record = join(dir, 'calls.jsonl')
+    const engine = new AcpEngine('local-devin-cli', {
+      ...ENGINES['local-devin-cli'], command: process.execPath,
+      args: [FIXTURES.acp, `--load-busy-${busy}`, '--record', record],
+    }, { findExecutable: path => path })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const mcp = { url: 'http://127.0.0.1:4321/mcp', token: 'fixture' }
+    const resumeId = 'saved-devin-session'
+    const opening = engine.open('s1', { cwd: dir, resumeId, mcp })
+    if (busy === 'always') await assert.rejects(opening, /already open/i)
+    else assert.equal((await opening).resumed, true)
+
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(calls.length >= 2)
+    assert.equal(calls[0].params.mcpServers[0].url, mcp.url)
+    for (const { method, params } of calls) {
+      assert.equal(method, 'session/load')
+      assert.equal(params.sessionId, resumeId)
+      assert.deepEqual(params.mcpServers, calls[0].params.mcpServers)
+    }
+  })
+}
+
+for (const [variant, helpOutput, launchArgs] of [
+  ['legacy', 'Usage: devin acp', ['acp']],
+  ['process model supported', 'Options: --process-model <model>', ['acp', '--process-model=in-process']],
+  ['help command fails', null, null],
+]) {
+  test(`Devin ACP startup negotiates compatible arguments: ${variant}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-devin-cli-'))
+    const record = join(dir, 'argv.jsonl')
+    const script = join(dir, 'devin.mjs')
+    writeFileSync(script, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(record)}, JSON.stringify(args) + '\\n')
+if (args.includes('--help')) {
+  const help = ${JSON.stringify(helpOutput)}
+  if (help === null) process.exit(1)
+  console.log(help)
+} else await import(${JSON.stringify(new URL('./fixtures/fake-acp.mjs', import.meta.url).href)})
+`, { mode: 0o755 })
+    const bin = process.platform === 'win32' ? join(dir, 'devin.cmd') : script
+    if (process.platform === 'win32') writeFileSync(bin, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`)
+    const engine = new AcpEngine('local-devin-cli', ENGINES['local-devin-cli'], { findExecutable: () => bin })
+    t.after(async () => {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const opening = engine.open('test', { cwd: dir })
+    if (launchArgs === null) await assert.rejects(opening, /Could not check Devin ACP options/)
+    else await opening
+    const calls = readFileSync(record, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const expected = [['acp', '--help']]
+    if (launchArgs !== null) expected.push(launchArgs)
+    assert.deepEqual(calls, expected)
+  })
+}
 
 test('queued calls finish later streams', async (t) => {
   const adapter = makeAdapter()
@@ -772,6 +1111,13 @@ test('routes and modes', () => {
   assert.equal(cliMode('acp', 'workspace-write'), undefined)
 })
 
+test('ACP selects full_access only for the full-access preset', () => {
+  const modes = [{ id: 'full_access' }]
+  assert.equal(acpMode('read-only', modes), undefined)
+  assert.equal(acpMode('workspace-write', modes), undefined)
+  assert.equal(acpMode('danger-full-access', modes), 'full_access')
+})
+
 test('acp: a resumed session that lists no modes keeps the ones its CLI listed', async (t) => {
   const records = { s2: { route: 'local-acp-fake', cliSessionId: 'acp-old', model: 'default' } }
   const adapter = makeAdapter({ records, preset: 'workspace-write', acpArgs: ['--cursor-modes'] })
@@ -784,16 +1130,119 @@ test('acp: a resumed session that lists no modes keeps the ones its CLI listed',
 })
 
 test('acp: full access allows and read-only refuses a change without a card', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-denied-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const record = join(dir, 'prompts.jsonl')
   const full = makeAdapter({ preset: 'danger-full-access', acpArgs: ['--cursor-modes'] })
-  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes'] })
+  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
   t.after(() => Promise.all([full, readOnly].map(adapter => adapter.dispose())))
   // Cursor has no bypass mode: the preset is kept by DS Bot's own answer.
   const allowed = await collect(full.stream(options('s1', [user('m1', 'ask-permission')])))
   assert.equal(allowed.calls.length, 0)
   assert.match(allowed.text, /allowed via allow-once/)
+  assert.doesNotMatch(allowed.thinking, /Blocked in read-only mode/)
   const refused = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission')])))
   assert.equal(refused.calls.length, 0)
-  assert.match(refused.text, /denied/)
+  assert.equal(refused.text, 'denied')
+  assert.doesNotMatch(refused.text, /ended the turn without replying/)
+  assert.match(refused.thinking, /Blocked in read-only mode/)
+  assert.equal(readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt').length, 1)
+})
+
+test('acp: read-only auto-refusal surfaces a diagnostic when the CLI ends without replying', async (t) => {
+  const reported = []
+  const readOnly = makeAdapter({
+    preset: 'read-only',
+    acpArgs: ['--cursor-modes'],
+    rt: { noteLocalAgentEvent: (_id, event) => reported.push(event) },
+  })
+  t.after(() => readOnly.dispose())
+  const silent = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny')])))
+  assert.equal(silent.calls.length, 0)
+  assert.match(silent.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
+  assert.match(silent.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+  assert.ok(reported.some(event => event.type === 'activity' && event.failed === true && /Blocked in read-only mode/.test(event.text)))
+  // A preamble emitted before the refusal must not suppress the post-refusal diagnostic.
+  const preamble = await collect(readOnly.stream(options('s2', [user('m1', 'ask-permission preamble silent-on-deny')])))
+  assert.equal(preamble.calls.length, 0)
+  assert.match(preamble.text, /Checking files now\./)
+  assert.match(preamble.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+})
+
+test('acp: read-only auto-refusal state survives a bridged team-tool suspension across drains', async (t) => {
+  const readOnly = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes'] })
+  t.after(() => readOnly.dispose())
+  const first = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.match(first.thinking, /Blocked in read-only mode: Run `rm -rf \/tmp\/x`/)
+  assert.equal(first.calls.length, 1)
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  const done = await collect(readOnly.stream(options('s1', [user('m1', 'ask-permission silent-on-deny then-team-call'), toolResult('m2', first.calls[0].id, 'River: pong')])))
+  assert.equal(done.calls.length, 0)
+  assert.equal(done.finish.kind, 'stop')
+  assert.match(done.thinking, /Team result: River: pong/)
+  assert.match(done.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+})
+
+test('acp: a silent read-only refusal continues once and preserves output and usage', async (t) => {
+  for (const preamble of [false, true]) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const record = join(dir, 'prompts.jsonl')
+    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+    t.after(() => adapter.dispose())
+    const chunks = []
+    async function* capture(stream) { for await (const chunk of stream) { chunks.push(chunk); yield chunk } }
+    const input = `ask-permission silent-on-deny retry-success${preamble ? ' preamble' : ''}`
+    const out = await collect(capture(adapter.stream(options('s1', [user('m1', input)]))))
+    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.match(JSON.stringify(prompts[1].params.prompt), /Read-only mode blocked these actions/)
+    assert.equal(out.calls.length, 0)
+    assert.match(out.thinking, /Blocked in read-only mode/)
+    assert.match(out.text, /Read-only continuation succeeded\./)
+    if (preamble) assert.match(out.text, /Checking files now\./)
+    assert.doesNotMatch(out.text, /ended the turn without replying/)
+    assert.equal(out.usage.inputTokens, 30)
+    assert.equal(out.usage.outputTokens, 7)
+    assert.equal(out.usage.calls, 2)
+    const indices = chunks.filter(chunk => chunk.type === 'block-start').map(chunk => chunk.index)
+    assert.deepEqual(indices, indices.map((_, i) => i))
+  }
+})
+
+test('acp: a silent retry stops after one continuation and reports the refusal', async (t) => {
+  for (const variant of ['retry-again', 'retry-silent']) {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const record = join(dir, 'prompts.jsonl')
+    const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+    t.after(() => adapter.dispose())
+    const out = await collect(adapter.stream(options('s1', [user('m1', `ask-permission silent-on-deny ${variant}`)])))
+    const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.equal(out.calls.length, 0)
+    assert.match(out.text, /Blocked in read-only mode \(Run `rm -rf \/tmp\/x`\); the local agent ended the turn without replying\./)
+    assert.equal(out.finish.kind, 'stop')
+  }
+})
+
+test('acp: read-only retry stays limited after a bridged call suspends the retry', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-retry-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const record = join(dir, 'prompts.jsonl')
+  const adapter = makeAdapter({ preset: 'read-only', acpArgs: ['--cursor-modes', '--record', record] })
+  t.after(() => adapter.dispose())
+  const messages = [user('m1', 'ask-permission silent-on-deny retry-team')]
+  const first = await collect(adapter.stream(options('s1', messages)))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  const done = await collect(adapter.stream(options('s1', [...messages, toolResult('m2', first.calls[0].id, 'River: pong')])))
+  assert.match(done.thinking, /Team result: River: pong/)
+  assert.match(done.text, /Blocked in read-only mode .*ended the turn without replying/)
+  assert.equal(done.finish.kind, 'stop')
+  const prompts = readFileSync(record, 'utf8').trim().split('\n').map(JSON.parse).filter(row => row.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
 })
 
 test('model review preserves read-only denials and suppresses full-access preset grants', async t => {
@@ -1031,6 +1480,34 @@ test('codex app-server: failed thread start closes the bridge so the same sessio
   const out = await collect(adapter.stream(request))
   assert.equal(out.text, 'message_bot')
   assert.equal(out.finish.kind, 'stop')
+})
+
+test('codex app-server: team tools load with a proxy that rejects loopback MCP (#2891)', async (t) => {
+  const proxyRequests = []
+  const proxy = createServer((request, response) => {
+    proxyRequests.push(request.url)
+    response.writeHead(502).end()
+  })
+  proxy.on('connect', (request, socket) => {
+    proxyRequests.push(request.url)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n')
+  })
+  proxy.listen(0, '127.0.0.1')
+  await once(proxy, 'listening')
+  t.after(() => { proxy.close(); proxy.closeAllConnections() })
+  const proxyUrl = `http://127.0.0.1:${proxy.address().port}`
+  const mcp = new LoopbackMcp(() => [{ name: 'delegate_work', description: 'Delegate work' }])
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const engine = new CodexEngine('local-codex-cli', {
+    name: 'Codex CLI', command: process.execPath, args: [FIXTURES.codex, '--cache-mcp-tools'],
+    env: { NODE_USE_ENV_PROXY: '1', HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: 'existing.example' },
+  }, { findExecutable: path => path })
+  t.after(() => engine.close())
+  const thread = await engine.open('proxy-test', { cwd: process.cwd(), mcp })
+  const { tools } = await engine.peer.request('mcpServerStatus/list', { threadId: thread.threadId })
+  assert.deepEqual(tools, ['delegate_work'])
+  assert.deepEqual(proxyRequests, [])
 })
 
 test('codex app-server: idle resume reconnects team tools without disturbing another conversation', async (t) => {
@@ -1439,14 +1916,16 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
     const record = join(mkdtempSync(join(tmpdir(), 'dsb-codex-params-')), 'params.jsonl')
     const records = {}
     const messages = [system('sys', 'You are Kai, a coder.'), user('m1', 'hello')]
-    const first = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    // A Session's folder is stable; the helper's default makes a new one on every call.
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-codex-cwd-'))
+    const first = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(first.stream(options('s1', messages, { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
       await first.dispose()
     }
     // A new host resumes the thread the first one saved.
-    const second = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    const second = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(second.stream(options('s1', [...messages, user('m2', 'again')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
@@ -1474,8 +1953,9 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
       assert.equal(params.cwd, records.s1.cwd, `${preset} ${phase}: cwd`)
       assert.equal(params.model, 'gpt-5.1-codex', `${preset} ${phase}: model`)
       const server = params.config?.mcp_servers?.dsbot
-      assert.match(server?.url ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
-      assert.match(server?.http_headers?.Authorization ?? '', /^Bearer \S+$/, `${preset} ${phase}: MCP auth`)
+      assert.equal(server?.command, process.execPath, `${preset} ${phase}: MCP command`)
+      assert.match(server?.env?.DSBOT_MCP_URL ?? '', /^http:\/\/127\.0\.0\.1:\d+\//, `${preset} ${phase}: MCP url`)
+      assert.match(server?.env?.DSBOT_MCP_TOKEN ?? '', /^\S+$/, `${preset} ${phase}: MCP auth`)
       for (const wrong of ['sandbox_mode', 'approval_policy', 'developer_instructions', 'mcp_servers']) {
         assert.equal(wrong in params, false, `${preset} ${phase}: ${wrong} must not be sent`)
       }
@@ -1495,8 +1975,9 @@ test('codex: a thread opens with the permission preset, instructions and tool se
   assert.equal(params.approvalPolicy, 'on-request')
   assert.match(params.developerInstructions, /be brief/)
   const server = params.config.mcp_servers.dsbot
-  assert.match(server.url, /^http:\/\/127\.0\.0\.1:/)
-  assert.match(server.http_headers.Authorization, /^Bearer /)
+  assert.equal(server.command, process.execPath)
+  assert.match(server.env.DSBOT_MCP_URL, /^http:\/\/127\.0\.0\.1:/)
+  assert.match(server.env.DSBOT_MCP_TOKEN, /^\S+$/)
 })
 
 // The level goes on the request that starts the turn, so a Bot's choice travels
@@ -1564,43 +2045,103 @@ test('claude stream-json: thinking, activity line, usage', async (t) => {
 
 for (const hasResult of [false, true]) {
   test(`claude watchdog: silence ${hasResult ? 'after a tool result uses the idle timeout' : 'with a pending tool uses the tool timeout'}`, async (t) => {
-    const adapter = makeAdapter({ idleCloseMs: 500, activeToolCloseMs: 3_000 })
+    const idleCloseMs = 500
+    const activeToolCloseMs = 3_000
+    const clock = makeFakeClock()
+    const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
     t.after(() => adapter.dispose())
     const text = hasResult ? 'stall-claude-tool after-result' : 'stall-claude-tool'
-    const stream = adapter.stream(options('s1', [user('m1', text)], { provider: 'local-claude-code' }))
-    let toolStarted
-    await assert.rejects(async () => {
-      for await (const chunk of stream) {
-        if (chunk.type === 'reasoning-delta' && chunk.text.includes('▸ Bash')) toolStarted = performance.now()
-      }
-    }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
-    assert.notEqual(toolStarted, undefined, 'Claude reported the tool before stalling')
-    const elapsed = performance.now() - toolStarted
-    if (hasResult) assert.ok(elapsed < 2_000, `closed ${Math.round(elapsed)} ms after tool activity`)
-    else assert.ok(elapsed >= 2_900, `closed ${Math.round(elapsed)} ms after tool activity`)
+    const { flag, outcome } = watchStall(adapter.stream(options('s1', [user('m1', text)], { provider: 'local-claude-code' })))
+    // The fixture writes the tool_use and (for after-result) the tool_result
+    // with separate writes that IPC may deliver in one chunk or two; under CPU
+    // load they split. toolRunning flips synchronously inside the engine's own
+    // onLine — never inside a pump microtask — so once it reads false the
+    // tool_result has been processed no matter how the pipe chunked the lines,
+    // and the {type:'idle'} it emitted is already queued for the pump.
+    const resultProcessed = () => {
+      if (!flag.toolStarted) return false
+      if (!hasResult) return true
+      const live = adapter.live.get('s1')
+      return live !== undefined && live.engine.toolRunning(live.engineSession) === false
+    }
+    for (let attempt = 0; !resultProcessed() && attempt < 1_500; attempt++) await delay(10)
+    assert.equal(flag.toolStarted, true, 'Claude reported the tool before stalling')
+    assert.equal(resultProcessed(), true, 'the tool result reached the engine before the clock steps')
+    await flushPump()
+    const deadline = hasResult ? idleCloseMs : activeToolCloseMs
+    clock.advance(deadline - 1)
+    assert.equal(adapter.live.has('s1'), true, 'silence just short of the deadline must not close the turn')
+    clock.advance(1)
+    const outcomeError = (await outcome).error
+    assert.equal(outcomeError?.code, 'LOCAL_AGENT_EXIT')
+    assert.match(outcomeError?.message ?? '', /stalled/)
+    assert.equal(clock.now(), deadline, 'the watchdog closed the turn at its deadline')
   })
 }
 
 test('claude watchdog: a tool result during grace restores the idle timeout', async (t) => {
   const idleCloseMs = 500
-  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs: 3_000 })
+  const activeToolCloseMs = 3_000
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
   t.after(() => adapter.dispose())
-  const stream = adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' }))
-  let toolFinished
-  await assert.rejects(async () => {
-    for await (const chunk of stream) {
-      if (chunk.type !== 'reasoning-delta' || !chunk.text.includes('▸ Bash')) continue
-      await delay(900)
-      const { engineSession } = adapter.live.get('s1')
-      engineSession.onLine(JSON.stringify({
-        type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
-      }))
-      toolFinished = performance.now()
-    }
-  }, { code: 'LOCAL_AGENT_EXIT', message: /stalled/ })
-  assert.notEqual(toolFinished, undefined, 'Claude reported the tool result before stalling')
-  const elapsed = performance.now() - toolFinished
-  assert.ok(elapsed >= idleCloseMs && elapsed < 2 * idleCloseMs + 250, `closed ${Math.round(elapsed)} ms after the tool result`)
+  const { flag, outcome } = watchStall(adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' })))
+  for (let attempt = 0; !flag.toolStarted && attempt < 1_500; attempt++) await delay(10)
+  assert.equal(flag.toolStarted, true, 'Claude reported the tool before stalling')
+  // A tool result arrives just as the first idle window lapses: the turn must
+  // neither close at the window nor inherit the remaining tool timeout — it
+  // closes exactly idleCloseMs after the result.
+  clock.advance(idleCloseMs)
+  assert.equal(adapter.live.has('s1'), true, 'a turn mid-grace must survive the first idle window')
+  const at = clock.now()
+  adapter.live.get('s1').engineSession.onLine(JSON.stringify({
+    type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
+  }))
+  await flushPump()
+  clock.advance(idleCloseMs - 1)
+  assert.equal(adapter.live.has('s1'), true, 'silence short of idleCloseMs after the tool result must not close the turn')
+  clock.advance(1)
+  const outcomeError = (await outcome).error
+  assert.equal(outcomeError?.code, 'LOCAL_AGENT_EXIT')
+  assert.match(outcomeError?.message ?? '', /stalled/)
+  assert.equal(clock.now() - at, idleCloseMs, 'the watchdog closed idleCloseMs after the tool result')
+})
+
+// The grace branch itself: the tool result is already processed when the
+// watchdog fires, but its {type:'idle'} event has not been pumped yet. The
+// watchdog must extend one idle window rather than kill the turn as stalled,
+// then the pumped idle resets it — so the close lands idleCloseMs after that
+// fire, never at the fire itself.
+test('claude watchdog: the engine still finishing a tool result at the idle deadline extends one idle window', async (t) => {
+  const idleCloseMs = 500
+  const activeToolCloseMs = 3_000
+  const clock = makeFakeClock()
+  const adapter = makeAdapter({ idleCloseMs, activeToolCloseMs, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout })
+  t.after(() => adapter.dispose())
+  const { flag, outcome } = watchStall(adapter.stream(options('s1', [user('m1', 'stall-claude-tool')], { provider: 'local-claude-code' })))
+  for (let attempt = 0; !flag.toolStarted && attempt < 1_500; attempt++) await delay(10)
+  assert.equal(flag.toolStarted, true, 'Claude reported the tool before stalling')
+  // Two idle windows lapse with the tool still open, so the watchdog is deep
+  // into the tool timeout and remembers a tool was running.
+  clock.advance(idleCloseMs * 2)
+  adapter.live.get('s1').engineSession.onLine(JSON.stringify({
+    type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'done' }] },
+  }))
+  // No await between the injection and the next fire: the pump cannot deliver
+  // the tool result's idle event first, so the fire sees a finished tool whose
+  // result it has not heard of and re-arms one idle window instead of
+  // stalling the turn.
+  clock.advance(idleCloseMs)
+  assert.equal(adapter.live.has('s1'), true, 'the grace fire must not close the turn')
+  await flushPump()
+  const rearmedAt = clock.now()
+  clock.advance(idleCloseMs - 1)
+  assert.equal(adapter.live.has('s1'), true, 'silence short of the extended window must not close the turn')
+  clock.advance(1)
+  const outcomeError = (await outcome).error
+  assert.equal(outcomeError?.code, 'LOCAL_AGENT_EXIT')
+  assert.match(outcomeError?.message ?? '', /stalled/)
+  assert.equal(clock.now() - rearmedAt, idleCloseMs, 'the extended idle window ran its full length after the grace fire')
 })
 
 test('a write to a CLI that has exited does not throw out of DS Bot', async () => {
@@ -2159,7 +2700,7 @@ test('codex app-server: a late notice for an earlier turn keeps the running turn
   assert.equal(steer.params.expectedTurnId, second, 'the next input steers the running turn')
 })
 
-test('codex app-server: the approval answer rides along with runtime context in the new turn', async (t) => {
+test('codex app-server: the approval answer rides along with Bot context in the new turn', async (t) => {
   const recordPath = join(mkdtempSync(join(tmpdir(), 'dsb-settled-')), 'record.jsonl')
   const adapter = makeAdapter({ codexArgs: ['--record', recordPath] })
   t.after(() => adapter.dispose())
@@ -2167,9 +2708,9 @@ test('codex app-server: the approval answer rides along with runtime context in 
   const first = await collect(adapter.stream(options('s1', messages, { provider: 'local-codex-cli' })))
   const call = first.calls.find(entry => entry.name === 'approve_agent_action')
   assert.ok(call, 'the approval came as a card')
-  // The CLI's turn is over. The answer arrives in the same call as runtime context, which
+  // The CLI's turn is over. The answer arrives in the same call as Bot context, which
   // used to become the whole prompt and leave the decision behind.
-  const context = { id: 'c1', role: 'user', content: [{ type: 'text', text: 'workspace note: the folder is /team' }], source: { kind: 'runtime-context' } }
+  const context = { id: 'c1', role: 'user', content: [{ type: 'text', text: 'workspace note: the folder is /team' }], source: { kind: 'ds-bot-memory-update' } }
   await collect(adapter.stream(options('s1', [...messages, toolResult('t1', call.id, '{"decision":"allow"}', false), context], { provider: 'local-codex-cli' })))
   const lines = readFileSync(recordPath, 'utf8').trim().split('\n').filter(line => line !== '').map(line => JSON.parse(line))
   const starts = lines.filter(entry => entry.method === 'turn/start')
@@ -2262,6 +2803,7 @@ test('antigravity route, badge, avatar, modes, sign-in hint, and env stripping',
   assert.deepEqual(spec.args, ['acp'])
   assert.equal(spec.signIn, 'agy acp --login')
   assert.equal(spec.cwdPerProcess, true)
+  assert.equal(spec.sessionPerProcess, true)
   const listedModes = ['default', 'accept-edits', 'auto', 'plan'].map(id => ({ id }))
   assert.equal(acpMode('read-only', listedModes, spec.modes), 'default')
   assert.equal(acpMode('workspace-write', listedModes, spec.modes), 'accept-edits')
@@ -2412,7 +2954,7 @@ test('acp exposes per-model thought_level efforts, maps Antigravity presets, and
   assert.match(restored.text, /effort: medium/)
 })
 
-test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, and closes probe workers', async (t) => {
+test('Antigravity isolates each ACP session while preserving its cwd and closing probe workers', async (t) => {
   const dirA = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-a-')))
   const dirB = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-b-')))
   const cwds = { sA1: dirA, sA2: dirA, sB: dirB }
@@ -2439,6 +2981,7 @@ test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, a
   const models = await adapter.probeModels('local-antigravity')
   assert.ok(models.length >= 2)
   assert.equal(spawned[0].workers.size, 0)
+  assert.equal(spawned[0].probeWorkers.size, 0)
 
   const outA1 = await collect(adapter.stream(options('sA1', [user('m1', 'show-state')], { provider: 'local-antigravity', model: 'fake-large' })))
   const outB = await collect(adapter.stream(options('sB', [user('m1', 'show-state')], { provider: 'local-antigravity', model: 'fake-large' })))
@@ -2446,7 +2989,86 @@ test('cwdPerProcess isolates ACP child cwd per folder, shares within a folder, a
   assert.match(outA1.text, new RegExp(`cwd: ${dirA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   assert.match(outB.text, new RegExp(`cwd: ${dirB.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
   assert.match(outA2.text, new RegExp(`cwd: ${dirA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
-  assert.equal(spawned[0].workers.size, 2)
+  const engine = spawned[0]
+  const a1 = adapter.live.get('sA1')
+  const a2 = adapter.live.get('sA2')
+  const b = adapter.live.get('sB')
+  const workers = [a1, a2, b].map(live => engine.workerOf(live.engineSession))
+  assert.equal(engine.workers.size, 3)
+  assert.equal(new Set(workers.map(worker => worker.child.pid)).size, 3)
+  assert.equal(workers[0].engine.spawnCwd, dirA)
+  assert.equal(workers[1].engine.spawnCwd, dirA)
+  assert.equal(workers[2].engine.spawnCwd, dirB)
+  assert.ok(workers.every(worker => worker.keepWarm === false))
+  assert.notEqual(a1.mcp.url, a2.mcp.url)
+})
+
+test('Antigravity retires per-session and ephemeral workers and reconnects its own bridge', async (t) => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'dsb-agy-isolation-')))
+  const records = {}
+  const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--agy-modes', '--keep-loaded-mcp'] })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-antigravity' })))
+  const first = [user('m1', 'call-tool')]
+  const [callA, callB] = await Promise.all([send('a', first), send('b', first)])
+  assert.equal(callA.calls[0]?.name, 'message_bot')
+  assert.equal(callB.calls[0]?.name, 'message_bot')
+  const a = adapter.live.get('a')
+  const b = adapter.live.get('b')
+  const engine = a.engine
+  const workerA = engine.workerOf(a.engineSession)
+  const workerB = engine.workerOf(b.engineSession)
+  assert.notEqual(workerA.child.pid, workerB.child.pid)
+  assert.notEqual(a.mcp.url, b.mcp.url)
+  assert.equal(workerA.engine.spawnCwd, cwd)
+  assert.equal(workerB.engine.spawnCwd, cwd)
+  assert.equal(workerA.keepWarm, false)
+  assert.equal(workerB.keepWarm, false)
+  assert.match((await send('a', [...first, toolResult('m2', callA.calls[0].id, 'result A')])).text, /result A/)
+  assert.match((await send('b', [...first, toolResult('m2', callB.calls[0].id, 'result B')])).text, /result B/)
+
+  const side = await engine.open('side', { cwd, ephemeral: true })
+  const sideWorker = engine.workerOf(side)
+  assert.notEqual(sideWorker, workerA)
+  assert.notEqual(sideWorker, workerB)
+  assert.equal(sideWorker.engine.spawnCwd, cwd)
+  const sideChild = sideWorker.child
+  await engine.closeSession(side)
+  assert.equal(engine.workers.size, 2)
+  if (sideChild.exitCode === null && sideChild.signalCode === null) await once(sideChild, 'exit', { signal: AbortSignal.timeout(2000) })
+
+  const probes = [workerA, workerB].map(worker => worker.probeOnOwnPeer)
+  for (const worker of [workerA, workerB]) worker.probeOnOwnPeer = () => { throw new Error('probe reused a conversation worker') }
+  try {
+    await engine.listModels({ cwd })
+  } finally {
+    workerA.probeOnOwnPeer = probes[0]
+    workerB.probeOnOwnPeer = probes[1]
+  }
+  assert.equal(engine.workers.size, 2)
+
+  const saved = records.a.cliSessionId
+  const oldUrl = a.mcp.url
+  const childA = workerA.child
+  await adapter.closeLive(a, { idle: true })
+  if (childA.exitCode === null && childA.signalCode === null) await once(childA, 'exit', { signal: AbortSignal.timeout(2000) })
+  assert.equal(engine.workers.size, 1)
+  const resumedMessages = [...first, toolResult('m2', callA.calls[0].id, 'result A'), user('m3', 'call-tool')]
+  const again = await send('a', resumedMessages)
+  assert.equal(again.calls[0]?.name, 'message_bot')
+  const nextA = adapter.live.get('a')
+  assert.equal(nextA.engineSession.resumed, true)
+  assert.equal(records.a.cliSessionId, saved)
+  assert.notEqual(nextA.mcp.url, oldUrl)
+  assert.notEqual(engine.workerOf(nextA.engineSession).child.pid, childA.pid)
+  assert.equal(engine.workerOf(b.engineSession), workerB)
+  assert.match((await send('a', [...resumedMessages, toolResult('m4', again.calls[0].id, 'new bridge A')])).text, /new bridge A/)
+  await adapter.closeLive(nextA, { idle: true })
+  await adapter.closeLive(b, { idle: true })
+  assert.equal(engine.workers.size, 0)
 })
 
 test('every built-in CLI in ENGINES has valid metadata, badge, valid ink, avatar, and mode mapping', () => {
@@ -2830,7 +3452,7 @@ test('the OpenCode picker keeps workspace models from the live catalog', async (
   const adapter = makeAdapter({ cwdFor: async () => cwd, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${cwd}`] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const provider = 'local-opencode'
   await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
@@ -3764,6 +4386,46 @@ test('AcpEngine cwdPerProcess retires workers when concurrent opens fail after f
   await waitExited(childC)
 })
 
+test('desktop CLI sign-in errors include the executable used by each running engine', { skip: process.platform !== 'win32' }, async (t) => {
+  // The test engines start the fake CLI scripts with Node.
+  await refreshSearchDirs({ force: true, scanBundled: () => ({ claude: process.execPath, codex: process.execPath }) })
+  t.after(() => refreshSearchDirs({ force: true, scanBundled: () => ({}) }))
+  const adapter = makeAdapter()
+  t.after(() => adapter.dispose())
+  for (const [provider, driver, suffix] of [['local-claude-code', ClaudeEngine, ''], ['local-codex-cli', CodexEngine, ' login']]) {
+    t.mock.method(driver.prototype, 'prompt', () => { throw new Error('Login required') })
+    const command = `& '${process.execPath.replaceAll("'", "''")}'${suffix}`
+    await assert.rejects(collect(adapter.stream(options(provider, [user('m1', 'hello')], { provider }))), err => {
+      assert.equal(err.code, 'LOCAL_AGENT_SIGNIN')
+      assert.ok(err.message.includes(`Sign in with: ${command}.`), err.message)
+      return true
+    })
+  }
+})
+
+test('Claude reports a local agent exit when closed during executable discovery', async () => {
+  const lookup = Promise.withResolvers()
+  const engine = new ClaudeEngine('local-claude-code', ENGINES['local-claude-code'], { findExecutable: () => lookup.promise })
+  const opening = engine.open('s1', {})
+  await engine.close()
+  lookup.resolve(process.execPath)
+  await assert.rejects(opening, { code: 'LOCAL_AGENT_EXIT' })
+})
+
+test('Codex reports a local agent exit when closed during executable discovery', async (t) => {
+  const lookup = Promise.withResolvers()
+  const engine = new CodexEngine('local-codex-cli', {
+    name: 'Codex', command: process.execPath, args: [FIXTURES.codex],
+  }, { findExecutable: () => lookup.promise })
+  t.after(() => engine.close())
+  const starting = engine.ensure()
+  await engine.close()
+  lookup.resolve(process.execPath)
+  await assert.rejects(starting, { code: 'LOCAL_AGENT_EXIT' })
+  assert.equal(engine.child, undefined)
+  assert.equal(engine.peer, undefined)
+})
+
 test('ACP upstream error data preserves code, detail and status (#1806)', async (t) => {
   const detail = "This request was blocked by Factory's usage policy check."
   const cases = [
@@ -4253,4 +4915,358 @@ test('bridge rules reach ACP prompts exactly once with a matching promptHash, an
   assert.equal(start.params.developerInstructions, sysText, 'Codex developerInstructions carry the team words verbatim')
   const turnInput = codexCalls.find(call => call.method === 'turn/start').params.input.map(block => block.text ?? '').join('\n')
   assert.doesNotMatch(turnInput, /## Working inside DS Bot/, 'no bridge rules in the Codex replay prompt either')
+})
+
+test('ClaudeEngine forwards extraDirs via --add-dir, deduplicates cwd, and falls back when --add-dir is unsupported', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-claude-adddir-'))
+  const engines = []
+  t.after(async () => {
+    await Promise.allSettled(engines.map(e => e.close()))
+    rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+  const mainDir = join(base, 'main')
+  const projA = join(base, 'proj-a')
+  const projB = join(base, 'proj-b')
+  mkdirSync(mainDir)
+  mkdirSync(projA)
+  mkdirSync(projB)
+
+  const echoArgsScript = join(base, 'fake-claude-args.mjs')
+  writeFileSync(echoArgsScript, `
+const args = process.argv.slice(2)
+if (process.env.REJECT_ADD_DIR === '1' && args.includes('--add-dir')) {
+  process.stderr.write("error: unknown option '--add-dir'\\n")
+  process.exit(1)
+}
+process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sid-adddir' }) + '\\n')
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', () => {
+  process.stdout.write(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: JSON.stringify(args) }] } }) + '\\n')
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'sid-adddir', result: JSON.stringify(args) }) + '\\n')
+})
+`)
+
+  const engine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+  }, { findExecutable: path => path })
+  engines.push(engine)
+
+  const session = await engine.open('s-add', {
+    cwd: mainDir,
+    extraDirs: [mainDir, projA, projB, projA],
+  })
+  const received = []
+  await engine.prompt(session, [{ type: 'text', text: 'check' }])
+  for (;;) {
+    const event = await session.next()
+    received.push(event)
+    if (event.type === 'done' || event.type === 'error') break
+  }
+  const textEvent = received.find(e => e.type === 'text')
+  assert.ok(textEvent, 'received args text')
+  const passedArgs = JSON.parse(textEvent.text)
+  const addDirValues = []
+  for (let i = 0; i < passedArgs.length; i += 1) {
+    if (passedArgs[i] === '--add-dir') addDirValues.push(passedArgs[i + 1])
+  }
+  assert.deepEqual(addDirValues, [projA, projB])
+
+  // Older Claude builds that reject `--add-dir` set `noAddDir` and `cliFlagUnsupported`.
+  const oldEngine = new ClaudeEngine('local-claude-code', {
+    name: 'Claude Code',
+    kind: 'claude',
+    command: process.execPath,
+    args: [echoArgsScript],
+    env: { REJECT_ADD_DIR: '1' },
+  }, { findExecutable: path => path })
+  engines.push(oldEngine)
+
+  const rejectedSession = await oldEngine.open('s-old', { cwd: mainDir, extraDirs: [projA] })
+  let exitEvent
+  for (;;) {
+    const event = await rejectedSession.next()
+    if (event.type === 'error') { exitEvent = event; break }
+  }
+  assert.ok(exitEvent)
+  assert.equal(oldEngine.noAddDir, true)
+  assert.equal(rejectedSession.cliFlagUnsupported, true)
+})
+
+test('acp: mid-turn exit(1) drains and scrubs stderr without replaying confirmed work, while stdout before exit(1) settles cleanly (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-exit-'))
+  const record = join(dir, 'record.jsonl')
+  const adapter = makeAdapter({
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog', '--record', record],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  // Unterminated final stdout JSON-RPC line written right before exit(1) flushes on
+  // stdout end / child close instead of losing the race against child exit.
+  const clean = await collect(adapter.stream(options('s-flush', [user('m1', 'reply-then-exit1')], { provider: 'local-antigravity' })))
+  assert.equal(clean.finish?.kind, 'stop')
+  assert.equal(clean.text, 'completed before exit')
+
+  // Mid-turn exit(1) after emitting thought/activity surfaces scrubbed, VT-stripped
+  // stderr diagnostics and does NOT auto-replay confirmed turn progress.
+  let failed
+  await assert.rejects(
+    async () => {
+      await collect(adapter.stream(options('s-mid', [user('m1', 'crash-stderr:secret')], { provider: 'local-antigravity' })))
+    },
+    (err) => {
+      failed = err
+      return true
+    },
+  )
+  assert.equal(failed.code, 'LOCAL_AGENT_EXIT')
+  assert.match(failed.message, /^Antigravity exited \(1\): Error: gRPC stream reset/)
+  assert.doesNotMatch(failed.message, /spinner 10%/)
+  assert.equal(failed.message.includes('\u001B'), false)
+  assert.doesNotMatch(failed.message, /sk-fake-secret-token-1234567890/)
+
+  const promptCalls = readFileSync(record, 'utf8')
+    .trim()
+    .split('\n')
+    .map(line => JSON.parse(line))
+    .filter(entry => entry.method === 'session/prompt')
+  assert.equal(promptCalls.length, 2, 'mid-turn crash after confirming output must not auto-retry')
+})
+
+test('acp: stderr causes classify Antigravity exit(1) into sign-in, quota, overload, and non-destructive load exit (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-classify-'))
+  const adapter = makeAdapter({
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog'],
+  })
+  const coldRecords = {
+    's-load': { route: 'local-antigravity', cliSessionId: 'acp-saved-1', cwd: dir },
+  }
+  const coldLoadAdapter = makeAdapter({
+    records: coldRecords,
+    cwdFor: async () => dir,
+    acpArgs: ['--agy-modes', '--agy-catalog', '--crash-load'],
+    switchOnResumeLost: () => true,
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await coldLoadAdapter.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-auth', [user('m1', 'crash-stderr:unauthenticated')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_SIGNIN' && /OAuth token has expired/.test(err.message) && /Sign in with: agy acp --login\./.test(err.message),
+  )
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-quota', [user('m1', 'crash-stderr:quota')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_QUOTA' && /exhausted your capacity/.test(err.message),
+  )
+
+  await assert.rejects(
+    () => collect(adapter.stream(options('s-overload', [user('m1', 'crash-stderr:overload')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_BUSY' && err.failure?.status === 503 && /temporarily overloaded/.test(err.message),
+  )
+
+  // A cold process exit during session/load must report LOCAL_AGENT_EXIT rather than
+  // misclassifying the crash as LOCAL_AGENT_SESSION_LOST and wiping the saved session.
+  await assert.rejects(
+    () => collect(coldLoadAdapter.stream(options('s-load', [user('m1', 'hello'), user('m2', 'next turn')], { provider: 'local-antigravity' }))),
+    err => err.code === 'LOCAL_AGENT_EXIT' && /database locked while loading session/.test(err.message),
+  )
+  assert.equal(coldRecords['s-load']?.cliSessionId, 'acp-saved-1', 'saved cliSessionId must survive transient session/load crash')
+})
+
+test('acp: warm Antigravity worker exit(1) before turn confirmation or after bridged tool settlement reconnects once (#3013)', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-agy-warm-retry-'))
+  const secondPromptMarker = join(dir, 'second-prompt-crashed')
+  const afterToolMarker = join(dir, 'after-tool-crashed')
+  const stateFile = join(dir, 'sessions.json')
+  const warnings = []
+  const records = {}
+  const adapter = makeAdapter({
+    records,
+    cwdFor: async () => dir,
+    rt: { warn: (...args) => warnings.push(args.join(' ')) },
+    acpArgs: [
+      '--agy-modes',
+      '--agy-catalog',
+      `--state-file=${stateFile}`,
+      `--crash-second-prompt-once=${secondPromptMarker}`,
+      `--crash-after-tool-once=${afterToolMarker}`,
+    ],
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  // 1) Warm worker dies immediately on receiving the second prompt before any confirming event.
+  const turn1 = await collect(adapter.stream(options('s-warm', [user('m1', 'first turn')], { provider: 'local-antigravity' })))
+  assert.equal(turn1.finish?.kind, 'stop')
+  const warmCliId = records['s-warm']?.cliSessionId
+  assert.ok(warmCliId)
+
+  const turn2 = await collect(adapter.stream(options('s-warm', [user('m1', 'first turn'), user('m2', 'second turn')], { provider: 'local-antigravity' })))
+  assert.equal(turn2.finish?.kind, 'stop')
+  assert.match(turn2.text, /ok: second turn/)
+  assert.equal(records['s-warm']?.cliSessionId, warmCliId)
+  assert.ok(warnings.some(line => line.includes('reconnecting once')), JSON.stringify(warnings))
+
+  // 2) Warm worker dies right after receiving a settled bridged MCP tool result before confirming continuation.
+  const toolStep1 = await collect(adapter.stream(options('s-tool', [user('t1', 'call-tool-exit-once')], { provider: 'local-antigravity' })))
+  assert.equal(toolStep1.finish?.kind, 'tool-calls')
+  assert.equal(toolStep1.calls.length, 1)
+  const callId = toolStep1.calls[0].id
+
+  const toolStep2 = await collect(adapter.stream(options('s-tool', [
+    user('t1', 'call-tool-exit-once'),
+    { id: 'a1', role: 'assistant', content: [{ type: 'tool-call', id: callId, name: 'message_bot', arguments: '{}' }] },
+    toolResult('tr1', callId, 'pong from Chief'),
+  ], { provider: 'local-antigravity' })))
+  assert.equal(toolStep2.finish?.kind, 'stop')
+  assert.match(toolStep2.text, /resumed after tool crash: pong from Chief/)
+})
+
+// ---------------------------------------------------------------------------
+// #2976: offloaded image placeholders name what happened instead of saying
+// "omitted", so a replayed CLI transcript never talks the agent into denying
+// it saw an image it already described. The fake Codex only echoes 60 chars of
+// a prompt, so these tests read the full turn/start input it records to disk.
+
+function recordBench(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-offload-rec-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const recordPath = join(dir, 'record.jsonl')
+  const readInput = () => {
+    const lines = readFileSync(recordPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const turnStart = lines.filter(entry => entry.method === 'turn/start').at(-1)
+    return (turnStart?.params.input ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('\n')
+  }
+  return { recordPath, readInput }
+}
+
+const neverRead = () => ({ async readImage() { throw new Error('readImage must never run for an offloaded block') } })
+
+test('a replayed offloaded image reads as delivered on its original turn, never as omitted', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-replay-off', mediaType: 'image/png', bytes: 12, width: 2, height: 2, name: 'panel.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/normalized/panel.png' },
+    fs: { processPathFromHostPath: p => `/guest${p.slice('/host'.length)}` },
+  })
+  t.after(() => adapter.dispose())
+
+  // Fresh session: the whole history replays, including the answered position
+  // whose image was offloaded after the reply it produced.
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'what does the panel show?', ref, { offloaded: true }),
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'It shows three tabs.' }], source: { kind: 'assistant' } },
+    user('m2', 'and the leftmost one?'),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const input = bench.readInput()
+  const line = input.match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.notEqual(line, '', 'the replay carries the offloaded placeholder')
+  assert.match(line, /"panel\.png" \(att-replay-off\) was delivered to you as an image on its original turn/)
+  assert.match(line, /really seen and stays valid/)
+  assert.match(line, /"\/guest\/normalized\/panel\.png" \(2x2px, image\/png\)/)
+  assert.match(line, /ending in \.png before editing/)
+  assert.match(line, /read that copy with your file or image reading tools\./)
+  assert.doesNotMatch(line, /omitted/i)
+  assert.doesNotMatch(line, /read_image/)
+})
+
+test('an offloaded image of the unanswered trailing input says it is not in this request', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-fresh-off', mediaType: 'image/png', bytes: 4, width: 1, height: 1, name: 'now.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/now.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'inspect this right now', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /is not included in this request: it was removed to fit request image limits/)
+  assert.doesNotMatch(line, /delivered to you as an image/)
+  assert.doesNotMatch(line, /omitted/i)
+})
+
+test('an offloaded image without a resolvable path asks for a re-attach and leaks nothing', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-no-path', mediaType: 'image/png', bytes: 4, width: 1, height: 1, name: 'lost.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => undefined },
+  })
+  t.after(() => adapter.dispose())
+
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'look', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /No readable copy of it is available here/)
+  assert.match(line, /ask the user to attach the image again if it is needed/)
+  assert.doesNotMatch(line, /undefined/)
+})
+
+test('offloaded wording in a live delta turn matches the position of the full history', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-delta-off', mediaType: 'image/png', bytes: 6, width: 2, height: 2, name: 'later.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/later.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  // First turn hands m1 over. The second turn renders only the delta (m2),
+  // whose image was offloaded before its turn was ever answered: the wording
+  // must say it is not in this request, even though it replays nowhere.
+  await collect(adapter.stream(options('s1', [user('m1', 'start')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  const second = await collect(adapter.stream(options('s1', [
+    user('m1', 'start'),
+    imageMsg('m2', 'now this one', ref, { offloaded: true }),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(second.finish?.kind, 'stop')
+  const line = bench.readInput().match(/\[Image[^\n]*\]/)?.[0] ?? ''
+  assert.match(line, /is not included in this request/)
+  assert.doesNotMatch(line, /omitted/i)
+})
+
+test('an answered offloaded position in a delta-bearing history keeps the delivered wording through the replay', async (t) => {
+  const bench = recordBench(t)
+  const ref = { attachmentId: 'att-pos-off', mediaType: 'image/png', bytes: 6, width: 2, height: 2, name: 'pos.png' }
+  const adapter = makeAdapter({
+    codexArgs: ['--record', bench.recordPath],
+    attachments: { ...neverRead(), imageHostPath: () => '/host/pos.png' },
+    fs: { processPathFromHostPath: p => p },
+  })
+  t.after(() => adapter.dispose())
+
+  // The CLI session is fresh for a second time (record cleared): a full replay
+  // walks both the answered offloaded position and the trailing input.
+  const out = await collect(adapter.stream(options('s1', [
+    imageMsg('m1', 'first look', ref, { offloaded: true }),
+    { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'I see the chart.' }], source: { kind: 'assistant' } },
+    user('m2', 'one more detail?'),
+  ], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
+  assert.equal(out.finish?.kind, 'stop')
+  const input = bench.readInput()
+  assert.match(input, /was delivered to you as an image on its original turn/, 'the answered position keeps the delivered wording')
+  assert.doesNotMatch(input, /omitted/i)
 })

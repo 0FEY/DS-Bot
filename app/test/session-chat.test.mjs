@@ -20,6 +20,7 @@ const stubs = {
       'data-bt-message-session': sessionId, 'data-bt-message-turn': turn, 'data-bt-message-role': 'response', 'data-bt-message-id': messageId,
     } })
     export const ThinkingRow = ({ text, live, ms, viewKey }) => ({ type: 'thinking', props: { text, live, ms, viewKey, children: [text] } })
+    export const AgentActivityRow = ({ items, live, viewKey }) => ({ type: 'agent-activity', props: { items, live, viewKey, children: items ?? [] } })
     export const EarlierParts = ({ sessionId }) => ({ type: 'earlier-parts', props: { sessionId, children: ['earlier-parts:' + sessionId] } })
     export const PartLine = ({ time }) => ({ type: 'part-line', props: { time, children: [] } })
     export const NewDivider = () => ({ type: 'new-divider', props: { className: 'bt-new-sep', children: [] } })
@@ -81,6 +82,7 @@ const stubs = {
   'primitives.js': `
     export const FishLogo = ({ size, className }) => ({ type: 'fish-logo', props: { size, className, children: [] } })
     export const MarkdownText = ({ text }) => ({ type: 'markdown', props: { text, children: [text] } })
+    export const JsonBlock = ({ value }) => ({ type: 'json-block', props: { value, children: [] } })
     export const writeClipboard = async () => true
     export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
     export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
@@ -1309,15 +1311,25 @@ test('Chat DM renders real recorded session, show_view via WidgetCell, legacy re
     await tick()
     assert.equal(pendingCount(), 0)
 
-    // Streaming text marks session-reply live, then clears on commit.
+    // Streaming text marks session-reply live with growing len (no null flash), then clears on commit.
     fetchCtrl.latest().push('frame', { type: 'assistant-stream', frame: { type: 'start', attemptId: 'a9', revision: 1, turn: 5, step: 1, startedAfterSeq: 50 } })
     fetchCtrl.latest().push('frame', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a9', revision: 2, index: 0, time: 6010, chunk: { type: 'block-start', index: 0, blockType: 'text' } } })
     fetchCtrl.latest().push('frame', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a9', revision: 3, index: 1, time: 6011, chunk: { type: 'text-delta', index: 0, text: 'streaming now' } } })
     await tick()
     await tick()
     inst.render()
-    assert.ok(liveNotes.some(([, key, val]) => key === 'session-reply' && val?.text === true))
-    fetchCtrl.latest().push('frame', { type: 'event', event: { type: 'assistant/message', seq: 51, time: 6020, data: { turn: 5, step: 1, message: { content: [{ type: 'text', text: 'streaming now' }] } } } })
+    const replyNotesBefore = liveNotes.filter(([, key]) => key === 'session-reply').map(([, , val]) => val)
+    assert.deepEqual(plain(replyNotesBefore.at(-1)), { text: true, len: 'streaming now'.length })
+    fetchCtrl.latest().push('frame', { type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'a9', revision: 4, index: 2, time: 6015, chunk: { type: 'text-delta', index: 0, text: ' and more' } } })
+    await tick()
+    await tick()
+    inst.render()
+    const replyNotesMid = liveNotes.filter(([, key]) => key === 'session-reply').map(([, , val]) => val)
+    assert.deepEqual(plain(replyNotesMid.slice(-2)), [
+      { text: true, len: 'streaming now'.length },
+      { text: true, len: 'streaming now and more'.length },
+    ])
+    fetchCtrl.latest().push('frame', { type: 'event', event: { type: 'assistant/message', seq: 51, time: 6020, data: { turn: 5, step: 1, message: { content: [{ type: 'text', text: 'streaming now and more' }] } } } })
     await tick()
     await tick()
     inst.render()

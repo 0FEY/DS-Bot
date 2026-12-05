@@ -12,6 +12,7 @@ const stubs = {
   'cells.js': `
     export const Bubbles = ({ texts }) => ({ type: 'bubbles', props: { texts, children: texts } })
     export const ThinkingRow = ({ text }) => ({ type: 'thinking', props: { text, children: [text] } })
+    export const AgentActivityRow = ({ items }) => ({ type: 'agent-activity', props: { items, children: items ?? [] } })
     export const EarlierParts = () => null
     export const PartLine = () => null
     export const NewDivider = () => ({ type: 'new-divider', props: { className: 'bt-new-sep', children: [] } })
@@ -29,6 +30,7 @@ const stubs = {
   'primitives.js': `
     export const FishLogo = ({ size, className }) => ({ type: 'fish-logo', props: { size, className, children: [] } })
     export const MarkdownText = ({ text }) => ({ type: 'markdown', props: { text, children: [text] } })
+    export const JsonBlock = ({ value }) => ({ type: 'json-block', props: { value, children: [] } })
     export const writeClipboard = async () => true
     export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
     export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
@@ -155,6 +157,8 @@ const sandbox = {
   TextDecoder,
   URL,
   URLSearchParams,
+  Blob,
+  atob,
   TextEncoder,
   btoa: str => Buffer.from(str, 'binary').toString('base64'),
   localStorage: {
@@ -297,6 +301,9 @@ test('activeComposerTrigger and applyTriggerText parse @ mentions and leading / 
   const midCmd = activeComposerTrigger('/shor', 3)
   assert.deepEqual(plain(midCmd), { kind: 'command', start: 0, end: 5, query: 'sh' })
 
+  const midZhCmd = activeComposerTrigger('/换段', 2)
+  assert.deepEqual(plain(midZhCmd), { kind: 'command', start: 0, end: 3, query: '换' })
+
   // Caret immediately before punctuation preserves the punctuation and following words.
   const beforeComma = activeComposerTrigger('Ask @Wr, please', 7)
   assert.deepEqual(plain(beforeComma), { kind: 'mention', start: 4, end: 7, query: 'Wr' })
@@ -323,6 +330,7 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
     composeGoal: id => ran.push(['goal', id]),
     showDetails: id => ran.push(['details', id]),
     openShortcuts: () => ran.push(['shortcuts']),
+    newPart: async (botId, sid, options) => { ran.push(['newPart', botId, sid, options]); return { sessionId: 'b1-next' } },
   }
 
   // DM mentions exclude self.
@@ -362,11 +370,19 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   assert.match(refs[0].insertText, /^@\[Chat with Writer\]\(dsh-session:/)
   assert.match(refs[1].insertText, /^@\[External Chat\]\(dsh-session:/)
 
-  // Slash commands include /goal in group (with admin) and exclude /goal in DM,
-  // and every command carries a 1-line subtitle so rows keep uniform height.
+  // Slash commands include /new-part in DM current part and exclude /new-part in group;
+  // /goal is included in group (with admin) and excluded in DM, and every command carries a 1-line subtitle.
   const dmCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'b1', actions })
-  assert.deepEqual(plain(dmCmds.map(c => c.code)), ['/scheduled-task', '/details', '/shortcuts'])
+  assert.deepEqual(plain(dmCmds.map(c => c.code)), ['/scheduled-task', '/new-part', '/details', '/shortcuts'])
   assert.equal(dmCmds.every(c => typeof c.subtitle === 'string' && c.subtitle.trim().length > 0), true)
+  const byEnglish = buildComposerMenuItems({ mode: 'command', query: 'new-p', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byEnglish.map(c => c.code)), ['/new-part'])
+  const byChineseAlias = buildComposerMenuItems({ mode: 'command', query: '换段', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byChineseAlias.map(c => c.code)), ['/new-part'])
+  const byChinesePhrase = buildComposerMenuItems({ mode: 'command', query: '新的一段', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byChinesePhrase.map(c => c.code)), ['/new-part'])
+  await dmCmds.find(c => c.code === '/new-part').run()
+
   const roomCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'r1', actions })
   assert.deepEqual(plain(roomCmds.map(c => c.code)), ['/scheduled-task', '/goal', '/details', '/shortcuts'])
   assert.equal(roomCmds.every(c => typeof c.subtitle === 'string' && c.subtitle.trim().length > 0), true)
@@ -383,7 +399,12 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   roomCmds.find(c => c.code === '/goal').run()
   roomCmds.find(c => c.code === '/scheduled-task').run()
   roomCmds.find(c => c.code === '/shortcuts').run()
-  assert.deepEqual(plain(ran), [['goal', 'r1'], ['settings', 'schedules', 'room:r1'], ['shortcuts']])
+  assert.deepEqual(plain(ran), [
+    ['newPart', 'b1', 'b1', { manual: true, clean: true }],
+    ['goal', 'r1'],
+    ['settings', 'schedules', 'room:r1'],
+    ['shortcuts'],
+  ])
 })
 
 test('ApprovalDock shows only foreground DM approvals and dispatches allow/reject with error handling', async () => {
@@ -613,6 +634,72 @@ test('extractTurnFacts, turn-tail BtwTurnTail/LearningTurnTail, deliverables Sav
   } finally {
     unwatch()
   }
+})
+
+test('Bot deliverables show Save in the image viewer and keep file cards for failed previews', async () => {
+  const calls = []
+  const formerCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'file-download') return {}
+    calls.push(plain(body))
+    if (body.index === 2) throw new Error('file missing')
+    const offset = body.offset
+    return {
+      name: 'shot.PNG', mime: 'image/png', bytes: offset === 0 ? 'YWJj' : 'ZGVm',
+      size: 6, nextOffset: offset + 3, done: offset === 3, version: 'one',
+    }
+  }
+  const log = applyFrame(emptyLog(), {
+    type: 'snapshot',
+    header: { id: 'bot-part', cwd: '/repo' },
+    cursor: 2,
+    hasMore: false,
+    records: [
+      { type: 'event', event: { seq: 2, time: 1015, type: 'deliverables/presented', data: {
+        files: [{ path: '' }, { path: '/repo/shot.PNG' }, { path: '/repo/missing.png' }, { path: '/repo/report.pdf' }],
+      } } },
+    ],
+  }).log
+  const bot = { id: 'bot', name: 'Chief', sessionId: 'bot-part', parts: [] }
+  const roster = { bots: [bot], byId: { bot }, rooms: [], roomsById: {}, prefs: {}, exchangeTurns: {} }
+  const inst = mount(SessionTranscript, { log, sessionId: bot.sessionId, bot, roster, useRoster: select => select(roster), actions: {} })
+  let src
+  try {
+    inst.render()
+    await tick()
+    let tree = inst.render()
+    assert.deepEqual(calls.filter(call => call.index === 1), [
+      { sessionId: 'bot-part', seq: 2, index: 1, offset: 0 },
+      { sessionId: 'bot-part', seq: 2, index: 1, offset: 3, version: 'one' },
+    ])
+    assert.deepEqual(calls.filter(call => call.index !== 1), [{ sessionId: 'bot-part', seq: 2, index: 2, offset: 0 }])
+    const [preview] = all(tree, node => node.type === 'img')
+    assert.equal(preview.props.alt, 'shot.PNG')
+    src = preview.props.src
+    assert.equal(await (await fetch(src)).text(), 'abcdef')
+    assert.equal(all(tree, node => node.type === 'button' && textOf(node) === 'Save').length, 3)
+    preview.props.onLoad()
+    tree = inst.render()
+    assert.equal(all(tree, node => node.type === 'button' && textOf(node) === 'Save').length, 2)
+    assert.doesNotMatch(textOf(tree), /shot\.PNG/)
+    assert.match(textOf(tree), /missing\.png/)
+    const [zoom] = all(tree, node => node.type === 'button' && node.props.className?.includes('dsb-delivered-image'))
+    assert.equal(zoom.props.hidden, false)
+    zoom.props.onClick()
+    const [lightbox] = all(inst.render(), node => node.props?.role === 'dialog')
+    assert.equal(lightbox.props['aria-label'], 'shot.PNG')
+    const [save] = all(lightbox, node => node.type === 'a' && textOf(node).trim() === 'Save')
+    assert.equal(save.props.download, 'shot.PNG')
+    assert.equal(save.props.href, src)
+    preview.props.onError()
+    tree = inst.render()
+    assert.equal(all(tree, node => node.type === 'button' && textOf(node) === 'Save').length, 3)
+    assert.match(textOf(tree), /shot\.PNG/)
+  } finally {
+    inst.unmount()
+    sandbox.__testCall = formerCall
+  }
+  await assert.rejects(fetch(src))
 })
 
 test('Composer persists drafts across switches, folds long pastes into PasteCard with Put back, and runs @ / reference menus', async () => {

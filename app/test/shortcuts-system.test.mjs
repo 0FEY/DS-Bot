@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { BotViews } from '../src/bot-views.mjs'
-import { matchForwardedShortcut } from '../src/shortcut-match.mjs'
+import { matchBrowserViewSurfaceAction, matchForwardedShortcut } from '../src/shortcut-match.mjs'
 
 const BOT = 'session-11111111-1111-4111-8111-111111111111'
 
@@ -48,9 +48,10 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { ShortcutsDialog, matchGlobalShortcut, resolveActiveModal } from './ui/src/shortcuts.js'
+      export { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './ui/src/surface-shortcuts.js'
       export { ShortcutsPage } from '../ds-bot/src/client/shortcuts-page.js'
       export { createShortcutStore } from '../ds-bot/src/client/shortcuts-model.js'
-      export { ESCAPE_PRIORITY, settingsOwnsKeyboard, useEscape } from '../ds-bot/src/client/overlay-hooks.js'
+      export { ESCAPE_PRIORITY, closeTopCloseLayer, hasCloseLayer, settingsOwnsKeyboard, useCloseLayer, useEscape } from '../ds-bot/src/client/overlay-hooks.js'
     `,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'js',
@@ -60,7 +61,7 @@ const { outputFiles } = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
-  external: ['react', 'react-dom'],
+  external: ['react', 'react-dom', '@xterm/xterm', '@xterm/addon-fit'],
 })
 
 function loadUi() {
@@ -139,7 +140,7 @@ function loadUi() {
     clearTimeout,
     window: win,
     document: doc,
-    navigator: { platform: 'MacIntel', userAgent: 'Mac OS X' },
+    navigator: { platform: 'MacIntel', userAgent: 'Mac OS X', language: 'en-US' },
     Element: class {},
     module: { exports: {} },
     exports: {},
@@ -148,39 +149,56 @@ function loadUi() {
   sandbox.globalThis = sandbox
   runInNewContext(outputFiles[0].text, sandbox)
 
-  function expand(node) {
-    if (node == null || typeof node === 'boolean' || typeof node === 'string' || typeof node === 'number') return node
-    if (Array.isArray(node)) return node.map(expand)
-    if (typeof node.type === 'function') {
-      return expand(node.type(node.props ?? {}))
-    }
-    return { ...node, props: { ...(node.props ?? {}), children: expand(node.props?.children ?? []) } }
-  }
-
   function mount(Comp, initialProps) {
     let props = initialProps
-    const state = { s: [] }
-    const runEffects = (queued) => {
-      for (const item of queued) {
-        if (typeof item.prev?.cleanup === 'function') item.prev.cleanup()
-        const cleanup = item.fn()
-        state.s[item.i] = { deps: item.deps, cleanup }
+    const states = new Map()
+    const runNode = (node, path, seen, effects) => {
+      if (node == null || typeof node === 'boolean' || typeof node === 'string' || typeof node === 'number') return node
+      if (Array.isArray(node)) return node.map((child, idx) => runNode(child, `${path}.${idx}`, seen, effects))
+      if (typeof node.type === 'function') {
+        const key = `${path}:${node.type.name || 'fn'}`
+        seen.add(key)
+        const st = states.get(key) ?? { s: [] }
+        states.set(key, st)
+        const prev = active
+        active = { i: 0, s: st.s, e: [] }
+        const out = node.type(node.props ?? {})
+        const queued = active.e
+        active = prev
+        const expanded = runNode(out, `${key}:r`, seen, effects)
+        effects.push({ st, queued })
+        return expanded
       }
+      return { ...node, props: { ...(node.props ?? {}), children: runNode(node.props?.children ?? [], `${path}:c`, seen, effects) } }
     }
     return {
       render(nextProps = props) {
         props = nextProps
-        active = { i: 0, s: state.s, e: [] }
-        const raw = Comp(props)
-        const queued = active.e
-        active = null
-        runEffects(queued)
-        return expand(raw)
+        const seen = new Set()
+        const effects = []
+        const tree = runNode(createElement(Comp, props), 'root', seen, effects)
+        for (const [key, st] of [...states.entries()]) {
+          if (!seen.has(key)) {
+            for (const slot of st.s) if (typeof slot?.cleanup === 'function') slot.cleanup()
+            states.delete(key)
+          }
+        }
+        for (const { st, queued } of effects) {
+          for (const item of queued) {
+            if (typeof item.prev?.cleanup === 'function') item.prev.cleanup()
+            const cleanup = item.fn()
+            st.s[item.i] = { deps: item.deps, cleanup }
+          }
+        }
+        return tree
       },
       unmount() {
-        for (const slot of state.s) {
-          if (typeof slot?.cleanup === 'function') slot.cleanup()
+        for (const st of states.values()) {
+          for (const slot of st.s) {
+            if (typeof slot?.cleanup === 'function') slot.cleanup()
+          }
         }
+        states.clear()
       },
     }
   }
@@ -577,4 +595,195 @@ test('resolveActiveModal ranks releaseNotes above settings so shortcuts do not l
     { settingsOpen: true, modal: resolveActiveModal(uiSnap, null), capabilities: { surface: true, browser: true, inbox: true } },
   )
   assert.equal(hit, null)
+})
+
+test('useCloseLayer closes Lightbox -> Child Modal -> Shortcuts -> Palette -> Settings in priority order and ignores Escape-only menus', () => {
+  const { exports, mount } = loadUi()
+  const closed = []
+  let openState = {
+    settings: true,
+    palette: true,
+    shortcuts: true,
+    childModal: true,
+    lightbox: true,
+    escapeOnlyMenu: true,
+  }
+
+  function CloseStackHost() {
+    exports.useEscape(() => { closed.push('escape-only-menu'); openState = { ...openState, escapeOnlyMenu: false } }, openState.escapeOnlyMenu, { priority: exports.ESCAPE_PRIORITY.MENU })
+    exports.useCloseLayer(() => { closed.push('settings'); openState = { ...openState, settings: false } }, openState.settings, { priority: exports.ESCAPE_PRIORITY.DIALOG })
+    exports.useCloseLayer(() => { closed.push('palette'); openState = { ...openState, palette: false } }, openState.palette, { priority: exports.ESCAPE_PRIORITY.PALETTE })
+    exports.useCloseLayer(() => { closed.push('shortcuts'); openState = { ...openState, shortcuts: false } }, openState.shortcuts, { priority: exports.ESCAPE_PRIORITY.SHORTCUTS })
+    exports.useCloseLayer(() => { closed.push('childModal'); openState = { ...openState, childModal: false } }, openState.childModal, { priority: exports.ESCAPE_PRIORITY.MODAL_CHILD })
+    exports.useCloseLayer(() => { closed.push('lightbox'); openState = { ...openState, lightbox: false } }, openState.lightbox, { priority: exports.ESCAPE_PRIORITY.LIGHTBOX })
+    return { type: 'div', props: { children: [] } }
+  }
+
+  const inst = mount(CloseStackHost, {})
+  try {
+    inst.render()
+    assert.equal(exports.hasCloseLayer(), true)
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(exports.closeTopCloseLayer(), true)
+      inst.render()
+    }
+    assert.equal(exports.closeTopCloseLayer(), false)
+    assert.deepEqual(closed, ['lightbox', 'childModal', 'shortcuts', 'palette', 'settings'])
+  } finally {
+    inst.unmount()
+  }
+})
+
+test('closeActiveSurface closes lightbox, terminal sub-tabs, workspace tabs, browser tabs, side chat, and details before allowing window close', () => {
+  const { exports } = loadUi()
+  const { closeActiveSurface, reloadActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent } = exports
+
+  // 1. Shortcut recording suppresses close without closing window.
+  assert.equal(closeActiveSurface({ isRecording: () => true }), true)
+
+  // 2. Top overlay (e.g. ImageLightbox) closes first even when right panel is open underneath.
+  const calls = []
+  const actions = {
+    closeWorkspaceTab: tab => calls.push(['closeWorkspaceTab', tab]),
+    closeSideChat: side => calls.push(['closeSideChat', side]),
+    browserCloseTab: (owner, tab) => calls.push(['browserCloseTab', owner, tab]),
+    browserCommand: (tab, cmd) => calls.push(['browserCommand', tab, cmd]),
+    closePanel: () => calls.push(['closePanel']),
+    closeSettings: () => calls.push(['closeSettings']),
+  }
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'bot-1', view: 'workspace', rightPanel: { tab: 'terminal' } },
+    actions,
+    closeTopOverlay: () => { calls.push(['closeTopOverlay']); return true },
+  }), true)
+  assert.deepEqual(calls, [['closeTopOverlay']])
+
+  // 3. Terminal workspace tab with multiple sub-tabs closes only the active sub-tab.
+  calls.length = 0
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'bot-1', view: 'workspace', rightPanel: { tab: 'terminal' } },
+    actions,
+    closeTopOverlay: () => false,
+    closeActiveTerminal: () => { calls.push(['closeTermSubtab']); return 'closed-subtab' },
+  }), true)
+  assert.deepEqual(calls, [['closeTermSubtab']])
+
+  // 4. Terminal workspace tab on its last sub-tab closes the PTY and closes the outer Terminal tab.
+  calls.length = 0
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'bot-1', view: 'workspace', rightPanel: { tab: 'terminal' } },
+    actions,
+    closeTopOverlay: () => false,
+    closeActiveTerminal: () => { calls.push(['closeLastTerm']); return 'closed-last' },
+  }), true)
+  assert.deepEqual(calls, [['closeLastTerm'], ['closeWorkspaceTab', 'terminal']])
+
+  // 5. Plugin / file preview workspace tab closes that tab.
+  calls.length = 0
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'bot-1', view: 'workspace', rightPanel: { tab: 'plugin:dsh-enhance' } },
+    actions,
+    closeTopOverlay: () => false,
+  }), true)
+  assert.deepEqual(calls, [['closeWorkspaceTab', 'plugin:dsh-enhance']])
+
+  // 6. Browser view closes active Bot browser tab (and Classic browser tab in agent mode).
+  calls.length = 0
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'bot-1', view: 'browser' },
+    rosterSnap: { byId: { 'bot-1': { id: 'bot-1' } } },
+    browserTabsSnap: { 'bot-1': { active: 'tab-9' } },
+    actions,
+    closeTopOverlay: () => false,
+  }), true)
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'classic-session', view: 'browser' },
+    surfaceMode: 'agent',
+    browserTabsSnap: { classic: { active: 'tab-classic' } },
+    actions,
+    closeTopOverlay: () => false,
+  }), true)
+  assert.deepEqual(calls, [
+    ['browserCloseTab', 'bot-1', 'tab-9'],
+    ['browserCloseTab', 'classic', 'tab-classic'],
+  ])
+
+  // 7. Side chat and details right-panel views close cleanly.
+  calls.length = 0
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'bot-1', view: 'side', side: 'side-1' },
+    actions,
+    closeTopOverlay: () => false,
+  }), true)
+  assert.equal(closeActiveSurface({
+    uiSnap: { details: 'bot-1', view: 'details' },
+    actions,
+    closeTopOverlay: () => false,
+  }), true)
+  assert.deepEqual(calls, [['closeSideChat', 'side-1'], ['closePanel']])
+
+  // 8. Lazy uiSnap modal fallback closes settings even if its overlay hook has not mounted yet.
+  calls.length = 0
+  assert.equal(closeActiveSurface({
+    uiSnap: { settings: { page: 'general' } },
+    actions,
+    closeTopOverlay: () => false,
+  }), true)
+  assert.deepEqual(calls, [['closeSettings']])
+
+  // 9. Plain chat view with no overlay or right panel returns false so macOS closes/hides window.
+  assert.equal(closeActiveSurface({
+    uiSnap: {},
+    actions,
+    closeTopOverlay: () => false,
+  }), false)
+
+  // 10. reloadActiveSurface refreshes focused workspace/browser and returns false outside right panel.
+  calls.length = 0
+  let refreshed = 0
+  assert.equal(reloadActiveSurface({
+    inRightPanel: true,
+    uiSnap: { details: 'bot-1', view: 'workspace' },
+    triggerWorkspaceRefresh: () => { refreshed += 1 },
+  }), true)
+  assert.equal(refreshed, 1)
+  assert.equal(reloadActiveSurface({
+    fromBrowserView: true,
+    uiSnap: { details: 'bot-1', view: 'browser' },
+    rosterSnap: { byId: { 'bot-1': { id: 'bot-1' } } },
+    browserTabsSnap: { 'bot-1': { active: 'tab-2' } },
+    actions,
+  }), true)
+  assert.deepEqual(calls, [['browserCommand', 'tab-2', 'reload']])
+  assert.equal(reloadActiveSurface({
+    inRightPanel: false,
+    fromBrowserView: false,
+    uiSnap: { details: 'bot-1', view: 'workspace' },
+    triggerWorkspaceRefresh: () => { refreshed += 1 },
+  }), false)
+
+  // 11. Key event matching honors macOS Cmd vs Win/Linux Ctrl, rejects Shift/Alt/IME/repeat,
+  // and handles non-Latin layouts via code fallback while honoring AZERTY ASCII key.
+  assert.equal(isSurfaceCloseKeyEvent({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'w', code: 'KeyW' }, true), true)
+  assert.equal(isSurfaceCloseKeyEvent({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, key: 'w', code: 'KeyW' }, true), false)
+  assert.equal(isSurfaceCloseKeyEvent({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, key: 'w', code: 'KeyW' }, false), true)
+  assert.equal(isSurfaceCloseKeyEvent({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'ц', code: 'KeyW' }, true), true)
+  assert.equal(isSurfaceCloseKeyEvent({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'z', code: 'KeyW' }, true), false)
+  assert.equal(isSurfaceCloseKeyEvent({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, key: 'w', code: 'KeyW' }, true), false)
+  assert.equal(isSurfaceCloseKeyEvent({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'w', code: 'KeyW', repeat: true }, true), false)
+  assert.equal(isSurfaceReloadKeyEvent({ metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: 'r', code: 'KeyR' }, true), true)
+  assert.equal(isSurfaceReloadKeyEvent({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, key: 'r', code: 'KeyR' }, false), true)
+})
+
+test('matchBrowserViewSurfaceAction forwards Ctrl+W/R on Windows/Linux only and honors AZERTY / non-Latin layouts', () => {
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: false, shift: false }, 'win32'), 'close-active')
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'r', code: 'KeyR', control: true, meta: false, alt: false, shift: false }, 'linux'), 'reload-active')
+  // AZERTY: Ctrl+Z sits on physical KeyW (must NOT close tab); Ctrl+W sits on physical KeyZ (closes tab).
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'z', code: 'KeyW', control: true, meta: false, alt: false, shift: false }, 'win32'), null)
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyZ', control: true, meta: false, alt: false, shift: false }, 'win32'), 'close-active')
+  // Non-Latin layout: falls back to physical code.
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'ц', code: 'KeyW', control: true, meta: false, alt: false, shift: false }, 'linux'), 'close-active')
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: false, meta: true, alt: false, shift: false }, 'darwin'), null)
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: true, shift: false }, 'win32'), null)
+  assert.equal(matchBrowserViewSurfaceAction({ type: 'keyDown', key: 'w', code: 'KeyW', control: true, meta: false, alt: false, shift: false, isAutoRepeat: true }, 'win32'), null)
 })
