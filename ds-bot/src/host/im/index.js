@@ -3274,35 +3274,45 @@ export function install(rt) {
           // never lets a runner poll one account's cursor with another
           // account's credentials.
           const connSnapshot = JSON.parse(JSON.stringify(conn))
-          const restoreConnection = () => {
+          const restoreConnection = ({ keepIntent } = {}) => {
             for (const key of Object.keys(conn)) delete conn[key]
             Object.assign(conn, JSON.parse(JSON.stringify(connSnapshot)))
+            if (keepIntent !== undefined) conn.pendingAccountSwap = { ...keepIntent }
           }
           // The intent marker may only leave memory AND disk when the rollback
           // is COMPLETE: every credential provably restored to its pre-swap
-          // value AND the marker-free connection durably saved. Anything less —
-          // one unrecoverable secret, or a failed completion save — leaves the
-          // store holding some of the new account's credentials under the old
-          // account, and a runner started in that state would poll the old
-          // account's cursor with mixed credentials. The marker then stays in
-          // memory and on disk, so the start gate fences the connection instead
-          // of ever trusting the unverifiable credentials again.
+          // value AND the marker-free connection durably saved via a required
+          // transactional write (so an overlapping save during the rollback or
+          // disk write can never persist a marker-free connection early).
           const clearSwapIntent = async ({ rollbackComplete, intentSnapshot } = {}) => {
             if (rollbackComplete === true) {
-              delete conn.pendingAccountSwap
+              const previousIntent = conn.pendingAccountSwap
+              let committed = false
               try {
-                await rt.save()
-                return
+                await rt.save({
+                  required: true,
+                  stage: () => {
+                    delete conn.pendingAccountSwap
+                    return () => {
+                      if (previousIntent !== undefined) conn.pendingAccountSwap = previousIntent
+                    }
+                  },
+                  commit: () => {
+                    committed = true
+                    delete conn.pendingAccountSwap
+                  },
+                  syncRename: true,
+                })
+                if (committed) return
               } catch (error) {
                 rt.warn('ds-bot: im connection %s could not drop the interrupted-swap marker after rollback: %s', conn.id, error)
               }
             } else {
               rt.warn('ds-bot: im connection %s keeps the interrupted-swap gate: the credential rollback did not fully complete, so the stored credentials cannot be verified', conn.id)
             }
-            // The gate stays: restore the intent marker in memory (the snapshot
-            // restore above may have dropped it), so no runner ever starts off
-            // the unverifiable credential state in this process, and the
-            // durable marker fences every later restart exactly the same way.
+            // The gate stays: keep the intent marker in memory and on disk so no
+            // runner ever starts off the unverifiable credential state in this
+            // process or after a restart.
             if (intentSnapshot !== undefined) conn.pendingAccountSwap = { ...intentSnapshot }
           }
           // Phase 1 — the intent marker. If even this cannot persist, nothing
@@ -3371,12 +3381,10 @@ export function install(rt) {
           try {
             await rt.save()
           } catch (error) {
-            // The commit never landed: the disk still carries the pre-swap
-            // connection and the old account's cursor file was never touched.
-            // Restoring the connection snapshot, rolling the freshly stored
-            // credentials back and dropping the intent marker returns memory
-            // AND disk to the exact pre-swap state — zero partial mutation.
-            restoreConnection()
+            // The commit never landed: keep `pendingAccountSwap` in memory while
+            // restoring the snapshot and rolling credentials back so no concurrent
+            // `rt.save()` can ever drop the disk gate before rollback completes.
+            restoreConnection({ keepIntent: intentSnapshot })
             const rollbackComplete = await rollbackSecrets()
             await clearSwapIntent({ rollbackComplete, intentSnapshot })
             throw error
@@ -3427,8 +3435,7 @@ export function install(rt) {
     fencedSwaps.delete(conn.id)
     swapErrorReported.delete(conn.id)
     if (runners.has(conn.id)) await stop(conn.id)
-    await sync()
-    return viewOf(conn)
+    return conn
   }
 
   const removeConnection = async (body) => {
@@ -3523,7 +3530,14 @@ export function install(rt) {
       // stop the first pass's fresh runner or let one swap's cursor reset
       // land inside the other's epoch migration. Operations on DIFFERENT
       // connections stay fully parallel — the mutex is per connection id.
-      return serializedConnectionOp(String(body.id ?? ''), () => updateConnection(body))
+      // `sync()` runs strictly AFTER releasing the per-connection lock so a
+      // concurrent `im-retry` (which queues on `syncing` then enters
+      // `recoverInterruptedSwap` -> `serializedConnectionOp`) can never AB-BA
+      // deadlock with `im-update`.
+      const id = String(body.id ?? '')
+      const updated = await serializedConnectionOp(id, () => updateConnection(body))
+      await sync()
+      return viewOf(connections()[id] ?? updated)
     },
     async 'im-remove'(body) {
       // Serialized against im-update on the same connection for exactly the
@@ -3603,9 +3617,19 @@ export function install(rt) {
           // a redelivered answer afterwards found nothing, reading 'absent'
           // and acking the cursor past an answer whose durability was never
           // proven.
+          // Only the latest removal's actual current target is protected; demote
+          // any earlier `current: true` entries for this chat before pushing the
+          // new removal so repeated rebind+remove cycles stay bounded at 16 per chat.
+          for (const item of removed) {
+            if (item?.chatKey === chatKey && item?.kind === chat.kind && item?.current === true) {
+              delete item.current
+            }
+          }
+          const currentRemovedRef = removedTarget?.botId ?? removedTarget?.roomId
           const dedupedRefs = [...new Set(removedRefs)]
-          dedupedRefs.forEach((ref, index) => {
-            const entry = { chatKey, kind: chat.kind, target: ref, ...(index === 0 ? { current: true } : {}) }
+          dedupedRefs.forEach((ref) => {
+            const isCurrent = typeof currentRemovedRef === 'string' && currentRemovedRef !== '' && ref === currentRemovedRef
+            const entry = { chatKey, kind: chat.kind, target: ref, ...(isCurrent ? { current: true } : {}) }
             const at = removed.findIndex(item => item?.chatKey === chatKey && item?.target === ref && item?.kind === chat.kind)
             if (at !== -1) removed.splice(at, 1)
             removed.push(entry)

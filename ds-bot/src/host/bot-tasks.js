@@ -770,18 +770,24 @@ export function install(rt) {
   const isDurableProofStillValid = (sid, requestId, userMessage = false) => {
     if (userMessage === true) return true
     if (typeof sid !== 'string' || sid === '') return false
-    if (!isSupersededPart(sid)) return true
-    if (requestId === undefined) return false
-    const session = ctx.get?.('agents')?.get?.(sid)?.session ?? ctx.sessions?.get?.(sid)
-    const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
-    if (!Array.isArray(events)) return false
-    return events.some(
-      ev => ev?.type === 'user/message' && (
-        ev.data?.id === requestId
-        || ev.data?.message?.id === requestId
-        || ev.data?.source?.rpcId === requestId
-      ),
-    )
+    if (requestId === undefined) return !isSupersededPart(sid)
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    const session = agent?.session ?? ctx.sessions?.get?.(sid)
+    if (isSupersededPart(sid)) {
+      const events = typeof session?.snapshotEvents === 'function' ? session.snapshotEvents() : undefined
+      if (!Array.isArray(events)) return false
+      return events.some(
+        ev => ev?.type === 'user/message' && (
+          ev.data?.id === requestId
+          || ev.data?.message?.id === requestId
+          || ev.data?.source?.rpcId === requestId
+        ),
+      )
+    }
+    const hasLiveInspect = typeof session?.snapshotEvents === 'function' || agent?.inbox !== undefined
+    if (!hasLiveInspect) return true
+    const kind = liveAdmissionKind(sid, requestId)
+    return kind === 'userMessage' || kind === 'inbox'
   }
 
   const isAdmittedForSend = async (args) => (await findAdmittedForSend(args)).admitted === true

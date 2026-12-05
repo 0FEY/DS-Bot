@@ -3875,3 +3875,181 @@ test('host R7 P1-6: a corrupt historical segment never drops or blocks new messa
   await dm(s, 'u1', 'first new message', { messageId: 'r7-new-1' })
   assert.equal(s.prompts.length, before, 'the redelivery still dedupes without ever consulting the dead archive')
 })
+
+// R8 P1-1: a concurrent rt.save() while swap rollback is awaiting secret restore
+// must never drop `pendingAccountSwap` from disk before every secret rolls back.
+test('host R8 P1-1: concurrent save during failed swap rollback keeps pendingAccountSwap on disk', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  const secretName = one.secrets.token
+  s.fake.env.runtime.set({ offset: 77 })
+  await delay(150)
+
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  const realSave = s.rt.save
+  const realSecretEndpoint = s.rt.secretEndpoint
+  let commitFailed = false
+  s.rt.save = async (...args) => {
+    if (!commitFailed && one.pendingCursorReset === true && one.account?.id === 'bot2') {
+      commitFailed = true
+      throw new Error('commit save failed')
+    }
+    return realSave(...args)
+  }
+  let rollbackEnteredResolve
+  const rollbackEntered = new Promise(resolve => { rollbackEnteredResolve = resolve })
+  let releaseRollback
+  const rollbackGate = new Promise(resolve => { releaseRollback = resolve })
+  s.rt.secretEndpoint = async (name, body) => {
+    if (commitFailed && name === 'secret-set' && body?.value === 'tok-1234') {
+      rollbackEnteredResolve()
+      await rollbackGate
+      throw new Error('keychain locked during rollback')
+    }
+    return realSecretEndpoint?.(name, body)
+  }
+  const swapPromise = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
+  await rollbackEntered
+  // Ordinary concurrent save while rollbackSecrets() is in flight must NOT wipe the gate.
+  await realSave()
+  const midDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.ok(midDisk.pendingAccountSwap !== undefined, 'pendingAccountSwap must stay on disk while rollback is still in flight')
+  releaseRollback()
+  await assert.rejects(swapPromise, /commit save failed/)
+  s.rt.save = realSave
+  s.rt.secretEndpoint = realSecretEndpoint
+  assert.equal(s.rt.secretValue(secretName), 'tok-other')
+  assert.ok(one.pendingAccountSwap !== undefined, 'gate stays in memory after failed rollback')
+  const finalDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.ok(finalDisk.pendingAccountSwap !== undefined, 'gate stays on disk after failed rollback')
+})
+
+// R8 P1-2: im-retry racing im-update on a fenced connection without a runner
+// must never AB-BA deadlock between `serializedConnectionOp` and `syncing`.
+test('host R8 P1-2: im-retry during im-update credential check does not deadlock', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  // Stop runner and place connection in fenced state without a runner.
+  await s.rt.imEndpoint('im-update', { id: conn.id, enabled: false })
+  one.enabled = true
+  one.pendingAccountSwap = { account: 'bot-old', accountEpoch: 1, at: Date.now() }
+  await s.rt.save()
+
+  let checkEnteredResolve
+  const checkEntered = new Promise(resolve => { checkEnteredResolve = resolve })
+  let releaseCheck
+  const checkGate = new Promise(resolve => { releaseCheck = resolve })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  s.fake.check = async () => {
+    checkEnteredResolve()
+    await checkGate
+    return { account: { id: 'bot2', name: '@otherbot' } }
+  }
+  const updatePromise = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
+  await checkEntered
+  const retryPromise = s.rt.imEndpoint('im-retry', { id: conn.id })
+  await delay(50)
+  releaseCheck()
+
+  const settled = await Promise.race([
+    Promise.all([updatePromise, retryPromise]).then(() => 'ok'),
+    delay(3000).then(() => 'deadlock'),
+  ])
+  assert.equal(settled, 'ok', 'im-update and concurrent im-retry must both settle without deadlock')
+  await until(() => s.fake.connects >= 2)
+  assert.equal(one.account?.id, 'bot2')
+})
+
+// R8 P1-3: if a flushed inbox entry is claimed (without user/message) between
+// findAdmittedForSend and final confirmation, confirmation must fail and never
+// write seenInbound so a post-cancel redelivery is not dropped as duplicate.
+test('host R8 P1-3: claiming an inbox entry between lookup and final confirmation refuses durable ack', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  const sid = s.rt.chatOf('a')
+  const reqId = `im:telegram:${conn.id}:dm-u1:r8-claim-race`
+  const events = [
+    {
+      type: 'agent/inbox/spliced',
+      data: {
+        target: 'next-turn',
+        start: 0,
+        removedCount: 0,
+        inserted: [{ id: reqId, source: { rpcId: reqId } }],
+      },
+    },
+  ]
+  const fakeAgent = {
+    id: sid,
+    status: 'running',
+    inbox: { nextTurn: [{ id: reqId, source: { rpcId: reqId } }], nextStep: [] },
+    session: { id: sid, snapshotEvents: () => [...events] },
+  }
+  const agents = new Map([[sid, fakeAgent]])
+  const realGet = s.ctx.get
+  s.ctx.get = (name) => (name === 'agents' ? agents : realGet?.(name))
+  s.ctx.sessions = {
+    get: id => (id === sid ? fakeAgent.session : undefined),
+    flush: async () => true,
+  }
+  // Seed flushed inbox durability proof, then claim the entry right after findAdmittedForSend resolves.
+  assert.equal(await s.rt.confirmSessionFlushed(sid, reqId), true)
+  const realFind = s.rt.findAdmittedForSend
+  let claimedDuringGap = false
+  s.rt.findAdmittedForSend = async (args) => {
+    const res = await realFind(args)
+    if (!claimedDuringGap && res?.admitted === true && res?.durable === true) {
+      claimedDuringGap = true
+      fakeAgent.inbox.nextTurn = []
+      events.push({
+        type: 'agent/inbox/spliced',
+        data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] },
+      })
+      // Turn cancels without writing user/message during flush wait.
+      setTimeout(() => {
+        fakeAgent.status = 'idle'
+        events.push({ type: 'turn/end', data: {} })
+      }, 20)
+    }
+    return res
+  }
+  await assert.rejects(
+    dm(s, 'u1', 'hello race', { messageId: 'r8-claim-race' }),
+    err => err?.durable === false,
+    'final confirmation must reject retryably once the inbox item is claimed without user/message',
+  )
+  assert.equal(claimedDuringGap, true)
+  assert.equal((conn.seenInbound ?? []).includes(`${conn.id}:dm-u1:r8-claim-race`), false,
+    'seenInbound must not record an unconfirmed claimed entry')
+  // After cancellation without user/message, the redelivery is admitted cleanly (not dropped).
+  s.rt.findAdmittedForSend = realFind
+  s.ctx.get = realGet
+  await dm(s, 'u1', 'hello race', { messageId: 'r8-claim-race' })
+  assert.equal(s.prompts.length, 1)
+})
+
+// R8 P2: repeated bind+remove cycles on the same chat keep removedChatTargets
+// bounded at 16 per chat, protecting only the latest removal's current target.
+test('host R8 P2: repeated removals of the same chat stay bounded at 16 entries per chat', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  for (let i = 0; i < 18; i += 1) {
+    const botId = `b_r8_${i}`
+    s.rt.state.bots[botId] = { id: botId, name: `Bot ${i}`, sessionId: `s-${botId}`, createdAt: i + 1 }
+    one.chats['grp-r8'] = { key: 'grp-r8', kind: 'group', title: 'G', target: { botId }, seenAt: i + 1 }
+    await s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'grp-r8', remove: true })
+  }
+  const entries = (one.removedChatTargets ?? []).filter(item => item?.chatKey === 'grp-r8' && item?.kind === 'group')
+  assert.equal(entries.length, 16, 'per-chat removal history stays capped at 16')
+  const protectedEntries = entries.filter(item => item.current === true)
+  assert.equal(protectedEntries.length, 1, 'only the latest removal current target is protected')
+  assert.equal(protectedEntries[0].target, 'b_r8_17')
+})
