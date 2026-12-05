@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFile, lstat, mkdir, readdir, readlink, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -35,6 +36,92 @@ const settle = async (check, ms = 5000, label = 'condition not reached') => {
   const until = Date.now() + ms
   while (!check() && Date.now() < until) await delay(15)
   assert.ok(check(), typeof label === 'function' ? label() : label)
+}
+
+// Atomic writers stage every durable file under a throwaway name and then rename or
+// hardlink it into place. Nothing durable ever lives at a staging name, so a crash
+// snapshot may freely drop one that vanishes mid-copy: it was either never committed
+// or its committed replacement is copied at the target name instead.
+//   ds-bot store/ledger/home-lock/phone: `<target>.<pid>.<random>.tmp`
+//   ds-bot home-lock staging:            `<target>.tmp.<pid>.<uuid>`
+//   dsh session-persistence-jsonl:       `<finalPath>.<hex>.tmp`, `session.migration.<token>.jsonl.tmp`
+//   dsh storage-json:                    `.<uuid>.tmp`
+//   dsh mkdir staging (win32):           `.dsh-mkdir-XXXXXX` directories
+const isTransientStagingName = name => name.endsWith('.tmp') || name.includes('.tmp.') || name.startsWith('.dsh-mkdir-')
+
+// How long a copy retries a NON-staging entry that vanishes or locks mid-operation.
+// ENOENT: POSIX renames atomically replace their target, so a durable file never
+// disappears through replacement; a short window still bridges delete-plus-recreate
+// or unlink-then-rename sequences before concluding the file was truly deleted.
+// EPERM/EBUSY: Windows transiently locks entries mid-rename, so allow real disk time.
+const SNAPSHOT_ENOENT_RETRY_MS = 150
+const SNAPSHOT_BUSY_RETRY_MS = 2000
+
+// Recursive crash-snapshot copy of a LIVE tree whose background writers keep staging,
+// renaming, and deleting entries while the copy runs. Unlike `fs.cpSync` — which fails
+// the whole copy when any entry disappears between its readdir and stat/copy steps —
+// entries that vanish or sit mid-rename are retried or skipped exactly as a real
+// SIGKILL snapshot would capture them:
+// - staging files (`*.tmp*`/`.dsh-mkdir-*`) carry no committed state and are skipped
+//   the instant they vanish or lock, since their content either never committed or
+//   already landed at the rename target, which is copied on its own;
+// - durable files deleted outright are skipped only after a short retry window, so an
+//   entry caught inside a delete-plus-recreate or unlink-then-rename gap is still
+//   captured instead of silently dropped;
+// - durable files that stay locked past the busy window make the copy fail loudly
+//   rather than silently corrupt the snapshot.
+// No graceful shutdown or write quiescing ever happens: the copy races live writers
+// exactly like an immediate SIGKILL, and per-file timing smears are crash-consistent
+// states the host must survive anyway. Returns `{ copied, skipped }` entry counts.
+const copyCrashSnapshotTree = async (srcRoot, destRoot) => {
+  const stats = { copied: 0, skipped: 0 }
+  const copyEntry = async (src, dest, name) => {
+    const transient = isTransientStagingName(name)
+    const enoentDeadline = Date.now() + SNAPSHOT_ENOENT_RETRY_MS
+    const busyDeadline = Date.now() + SNAPSHOT_BUSY_RETRY_MS
+    for (;;) {
+      try {
+        const st = await lstat(src)
+        if (st.isDirectory()) {
+          await mkdir(dest, { recursive: true })
+          const entries = await readdir(src)
+          for (const entry of entries) await copyEntry(join(src, entry), join(dest, entry), entry)
+        } else if (st.isSymbolicLink()) {
+          // Verbatim, matching fs.cpSync's default handling of symlinks.
+          await symlink(await readlink(src), dest)
+        } else if (st.isFile()) {
+          await copyFile(src, dest)
+        } else {
+          // Sockets/FIFOs/devices carry no durable state a crash snapshot could use.
+          stats.skipped += 1
+          return
+        }
+        stats.copied += 1
+        return
+      } catch (error) {
+        const code = error?.code
+        if (code === 'ENOENT') {
+          if (transient || Date.now() >= enoentDeadline) {
+            stats.skipped += 1
+            return
+          }
+        } else if (code === 'EPERM' || code === 'EBUSY') {
+          if (transient) {
+            stats.skipped += 1
+            return
+          }
+          if (Date.now() >= busyDeadline) throw error
+        } else {
+          throw error
+        }
+        await delay(5)
+      }
+    }
+  }
+  for (const entry of await readdir(srcRoot)) {
+    await copyEntry(join(srcRoot, entry), join(destRoot, entry), entry)
+  }
+  return stats
 }
 
 async function createRealDshWebHost(t, {
@@ -211,10 +298,10 @@ async function createRealDshWebHost(t, {
 
   // Copies on-disk state immediately without running graceful host shutdown/flush,
   // faithfully simulating an immediate SIGKILL right after HTTP 200.
-  const snapshotCrashDisk = () => {
+  const snapshotCrashDisk = async () => {
     const crashDir = mkdtempSync(join(tmpdir(), 'ds-bot-3035-crash-'))
     tempDirs.push(crashDir)
-    cpSync(baseDir, crashDir, { recursive: true })
+    await copyCrashSnapshotTree(baseDir, crashDir)
     rmSync(join(crashDir, 'bot-home', 'state.lock'), { force: true })
     return crashDir
   }
@@ -257,6 +344,134 @@ async function readAllHistoryEvents(host, sessionId) {
   return events
 }
 
+test('Issue #3202: crash snapshot copy tolerates live temp-file churn without ENOENT and preserves committed files', async (t) => {
+  // Seeds a bot-home-shaped tree, then copies it live while concurrent writers hammer it
+  // with the exact atomic-write patterns store.js/ledger.js/dsh use: temp files staged,
+  // renamed into place, or unlinked mid-flight, staging directories churned, and one
+  // durable file constantly replaced through an unlink-then-rename gap. The copy must
+  // never throw ENOENT, every committed file must survive byte-for-byte, atomically
+  // replaced files must always decode as one complete generation, and the race must
+  // actually be exercised (transient entries do get skipped).
+  const src = mkdtempSync(join(tmpdir(), 'ds-bot-3202-live-'))
+  tempDirs.push(src)
+  const committed = new Map()
+  const seed = (rel, content) => {
+    const abs = join(src, rel)
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, content)
+    committed.set(rel, content)
+  }
+  seed('bot-home/state.json', JSON.stringify({ version: 1, bots: [{ id: 'main' }] }) + '\n')
+  for (let i = 0; i < 40; i += 1) seed(`bot-home/notes/seg-${i}.md`, `note ${i} ${'n'.repeat(200)}\n`)
+  for (let i = 0; i < 3; i += 1) {
+    const lines = Array.from({ length: 30 }, (_, k) => JSON.stringify({ seq: k, type: 'user/message', text: `s${i}-${k} ` + 'x'.repeat(60) })).join('\n') + '\n'
+    seed(`dsh/sessions/proj/sess-${i}.jsonl`, lines)
+  }
+  seed('team/readme.md', 'team workspace\n')
+  mkdirSync(join(src, 'bot-home', 'notes'), { recursive: true })
+  mkdirSync(join(src, 'dsh', 'coordination'), { recursive: true })
+
+  // Atomically replaced every iteration: any captured version must be complete and
+  // self-consistent (never missing, never truncated, never half of two versions).
+  const churnedRel = 'bot-home/churned-state.json'
+  const churnedPath = join(src, churnedRel)
+  const churnedContent = version => `{"version":${version},"end":${version}}`
+  writeFileSync(churnedPath, churnedContent(0))
+  let churnedVersion = 0
+
+  // Replaced through a non-atomic unlink-then-rename gap: a snapshot either captures
+  // one complete generation or legitimately misses the file mid-gap (crash-consistent),
+  // but it must never throw and never capture a partial file.
+  const gapRel = 'bot-home/gap-state.json'
+  const gapPath = join(src, gapRel)
+  const gapContent = JSON.stringify({ durable: true, payload: 'g'.repeat(200) })
+  writeFileSync(gapPath, gapContent)
+
+  let active = true
+  const workerErrors = []
+  const runWorker = fn => (async () => {
+    try {
+      while (active) await fn()
+    } catch (error) {
+      workerErrors.push(error)
+    }
+  })()
+  const workers = [
+    // Aborted writes: stage a temp file, then delete it without ever committing.
+    runWorker(async () => {
+      const tmp = join(src, 'bot-home', `state.json.${process.pid}.aborted.tmp`)
+      await writeFile(tmp, 'never committed')
+      await unlink(tmp).catch(err => { if (err?.code !== 'ENOENT') throw err })
+    }),
+    // store.js/ledger.js pattern: `<target>.<pid>.<random>.tmp` renamed into place.
+    runWorker(async () => {
+      const tmp = join(src, 'bot-home', `churned-state.json.${process.pid}.w1.tmp`)
+      const next = churnedVersion + 1
+      await writeFile(tmp, churnedContent(next))
+      await rename(tmp, churnedPath)
+      churnedVersion = next
+    }),
+    // unlink-then-rename replacement gap on a durable file.
+    runWorker(async () => {
+      const tmp = join(src, 'bot-home', `gap-state.json.${process.pid}.w2.tmp`)
+      await writeFile(tmp, gapContent)
+      await unlink(gapPath).catch(err => { if (err?.code !== 'ENOENT') throw err })
+      await rename(tmp, gapPath)
+    }),
+    // dsh-session-persistence-jsonl materialization pattern inside a session dir.
+    runWorker(async () => {
+      const dir = join(src, 'dsh', 'sessions', 'proj')
+      const tmp = join(dir, `sess-0.jsonl.${randomUUID().slice(0, 12)}.tmp`)
+      await writeFile(tmp, JSON.stringify({ type: 'header' }) + '\n')
+      await unlink(tmp).catch(err => { if (err?.code !== 'ENOENT') throw err })
+    }),
+    // Staging-directory churn plus SQLite sidecar deletion (checkpoint completing).
+    runWorker(async () => {
+      const dir = join(src, 'dsh', 'coordination')
+      const staging = join(dir, `.dsh-mkdir-${randomUUID().slice(0, 6)}`)
+      await mkdir(staging)
+      await rm(staging, { recursive: true, force: true }).catch(() => {})
+      const wal = join(dir, 'team.db-wal')
+      await writeFile(wal, Buffer.alloc(128, 7)).catch(() => {})
+      await unlink(wal).catch(() => {})
+    }),
+  ]
+  t.after(() => { active = false })
+
+  // Let the churn reach steady state before the snapshot starts.
+  await delay(30)
+  const crashDir = mkdtempSync(join(tmpdir(), 'ds-bot-3202-crash-'))
+  tempDirs.push(crashDir)
+  const stats = await copyCrashSnapshotTree(src, crashDir)
+
+  assert.deepEqual(workerErrors, [], `churn workers must not fail: ${workerErrors.map(e => e?.message).join('; ')}`)
+  assert.ok(stats.skipped > 0, 'churn must have actually exercised the vanished-entry race paths')
+
+  // Every committed file survives byte-for-byte.
+  for (const [rel, content] of committed) {
+    assert.equal(
+      readFileSync(join(crashDir, rel), 'utf8'),
+      content,
+      `committed file ${rel} must survive the churned crash snapshot byte-for-byte`,
+    )
+  }
+  // The atomically replaced file is present and decodes as one complete generation.
+  const churnedRaw = readFileSync(join(crashDir, churnedRel), 'utf8')
+  const churnedSnap = JSON.parse(churnedRaw)
+  assert.equal(typeof churnedSnap.version, 'number')
+  assert.equal(churnedSnap.end, churnedSnap.version, 'atomically replaced file must decode as one complete generation')
+  assert.equal(Buffer.byteLength(churnedRaw, 'utf8'), churnedContent(churnedSnap.version).length)
+  // The gap-replaced file is either absent (captured inside its unlink-rename gap,
+  // exactly what a real SIGKILL could persist) or holds one complete generation.
+  try {
+    assert.equal(readFileSync(join(crashDir, gapRel), 'utf8'), gapContent)
+  } catch (error) {
+    assert.equal(error?.code, 'ENOENT', 'gap-replaced file may only be absent, never partial or corrupt')
+  }
+  active = false
+  await Promise.all(workers)
+})
+
 test('Issue #3035: confirmed normal Web DM send survives immediate crash right after HTTP 200 and deduplicates retry', async (t) => {
   const uniqueBody = `NORMAL-DM-${randomUUID()}-` + 'x'.repeat(1830)
   assert.ok(Buffer.byteLength(uniqueBody, 'utf8') >= 1875)
@@ -278,7 +493,7 @@ test('Issue #3035: confirmed normal Web DM send survives immediate crash right a
   assert.deepEqual(sent.body, { ok: true, value: true })
 
   // Capture disk IMMEDIATELY after HTTP 200 while host1 is still mid-turn (before dispose/shutdown).
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
 
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const state2 = await host2.postBot('state', {})
@@ -334,7 +549,7 @@ test('Issue #3035: confirmed queued Web DM send while Bot is busy survives immed
   assert.deepEqual(queuedRes.body, { ok: true, value: true })
 
   // Capture disk IMMEDIATELY while Turn 1 is still blocked in flight (no graceful drain).
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
 
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const state2 = await host2.postBot('state', {})
@@ -436,7 +651,7 @@ test('Issue #3035: unconfirmed persistence returns bot/unavailable with client o
   assert.deepEqual(genAttempt2.body, { ok: true, value: true })
   assert.equal(promptCalls, 2, 'retry using returned server-generated requestId must not duplicate prompt')
 
-  const crashDir = host.snapshotCrashDisk()
+  const crashDir = await host.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const events = await readAllHistoryEvents(host2, chief.sessionId)
   assert.equal(events.filter(ev => ev?.type === 'user/message' && textOf(ev.data) === msg1).length, 1)
@@ -640,7 +855,7 @@ test('Issue #3035: Web DM send racing a real foreground part switch confirms dur
   assert.equal(oldUserMatches.length, 0, 'stale pre-switch part must not have user/message after takeOverStep')
 
   // Capture disk immediately after HTTP 200 and verify durability on the replacement part after restart.
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const state2 = await host2.postBot('state', {})
   const chief2 = state2.body.value.bots.find(b => b.id === chief.id)
@@ -758,7 +973,7 @@ test('Issue #3035: Web DM send that itself triggers a real folder part-switch co
   )
 
   // Immediate crash-restart must recover the prompt on the new replacement part.
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const state2 = await host2.postBot('state', {})
   const chief2 = state2.body.value.bots.find(b => b.id === chief.id)
@@ -821,7 +1036,7 @@ test('Issue #3035: local-agent route Bot confirms Web DM durability cleanly with
   // Capture disk immediately after HTTP 200 and verify the prompt survives restart.
   const activeSid = host1.rt.chatOf(cliBot.id)
   assert.equal(activeSid, initialSid, 'local-agent route Bot should stay on its local-agent session')
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const state2 = await host2.postBot('state', {})
   const cliBot2 = state2.body.value.bots.find(b => b.id === cliBot.id)
@@ -992,7 +1207,7 @@ test('Issue #3035: mid-read live switch in observeSession never confirms Web DM 
   assert.deepEqual(okRun.res.body, { ok: true, value: true })
   assert.ok(okRun.flushCallCount >= 2, 'confirmSessionFlushed must explicitly verify flush on the live-switched replacement')
 
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const persisted = await host2.rt.readSessionEvidence(okRun.replacementSid, undefined, { preferPersisted: true })
   assert.equal(persisted.status, 'ok')
@@ -1123,7 +1338,7 @@ test('Issue #3035: findAdmittedForSend cold path never marks a mid-read live-swi
     host.root.sessionController.prompt = origPrompt
   }
 
-  const crashDir = host.snapshotCrashDisk()
+  const crashDir = await host.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const disk = await host2.rt.readSessionEvidence(coldSid, undefined, { preferPersisted: true })
   assert.equal(disk.status, 'ok')
@@ -1308,7 +1523,7 @@ test('Issue #3078: Web DM send must not ack on a retired part whose flush raced 
     )
   }
 
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const persisted = await host2.rt.readSessionEvidence(okRun.replacementSid, undefined, { preferPersisted: true })
   assert.equal(persisted.status, 'ok')
@@ -1414,7 +1629,7 @@ test('Issue #3078: findAdmittedForSend cold retry never marks a retired part wit
   ), true, 'fixture broken: retired part must carry the stranded inbox entry')
 
   // Immediate crash right after the fixture is durable, then a cold host restart.
-  const crashDir = host1.snapshotCrashDisk()
+  const crashDir = await host1.snapshotCrashDisk()
   const host2 = await createRealDshWebHost(t, { baseDir: crashDir })
   const state2 = await host2.postBot('state', {})
   assert.equal(state2.body.ok, true)
