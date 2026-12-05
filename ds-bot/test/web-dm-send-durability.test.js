@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -4377,6 +4377,228 @@ test('PR #3128 R9 P1-2: transient EIO schedules single-flight per-room backoff s
     await delay(600)
 
     assert.equal(restarted.root.get('agents')?.get(unreceived.writerSid), undefined, 'stopped room must not auto-retry after EIO clears')
+    const disk = await restarted.rt.readSessionEvidence(unreceived.writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(receiptsByKey(disk.events, unreceived.key).length, 0)
+    assert.equal(
+      restarted.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.botId === writer.id && rec.cancelled !== true),
+      false,
+    )
+  }
+})
+
+test('PR #3128 R10 P1: failed opening rt.save() in auto-recovery releases recovery claim and retries to deliver strictly once (and respects stop-room-work)', { timeout: 25000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, agent, round, writer } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `OPEN-SAVE-FAIL-R10-${randomUUID()}`
+  const text = `@${writer.name} ${marker}`
+  const book = `group-${room.id}`
+
+  const unreceivedCut = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const origDeliver = host.rt.deliver
+  let intercepted = false
+  host.rt.deliver = async function (args) {
+    if (intercepted || args.roomId !== room.id || args.toId !== writer.id || args.role !== 'room' || !args.text.includes(marker)) {
+      return origDeliver.call(this, args)
+    }
+    intercepted = true
+    try {
+      const writerSid = args.sessionId
+      const key = args.idempotencyKey
+      await host.rt.ledger.flush()
+      await host.rt.save()
+      const snapshot = host.snapshotCrashDisk()
+      unreceivedCut.resolve({ snapshot, writerSid, key })
+      await release.promise
+      return origDeliver.call(this, args)
+    } finally {
+      host.rt.deliver = origDeliver
+    }
+  }
+  t.after(() => {
+    release.resolve()
+    host.rt.deliver = origDeliver
+  })
+
+  agent.inbox.append('next-turn', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } }))
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+
+  const unreceived = await Promise.race([
+    unreceivedCut.promise,
+    delay(5000).then(() => assert.fail('unreceived snapshot not reached')),
+  ])
+  release.resolve()
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original host round should settle')
+
+  const stopSnapshotDir = mkdtempSync(join(tmpdir(), 'ds-bot-r10-open-save-stop-'))
+  tempDirs.push(stopSnapshotDir)
+  cpSync(unreceived.snapshot, stopSnapshotDir, { recursive: true })
+
+  const receiptsByKey = (events, key) => (events ?? []).filter(
+    ev => ev.type === 'user/message' && ev.data?.source?.idempotencyKey === key,
+  )
+  const ioErr = Object.assign(new Error('transient disk EIO'), { code: 'EIO' })
+
+  // Case A: Two-path EIO clears -> automatic recovery opens round -> first opening rt.save() fails once
+  //         -> write access recovers -> WITHOUT any extra send, session open, or restart, member receives
+  //         strictly 1 durable message + persisted `dispatched`; subsequent same-ID send stays strictly 1.
+  {
+    const restarted = await createRealDshWebHost(t, { baseDir: unreceived.snapshot })
+    const seq = restarted.rt.ledger.records(book).find(rec => rec.rpcId === rid && rec.event === undefined).seq
+    assert.equal(restarted.root.get('agents')?.get(unreceived.writerSid), undefined)
+
+    const origRead = restarted.rt.readSessionEvidence
+    const origQuery = restarted.rt.queryDeliveryStatus
+    const origSave = restarted.rt.save
+    let homeMode
+    const restoreHomeMode = () => {
+      if (homeMode === undefined) return
+      try { chmodSync(restarted.home, homeMode) } catch {}
+      homeMode = undefined
+    }
+    let failEvidence = true
+    restarted.rt.readSessionEvidence = async (sid, ...rest) => (
+      sid === unreceived.writerSid && failEvidence ? { status: 'error', error: ioErr } : origRead(sid, ...rest)
+    )
+    restarted.rt.queryDeliveryStatus = async (sid, ...rest) => {
+      if (sid === unreceived.writerSid && failEvidence) throw ioErr
+      return origQuery(sid, ...rest)
+    }
+    t.after(() => {
+      restarted.rt.readSessionEvidence = origRead
+      restarted.rt.queryDeliveryStatus = origQuery
+      restarted.rt.save = origSave
+      restoreHomeMode()
+    })
+
+    assert.deepEqual(
+      (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+      { ok: true, value: true },
+    )
+    assert.equal(Boolean(restarted.rt.roomActive(room.id)), false)
+
+    const firstOpenSaveFailed = Promise.withResolvers()
+    let openingSaveFailures = 0
+    const useRealEacces = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0
+    restarted.rt.save = function (...args) {
+      const starting = [...restarted.rt.roomProgress.values()].find(entry => entry.roomId === room.id && entry.starting)
+      if (starting && openingSaveFailures === 0) {
+        openingSaveFailures += 1
+        restarted.rt.save = origSave
+        if (!useRealEacces) {
+          firstOpenSaveFailed.resolve('EIO')
+          return Promise.reject(ioErr)
+        }
+        homeMode = lstatSync(restarted.home).mode & 0o777
+        chmodSync(restarted.home, homeMode & ~0o222)
+        return origSave.apply(this, args).then(
+          () => { restoreHomeMode(); firstOpenSaveFailed.reject(new Error('expected real state write failure')) },
+          (err) => {
+            restoreHomeMode()
+            firstOpenSaveFailed.resolve(err?.code ?? 'ERR')
+            throw err
+          },
+        )
+      }
+      return origSave.apply(this, args)
+    }
+
+    failEvidence = false
+    const saveErrCode = await Promise.race([
+      firstOpenSaveFailed.promise,
+      delay(5000).then(() => assert.fail('automatic recovery never attempted opening rt.save()')),
+    ])
+    assert.equal(openingSaveFailures, 1)
+    if (useRealEacces) assert.equal(saveErrCode, 'EACCES')
+
+    const isMarked = () => restarted.rt.ledger.records(book).some(
+      rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.botId === writer.id && rec.cancelled !== true,
+    )
+    await settle(() => isMarked() && !restarted.rt.roomActive(room.id), 5000, 'auto-recovery must release failed opening claim and complete dispatch without user retry')
+    const target = restarted.root.get('agents')?.get(unreceived.writerSid)
+    assert.ok(target, 'recovered dispatch must execute the target member')
+    await target.whenIdle()
+    assert.equal(await restarted.root.sessions.flush(target.session), true)
+    await restarted.rt.ledger.flush()
+
+    const cold = await createRealDshWebHost(t, { baseDir: restarted.snapshotCrashDisk() })
+    const coldEvidence = await cold.rt.readSessionEvidence(unreceived.writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(coldEvidence.status, 'ok')
+    assert.equal(receiptsByKey(coldEvidence.events, unreceived.key).length, 1, 'member must have strictly 1 durable receipt on disk')
+    const persistedMark = cold.rt.ledger.records(book).find(
+      rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.botId === writer.id && rec.cancelled !== true,
+    )
+    assert.ok(persistedMark && cold.rt.ledger.isPersisted(book, persistedMark), 'dispatched marker must be persisted on disk')
+
+    // Subsequent same-ID send must stay strictly 1.
+    assert.deepEqual(
+      (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+      { ok: true, value: true },
+    )
+    await settle(() => !restarted.rt.roomActive(room.id), 3000)
+    await target.whenIdle()
+    assert.equal(receiptsByKey(target.session.snapshotEvents(), unreceived.key).length, 1)
+  }
+
+  // Case B: stop-room-work while the opening save is failing cancels pending dispatch and prevents resurrection.
+  {
+    const restarted = await createRealDshWebHost(t, { baseDir: stopSnapshotDir })
+    const seq = restarted.rt.ledger.records(book).find(rec => rec.rpcId === rid && rec.event === undefined).seq
+    const origRead = restarted.rt.readSessionEvidence
+    const origQuery = restarted.rt.queryDeliveryStatus
+    const origSave = restarted.rt.save
+    let failEvidence = true
+    restarted.rt.readSessionEvidence = async (sid, ...rest) => (
+      sid === unreceived.writerSid && failEvidence ? { status: 'error', error: ioErr } : origRead(sid, ...rest)
+    )
+    restarted.rt.queryDeliveryStatus = async (sid, ...rest) => {
+      if (sid === unreceived.writerSid && failEvidence) throw ioErr
+      return origQuery(sid, ...rest)
+    }
+    const saveEntered = Promise.withResolvers()
+    const releaseSave = Promise.withResolvers()
+    let heldSave = false
+    restarted.rt.save = function (...args) {
+      const starting = [...restarted.rt.roomProgress.values()].find(entry => entry.roomId === room.id && entry.starting)
+      if (starting && !heldSave) {
+        heldSave = true
+        restarted.rt.save = origSave
+        saveEntered.resolve()
+        return releaseSave.promise.then(() => Promise.reject(ioErr))
+      }
+      return origSave.apply(this, args)
+    }
+    t.after(() => {
+      releaseSave.resolve()
+      restarted.rt.readSessionEvidence = origRead
+      restarted.rt.queryDeliveryStatus = origQuery
+      restarted.rt.save = origSave
+    })
+
+    assert.deepEqual(
+      (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+      { ok: true, value: true },
+    )
+    failEvidence = false
+    await Promise.race([
+      saveEntered.promise,
+      delay(5000).then(() => assert.fail('opening save never started')),
+    ])
+    const stopPromise = restarted.postBot('stop-room-work', { roomId: room.id })
+    releaseSave.resolve()
+    assert.deepEqual((await stopPromise).body, { ok: true, value: true })
+    await settle(() => !restarted.rt.roomActive(room.id), 5000)
+    await delay(700)
+
+    assert.equal(restarted.root.get('agents')?.get(unreceived.writerSid), undefined, 'stopped room must not revive after failed opening save')
     const disk = await restarted.rt.readSessionEvidence(unreceived.writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
     assert.equal(receiptsByKey(disk.events, unreceived.key).length, 0)
     assert.equal(

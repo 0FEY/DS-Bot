@@ -5796,7 +5796,11 @@ export function install(rt) {
     holder.ready = new Promise((resolve) => { holder.settle = resolve })
     rt.roomProgress.set(key, holder)
     rt.publishFeed?.('live', {})
-    const run = runRoundFrom(room, queued, agent, key, controller.signal, holder)
+    const queuedRecoveredSeqs = (Array.isArray(queued) ? queued : [])
+      .map(post => post?.ledgerDispatchSeq)
+      .filter(Number.isInteger)
+    let recoveredFinalized = false
+    const run = runRoundFrom(room, queued, agent, key, controller.signal, holder, () => { recoveredFinalized = true })
       .catch(error => rt.warn('ds-bot: group round in %s failed: %s', room.name, error))
       .finally(() => {
         // Always release the holder's dequeued-posts lane even if opening steps (e.g.
@@ -5806,6 +5810,34 @@ export function install(rt) {
         if (rt.roomProgress.get(key) === holder) {
           rt.roomProgress.delete(key)
           rt.publishFeed?.('live', {})
+        }
+        if (!recoveredFinalized) {
+          if (queuedRecoveredSeqs.length > 0) untrackRecoveredDispatches(room.id, queuedRecoveredSeqs)
+          if (runningRound(room.id) === undefined && !finalizing.has(room.id)) {
+            const later = laterPosts.get(room.id) ?? []
+            if (later.length > 0) {
+              const droppedLaterSeqs = later.map(post => post?.ledgerDispatchSeq).filter(Number.isInteger)
+              if (droppedLaterSeqs.length > 0) {
+                untrackRecoveredDispatches(room.id, droppedLaterSeqs)
+                const keptLater = later.filter(post => !Number.isInteger(post?.ledgerDispatchSeq))
+                if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
+                else laterPosts.delete(room.id)
+              }
+            }
+          }
+          if (
+            !controller.signal.aborted
+            && !stoppedFinishing.has(room.id)
+            && !disposed
+            && !rt.deletingRooms?.has(room.id)
+            && rt.roomOf(room.id) === room
+            && rt.readOnly?.() === undefined
+          ) {
+            if (pendingRoomLedgerDispatches(room).length > 0) schedulePendingRoomLedgerRetry(room.id)
+            else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
+          } else {
+            clearPendingRoomLedgerRetry(room.id)
+          }
         }
       })
     const runs = roundRuns.get(room.id) ?? new Set()
@@ -5818,7 +5850,7 @@ export function install(rt) {
     return run
   }
 
-  async function runRoundFrom(room, queued, agent, key, signal, holder) {
+  async function runRoundFrom(room, queued, agent, key, signal, holder, onRecoveredFinalized) {
     const filtered = queued.filter((post) => {
       if (isStoppedRelay(post)) return false
       if (post.botId === undefined && post.kickoff !== true && post.logged === undefined) {
@@ -6169,7 +6201,12 @@ export function install(rt) {
       recordRoundOnReports(room, round, { aborted: signal.aborted })
       await rt.save()
     } finally {
-      const recoveredSeqs = posts.map(post => post.ledgerDispatchSeq).filter(Number.isInteger)
+      onRecoveredFinalized?.()
+      const recoveredSeqs = [...new Set(
+        [...(Array.isArray(queued) ? queued : []), ...posts]
+          .map(post => post?.ledgerDispatchSeq)
+          .filter(Number.isInteger),
+      )]
       if (recoveredSeqs.length > 0) untrackRecoveredDispatches(room.id, recoveredSeqs)
       finalizing.delete(room.id)
       const later = laterPosts.get(room.id) ?? []
@@ -6178,11 +6215,25 @@ export function install(rt) {
         laterPosts.delete(room.id)
         startRound(room, later, agent)
       } else {
-        const droppedLaterSeqs = later.map(post => post.ledgerDispatchSeq).filter(Number.isInteger)
-        if (droppedLaterSeqs.length > 0) untrackRecoveredDispatches(room.id, droppedLaterSeqs)
+        const droppedLaterSeqs = later.map(post => post?.ledgerDispatchSeq).filter(Number.isInteger)
+        if (droppedLaterSeqs.length > 0) {
+          untrackRecoveredDispatches(room.id, droppedLaterSeqs)
+          const keptLater = later.filter(post => !Number.isInteger(post?.ledgerDispatchSeq))
+          if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
+          else laterPosts.delete(room.id)
+        }
         if (!disposed) {
-          if (!signal.aborted && !stopped && rt.roomOf(room.id) === room && pendingRoomLedgerDispatches(room).length > 0) {
-            schedulePendingRoomLedgerRetry(room.id)
+          if (
+            !signal.aborted
+            && !stopped
+            && !rt.deletingRooms?.has(room.id)
+            && rt.roomOf(room.id) === room
+            && rt.readOnly?.() === undefined
+          ) {
+            if (pendingRoomLedgerDispatches(room).length > 0) schedulePendingRoomLedgerRetry(room.id)
+            else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
+          } else {
+            clearPendingRoomLedgerRetry(room.id)
           }
           rt.publishFeed?.('live', {})
           void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
@@ -7890,7 +7941,13 @@ export function install(rt) {
       clearPendingRoomLedgerRetry(room.id)
     }
     if (pending.length === 0) return 0
-    if (!hasDeferred) clearPendingRoomLedgerRetry(room.id)
+    if (!hasDeferred) {
+      const retryEntry = pendingRoomLedgerRetries.get(room.id)
+      if (retryEntry?.timer !== undefined) {
+        clearTimeout(retryEntry.timer)
+        retryEntry.timer = undefined
+      }
+    }
     ensureRoomLog(room)
     for (const { record } of pending) {
       if (!room.log.some(line => line.seq === record.seq)) {
@@ -7902,44 +7959,67 @@ export function install(rt) {
     }
     const seqs = pending.map(item => item.record.seq)
     trackRecoveredDispatches(room.id, seqs)
-    const recoveredPosts = pending.map(({ record, skipSpeakerIds }) => ({
-      logged: record.seq,
-      text: record.text ?? '',
-      ...(record.via ? { via: record.via } : {}),
-      ...(typeof record.rpcId === 'string' && record.rpcId !== '' ? { rpcId: record.rpcId } : {}),
-      ...(typeof record.messageId === 'string' && record.messageId !== '' ? { messageId: record.messageId } : {}),
-      ledgerDispatchSeq: record.seq,
-      ...(skipSpeakerIds !== undefined ? { skipSpeakerIds } : {}),
-    }))
-    const running = runningRound(room.id)
-    if (running !== undefined && !running.starting && !running.closed && !running.abort?.signal.aborted) {
-      for (const item of pending) {
-        callIn(running, item.speakers, item.note, undefined, {
-          ordered: item.invite.ordered === true,
-          inviteText: item.record.text ?? '',
-          userOriginated: true,
-          ledgerDispatchSeq: item.record.seq,
-        })
-      }
-      const activeRuns = [...(roundRuns.get(room.id) ?? [])]
-      if (activeRuns.length > 0) {
-        void Promise.allSettled(activeRuns).finally(() => {
+    let handedOff = false
+    try {
+      const recoveredPosts = pending.map(({ record, skipSpeakerIds }) => ({
+        logged: record.seq,
+        text: record.text ?? '',
+        ...(record.via ? { via: record.via } : {}),
+        ...(typeof record.rpcId === 'string' && record.rpcId !== '' ? { rpcId: record.rpcId } : {}),
+        ...(typeof record.messageId === 'string' && record.messageId !== '' ? { messageId: record.messageId } : {}),
+        ledgerDispatchSeq: record.seq,
+        ...(skipSpeakerIds !== undefined ? { skipSpeakerIds } : {}),
+      }))
+      const running = runningRound(room.id)
+      if (running !== undefined && !running.starting && !running.closed && !running.abort?.signal.aborted) {
+        for (const item of pending) {
+          callIn(running, item.speakers, item.note, undefined, {
+            ordered: item.invite.ordered === true,
+            inviteText: item.record.text ?? '',
+            userOriginated: true,
+            ledgerDispatchSeq: item.record.seq,
+          })
+        }
+        const activeRuns = [...(roundRuns.get(room.id) ?? [])]
+        if (activeRuns.length > 0) {
+          handedOff = true
+          void Promise.allSettled(activeRuns).finally(() => {
+            untrackRecoveredDispatches(room.id, seqs)
+            if (!disposed && !rt.deletingRooms?.has(room.id) && rt.roomOf(room.id) === room && rt.readOnly?.() === undefined) {
+              if (pendingRoomLedgerDispatches(room).length > 0) schedulePendingRoomLedgerRetry(room.id)
+              else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
+            } else {
+              clearPendingRoomLedgerRetry(room.id)
+            }
+          })
+        } else {
           untrackRecoveredDispatches(room.id, seqs)
-          if (!disposed && !rt.deletingRooms?.has(room.id) && rt.roomOf(room.id) === room && pendingRoomLedgerDispatches(room).length > 0) {
-            schedulePendingRoomLedgerRetry(room.id)
+          handedOff = true
+          if (!disposed && !rt.deletingRooms?.has(room.id) && rt.roomOf(room.id) === room && rt.readOnly?.() === undefined) {
+            if (pendingRoomLedgerDispatches(room).length > 0) schedulePendingRoomLedgerRetry(room.id)
+            else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
+          } else {
+            clearPendingRoomLedgerRetry(room.id)
           }
-        })
-      } else {
-        untrackRecoveredDispatches(room.id, seqs)
+        }
+        return pending.length
       }
+      if (finalizing.has(room.id) || running !== undefined) {
+        laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...recoveredPosts])
+        handedOff = true
+        return pending.length
+      }
+      startRound(room, recoveredPosts, agent)
+      handedOff = true
       return pending.length
+    } finally {
+      if (!handedOff) {
+        untrackRecoveredDispatches(room.id, seqs)
+        if (!disposed && !rt.deletingRooms?.has(room.id) && rt.roomOf(room.id) === room && rt.readOnly?.() === undefined && pendingRoomLedgerDispatches(room).length > 0) {
+          schedulePendingRoomLedgerRetry(room.id)
+        }
+      }
     }
-    if (finalizing.has(room.id) || running !== undefined) {
-      laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...recoveredPosts])
-      return pending.length
-    }
-    startRound(room, recoveredPosts, agent)
-    return pending.length
   }
   async function recoverPendingRoomLedgerDispatches(roomOrId, agent) {
     const room = typeof roomOrId === 'string' ? rt.roomOf(roomOrId) : roomOrId
