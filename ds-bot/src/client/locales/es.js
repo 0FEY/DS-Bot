@@ -2908,6 +2908,7 @@ export const ES = {
   "Allow model selection": "Permitir selección de modelo",
   "Default provider": "Proveedor predeterminado",
   "Default preset": "Preajuste predeterminado",
+  "Default permissions": "Permisos predeterminados",
   "Reasoning effort": "Nivel de razonamiento",
   "Target language": "Idioma de destino",
   "Max turns": "Turnos máximos",

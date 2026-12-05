@@ -2908,6 +2908,7 @@ export const KO = {
   "Allow model selection": "모델 선택 허용",
   "Default provider": "기본 제공자",
   "Default preset": "기본 프리셋",
+  "Default permissions": "기본 권한",
   "Reasoning effort": "추론 강도",
   "Target language": "대상 언어",
   "Max turns": "최대 턴 수",

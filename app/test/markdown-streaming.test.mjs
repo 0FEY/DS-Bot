@@ -984,7 +984,7 @@ test('W6 review guard: parser-layer CJK strong has zero leaks, preserves U+200A/
     '',
     '[x](<https://example.com/这是**「y」**/中文**重点！**后续>)',
     '',
-    'visit www.这是**「y」**.com and https://example.com/中文**重点！**后续',
+    'visit www.这是.com/普通**词**/末尾 and https://example.com/中文**重点**后续',
     '',
     '![这是**「y」**](https://example.com/pic.png) 和 ![中文**重点！**后续](https://example.com/pic2.png)',
     '',
@@ -1013,7 +1013,7 @@ test('W6 review guard: parser-layer CJK strong has zero leaks, preserves U+200A/
   assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false, 'angle-bracket href has zero sentinel encoding')
   assert.ok(anchors[1]?.getAttribute('href')?.includes('**'), 'angle-bracket href keeps literal asterisks')
   const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
-  assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink must not truncate: ${autolink?.getAttribute('href')}`)
+  assert.ok(autolink?.getAttribute('href')?.endsWith('/%E6%9C%AB%E5%B0%BE'), `GFM autolink must not truncate: ${autolink?.getAttribute('href')}`)
   const imgs = Array.from(leakSettled.container.querySelectorAll('img'))
   assert.equal(imgs[0]?.getAttribute('alt'), '这是「y」', 'image alt bidirectional CJK strong flattens cleanly with zero sentinels')
   assert.equal(imgs[1]?.getAttribute('alt'), '中文重点！后续', 'image alt CJK strong flattens cleanly with zero sentinels')
@@ -1049,7 +1049,7 @@ test('W6 review guard: parser-layer CJK strong has zero leaks, preserves U+200A/
     '行内公式 $中文**+1$ 和 $E = mc^2$ 与价格 $5 和 $10。',
     '$$\n中文**+1\n~~~\n```js\n$$',
     '```js\nconst s = "中文**重点！**后续和\u200A"\n```',
-    '[链接](https://example.com "中文**重点！**后续") 与 visit www.这是**「y」**.com',
+    '[链接](https://example.com "中文**重点！**后续") 与 visit www.这是.com/普通**词**/末尾',
     '![中文**重点！**后续](https://example.com/a.png) 与 <div>中文**重点！**后续</div>',
     '转义星号 \\*\\*重要！\\*\\*后续 与混合 **普通粗体** 文本。',
     '> 引用段落：中文**引用内加粗！**后续与\u200A字符。',
@@ -1111,4 +1111,45 @@ test('plain-paragraph fast path rejects CommonMark/GFM edge cases (indented code
 
 after(() => {
   rmSync(dir, { recursive: true, force: true })
+})
+
+test('bare URL punctuation keeps a growing Markdown tail stable through settlement', async () => {
+  await ensureKatex()
+  const prefix = 'A completed paragraph sets up the next update. '.repeat(13) + '\n\n'
+  const url = 'https://example.com/pull/3143'
+  const chunks = ['（`fix(', 'example): keep code`，', '`second` → `third`）', '\n\n（见 www.example.com/a.）']
+  for (const math of ['', 'The ratio is $x^2$. ']) {
+    for (const props of [{}, { onOpenFile() {} }]) {
+      const view = mounted()
+      const render = (text, streaming) => view.render(h(MarkdownText, { text, labels, streaming, ...props }))
+      const links = () => Array.from(view.container.querySelectorAll('a')).map(a => a.getAttribute('href'))
+      let text = prefix + math + '- ' + url
+      try {
+        render(text, true)
+        const closed = view.container.querySelector('p')
+        for (const chunk of chunks) {
+          text += chunk
+          render(text, true)
+          assert.equal(links()[0], url)
+          assert.equal(view.container.querySelector('p'), closed, 'the closed prefix stays mounted')
+        }
+        const before = view.container.innerHTML
+        assert.deepEqual(links(), [url, 'http://www.example.com/a'])
+        assert.deepEqual(Array.from(view.container.querySelectorAll('code')).map(code => code.textContent), [
+          'fix(example): keep code', 'second', 'third',
+        ])
+        render(text, false)
+        assert.equal(view.container.innerHTML, before)
+        const settled = mounted()
+        try {
+          settled.render(h(MarkdownText, { text, labels, ...props }))
+          assert.equal(settled.container.innerHTML.replace(/>\n</g, '><'), before.replace(/>\n</g, '><'))
+        } finally {
+          settled.unmount()
+        }
+      } finally {
+        view.unmount()
+      }
+    }
+  }
 })

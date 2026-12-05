@@ -2874,6 +2874,7 @@ export const JA = {
   "Allow model selection": "モデル選択を許可",
   "Default provider": "デフォルトプロバイダー",
   "Default preset": "デフォルトプリセット",
+  "Default permissions": "デフォルトの権限",
   "Reasoning effort": "推論強度",
   "Target language": "翻訳先言語",
   "Max turns": "最大ターン数",

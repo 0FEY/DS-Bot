@@ -1256,6 +1256,9 @@ export function install(rt) {
     liveSessions: service('sessions')?.list?.()?.length ?? 0,
     activeFollowers: activeFollowers.size,
     activeLeases: leases.size,
+    // Which Sessions hold a lease: a test that waits on its own kickoffs can name them instead of
+    // failing on unrelated background work that happens to hold one.
+    activeLeaseIds: [...leases.keys()],
     unloadedCount,
     resumedCount,
     idleUnloadMs,

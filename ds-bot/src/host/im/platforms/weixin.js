@@ -226,76 +226,254 @@ export default {
     const mediaTrustBases = [env.config?.cdn, env.config?.api, env.config?.baseUrl, fields.baseUrl]
     const runtime = () => env.runtime.get()
     const setRuntime = patch => env.runtime.set(patch)
-    const contextTokens = () => runtime().contextTokens ?? {}
-    const remember = (userId, token) => {
-      if (token === undefined || token === '') return
-      const next = {}
-      for (const [key, value] of Object.entries(contextTokens())) {
-        if (key !== userId) next[key] = value
+    // Context tokens live in two tiers. The LIVE tier (memory, seeded from the
+    // persisted one) is what sends use: it must already hold the token of the
+    // message currently being delivered, or an immediate reply triggered
+    // inside that very delivery would go out without a context token. The
+    // PERSISTED tier only ever moves forward together with the batch cursor
+    // that covers it, so a restart can never resurrect a state where an older
+    // redelivered message's token overwrites a newer persisted one — whatever
+    // cursor the file holds, the file's tokens are consistent with it.
+    const persistedTokens = () => runtime().contextTokens ?? {}
+    const persistedTokenTimes = () => runtime().contextTokenTimes ?? {}
+    const liveTokens = { ...persistedTokens() }
+    // The newest per-user message timestamp whose token each tier holds. Tokens
+    // of messages WITHOUT a timestamp are published unconditionally (nothing
+    // comparable exists); once a timestamp is on record, a strictly older
+    // message can never move either tier back — this is what keeps even a
+    // cross-restart redelivery (where `deliveredMsgIds` is empty and the host's
+    // dedupe silently absorbs the repeat) from rolling the token back.
+    const liveTokenTimes = { ...persistedTokenTimes() }
+    // The confirmed per-user delivery waterline: the highest timestamp of any
+    // message this user SUCCESSFULLY delivered (or re-delivered), advanced
+    // only behind a completed onMessage — never by the pre-delivery publish.
+    // Seeded from the persisted tier, which only ever moves forward together
+    // with the cursor of a fully delivered batch, so every persisted timestamp
+    // is by construction a delivered one. Two jobs depend on it being kept
+    // apart from the token the live tier happens to hold: an untimed message
+    // inherits this waterline instead of falling back to whatever older time
+    // the file carried, so a mid-batch failure and its retry can never strand
+    // the newest token at a stale timestamp a later redelivery could climb
+    // over; and persistence is judged against this waterline, not against the
+    // ordering of one batch.
+    const deliveredTimes = { ...persistedTokenTimes() }
+    const contextTokens = () => liveTokens
+    const tokenTimeOf = msg => {
+      const raw = msg?.create_time ?? msg?.timestamp
+      const time = typeof raw === 'number' && Number.isFinite(raw) ? raw : Number(raw)
+      return Number.isFinite(time) && time > 0 ? time : undefined
+    }
+    // Publish a token into the live tier the moment its message is delivered.
+    // Monotonic per user: in-order serial delivery moves it forward, a known
+    // redelivery never republishes, and a strictly older timestamp is refused
+    // even when the redelivery is not recognisable (after a restart). Returns
+    // true only when the tier actually advanced to this message's token.
+    //
+    // A message the frame left UNTIMED inherits the confirmed delivery
+    // waterline as its effective time — exactly the value its persistence
+    // contribution later carries. Recording that inherited waterline on the
+    // live tier is what makes the memory monotonicity match the disk merge:
+    // a timed message strictly below the waterline then loses to the untimed
+    // token in BOTH tiers, so an older token redelivered inside the same
+    // retried batch can never overwrite the newer untimed one — neither live
+    // nor, through the forward-fill exception that keys on the live tier, in
+    // the persisted file.
+    const publishLive = (userId, token, time, alreadyDelivered) => {
+      if (typeof token !== 'string' || token === '') return false
+      if (alreadyDelivered) return false
+      const prevTime = liveTokenTimes[userId]
+      // The recorded time is strictly monotonically non-decreasing per user:
+      // any message at or below the newest timestamp on record — whether a
+      // cross-restart redelivery or an out-of-order frame — can never move
+      // either the token or its time backwards. A re-publish of the very
+      // token already held is the one tolerated no-op: it changes nothing,
+      // and even it never lowers the recorded time.
+      if (time !== undefined && prevTime !== undefined && time <= prevTime) {
+        if (token === liveTokens[userId]) return false
+        return false
       }
-      next[userId] = token
+      liveTokens[userId] = token
+      const effectiveTime = time ?? deliveredTimes[userId]
+      if (effectiveTime !== undefined) liveTokenTimes[userId] = prevTime !== undefined ? Math.max(prevTime, effectiveTime) : effectiveTime
+      return true
+    }
+    // Persist the batch's tokens — newest in batch order per user — together
+    // with the cursor advance that covers them. The same monotonic timestamp
+    // rule guards the merge itself, so a batch carrying nothing but stale
+    // redeliveries writes nothing back over the newer persisted tier.
+    const persistTokens = (tokens) => {
+      const next = { ...persistedTokens() }
+      const nextTimes = { ...persistedTokenTimes() }
+      for (const { userId, token, time } of tokens) {
+        if (typeof token !== 'string' || token === '') continue
+        // Never lower the recorded timestamp and never let a strictly older
+        // message republish a different token over the newest one. An
+        // equally-old token CAN refresh the persisted tier: the live tier —
+        // the only ordering witness that survives restarts — already refused
+        // it if it was not genuinely newer, so what reaches this point at the
+        // exact waterline is a legitimate newer delivery (same-timestamp
+        // frames of one batch, or an untimed token inheriting the waterline),
+        // never an older one. A forward-filled re-persist of the identical
+        // token (the redelivery exception at the delivery site) is accepted
+        // too — it cannot regress anything — but even then the timestamp
+        // only ever moves forward, so `contextTokenTimes` stays monotonically
+        // non-decreasing across batches and restarts.
+        if (time !== undefined && nextTimes[userId] !== undefined && time < nextTimes[userId] && token !== next[userId]) continue
+        delete next[userId]
+        next[userId] = token
+        if (time !== undefined) nextTimes[userId] = nextTimes[userId] !== undefined ? Math.max(nextTimes[userId], time) : time
+      }
       const keys = Object.keys(next)
       if (keys.length > CONTEXT_TOKENS_MAX) {
-        for (const oldKey of keys.slice(0, keys.length - CONTEXT_TOKENS_MAX)) delete next[oldKey]
+        for (const oldKey of keys.slice(0, keys.length - CONTEXT_TOKENS_MAX)) {
+          delete next[oldKey]
+          delete nextTimes[oldKey]
+        }
       }
-      setRuntime({ contextTokens: next })
+      // A merge that changed nothing — a batch re-persisting exactly the
+      // tokens and times already on record — must not schedule a write: the
+      // runtime state is byte-identical, and every write it would trigger is
+      // pure wear. (Order is irrelevant here; keys are inserted in the same
+      // deterministic sequence on both sides of the comparison.)
+      const unchanged = (a, b) => {
+        const ka = Object.keys(a)
+        const kb = Object.keys(b)
+        return ka.length === kb.length && ka.every(key => a[key] === b[key])
+      }
+      if (unchanged(next, persistedTokens()) && unchanged(nextTimes, persistedTokenTimes())) return
+      setRuntime({ contextTokens: next, contextTokenTimes: nextTimes })
     }
 
+    // Media downloads that can succeed on a second attempt must retry the whole
+    // batch before the cursor moves past the message they belong to; only
+    // permanent failures (untrusted, missing key, 4xx, oversize) skip the media.
+    const transientMediaError = (kind, cause) => Object.assign(
+      new Error(`weixin ${kind} media download failed transiently: ${cause?.message ?? cause}`, { cause }),
+      { transientMedia: true },
+    )
+    const downloadForRetry = async (kind, media, aeskey, limit) => {
+      try {
+        return await downloadMedia(media, aeskey, limit, env, stopping.signal, mediaTrustBases)
+      } catch (error) {
+        if (stopping.signal.aborted) throw error
+        // A permanent refusal (a redirect the policy never follows) degrades to
+        // stripped media like any other permanent failure; anything else —
+        // network drops, timeouts, 429/5xx — retries the batch with the cursor held.
+        const template = kind === 'image' ? 'ds-bot im: weixin image download failed: %s' : 'ds-bot im: weixin file download failed: %s'
+        if (error?.permanent === true) {
+          if (!stopping.signal.aborted) env.log?.warn?.(template, error?.message ?? error)
+          return undefined
+        }
+        // A transient failure is logged exactly once at the batch boundary
+        // where the retry is decided, not here and there again.
+        throw transientMediaError(kind, error)
+      }
+    }
+
+    // Messages this adapter already delivered to the host at least once (memory
+    // only): a batch retry re-delivers them for the host's durable dedupe, but
+    // their context token must not be re-published over the newer token of a
+    // message that landed after them.
+    const deliveredMsgIds = new Set()
+    const noteDeliveredMsg = (id) => {
+      deliveredMsgIds.add(id)
+      if (deliveredMsgIds.size > 1000) deliveredMsgIds.delete(deliveredMsgIds.values().next().value)
+    }
+
+    // Delivers one polled message to the host. Returns the context token the
+    // batch persists once EVERY message landed, so a mid-batch failure and its
+    // retry never durably regress a newer token with an older one — tokens are
+    // persisted newest-in-batch-order only with the cursor that covers them.
     const deliver = async (msg, msgIndex = 0, pollCursor = '') => {
+      if (msg === null || typeof msg !== 'object') return undefined
       const userId = String(msg.from_user_id ?? '')
-      if (userId === '') return
-      remember(userId, msg.context_token)
+      if (userId === '') return undefined
+      // A malformed frame shape (item_list that is not an array, or non-object
+      // items in it) is skipped piecewise rather than thrown: one corrupt item
+      // must never wedge the whole batch behind it.
+      const items = Array.isArray(msg.item_list) ? msg.item_list.filter(item => item !== null && typeof item === 'object') : []
+      const joinedText = []
+      for (const item of items) {
+        if (item.type === 1 && item.text_item?.text !== undefined) joinedText.push(String(item.text_item.text))
+        // Voice items carry their transcript in voice_item.text.
+        else if (item.type === 3 && item.voice_item?.text !== undefined) joinedText.push(String(item.voice_item.text))
+      }
+      const text = joinedText.join('\n').trim()
+      const rawItems = items.map(item => [
+        item.type ?? 0,
+        item.text_item?.text ?? item.voice_item?.text ?? '',
+        item.image_item?.media?.encrypt_query_param ?? item.image_item?.media?.file_id ?? item.image_item?.aeskey ?? '',
+        item.file_item?.file_name ?? '',
+        item.file_item?.media?.encrypt_query_param ?? item.file_item?.media?.file_id ?? item.file_item?.aeskey ?? '',
+      ])
+      const explicitId = [msg.client_id, msg.message_id, msg.msg_id, msg.msgid, msg.seq]
+        .find(value => (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value)))
+      const messageId = explicitId !== undefined
+        ? String(explicitId)
+        : `wx:${createHash('sha256').update(JSON.stringify([userId, pollCursor, msgIndex, msg.create_time ?? msg.timestamp ?? '', text, rawItems])).digest('hex').slice(0, 24)}`
       const images = []
       const files = []
-      const texts = []
-      for (const item of msg.item_list ?? []) {
-        if (item.type === 1 && item.text_item?.text !== undefined) texts.push(String(item.text_item.text))
-        // Voice items carry their transcript in voice_item.text.
-        else if (item.type === 3 && item.voice_item?.text !== undefined) texts.push(String(item.voice_item.text))
-        else if (item.type === 2 && item.image_item?.media !== undefined) {
-          const bytes = await downloadMedia(item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
-            if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin image download failed: %s', error?.message ?? error)
-            return undefined
-          })
-          if (stopping.signal.aborted) return
+      for (const item of items) {
+        if (item.type === 2 && item.image_item?.media !== null && typeof item.image_item?.media === 'object') {
+          const bytes = await downloadForRetry('image', item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT)
+          if (stopping.signal.aborted) return undefined
           if (bytes !== undefined && bytes.length > 0) {
             const mediaType = detectImageMediaType(bytes)
             if (mediaType !== undefined) images.push({ mediaType, data: bytes.toString('base64') })
             else files.push({ name: 'image', data: bytes })
           }
-        }
-        else if (item.type === 4 && item.file_item !== undefined) {
+        } else if (item.type === 4 && item.file_item !== null && typeof item.file_item === 'object') {
           const name = String(item.file_item.file_name ?? 'file')
-          const bytes = item.file_item.media === undefined
+          const bytes = item.file_item.media === null || typeof item.file_item.media !== 'object'
             ? undefined
-            : await downloadMedia(item.file_item.media, item.file_item.aeskey, FILE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
-              if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin file download failed: %s', error?.message ?? error)
-              return undefined
-            })
-          if (stopping.signal.aborted) return
+            : await downloadForRetry('file', item.file_item.media, item.file_item.aeskey, FILE_LIMIT)
+          if (stopping.signal.aborted) return undefined
           if (bytes !== undefined && bytes.length > 0) files.push({ name, data: bytes })
         }
       }
-      const explicitId = [msg.client_id, msg.message_id, msg.msg_id, msg.msgid, msg.seq]
-        .find(value => (typeof value === 'string' && value.trim() !== '') || (typeof value === 'number' && Number.isFinite(value)))
-      const joinedText = texts.join('\n').trim()
-      const rawItems = (msg.item_list ?? []).map(item => [
-        item?.type ?? 0,
-        item?.text_item?.text ?? item?.voice_item?.text ?? '',
-        item?.image_item?.media?.encrypt_query_param ?? item?.image_item?.media?.file_id ?? item?.image_item?.aeskey ?? '',
-        item?.file_item?.file_name ?? '',
-        item?.file_item?.media?.encrypt_query_param ?? item?.file_item?.media?.file_id ?? item?.file_item?.aeskey ?? '',
-      ])
-      const messageId = explicitId !== undefined
-        ? String(explicitId)
-        : `wx:${createHash('sha256').update(JSON.stringify([userId, pollCursor, msgIndex, msg.create_time ?? msg.timestamp ?? '', joinedText, rawItems])).digest('hex').slice(0, 24)}`
+      // A redelivery of a message already delivered in this process must not
+      // re-publish its (older) token over the newer one of a message that
+      // landed after it in the meantime.
+      const alreadyDelivered = deliveredMsgIds.has(messageId)
+      const tokenTime = tokenTimeOf(msg)
+      const advanced = publishLive(userId, msg.context_token, tokenTime, alreadyDelivered)
       await handlers.onMessage({
         chat: { key: userId, kind: 'direct', title: '' },
         sender: { id: userId, name: userId },
-        text: joinedText, images, files,
+        text, images, files,
         mentioned: false, messageId,
         quote: quotedOf(msg),
       })
+      noteDeliveredMsg(messageId)
+      // Only now — the host accepted the message — may the confirmed delivery
+      // waterline move. A delivery that fails throws above and leaves it
+      // untouched, so a retried batch's untimed message inherits the waterline
+      // the successful parts of the batch genuinely earned, not a clock value
+      // nobody ever delivered at. Redeliveries re-advance it through max():
+      // they are confirmed deliveries too, and the monotonic merge makes the
+      // re-advance a no-op whenever newer messages already moved past.
+      if (tokenTime !== undefined) deliveredTimes[userId] = deliveredTimes[userId] !== undefined ? Math.max(deliveredTimes[userId], tokenTime) : tokenTime
+      const token = msg.context_token
+      if (typeof token !== 'string' || token === '') return undefined
+      // The time a token contribution carries: the message's own timestamp,
+      // or — for a message the frame left untimed — the confirmed delivery
+      // waterline it must inherit. Never the older time the persisted file
+      // still holds: an untimed message landing after a timed one of the same
+      // batch (or after its retry) would otherwise persist at the stale time
+      // and a later redelivery in between could overwrite it after a restart.
+      const contributionTime = tokenTime ?? deliveredTimes[userId]
+      if (!advanced) {
+        // The live tier never moved backwards for this user, so a redelivered
+        // or strictly older message's token is never newer than the live one —
+        // and must never reach the batch persistence map either: a batch that
+        // carries nothing but this redelivery would otherwise write the OLD
+        // token over the newer persisted one, and a restart would send with
+        // the rolled-back token. Forward-filling the identical live value is
+        // the one exception: it cannot regress anything, only re-persist what
+        // is already newest.
+        return liveTokens[userId] === token ? { userId, token, time: contributionTime } : undefined
+      }
+      return { userId, token, time: contributionTime }
     }
 
     const poll = async () => {
@@ -391,16 +569,101 @@ export default {
             await sleep(nextRetryWait(), stopping.signal)
             continue
           }
-          pollAttempt = 0
-          clearTransient()
           handlers.onStatus({ state: 'ready' })
           const pollCursor = runtime().cursor ?? ''
-          const msgs = answer.msgs ?? []
+          // A poll answer whose msgs field is missing or not an array is a
+          // malformed transport frame: treating it as an empty batch would
+          // advance the cursor past messages the frame may actually carry but
+          // this client could not read. Only a well-shaped array — empty or
+          // not — may ever confirm a batch.
+          if (!Array.isArray(answer.msgs)) {
+            warnTransient('malformed-msgs', 'ds-bot im: weixin getupdates answered a malformed message list')
+            await sleep(nextRetryWait(), stopping.signal)
+            continue
+          }
+          const msgs = answer.msgs
+          let deliveredAll = true
+          const batchTokens = []
           for (let msgIndex = 0; msgIndex < msgs.length; msgIndex += 1) {
             if (stopped || generation !== gen) return
-            await deliver(msgs[msgIndex], msgIndex, pollCursor).catch(error => env.log?.warn?.('ds-bot im: weixin message failed: %s', error?.message ?? error))
+            try {
+              const token = await deliver(msgs[msgIndex], msgIndex, pollCursor)
+              if (token !== undefined) batchTokens.push(token)
+            } catch (error) {
+              if (stopping.signal.aborted || stopped || generation !== gen) return
+              // A message the host refused is NOT delivered, so the cursor must
+              // not move past it: the batch is re-polled from the unadvanced
+              // cursor and the messages that already landed are dropped by the
+              // host's deduplication (seenInbound + the deterministic messageId
+              // derived from pollCursor and index). Parsing itself cannot throw
+              // — unknown item types and malformed media are skipped inside
+              // `deliver` — so only a real delivery failure ever takes this
+              // branch, and retrying it can never spin on a poison payload. A
+              // failure the host marks permanent — one the identical message can
+              // never survive, like a corrupt target session — is logged and
+              // stepped past instead of head-of-line blocking every later
+              // message forever.
+              if (error?.permanent === true) {
+                env.log?.warn?.('ds-bot im: weixin message can never be delivered, skipping: %s', String(error?.message ?? error))
+                continue
+              }
+              warnTransient(`deliver:${String(error?.message ?? error)}`, `ds-bot im: weixin message failed, will retry: ${String(error?.message ?? error)}`)
+              deliveredAll = false
+              break
+            }
           }
           if (stopped || generation !== gen) return
+          if (!deliveredAll) {
+            // The backoff counts consecutive delivery failures: it is only reset
+            // once a batch was fully delivered, so a host that keeps refusing
+            // waits longer and longer instead of re-polling in a tight loop.
+            await sleep(nextRetryWait(), stopping.signal)
+            continue
+          }
+          // Delivery is fully done only now: the error summary and counter are
+          // cleared here, not at the bare HTTP 200 — a poll that answered fine
+          // but could not deliver is still an outstanding failure.
+          clearTransient()
+          pollAttempt = 0
+          // Context tokens persist in batch order together with the cursor that
+          // covers them, so a retried batch can never regress a newer token with
+          // an older message's one — and tokens of users whose messages already
+          // landed survive in the file even when a later user's delivery fails.
+          // Newest contribution per user wins within the batch; the monotonic
+          // timestamp guard inside persistTokens then refuses anything older
+          // than what the persisted tier already holds. Batch order is the
+          // server order, so later is normally newer — but a forward-filled
+          // redelivery contribution (same token, older timestamp) can sit
+          // after a genuinely newer message of the same user, and a blind
+          // last-wins merge would feed the stale timestamp into the batch.
+          // Comparing timestamps keeps the merge itself monotonic: only a
+          // contribution at least as new as what is already chosen may
+          // replace it. A contribution whose message carries NO timestamp
+          // still publishes the newest token in batch order, but it inherits
+          // the batch-best timestamp already observed for that user instead
+          // of resetting the clock to nothing: an untimed message must never
+          // pull the recorded time backwards, or a later redelivery at an
+          // in-between timestamp would overwrite the newest token after a
+          // restart.
+          const merged = new Map()
+          for (const contribution of batchTokens) {
+            const heldContribution = merged.get(contribution.userId)
+            if (heldContribution === undefined
+              || contribution.time === undefined
+              || heldContribution.time === undefined
+              || contribution.time >= heldContribution.time) {
+              const time = contribution.time === undefined
+                ? heldContribution?.time
+                : (heldContribution?.time !== undefined ? Math.max(heldContribution.time, contribution.time) : contribution.time)
+              merged.set(contribution.userId, { ...contribution, time })
+            }
+          }
+          // The token merge is a pure function of what the batch delivered:
+          // an empty batch — or one whose contributions merge into exactly
+          // what is already persisted — must not schedule another runtime
+          // write. Idle long polling would otherwise rewrite the unchanged
+          // file forever, wearing the disk for no state change at all.
+          if (merged.size > 0) persistTokens(merged.values())
           const nextCursor = [answer.get_updates_buf, answer.sync_buf].find(value => typeof value === 'string' && value.trim() !== '')
           if (nextCursor !== undefined && nextCursor !== runtime().cursor) {
             setRuntime({ cursor: nextCursor })
@@ -668,7 +931,7 @@ const quotedOf = (msg) => {
   const ids = []
   let text = ''
   addId(ids, msg.referenced_msg_id)
-  for (const item of msg.item_list ?? []) {
+  for (const item of Array.isArray(msg.item_list) ? msg.item_list : []) {
     const ref = item?.ref_msg
     if (ref === undefined || ref === null) continue
     addId(ids, ref.message_item?.msg_id)
@@ -821,13 +1084,39 @@ async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases)
     env.log?.warn?.('ds-bot im: weixin media missing valid AES key, skipped')
     return undefined
   }
-  const response = await env.fetch(parsed, { redirect: 'error', signal: mediaSignal(signal) })
+  let response
+  try {
+    response = await env.fetch(parsed, { redirect: 'error', signal: mediaSignal(signal) })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    // Redirects are refused outright by policy: a redirect refusal is not a
+    // transient failure — retrying can never succeed — so the media is dropped
+    // permanently instead of looping the batch forever.
+    if (/redirect/i.test(String(error?.cause?.message ?? error?.message ?? ''))) {
+      throw Object.assign(new Error('redirect refused', { cause: error }), { permanent: true })
+    }
+    // A network failure fetching media is transient: the same URL works once
+    // the network recovers, so the batch must hold the cursor and retry rather
+    // than deliver the message permanently stripped of its media.
+    throw Object.assign(new Error(`weixin media download failed: ${error?.cause?.code ?? error?.cause?.message ?? error?.message ?? error}`), { cause: error, transientMedia: true })
+  }
   if (!response.ok) {
     await discardBody(response)
+    // 4xx means this copy of the media is gone for good; 429/5xx can succeed on
+    // a retry, so they fail the batch instead of stripping the media.
+    if (response.status === 429 || response.status >= 500) {
+      throw Object.assign(new Error(`weixin media download answered ${response.status}`), { status: response.status, transientMedia: true })
+    }
     env.log?.warn?.('ds-bot im: weixin media download answered %s', response.status)
     return undefined
   }
-  const got = await readCappedBytes(response, limit)
+  let got
+  try {
+    got = await readCappedBytes(response, limit)
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw Object.assign(new Error(`weixin media download broke off: ${error?.message ?? error}`), { cause: error, transientMedia: true })
+  }
   if (got.overLimit) {
     env.log?.warn?.('ds-bot im: weixin media over %d byte cap, skipped', limit)
     return undefined
