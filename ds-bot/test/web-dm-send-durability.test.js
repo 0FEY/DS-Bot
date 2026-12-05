@@ -7947,7 +7947,7 @@ test('PR #3128 R21 P1-2: IM-prefixed room messages preserve cold recovery across
   }
 })
 
-test('PR #3128 R22 P1: shared group_relay anchor never masks laterPosts message split into next round across cold recovery, completion, and stop', { timeout: 45000 }, async (t) => {
+test('PR #3128 R22/R23 P1: shared group_relay anchor never masks laterPosts message and recovery preserves persisted session-reference content across cold restart, same-host opening EIO, completion, and stop', { timeout: 60000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
 
@@ -7955,13 +7955,13 @@ test('PR #3128 R22 P1: shared group_relay anchor never masks laterPosts message 
   const allCopies = (events, needle) => events.reduce((n, ev) => n + copiesOf(textOf(ev.data), needle), 0)
   const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
 
-  for (const mode of ['crash-and-complete', 'explicit-stop']) {
+  for (const mode of ['crash-and-complete', 'same-host-opening-eio', 'explicit-stop']) {
     const { host, room, agent, chief, writer } = await setupActiveGroupForR6(t, undefined, { withSessionReferences: true })
     const book = `group-${room.id}`
 
     // Create a real persisted reference session so SessionReferenceResolver injects a genuine
     // `session-reference` event onto message B, causing `joinRound` to bounce B to `laterPosts`.
-    const refMarker = `r22ref${randomUUID().replaceAll('-', '')}`
+    const refMarker = `r22ref${mode.replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`
     assert.deepEqual((await host.postBot('send', { sessionId: chief.sessionId, requestId: randomUUID(), text: refMarker })).body, { ok: true, value: true })
     const { agent: refAgent } = await host.root.sessionController.resolveAgent(chief.sessionId)
     await refAgent.whenIdle()
@@ -7975,14 +7975,34 @@ test('PR #3128 R22 P1: shared group_relay anchor never masks laterPosts message 
     const textA = `@${chief.name} ${markerA}`
 
     const realDeliver = host.rt.deliver
+    const realWriteFile = fsPromises.writeFile
     const atWriterDeliverB = Promise.withResolvers()
     const releaseWriterDeliverB = Promise.withResolvers()
-    host.rt.deliver = async function (args) {
-      if (args.roomId === room.id && args.toId === writer.id && args.text.includes(markerB)) {
-        atWriterDeliverB.resolve()
-        await releaseWriterDeliverB.promise
+    let armOpeningSaveEio = false
+    let openingSaveEioCount = 0
+    if (mode === 'same-host-opening-eio') {
+      fsPromises.writeFile = async function (path, data, ...rest) {
+        if (
+          armOpeningSaveEio
+          && openingSaveEioCount === 0
+          && typeof path === 'string'
+          && path.startsWith(join(host.baseDir, 'bot-home') + sep)
+          && path.includes('state.json')
+        ) {
+          openingSaveEioCount += 1
+          throw Object.assign(new Error('R23 same-host Round 2 opening save EIO'), { code: 'EIO' })
+        }
+        return realWriteFile.call(this, path, data, ...rest)
       }
-      return realDeliver.call(this, args)
+      syncBuiltinESMExports()
+    } else {
+      host.rt.deliver = async function (args) {
+        if (args.roomId === room.id && args.toId === writer.id && args.text.includes(markerB)) {
+          atWriterDeliverB.resolve()
+          await releaseWriterDeliverB.promise
+        }
+        return realDeliver.call(this, args)
+      }
     }
 
     const enteredMaint = Promise.withResolvers()
@@ -7996,30 +8016,86 @@ test('PR #3128 R22 P1: shared group_relay anchor never masks laterPosts message 
       releaseWriterDeliverB.resolve()
       host.holdGate.resolve()
       host.rt.deliver = realDeliver
+      fsPromises.writeFile = realWriteFile
+      syncBuiltinESMExports()
     })
 
     await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maint not entered'))])
     const relayResultsBefore = agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length
 
     // Enqueue both B (with real session-reference) and A while the room agent is paused in maintenance,
-    // so DSH claims both in one native step and invokes a single shared `group_relay` `{ from, anchor }`.
+    // then place B in DSH's `next-step` lane while A remains in `next-turn` so DSH's real `claim()`
+    // genuinely claims BOTH B and A in one native step under one shared `group_relay` `{ from, anchor }`.
     assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridB, text: textB })).body, { ok: true, value: true })
     assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridA, text: textA })).body, { ok: true, value: true })
+    const bInboxEntry = agent.inbox.nextTurn.find(m => m?.source?.rpcId === ridB)
+    assert.ok(bInboxEntry, 'B must be queued in room agent next-turn inbox')
+    assert.equal(agent.inbox.remove(bInboxEntry.id), true)
+    agent.inbox.append('next-step', bInboxEntry)
     releaseMaint.resolve()
     await maint
     await settle(() => agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length >= relayResultsBefore + 1, 6000, 'shared group_relay result')
     await agent.whenIdle()
 
-    // Verify both messages genuinely shared ONE `group_relay` call and B produced a real `session-reference`.
+    // Verify BOTH B and A (plus B's real session-reference containing refMarker) were claimed in the
+    // exact same native step BEFORE the single `group_relay` tool call, with 0 ledger-drained rows.
     const roomEvents = agent.session.snapshotEvents()
-    assert.equal(roomEvents.filter(ev => ev.type === 'tool/result').length, relayResultsBefore + 1, 'B and A must share one group_relay result')
-    assert.ok(roomEvents.some(ev => ev.type === 'user/message' && ev.data?.source?.kind === 'session-reference'), 'real session-reference event must exist')
+    const relayResults = roomEvents.filter(ev => ev.type === 'tool/result')
+    assert.equal(relayResults.length, relayResultsBefore + 1, 'B and A must share one group_relay result')
+    const sharedResultIdx = roomEvents.indexOf(relayResults.at(-1))
+    const idxB = roomEvents.findIndex(ev => ev.type === 'user/message' && ev.data?.source?.kind === 'user' && ev.data?.source?.rpcId === ridB)
+    const idxRef = roomEvents.findIndex(ev => ev.type === 'user/message' && ev.data?.source?.kind === 'session-reference' && textOf(ev.data).includes(refMarker))
+    const idxA = roomEvents.findIndex(ev => ev.type === 'user/message' && ev.data?.source?.kind === 'user' && ev.data?.source?.rpcId === ridA)
+    assert.ok(idxB >= 0 && idxRef > idxB && idxA > idxRef && sharedResultIdx > idxA, 'B, its session-reference, and A must all land before the single shared group_relay result')
+    assert.equal(host.rt.ledger.records(book).filter(r => r.event === undefined && r.session !== true && (r.rpcId === ridA || r.rpcId === ridB)).length, 0, 'neither A nor B may be ledger-drained')
+
+    if (mode === 'same-host-opening-eio') {
+      // Wait for Round 1 to finish its own `rt.save()` or arm EIO right as Round 2 starts (`starting: true` for B).
+      const realSave = host.rt.save
+      host.rt.save = async function (...args) {
+        const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+        if (active?.starting === true && active?.userIdentities?.has(`rpc:${ridB}`)) {
+          armOpeningSaveEio = true
+        }
+        return realSave.apply(this, args)
+      }
+      t.after(() => { host.rt.save = realSave })
+
+      host.holdGate.resolve()
+      await settle(() => openingSaveEioCount === 1, 6000, 'Round 2 opening state.json writeFile EIO did not fire')
+      // Without any manual retry or new message, the live host must auto-recover B to Writer strictly once WITH refMarker!
+      await settle(() => !host.rt.roomActive(room.id) && host.rt.roomOf(room.id).sessions[writer.id] !== undefined, 7000, 'same-host opening EIO did not auto-recover B')
+      const wSid = host.rt.roomOf(room.id).sessions[writer.id]
+      const wAgent = host.root.get('agents')?.get(wSid)
+      if (wAgent) { await wAgent.whenIdle(); assert.equal(await host.root.sessions.flush(wAgent.session), true) }
+      const cSid = host.rt.roomOf(room.id).sessions[chief.id]
+      const cAgent = host.root.get('agents')?.get(cSid)
+      if (cAgent) { await cAgent.whenIdle(); assert.equal(await host.root.sessions.flush(cAgent.session), true) }
+      await host.rt.ledger.flush()
+
+      // Same-ID retry must stay idempotent at 1 input with both markerB and refMarker.
+      assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridB, text: textB })).body, { ok: true, value: true })
+      await delay(300)
+      const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
+      const wEv = await witness.rt.readSessionEvidence(wSid, AbortSignal.timeout(5000), { preferPersisted: true })
+      const wInputsForB = roomInputs(wEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridB}`) || textOf(ev.data).includes(markerB))
+      assert.equal(wInputsForB.length, 1, 'same-host opening EIO must deliver B to Writer strictly once')
+      assert.equal(copiesOf(textOf(wInputsForB[0].data), markerB), 1, 'Writer input must carry B text')
+      assert.equal(copiesOf(textOf(wInputsForB[0].data), refMarker), 1, 'same-host opening EIO recovery must preserve persisted session-reference content')
+      const cEv = await witness.rt.readSessionEvidence(cSid, AbortSignal.timeout(5000), { preferPersisted: true })
+      assert.equal(allCopies(roomInputs(cEv.events), markerA), 1, 'Chief must receive A')
+      assert.equal(allCopies(roomInputs(cEv.events), refMarker), 0, 'Round 1 A must NEVER receive B exclusive reference')
+      continue
+    }
 
     // Let Round 1 finish normally: it admits A (writing `userIdentities` containing A, NOT B), then
     // starts Round 2 from `laterPosts` for B, which writes B's `session:true` row and pauses at Writer deliver.
     host.holdGate.resolve()
     await Promise.race([atWriterDeliverB.promise, delay(6000).then(() => assert.fail('Round 2 Writer deliver gate not reached'))])
     assert.equal(await host.root.sessions.flush(agent.session), true)
+    const cSidWarm = host.rt.roomOf(room.id).sessions[chief.id]
+    const cAgentWarm = host.root.get('agents')?.get(cSidWarm)
+    if (cAgentWarm) { await cAgentWarm.whenIdle(); assert.equal(await host.root.sessions.flush(cAgentWarm.session), true) }
     await host.rt.ledger.flush()
     await host.rt.save()
 
@@ -8031,7 +8107,7 @@ test('PR #3128 R22 P1: shared group_relay anchor never masks laterPosts message 
     assert.equal(host.rt.ledger.records(book).filter(r => r.event === undefined && r.session !== true && r.rpcId === ridB).length, 0)
 
     if (mode === 'crash-and-complete') {
-      // Cold boot 1: without any manual retry, B must recover and deliver to Writer strictly once!
+      // Cold boot 1: without any manual retry, B must recover and deliver to Writer strictly once WITH refMarker!
       const diskCut = host.snapshotCrashDisk()
       const cold1 = await createRealDshWebHost(t, { baseDir: diskCut, withSessionReferences: true })
       await cold1.rt.adoptLiveWork({ lazy: true })
@@ -8043,18 +8119,25 @@ test('PR #3128 R22 P1: shared group_relay anchor never masks laterPosts message 
 
       const witness1 = await createRealDshWebHost(t, { baseDir: cold1.snapshotCrashDisk(), withSessionReferences: true })
       const wEv1 = await witness1.rt.readSessionEvidence(wSid1, AbortSignal.timeout(5000), { preferPersisted: true })
-      assert.equal(allCopies(roomInputs(wEv1.events), markerB), 1, 'cold1 must deliver bounced B to Writer once')
+      const wInputs1 = roomInputs(wEv1.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridB}`) || textOf(ev.data).includes(markerB))
+      assert.equal(wInputs1.length, 1, 'cold1 must deliver bounced B to Writer once')
+      assert.equal(copiesOf(textOf(wInputs1[0].data), markerB), 1, 'cold1 Writer input must carry B text')
+      assert.equal(copiesOf(textOf(wInputs1[0].data), refMarker), 1, 'cold1 recovery must preserve persisted session-reference content')
+      const cEv1 = await witness1.rt.readSessionEvidence(cSidWarm, AbortSignal.timeout(5000), { preferPersisted: true })
+      assert.equal(allCopies(roomInputs(cEv1.events), markerA), 1, 'Chief must receive A')
+      assert.equal(allCopies(roomInputs(cEv1.events), refMarker), 0, 'Round 1 A must NEVER receive B exclusive reference')
       assert.equal((await witness1.postBot('group-search', { roomId: room.id, query: markerB })).body.value.results.length, 1)
       assert.equal((await witness1.postBot('room-chat', { roomId: room.id })).body.value.items.filter(e => e.requestId === ridB).length, 1)
 
-      // Same-ID retry + second cold boot must stay idempotent (still 1 copy).
+      // Same-ID retry + second cold boot must stay idempotent (still 1 copy with refMarker).
       assert.deepEqual((await cold1.postBot('send', { sessionId: room.id, requestId: ridB, text: textB })).body, { ok: true, value: true })
       await delay(300)
       const cold2 = await createRealDshWebHost(t, { baseDir: cold1.snapshotCrashDisk(), withSessionReferences: true })
       await cold2.rt.adoptLiveWork({ lazy: true })
       await delay(400)
       const wEv2 = await cold2.rt.readSessionEvidence(wSid1, AbortSignal.timeout(5000), { preferPersisted: true })
-      assert.equal(allCopies(roomInputs(wEv2.events), markerB), 1, 'same-ID retry + cold2 must keep strictly 1 copy')
+      assert.equal(allCopies(roomInputs(wEv2.events), markerB), 1, 'same-ID retry + cold2 must keep strictly 1 copy of B')
+      assert.equal(allCopies(roomInputs(wEv2.events), refMarker), 1, 'same-ID retry + cold2 must keep strictly 1 copy of refMarker')
 
       // Completed-both-rounds control: release warm Round 2 so both rounds finish cleanly; cold restart must NOT re-deliver B.
       releaseWriterDeliverB.resolve()
@@ -8072,6 +8155,7 @@ test('PR #3128 R22 P1: shared group_relay anchor never masks laterPosts message 
       assert.equal(afterComplete.rt.ledger.records(book).filter(r => r.dispatch === 'pending' && r.rpcId === ridB).length, 0)
       const afterEv = await afterComplete.rt.readSessionEvidence(warmWSid, AbortSignal.timeout(5000), { preferPersisted: true })
       assert.equal(allCopies(roomInputs(afterEv.events), markerB), 1, 'completed Round 2 must not re-deliver B on cold boot')
+      assert.equal(allCopies(roomInputs(afterEv.events), refMarker), 1, 'completed Round 2 must retain refMarker once')
     } else {
       // Explicit stop while Round 2 is paused before Writer receives B: must persist independent cancellation for B and never revive.
       const stopPromise = host.postBot('stop-room-work', { roomId: room.id })
