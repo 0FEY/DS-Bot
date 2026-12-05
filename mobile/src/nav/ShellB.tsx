@@ -18,6 +18,7 @@ import { roomTitle } from '../ui/phrases.ts'
 import { shadow, type as typeScale, useTheme } from '../ui/tokens.ts'
 import { Avatar, RoomAvatar } from '../ui/marks.tsx'
 import { FishLogo, GearIcon, PeopleIcon, PlusIcon, SearchIcon, SidebarIcon, SideIcon } from '../ui/icons.tsx'
+import { Account } from '../screens/Account.tsx'
 import { AppUpdate } from '../screens/AppUpdate.tsx'
 import { ChatView, prefetchChat } from '../screens/Chat.tsx'
 import { NeedsYou } from '../screens/NeedsYou.tsx'
@@ -164,9 +165,9 @@ function Pill({ title, bot, room, agent, bots }: { title: string; bot?: Paramete
   )
 }
 
-function Header({ title, bot, room, agent, bots = [], onMenu, onPill, onSide }: { title: string; bot?: Parameters<typeof Avatar>[0]['bot']; room?: Room; agent?: Agent; bots?: Bot[]; onMenu: () => void; onPill?: () => void; onSide?: () => void }) {
+function Header({ title, bot, room, agent, bots = [], onMenu, onPill, onSide, onSignIn }: { title: string; bot?: Parameters<typeof Avatar>[0]['bot']; room?: Room; agent?: Agent; bots?: Bot[]; onMenu: () => void; onPill?: () => void; onSide?: () => void; onSignIn?: () => void }) {
   const { p } = useTheme()
-  const { team, online } = useTeam()
+  const { team, online, authError, error } = useTeam()
   const pending = pendingCountOf(team) > 0
   const insets = useSafeAreaInsets()
   // The link dropped after the team loaded: the screen keeps what it shows and says so.
@@ -191,17 +192,28 @@ function Header({ title, bot, room, agent, bots = [], onMenu, onPill, onSide }: 
       ) : <View style={{ width: 44 }} />}
     </View>
     {reconnecting ? (
-      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingBottom: 6 }} accessibilityRole="alert">
-        <ActivityIndicator size="small" color={p.ink3} />
-        <Text style={[typeScale.caption, { color: p.ink3 }]}>{t('Reconnecting…')}</Text>
-      </View>
+      authError ? (
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingBottom: 6, paddingHorizontal: 16 }} accessibilityRole="alert">
+          <Text style={[typeScale.caption, { color: p.danger, flexShrink: 1 }]} numberOfLines={2}>{error ?? t('Sign in with your DS Bot account to use this Relay Server.')}</Text>
+          {onSignIn !== undefined ? (
+            <Pressable accessibilityRole="button" onPress={onSignIn} hitSlop={8}>
+              <Text style={[typeScale.caption, { color: p.accent, fontWeight: '600' }]}>{t('Sign in')}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : (
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, paddingBottom: 6 }} accessibilityRole="alert">
+          <ActivityIndicator size="small" color={p.ink3} />
+          <Text style={[typeScale.caption, { color: p.ink3 }]}>{t('Reconnecting…')}</Text>
+        </View>
+      )
     ) : null}
     </View>
   )
 }
 
 function ChatScreenB({ route, navigation }: any) {
-  const { team, error, linked, call, computer } = useTeam()
+  const { team, error, authError, linked, call, computer } = useTeam()
   const { p, dark } = useTheme()
   const drawer = useDrawer()
   const params = route.params as ChatTarget | undefined
@@ -224,13 +236,19 @@ function ChatScreenB({ route, navigation }: any) {
     void SecureStore.deleteItemAsync(LAST_KEY)
     if (fallback !== undefined) navigation.setParams({ kind: 'bot', id: fallback.id })
   }, [missing])
-  const header = <Header title={bot?.name ?? (room && roomTitle(room)) ?? agent?.name ?? ''} bot={bot} room={room} agent={agent} bots={team?.bots ?? []} onMenu={() => drawer.open()} onPill={agent !== undefined ? undefined : () => { if (bot) navigation.navigate('BotDetails', { botId: bot.id }); else if (room) navigation.navigate('GroupDetails', { roomId: room.id }) }} onSide={bot !== undefined && bot.sessionId !== undefined ? () => navigation.navigate('Side', { bot, sessionId: bot.sessionId }) : undefined} />
+  const openAccount = () => navigation.navigate('Settings', { screen: 'Account', initial: false })
+  const header = <Header title={bot?.name ?? (room && roomTitle(room)) ?? agent?.name ?? ''} bot={bot} room={room} agent={agent} bots={team?.bots ?? []} onMenu={() => drawer.open()} onPill={agent !== undefined ? undefined : () => { if (bot) navigation.navigate('BotDetails', { botId: bot.id }); else if (room) navigation.navigate('GroupDetails', { roomId: room.id }) }} onSide={bot !== undefined && bot.sessionId !== undefined ? () => navigation.navigate('Side', { bot, sessionId: bot.sessionId }) : undefined} onSignIn={openAccount} />
   if (team === null) return (
     <View style={{ flex: 1, backgroundColor: p.main }}>
       {header}
       <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 12 }}>
-        <ActivityIndicator color={p.accent} />
-        <Text style={[typeScale.caption, { color: p.ink3, textAlign: 'center' }]}>{error ?? t('Connecting…')}</Text>
+        {authError ? null : <ActivityIndicator color={p.accent} />}
+        <Text style={[typeScale.caption, { color: authError ? p.danger : p.ink3, textAlign: 'center' }]}>{error ?? t('Connecting…')}</Text>
+        {authError ? (
+          <Pressable accessibilityRole="button" onPress={openAccount} hitSlop={8} style={{ minHeight: 40, borderRadius: 20, paddingHorizontal: 18, backgroundColor: p.accent, justifyContent: 'center' }}>
+            <Text style={[typeScale.settingsRow, { color: p.accentInk, fontWeight: '600' }]}>{t('Sign in')}</Text>
+          </Pressable>
+        ) : null}
         <Pressable accessibilityRole="button" onPress={() => navigation.navigate('Settings', { screen: 'Computers', initial: false })} hitSlop={8} style={{ minHeight: 44, justifyContent: 'center' }}>
           <Text style={[typeScale.caption, { color: p.accent }]}>{t('Computers')}</Text>
         </Pressable>
@@ -267,6 +285,7 @@ function SettingsSheet() {
     <Sheet>
       <SettingsStack.Navigator screenOptions={{ headerShown: false, contentStyle: { backgroundColor: p.main }, animation: Platform.OS === 'android' ? 'slide_from_right' : 'default' }}>
         <SettingsStack.Screen name="SettingsHome" component={SettingsHome} />
+        <SettingsStack.Screen name="Account" component={Account} />
         <SettingsStack.Screen name="NotificationsSettings" component={NotificationsSettings} />
         <SettingsStack.Screen name="AppUpdate" component={AppUpdate} />
         <SettingsStack.Screen name="Computers" component={Computers} />

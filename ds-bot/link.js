@@ -7762,6 +7762,7 @@ var HostLink = class {
   lastError;
   lastAuthError;
   forceRefreshNext = false;
+  immediateReconnect = false;
   statusWaiters = /* @__PURE__ */ new Set();
   constructor(options) {
     if (deviceIdFor(options.identity.publicKey) !== options.identity.deviceId) {
@@ -7780,11 +7781,18 @@ var HostLink = class {
   get authError() {
     return this.lastAuthError;
   }
-  /** Wakes the reconnect loop immediately, e.g. right after the user signs in. */
+  /** Wakes or restarts the reconnect loop immediately, e.g. right after the user signs in or out. */
   reconnectNow() {
     this.lastAuthError = void 0;
     this.forceRefreshNext = false;
-    if (this.currentStatus === "offline") this.wake?.();
+    if (!this.running) return;
+    this.immediateReconnect = true;
+    if (this.wake !== void 0) {
+      this.wake();
+      return;
+    }
+    this.socket?.close();
+    this.endAttempt?.();
   }
   start() {
     if (this.running) return;
@@ -7850,10 +7858,17 @@ var HostLink = class {
     const [min, max] = this.options.retryMs ?? [1e3, 6e4];
     let delay = min;
     while (this.running) {
+      this.immediateReconnect = false;
       this.setStatus("connecting");
       const reachedServer = await this.connectOnce().catch(() => false);
       this.dropAll();
       if (!this.running) break;
+      if (this.immediateReconnect) {
+        this.immediateReconnect = false;
+        this.lastAuthError = void 0;
+        delay = min;
+        continue;
+      }
       this.setStatus("offline");
       if (reachedServer) delay = min;
       const waitMs = this.forceRefreshNext ? min : this.lastAuthError === "ACCOUNT_AUTH_REQUIRED" || this.lastAuthError === "ACCOUNT_AUTH_INVALID" ? max : delay;
@@ -7866,7 +7881,7 @@ var HostLink = class {
         const timer = setTimeout(done, waitMs * (0.8 + Math.random() * 0.4));
         this.wake = done;
       });
-      delay = this.forceRefreshNext ? min : Math.min(delay * 2, max);
+      delay = this.forceRefreshNext || this.immediateReconnect ? min : Math.min(delay * 2, max);
     }
     this.setStatus("stopped");
   }

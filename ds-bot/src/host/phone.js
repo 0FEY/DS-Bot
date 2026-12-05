@@ -25,10 +25,13 @@ import {
 } from '../../link.js'
 import { BROWSER_ALLOWED } from '../shared/browser-endpoints.js'
 import { computerOnlyError, unclassifiedRemoteError } from '../shared/remote-endpoints.js'
+import { DEFAULT_CLOUD_AUTH_ISSUER, normalizeStrictIssuer } from './cloud-auth.js'
 
 const FILE = 'phone.json'
 const SERVER = /^wss?:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/i
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
+const AUTH_INFO_CACHE_MS = 30_000
+const AUTH_INFO_TIMEOUT_MS = 5_000
 const MAX_PUSH_QUEUE = 16
 const PUSH_TIMEOUT_MS = 5_000
 const PUSH_TEXT_MAX_BYTES = 600
@@ -47,6 +50,55 @@ export function canSendCloudTokenToRelay(rawUrl) {
   } catch {
     return false
   }
+}
+
+export function relayAuthInfoUrl(rawUrl) {
+  if (!canSendCloudTokenToRelay(rawUrl)) return null
+  try {
+    const parsed = new URL(String(rawUrl ?? ''))
+    parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:'
+    parsed.pathname = parsed.pathname.replace(/\/v1\/link\/?$/, '') + '/v1/auth-info'
+    parsed.search = ''
+    parsed.hash = ''
+    return parsed.toString()
+  } catch {
+    return null
+  }
+}
+
+function isOfficialRelayUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl ?? ''))
+    if (parsed.protocol !== 'wss:' || parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.hostname.toLowerCase() !== 'relay.dsbot.app') return false
+    if (parsed.port !== '' && parsed.port !== '443') return false
+    return parsed.pathname === LINK_PATH || parsed.pathname === `${LINK_PATH}/`
+  } catch {
+    return false
+  }
+}
+
+export async function resolveRelayCloudIssuer(rawUrl, { fetchFn = fetch, bypassCache = false, cache, now = () => Date.now() } = {}) {
+  const infoUrl = relayAuthInfoUrl(rawUrl)
+  if (!infoUrl) return null
+  if (!bypassCache && cache) {
+    const cached = cache.get(infoUrl)
+    if (cached && now() - cached.at < AUTH_INFO_CACHE_MS) return cached.issuer
+  }
+  try {
+    const res = await fetchFn(infoUrl, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(AUTH_INFO_TIMEOUT_MS),
+    })
+    if (res.ok) {
+      const json = await res.json().catch(() => null)
+      const mode = json?.authMode === 'required' || json?.authMode === 'optional' ? json.authMode : 'off'
+      const safeIssuer = mode === 'off' ? null : normalizeStrictIssuer(json?.authIssuer)
+      cache?.set(infoUrl, { at: now(), issuer: safeIssuer })
+      return safeIssuer
+    }
+  } catch { /* fall through to fail-closed / official-relay fallback */ }
+  return isOfficialRelayUrl(rawUrl) ? DEFAULT_CLOUD_AUTH_ISSUER : null
 }
 
 function trimUtf8(value, maxBytes) {
@@ -188,7 +240,7 @@ function remoteFolders(value) {
   return copy
 }
 
-export function install(rt) {
+export function install(rt, { fetchFn } = {}) {
   const path = join(rt.home, FILE)
   let data
   let registry
@@ -464,6 +516,7 @@ export function install(rt) {
     return state === undefined ? result : { ...result, state: remoteState(state, { browser }) }
   }
 
+  const authInfoCache = new Map()
   const stop = () => {
     const running = link
     link = null
@@ -490,8 +543,22 @@ export function install(rt) {
       url: targetServer,
       identity: identity(),
       accessToken: data.accessToken,
-      ...(allowCloudToken ? { getAccountToken: (opts) => rt.cloudAuthToken?.(opts) } : {}),
-      onAuthError: () => { rt.notifyLive?.() },
+      ...(allowCloudToken ? {
+        getAccountToken: async (opts) => {
+          const expectedIssuer = await resolveRelayCloudIssuer(targetServer, {
+            fetchFn: fetchFn ?? fetch,
+            bypassCache: opts?.forceRefresh === true,
+            cache: authInfoCache,
+          })
+          if (!expectedIssuer) return undefined
+          return rt.cloudAuthToken?.({ ...opts, issuer: expectedIssuer })
+        },
+      } : {}),
+      onAuthError: () => {
+        const infoUrl = relayAuthInfoUrl(targetServer)
+        if (infoUrl) authInfoCache.delete(infoUrl)
+        rt.notifyLive?.()
+      },
       name: hostname(),
       admits: (deviceId, key) => registry.admits(deviceId, key),
       authorize: (deviceId, key, hello) => registry.authorize(deviceId, key, hello),
@@ -510,15 +577,12 @@ export function install(rt) {
   }
 
   rt.phoneOnCloudAuthChanged = () => {
+    authInfoCache.clear()
     if (link === null) return
-    const signedIn = rt.cloudAuthView?.()?.signedIn === true
-    if (signedIn) {
-      link.reconnectNow()
-      return
-    }
-    // After sign-out, drop the current socket and re-establish so auth-required
-    // relays immediately stop forwarding under the old session.
-    void stop()?.then(() => reconcile(), () => reconcile())
+    // Tear down and immediately reconnect whether signing in, switching accounts,
+    // or signing out so optional-mode sessions upgrade/downgrade and mid-handshake
+    // attempts never stall behind backoff.
+    link.reconnectNow()
   }
 
   rt.phoneView = () => {

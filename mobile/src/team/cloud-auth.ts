@@ -56,7 +56,10 @@ const defaultClient = createCloudAuthClient({
 
 export const {
   onCloudAuthChange,
+  invalidateRelayAuthInfo,
   fetchRelayAuthInfo,
+  resolveRelayTokenIssuer,
+  fetchCloudAuthProviders,
   loadCloudSession,
   clearCloudSession,
   beginCloudSignIn,

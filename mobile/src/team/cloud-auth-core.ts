@@ -77,6 +77,18 @@ export function canSendCloudTokenToRelay(relayWsUrl: string): boolean {
   }
 }
 
+export function isOfficialRelayUrl(relayWsUrl: string): boolean {
+  try {
+    const parsed = new URL(relayWsUrl)
+    if (parsed.protocol !== 'wss:' || parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.hostname.toLowerCase() !== 'relay.dsbot.app') return false
+    if (parsed.port !== '' && parsed.port !== '443') return false
+    return parsed.pathname === '/v1/link' || parsed.pathname === '/v1/link/'
+  } catch {
+    return false
+  }
+}
+
 export function relayAuthInfoUrl(relayWsUrl: string): string | null {
   try {
     const parsed = new URL(relayWsUrl)
@@ -168,14 +180,25 @@ export function createCloudAuthClient(deps: {
     return () => { listeners.delete(listener) }
   }
 
-  const fetchRelayAuthInfo = async (relayWsUrl: string, fetchFn: typeof fetch = defaultFetch): Promise<RelayAuthInfo> => {
+  const invalidateRelayAuthInfo = (relayWsUrl: string): void => {
     const url = relayAuthInfoUrl(relayWsUrl)
-    if (!url) return { authMode: 'off' }
-    const cached = authInfoCache.get(url)
-    if (cached && now() - cached.at < 30_000) return cached.info
+    if (url) authInfoCache.delete(url)
+  }
+
+  const probeRelayAuthInfo = async (
+    relayWsUrl: string,
+    options: { bypassCache?: boolean; fetchFn?: typeof fetch } = {},
+  ): Promise<{ ok: boolean; info: RelayAuthInfo }> => {
+    const fetchFn = options.fetchFn ?? defaultFetch
+    const url = relayAuthInfoUrl(relayWsUrl)
+    if (!url) return { ok: false, info: { authMode: 'off' } }
+    if (!options.bypassCache) {
+      const cached = authInfoCache.get(url)
+      if (cached && now() - cached.at < 30_000) return { ok: true, info: cached.info }
+    }
     try {
       const res = await fetchFn(url, { headers: { accept: 'application/json' } })
-      if (!res.ok) return { authMode: 'off' }
+      if (!res.ok) return { ok: false, info: { authMode: 'off' } }
       const json = await res.json() as Partial<RelayAuthInfo>
       const mode = json.authMode === 'required' || json.authMode === 'optional' ? json.authMode : 'off'
       const safeIssuer = normalizeCloudAuthIssuer(typeof json.authIssuer === 'string' ? json.authIssuer : undefined)
@@ -184,9 +207,59 @@ export function createCloudAuthClient(deps: {
         ...(safeIssuer !== null ? { authIssuer: safeIssuer } : {}),
       }
       authInfoCache.set(url, { at: now(), info })
-      return info
+      return { ok: true, info }
     } catch {
-      return { authMode: 'off' }
+      return { ok: false, info: { authMode: 'off' } }
+    }
+  }
+
+  const fetchRelayAuthInfo = async (relayWsUrl: string, fetchFn: typeof fetch = defaultFetch): Promise<RelayAuthInfo> => {
+    const probed = await probeRelayAuthInfo(relayWsUrl, { fetchFn })
+    return probed.info
+  }
+
+  const resolveRelayTokenIssuer = async (
+    relayWsUrl: string,
+    options: { bypassCache?: boolean; fetchFn?: typeof fetch } = {},
+  ): Promise<string | null> => {
+    if (!canSendCloudTokenToRelay(relayWsUrl)) return null
+    const probed = await probeRelayAuthInfo(relayWsUrl, options)
+    if (probed.ok) {
+      if ((probed.info.authMode === 'optional' || probed.info.authMode === 'required') && probed.info.authIssuer) {
+        return probed.info.authIssuer
+      }
+      return null
+    }
+    return isOfficialRelayUrl(relayWsUrl) ? DEFAULT_CLOUD_AUTH_ISSUER : null
+  }
+
+  const fetchCloudAuthProviders = async (
+    rawIssuer: string = DEFAULT_CLOUD_AUTH_ISSUER,
+    fetchFn: typeof fetch = defaultFetch,
+  ): Promise<{ providers: { id: CloudAuthProviderId; label: string }[]; reachable: boolean }> => {
+    const safeIssuer = normalizeCloudAuthIssuer(rawIssuer)
+    const fallback = CLOUD_AUTH_PROVIDERS.map(id => ({
+      id,
+      label: id === 'github' ? 'GitHub' : id === 'zhihu' ? 'Zhihu' : 'Google',
+    }))
+    if (!safeIssuer) return { providers: fallback, reachable: false }
+    try {
+      const res = await fetchFn(`${safeIssuer}/v1/providers`, { headers: { accept: 'application/json' } })
+      if (!res.ok) return { providers: fallback, reachable: false }
+      const json = await res.json() as { providers?: { id?: unknown; label?: unknown }[] }
+      const items = Array.isArray(json?.providers)
+        ? json.providers
+          .filter((entry): entry is { id: CloudAuthProviderId; label?: string } => (
+            Boolean(entry) && typeof entry.id === 'string' && (CLOUD_AUTH_PROVIDERS as readonly string[]).includes(entry.id)
+          ))
+          .map(entry => ({
+            id: entry.id,
+            label: typeof entry.label === 'string' && entry.label ? entry.label : entry.id,
+          }))
+        : []
+      return { providers: items, reachable: true }
+    } catch {
+      return { providers: fallback, reachable: false }
     }
   }
 
@@ -421,7 +494,10 @@ export function createCloudAuthClient(deps: {
 
   return {
     onCloudAuthChange,
+    invalidateRelayAuthInfo,
     fetchRelayAuthInfo,
+    resolveRelayTokenIssuer,
+    fetchCloudAuthProviders,
     loadCloudSession,
     clearCloudSession,
     beginCloudSignIn,

@@ -2,7 +2,7 @@ import { Platform } from 'react-native'
 import { phoneName } from './phone-name.ts'
 import { RelayTransport, RpcClient, SecureTransport } from '../../link/src/index.ts'
 import type { PhoneIdentity, SavedComputer } from './store.ts'
-import { canSendCloudTokenToRelay, getCloudAccessToken } from './team/cloud-auth.ts'
+import { canSendCloudTokenToRelay, getCloudAccessToken, invalidateRelayAuthInfo, isAccountAuthError, resolveRelayTokenIssuer } from './team/cloud-auth.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
@@ -235,11 +235,14 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
   }
   const allowCloudToken = canSendCloudTokenToRelay(computer.server)
   const connectWith = async (forceRefresh: boolean): Promise<RpcClient> => {
+    const expectedIssuer = allowCloudToken
+      ? await resolveRelayTokenIssuer(computer.server, { bypassCache: forceRefresh })
+      : null
     const relay = new RelayTransport(computer.server, {
       deviceId: identity.deviceId,
       identityKey: identity.publicKey,
       accessToken: identity.accessToken,
-      ...(allowCloudToken ? { getAccountToken: () => getCloudAccessToken({ forceRefresh }) } : {}),
+      ...(expectedIssuer ? { getAccountToken: () => getCloudAccessToken({ issuer: expectedIssuer, forceRefresh }) } : {}),
       targetDeviceId: computer.hostDeviceId,
     })
     const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
@@ -252,6 +255,9 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
   try {
     return await connectWith(false)
   } catch (failure) {
+    if (isAccountAuthError(failure)) {
+      invalidateRelayAuthInfo(computer.server)
+    }
     if ((failure as { code?: unknown })?.code === 'ACCOUNT_AUTH_EXPIRED') {
       return connectWith(true)
     }

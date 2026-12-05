@@ -7,6 +7,7 @@ import {
   beginCloudSignIn,
   CLOUD_AUTH_PROVIDERS,
   DEFAULT_CLOUD_AUTH_ISSUER,
+  fetchCloudAuthProviders,
   fetchRelayAuthInfo,
   isAccountAuthError,
   loadCloudSession,
@@ -35,6 +36,9 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
   const [error, setError] = useState<string | null>(null)
   const [needsSignIn, setNeedsSignIn] = useState(false)
   const [authIssuer, setAuthIssuer] = useState<string>(DEFAULT_CLOUD_AUTH_ISSUER)
+  const [providers, setProviders] = useState<{ id: CloudAuthProviderId; label: string }[]>(
+    () => CLOUD_AUTH_PROVIDERS.map(id => ({ id, label: PROVIDER_LABELS[id] })),
+  )
   const [cloudSession, setCloudSession] = useState<StoredCloudSession | null>(null)
   const busyRef = useRef(false)
 
@@ -45,6 +49,15 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
     const off = onCloudAuthChange(reload)
     return () => { active = false; off() }
   }, [])
+
+  useEffect(() => {
+    if (!needsSignIn) return
+    let active = true
+    void fetchCloudAuthProviders(authIssuer).then(discovered => {
+      if (active) setProviders(discovered.providers)
+    })
+    return () => { active = false }
+  }, [needsSignIn, authIssuer])
 
   const pair = useCallback(async (uri: string) => {
     if (busyRef.current) return
@@ -128,9 +141,9 @@ export function Pair({ identity, offer, onPaired, onCancel }: { identity: PhoneI
               </View>
             ) : (
               <View style={styles.cloudProviders}>
-                {CLOUD_AUTH_PROVIDERS.map(provider => (
-                  <Pressable key={provider} accessibilityRole="button" onPress={() => void startSignIn(provider)} style={[styles.cloudBtn, { backgroundColor: p.main }]}>
-                    <Text style={[typeScale.small, { color: p.ink, fontWeight: '500' }]}>{t(PROVIDER_LABELS[provider])}</Text>
+                {providers.map(entry => (
+                  <Pressable key={entry.id} accessibilityRole="button" onPress={() => void startSignIn(entry.id)} style={[styles.cloudBtn, { backgroundColor: p.main }]}>
+                    <Text style={[typeScale.small, { color: p.ink, fontWeight: '500' }]}>{t(PROVIDER_LABELS[entry.id] ?? entry.label)}</Text>
                   </Pressable>
                 ))}
               </View>

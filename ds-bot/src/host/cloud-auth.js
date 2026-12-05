@@ -21,14 +21,21 @@ const FETCH_TIMEOUT_MS = 15_000
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 
-function normalizeIssuer(raw) {
-  const trimmed = String(raw ?? '').trim().replace(/\/+$/, '')
-  if (trimmed === '') return DEFAULT_CLOUD_AUTH_ISSUER
+export function normalizeStrictIssuer(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (trimmed === '') return null
   let parsed
-  try { parsed = new URL(trimmed) } catch { return DEFAULT_CLOUD_AUTH_ISSUER }
+  try { parsed = new URL(trimmed) } catch { return null }
+  if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return null
   const isHttps = parsed.protocol === 'https:'
-  const isLoopback = parsed.protocol === 'http:' && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
-  return isHttps || isLoopback ? parsed.origin : DEFAULT_CLOUD_AUTH_ISSUER
+  const host = parsed.hostname.toLowerCase()
+  const isLoopback = parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1')
+  return isHttps || isLoopback ? parsed.origin : null
+}
+
+function normalizeIssuer(raw) {
+  return normalizeStrictIssuer(raw) ?? DEFAULT_CLOUD_AUTH_ISSUER
 }
 
 function constantEqual(a, b) {
@@ -75,6 +82,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
 
   let data
   let accessToken = null
+  let accessIssuer = null
   let accessExpiresAt = 0
   let refreshInFlight = null
   let pending = null
@@ -181,6 +189,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
       if (!res.ok) {
         if (res.status === 400 || res.status === 401) {
           accessToken = null
+          accessIssuer = null
           accessExpiresAt = 0
           sessionExpired = true
           lastError = 'Your DS Bot session expired. Sign in again.'
@@ -196,6 +205,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
         return undefined
       }
       accessToken = json.access_token
+      accessIssuer = base
       const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
       accessExpiresAt = Date.now() + ttlSec * 1000
       sessionExpired = false
@@ -215,9 +225,14 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
     return refreshInFlight
   }
 
-  rt.cloudAuthToken = async ({ forceRefresh = false } = {}) => {
+  rt.cloudAuthToken = async ({ forceRefresh = false, issuer: expectedIssuer } = {}) => {
     read()
-    if (!forceRefresh && accessToken && Date.now() + TOKEN_REFRESH_MARGIN_MS < accessExpiresAt) {
+    const base = issuer()
+    if (expectedIssuer !== undefined) {
+      const normalizedExpected = normalizeStrictIssuer(expectedIssuer)
+      if (normalizedExpected === null || normalizedExpected !== base) return undefined
+    }
+    if (!forceRefresh && accessToken && accessIssuer === base && Date.now() + TOKEN_REFRESH_MARGIN_MS < accessExpiresAt) {
       return accessToken
     }
     try {
@@ -320,6 +335,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
             throw new Error('Token exchange failed')
           }
           accessToken = json.access_token
+          accessIssuer = base
           const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
           accessExpiresAt = Date.now() + ttlSec * 1000
           sessionExpired = false
@@ -384,6 +400,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
     const refreshToken = await readRefreshToken().catch(() => undefined)
     const base = issuer()
     accessToken = null
+    accessIssuer = null
     accessExpiresAt = 0
     sessionExpired = false
     lastError = null

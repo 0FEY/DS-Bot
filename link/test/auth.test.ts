@@ -307,3 +307,59 @@ test('unknown random kids are throttled and negatively cached without upstream J
   }
   assert.equal(jwksHits, 1)
 })
+
+test('HostLink.reconnectNow() immediately tears down an online optional socket to send updated token', async () => {
+  const key = makeEd25519Key('k-reconn')
+  const issuer = 'https://auth.example.test'
+  const server = await startRelayServer({
+    accountAuth: {
+      mode: 'optional',
+      issuer,
+      audience: 'dsbot-cloud',
+      publicKey: JSON.stringify(key.pubJwk),
+    },
+  })
+  const hostId = makeIdentity()
+  const registry = new DeviceRegistry([])
+  let currentToken: string | undefined
+  let tokenReads = 0
+  const host = new HostLink({
+    url: server.url,
+    identity: hostId,
+    accessToken: randomToken(),
+    retryMs: [50, 30_000],
+    getAccountToken: async () => {
+      tokenReads += 1
+      return currentToken
+    },
+    admits: (id, pk) => registry.admits(id, pk),
+    authorize: (id, pk, hello) => registry.authorize(id, pk, hello),
+    handle: async () => ({}),
+  })
+  try {
+    host.start()
+    await host.waitOnline()
+    assert.equal(tokenReads, 1)
+
+    const nowSec = Math.floor(Date.now() / 1000)
+    currentToken = signJwt(key.privateKey, key.kid, {
+      iss: issuer,
+      sub: 'usr_upgraded',
+      aud: 'dsbot-cloud',
+      iat: nowSec,
+      exp: nowSec + 900,
+    })
+
+    // Trigger reconnect while already online -> must tear down and reconnect without waiting 30s backoff
+    host.reconnectNow()
+    const deadline = Date.now() + 3_000
+    while (tokenReads < 2 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    assert.ok(tokenReads >= 2, `expected reconnectNow() to re-read token while online, got ${tokenReads}`)
+    await host.waitOnline(3_000)
+  } finally {
+    await host.stop()
+    await server.close()
+  }
+})

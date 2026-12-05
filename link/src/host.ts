@@ -105,6 +105,7 @@ export class HostLink {
   private lastError?: string
   private lastAuthError?: string
   private forceRefreshNext = false
+  private immediateReconnect = false
   private readonly statusWaiters = new Set<() => void>()
 
   constructor(options: HostLinkOptions) {
@@ -122,11 +123,18 @@ export class HostLink {
   /** Set when the Server rejected the cloud account token (e.g. ACCOUNT_AUTH_REQUIRED). */
   get authError(): string | undefined { return this.lastAuthError }
 
-  /** Wakes the reconnect loop immediately, e.g. right after the user signs in. */
+  /** Wakes or restarts the reconnect loop immediately, e.g. right after the user signs in or out. */
   reconnectNow(): void {
     this.lastAuthError = undefined
     this.forceRefreshNext = false
-    if (this.currentStatus === 'offline') this.wake?.()
+    if (!this.running) return
+    this.immediateReconnect = true
+    if (this.wake !== undefined) {
+      this.wake()
+      return
+    }
+    this.socket?.close()
+    this.endAttempt?.()
   }
 
   start(): void {
@@ -204,10 +212,17 @@ export class HostLink {
     const [min, max] = this.options.retryMs ?? [1_000, 60_000]
     let delay = min
     while (this.running) {
+      this.immediateReconnect = false
       this.setStatus('connecting')
       const reachedServer = await this.connectOnce().catch(() => false)
       this.dropAll()
       if (!this.running) break
+      if (this.immediateReconnect) {
+        this.immediateReconnect = false
+        this.lastAuthError = undefined
+        delay = min
+        continue
+      }
       this.setStatus('offline')
       if (reachedServer) delay = min
       // Immediate retry once on ACCOUNT_AUTH_EXPIRED after triggering a forced refresh;
@@ -226,7 +241,7 @@ export class HostLink {
         const timer = setTimeout(done, waitMs * (0.8 + Math.random() * 0.4))
         this.wake = done
       })
-      delay = this.forceRefreshNext ? min : Math.min(delay * 2, max)
+      delay = (this.forceRefreshNext || this.immediateReconnect) ? min : Math.min(delay * 2, max)
     }
     this.setStatus('stopped')
   }

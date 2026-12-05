@@ -174,9 +174,85 @@ test('web and mobile cloud auth client completes PKCE sign-in, preserves pending
     assert.ok(t1)
     assert.equal(t1, t2)
 
+    // Mismatched expected issuer must never receive the stored account token
+    assert.equal(await client.getCloudAccessToken({ issuer: 'https://other-auth.example.com' }), undefined)
+    assert.equal(await client.getCloudAccessToken({ issuer: ISSUER }), t1)
+
     await client.signOutCloudAuth()
     assert.equal(await client.loadCloudSession(), null)
   } finally {
     db.close()
   }
+})
+
+test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party relays, and respects explicit off mode', async () => {
+  const client = createCloudAuthClient({ store: memoryStore() })
+
+  // Third-party relay with authMode=off -> never send token
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://selfhosted.example.com/v1/link', {
+      fetchFn: async () => new Response(JSON.stringify({ authMode: 'off', authIssuer: ISSUER }), { status: 200 }),
+    }),
+    null,
+  )
+
+  // Third-party relay with 404 or network failure -> fail closed
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://evil.example.com/v1/link', {
+      fetchFn: async () => new Response(null, { status: 404 }),
+    }),
+    null,
+  )
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://evil.example.com/v1/link', {
+      fetchFn: async () => { throw new Error('offline') },
+    }),
+    null,
+  )
+
+  // Relay with authMode=required and valid https issuer -> returns normalized issuer and caches it
+  let hits = 0
+  const reqFetch: typeof fetch = async () => {
+    hits += 1
+    return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://custom-auth.example.com/' }), { status: 200 })
+  }
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
+    'https://custom-auth.example.com',
+  )
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
+    'https://custom-auth.example.com',
+  )
+  assert.equal(hits, 1)
+
+  // Invalidating cache forces a fresh probe
+  client.invalidateRelayAuthInfo('wss://custom.example.com/v1/link')
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
+    'https://custom-auth.example.com',
+  )
+  assert.equal(hits, 2)
+
+  // Official relay falls back to DEFAULT_CLOUD_AUTH_ISSUER on 404, but respects explicit authMode=off
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', {
+      fetchFn: async () => new Response(null, { status: 404 }),
+    }),
+    ISSUER,
+  )
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', {
+      bypassCache: true,
+      fetchFn: async () => new Response(JSON.stringify({ authMode: 'off' }), { status: 200 }),
+    }),
+    null,
+  )
+
+  // fetchCloudAuthProviders returns configured list (including empty) when reachable, fallback when offline
+  const emptyRes = await client.fetchCloudAuthProviders(ISSUER, async () => new Response(JSON.stringify({ providers: [] }), { status: 200 }))
+  assert.deepEqual(emptyRes, { providers: [], reachable: true })
+  const offlineRes = await client.fetchCloudAuthProviders(ISSUER, async () => { throw new Error('offline') })
+  assert.equal(offlineRes.reachable, false)
+  assert.deepEqual(offlineRes.providers.map(p => p.id), ['google', 'github', 'zhihu'])
 })

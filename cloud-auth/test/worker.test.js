@@ -454,3 +454,130 @@ test('write endpoints enforce application-level rate limit with 429 and Retry-Af
     env.DB.close()
   }
 })
+
+test('upsertIdentity updates users.email on verified email change, preserves on null, and recovers from concurrent first-login insert race', async () => {
+  resetRateLimits()
+  const baseEnv = await makeEnv()
+  const now = Date.parse('2026-11-30T12:00:00Z')
+  const redirectUri = 'http://127.0.0.1:45131/callback'
+
+  async function loginGoogle(env, profile, ts) {
+    const pkce = await pkcePair(`email-race-${ts}-`.padEnd(50, 'x'))
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/v1/oauth/google/start?client_type=desktop&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${pkce.challenge}&code_challenge_method=S256`,
+    ), env, { nowMs: ts })
+    assert.equal(startRes.status, 302)
+    const state = new URL(startRes.headers.get('location')).searchParams.get('state')
+    const fetchFn = makeMockFetch({
+      'https://oauth2.googleapis.com/token': () => new Response(JSON.stringify({ access_token: 'g-tok' }), { status: 200 }),
+      'https://openidconnect.googleapis.com/v1/userinfo': () => new Response(JSON.stringify(profile), { status: 200 }),
+    })
+    const cbRes = await handleRequest(new Request(
+      `${ISSUER}/oauth/google/callback?code=g-code&state=${encodeURIComponent(state)}`,
+    ), env, { nowMs: ts + 100, fetchFn })
+    assert.equal(cbRes.status, 302)
+    const code = new URL(cbRes.headers.get('location')).searchParams.get('code')
+    const tokRes = await handleRequest(new Request(`${ISSUER}/v1/token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: pkce.verifier }),
+    }), env, { nowMs: ts + 200 })
+    assert.equal(tokRes.status, 200)
+    return tokRes.json()
+  }
+
+  try {
+    // 1. Simulate concurrent first-time callback: pause right before INSERT INTO identities
+    // so a second concurrent callback inserts (google, g-concurrent) first.
+    let paused = false
+    let releaseRacer
+    let hitPause
+    const reachedPause = new Promise(resolve => { hitPause = resolve })
+    const allowRacer = new Promise(resolve => { releaseRacer = resolve })
+
+    const racingDb = {
+      prepare(sql) {
+        const inner = baseEnv.DB.prepare(sql)
+        return {
+          bind(...args) {
+            const bound = inner.bind(...args)
+            return {
+              async run() {
+                if (!paused && sql.includes('INSERT INTO identities')) {
+                  paused = true
+                  hitPause()
+                  await allowRacer
+                }
+                return bound.run()
+              },
+              first: () => bound.first(),
+              all: () => bound.all(),
+            }
+          },
+        }
+      },
+    }
+
+    const firstProfile = { sub: 'g-concurrent', name: 'Alice V1', email: 'old@example.com', email_verified: true }
+    const racerPromise = loginGoogle({ ...baseEnv, DB: racingDb }, firstProfile, now)
+    await reachedPause
+    const winner = await loginGoogle(baseEnv, firstProfile, now + 1_000)
+    releaseRacer()
+    const racer = await racerPromise
+
+    assert.equal(racer.user.id, winner.user.id)
+    assert.equal(winner.user.email, 'old@example.com')
+
+    // Verify no orphan users row was left behind
+    const userCount = await baseEnv.DB.prepare('SELECT COUNT(*) AS n FROM users').bind().first()
+    assert.equal(userCount.n, 1)
+
+    // 2. Returning login with a new verified email must update users.email (not stick to old email)
+    const updated = await loginGoogle(
+      baseEnv,
+      { sub: 'g-concurrent', name: 'Alice V2', email: 'new@example.com', email_verified: true },
+      now + 2_000,
+    )
+    assert.equal(updated.user.id, winner.user.id)
+    assert.equal(updated.user.email, 'new@example.com')
+
+    // 3. Returning login with unverified/null email preserves the existing users.email
+    const preserved = await loginGoogle(
+      baseEnv,
+      { sub: 'g-concurrent', name: 'Alice V3', email: 'unverified@example.com', email_verified: false },
+      now + 3_000,
+    )
+    assert.equal(preserved.user.email, 'new@example.com')
+  } finally {
+    resetRateLimits()
+    baseEnv.DB.close()
+  }
+})
+
+test('invalid custom Google/GitHub auth URL env vars safely fall back to default HTTPS endpoints', async () => {
+  resetRateLimits()
+  const env = await makeEnv({
+    GOOGLE_AUTH_URL: 'not a valid url',
+    GITHUB_AUTH_URL: 'http://insecure-github.example.com/authorize',
+  })
+  const now = Date.parse('2026-11-30T13:00:00Z')
+  const { challenge } = await pkcePair('bad-url-verifier-'.padEnd(50, 'u'))
+  const redirectUri = 'http://127.0.0.1:45132/callback'
+
+  try {
+    const gRes = await handleRequest(new Request(
+      `${ISSUER}/v1/oauth/google/start?client_type=desktop&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256`,
+    ), env, { nowMs: now })
+    assert.equal(gRes.status, 302)
+    assert.ok(gRes.headers.get('location').startsWith('https://accounts.google.com/o/oauth2/v2/auth?'))
+
+    const ghRes = await handleRequest(new Request(
+      `${ISSUER}/v1/oauth/github/start?client_type=desktop&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${challenge}&code_challenge_method=S256`,
+    ), env, { nowMs: now + 100 })
+    assert.equal(ghRes.status, 302)
+    assert.ok(ghRes.headers.get('location').startsWith('https://github.com/login/oauth/authorize?'))
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})

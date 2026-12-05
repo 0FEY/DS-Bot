@@ -218,41 +218,44 @@ async function loadUserSummary(db, userId) {
   }
 }
 
+async function updateExistingIdentity(db, userId, profile, nowIso) {
+  await db.prepare(
+    `UPDATE identities
+     SET email = ?, email_verified = ?, display_name = ?, avatar_url = ?, updated_at = ?
+     WHERE provider = ? AND provider_user_id = ?`,
+  ).bind(
+    profile.email,
+    profile.emailVerified ? 1 : 0,
+    profile.displayName,
+    profile.avatarUrl,
+    nowIso,
+    profile.provider,
+    profile.providerUserId,
+  ).run()
+  await db.prepare(
+    `UPDATE users
+     SET display_name = COALESCE(?, display_name),
+         avatar_url = COALESCE(?, avatar_url),
+         email = COALESCE(?, email),
+         updated_at = ?
+     WHERE id = ?`,
+  ).bind(
+    profile.displayName,
+    profile.avatarUrl,
+    profile.emailVerified ? profile.email : null,
+    nowIso,
+    userId,
+  ).run()
+  return userId
+}
+
 async function upsertIdentity(db, profile, nowIso) {
   const existing = await db.prepare(
     'SELECT user_id FROM identities WHERE provider = ? AND provider_user_id = ?',
   ).bind(profile.provider, profile.providerUserId).first()
 
   if (existing?.user_id) {
-    const userId = existing.user_id
-    await db.prepare(
-      `UPDATE identities
-       SET email = ?, email_verified = ?, display_name = ?, avatar_url = ?, updated_at = ?
-       WHERE provider = ? AND provider_user_id = ?`,
-    ).bind(
-      profile.email,
-      profile.emailVerified ? 1 : 0,
-      profile.displayName,
-      profile.avatarUrl,
-      nowIso,
-      profile.provider,
-      profile.providerUserId,
-    ).run()
-    await db.prepare(
-      `UPDATE users
-       SET display_name = COALESCE(?, display_name),
-           avatar_url = COALESCE(?, avatar_url),
-           email = COALESCE(email, ?),
-           updated_at = ?
-       WHERE id = ?`,
-    ).bind(
-      profile.displayName,
-      profile.avatarUrl,
-      profile.emailVerified ? profile.email : null,
-      nowIso,
-      userId,
-    ).run()
-    return userId
+    return updateExistingIdentity(db, existing.user_id, profile, nowIso)
   }
 
   // Never auto-merge accounts across providers by email: identities are keyed strictly by
@@ -270,21 +273,34 @@ async function upsertIdentity(db, profile, nowIso) {
     nowIso,
   ).run()
 
-  await db.prepare(
-    `INSERT INTO identities (provider, provider_user_id, user_id, email, email_verified, display_name, avatar_url, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(
-    profile.provider,
-    profile.providerUserId,
-    userId,
-    profile.email,
-    profile.emailVerified ? 1 : 0,
-    profile.displayName,
-    profile.avatarUrl,
-    nowIso,
-    nowIso,
-  ).run()
-  return userId
+  try {
+    await db.prepare(
+      `INSERT INTO identities (provider, provider_user_id, user_id, email, email_verified, display_name, avatar_url, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      profile.provider,
+      profile.providerUserId,
+      userId,
+      profile.email,
+      profile.emailVerified ? 1 : 0,
+      profile.displayName,
+      profile.avatarUrl,
+      nowIso,
+      nowIso,
+    ).run()
+    return userId
+  } catch (err) {
+    // Concurrent first-time callback race: clean up the unlinked user row and
+    // adopt the winning identity if another request inserted it first.
+    await db.prepare('DELETE FROM users WHERE id = ?').bind(userId).run().catch(() => {})
+    const raced = await db.prepare(
+      'SELECT user_id FROM identities WHERE provider = ? AND provider_user_id = ?',
+    ).bind(profile.provider, profile.providerUserId).first()
+    if (raced?.user_id) {
+      return updateExistingIdentity(db, raced.user_id, profile, nowIso)
+    }
+    throw err
+  }
 }
 
 async function revokeFamily(db, familyId, nowIso) {
@@ -470,24 +486,32 @@ async function handleOAuthCallback(request, env, providerId, nowMs, fetchFn) {
   }
 
   const nowIso = new Date(nowMs).toISOString()
-  const userId = await upsertIdentity(env.DB, profile, nowIso)
-  const oneTimeCode = randomToken(32)
-  const codeHash = await sha256Hex(oneTimeCode)
+  let oneTimeCode
+  try {
+    const userId = await upsertIdentity(env.DB, profile, nowIso)
+    oneTimeCode = randomToken(32)
+    const codeHash = await sha256Hex(oneTimeCode)
 
-  await env.DB.prepare('DELETE FROM auth_codes WHERE expires_at < ?').bind(nowMs).run()
-  await env.DB.prepare(
-    `INSERT INTO auth_codes (code_hash, user_id, provider, client_type, redirect_uri, code_challenge, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).bind(
-    codeHash,
-    userId,
-    provider.id,
-    authReq.client_type,
-    authReq.redirect_uri,
-    authReq.code_challenge,
-    nowMs + AUTH_CODE_TTL_MS,
-    nowIso,
-  ).run()
+    await env.DB.prepare('DELETE FROM auth_codes WHERE expires_at < ?').bind(nowMs).run()
+    await env.DB.prepare(
+      `INSERT INTO auth_codes (code_hash, user_id, provider, client_type, redirect_uri, code_challenge, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      codeHash,
+      userId,
+      provider.id,
+      authReq.client_type,
+      authReq.redirect_uri,
+      authReq.code_challenge,
+      nowMs + AUTH_CODE_TTL_MS,
+      nowIso,
+    ).run()
+  } catch {
+    return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
+      error: 'server_error',
+      state: authReq.client_state,
+    }))
+  }
 
   return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
     code: oneTimeCode,

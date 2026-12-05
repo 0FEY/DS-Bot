@@ -66165,7 +66165,7 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
   const readOnly = Boolean(roster?.readOnly);
   const initial = roster?.cloudAuth ?? null;
   const [status, setStatus] = (0, import_react67.useState)(initial);
-  const [statusReady, setStatusReady] = (0, import_react67.useState)(() => Array.isArray(initial?.providers) && initial.providers.length > 0 || typeof actions?.cloudAuthStatus !== "function");
+  const [statusReady, setStatusReady] = (0, import_react67.useState)(() => Array.isArray(initial?.providers) && initial?.providersReachable !== false || typeof actions?.cloudAuthStatus !== "function");
   const [busy, setBusy] = (0, import_react67.useState)(false);
   const [error, setError] = (0, import_react67.useState)("");
   const [copied, setCopied] = (0, import_react67.useState)(false);
@@ -66177,7 +66177,7 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
       ...roster.cloudAuth,
       providers: roster.cloudAuth.providers ?? prev?.providers ?? null
     }));
-    if (Array.isArray(roster.cloudAuth.providers) && roster.cloudAuth.providers.length > 0) {
+    if (Array.isArray(roster.cloudAuth.providers) && roster.cloudAuth.providersReachable !== false) {
       setStatusReady(true);
     }
   }, [roster?.cloudAuth]);
@@ -66275,9 +66275,9 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
   };
   const signedIn = Boolean(status?.signedIn && status?.user);
   const user = status?.user ?? null;
-  const hasProviders = Array.isArray(status?.providers) && status.providers.length > 0;
-  const loadingProviders = !statusReady && !hasProviders;
-  const providers = hasProviders ? status.providers : FALLBACK_PROVIDERS;
+  const hasServerProviders = Array.isArray(status?.providers) && status?.providersReachable !== false;
+  const loadingProviders = !statusReady && !hasServerProviders;
+  const providers = hasServerProviders ? status.providers : FALLBACK_PROVIDERS;
   const displayError = error || (status?.error ? hostText(status.error) : "");
   return (0, import_react67.createElement)(
     "div",

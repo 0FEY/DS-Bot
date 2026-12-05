@@ -59,7 +59,7 @@ const google = {
     return Boolean(cleanText(env?.GOOGLE_CLIENT_ID) && cleanText(env?.GOOGLE_CLIENT_SECRET))
   },
   buildAuthorizeUrl(env, { state, callbackUrl }) {
-    const url = new URL(cleanText(env?.GOOGLE_AUTH_URL, 512) ?? 'https://accounts.google.com/o/oauth2/v2/auth')
+    const url = new URL(cleanEndpointUrl(env?.GOOGLE_AUTH_URL) ?? 'https://accounts.google.com/o/oauth2/v2/auth')
     url.searchParams.set('client_id', env.GOOGLE_CLIENT_ID.trim())
     url.searchParams.set('redirect_uri', callbackUrl)
     url.searchParams.set('response_type', 'code')
@@ -69,7 +69,7 @@ const google = {
     return url.toString()
   },
   async exchangeAndFetchProfile(env, { code, callbackUrl, fetchFn }) {
-    const tokenUrl = cleanText(env?.GOOGLE_TOKEN_URL, 512) ?? 'https://oauth2.googleapis.com/token'
+    const tokenUrl = cleanEndpointUrl(env?.GOOGLE_TOKEN_URL) ?? 'https://oauth2.googleapis.com/token'
     const tokenRes = await fetchJson(fetchFn, tokenUrl, {
       method: 'POST',
       headers: {
@@ -88,7 +88,7 @@ const google = {
     if (!tokenRes.ok || typeof accessToken !== 'string' || accessToken === '') {
       throw new Error('Google token exchange failed')
     }
-    const userUrl = cleanText(env?.GOOGLE_USERINFO_URL, 512) ?? 'https://openidconnect.googleapis.com/v1/userinfo'
+    const userUrl = cleanEndpointUrl(env?.GOOGLE_USERINFO_URL) ?? 'https://openidconnect.googleapis.com/v1/userinfo'
     const userRes = await fetchJson(fetchFn, userUrl, {
       headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
     })
@@ -115,7 +115,7 @@ const github = {
     return Boolean(cleanText(env?.GITHUB_CLIENT_ID) && cleanText(env?.GITHUB_CLIENT_SECRET))
   },
   buildAuthorizeUrl(env, { state, callbackUrl }) {
-    const url = new URL(cleanText(env?.GITHUB_AUTH_URL, 512) ?? 'https://github.com/login/oauth/authorize')
+    const url = new URL(cleanEndpointUrl(env?.GITHUB_AUTH_URL) ?? 'https://github.com/login/oauth/authorize')
     url.searchParams.set('client_id', env.GITHUB_CLIENT_ID.trim())
     url.searchParams.set('redirect_uri', callbackUrl)
     url.searchParams.set('scope', 'read:user user:email')
@@ -123,7 +123,7 @@ const github = {
     return url.toString()
   },
   async exchangeAndFetchProfile(env, { code, callbackUrl, fetchFn }) {
-    const tokenUrl = cleanText(env?.GITHUB_TOKEN_URL, 512) ?? 'https://github.com/login/oauth/access_token'
+    const tokenUrl = cleanEndpointUrl(env?.GITHUB_TOKEN_URL) ?? 'https://github.com/login/oauth/access_token'
     const tokenRes = await fetchJson(fetchFn, tokenUrl, {
       method: 'POST',
       headers: {
@@ -146,7 +146,7 @@ const github = {
       accept: 'application/vnd.github+json',
       'user-agent': 'ds-bot-cloud-auth',
     }
-    const userUrl = cleanText(env?.GITHUB_USERINFO_URL, 512) ?? 'https://api.github.com/user'
+    const userUrl = cleanEndpointUrl(env?.GITHUB_USERINFO_URL) ?? 'https://api.github.com/user'
     const userRes = await fetchJson(fetchFn, userUrl, { headers })
     const info = userRes.json
     const rawId = info?.id !== undefined && info?.id !== null ? String(info.id) : ''
@@ -157,7 +157,7 @@ const github = {
     // only verified addresses may be persisted as email_verified = 1.
     let email = null
     let emailVerified = false
-    const emailsUrl = cleanText(env?.GITHUB_EMAILS_URL, 512) ?? 'https://api.github.com/user/emails'
+    const emailsUrl = cleanEndpointUrl(env?.GITHUB_EMAILS_URL) ?? 'https://api.github.com/user/emails'
     try {
       const emailsRes = await fetchJson(fetchFn, emailsUrl, { headers })
       if (emailsRes.ok && Array.isArray(emailsRes.json)) {

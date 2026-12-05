@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 import type { RpcClient } from '../../../link/src/index.ts'
 import { callBot, callBotState, openLink, type TeamState } from '../connection.ts'
+import { isAccountAuthError } from './cloud-auth-core.ts'
 import { ensureUnlock } from './gate'
 import { createNoticeCursor, type NoticeCursorAnswer } from './notices.ts'
 import { OPTIMISTIC, optimistic, withWrites, type Write } from './optimistic.ts'
@@ -14,6 +15,7 @@ import type { PhoneIdentity, SavedComputer } from '../store.ts'
 // Feed events keep the app live; the poll only stays as a foreground fallback.
 const POLL_MS = 15_000
 const RETRY_MS = 2_000
+export const AUTH_RETRY_MS = 30_000
 // Grace window before closing the foreground socket when backgrounded in non-keepalive mode,
 // long enough to survive transient permission dialogs while releasing the relay session before
 // Android freezes the process (preventing 75s offline-push blackholes and blocked periodic sync).
@@ -43,6 +45,7 @@ export interface Hello { api: number | null; capabilities: string[]; boot: strin
 export type FeedHandler = (event: string, data: any) => void
 export interface TeamLinkHooks {
   keepAliveInBackground?: () => boolean
+  subscribeCloudAuth?: (listener: () => void) => () => void
   onConnected?: (hello: Hello, call: (endpoint: string, payload?: unknown) => Promise<unknown>) => void
   onDisconnected?: () => void
   loadCursor?: () => Promise<{ boot: string; seq: number } | null>
@@ -54,7 +57,8 @@ export function rejected(error: unknown): boolean {
   return code === 'NOT_PAIRED' || code === 'PAIRING_REJECTED'
 }
 
-export function reconnectDelayMs(hadLink: boolean, failStreak: number): number {
+export function reconnectDelayMs(hadLink: boolean, failStreak: number, authError = false): number {
+  if (authError) return AUTH_RETRY_MS
   return hadLink && failStreak === 0 ? 0 : RETRY_MS
 }
 
@@ -67,6 +71,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   // The encrypted link is up (calls can go), before the handshake says the computer is current.
   const [linked, setLinked] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [authError, setAuthError] = useState<string | null>(null)
   const [hello, setHello] = useState<Hello | null>(null)
   const clientRef = useRef<RpcClient | undefined>(undefined)
   const revision = useRef<number>(-1)
@@ -87,6 +92,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     setOnline(false)
     setLinked(false)
     setError(null)
+    setAuthError(null)
     setHello(null)
   }
   const onFeed = useCallback((handler: FeedHandler) => {
@@ -165,6 +171,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   useEffect(() => {
     let stopped = false
     let connecting = false
+    let reconnectAfterConnect = false
     let hadLink = false
     let failStreak = 0
     let bgDisconnectPending = false
@@ -181,11 +188,12 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     setOnline(false)
     setLinked(false)
     setError(null)
+    setAuthError(null)
     setHello(null)
     // One pending timer: every feed event polls, and each poll would otherwise start another loop.
     const later = (run: () => void, ms: number) => { clearTimeout(timer); if (!stopped) timer = setTimeout(run, ms) }
-    const scheduleReconnect = () => {
-      const delay = reconnectDelayMs(hadLink, failStreak)
+    const scheduleReconnect = (authFailed = false) => {
+      const delay = reconnectDelayMs(hadLink, failStreak, authFailed)
       failStreak += 1
       later(() => void connect(), delay)
     }
@@ -337,6 +345,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         setHello(helloResult)
         setOnline(true)
         setError(null)
+        setAuthError(null)
         hooksRef.current?.onConnected?.(helloResult, (endpoint, payload) => callBot(client!, endpoint, payload))
         // Seed memory cursor from persisted cursor so notices already delivered via offline
         // push or periodic sync are not replayed as duplicates.
@@ -404,19 +413,66 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           void client.close()
         }
         const intentionalBgClose = bgDisconnected && closedAlready && !rejected(failure)
+        const authFailed = isAccountAuthError(failure)
         if (!intentionalBgClose) {
           const code = (failure as { code?: unknown })?.code
           setError(code === 'bot/not-found' ? t('Update DS Bot on the computer to use this phone.') : errorText(failure))
+          setAuthError(authFailed && typeof code === 'string' ? code : null)
         }
         if (rejected(failure)) setTeam(null)
         else if (!closedAlready && (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true)) {
           connecting = false
-          scheduleReconnect()
+          if (reconnectAfterConnect) {
+            reconnectAfterConnect = false
+            failStreak = 0
+            clearTimeout(timer)
+            void connect()
+          } else {
+            scheduleReconnect(authFailed)
+          }
         }
       } finally {
         connecting = false
+        if (reconnectAfterConnect && !stopped) {
+          reconnectAfterConnect = false
+          failStreak = 0
+          clearTimeout(timer)
+          const current = activeClient
+          if (current !== undefined) {
+            activeClient = undefined
+            if (clientRef.current === current) clientRef.current = undefined
+            setOnline(false)
+            setLinked(false)
+            void current.close()
+          }
+          if (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true) {
+            void connect()
+          }
+        }
       }
     }
+    const offCloudAuth = hooksRef.current?.subscribeCloudAuth?.(() => {
+      if (stopped) return
+      setAuthError(null)
+      failStreak = 0
+      clearTimeout(timer)
+      if (connecting) {
+        reconnectAfterConnect = true
+        return
+      }
+      const current = activeClient
+      if (current !== undefined) {
+        activeClient = undefined
+        if (clientRef.current === current) clientRef.current = undefined
+        setOnline(false)
+        setLinked(false)
+        hooksRef.current?.onDisconnected?.()
+        void current.close()
+      }
+      if (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true) {
+        void connect()
+      }
+    })
     void connect()
     const foreground = AppState.addEventListener('change', status => {
       appStatus = status
@@ -448,6 +504,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       clearTimeout(timer)
       clearTimeout(bgTimer)
       offTransfersIdle()
+      offCloudAuth?.()
       foreground.remove()
       if (activeClient !== undefined) {
         hooksRef.current?.onDisconnected?.()
@@ -464,6 +521,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     online: switched ? false : online,
     linked: switched ? false : linked,
     error: switched ? null : error,
+    authError: switched ? null : authError,
     call,
     refresh,
     clientRef,

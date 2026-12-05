@@ -198,3 +198,140 @@ test('desktop cloud-auth loopback PKCE sign-in unlocks an auth-required Relay an
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('resolveRelayCloudIssuer fails closed on third-party/off relays and cloudAuthToken enforces issuer binding', async () => {
+  // Third-party relay reporting authMode=off must never receive a token
+  const offIssuer = await phone.resolveRelayCloudIssuer('wss://third-party.example.com/v1/link', {
+    fetchFn: async () => new Response(JSON.stringify({ authMode: 'off', authIssuer: 'https://auth.dsbot.app' }), { status: 200 }),
+  })
+  assert.equal(offIssuer, null)
+
+  // Third-party relay failing /v1/auth-info (404 or network error) must fail closed
+  const missingIssuer = await phone.resolveRelayCloudIssuer('wss://evil-relay.example.com/v1/link', {
+    fetchFn: async () => new Response(null, { status: 404 }),
+  })
+  assert.equal(missingIssuer, null)
+
+  const errIssuer = await phone.resolveRelayCloudIssuer('wss://evil-relay.example.com/v1/link', {
+    fetchFn: async () => { throw new Error('network down') },
+  })
+  assert.equal(errIssuer, null)
+
+  // Third-party relay advertising a valid https issuer returns that issuer (caller binds against signed-in issuer)
+  const validIssuer = await phone.resolveRelayCloudIssuer('wss://custom-relay.example.com/v1/link', {
+    fetchFn: async () => new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://other-auth.example.com/' }), { status: 200 }),
+  })
+  assert.equal(validIssuer, 'https://other-auth.example.com')
+
+  // Official relay falls back to DEFAULT_CLOUD_AUTH_ISSUER only when /v1/auth-info is unavailable,
+  // and still respects explicit authMode=off
+  const officialFallback = await phone.resolveRelayCloudIssuer('wss://relay.dsbot.app/v1/link', {
+    fetchFn: async () => new Response(null, { status: 404 }),
+  })
+  assert.equal(officialFallback, cloudAuth.DEFAULT_CLOUD_AUTH_ISSUER)
+
+  const officialOff = await phone.resolveRelayCloudIssuer('wss://relay.dsbot.app/v1/link', {
+    fetchFn: async () => new Response(JSON.stringify({ authMode: 'off' }), { status: 200 }),
+  })
+  assert.equal(officialOff, null)
+
+  // Host cloudAuthToken must refuse to hand out a token when expected issuer does not match the signed-in issuer
+  const home = mkdtempSync(join(tmpdir(), 'dsbot-cloud-issuer-bind-'))
+  const authServer = await startLocalAuthServer()
+  const secretBag = new Map()
+  const cleanups = []
+  const rt = {
+    home,
+    config: { cloudAuthIssuer: authServer.issuer },
+    ctx: { effect: (fn) => { cleanups.push(fn()) } },
+    state: { revision: 1 },
+    load: async () => {},
+    readOnly: () => undefined,
+    feedTap: () => () => {},
+    notifyLive: () => {},
+    loadSecrets: async () => {},
+    secretValue: (name) => secretBag.get(name),
+    secretEndpoint: async (endpoint, body) => {
+      if (endpoint === 'secret-set') secretBag.set(body.name, body.value)
+      if (endpoint === 'secret-delete') secretBag.delete(body.name)
+    },
+  }
+  try {
+    cloudAuth.install(rt)
+    const started = await rt.cloudAuthEndpoint('cloud-auth-start', { provider: 'google' })
+    const s1 = await fetch(started.authorizeUrl, { redirect: 'manual' })
+    const st = new URL(s1.headers.get('location')).searchParams.get('state')
+    const s2 = await fetch(`${authServer.issuer}/oauth/google/callback?code=ok&state=${encodeURIComponent(st)}`, { redirect: 'manual' })
+    await fetch(s2.headers.get('location'))
+
+    assert.ok(await rt.cloudAuthToken({ issuer: authServer.issuer }))
+    assert.equal(await rt.cloudAuthToken({ issuer: 'https://evil-auth.example.com' }), undefined)
+    assert.equal(await rt.cloudAuthToken({ issuer: 'http://evil-auth.example.com' }), undefined)
+  } finally {
+    for (const stop of cleanups) await stop?.()
+    await authServer.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('signing in while already online in optional mode immediately reconnects with the cloud token', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsbot-cloud-optional-upgrade-'))
+  const authServer = await startLocalAuthServer()
+  const relay = await startRelayServer({
+    accountAuth: {
+      mode: 'optional',
+      issuer: authServer.issuer,
+      audience: 'dsbot-cloud',
+    },
+  })
+  const secretBag = new Map()
+  const cleanups = []
+  let tokenLookups = 0
+  const rt = {
+    home,
+    config: { cloudAuthIssuer: authServer.issuer },
+    ctx: { effect: (fn) => { cleanups.push(fn()) } },
+    state: { revision: 1 },
+    load: async () => {},
+    readOnly: () => undefined,
+    feedTap: () => () => {},
+    notifyLive: () => {},
+    loadSecrets: async () => {},
+    secretValue: (name) => secretBag.get(name),
+    secretEndpoint: async (endpoint, body) => {
+      if (endpoint === 'secret-set') secretBag.set(body.name, body.value)
+      if (endpoint === 'secret-delete') secretBag.delete(body.name)
+    },
+  }
+  try {
+    cloudAuth.install(rt)
+    const origToken = rt.cloudAuthToken
+    rt.cloudAuthToken = async (opts) => {
+      const tok = await origToken(opts)
+      if (tok) tokenLookups += 1
+      return tok
+    }
+    phone.install(rt)
+    rt.phoneServe(async () => ({ ok: true, value: {} }))
+
+    // Connect anonymously first (optional mode comes online without a token)
+    await rt.phoneEndpoint('phone-set', { server: relay.url, on: true })
+    await waitFor(() => rt.phoneView().status === 'online')
+    assert.equal(tokenLookups, 0)
+
+    // Now sign in while already online -> HostLink must tear down and reconnect immediately with the token
+    const started = await rt.cloudAuthEndpoint('cloud-auth-start', { provider: 'google' })
+    const s1 = await fetch(started.authorizeUrl, { redirect: 'manual' })
+    const st = new URL(s1.headers.get('location')).searchParams.get('state')
+    const s2 = await fetch(`${authServer.issuer}/oauth/google/callback?code=ok&state=${encodeURIComponent(st)}`, { redirect: 'manual' })
+    await fetch(s2.headers.get('location'))
+
+    await waitFor(() => tokenLookups >= 1 && rt.phoneView().status === 'online')
+    assert.ok(tokenLookups >= 1)
+  } finally {
+    for (const stop of cleanups) await stop?.()
+    await relay.close()
+    await authServer.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

@@ -114,3 +114,30 @@ test('CloudAccountPage renders cached providers immediately without loading plac
   assert.deepEqual(buttons.map(b => textOf(b)), ['Google', 'GitHub'])
   assert.doesNotMatch(textOf(tree), /Loading…/)
 })
+
+test('CloudAccountPage respects empty providers array when auth server is reachable', async () => {
+  const { render } = loadCloudAccount()
+  const deferred = Promise.withResolvers()
+  const props = {
+    roster: { cloudAuth: { signedIn: false, user: null, providers: null } },
+    actions: {
+      cloudAuthStatus: () => deferred.promise,
+      cloudAuthStart: async () => ({ signedIn: false }),
+    },
+  }
+  render(props)
+  deferred.resolve({
+    signedIn: false,
+    user: null,
+    providers: [],
+    providersReachable: true,
+  })
+  await Promise.resolve()
+  await Promise.resolve()
+
+  const tree = render(props)
+  const buttons = findAll(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-cloud-provider-btn'))
+  assert.equal(buttons.length, 0)
+  assert.doesNotMatch(textOf(tree), /Loading…/)
+  assert.doesNotMatch(textOf(tree), /Google|GitHub|Zhihu/)
+})

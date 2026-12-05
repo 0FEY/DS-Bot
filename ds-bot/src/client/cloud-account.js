@@ -45,7 +45,7 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
   const initial = roster?.cloudAuth ?? null
   const [status, setStatus] = useState(initial)
   const [statusReady, setStatusReady] = useState(() => (
-    (Array.isArray(initial?.providers) && initial.providers.length > 0)
+    (Array.isArray(initial?.providers) && initial?.providersReachable !== false)
     || typeof actions?.cloudAuthStatus !== 'function'
   ))
   const [busy, setBusy] = useState(false)
@@ -60,7 +60,7 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
       ...roster.cloudAuth,
       providers: roster.cloudAuth.providers ?? prev?.providers ?? null,
     }))
-    if (Array.isArray(roster.cloudAuth.providers) && roster.cloudAuth.providers.length > 0) {
+    if (Array.isArray(roster.cloudAuth.providers) && roster.cloudAuth.providersReachable !== false) {
       setStatusReady(true)
     }
   }, [roster?.cloudAuth])
@@ -156,9 +156,9 @@ export function CloudAccountPage({ roster, actions, Section, Row }) {
 
   const signedIn = Boolean(status?.signedIn && status?.user)
   const user = status?.user ?? null
-  const hasProviders = Array.isArray(status?.providers) && status.providers.length > 0
-  const loadingProviders = !statusReady && !hasProviders
-  const providers = hasProviders ? status.providers : FALLBACK_PROVIDERS
+  const hasServerProviders = Array.isArray(status?.providers) && status?.providersReachable !== false
+  const loadingProviders = !statusReady && !hasServerProviders
+  const providers = hasServerProviders ? status.providers : FALLBACK_PROVIDERS
   const displayError = error || (status?.error ? hostText(status.error) : '')
 
   return h('div', { className: 'bt-cloud-account' },
