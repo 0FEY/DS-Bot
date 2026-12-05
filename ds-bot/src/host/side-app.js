@@ -1050,10 +1050,10 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'open_canvas',
-    description: 'Open a workspace HTML file (.html/.htm) in the Canvas panel beside your chat: the user sees an interactive sandboxed preview that refreshes as you write or edit the file, plus read-only source and diff views. The card this leaves in the chat reopens the same file. Use it when you draft or iterate on a front-end prototype or HTML artifact; keep editing the file with write/edit as usual. Only your own chat with the user can open it.',
+    description: 'Open a workspace HTML file (.html/.htm) in the sandboxed Canvas panel beside your own chat (live preview, source, diff).',
     parameters: {
-      path: { type: 'string', required: true, description: 'Path of the HTML file in your working folder; a relative path starts there' },
-      tab: { type: 'string', enum: ['preview', 'source', 'diff'], description: 'Which Canvas view to show first; default preview. "diff" only when the file was just edited in this conversation' },
+      path: { type: 'string', required: true, description: 'Workspace HTML path' },
+      tab: { type: 'string', enum: ['preview', 'source', 'diff'], description: 'Initial view (default preview)' },
     },
     output,
     execute: (args, exec) => openTool('canvas', args, exec),
@@ -1061,10 +1061,10 @@ export function install(rt) {
 
   rt.teamTools.push(defineTool({
     name: 'open_reader',
-    description: 'Open a workspace Markdown file (.md/.markdown/.mdx) in the Reader panel beside your chat: comfortable long-form reading with an outline, read-only source, a diff view of your edits, and a way for the user to select a passage and send you a targeted revision instruction. The card this leaves in the chat reopens the same file. Use it for long articles, specs or drafts the user should review; keep editing with write/edit as usual. Only your own chat with the user can open it.',
+    description: 'Open a workspace Markdown file (.md/.markdown/.mdx) in the Reader panel beside your own chat (outline, source, diff, passage revision).',
     parameters: {
-      path: { type: 'string', required: true, description: 'Path of the Markdown file in your working folder; a relative path starts there' },
-      tab: { type: 'string', enum: ['preview', 'source', 'diff'], description: 'Which Reader view to show first; default preview (rendered reading). "diff" only when the file was just edited in this conversation' },
+      path: { type: 'string', required: true, description: 'Workspace Markdown path' },
+      tab: { type: 'string', enum: ['preview', 'source', 'diff'], description: 'Initial view (default preview)' },
     },
     output,
     execute: (args, exec) => openTool('reader', args, exec),
