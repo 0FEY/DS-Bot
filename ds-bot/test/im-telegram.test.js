@@ -435,21 +435,73 @@ test('a fenced card near the limit closes its code block instead of swallowing t
   assert.ok(patch.params.text.indexOf('</pre>') < patch.params.text.indexOf('— yes'), 'the block is closed before the answer')
 })
 
-test('a long answer never sends an edit over the single-message limit', async (t) => {
+test('a long answer never sends an edit over the single-message limit and preserves its full trailing suffix', async (t) => {
   // Telegram rejects an over-limit edit permanently, and `settledEdits` has already
   // marked the card edited, so the old card with its buttons would stay on screen with
-  // no retry. An answer longer than a message is cut to its end — the newest part.
+  // no retry. An answer longer than a message keeps the full trailing single-message
+  // suffix (matching Discord/Feishu) rather than collapsing 4097 chars to 1 char.
   const api = await fakeApi()
   const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
   t.after(async () => { handle.stop(); await api.close() })
   const card = 'Which branch?'
-  const answer = `— ${'a'.repeat(5000)}`
+  const answer = `— ${'a'.repeat(4094)}Z`
   await handle.edit({ key: '5' }, 81, { text: `${card}\n${answer}`, sentLength: card.length })
   const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 81)
   assert.ok(patch, 'editMessageText called')
-  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
-  assert.ok(patch.params.text.startsWith('Which branch?'), 'the question stays in front of the answer')
-  assert.ok(patch.params.text.endsWith('a'.repeat(40)), 'the end of the answer is what the edit carries')
+  assert.equal(pointCount(patch.params.text), 4096, 'keeps the full 4096-code-point suffix of the over-limit answer')
+  assert.ok(patch.params.text.endsWith('a'.repeat(40) + 'Z'), 'the end of the answer is what the edit carries')
+  assertBalanced(patch.params.text)
+})
+
+test('over-limit formatted or escaped answers emit valid HTML and non-empty plain-text fallback', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  let calls = 0
+  api.replies.editMessageText = (params) => {
+    calls += 1
+    if (params.parse_mode === 'HTML' && calls === 1) {
+      return { error: 400, description: "Bad Request: can't parse entities" }
+    }
+    return { result: { message_id: params.message_id } }
+  }
+
+  // Case 1: bold markdown pushes rendered HTML past 4096 while plain text is 4094.
+  const card = 'Which branch?'
+  const boldAnswer = `— **${'a'.repeat(4092)}**`
+  await handle.edit({ key: '5' }, 82, { text: `${card}\n${boldAnswer}`, sentLength: card.length })
+  const boldCalls = api.calls.filter(call => call.method === 'editMessageText' && call.params.message_id === 82)
+  assert.equal(boldCalls.length, 2, 'HTML attempt followed by plain-text fallback')
+  assert.ok(pointCount(boldCalls[0].params.text) <= 4096)
+  assertBalanced(boldCalls[0].params.text)
+  assert.ok(!boldCalls[0].params.text.includes('</b>'), 'must not leave an orphan closing bold tag')
+  assert.equal(boldCalls[1].params.parse_mode, undefined)
+  assert.ok(pointCount(boldCalls[1].params.text) > 4000 && pointCount(boldCalls[1].params.text) <= 4096, 'plain-text fallback keeps the answer instead of dropping it')
+
+  // Case 2: HTML entity expansion (`<` -> `&lt;`) pushes rendered HTML past 4096.
+  const ltAnswer = `— ${'<'.repeat(1200)}`
+  await handle.edit({ key: '5' }, 83, { text: `${card}\n${ltAnswer}`, sentLength: card.length })
+  const ltPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 83)
+  assert.ok(ltPatch, 'editMessageText called for entity-heavy answer')
+  assert.ok(pointCount(ltPatch.params.text) <= 4096)
+  assert.ok(!/(^|[^&])(?:amp|lt|gt|quot);/.test(ltPatch.params.text), 'must not split HTML entities at the cut boundary')
+  assert.equal(ltPatch.params.text.match(/&lt;/g)?.length, 1024, 'fills full 4096-char HTML budget with intact &lt; entities')
+})
+
+test('trimming a formatted card down to tag-only budget strips empty tags without a stray leading newline', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = '**bold**'
+  // Leave roomHtml = 7 (enough only for `<b></b>`, zero content).
+  const answer = `— ${'x'.repeat(4086)}`
+  await handle.edit({ key: '5' }, 84, { text: `${card}\n${answer}`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 84)
+  assert.ok(patch, 'editMessageText called')
+  assert.ok(pointCount(patch.params.text) <= 4096)
+  assert.ok(!patch.params.text.startsWith('<b></b>'), 'empty tag wrapper is stripped')
+  assert.ok(!patch.params.text.startsWith('\n'), 'no stray leading newline when head trims to empty')
+  assert.ok(patch.params.text.startsWith('— xxx'), 'starts directly with the answer')
 })
 
 test('a settled multi-message card edits its last chunk, not the head of the card', async (t) => {
