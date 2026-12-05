@@ -398,7 +398,11 @@ function CodeBlock({ children, labels, startLine }) {
     return h(MathExpression, { tex: codeText.trim(), display: true })
   }
 
-  const copy = () => {
+  const copy = (event) => {
+    // The hover-only action hides when the pointer leaves. On Windows Chromium can keep
+    // the button :focus-visible after a mouse activation, so it stayed painted beside the
+    // card even off-hover; release focus as soon as the action starts.
+    event?.currentTarget?.blur?.()
     const text = codeText !== '' ? codeText : (block.current?.innerText ?? '')
     void writeClipboard(text).then((ok) => {
       if (!ok) return

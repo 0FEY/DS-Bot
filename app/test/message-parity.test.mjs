@@ -241,6 +241,26 @@ test('primitives exports projectUserText, FileTypeIcon, and real JsonBlock to pr
   assert.equal(typeof JsonBlock, 'function')
 })
 
+test('copying a code block releases the copy button focus once the write completes', async () => {
+  copied.length = 0
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: ['```bash', 'first line', 'second line', '```'].join('\n'),
+    labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+  }))
+  try {
+    await flush()
+    const button = view.host.querySelector('.md-copy')
+    assert.ok(button, 'copy button rendered')
+    button.focus()
+    assert.equal(document.activeElement, button, 'the press focuses the copy button')
+    await React.act(async () => { clickEl(button); await Promise.resolve() })
+    assert.equal(copied.at(-1), 'first line\nsecond line', 'the copy writes the block text')
+    assert.equal(document.activeElement === button, false, 'the copy button releases focus after the write')
+  } finally {
+    view.unmount()
+  }
+})
+
 test('UserRow masks credentials in Bot chat and Classic session, supports per-secret reveal, and Copy keeps mask unless revealed', async () => {
   copied.length = 0
   const sk = join('sk-', '1234567890', 'AbCdEfGhIjKlMnOpQr')
