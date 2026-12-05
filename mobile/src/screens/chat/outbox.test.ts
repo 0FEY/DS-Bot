@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './rows.ts'
+import { createOutboxHistory, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './rows.ts'
 import type { ChatItem } from './items.tsx'
 
 const initial = outboxWindow('part', 1, null)
@@ -46,7 +46,7 @@ test('a failed send stays available for retry when another send has the same tex
   assert.deepEqual(reconcileOutbox(retry, [echo(1), echo(2)], latest), [])
 })
 
-test('a matching message relayed from another channel cannot confirm a phone send', () => {
+test('a private chat row marked as relayed cannot confirm a phone send', () => {
   const pending = [outgoing('first', [])]
   assert.equal(reconcileOutbox(pending, [{ ...echo(1), via: 'slack' }], latest), pending)
 })
@@ -59,7 +59,9 @@ test('a host echo still settles a send whose acknowledgment was lost', () => {
 
 test('a new part can echo the same sequence number as the previous part', () => {
   const pending = [outgoing('first', [echo(1)], outboxWindow('old', 1, null))]
-  assert.deepEqual(reconcileOutbox(pending, [echo(1)], { head: 'new', read: 2 }), [])
+  assert.deepEqual(reconcileOutbox(pending, [echo(1)], outboxWindow('new', 2, { part: 0 })), [])
+  // A host may return a single page without a part cursor for either session.
+  assert.deepEqual(reconcileOutbox(pending, [echo(1)], outboxWindow('new', 2, null)), [])
   const room = [outgoing('room', [{ ...echo(1), sessionId: 'room-part-1' }], outboxWindow(1, 1, null))]
   const nextPart = outboxWindow(2, 2, { part: 1 })
   assert.equal(reconcileOutbox(room, [{ ...echo(1), sessionId: 'room-part-1' }], nextPart), room)
@@ -100,15 +102,90 @@ test('an old row sliding back into the page cannot settle a second identical sen
   assert.deepEqual(reconcileOutbox(remaining, [old, echo(2), echo(3)], latest), [])
 })
 
-test('only a confirmed send retires when a later read has paged past the sending window', () => {
-  const sent = outgoing('sent', [echo(4)], outboxWindow('part', 2, null))
-  const pending = [sent]
-  const later: ChatItem[] = [{ kind: 'bot', seq: 95, text: 'many tool calls later' }]
-  const window = outboxWindow('part', 6, { part: 0, beforeSeq: 80 })
-  assert.equal(reconcileOutbox(pending, later, window), pending)
-  sent.confirmedAfter = 5
-  assert.equal(reconcileOutbox(pending, later, { ...window, read: 5 }), pending)
-  assert.equal(reconcileOutbox(pending, later, { ...window, beforeSeq: 2 }), pending)
-  assert.deepEqual(reconcileOutbox(pending, later, window), [])
-  assert.deepEqual(reconcileOutbox(pending, [], outboxWindow('next-part', 6, null)), [])
+test('queue admission alone keeps the bubble through rollover and a sliding page', () => {
+  const pending = [outgoing('queued', [echo(4)])]
+  pending[0].confirmedAfter = 2
+  const pages = [
+    outboxWindow('part', 3, { part: 0, beforeSeq: 80 }),
+    outboxWindow('next', 4, { part: 0 }),
+  ]
+  for (const page of pages) {
+    assert.equal(reconcileOutbox(pending, [], page), pending)
+    assert.equal(reconcileOutbox(pending, [{ kind: 'user', text: 'another send', seq: 81 }], page), pending)
+    assert.deepEqual(reconcileOutbox(pending, [echo(82)], page), [])
+  }
+})
+
+test('room user posts and round replies have display ids and no channel marker', () => {
+  const window = outboxWindow(0, 1, null)
+  const post: ChatItem = { kind: 'user', id: '12', text: 'checking', sessionId: 'room-session', time: 100 }
+  const reply: ChatItem = { ...post, id: 'relay:0', time: 101 }
+  for (const row of [post, reply]) {
+    const pending = [outgoing('phone', [row], window)]
+    assert.equal(reconcileOutbox(pending, [row], { ...window, read: 2 }), pending)
+    const fresh = { ...row, id: row === post ? '13' : 'relay:1', time: 102 }
+    assert.deepEqual(reconcileOutbox(pending, [row, fresh], { ...window, read: 2 }), [])
+  }
+})
+
+test('a missed echo must be newer than the baseline and the admission must precede the lookup', () => {
+  const from = outboxWindow('part', 2, null)
+  const entry = outgoing('phone', [echo(4)], from)
+  const pending = [entry]
+  const page = outboxWindow('part', 6, { part: 0, beforeSeq: 80 })
+  assert.equal(reconcileOutbox(pending, [echo(5)], page, true), pending)
+  entry.confirmedAfter = 5
+  assert.equal(reconcileOutbox(pending, [echo(5)], { ...page, read: 5 }, true), pending)
+  assert.equal(reconcileOutbox(pending, [echo(3), echo(4)], page, true), pending)
+  assert.deepEqual(reconcileOutbox(pending, [echo(5)], page, true), [])
+})
+
+test('an echo seen live cannot settle another identical send when read from an archived part', () => {
+  const from = outboxWindow('first', 1, null)
+  const pending = [outgoing('a', [], from), outgoing('b', [], from)]
+  for (const entry of pending) entry.confirmedAfter = 2
+  const second = outboxWindow('second', 3, { part: 0 })
+  const remaining = reconcileOutbox(pending, [echo(1)], second)
+  assert.deepEqual(remaining.map(entry => entry.item.localId), ['b'])
+  const archived = { ...second, head: 'third', read: 4 }
+  assert.equal(reconcileOutbox(remaining, [echo(1)], archived, true), remaining)
+  assert.deepEqual(reconcileOutbox(remaining, [echo(1), echo(2)], archived, true), [])
+})
+
+test('an older agent session and a room round without a journal sequence cannot confirm an archived send', () => {
+  const agent = [outgoing('a', [], outboxWindow('old', 1, null, true))]
+  agent[0].confirmedAfter = 2
+  assert.equal(reconcileOutbox(agent, [echo(1)], outboxWindow('new', 3, null, true), true), agent)
+  const room = [outgoing('r', [], outboxWindow(1, 1, { part: 0 }))]
+  room[0].confirmedAfter = 2
+  const older = outboxWindow(0, 4, null)
+  assert.equal(reconcileOutbox(room, [{ kind: 'user', id: '100', text: 'checking' }], older, true), room)
+  const current = outboxWindow(1, 4, { part: 0 })
+  assert.equal(reconcileOutbox(room, [{ kind: 'user', id: 'round:2', text: 'checking' }], current, true), room)
+})
+
+test('history recovery retries a missed read, advances one page per refresh, and skips checked ranges', async () => {
+  const read = createOutboxHistory()
+  const pending = [outgoing('a', [echo(4)])]
+  pending[0].confirmedAfter = 2
+  const tip = { part: 0, beforeSeq: 180 }
+  const window = outboxWindow('part', 4, tip)
+  const older = { part: 0, beforeSeq: 80 }
+  const cursors: unknown[] = []
+  const load = async (cursor: { part: number; beforeSeq?: number }) => {
+    cursors.push(cursor)
+    if (cursors.length === 1) return undefined
+    return { items: cursor.beforeSeq === 80 ? [echo(5)] : [], cursor: cursor.beforeSeq === 180 ? older : null }
+  }
+  assert.equal(await read(pending, { ...window, read: 2 }, tip, load), undefined)
+  assert.equal(await read(pending, window, tip, load), undefined)
+  const empty = await read(pending, window, tip, load)
+  assert.deepEqual(empty?.items, [])
+  const match = await read(pending, window, tip, load)
+  assert.ok(match)
+  assert.deepEqual(reconcileOutbox(pending, match.items, match.window, true), [])
+  assert.equal(await read(pending, window, tip, load), undefined)
+  const moved = { part: 0, beforeSeq: 240 }
+  await read(pending, window, moved, load)
+  assert.deepEqual(cursors, [tip, tip, older, moved])
 })
