@@ -836,6 +836,47 @@ test('createTeam wires host speech service, switches back from Classic mode on B
   assert.doesNotMatch(appSrc, /\bNotificationWatcher\b/)
 })
 
+test('a desktop renderer reload reopens the selected chat on its current part', async () => {
+  const { sandbox, exports, readHook } = createHarness()
+  const selection = new Map()
+  sandbox.sessionStorage = {
+    getItem: key => selection.get(key) ?? null,
+    setItem: (key, value) => selection.set(key, value),
+    removeItem: key => selection.delete(key),
+  }
+  const main = { id: 'chief', name: 'Chief' }
+  let worker = { id: 'worker', name: 'Worker', sessionId: 'worker-first' }
+  sandbox.__testCall = async endpoint => endpoint === 'state' ? {
+    revision: 1, modelsKey: 'm1', mainBotId: main.id,
+    bots: worker ? [main, worker] : [main], rooms: [], agents: [],
+  } : {}
+
+  const first = exports.createTeam()
+  const stopFirst = first.start()
+  try {
+    await tick()
+    assert.equal(readHook(first.hooks.useShown), 'chief')
+    first.actions.openSession('worker')
+    assert.equal(readHook(first.hooks.useShown), 'worker-first')
+  } finally { stopFirst() }
+
+  worker = { ...worker, sessionId: 'worker-current' }
+  const reloaded = exports.createTeam()
+  const stopReloaded = reloaded.start()
+  try {
+    await tick()
+    assert.equal(readHook(reloaded.hooks.useShown), 'worker-current')
+  } finally { stopReloaded() }
+
+  worker = undefined
+  const afterRemoval = exports.createTeam()
+  const stopAfterRemoval = afterRemoval.start()
+  try {
+    await tick()
+    assert.equal(readHook(afterRemoval.hooks.useShown), 'chief')
+  } finally { stopAfterRemoval() }
+})
+
 test('sidebar toggles cleanly between shown and 0px hidden, persists width, and keeps single-column Bot layout and macOS rail toggle rules', () => {
   const { sandbox, exports, readHook } = createHarness()
   const team = exports.createTeam()

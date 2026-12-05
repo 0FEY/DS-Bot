@@ -543,6 +543,26 @@ async function start({ seed, home, runtimeWriteBarrier } = {}) {
   return { ctx, rt, home, fake, prompts, agents, agentOf, emitEvent, imTurn, close, stop }
 }
 
+// Ordered teardown for tests that seed their own home before `start`:
+// the runtime close must finish BEFORE the temp home is removed, because
+// `t.after` hooks run FIFO — a bare `t.after(rmSync)` registered ahead of
+// `t.after(s.stop)` reaps the directory out from under a still-running
+// runtime, which recreates entries mid-delete and the removal dies with
+// ENOTEMPTY on a loaded CI runner (issue #3248). One combined hook keeps the
+// two steps ordered no matter where other cleanup hooks are registered, and
+// closing in a finally still reaps the home when the close itself throws.
+const reapSeededHome = (t, home) => {
+  let session
+  t.after(async () => {
+    try {
+      if (session !== undefined) await session.close()
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  })
+  return { set session(s) { session = s } }
+}
+
 const add = s => s.rt.imEndpoint('im-add', { platform: 'telegram', botId: 'a', fields: { token: 'tok-1234' } })
 const dm = (s, senderId, text, extra = {}) => s.fake.handlers.onMessage({
   chat: { key: `dm-${senderId}`, kind: 'direct', title: senderId }, sender: { id: senderId, name: `User ${senderId}` }, text, ...extra,
@@ -633,7 +653,7 @@ test('host: a redelivered batch message is deduped while the rest of the batch s
 
 test('host: concurrent first-time runtime loads share one object, so no mutation is lost', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  const box = reapSeededHome(t, home)
   // A disabled connection never starts its adapter, so nothing loads the runtime
   // file before the test does. Both removals run their `dataOf` load in the same
   // tick: without the single-flight load each builds its own runtime object, one
@@ -665,8 +685,7 @@ test('host: concurrent first-time runtime loads share one object, so no mutation
       'dm-b': [{ text: 'to b', at: 1 }],
     },
   }))
-  const s = await start({ home })
-  t.after(s.stop)
+  const s = box.session = await start({ home })
   await delay(50)
   const removeA = s.rt.imEndpoint('im-chat', { id: connId, chatKey: 'dm-a', remove: true })
   const removeB = s.rt.imEndpoint('im-chat', { id: connId, chatKey: 'dm-b', remove: true })
@@ -734,7 +753,7 @@ test('host: a runtime load still in flight during im-remove cannot resurrect the
   // while `im-remove` runs: its migration write lands after the delete unless the
   // removal drains the load first and the write refuses a connection that is gone.
   const home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  const box = reapSeededHome(t, home)
   const connId = 'im_gone0001'
   const state = TEAM()
   state.im = {
@@ -755,8 +774,7 @@ test('host: a runtime load still in flight during im-remove cannot resurrect the
     cards: {},
     sent: { 'dm-x': [{ text: 'to x', at: 1 }] },
   }))
-  const s = await start({ home })
-  t.after(s.stop)
+  const s = box.session = await start({ home })
   await delay(50)
   const chatRemoval = s.rt.imEndpoint('im-chat', { id: connId, chatKey: 'dm-x', remove: true }).catch(() => {})
   const connRemoval = s.rt.imEndpoint('im-remove', { id: connId })
@@ -1156,7 +1174,7 @@ test('host P1-5: im-update with a different bot account resets the persisted off
 // alone starts an empty runtime.
 test('host P1-6: corrupt runtime JSON rejects the load and leaves the file untouched', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  const box = reapSeededHome(t, home)
   const connId = 'im_corrupt01'
   const state = TEAM()
   state.im = {
@@ -1174,8 +1192,7 @@ test('host P1-6: corrupt runtime JSON rejects the load and leaves the file untou
   mkdirSync(join(home, 'im'), { recursive: true })
   const file = join(home, 'im', `${connId}.json`)
   writeFileSync(file, '{ not json')
-  const s = await start({ home })
-  t.after(s.stop)
+  const s = box.session = await start({ home })
   await delay(50)
   await assert.rejects(
     s.rt.imEndpoint('im-chat', { id: connId, chatKey: 'dm-x', remove: true }),
@@ -1188,7 +1205,7 @@ test('host P1-6: corrupt runtime JSON rejects the load and leaves the file untou
 // P1-6: a failed migration write never publishes the runtime; the retry succeeds.
 test('host P1-6: a failed migration write leaves no broken runtime behind and the retry succeeds', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  const box = reapSeededHome(t, home)
   const connId = 'im_migrate01'
   const state = TEAM()
   state.im = {
@@ -1211,8 +1228,7 @@ test('host P1-6: a failed migration write leaves no broken runtime behind and th
   const file = join(home, 'im', `${connId}.json`)
   // A pre-migration file: no legacyViewCodeCutoff, so the load must write it back.
   writeFileSync(file, JSON.stringify({ runtime: { cursor: 'cur-9' }, cards: {}, sent: { 'dm-x': [{ text: 'hi', at: 1 }] } }))
-  const s = await start({ home })
-  t.after(s.stop)
+  const s = box.session = await start({ home })
   await delay(50)
   // Simulated write failure: the migration write fails, and nothing may be published.
   // The second chat key exists so the retry runs the exact same load path.
@@ -2983,15 +2999,12 @@ test('host R6 P1-1: an interrupted committed swap finishes its cursor reset befo
   // The reset cannot persist while the runtime write fails: the
   // runner must stay parked exactly there — never polling the new account's
   // backlog against the old account's offset.
-  t.after(() => {
-    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
-  })
-  const s = await start({
+  const box = reapSeededHome(t, home)
+  const s = box.session = await start({
     home,
     runtimeWriteBarrier: async () => { throw Object.assign(new Error('EACCES: simulated read-only runtime dir'), { code: 'EACCES' }) },
   })
   t.after(() => { s.rt.imRuntimeWriteBarrier = undefined })
-  t.after(s.close)
   await delay(300)
   assert.equal(s.fake.connects ?? 0, 0, 'no runner started while the reset could not be persisted')
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).runtime?.offset, 88, 'the old cursor is still on disk')
@@ -3049,9 +3062,8 @@ test('host R6 P1-1: a swap interrupted inside the credential window fences the c
   }))
   mkdirSync(join(home, 'im'), { recursive: true })
   writeFileSync(join(home, 'im', `${connId}.json`), JSON.stringify({ runtime: { offset: 66 }, cards: {}, legacyViewCodeCutoff: 0, privacyCardsScrubbed: true }))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
-  const s = await start({ home })
-  t.after(s.close)
+  const box = reapSeededHome(t, home)
+  const s = box.session = await start({ home })
   await delay(300)
   assert.equal(s.fake.connects ?? 0, 0, 'the fenced connection never starts polling')
   // Even explicit retries and save-triggered syncs must not revive it.
@@ -3619,7 +3631,7 @@ test('host R7 P1-1: a failed credential rollback keeps the interrupted-swap gate
 // account with the later swap's half-written credentials.
 test('host R7 P1-2: a foreign in-flight swap intent fences the recovery instead of being cleared by it', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  const box = reapSeededHome(t, home)
   const connId = 'im_deadbee7'
   const secretName = `IM_TELEGRAM_${connId.slice(3, 9).toUpperCase()}_TOKEN`
   // The committed A→B swap crashed before its cursor reset finished, and a
@@ -3645,8 +3657,7 @@ test('host R7 P1-2: a foreign in-flight swap intent fences the recovery instead 
   }))
   mkdirSync(join(home, 'im'), { recursive: true })
   writeFileSync(join(home, 'im', `${connId}.json`), JSON.stringify({ runtime: { offset: 88 }, cards: {}, legacyViewCodeCutoff: 0, privacyCardsScrubbed: true }))
-  const s = await start({ home })
-  t.after(s.close)
+  const s = box.session = await start({ home })
   s.fake.accountFor = fields => (fields?.token === 'tok-third' ? { id: 'bot3', name: '@thirdbot' } : { id: 'bot2', name: '@otherbot' })
   await delay(300)
   assert.equal(s.fake.connects ?? 0, 0, 'no runner started while a foreign swap intent is parked on the connection')
