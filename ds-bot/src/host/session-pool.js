@@ -573,6 +573,10 @@ export function install(rt) {
   const REGISTRY_EXIT_WAIT_TIMEOUT_MS = 5_000
   const REGISTRY_EXIT_POLL_MS = 50
   const sleepUnref = ms => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+  const sleepBounded = ms => new Promise((resolve) => {
     setTimeout(resolve, ms)
   })
   const activationStuckError = sessionId => Object.assign(
@@ -607,7 +611,7 @@ export function install(rt) {
         rt.warn?.('ds-bot: timed out waiting for cancelled session activation %s to leave the agent registry', sessionId)
         return false
       }
-      await sleepUnref(REGISTRY_EXIT_POLL_MS)
+      await sleepBounded(REGISTRY_EXIT_POLL_MS)
     }
   }
 
@@ -636,13 +640,16 @@ export function install(rt) {
     }
     cancellation.promise = (async () => {
       const deadline = Date.now() + REGISTRY_EXIT_WAIT_TIMEOUT_MS
+      let rollbackTimer
       const settled = await Promise.race([
         entry.promise.then(
           agent => ({ agent }),
           error => ({ error }),
         ),
-        sleepUnref(Math.max(1, deadline - Date.now())).then(() => ({ timeout: true })),
-      ])
+        new Promise((resolve) => {
+          rollbackTimer = setTimeout(() => resolve({ timeout: true }), Math.max(1, deadline - Date.now()))
+        }),
+      ]).finally(() => clearTimeout(rollbackTimer))
       if (settled.timeout === true) {
         cancellation.stuck = true
         rt.warn?.('ds-bot: cancelled session activation %s did not finish rolling back within %dms', sessionId, REGISTRY_EXIT_WAIT_TIMEOUT_MS)
