@@ -923,9 +923,10 @@ function Streaming({ sessionId, p, flat, maxWidth, inRoom }: { sessionId: string
   const { onFeed } = useTeam()
   const [text, setText] = useState(() => streamingTextOf(sessionId))
   useEffect(() => {
-    setText(streamingTextOf(sessionId))
     if (onFeed === undefined) return
-    return onFeed((event, data) => {
+    // Subscribe before reading the snapshot: a delta arriving between the snapshot
+    // and the subscription would otherwise never reach this screen again.
+    const unsubscribe = onFeed((event, data) => {
       if (event === 'hello') { streamingAttempts.clear(); setText(''); return }
       if (event !== 'stream' || typeof data?.attemptId !== 'string' || typeof data?.sessionId !== 'string') return
       let attempts = streamingAttempts.get(data.sessionId)
@@ -942,6 +943,8 @@ function Streaming({ sessionId, p, flat, maxWidth, inRoom }: { sessionId: string
       // Each attempt is its own reply part; the saved message shows them as separate bubbles.
       if (data.sessionId === sessionId) setText(streamingTextOf(sessionId))
     })
+    setText(streamingTextOf(sessionId))
+    return unsubscribe
   }, [onFeed, sessionId])
   return text === '' ? null : <Item item={{ kind: 'bot', text }} p={p} flat={flat} maxWidth={maxWidth} inRoom={inRoom} sessionId={sessionId} />
 }
