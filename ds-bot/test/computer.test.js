@@ -498,7 +498,7 @@ test('masking: non-Bot agents and off Bots lose the tools and the sections', asy
   const makeAgent = id => ({
     id, session: { id },
     ctx: {
-      tools: { register: tool => { ctx.registeredTools.set(tool.name, tool); return () => {} }, restrict: filter => { denied.push([id, filter.deny]); return () => {} } },
+      tools: { register: tool => { ctx.registeredTools.set(tool.name, tool); return () => { ctx.registeredTools.delete(tool.name) } }, restrict: filter => { denied.push([id, filter.deny]); return () => {} } },
       on: (event, listener) => { scoped.push({ id, event, listener }); return () => {} },
       effect: () => {},
     },
@@ -515,7 +515,7 @@ test('masking: non-Bot agents and off Bots lose the tools and the sections', asy
   services.agents = { list: () => [w1, plain] }
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
   // both masked: w1 is off, plain is not a Bot
-  assert.deepEqual(denied.map(([id, deny]) => [id, deny]), [['w1', ['cua']], ['plain', ['cua']]])
+  assert.deepEqual(denied.map(([id, deny]) => [id, deny]).sort(([a], [b]) => a.localeCompare(b)), [['plain', ['cua']], ['w1', ['cua']]])
   // w1 at view loses its mask but keeps the handoff tool off until background
   const registeredBefore = ctx.registeredTools.size
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
@@ -1059,7 +1059,7 @@ test('a provider status change saves, so the view reaches the next poll', async 
   await rt.load()
   const saves = []
   const save = rt.save
-  rt.save = async () => { saves.push(1); return save() }
+  rt.save = async (options) => { saves.push(1); return save(options) }
   await rt.computerEndpoint('set-enabled', { enabled: true })
   const before = saves.length
   await rt.computerEndpoint('provider-retry', {})
@@ -2399,7 +2399,7 @@ test('computer app-access Full access rolls back on save failure and guards conc
   // 2) Concurrent answers while a Full access save is in flight return false instead of racing.
   let releaseSave
   const saveGate = new Promise(resolve => { releaseSave = resolve })
-  rt.save = async () => { await saveGate; return realSave() }
+  rt.save = async (options) => { await saveGate; return realSave(options) }
   const firstFull = rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' })
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(await rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' }), false)
@@ -2419,10 +2419,10 @@ test('computer app-access Full access rolls back on save failure and guards conc
   let releaseAbortSave
   const abortSaveGate = new Promise(resolve => { releaseAbortSave = resolve })
   let calls = 0
-  rt.save = async () => {
+  rt.save = async (options) => {
     calls++
     if (calls === 1) await abortSaveGate
-    return realSave()
+    return realSave(options)
   }
   const abortingFull = rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'full' })
   await new Promise(resolve => setImmediate(resolve))

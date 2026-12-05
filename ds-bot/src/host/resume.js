@@ -21,7 +21,46 @@ export const resumeText = record => [
 const isHostInterrupted = status => status.status === 'aborted'
   && (status.turnEndKind === 'interrupted' || status.cancelCause === 'interrupted' || status.cancelCause === 'disposed')
 
-const continuation = { role: 'resume', text: resumeText(), source: { resumed: true } }
+// What an orphan approval wait was asking for, as the continuation names it: the tool, the reason
+// the user was shown, and which Session it belonged to. A wait without a tool says nothing useful,
+// so it is skipped; a privacy approval keeps its reason out of the model's context, the same way
+// its audit entry does. The reason is collapsed and redacted BEFORE it is shortened: a secret that
+// straddles the cut would otherwise never match.
+export const approvalOfWait = (wait, redact = value => value) => {
+  const tool = typeof wait?.meta?.tool === 'string' ? wait.meta.tool.trim() : ''
+  if (tool === '') return undefined
+  const privacy = wait?.meta?.privacy === true
+  const raw = !privacy && typeof wait?.meta?.reason === 'string' ? wait.meta.reason.replace(/\s+/g, ' ').trim() : ''
+  const safe = raw === '' ? '' : redact(raw)
+  const reason = safe === '' ? '' : safe.slice(0, 200)
+  // A subagent's approval belongs to the Session that owns it: that is the one a restart resumes,
+  // and the work id outlives the child. Both keys are written when the wait is opened.
+  const owner = typeof wait?.meta?.ownerSessionId === 'string' && wait.meta.ownerSessionId !== '' ? wait.meta.ownerSessionId : undefined
+  const asked = typeof wait?.meta?.sessionId === 'string' && wait.meta.sessionId !== '' ? wait.meta.sessionId : undefined
+  const sessionId = owner ?? asked
+  return { tool, ...(reason === '' ? {} : { reason }), ...(sessionId === undefined ? {} : { sessionId }) }
+}
+
+// The approvals one work lost, as a single line: a turn can wait on several at once, and a work's
+// fixed id outlives the Session that asked, so a record only counts for the Session being resumed.
+export const orphanApprovalFor = (records, sessionId) => {
+  const kept = (records ?? []).filter(item => item?.sessionId === undefined || sessionId === undefined || item.sessionId === sessionId)
+  if (kept.length === 0) return undefined
+  const tools = [...new Set(kept.map(item => item.tool))]
+  const reason = kept.find(item => item.reason !== undefined)?.reason
+  return { tool: tools.join(', '), ...(reason === undefined ? {} : { reason }) }
+}
+
+// A work that was waiting on an approval when the host stopped gets one more sentence: the
+// request is gone, so the Bot asks again instead of guessing it was answered.
+export const continuationFor = approval => ({ role: 'resume', text: resumeText({ approval }), source: { resumed: true } })
+
+// The shapes a host shutdown reaches an approval with: DSH cancels an agent with
+// `{ kind: 'disposed' }`, and a nested abort carries that kind one level down. `interrupted` is
+// deliberately absent — it only appears on session-repair `turn/end` reasons, never on the signal
+// an approval sees (see `shutdownReason` for the turn/end side).
+export const hostShutdownSignal = reason => reason?.kind === 'disposed'
+  || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
 const isResumeContinuation = source => source?.kind === SOURCE_KIND && source.role === 'resume' && source.resumed === true
 const isForegroundInput = source => source?.kind === 'user' || isResumeContinuation(source)
 const shutdownReason = reason => reason?.kind === 'interrupted'
@@ -689,6 +728,9 @@ export function install(rt) {
       // so abandoning lost works never dispatches unrelated queued tasks mid-recovery.
       rt.reconcileLostWorks?.({ kick: false })
 
+      // Approvals this startup cancels, by work: their continuation names what was lost.
+      const orphanApprovals = new Map()
+      const continuationOf = (workId, sessionId) => continuationFor(orphanApprovalFor(orphanApprovals.get(workId), sessionId))
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
       // a host restart; otherwise their `required=1` wait would permanently deadlock the work.
       try {
@@ -697,7 +739,7 @@ export function install(rt) {
             .filter(item => item?.answerable !== false && typeof item?.id === 'string')
             .map(item => item.id),
         )
-        const openApprovalWaits = coordDb.listWaits({ kind: 'approval', status: 'open', limit: 500 })
+        const openApprovalWaits = coordDb.listWaits({ kind: 'approval', status: 'open', limit: null })
         if (openApprovalWaits.length > 0) {
           coordDb.transaction(() => {
             for (const wait of openApprovalWaits) {
@@ -707,6 +749,14 @@ export function install(rt) {
                     ? wait.targetId.slice('approval:'.length)
                     : undefined)
               if (apprId !== undefined && liveApprovalIds.has(apprId)) continue
+              // Remember what this work was waiting for: its restart continuation names it. A turn
+              // can wait on several, and a work id outlives the Session that asked, so keep them all.
+              const lost = approvalOfWait(wait, value => rt.redactSecrets?.(value) ?? value)
+              if (lost !== undefined) {
+                const list = orphanApprovals.get(wait.workId) ?? []
+                list.push(lost)
+                orphanApprovals.set(wait.workId, list)
+              }
               coordDb.resolveWait({
                 waitId: wait.waitId,
                 status: 'cancelled',
@@ -902,7 +952,7 @@ export function install(rt) {
             coordDb.receiveMessage({
               workId: work.workId,
               kind: 'request',
-              payload: continuation,
+              payload: continuationOf(work.workId, sessionId),
             })
           }
           return result
@@ -1053,7 +1103,7 @@ export function install(rt) {
             workId: work.workId,
             kind: 'request',
             dedupKey: `restart:${sessionId}:${turn}`,
-            payload: continuation,
+            payload: continuationOf(work.workId, sessionId),
           })
           coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
         })

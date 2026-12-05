@@ -981,7 +981,6 @@ export function install(rt) {
     if (rt.live?.get?.(sessionId)?.turn !== undefined) return true
     if (rt.hasActiveSessionClaim?.(sessionId) === true) return true
     if ((rt.unreadOf?.(sessionId)?.length ?? 0) > 0) return true
-    if (rt.hasPendingSilent?.(sessionId) === true) return true
     if (rt.hasPendingApproval?.(sessionId) === true || rt.waitsForApproval?.(sessionId) === true) return true
     if (state?.switching?.[sessionId] !== undefined || rt.isSwitchingPart?.(sessionId) === true || rt.isCheckingContext?.(sessionId) === true || rt.isHandingOff?.(sessionId) === true) return true
     if (rt.hasSubagents?.(sessionId) === true) return true
@@ -1386,6 +1385,9 @@ export function install(rt) {
     liveSessions: service('sessions')?.list?.()?.length ?? 0,
     activeFollowers: activeFollowers.size,
     activeLeases: leases.size,
+    // Which Sessions hold a lease: a test that waits on its own kickoffs can name them instead of
+    // failing on unrelated background work that happens to hold one.
+    activeLeaseIds: [...leases.keys()],
     unloadedCount,
     resumedCount,
     idleUnloadMs,

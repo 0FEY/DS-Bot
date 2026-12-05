@@ -270,11 +270,20 @@ const promptHistory = (seenPrompts) => [...seenPrompts.values()].flat()
 const waitKickoffs = async (root, rt, _seenPrompts, sessionIds, label = 'kickoffs settled') => {
   const completedTurns = completedTurnsByRoot.get(root)
   await settle(
-    () => rt.sessionPoolStats().activeLeases === 0
-      && sessionIds.every(id => completedTurns?.has(id) === true)
+    () => sessionIds.every(id => completedTurns?.has(id) === true)
       && sessionIds.every(id => (root.agents.get(id)?.status ?? 'idle') === 'idle'),
     5000,
-    () => `${label}: activeLeases=${rt.sessionPoolStats().activeLeases} completed=${JSON.stringify([...(completedTurns ?? [])])} expected=${JSON.stringify(sessionIds)} statuses=${JSON.stringify(sessionIds.map(id => root.agents.get(id)?.status))}`,
+    () => `${label}: completed=${JSON.stringify([...(completedTurns ?? [])])} expected=${JSON.stringify(sessionIds)} statuses=${JSON.stringify(sessionIds.map(id => root.agents.get(id)?.status))} activeLeaseIds=${JSON.stringify(rt.sessionPoolStats().activeLeaseIds)}`,
+  )
+  // The leases are released right after the turn settles, so they get their own window and a
+  // message naming which Session is still held.
+  await settle(
+    () => {
+      const held = rt.sessionPoolStats().activeLeaseIds ?? []
+      return sessionIds.every(id => !held.includes(id))
+    },
+    5000,
+    () => `${label}: leases still held for ${JSON.stringify((rt.sessionPoolStats().activeLeaseIds ?? []).filter(id => sessionIds.includes(id)))} of ${JSON.stringify(sessionIds)}; whole host holds ${JSON.stringify(rt.sessionPoolStats().activeLeaseIds)}`,
   )
 }
 
