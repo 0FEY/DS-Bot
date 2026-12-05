@@ -20,6 +20,11 @@ export const AUTH_RETRY_MS = 30_000
 // long enough to survive transient permission dialogs while releasing the relay session before
 // Android freezes the process (preventing 75s offline-push blackholes and blocked periodic sync).
 export const BACKGROUND_DISCONNECT_MS = 4_000
+// The dial right after the app comes back to the foreground can stall while Android brings the
+// process and its network back. The transports would charge such a dial their full 10 s
+// handshake budget, which is exactly the wait people see when they switch back to the app, so
+// that attempt is bounded and a stalled one is retried at once with the normal budget.
+export const RESUME_CONNECT_MS = 4_000
 // Writes that settle pending items without always bumping state.revision.
 const PENDING_MUTATING = new Set([
   'approval-answer',
@@ -174,6 +179,8 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     let reconnectAfterConnect = false
     let hadLink = false
     let failStreak = 0
+    // Set for the dial after the app comes back to the foreground; cleared once used.
+    let resumeBudget: number | undefined
     let bgDisconnectPending = false
     let bgDisconnected = false
     let appStatus: string = AppState.currentState ?? 'active'
@@ -254,9 +261,11 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       if (appStatus === 'background' && hooksRef.current?.keepAliveInBackground?.() !== true) return
       bgDisconnected = false
       connecting = true
+      const budget = resumeBudget
+      resumeBudget = undefined
       let client: RpcClient | undefined
       try {
-        client = await openLink(computer, identity)
+        client = await openLink(computer, identity, undefined, budget === undefined ? {} : { handshakeTimeoutMs: budget })
         if (stopped || (appStatus === 'background' && hooksRef.current?.keepAliveInBackground?.() !== true)) {
           void client.close()
           return
@@ -422,7 +431,9 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         if (rejected(failure)) setTeam(null)
         else if (!closedAlready && (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true)) {
           connecting = false
-          if (reconnectAfterConnect) {
+          // A bounded attempt that gave up early is retried at once, now with the full budget,
+          // so a dial that stalled on waking costs the wait of the bound and not of the whole timeout.
+          if (reconnectAfterConnect || (budget !== undefined && !authFailed && !rejected(failure))) {
             reconnectAfterConnect = false
             failStreak = 0
             clearTimeout(timer)
@@ -493,7 +504,15 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       }
       failStreak = 0
       const client = clientRef.current
-      if (client === undefined) { clearTimeout(timer); void connect(); return }
+      if (client === undefined) {
+        clearTimeout(timer)
+        // The app is awake again: bound this dial, as waking is when a dial stalls.
+        resumeBudget = RESUME_CONNECT_MS
+        void connect()
+        return
+      }
+      // A live socket carries the session across the wake; no bounded dial is needed.
+      resumeBudget = undefined
       // Waking is the common half-open case: probe quickly so a dead socket
       // declares itself instead of letting the poll hang.
       client.probe(2_500)

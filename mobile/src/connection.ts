@@ -221,8 +221,17 @@ export interface MailRequest {
   status?: string
 }
 
+export interface OpenLinkOptions {
+  /**
+   * How long each handshake (the Server's control channel, then the encrypted one with the
+   * computer) may take. Omitted keeps the transports' 10 s default.
+   */
+  handshakeTimeoutMs?: number
+}
+
 /** Opens the encrypted link to the computer. The pairing code goes only with the first connection. */
-export async function openLink(computer: SavedComputer, identity: PhoneIdentity, pairingCode?: string): Promise<RpcClient> {
+export async function openLink(computer: SavedComputer, identity: PhoneIdentity, pairingCode?: string, options: OpenLinkOptions = {}): Promise<RpcClient> {
+  const { handshakeTimeoutMs } = options
   let validServer = false
   try {
     const parsed = new URL(computer.server)
@@ -245,9 +254,11 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
       accessToken: identity.accessToken,
       ...(expectedIssuer ? { getAccountToken: () => getCloudAccessToken({ issuer: expectedIssuer, forceRefresh }) } : {}),
       targetDeviceId: computer.hostDeviceId,
+      ...(handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs }),
     })
     const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
       hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
+      ...(handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs }),
     })
     const client = new RpcClient(secure)
     await client.connect()

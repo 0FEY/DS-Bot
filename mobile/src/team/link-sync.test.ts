@@ -9,6 +9,7 @@ let useTeamLinkFn: any
 let reconnectDelayMsFn: (hadLink: boolean, failStreak: number, authError?: boolean) => number
 let authRetryMs = 30_000
 let bgDisconnectMs = 4_000
+let resumeConnectMs = 4_000
 
 before(async () => {
   hooks = registerHooks({
@@ -64,6 +65,7 @@ before(async () => {
   reconnectDelayMsFn = mod.reconnectDelayMs
   authRetryMs = mod.AUTH_RETRY_MS
   bgDisconnectMs = mod.BACKGROUND_DISCONNECT_MS
+  resumeConnectMs = mod.RESUME_CONNECT_MS
 })
 
 after(() => {
@@ -77,7 +79,7 @@ function mountUseTeamLink(options: {
   onHelloCall?: () => Promise<{ api: number | null; capabilities: string[]; boot: string; seq: number }>
   onNoticesCall?: (payload: any) => Promise<any>
   onRawCallBot?: (endpoint: string, payload: unknown) => Promise<unknown>
-  onOpen?: (attempt: number) => void | Promise<void>
+  onOpen?: (attempt: number, args: unknown[]) => void | Promise<void>
   onClose?: () => void
   onProbe?: (timeoutMs?: number) => void
   linkHooks?: any
@@ -95,6 +97,7 @@ function mountUseTeamLink(options: {
   let closeListener: (() => void) | undefined
   let appStateListener: ((status: string) => void) | undefined
   let opens = 0
+  const openArgs: unknown[][] = []
 
   ;(globalThis as any).__syncTestHooks = {
     setAppStateListener(fn: (status: string) => void) { appStateListener = fn },
@@ -129,9 +132,10 @@ function mountUseTeamLink(options: {
         })
       }
     },
-    openLink: async () => {
+    openLink: async (...args: unknown[]) => {
       opens += 1
-      await options.onOpen?.(opens)
+      openArgs.push(args)
+      await options.onOpen?.(opens, args)
       return {
         onEvent(fn: (ev: { event: string; data: any }) => void) { eventListener = fn },
         onClose(fn: () => void) { closeListener = fn },
@@ -171,6 +175,7 @@ function mountUseTeamLink(options: {
     emit: (event: string, data: any = {}) => eventListener?.({ event, data }),
     dropLink: () => closeListener?.(),
     appState: (s: string) => appStateListener?.(s),
+    openArgs,
     cleanup: () => { for (const effect of effects) effect?.cleanup?.() },
   }
 }
@@ -534,6 +539,69 @@ test('useTeamLink closes socket after grace window in background when keepAliveI
   scheduled.length = 0
   h.appState('background')
   assert.equal(scheduled.some(entry => entry.ms === bgDisconnectMs && !timers.get(entry.id)?.cleared), false)
+  assert.equal(h.render().online, true)
+})
+
+test('useTeamLink bounds the dial after opening or waking the app and retries a stalled one at once', async (t) => {
+  const scheduled: { id: number; ms: number; run: () => void }[] = []
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const timers = new Map<number, { cleared: boolean }>()
+  let nextTimerId = 1
+  ;(globalThis as any).setTimeout = (fn: () => void, ms: number = 0) => {
+    if (ms >= 1_000) {
+      const id = nextTimerId++
+      timers.set(id, { cleared: false })
+      scheduled.push({ id, ms, run: () => { if (!timers.get(id)?.cleared) fn() } })
+      return id as unknown as ReturnType<typeof setTimeout>
+    }
+    return origSetTimeout(fn, ms)
+  }
+  ;(globalThis as any).clearTimeout = (id: any) => {
+    const entry = timers.get(id)
+    if (entry) entry.cleared = true
+    else origClearTimeout(id)
+  }
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+  })
+
+  const budgetOf = (args: unknown[] | undefined) => (args?.[3] as { handshakeTimeoutMs?: number } | undefined)?.handshakeTimeoutMs
+  let opens = 0
+  const h = mountUseTeamLink({
+    async onOpen(attempt, args) {
+      opens = attempt
+      // The dial right after waking is the one that stalls on a phone whose network is not
+      // back yet: without a bound it would hold the screen for the transports' 10 s timeout.
+      if (attempt === 2 && budgetOf(args) !== undefined) throw Object.assign(new Error('relay handshake timed out'), { code: 'SERVER_UNREACHABLE' })
+    },
+    async onStateCall() {
+      return { revision: 1, liveKey: 'ok', bots: [{ id: 'b1', name: 'Chief', sessionId: 's1' }], questions: {} }
+    },
+  })
+  t.after(h.cleanup)
+  h.render()
+  await new Promise(resolve => origSetTimeout(resolve, 20))
+
+  // Opening the app keeps the transports' default budget.
+  assert.equal(opens, 1)
+  assert.equal(budgetOf(h.openArgs[0]), undefined)
+  assert.ok(resumeConnectMs < 10_000)
+
+  // Background past the grace window, then come back: the dialog is bounded again.
+  h.appState('background')
+  const bgEntry = scheduled.find(entry => entry.ms === bgDisconnectMs && !timers.get(entry.id)?.cleared)
+  assert.ok(bgEntry, 'expected background grace disconnect timer')
+  bgEntry.run()
+  h.appState('active')
+  await new Promise(resolve => origSetTimeout(resolve, 20))
+  assert.equal(budgetOf(h.openArgs[1]), resumeConnectMs, 'the dial after waking is bounded')
+
+  // That bounded dial gave up early, so the retry starts at once with the normal budget
+  // instead of waiting for a backoff timer.
+  assert.equal(opens, 3)
+  assert.equal(budgetOf(h.openArgs[2]), undefined)
   assert.equal(h.render().online, true)
 })
 
