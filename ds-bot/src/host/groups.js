@@ -2188,21 +2188,11 @@ export function install(rt) {
     }
     if (completedRounds.length === 0) return false
     return completedRounds.some((roundRec) => {
-      const hasExplicitOwnership = Array.isArray(roundRec.userIdentities)
-        || Array.isArray(roundRec.anchors)
-        || typeof roundRec.anchor === 'string'
-      if (hasExplicitOwnership) {
-        if (
-          typeof relayAnchor === 'string'
-          && relayAnchor !== ''
-          && (roundRec.anchor === relayAnchor || (Array.isArray(roundRec.anchors) && roundRec.anchors.includes(relayAnchor)))
-        ) {
-          return true
-        }
-        if (Array.isArray(roundRec.userIdentities) && identityKeys.some(key => roundRec.userIdentities.includes(key))) {
-          return true
-        }
-        return false
+      if (Array.isArray(roundRec.userIdentities)) {
+        return identityKeys.some(key => roundRec.userIdentities.includes(key))
+      }
+      if (typeof roundRec.anchor === 'string' && roundRec.anchor !== '') {
+        return typeof relayAnchor === 'string' && relayAnchor !== '' && roundRec.anchor === relayAnchor
       }
       return Number.isInteger(sessionSeq) && sessionSeq >= roundRec.from && sessionSeq <= roundRec.to
     })
@@ -2259,8 +2249,9 @@ export function install(rt) {
         if (isAsyncRelayCoveredByCompletedRound(records, { rpcId, inboxId, relayAnchor })) continue
         if (isRoomIdentityCancelled(room, identity)) continue
         const ownedByRunning = running !== undefined && (
-          (typeof relayAnchor === 'string' && relayAnchor !== '' && (running.anchor === relayAnchor || running.anchors?.has(relayAnchor)))
-          || roomIdentityKeysOf(identity).some(key => running.userIdentities?.has(key))
+          running.userIdentities instanceof Set
+            ? roomIdentityKeysOf(identity).some(key => running.userIdentities.has(key))
+            : (typeof relayAnchor === 'string' && relayAnchor !== '' && running.anchor === relayAnchor)
         )
         if (!ownedByRunning) {
           hasDeferredAsyncRelay = true
@@ -5895,6 +5886,8 @@ export function install(rt) {
           if (signal?.aborted) break
           drainedAny = true
           round.userMessage = true
+          round.userIdentities ??= new Set()
+          for (const key of roomIdentityKeysOf({ inboxId, rpcId })) round.userIdentities.add(key)
           rt.goalUserMessage?.(room.id)
           const classified = rt.classifyRoomUserSource?.(roomSid, line.source)
           if (classified?.ignored !== true) {
@@ -6517,10 +6510,6 @@ export function install(rt) {
       round.userMessage = true
       round.userIdentities ??= new Set()
       for (const key of roomIdentityKeysOf({ inboxId, rpcId })) round.userIdentities.add(key)
-      if (typeof post._relayAnchor === 'string' && post._relayAnchor !== '') {
-        round.anchors ??= new Set()
-        round.anchors.add(post._relayAnchor)
-      }
       rt.goalUserMessage?.(room.id)
       const mentions = mentionsIn(post.text ?? '', members)
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
@@ -6645,7 +6634,18 @@ export function install(rt) {
 
   function startRound(room, queued, agent, key = randomUUID(), anchor) {
     const controller = new AbortController()
-    const holder = { roomId: room.id, slots: [], starting: true, abort: controller, ...(anchor !== undefined ? { anchor } : {}) }
+    const holder = {
+      roomId: room.id,
+      slots: [],
+      starting: true,
+      abort: controller,
+      userIdentities: new Set(
+        (Array.isArray(queued) ? queued : [])
+          .filter(post => post?.botId === undefined && post?.kickoff !== true)
+          .flatMap(post => roomIdentityKeysOf({ inboxId: post?.messageId, rpcId: post?.rpcId })),
+      ),
+      ...(anchor !== undefined ? { anchor } : {}),
+    }
     holder.ready = new Promise((resolve) => { holder.settle = resolve })
     rt.roomProgress.set(key, holder)
     rt.publishFeed?.('live', {})
@@ -6653,8 +6653,12 @@ export function install(rt) {
       .map(post => post?.ledgerDispatchSeq)
       .filter(Number.isInteger)
     let recoveredFinalized = false
+    let openingFailed = false
     const run = runRoundFrom(room, queued, agent, key, controller.signal, holder, () => { recoveredFinalized = true })
-      .catch(error => rt.warn('ds-bot: group round in %s failed: %s', room.name, error))
+      .catch((error) => {
+        openingFailed = true
+        rt.warn('ds-bot: group round in %s failed: %s', room.name, error)
+      })
       .finally(() => {
         // Always release the holder's dequeued-posts lane even if opening steps (e.g.
         // imagesForGroup or the initial `rt.save()`) reject before `runRound`'s try/finally.
@@ -6686,6 +6690,7 @@ export function install(rt) {
             && rt.roomOf(room.id) === room
             && rt.readOnly?.() === undefined
           ) {
+            if (openingFailed && holder.userIdentities.size > 0) pendingColdRoomReconstructions.add(room.id)
             if (hasPendingRoomLedgerWork(room)) schedulePendingRoomLedgerRetry(room.id)
             else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
           } else {
@@ -6795,10 +6800,6 @@ export function install(rt) {
       batches: 0,
       from: startSeq,
       ...(holder.anchor !== undefined ? { anchor: holder.anchor } : {}),
-      anchors: new Set([
-        ...(typeof holder.anchor === 'string' && holder.anchor !== '' ? [holder.anchor] : []),
-        ...userPosts.map(post => post._relayAnchor).filter(a => typeof a === 'string' && a !== ''),
-      ]),
       userIdentities: new Set(
         userPosts.flatMap(post => roomIdentityKeysOf({ inboxId: post.messageId, rpcId: post.rpcId })),
       ),
@@ -7051,14 +7052,12 @@ export function install(rt) {
       finalizing.add(room.id)
       rt.roomProgress.delete(key)
       round.to = room.seq
-      const roundAnchors = round.anchors instanceof Set ? [...round.anchors] : []
       const roundUserIdentities = round.userIdentities instanceof Set ? [...round.userIdentities] : []
       rt.ledger.append(bookOf(room.id), {
         event: 'round',
         from: round.from,
         to: round.to,
         ...(typeof holder?.anchor === 'string' && holder.anchor !== '' ? { anchor: holder.anchor } : {}),
-        ...(roundAnchors.length > 0 ? { anchors: roundAnchors } : {}),
         userIdentities: roundUserIdentities,
         passed: round.passed,
         failed: round.failed,
@@ -7151,7 +7150,6 @@ export function install(rt) {
       const anchor = randomUUID()
       for (const post of queued) {
         if (post?.botId === undefined) {
-          post._relayAnchor = anchor
           clearFailedRoomLedgerHandover(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId })
         }
       }
