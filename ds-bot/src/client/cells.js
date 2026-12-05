@@ -633,8 +633,13 @@ export function syncGroupChains(flow) {
     const chainNext = Boolean(botId && next?.classList.contains('bt-group-msg') && next.dataset.botId === botId)
     if (chainPrev) curr.dataset.chainPrev = ''; else delete curr.dataset.chainPrev
     if (chainNext) curr.dataset.chainNext = ''; else delete curr.dataset.chainNext
-    syncHostAncestors(curr)
-    const turn = curr.closest('[data-bt-group-key]')
+    // Only stamp host ancestors when the turn wrapper is missing `data-bt-group-key`
+    // (avoid O(M^2) full-scroller queries across every existing message on each append).
+    let turn = curr.closest('[data-bt-group-key]')
+    if (!turn) {
+      syncHostAncestors(curr)
+      turn = curr.closest('[data-bt-group-key]')
+    }
     if (turn) {
       if (chainPrev) turn.dataset.btChainPrev = ''; else delete turn.dataset.btChainPrev
       if (chainNext) turn.dataset.btChainNext = ''; else delete turn.dataset.btChainNext
@@ -1597,13 +1602,41 @@ export { CellEmpty }
 
 // A pause longer than this splits the transcript with a time separator.
 const SEPARATOR_GAP_MS = 30 * 60 * 1000
-function nextTurnStart(turns, turn) {
-  let next
+const turnStartIndexCache = new WeakMap()
+function turnStartIndexOf(turns) {
+  let cached = turnStartIndexCache.get(turns)
+  if (cached !== undefined) return cached
+  const ordered = []
   for (const key in turns) {
-    const candidate = Number(key)
-    if (candidate > turn && turns[key].first !== undefined && (next === undefined || candidate < next)) next = candidate
+    const first = turns[key]?.first
+    if (first !== undefined) ordered.push([Number(key), first])
   }
-  return next === undefined ? undefined : turns[next].first
+  ordered.sort((a, b) => a[0] - b[0])
+  const nextByTurn = new Map()
+  for (let i = 0; i < ordered.length - 1; i += 1) {
+    nextByTurn.set(ordered[i][0], ordered[i + 1][1])
+  }
+  cached = { ordered, nextByTurn }
+  turnStartIndexCache.set(turns, cached)
+  return cached
+}
+function nextTurnStart(turns, turn) {
+  if (!turns || (!Number.isFinite(turn) && turn !== -Infinity)) return undefined
+  const { ordered, nextByTurn } = turnStartIndexOf(turns)
+  if (ordered.length === 0) return undefined
+  if (turn === -Infinity) return ordered[0][1]
+  const direct = nextByTurn.get(turn)
+  if (direct !== undefined) return direct
+  // Binary search for the smallest turn strictly greater than `turn` (handles turns
+  // without their own `first` timestamp or the final turn).
+  let lo = 0
+  let hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ordered[mid][0] <= turn) lo = mid + 1
+    else hi = mid
+  }
+  return lo < ordered.length ? ordered[lo][1] : undefined
 }
 // The first turn the transcript shows: the earliest rendered start, with only hidden
 // exchange turns before it. `firstTurns` lists the outline's first turns.

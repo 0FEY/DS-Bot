@@ -538,7 +538,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     dismissToast: token => ui.set(state => (state.toast && (token === undefined || state.toast.token === token) ? { ...state, toast: null } : state)),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === undefined || !Number.isFinite(turn) || !Number.isFinite(time)) return
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set
+      update((state) => {
         const turns = state[sessionId] ?? {}
         const entry = turns[turn] ?? {}
         const next = key === 'first' && entry.first !== undefined ? Math.min(entry.first, time) : time
@@ -548,7 +549,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     },
     noteTurnPeer: (sessionId, turn, peerId) => {
       if (sessionId === undefined || !Number.isFinite(turn)) return
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set
+      update((state) => {
         const turns = state[sessionId] ?? {}
         const entry = turns[turn] ?? {}
         if (entry.peer === peerId) return state

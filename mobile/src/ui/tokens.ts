@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import { Platform } from 'react-native'
 import { allThemes } from '../../../ds-bot/src/client/themes.js'
-import { ACCENT_INKS, INKS, luminance } from '../../../ds-bot/src/client/inks.js'
+import { ACCENT_INKS, INKS, luminance } from '../../../ds-bot/src/shared/inks.js'
 
 // The phone palette derives from the same eight theme colors as the desktop team
 // UI (ds-bot/src/client/themes.js), through allThemes() so custom themes follow too.
