@@ -8660,36 +8660,48 @@ test('PR #3128 R25 P1: inbox drain never pulls plain C into an open reference ro
   }
 })
 
-test('PR #3128 R26 P1: when splitRoundBatch front non-user batch fails opening state.json write, confirmed reference suffix D auto-recovers live without restart and honors stop', { timeout: 45000 }, async (t) => {
+test('PR #3128 R26/R27 P1: splitRoundBatch opening state.json EIO on non-user Bot call P preserves strict D -> E -> Q FIFO order live without restart, with real route.to calls and stop', { timeout: 60000 }, async (t) => {
   clearFailedSends()
   t.after(() => clearFailedSends())
 
   const copiesOf = (text, needle) => String(text).split(needle).length - 1
   const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
 
-  for (const mode of ['live-recover', 'stop-after-fail']) {
+  for (const mode of ['no-eio-control', 'live-recover-eio', 'stop-after-fail']) {
     const host = await createRealDshWebHost(t, { withSessionReferences: true })
     const roster = (await host.postBot('state', {})).body.value
     const chief = roster.bots.find(bot => bot.id === roster.mainBotId)
     const writer = (await host.postBot('create-bot', { name: 'WriterR26', role: 'Writer' })).body.value
-    const refSource = (await host.postBot('create-bot', { name: 'RefSourceR26', role: 'Source' })).body.value
-    const refSid = (await host.postBot('state', {})).body.value.bots.find(b => b.id === refSource.id).sessionId
-    const room = (await host.postBot('create-room', { name: 'R26SplitFail', members: [chief.id, writer.id] })).body.value
+    const refSourceD = (await host.postBot('create-bot', { name: 'RefSourceR26D', role: 'Source' })).body.value
+    const refSourceE = (await host.postBot('create-bot', { name: 'RefSourceR26E', role: 'Source' })).body.value
+    const stateBots = (await host.postBot('state', {})).body.value.bots
+    const refSidD = stateBots.find(b => b.id === refSourceD.id).sessionId
+    const refSidE = stateBots.find(b => b.id === refSourceE.id).sessionId
+    const room = (await host.postBot('create-room', { name: 'R26SplitFifo', members: [chief.id, writer.id] })).body.value
     const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
     const book = `group-${room.id}`
 
-    const refD = `r26refd${mode.replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`
-    assert.deepEqual((await host.postBot('send', { sessionId: refSid, requestId: randomUUID(), text: refD })).body, { ok: true, value: true })
-    const { agent: refAgent } = await host.root.sessionController.resolveAgent(refSid)
-    await refAgent.whenIdle()
-    assert.equal(await host.root.sessions.flush(refAgent.session), true)
+    const tag = mode.replaceAll('-', '')
+    const refD = `r26refd${tag}${randomUUID().replaceAll('-', '')}`
+    const refE = `r26refe${tag}${randomUUID().replaceAll('-', '')}`
+    for (const [targetRefSid, refText] of [[refSidD, refD], [refSidE, refE]]) {
+      assert.deepEqual((await host.postBot('send', { sessionId: targetRefSid, requestId: randomUUID(), text: refText })).body, { ok: true, value: true })
+      const { agent: refAgent } = await host.root.sessionController.resolveAgent(targetRefSid)
+      await refAgent.whenIdle()
+      assert.equal(await host.root.sessions.flush(refAgent.session), true)
+    }
 
     const ridB = randomUUID()
     const ridD = randomUUID()
-    const markerB = `r26b${randomUUID().replaceAll('-', '')}`
-    const markerD = `r26d${mode.replaceAll('-', '')}${randomUUID().replaceAll('-', '')}`
+    const ridE = randomUUID()
+    const markerB = `r26b${tag}${randomUUID().replaceAll('-', '')}`
+    const markerP = `r26p${tag}${randomUUID().replaceAll('-', '')}`
+    const markerD = `r26d${tag}${randomUUID().replaceAll('-', '')}`
+    const markerE = `r26e${tag}${randomUUID().replaceAll('-', '')}`
+    const markerQ = `r26q${tag}${randomUUID().replaceAll('-', '')}`
     const textB = `@${writer.name} ${markerB}`
-    const textD = `@${writer.name} ${markerD} ${formatSessionReferenceMention({ sessionId: refSid, label: 'RefD' })}`
+    const textD = `@${writer.name} ${markerD} ${formatSessionReferenceMention({ sessionId: refSidD, label: 'RefD' })}`
+    const textE = `@${writer.name} ${markerE} ${formatSessionReferenceMention({ sessionId: refSidE, label: 'RefE' })}`
 
     const realDeliver = host.rt.deliver
     const realGoalDrive = host.rt.goalDrive
@@ -8702,11 +8714,19 @@ test('PR #3128 R26 P1: when splitRoundBatch front non-user batch fails opening s
     let pausedFinalizing = false
     let armPrefixEio = false
     let prefixEioCount = 0
+    const deliveryOrder = []
 
     host.rt.deliver = async function (args) {
-      if (args.roomId === room.id && args.toId === writer.id && args.text.includes(markerB)) {
-        atWriterB.resolve()
-        await releaseWriterB.promise
+      if (args.roomId === room.id) {
+        if (args.toId === writer.id && args.text.includes(markerB)) {
+          atWriterB.resolve()
+          await releaseWriterB.promise
+        }
+        const currentSection = args.text.split('This round so far').at(-1) ?? args.text
+        if (args.toId === writer.id && currentSection.includes(markerP)) deliveryOrder.push('P')
+        if (args.toId === writer.id && currentSection.includes(markerD)) deliveryOrder.push('D')
+        if (args.toId === writer.id && currentSection.includes(markerE)) deliveryOrder.push('E')
+        if (args.toId === chief.id && currentSection.includes(markerQ)) deliveryOrder.push('Q')
       }
       return realDeliver.call(this, args)
     }
@@ -8718,27 +8738,29 @@ test('PR #3128 R26 P1: when splitRoundBatch front non-user batch fails opening s
       }
       return realGoalDrive?.call(this, targetRoom, targetRound, ...rest)
     }
-    host.rt.save = async function (...args) {
-      const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
-      if (pausedFinalizing && active?.starting === true && active?.hasReferences !== true && active?.userIdentities?.size === 0) {
-        armPrefixEio = true
+    if (mode !== 'no-eio-control') {
+      host.rt.save = async function (...args) {
+        const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+        if (pausedFinalizing && active?.starting === true && active?.hasReferences !== true && active?.userIdentities?.size === 0) {
+          armPrefixEio = true
+        }
+        return realSave.apply(this, args)
       }
-      return realSave.apply(this, args)
-    }
-    fsPromises.writeFile = async function (path, data, ...rest) {
-      if (
-        armPrefixEio
-        && prefixEioCount === 0
-        && typeof path === 'string'
-        && path.startsWith(join(host.baseDir, 'bot-home') + sep)
-        && path.includes('state.json')
-      ) {
-        prefixEioCount += 1
-        throw Object.assign(new Error('R26 split prefix opening state.json EIO'), { code: 'EIO' })
+      fsPromises.writeFile = async function (path, data, ...rest) {
+        if (
+          armPrefixEio
+          && prefixEioCount === 0
+          && typeof path === 'string'
+          && path.startsWith(join(host.baseDir, 'bot-home') + sep)
+          && path.includes('state.json')
+        ) {
+          prefixEioCount += 1
+          throw Object.assign(new Error('R26 split prefix opening state.json EIO'), { code: 'EIO' })
+        }
+        return realWriteFile.call(this, path, data, ...rest)
       }
-      return realWriteFile.call(this, path, data, ...rest)
+      syncBuiltinESMExports()
     }
-    syncBuiltinESMExports()
     t.after(() => {
       releaseWriterB.resolve()
       releaseFinalizingB.resolve()
@@ -8757,64 +8779,103 @@ test('PR #3128 R26 P1: when splitRoundBatch front non-user batch fails opening s
     releaseWriterB.resolve()
     await Promise.race([atFinalizingB.promise, delay(6000).then(() => assert.fail('B finalizing gate not reached'))])
 
-    // During `finalizing`, enqueue a non-user Bot call post P (via real `rt.postToRoom`) followed by confirmed
-    // reference-bearing user message D (via real `send` + native `group_relay`).
-    const resultsBefore = agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length
-    await host.rt.postToRoom(
-      host.rt.roomOf(room.id),
-      host.rt.botOf(chief.id),
-      `bot-prefix-${randomUUID().slice(0, 8)}`,
-      { externalPost: true, route: { kind: 'call', targets: [writer.id] } },
+    // During `finalizing`, enqueue `[Bot call P (to Writer), Ref D (to Writer), Ref E (to Writer), Bot call Q (to Chief)]`
+    // using real `route: { kind: 'call', to: [...] }` and real `send` + native `group_relay`.
+    const waitRelay = async (fn, label) => {
+      const before = agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length
+      await fn()
+      await settle(() => agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length >= before + 1, 6000, label)
+      await agent.whenIdle()
+    }
+    await waitRelay(
+      () => host.rt.postToRoom(host.rt.roomOf(room.id), host.rt.botOf(chief.id), markerP, { externalPost: true, route: { kind: 'call', to: [writer.id] } }),
+      'P relay result',
     )
-    await settle(() => agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length >= resultsBefore + 1, 6000, 'P relay result')
-    await agent.whenIdle()
-    const resultsAfterP = agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length
-    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridD, text: textD })).body, { ok: true, value: true })
-    await settle(() => agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length >= resultsAfterP + 1, 6000, 'D relay result')
-    await agent.whenIdle()
+    await waitRelay(
+      async () => assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridD, text: textD })).body, { ok: true, value: true }),
+      'D relay result',
+    )
+    await waitRelay(
+      async () => assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridE, text: textE })).body, { ok: true, value: true }),
+      'E relay result',
+    )
+    await waitRelay(
+      () => host.rt.postToRoom(host.rt.roomOf(room.id), host.rt.botOf(writer.id), markerQ, { externalPost: true, route: { kind: 'call', to: [chief.id] } }),
+      'Q relay result',
+    )
     assert.equal(await host.root.sessions.flush(agent.session), true)
-    assert.equal(host.rt.ledger.records(book).filter(r => r.event === undefined && r.session !== true && r.rpcId === ridD).length, 0)
+    assert.equal(host.rt.ledger.records(book).filter(r => r.event === undefined && r.session !== true && (r.rpcId === ridD || r.rpcId === ridE)).length, 0)
 
     if (mode === 'stop-after-fail') {
-      // Release finalizing -> prefix P fails opening state.json write -> immediately stop the room before D runs.
       releaseFinalizingB.resolve()
       await settle(() => prefixEioCount === 1, 5000, 'prefix opening EIO did not fire')
       assert.deepEqual((await host.postBot('stop-room-work', { roomId: room.id })).body, { ok: true, value: true })
       await delay(500)
       assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridD, text: textD })).body, { ok: true, value: true })
+      assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridE, text: textE })).body, { ok: true, value: true })
       await delay(400)
       const wSid = host.rt.roomOf(room.id).sessions[writer.id]
       const wAgent = host.root.get('agents')?.get(wSid)
       if (wAgent) { await wAgent.whenIdle(); assert.equal(await host.root.sessions.flush(wAgent.session), true) }
       const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
       const wEv = await witness.rt.readSessionEvidence(wSid, AbortSignal.timeout(5000), { preferPersisted: true })
-      assert.equal(roomInputs(wEv.events).filter(ev => textOf(ev.data).includes(markerD)).length, 0, 'stopped split suffix D must not revive')
+      assert.equal(roomInputs(wEv.events).filter(ev => textOf(ev.data).includes(markerD) || textOf(ev.data).includes(markerE)).length, 0, 'stopped split suffixes D/E must not revive')
       continue
     }
 
-    // Release finalizing -> `startRound([P, D])` splits prefix `[P]` (hits one-shot EIO) and puts `[D]` in `laterPosts`.
-    // Without restart, retry, or new message, the live host MUST auto-recover D in its own round with full refD!
     releaseFinalizingB.resolve()
-    await settle(() => prefixEioCount === 1, 5000, 'prefix opening EIO did not fire')
+    if (mode === 'live-recover-eio') {
+      await settle(() => prefixEioCount === 1, 5000, 'prefix opening EIO did not fire')
+    }
     await settle(() => (
       !host.rt.roomActive(room.id)
-      && host.rt.ledger.records(book).some(r => r.event === 'round' && r.userIdentities?.includes(`rpc:${ridD}`))
-    ), 7000, 'live host did not auto-recover split reference suffix D after prefix opening EIO')
+      && host.rt.roomOf(room.id).sessions[chief.id] !== undefined
+      && deliveryOrder.includes('D')
+      && deliveryOrder.includes('E')
+      && deliveryOrder.includes('Q')
+    ), 9000, `${mode}: D, E, Q did not all complete (seen=${deliveryOrder.join(',')})`)
 
-    const wSid = host.rt.roomOf(room.id).sessions[writer.id]
-    const wAgent = host.root.get('agents')?.get(wSid)
-    if (wAgent) { await wAgent.whenIdle(); assert.equal(await host.root.sessions.flush(wAgent.session), true) }
+    for (const bot of [chief, writer]) {
+      const mSid = host.rt.roomOf(room.id).sessions[bot.id]
+      const mAgent = host.root.get('agents')?.get(mSid)
+      if (mAgent) { await mAgent.whenIdle(); assert.equal(await host.root.sessions.flush(mAgent.session), true) }
+    }
     await host.rt.ledger.flush()
 
-    // Same-ID retry must remain idempotent (strictly 1 Writer input with D + refD).
+    // Verify exact FIFO delivery order and persisted round order!
+    if (mode === 'no-eio-control') {
+      assert.deepEqual(deliveryOrder, ['P', 'D', 'E', 'Q'], 'no-eio control must wake P and follow P -> D -> E -> Q')
+    } else {
+      assert.deepEqual(deliveryOrder, ['D', 'E', 'Q'], 'live recovery after P opening EIO must preserve strict D -> E -> Q FIFO order')
+    }
+    const rounds = host.rt.ledger.records(book).filter(r => r.event === 'round')
+    const idxRoundD = rounds.findIndex(r => r.userIdentities?.includes(`rpc:${ridD}`))
+    const idxRoundE = rounds.findIndex(r => r.userIdentities?.includes(`rpc:${ridE}`))
+    const idxRoundQ = rounds.findIndex((r, i) => i > idxRoundD && !r.userIdentities?.includes(`rpc:${ridD}`) && !r.userIdentities?.includes(`rpc:${ridE}`))
+    assert.ok(idxRoundD >= 0 && idxRoundE > idxRoundD && idxRoundQ > idxRoundE, `${mode}: persisted rounds must order D < E < Q (${idxRoundD}, ${idxRoundE}, ${idxRoundQ})`)
+
+    // Same-ID retries must remain idempotent.
     assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridD, text: textD })).body, { ok: true, value: true })
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridE, text: textE })).body, { ok: true, value: true })
     await delay(300)
 
     const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
-    const wEv = await witness.rt.readSessionEvidence(wSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    const wEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[writer.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    const cEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[chief.id], AbortSignal.timeout(5000), { preferPersisted: true })
     const wInputsD = roomInputs(wEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridD}`) || textOf(ev.data).includes(markerD))
-    assert.equal(wInputsD.length, 1, 'live host must deliver split suffix D to Writer strictly once without restart')
-    assert.equal(copiesOf(textOf(wInputsD[0].data), markerD), 1, 'Writer input must carry D text')
-    assert.equal(textOf(wInputsD[0].data).includes(refD), true, 'Writer input must preserve refD snapshot')
+    const wInputsE = roomInputs(wEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridE}`) || textOf(ev.data).includes(markerE))
+    const cInputsQ = roomInputs(cEv.events).filter(ev => textOf(ev.data).includes(markerQ))
+    assert.equal(wInputsD.length, 1, `${mode}: Writer must receive D strictly once`)
+    assert.equal(copiesOf(textOf(wInputsD[0].data), markerD), 1)
+    assert.equal(textOf(wInputsD[0].data).includes(refD), true, `${mode}: Writer D input must preserve refD`)
+    assert.equal(textOf(wInputsD[0].data).includes(refE), false, `${mode}: Writer D input must not contain refE`)
+    assert.equal(wInputsE.length, 1, `${mode}: Writer must receive E strictly once`)
+    assert.equal(copiesOf(textOf(wInputsE[0].data), markerE), 1)
+    assert.equal(textOf(wInputsE[0].data).includes(refE), true, `${mode}: Writer E input must preserve refE`)
+    assert.equal(textOf(wInputsE[0].data).includes(refD), false, `${mode}: Writer E input must not contain refD`)
+    assert.equal(cInputsQ.length, 1, `${mode}: Chief must receive Q strictly once`)
+    assert.equal(textOf(cInputsQ[0].data).includes(refD), false, `${mode}: Chief Q must not contain refD`)
+    assert.equal(textOf(cInputsQ[0].data).includes(refE), false, `${mode}: Chief Q must not contain refE`)
+    assert.equal(textOf(cInputsQ[0].data).includes('Conversations the user referenced in this round:'), false, `${mode}: Chief Q must have no reference block`)
   }
 })
