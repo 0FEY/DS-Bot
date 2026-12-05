@@ -1216,9 +1216,6 @@ export function install(rt) {
         return false
       }
     }
-    if (liveSession !== undefined && typeof liveSession.snapshotEvents === 'function') {
-      return eventsHaveRoomNativeUserMessage(liveSession.snapshotEvents(), identity)
-    }
     return false
   }
   const supersedeRoomLedgerLine = async (room, record, reason = 'session-claimed', options = {}) => {
@@ -1385,7 +1382,7 @@ export function install(rt) {
     }
     return { status: 'not_found' }
   }
-  const confirmLiveMemberReceiptsPersisted = async (room, botId, seqs, sessionId, liveAgent, { statePersisted } = {}) => {
+  const confirmLiveMemberReceiptsPersisted = async (room, botId, seqs, sessionId, liveAgent) => {
     const seqList = Array.isArray(seqs)
       ? [...new Set(seqs.filter(Number.isInteger))]
       : (Number.isInteger(seqs) ? [seqs] : [])
@@ -1440,20 +1437,6 @@ export function install(rt) {
       } catch (error) {
         return { persistedSeqs: [], unpersistedSeqs: seqList, error }
       }
-    }
-    if (session === undefined || statePersisted === false) {
-      return { persistedSeqs: [], unpersistedSeqs: seqList }
-    }
-    if (typeof session.snapshotEvents === 'function') {
-      const liveEvents = session.snapshotEvents()
-      const persistedSeqs = []
-      const unpersistedSeqs = []
-      for (const seq of seqList) {
-        const st = inspectRoomLedgerReceiptInEvents(liveEvents, room.id, seq, botId)
-        if (st.status === 'consumed') persistedSeqs.push(seq)
-        else unpersistedSeqs.push(seq)
-      }
-      return { persistedSeqs, unpersistedSeqs }
     }
     return { persistedSeqs: [], unpersistedSeqs: seqList }
   }
@@ -1523,7 +1506,6 @@ export function install(rt) {
             [seq],
             sid,
             state.liveAgent ?? ctx.get?.('agents')?.get?.(sid),
-            { statePersisted: state.persisted },
           )
           if (check.persistedSeqs.includes(seq)) {
             return { ...status, sessionId: sid, liveAgent: state.liveAgent, persisted: true }
@@ -4487,8 +4469,9 @@ export function install(rt) {
       let hadClaimed = false
       let hadUnknown = false
       for (const seq of ledgerDispatchSeqs) {
+        const isNativeHandover = slot.nativeLedgerHandoverSeqs?.has(seq) === true
         if (
-          isSeqSuperseded(room.id, seq, superseded)
+          (!isNativeHandover && isSeqSuperseded(room.id, seq, superseded))
           || dispatchedAll?.has(seq) === true
           || dispatchedBots?.get(seq)?.has(member.id) === true
         ) {
@@ -4699,7 +4682,7 @@ export function install(rt) {
               }
             }
             const remaining = ledgerDispatchSeqs.filter(seq => (
-              !isSeqSuperseded(room.id, seq, superseded)
+              (slot.nativeLedgerHandoverSeqs?.has(seq) === true || !isSeqSuperseded(room.id, seq, superseded))
               && dispatchedAll?.has(seq) !== true
               && dispatchedBots?.get(seq)?.has(member.id) !== true
             ))
@@ -4929,6 +4912,7 @@ export function install(rt) {
     dedupExcludeExchangeId,
     userOriginated = false,
     ledgerDispatchSeq,
+    nativeLedgerHandover = false,
   } = {}) {
     if (Number.isInteger(ledgerDispatchSeq)) {
       const book = bookOf(round.roomId)
@@ -5003,6 +4987,10 @@ export function install(rt) {
       if (Number.isInteger(ledgerDispatchSeq)) {
         slot.ledgerDispatchSeqs ??= new Set()
         slot.ledgerDispatchSeqs.add(ledgerDispatchSeq)
+        if (nativeLedgerHandover === true) {
+          slot.nativeLedgerHandoverSeqs ??= new Set()
+          slot.nativeLedgerHandoverSeqs.add(ledgerDispatchSeq)
+        }
       } else {
         slot.hasNonLedgerDispatch = true
       }
@@ -5929,6 +5917,11 @@ export function install(rt) {
         clearDequeuedPost(round, room.id, post)
         continue
       }
+      const pendingNativeLedger = (rpcId !== undefined || inboxId !== undefined)
+        ? findRawActiveLedgerUserRecords(room.id, { inboxId, rpcId }).find(rec => (
+            typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(bookOf(room.id), rec) === true
+          ))
+        : undefined
       noteRoomUserOrigin(room, viaIsIm(post.via) ? rt.captureImOrigin?.(rt.sessionOfRoom(room)) : undefined)
       const text = [post.text, ...(post.files ?? []).map(fileLine)].filter(Boolean).join('\n')
       say(room, { who: 'User', text, ...(post.files === undefined ? {} : { files: post.files }), ...(post.via === undefined ? {} : { via: post.via }), ...(rpcId === undefined ? {} : { rpcId }), session: true, ...(post.eventSeq !== undefined ? { eventSeq: post.eventSeq } : {}), ...(post.eventSession !== undefined ? { eventSession: post.eventSession } : {}), ...(post.messageId !== undefined ? { messageId: post.messageId } : {}) }, post.references)
@@ -5936,7 +5929,12 @@ export function install(rt) {
       rt.goalUserMessage?.(room.id)
       const mentions = mentionsIn(post.text ?? '', members)
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
-      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, { ordered: invite.ordered === true, inviteText: post.text ?? '', userOriginated: true })
+      callIn(round, addressedMembers(invite, members), mentions.all || mentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user', undefined, {
+        ordered: invite.ordered === true,
+        inviteText: post.text ?? '',
+        userOriginated: true,
+        ...(pendingNativeLedger !== undefined ? { ledgerDispatchSeq: pendingNativeLedger.seq, nativeLedgerHandover: true } : {}),
+      })
       resumePausedRoomWorks(room, round, { reason: 'user_message' })
       clearDequeuedPost(round, room.id, post)
     }
@@ -6349,12 +6347,20 @@ export function install(rt) {
           const fallbackNote = userMentions !== undefined
             ? (userMentions.all || userMentions.found.length > 0 ? 'the user mentioned you' : 'new message from the user')
             : 'new message in the group'
+          const postRpcId = typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
+          const postInboxId = typeof post.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
+          const pendingNativeLedger = !Number.isInteger(post.ledgerDispatchSeq) && userPost(post) && (postRpcId !== undefined || postInboxId !== undefined)
+            ? findRawActiveLedgerUserRecords(room.id, { inboxId: postInboxId, rpcId: postRpcId }).find(rec => (
+                typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(bookOf(room.id), rec) === true
+              ))
+            : undefined
+          const effectiveLedgerSeq = Number.isInteger(post.ledgerDispatchSeq) ? post.ledgerDispatchSeq : pendingNativeLedger?.seq
           callIn(round, speakers, postNote ?? fallbackNote, undefined, {
             ordered,
             inviteText: post.fullText ?? post.text ?? '',
             ...(poster !== undefined ? { invitePosterId: poster.id } : {}),
             ...(userPost(post) || post.goal === 'draft' || post.goal === 'resume' ? { userOriginated: true } : {}),
-            ...(Number.isInteger(post.ledgerDispatchSeq) ? { ledgerDispatchSeq: post.ledgerDispatchSeq } : {}),
+            ...(Number.isInteger(effectiveLedgerSeq) ? { ledgerDispatchSeq: effectiveLedgerSeq, ...(pendingNativeLedger !== undefined ? { nativeLedgerHandover: true } : {}) } : {}),
           })
           if (poster !== undefined && rt.isAdminOf(room, poster.id)) {
             for (const member of speakers) rt.goalTaskWorking?.(room.id, member.id)
@@ -7860,7 +7866,7 @@ export function install(rt) {
     const toCancel = new Set()
     const collectSeq = (seq) => {
       if (!Number.isInteger(seq)) return
-      if (isSeqSuperseded(room.id, seq, superseded)) return
+      if (superseded?.has(seq) === true) return
       if (dispatchedAll?.has(seq) === true) return
       toCancel.add(seq)
     }
@@ -8397,9 +8403,17 @@ export function install(rt) {
             const liveAgent = ctx.get?.('agents')?.get?.(sid)
             const check = await confirmLiveMemberReceiptsPersisted(memberRoom, memberBotId, seqs, sid, liveAgent)
             if (disposed || rt.deletingRooms?.has(memberRoom.id) || rt.roomOf(memberRoom.id) !== memberRoom || rt.readOnly?.() !== undefined) return
+            const records = rt.ledger?.records?.(bookOf(memberRoom.id))
+            const persistedSuperseded = supersededSeqsOf(records)
+            const { dispatchedAll, dispatchedBots } = dispatchedStateOf(records)
             let marked = false
             for (const seq of check.persistedSeqs) {
-              if (!isRoomLedgerSeqCancelled(memberRoom, seq, memberBotId) && !isRoomLedgerSeqClosed(memberRoom, seq, memberBotId)) {
+              if (
+                persistedSuperseded?.has(seq) !== true
+                && dispatchedAll?.has(seq) !== true
+                && dispatchedBots?.get(seq)?.has(memberBotId) !== true
+                && !isRoomLedgerSeqCancelled(memberRoom, seq, memberBotId)
+              ) {
                 markRoomLedgerDispatched(memberRoom, seq, { botId: memberBotId })
                 marked = true
               }

@@ -215,7 +215,7 @@ async function createRealDshWebHost(t, {
       return { provider, id, name: id, inputModalities: ['text', 'image'], context: { contextWindow: 128_000 } }
     }
     async *stream(options) {
-      onStream?.(options)
+      await onStream?.(options)
       const userTexts = options.messages.filter(m => m.role === 'user').map(textOf)
       const lastText = userTexts.at(-1) ?? ''
       if (holdStreamFor && !heldOnce && userTexts.some(t => t.includes(holdStreamFor))) {
@@ -5120,4 +5120,349 @@ test('PR #3128 R12 P1-2: member dispatched requires persisted native user/messag
   const verifyStop = await createRealDshWebHost(t, { baseDir: checkStop.snapshotCrashDisk() })
   const stopEv = await verifyStop.rt.readSessionEvidence(unreceived.writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
   assert.equal(stopEv.events.filter(e => e.type === 'user/message' && e.data?.source?.idempotencyKey === unreceived.key).length, 0, 'stopped queued invite must never execute')
+})
+
+test('PR #3128 R13 P1-1: unpersisted room-native handover shares ledgerDispatchSeq identity across unreceived, received-unreplied, and replied cuts', { timeout: 35000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const marker = `NATIVE-SHARED-ID-R13-${randomUUID()}`
+  const memberStreamHold = Promise.withResolvers()
+  const memberStreamEntered = Promise.withResolvers()
+  const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t, async (options) => {
+    if ((options?.messages ?? []).some(m => m.role === 'user' && textOf(m).includes(marker))) {
+      memberStreamEntered.resolve()
+      await memberStreamHold.promise
+    }
+  })
+  const rid = randomUUID()
+  const text = `@${writer.name} ${marker}`
+  const book = `group-${room.id}`
+  const useRealEacces = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0
+
+  const ledger = interceptRoomLedgerWrite(host.rt, room.id, rid)
+  const maintenance = Promise.withResolvers()
+  const enteredMaintenance = Promise.withResolvers()
+  const nativeRequest = Promise.withResolvers()
+  const allowNative = Promise.withResolvers()
+  const beforeMemberDeliver = Promise.withResolvers()
+  const allowMemberDeliver = Promise.withResolvers()
+  const offReq = host.root.on('agent/request', async (payload, next) => {
+    if (payload?.agent?.id === sid) {
+      nativeRequest.resolve()
+      await allowNative.promise
+    }
+    return next()
+  })
+  const origDeliver = host.rt.deliver
+  let seenNativeDeliver = false
+  host.rt.deliver = async function (args) {
+    if (!seenNativeDeliver && args.roomId === room.id && args.toId === writer.id && args.role === 'room' && args.text.includes(marker)) {
+      seenNativeDeliver = true
+      beforeMemberDeliver.resolve({ sessionId: args.sessionId, ledgerDispatchSeqs: args.ledgerDispatchSeqs, idempotencyKey: args.idempotencyKey })
+      await allowMemberDeliver.promise
+    }
+    return origDeliver.call(this, args)
+  }
+
+  const maintained = agent.runMaintenance(() => {
+    enteredMaintenance.resolve()
+    return maintenance.promise
+  })
+  const blocked = new Map()
+  const unblock = () => {
+    for (const [p, mode] of blocked) {
+      try { chmodSync(p, mode) } catch {}
+    }
+    blocked.clear()
+  }
+  let denyRoomFlush = false
+  const origFlush = host.root.sessions.flush
+  host.root.sessions.flush = async function (session, ...rest) {
+    if (session?.id === sid && denyRoomFlush && !useRealEacces) {
+      throw Object.assign(new Error('simulated room session EACCES'), { code: 'EACCES' })
+    }
+    return origFlush.call(this, session, ...rest)
+  }
+  t.after(() => {
+    unblock()
+    denyRoomFlush = false
+    host.root.sessions.flush = origFlush
+    host.rt.deliver = origDeliver
+    offReq()
+    maintenance.resolve()
+    allowNative.resolve()
+    allowMemberDeliver.resolve()
+    memberStreamHold.resolve()
+    ledger.release()
+    ledger.restore()
+    host.holdGate.resolve()
+  })
+
+  await Promise.race([enteredMaintenance.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  round.nudge()
+  const record = await Promise.race([ledger.pausedEntered, delay(5000).then(() => assert.fail('pending ledger append not reached'))])
+
+  maintenance.resolve()
+  await maintained
+  await Promise.race([nativeRequest.promise, delay(5000).then(() => assert.fail('native request never entered'))])
+  assert.equal(await origFlush.call(host.root.sessions, agent.session), true)
+  await host.rt.save()
+  ledger.release()
+  await host.rt.ledger.written(book)
+
+  if (useRealEacces) {
+    for (const rel of readdirSync(join(host.dshDir, 'sessions'), { recursive: true })) {
+      if (!String(rel).split(sep).some(part => part.includes(sid))) continue
+      const full = join(host.dshDir, 'sessions', rel)
+      const st = lstatSync(full)
+      if (!st.isFile() && !st.isDirectory()) continue
+      const mode = st.mode & 0o777
+      blocked.set(full, mode)
+      chmodSync(full, mode & ~0o222)
+    }
+    assert.ok(blocked.size > 0)
+  } else {
+    denyRoomFlush = true
+  }
+
+  allowNative.resolve()
+  const deliverInfo = await Promise.race([
+    beforeMemberDeliver.promise,
+    delay(5000).then(() => assert.fail('native branch did not reach writer deliver')),
+  ])
+  assert.deepEqual(deliverInfo.ledgerDispatchSeqs, [record.seq], 'native branch during unpersisted room write must share ledgerDispatchSeq')
+  const writerSid = deliverInfo.sessionId
+
+  const takeCut = () => {
+    const copy = host.snapshotCrashDisk()
+    for (const [p, mode] of blocked) {
+      try { chmodSync(join(copy, p.slice(host.baseDir.length + 1)), mode) } catch {}
+    }
+    return copy
+  }
+  const roomReceivesOf = events => (events ?? []).filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+  const repliesOf = events => (events ?? []).filter(e => e.type === 'assistant/message')
+
+  // Cut 1: member has NOT received yet (still paused before deliver) while room session is EACCES.
+  await host.rt.ledger.flush()
+  const cut1 = takeCut()
+
+  // Allow member deliver -> wait until member's user/message is flushed on disk while reply stream is held.
+  allowMemberDeliver.resolve()
+  await Promise.race([memberStreamEntered.promise, delay(5000).then(() => assert.fail('writer never reached llm stream'))])
+  const writerAgent = host.root.get('agents')?.get(writerSid)
+  assert.ok(writerAgent)
+  assert.equal(await origFlush.call(host.root.sessions, writerAgent.session), true)
+  await host.rt.ledger.flush()
+  const cut2 = takeCut()
+
+  // Cut 3: release writer reply stream & original host gate -> writer finishes and flushes reply while room session is STILL EACCES!
+  memberStreamHold.resolve()
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original round should finish while room session stays EACCES')
+  await writerAgent.whenIdle()
+  assert.equal(await origFlush.call(host.root.sessions, writerAgent.session), true)
+  await host.rt.ledger.flush()
+  const cut3 = takeCut()
+
+  // Verify Cut 1: unreceived -> cold same-ID retry recovers to strictly 1 input, 1 reply, 1 group row.
+  {
+    const cold1 = await createRealDshWebHost(t, { baseDir: cut1 })
+    const before1 = await cold1.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomReceivesOf(before1.events).length, 0)
+    assert.deepEqual((await cold1.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    await settle(() => !cold1.rt.roomActive(room.id) && cold1.rt.ledger.records(book).some(e => e.event === 'dispatched' && e.targetSeq === record.seq && e.botId === writer.id && e.proof === 'native'), 5000)
+    const w1 = cold1.root.get('agents')?.get(writerSid)
+    if (w1) { await w1.whenIdle(); await cold1.root.sessions.flush(w1.session) }
+    await cold1.rt.ledger.flush()
+    const verify1 = await createRealDshWebHost(t, { baseDir: cold1.snapshotCrashDisk() })
+    const after1 = await verify1.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomReceivesOf(after1.events).length, 1, 'Cut 1 cold disk must have strictly 1 member input')
+    assert.equal(repliesOf(after1.events).length, 1, 'Cut 1 cold disk must have strictly 1 member reply')
+    assert.equal((await verify1.postBot('room-chat', { roomId: room.id })).body.value.items.filter(it => it.requestId === rid).length, 1)
+  }
+
+  // Verify Cut 2: received user/message on disk, unreplied -> cold same-ID retry must NOT re-deliver!
+  {
+    const cold2 = await createRealDshWebHost(t, { baseDir: cut2 })
+    const before2 = await cold2.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomReceivesOf(before2.events).length, 1)
+    assert.equal(repliesOf(before2.events).length, 0)
+    let cold2Deliveries = 0
+    const base2 = cold2.rt.deliver
+    cold2.rt.deliver = async function (args) {
+      if (args.roomId === room.id && args.toId === writer.id && args.role === 'room') cold2Deliveries += 1
+      return base2.call(this, args)
+    }
+    assert.deepEqual((await cold2.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    await delay(500)
+    await settle(() => !cold2.rt.roomActive(room.id), 5000)
+    await cold2.rt.ledger.flush()
+    assert.equal(cold2Deliveries, 0, 'Cut 2 must NOT re-deliver when member already persisted user/message')
+    const verify2 = await createRealDshWebHost(t, { baseDir: cold2.snapshotCrashDisk() })
+    const after2 = await verify2.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomReceivesOf(after2.events).length, 1, 'Cut 2 cold disk must remain strictly 1 member input')
+    assert.equal((await verify2.postBot('room-chat', { roomId: room.id })).body.value.items.filter(it => it.requestId === rid).length, 1)
+  }
+
+  // Verify Cut 3: completed & replied while room session still EACCES -> cold same-ID retry must stay 1 input & 1 reply!
+  {
+    const cold3 = await createRealDshWebHost(t, { baseDir: cut3 })
+    const roomEv3 = await cold3.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomEv3.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === rid).length, 0)
+    const before3 = await cold3.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomReceivesOf(before3.events).length, 1)
+    assert.equal(repliesOf(before3.events).length, 1)
+    let cold3Deliveries = 0
+    const base3 = cold3.rt.deliver
+    cold3.rt.deliver = async function (args) {
+      if (args.roomId === room.id && args.toId === writer.id && args.role === 'room') cold3Deliveries += 1
+      return base3.call(this, args)
+    }
+    assert.deepEqual((await cold3.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    await delay(500)
+    await settle(() => !cold3.rt.roomActive(room.id), 5000)
+    await cold3.rt.ledger.flush()
+    assert.equal(cold3Deliveries, 0, 'Cut 3 must NOT re-deliver an already completed member turn')
+    const verify3 = await createRealDshWebHost(t, { baseDir: cold3.snapshotCrashDisk() })
+    const after3 = await verify3.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(roomReceivesOf(after3.events).length, 1, 'Cut 3 cold disk must remain strictly 1 member input')
+    assert.equal(repliesOf(after3.events).length, 1, 'Cut 3 cold disk must remain strictly 1 member reply')
+    assert.equal((await verify3.postBot('room-chat', { roomId: room.id })).body.value.items.filter(it => it.requestId === rid).length, 1)
+  }
+})
+
+test('PR #3128 R13 P1-2: stop-room-work during unpersisted room-native handover persists cancellation and blocks release, write-restore, and cold restart', { timeout: 30000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, sid, agent, round, chief } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `STOP-NATIVE-EACCES-R13-${randomUUID()}`
+  const text = `@${chief.name} ${marker}`
+  const book = `group-${room.id}`
+  const useRealEacces = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0
+
+  const ledger = interceptRoomLedgerWrite(host.rt, room.id, rid)
+  const maintenance = Promise.withResolvers()
+  const enteredMaintenance = Promise.withResolvers()
+  const nativeRequest = Promise.withResolvers()
+  const allowNative = Promise.withResolvers()
+  const offReq = host.root.on('agent/request', async (payload, next) => {
+    if (payload?.agent?.id === sid) {
+      nativeRequest.resolve()
+      await allowNative.promise
+    }
+    return next()
+  })
+  const maintained = agent.runMaintenance(() => {
+    enteredMaintenance.resolve()
+    return maintenance.promise
+  })
+  const blocked = new Map()
+  const unblock = () => {
+    for (const [p, mode] of blocked) {
+      try { chmodSync(p, mode) } catch {}
+    }
+    blocked.clear()
+  }
+  let denyRoomFlush = false
+  const origFlush = host.root.sessions.flush
+  host.root.sessions.flush = async function (session, ...rest) {
+    if (session?.id === sid && denyRoomFlush && !useRealEacces) {
+      throw Object.assign(new Error('simulated room session EACCES'), { code: 'EACCES' })
+    }
+    return origFlush.call(this, session, ...rest)
+  }
+  let liveTargetDeliveries = 0
+  const origDeliver = host.rt.deliver
+  host.rt.deliver = async function (args) {
+    if (args.roomId === room.id && args.toId === chief.id && args.text.includes(marker)) liveTargetDeliveries += 1
+    return origDeliver.call(this, args)
+  }
+  t.after(() => {
+    unblock()
+    denyRoomFlush = false
+    host.root.sessions.flush = origFlush
+    host.rt.deliver = origDeliver
+    offReq()
+    maintenance.resolve()
+    allowNative.resolve()
+    ledger.release()
+    ledger.restore()
+    host.holdGate.resolve()
+  })
+
+  await Promise.race([enteredMaintenance.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  round.nudge()
+  const record = await Promise.race([ledger.pausedEntered, delay(5000).then(() => assert.fail('pending ledger append not reached'))])
+
+  maintenance.resolve()
+  await maintained
+  await Promise.race([nativeRequest.promise, delay(5000).then(() => assert.fail('native request never entered'))])
+  assert.equal(await origFlush.call(host.root.sessions, agent.session), true)
+  await host.rt.save()
+  ledger.release()
+  await host.rt.ledger.written(book)
+
+  if (useRealEacces) {
+    for (const rel of readdirSync(join(host.dshDir, 'sessions'), { recursive: true })) {
+      if (!String(rel).split(sep).some(part => part.includes(sid))) continue
+      const full = join(host.dshDir, 'sessions', rel)
+      const st = lstatSync(full)
+      if (!st.isFile() && !st.isDirectory()) continue
+      const mode = st.mode & 0o777
+      blocked.set(full, mode)
+      chmodSync(full, mode & ~0o222)
+    }
+    assert.ok(blocked.size > 0)
+  } else {
+    denyRoomFlush = true
+  }
+
+  allowNative.resolve()
+  await settle(() => agent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.rpcId === rid), 5000, 'native room user/message in memory')
+  await assert.rejects(host.root.sessions.flush(agent.session), { code: 'EACCES' })
+
+  // Stop while native handover is provisional (unpersisted) and target member has NOT received yet.
+  const stopped = await host.postBot('stop-room-work', { roomId: room.id })
+  assert.deepEqual(stopped.body, { ok: true, value: true })
+  const cancelledRec = host.rt.ledger.records(book).find(e => e.event === 'dispatched' && e.targetSeq === record.seq && e.cancelled === true)
+  assert.ok(cancelledRec && host.rt.ledger.isPersisted(book, cancelledRec), 'stop-room-work must durably persist cancellation even while native handover is provisional')
+  assert.equal(liveTargetDeliveries, 0)
+
+  // Snapshot immediately BEFORE releasing holdGate or restoring room write permissions.
+  const cutStopped = host.snapshotCrashDisk()
+  for (const [p, mode] of blocked) {
+    try { chmodSync(join(cutStopped, p.slice(host.baseDir.length + 1)), mode) } catch {}
+  }
+
+  // Path 1 & 2: release pause AND restore room write permissions on original host -> still 0 deliveries, user row stays visible.
+  host.holdGate.resolve()
+  unblock()
+  denyRoomFlush = false
+  await settle(() => !host.rt.roomActive(room.id), 5000)
+  await delay(600)
+  assert.equal(liveTargetDeliveries, 0, 'releasing pause and restoring permissions must never deliver cancelled invite')
+  assert.equal((await host.postBot('room-chat', { roomId: room.id })).body.value.items.filter(it => it.requestId === rid).length, 1, 'user original message stays visible on original host')
+
+  // Path 3: cold restart from stopped crash snapshot + same-ID send -> 0 deliveries, user row stays visible.
+  const cold = await createRealDshWebHost(t, { baseDir: cutStopped })
+  const chiefSid = cold.rt.roomOf(room.id).sessions[chief.id]
+  let coldDeliveries = 0
+  const baseColdDeliver = cold.rt.deliver
+  cold.rt.deliver = async function (args) {
+    if (args.roomId === room.id && args.toId === chief.id && args.ledgerDispatchSeqs?.includes(record.seq)) coldDeliveries += 1
+    return baseColdDeliver.call(this, args)
+  }
+  assert.deepEqual((await cold.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  await delay(600)
+  assert.equal(cold.rt.roomActive(room.id), false)
+  assert.equal(coldDeliveries, 0, 'cold retry must never revive stopped provisional native handover')
+  const coldEv = await cold.rt.readSessionEvidence(chiefSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(coldEv.events.filter(e => e.type === 'user/message' && textOf(e.data).includes(marker)).length, 0)
+  assert.equal((await cold.postBot('room-chat', { roomId: room.id })).body.value.items.filter(it => it.requestId === rid).length, 1, 'user original message stays visible after cold restart')
 })
