@@ -1,4 +1,4 @@
-import { avatarBadge } from '../../../ds-bot/src/client/mark-states.js'
+import { avatarBadge } from '../../../ds-bot/src/shared/mark-states.js'
 
 // A Bot avatar wears one badge at a time, derived from the same state rule as the desktop
 // (mark-states.js avatarBadge): waiting for you > working > Main Bot star.
