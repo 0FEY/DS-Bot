@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { after, test } from 'node:test'
@@ -4606,4 +4606,210 @@ test('PR #3128 R10 P1: failed opening rt.save() in auto-recovery releases recove
       false,
     )
   }
+})
+
+test('PR #3128 R11 P1: unpersisted live member receipt blocks duplicate enqueue without marking dispatched, flushes on write recovery, and stays recoverable after crash restart', { timeout: 30000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, agent, round, writer } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `MEMBER-WRITE-FAIL-R11-${randomUUID()}`
+  const text = `@${writer.name} ${marker}`
+  const book = `group-${room.id}`
+
+  const unreceivedCut = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const origDeliver = host.rt.deliver
+  let intercepted = false
+  host.rt.deliver = async function (args) {
+    if (intercepted || args.roomId !== room.id || args.toId !== writer.id || args.role !== 'room' || !args.text.includes(marker)) {
+      return origDeliver.call(this, args)
+    }
+    intercepted = true
+    try {
+      const writerSid = args.sessionId
+      const key = args.idempotencyKey
+      await host.rt.ledger.flush()
+      await host.rt.save()
+      const snapshot = host.snapshotCrashDisk()
+      unreceivedCut.resolve({ snapshot, writerSid, key })
+      await release.promise
+      return origDeliver.call(this, args)
+    } finally {
+      host.rt.deliver = origDeliver
+    }
+  }
+  t.after(() => {
+    release.resolve()
+    host.rt.deliver = origDeliver
+  })
+
+  agent.inbox.append('next-turn', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } }))
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+
+  const unreceived = await Promise.race([
+    unreceivedCut.promise,
+    delay(5000).then(() => assert.fail('unreceived snapshot not reached')),
+  ])
+  release.resolve()
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original host round should settle')
+
+  const receiptsByKey = (events, key) => (events ?? []).filter(
+    ev => ev.type === 'user/message' && ev.data?.source?.idempotencyKey === key,
+  )
+  const useRealEacces = process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0
+
+  // Boot from the unreceived snapshot, deny writes ONLY to the member's session file, and let delivery fail flush.
+  const h1 = await createRealDshWebHost(t, { baseDir: unreceived.snapshot, holdStreamFor: marker })
+  const seq = h1.rt.ledger.records(book).find(rec => rec.rpcId === rid && rec.event === undefined).seq
+  const blocked = new Map()
+  const unblock = () => {
+    for (const [p, mode] of blocked) {
+      try { chmodSync(p, mode) } catch {}
+    }
+    blocked.clear()
+  }
+  let denyFlush = false
+  const flushFailed = Promise.withResolvers()
+  const origFlush = h1.root.sessions.flush
+  const origDeliver1 = h1.rt.deliver
+  let hooked = false
+  h1.root.sessions.flush = async function (session, ...rest) {
+    if (session?.id === unreceived.writerSid && denyFlush && !useRealEacces) {
+      const err = Object.assign(new Error('simulated member session EACCES'), { code: 'EACCES' })
+      flushFailed.resolve(err.code)
+      throw err
+    }
+    try {
+      return await origFlush.call(this, session, ...rest)
+    } catch (err) {
+      if (session?.id === unreceived.writerSid && (blocked.size > 0 || denyFlush)) flushFailed.resolve(err?.code ?? 'ERR')
+      throw err
+    }
+  }
+  h1.rt.deliver = async function (args) {
+    if (args.roomId !== room.id || args.toId !== writer.id || args.idempotencyKey !== unreceived.key || hooked) {
+      return origDeliver1.call(this, args)
+    }
+    hooked = true
+    const { agent: target } = await h1.root.sessionController.resolveAgent(unreceived.writerSid)
+    assert.equal(target.status, 'idle')
+    assert.equal(await origFlush.call(h1.root.sessions, target.session), true)
+    if (useRealEacces) {
+      const relPaths = readdirSync(join(h1.dshDir, 'sessions'), { recursive: true })
+      const matching = relPaths.filter(p => String(p).split(sep).some(part => part.includes(unreceived.writerSid)))
+      assert.ok(matching.length > 0, 'member session path must exist on disk before chmod')
+      for (const rel of matching) {
+        const full = join(h1.dshDir, 'sessions', rel)
+        const st = lstatSync(full)
+        if (!st.isFile() && !st.isDirectory()) continue
+        const mode = st.mode & 0o777
+        blocked.set(full, mode)
+        chmodSync(full, mode & ~0o222)
+      }
+    } else {
+      denyFlush = true
+    }
+    return origDeliver1.call(this, args)
+  }
+  t.after(() => {
+    unblock()
+    denyFlush = false
+    h1.holdGate.resolve()
+    h1.root.sessions.flush = origFlush
+    h1.rt.deliver = origDeliver1
+  })
+
+  const markedOf = hostInst => hostInst.rt.ledger.records(book).find(
+    rec => rec.event === 'dispatched' && rec.targetSeq === seq && rec.botId === writer.id && rec.cancelled !== true,
+  )
+
+  assert.deepEqual(
+    (await h1.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  const errCode = await Promise.race([
+    flushFailed.promise,
+    delay(5000).then(() => assert.fail('member flush failure never occurred')),
+  ])
+  assert.equal(errCode, 'EACCES')
+
+  const liveMember = h1.root.get('agents')?.get(unreceived.writerSid)
+  assert.ok(liveMember)
+  await settle(() => receiptsByKey(liveMember.session.snapshotEvents(), unreceived.key).length === 1, 4000, 'live member has 1 in-memory receipt')
+
+  // Let backoff retries run while member persistence is still denied:
+  // must NOT write `dispatched` and must NOT enqueue a duplicate copy onto the live member.
+  await delay(900)
+  assert.equal(markedOf(h1), undefined, 'unpersisted live receipt must NEVER write dispatched')
+  assert.equal(receiptsByKey(liveMember.session.snapshotEvents(), unreceived.key).length, 1, 'live member must stay deduplicated at 1 in memory')
+
+  // Take crash snapshot WHILE member write is still denied (for Path 2 cold restart verification).
+  await h1.rt.ledger.flush()
+  const crashCut = h1.snapshotCrashDisk()
+  for (const [p, mode] of blocked) {
+    try { chmodSync(join(crashCut, p.slice(h1.baseDir.length + 1)), mode) } catch {}
+  }
+
+  // Path 1 (no restart): restore write permission and release model stream without any extra send.
+  // Backoff retry must flush retained member receipt to disk and persist strictly 1 dispatched mark.
+  unblock()
+  denyFlush = false
+  h1.holdGate.resolve()
+  await settle(() => markedOf(h1) !== undefined && !h1.rt.roomActive(room.id), 6000, 'after write recovery, backoff must flush and mark dispatched')
+  await liveMember.whenIdle()
+  await h1.rt.ledger.flush()
+
+  // Cold-read verification of Path 1 (never rely on live memory alone).
+  const coldPath1 = await createRealDshWebHost(t, { baseDir: h1.snapshotCrashDisk() })
+  assert.equal(coldPath1.root.get('agents')?.get(unreceived.writerSid), undefined)
+  const evPath1 = await coldPath1.rt.readSessionEvidence(unreceived.writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(evPath1.status, 'ok')
+  assert.equal(evPath1.persisted, true)
+  assert.equal(receiptsByKey(evPath1.events, unreceived.key).length, 1, 'Path 1 cold disk must contain strictly 1 durable receipt')
+  assert.ok(markedOf(coldPath1) && coldPath1.rt.ledger.isPersisted(book, markedOf(coldPath1)), 'Path 1 cold disk must contain persisted dispatched mark')
+
+  // Subsequent same-ID send on h1 must stay strictly 1.
+  assert.deepEqual(
+    (await h1.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !h1.rt.roomActive(room.id), 3000)
+  assert.equal(receiptsByKey(liveMember.session.snapshotEvents(), unreceived.key).length, 1)
+
+  // Path 2 (cold restart from the EACCES crash snapshot):
+  // member disk starts with 0 receipts & no dispatched mark -> same-ID retry recovers and delivers strictly once.
+  const coldPath2 = await createRealDshWebHost(t, { baseDir: crashCut })
+  assert.equal(coldPath2.root.get('agents')?.get(unreceived.writerSid), undefined)
+  assert.equal(markedOf(coldPath2), undefined, 'crash snapshot must NOT contain a premature dispatched mark')
+  const beforePath2 = await coldPath2.rt.readSessionEvidence(unreceived.writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(beforePath2.status, 'ok')
+  assert.equal(beforePath2.persisted, true)
+  assert.equal(receiptsByKey(beforePath2.events, unreceived.key).length, 0, 'crash snapshot member disk starts at 0 receipts')
+
+  assert.deepEqual(
+    (await coldPath2.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => markedOf(coldPath2) !== undefined && !coldPath2.rt.roomActive(room.id), 5000, 'cold restart must recover and dispatch the unpersisted invite')
+  const recoveredMember = coldPath2.root.get('agents')?.get(unreceived.writerSid)
+  assert.ok(recoveredMember)
+  await recoveredMember.whenIdle()
+  assert.equal(await coldPath2.root.sessions.flush(recoveredMember.session), true)
+  await coldPath2.rt.ledger.flush()
+
+  // Cold-read verification of Path 2.
+  const coldPath2Verify = await createRealDshWebHost(t, { baseDir: coldPath2.snapshotCrashDisk() })
+  assert.equal(coldPath2Verify.root.get('agents')?.get(unreceived.writerSid), undefined)
+  const afterPath2 = await coldPath2Verify.rt.readSessionEvidence(unreceived.writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(afterPath2.status, 'ok')
+  assert.equal(afterPath2.persisted, true)
+  assert.equal(receiptsByKey(afterPath2.events, unreceived.key).length, 1, 'Path 2 cold disk must contain strictly 1 durable receipt')
+  assert.ok(markedOf(coldPath2Verify) && coldPath2Verify.rt.ledger.isPersisted(book, markedOf(coldPath2Verify)), 'Path 2 cold disk must contain persisted dispatched mark')
 })

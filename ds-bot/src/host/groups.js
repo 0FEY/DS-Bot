@@ -1282,6 +1282,50 @@ export function install(rt) {
     }
     return { status: 'not_found' }
   }
+  const confirmLiveMemberReceiptsPersisted = async (room, botId, seqs, sessionId, liveAgent, { acceptQueued = false, statePersisted } = {}) => {
+    const seqList = Array.isArray(seqs)
+      ? [...new Set(seqs.filter(Number.isInteger))]
+      : (Number.isInteger(seqs) ? [seqs] : [])
+    if (seqList.length === 0) return { persistedSeqs: [], unpersistedSeqs: [] }
+    const session = liveAgent?.session
+    if (typeof ctx.sessions?.flush === 'function' && session !== undefined) {
+      let flushed
+      try {
+        flushed = await ctx.sessions.flush(session)
+      } catch (error) {
+        return { persistedSeqs: [], unpersistedSeqs: seqList, error }
+      }
+      if (flushed === false) {
+        return { persistedSeqs: [], unpersistedSeqs: seqList, error: new Error(`session flush returned false for ${sessionId}`) }
+      }
+    }
+    const persistence = ctx.get?.('sessionPersistence')
+    if (typeof persistence?.open === 'function' && typeof sessionId === 'string' && sessionId !== '') {
+      let handle
+      try {
+        handle = await persistence.open(sessionId, 'read', { signal: AbortSignal.timeout(2_000) })
+        const read = await handle.read(0, undefined, { signal: AbortSignal.timeout(2_000) })
+        const diskEvents = Array.isArray(read?.events) ? read.events : []
+        const persistedSeqs = []
+        const unpersistedSeqs = []
+        for (const seq of seqList) {
+          const diskState = inspectRoomLedgerReceiptInEvents(diskEvents, room.id, seq, botId)
+          const ok = diskState.status === 'consumed' || (acceptQueued && (diskState.status === 'queued' || diskState.status === 'claimed'))
+          if (ok) persistedSeqs.push(seq)
+          else unpersistedSeqs.push(seq)
+        }
+        return { persistedSeqs, unpersistedSeqs }
+      } catch (error) {
+        return { persistedSeqs: [], unpersistedSeqs: seqList, error }
+      } finally {
+        try { await handle?.close?.() } catch {}
+      }
+    }
+    if (session === undefined && statePersisted === false) {
+      return { persistedSeqs: [], unpersistedSeqs: seqList }
+    }
+    return { persistedSeqs: seqList, unpersistedSeqs: [] }
+  }
   const readMemberSessionReceiptState = async (sessionId, cache) => {
     if (typeof sessionId !== 'string' || sessionId === '') return { status: 'not_found', sessionId }
     if (cache?.has(sessionId)) return cache.get(sessionId)
@@ -1292,6 +1336,7 @@ export function install(rt) {
         status: 'ok',
         sessionId,
         liveAgent,
+        persisted: false,
         events: liveAgent.session.snapshotEvents(),
         liveStatus: liveAgent.status,
         liveInbox: liveAgent.inbox,
@@ -1304,6 +1349,7 @@ export function install(rt) {
             status: 'ok',
             sessionId,
             liveAgent: undefined,
+            persisted: evidence.persisted === true,
             events: evidence.events,
             liveStatus: 'idle',
             liveInbox: undefined,
@@ -1335,6 +1381,29 @@ export function install(rt) {
           liveStatus: state.liveStatus,
           liveInbox: state.liveInbox,
         })
+        if (status.status === 'consumed') {
+          if (state.persisted === true) {
+            return { ...status, sessionId: sid, liveAgent: state.liveAgent, persisted: true }
+          }
+          const check = await confirmLiveMemberReceiptsPersisted(
+            room,
+            botId,
+            [seq],
+            sid,
+            state.liveAgent ?? ctx.get?.('agents')?.get?.(sid),
+            { statePersisted: state.persisted },
+          )
+          if (check.persistedSeqs.includes(seq)) {
+            return { ...status, sessionId: sid, liveAgent: state.liveAgent, persisted: true }
+          }
+          return {
+            status: 'claimed',
+            sessionId: sid,
+            liveAgent: state.liveAgent,
+            unpersisted: true,
+            ...(check.error !== undefined ? { error: check.error } : {}),
+          }
+        }
         if (status.status !== 'not_found') return { ...status, sessionId: sid, liveAgent: state.liveAgent }
         continue
       }
@@ -1344,7 +1413,14 @@ export function install(rt) {
         try {
           const res = await rt.queryDeliveryStatus(sid, { idempotencyKey: roomLedgerDispatchKey(room.id, seq, botId) })
           if (res?.consumed === true || ['completed', 'failed', 'running', 'yielded'].includes(res?.status)) {
-            return { status: 'consumed', sessionId: sid }
+            const liveFallbackAgent = ctx.get?.('agents')?.get?.(sid)
+            if (liveFallbackAgent !== undefined) {
+              const check = await confirmLiveMemberReceiptsPersisted(room, botId, [seq], sid, liveFallbackAgent)
+              if (!check.persistedSeqs.includes(seq)) {
+                return { status: 'claimed', sessionId: sid, liveAgent: liveFallbackAgent, unpersisted: true, ...(check.error !== undefined ? { error: check.error } : {}) }
+              }
+            }
+            return { status: 'consumed', sessionId: sid, persisted: true }
           }
           if (res?.status === 'queued') return { status: 'queued', sessionId: sid }
           if (res?.status === 'claimed') return { status: 'claimed', sessionId: sid }
@@ -1467,24 +1543,37 @@ export function install(rt) {
       }
       if (agent === undefined) return { status: 'unknown', consumedSeqs: [] }
 
+      const verifyConsumed = (candidateSeqs, opts) => (
+        confirmLiveMemberReceiptsPersisted(room, member.id, candidateSeqs, sessionId, agent, opts)
+      )
+
       // Synchronous pre-wake verification (zero awaits before remove/enqueue):
       if (isAbortedOrCancelled()) {
         await pruneCancelledParked(agent)
         return { status: 'cancelled', consumedSeqs: [] }
       }
       const recheck = inspectLive(agent)
-      if (recheck.status === 'consumed') return recheck
-      if (recheck.status === 'claimed') return recheck
+      if (recheck.status === 'consumed') {
+        const { persistedSeqs, unpersistedSeqs } = await verifyConsumed(recheck.consumedSeqs)
+        return { status: unpersistedSeqs.length > 0 ? 'claimed' : 'consumed', consumedSeqs: persistedSeqs }
+      }
+      if (recheck.status === 'claimed') {
+        const { persistedSeqs } = await verifyConsumed(recheck.consumedSeqs)
+        return { status: 'claimed', consumedSeqs: persistedSeqs }
+      }
       if (seqList.every(seq => isRoomLedgerSeqClosed(room, seq, member.id))) {
         await pruneCancelledParked(agent)
-        return { status: 'cancelled', consumedSeqs: recheck.consumedSeqs }
+        const { persistedSeqs } = await verifyConsumed(recheck.consumedSeqs)
+        return { status: 'cancelled', consumedSeqs: persistedSeqs }
       }
       const parked = findMatchingParked(agent)
       if (parked === undefined) {
-        return { status: 'not_found', consumedSeqs: recheck.consumedSeqs }
+        const { persistedSeqs } = await verifyConsumed(recheck.consumedSeqs)
+        return { status: 'not_found', consumedSeqs: persistedSeqs }
       }
       if (agent.status === 'running') {
-        return { status: 'claimed', consumedSeqs: recheck.consumedSeqs }
+        const { persistedSeqs } = await verifyConsumed(recheck.consumedSeqs)
+        return { status: 'claimed', consumedSeqs: persistedSeqs }
       }
       const resolvedKey = parked.parked?.source?.idempotencyKey
         ?? (typeof key === 'string' && key !== '' ? key : roomLedgerBatchDispatchKey(room.id, seqList, member.id))
@@ -1493,15 +1582,21 @@ export function install(rt) {
         woken = await wakeParkedRoomDelivery(agent, resolvedKey, parked)
       } catch (error) {
         rt.warn?.('ds-bot: waking parked room ledger delivery for %s in %s failed: %s', member.name, room.name, error?.message ?? error)
-        return { status: 'unknown', consumedSeqs: recheck.consumedSeqs }
+        const { persistedSeqs } = await verifyConsumed(recheck.consumedSeqs)
+        return { status: 'unknown', consumedSeqs: persistedSeqs }
       }
       if (!woken) {
         const after = inspectLive(agent)
-        if (after.status === 'consumed') return after
-        if (after.status === 'claimed') return after
-        return { status: 'not_found', consumedSeqs: after.consumedSeqs }
+        const { persistedSeqs, unpersistedSeqs } = await verifyConsumed(after.consumedSeqs)
+        if (after.status === 'consumed') {
+          return { status: unpersistedSeqs.length > 0 ? 'claimed' : 'consumed', consumedSeqs: persistedSeqs }
+        }
+        if (after.status === 'claimed') return { status: 'claimed', consumedSeqs: persistedSeqs }
+        return { status: 'not_found', consumedSeqs: persistedSeqs }
       }
-      return { status: 'consumed', consumedSeqs: seqList }
+      const { persistedSeqs, unpersistedSeqs } = await verifyConsumed(seqList, { acceptQueued: true })
+      if (unpersistedSeqs.length > 0) return { status: 'claimed', consumedSeqs: persistedSeqs }
+      return { status: 'consumed', consumedSeqs: persistedSeqs }
     }
     return typeof rt.withSessionLease === 'function' && typeof sessionId === 'string' && sessionId !== ''
       ? rt.withSessionLease(sessionId, run)
@@ -3582,7 +3677,10 @@ export function install(rt) {
       if (target === 'next-step' && typeof agent.steer === 'function') agent.steer(msg)
       else agent.followup(msg)
     }
-    await ctx.sessions?.flush?.(agent.session)
+    if (typeof ctx.sessions?.flush === 'function') {
+      const flushed = await ctx.sessions.flush(agent.session)
+      if (flushed === false) throw new Error(`session flush returned false for ${agent.id ?? agent.session?.id ?? 'unknown'}`)
+    }
     return true
   }
 
@@ -4422,6 +4520,7 @@ export function install(rt) {
     let enqueueSkipped = false
     let skipReason
     let alreadyConsumedSeqs
+    let liveAgentAtSkip
     let parkedInLiveAgent
     try {
       await rt.deliver({
@@ -4494,6 +4593,7 @@ export function install(rt) {
             if (stableLedgerKey !== undefined) {
               if (liveEvents.some(ev => ev?.type === 'user/message' && matchesKey(ev.data?.source, stableLedgerKey))) {
                 alreadyConsumedSeqs = [...ledgerDispatchSeqs]
+                liveAgentAtSkip = agent
                 enqueueSkipped = true
                 skipReason = 'already-consumed'
                 return false
@@ -4538,7 +4638,10 @@ export function install(rt) {
                 }
               }
               if (hasExisting) {
-                if (consumed.length > 0) alreadyConsumedSeqs = consumed
+                if (consumed.length > 0) {
+                  alreadyConsumedSeqs = consumed
+                  liveAgentAtSkip = agent
+                }
                 enqueueSkipped = true
                 skipReason = parkedInLiveAgent !== undefined ? 'already-queued' : (consumed.length > 0 ? 'already-consumed' : 'already-claimed')
                 return false
@@ -4565,7 +4668,18 @@ export function install(rt) {
           }
         }
         if (Array.isArray(alreadyConsumedSeqs) && alreadyConsumedSeqs.length > 0) {
-          await markBackfilledSeqs(alreadyConsumedSeqs)
+          const check = await confirmLiveMemberReceiptsPersisted(
+            room,
+            member.id,
+            alreadyConsumedSeqs,
+            sessionId,
+            liveAgentAtSkip ?? ctx.get?.('agents')?.get?.(sessionId),
+          )
+          if (check.persistedSeqs.length > 0) await markBackfilledSeqs(check.persistedSeqs)
+          if (check.unpersistedSeqs.length > 0) {
+            for (const seq of check.unpersistedSeqs) slot.ledgerDispatchSeqs?.delete(seq)
+            schedulePendingRoomLedgerRetry(room.id)
+          }
         }
         if (skipReason === 'already-queued' && parkedInLiveAgent !== undefined) {
           const res = await resolveQueuedMemberLedgerDelivery(room, member, parkedInLiveAgent.seqs, {
@@ -4577,10 +4691,7 @@ export function install(rt) {
             round,
             slot,
           })
-          const seqsToMark = res.status === 'consumed'
-            ? (res.consumedSeqs.length > 0 ? res.consumedSeqs : parkedInLiveAgent.seqs)
-            : res.consumedSeqs
-          if (seqsToMark.length > 0) await markBackfilledSeqs(seqsToMark)
+          if (res.consumedSeqs.length > 0) await markBackfilledSeqs(res.consumedSeqs)
           if (res.status === 'unknown' || res.status === 'claimed' || res.status === 'not_found') {
             schedulePendingRoomLedgerRetry(room.id)
           }
@@ -4594,6 +4705,21 @@ export function install(rt) {
       }
       room.seen[member.id] = seenAt
       if (meta !== undefined) rt.contextRuntime?.setGroupMeta?.(sessionId, meta, { persist: false })
+      if (ledgerDispatchSeqs.length > 0 && slot.ledgerDispatchSeqs !== undefined && slot.ledgerDispatchSeqs.size > 0) {
+        const liveMember = ctx.get?.('agents')?.get?.(sessionId)
+        const check = await confirmLiveMemberReceiptsPersisted(
+          room,
+          member.id,
+          [...slot.ledgerDispatchSeqs],
+          sessionId,
+          liveMember,
+          { acceptQueued: true },
+        )
+        if (check.unpersistedSeqs.length > 0) {
+          for (const seq of check.unpersistedSeqs) slot.ledgerDispatchSeqs.delete(seq)
+          schedulePendingRoomLedgerRetry(room.id)
+        }
+      }
       onDelivered()
       if (rt.state.questions[sessionId] !== undefined || rt.state.views[sessionId] !== undefined) rt.roomWaiters.get(exchangeId)?.resolve({ answer: true })
       else if (rt.waitsForApproval?.(sessionId)) rt.roomWaiters.get(exchangeId)?.approval()
