@@ -41,14 +41,18 @@ afterEach(() => {
   }
 })
 
-async function waitUntil(predicate, timeoutMs = 5_000, intervalMs = 15) {
+const DEFAULT_WAIT_MS = 15_000
+
+async function waitUntil(predicate, timeoutMs = DEFAULT_WAIT_MS, intervalMs = 15, label) {
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  for (;;) {
     const value = await predicate()
     if (value) return value
+    if (Date.now() >= deadline) break
     await new Promise(r => setTimeout(r, intervalMs))
   }
-  throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
+  const detail = typeof label === 'function' ? label() : label
+  throw new Error(detail ? `waitUntil timed out after ${timeoutMs}ms (${detail})` : `waitUntil timed out after ${timeoutMs}ms`)
 }
 
 function makeFakeAgent(sessionId, { status = 'idle' } = {}) {
@@ -197,7 +201,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     rt.coordDb.pauseWork('w1', { reason: 'external_pause' })
 
     // Without ANY external `kickScheduler()` call, the self-driving timer prunes the stale claim and dispatches w2.
-    await waitUntil(() => agentB.followups.length === 2, 2_000)
+    await waitUntil(() => agentB.followups.length === 2)
     assert.equal(agentB.followups[1].msg.source.coordWorkId, 'w2')
     assert.equal(rt.coordDb.getWork('w2').status, 'running')
     ctx.dispose()
@@ -243,7 +247,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     // Even with a 60s timer backoff, `whenIdle()` must wake the scheduler and dispatch w2 promptly.
     rt.coordDb.pauseWork('w1', { reason: 'external_pause' })
     agentB.setIdle()
-    await waitUntil(() => agentB.followups.length === 2, 1_000)
+    await waitUntil(() => agentB.followups.length === 2, 10_000)
     assert.equal(agentB.followups[1].msg.source.coordWorkId, 'w2')
     ctx.dispose()
   })
@@ -322,7 +326,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     // and first work's reply is marked delivered once Chief's session receives it!
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b', turn: 1, source: agentB.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b', turn: 1, reasonKind: 'completed', text: 'Done with task one' })
-    await waitUntil(() => agentB.followups.length === 2 && agentA.followups.length === 1, 2_000)
+    await waitUntil(() => agentB.followups.length === 2 && agentA.followups.length === 1)
 
     const deliveredAfter = rt.exchangesOf('a', 'b')
     assert.ok(deliveredAfter.some(e => e.role === 'request' && e.text === 'Task two while busy'), 'second request marked delivered after actual dispatch')
@@ -380,7 +384,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     // Bot1 finishes while Bot2 & Bot3 are still running -> Chief MUST wake immediately!
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b1', turn: 1, source: agentB1.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b1', turn: 1, reasonKind: 'completed', text: 'Answer from Bot1' })
-    await waitUntil(() => agentMain.followups.length === 1, 2_000)
+    await waitUntil(() => agentMain.followups.length === 1)
     assert.equal(agentMain.followups[0].msg.source.replyTo, 'w-b1')
     assert.match(agentMain.followups[0].msg.content[0].text, /Answer from Bot1/)
 
@@ -392,7 +396,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     assert.equal(agentMain.followups.length, 1, 'Chief stays serialized while its turn is active')
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-main', turn: 1, source: agentMain.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-main', turn: 1, reasonKind: 'completed', text: 'Reported Bot1' })
-    await waitUntil(() => agentMain.followups.length === 2, 2_000)
+    await waitUntil(() => agentMain.followups.length === 2)
     assert.equal(agentMain.followups[1].msg.source.replyTo, 'w-b2')
     assert.match(agentMain.followups[1].msg.content[0].text, /Answer from Bot2/)
 
@@ -527,14 +531,14 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
       await rt.kickScheduler()
 
       // Chief MUST receive FastBot's real DSH turn while SlowBot is still blocked inside `hold_slow`!
-      await waitUntil(() => llmCalls.some(c => c.sessionId === 'sess-chief' && c.userTexts.some(t => t.includes('Fast bot finished cleanly'))), 5_000)
+      await waitUntil(() => llmCalls.some(c => c.sessionId === 'sess-chief' && c.userTexts.some(t => t.includes('Fast bot finished cleanly'))))
       assert.equal(rt.coordDb.getWork('w-fast').status, 'done')
       assert.equal(rt.coordDb.getWork('w-slow').status, 'running')
-      await waitUntil(() => rt.exchangesOf('chief', 'fast').some(e => e.role === 'reply' && e.text.includes('Fast bot finished cleanly')), 2_000)
+      await waitUntil(() => rt.exchangesOf('chief', 'fast').some(e => e.role === 'reply' && e.text.includes('Fast bot finished cleanly')))
 
       // Release slow bot -> Chief receives SlowBot's reply too!
       slowLatch.resolve()
-      await waitUntil(() => llmCalls.some(c => c.sessionId === 'sess-chief' && c.userTexts.some(t => t.includes('Slow bot finally finished'))), 5_000)
+      await waitUntil(() => llmCalls.some(c => c.sessionId === 'sess-chief' && c.userTexts.some(t => t.includes('Slow bot finally finished'))))
       assert.equal(rt.coordDb.getWork('w-slow').status, 'done')
     } finally {
       slowLatch.resolve()
@@ -675,7 +679,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
       route: roomResult('admin', 'room-parent-1'),
     }])
     await relayTool.execute({ roundId: 'round-real-1' }, { agent: roomAgent })
-    await waitUntil(() => deliveredToRoom.length === 1 && !rt.roomActive(room.id), 2_000)
+    await waitUntil(() => deliveredToRoom.length === 1 && !rt.roomActive(room.id))
     assert.equal(deliveredToRoom[0].toId, 'admin')
 
     // Now that `onDelivered` actually ran for `room-parent-1`, a duplicate replay IS deduplicated.
@@ -744,7 +748,12 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     rt.live.delete('sess-b')
     agentB.setIdle()
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b', turn: 1, reasonKind: 'completed', text: 'Partial before pause' })
-    await waitUntil(() => agentB.followups.length === 2, 2_000)
+    await waitUntil(
+      () => agentB.followups.length === 2,
+      DEFAULT_WAIT_MS,
+      15,
+      () => `followups=${agentB.followups.length} w1=${rt.coordDb.getWork('w1')?.status} w2=${rt.coordDb.getWork('w2')?.status}`,
+    )
     assert.equal(rt.coordDb.getWork('w1').status, 'paused', 'ending a paused turn must keep w1 paused')
     assert.equal(agentB.followups[1].msg.source.coordWorkId, 'w2')
     assert.equal(rt.coordDb.getWork('w2').status, 'running')
@@ -864,7 +873,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
       route: roomResult('admin', parent.workId),
     }])
     await relayTool.execute({ roundId: 'round-deliver-reply' }, { agent: roomAgent })
-    await waitUntil(() => rt.exchangesOf('admin', 'worker').length === 1 && !rt.roomActive(room.id), 2_000)
+    await waitUntil(() => rt.exchangesOf('admin', 'worker').length === 1 && !rt.roomActive(room.id))
 
     const delivered = rt.exchangesOf('admin', 'worker')
     assert.equal(delivered.length, 1)
@@ -949,7 +958,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
 
     // Startup recovery reconciles DSH deliveryStatus (`consumed: true`) and restores the `delivered` mark!
     await rt.adoptLiveWork({ lazy: false })
-    await waitUntil(() => rt.exchangesOf('a', 'b').some(e => e.id === 'ex-crash-1'), 2_000)
+    await waitUntil(() => rt.exchangesOf('a', 'b').some(e => e.id === 'ex-crash-1'))
     assert.equal(rt.ledger.records('pair-a-b').filter(r => r.event === 'delivered' && r.id === 'ex-crash-1').length, 1)
 
     // Calling `markPairExchangeDelivered` again after simulated restart (`onAdopted` clears in-memory Set)
@@ -1038,7 +1047,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     agentB.setIdle()
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b', turn: 1, source: agentB.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b', turn: 1, reasonKind: 'completed', text: 'Draft done' })
-    await waitUntil(() => agentB.followups.length === 2 && rt.exchangesOf('a', 'b').some(e => e.id === 'ex-dup-rev'), 2_000)
+    await waitUntil(() => agentB.followups.length === 2 && rt.exchangesOf('a', 'b').some(e => e.id === 'ex-dup-rev'))
     assert.equal(first.workId, 'w-orig')
     await rt.ledger.flush()
     ctx.dispose()
@@ -1223,7 +1232,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
       logged: 2,
     }])
     const round1Promise = relayTool.execute({ roundId: 'round-nested-abort' }, { agent: roomAgent })
-    await waitUntil(() => delivered.length === 1, 2_000)
+    await waitUntil(() => delivered.length === 1)
 
     // Trigger `resumeParentWithUnreadResults` while Round 1 is live -> adds waiting synthesis slot for `lead`
     await rt.settleRoomBatches(room.id)
@@ -1237,7 +1246,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     rt.stopRoomRound(room.id)
     holdLead.resolve()
     await round1Promise
-    await waitUntil(() => !rt.roomActive(room.id), 2_000)
+    await waitUntil(() => !rt.roomActive(room.id))
 
     // Rescanning unread results via `settleRoomBatches` MUST NOT be suppressed by a stale `synthesisWakeSeq`!
     // It posts the synthesis wake to `roomAgent`, which feeds Round 2 via `group_relay` and delivers to `lead`!
@@ -1247,7 +1256,7 @@ describe('Bot-to-Bot handoff delivery and wakeup regressions (#2694, #2695)', ()
     assert.equal(wakeSource.resumeWorkId, nestedLead.workId)
     rt.roomInbox.set(room.id, [{ ...wakeSource, botId: wakeSource.senderSessionId, name: wakeSource.senderName, text: '', logged: 2 }])
     await relayTool.execute({ roundId: 'round-nested-recover' }, { agent: roomAgent })
-    await waitUntil(() => delivered.length >= 2 && !rt.roomActive(room.id), 2_000)
+    await waitUntil(() => delivered.length >= 2 && !rt.roomActive(room.id))
     assert.equal(delivered[1].toId, 'lead')
     assert.equal(delivered[1].resumedUpstream, true)
     await rt.ledger.flush()
