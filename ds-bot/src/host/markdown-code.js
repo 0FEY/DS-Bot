@@ -76,6 +76,19 @@ function* codeRanges(text) {
       atBlockStart = true
     } else if (atBlockStart && indented) {
       indent = { start: index, end: index + body.length }
+    } else if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|(?:=+|-+)[ \t]*$)/.test(body)) {
+      // A heading, thematic break or setext underline is a whole block,
+      // so a stray backtick on either side cannot pair across it.
+      yield* inlineCodeRanges(text, paragraph, index)
+      yield* inlineCodeRanges(text, index, end)
+      paragraph = end
+      atBlockStart = false
+    } else if (/^[ \t]*(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/.test(body)) {
+      // Any indent, since nested items sit deeper than three spaces. A code span
+      // still crosses lines inside one item.
+      yield* inlineCodeRanges(text, paragraph, index)
+      paragraph = index
+      atBlockStart = false
     } else {
       atBlockStart = false
     }

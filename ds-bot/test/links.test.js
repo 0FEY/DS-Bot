@@ -123,3 +123,23 @@ test('indented code examples stay literal and real links after them still resolv
   assert.equal(absoluteLinks(continuation, folder), 'Intro\n    ' + rewritten)
   assert.deepEqual(fileLinks(continuation), ['real.md'])
 })
+
+test('a stray backtick in one list item does not swallow links in the next item', () => {
+  const text = '1. Press the ` key to open the console.\n2. Read [setup](docs/setup.md) and run `npm test`.'
+  assert.deepEqual(fileLinks(text), ['docs/setup.md'])
+  assert.match(absoluteLinks(text, folder), /\]\(\/work\/group%20folder\/docs\/setup\.md\)/)
+})
+
+test('a stray backtick in a heading does not swallow links in the next block', () => {
+  assert.deepEqual(fileLinks('# Using `\nSee [notes](notes.md) and `x`.'), ['notes.md'])
+})
+
+test('a stray backtick cannot pair across a thematic break, setext underline or nested item', () => {
+  for (const text of [
+    'Press `\n---\nSee [real](real.md) and `x`.',
+    'Press `\n* * *\nSee [real](real.md) and `x`.',
+    'Title with `\n===\nSee [real](real.md) and `x`.',
+    '- a\n  - b\n    - press ` key\n    - read [real](real.md) and `x`',
+  ]) assert.deepEqual(fileLinks(text), ['real.md'], text)
+  assert.deepEqual(fileLinks('- Quoted ``first\n  [example](demo.md)``'), [])
+})
