@@ -912,6 +912,20 @@ export function openCoordinationDb({
   const hasInboxArchived = db.prepare('PRAGMA table_info(inbox)').all().some(col => col.name === 'archived')
   let closed = false
   let txDepth = 0
+  const MAX_PREPARED_CACHE = 128
+  const preparedCache = new Map()
+  const prepareCached = (sql) => {
+    let cached = preparedCache.get(sql)
+    if (cached === undefined) {
+      cached = db.prepare(sql)
+      if (preparedCache.size >= MAX_PREPARED_CACHE) {
+        const oldest = preparedCache.keys().next().value
+        if (oldest !== undefined) preparedCache.delete(oldest)
+      }
+      preparedCache.set(sql, cached)
+    }
+    return cached
+  }
 
   const ensureOpen = () => {
     if (closed) throw new CoordinationError('coordination/closed', 'Coordination database is closed')
@@ -4809,7 +4823,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM works${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY updated_at DESC, work_id ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapWork)
+    return prepareCached(sql).all(...args).map(mapWork)
   }
   function getCall(callId) {
     ensureOpen()
@@ -4826,7 +4840,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM calls${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapCall)
+    return prepareCached(sql).all(...args).map(mapCall)
   }
   function listInbox(workId, { afterSeq = 0, unreadOnly = false, includeNotes = true, noteGeneration, limit = 200 } = {}) {
     ensureOpen()
@@ -4841,7 +4855,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapInbox)
+    return prepareCached(sql).all(...args).map(mapInbox)
   }
   function listWaits({ workId, kind, status, targetId, targetWorkId, limit = 200 } = {}) {
     ensureOpen()
@@ -4855,7 +4869,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM waits${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapWait)
+    return prepareCached(sql).all(...args).map(mapWait)
   }
 
   // Finds card waits by identity in SQLite itself. Closed waits can be arbitrarily far back in
@@ -4938,6 +4952,7 @@ export function openCoordinationDb({
   function close() {
     if (closed) return
     closed = true
+    preparedCache.clear()
     db.close()
     workSettledListeners.clear()
   }
