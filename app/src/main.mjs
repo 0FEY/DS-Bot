@@ -2284,7 +2284,23 @@ function createWindow() {
     child.webContents.on('will-redirect', away)
   })
   contents.on('will-frame-navigate', (details) => {
-    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame)) return
+    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame, details)) return
+    details.preventDefault()
+  })
+  // Server-side redirects navigate the frame too, without ever firing will-frame-navigate:
+  // a subframe redirect answers the same subframe guard, a main-frame redirect the same
+  // same-origin rule as will-navigate, so neither can smuggle a navigation past them.
+  contents.on('will-redirect', (details, legacyUrl) => {
+    // Electron 44 passes one details object; the positional url argument is the deprecated form.
+    const url = typeof details?.url === 'string' ? details.url : legacyUrl
+    if (typeof url !== 'string' || typeof details?.preventDefault !== 'function') return
+    if (details.isMainFrame === true) {
+      if (url.startsWith(`${origin}/`)) return
+      details.preventDefault()
+      openOutside(url)
+      return
+    }
+    if (subframeNavigationAllowed(url, origin, details.frame ?? null, details)) return
     details.preventDefault()
   })
   contents.on('will-navigate', (event, url) => {
