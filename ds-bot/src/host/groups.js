@@ -6514,7 +6514,7 @@ export function install(rt) {
         }
         continue
       }
-      const own = round.kickoff || post.kickoff || post.goal !== undefined || post.images !== undefined || (post.references?.length ?? 0) > 0
+      const own = round.kickoff || (round.references?.length ?? 0) > 0 || post.kickoff || post.goal !== undefined || post.images !== undefined || (post.references?.length ?? 0) > 0
       if (own) {
         // Back into a scanned queue: leave the in-flight lane before the transfer, so the
         // post is never double-counted (or invisible) while it moves.
@@ -6692,6 +6692,7 @@ export function install(rt) {
       roomId: room.id,
       slots: [],
       starting: true,
+      hasReferences: (Array.isArray(queued) ? queued : []).some(post => (post?.references?.length ?? 0) > 0),
       abort: controller,
       userIdentities: new Set(
         (Array.isArray(queued) ? queued : [])
@@ -8839,7 +8840,7 @@ export function install(rt) {
   }
   rt.greetRoom = greetRoom
 
-  const pendingRoomLedgerDispatches = (room, { refsByIdentity } = {}) => {
+  const pendingRoomLedgerDispatches = (room, { resolveReferences } = {}) => {
     if (room === undefined) return []
     const book = bookOf(room.id)
     if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return []
@@ -8884,7 +8885,7 @@ export function install(rt) {
       if (hasInFlightRoomDrainSeq(room.id, record.seq)) continue
       if (recovering?.has(record.seq) === true) continue
       if (queuedSeqs.has(record.seq)) continue
-      const references = refsOfIdentity(refsByIdentity, { inboxId: record.messageId, rpcId: record.rpcId })
+      const references = typeof resolveReferences === 'function' ? resolveReferences(record) : undefined
       const mentions = mentionsIn(record.text ?? '', members, references ?? [])
       const invite = resolveUserInvite({ members, adminId: room.admin, mode: room.mode, mentions })
       const allSpeakers = addressedMembers(invite, members)
@@ -8992,36 +8993,37 @@ export function install(rt) {
     }
     // Reconcile against native session events before re-dispatching so a crash between
     // native `user/message` flush and ledger `supersede` flush never double-dispatches.
-    const liveRoomSession = agent?.session ?? liveSessionOf(rt.sessionOfRoom(room))
-    let roomSessionEvents
-    let roomSessionEventsReadable = false
+    const currentRoomSid = rt.sessionOfRoom(room)
+    const liveRoomSession = agent?.session ?? liveSessionOf(currentRoomSid)
+    const refsBySession = new Map()
+    const recordSessionRefs = (sid, events, readable) => {
+      if (typeof sid !== 'string' || sid === '') return
+      if (Array.isArray(events) && readable) refsBySession.set(sid, collectRoomSessionReferences(events))
+    }
     if (typeof liveRoomSession?.snapshotEvents === 'function') {
-      roomSessionEvents = liveRoomSession.snapshotEvents()
-      roomSessionEventsReadable = true
+      const roomSessionEvents = liveRoomSession.snapshotEvents()
+      recordSessionRefs(currentRoomSid, roomSessionEvents, true)
       await reconcileRoomLedgerWithSessionEvents(room, roomSessionEvents, { session: liveRoomSession })
     } else if (cachedColdRoomEvidence !== undefined) {
-      roomSessionEvents = cachedColdRoomEvidence.events
-      roomSessionEventsReadable = true
+      recordSessionRefs(currentRoomSid, cachedColdRoomEvidence.events, true)
       await reconcileRoomLedgerWithSessionEvents(
         room,
         cachedColdRoomEvidence.events,
         { persistedEvents: cachedColdRoomEvidence.events },
       )
     } else if (typeof rt.readSessionEvidence === 'function') {
-      const roomSid = rt.sessionOfRoom(room)
-      if (typeof roomSid === 'string' && roomSid !== '') {
+      if (typeof currentRoomSid === 'string' && currentRoomSid !== '') {
         try {
-          const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+          const evidence = await rt.readSessionEvidence(currentRoomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
           if (evidence?.status === 'ok' && Array.isArray(evidence.events)) {
-            roomSessionEvents = evidence.events
-            roomSessionEventsReadable = evidence.persisted === true
+            recordSessionRefs(currentRoomSid, evidence.events, evidence.persisted === true)
             await reconcileRoomLedgerWithSessionEvents(
               room,
               evidence.events,
               evidence.persisted === true ? { persistedEvents: evidence.events } : {},
             )
           } else if (evidence?.status === 'not_found') {
-            roomSessionEventsReadable = true
+            recordSessionRefs(currentRoomSid, undefined, true)
           } else if (evidence?.status === 'error') {
             rt.warn?.('ds-bot: deferring room ledger recovery for %s because room session evidence is unreadable: %s', room.id, evidence.error?.message ?? evidence.error ?? 'error')
             schedulePendingRoomLedgerRetry(room.id)
@@ -9038,8 +9040,73 @@ export function install(rt) {
       clearPendingRoomLedgerRetry(room.id)
       return 0
     }
-    const refsByIdentity = collectRoomSessionReferences(roomSessionEvents)
-    const beforeMemberCheck = pendingRoomLedgerDispatches(room, { refsByIdentity })
+    // Load persisted reference snapshots from any older room segment recorded on pending
+    // records (e.g. after changing the group folder rotated the room to a new Session).
+    const extraRefSessions = new Set()
+    let needsPartFallback = false
+    for (const item of initial) {
+      const srcSid = item.record?.eventSession
+      if (typeof srcSid === 'string' && srcSid !== '' && srcSid !== currentRoomSid) {
+        extraRefSessions.add(srcSid)
+      } else if (item.record?.hasReferences === true && !(typeof srcSid === 'string' && srcSid !== '')) {
+        needsPartFallback = true
+      }
+    }
+    if (needsPartFallback) {
+      for (const segment of room.parts ?? []) {
+        if (typeof segment?.sessionId === 'string' && segment.sessionId !== '' && segment.sessionId !== currentRoomSid) {
+          extraRefSessions.add(segment.sessionId)
+        }
+      }
+    }
+    for (const srcSid of extraRefSessions) {
+      const liveSrc = liveSessionOf(srcSid)
+      if (typeof liveSrc?.snapshotEvents === 'function') {
+        recordSessionRefs(srcSid, liveSrc.snapshotEvents(), true)
+        continue
+      }
+      if (typeof rt.readSessionEvidence !== 'function') {
+        recordSessionRefs(srcSid, undefined, false)
+        continue
+      }
+      try {
+        const evidence = await rt.readSessionEvidence(srcSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+        if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) === undefined || rt.readOnly?.() !== undefined) {
+          clearPendingRoomLedgerRetry(room.id)
+          return 0
+        }
+        if (evidence?.status === 'ok' && Array.isArray(evidence.events) && evidence.persisted === true) {
+          recordSessionRefs(srcSid, evidence.events, true)
+        } else {
+          recordSessionRefs(srcSid, undefined, false)
+        }
+      } catch {
+        recordSessionRefs(srcSid, undefined, false)
+      }
+    }
+    if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) === undefined || rt.readOnly?.() !== undefined) {
+      clearPendingRoomLedgerRetry(room.id)
+      return 0
+    }
+    const resolveReferences = (record) => {
+      const identity = { inboxId: record?.messageId, rpcId: record?.rpcId }
+      const srcSid = typeof record?.eventSession === 'string' && record.eventSession !== ''
+        ? record.eventSession
+        : currentRoomSid
+      const direct = refsOfIdentity(refsBySession.get(srcSid), identity)
+      if (direct !== undefined) return direct
+      if (record?.hasReferences === true && !(typeof record?.eventSession === 'string' && record.eventSession !== '')) {
+        const parts = room.parts ?? []
+        for (let i = parts.length - 1; i >= 0; i -= 1) {
+          const partSid = parts[i]?.sessionId
+          if (typeof partSid !== 'string' || partSid === '') continue
+          const found = refsOfIdentity(refsBySession.get(partSid), identity)
+          if (found !== undefined) return found
+        }
+      }
+      return undefined
+    }
+    const beforeMemberCheck = pendingRoomLedgerDispatches(room, { resolveReferences })
     if (beforeMemberCheck.length === 0) {
       if (hasPendingRoomLedgerWork(room)) {
         schedulePendingRoomLedgerRetry(room.id)
@@ -9060,9 +9127,9 @@ export function install(rt) {
     }
     // Re-read pending dispatches synchronously right before `trackRecoveredDispatches` (zero awaits
     // between snapshot and claim) so concurrent callers can never double-dispatch the same seq.
-    let pending = pendingRoomLedgerDispatches(room, { refsByIdentity })
+    let pending = pendingRoomLedgerDispatches(room, { resolveReferences })
     let hasMissingReferences = false
-    if (!roomSessionEventsReadable && pending.length > 0) {
+    if (pending.length > 0) {
       pending = pending.filter((item) => {
         if (item.record.hasReferences === true && item.references === undefined) {
           hasMissingReferences = true
@@ -9117,12 +9184,14 @@ export function install(rt) {
     }
     ensureRoomLog(room)
     const running = runningRound(room.id)
+    const runningHasReferences = (running?.references?.length ?? 0) > 0 || running?.hasReferences === true
     const canJoinRunning = running !== undefined && !running.starting && !running.closed && !running.abort?.signal.aborted
     let batch
     if (canJoinRunning) {
-      // Messages carrying session references require their own round (just like `joinRound`),
-      // so they never contaminate an active round's members with another message's references.
-      batch = running.kickoff ? [] : pending.filter(item => item.references === undefined)
+      // Messages carrying session references require their own isolated round — and a running
+      // round that already carries session references must never admit unrelated messages, or
+      // their speakers would receive the first message's exclusive reference snapshot.
+      batch = (running.kickoff || runningHasReferences) ? [] : pending.filter(item => item.references === undefined)
     } else if (pending.length > 1 && pending.some(item => item.references !== undefined)) {
       const firstRefAt = pending.findIndex(item => item.references !== undefined)
       batch = firstRefAt === 0 ? [pending[0]] : pending.slice(0, firstRefAt)
@@ -9210,8 +9279,8 @@ export function install(rt) {
       }
       if (finalizing.has(room.id) || running !== undefined) {
         const existingLater = laterPosts.get(room.id) ?? []
-        const hasAnyRefs = recoveredPosts.some(post => post.references !== undefined) || existingLater.some(post => (post?.references?.length ?? 0) > 0)
-        if (hasAnyRefs && (existingLater.length > 0 || recoveredPosts.length > 1)) {
+        const hasAnyRefs = runningHasReferences || recoveredPosts.some(post => post.references !== undefined) || existingLater.some(post => (post?.references?.length ?? 0) > 0)
+        if (hasAnyRefs && (runningHasReferences || existingLater.length > 0 || recoveredPosts.length > 1)) {
           schedulePendingRoomLedgerRetry(room.id)
           return 0
         }
