@@ -1334,7 +1334,13 @@ export function openCoordinationDb({
   function notifyInterruptionInternal(workRow, { ts, toolNames, toolCalls, failure } = {}) {
     if (!workRow || workRow.status !== 'needs_verification') return
     if (!INTERRUPTION_NOTICE_REASONS.has(workRow.pause_reason)) return
-    if (workRow.kind === 'foreground' || workRow.origin_kind === 'group' || workRow.origin_kind === 'group_report') return
+    // Foreground work belongs to the user, and room fan-out relay works (chain/caller/call
+    // rows, marked `meta.kind: room_*`) already surface interruptions through the group's own
+    // channel — only genuine bot-to-bot delegations need this notice, including delegations
+    // a member makes inside a group from its own non-relay work.
+    if (workRow.kind === 'foreground') return
+    const childMeta = fromJson(workRow.meta_json)
+    if (typeof childMeta?.kind === 'string' && childMeta.kind.startsWith('room_')) return
     const toolList = Array.isArray(toolNames) ? toolNames.filter(Boolean).slice(0, 8) : []
     const ranSummary = toolList.length > 0
       ? `it had already run: ${toolList.join(', ')}`
