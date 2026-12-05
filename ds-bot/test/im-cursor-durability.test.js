@@ -2910,17 +2910,16 @@ test('host R6 P1-1: a failed swap commit rolls credentials, account and markers 
   const realCheck = s.fake.check
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
   s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
-  // Fail exactly the commit save: it is the only save whose in-memory shape
-  // carries the NEW account together with the reset marker. Phase 1 (the
-  // intent marker) still saves fine, so the credentials genuinely reach the
-  // store before the commit fails — the exact R6 half-commit shape.
+  // Fail exactly the Phase 3 transactional commit save: Phase 1 (intent marker)
+  // saves fine, credentials reach the store, then Phase 3's transactional save fails.
   const realSave = s.rt.save
   let failCommit = true
-  s.rt.save = async (...args) => {
-    if (failCommit && one.pendingCursorReset === true && one.account?.id === 'bot2') {
+  s.rt.save = async (opts, ...rest) => {
+    if (failCommit && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
+      failCommit = false
       throw new Error('state file is read-only')
     }
-    return realSave(...args)
+    return realSave(opts, ...rest)
   }
   const secretName = `IM_TELEGRAM_${conn.id.slice(3, 9).toUpperCase()}_TOKEN`
   await assert.rejects(
@@ -3547,11 +3546,11 @@ test('host R7 P1-1: a failed credential rollback keeps the interrupted-swap gate
   // token can never be put back — the exact unverifiable-credential window.
   const realSave = s.rt.save
   const realSecretEndpoint = s.rt.secretEndpoint
-  s.rt.save = async (...args) => {
-    if (one.pendingCursorReset === true && one.account?.id === 'bot2') {
+  s.rt.save = async (opts, ...rest) => {
+    if (typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
       throw new Error('state file is read-only')
     }
-    return realSave(...args)
+    return realSave(opts, ...rest)
   }
   let breakKeychain = false
   s.rt.secretEndpoint = async (name, body) => {
@@ -3666,16 +3665,18 @@ test('host R7 P1-2: recovery serialized behind an in-flight swap never interleav
   let release
   const parked = new Promise((done) => { release = done })
   let parking = true
-  s.rt.save = async (...args) => {
-    if (parking && one.pendingCursorReset === true && one.account?.id === 'bot2') {
+  let enteredResolve
+  const enteredPromise = new Promise((done) => { enteredResolve = done })
+  s.rt.save = async (opts, ...rest) => {
+    if (parking && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
       parking = false
+      enteredResolve()
       await parked
     }
-    return realSave(...args)
+    return realSave(opts, ...rest)
   }
   const updating = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
-  const entered = await until(() => one.pendingCursorReset === true, 100)
-  assert.ok(entered !== undefined, 'the swap genuinely reached its commit staging before the recovery races it')
+  await enteredPromise
   // Fire the retry without awaiting it: its sync drives the recovery gate,
   // which the per-connection mutex serializes strictly behind the in-flight
   // swap — awaiting it before releasing the parked save would deadlock the
@@ -3891,12 +3892,12 @@ test('host R8 P1-1: concurrent save during failed swap rollback keeps pendingAcc
   const realSave = s.rt.save
   const realSecretEndpoint = s.rt.secretEndpoint
   let commitFailed = false
-  s.rt.save = async (...args) => {
-    if (!commitFailed && one.pendingCursorReset === true && one.account?.id === 'bot2') {
+  s.rt.save = async (opts, ...rest) => {
+    if (!commitFailed && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
       commitFailed = true
       throw new Error('commit save failed')
     }
-    return realSave(...args)
+    return realSave(opts, ...rest)
   }
   let rollbackEnteredResolve
   const rollbackEntered = new Promise(resolve => { rollbackEnteredResolve = resolve })
@@ -4052,4 +4053,209 @@ test('host R8 P2: repeated removals of the same chat stay bounded at 16 entries 
   const protectedEntries = entries.filter(item => item.current === true)
   assert.equal(protectedEntries.length, 1, 'only the latest removal current target is protected')
   assert.equal(protectedEntries[0].target, 'b_r8_17')
+})
+
+// R9 P1-1: a queued ordinary rt.save() while Phase 3 transactional save fails
+// must never snapshot or persist the new account or pendingCursorReset to disk.
+test('host R9 P1-1: queued ordinary save cannot commit a failed Phase 3 swap to disk', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  s.fake.env.runtime.set({ offset: 77 })
+  await delay(150)
+
+  s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
+  const realSave = s.rt.save
+  let phase3EnteredResolve
+  const phase3Entered = new Promise(resolve => { phase3EnteredResolve = resolve })
+  let releasePhase3
+  const phase3Gate = new Promise(resolve => { releasePhase3 = resolve })
+  let intercepted = false
+  s.rt.save = async (opts, ...rest) => {
+    if (!intercepted && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
+      intercepted = true
+      phase3EnteredResolve()
+      await phase3Gate
+      throw new Error('phase 3 commit failed')
+    }
+    return realSave(opts, ...rest)
+  }
+  const swapPromise = s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } })
+  await phase3Entered
+  // Ordinary queued save while Phase 3 is parked/failing must only see pre-swap account.
+  await realSave()
+  const midDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.equal(midDisk.account?.id, 'bot1', 'ordinary save during Phase 3 must never persist the uncommitted new account')
+  assert.equal(midDisk.pendingCursorReset, undefined, 'ordinary save during Phase 3 must never persist pendingCursorReset')
+
+  releasePhase3()
+  await assert.rejects(swapPromise, /phase 3 commit failed/)
+  s.rt.save = realSave
+  const finalDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.equal(finalDisk.account?.id, 'bot1')
+  assert.equal(finalDisk.pendingCursorReset, undefined)
+  assert.equal(finalDisk.pendingAccountSwap, undefined)
+})
+
+// R9 P1-2: if a connection already has a persisted interrupted-swap gate from
+// a previous failed rollback, a second swap that fails and rolls back its own
+// credentials must restore the pre-existing gate rather than deleting it.
+test('host R9 P1-2: a second failed swap whose rollback succeeds preserves a pre-existing swap gate', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  const secretName = one.secrets.token
+  s.fake.env.runtime.set({ offset: 77 })
+  await delay(150)
+
+  // First swap leaves a pre-existing unverifiable-credential gate (account=bot1, secret=tok-other).
+  const firstIntent = { account: 'bot2', accountEpoch: 1, at: 123 }
+  await s.rt.secretEndpoint('secret-set', { name: secretName, value: 'tok-other' })
+  one.pendingAccountSwap = { ...firstIntent }
+  await s.rt.save()
+
+  // Second swap to bot3 fails in Phase 3, and its own secret rollback back to tok-other succeeds.
+  s.fake.check = async () => ({ account: { id: 'bot3', name: '@thirdbot' } })
+  const realSave = s.rt.save
+  let failedPhase3 = false
+  s.rt.save = async (opts, ...rest) => {
+    if (!failedPhase3 && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot3') {
+      failedPhase3 = true
+      throw new Error('second swap phase 3 failed')
+    }
+    return realSave(opts, ...rest)
+  }
+  await assert.rejects(
+    s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-third' } }),
+    /second swap phase 3 failed/,
+  )
+  s.rt.save = realSave
+
+  assert.deepEqual(one.pendingAccountSwap, firstIntent, 'pre-existing gate stays in memory')
+  const onDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
+  assert.deepEqual(onDisk.pendingAccountSwap, firstIntent, 'pre-existing gate stays on disk')
+  assert.equal(s.rt.secretValue(secretName), 'tok-other')
+})
+
+// R9 P1-3: im-retry racing im-update({ enabled: false }) while credential check
+// is paused must never start the adapter even once.
+test('host R9 P1-3: concurrent im-retry never briefly connects an update that disables the connection', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  await s.rt.imEndpoint('im-update', { id: conn.id, enabled: false })
+  one.enabled = true
+  one.pendingAccountSwap = { account: 'bot-old', accountEpoch: 1, at: Date.now() }
+  await s.rt.save()
+  const connectsBefore = s.fake.connects
+
+  let checkEnteredResolve
+  const checkEntered = new Promise(resolve => { checkEnteredResolve = resolve })
+  let releaseCheck
+  const checkGate = new Promise(resolve => { releaseCheck = resolve })
+  s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
+  s.fake.check = async () => {
+    checkEnteredResolve()
+    await checkGate
+    return { account: { id: 'bot2', name: '@otherbot' } }
+  }
+  const updatePromise = s.rt.imEndpoint('im-update', { id: conn.id, enabled: false, fields: { token: 'tok-other' } })
+  await checkEntered
+  const retryPromise = s.rt.imEndpoint('im-retry', { id: conn.id })
+  await delay(50)
+  releaseCheck()
+  await Promise.all([updatePromise, retryPromise])
+  await delay(100)
+  assert.equal(one.enabled, false)
+  assert.equal(s.fake.connects, connectsBefore, 'disabled connection must never connect even briefly')
+})
+
+// R9 P1-4: !card redelivery claimed and canceled between consumedCardAction's
+// settleCard/settledEdits await and outer persistInboundSeen must reject retryably
+// and never write seenInbound.
+test('host R9 P1-4: !card redelivery claimed and canceled during card settle refuses seenInbound', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  await pairedHost(s)
+  const conn = Object.values(s.rt.state.im.connections)[0]
+  const sid = s.rt.chatOf('a')
+  const inboundKey = `${conn.id}:${conn.account.id}:dm-u1:r9-card-race`
+  const reqId = `im:telegram:${conn.id}:action:${conn.account.id}:inbound:${inboundKey}`
+  const events = [
+    {
+      type: 'agent/inbox/spliced',
+      data: {
+        target: 'next-turn',
+        start: 0,
+        removedCount: 0,
+        inserted: [{ id: reqId, source: { rpcId: reqId } }],
+      },
+    },
+  ]
+  const fakeAgent = {
+    id: sid,
+    status: 'running',
+    inbox: { nextTurn: [{ id: reqId, source: { rpcId: reqId } }], nextStep: [] },
+    session: { id: sid, snapshotEvents: () => [...events] },
+  }
+  const agents = new Map([[sid, fakeAgent]])
+  const realGet = s.ctx.get
+  s.ctx.get = (name) => (name === 'agents' ? agents : realGet?.(name))
+  s.ctx.sessions = {
+    get: id => (id === sid ? fakeAgent.session : undefined),
+    flush: async () => true,
+  }
+  assert.equal(await s.rt.confirmSessionFlushed(sid, reqId), true)
+  // Intercept findAdmittedForSend so right after the first confirmation succeeds,
+  // before outer persistInboundSeen runs, the inbox entry is claimed and canceled.
+  const realFind = s.rt.findAdmittedForSend
+  let claimedAfterConfirm = false
+  s.rt.findAdmittedForSend = async (args) => {
+    const res = await realFind(args)
+    if (!claimedAfterConfirm && args?.requestId === reqId && res?.admitted === true && res?.durable === true) {
+      claimedAfterConfirm = true
+      queueMicrotask(() => {
+        fakeAgent.inbox.nextTurn = []
+        fakeAgent.status = 'idle'
+        events.push(
+          { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+          { type: 'turn/end', data: {} },
+        )
+      })
+    }
+    return res
+  }
+  await assert.rejects(
+    dm(s, 'u1', '!card V1 ok', { messageId: 'r9-card-race' }),
+    err => err?.durable === false,
+    '!card redelivery must reject retryably when its inbox proof is claimed and canceled before persistInboundSeen',
+  )
+  assert.equal(claimedAfterConfirm, true)
+  assert.equal((conn.seenInbound ?? []).includes(inboundKey), false,
+    'seenInbound must not record a claimed/canceled !card answer')
+  s.rt.findAdmittedForSend = realFind
+  s.ctx.get = realGet
+})
+
+// R9 P2: removing an unbound re-discovered group demotes old current:true and trims >16 entries.
+test('host R9 P2: removing an unbound re-discovered group demotes old current protection and enforces cap', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.removedChatTargets = Array.from({ length: 18 }, (_, i) => ({
+    chatKey: 'grp-r9',
+    kind: 'group',
+    target: `b_old_${i}`,
+    ...(i === 17 ? { current: true } : {}),
+  }))
+  // Re-discover the same group without binding it, then remove it.
+  one.chats['grp-r9'] = { key: 'grp-r9', kind: 'group', title: 'Unbound G', seenAt: 99 }
+  await s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'grp-r9', remove: true })
+  const entries = (one.removedChatTargets ?? []).filter(item => item?.chatKey === 'grp-r9' && item?.kind === 'group')
+  assert.equal(entries.length, 16, 'unbound removal still trims per-chat history to 16')
+  assert.equal(entries.some(item => item.current === true), false, 'stale current:true protection is demoted on unbound removal')
 })
