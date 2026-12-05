@@ -3689,5 +3689,19 @@ const HOST_ZH = {
   'Hide hidden': '隐藏项',
   'New folder': '新建文件夹',
   'New folder name': '新文件夹名称',
+  // Account
+  'Sign in to DS Bot': '登录 DS Bot',
+  'Sign out of your DS Bot account?': '退出 DS Bot 账号？',
+  'Zhihu': '知乎',
+  'Signing in with {provider}': '正在使用 {provider} 登录',
+  'Copy link': '复制链接',
+  'Session expired. Sign in again.': '登录已过期，请重新登录。',
+  'Sign in required for this Relay Server': '此中转服务器需要登录账号',
+  'Your DS Bot session expired. Sign in again.': '你的 DS Bot 登录已过期，请重新登录。',
+  'Sign-in was cancelled.': '登录已取消。',
+  'Sign-in failed. Please try again.': '登录失败，请重试。',
+  'Sign-in timed out. Try again.': '登录超时，请重试。',
+  'Could not finish signing in. Check your network and try again.': '无法完成登录，请检查网络后重试。',
+  'DS Bot account is managed on the computer': 'DS Bot 账号只能在电脑端管理',
 }
 Object.assign(ZH, HOST_ZH)

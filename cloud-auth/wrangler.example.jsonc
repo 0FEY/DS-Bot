@@ -1,0 +1,21 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "dsbot-cloud-auth",
+  "main": "src/index.js",
+  "compatibility_date": "2026-10-23",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "auth.dsbot.app", "custom_domain": true }],
+  "vars": {
+    "AUTH_ISSUER": "https://auth.dsbot.app",
+    "AUTH_AUDIENCE": "dsbot-cloud",
+    "ALLOWED_WEB_ORIGINS": "https://relay.dsbot.app,https://dsbot.app"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "dsbot-cloud-auth",
+      "database_id": "<your-d1-database-id>"
+    }
+  ]
+}

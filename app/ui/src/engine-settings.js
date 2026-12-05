@@ -873,7 +873,7 @@ export function AccountSettingsPage({ readOnly = false, openModels }) {
     h(ReadOnlyBanner, { readOnly }),
     h(StatusAlert, { error: error || attemptErrorText }),
     h(EngineSection, {
-      title: t('Account'),
+      title: t('DeepSeek'),
       action: signedIn ? h('button', {
         type: 'button',
         className: 'bt-soft bt-soft-sm',
