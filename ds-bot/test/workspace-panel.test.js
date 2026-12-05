@@ -846,7 +846,7 @@ test('workspace-watch async ENOSPC awaits the initial poll baseline scan before 
   // baseline scan was NOT awaited, `watch` resolved while the scan was still capturing,
   // so a file written right after `watch` resolved landed INSIDE the baseline snapshot
   // and never emitted `workspace-changed`.
-  const realWork = realpathSync(workDir)
+  const realWork = await fsp.realpath(workDir)
   const origReaddir = fsp.readdir
   let scanWaiting = false
   let releaseScan
@@ -865,6 +865,10 @@ test('workspace-watch async ENOSPC awaits the initial poll baseline scan before 
   })
 
   const { rt, localFeedEvents } = createRuntime(workDir, { dshHome })
+  t.after(async () => {
+    releaseScan?.()
+    await rt.terminalDispose()
+  })
   rt.watchPlatform = 'linux'
   rt.workspaceWatchDebounceMs = 20
   rt.workspaceWatchPollMs = 30

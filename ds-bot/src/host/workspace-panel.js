@@ -1304,7 +1304,7 @@ export function install(rt) {
         // Same baseline guarantee as the fresh-session path: a mid-setup downgrade to
         // polling (subdir watch limit, async ENOSPC) must finish its baseline scan before
         // this watch resolves, or client writes land inside the snapshot and are lost.
-        if (!rootWatch.closed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
+        if (!rootWatch.closed && !existingSession.closed && !disposed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
           await rootWatch.pollBaseline
         }
         if (disposed || rootWatch.closed || existingSession.closed) {
@@ -1394,7 +1394,7 @@ export function install(rt) {
     }
     // Whatever way polling was entered (sync throw, async 'error', mid-sync downgrade),
     // resolve only once the initial baseline scan finished capturing the folder.
-    if (!rootWatch.closed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
+    if (!rootWatch.closed && !session.closed && !disposed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
       await rootWatch.pollBaseline
     }
 
