@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
-import { generateSigningJwk, sha256Base64Url, sha256Hex, verifyAccessToken } from '../src/crypto.js'
+import { generateSigningJwk, sha256Base64Url, sha256Hex, signAccessToken, verifyAccessToken } from '../src/crypto.js'
 import { handleRequest, resetRateLimits } from '../src/index.js'
 
 const SCHEMA = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
@@ -898,5 +898,295 @@ test('blocks open redirects, Login CSRF, duplicate params, consent deny, switch 
   } finally {
     resetRateLimits()
     env.DB.close()
+  }
+})
+
+test('rotates consent csrf_token on session binding so tx creator cannot forge consent POST', async () => {
+  resetRateLimits()
+  const env = await makeEnv({
+    OAUTH_CLIENTS_JSON: JSON.stringify([{
+      client_id: 'csrf-rotate-app',
+      client_secret: 'csrf-rotate-secret-0123456789',
+      name: 'CSRF Rotate App',
+      redirect_uris: ['https://rotate.example/cb'],
+    }]),
+  })
+  const now = Date.parse('2026-12-05T12:00:00Z')
+
+  try {
+    // Victim already has a valid browser session
+    const victimStart = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=csrf-rotate-app&redirect_uri=${encodeURIComponent('https://rotate.example/cb')}`,
+    ), env, { nowMs: now })
+    const { sessionCookie: victimSession } = await completeUpstreamGoogleLogin(env, await victimStart.text(), {
+      nowMs: now + 100,
+      profile: { sub: 'g-victim-1', name: 'Victim', email: 'victim@example.com', email_verified: true },
+    })
+
+    // Attacker creates a fresh transaction and scrapes tx + pre-session csrf_token from chooser HTML
+    const attackerStart = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=csrf-rotate-app&redirect_uri=${encodeURIComponent('https://rotate.example/cb')}&state=attacker-st`,
+    ), env, { nowMs: now + 2_000 })
+    assert.equal(attackerStart.status, 200)
+    const attackerHtml = await attackerStart.text()
+    const attackerTx = extractInputValue(attackerHtml, 'tx')
+    const preBindCsrf = extractInputValue(attackerHtml, 'csrf_token')
+    assert.ok(attackerTx && preBindCsrf)
+
+    // Victim opens /oauth2/authorize?tx=<attackerTx> -> binds session AND rotates csrf_token
+    const victimConsentRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?tx=${encodeURIComponent(attackerTx)}`,
+      { headers: { cookie: `__Host-dsb_session=${victimSession}` } },
+    ), env, { nowMs: now + 2_500 })
+    assert.equal(victimConsentRes.status, 200)
+    const victimConsentHtml = await victimConsentRes.text()
+    const postBindCsrf = extractInputValue(victimConsentHtml, 'csrf_token')
+    assert.ok(postBindCsrf)
+    assert.notEqual(postBindCsrf, preBindCsrf, 'csrf_token must rotate when binding browser session')
+
+    // Forged POST using pre-binding csrf_token is rejected with 403
+    const forgedPost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${victimSession}`,
+      },
+      body: new URLSearchParams({ tx: attackerTx, csrf_token: preBindCsrf, decision: 'allow' }),
+    }), env, { nowMs: now + 2_600 })
+    assert.equal(forgedPost.status, 403)
+
+    // Genuine POST using rotated csrf_token succeeds
+    const genuinePost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${victimSession}`,
+      },
+      body: new URLSearchParams({ tx: attackerTx, csrf_token: postBindCsrf, decision: 'allow' }),
+    }), env, { nowMs: now + 2_700 })
+    assert.equal(genuinePost.status, 302)
+    assert.ok(new URL(genuinePost.headers.get('location')).searchParams.get('code'))
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})
+
+test('blocks reserved first-party audience client_id and rejects id_token on /v1/me', async () => {
+  resetRateLimits()
+  const env = await makeEnv({
+    OAUTH_CLIENTS_JSON: JSON.stringify([{
+      client_id: 'dsbot-cloud',
+      client_secret: 'collision-attempt-secret-12345',
+      name: 'Reserved Collision',
+      redirect_uris: ['https://evil.example/cb'],
+    }]),
+  })
+  const now = Date.parse('2026-12-05T13:00:00Z')
+
+  try {
+    // Client using reserved AUTH_AUDIENCE as client_id must be rejected
+    const res = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=dsbot-cloud&redirect_uri=${encodeURIComponent('https://evil.example/cb')}`,
+    ), env, { nowMs: now })
+    assert.equal(res.status, 400)
+    assert.equal(res.headers.get('location'), null)
+
+    // Defense-in-depth: even a minted id_token with aud=dsbot-cloud & token_use=id_token is rejected by /v1/me
+    const privateJwk = JSON.parse(env.AUTH_JWT_PRIVATE_JWK)
+    const nowSec = Math.floor(now / 1000)
+    const forgedIdToken = await signAccessToken(privateJwk, {
+      iss: ISSUER,
+      sub: 'usr_fake',
+      aud: 'dsbot-cloud',
+      token_use: 'id_token',
+      iat: nowSec,
+      exp: nowSec + 3600,
+    }, { typ: 'JWT' })
+
+    const meRes = await handleRequest(new Request(`${ISSUER}/v1/me`, {
+      headers: { authorization: `Bearer ${forgedIdToken}` },
+    }), env, { nowMs: now + 100 })
+    assert.equal(meRes.status, 401)
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})
+
+test('concurrent upstream login clicks keep independent Login CSRF nonces, and upstream errors clean up tx', async () => {
+  resetRateLimits()
+  const env = await makeEnv({
+    OAUTH_CLIENTS_JSON: JSON.stringify([{
+      client_id: 'multi-tab-app',
+      client_secret: 'multi-tab-secret-0123456789',
+      name: 'Multi Tab App',
+      redirect_uris: ['https://multitab.example/cb'],
+    }]),
+  })
+  const now = Date.parse('2026-12-05T14:00:00Z')
+
+  try {
+    const start1 = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=multi-tab-app&redirect_uri=${encodeURIComponent('https://multitab.example/cb')}&state=t1`,
+    ), env, { nowMs: now })
+    const loginHref1 = extractLoginHref(await start1.text(), 'google')
+
+    const start2 = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=multi-tab-app&redirect_uri=${encodeURIComponent('https://multitab.example/cb')}&state=t2`,
+    ), env, { nowMs: now + 50 })
+    const loginHref2 = extractLoginHref(await start2.text(), 'google')
+
+    // Tab 1 starts upstream login -> gets cookie with nonce1
+    const loginRes1 = await handleRequest(new Request(`${ISSUER}${loginHref1}`), env, { nowMs: now + 100 })
+    const cookieAfter1 = extractCookieValue(loginRes1, '__Host-dsb_oauth_tx')
+    const state1 = new URL(loginRes1.headers.get('location')).searchParams.get('state')
+
+    // Tab 2 starts upstream login in same browser -> appends nonce2 without clobbering nonce1
+    const loginRes2 = await handleRequest(new Request(`${ISSUER}${loginHref2}`, {
+      headers: { cookie: `__Host-dsb_oauth_tx=${cookieAfter1}` },
+    }), env, { nowMs: now + 200 })
+    const cookieAfter2 = extractCookieValue(loginRes2, '__Host-dsb_oauth_tx')
+    const state2 = new URL(loginRes2.headers.get('location')).searchParams.get('state')
+    assert.ok(cookieAfter2.includes('.'), 'expected both nonces in cookie')
+
+    // Tab 1 completes first -> succeeds AND preserves nonce2 in updated cookie
+    const fetchFn = makeMockFetch({
+      'https://oauth2.googleapis.com/token': () => new Response(JSON.stringify({ access_token: 'g-access' }), { status: 200 }),
+      'https://openidconnect.googleapis.com/v1/userinfo': () => new Response(JSON.stringify({
+        sub: 'g-multi-1', name: 'Multi', email: 'multi@example.com', email_verified: true,
+      }), { status: 200 }),
+    })
+    const cb1 = await handleRequest(new Request(
+      `${ISSUER}/oauth/google/callback?code=g1&state=${encodeURIComponent(state1)}`,
+      { headers: { cookie: `__Host-dsb_oauth_tx=${cookieAfter2}` } },
+    ), env, { nowMs: now + 300, fetchFn })
+    assert.equal(cb1.status, 302)
+    assert.ok(extractCookieValue(cb1, '__Host-dsb_session'))
+    const cookieAfterCb1 = extractCookieValue(cb1, '__Host-dsb_oauth_tx')
+    assert.ok(cookieAfterCb1 && !cookieAfterCb1.includes('.'), 'expected remaining second nonce')
+
+    // Tab 2 returns upstream access_denied -> redirects error=access_denied, clears cookie, cleans tx
+    const cb2 = await handleRequest(new Request(
+      `${ISSUER}/oauth/google/callback?error=access_denied&state=${encodeURIComponent(state2)}`,
+      { headers: { cookie: `__Host-dsb_oauth_tx=${cookieAfterCb1}` } },
+    ), env, { nowMs: now + 400 })
+    assert.equal(cb2.status, 302)
+    const errUrl = new URL(cb2.headers.get('location'))
+    assert.equal(errUrl.searchParams.get('error'), 'access_denied')
+    assert.equal(errUrl.searchParams.get('state'), 't2')
+    assert.ok(getSetCookies(cb2).some(c => c.startsWith('__Host-dsb_oauth_tx=;') && c.includes('Max-Age=0')))
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})
+
+test('validates RFC 6749 response_type/prompt error codes and enforces single-winner concurrent code exchange', async () => {
+  resetRateLimits()
+  const secret = 'race-code-secret-0123456789'
+  const baseEnv = await makeEnv({
+    OAUTH_CLIENTS_JSON: JSON.stringify([{
+      client_id: 'race-client',
+      client_secret: secret,
+      name: 'Race Client',
+      redirect_uris: ['https://race.example/cb'],
+      auto_approve: true,
+    }]),
+  })
+  const now = Date.parse('2026-12-05T15:00:00Z')
+
+  try {
+    // Missing response_type -> invalid_request (RFC 6749 §4.1.2.1)
+    const missingRt = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?client_id=race-client&redirect_uri=${encodeURIComponent('https://race.example/cb')}&state=m1`,
+    ), baseEnv, { nowMs: now })
+    assert.equal(missingRt.status, 302)
+    assert.equal(new URL(missingRt.headers.get('location')).searchParams.get('error'), 'invalid_request')
+
+    // Unsupported response_type -> unsupported_response_type
+    const badRt = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=token&client_id=race-client&redirect_uri=${encodeURIComponent('https://race.example/cb')}&state=m2`,
+    ), baseEnv, { nowMs: now + 50 })
+    assert.equal(badRt.status, 302)
+    assert.equal(new URL(badRt.headers.get('location')).searchParams.get('error'), 'unsupported_response_type')
+
+    // Invalid prompt -> invalid_request
+    const badPrompt = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=race-client&redirect_uri=${encodeURIComponent('https://race.example/cb')}&prompt=bogus&state=m3`,
+    ), baseEnv, { nowMs: now + 100 })
+    assert.equal(badPrompt.status, 302)
+    assert.equal(new URL(badPrompt.headers.get('location')).searchParams.get('error'), 'invalid_request')
+
+    // Mint one authorization code
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=race-client&redirect_uri=${encodeURIComponent('https://race.example/cb')}`,
+    ), baseEnv, { nowMs: now + 200 })
+    const { sessionCookie, resumeUrl } = await completeUpstreamGoogleLogin(baseEnv, await startRes.text(), {
+      nowMs: now + 300,
+      profile: { sub: 'g-race-code', name: 'Racer', email: 'racer@example.com', email_verified: true },
+    })
+    const codeRes = await handleRequest(new Request(resumeUrl, {
+      headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
+    }), baseEnv, { nowMs: now + 1_500 })
+    const code = new URL(codeRes.headers.get('location')).searchParams.get('code')
+    assert.ok(code)
+
+    // Interleave two concurrent /oauth2/token calls right after SELECT oauth_codes, before UPDATE used_at
+    let paused = false
+    let hitPause
+    let releaseFirst
+    const reachedPause = new Promise(resolve => { hitPause = resolve })
+    const allowUpdate = new Promise(resolve => { releaseFirst = resolve })
+
+    const racingDb = {
+      prepare(sql) {
+        const inner = baseEnv.DB.prepare(sql)
+        return {
+          bind(...args) {
+            const bound = inner.bind(...args)
+            return {
+              run: () => bound.run(),
+              async first() {
+                const res = await bound.first()
+                if (!paused && sql.includes('FROM oauth_codes')) {
+                  paused = true
+                  hitPause()
+                  await allowUpdate
+                }
+                return res
+              },
+              all: () => bound.all(),
+            }
+          },
+        }
+      },
+    }
+
+    const makeTokenReq = () => new Request(`${ISSUER}/oauth2/token`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        authorization: basicHeader('race-client', secret),
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: 'https://race.example/cb',
+      }),
+    })
+
+    const firstExchange = handleRequest(makeTokenReq(), { ...baseEnv, DB: racingDb }, { nowMs: now + 2_000 })
+    await reachedPause
+    const secondExchange = await handleRequest(makeTokenReq(), baseEnv, { nowMs: now + 2_010 })
+    releaseFirst()
+    const firstResult = await firstExchange
+
+    assert.equal(secondExchange.status, 200)
+    assert.equal(firstResult.status, 400)
+    assert.equal((await firstResult.json()).error, 'invalid_grant')
+  } finally {
+    resetRateLimits()
+    baseEnv.DB.close()
   }
 })

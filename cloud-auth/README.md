@@ -49,6 +49,8 @@ Clients can be registered either via the `OAUTH_CLIENTS_JSON` Worker secret (qui
 
    Supported `token_endpoint_auth_method` values: `"client_secret"` (accepts either HTTP Basic or POST body), `"client_secret_basic"`, `"client_secret_post"`, or `"none"` (public client, requires PKCE `S256`).
 
+   > **Security note**: Keep `"auto_approve": false` for all external/third-party clients. Only enable `"auto_approve": true` for trusted first-party clients, as it skips the consent screen for any signed-in user visiting an authorization link. Always set `AUTH_ISSUER` explicitly in production (do not rely on the request host fallback). OAuth access tokens (`at+jwt`) are stateless JWTs valid for 1 hour until expiry; disabling a client in D1 `oauth_clients` revokes its `/oauth2/userinfo` access immediately.
+
 3. Hand the partner the `client_id`, plain `client_secret`, and discovery URL (`https://auth.dsbot.app/.well-known/openid-configuration`). Partners MUST key accounts on the immutable `sub` claim (not `email`, which may be absent for providers such as Zhihu).
 
 ## Test

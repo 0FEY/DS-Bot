@@ -686,11 +686,18 @@ async function authenticateBearer(request, env, nowMs) {
   const match = header.match(/^Bearer\s+(.+)$/i)
   if (!match) return { ok: false, code: 'ACCOUNT_AUTH_REQUIRED' }
   const signing = await parseSigningConfig(env)
-  return verifyAccessToken(match[1].trim(), signing.publicKeys, {
+  const verified = await verifyAccessToken(match[1].trim(), signing.publicKeys, {
     issuer: resolveIssuer(request, env),
     audience: resolveAudience(env),
+    expectedTyp: 'JWT',
     nowSec: Math.floor(nowMs / 1000),
   })
+  if (!verified.ok) return verified
+  // Reject third-party OAuth / OIDC tokens even if an audience collision were ever misconfigured.
+  if (verified.claims.token_use === 'id_token' || verified.claims.token_use === 'oauth_access') {
+    return { ok: false, code: 'ACCOUNT_AUTH_INVALID' }
+  }
+  return verified
 }
 
 async function handleMe(request, env, nowMs) {

@@ -36,6 +36,8 @@ const OAUTH_CODE_TTL_MS = 2 * 60_000
 const BROWSER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const BROWSER_SESSION_TTL_SEC = 7 * 24 * 60 * 60
 const LOGIN_TX_COOKIE_MAX_AGE_SEC = 10 * 60
+const MAX_LOGIN_TX_NONCES = 4
+const LOGIN_TX_NONCE_RE = /^[A-Za-z0-9_-]{24,64}$/
 const OAUTH_ACCESS_TOKEN_TTL_SEC = 3600
 const OAUTH_ID_TOKEN_TTL_SEC = 3600
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/
@@ -75,6 +77,24 @@ export function parseCookies(request) {
     if (key && !(key in out)) out[key] = val
   }
   return out
+}
+
+function parseLoginTxNonces(request, issuer) {
+  const cookies = parseCookies(request)
+  const raw = cookies[loginTxCookieName(issuer)] ?? ''
+  if (!raw) return []
+  return raw.split('.').filter(item => LOGIN_TX_NONCE_RE.test(item)).slice(-MAX_LOGIN_TX_NONCES)
+}
+
+function buildLoginTxCookie(issuer, nonces) {
+  const secure = isSecureIssuer(issuer)
+  if (nonces.length === 0) {
+    return buildCookie(loginTxCookieName(issuer), '', { maxAge: 0, secure })
+  }
+  return buildCookie(loginTxCookieName(issuer), nonces.slice(-MAX_LOGIN_TX_NONCES).join('.'), {
+    maxAge: LOGIN_TX_COOKIE_MAX_AGE_SEC,
+    secure,
+  })
 }
 
 function redirectWithCookies(location, cookies = []) {
@@ -452,6 +472,9 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     if (!responseTypeParam.ok || !scopeParam.ok || !nonceParam.ok || !challengeParam.ok || !challengeMethodParam.ok || !promptParam.ok) {
       return redirectError('invalid_request', 'Duplicate OAuth query parameter')
     }
+    if (!responseTypeParam.value) {
+      return redirectError('invalid_request', 'Missing response_type parameter')
+    }
     if (responseTypeParam.value !== 'code') {
       return redirectError('unsupported_response_type', 'Only response_type=code is supported')
     }
@@ -587,10 +610,12 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     }))
   }
 
-  // Bind the pending transaction to this authenticated browser session for CSRF defense.
+  // Bind the pending transaction to this authenticated browser session and rotate csrf_token
+  // so a transaction creator cannot reuse a pre-authentication CSRF token against the victim.
+  const boundCsrfToken = randomToken(24)
   await env.DB.prepare(
-    'UPDATE oauth_transactions SET session_id = ? WHERE id = ?',
-  ).bind(session.id, tx.id).run()
+    'UPDATE oauth_transactions SET session_id = ?, csrf_token = ? WHERE id = ?',
+  ).bind(session.id, boundCsrfToken, tx.id).run()
 
   const html = renderConsentPage({
     client,
@@ -598,7 +623,7 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     scopes,
     user,
     txId: tx.id,
-    csrfToken: tx.csrf_token,
+    csrfToken: boundCsrfToken,
   })
   return htmlResponse(html, { status: 200, redirectOrigin })
 }
@@ -669,10 +694,8 @@ export async function handleOAuth2LoginStart(request, env, providerId, { issuer,
 
   const callbackUrl = `${issuer}/oauth/${provider.id}/callback`
   const authorizeUrl = provider.buildAuthorizeUrl(env, { state, callbackUrl })
-  const txCookie = buildCookie(loginTxCookieName(issuer), flowNonce, {
-    maxAge: LOGIN_TX_COOKIE_MAX_AGE_SEC,
-    secure: isSecureIssuer(issuer),
-  })
+  const nextNonces = [...parseLoginTxNonces(request, issuer), flowNonce].slice(-MAX_LOGIN_TX_NONCES)
+  const txCookie = buildLoginTxCookie(issuer, nextNonces)
   return redirectWithCookies(authorizeUrl, [txCookie])
 }
 
@@ -686,27 +709,29 @@ export async function handleOAuth2IdpCallback(request, env, {
   fetchFn,
   upsertIdentity,
 }) {
-  const clearLoginCookie = buildCookie(loginTxCookieName(issuer), '', {
-    maxAge: 0,
-    secure: isSecureIssuer(issuer),
-  })
-
-  // Prevent OAuth Login CSRF (RFC 9700 §4.7.1): require the browser cookie bound to this auth_request.
-  const cookies = parseCookies(request)
-  const flowNonce = cookies[loginTxCookieName(issuer)]
-  if (!flowNonce) {
+  // Prevent OAuth Login CSRF (RFC 9700 §4.7.1): require a browser cookie nonce bound to this auth_request.
+  const existingNonces = parseLoginTxNonces(request, issuer)
+  if (existingNonces.length === 0) {
     return htmlResponse(renderErrorPage({
       message: 'Sign-in verification cookie is missing. Please try signing in again.',
       code: 'invalid_state',
-    }), { status: 400, extraHeaders: { 'set-cookie': clearLoginCookie } })
+    }), { status: 400, extraHeaders: { 'set-cookie': buildLoginTxCookie(issuer, []) } })
   }
-  const actualHash = await sha256Hex(flowNonce)
-  if (!constantTimeEqual(actualHash, authReq.code_challenge)) {
+  let matchedIndex = -1
+  for (let i = 0; i < existingNonces.length; i += 1) {
+    const candidateHash = await sha256Hex(existingNonces[i])
+    if (constantTimeEqual(candidateHash, authReq.code_challenge)) {
+      matchedIndex = i
+    }
+  }
+  if (matchedIndex === -1) {
     return htmlResponse(renderErrorPage({
       message: 'Sign-in verification failed. Please try signing in again.',
       code: 'invalid_state',
-    }), { status: 400, extraHeaders: { 'set-cookie': clearLoginCookie } })
+    }), { status: 400, extraHeaders: { 'set-cookie': buildLoginTxCookie(issuer, existingNonces) } })
   }
+  const remainingNonces = existingNonces.filter((_, idx) => idx !== matchedIndex)
+  const updateLoginCookie = buildLoginTxCookie(issuer, remainingNonces)
 
   const txId = authReq.client_state
   const tx = txId
@@ -720,7 +745,7 @@ export async function handleOAuth2IdpCallback(request, env, {
     return htmlResponse(renderErrorPage({
       message: 'This authorization request has expired. Please start again from the requesting app.',
       code: 'expired_state',
-    }), { status: 400, extraHeaders: { 'set-cookie': clearLoginCookie } })
+    }), { status: 400, extraHeaders: { 'set-cookie': updateLoginCookie } })
   }
 
   const client = await findOAuthClient(env, tx.client_id)
@@ -729,7 +754,7 @@ export async function handleOAuth2IdpCallback(request, env, {
     return htmlResponse(renderErrorPage({
       message: 'The requesting application is no longer authorized.',
       code: 'invalid_client',
-    }), { status: 400, extraHeaders: { 'set-cookie': clearLoginCookie } })
+    }), { status: 400, extraHeaders: { 'set-cookie': updateLoginCookie } })
   }
 
   if (upstreamError || !upstreamCode) {
@@ -737,7 +762,7 @@ export async function handleOAuth2IdpCallback(request, env, {
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: upstreamError === 'access_denied' ? 'access_denied' : 'server_error',
       state: tx.state,
-    }), [clearLoginCookie])
+    }), [updateLoginCookie])
   }
 
   const callbackUrl = `${issuer}/oauth/${provider.id}/callback`
@@ -749,7 +774,7 @@ export async function handleOAuth2IdpCallback(request, env, {
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'server_error',
       state: tx.state,
-    }), [clearLoginCookie])
+    }), [updateLoginCookie])
   }
 
   const nowIso = new Date(nowMs).toISOString()
@@ -760,21 +785,22 @@ export async function handleOAuth2IdpCallback(request, env, {
     await env.DB.prepare(
       `UPDATE oauth_transactions
        SET session_id = ?,
+           csrf_token = ?,
            prompt = CASE WHEN prompt = 'login' THEN NULL ELSE prompt END
        WHERE id = ?`,
-    ).bind(session.id, tx.id).run()
+    ).bind(session.id, randomToken(24), tx.id).run()
   } catch {
     await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run().catch(() => {})
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'server_error',
       state: tx.state,
-    }), [clearLoginCookie])
+    }), [updateLoginCookie])
   }
 
   const sessionCookie = buildSessionCookie(issuer, session.rawToken)
   return redirectWithCookies(
     `${issuer}/oauth2/authorize?tx=${encodeURIComponent(tx.id)}`,
-    [sessionCookie, clearLoginCookie],
+    [sessionCookie, updateLoginCookie],
   )
 }
 
@@ -1055,6 +1081,7 @@ export async function handleOAuth2Token(request, env, { issuer, nowMs, loadUserS
     responseBody.id_token = await signAccessToken(signing.privateJwk, {
       iss: issuer,
       aud: client.client_id,
+      token_use: 'id_token',
       iat: nowSec,
       exp: nowSec + OAUTH_ID_TOKEN_TTL_SEC,
       auth_time: row.auth_time,

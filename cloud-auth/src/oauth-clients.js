@@ -24,10 +24,11 @@ export function isValidClientId(value) {
 export function isValidOAuthRedirectUri(rawUri) {
   if (typeof rawUri !== 'string' || rawUri.length === 0 || rawUri.length > 512) return false
   if (CONTROL_CHAR_RE.test(rawUri)) return false
+  // Check raw string before URL normalization collapses dot-segments.
+  if (/(?:^|\/)\.\.(?:\/|\?|$)/.test(rawUri)) return false
   let parsed
   try { parsed = new URL(rawUri) } catch { return false }
   if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return false
-  if (parsed.pathname.split('/').includes('..')) return false
   if (parsed.protocol === 'https:') return true
   if (parsed.protocol === 'http:') {
     const host = parsed.hostname.toLowerCase()
@@ -144,8 +145,14 @@ export function parseEnvOAuthClients(env) {
   return map
 }
 
+function isReservedClientId(clientId, env) {
+  const configuredAud = typeof env?.AUTH_AUDIENCE === 'string' ? env.AUTH_AUDIENCE.trim() : ''
+  const firstPartyAud = configuredAud !== '' ? configuredAud : 'dsbot-cloud'
+  return clientId === firstPartyAud || clientId === 'dsbot-cloud'
+}
+
 export async function findOAuthClient(env, clientId) {
-  if (!isValidClientId(clientId)) return null
+  if (!isValidClientId(clientId) || isReservedClientId(clientId, env)) return null
 
   if (env?.DB) {
     const row = await env.DB.prepare(
