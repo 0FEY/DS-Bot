@@ -15,6 +15,17 @@ import { buildOpenOsCommand, classifyOfficeError, detectAvailableShells, install
 import { isGitignored, parseGitignore } from '../src/host/workspace-search.js'
 import { parseXlsxBuffer } from '../src/host/xlsx-preview.js'
 
+// Event-driven bounded wait: replaces fixed sleeps for positive assertions so loaded CI
+// runners cannot flake a test whose event simply arrives later than the sleep budget.
+async function waitUntil(predicate, { timeoutMs = 2000, intervalMs = 5, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (await predicate()) return
+    if (Date.now() >= deadline) throw new Error(`waitUntil timed out after ${timeoutMs}ms: ${label}`)
+    await new Promise(resolve => setTimeout(resolve, intervalMs))
+  }
+}
+
 function createRuntime(rootDir, { dshHome, workspaceChanges, subprocess, bots, liveSessions, chatOwners, extraRt } = {}) {
   const localFeedEvents = []
   const sharedFeedEvents = []
@@ -415,9 +426,10 @@ test('terminal endpoints preserve scrubbedParentEnv, publish only to local feed 
   const utf8 = Buffer.from('你好终端$ ', 'utf8')
   output.write(utf8.subarray(0, 4))
   output.write(utf8.subarray(4))
-  await new Promise(resolve => setTimeout(resolve, 40))
-
-  assert.equal(localFeedEvents.some(e => e.event === 'terminal' && e.data.id === opened.id && e.data.chunk.includes('你好终端$ ')), true)
+  await waitUntil(
+    () => localFeedEvents.some(e => e.event === 'terminal' && e.data.id === opened.id && e.data.chunk.includes('你好终端$ ')),
+    { label: 'batched terminal output reaches the local feed' },
+  )
   assert.equal(sharedFeedEvents.length, 0, 'terminal output must never go to shared remote feed')
 
   await rt.terminalEndpoint('input', { id: opened.id, data: 'ls\r' })
@@ -459,17 +471,22 @@ test('terminal endpoints preserve scrubbedParentEnv, publish only to local feed 
   // A fixed-size part never cuts an astral surrogate pair in half.
   const beforeAstral = readAll.end
   output.write(`${'a'.repeat(4095)}😀z`)
-  await new Promise(resolve => setTimeout(resolve, 40))
-  const astral = await rt.terminalEndpoint('read', { id: opened.id, after: beforeAstral })
+  let astral
+  await waitUntil(async () => {
+    astral = await rt.terminalEndpoint('read', { id: opened.id, after: beforeAstral })
+    return astral.parts.map(part => part.text).join('').endsWith('😀z')
+  }, { label: 'astral output lands in scrollback parts' })
   assert.equal(astral.parts[0].text.length, 4095)
   assert.equal(astral.parts.map(part => part.text).join(''), `${'a'.repeat(4095)}😀z`)
 
   // Scrollback trimming drops whole numbered parts. A client behind the trim hears that
   // honestly; one at the exact retained boundary still reads every later part once.
   for (let index = 0; index < 18; index += 1) output.write(`${'x'.repeat(4090)}${index}\n`)
-  await new Promise(resolve => setTimeout(resolve, 60))
-  const trimmed = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
-  assert.equal(trimmed.truncated, true)
+  let trimmed
+  await waitUntil(async () => {
+    trimmed = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
+    return trimmed.truncated === true
+  }, { label: 'scrollback trimming kicks in' })
   assert.equal(trimmed.parts[0].seq, trimmed.start)
   assert.ok(trimmed.start > 1)
   const exact = await rt.terminalEndpoint('read', { id: opened.id, after: trimmed.start - 1 })
@@ -486,9 +503,11 @@ test('terminal endpoints preserve scrubbedParentEnv, publish only to local feed 
 
   // Exit is part of the catch-up state even when its live event was not received.
   resolveDone({ exitCode: 7 })
-  await new Promise(resolve => setTimeout(resolve, 20))
-  const afterExit = await rt.terminalEndpoint('read', { id: opened.id, after: trimmed.end })
-  assert.equal(afterExit.exited, true)
+  let afterExit
+  await waitUntil(async () => {
+    afterExit = await rt.terminalEndpoint('read', { id: opened.id, after: trimmed.end })
+    return afterExit.exited === true
+  }, { label: 'exit is part of the catch-up state' })
   assert.equal(afterExit.exitCode, 7)
 
   const listed = await rt.terminalEndpoint('list')
@@ -614,7 +633,7 @@ test('workspace-watch debounces events, ignores .git/node_modules, bounds watche
   watchers[0].onEvent('rename', 'src/a.js')
   watchers[0].onEvent('change', 'src/b.js')
   watchers[0].onEvent('change', 'README.md')
-  await new Promise(resolve => setTimeout(resolve, 45))
+  await waitUntil(() => localFeedEvents.length > 0, { label: 'debounced workspace-changed event' })
   assert.equal(localFeedEvents.length, 1)
   assert.equal(localFeedEvents[0].event, 'workspace-changed')
   assert.deepEqual(localFeedEvents[0].data.paths.sort(), ['README.md', 'src/a.js', 'src/b.js'])
@@ -670,7 +689,7 @@ test('workspace-watch never passes recursive:true on Linux, falls back to pollin
   assert.equal(linuxWatches.length, 2, 'watches root and expanded src only (skips ignored .git)')
   // Overflow (> 64 distinct paths) sets overflow: true in the debounced payload.
   for (let i = 0; i < 70; i += 1) linuxWatches[0].onEvent('change', `f-${i}.txt`)
-  await new Promise(resolve => setTimeout(resolve, 45))
+  await waitUntil(() => linuxEvents.length > 0, { label: 'overflow workspace-changed event' })
   assert.equal(linuxEvents.length, 1)
   assert.equal(linuxEvents[0].data.overflow, true)
   assert.equal(linuxEvents[0].data.paths.length, 64)
@@ -690,8 +709,7 @@ test('workspace-watch never passes recursive:true on Linux, falls back to pollin
   const wPoll = await rtPoll.workspaceEndpoint('watch', { sessionId: 'b1' })
   assert.equal(wPoll.mode, 'poll')
   writeFileSync(join(workDir, 'created-by-poll.txt'), 'hello')
-  await new Promise(resolve => setTimeout(resolve, 110))
-  assert.equal(pollEvents.some(e => e.event === 'workspace-changed'), true, 'polling fallback emits workspace-changed')
+  await waitUntil(() => pollEvents.some(e => e.event === 'workspace-changed'), { label: 'polling fallback emits workspace-changed' })
   await rtPoll.terminalDispose()
 
   // 3. Orphan grace cleanup closes watches once local SSE client count drops to 0.
@@ -716,8 +734,7 @@ test('workspace-watch never passes recursive:true on Linux, falls back to pollin
   assert.equal(orphanWatchers[0].closed, false)
   localClients = 0
   for (const fn of clientListeners) fn(0)
-  await new Promise(resolve => setTimeout(resolve, 70))
-  assert.equal(orphanWatchers[0].closed, true, 'orphaned watches close after grace period when no local SSE clients remain')
+  await waitUntil(() => orphanWatchers[0].closed === true, { label: 'orphaned watches close after grace period when no local SSE clients remain' })
   await rtOrphan.terminalDispose()
 
   // 4. Mid-await terminalDispose leaks zero watchers even if resolveWorkspaceRoot is slow.
@@ -806,11 +823,82 @@ test('workspace-watch never passes recursive:true on Linux, falls back to pollin
   const wCap = await rtCap.workspaceEndpoint('watch', { sessionId: 'b1' })
   assert.equal(wCap.mode, 'poll')
   writeFileSync(join(bigDir, 'item-0.txt'), 'v2-changed')
-  await new Promise(resolve => setTimeout(resolve, 110))
+  await waitUntil(() => capEvents.some(e => e.event === 'workspace-changed'), { label: 'bounded poll still detects file change' })
   const capEvent = capEvents.find(e => e.event === 'workspace-changed')
   assert.ok(capEvent, 'bounded poll still detects file change')
   assert.equal(capEvent.data.overflow, true, 'poll exceeding max entries marks overflow: true')
   await rtCap.terminalDispose()
+})
+
+test('workspace-watch async ENOSPC awaits the initial poll baseline scan before resolving', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dsb-wp-asyncbase-'))
+  const dshHome = mkdtempSync(join(tmpdir(), 'dsb-wp-asyncbase-dsh-'))
+  mkdirSync(join(workDir, 'src'), { recursive: true })
+  writeFileSync(join(workDir, 'a.txt'), 'v1')
+  t.after(() => {
+    rmSync(workDir, { recursive: true, force: true })
+    rmSync(dshHome, { recursive: true, force: true })
+  })
+
+  // Real Linux `ENOSPC` arrives asynchronously through the watcher's 'error' event, NOT as
+  // a synchronous throw from fs.watch. Simulate that exactly: the root watcher attaches
+  // fine, then errors on the next microtask. Regression: when the downgrade-to-poll
+  // baseline scan was NOT awaited, `watch` resolved while the scan was still capturing,
+  // so a file written right after `watch` resolved landed INSIDE the baseline snapshot
+  // and never emitted `workspace-changed`.
+  const realWork = realpathSync(workDir)
+  const origReaddir = fsp.readdir
+  let scanWaiting = false
+  let releaseScan
+  const scanGate = new Promise((resolve) => { releaseScan = resolve })
+  fsp.readdir = async (path, ...rest) => {
+    if (String(path) === realWork) {
+      scanWaiting = true
+      await scanGate
+    }
+    return origReaddir(path, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fsp.readdir = origReaddir
+    syncBuiltinESMExports()
+  })
+
+  const { rt, localFeedEvents } = createRuntime(workDir, { dshHome })
+  rt.watchPlatform = 'linux'
+  rt.workspaceWatchDebounceMs = 20
+  rt.workspaceWatchPollMs = 30
+  rt.watchWorkspaceDir = (dir, opts, onEvent) => {
+    const watcher = {
+      dir, opts, onEvent, closed: false,
+      close() { this.closed = true },
+      on(type, fn) {
+        if (type === 'error') {
+          queueMicrotask(() => {
+            const err = new Error('inotify watch limit reached')
+            err.code = 'ENOSPC'
+            fn(err)
+          })
+        }
+        return watcher
+      },
+    }
+    return watcher
+  }
+
+  let watchSettled = false
+  const watchPending = rt.workspaceEndpoint('watch', { sessionId: 'b1' }).then(
+    (value) => { watchSettled = true; return value },
+    (error) => { watchSettled = true; throw error },
+  )
+  await waitUntil(() => scanWaiting, { label: 'initial baseline scan reaches the gated readdir' })
+  assert.equal(watchSettled, false, 'watch must not resolve before the initial poll baseline scan captures the folder')
+  releaseScan()
+  const w = await watchPending
+  assert.equal(w.mode, 'poll')
+  writeFileSync(join(workDir, 'created-after-resolve.txt'), 'hello')
+  await waitUntil(() => localFeedEvents.some(e => e.event === 'workspace-changed'), { label: 'polling fallback detects a file written right after watch resolves' })
+  await rt.terminalDispose()
 })
 
 test('buildOpenOsCommand safely formats Windows reveal/open commands, scrubs sensitive env, and openOsPath checks exit status', async (t) => {
@@ -1596,9 +1684,11 @@ test('terminal-clear, terminal-rename, terminal-shells, and shell selection vali
 
   // Emit output, then clear server scrollback -> fresh reconnect must NOT get old output or false truncation.
   output.write('secret-before-clear\r\n')
-  await new Promise(resolve => setTimeout(resolve, 40))
-  const beforeClear = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
-  assert.match(beforeClear.chunk, /secret-before-clear/)
+  let beforeClear
+  await waitUntil(async () => {
+    beforeClear = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
+    return /secret-before-clear/.test(beforeClear.chunk)
+  }, { label: 'pre-clear output lands in scrollback' })
 
   const cleared = await rt.terminalEndpoint('clear', { id: opened.id })
   assert.equal(cleared.ok, true)
@@ -1615,8 +1705,11 @@ test('terminal-clear, terminal-rename, terminal-shells, and shell selection vali
   // Output arriving after clear still streams cleanly with zero old output, and a fresh reopen
   // (`terminal-list` with empty positions) returns clearedAt + contiguous post-clear parts without truncation.
   output.write('fresh-after-clear\r\n')
-  await new Promise(resolve => setTimeout(resolve, 40))
-  const postClearRead = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
+  let postClearRead
+  await waitUntil(async () => {
+    postClearRead = await rt.terminalEndpoint('read', { id: opened.id, after: 0 })
+    return postClearRead.chunk.includes('fresh-after-clear\r\n')
+  }, { label: 'post-clear output lands in scrollback' })
   assert.equal(postClearRead.truncated, false)
   assert.equal(postClearRead.clearedAt, cleared.end)
   assert.equal(postClearRead.chunk, 'fresh-after-clear\r\n')
