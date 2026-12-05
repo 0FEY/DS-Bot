@@ -64,6 +64,37 @@ export function install(rt, host) {
   const recipientRevokeEpoch = new Map()
   const noDraftRevokeEpoch = new Map()
 
+  // Credential writes (refresh rotation, sign-in, add, remove) are one serialized
+  // mutation per mailbox address, fenced by a monotonic epoch — the same design as
+  // the connector engine's connection epochs. A refresh otherwise interleaves its
+  // async writes with a delete or re-login and resurrects or overwrites credentials.
+  const credentialEpochs = new Map()
+  const credentialMutations = new Map()
+  const credentialKeyOf = address => String(address ?? '').toLowerCase()
+  const credentialEpochOf = key => credentialEpochs.get(key) ?? 0
+  const bumpCredentialEpoch = key => credentialEpochs.set(key, credentialEpochOf(key) + 1)
+  const mutateCredentials = (key, task) => {
+    const previous = credentialMutations.get(key) ?? Promise.resolve()
+    const current = previous.catch(() => {}).then(task)
+    credentialMutations.set(key, current)
+    const cleanup = () => { if (credentialMutations.get(key) === current) credentialMutations.delete(key) }
+    current.then(cleanup, cleanup)
+    return current
+  }
+  const updateCredentials = (key, task) => {
+    // The eager bump invalidates any in-flight refresh right away; the terminal bump in
+    // finally closes the gap where a refresh started after the eager bump paired the new
+    // epoch with pre-mutation credentials, even if the mutation throws partway through.
+    bumpCredentialEpoch(key)
+    return mutateCredentials(key, async () => {
+      try {
+        return await task()
+      } finally {
+        bumpCredentialEpoch(key)
+      }
+    })
+  }
+
   const conflictError = (message) => Object.assign(new Error(message), { code: 'bot/conflict', status: 409 })
   const readOnlyError = (reason) => Object.assign(new Error(reason), { code: 'bot/read-only' })
   const sendOutcomeKey = (id, sendingAt) => `${id}\0${sendingAt}`
@@ -335,68 +366,140 @@ export function install(rt, host) {
   async function refreshGoogle(account) {
     if (disposed) return false
     if (rt.readOnly?.() !== undefined) { await rt.loadSecrets?.(); return false }
-    const key = account.id ?? account.address
-    if (refreshing.has(key)) return refreshing.get(key)
+    // The generation fence is keyed by the mailbox address, which is also what the
+    // secrets are named from; legacy duplicate rows sharing one address must share it.
+    const key = credentialKeyOf(account.address)
+    // The deduplication entry is bound to the credential epoch captured synchronously
+    // at the start of the refresh and to the liveness of its account: after a delete,
+    // re-add, or re-login (each of which advances the epoch) a new refresh must never
+    // join the doomed in-flight one, and the stale entry's cleanup must never delete
+    // the newer entry that superseded it.
+    const startEpoch = credentialEpochOf(key)
+    const inflight = refreshing.get(key)
+    if (inflight !== undefined && inflight.epoch === credentialEpochOf(key) && !inflight.isGone()) return inflight.promise
+    const entry = { epoch: startEpoch, isGone: () => true, promise: null }
     const run = (async () => {
       const tokenName = mailSecretName(account.address, 'TOKEN')
       const refreshName = mailSecretName(account.address, 'REFRESH')
       const liveAccount = () => (account.id !== undefined ? accounts()[account.id] : undefined)
       const hadLive = liveAccount() !== undefined
       const gone = () => disposed || (hadLive && liveAccount() === undefined)
+      entry.isGone = gone
       if (typeof rt.resolveExternalForBot === 'function') {
         await rt.resolveExternalForBot(undefined, { names: [refreshName] }).catch(() => {})
       }
       if (gone()) return false
+      if (credentialEpochOf(key) !== startEpoch) return false
+      // Read the credentials and the epoch in one synchronous pair. A mutation that
+      // already landed its eager epoch bump invalidates this pair either way (it ends
+      // with a terminal bump); one that has not started yet sees this refresh commit
+      // first, inside the shared per-address serialization.
       const tokenBefore = rt.secretValue(tokenName)
       const refresh = rt.secretValue(refreshName)
+      const epoch = credentialEpochOf(key)
+      const epochChanged = () => credentialEpochOf(key) !== epoch
       if (typeof refresh !== 'string' || refresh === '') {
-        const target = liveAccount() ?? account
-        target.error = 'Sign in again'
-        await rt.save?.().catch(() => {})
+        // The error writeback is a credential mutation itself: it must serialize with
+        // concurrent adds and removals on the same per-address chain, and re-verify
+        // nothing changed by the time it runs rather than stamp a superseded account.
+        if (!gone() && !epochChanged() && rt.secretValue(refreshName) === refresh) {
+          await mutateCredentials(key, async () => {
+            if (gone() || epochChanged() || rt.secretValue(refreshName) !== refresh) return
+            const target = liveAccount() ?? account
+            target.error = 'Sign in again'
+            await rt.save?.().catch(() => {})
+          })
+        }
         rt.warn('ds-bot: connector mail token refresh failed (client: manual/Google; missing refresh token)')
         return false
       }
       const rotated = () => rt.secretValue(refreshName) !== refresh || rt.secretValue(tokenName) !== tokenBefore
+      const purpose = `Mailbox ${account.address}`
+      const written = []
+      const previousValues = new Map()
+      const writeRotated = async (name, value) => {
+        if (!previousValues.has(name)) previousValues.set(name, rt.secretValue(name))
+        await host.secrets.writeSecret(name, value, purpose)
+      }
+      const revertWritten = async () => {
+        for (const [name, value] of [...written].reverse()) {
+          if (rt.secretValue(name) !== value) continue
+          const previous = previousValues.get(name)
+          if (previous === undefined) await rt.secretEndpoint?.('secret-delete', { name })?.catch(() => {})
+          else await host.secrets.writeSecret(name, previous, purpose).catch(() => {})
+        }
+      }
+      const stale = async () => {
+        if (!gone() && !epochChanged()) return false
+        await revertWritten()
+        rt.warn('ds-bot: connector mail token refresh discarded: the account changed while it was being written')
+        return true
+      }
       try {
         const client = googleClient()
         const discovery = await resolveGoogleDiscovery()
-        if (gone()) return false
+        if (gone() || epochChanged()) return false
         const tokens = await refreshTokens(
           discovery,
           { client_id: client.id, client_secret: client.secret },
           refresh,
           { scope: GOOGLE_SCOPES, expectedTokenEndpointOrigin: GOOGLE_TOKEN_ORIGIN, fetch: rt.config.mail?.fetch },
         )
-        if (gone()) return false
-        if (rotated()) return Boolean(rt.secretValue(tokenName))
-        await host.secrets.writeSecret(tokenName, tokens.access_token, `Mailbox ${account.address}`)
-        if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
-          await host.secrets.writeSecret(refreshName, tokens.refresh_token, `Mailbox ${account.address}`).catch(() => {
-            rt.warn('ds-bot: connector mail refresh token rotation save failed (client: manual/Google)')
-          })
-        }
-        if (gone()) return false
-        const target = liveAccount() ?? account
-        if (target.error !== undefined) {
-          delete target.error
-          await rt.save?.().catch(() => {})
-        }
-        rt.warn('ds-bot: connector mail token refresh succeeded (client: manual/Google)')
-        return true
+        if (gone() || epochChanged()) return false
+        return await mutateCredentials(key, async () => {
+          try {
+            // Staleness wins over rotation: a superseded refresh must report failure
+            // and roll back, never success on the strength of rotated-away secrets.
+            if (await stale()) return false
+            if (rotated()) return Boolean(rt.secretValue(tokenName))
+            await writeRotated(tokenName, tokens.access_token)
+            written.push([tokenName, tokens.access_token])
+            if (await stale()) return false
+            if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '' && tokens.refresh_token !== refresh) {
+              // Rotation: the old refresh token stays if this write fails.
+              await writeRotated(refreshName, tokens.refresh_token).catch(() => {
+                rt.warn('ds-bot: connector mail refresh token rotation save failed (client: manual/Google)')
+              })
+              if (rt.secretValue(refreshName) === tokens.refresh_token) written.push([refreshName, tokens.refresh_token])
+            }
+            if (await stale()) return false
+            const target = liveAccount() ?? account
+            if (target.error !== undefined) {
+              delete target.error
+              await rt.save?.().catch(() => {})
+            }
+            if (await stale()) return false
+            rt.warn('ds-bot: connector mail token refresh succeeded (client: manual/Google)')
+            return true
+          } catch (error) {
+            if (gone() || epochChanged()) {
+              await revertWritten()
+              rt.warn('ds-bot: connector mail token refresh discarded: the account changed while it was being written')
+              return false
+            }
+            throw error
+          }
+        })
       } catch (error) {
-        if (gone()) return false
+        if (gone() || epochChanged()) return false
         if (rotated()) return Boolean(rt.secretValue(tokenName))
         if (invalidGrant(error)) {
-          const target = liveAccount() ?? account
-          target.error = 'Sign in again'
-          await rt.save?.().catch(() => {})
+          // Same rule as the missing-refresh writeback: serialized per address, with
+          // the staleness and rotation checks repeated inside the serialization.
+          await mutateCredentials(key, async () => {
+            if (gone() || epochChanged() || rotated()) return
+            const target = liveAccount() ?? account
+            target.error = 'Sign in again'
+            await rt.save?.().catch(() => {})
+          })
         }
         rt.warn('ds-bot: connector mail token refresh failed (client: manual/Google; %s)', invalidGrant(error) ? 'invalid_grant' : 'refresh error')
         return false
       }
     })()
-    refreshing.set(key, run)
-    try { return await run } finally { refreshing.delete(key) }
+    entry.promise = run
+    refreshing.set(key, entry)
+    try { return await run } finally { if (refreshing.get(key) === entry) refreshing.delete(key) }
   }
 
   const workDir = (exec) => {
@@ -968,9 +1071,11 @@ export function install(rt, host) {
         }
         await old?.close?.().catch(() => {})
         try {
-          await host.secrets.writeSecret(mailSecretName(address, 'PASSWORD'), password, `Mailbox ${address}`)
-          state.connectors = { ...(state.connectors ?? {}), mail: { ...state.connectors?.mail, accounts: { ...accounts(), [id]: account } } }
-          await rt.save()
+          await updateCredentials(credentialKeyOf(address), async () => {
+            await host.secrets.writeSecret(mailSecretName(address, 'PASSWORD'), password, `Mailbox ${address}`)
+            state.connectors = { ...(state.connectors ?? {}), mail: { ...state.connectors?.mail, accounts: { ...accounts(), [id]: account } } }
+            await rt.save()
+          })
         } catch (error) {
           if (sessions.get(id) === session) sessions.delete(id)
           await session.close?.()
@@ -985,18 +1090,28 @@ export function install(rt, host) {
     async 'mail-account-remove'(body) {
       const account = accountOf(body.id ?? body.address)
       if (account === undefined) throw new Error('No such account')
-      await rt.loadSecrets()
-      // Secrets are per address; a duplicate row from before adds were merged still needs them.
-      const shared = accountList().some(other => other.id !== account.id && other.address === account.address)
-      if (!shared) for (const suffix of ['PASSWORD', 'TOKEN', 'REFRESH']) {
-        const name = mailSecretName(account.address, suffix)
-        if (rt.secretValue(name) !== undefined) await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
-      }
-      const rest = { ...accounts() }
-      delete rest[account.id]
-      state.connectors = { ...state.connectors, mail: { ...state.connectors.mail, accounts: rest } }
-      await rt.save()
-      await invalidateSession(account.id)
+      // Serialized with any in-flight refresh or re-login for the same address: the eager
+      // epoch bump fences them off before the first deletion, the terminal bump closes the
+      // gap for a refresh that started mid-mutation, and the chain can never interleave writes.
+      await updateCredentials(credentialKeyOf(account.address), async () => {
+        // Re-check inside the serialization: a queued re-login for the same id may
+        // already have superseded this removal, or the row may already be gone.
+        if (accounts()[account.id] === undefined) return
+        await rt.loadSecrets()
+        // Secrets are per address; a duplicate row from before adds were merged still
+        // needs them. Compare normalized secret names, not raw addresses: mixed-case
+        // or punctuation variants of the same address share one vault key.
+        for (const suffix of ['PASSWORD', 'TOKEN', 'REFRESH']) {
+          const name = mailSecretName(account.address, suffix)
+          const shared = accountList().some(other => other.id !== account.id && mailSecretName(other.address, suffix) === name)
+          if (!shared && rt.secretValue(name) !== undefined) await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
+        }
+        const rest = { ...accounts() }
+        delete rest[account.id]
+        state.connectors = { ...state.connectors, mail: { ...state.connectors.mail, accounts: rest } }
+        await invalidateSession(account.id)
+        await rt.save()
+      })
       dropGooglePending(account.address)
       syncTools()
       return mailView()
@@ -1581,21 +1696,26 @@ export function install(rt, host) {
       throw error
     })
     if (disposed) throw new Error('Mail connector is closed')
-    const existing = accountOf(email)
-    const id = existing?.id ?? `g${randomUUID().slice(0, 8)}`
-    const account = { id, address: email, provider: 'gmail', auth: 'google', createdAt: existing?.createdAt ?? Date.now() }
-    await host.secrets.writeSecret(mailSecretName(email, 'TOKEN'), tokens.access_token, `Mailbox ${email}`)
-    if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
-      await host.secrets.writeSecret(mailSecretName(email, 'REFRESH'), tokens.refresh_token, `Mailbox ${email}`)
-    }
-    state.connectors = { ...(state.connectors ?? {}), mail: { ...state.connectors?.mail, accounts: { ...accounts(), [id]: account } } }
-    await invalidateSession(id)
-    await rt.save()
-    if (existing?.auth === 'password') {
-      const passName = mailSecretName(email, 'PASSWORD')
-      const shared = accountList().some(other => other.id !== id && other.auth === 'password' && mailSecretName(other.address, 'PASSWORD') === passName)
-      if (!shared && rt.secretValue(passName) !== undefined) await rt.secretEndpoint?.('secret-delete', { name: passName }).catch(() => {})
-    }
+    await updateCredentials(credentialKeyOf(email), async () => {
+      // Read the existing row and pick the id inside the serialization: a concurrent
+      // removal must commit first, otherwise the re-login could reuse its id and the
+      // removal's session invalidation would kill the freshly signed-in session.
+      const existing = accountOf(email)
+      const id = existing?.id ?? `g${randomUUID().slice(0, 8)}`
+      const account = { id, address: email, provider: 'gmail', auth: 'google', createdAt: existing?.createdAt ?? Date.now() }
+      await host.secrets.writeSecret(mailSecretName(email, 'TOKEN'), tokens.access_token, `Mailbox ${email}`)
+      if (typeof tokens.refresh_token === 'string' && tokens.refresh_token !== '') {
+        await host.secrets.writeSecret(mailSecretName(email, 'REFRESH'), tokens.refresh_token, `Mailbox ${email}`)
+      }
+      state.connectors = { ...(state.connectors ?? {}), mail: { ...state.connectors?.mail, accounts: { ...accounts(), [id]: account } } }
+      await invalidateSession(id)
+      await rt.save()
+      if (existing?.auth === 'password') {
+        const passName = mailSecretName(email, 'PASSWORD')
+        const shared = accountList().some(other => other.id !== id && other.auth === 'password' && mailSecretName(other.address, 'PASSWORD') === passName)
+        if (!shared && rt.secretValue(passName) !== undefined) await rt.secretEndpoint?.('secret-delete', { name: passName }).catch(() => {})
+      }
+    })
     syncTools()
     return mailView()
   }
@@ -1659,7 +1779,7 @@ export function install(rt, host) {
       }
       await Promise.all(live.map(session => session.close?.().catch(() => {})))
     },
-    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests, knownSendOutcomes, reconcileStrandedMailSends },
+    _internals: { sessions, refreshGoogle, mailSecretName, inFlightSendRequests, knownSendOutcomes, reconcileStrandedMailSends, credentialEpochs, credentialMutations },
   }
 }
 
