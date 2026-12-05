@@ -798,6 +798,26 @@ test('a fenced near-limit card does not swallow the answer', async (t) => {
   assert.ok(kept.includes('flag = "**FLAGS**"'), 'the command the card asks about stays whole')
 })
 
+test('an answer that leaves no room for the closing fence stays within the cap', async (t) => {
+  // Same window as Discord: the card's last chunk began with a code block and the answer
+  // left 3 characters. `slice(0, -1)` keeps all but the last character instead of
+  // nothing, so the edit went out far over the 4,000-character cap and was rejected.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const block = '```js\n' + 'y'.repeat(990) + '\n```'
+  const card = `${'x'.repeat(4000)}\n${block}`
+  const answer = `— ${'a'.repeat(3994)}`
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_12', { text: `${card}\n${answer}`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_12')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.endsWith(answer), 'the answer is what the edit carries')
+})
+
 test('a card that holds inline triple backticks keeps its body', async (t) => {
   // A backtick fence cannot carry a backtick in its info string (CommonMark §4.5), so
   // ```npm test``` is an inline code span. Read as an opening fence it made the edit cut

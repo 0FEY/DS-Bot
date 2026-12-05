@@ -730,8 +730,13 @@ function keepFence(head, { start, marker }, room) {
     return prefix.slice(0, prefix.lastIndexOf('\n') + 1) + block.join('')
   }
   const closing = `\n${marker}`
-  const body = Array.from(head.slice(start)).slice(0, room - closing.length).join('')
-  const cut = body.lastIndexOf('\n')
-  if (cut > 0) return body.slice(0, cut) + closing
+  // A long answer can leave less room than the closing marker itself. There is then no
+  // room for the block at all, and a negative end offset for `slice` would drop that
+  // many characters from the tail instead of keeping none.
+  if (room - closing.length > 0) {
+    const body = Array.from(head.slice(start)).slice(0, room - closing.length).join('')
+    const cut = body.lastIndexOf('\n')
+    if (cut > 0) return body.slice(0, cut) + closing
+  }
   return Array.from(head.slice(0, start).trimEnd()).slice(0, room).join('')
 }

@@ -405,24 +405,34 @@ function keepFence(head, { start, marker }, room) {
     return prefix.slice(0, prefix.lastIndexOf('\n') + 1) + block
   }
   const closing = `\n${marker}`
-  const body = unitsFromStart(block, room - closing.length)
-  const cut = body.lastIndexOf('\n')
-  if (cut > 0) return body.slice(0, cut) + closing
+  // A long answer can leave less room than the closing marker itself. There is then no
+  // room for the block at all: falling through to the prose trim is the only outcome
+  // inside the budget, and `slice(0, -n)` must never be asked for it.
+  if (room - closing.length > 0) {
+    const body = unitsFromStart(block, room - closing.length)
+    const cut = body.lastIndexOf('\n')
+    if (cut > 0) return body.slice(0, cut) + closing
+  }
   return unitsFromStart(head.slice(0, start).trimEnd(), room)
 }
 
 // The first `count` UTF-16 units of `text`, never ending on the high half of an astral
-// character: a unit offset can land between the two surrogates of one character.
+// character: a unit offset can land between the two surrogates of one character. A
+// negative count is nothing left, not "everything but the last few units": keeping a
+// fence closed can leave less room than the closing marker itself, and `slice(0, -n)`
+// returned the block minus its tail — a PATCH far over the 2,000-unit cap.
 function unitsFromStart(text, count) {
-  if (text.length <= count) return text
-  const at = count > 0 && isHighSurrogate(text.charCodeAt(count - 1)) ? count - 1 : count
+  const limit = Math.max(0, count)
+  if (text.length <= limit) return text
+  const at = limit > 0 && isHighSurrogate(text.charCodeAt(limit - 1)) ? limit - 1 : limit
   return text.slice(0, at)
 }
 
 // The last `count` UTF-16 units of `text`, for the same reason from the other end.
 function unitsFromEnd(text, count) {
-  if (text.length <= count) return text
-  const from = text.length - count
+  const limit = Math.max(0, count)
+  if (text.length <= limit) return text
+  const from = text.length - limit
   return text.slice(isLowSurrogate(text.charCodeAt(from)) ? from + 1 : from)
 }
 

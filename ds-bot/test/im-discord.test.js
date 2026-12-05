@@ -310,6 +310,26 @@ test('a fenced near-limit card does not swallow the answer', async (t) => {
   assert.ok(kept.includes('flag = "**FLAGS**"'), 'the command the card asks about stays whole')
 })
 
+test('an answer that leaves no room for the closing fence stays within the cap', async (t) => {
+  // The card's last chunk began with a code block and the answer took 1,997 of the 2,000
+  // units, leaving 3. The repair asked the trim for `room - closing.length` = -1 units,
+  // and `slice(0, -1)` keeps everything but the last unit instead of nothing: the PATCH
+  // measured the block plus the answer, Discord rejected it, and `settledEdits` had
+  // already marked the card edited, so it stayed on screen unsettled with no retry.
+  const fake = await fakeDiscord()
+  const handle = discord.connect({ token: 'tok' }, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const block = '```js\n' + 'y'.repeat(990) + '\n```'
+  const card = `${'x'.repeat(2000)}\n${block}`
+  const answer = `— ${'a'.repeat(1994)}`
+  await handle.edit({ key: 'dm1', kind: 'direct' }, '81', { text: `${card}\n${answer}`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && /messages\/81$/.test(call.path))
+  assert.ok(patch, 'PATCH called')
+  assert.ok(patch.params.content.length <= 2000, `PATCH is ${patch.params.content.length} units`)
+  assert.ok(patch.params.content.endsWith(answer), 'the answer is what the edit carries')
+})
+
 test('a card that holds inline triple backticks keeps its body', async (t) => {
   // A backtick fence cannot carry a backtick in its info string (CommonMark §4.5), so
   // ```npm test``` is an inline code span. Read as an opening fence it made the edit cut
