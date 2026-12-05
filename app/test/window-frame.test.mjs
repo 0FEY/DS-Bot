@@ -140,3 +140,15 @@ test('side panels and panes do not double-offset Windows caption buttons horizon
   assert.match(startCss, /\.band\{[^}]*height:52px/)
   assert.match(cardCss, /--dsb-card-top:var\(--bt-titlebar-h,52px\)/)
 })
+
+test('floating header pill keeps optical vertical balance with synced fade mask and scroll clearances', () => {
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  assert.match(appCss, /\.dsb-head\{[^}]*padding:16px 0 0/)
+  assert.match(appCss, /\.dsb-head::before\{[^}]*height:calc\(84px \+ env\(safe-area-inset-top,0px\)\);background:linear-gradient\(to bottom,var\(--bt-main\) 0%,var\(--bt-main\) calc\(34px \+ env\(safe-area-inset-top,0px\)\),color-mix\(in srgb,var\(--bt-main\) 78%,transparent\) calc\(59px \+ env\(safe-area-inset-top,0px\)\),color-mix\(in srgb,var\(--bt-main\) 0%,transparent\) 100%\)/)
+  assert.match(appCss, /\.dsb-head\{padding-top:calc\(16px \+ env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(appCss, /\.dsb-scroll\{padding:calc\(76px \+ env\(safe-area-inset-top,0px\)\)/)
+  assert.match(appCss, /body\[data-bt-goal\] \.dsb-main:not\(\[data-classic\]\) \.dsb-scroll\{padding-top:calc\(102px \+ env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(appCss, /body\[data-bt-goal="2"\] \.dsb-main:not\(\[data-classic\]\) \.dsb-scroll\{padding-top:calc\(132px \+ env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(appCss, /\.dsb-head-conn\{[^}]*top:calc\(16px \+ env\(safe-area-inset-top,0px\)\)/)
+  assert.match(appCss, /\.dsb-mobile-menu\{[^}]*top:calc\(18px \+ env\(safe-area-inset-top,0px\)\)/)
+})

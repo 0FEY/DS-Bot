@@ -152,6 +152,7 @@ export function ShortcutsDialog({
         { id: 'fixed:stop-esc', keys: ['Esc', 'Esc'], label: t('Stop generating') },
         { id: 'fixed:approval-allow', keys: ['Enter'], label: t('Allow approval (card focused)') },
         { id: 'fixed:approval-reject', keys: ['Esc'], label: t('Reject approval (card focused)') },
+        { id: 'fixed:close-active', keys: [mod, 'W'], label: t('Close active tab or overlay') },
         { id: 'fixed:esc', keys: ['Esc'], label: t('Close dialog or menu') },
       ],
     })

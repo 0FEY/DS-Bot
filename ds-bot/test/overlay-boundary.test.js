@@ -40,7 +40,7 @@ function createRuntime() {
     Fragment: Symbol('Fragment'),
     createElement: (type, props, ...children) => ({
       type,
-      props: { ...(props ?? {}), ...(children.length === 1 ? { children: children[0] } : children.length > 1 ? { children } : {}) },
+      props: { ...props, ...(children.length === 1 ? { children: children[0] } : children.length > 1 ? { children } : {}) },
     }),
     createContext: value => ({ Provider: 'Provider', value }),
     useContext: context => context.value,
@@ -125,7 +125,7 @@ function createRuntime() {
   const render = (element) => {
     const seen = new Set()
     const tree = renderNode(element, '0', seen)
-    for (const key of [...instances.keys()]) {
+    for (const key of instances.keys()) {
       if (!seen.has(key)) instances.delete(key)
     }
     return tree
@@ -179,7 +179,7 @@ test('command palette opens a message hit with its turn and snippet', () => {
 test('command palette passes the identity of a formatted group reply through navigation', () => {
   const { react, render } = createRuntime()
   const { CommandPalette, EMPTY_ROSTER } = loadModule(react)
-  const room = { id: 'room', sessionId: 'room-part', name: 'Launch', members: [] }
+  const room = { id: 'room', sessionId: 'room-part', ownParts: ['room-old'], name: 'Launch', members: [] }
   const calls = []
   const tree = render(react.createElement(CommandPalette, {
     start: 'palette jump', token: 1,
@@ -193,7 +193,7 @@ test('command palette passes the identity of a formatted group reply through nav
   input.props.onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} })
   assert.equal(calls.length, 1)
   assert.equal(calls[0][0], 'room-part')
-  assert.deepEqual({ ...calls[0][1] }, { turn: 3, snippet: 'Use **palette jump** here', role: 'response', synthetic: true, group: true, messageId: 'line:5' })
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0][1])), { turn: 3, snippet: 'Use **palette jump** here', role: 'response', synthetic: true, group: true, sessionIds: ['room-part', 'room', 'room-old'], messageId: 'line:5' })
 })
 
 test('command palette passes the event identity of the matched synthetic DM message', () => {

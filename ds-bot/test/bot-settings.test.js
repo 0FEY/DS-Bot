@@ -23,7 +23,7 @@ runInNewContext(outputFiles[0].text, {
   module, exports: module.exports, setTimeout, clearTimeout,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, applyFolderOp, registerShape } = module.exports
+const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, applyFolderOp, deleteConsequences, registerShape } = module.exports
 
 function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
@@ -218,6 +218,113 @@ test('working folder uses a fixed-height staged multi-select picker without layo
   assert.equal(closed.some(node => node.props?.workDir === '/work' && node.props?.multiple === false), true)
 })
 
+const named = (tree, name) => tree.find(node => typeof node.type === 'function' && node.type.name === name)
+
+test('the settings form shows a Connectors card with one switch per ready connector', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => { calls.push([id, patch]); return 'sent' } }
+  const connectors = { connectors: [{ id: 'gh', name: 'GitHub', state: 'ready', offFor: ['other'] }, { id: 'slack', name: 'Slack', state: 'error' }] }
+  const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors }
+  const card = named(walk(BotSettingsForm({ bot, roster, actions, run: value => value })), 'BotConnectors')
+  assert.ok(card, 'BotSettingsForm mounts BotConnectors')
+  const rendered = walk(card.type(card.props))
+  assert.equal(rendered[0].props.title, 'Connectors')
+  const rows = rendered.filter(node => node.props?.label !== undefined && typeof node.props.onChange === 'function' && node.props.hint === undefined && node.type.name === 'SwitchRow')
+  assert.deepEqual(rows.map(row => [row.props.label, row.props.on, row.props.disabled]), [['GitHub', true, false]])
+  rows[0].props.onChange(false)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['gh', { offFor: ['other', 'b'] }]])
+  const empty = named(walk(BotSettingsForm({ bot, roster: { ...roster, connectors: { connectors: [connectors.connectors[1]] } }, actions, run: fn => fn })), 'BotConnectors')
+  assert.equal(empty.type(empty.props), null)
+})
+
+test('a read-only roster disables the connector switches', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => calls.push([id, patch]), updateBot: () => {} }
+  const roster = { readOnly: true, mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors: { connectors: [{ id: 'gh', name: 'GitHub', state: 'ready' }] } }
+  const tree = walk(BotSettingsForm({ bot, roster, actions, run: fn => fn }))
+  assert.equal(named(tree, 'PermissionPicker'), undefined, 'the form leaves permissions to the drawer')
+  const card = named(tree, 'BotConnectors')
+  const row = walk(card.type(card.props)).find(node => node.props?.label === 'GitHub')
+  assert.equal(row.props.disabled, true)
+  row.props.onChange(false)
+  assert.equal(calls.length, 0)
+})
+
+test('local CLI Bots disable MCP connector switches with a note while keeping Mailbox interactive (#3087)', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => { calls.push([id, patch]); return 'sent' } }
+  const connectors = {
+    connectors: [
+      { id: 'github', name: 'GitHub', state: 'ready', offFor: [] },
+      { id: 'notion', name: 'Notion', state: 'ready', offFor: ['other'] },
+    ],
+    mail: { accounts: [{ id: 'm1', address: 'me@example.com' }], offFor: ['other'] },
+  }
+  const baseRoster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false, connectors }
+
+  for (const variant of [
+    { ...bot, model: 'local-codex-cli/default', engine: 'local-codex-cli' },
+    { ...bot, model: 'local-acp-custom/default' },
+    { ...bot, model: 'local-claude-code@work/default' },
+    { ...bot, appliedModel: 'local-codex-cli/default' },
+    { ...bot, engine: 'local-codex-cli' },
+  ]) {
+    calls.length = 0
+    const card = named(walk(BotSettingsForm({ bot: variant, roster: baseRoster, actions, run: value => value })), 'BotConnectors')
+    assert.ok(card, 'BotSettingsForm mounts BotConnectors')
+    const rendered = walk(card.type(card.props))
+    const rows = rendered.filter(node => node.type?.name === 'SwitchRow')
+    assert.deepEqual(
+      rows.map(row => [row.props.label, row.props.on, row.props.disabled]),
+      [['Mailbox', true, false], ['GitHub', false, true], ['Notion', false, true]],
+    )
+    const note = rendered.find(node => node.props?.className === 'bt-set-hint')
+    assert.equal(note?.props?.children?.[0], 'MCP connectors do not reach local agents. Local agents use their own integrations.')
+    // Disabled MCP switches never write offFor.
+    rows[1].props.onChange(true)
+    rows[2].props.onChange(true)
+    assert.equal(calls.length, 0)
+    // Mailbox is bridged via rt.teamTools and stays interactive.
+    rows[0].props.onChange(false)
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['mail', { offFor: ['other', 'b'] }]])
+  }
+
+  // When only Mailbox is connected, no MCP warning note is shown.
+  const mailOnlyCard = named(walk(BotSettingsForm({
+    bot: { ...bot, model: 'local-codex-cli/default', engine: 'local-codex-cli' },
+    roster: { ...baseRoster, connectors: { connectors: [], mail: connectors.mail } },
+    actions,
+    run: value => value,
+  })), 'BotConnectors')
+  const mailOnlyTree = walk(mailOnlyCard.type(mailOnlyCard.props))
+  assert.equal(mailOnlyTree.some(node => node.props?.className === 'bt-set-hint'), false)
+  assert.deepEqual(
+    mailOnlyTree.filter(node => node.type?.name === 'SwitchRow').map(row => [row.props.label, row.props.on, row.props.disabled]),
+    [['Mailbox', true, false]],
+  )
+
+  // Built-in and custom DSH model routes (including names like `local-constructor` that
+  // collide with Object.prototype keys) keep all connectors enabled with no local note.
+  for (const model of ['deepseek/deepseek-chat', 'local-constructor/default', 'local-toString/default']) {
+    calls.length = 0
+    const modelCard = named(walk(BotSettingsForm({
+      bot: { ...bot, model },
+      roster: baseRoster,
+      actions,
+      run: value => value,
+    })), 'BotConnectors')
+    const modelTree = walk(modelCard.type(modelCard.props))
+    assert.equal(modelTree.some(node => node.props?.className === 'bt-set-hint'), false, `${model} must not show local-agent hint`)
+    const modelRows = modelTree.filter(node => node.type?.name === 'SwitchRow')
+    assert.deepEqual(
+      modelRows.map(row => [row.props.label, row.props.on, row.props.disabled]),
+      [['GitHub', true, false], ['Notion', true, false], ['Mailbox', true, false]],
+    )
+    modelRows[0].props.onChange(false)
+    assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['github', { offFor: ['b'] }]])
+  }
+})
+
 // One InlineText with working state, so a test can type into it, press keys and blur it.
 function field(props) {
   const cells = []
@@ -320,4 +427,17 @@ test('CharacterGrid stays a flat 20-button grid for legacy and aliased Bot shape
   }
   const afterUnregister = walk(CharacterGrid({ look: { shape: 'ring', color: 'blue' }, onShape() {}, onColor() {} })).filter(node => node.props?.className === 'bt-shape')
   assert.equal(afterUnregister.length, 20)
+})
+
+test('deleting a Bot lists the groups it leaves without an admin', () => {
+  const rooms = [
+    { id: 'r1', name: 'Research', admin: 'b', members: ['b', 'c'] },
+    { id: 'r2', name: 'Ops', admin: 'b', members: ['c'] },
+    { id: 'r3', name: 'Docs', admin: 'c', members: ['b', 'c'] },
+    { id: 'r4', name: 'Design', admin: 'b', members: ['b'] },
+  ]
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms: rooms.slice(0, 3) })), JSON.stringify(['Research will have no admin.']))
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms })), JSON.stringify(['Research, Design will have no admin.']))
+  assert.equal(JSON.stringify(deleteConsequences(bot, { rooms: rooms.slice(1, 3) })), JSON.stringify([]))
+  assert.equal(JSON.stringify(deleteConsequences(bot, {})), JSON.stringify([]))
 })

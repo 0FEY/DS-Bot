@@ -25,6 +25,7 @@ interface Peer {
   capabilities: string[]
   lastPong: number
   nonce?: string
+  bucket: number
 }
 
 interface Link {
@@ -55,6 +56,8 @@ export interface GatewayOptions {
 
 const RELAY_CAPABILITY = 'transport.relay'
 const HEARTBEAT_MS = 25_000
+const HEARTBEAT_BUCKETS = 25
+const HEARTBEAT_TICK_MS = HEARTBEAT_MS / HEARTBEAT_BUCKETS
 const HOUR_MS = 3_600_000
 const DEFAULT_MAX_BYTES_PER_HOUR = 512 * 1024 * 1024
 
@@ -65,6 +68,11 @@ const DEFAULT_MAX_BYTES_PER_HOUR = 512 * 1024 * 1024
  */
 export class Gateway {
   private readonly peers = new Map<string, Peer>()
+  // Spread pings across 25 1-second buckets so thousands of idle sockets do not wake up
+  // in lockstep and allocate TLS buffers all at once behind a reverse proxy.
+  private readonly buckets: Set<Peer>[] = Array.from({ length: HEARTBEAT_BUCKETS }, () => new Set())
+  private tickCursor = 0
+  private nextBucket = 0
   private readonly links = new Map<string, Link>()
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_RELAY_FRAME_BYTES, perMessageDeflate: false })
   private readonly heartbeat: ReturnType<typeof setInterval>
@@ -76,7 +84,7 @@ export class Gateway {
 
   constructor(options: GatewayOptions) {
     this.options = options
-    this.heartbeat = setInterval(() => this.beat(), HEARTBEAT_MS)
+    this.heartbeat = setInterval(() => this.beat(), HEARTBEAT_TICK_MS)
     this.heartbeat.unref()
     this.prune()
   }
@@ -151,14 +159,19 @@ export class Gateway {
   }
 
   private beat(): void {
-    this.prune()
-    for (const peer of this.peers.values()) {
-      if (Date.now() - peer.lastPong > 3 * HEARTBEAT_MS) { this.disconnect(peer.id, 'CONNECTION_FAILED'); continue }
+    const now = Date.now()
+    const bucketIdx = this.tickCursor
+    this.tickCursor = (this.tickCursor + 1) % HEARTBEAT_BUCKETS
+    if (bucketIdx === 0) {
+      this.prune()
+      for (const link of this.links.values()) {
+        if (link.stage !== 'ready' && now - link.created > 30_000) this.drop(link, 'CONNECTION_FAILED')
+      }
+    }
+    for (const peer of [...this.buckets[bucketIdx]]) {
+      if (now - peer.lastPong > 3 * HEARTBEAT_MS) { this.disconnect(peer.id, 'CONNECTION_FAILED'); continue }
       peer.nonce = randomUUID()
       this.send(peer, createControlFrame('ping', { nonce: peer.nonce }))
-    }
-    for (const link of this.links.values()) {
-      if (link.stage !== 'ready' && Date.now() - link.created > 30_000) this.drop(link, 'CONNECTION_FAILED')
     }
   }
 
@@ -179,6 +192,7 @@ export class Gateway {
   private disconnect(id: string, code: string): void {
     const peer = this.peers.get(id)
     this.peers.delete(id)
+    if (peer !== undefined) this.buckets[peer.bucket].delete(peer)
     for (const link of this.links.values()) if (link.host === id || link.client === id) this.drop(link, code)
     if (peer !== undefined) {
       peer.ws.close(code === 'CONNECTION_REPLACED' ? 4003 : 4001, code)
@@ -248,8 +262,11 @@ export class Gateway {
     if (this.options.store.get(p.deviceId) === undefined) this.registerNew(address)
     this.options.store.admit(p.deviceId, p.role, p.identityKey, p.accessToken)
     this.disconnect(p.deviceId, 'CONNECTION_REPLACED')
-    const peer: Peer = { ws, id: p.deviceId, role: p.role, capabilities: p.capabilities, lastPong: Date.now() }
+    const bucket = this.nextBucket
+    this.nextBucket = (this.nextBucket + 1) % HEARTBEAT_BUCKETS
+    const peer: Peer = { ws, id: p.deviceId, role: p.role, capabilities: p.capabilities, lastPong: Date.now(), bucket }
     this.peers.set(peer.id, peer)
+    this.buckets[bucket].add(peer)
     this.send(peer, createControlFrame('hello.ack', {
       protocol: PROTOCOL_VERSION,
       serverVersion: this.options.serverVersion,
