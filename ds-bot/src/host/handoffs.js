@@ -5,13 +5,15 @@
 // No state.works / closedWorks / pairLoops / abandonedWorks / imReplyOrigins / workSeq,
 // and no hardcoded WORK_ASK_BACK_LIMIT or WORK_REWORK_CHECKPOINT counters.
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { LATE_ANSWER, TEXT_KEPT } from './constants.js'
 import { CoordinationError } from './coordination-db.js'
+import { replaceFileSync } from './files.js'
 import { normalizeImOrigin, sameImOrigin } from './im/origin.js'
 import { headOf, textOf } from './text.js'
+import { terminalWorkContinuation, terminalWorkResultText } from './work-result.js'
 import { mentionSpans } from '../shared/mentions.js'
 import {
   foregroundAddress,
@@ -182,7 +184,8 @@ export function mergeDuplicateRevision(db, {
   // awaiting its background session binding (`tools.js` `willSpawnPeerTask`): appending
   // the revision with `wake: false` keeps it durable without waking the fallback
   // foreground session before binding finishes and enqueues everything together.
-  const preserveNoWake = existing.kind === 'task' && existing.status === 'idle'
+  const preserveNoWake = existing.meta?.pendingSessionBind === true
+    || (existing.kind === 'task' && existing.status === 'idle')
   let received
   try {
     received = db.receiveMessage({
@@ -303,14 +306,14 @@ export function install(rt) {
   function keepResult(id, text) {
     const body = String(text ?? '')
     if (body.length <= TEXT_KEPT || !writes()) return undefined
+    whole.set(id, body)
     const name = resultName(id)
     const path = resultPath(name)
     const temp = `${path}.${process.pid}.tmp`
     try {
       mkdirSync(resultsDir, { recursive: true })
       writeFileSync(temp, body, 'utf8')
-      renameSync(temp, path)
-      whole.set(id, body)
+      replaceFileSync(temp, path)
       if (!startupSweepDone) uncommittedStartupResults.add(name)
       return name
     } catch (error) {
@@ -527,7 +530,15 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     const db = ensureForeground ? (hasCoordDb() ? rt.coordDb : null) : existingCoordDb()
     if (db === null) return undefined
-    const liveInfo = rt.live?.get(sessionId)?.info
+    const liveEntry = rt.live?.get(sessionId)
+    const liveInfo = liveEntry?.info
+    // Honor an explicit `coordWorkId` on the active turn (including `fg:<botId>` foreground
+    // turns) before falling back to session-wide lookup so an unrelated queued/waiting task
+    // work sharing the Bot's chat session can never hijack `parentWorkId`.
+    if (typeof liveInfo?.coordWorkId === 'string' && liveInfo.coordWorkId !== '') {
+      const fromCoord = db.getWork(liveInfo.coordWorkId)
+      if (fromCoord !== undefined && !TERMINAL_STATUSES.has(fromCoord.status)) return fromCoord
+    }
     const activeId = workOf(liveInfo)
     if (activeId !== undefined) {
       const fromLive = findDbWork(activeId)
@@ -538,14 +549,33 @@ export function install(rt) {
       const taskWork = db.getWork(`task:${taskOwner.taskId}`) ?? db.getWorkBySessionId(sessionId)
       if (taskWork !== undefined && !TERMINAL_STATUSES.has(taskWork.status)) return taskWork
     }
+    const groupOwner = rt.groupOwners?.get(sessionId)
+    const ownChatBotId = !taskOwner && !groupOwner
+      ? (rt.chatOwners?.get(sessionId) ?? (() => {
+          const sidBot = rt.selfOf?.(sessionId)
+          return sidBot !== undefined && rt.chatOf?.(sidBot) === sessionId ? sidBot : undefined
+        })())
+      : undefined
+    if (ownChatBotId !== undefined) {
+      // A direct user turn in a Bot's own chat always belongs to its foreground work, never
+      // to a queued/waiting/paused delegated `task` work bound to the same chat session.
+      const isDirectUserTurn = liveEntry?.turn !== undefined && (liveEntry.userInput === true || liveInfo === undefined)
+      if (!isDirectUserTurn) {
+        const runningBySession = db.getWorkBySessionId(sessionId)
+        if (runningBySession !== undefined && runningBySession.status === 'running') return runningBySession
+      }
+      const fg = db.getForegroundWork(ownChatBotId)
+      if (fg !== undefined) return fg
+      if (ensureForeground) return ensureForegroundWorkForBot(ownChatBotId)
+      return undefined
+    }
     const bySession = db.getWorkBySessionId(sessionId)
     if (bySession !== undefined && !TERMINAL_STATUSES.has(bySession.status)) return bySession
-    const groupOwner = rt.groupOwners?.get(sessionId)
     if (groupOwner?.roomId && groupOwner?.botId) {
       const roomWork = db.getWorkByLogicalAddress(roomMemberAddress(groupOwner.roomId, groupOwner.botId))
       if (roomWork !== undefined && !TERMINAL_STATUSES.has(roomWork.status)) return roomWork
     }
-    const botId = rt.chatOwners?.get(sessionId) ?? rt.selfOf?.(sessionId)
+    const botId = rt.selfOf?.(sessionId)
     if (botId !== undefined) {
       const fg = db.getForegroundWork(botId)
       if (fg !== undefined) return fg
@@ -913,6 +943,7 @@ export function install(rt) {
     initialMessage,
     meta,
     sessionId,
+    deferSessionBind = false,
     assignRef = true,
   }) {
     if (!writableCoordDb()) {
@@ -1015,7 +1046,9 @@ export function install(rt) {
       const effectiveReturn = returnAddr ?? parent.logicalAddress ?? foregroundAddress(callerBotId)
       const childAddress = roomId ? roomMemberAddress(roomId, calleeBotId) : taskAddress(id)
       const childPrivacy = privacyScoped || parent.privacyScoped === true
-      const effectiveSessionId = sessionId ?? (roomId ? rt.roomOf(roomId)?.sessions?.[calleeBotId] : rt.chatOf?.(calleeBotId))
+      const effectiveSessionId = deferSessionBind
+        ? sessionId
+        : (sessionId ?? (roomId ? rt.roomOf(roomId)?.sessions?.[calleeBotId] : rt.chatOf?.(calleeBotId)))
       const callerDisplayName = callerBot?.name ?? 'teammate'
 
       const { work: childWork } = rt.coordDb.createWork({
@@ -1039,6 +1072,7 @@ export function install(rt) {
         workspaceMode: workspaceMode ?? ((workspaceDir ?? calleeBot?.workDir ?? rt.teamFolder?.()) ? 'write' : 'isolated'),
         meta: {
           ...(meta ?? {}),
+          ...(deferSessionBind ? { pendingSessionBind: true } : {}),
           callerBotId,
           returnAddress: effectiveReturn,
           ...(goalKey !== undefined ? { goalKey } : {}),
@@ -1093,10 +1127,10 @@ export function install(rt) {
     })
     if (outcome?.duplicate !== undefined) {
       if (outcome.duplicate.pairRecord !== undefined) {
-        ;(rt.recordPairExchange ?? recordPairExchange)({
+        recordPairExchangeBestEffort({
           ...outcome.duplicate.pairRecord,
           delivered: typeof rt.markPairExchangeDelivered !== 'function',
-        })
+        }, 'duplicate call')
       }
       // The transaction has committed, so a merged revision is durable: wake the callee's
       // scheduler so an idle/queued/waiting work actually picks the revision up promptly
@@ -1405,7 +1439,7 @@ export function install(rt) {
     })
   }
 
-  function closeWork(id, _name, text, extra = {}) {
+  function closeWork(id, name, text, extra = {}) {
     if (!writableCoordDb()) return undefined
     const work = findDbWork(id)
     if (work === undefined || TERMINAL_STATUSES.has(work.status) || work.kind === 'foreground') return undefined
@@ -1415,6 +1449,39 @@ export function install(rt) {
       try { rt.coordDb.updateApiMeta?.(work.workId, { resultLength: body.length }) } catch {}
     }
     const outcome = extra?.abandoned === true ? 'stopped' : extra?.failed === true ? 'failed' : 'done'
+    const callerMeta = extra?.resultMeta && typeof extra.resultMeta === 'object' ? extra.resultMeta : undefined
+    let resultMeta = callerMeta
+    if (extra?.deliverDirect !== true && (callerMeta === undefined || typeof callerMeta.renderedText !== 'string' || callerMeta.renderedText === '')) {
+      const senderName = callerMeta?.senderName ?? name ?? nameOf(work.botId) ?? 'The other Bot'
+      const parentWork = work.parentWorkId ? rt.coordDb.getWork(work.parentWorkId) : undefined
+      const grandAsker = parentWork && parentWork.kind !== 'foreground'
+        ? nameOf(rt.coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)
+        : undefined
+      const renderedText = terminalWorkResultText({
+        outcome,
+        workRef: work.workRef,
+        senderName,
+        grandAsker,
+        body,
+        failure: extra?.error,
+        includeBody: true,
+      })
+      resultMeta = {
+        role: 'reply',
+        replyTo: work.workId,
+        ...(work.workRef ? { workRef: work.workRef } : {}),
+        senderName,
+        ...(body.length > TEXT_KEPT ? { resultLength: body.length } : {}),
+        ...callerMeta,
+        renderedText,
+        source: {
+          replyTo: work.workId,
+          ...(work.workRef ? { workRef: work.workRef } : {}),
+          senderName,
+          ...callerMeta?.source,
+        },
+      }
+    }
     const res = rt.coordDb.settleWork({
       workId: work.workId,
       outcome,
@@ -1422,11 +1489,11 @@ export function install(rt) {
       summary: headOf(body, TEXT_KEPT),
       ...(file ? { resultRef: file } : {}),
       ...(extra?.error ? { error: extra.error } : {}),
-      ...(extra?.resultMeta && typeof extra.resultMeta === 'object' ? { resultMeta: extra.resultMeta } : {}),
+      ...(resultMeta !== undefined ? { resultMeta } : {}),
       ...(extra?.deliverDirect === true ? { notifyParents: false } : {}),
     })
     if (res.settled && file !== undefined) uncommittedStartupResults.delete(file)
-    if (extra?.deliverDirect !== true && (res.wokenParents?.length > 0 || res.wokenAskers?.length > 0)) {
+    if (res.wokenAskers?.length > 0 || (extra?.deliverDirect !== true && res.wokenParents?.length > 0)) {
       void rt.kickScheduler?.().catch(() => {})
     }
     return work.parentWorkId ?? undefined
@@ -1436,7 +1503,7 @@ export function install(rt) {
     if (!writableCoordDb()) return
     const work = findDbWork(id)
     if (work === undefined || TERMINAL_STATUSES.has(work.status)) return
-    rt.coordDb.stopWork(work.workId, { reason: 'dropped', cascadeChildren: false })
+    rt.coordDb.stopWork(work.workId, { reason: 'dropped', cascadeChildren: false, notifyParents: false })
     whole.delete(work.workId)
   }
 
@@ -1483,7 +1550,7 @@ export function install(rt) {
     const grandAsker = parentWork && parentWork.kind !== 'foreground'
       ? nameOf(rt.coordDb.listCalls({ childWorkId: parentWork.workId, status: 'open', limit: 1 })[0]?.callerBotId)
       : undefined
-    const goesOn = grandAsker === undefined ? '' : ` · for the work ${grandAsker} asked you for; your answer goes to ${grandAsker} once everything you handed on is back`
+    const goesOn = terminalWorkContinuation(grandAsker)
     const header = reason === 'restart'
       ? `[Work${tag} · ${targetName} did not complete before restart${goesOn}]`
       : `[Waiting given up · ${targetName} did not hand back this work; go on with the work it was for${goesOn}]`
@@ -1698,13 +1765,18 @@ export function install(rt) {
       const owner = ownerWork.botId
       const targetWork = wait.targetWorkId ? db.getWork(wait.targetWorkId) : undefined
       if (targetWork === undefined || TERMINAL_STATUSES.has(targetWork.status)) continue
+      if (wait.kind === 'call' && typeof wait.targetId === 'string' && wait.targetId !== '') {
+        const callRow = db.getCall?.(wait.targetId)
+        if (callRow !== undefined && TERMINAL_STATUSES.has(callRow.status)) continue
+      }
+      const since = wait.createdAt ?? targetWork.createdAt
       const entry = view[owner] ??= { bots: [], rooms: [], for: [], waits: [] }
       if (targetWork.roomId) {
         add(entry.rooms, targetWork.roomId)
-        entry.waits.push({ id: targetWork.workId, room: targetWork.roomId, name: rt.roomOf(targetWork.roomId)?.name })
+        entry.waits.push({ id: targetWork.workId, room: targetWork.roomId, name: rt.roomOf(targetWork.roomId)?.name, at: since })
       } else {
         add(entry.bots, targetWork.botId)
-        entry.waits.push({ id: targetWork.workId, to: targetWork.botId, name: nameOf(targetWork.botId) ?? targetWork.title })
+        entry.waits.push({ id: targetWork.workId, to: targetWork.botId, name: nameOf(targetWork.botId) ?? targetWork.title, at: since })
       }
       const incoming = db.listCalls({ childWorkId: ownerWork.workId, status: 'open', limit: 1 })[0]
       if (incoming?.callerBotId && incoming.callerBotId !== owner) add(entry.for, incoming.callerBotId)
@@ -1855,7 +1927,14 @@ export function install(rt) {
         }
         const openWaits = db.listWaits({ workId: work.workId, status: 'open', limit: 20 })
         const askWaits = openWaits.filter(w => w.kind === 'ask')
-        const callWaits = openWaits.filter(w => w.kind === 'call')
+        const callWaits = openWaits.filter((w) => {
+          if (w.kind !== 'call') return false
+          if (typeof w.targetId === 'string' && w.targetId !== '') {
+            const callRow = db.getCall?.(w.targetId)
+            if (callRow !== undefined && TERMINAL_STATUSES.has(callRow.status)) return false
+          }
+          return true
+        })
         if (askWaits.length > 0) {
           const target = askWaits[0].targetWorkId ? db.getWork(askWaits[0].targetWorkId) : undefined
           lines.push(`waiting for ${nameOf(target?.botId) ?? 'the caller'} to answer a question on ${work.workRef ?? work.workId}`)
@@ -1866,11 +1945,24 @@ export function install(rt) {
             const label = child?.roomId
               ? `group "${rt.roomOf(child.roomId)?.name ?? 'a group'}"`
               : (nameOf(child?.botId) ?? child?.title ?? 'a teammate')
+            const childStrandedWaiting = child !== undefined
+              && child.status === 'waiting'
+              && child.kind !== 'foreground'
+              && child.activeDeliveryKey === null
+              && (child.lastConsumedSeq ?? 0) > 0
+              && db.listWaits({ workId: child.workId, status: 'open', limit: 1 }).length === 0
+              && (child.sessionId === null || (
+                (rt.runningJobs?.(child.sessionId)?.length ?? 0) === 0
+                && rt.hasSubagents?.(child.sessionId) !== true
+                && rt.waitsForApproval?.(child.sessionId) !== true
+              ))
             const stalledStatus = !child || TERMINAL_STATUSES.has(child.status)
               ? 'stalled'
               : ['paused', 'needs_verification', 'idle', 'stopping'].includes(child.status)
                 ? child.status
-                : undefined
+                : childStrandedWaiting
+                  ? 'waiting'
+                  : undefined
             if (stalledStatus === undefined) return label
             stalledWaitCount += 1
             const ref = child?.workRef ? ` #${child.workRef}` : ''
@@ -1883,6 +1975,15 @@ export function install(rt) {
             ? ` (${unreadResults.length} unread result${unreadResults.length === 1 ? '' : 's'} held behind ${stalledWaitCount} stalled wait${stalledWaitCount === 1 ? '' : 's'}; use cancel_work to clear a stuck wait)`
             : ''
           lines.push(`waiting for ${names.join(' and ')} to hand back work${blockedHint}`)
+        }
+      }
+      if (lines.length === 0) {
+        for (const work of activeWorks) {
+          if (work.kind === 'foreground' || work.originKind === 'request_dedup' || work.apiRunId !== null) continue
+          if (work.kind === 'room_work' && work.originKind === 'group') continue
+          if (work.status === 'queued') {
+            lines.push(`queued work ${work.workRef ?? work.workId} (waiting to run)`)
+          }
         }
       }
     }
@@ -1928,6 +2029,7 @@ export function install(rt) {
     delivered = true,
   }) {
     if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
+    if (rt.hasLoaded?.() && typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined) return undefined
     if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
     if (rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
     const entryId = typeof id === 'string' && id !== '' ? id : randomUUID()
@@ -1963,6 +2065,19 @@ export function install(rt) {
       return written.then(() => entryId)
     }
     return entryId
+  }
+
+  function recordPairExchangeBestEffort(entry, context) {
+    try {
+      const out = (rt.recordPairExchange ?? recordPairExchange)(entry)
+      if (out && typeof out.catch === 'function') {
+        void out.catch((err) => {
+          rt.warn?.('ds-bot: recording pair exchange%s failed: %s', context ? ` (${context})` : '', err?.message ?? err)
+        })
+      }
+    } catch (err) {
+      rt.warn?.('ds-bot: recording pair exchange%s failed: %s', context ? ` (${context})` : '', err?.message ?? err)
+    }
   }
 
   function markPairExchangeDelivered({
@@ -2056,20 +2171,22 @@ export function install(rt) {
     try { rt.coordDb.updateApiMeta?.(work.workId, { name: label.trim() }) } catch {}
   }
 
-  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error } = {}) => {
+  const offWorkSettled = rt.onWorkSettled?.(({ work, outcome, settledCalls, summary, error, notifyParents, suppressParentBotId } = {}) => {
     if (work) {
       const name = keptName(work.resultRef)
       if (name !== undefined) uncommittedStartupResults.delete(name)
       void pruneOrphanResultFiles().catch(() => {})
     }
+    if (notifyParents === false || error?.abandoned === true || work?.error?.abandoned === true) return
     if (!work || !Array.isArray(settledCalls) || settledCalls.length === 0) return
     const replyText = summary
       || work.resultSummary
       || (outcome === 'failed' ? (error?.message ?? work.error?.message ?? 'Work failed.') : outcome === 'stopped' ? (error?.message ?? 'Work stopped.') : '(no reply text)')
     for (const call of settledCalls) {
       if (!call?.callerBotId || !call?.calleeBotId || call.callerBotId === call.calleeBotId) continue
+      if (suppressParentBotId !== undefined && call.callerBotId === suppressParentBotId) continue
       const deliveredImmediately = typeof rt.markPairExchangeDelivered !== 'function'
-      ;(rt.recordPairExchange ?? recordPairExchange)({
+      recordPairExchangeBestEffort({
         id: `reply:${call.callId ?? work.workId}`,
         from: call.calleeBotId,
         to: call.callerBotId,
@@ -2081,7 +2198,7 @@ export function install(rt) {
         ...(call.roomId ? { roomId: call.roomId } : {}),
         ...(call.parentWorkId ? { work: call.parentWorkId } : {}),
         delivered: deliveredImmediately,
-      })
+      }, `settled work ${work.workId}`)
     }
   })
 
@@ -2267,7 +2384,7 @@ export function install(rt) {
             },
           }
         }
-        rt.coordDb.receiveMessage({
+        const received = rt.coordDb.receiveMessage({
           workId: fgWorkId,
           kind: 'request',
           dedupKey,
@@ -2282,14 +2399,18 @@ export function install(rt) {
           priority: 'foreground',
           wake: true,
         })
-        return { admitted: true }
+        return {
+          admitted: true,
+          deduplicated: received.deduplicated === true,
+          seq: received.message?.seq,
+        }
       })
       if (outcome?.duplicate !== undefined) {
         if (outcome.duplicate.pairRecord !== undefined) {
-          ;(rt.recordPairExchange ?? recordPairExchange)({
+          recordPairExchangeBestEffort({
             ...outcome.duplicate.pairRecord,
             delivered: typeof rt.markPairExchangeDelivered !== 'function',
-          })
+          }, 'duplicate user delegation')
         }
         if (outcome.duplicate.shouldKick === true && outcome.duplicate.mergedWorkId !== undefined) {
           void rt.kickScheduler?.({ botId: calleeBotId, workId: outcome.duplicate.mergedWorkId })?.catch?.(() => {})

@@ -3,6 +3,7 @@
 // `agent/disposed` never fires during the process lifetime. Modules that attach per-session
 // state, scoped tools, or Cordis child fibers subscribe via `rt.onSessionReleased` so
 // archived segments, retired tasks, and removed chats release their runtime footprint at once.
+import { serviceOf } from './services.js'
 
 export function install(rt) {
   const { ctx } = rt
@@ -18,7 +19,7 @@ export function install(rt) {
     || rt.agentOf?.(sessionId) !== undefined
   )
 
-  const liveAgentOf = (sessionId) => ctx.get?.('agents')?.get?.(sessionId) ?? ctx.agents?.get?.(sessionId)
+  const liveAgentOf = (sessionId) => serviceOf(ctx, 'agents')?.get?.(sessionId)
 
   function onSessionReleased(listener) {
     if (disposed || typeof listener !== 'function') return () => {}

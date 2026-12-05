@@ -14,6 +14,7 @@ const stubs = {
   'cells.js': `
     export const Bubbles = ({ texts }) => ({ type: 'bubbles', props: { texts, children: texts } })
     export const ThinkingRow = ({ text }) => ({ type: 'thinking', props: { text, children: [text] } })
+    export const AgentActivityRow = ({ items }) => ({ type: 'agent-activity', props: { items, children: items ?? [] } })
     export const EarlierParts = () => null
     export const PartLine = () => null
     export const NewDivider = () => ({ type: 'new-divider', props: { className: 'bt-new-sep', children: [] } })
@@ -67,6 +68,7 @@ const stubs = {
   'primitives.js': `
     export const FishLogo = ({ size, className }) => ({ type: 'fish-logo', props: { size, className, children: [] } })
     export const MarkdownText = ({ text }) => ({ type: 'markdown', props: { text, children: [text] } })
+    export const JsonBlock = ({ value }) => ({ type: 'json-block', props: { value, children: [] } })
     export const writeClipboard = async (text) => { globalThis.__copiedText = text; return true }
     export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
     export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
@@ -244,7 +246,7 @@ function mount(Component, initialProps) {
       fiber.index = 0
       const prev = current.fiber
       current.fiber = fiber
-      const rendered = fn.prototype?.isReactComponent ? new fn(node.props).render() : fn(node.props)
+      const rendered = (fn.prototype?.isReactComponent || fn.prototype instanceof TestComponent) ? new fn(node.props).render() : fn(node.props)
       current.fiber = prev
       return expand(rendered, fpath)
     }
@@ -474,7 +476,7 @@ test('Classic composer renders compact ModelMenu, PermissionMenu with risk confi
     tree = inst.render()
     all(tree, n => n.type === 'button' && n.props?.role === 'menuitemradio')[2].props.onClick()
     tree = inst.render()
-    const dialog = all(tree, n => n.props?.role === 'dialog' && n.props?.['aria-modal'] === 'true')[0]
+    const dialog = all(tree, n => n.props?.role === 'dialog' && (n.props?.['aria-modal'] === true || n.props?.['aria-modal'] === 'true'))[0]
     assert.ok(dialog, 'RiskConfirmDialog opens for danger-full-access')
     const confirmBtnBefore = all(dialog, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-q-submit'))[0]
     assert.equal(confirmBtnBefore.props.disabled, true, 'confirm button stays disabled before ack checkbox')
@@ -623,6 +625,8 @@ test('Classic / menu loads commands lazily, toggles /plan off when active, avoid
     }
     const fileInput = all(tree, n => n.type === 'input' && n.props?.type === 'file')[0]
     fileInput.props.onChange({ target: { files: [new FakeFile(['hello'], 'notes.txt', { type: 'text/plain' })], value: 'x' } })
+    await tick()
+    await tick()
     tree = inst.render()
     ta().props.onChange({ target: { value: '/compact', selectionStart: 8 } })
     tree = inst.render()
@@ -780,11 +784,13 @@ test('ClassicQuestionDock handles multi-question batches, Recommended badges, mu
   })
   try {
     let tree = inst.render()
-    // Badge strips "(Recommended)" from display while keeping raw label for submission.
+    // Badge strips "(Recommended)" from display while keeping raw label for submission,
+    // and multi-select pre-selects "(Recommended)" options by default.
     assert.equal(all(tree, n => n.props?.className === 'dsb-cq-rec').length, 1)
     const opts = all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')
     assert.equal(opts.length, 2)
-    opts[0].props.onClick()
+    assert.equal(opts[0].props['aria-pressed'], true)
+    assert.equal(opts[1].props['aria-pressed'], false)
     opts[1].props.onClick()
     tree = inst.render()
 
@@ -828,14 +834,15 @@ test('ClassicQuestionDock handles multi-question batches, Recommended badges, mu
     }
     tree = inst.render()
     assert.equal(all(tree, n => n.props?.className === 'dsb-cq-timer').length, 1, 'timed question renders countdown badge')
-    all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props.onClick()
+    all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props.onClick()
     all(tree, n => n.type === 'textarea' && n.props?.className === 'bt-q-input')[0].props.onChange({ target: { value: 'in progress note' } })
     tree = inst.render()
     team.userQuestions[0] = { ...entry, id: 'continued:call-42', callId: 'call-42', mode: 'continued' }
     tree = inst.render()
     assert.equal(all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Dismiss question').length, 0, 'continued question hides Dismiss')
     assert.equal(all(tree, n => n.type === 'textarea' && n.props?.className === 'bt-q-input')[0].props.value, 'in progress note', 'draft text survives blocking -> continued transition')
-    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props['aria-pressed'], true, 'selected option survives blocking -> continued transition')
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[0].props['aria-pressed'], true, 'recommended option stays selected across blocking -> continued transition')
+    assert.equal(all(tree, n => n.type === 'button' && n.props?.className === 'bt-q-opt')[1].props['aria-pressed'], true, 'selected option survives blocking -> continued transition')
   } finally {
     inst.unmount()
   }
@@ -1203,6 +1210,8 @@ test('Failed send protects in-flight image URLs across unmount, re-keys restored
     let tree = instA.render()
     const fileInput = all(tree, n => n.type === 'input' && n.props?.type === 'file')[0]
     fileInput.props.onChange({ target: { files: [new FakeFile(['png'], 'pic.png', { type: 'image/png' })], value: 'x' } })
+    await tick()
+    await tick()
     tree = instA.render()
     imgUrl = createdUrls[0]
     assert.ok(imgUrl)
@@ -1253,6 +1262,8 @@ test('Failed send protects in-flight image URLs across unmount, re-keys restored
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({
       target: { files: [new FakeFile(['png3'], 'bye.png', { type: 'image/png' })], value: 'x' },
     })
+    await tick()
+    await tick()
     tree = instC.render()
     b2Url = createdUrls[beforeLen]
     all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()

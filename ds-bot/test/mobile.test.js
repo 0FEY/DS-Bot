@@ -29,6 +29,8 @@ function start(config = {}) {
     return inboxes.get(sessionId)
   }
   let sessions = 0
+  const liveSessions = new Map()
+  const sessionEvents = new Map()
   const workspaces = new Map()
   Object.assign(ctx, {
     llm: {
@@ -50,7 +52,20 @@ function start(config = {}) {
       create: async () => ({ sessionId: `s${++sessions}` }),
       resolveAgent: async sessionId => ({ agent: { session: { id: sessionId, seq: (history[sessionId]?.at(-1)?.seq ?? 0) + 1 }, followup: message => sent.push({ sessionId, message }) } }),
       selectModel: async () => {},
-      prompt: async request => sent.push({ sessionId: request.sessionId, prompt: request }),
+      prompt: async (request) => {
+        sent.push({ sessionId: request.sessionId, prompt: request })
+        const events = sessionEvents.get(request.sessionId) ?? []
+        events.push({
+          type: 'user/message',
+          seq: events.length + 1,
+          data: { id: `m-${events.length + 1}`, content: request.content, source: { kind: 'user', rpcId: request.requestId } },
+        })
+        sessionEvents.set(request.sessionId, events)
+        if (!liveSessions.has(request.sessionId)) {
+          liveSessions.set(request.sessionId, { id: request.sessionId, snapshotEvents: () => [...(sessionEvents.get(request.sessionId) ?? [])] })
+        }
+        return { accepted: true }
+      },
       page: async ({ address, beforeSeq, maxMessages }) => {
         const all = (history[address.sessionId] ?? []).filter(event => beforeSeq === undefined || event.seq < beforeSeq)
         const events = maxMessages === undefined ? all : all.slice(-maxMessages)
@@ -58,7 +73,7 @@ function start(config = {}) {
       },
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   const routes = {}
   const register = ctx.connection.fetch.register
@@ -601,9 +616,9 @@ test('stage-file validates inputs, uploads via fileUploads after handoffForegrou
   const failed = await call('send', { sessionId: chief, text: '', files: [fileId] })
   assert.equal(failed.ok, false)
 
-  // Simulate foreground rollover: uploadStream MUST receive the new segment sessionId.
-  rt.mustIsolateHiddenWork = () => true
-  rt.handoffForeground = async () => 's-rolled-over'
+  // Simulate normal foreground part rollover: uploadStream MUST receive the current segment sessionId.
+  rt.botOf(chief).sessionId = 's-rolled-over'
+  rt.chatOwners.set('s-rolled-over', chief)
   const before = sent.length
   const sentOk = await call('send', { sessionId: chief, text: 'check this', files: [fileId] })
   assert.equal(sentOk.ok, true)
@@ -1324,11 +1339,12 @@ test('markdown-image blocks images under sensitive runtime folders even when gra
   const sensitive = join(root, '.ds-bot')
   mkdirSync(sensitive, { recursive: true })
   writeFileSync(join(sensitive, 'plot.png'), 'runtime image')
-  const previousHome = process.env.HOME
-  process.env.HOME = root
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previousHome = process.env[homeKey]
+  process.env[homeKey] = root
   t.after(() => {
-    if (previousHome === undefined) delete process.env.HOME
-    else process.env.HOME = previousHome
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
   })
   rt.state.bots[chief].extraDirs = [sensitive]
   const image = await call('markdown-image', { sessionId: rt.chatOf(chief), path: join(sensitive, 'plot.png') })
@@ -1521,6 +1537,32 @@ test('markdown-image expands home links but limits default artifacts to the Anti
   for (const path of ['~/extra/plot.png', '~\\extra/plot.png']) {
     assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path })).value?.bytes, bytes.toString('base64'))
   }
+  // Local desktop calls allow Antigravity artifacts for the Antigravity author (while remote phone stays forbidden in phone.test.js).
+  assert.equal((await call('markdown-image', { sessionId: chatId, path: `~/${cli}` })).value?.bytes, bytes.toString('base64'))
+  assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path: join(home, cli) })).error?.code, 'bot/forbidden')
+})
+
+test('markdown-image matches percent-encoded group image paths against attributed replies', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { writer, room } = await team(call)
+  const extra = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-space-')))
+  t.after(() => rmSync(extra, { recursive: true, force: true }))
+  const spacedDir = join(extra, 'DS Bot')
+  mkdirSync(spacedDir, { recursive: true })
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const plot = join(spacedDir, 'plot 1.png')
+  writeFileSync(plot, bytes)
+  rt.state.bots[writer.id].extraDirs = [extra]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  history[sessionId] = [
+    relayCall(1, 'round'),
+    relayResult(2, 'round', [{ botId: writer.id, text: `![Chart](<${plot}>)` }]),
+  ]
+  const encoded = plot.replace(/ /g, '%20')
+  const res = await call('markdown-image', { sessionId, path: encoded, botId: writer.id })
+  assert.equal(res.ok, true)
+  assert.equal(res.value?.bytes, bytes.toString('base64'))
 })
 
 test('files larger than the secure message limit download through bounded chunks without a total-size cap', async t => {
@@ -1944,6 +1986,47 @@ test('file-download rejects presented files in private Bot folders, protected da
   assert.equal(orphanDl.ok, false)
   assert.equal(orphanDl.error.code, 'bot/not-found')
   assert.match(orphanDl.error.message, /no longer available/)
+})
+
+test('room-chat masks vault text in full history and in session-page deltas', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room, chief } = await team(call)
+  const vault = { name: 'GUARDED_KEY', purpose: 'private mobile purpose', value: 'synthetic mobile vault value' }
+  await rt.secretEndpoint('secret-set', vault)
+  const ref = await ctx.get('attachments').saveFile({ data: Buffer.from('hello'), name: `${vault.name}.txt` })
+  const record = seq => ({ seq, type: 'user/message', data: {
+    source: { kind: 'user' }, content: [
+      { type: 'text', text: `Request ${vault.name}: ${vault.purpose}: ${vault.value}` },
+      { type: 'file', attachment: ref },
+      { type: 'image', attachment: { attachmentId: 'image-1', name: `${vault.purpose}.png`, mediaType: 'image/png' } },
+    ],
+  } })
+  history[room.id] = [record(1)]
+  ctx.sessions.get = () => ({ seq: history[room.id].length + 1 })
+  const page = (await call('room-chat', { roomId: room.id })).value
+  history[room.id].push(record(2))
+  const delta = (await call('room-chat', { roomId: room.id, after: page.tip })).value
+  assert.equal(delta.incremental, true)
+  for (const { items } of [page, delta]) {
+    assert.equal(items.length, 1)
+    assert.equal(items[0].text, 'Request [secret]: [secret]: [secret]')
+    assert.deepEqual(items[0].fileRefs, [{ attachmentId: ref.attachmentId, name: '[secret].txt', bytes: 5 }])
+    assert.deepEqual(items[0].imageRefs, [{ attachmentId: 'image-1', name: '[secret].png', mime: 'image/png' }])
+  }
+  for (const options of [{}, { offset: 0 }, { offset: 1 }]) {
+    const download = await call('file-download', { sessionId: room.id, attachmentId: ref.attachmentId, ...options })
+    assert.equal(download.ok, true)
+    assert.equal(download.value.name, '[secret].txt')
+    assert.equal(Buffer.from(download.value.bytes, 'base64').toString(), options.offset === 1 ? 'ello' : 'hello')
+  }
+  const raw = `${vault.name}: ${vault.purpose}: ${vault.value}`
+  rt.logRoom(rt.roomOf(room.id), { botId: chief, text: raw })
+  rt.logRoom(rt.roomOf(room.id), { kind: 'notice', reason: 'failed', about: chief, message: raw, detail: raw })
+  const { notices } = (await call('notices', {})).value
+  assert.equal(notices.find(notice => notice.kind === 'group')?.text, '[secret]: [secret]: [secret]')
+  const failure = rt.groupRows(room.id).find(row => row.kind === 'failed')
+  assert.equal(failure?.text, '[secret]: [secret]: [secret]')
 })
 
 test('room-chat serves incremental deltas via `after` without re-reading the whole page and falls back on part rollover', async (t) => {

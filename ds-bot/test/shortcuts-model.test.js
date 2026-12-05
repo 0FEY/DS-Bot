@@ -298,20 +298,22 @@ test('visibleSidebarTargets mirrors sidebar.js order (Main -> ungrouped -> expan
   assert.deepEqual(classic.map(item => item.id), ['s3', 's2', 's1'])
 })
 
-test('unified shortcut table filters by host and keeps desktop/plugin defaults aligned on Mod+Shift+B', () => {
+test('unified shortcut table filters by host and avoids DSH Desktop browser-panel Mod+Shift+B conflict in plugin mode (#2876)', () => {
   const desktopDefs = shortcutsForHost('desktop')
   const pluginDefs = shortcutsForHost('plugin')
   assert.equal(desktopDefs.length, 26)
   assert.equal(pluginDefs.length, 13)
   assert.equal(pluginDefs.every(def => desktopDefs.includes(def)), true)
 
+  // Standalone DS Bot desktop keeps Mod+Shift+B; plugin mode uses Mod+Alt+Shift+B so
+  // `ds-bot.open-browser` does not collide with DSH Desktop's `botharness.panel.<browser>`.
   const browserDef = desktopDefs.find(def => def.id === 'browser')
   assert.deepEqual(browserDef.defaultBinding, { code: 'KeyB', mod: true, ctrl: false, alt: false, shift: true })
   assert.deepEqual(bindingToDshModifiers(browserDef.defaultBinding), ['primary', 'shift'])
   assert.deepEqual(pluginShortcutDefaults(browserDef), {
-    'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'shift'] },
-    'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'shift'] },
-    'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+    'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
+    'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
+    'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
     'web:macos': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
     'web:windows': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
   })

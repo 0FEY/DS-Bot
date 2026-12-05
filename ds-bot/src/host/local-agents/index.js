@@ -6,6 +6,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { satisfies } from 'semver'
 import { serviceOf } from '../services.js'
 import { splitRef } from '../text.js'
 import { output, toolSchemasByName, toolSchemasOf } from '../tools.js'
@@ -18,6 +19,7 @@ import {
   customRoute,
   defaultProfileDir,
   engineOf as engineSpecOf,
+  cliStartFolder,
   ensureProfileDir,
   isLocalAgentRoute,
   isValidProfileId,
@@ -32,6 +34,7 @@ import {
   validateProfileDirUnique,
 } from './engines.js'
 import { findEngineExecutable, findExecutable, probeEnv, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
+import { QuotaProbes, unsupportedQuota } from './quota.js'
 
 const SIGNED_IN_TTL_MS = 60_000
 const SIGNED_IN_RETRY_MS = 20_000
@@ -43,6 +46,9 @@ const BRIDGED_SCHEDULE_TOOLS = ['schedule_create', 'schedule_list', 'schedule_vi
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const FORBIDDEN_WINDOW_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const safeWindowKey = value => typeof value === 'string' && value !== '' && !FORBIDDEN_WINDOW_KEYS.has(value)
+const supportsQuota = (quota, version) => quota !== undefined
+  && (quota.minVersion === undefined
+    || satisfies(/\d+\.\d+\.\d+(?:-[\w.-]+)?/.exec(version ?? '')?.[0] ?? '', `>=${quota.minVersion}`))
 
 export function parseCliSemver(raw) {
   if (typeof raw !== 'string') return undefined
@@ -143,6 +149,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   // Only CLIs found on this machine get a route; the scan result feeds the page.
   const found = new Map()
+  const quotaProbes = new QuotaProbes(now)
   // Isolated probe state per profile route (`route -> { signedIn, signedInAt, signInProbe, signInEpoch, signInAbort }`).
   const profileProbes = new Map()
   let nextProbeEpoch = 0
@@ -157,19 +164,21 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       if (splitProfileRoute(route)?.baseRoute === baseRoute) clearProfileProbe(route)
     }
   }
-  async function scan() {
-    await refreshSearchDirs()
+  async function scan(options) {
+    await refreshSearchDirs(options)
     if (disposed) return []
     for (const route of Object.keys(ENGINES)) {
       const spec = ENGINES[route]
       const path = findEngineExecutable(spec, findExecutable)
+      const prev = found.get(route)
+      if (prev?.path === path) continue
+      quotaProbes.invalidate(route)
+      prev?.versionAbort?.abort()
+      prev?.signInAbort?.abort()
       if (path === undefined) {
-        const prev = found.get(route)
-        prev?.versionAbort?.abort()
-        prev?.signInAbort?.abort()
         found.delete(route)
         clearEngineProfileProbes(route)
-      } else if (found.get(route)?.path !== path) {
+      } else {
         found.set(route, { route, name: spec.name, path, version: undefined, signIn: signInFor(spec, path) })
       }
     }
@@ -370,13 +379,24 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     },
     switchOnResumeLost: sessionId => rt.isBotSession?.(sessionId) === true && rt.readOnly?.() === undefined,
     cwdFor: async (sessionId, session) => {
+      // A configured folder can be gone (deleted, or a drive that is not mounted); the CLI then
+      // cannot start there, so fall back to where this Session really is, then to the team folder.
       try {
-        session ??= (await rt.resolveAgent(sessionId)).session
-        return rt.sessionFolder?.(session) ?? session.header?.cwd ?? rt.teamFolder?.() ?? tmpdir()
+        const found = await cliStartFolder({
+          sessionId,
+          session,
+          resolveSession: async id => (await rt.resolveAgent(id)).session,
+          readSessionHeader: rt.readSessionHeader,
+          sessionFolder: rt.sessionFolder,
+          isFolder: rt.isFolder,
+          fallbacks: [rt.teamFolder?.(), tmpdir()],
+        })
+        return found ?? rt.teamFolder?.() ?? tmpdir()
       } catch {
         return rt.teamFolder?.() ?? tmpdir()
       }
     },
+    extraDirsFor: sessionId => rt.extraDirsOfSession?.(sessionId) ?? [],
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
     ptcRuntime: () => serviceOf(ctx, 'ptcRuntime') ?? ctx.get?.('ptcRuntime'),
     toolsFor: (options, sessionId = options?.sessionId) => {
@@ -468,7 +488,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     }
     profileProbes.clear()
     registration?.()
-    await Promise.all([initialScan, adapter.dispose()])
+    await Promise.all([initialScan, quotaProbes.dispose(), adapter.dispose()])
   }, 'ds-bot: local agents')
 
   // ---------------------------------------------------------------------------
@@ -515,7 +535,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
     }
     const route = splitRef(ref)?.provider ?? null
-    const baseRoute = splitProfileRoute(route)?.baseRoute ?? route
+    const baseRoute = route ? (splitProfileRoute(route)?.baseRoute ?? route) : null
     const spec = baseRoute ? engineSpecOf(baseRoute, customAgents()) : undefined
     const engineKind = spec?.kind ?? null
     // Codex (`turn/steer`) and Claude Code (`stream-json` stdin) accept mid-turn steer;
@@ -590,7 +610,11 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   // ---------------------------------------------------------------------------
   // The Settings page's endpoints.
 
-  const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map(entry => ({ route: entry.route, name: entry.name, path: entry.path, version: entry.version ?? null, signIn: entry.signIn, signedIn: entry.signedIn ?? null, supportsProfiles: supportsProfiles(entry.route) }))
+  const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map(entry => ({
+    route: entry.route, name: entry.name, path: entry.path, version: entry.version ?? null, signIn: entry.signIn,
+    signedIn: entry.signedIn ?? null, supportsProfiles: supportsProfiles(entry.route),
+    supportsQuota: supportsQuota(ENGINES[entry.route]?.quota, entry.version),
+  }))
   const profileViewOf = (profile) => {
     const route = profileRoute(profile.baseRoute, profile.id)
     const baseFound = found.get(profile.baseRoute)
@@ -674,7 +698,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
       case 'local-agent-refresh': {
         adapter.dropModelCache()
-        await scan()
+        await scan({ force: true })
         await rt.catalog?.({ fresh: true })
         return freshList({ forceSignIn: true, forceVersion: true })
       }
@@ -682,6 +706,30 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         const models = await localAgentModels(String(body.route ?? ''))
         await rt.catalog?.({ fresh: true })
         return models
+      }
+      case 'local-agent-quota': {
+        const route = typeof body?.route === 'string' ? body.route : ''
+        const spec = Object.hasOwn(ENGINES, route) ? ENGINES[route] : undefined
+        const quota = spec?.quota
+        if (quota === undefined) return unsupportedQuota('engine')
+        await initialScan
+        const entry = found.get(route)
+        if (disposed || entry === undefined || !registeredRoutes.has(route)) return unsupportedQuota('unavailable')
+        return quotaProbes.read(route, {
+          refresh: body.refresh === true,
+          async probe(signal) {
+            signal.throwIfAborted()
+            if (quota.minVersion !== undefined) {
+              // An older CLI may treat an unknown slash command as a model prompt.
+              const version = await checkVersion(entry.path, spec.version ?? ['--version'], probeEnv(spec.env ?? {}), { signal })
+              signal.throwIfAborted()
+              if (!version?.ok || !supportsQuota(quota, version.version)) {
+                return { status: 'unsupported', unsupportedReason: 'version' }
+              }
+            }
+            return quota.probe(entry.path, { signal })
+          },
+        })
       }
       case 'local-agent-add': {
         const clean = validateCustom(body)

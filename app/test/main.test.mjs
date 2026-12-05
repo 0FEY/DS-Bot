@@ -91,8 +91,9 @@ test('open-in-app and start-drag delegate containment to the Host IPC even after
     })
   }
   try {
-    // 1. Spoofed open-in-app-open to `/etc/hosts` MUST route to Host and reject.
-    const listRes = await state.ipc.get('ds-bot:open-in-app-list')(event, { sessionId: 'b1', path: '' })
+    // 1. Spoofed open-in-app-open to `/etc/hosts` MUST route to Host and reject, and `botId` MUST be preserved.
+    const listRes = await state.ipc.get('ds-bot:open-in-app-list')(event, { sessionId: 'b1', botId: 'member-1', path: '' })
+    assert.ok(hostRequests.some(r => r.sessionId === 'b1' && r.botId === 'member-1'), 'open-in-app-list must forward botId to Host IPC')
     const anyAppId = listRes.apps[0]?.id ?? 'finder'
     await assert.rejects(
       () => state.ipc.get('ds-bot:open-in-app-open')(event, anyAppId, { sessionId: '', path: '/etc/hosts', dirPath: '/' }),

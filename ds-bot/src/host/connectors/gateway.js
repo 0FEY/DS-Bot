@@ -44,6 +44,12 @@ const readAll = stream => new Promise((resolve, reject) => {
   stream.on('error', reject)
 })
 
+const badGateway = (res) => {
+  if (res.headersSent) { res.destroy(); return }
+  res.writeHead(502, { 'content-type': 'application/json' })
+  res.end(JSON.stringify({ error: 'connector upstream failed' }))
+}
+
 export function createGateway({ credential, readOnly, onUnauthorized, sessionRecovery, log = () => {} }) {
   const nonce = randomBytes(24).toString('base64url')
   let server = null
@@ -167,6 +173,33 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       }
       return upstream
     }
+    // One refresh + retry when the answer is still unsent. Returning undefined
+    // means the client went away while the refresh was in flight.
+    const sendWithRefresh = async (target) => {
+      let upstream = await send(target)
+      if (upstream.statusCode !== 401) return upstream
+      let retried = false
+      try {
+        retried = await onUnauthorized(id) === true
+      } catch (error) {
+        upstream.destroy()
+        throw error
+      }
+      if (retried) {
+        upstream.resume()
+        upstream = await send(credential(id) ?? target)
+      } else if (abort.signal.aborted) {
+        upstream.destroy()
+        return undefined
+      }
+      return upstream
+    }
+    const failUpstream = (error, upstream) => {
+      upstream?.destroy?.()
+      if (abort.signal.aborted) return
+      log('ds-bot: connector gateway %s: %s', id, error?.message ?? error)
+      badGateway(res)
+    }
     // Read-only: a write tools/call never reaches the server.
     if (limited && req.method === 'POST' && body !== undefined) {
       if (Array.isArray(rpc)) {
@@ -181,25 +214,18 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
         return
       }
       if (rpc?.method === 'tools/list') {
-        let upstream = await send(entry)
-        if (upstream.statusCode === 401) {
-          let retried = false
-          try {
-            retried = await onUnauthorized(id) === true
-          } catch (error) {
-            upstream.destroy()
-            throw error
-          }
-          if (retried) {
-            upstream.resume()
-            upstream = await send(credential(id) ?? entry)
-          } else if (abort.signal.aborted) {
-            upstream.destroy()
-            return
-          }
+        let upstream
+        let raw
+        try {
+          upstream = await sendWithRefresh(entry)
+          if (upstream === undefined) return
+          if (upstream.errored) throw upstream.errored
+          if (upstream.statusCode === 401 && signInAgain(id, body, upstream, res)) return
+          raw = await readAll(upstream)
+        } catch (error) {
+          failUpstream(error, upstream)
+          return
         }
-        if (upstream.statusCode === 401 && signInAgain(id, body, upstream, res)) return
-        const raw = await readAll(upstream)
         const isSse = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
         const payload = isSse ? sseMessage(raw.toString('utf8')) : raw.toString('utf8')
         let out = raw
@@ -226,32 +252,11 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     }
     let upstream
     try {
-      upstream = await send(entry)
-      // One refresh + retry when the answer is still unsent.
-      if (upstream.statusCode === 401) {
-        let retried = false
-        try {
-          retried = await onUnauthorized(id) === true
-        } catch (error) {
-          upstream.destroy()
-          throw error
-        }
-        if (retried) {
-          upstream.resume()
-          upstream = await send(credential(id) ?? entry)
-        } else if (abort.signal.aborted) {
-          upstream.destroy()
-          return
-        }
-      }
+      upstream = await sendWithRefresh(entry)
+      if (upstream === undefined) return
       if (upstream.errored) throw upstream.errored
     } catch (error) {
-      upstream?.destroy?.()
-      if (!abort.signal.aborted) log('ds-bot: connector gateway %s: %s', id, error?.message ?? error)
-      if (!res.headersSent) {
-        res.writeHead(502, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: 'connector upstream failed' }))
-      }
+      failUpstream(error, upstream)
       return
     }
     if (upstream.statusCode === 401 && req.method === 'POST' && signInAgain(id, body, upstream, res)) return
@@ -283,7 +288,13 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       return
     }
     // Unfiltered tools/list: buffer to learn annotations, then send as-is.
-    const raw = await readAll(upstream)
+    let raw
+    try {
+      raw = await readAll(upstream)
+    } catch (error) {
+      failUpstream(error, upstream)
+      return
+    }
     try {
       const isSse = String(upstream.headers['content-type'] ?? '').includes('text/event-stream')
       const payload = isSse ? sseMessage(raw.toString('utf8')) : raw.toString('utf8')
@@ -312,8 +323,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
         }
         handle(found[1], req, res).catch((error) => {
           if (error?.name !== 'AbortError') log('ds-bot: connector gateway: %s', error?.message ?? error)
-          if (res.headersSent) res.destroy()
-          else { res.writeHead(502); res.end() }
+          badGateway(res)
         })
       })
       server.on('error', error => log('ds-bot: connector gateway server failed: %s', error?.code ?? 'error'))

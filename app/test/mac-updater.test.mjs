@@ -458,6 +458,98 @@ describe('createMacUpdater (unit)', () => {
     assert.equal(updates.state().phase, 'downloaded')
     assert.equal(updates.state().autoInstall, false)
   })
+
+  test('setChannel discards staged alpha bundle, blocks quit swap, and cancels in-flight manual download', async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'ds-bot-mac-channel-disarm-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+
+    const stagingRoot = join(root, 'staging')
+    const zipBytes = Buffer.from('fake-alpha-zip')
+    const alphaRel = makeRelease('0.4.7-alpha.2', { arch: 'arm64', prerelease: true })
+    const { execFile } = makeFakeExecFile({
+      plist: {
+        CFBundleIdentifier: 'io.github.fei2411.dsbot',
+        CFBundleShortVersionString: '0.4.7-alpha.2',
+        CFBundleExecutable: 'DS Bot',
+      },
+    })
+    let willQuitHandler = null
+    let swapCalls = 0
+
+    const updater = createMacUpdater({
+      current: '0.4.6',
+      arch: 'arm64',
+      channel: 'alpha',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot,
+      execFile,
+      spawn: () => { swapCalls += 1; return { unref() {} } },
+      quit: () => { willQuitHandler?.() },
+      onWillQuit: (fn) => { willQuitHandler = fn },
+      log: quietLog(),
+      fetch: async (url) => {
+        if (url.includes('api.github.com')) return makeResponse([alphaRel], { url })
+        if (url.endsWith('SHA256SUMS.txt')) return makeResponse(`${sha256Hex(zipBytes)}  DS-Bot-0.4.7-alpha.2-mac-arm64.zip\n`, { url })
+        return makeResponse(zipBytes, { url })
+      },
+    })
+
+    const updates = watchUpdates({ updater, current: '0.4.6', channel: 'alpha', beforeInstall: async () => {}, log: quietLog() })
+    t.after(updates.stop)
+    const latest = await updates.latest()
+    assert.equal(await latest.downloaded, true)
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(readdirSync(stagingRoot).length, 1, 'alpha bundle is staged on disk')
+
+    // Switch back to stable: staged alpha directory must be deleted and neither quit hook nor quitAndInstall may swap it.
+    updates.setChannel('stable')
+    await updates.latest()
+    assert.equal(updates.state().channel, 'stable')
+    assert.equal(updates.state().phase, 'current')
+    assert.equal(readdirSync(stagingRoot).length, 0, 'ineligible staged alpha bundle must be removed on channel switch')
+    willQuitHandler?.()
+    updater.quitAndInstall(true, true)
+    assert.equal(swapCalls, 0, 'disarmed alpha bundle must never be swapped on quit')
+
+    // Also verify in-flight manual download aborts immediately on setChannel('stable').
+    let manualAborted = false
+    const manualUpdater = createMacUpdater({
+      current: '0.4.6',
+      arch: 'arm64',
+      channel: 'alpha',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: join(root, 'staging-manual'),
+      execFile,
+      spawn: () => ({ unref() {} }),
+      log: quietLog(),
+      fetch: async (url, init) => {
+        if (url.includes('api.github.com')) return makeResponse([alphaRel], { url })
+        if (url.endsWith('SHA256SUMS.txt')) return makeResponse(`${sha256Hex(zipBytes)}  DS-Bot-0.4.7-alpha.2-mac-arm64.zip\n`, { url })
+        await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            manualAborted = true
+            const err = new Error('Aborted')
+            err.name = 'AbortError'
+            reject(err)
+          })
+        })
+        return makeResponse(zipBytes, { url })
+      },
+    })
+    const manualUpdates = watchUpdates({ updater: manualUpdater, current: '0.4.6', channel: 'alpha', autoUpdate: false, beforeInstall: async () => {}, log: quietLog() })
+    t.after(manualUpdates.stop)
+    manualUpdates.check()
+    await manualUpdates.latest()
+    assert.equal(manualUpdates.state().phase, 'available')
+    manualUpdates.download()
+    await sleep(20)
+    assert.equal(manualUpdates.state().phase, 'downloading')
+    manualUpdates.setChannel('stable')
+    await manualUpdates.latest()
+    assert.equal(manualAborted, true, 'in-flight manual download must abort when switching channels')
+    assert.equal(manualUpdates.state().channel, 'stable')
+    assert.equal(manualUpdates.state().phase, 'current')
+  })
 })
 
 describe('createMacUpdater (real macOS bundle contract)', { skip: process.platform !== 'darwin' }, () => {
@@ -700,5 +792,36 @@ describe('createMacUpdater (real macOS bundle contract)', { skip: process.platfo
     chmodSync(installDir, 0o755)
     assert.deepEqual(readdirSync(installDir), ['DS Bot.app'])
     assert.equal(execFileSync(join(targetApp, 'Contents', 'MacOS', 'DS Bot'), [], { encoding: 'utf8' }).trim(), '0.4.0')
+  })
+
+  test('createMacUpdater falls back to /releases/latest on stable channel when 100 prereleases fill page 1', async () => {
+    const urls = []
+    const prereleases = Array.from({ length: 100 }, (_, i) => ({
+      ...makeRelease(`0.4.9-alpha.${i + 1}`, { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' }),
+      prerelease: true,
+    }))
+    const stableRelease = makeRelease('0.4.8', { arch: 'arm64', baseUrl: 'https://github.com/Fei-Craft/DS-Bot/releases/download' })
+    const updater = createMacUpdater({
+      current: '0.4.7',
+      arch: 'arm64',
+      appPath: '/Applications/DS Bot.app',
+      stagingRoot: '/tmp/unused',
+      logFile: '/tmp/unused.log',
+      channel: 'stable',
+      fetch: async (url) => {
+        urls.push(String(url))
+        const body = String(url).endsWith('/releases/latest') ? stableRelease : prereleases
+        return { ok: true, status: 200, url: String(url), json: async () => body }
+      },
+      log: quietLog(),
+    })
+    updater.autoDownload = false
+    const result = await updater.checkForUpdates()
+    assert.equal(result.isUpdateAvailable, true)
+    assert.equal(result.updateInfo.version, '0.4.8')
+    assert.deepEqual(urls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
   })
 })

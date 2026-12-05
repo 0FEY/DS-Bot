@@ -1,90 +1,17 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+import { createHash, randomBytes } from 'node:crypto'
+import { closeSync, constants as fsConstants, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import * as zlib from 'node:zlib'
 import { sessionFormatCatalog as format } from '@deepseek-ai/dsh-session-format-catalog'
+import {
+  decompressZstdFrames,
+  diagnoseV4Log,
+  parseSessionLogBuffer,
+  planSessionLogRepair,
+  serializeSessionLogRows,
+  summarizeViolations,
+} from '../src/host/session-log-repair.js'
 
-const outsideTurn = 'tool/result is outside an open turn'
-const deliveryAccepted = 'session-log-deepseek/delivery-accepted'
-const ZSTD_MAGIC = 0xfd2fb528
-const ZSTD_SKIPPABLE_MASK = 0xfffffff0
-const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50
-const DICT_ID_BYTES = [0, 1, 2, 4]
-
-// Node 22's zlib.zstdDecompressSync stops after the first concatenated frame and
-// does not reject truncated frames, so split and validate RFC 8878 frame bounds
-// explicitly before decompressing each frame.
-function nextZstdFrame(bytes, start) {
-  if (start + 4 > bytes.length) {
-    throw new Error(`Truncated Zstandard frame header at byte ${start}.`)
-  }
-  const magic = bytes.readUInt32LE(start)
-  if (((magic & ZSTD_SKIPPABLE_MASK) >>> 0) === ZSTD_SKIPPABLE_MAGIC) {
-    if (start + 8 > bytes.length) {
-      throw new Error(`Truncated Zstandard skippable frame at byte ${start}.`)
-    }
-    const end = start + 8 + bytes.readUInt32LE(start + 4)
-    if (end > bytes.length) {
-      throw new Error(`Truncated Zstandard skippable frame at byte ${start}.`)
-    }
-    return { skippable: true, end }
-  }
-  if (magic !== ZSTD_MAGIC) {
-    throw new Error(`Invalid Zstandard frame magic at byte ${start}.`)
-  }
-  if (start + 5 > bytes.length) {
-    throw new Error(`Truncated Zstandard frame descriptor at byte ${start}.`)
-  }
-  const descriptor = bytes[start + 4]
-  if ((descriptor & 0x08) !== 0) {
-    throw new Error(`Invalid Zstandard reserved header bit at byte ${start}.`)
-  }
-  const fcsFlag = (descriptor >>> 6) & 0x03
-  const singleSegment = (descriptor & 0x20) !== 0
-  const hasChecksum = (descriptor & 0x04) !== 0
-  const dictIdBytes = DICT_ID_BYTES[descriptor & 0x03]
-  const fcsBytes = fcsFlag === 0 ? (singleSegment ? 1 : 0) : (1 << fcsFlag)
-  let offset = start + 5 + (singleSegment ? 0 : 1) + dictIdBytes + fcsBytes
-  if (offset > bytes.length) {
-    throw new Error(`Truncated Zstandard frame header at byte ${start}.`)
-  }
-  for (;;) {
-    if (offset + 3 > bytes.length) {
-      throw new Error(`Truncated Zstandard block header at byte ${offset}.`)
-    }
-    const blockHeader = bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16)
-    const lastBlock = (blockHeader & 0x01) === 1
-    const blockType = (blockHeader >>> 1) & 0x03
-    const blockSize = blockHeader >>> 3
-    if (blockType === 3) {
-      throw new Error(`Invalid Zstandard reserved block type at byte ${offset}.`)
-    }
-    const payloadSize = blockType === 1 ? 1 : blockSize
-    offset += 3 + payloadSize
-    if (offset > bytes.length) {
-      throw new Error(`Truncated Zstandard block payload at byte ${offset - payloadSize}.`)
-    }
-    if (lastBlock) break
-  }
-  if (hasChecksum) {
-    offset += 4
-    if (offset > bytes.length) {
-      throw new Error(`Truncated Zstandard frame checksum at byte ${start}.`)
-    }
-  }
-  return { skippable: false, end: offset }
-}
-
-export function decompressZstdFrames(bytes) {
-  const view = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  if (view.length === 0) throw new Error('Session log is empty.')
-  const chunks = []
-  let offset = 0
-  while (offset < view.length) {
-    const { skippable, end } = nextZstdFrame(view, offset)
-    if (!skippable) chunks.push(zlib.zstdDecompressSync(view.subarray(offset, end)))
-    offset = end
-  }
-  return Buffer.concat(chunks)
-}
+export { decompressZstdFrames, diagnoseV4Log, planSessionLogRepair, summarizeViolations }
 
 function restore(header, rows, validation) {
   const reader = format.createRestore(header, { recovery: 'strict', validation })
@@ -92,133 +19,277 @@ function restore(header, rows, validation) {
   return reader.finish()
 }
 
-function isToolReplacement(event, events) {
-  const op = event?.surfaceOp
-  if (event?.type !== 'tool/result' || op?.op !== 'replace' || op.startSeq !== op.endSeq) return false
-  const prior = events[op.startSeq]
-  return prior?.type === 'tool/result'
-    && prior.data.message.toolCallId === event.data.message.toolCallId
-    && event.sourceEventSeqs?.includes(op.startSeq) === true
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex')
 }
 
-function isPrunePair(prune, replacement, events) {
-  if (!isToolReplacement(replacement, events)) return false
-  const target = replacement.surfaceOp.startSeq
-  return prune.data.shadowedSeqs?.length === 1 && prune.data.shadowedSeqs[0] === target
-    && prune.data.shadowedRange?.start === target && prune.data.shadowedRange.end === target
+function backupTimestamp(date = new Date()) {
+  const pad = n => String(n).padStart(2, '0')
+  return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}T${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
 }
 
-function replacementBlockEnd(events, start) {
-  let end = start
-  for (let i = start + 1; i < events.length; i++) {
-    const event = events[i]
-    if (event.type === 'image/offload') continue
-    if (event.type === 'compaction/prune' && isPrunePair(event, events[i + 1], events)) {
-      end = ++i
-    } else if (isToolReplacement(event, events)) {
-      end = i
-    } else break
+function writeExclusiveSynced(filePath, bytes) {
+  const fd = openSync(filePath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL, 0o600)
+  try {
+    writeFileSync(fd, bytes)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
   }
-  return end
 }
 
-function remap(event, seq, mapping, prefixChanges) {
-  const reference = old => {
-    const mapped = mapping[old]
-    if (!Number.isSafeInteger(old) || old >= event.seq || mapped === undefined || mapped >= seq) {
-      throw new Error(`Cannot preserve an event reference at sequence ${event.seq}.`)
+function createVerifiedBackup(logPath, originalBytes) {
+  const stamp = backupTimestamp()
+  const expectedDigest = sha256(originalBytes)
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const suffix = attempt === 0 ? '' : `-${attempt}`
+    const backupPath = `${logPath}.corrupt-${stamp}${suffix}.bak`
+    try {
+      writeExclusiveSynced(backupPath, originalBytes)
+      const verified = readFileSync(backupPath)
+      if (verified.length !== originalBytes.length || sha256(verified) !== expectedDigest) {
+        try { unlinkSync(backupPath) } catch { /* ignore */ }
+        throw new Error(`Backup verification mismatch for ${backupPath}.`)
+      }
+      return backupPath
+    } catch (error) {
+      if (error?.code === 'EEXIST') continue
+      throw error
     }
-    return mapped
   }
-  const range = event.surfaceOp
-  let data = event.data
-  switch (event.type) {
-    case 'compaction/prune':
-    case 'compaction/summary':
-      data = {
-        ...data,
-        shadowedRange: { start: reference(data.shadowedRange.start), end: reference(data.shadowedRange.end) },
-        shadowedSeqs: data.shadowedSeqs.map(reference),
-      }
-      break
-    case 'command/done':
-      if (data.sourceEventSeq !== undefined) data = { ...data, sourceEventSeq: reference(data.sourceEventSeq) }
-      break
-    case 'developer/message':
-      if (data.headerSeq !== undefined) data = { ...data, headerSeq: reference(data.headerSeq) }
-      break
-    case 'session/title':
-    case 'session/title-llm-request':
-      if (data.messageSeqs !== undefined) data = { ...data, messageSeqs: data.messageSeqs.map(reference) }
-      break
-    case 'image/offload':
-      data = { ...data, targets: data.targets.map(target => ({ ...target, seq: reference(target.seq) })) }
-      break
-    case deliveryAccepted:
-      if (data.sessionFormatVersion === 4 && prefixChanges.has(data.throughSeq)) {
-        throw new Error('Cannot preserve a session-log delivery watermark inside a repaired block.')
-      }
-      break
-  }
-  return {
-    ...event,
-    seq,
-    data,
-    ...(range?.op === 'replace' ? { surfaceOp: { ...range, startSeq: reference(range.startSeq), endSeq: reference(range.endSeq) } } : {}),
-    ...(event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs.map(reference) }),
-  }
+  throw new Error(`Could not allocate a unique backup filename beside ${logPath}.`)
 }
 
-function moveReplacements({ events, inheritedEventCount }) {
-  const ordered = []
-  const prefixChanges = new Set()
-  let blocks = 0
-  for (let i = 0; i < events.length; i++) {
-    const event = events[i]
-    const end = event.type === 'turn/end' ? replacementBlockEnd(events, i) : i
-    if (end > i) {
-      if (i < inheritedEventCount && inheritedEventCount <= end) {
-        throw new Error('Cannot move a tool result across the inherited-history boundary.')
-      }
-      for (let j = i; j < end; j++) {
-        prefixChanges.add(j)
-        ordered.push(events[j + 1])
-      }
-      blocks++
-      i = end
-    }
-    ordered.push(event)
-  }
-  if (blocks === 0) throw new Error('No recoverable out-of-turn tool-result replacement block found.')
-  const mapping = []
-  ordered.forEach((event, seq) => { mapping[event.seq] = seq })
-  return { events: ordered.map((event, seq) => remap(event, seq, mapping, prefixChanges)), blocks }
+function parseRawRows(rawBuffer, { compressed }) {
+  // Re-extract raw JSON rows from the already-read buffer so DSH's strict restore sees the
+  // exact physical encoding originally stored on disk without a second disk read.
+  const decoded = compressed
+    ? new TextDecoder('utf-8', { fatal: true }).decode(decompressZstdFrames(rawBuffer))
+    : new TextDecoder('utf-8', { fatal: true }).decode(rawBuffer)
+  if (!decoded.endsWith('\n')) throw new Error('Session log ends with an incomplete record.')
+  const [, ...lines] = decoded.slice(0, -1).split('\n')
+  return lines.filter(line => line.length > 0).map(line => JSON.parse(line))
 }
 
-export function repairSession(input, output) {
+function validateBytesThroughDsh(bytes, { compressed }) {
+  const roundTripped = parseSessionLogBuffer(bytes, { compressed })
+  if (roundTripped.frameIssues.length > 0) {
+    throw new Error(`Repaired log failed frame validation: ${roundTripped.frameIssues[0].message}`)
+  }
+  const decoded = compressed
+    ? new TextDecoder('utf-8', { fatal: true }).decode(decompressZstdFrames(bytes))
+    : new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  const [rawHeader, ...lines] = decoded.slice(0, -1).split('\n')
+  const header = JSON.parse(rawHeader)
+  const rows = lines.filter(line => line.length > 0).map(line => JSON.parse(line))
+  restore(header, rows, 'current')
+}
+
+/**
+ * Read-only fail-all check of a v4 session log file, combining full structural/lifecycle
+ * diagnostics with DSH's own strict v4 restore validator and repairability preview.
+ */
+export function checkSessionLog(input) {
   if (typeof zlib.zstdDecompressSync !== 'function' || typeof zlib.zstdCompressSync !== 'function') {
     throw new Error('Session repair requires Node.js with Zstandard support (Node 24 or later recommended).')
   }
-  const decoded = new TextDecoder('utf-8', { fatal: true }).decode(decompressZstdFrames(readFileSync(input)))
-  if (!decoded.endsWith('\n')) throw new Error('Session log ends with an incomplete record.')
-  const [rawHeader, ...lines] = decoded.slice(0, -1).split('\n')
-  const header = JSON.parse(rawHeader)
-  if (header?.version !== 4 || format.currentVersion !== 4) throw new Error('Session repair only supports v4 logs.')
-  const rows = lines.map(line => JSON.parse(line))
+  const originalBytes = readFileSync(input)
+  let parsed
   try {
-    restore(header, rows, 'current')
+    parsed = parseSessionLogBuffer(originalBytes)
   } catch (error) {
-    if (error?.name !== 'SessionFormatError' || error.message !== outsideTurn) throw error
-    const repaired = moveReplacements(restore(header, rows, 'transformed'))
-    const repairedRows = repaired.events.map(event => format.encodeCurrentEvent(event))
-    restore(header, repairedRows, 'current')
-    const frame = text => zlib.zstdCompressSync(Buffer.from(text), { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } })
-    const bytes = Buffer.concat([
-      frame(rawHeader + '\n'),
-      frame(repairedRows.map(row => JSON.stringify(row)).join('\n') + '\n'),
-    ])
-    writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 })
-    return repaired.blocks
+    const message = error?.message ?? String(error)
+    return {
+      valid: false,
+      repairable: false,
+      status: 'parse-error',
+      input,
+      eventCount: 0,
+      violations: [{ code: 'parse-error', seq: -1, type: 'session', message }],
+      reason: message,
+    }
   }
-  return 0
+  if (parsed.header?.version !== 4 || format.currentVersion !== 4) {
+    throw new Error('Session repair only supports v4 logs.')
+  }
+
+  const diag = diagnoseV4Log(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
+  let dshError
+  try {
+    const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
+    restore(parsed.header, rawRows, 'current')
+  } catch (error) {
+    dshError = error
+  }
+
+  const violations = [...diag.violations]
+  if (dshError !== undefined) {
+    const dshMessage = dshError?.message ?? String(dshError)
+    const alreadyCovered = violations.some(v => typeof v.message === 'string' && v.message.length > 0
+      && (dshMessage.includes(v.message) || v.message.includes(dshMessage)))
+    if (!alreadyCovered) {
+      violations.push({
+        code: dshError?.name === 'SessionFormatError' ? 'dsh-format-error' : 'dsh-restore-error',
+        seq: -1,
+        type: 'session',
+        message: dshMessage,
+      })
+    }
+  }
+
+  if (violations.length === 0) {
+    return {
+      valid: true,
+      repairable: false,
+      status: 'ok',
+      input,
+      sessionId: parsed.header.id,
+      eventCount: parsed.events.length,
+      violations: [],
+    }
+  }
+
+  const plan = planSessionLogRepair(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
+  let verifiedRepairable = false
+  let verifyReason = plan.reason
+  if (plan.status === 'repairable') {
+    try {
+      const repairedRows = plan.events.map(event => format.encodeCurrentEvent(event))
+      restore(parsed.header, repairedRows, 'current')
+      verifiedRepairable = true
+    } catch (error) {
+      verifyReason = error?.message ?? String(error)
+    }
+  }
+
+  return {
+    valid: false,
+    repairable: verifiedRepairable,
+    status: verifiedRepairable ? 'repairable' : 'unrepairable',
+    input,
+    sessionId: parsed.header.id,
+    eventCount: parsed.events.length,
+    violations,
+    ...(verifiedRepairable
+      ? {
+          strategy: plan.strategy,
+          movedBlocks: plan.movedBlocks,
+          movedCount: plan.movedCount,
+          rehomedToolResults: plan.rehomedToolResults ?? 0,
+          droppedCount: plan.droppedCount,
+          droppedOrphanToolResults: plan.droppedOrphanToolResults,
+          repairedUnresolvedToolCalls: plan.repairedUnresolvedToolCalls ?? 0,
+          seqGapFixed: plan.seqGapFixed,
+          eventCountAfter: plan.eventCountAfter,
+        }
+      : { reason: verifyReason }),
+  }
+}
+
+/**
+ * Repair a corrupt v4 session log file and return a detailed summary.
+ * - Default (`inPlace: false`): writes a validated repaired copy to `output` (`flag: 'wx'`)
+ *   and never modifies `input`.
+ * - Explicit `inPlace: true`: writes an fsynced SHA-256-verified `.corrupt-<timestamp>.bak`
+ *   backup beside `input` before atomically replacing `input`.
+ */
+export function repairSessionDetailed(input, output, { inPlace = false } = {}) {
+  if (typeof zlib.zstdDecompressSync !== 'function' || typeof zlib.zstdCompressSync !== 'function') {
+    throw new Error('Session repair requires Node.js with Zstandard support (Node 24 or later recommended).')
+  }
+  const originalBytes = readFileSync(input)
+  const parsed = parseSessionLogBuffer(originalBytes)
+  if (parsed.header?.version !== 4 || format.currentVersion !== 4) {
+    throw new Error('Session repair only supports v4 logs.')
+  }
+
+  const rawRows = parseRawRows(originalBytes, { compressed: parsed.compressed })
+  let dshValid = false
+  let dshError
+  try {
+    restore(parsed.header, rawRows, 'current')
+    dshValid = true
+  } catch (error) {
+    dshError = error
+  }
+
+  if (dshValid && parsed.frameIssues.length === 0) {
+    return {
+      repaired: false,
+      status: 'ok',
+      input,
+      sessionId: parsed.header.id,
+      movedBlocks: 0,
+      movedCount: 0,
+      rehomedToolResults: 0,
+      droppedCount: 0,
+      droppedOrphanToolResults: 0,
+      repairedUnresolvedToolCalls: 0,
+      seqGapFixed: false,
+      eventCountBefore: parsed.events.length,
+      eventCountAfter: parsed.events.length,
+      violations: [],
+    }
+  }
+
+  const plan = planSessionLogRepair(parsed.header, parsed.events, { frameIssues: parsed.frameIssues })
+  if (plan.status !== 'repairable') {
+    const summary = plan.violations?.length > 0 ? ` (${summarizeViolations(plan.violations)})` : ''
+    const message = plan.reason
+      ? `${plan.reason}${summary}`
+      : (dshError?.message ?? 'No recoverable corruption pattern found.')
+    throw Object.assign(new Error(message), { violations: plan.violations ?? [] })
+  }
+
+  const repairedRows = plan.events.map(event => format.encodeCurrentEvent(event))
+  restore(parsed.header, repairedRows, 'current')
+  const bytes = serializeSessionLogRows(parsed.rawHeader, repairedRows, { compressed: parsed.compressed })
+  validateBytesThroughDsh(bytes, { compressed: parsed.compressed })
+
+  let backupPath
+  let outputPath
+  if (inPlace) {
+    backupPath = createVerifiedBackup(input, originalBytes)
+    const tempPath = `${input}.repair-${process.pid}-${randomBytes(4).toString('hex')}.tmp`
+    try {
+      writeExclusiveSynced(tempPath, bytes)
+      renameSync(tempPath, input)
+    } catch (error) {
+      try { unlinkSync(tempPath) } catch { /* ignore */ }
+      throw error
+    }
+    outputPath = input
+  } else {
+    if (typeof output !== 'string' || output.length === 0) {
+      throw new Error('An output file path is required unless --in-place is passed.')
+    }
+    writeFileSync(output, bytes, { flag: 'wx', mode: 0o600 })
+    outputPath = output
+  }
+
+  return {
+    repaired: true,
+    status: 'repaired',
+    strategy: plan.strategy,
+    input,
+    outputPath,
+    ...(backupPath === undefined ? {} : { backupPath }),
+    sessionId: parsed.header.id,
+    movedBlocks: plan.movedBlocks,
+    movedCount: plan.movedCount,
+    rehomedToolResults: plan.rehomedToolResults ?? 0,
+    droppedCount: plan.droppedCount,
+    droppedOrphanToolResults: plan.droppedOrphanToolResults,
+    repairedUnresolvedToolCalls: plan.repairedUnresolvedToolCalls ?? 0,
+    seqGapFixed: plan.seqGapFixed,
+    eventCountBefore: plan.eventCountBefore,
+    eventCountAfter: plan.eventCountAfter,
+    violations: plan.violations,
+  }
+}
+
+export function repairSession(input, output) {
+  const details = repairSessionDetailed(input, output)
+  if (!details.repaired) return 0
+  return details.movedBlocks > 0 ? details.movedBlocks : Math.max(1, details.droppedOrphanToolResults)
 }

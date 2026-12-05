@@ -218,15 +218,16 @@ test('an agent that is already signed in shows Signed in without a Sign in butto
   assert.equal(text(path), '/bench/bin/devin')
 })
 
-test('OpenCode has no sign-in check or Sign in button', () => {
-  assert.equal(ENGINES['local-opencode'].signedIn, undefined)
+test('OpenCode reports a sign-in check and shows its Sign in button (#2918)', () => {
+  assert.notEqual(ENGINES['local-opencode'].signedIn, undefined)
+  // A probe answers true or null; "not signed in" is null, which shows Sign in and no state.
   props = {
-    agent: { route: 'local-opencode', name: 'OpenCode', path: '/opt/homebrew/bin/opencode', version: 'opencode v2.2.5', signIn: undefined, signedIn: null },
+    agent: { route: 'local-opencode', name: 'OpenCode', path: '/opt/homebrew/bin/opencode', version: 'opencode v2.2.5', signIn: 'opencode auth login', signedIn: null },
     Row,
   }
   render()
-  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 0, 'no Sign in button for OpenCode')
-  assert.equal(collect(n => String(n.props?.className ?? '').includes('bt-la-state')).length, 0, 'no Found tag or sign-in state for OpenCode')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 1, 'shows Sign in when signed out')
+  assert.equal(collect(n => String(n.props?.className ?? '').includes('bt-la-state')).length, 0, 'no state label when signedIn is null')
   assert.equal(shortVersion('opencode v2.2.5'), 'v2.2.5')
   assert.equal(shortVersion('codex-cli 0.166.0'), '0.166.0')
   assert.equal(shortVersion('1.5.9'), '1.5.9')
@@ -743,7 +744,7 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
   const saved = { ...ENGINES }
   for (const route of Object.keys(ENGINES)) delete ENGINES[route]
   ENGINES['local-devin-cli'] = { ...saved['local-devin-cli'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
-  ENGINES['local-opencode'] = { ...saved['local-opencode'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
+  ENGINES['local-minimax-code'] = { ...saved['local-minimax-code'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
   t.after(() => {
     for (const route of Object.keys(ENGINES)) delete ENGINES[route]
     Object.assign(ENGINES, saved)
@@ -763,18 +764,18 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
     now: () => clock,
     probeSignIn: async () => {
       calls++
-      if (gates.length > 0) return gates.shift()
+      if (gates.length > 0) return gates.shift()()
       return nextResult
     },
   })
 
   const devinOf = res => res.detected.find(entry => entry.route === 'local-devin-cli').signedIn
-  const opencodeOf = res => res.detected.find(entry => entry.route === 'local-opencode').signedIn
+  const probeLessOf = res => res.detected.find(entry => entry.route === 'local-minimax-code').signedIn
 
-  // Initial inconclusive null is cached for 20s (not 60s), and probe-less CLIs (OpenCode) never invoke probeSignIn.
+  // Initial inconclusive null is cached for 20s (not 60s), and probe-less CLIs (MiniMax Code) never invoke probeSignIn.
   let list = await rt.localAgentsEndpoint('local-agents', {})
   assert.equal(devinOf(list), null)
-  assert.equal(opencodeOf(list), null)
+  assert.equal(probeLessOf(list), null)
   assert.equal(calls, 1)
 
   clock += 19_000
@@ -797,44 +798,47 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
 
   // Concurrent local-agents calls share one in-flight probe; refresh superseding it never causes earlier callers to return null.
   clock += 35_000
-  let releaseFirst
-  let releaseRefresh
-  gates.push(new Promise((resolve) => { releaseFirst = resolve }))
-  gates.push(new Promise((resolve) => { releaseRefresh = resolve }))
+  const holdProbe = () => {
+    const started = Promise.withResolvers()
+    const result = Promise.withResolvers()
+    gates.push(() => { started.resolve(); return result.promise })
+    return { started: started.promise, release: result.resolve }
+  }
+  const first = holdProbe()
+  const refresh = holdProbe()
   const p1 = rt.localAgentsEndpoint('local-agents', {})
   const p2 = rt.localAgentsEndpoint('local-agents', {})
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await first.started
   assert.equal(calls, 3, 'concurrent callers reuse the single in-flight probe')
 
   const refreshPromise = rt.localAgentsEndpoint('local-agent-refresh', {})
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await refresh.started
   assert.equal(calls, 4, 'refresh starts a superseding probe')
 
   // First probe settles BEFORE refresh completes: p1/p2 must wait for the superseding refresh rather than returning null.
-  releaseFirst(false)
+  first.release(false)
   await new Promise(resolve => setTimeout(resolve, 20))
-  releaseRefresh(true)
+  refresh.release(true)
   const [r1, r2, refreshed] = await Promise.all([p1, p2, refreshPromise])
   assert.equal(devinOf(refreshed), true)
   assert.equal(devinOf(r1), true, 'superseded caller waits for refresh result instead of returning null')
   assert.equal(devinOf(r2), true)
 
   // Stale pre-refresh probe resolving AFTER refresh still cannot clobber refreshed state.
-  let releaseSlow
-  gates.push(new Promise((resolve) => { releaseSlow = resolve }))
+  const slow = holdProbe()
   clock += 65_000
   const staleCall = rt.localAgentsEndpoint('local-agents', {})
-  await new Promise(resolve => setTimeout(resolve, 20))
+  await slow.started
   nextResult = true
   const fastRefresh = await rt.localAgentsEndpoint('local-agent-refresh', {})
   assert.equal(devinOf(fastRefresh), true)
-  releaseSlow(false)
+  slow.release(false)
   await staleCall
   const after = await rt.localAgentsEndpoint('local-agents', {})
   assert.equal(devinOf(after), true, 'late pre-refresh probe cannot overwrite refreshed state')
 
   // A probe rejection degrades that entry to null instead of failing the endpoint.
-  gates.push(Promise.reject(new Error('probe crashed')))
+  gates.push(() => { throw new Error('probe crashed') })
   const degraded = await rt.localAgentsEndpoint('local-agent-refresh', {})
   assert.equal(devinOf(degraded), null)
 })
