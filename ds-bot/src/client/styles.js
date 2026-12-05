@@ -1056,9 +1056,18 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-phone{display:flex;flex-direction:column;gap:20px}
 .bt-phone-server{gap:8px}
 .bt-set-card>.bt-set-row.bt-phone-server{border-top:0;padding-top:0}
-.bt-phone-server .bt-input{flex:1;min-width:0}
+.bt-phone-server .bt-input{flex:1;min-width:0;background:var(--bt-main)}
+.bt-set-card>.bt-set-row.bt-phone-test{border-top:0;padding-top:0}
+.bt-phone-ok .bt-set-hint{color:var(--bt-green)}
 .bt-phone-warn .bt-set-hint{color:var(--bt-danger)}
 .bt-phone-error{padding:0 4px}
+.bt-phone-fields{display:flex;flex-direction:column;gap:12px;padding:12px 16px;border-top:1px solid var(--bt-line)}
+.bt-phone-port-url{display:grid;grid-template-columns:136px minmax(0,1fr);gap:10px}
+@media(max-width:600px){.bt-phone-port-url{grid-template-columns:1fr}}
+.bt-phone-form-foot{display:flex;justify-content:flex-end}
+.bt-phone-cmd{gap:10px;align-items:center}
+.bt-phone-code{flex:1;min-width:0;font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink-2);background:var(--bt-main);border:1px solid var(--bt-line);border-radius:8px;padding:6px 10px;overflow-x:auto;white-space:nowrap;user-select:all}
+.bt-phone-via{font-family:var(--bt-mono)}
 .bt-phone-pair{display:flex;align-items:center;gap:20px;padding:16px}
 .bt-phone-qr{flex:none;width:184px;height:184px;border-radius:8px}
 .bt-mcp{display:flex;flex-direction:column;gap:20px}
