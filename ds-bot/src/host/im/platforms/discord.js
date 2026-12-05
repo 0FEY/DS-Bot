@@ -4,7 +4,7 @@
 // INTERACTION_CREATE and are answered with a deferred update (type 6).
 // Wire details ported from dsh-im (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import { discardBody, fetchTimeoutOf, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay } from './retry.js'
 
 const API = 'https://discord.com/api/v10'
@@ -18,12 +18,36 @@ const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014])
 const apiBase = env => String(env.config?.api ?? API).replace(/\/+$/, '')
 const wsBase = env => String(env.config?.gateway ?? GATEWAY)
 
-const errorOf = (body, status) => {
+// A retry hint is only a hint when it is a finite number of seconds: a malformed
+// body value (`"abc"` numberified to NaN) or one counted in milliseconds by
+// accident would otherwise make `retryAfter` NaN, and `Math.min(NaN, cap)` in the
+// send queue turned the wait into NaN — the retry timer fired never, or at once.
+const secondsOf = (value) => {
+  const seconds = Number(value)
+  return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined
+}
+
+// The Retry-After header is numeric seconds or an HTTP-date; the date form is a
+// delta from now, matching what the body carries. Anything unreadable is no hint.
+const retryAfterHeader = (headers) => {
+  const raw = headers?.get?.('retry-after')?.trim()
+  if (!raw) return undefined
+  const seconds = secondsOf(raw)
+  if (seconds !== undefined) return seconds
+  const at = Date.parse(raw)
+  if (Number.isNaN(at)) return undefined
+  const delta = (at - Date.now()) / 1000
+  return Number.isFinite(delta) && delta >= 0 ? delta : undefined
+}
+
+const errorOf = (body, status, headers) => {
   const error = new Error(String(body?.message ?? `Discord answered ${status}`))
   error.status = status
-  if (body?.errors?.retry_after !== undefined || body?.retry_after !== undefined) error.retryAfter = Number(body.errors?.retry_after ?? body.retry_after) * 1000 / 1000
-  // Discord's retry_after is in seconds, and may be fractional.
-  if (body?.retry_after !== undefined) error.retryAfter = Number(body.retry_after)
+  // Discord's retry_after is in seconds and may be fractional. The body wins over
+  // the header; a body that carries no usable number falls back to the header, and
+  // neither means no hint at all — never a NaN dressed up as one.
+  const hint = secondsOf(body?.retry_after ?? body?.errors?.retry_after) ?? retryAfterHeader(headers)
+  if (hint !== undefined) error.retryAfter = hint
   error.permanent = status >= 400 && status < 500 && status !== 429
   return error
 }
@@ -66,7 +90,7 @@ export default {
         channelTitles.set(id, known)
         return known
       }
-      const pending = rest(`/channels/${id}`, { method: 'GET' }).then((channel) => {
+      const pending = rest(`/channels/${id}`, { method: 'GET', background: true }).then((channel) => {
         const name = typeof channel?.name === 'string' ? channel.name : ''
         if (!name && channelTitles.get(id) === pending) channelTitles.delete(id)
         return name
@@ -81,28 +105,79 @@ export default {
       return pending
     }
 
+    // Every REST call is bounded: a server that accepts the connection and never
+    // answers held a send (or the whole startup) open forever. Connection-scoped
+    // background reads (`/gateway/bot`, channel lookups, the interaction callback,
+    // typing) also answer to stop(), so they die with the connection instead of
+    // outliving it. A body read that aborts or times out is rethrown as itself —
+    // swallowing it into `{}` misread a truncated answer as a successful empty one.
+    const restTimeoutMs = fetchTimeoutOf(env, 30_000)
+    const restSignal = (background) => {
+      const timeout = AbortSignal.timeout(restTimeoutMs)
+      return background === true ? AbortSignal.any([stopping.signal, timeout]) : timeout
+    }
     const rest = async (path, options = {}) => {
       const response = await env.fetch(`${apiBase(env)}${path}`, {
         method: options.method ?? 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bot ${token}` },
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
+        signal: restSignal(options.background),
       })
-      const body = await response.json().catch(() => ({}))
-      if (!response.ok) throw errorOf(body, response.status)
+      const body = await response.json().catch((error) => {
+        if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error
+        return {}
+      })
+      if (!response.ok) throw errorOf(body, response.status, response.headers)
       return body
     }
 
-    const send = (packet) => {
-      if (socket?.readyState === 1) socket.send(JSON.stringify(packet))
+    // A delivery that never got its answer may have landed anyway: retrying it
+    // would post twice, so the timeout is unknown rather than a plain failure.
+    const unknownTimeout = (error) => {
+      if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        return Object.assign(new Error('Discord did not answer in time'), { unknown: true, cause: error })
+      }
+      return error
     }
-    const heartbeat = () => send({ op: 1, d: sequence ?? null })
-    const scheduleHeartbeat = (interval) => {
+
+    // Inbound events are handled one at a time in socket order. A guild message
+    // awaits its channel's name and attachments their downloads, and without the
+    // queue a plain DM that arrived after them reached the core first, scrambling
+    // the order Discord delivered. A failed event must not stall the ones behind
+    // it, so the chain continues past rejections; each event logs its own.
+    let inbound = Promise.resolve()
+    const enqueueInbound = (work) => {
+      const run = inbound.then(work)
+      inbound = run.catch(() => {})
+      return run
+    }
+
+    const send = (target, packet) => {
+      if (target?.readyState !== 1) return
+      // A write can throw on a half-dead transport. Letting it escape beat()
+      // crashed the process as an uncaught exception inside a timer, so the
+      // socket is closed instead and the close event drives the reconnect.
+      try {
+        target.send(JSON.stringify(packet))
+      } catch {
+        try { target.close(4000, 'Send failed') } catch { /* already gone */ }
+      }
+    }
+    const heartbeat = (target) => send(target, { op: 1, d: sequence ?? null })
+    const scheduleHeartbeat = (interval, gen, next) => {
       clearTimeout(heartbeatTimer)
       heartbeatAcked = true
       const beat = () => {
-        if (!heartbeatAcked) { socket?.close(4000, 'Heartbeat lost'); return }
+        // A timer armed by a replaced or stopped connection must not touch the
+        // new generation's socket: it read the shared `socket` and closed the
+        // live one for a heartbeat the dead one missed.
+        if (stopped || generation !== gen || socket !== next) return
+        if (!heartbeatAcked) {
+          try { next.close(4000, 'Heartbeat lost') } catch { /* already gone */ }
+          return
+        }
         heartbeatAcked = false
-        heartbeat()
+        heartbeat(next)
         heartbeatTimer = setTimeout(beat, interval)
         heartbeatTimer.unref?.()
       }
@@ -148,24 +223,53 @@ export default {
       await handlers.onMessage({
         chat,
         sender: { id: String(data.author?.id ?? ''), name: String(data.author?.username ?? '') },
-        text: mentioned && self.name ? text.replaceAll(`<@${self.id}>`, '').replaceAll(`<@!${self.id}>`, '').trim() : text,
+        // The mention strip keys off the bot's id, not its name: an empty username
+        // is no reason to leave `<@id>` litter in the text.
+        text: mentioned && self.id ? text.replaceAll(`<@${self.id}>`, '').replaceAll(`<@!${self.id}>`, '').trim() : text,
         images, files, mentioned, messageId: String(data.id ?? ''),
       })
     }
 
     const onInteraction = async (data) => {
-      // Type 3 is a component press: answer it with a deferred update and hand
-      // the action to the core.
+      // Type 3 is a component press. Discord answers it within three seconds, so
+      // the deferred-update ACK is fired where the packet arrives, ahead of the
+      // inbound queue; only the action itself waits its turn there.
       if (data.type !== 3) return
-      await rest(`/interactions/${data.id}/${data.token}/callback`, { body: { type: 6 } }).catch(() => {})
+      const key = String(data.channel_id ?? data.channel?.id ?? '')
+      const group = data.guild_id !== undefined
+      const title = group
+        ? String(data.channel?.name ?? '') || await channelTitle(key)
+        : ''
+      if (stopped) return
       const from = data.user ?? data.member?.user ?? {}
-      const chat = { key: String(data.channel_id ?? data.channel?.id ?? ''), kind: data.guild_id === undefined ? 'direct' : 'group', title: '' }
+      const chat = { key, kind: group ? 'group' : 'direct', title }
       await handlers.onAction({
         chat,
         sender: { id: String(from.id ?? ''), name: String(from.username ?? '') },
         data: String(data.data?.custom_id ?? ''),
         messageId: String(data.message?.id ?? ''),
       })
+    }
+
+    // Discord hands resume_gateway_url bare (no query string), so the version and
+    // encoding parameters the first connection carries have to be put back on it;
+    // a value that does not even parse is forgotten rather than dialed forever.
+    const gatewaySocket = (base) => {
+      try {
+        const url = new URL(base)
+        url.searchParams.set('v', '10')
+        url.searchParams.set('encoding', 'json')
+        return url.href
+      } catch { return undefined }
+    }
+
+    // One reconnect wait, shared by the close handler and a socket constructor
+    // that throws. The generation check keeps a stale timer from opening a second
+    // socket next to a live one.
+    const scheduleReconnect = (gen) => {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) open(sessionId !== undefined) }, retryDelay(reconnectAttempt++))
+      reconnectTimer.unref?.()
     }
 
     let gatewayUrl
@@ -176,13 +280,23 @@ export default {
       const previous = socket
       socket = undefined
       try { previous?.close(1000, 'replaced') } catch { /* already gone */ }
-      const url = resume && resumeUrl ? resumeUrl : gatewayUrl
+      const resuming = resume === true && resumeUrl !== undefined
+      const url = resuming ? resumeUrl : gatewayUrl
       let next
       try {
         next = new env.WebSocket(url)
         socket = next
       } catch (error) {
-        handlers.onStatus({ state: 'error', error: `Discord could not open a socket: ${error?.message ?? error}` })
+        // A constructor that throws used to end the connection for good: no
+        // socket, no close event, no timer. It is the same kind of transient
+        // failure as a refused handshake, so it waits and tries again — after
+        // forgetting a resume address that cannot even be dialed, or the same
+        // throw would repeat on every attempt.
+        if (stopped || generation !== gen) return
+        if (resuming) resumeUrl = undefined
+        env.log?.warn?.('ds-bot im: discord could not open a socket: %s', error?.message ?? error)
+        handlers.onStatus({ state: 'connecting' })
+        scheduleReconnect(gen)
         return
       }
       next.addEventListener('message', (event) => {
@@ -191,25 +305,28 @@ export default {
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (Number.isSafeInteger(packet.s)) sequence = packet.s
         if (packet.op === 10) {
-          scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000)
-          send(resume && sessionId
+          scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next)
+          send(next, resume && sessionId
             ? { op: 6, d: { token, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token, intents: INTENTS, properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
           return
         }
         if (packet.op === 11) { heartbeatAcked = true; return }
-        if (packet.op === 1) { heartbeat(); return }
-        if (packet.op === 7) { next.close(4000, 'Reconnect requested'); return }
+        if (packet.op === 1) { heartbeat(next); return }
+        if (packet.op === 7) {
+          try { next.close(4000, 'Reconnect requested') } catch { /* already gone */ }
+          return
+        }
         if (packet.op === 9) {
           if (packet.d !== true) { sessionId = undefined; resumeUrl = undefined; sequence = undefined }
-          next.close(4000, 'Invalid session')
+          try { next.close(4000, 'Invalid session') } catch { /* already gone */ }
           return
         }
         if (packet.op !== 0) return
         if (packet.t === 'READY') {
           reconnectAttempt = 0
           sessionId = packet.d?.session_id
-          resumeUrl = packet.d?.resume_gateway_url
+          resumeUrl = gatewaySocket(packet.d?.resume_gateway_url)
           self.id = String(packet.d?.user?.id ?? '')
           self.name = String(packet.d?.user?.username ?? '')
           handlers.onStatus({ state: 'ready', account: { id: self.id, name: self.name ? `@${self.name}` : self.id } })
@@ -217,14 +334,22 @@ export default {
           reconnectAttempt = 0
           handlers.onStatus({ state: 'ready' })
         } else if (packet.t === 'MESSAGE_CREATE') {
-          void onMessageEvent(packet.d).catch(error => env.log?.warn?.('ds-bot im: discord message failed: %s', error?.message ?? error))
+          void enqueueInbound(() => onMessageEvent(packet.d)).catch(error => env.log?.warn?.('ds-bot im: discord message failed: %s', error?.message ?? error))
         } else if (packet.t === 'INTERACTION_CREATE') {
-          void onInteraction(packet.d).catch(error => env.log?.warn?.('ds-bot im: discord action failed: %s', error?.message ?? error))
+          // The three-second ACK cannot wait behind a slow message's downloads,
+          // so it goes out where the packet arrives; only the action itself is
+          // serialized with the rest of inbound.
+          if (packet.d?.type === 3 && packet.d.id !== undefined && packet.d.token !== undefined) {
+            void rest(`/interactions/${packet.d.id}/${packet.d.token}/callback`, { body: { type: 6 }, background: true }).catch(() => {})
+          }
+          void enqueueInbound(() => onInteraction(packet.d)).catch(error => env.log?.warn?.('ds-bot im: discord action failed: %s', error?.message ?? error))
         }
       })
       next.addEventListener('close', (event) => {
+        // The identity checks come first: a close event on a replaced socket must
+        // not clear the live generation's heartbeat timer or double its reconnect.
+        if (stopped || generation !== gen || socket !== next) return
         clearTimeout(heartbeatTimer)
-        if (stopped || generation !== gen) return
         const code = event?.code
         if (FATAL_CLOSE_CODES.has(code)) {
           sessionId = undefined
@@ -234,25 +359,15 @@ export default {
           return
         }
         handlers.onStatus({ state: 'connecting' })
-        clearTimeout(reconnectTimer)
-        reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) open(sessionId !== undefined) }, retryDelay(reconnectAttempt++))
-        reconnectTimer.unref?.()
+        scheduleReconnect(gen)
       })
       next.addEventListener('error', () => {})
     }
 
     handlers.onStatus({ state: 'connecting' })
-    const gatewaySocket = (base) => {
-      try {
-        const url = new URL(base)
-        url.searchParams.set('v', '10')
-        url.searchParams.set('encoding', 'json')
-        return url.href
-      } catch { return undefined }
-    }
     void (async () => {
       try {
-        const gateway = await rest('/gateway/bot', { method: 'GET' })
+        const gateway = await rest('/gateway/bot', { method: 'GET', background: true })
         gatewayUrl = gatewaySocket(gateway?.url) ?? gatewaySocket(wsBase(env))
       } catch {
         gatewayUrl = gatewaySocket(wsBase(env))
@@ -270,7 +385,12 @@ export default {
           const components = index === chunks.length - 1 && buttons?.length > 0
             ? [{ type: 1, components: buttons.slice(0, 5).map(button => ({ type: 2, style: 1, label: button.label.slice(0, 80), custom_id: button.data })) }]
             : []
-          const sent = await rest(`/channels/${chat.key}/messages`, { body: { content: chunk, components } })
+          let sent
+          try {
+            sent = await rest(`/channels/${chat.key}/messages`, { body: { content: chunk, components } })
+          } catch (error) {
+            throw unknownTimeout(error)
+          }
           messageId = String(sent?.id ?? messageId ?? '')
         }
         return { messageId }
@@ -287,7 +407,7 @@ export default {
             method: 'POST',
             headers: { authorization: `Bot ${token}` },
             body: form,
-            signal: AbortSignal.timeout(30_000),
+            signal: AbortSignal.timeout(restTimeoutMs),
           })
         } catch (error) {
           if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
@@ -296,7 +416,7 @@ export default {
           throw error
         }
         const body = await response.json().catch(() => ({}))
-        if (!response.ok) throw errorOf(body, response.status)
+        if (!response.ok) throw errorOf(body, response.status, response.headers)
         return { messageId: String(body?.id ?? '') }
       },
       edit: async (chat, messageId, { text, buttons, sentLength }) => {
@@ -310,9 +430,13 @@ export default {
         // the edit has to write that last chunk: the head of the reply belongs to the
         // first message and put it back in the last one, over that message's own tail.
         const body = editedBody(text, sentLength)
-        await rest(`/channels/${chat.key}/messages/${messageId}`, { method: 'PATCH', body: { content: body, components } })
+        try {
+          await rest(`/channels/${chat.key}/messages/${messageId}`, { method: 'PATCH', body: { content: body, components } })
+        } catch (error) {
+          throw unknownTimeout(error)
+        }
       },
-      typing: async (chat) => rest(`/channels/${chat.key}/typing`).then(() => {}, () => {}),
+      typing: async (chat) => rest(`/channels/${chat.key}/typing`, { background: true }).then(() => {}, () => {}),
       stop: () => {
         stopped = true
         stopping.abort()
@@ -329,9 +453,15 @@ export default {
 }
 
 async function request(env, fields, path) {
-  const response = await env.fetch(`${apiBase(env)}${path}`, { headers: { authorization: `Bot ${String(fields.token ?? '').trim()}` } })
-  const body = await response.json().catch(() => ({}))
-  if (!response.ok) throw errorOf(body, response.status)
+  const response = await env.fetch(`${apiBase(env)}${path}`, {
+    headers: { authorization: `Bot ${String(fields.token ?? '').trim()}` },
+    signal: AbortSignal.timeout(fetchTimeoutOf(env, 30_000)),
+  })
+  const body = await response.json().catch((error) => {
+    if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw error
+    return {}
+  })
+  if (!response.ok) throw errorOf(body, response.status, response.headers)
   return body
 }
 
