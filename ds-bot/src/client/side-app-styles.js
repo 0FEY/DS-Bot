@@ -4,20 +4,20 @@ import { SPRING_TAP } from './motion.js'
 
 export const SIDE_APP_CSS = `
 .bt-sapp{min-height:0;flex:1;display:flex;flex-direction:column;min-width:0}
-.bt-sapp-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;flex:none;min-height:44px;padding:5px 10px;box-sizing:border-box;border-bottom:.5px solid var(--bt-line);min-width:0}
+.bt-sapp-bar{display:flex;align-items:center;flex-wrap:wrap;gap:4px;flex:none;min-height:38px;padding:4px 6px;box-sizing:border-box;border-bottom:.5px solid var(--bt-line);min-width:0}
 .bt-sapp-bar>.bt-icon-btn{flex:none}
 .bt-sapp-end{margin-left:auto;flex:none}
 .bt-sapp-live+.bt-sapp-end{margin-left:0}
 .bt-sapp-end[data-copied]{color:var(--bt-green)}
 .bt-sapp-seg{flex:none}
-.bt-sapp-seg button{height:26px;padding:0 10px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}
+.bt-sapp-bar .bt-sapp-seg button{min-height:26px;height:26px;padding:0 6px;font-size:12px;line-height:26px;display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
 .bt-sapp-count{min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:10px;line-height:16px;font-variant-numeric:tabular-nums;text-align:center}
-.bt-sapp-devices{display:inline-flex;gap:2px;margin-left:auto;flex:none}
+.bt-sapp-devices{display:inline-flex;gap:1px;margin-left:auto;flex:none}
 .bt-sapp-devices+.bt-sapp-live{margin-left:0}
-.bt-sapp-device{height:24px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer}
+.bt-sapp-device{height:26px;padding:0 5px;border:0;border-radius:6px;background:none;color:var(--bt-ink-2);font:inherit;font-size:11px;cursor:pointer}
 .bt-sapp-device:hover{background:var(--bt-hover)}
 .bt-sapp-device[aria-pressed=true]{background:var(--bt-active);color:var(--bt-ink)}
-.bt-sapp-live{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border:.5px solid var(--bt-line-2);border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;flex:none}
+.bt-sapp-live{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 6px;border:.5px solid var(--bt-line-2);border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:11px;cursor:pointer;flex:none}
 .bt-sapp-live:hover{background:var(--bt-hover)}
 .bt-sapp-live-dot{width:6px;height:6px;border-radius:999px;background:var(--bt-ink-3)}
 .bt-sapp-live[aria-pressed=true] .bt-sapp-live-dot{background:var(--bt-green)}
@@ -29,10 +29,10 @@ export const SIDE_APP_CSS = `
 .bt-sapp-retry{flex:none;border:0;background:none;color:var(--bt-accent);font:inherit;font-size:11px;cursor:pointer;padding:0}
 .bt-sapp-body{position:relative;flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
 .bt-sapp-stage{position:relative;flex:1;min-height:0;display:flex;justify-content:center;background:var(--bt-sidebar);overflow:auto}
-.bt-sapp-frame{flex:1;min-width:0;border:0;background:Canvas;color-scheme:light;transition:opacity 140ms ease-out}
-.bt-sapp-stage:not([data-fit]) .bt-sapp-frame{flex:none;max-width:100%;border-left:.5px solid var(--bt-line-2);border-right:.5px solid var(--bt-line-2)}
+.bt-sapp-frame{flex:1 1 0%;width:100%;height:100%;min-width:0;min-height:0;display:block;border:0;background:Canvas;color-scheme:light;transition:opacity 140ms ease-out}
+.bt-sapp-stage:not([data-fit]) .bt-sapp-frame{flex:none;max-width:100%;height:100%;border-left:.5px solid var(--bt-line-2);border-right:.5px solid var(--bt-line-2)}
 .bt-sapp-frame[data-fade]{animation:bt-sapp-fade 140ms ease-out}
-.bt-sapp-frame-next{position:absolute;top:0;bottom:0;visibility:hidden;pointer-events:none}
+.bt-sapp-frame-next{position:absolute;top:0;bottom:0;height:100%;visibility:hidden;pointer-events:none}
 @keyframes bt-sapp-fade{from{opacity:.55}}
 .bt-sapp-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:24px;text-align:center;color:var(--bt-ink-2);font-size:13px;line-height:19px}
 .bt-sapp-empty-title{font-weight:540;color:var(--bt-ink)}
