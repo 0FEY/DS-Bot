@@ -3038,7 +3038,7 @@ var init_zh = __esm({
       "In list": "已在列表",
       "Max output": "最大输出",
       "Model id": "模型 ID",
-      "Model id, e.g. gpt-5": "模型 ID，例如 gpt-5",
+      "Model ids, e.g. gpt-5, o3": "模型 ID，可逗号分隔批量输入，如 gpt-5, o3",
       "No model matches": "没有匹配的模型",
       "Reasoning": "推理",
       "Reasoning levels": "推理档位",
@@ -7124,7 +7124,7 @@ var init_ja = __esm({
       "In list": "リスト内",
       "Max output": "最大出力",
       "Model id": "モデル ID",
-      "Model id, e.g. gpt-5": "モデル ID（例: gpt-5）",
+      "Model ids, e.g. gpt-5, o3": "モデル ID（カンマ区切りで複数可、例: gpt-5, o3）",
       "No model matches": "一致するモデルはありません",
       "Reasoning": "推論",
       "Reasoning levels": "推論レベル",
@@ -11463,7 +11463,7 @@ var init_ko = __esm({
       "In list": "목록에 있음",
       "Max output": "최대 출력",
       "Model id": "모델 ID",
-      "Model id, e.g. gpt-5": "모델 ID (예: gpt-5)",
+      "Model ids, e.g. gpt-5, o3": "모델 ID (쉼표로 여러 개 입력 가능, 예: gpt-5, o3)",
       "No model matches": "일치하는 모델이 없습니다",
       "Reasoning": "추론",
       "Reasoning levels": "추론 수준",
@@ -15803,7 +15803,7 @@ var init_es = __esm({
       "In list": "En la lista",
       "Max output": "Salida máxima",
       "Model id": "ID del modelo",
-      "Model id, e.g. gpt-5": "ID del modelo, p. ej. gpt-5",
+      "Model ids, e.g. gpt-5, o3": "ID de modelos, p. ej. gpt-5, o3",
       "No model matches": "Ningún modelo coincide",
       "Reasoning": "Razonamiento",
       "Reasoning levels": "Niveles de razonamiento",
@@ -20099,7 +20099,7 @@ var init_fr = __esm({
       "In list": "Dans la liste",
       "Max output": "Sortie maximale",
       "Model id": "ID du modèle",
-      "Model id, e.g. gpt-5": "ID du modèle, p. ex. gpt-5",
+      "Model ids, e.g. gpt-5, o3": "ID des modèles, p. ex. gpt-5, o3",
       "No model matches": "Aucun modèle ne correspond",
       "Reasoning": "Raisonnement",
       "Reasoning levels": "Niveaux de raisonnement",
@@ -24438,7 +24438,7 @@ var init_de = __esm({
       "In list": "In der Liste",
       "Max output": "Max. Ausgabe",
       "Model id": "Modell-ID",
-      "Model id, e.g. gpt-5": "Modell-ID, z. B. gpt-5",
+      "Model ids, e.g. gpt-5, o3": "Modell-IDs, z. B. gpt-5, o3",
       "No model matches": "Kein Modell passt",
       "Reasoning": "Reasoning",
       "Reasoning levels": "Reasoning-Stufen",
@@ -74165,6 +74165,16 @@ function facts(row, detail) {
   const reasoning = model.reasoningEfforts && typeof model.reasoningEfforts === "object";
   return { context, fallbackContext, image: Array.isArray(input) && input.includes("image"), reasoning };
 }
+function parseModelIds(raw) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const part of String(raw ?? "").split(/[\s,，;；、]+/u)) {
+    if (part === "" || seen.has(part)) continue;
+    seen.add(part);
+    out.push(part);
+  }
+  return out;
+}
 function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onExpanded }) {
   const view = modelRows(detail, draft);
   const editable = view.mode !== "readonly" && !disabled;
@@ -74226,15 +74236,20 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     setList(models2);
   };
   const defaultEfforts = starterEfforts(detail.models?.reasoningLevels, detail.models?.levelsOnly === true);
-  const addRow2 = (id) => {
-    const clean = id.trim();
-    if (clean === "") return false;
-    if (view.rows.some((row) => row.id === clean)) {
-      setOpen(clean);
+  const addRow2 = (raw) => {
+    const ids = parseModelIds(raw);
+    if (ids.length === 0) return false;
+    const have = new Set(view.rows.map((row) => row.id));
+    const added = ids.filter((id) => !have.has(id));
+    if (added.length === 0) {
+      if (ids.length === 1) setOpen(ids[0]);
       return true;
     }
-    setList([...materialize(detail, draft, view.rows), { id: clean, ...defaultEfforts ? { reasoningEfforts: { ...defaultEfforts } } : {} }]);
-    setOpen(clean);
+    setList([
+      ...materialize(detail, draft, view.rows),
+      ...added.map((id) => ({ id, ...defaultEfforts ? { reasoningEfforts: { ...defaultEfforts } } : {} }))
+    ]);
+    setOpen(ids.length === 1 ? added[0] : null);
     return true;
   };
   const ask = () => {
@@ -74371,6 +74386,15 @@ function AddModel({ onAdd, onClose }) {
   const submit = () => {
     if (onAdd(value)) setValue("");
   };
+  const onPaste = (event) => {
+    const pasted = event.clipboardData?.getData?.("text");
+    if (typeof pasted !== "string" || !/[\r\n]/u.test(pasted)) return;
+    event.preventDefault();
+    const normalized2 = pasted.trim().replace(/\s*[\r\n]+\s*/gu, ", ");
+    const start = event.currentTarget?.selectionStart ?? value.length;
+    const end = event.currentTarget?.selectionEnd ?? value.length;
+    setValue(value.slice(0, start) + normalized2 + value.slice(end));
+  };
   return (0, import_react82.createElement)(
     "div",
     { className: "bt-pv-add" },
@@ -74380,9 +74404,10 @@ function AddModel({ onAdd, onClose }) {
       value,
       spellCheck: false,
       autoComplete: "off",
-      placeholder: t("Model id, e.g. gpt-5"),
+      placeholder: t("Model ids, e.g. gpt-5, o3"),
       "aria-label": t("Model id"),
       onChange: (event) => setValue(event.target.value),
+      onPaste,
       onKeyDown: (event) => {
         if (event.nativeEvent?.isComposing) return;
         if (event.key === "Enter") {
@@ -74396,7 +74421,7 @@ function AddModel({ onAdd, onClose }) {
         }
       }
     }),
-    (0, import_react82.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: value.trim() === "", onClick: submit }, t("Add")),
+    (0, import_react82.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: parseModelIds(value).length === 0, onClick: submit }, t("Add")),
     (0, import_react82.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Close"), onClick: onClose }, (0, import_react82.createElement)(CloseIcon))
   );
 }

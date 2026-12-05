@@ -3268,7 +3268,7 @@ export const KO = {
   "In list": "목록에 있음",
   "Max output": "최대 출력",
   "Model id": "모델 ID",
-  "Model id, e.g. gpt-5": "모델 ID (예: gpt-5)",
+  "Model ids, e.g. gpt-5, o3": "모델 ID (쉼표로 여러 개 입력 가능, 예: gpt-5, o3)",
   "No model matches": "일치하는 모델이 없습니다",
   "Reasoning": "추론",
   "Reasoning levels": "추론 수준",

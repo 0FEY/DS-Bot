@@ -3235,7 +3235,7 @@ export const FR = {
   "In list": "Dans la liste",
   "Max output": "Sortie maximale",
   "Model id": "ID du modèle",
-  "Model id, e.g. gpt-5": "ID du modèle, p. ex. gpt-5",
+  "Model ids, e.g. gpt-5, o3": "ID des modèles, p. ex. gpt-5, o3",
   "No model matches": "Aucun modèle ne correspond",
   "Reasoning": "Raisonnement",
   "Reasoning levels": "Niveaux de raisonnement",

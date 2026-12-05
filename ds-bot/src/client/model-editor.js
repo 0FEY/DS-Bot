@@ -462,6 +462,18 @@ function facts(row, detail) {
   return { context, fallbackContext, image: Array.isArray(input) && input.includes('image'), reasoning }
 }
 
+// Splits a single or pasted batch of model ids separated by commas, semicolons, or whitespace.
+export function parseModelIds(raw) {
+  const seen = new Set()
+  const out = []
+  for (const part of String(raw ?? '').split(/[\s,，;；、]+/u)) {
+    if (part === '' || seen.has(part)) continue
+    seen.add(part)
+    out.push(part)
+  }
+  return out
+}
+
 export function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onExpanded }) {
   const view = modelRows(detail, draft)
   const editable = view.mode !== 'readonly' && !disabled
@@ -520,12 +532,20 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     setList(models)
   }
   const defaultEfforts = starterEfforts(detail.models?.reasoningLevels, detail.models?.levelsOnly === true)
-  const addRow = (id) => {
-    const clean = id.trim()
-    if (clean === '') return false
-    if (view.rows.some(row => row.id === clean)) { setOpen(clean); return true }
-    setList([...materialize(detail, draft, view.rows), { id: clean, ...(defaultEfforts ? { reasoningEfforts: { ...defaultEfforts } } : {}) }])
-    setOpen(clean)
+  const addRow = (raw) => {
+    const ids = parseModelIds(raw)
+    if (ids.length === 0) return false
+    const have = new Set(view.rows.map(row => row.id))
+    const added = ids.filter(id => !have.has(id))
+    if (added.length === 0) {
+      if (ids.length === 1) setOpen(ids[0])
+      return true
+    }
+    setList([
+      ...materialize(detail, draft, view.rows),
+      ...added.map(id => ({ id, ...(defaultEfforts ? { reasoningEfforts: { ...defaultEfforts } } : {}) })),
+    ])
+    setOpen(ids.length === 1 ? added[0] : null)
     return true
   }
   const ask = () => {
@@ -621,18 +641,28 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
 function AddModel({ onAdd, onClose }) {
   const [value, setValue] = useState('')
   const submit = () => { if (onAdd(value)) setValue('') }
+  const onPaste = (event) => {
+    const pasted = event.clipboardData?.getData?.('text')
+    if (typeof pasted !== 'string' || !/[\r\n]/u.test(pasted)) return
+    event.preventDefault()
+    const normalized = pasted.trim().replace(/\s*[\r\n]+\s*/gu, ', ')
+    const start = event.currentTarget?.selectionStart ?? value.length
+    const end = event.currentTarget?.selectionEnd ?? value.length
+    setValue(value.slice(0, start) + normalized + value.slice(end))
+  }
   return h('div', { className: 'bt-pv-add' },
     h('input', {
       className: 'bt-input bt-pv-mono', autoFocus: true, value, spellCheck: false, autoComplete: 'off',
-      placeholder: t('Model id, e.g. gpt-5'), 'aria-label': t('Model id'),
+      placeholder: t('Model ids, e.g. gpt-5, o3'), 'aria-label': t('Model id'),
       onChange: event => setValue(event.target.value),
+      onPaste,
       onKeyDown: (event) => {
         if (event.nativeEvent?.isComposing) return
         if (event.key === 'Enter') { event.preventDefault(); submit() }
         if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose() }
       },
     }),
-    h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: value.trim() === '', onClick: submit }, t('Add')),
+    h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: parseModelIds(value).length === 0, onClick: submit }, t('Add')),
     h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close'), onClick: onClose }, h(CloseIcon)))
 }
 

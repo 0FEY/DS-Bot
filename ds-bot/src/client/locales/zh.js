@@ -2983,7 +2983,7 @@ export const ZH = {
   "In list": "已在列表",
   "Max output": "最大输出",
   "Model id": "模型 ID",
-  "Model id, e.g. gpt-5": "模型 ID，例如 gpt-5",
+  "Model ids, e.g. gpt-5, o3": "模型 ID，可逗号分隔批量输入，如 gpt-5, o3",
   "No model matches": "没有匹配的模型",
   "Reasoning": "推理",
   "Reasoning levels": "推理档位",

@@ -955,3 +955,65 @@ test('scrollable model picker auto-scrolls while pointer is captured and stops c
   assert.equal(container.scrollTop, scrollBeforeLoss)
   assert.deepEqual(selectedIds(), selectedBeforeLoss)
 })
+
+test('adding a long delimiter-separated or multi-line pasted list of model ids adds unique new models with default reasoning', async () => {
+  let savedModels = [{ id: 'relay-1' }]
+  const detail = () => relayDetail({
+    models: {
+      ...relayDetail().models,
+      user: savedModels,
+      served: [],
+      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    },
+  })
+  const calls = await open('provider:relay', {
+    detail: detail(),
+    roster: teamRoster([]),
+    acts: {
+      saveProvider: async (body) => {
+        calls.save.push(structuredClone(body))
+        if (body.patch?.models) savedModels = structuredClone(body.patch.models)
+        return { ...detail(), revision: ++serial }
+      },
+    },
+  })
+
+  click('Add')
+  const addBtn = () => all(byClass('bt-pv-add')[0]).find(node => node.type === 'button' && textOf(node) === 'Add')
+
+  // Delimiter-only input keeps Add disabled.
+  type(input('Model id'), ' , ；  ')
+  assert.equal(addBtn().props.disabled, true)
+
+  // Mixed English/Chinese commas, semicolons, whitespace, duplicates, and an existing id.
+  type(input('Model id'), 'relay-1, gpt-5，o3; gpt-5 claude-4')
+  assert.equal(addBtn().props.disabled, false)
+  click(addBtn())
+  assert.equal(input('Model id').props.value, '')
+  // Batch add keeps rows collapsed so the full list remains visible.
+  assert.equal(byClass('bt-pv-model').filter(node => node.props['data-open']).length, 0)
+
+  // Multi-line paste converts newlines to comma separators instead of concatenating lines.
+  let prevented = false
+  input('Model id').props.onPaste({
+    clipboardData: { getData: () => '  m-alpha\n  m-beta\r\n  m-gamma\n' },
+    currentTarget: { selectionStart: 0, selectionEnd: 0 },
+    preventDefault() { prevented = true },
+  })
+  render()
+  assert.equal(prevented, true)
+  assert.equal(input('Model id').props.value, 'm-alpha, m-beta, m-gamma')
+  click(addBtn())
+
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch.models), [
+    { id: 'relay-1' },
+    { id: 'gpt-5', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+    { id: 'o3', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+    { id: 'claude-4', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+    { id: 'm-alpha', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+    { id: 'm-beta', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+    { id: 'm-gamma', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
+  ])
+})
