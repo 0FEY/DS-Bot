@@ -1219,6 +1219,10 @@ export function install(rt) {
         }
       }
       const initialPoll = trackWatchOp(pollOnce())
+      // The baseline scan must settle before `watchWorkspace` resolves: a file written by
+      // a client right after `watch` returns must land AFTER the baseline snapshot, or the
+      // first interval poll would treat it as pre-existing and never emit a change for it.
+      rootWatch.pollBaseline = initialPoll
       rootWatch.pollTimer = setInterval(() => {
         void trackWatchOp(pollOnce())
       }, pollMs)
@@ -1297,6 +1301,12 @@ export function install(rt) {
         if (rootWatch.mode === 'dirs') {
           await trackWatchOp(syncDirsForRoot(rootWatch))
         }
+        // Same baseline guarantee as the fresh-session path: a mid-setup downgrade to
+        // polling (subdir watch limit, async ENOSPC) must finish its baseline scan before
+        // this watch resolves, or client writes land inside the snapshot and are lost.
+        if (!rootWatch.closed && !existingSession.closed && !disposed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
+          await rootWatch.pollBaseline
+        }
         if (disposed || rootWatch.closed || existingSession.closed) {
           if (rootWatch.sessions.size === 0) closeRootWatch(rootWatch)
           return { watchId: null, root: realRoot, recursive: false, mode: 'closed' }
@@ -1333,6 +1343,7 @@ export function install(rt) {
         watchers: new Map(),
         pollTimer: null,
         pollSnapshot: new Map(),
+        pollBaseline: null,
         sessions: new Set(),
         dirtyPaths: new Set(),
         overflow: false,
@@ -1355,7 +1366,6 @@ export function install(rt) {
     watchSessions.set(id, session)
     rootWatch.sessions.add(session)
 
-    let initialPoll = null
     if (createdRoot) {
       let attached = false
       if (allowRecursive) {
@@ -1371,14 +1381,21 @@ export function install(rt) {
           attached = attachDirWatcher(rootWatch, realRoot, '', false)
           if (attached) rootWatch.mode = 'dirs'
         } catch {
-          initialPoll = switchToPoll(rootWatch)
+          switchToPoll(rootWatch)
         }
       }
     }
 
-    if (initialPoll) await initialPoll
     if (!rootWatch.closed && !session.closed && !disposed && rootWatch.mode === 'dirs') {
+      // A subdir hitting the watch limit, or an async ENOSPC delivered through the
+      // watcher's 'error' event while this await is in flight, downgrades the root to
+      // polling mid-setup; the baseline await below covers those paths too.
       await trackWatchOp(syncDirsForRoot(rootWatch))
+    }
+    // Whatever way polling was entered (sync throw, async 'error', mid-sync downgrade),
+    // resolve only once the initial baseline scan finished capturing the folder.
+    if (!rootWatch.closed && !session.closed && !disposed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
+      await rootWatch.pollBaseline
     }
 
     if (disposed || rootWatch.closed || session.closed) {
