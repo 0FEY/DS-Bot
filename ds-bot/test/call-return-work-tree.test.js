@@ -626,8 +626,9 @@ test('Empirical #1 (real ReactLoopAgent): preStep hard error (info === undefined
   )
   await settle(() => {
     const events = rig.agents.get('dm-a').session.snapshotEvents()
-    return events.some(ev => ev.type === 'user/message' && ev.data?.source?.role === 'reply' && textOf(ev.data?.content).includes('LOCAL_AGENT_MISSING'))
-  }, 4000, 'Chief must receive failure notice for preStep-errored work')
+    const replyAt = events.findIndex(ev => ev.type === 'user/message' && ev.data?.source?.role === 'reply' && textOf(ev.data?.content).includes('LOCAL_AGENT_MISSING'))
+    return replyAt !== -1 && events.slice(replyAt + 1).some(ev => ev.type === 'turn/end')
+  }, 4000, 'Chief must receive and finish the failure notice for preStep-errored work')
 
   // Case 2: Turn fails with BLOCKING_CODES (LOCAL_AGENT_QUOTA) while another peer work sits queued in SQLite `ready`
   // AND a user-facing message sits in nextTurn.

@@ -420,6 +420,9 @@ test('appBoundRows lists v20 rows by name and domain, and counts the rest readab
     assert.equal(census.locked[0].domain, '.example.com')
     assert.equal(census.locked[0].code, 'app-bound')
     assert.equal(appBoundRows(join(root.dir, 'nowhere')), null)
+    const bogusPath = join(root.dir, 'not-a-sqlite-db')
+    await writeFile(bogusPath, 'not a sqlite database header'.repeat(8))
+    assert.equal(appBoundRows(bogusPath), null)
   } finally { await root.remove() }
 })
 

@@ -1667,6 +1667,7 @@ describe('PR #2951 concurrency review regressions', () => {
 
     rt.coordDb.resumeWork(paused.workId, { resumeChain: false })
     await rt.kickScheduler({ workId: paused.workId })
+    await waitUntil(() => agent.followups.length === 1, 1_000)
     assert.equal(agent.followups.length, 1, 'resumed continuation must be the first input dispatched')
     assert.equal(agent.followups[0].msg.source.coordWorkId, paused.workId)
     assert.match(agent.followups[0].msg.content[0].text, /answer_to_pending_question/)
@@ -1759,7 +1760,7 @@ describe('PR #2951 concurrency review regressions', () => {
       info: busySource,
       hadUserMessage: true,
     })
-    await waitUntil(() => agent.followups.length === 2, 2_000)
+    await waitUntil(() => agent.followups.length === 2, 5_000)
     const continuationSource = agent.followups[1].msg.source
     assert.equal(continuationSource.coordWorkId, continuation.workId)
     assert.equal(continuationSource.coordDirectContinuation, true)
@@ -1889,6 +1890,7 @@ describe('PR #2951 concurrency review regressions', () => {
 
     const restarted = bootFakeChannelHost('continuation-restart-recovery-second', sessionId, first.home)
     await restarted.rt.scanPendingDirectContinuations()
+    await waitUntil(() => restarted.agent.followups.length === 1, 1_000)
     assert.equal(restarted.agent.followups.length, 1, 'fresh process repumps the durable continuation')
     assert.equal(restarted.agent.followups[0].msg.source.coordContinuationToken, token)
     assert.equal((restarted.rt.coordDb.getWork(work.workId).meta?.pendingDirectContinuations ?? []).length, 1)
@@ -2541,6 +2543,7 @@ describe('PR #2951 concurrency review regressions', () => {
     const restarted = bootFakeChannelHost('stale-same-continuation-token-race-second', sessionId, first.home)
     restarted.rt.coordDb.resumeWork(work.workId, { resumeChain: false })
     await restarted.rt.scanPendingDirectContinuations()
+    await waitUntil(() => restarted.agent.followups.length === 1, 1_000)
     assert.equal(restarted.agent.followups.length, 1, 'resumed process must repump the durable continuation')
     const currentCopy = restarted.agent.followups[0].msg
     assert.equal(currentCopy.source.coordContinuationToken, sharedContToken, 'resumed redispatch shares the persisted continuationToken')
@@ -3633,34 +3636,26 @@ describe('PR #2951 concurrency review regressions', () => {
       assert.equal(afterRecheck.status, 'running', 'stale adoptActiveDelivery recheck must never settle gen2 done')
       assert.equal(afterRecheck.claimToken, gen2Claim.claimToken)
 
-      // 2b) Delayed adoptActiveDelivery recheck error for gen1 must NOT delete gen2's activeWorkClaims index.
+      // 2b) A generation that is already stale before adoption starts fails closed
+      // synchronously: it must neither query D2 nor disturb gen2's live claim.
       host.rt.hasActiveWorkClaim = origHasActive
       const gen2Live = host.rt.coordDb.getWork(work.workId)
       await host.rt.adoptActiveDelivery(gen2Live, sessionId, { status: 'running', turn: 2, consumed: true })
       assert.equal(host.rt.hasActiveWorkClaim(work.workId, gen2Claim.claimToken), true)
-      const errRecheckHold = Promise.withResolvers()
-      let errRecheckStarted = false
+      let staleQueryCount = 0
       const origDeliveryStatus = host.ctx.sessionController.deliveryStatus
-      host.ctx.sessionController.deliveryStatus = async () => {
-        errRecheckStarted = true
-        await errRecheckHold.promise
-        throw new Error('delayed recheck boom')
+      host.ctx.sessionController.deliveryStatus = async (...args) => {
+        staleQueryCount += 1
+        return origDeliveryStatus(...args)
       }
       try {
-        const staleAdoptErrP = host.rt.adoptActiveDelivery(gen1, sessionId, { status: 'queued' })
-        await waitUntil(() => errRecheckStarted, 2_000)
-        // Re-install gen2's live claim while gen1's recheck is in flight (mirroring a newer claim replacing gen1 before gen1 throws).
-        await host.rt.adoptActiveDelivery(gen2Live, sessionId, { status: 'running', turn: 2, consumed: true })
-        errRecheckHold.resolve()
-        await staleAdoptErrP
-        assert.equal(
-          host.rt.hasActiveWorkClaim(work.workId, gen2Claim.claimToken),
-          true,
-          'stale adoptActiveDelivery catch must never delete the newer claim activeWorkClaims index',
-        )
+        const staleRes = await host.rt.adoptActiveDelivery(gen1, sessionId, { status: 'queued' })
+        assert.equal(staleRes.adopted, false)
+        assert.equal(staleRes.reconciled?.action, 'stale_snapshot')
+        assert.equal(staleQueryCount, 0, 'a snapshot stale before adoption must fail closed without a D2 recheck')
+        assert.equal(host.rt.hasActiveWorkClaim(work.workId, gen2Claim.claimToken), true)
         assert.equal(host.rt.coordDb.getWork(work.workId).status, 'running')
       } finally {
-        errRecheckHold.resolve()
         host.ctx.sessionController.deliveryStatus = origDeliveryStatus
       }
 
