@@ -92,8 +92,9 @@ async function openCanvas(rt, root, path) {
   return JSON.parse(text.split('\n')[0])
 }
 
-// Serve exactly what the registered webServer handler would, with the ticket still
-// checked by the host. Requests outside that handler are logged as external probes.
+// Serve exactly what the registered webServer handler would, sharing the host's own
+// route parser so the test can never drift from the production path resolution.
+// Requests outside that handler are logged as external probes.
 async function canvasServer(rt) {
   const { createServer } = await import('node:http')
   const external = []
@@ -106,9 +107,9 @@ async function canvasServer(rt) {
       res.end('external probe')
       return
     }
-    const segments = url.pathname.slice('/api/bot-canvas'.length).split('/').filter(part => part !== '')
-    const ticket = rt.sideAppInternals.tickets.get(segments[0] ?? '')
-    if (ticket === undefined || ticket.expiresAt <= Date.now() || segments.length < 2) {
+    const route = rt.sideAppInternals.parseCanvasRoute(url.pathname)
+    const ticket = route === undefined ? undefined : rt.sideAppInternals.tickets.get(route.ticketId)
+    if (ticket === undefined || ticket.expiresAt <= Date.now()) {
       res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' })
       res.end('expired')
       return
@@ -206,6 +207,62 @@ test('a preview document opened directly, outside the iframe, keeps sandbox cons
     await inner.locator('body[data-fetch-result]').waitFor({ timeout: 5000 })
     assert.equal(await inner.locator('body').evaluate(node => node.dataset.fetchResult), 'rejected', 'connect-src none still rejects fetch without an iframe')
     assert.equal(await inner.locator('#external-image').evaluate(node => node.complete && node.naturalWidth > 0), false, 'external images still do not load directly')
+  } finally {
+    await page.close()
+  }
+})
+
+test('clicking relative links inside the canvas document stays on the inner /doc/ route and never re-nests the shell', async (t) => {
+  const root = tempRoot(t)
+  mkdirSync(join(root, 'sub'), { recursive: true })
+  // A chain of relative links across directories: page1 → page2 → sub/page3 → sub/page4
+  // → ../page5 → page6. Under the retired ?__canvas_doc marker every click lost the query
+  // and re-wrapped the page in one more iframe; the frame tree must stay at exactly the
+  // wrapper plus the document, whatever link is followed.
+  const pages = {
+    'page1.html': 'page2.html',
+    'page2.html': 'sub/page3.html',
+    'sub/page3.html': 'page4.html',
+    'sub/page4.html': '../page5.html',
+    'page5.html': 'page6.html',
+    'page6.html': null,
+  }
+  for (const [name, next] of Object.entries(pages)) {
+    writeFileSync(join(root, name), `<!doctype html><html><body><h1>${name}</h1>${next === null ? '<span id="final">end</span>' : `<a id="next" href="${next}">next</a>`}</body></html>`)
+  }
+  const { rt } = harness({ root })
+  const descriptor = await openCanvas(rt, root, 'page1.html')
+  const preview = await rt.sideAppEndpoint('side-app-preview', fileBody(descriptor))
+  const server = await canvasServer(rt)
+  t.after(server.close)
+  const browser = await launchBrowser(t)
+  if (browser === undefined) return
+  t.after(() => browser.close())
+
+  const framePath = preview.frameUrl.startsWith('/') ? preview.frameUrl : new URL(preview.frameUrl).pathname
+  const frameUrl = `${server.baseUrl}${framePath}?r=${encodeURIComponent(preview.previewRevision)}`
+  const page = await browser.newPage()
+  try {
+    await page.setContent(`<!doctype html><meta charset="utf-8"><iframe title="Canvas preview" sandbox="allow-scripts" src="${frameUrl}"></iframe>`, { waitUntil: 'load' })
+    const inner = page.frameLocator('iframe[title="Canvas preview"]').frameLocator('iframe')
+    await inner.locator('h1', { hasText: 'page1.html' }).waitFor({ timeout: 5000 })
+    for (const expected of ['page2.html', 'page3.html', 'page4.html', 'page5.html', 'page6.html']) {
+      await inner.locator('#next').click()
+      await inner.locator('h1', { hasText: expected }).waitFor({ timeout: 5000 })
+    }
+    // Six relative navigations deep, the frame tree is still exactly the app page plus
+    // the two sandboxed canvas layers — every click before this fix added one more shell.
+    assert.equal(page.frames().length, 3, 'main frame, wrapper and document: no extra nesting layer after six clicks')
+    const canvasFrames = page.frames().filter(frame => frame.url().includes('/api/bot-canvas/'))
+    assert.equal(canvasFrames.length, 2, 'exactly the wrapper and the inner document carry canvas URLs')
+    const byPath = frame => new URL(frame.url()).pathname
+    const wrapperFrame = canvasFrames.find(frame => !byPath(frame).includes('/api/bot-canvas/doc/'))
+    const docFrame = canvasFrames.find(frame => byPath(frame).includes('/api/bot-canvas/doc/'))
+    assert.ok(wrapperFrame !== undefined, 'the wrapper frame is still there')
+    assert.ok(docFrame !== undefined, 'the inner document frame is still there')
+    assert.match(byPath(docFrame), /\/api\/bot-canvas\/doc\/[A-Za-z0-9_-]+\/page6\.html$/, 'the document navigated inside the inner route')
+    assert.match(byPath(wrapperFrame), /\/api\/bot-canvas\/[A-Za-z0-9_-]+\/page1\.html$/, 'the wrapper itself never navigated')
+    assert.equal(server.external.length, 0, 'no navigation left the canvas route')
   } finally {
     await page.close()
   }
