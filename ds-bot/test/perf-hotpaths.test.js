@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { after, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
@@ -265,9 +265,9 @@ test('workspace-search.js fast gitignore rules match semantics and still block e
   writeFileSync(join(wsDir, 'other.txt'), 'ok')
   symlinkSync(join(outside, 'secret-target.txt'), join(wsDir, 'escape-target.txt'))
 
-  const realRoot = realpathSync(wsDir)
+  const realRoot = realpathSync.native(wsDir)
   const searcher = createWorkspaceSearcher({
-    withinRoot: (p, r) => p === r || p.startsWith(`${r}/`),
+    withinRoot: (p, r) => p === r || p.startsWith(`${r}${sep}`),
     isProtectedData: async () => false,
   })
   const res = await searcher.search({ realRoot, query: 'target', batchMs: 2000 })

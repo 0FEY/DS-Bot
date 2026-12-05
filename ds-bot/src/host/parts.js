@@ -3351,7 +3351,6 @@ export function install(rt) {
               new Error(`Earlier part inbox read for ${sid} did not finish within ${timeoutMs}ms`),
               { code: 'session/activation-timeout', sessionId: sid, timeoutMs },
             )), timeoutMs)
-            timer.unref?.()
           }),
         ])
       } finally {
