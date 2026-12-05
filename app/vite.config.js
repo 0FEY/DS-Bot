@@ -133,6 +133,7 @@ const EAGER_CSS_SPECS = [
   ['feedback.js', ['FEEDBACK_CSS']],
   ['privacy-page.js', ['PRIVACY_CSS']],
   ['member-status.js', ['MEMBER_CSS']],
+  ['approval-card.js', ['APPROVAL_CARD_CSS']],
 ]
 
 const VIRTUAL_EAGER_CSS_ID = 'virtual:ds-bot-eager.css'

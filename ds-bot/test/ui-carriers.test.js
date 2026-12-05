@@ -4,6 +4,7 @@ import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 const code = await loadClientBundle(`
   export * from './src/client/ui/index.js'
+  export { ViewCard } from './src/client/view-card.js'
 `)
 
 function loadUi(extraGlobals = {}) {
@@ -47,12 +48,12 @@ test('UI_CSS bundles all canonical carrier stylesheets', () => {
   assert.match(ui.UI_CSS, /\.bt-ui-search/)
 })
 
-test('ActionCard and SettledCard render unified card anatomy and actions', () => {
+test('ViewCard renders one card anatomy for host cards, settled cards and show_view blueprints', () => {
   const { ui, render } = loadUi()
   const clicks = []
   let dismissed = 0
-  const tree = render(ui.ActionCard, {
-    mode: 'dock',
+  const tree = render(ui.ViewCard, {
+    raised: true,
     title: 'Confirm action',
     detail: 'Runs a command',
     error: 'Failed once',
@@ -73,13 +74,32 @@ test('ActionCard and SettledCard render unified card anatomy and actions', () =>
   allowBtn.props.onClick()
   assert.deepEqual(clicks, ['allow'])
 
-  const settled = render(ui.SettledCard, {
+  const settled = render(ui.ViewCard, {
+    settled: true,
     title: 'Action approved',
     checked: true,
     answered: true,
   })
   assert.equal(findAll(settled, n => String(n.props?.className ?? '').includes('bt-q-settled')).length, 1)
   assert.equal(findAll(settled, n => n.props?.className === 'bt-q-check').length, 1)
+
+  // A show_view blueprint wears the very same frame: same title, same dismiss, raised the same way.
+  let viewDismissed = 0
+  const blueprint = render(ui.ViewCard, {
+    raised: true,
+    title: 'Pick a lane',
+    view: { type: 'options', id: 'lane', options: ['Fast', 'Careful'] },
+    onDismiss: () => { viewDismissed += 1 },
+  })
+  const frame = findAll(blueprint, n => /(^| )bt-q( |$)/.test(String(n.props?.className ?? '')))
+  assert.equal(frame.length, 1)
+  assert.match(frame[0].props.className, /bt-q-raised/)
+  assert.match(frame[0].props.className, /bt-view-card/)
+  assert.equal(textOf(findAll(blueprint, n => n.props?.className === 'bt-q-title')[0]), 'Pick a lane')
+  assert.equal(findAll(blueprint, n => /(^| )dv-q( |$)/.test(String(n.props?.className ?? ''))).length, 0, 'no second card frame inside')
+  assert.equal(findAll(blueprint, n => n.props?.className === 'dv-q-opt').length, 2)
+  findAll(blueprint, n => n.props?.className === 'bt-q-x')[0].props.onClick()
+  assert.equal(viewDismissed, 1)
 })
 
 test('Slider supports both continuous numeric mode and discrete stops mode without double-firing onCommit', () => {
