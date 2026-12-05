@@ -24,7 +24,7 @@ import { ActionRow, Dock, ViewJumpStrip } from './chat/dock.tsx'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type Photo } from './chat/composer.tsx'
-import { keysOf, reconcileOutbox, type Outgoing } from './chat/rows.ts'
+import { keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
 import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
@@ -38,7 +38,7 @@ const POLL_MS = 15_000
 // is the safe area, which the keyboard covers.
 const KEYBOARD_GAP = 6
 
-interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown }
+interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown; read: number }
 interface Row { item: ChatItem; key: string; stamp?: string }
 
 // A refreshed page reuses the item objects that did not change, so the memoized
@@ -84,9 +84,13 @@ const historyHead = (kind: ChatKind, page?: ChatPage) => {
   if (page === undefined) return undefined
   return kind === 'room' ? roomHeadPart(page.cursor) : (page.sessionId ?? null)
 }
-const readChat = (call: (endpoint: string, payload?: unknown) => Promise<unknown>, kind: ChatKind, id: string, cursor?: unknown) => {
+// Stamp reads when they start so cached or late pages cannot retire a confirmed send.
+let lastRead = 0
+const readChat = async (call: (endpoint: string, payload?: unknown) => Promise<unknown>, kind: ChatKind, id: string, cursor?: unknown): Promise<ChatPage> => {
   const [endpoint, field] = CHAT_READS[kind]
-  return call(endpoint, { [field]: id, ...(cursor === undefined ? {} : { cursor }), steps: true }) as Promise<ChatPage>
+  const read = ++lastRead
+  const page = await call(endpoint, { [field]: id, ...(cursor === undefined ? {} : { cursor }), steps: true }) as Omit<ChatPage, 'read'>
+  return { ...page, read }
 }
 // The Session a message to a DSH Agent goes to: its newest, or a new one when all are archived.
 // One pending Session per Agent, so two quick sends to an empty Agent chat share it.
@@ -417,9 +421,12 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       if (event === 'message' && data?.sessionId === sessionId) {
         const item = data.item
         if (item !== undefined) {
-          setPageState(prev => prev.key !== chatKey || prev.page === null || prev.page.items.some(it => it.seq !== undefined && it.seq === item.seq)
-            ? prev
-            : { ...prev, page: { ...prev.page, items: [...prev.page.items, item] } })
+          // With a local send on screen, publish its echo together with the fresh page below.
+          if (item.kind !== 'user' || outboxOf(chatKey).length === 0) {
+            setPageState(prev => prev.key !== chatKey || prev.page === null || prev.page.items.some(it => it.seq !== undefined && it.seq === item.seq)
+              ? prev
+              : { ...prev, page: { ...prev.page, items: [...prev.page.items, item] } })
+          }
           if (focusedRef.current && hostId !== '' && id !== '' && typeof item.time === 'number' && Number.isFinite(item.time) && item.time > 0) {
             void markSeen(hostId, id, item.time)
           }
@@ -428,7 +435,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         if (hasChatPending) refreshTeam?.()
       }
     })
-  }, [onFeed, room, sessionId, refresh, refreshTeam, hasChatPending, id, hostId])
+  }, [onFeed, room, sessionId, refresh, refreshTeam, hasChatPending, id, hostId, chatKey])
   // Bubble caps in px — RN cannot parse CSS min(). Narrow phone screens ignore the
   // desktop's wide-window column slider so bubbles do not waste a third of the screen;
   // group rows reserve 30px (22px avatar + 8px gap) on the left.
@@ -451,12 +458,13 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       const target = entry.sessionId !== '' || entry.agentId === undefined ? entry.sessionId : await agentSession(call, entry.agentId)
       // A poll can show the host's copy before send returns. Keep the first
       // attempt's baseline across retries, including a lost acknowledgment.
-      if (entry.known === undefined) {
-        const before = pages.get(key)?.page ?? await readChat(call, kind, id)
-        const known = new Set(keysOf(before.items))
-        setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, known } : o))
+      if (entry.attempt === undefined) {
+        const before = await readChat(call, kind, id)
+        const attempt = sendBaseline(before.items, outboxWindow(historyHead(kind, before), lastRead, before.cursor))
+        setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, attempt } : o))
       }
-      await call('send', { sessionId: target, text: entry.item.text ?? '', requestId: localId, ...(images.length > 0 ? { images } : {}) })
+      const saved = await call('send', { sessionId: target, text: entry.item.text ?? '', requestId: localId, ...(images.length > 0 ? { images } : {}) })
+      if (saved === true) setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, confirmedAfter: lastRead } : o))
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
       if (key === latestKey.current) void latest.current(generation.current)
     } catch (failure) {
@@ -493,8 +501,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   // Only the latest page can echo a send. Loading older history must not settle it.
   const visiblePending = useMemo(() => {
     if (pending.length === 0 || page === null) return pending
-    return reconcileOutbox(pending, page.items)
-  }, [pending, page])
+    return reconcileOutbox(pending, page.items, outboxWindow(historyHead(kind, page), page.read, page.cursor))
+  }, [pending, page, kind])
   useEffect(() => {
     if (visiblePending !== pending) setOutbox(chatKey, list => list === pending ? visiblePending : list)
   }, [chatKey, pending, visiblePending])

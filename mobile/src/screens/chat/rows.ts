@@ -18,12 +18,52 @@ export function keysOf(items: ChatItem[]): string[] {
   })
 }
 
+type Head = string | number | null | undefined
+interface OutboxWindow { head: Head; read: number; beforeSeq?: number }
+
+export function outboxWindow(head: Head, read: number, cursor: unknown): OutboxWindow {
+  const beforeSeq = typeof cursor === 'object' && cursor !== null && 'beforeSeq' in cursor ? cursor.beforeSeq : undefined
+  return { head, read, beforeSeq: typeof beforeSeq === 'number' ? beforeSeq : undefined }
+}
+
+// Unlike list keys, an echo's identity includes the part that owns its sequence.
+// Room ledger rows supply their own session and carry the sequence in id.
+function userRows(items: ChatItem[], head: Head) {
+  const rows: { item: ChatItem; key: string }[] = []
+  const counts = new Map<string, number>()
+  for (const item of items) {
+    if (item.kind !== 'user' || item.via) continue
+    const base = JSON.stringify([item.sessionId ?? head, item.seq ?? item.id ?? item.time])
+    const count = counts.get(base) ?? 0
+    counts.set(base, count + 1)
+    rows.push({ item, key: count === 0 ? base : `${base}#${count}` })
+  }
+  return rows
+}
+
+function journalSeq(item: ChatItem, head: Head) {
+  if (item.seq !== undefined) return item.seq
+  // Only room user rows use a journal sequence as their display id.
+  return typeof head === 'number' && item.kind === 'user' ? Number(item.id) : NaN
+}
+
+export function sendBaseline(items: ChatItem[], window: OutboxWindow) {
+  let lastSeq = window.beforeSeq ?? -1
+  for (const item of items) {
+    const seq = journalSeq(item, window.head)
+    if (Number.isSafeInteger(seq)) lastSeq = Math.max(lastSeq, seq)
+  }
+  const known = new Set(userRows(items, window.head).map(row => row.key))
+  return { head: window.head, read: window.read, lastSeq, known }
+}
+
 export interface Outgoing {
   item: ChatItem
   photos: Photo[]
   sessionId: string
   agentId?: string
-  known?: Set<string>
+  attempt?: ReturnType<typeof sendBaseline>
+  confirmedAfter?: number
 }
 
 function sameMessage(item: ChatItem, sent: ChatItem): boolean {
@@ -31,23 +71,35 @@ function sameMessage(item: ChatItem, sent: ChatItem): boolean {
     && (item.imageRefs?.length ?? item.images ?? 0) === (sent.localImages?.length ?? 0)
 }
 
-export function reconcileOutbox(pending: Outgoing[], items: ChatItem[]): Outgoing[] {
-  const keys = keysOf(items)
+export function reconcileOutbox(pending: Outgoing[], items: ChatItem[], window: OutboxWindow): Outgoing[] {
+  const rows = userRows(items, window.head)
   const remaining = new Set(pending)
-  for (const [index, item] of items.entries()) {
-    if (item.kind !== 'user' || item.via) continue
+  for (const { item, key } of rows) {
+    const seq = journalSeq(item, window.head)
     let match: Outgoing | undefined
     for (const entry of remaining) {
-      if (entry.known === undefined || entry.known.has(keys[index]) || !sameMessage(item, entry.item)) continue
+      const from = entry.attempt
+      if (from === undefined || from.known.has(key) || !sameMessage(item, entry.item)) continue
+      // Within a part, the journal order also covers older rows sliding back
+      // into view and newer rows returned by a read already in flight.
+      const comparable = window.head === from.head && Number.isSafeInteger(seq)
+      if (comparable ? seq <= from.lastSeq : window.read <= from.read) continue
       match ??= entry
       // Prefer a live send. A failed one can still echo if only its acknowledgment was lost.
       if (entry.item.local !== 'failed') { match = entry; break }
     }
     if (match !== undefined) remaining.delete(match)
   }
+  for (const entry of remaining) {
+    const from = entry.attempt
+    if (from === undefined || entry.confirmedAfter === undefined || window.read <= entry.confirmedAfter) continue
+    // The host saved the send, and a subsequent read has moved past its window.
+    const rolled = window.head !== undefined && from.head !== undefined && window.head !== from.head
+    if (rolled || (window.head === from.head && window.beforeSeq !== undefined && window.beforeSeq > from.lastSeq)) remaining.delete(entry)
+  }
   if (remaining.size === pending.length) return pending
-  // Every eligible entry has now seen this page. Keep it as the baseline so
-  // a repeated poll cannot use the same echo twice, even across renders.
-  const known = new Set(keys)
-  return Array.from(remaining, entry => entry.known === undefined ? entry : { ...entry, known })
+  const keys = rows.map(row => row.key)
+  return Array.from(remaining, entry => entry.attempt === undefined ? entry : {
+    ...entry, attempt: { ...entry.attempt, known: new Set([...entry.attempt.known, ...keys]) },
+  })
 }
