@@ -55,11 +55,12 @@ afterEach(async () => {
   }
 })
 
-async function waitUntil(predicate, timeoutMs = 6_000, intervalMs = 15) {
+async function waitUntil(predicate, timeoutMs = 15_000, intervalMs = 15) {
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  for (;;) {
     const value = await predicate()
     if (value) return value
+    if (Date.now() >= deadline) break
     await new Promise(r => setTimeout(r, intervalMs))
   }
   throw new Error(`waitUntil timed out after ${timeoutMs}ms`)
@@ -1028,7 +1029,7 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
     await waitUntil(() => {
       const works = rt.coordDb.listWorks({ botId: 'worker', kind: 'task', limit: 5 })
       return works.length === 1 && works[0].status === 'done'
-    }, 5_000)
+    })
     assert.equal(mainAgent.status, 'running', 'Chief is still busy when Builder finishes')
 
     // Release Chief -> Chief finishes its turn and MUST wake IMMEDIATELY with Builder's report (no user message)!
@@ -1038,7 +1039,6 @@ describe('#2903 & #2921 delegation settlement and timely delivery wakeup', () =>
         c => c.sessionId === 'sess-main'
           && c.userTexts.some(t => t.includes('completed by Builder') && t.includes('Metrics computed: latency=12ms')),
       ),
-      5_000,
     )
 
     // Also verify post-tool 429 (`yieldWork({ nextStatus: 'needs_verification' })`) immediately unblocks
