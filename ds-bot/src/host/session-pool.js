@@ -573,8 +573,7 @@ export function install(rt) {
   const REGISTRY_EXIT_WAIT_TIMEOUT_MS = 5_000
   const REGISTRY_EXIT_POLL_MS = 50
   const sleepUnref = ms => new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
+    setTimeout(resolve, ms)
   })
   const activationStuckError = sessionId => Object.assign(
     new Error(`Session activation for ${sessionId} is stuck inside session initialization; restart the host before using this Session again`),
