@@ -174,6 +174,65 @@ function replyItem(reply, id, extra = {}) {
   }
 }
 
+function dedupeRoomUserItems(items, open) {
+  if (!Array.isArray(items) || items.length < 2) return items
+  // Defense-in-depth for two-path group history (DSH native user/message + group_relay ledger):
+  // if the same requestId appears in both streams, keep one deterministic row (preferring the
+  // native session user/message) and preserve durable confirmation when either side is durable.
+  const chosen = new Map()
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (item?.kind !== 'user') continue
+    const rid = typeof item.requestId === 'string' ? item.requestId.trim() : ''
+    if (rid === '') continue
+    const isSession = sessionUserItems.has(item)
+    const prev = chosen.get(rid)
+    if (prev === undefined) {
+      chosen.set(rid, { index: i, isSession })
+    } else if (!prev.isSession && isSession) {
+      if (items[prev.index].durable === true && item.durable !== true) item.durable = true
+      chosen.set(rid, { index: i, isSession: true })
+    } else if (item.durable === true && items[prev.index].durable !== true) {
+      items[prev.index].durable = true
+    }
+  }
+  if (chosen.size === 0) return items
+  const keepIndex = new Set()
+  for (const entry of chosen.values()) keepIndex.add(entry.index)
+  let hasDuplicate = false
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    const rid = item?.kind === 'user' && typeof item.requestId === 'string' ? item.requestId.trim() : ''
+    if (rid !== '' && !keepIndex.has(i)) {
+      hasDuplicate = true
+      break
+    }
+  }
+  if (!hasDuplicate) return items
+  const out = []
+  const shiftAt = Array.from({ length: items.length + 1 })
+  let removed = 0
+  for (let i = 0; i < items.length; i += 1) {
+    shiftAt[i] = i - removed
+    const item = items[i]
+    const rid = item?.kind === 'user' && typeof item.requestId === 'string' ? item.requestId.trim() : ''
+    if (rid !== '' && !keepIndex.has(i)) {
+      removed += 1
+      continue
+    }
+    out.push(item)
+  }
+  shiftAt[items.length] = items.length - removed
+  if (Array.isArray(open)) {
+    for (const entry of open) {
+      if (Number.isInteger(entry?.at) && entry.at >= 0 && entry.at <= items.length) {
+        entry.at = shiftAt[entry.at]
+      }
+    }
+  }
+  return out
+}
+
 // A group chat's own Session as display items, oldest first. The Session holds the
 // user's messages, Bots' posts from outside the group, and one group_relay call per
 // round. A round's result names where its rows are in the group's book of the ledger
@@ -261,7 +320,9 @@ export function roomItems(events, rowsOf = () => [], seedTurn, mentionRefsOf = (
   }
   // Relays whose result is not in these events yet: still running, or answered on the
   // next page.
-  return { items, open: [...relays.entries()].map(([callId, at]) => ({ callId, at })) }
+  const open = [...relays.entries()].map(([callId, at]) => ({ callId, at }))
+  const deduped = dedupeRoomUserItems(items, open)
+  return { items: deduped, open }
 }
 
 // Totals of usage rows, [hour, owner, model, kind, input, cacheRead, cacheWrite, output, calls].
@@ -581,7 +642,7 @@ export function install(rt) {
             if (roomSeqCovered && running.every(([callId]) => splicedCalls.has(callId))) {
               return {
                 roomId: room.id,
-                items: deltaItems,
+                items: dedupeRoomUserItems(deltaItems),
                 incremental: true,
                 tip: makeTip(nextOpenCounts),
                 running: running.length > 0,
@@ -617,7 +678,7 @@ export function install(rt) {
     return {
       roomId: room.id,
       ...(cursor === undefined ? { tip: makeTip(collectOpenCounts(running)) } : {}),
-      items,
+      items: dedupeRoomUserItems(items),
       cursor: more ? { part: index, beforeSeq: events[0].seq } : index > 0 ? { part: index - 1 } : null,
       running: running.length > 0,
       speaking,

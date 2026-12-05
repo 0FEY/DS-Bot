@@ -2569,8 +2569,16 @@ export function install(rt) {
     const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
     const resolveTarget = () => resolveSendTarget(ref)
     const sessionId = resolveTarget()
+    const pruneLiveRoomInbox = (sid) => {
+      if (typeof sid !== 'string' || sid === '' || typeof rt.pruneCommittedRoomInbox !== 'function') return
+      const roomId = rt.roomOwners?.get?.(sid) ?? rt.pastOwners?.get?.(sid)?.roomId ?? rt.roomOf?.(sid)?.id
+      if (roomId === undefined) return
+      const liveRoomAgent = ctx.get?.('agents')?.get?.(sid)
+      if (liveRoomAgent !== undefined) rt.pruneCommittedRoomInbox(roomId, liveRoomAgent)
+    }
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
+      pruneLiveRoomInbox(admittedBefore.sessionId ?? sessionId)
       return {
         sessionId: admittedBefore.sessionId,
         requestId,
@@ -2643,6 +2651,7 @@ export function install(rt) {
         }
         try {
           if (beforeGroupPrompt?.(sessionId) === false) return false
+          pruneLiveRoomInbox(sessionId)
           beforePrompt?.()
           await ctx.sessionController.prompt({
             requestId,

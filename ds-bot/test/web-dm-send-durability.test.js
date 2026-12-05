@@ -2264,3 +2264,239 @@ test('PR #3128 R4 P2: group ledger persistence shares durable evidence between r
     'idempotent retry after restart must not write a second copy to group history',
   )
 })
+
+test('PR #3128 R5 P1: same-host handover yields to DSH turn when DSH claims inbox during pending ledger append (1 row, single execution, survives restart)', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const opener = `OPEN-OVERLAP-${randomUUID()}`
+  const streamPrompts = []
+  const host = await createRealDshWebHost(t, {
+    holdStreamFor: opener,
+    onStream: (options) => {
+      const userText = (options.messages ?? []).filter(m => m.role === 'user').map(textOf).join('\n')
+      streamPrompts.push({ sessionId: options.sessionId, text: userText })
+    },
+  })
+  const chief = (await host.postBot('state', {})).body.value.bots[0]
+  const member = (await host.postBot('create-bot', { name: 'WriterOverlap', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'OverlapR5', members: [chief.id, member.id] })).body.value
+  const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: opener })).body,
+    { ok: true, value: true },
+  )
+  await host.holdStarted.promise
+  const { agent } = await host.root.sessionController.resolveAgent(sid)
+  await settle(() => agent.session.snapshotEvents().some(ev => ev.type === 'tool/result'), 5000, 'initial relay result')
+  await agent.whenIdle()
+  await host.root.sessions.flush(agent.session)
+
+  const round = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+  assert.ok(round)
+
+  const rid = randomUUID()
+  const text = `OVERLAP-R5-${randomUUID()}`
+  const ledger = interceptRoomLedgerWrite(host.rt, room.id, rid)
+  const maintenance = Promise.withResolvers()
+  const enteredMaintenance = Promise.withResolvers()
+  const maintained = agent.runMaintenance(async () => {
+    enteredMaintenance.resolve()
+    await maintenance.promise
+  })
+  t.after(() => {
+    maintenance.resolve()
+    ledger.release()
+    ledger.restore()
+    host.holdGate.resolve()
+  })
+  await enteredMaintenance.promise
+
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+  await Promise.race([ledger.pausedEntered, delay(5000).then(() => assert.fail('ledger not reached'))])
+
+  // Release external maintenance while ledger append is still paused: DSH claims the inbox item
+  // and runs its native turn (`user/message` -> `group_relay`).
+  maintenance.resolve()
+  await maintained
+  await agent.whenIdle()
+  assert.equal(
+    agent.session.snapshotEvents().filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === rid).length,
+    1,
+    'DSH should claim the uncommitted inbox entry once maintenance ends',
+  )
+
+  // Even before the losing ledger write finishes, room-chat must show only 1 row for `rid`.
+  const before = (await host.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(it => it.kind === 'user' && it.requestId === rid)
+  assert.equal(before.length, 1, 'in-flight losing ledger row must not duplicate DSH user/message in room-chat')
+
+  // Release the losing ledger write: drainRoomInbox must supersede it and MUST NOT drawLine or callIn again.
+  ledger.release()
+  await settle(() => !host.rt.findRoomLedgerRpc(room.id, rid).found, 5000, 'losing ledger record should be superseded')
+  await host.rt.ledger.flush()
+  ledger.restore()
+
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'round did not finish')
+  await host.root.sessions.flush(agent.session)
+  await host.rt.ledger.flush()
+  await host.rt.save()
+
+  const after = (await host.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(it => it.kind === 'user' && it.requestId === rid)
+  assert.equal(after.length, 1, 'one send must produce exactly 1 visible user row after overlap settles')
+  assert.equal(after[0].durable, true, 'settled native user/message row must carry durable:true')
+  assert.equal(
+    streamPrompts.filter(call => call.text.includes(text)).length,
+    1,
+    'overlap between drainRoomInbox and DSH turn must not schedule duplicate member execution',
+  )
+
+  // Restart from persisted disk snapshot: superseded ledger record must stay suppressed after restart too.
+  const crashDir = host.snapshotCrashDisk()
+  const restarted = await createRealDshWebHost(t, { baseDir: crashDir })
+  const restartedRows = (await restarted.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(it => it.kind === 'user' && it.requestId === rid)
+  assert.equal(restartedRows.length, 1, 'restarted room-chat must still contain exactly 1 row for rid')
+  assert.equal(restartedRows[0].durable, true)
+  assert.deepEqual(
+    (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+    'same-requestId retry after overlap restart must stay idempotent',
+  )
+  assert.equal(
+    (await restarted.postBot('room-chat', { roomId: room.id })).body.value.items
+      .filter(it => it.kind === 'user' && it.requestId === rid).length,
+    1,
+  )
+})
+
+test('PR #3128 R5 P1: disk snapshot with both persisted ledger and unremoved inbox prunes stale inbox on restart without duplicate row or replay', async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const opener = `OPEN-RESTART-${randomUUID()}`
+  const host = await createRealDshWebHost(t, { holdStreamFor: opener })
+  const chief = (await host.postBot('state', {})).body.value.bots[0]
+  const member = (await host.postBot('create-bot', { name: 'WriterRestart', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'RestartR5', members: [chief.id, member.id] })).body.value
+  const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: opener })).body,
+    { ok: true, value: true },
+  )
+  await host.holdStarted.promise
+  const { agent } = await host.root.sessionController.resolveAgent(sid)
+  await settle(() => agent.session.snapshotEvents().some(ev => ev.type === 'tool/result'), 5000, 'initial relay result')
+  await agent.whenIdle()
+  await host.root.sessions.flush(agent.session)
+  await host.rt.save()
+
+  const round = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+  assert.ok(round)
+
+  const rid = randomUUID()
+  const text = `RESTART-R5-${randomUUID()}`
+  const ledger = interceptRoomLedgerWrite(host.rt, room.id, rid)
+  const beforeRemove = Promise.withResolvers()
+  const origRemove = agent.inbox.remove
+  const message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } })
+  agent.inbox.remove = function (id) {
+    if (id === message.id) beforeRemove.resolve(host.snapshotCrashDisk())
+    return origRemove.call(this, id)
+  }
+  t.after(() => {
+    agent.inbox.remove = origRemove
+    ledger.release()
+    ledger.restore()
+    host.holdGate.resolve()
+  })
+
+  agent.inbox.append('next-turn', message)
+  round.nudge()
+  await Promise.race([ledger.pausedEntered, delay(5000).then(() => assert.fail('ledger not reached'))])
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+  ledger.release()
+  const crashDir = await Promise.race([beforeRemove.promise, delay(5000).then(() => assert.fail('before removal not reached'))])
+
+  // Restart #1: same-ID retry followed by a brand-new message via /api/bot/send.
+  const restartedStreams = []
+  const restarted = await createRealDshWebHost(t, {
+    baseDir: crashDir,
+    onStream: (options) => {
+      const userText = (options.messages ?? []).filter(m => m.role === 'user').map(textOf).join('\n')
+      restartedStreams.push({ sessionId: options.sessionId, text: userText })
+    },
+  })
+  assert.equal(restarted.rt.findRoomLedgerRpc(room.id, rid).persisted, true, 'persisted ledger must be present on restart')
+  const beforeRows = (await restarted.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(it => it.kind === 'user' && it.requestId === rid)
+  assert.equal(beforeRows.length, 1)
+  assert.equal(beforeRows[0].durable, true)
+
+  assert.deepEqual(
+    (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  const newRid = randomUUID()
+  const newText = `NEW-PROMPT-R5-${randomUUID()}`
+  assert.deepEqual(
+    (await restarted.postBot('send', { sessionId: room.id, requestId: newRid, text: newText })).body,
+    { ok: true, value: true },
+  )
+  const { agent: restoredAgent } = await restarted.root.sessionController.resolveAgent(sid)
+  await restoredAgent.whenIdle()
+  await settle(() => !restarted.rt.roomActive(room.id), 5000, 'restarted round did not finish')
+  await restarted.root.sessions.flush(restoredAgent.session)
+
+  // Stale inbox item must NOT have been replayed as a native DSH user/message.
+  const replayedNative = restoredAgent.session.snapshotEvents()
+    .filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === rid)
+  assert.equal(replayedNative.length, 0, 'stale inbox copy of persisted ledger line must never become a DSH user/message')
+  const leftoverInbox = [...(restoredAgent.inbox?.nextStep ?? []), ...(restoredAgent.inbox?.nextTurn ?? [])]
+    .filter(msg => msg?.id === message.id || msg?.source?.rpcId === rid)
+  assert.equal(leftoverInbox.length, 0, 'stale inbox copy must be pruned from restored room agent inbox')
+
+  const afterItems = (await restarted.postBot('room-chat', { roomId: room.id })).body.value.items
+  const afterRid = afterItems.filter(it => it.kind === 'user' && it.requestId === rid)
+  const afterNew = afterItems.filter(it => it.kind === 'user' && it.requestId === newRid)
+  assert.equal(afterRid.length, 1, 'persisted ledger + stale inbox after crash must produce exactly 1 row')
+  assert.equal(afterRid[0].durable, true)
+  assert.equal(afterNew.length, 1, 'new message after restart must be delivered normally')
+  assert.equal(afterNew[0].durable, true)
+  assert.ok(
+    restartedStreams.length > 0 && restartedStreams.every(call => call.text.includes(newText)),
+    'restarted host must only execute the new prompt, never replay a standalone turn for the committed inbox line',
+  )
+
+  // Restart #2 (from a fresh copy of the same crash snapshot): direct DSH wake bypassing /api/bot/send
+  // must ALSO prune/strip the stale inbox copy via agent/created + agent/pre-step.
+  const crashDirCopy = mkdtempSync(join(tmpdir(), 'ds-bot-3035-crash-copy-'))
+  tempDirs.push(crashDirCopy)
+  cpSync(crashDir, crashDirCopy, { recursive: true })
+  const directHost = await createRealDshWebHost(t, { baseDir: crashDirCopy })
+  const { agent: directAgent } = await directHost.root.sessionController.resolveAgent(sid)
+  const directNewRid = randomUUID()
+  directAgent.followup(createUserMessage({
+    content: [{ type: 'text', text: `DIRECT-WAKE-${randomUUID()}` }],
+    source: { kind: 'user', rpcId: directNewRid },
+  }))
+  await directAgent.whenIdle()
+  await settle(() => !directHost.rt.roomActive(room.id), 5000, 'direct wake round did not finish')
+  assert.equal(
+    directAgent.session.snapshotEvents().filter(ev => ev.type === 'user/message' && ev.data.source?.rpcId === rid).length,
+    0,
+    'direct DSH wake after crash must never replay committed ledger inbox entry',
+  )
+  const directRows = (await directHost.postBot('room-chat', { roomId: room.id })).body.value.items
+    .filter(it => it.kind === 'user' && it.requestId === rid)
+  assert.equal(directRows.length, 1)
+  assert.equal(directRows[0].durable, true)
+})

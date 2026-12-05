@@ -1146,6 +1146,8 @@ export interface HostRuntime {
   providerGateSnapshot: any
   /** @owner src/host/providers.js */
   providersView: any
+  /** @owner src/host/groups.js */
+  pruneCommittedRoomInbox: any
   /** @owner src/host/local-agents/index.js */
   pruneLocalAgentSessions: any
   /** @owner src/host/memory.js */

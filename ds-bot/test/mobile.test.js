@@ -2396,3 +2396,30 @@ test('room-chat stamps durable:true only on confirmed settled user items and nev
   assert.equal(byReq.get('req-live-round')?.live, true)
   assert.equal(byReq.get('req-live-round')?.durable, undefined, 'live running-round ledger row must never carry durable:true')
 })
+
+test('room-chat deduplicates same-requestId user items across native user/message and group_relay ledger rows', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { room } = await team(call)
+  const partSid = room.id
+  const dupReq = 'req-dup-both-streams'
+
+  rt.isUserMessageDurable = (sid, rpcId, { liveFrame = false } = {}) => !liveFrame && sid === partSid && rpcId === dupReq
+  rt.groupRows = () => [
+    { kind: 'user', text: 'hello once', requestId: dupReq, time: 105, durable: true },
+    { botId: 'b1', name: 'Chief', text: 'ack', time: 110, roomSeq: 2 },
+  ]
+  history[partSid] = [
+    { seq: 1, time: 100, type: 'tool/call', data: { callId: 'call-1', name: 'group_relay' } },
+    { seq: 2, time: 102, type: 'tool/result', data: { message: { toolCallId: 'call-1', content: [{ type: 'text', text: '{"from":1,"anchor":"a1"}' }] } } },
+    { seq: 3, time: 108, type: 'user/message', data: { source: { kind: 'user', rpcId: dupReq }, content: [{ type: 'text', text: 'hello once' }] } },
+  ]
+  ctx.sessions.get = () => ({ seq: 4 })
+
+  const res = await call('room-chat', { roomId: room.id })
+  assert.equal(res.ok, true)
+  const matching = res.value.items.filter(it => it.kind === 'user' && it.requestId === dupReq)
+  assert.equal(matching.length, 1, 'room-chat must emit only one user item per requestId')
+  assert.equal(matching[0].id, '3', 'dedupe prefers the native DSH user/message item')
+  assert.equal(matching[0].durable, true)
+})
