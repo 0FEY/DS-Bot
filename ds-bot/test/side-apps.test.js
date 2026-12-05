@@ -351,3 +351,34 @@ test('no Markdown image form survives outside code, while code keeps it verbatim
   assert.ok(apps.readableMarkdown('`![x](y.png)`').includes('`![x](y.png)`'), 'inline code stays verbatim')
   assert.ok(apps.readableMarkdown('```md\n![x](y.png)\n```').includes('\n![x](y.png)\n'), 'fenced code stays verbatim')
 })
+
+test('readableMarkdown follows CommonMark backtick-run matching so mismatched or escaped backticks cannot smuggle remote images', async () => {
+  const mustStrip = [
+    '` ![x](https://evil.example/p.png) ``',
+    '`` ![x](https://evil.example/p.png) `',
+    '\\` ![x](https://evil.example/p.png) `',
+    '`unclosed\n\n![x](https://evil.example/p.png) `',
+    '`unclosed\n# ![x](https://evil.example/p.png) `',
+    '`unclosed\n> ![x](https://evil.example/p.png) `',
+    '`unclosed\n- ![x](https://evil.example/p.png) `',
+  ]
+  let micromark = null
+  try {
+    ({ micromark } = await import('../../app/node_modules/micromark/index.js'))
+  } catch { /* ds-bot CI runs without app/node_modules */ }
+  for (const payload of mustStrip) {
+    const clean = apps.readableMarkdown(payload)
+    assert.equal(clean.includes('evil.example'), false, `remote URL must be stripped for ${JSON.stringify(payload)}: ${clean}`)
+    assert.equal(clean.includes('!['), false, `image syntax must be stripped for ${JSON.stringify(payload)}: ${clean}`)
+    if (micromark) {
+      const rendered = micromark(clean)
+      assert.equal(/<img\b/i.test(rendered), false, `rendered HTML must contain no <img> for ${JSON.stringify(payload)}: ${rendered}`)
+    }
+  }
+  // Exact-length matched double-backtick span wrapping a single backtick stays intact as code.
+  const validCode = apps.readableMarkdown('`` ` ![x](https://evil.example/p.png) ` ``')
+  assert.ok(validCode.includes('`` ` ![x](https://evil.example/p.png) ` ``'))
+  if (micromark) {
+    assert.equal(/<img\b/i.test(micromark(validCode)), false)
+  }
+})

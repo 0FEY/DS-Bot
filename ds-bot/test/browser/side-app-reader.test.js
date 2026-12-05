@@ -100,6 +100,11 @@ async function apiServer(rt) {
   const sockets = new Set()
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://reader.invalid')
+    if (url.pathname === '/harness' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><meta charset="utf-8"><div id="root"></div>')
+      return
+    }
     if (url.pathname !== '/api/bot' || req.method !== 'POST') {
       res.writeHead(404)
       res.end()
@@ -231,8 +236,7 @@ test('the real Reader component reads a workspace image, selects a passage, and 
     if (message.type() === 'error' && !/Failed to load resource: the server responded with a status of 404/.test(text)) consoleErrors.push(text)
   })
   try {
-    await page.goto(`${server.baseUrl}/harness`, { waitUntil: 'domcontentloaded' }).catch(() => {})
-    await page.setContent('<!doctype html><meta charset="utf-8"><div id="root"></div>')
+    await page.goto(`${server.baseUrl}/harness`, { waitUntil: 'load' })
     await page.addScriptTag({ content: script })
     await page.locator('.bt-sapp-article').waitFor({ timeout: 8000 })
     try {

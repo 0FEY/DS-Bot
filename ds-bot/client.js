@@ -34780,11 +34780,14 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
       const snap = roster.getSnapshot();
       const subject = subjectOf(snap, sessionId);
       let full2 = false;
+      let replacedSessionId = null;
       ui.set((state) => {
         const own = state.fileTabs?.[subject] ?? [];
+        const prev = own.find((item) => item.key === tab.key);
         const result = openFileTab(own, tab);
         full2 = result.full;
         if (result.full) return state;
+        if (prev && prev.sessionId && tab.sessionId && prev.sessionId !== tab.sessionId) replacedSessionId = prev.sessionId;
         const keep = auto && state.details && subjectOf(snap, state.details) !== subject;
         return {
           ...state,
@@ -34792,6 +34795,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
           ...keep ? {} : { details: state.details && subjectOf(snap, state.details) === subject ? state.details : sessionId, view: tab.app, fileTab: tab.key, renaming: false, tab: null, panelYield: yieldTo(state, tab.app) }
         };
       });
+      if (replacedSessionId !== null) dropSession(tab.key, replacedSessionId);
       if (full2) throw new Error(`Close a file tab first: a panel holds at most ${FILE_TABS_MAX}.`);
       return tab;
     },
@@ -84566,20 +84570,20 @@ var SIDE_CSS = `
 // src/client/side-app-styles.js
 var SIDE_APP_CSS = `
 .bt-sapp{min-height:0;flex:1;display:flex;flex-direction:column;min-width:0}
-.bt-sapp-bar{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;flex:none;min-height:44px;padding:5px 10px;box-sizing:border-box;border-bottom:.5px solid var(--bt-line);min-width:0}
+.bt-sapp-bar{display:flex;align-items:center;flex-wrap:wrap;gap:4px;flex:none;min-height:38px;padding:4px 6px;box-sizing:border-box;border-bottom:.5px solid var(--bt-line);min-width:0}
 .bt-sapp-bar>.bt-icon-btn{flex:none}
 .bt-sapp-end{margin-left:auto;flex:none}
 .bt-sapp-live+.bt-sapp-end{margin-left:0}
 .bt-sapp-end[data-copied]{color:var(--bt-green)}
 .bt-sapp-seg{flex:none}
-.bt-sapp-seg button{height:26px;padding:0 10px;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:5px;white-space:nowrap}
+.bt-sapp-bar .bt-sapp-seg button{min-height:26px;height:26px;padding:0 6px;font-size:12px;line-height:26px;display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
 .bt-sapp-count{min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:10px;line-height:16px;font-variant-numeric:tabular-nums;text-align:center}
-.bt-sapp-devices{display:inline-flex;gap:2px;margin-left:auto;flex:none}
+.bt-sapp-devices{display:inline-flex;gap:1px;margin-left:auto;flex:none}
 .bt-sapp-devices+.bt-sapp-live{margin-left:0}
-.bt-sapp-device{height:24px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer}
+.bt-sapp-device{height:26px;padding:0 5px;border:0;border-radius:6px;background:none;color:var(--bt-ink-2);font:inherit;font-size:11px;cursor:pointer}
 .bt-sapp-device:hover{background:var(--bt-hover)}
 .bt-sapp-device[aria-pressed=true]{background:var(--bt-active);color:var(--bt-ink)}
-.bt-sapp-live{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;border:.5px solid var(--bt-line-2);border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;flex:none}
+.bt-sapp-live{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 6px;border:.5px solid var(--bt-line-2);border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:11px;cursor:pointer;flex:none}
 .bt-sapp-live:hover{background:var(--bt-hover)}
 .bt-sapp-live-dot{width:6px;height:6px;border-radius:999px;background:var(--bt-ink-3)}
 .bt-sapp-live[aria-pressed=true] .bt-sapp-live-dot{background:var(--bt-green)}
@@ -84591,10 +84595,10 @@ var SIDE_APP_CSS = `
 .bt-sapp-retry{flex:none;border:0;background:none;color:var(--bt-accent);font:inherit;font-size:11px;cursor:pointer;padding:0}
 .bt-sapp-body{position:relative;flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
 .bt-sapp-stage{position:relative;flex:1;min-height:0;display:flex;justify-content:center;background:var(--bt-sidebar);overflow:auto}
-.bt-sapp-frame{flex:1;min-width:0;border:0;background:Canvas;color-scheme:light;transition:opacity 140ms ease-out}
-.bt-sapp-stage:not([data-fit]) .bt-sapp-frame{flex:none;max-width:100%;border-left:.5px solid var(--bt-line-2);border-right:.5px solid var(--bt-line-2)}
+.bt-sapp-frame{flex:1 1 0%;width:100%;height:100%;min-width:0;min-height:0;display:block;border:0;background:Canvas;color-scheme:light;transition:opacity 140ms ease-out}
+.bt-sapp-stage:not([data-fit]) .bt-sapp-frame{flex:none;max-width:100%;height:100%;border-left:.5px solid var(--bt-line-2);border-right:.5px solid var(--bt-line-2)}
 .bt-sapp-frame[data-fade]{animation:bt-sapp-fade 140ms ease-out}
-.bt-sapp-frame-next{position:absolute;top:0;bottom:0;visibility:hidden;pointer-events:none}
+.bt-sapp-frame-next{position:absolute;top:0;bottom:0;height:100%;visibility:hidden;pointer-events:none}
 @keyframes bt-sapp-fade{from{opacity:.55}}
 .bt-sapp-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:24px;text-align:center;color:var(--bt-ink-2);font-size:13px;line-height:19px}
 .bt-sapp-empty-title{font-weight:540;color:var(--bt-ink)}
@@ -88869,22 +88873,92 @@ function fenceMark(line) {
   const bare2 = /^\s*$/.test(open[2]);
   return { closes: (fence) => fence.ch === open[1][0] && open[1].length >= fence.len && bare2, ch: open[1][0], len: open[1].length };
 }
+var BLOCK_BREAK = /^\s{0,3}(?:#{1,6}(?:\s|$)|>|(?:[-+*]|\d{1,9}[.)])\s|(?:[-*_]\s*){3,}$)/;
+function sanitizePlain(segment) {
+  return segment.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt) => alt.trim() ? `[${t("Image")}: ${alt.trim()}]` : `[${t("Image")}]`).replace(/!\[/g, "!\\[").replace(/<(?=[/!a-zA-Z])/g, "&lt;");
+}
+function isEscaped2(text, index) {
+  let slashes = 0;
+  for (let k = index - 1; k >= 0 && text[k] === "\\"; k -= 1) slashes += 1;
+  return slashes % 2 === 1;
+}
+function sanitizeInline(paragraph) {
+  let out = "";
+  let plainStart = 0;
+  let i = 0;
+  while (i < paragraph.length) {
+    if (paragraph[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    if (isEscaped2(paragraph, i)) {
+      i += 1;
+      continue;
+    }
+    const openStart = i;
+    while (i < paragraph.length && paragraph[i] === "`") i += 1;
+    const runLen = i - openStart;
+    let j = i;
+    let closeEnd = -1;
+    while (j < paragraph.length) {
+      if (paragraph[j] !== "`") {
+        j += 1;
+        continue;
+      }
+      const candStart = j;
+      while (j < paragraph.length && paragraph[j] === "`") j += 1;
+      if (j - candStart === runLen) {
+        closeEnd = j;
+        break;
+      }
+    }
+    if (closeEnd >= 0) {
+      out += sanitizePlain(paragraph.slice(plainStart, openStart));
+      out += paragraph.slice(openStart, closeEnd);
+      i = closeEnd;
+      plainStart = closeEnd;
+    }
+  }
+  out += sanitizePlain(paragraph.slice(plainStart));
+  return out;
+}
 function readableMarkdown(text) {
   const lines = String(text ?? "").split("\n");
+  const out = [];
+  let para = [];
   let fence = null;
-  return lines.map((line) => {
+  const flushPara = () => {
+    if (para.length === 0) return;
+    out.push(sanitizeInline(para.join("\n")));
+    para = [];
+  };
+  for (const line of lines) {
     const mark2 = fenceMark(line);
     if (mark2 !== null) {
+      flushPara();
       if (fence === null) fence = mark2;
       else if (mark2.closes(fence)) fence = null;
-      return line;
+      out.push(line);
+      continue;
     }
-    if (fence !== null) return line;
-    return line.split(/(`+[^`]*`+)/).map((part, index) => {
-      if (index % 2 === 1) return part;
-      return part.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt) => alt.trim() ? `[${t("Image")}: ${alt.trim()}]` : `[${t("Image")}]`).replace(/!\[/g, "!\\[").replace(/<(?=[/!a-zA-Z])/g, "&lt;");
-    }).join("");
-  }).join("\n");
+    if (fence !== null) {
+      out.push(line);
+      continue;
+    }
+    if (/^\s*$/.test(line)) {
+      flushPara();
+      out.push(line);
+      continue;
+    }
+    if (BLOCK_BREAK.test(line)) {
+      flushPara();
+      out.push(sanitizeInline(line));
+      continue;
+    }
+    para.push(line);
+  }
+  flushPara();
+  return out.join("\n");
 }
 var READER_IMAGE_TYPES = /\.(png|jpe?g|gif|webp|avif)$/i;
 var READER_IMAGES_MAX = 24;
@@ -90602,7 +90676,8 @@ var BROWSER_CSS = `
 .bt-ptab-globe{display:inline-flex}
 .bt-ptab-globe svg{width:14px;height:14px}
 .bt-ptab-title{max-width:140px;overflow:hidden;text-overflow:ellipsis}
-.bt-ptab-x{flex:none;width:18px;height:18px;padding:0;border:0;border-radius:5px;background:none;display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:13px;line-height:1;color:var(--bt-ink-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .12s ease,background-color .12s ease}
+.bt-ptab-x{position:relative;flex:none;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:none;display:inline-flex;align-items:center;justify-content:center;font:inherit;font-size:14px;line-height:1;color:var(--bt-ink-3);cursor:pointer;opacity:0;pointer-events:none;transition:opacity .12s ease,background-color .12s ease,color .12s ease}
+.bt-ptab-x::after{content:"";position:absolute;inset:-3px}
 .bt-ptab-wrap:hover .bt-ptab-x,.bt-ptab-wrap:focus-within .bt-ptab-x,.bt-ptab-wrap[data-selected] .bt-ptab-x{opacity:1;pointer-events:auto}
 .bt-ptab-x:hover{background:var(--bt-active);color:var(--bt-ink)}
 .bt-ptab-new{position:relative;z-index:1;flex:none;width:28px;height:28px;margin:0 2px;border:0;border-radius:8px;background:none;color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background-color .12s ease,color .12s ease,transform .1s ease}
@@ -90819,6 +90894,7 @@ var BROWSER_CSS = `
   .bt-ptabs{height:52px;--bt-ptab-h:44px}
   .bt-ptab-wrap,.bt-ptab{height:44px}
   .bt-ptab-x,.bt-bcard-x{opacity:1;pointer-events:auto;width:44px;height:44px}
+  .bt-ptab-x::after{inset:0}
   .bt-ptab-close{width:44px;height:44px}
 }
 @media (prefers-reduced-motion:reduce){.bt-ptabs,.bt-panel-view,.bt-bcard,.bt-ptab-name,.bt-browser-progress::after{animation:none}}
@@ -90962,6 +91038,7 @@ function SideAppOpens({ useRoster, useSessions, actions }) {
   const current2 = useSessions((list) => Object.values(list.byId).find((session) => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
   const [visibleTick, setVisibleTick] = (0, import_react120.useState)(0);
   const claimed = (0, import_react120.useRef)(/* @__PURE__ */ new Set());
+  const retries = (0, import_react120.useRef)(/* @__PURE__ */ new Map());
   const front = (0, import_react120.useRef)(current2);
   front.current = current2;
   (0, import_react120.useEffect)(() => {
@@ -90977,10 +91054,16 @@ function SideAppOpens({ useRoster, useSessions, actions }) {
     for (const open of opensToClaim({ opens, current: current2, hidden, claimed: claimed.current })) {
       claimed.current.add(open.openId);
       void call("side-app-opened", { openId: open.openId }).then((answer) => {
+        retries.current.delete(open.openId);
         if (answer?.consumed !== true) return void 0;
         if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== "undefined" && document.hidden === true })) return void 0;
         return actions.openSideApp(open.sessionId, open.descriptor, { auto: true });
-      }).catch((error) => actions.reportError?.(error, "side-app-open"));
+      }).catch((error) => {
+        const attempts = (retries.current.get(open.openId) ?? 0) + 1;
+        retries.current.set(open.openId, attempts);
+        if (attempts < 3) claimed.current.delete(open.openId);
+        actions.reportError?.(error, "side-app-open");
+      });
     }
   }, [opens, current2, visibleTick]);
   return null;

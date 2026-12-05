@@ -686,3 +686,19 @@ test('side-app-open opens workspace files directly by path and optional authoriz
   )
 })
 
+test('consecutive opens in the same session are surfaced FIFO instead of dropping earlier opens', async (t) => {
+  const root = fixture(t)
+  write(root, 'a.html', '<h1>A</h1>')
+  write(root, 'b.md', '# B\n')
+  const { rt } = harness({ root })
+  await tool(rt, 'open_canvas').execute({ path: 'a.html' }, execIn('s1', root))
+  await tool(rt, 'open_reader').execute({ path: 'b.md' }, execIn('s1', root))
+  const firstView = rt.sideAppOpensView()
+  assert.equal(firstView.s1.displayPath, 'a.html')
+  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: firstView.s1.openId }), { consumed: true })
+  const secondView = rt.sideAppOpensView()
+  assert.equal(secondView.s1.displayPath, 'b.md')
+  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: secondView.s1.openId }), { consumed: true })
+  assert.deepEqual(rt.sideAppOpensView(), {})
+})
+

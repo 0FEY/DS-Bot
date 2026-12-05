@@ -43,30 +43,95 @@ function fenceMark(line) {
   return { closes: fence => fence.ch === open[1][0] && open[1].length >= fence.len && bare, ch: open[1][0], len: open[1].length }
 }
 
+const BLOCK_BREAK = /^\s{0,3}(?:#{1,6}(?:\s|$)|>|(?:[-+*]|\d{1,9}[.)])\s|(?:[-*_]\s*){3,}$)/
+
+function sanitizePlain(segment) {
+  return segment
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt) => (alt.trim() ? `[${t('Image')}: ${alt.trim()}]` : `[${t('Image')}]`))
+    .replace(/!\[/g, '!\\[')
+    .replace(/<(?=[/!a-zA-Z])/g, '&lt;')
+}
+
+function isEscaped(text, index) {
+  let slashes = 0
+  for (let k = index - 1; k >= 0 && text[k] === '\\'; k -= 1) slashes += 1
+  return slashes % 2 === 1
+}
+
+// Exact CommonMark §6.1 backtick delimiter-run scanner: a run of N backticks opens an
+// inline code span ONLY when a later run of EXACTLY N backticks closes it in the same
+// paragraph (and the opening run is not backslash-escaped). Unmatched runs are plain text.
+function sanitizeInline(paragraph) {
+  let out = ''
+  let plainStart = 0
+  let i = 0
+  while (i < paragraph.length) {
+    if (paragraph[i] !== '`') { i += 1; continue }
+    if (isEscaped(paragraph, i)) { i += 1; continue }
+    const openStart = i
+    while (i < paragraph.length && paragraph[i] === '`') i += 1
+    const runLen = i - openStart
+    let j = i
+    let closeEnd = -1
+    while (j < paragraph.length) {
+      if (paragraph[j] !== '`') { j += 1; continue }
+      const candStart = j
+      while (j < paragraph.length && paragraph[j] === '`') j += 1
+      if (j - candStart === runLen) { closeEnd = j; break }
+    }
+    if (closeEnd >= 0) {
+      out += sanitizePlain(paragraph.slice(plainStart, openStart))
+      out += paragraph.slice(openStart, closeEnd)
+      i = closeEnd
+      plainStart = closeEnd
+    }
+  }
+  out += sanitizePlain(paragraph.slice(plainStart))
+  return out
+}
+
 /**
  * Markdown text the reader may hand to the renderer: raw HTML tags are shown as text
  * and images become their labels, so reading a file never loads a page, a pixel
- * or a remote address. Fenced and inline code stay as written.
+ * or a remote address. Fenced and CommonMark inline code stay as written.
  */
 export function readableMarkdown(text) {
   const lines = String(text ?? '').split('\n')
+  const out = []
+  let para = []
   let fence = null
-  return lines.map((line) => {
+  const flushPara = () => {
+    if (para.length === 0) return
+    out.push(sanitizeInline(para.join('\n')))
+    para = []
+  }
+  for (const line of lines) {
     const mark = fenceMark(line)
     if (mark !== null) {
+      flushPara()
       if (fence === null) fence = mark
       else if (mark.closes(fence)) fence = null
-      return line
+      out.push(line)
+      continue
     }
-    if (fence !== null) return line
-    return line.split(/(`+[^`]*`+)/).map((part, index) => {
-      if (index % 2 === 1) return part
-      return part
-        .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt) => (alt.trim() ? `[${t('Image')}: ${alt.trim()}]` : `[${t('Image')}]`))
-        .replace(/!\[/g, '!\\[')
-        .replace(/<(?=[/!a-zA-Z])/g, '&lt;')
-    }).join('')
-  }).join('\n')
+    if (fence !== null) {
+      out.push(line)
+      continue
+    }
+    if (/^\s*$/.test(line)) {
+      flushPara()
+      out.push(line)
+      continue
+    }
+    if (BLOCK_BREAK.test(line)) {
+      flushPara()
+      out.push(sanitizeInline(line))
+      continue
+    }
+    para.push(line)
+  }
+  flushPara()
+  return out.join('\n')
 }
 
 // What an article may show: these types, from its own folder or one below it.

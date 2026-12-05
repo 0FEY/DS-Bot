@@ -195,11 +195,14 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       const snap = roster.getSnapshot()
       const subject = subjectOf(snap, sessionId)
       let full = false
+      let replacedSessionId = null
       ui.set((state) => {
         const own = state.fileTabs?.[subject] ?? []
+        const prev = own.find(item => item.key === tab.key)
         const result = openFileTab(own, tab)
         full = result.full
         if (result.full) return state
+        if (prev && prev.sessionId && tab.sessionId && prev.sessionId !== tab.sessionId) replacedSessionId = prev.sessionId
         const keep = auto && state.details && subjectOf(snap, state.details) !== subject
         return {
           ...state,
@@ -207,6 +210,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           ...(keep ? {} : { details: state.details && subjectOf(snap, state.details) === subject ? state.details : sessionId, view: tab.app, fileTab: tab.key, renaming: false, tab: null, panelYield: yieldTo(state, tab.app) }),
         }
       })
+      if (replacedSessionId !== null) dropSession(tab.key, replacedSessionId)
       if (full) throw new Error(`Close a file tab first: a panel holds at most ${FILE_TABS_MAX}.`)
       return tab
     },

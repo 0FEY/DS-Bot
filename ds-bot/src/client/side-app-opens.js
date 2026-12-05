@@ -28,6 +28,7 @@ export function SideAppOpens({ useRoster, useSessions, actions }) {
   const current = useSessions(list => Object.values(list.byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null)
   const [visibleTick, setVisibleTick] = useState(0)
   const claimed = useRef(new Set())
+  const retries = useRef(new Map())
   const front = useRef(current)
   front.current = current
   useEffect(() => {
@@ -43,10 +44,16 @@ export function SideAppOpens({ useRoster, useSessions, actions }) {
       // The host drops the open when it is claimed, so claim first and open only if this
       // window got it and the user is still looking at that conversation.
       void call('side-app-opened', { openId: open.openId }).then((answer) => {
+        retries.current.delete(open.openId)
         if (answer?.consumed !== true) return undefined
         if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== 'undefined' && document.hidden === true })) return undefined
         return actions.openSideApp(open.sessionId, open.descriptor, { auto: true })
-      }).catch(error => actions.reportError?.(error, 'side-app-open'))
+      }).catch((error) => {
+        const attempts = (retries.current.get(open.openId) ?? 0) + 1
+        retries.current.set(open.openId, attempts)
+        if (attempts < 3) claimed.current.delete(open.openId)
+        actions.reportError?.(error, 'side-app-open')
+      })
     }
   }, [opens, current, visibleTick])
   return null

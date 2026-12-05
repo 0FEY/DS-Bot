@@ -667,6 +667,69 @@ export function install(rt) {
     })
   }
 
+  const requestOrigin = (req) => {
+    const rawHost = typeof req?.headers?.host === 'string' ? req.headers.host.trim() : ''
+    if (rawHost !== '' && /^[a-z0-9.:\-[\]]+$/i.test(rawHost)) {
+      const proto = req?.socket?.encrypted === true || String(req?.headers?.['x-forwarded-proto'] ?? '').toLowerCase() === 'https'
+        ? 'https'
+        : 'http'
+      try {
+        return new URL(`${proto}://${rawHost}`).origin
+      } catch { /* fall through */ }
+    }
+    const server = ctx.get?.('webServer')
+    try {
+      const origin = typeof server?.getOrigin === 'function' ? server.getOrigin() : ''
+      if (origin) return new URL(origin).origin
+    } catch { /* ignore */ }
+    return ''
+  }
+
+  // Host-controlled sandbox wrapper for the Canvas entry document: confines every
+  // navigation of the nested untrusted Canvas iframe (including self-navigation via
+  // `location.href` or `<meta http-equiv="refresh">`) to this ticket's prefix, even
+  // when the top-level page (e.g. DSH Web) carries no parent CSP.
+  const serveRequest = async (ticket, url, req) => {
+    const entryPathname = `${CANVAS_ROUTE}/${ticket.id}/${encodeURIComponent(ticket.entryName)}`
+    let decodedPathname = url.pathname
+    try { decodedPathname = decodeURIComponent(url.pathname) } catch { /* handled by serveAsset */ }
+    const isEntry = url.pathname === entryPathname || decodedPathname === `${CANVAS_ROUTE}/${ticket.id}/${ticket.entryName}`
+    if (!isEntry || url.searchParams.get('__canvas_doc') === '1') {
+      return serveAsset(ticket, url.pathname)
+    }
+    const check = await serveAsset(ticket, url.pathname)
+    if (check.status !== 200) return check
+    const origin = requestOrigin(req)
+    const params = new URLSearchParams(url.searchParams)
+    params.set('__canvas_doc', '1')
+    const innerPath = `${entryPathname}?${params.toString()}`
+    const innerSrc = origin ? `${origin}${innerPath}` : innerPath
+    const frameAllow = origin ? `${origin}${CANVAS_ROUTE}/${ticket.id}/` : "'none'"
+    const wrapperCsp = [
+      'sandbox allow-scripts',
+      "default-src 'none'",
+      "script-src 'none'",
+      "style-src 'unsafe-inline'",
+      `frame-src ${frameAllow}`,
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'none'",
+    ].join('; ')
+    const html = `<!doctype html><meta charset="utf-8"><style>html,body,iframe{margin:0;padding:0;width:100%;height:100%;border:0;display:block;overflow:hidden}</style><iframe src="${esc(innerSrc)}" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>`
+    const body = Buffer.from(html, 'utf8')
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': String(body.length),
+        'cache-control': 'no-store',
+        'content-security-policy': wrapperCsp,
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+      },
+    })
+  }
+
   const webServer = ctx.get?.('webServer')
   if (webServer !== undefined && typeof webServer.register === 'function') {
     ctx.effect(() => webServer.register({
@@ -699,7 +762,7 @@ export function install(rt) {
           // The ticket itself is the authorization: this route answers any browser
           // that presents it, never a cookie, and it only ever serves files inside
           // the entry document's own directory.
-          await write(await serveAsset(ticket, url.pathname))
+          await write(await serveRequest(ticket, url, req))
         } catch (error) {
           rt.warn('ds-bot: canvas route failed: %s', error?.message ?? error)
           await write(errorPage(500, 'The preview could not be served.'))
@@ -999,13 +1062,16 @@ export function install(rt) {
     execute: (args, exec) => openTool('reader', args, exec),
   }))
 
-  // What the state answer carries for a window: opens nobody consumed yet, keyed by
-  // the Session they belong to. The window claims one with `side-app-opened`.
+  // What the state answer carries for a window: the earliest unconsumed open per
+  // Session (FIFO), so rapid consecutive tool calls are claimed in order instead of
+  // overwriting each other. The window claims each one with `side-app-opened`.
   const sideAppOpensView = () => {
     sweepOpens()
     const view = {}
     for (const open of pendingOpens.values()) {
-      view[open.sessionId] = { openId: open.openId, ...open.descriptor }
+      if (view[open.sessionId] === undefined) {
+        view[open.sessionId] = { openId: open.openId, ...open.descriptor }
+      }
     }
     return view
   }
@@ -1039,6 +1105,7 @@ export function install(rt) {
       renewTicket,
       previewRevision,
       serveAsset,
+      serveRequest,
       frameUrl,
       isUtf8,
       diffBases,
