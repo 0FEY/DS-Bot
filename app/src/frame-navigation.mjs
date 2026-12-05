@@ -156,21 +156,15 @@ export function subframeNavigationAllowed(url, origin, frame = null, details = u
     // app page itself (the wrapper document carries `script-src 'none'` and cannot navigate
     // itself). The frame must prove exactly one ancestor — the top-level app frame on the
     // app origin — and may only mount a wrapper path; the inner `/doc/` route is never a
-    // valid direct child of the app page, so mounting it there is refused. When the event
-    // details are carried, the navigation's initiator must additionally prove the trusted
-    // app origin (or be absent for non-scripted first loads, whose initiator is null).
+    // valid direct child of the app page, so mounting it there is refused. The navigation's
+    // initiator must also prove the trusted app origin; omitted or missing details fail closed.
     const targetRoute = canvasRouteOf(url, origin)
     if (targetRoute !== undefined) {
       if (targetRoute.layer !== 'wrapper') return false
-      if (
-        chain.length === 1
+      return chain.length === 1
         && typeof origin === 'string' && origin !== ''
         && chain[0].origin === origin
-      ) {
-        if (details !== undefined && initiatorOrigin !== origin) return false
-        return true
-      }
-      return false
+        && initiatorOrigin === origin
     }
 
     // Any other frame on an opaque sandboxed origin that is not one of the recognized

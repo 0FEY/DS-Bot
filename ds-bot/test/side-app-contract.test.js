@@ -223,6 +223,14 @@ test('the registered canvas route answers GET and HEAD, rejects writes and expir
   const cssGet = await answer('GET', url.pathname.replace(/index\.html$/, 'style.css'))
   assert.equal(cssGet.status, 200)
   assert.doesNotMatch(cssGet.body.toString('utf8'), /<iframe/)
+  // Percent-encoded path separators in asset segments are rejected before decoding on both layers.
+  write(root, 'site/nested/extra.js', 'console.log(1)')
+  assert.equal((await answer('GET', `/api/bot-canvas/${ticketId}/nested/extra.js`)).status, 200)
+  assert.equal((await answer('GET', `/api/bot-canvas/doc/${ticketId}/nested/extra.js`)).status, 200)
+  for (const encoded of ['nested%2fextra.js', 'nested%2Fextra.js', 'nested%5cextra.js', 'nested%5Cextra.js']) {
+    assert.equal((await answer('GET', `/api/bot-canvas/${ticketId}/${encoded}`)).status, 404, `wrapper ${encoded}`)
+    assert.equal((await answer('GET', `/api/bot-canvas/doc/${ticketId}/${encoded}`)).status, 404, `doc ${encoded}`)
+  }
   const head = await answer('HEAD', url.pathname)
   assert.equal(head.status, 200)
   assert.equal(head.body.length, 0)

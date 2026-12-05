@@ -101,8 +101,9 @@ test('interactive srcdoc / opaque sandboxed preview frames cannot leave about:sr
 })
 
 test('outer canvas wrapper frame may mount and switch tickets when its parent is the top-level app frame', () => {
-  // First mount: the iframe starts opaque on about:blank before its first real navigation.
-  assert.equal(subframeNavigationAllowed(canvasPath(T1, 'entry.html'), ORIGIN, outerMountFrame()), true)
+  // First mount: requires both the trusted top-level app parent and a trusted app initiator;
+  // omitting `details` fails closed instead of skipping the initiator check.
+  assert.equal(subframeNavigationAllowed(canvasPath(T1, 'entry.html'), ORIGIN, outerMountFrame()), false)
   assert.equal(subframeNavigationAllowed(canvasPath(T1, 'entry.html'), ORIGIN, outerMountFrame(), trustedDetails), true)
 
   // Reload of the same ticket (preview revision swaps re-navigate the live frame).

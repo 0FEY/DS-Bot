@@ -653,13 +653,16 @@ export function install(rt) {
     }
     if (ticketId === '' || assetSegments.length === 0) return undefined
     const assetRest = assetSegments.join('/')
-    if (assetRest === '' || assetRest.endsWith('/')) return undefined
+    if (assetRest === '' || assetRest.endsWith('/') || /%2f|%5c/i.test(assetRest)) return undefined
     return { layer: segments[0] === 'doc' ? 'doc' : 'wrapper', ticketId, assetRest }
   }
 
   // The raw bytes of one asset inside the ticket's own directory, or the refusal page:
   // untrusted content, served with the sandboxing CSP, never wrapped.
   const serveAssetPath = async (ticket, rest) => {
+    if (typeof rest !== 'string' || rest === '' || rest.endsWith('/') || /%2f|%5c/i.test(rest)) {
+      return errorPage(404, 'Not found')
+    }
     let rel
     try {
       rel = decodeURIComponent(rest)
@@ -729,12 +732,15 @@ export function install(rt) {
   // top-level page (e.g. DSH Web) carries no parent CSP.
   const serveRequest = async (ticket, url, req) => {
     const route = parseCanvasRoute(url.pathname)
+    if (route === undefined || route.ticketId !== ticket.id) {
+      return errorPage(404, 'Not found')
+    }
     // The inner document route answers the raw asset, HTML included — never a fresh
     // wrapper, or every relative navigation would nest the shell one layer deeper.
-    if (route?.layer === 'doc') {
+    if (route.layer === 'doc') {
       return serveAssetPath(ticket, route.assetRest)
     }
-    const asset = await serveAsset(ticket, url.pathname)
+    const asset = await serveAssetPath(ticket, route.assetRest)
     if (asset.status !== 200) {
       return asset
     }
