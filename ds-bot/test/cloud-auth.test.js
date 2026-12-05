@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -309,6 +309,78 @@ test('resolveRelayCloudIssuer fails closed on third-party/off relays and cloudAu
   } finally {
     for (const stop of cleanups) await stop?.()
     await authServer.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// A host with an existing session and a token endpoint the test answers by hand.
+function heldSessionHost() {
+  const home = mkdtempSync(join(tmpdir(), 'dsbot-cloud-race-'))
+  const issuer = 'http://issuer.test'
+  writeFileSync(join(home, 'cloud-auth.json'), JSON.stringify({ issuer, user: { name: 'Old' } }))
+  const secrets = new Map([['CLOUD_AUTH_REFRESH_TOKEN', 'old-refresh']])
+  const held = []
+  const fetchFn = async (url, init) => {
+    const path = new URL(String(url)).pathname
+    if (path === '/v1/logout') return new Response('{}', { status: 200 })
+    if (path !== '/v1/token') return new Response('{}', { status: 404 })
+    const body = JSON.parse(init.body)
+    return await new Promise(resolve => held.push({ body, answer: (status, json) => resolve(new Response(JSON.stringify(json), { status })) }))
+  }
+  const rt = {
+    home,
+    config: { cloudAuthIssuer: issuer },
+    ctx: { effect: () => {} },
+    notifyLive: () => {},
+    loadSecrets: async () => {},
+    secretValue: name => secrets.get(name),
+    secretEndpoint: async (endpoint, { name, value }) => {
+      if (endpoint === 'secret-set') secrets.set(name, value)
+      if (endpoint === 'secret-delete') secrets.delete(name)
+    },
+  }
+  cloudAuth.install(rt, { fetchFn })
+  return { rt, home, secrets, held }
+}
+
+test('a refresh answered after sign-out does not sign the host back in', async () => {
+  const { rt, home, secrets, held } = heldSessionHost()
+  try {
+    const token = rt.cloudAuthToken()
+    await waitFor(() => held.length === 1)
+    await rt.cloudAuthEndpoint('cloud-auth-signout')
+    assert.equal(rt.cloudAuthView().signedIn, false)
+    held[0].answer(200, { access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 900, user: { name: 'Old' } })
+    assert.equal(await token, undefined)
+    assert.equal(secrets.has('CLOUD_AUTH_REFRESH_TOKEN'), false)
+    assert.equal(rt.cloudAuthView().signedIn, false)
+    assert.equal(await rt.cloudAuthToken(), undefined)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a stale refresh rejected after a new sign-in does not expire the new session', async () => {
+  const { rt, home, secrets, held } = heldSessionHost()
+  try {
+    const token = rt.cloudAuthToken()
+    await waitFor(() => held.length === 1)
+    const { authorizeUrl } = await rt.cloudAuthEndpoint('cloud-auth-start', { provider: 'google' })
+    const params = new URL(authorizeUrl).searchParams
+    const callback = fetch(`${params.get('redirect_uri')}?code=c1&state=${params.get('client_state')}`)
+    await waitFor(() => held.length === 2)
+    assert.equal(held[1].body.grant_type, 'authorization_code')
+    held[1].answer(200, { access_token: 'signed-in-access', refresh_token: 'signed-in-refresh', expires_in: 900, user: { name: 'New' } })
+    assert.equal((await callback).status, 200)
+    assert.equal(rt.cloudAuthView().user?.name, 'New')
+
+    // The old refresh token was rotated away by the sign-in, so the server rejects it.
+    held[0].answer(401, { error: 'invalid_grant' })
+    assert.equal(await token, undefined)
+    assert.equal(secrets.get('CLOUD_AUTH_REFRESH_TOKEN'), 'signed-in-refresh')
+    assert.deepEqual([rt.cloudAuthView().signedIn, rt.cloudAuthView().sessionExpired], [true, false])
+    assert.equal(await rt.cloudAuthToken(), 'signed-in-access')
+  } finally {
     rmSync(home, { recursive: true, force: true })
   }
 })
