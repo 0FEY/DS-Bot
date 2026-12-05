@@ -24,6 +24,7 @@ import {
   createTeamStore,
   createUpdateController,
   EMPTY_PENDING,
+  ownerOfSession,
   pruneRemovedChatDrafts,
   sectionFoldWrites,
   startComputerBridge,
@@ -45,6 +46,7 @@ import { slots } from './slots.js'
 // Memory news and connector states change without a notice on the feed.
 const CATCH_UP_MS = 15_000
 const RECONNECT_NOTICE_MS = 2_000
+const SHOWN_SESSION_KEY = 'ds-bot:desktop-session'
 export const CLASSIC_BROWSER_OWNER = 'classic'
 
 // A selection from a source. The value is kept per snapshot and selector, so React reads
@@ -91,6 +93,9 @@ export function createTeam() {
   // Remember positions in both modes so switching Bot <-> Classic preserves each side.
   let lastTeamSession = null
   let lastAgentSession = null
+  // Session storage survives a reload of this window, including after renderer loss.
+  let restoreSession = null
+  try { restoreSession = globalThis.sessionStorage?.getItem(SHOWN_SESSION_KEY) ?? null } catch { /* storage unavailable */ }
   let terminalNonceSeq = 0
   const agentNewInFlight = new Map()
   const pendingAgentSession = new Map()
@@ -256,19 +261,24 @@ export function createTeam() {
         void refreshClassicSessions()
       }
       // Follow a Bot or group chat onto its new segment when context rolls over or moves to background.
-      // On first load in Bot mode, land on the Main Bot in the same tick as `roster.set` so the
+      // On first load in Bot mode, land on the chosen chat in the same tick as `roster.set` so the
       // team window paints the chat immediately instead of sitting 400 ms on a blank main area.
       const open = shown.getSnapshot()
+      const remembered = restoreSession
+      restoreSession = null
       if (open) {
         const target = indexed.byId[open] ?? indexed.roomsById[open]
         const nextPart = target ? currentPart(target) : open
         if (nextPart && nextPart !== open) show(nextPart)
       } else if (surface.getSnapshot().mode === 'agent') {
         const firstAgent = (indexed.agents ?? [])[0]
-        const latest = firstAgent ? (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0]) : undefined
-        if (latest) show(latest)
+        const target = remembered && indexed.agentOf?.[remembered] !== undefined
+          ? remembered
+          : firstAgent && (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0])
+        if (target) show(target)
       } else {
-        const target = indexed.mainBotId ?? indexed.bots?.[0]?.id
+        const target = (remembered ? (indexed.byId[remembered] ?? indexed.roomsById[remembered])?.id : undefined)
+          ?? indexed.mainBotId ?? indexed.bots?.[0]?.id
         if (target) show(partFor(target))
       }
       pruneSessions(indexed)
@@ -1453,6 +1463,15 @@ export function createTeam() {
         onAllowForeground: botId => actions.computerAllowForeground(botId),
       }),
       installFrameSync(),
+      shown.subscribe(() => {
+        const id = shown.getSnapshot()
+        const snap = roster.getSnapshot()
+        const remembered = snap.agentOf?.[id] !== undefined ? id : ownerOfSession(snap, id)?.id
+        try {
+          if (remembered) globalThis.sessionStorage?.setItem(SHOWN_SESSION_KEY, remembered)
+          else globalThis.sessionStorage?.removeItem(SHOWN_SESSION_KEY)
+        } catch { /* storage unavailable */ }
+      }),
       roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }),
       userQuestions.subscribe(reconcileBlockingQuestions),
       status.subscribe(reconcileBlockingQuestions),
