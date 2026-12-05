@@ -585,7 +585,10 @@ export function install(rt) {
   // that host owns secrets.json, so this host neither chmods nor writes backups and
   // re-reads before resolving or changing keys.
   let loadedReadOnly = false
-  const readOnlyNow = () => rt.readOnly() !== undefined || rt.hasLoaded?.() === false
+  const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
+  const readOnlyNow = () => rt.readOnly() !== undefined
+    || rt.hasLoaded?.() === false
+    || (typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined)
   // An existing secrets file that cannot be read is not an empty one: writing over it
   // would lose every key in it. While `blocked` holds the reason nothing is written,
   // and each load reads the file again (a busy file may only be briefly unreadable).
@@ -792,8 +795,26 @@ export function install(rt) {
   const persist = () => {
     if (blocked !== undefined) return Promise.reject(new Error(`The secrets file ${path} could not be read (${blocked}). DS Bot does not change it; fix or move the file and reload.`))
     const readOnly = rt.readOnly()
-    if (readOnly !== undefined) return Promise.reject(new Error(readOnly))
+    if (readOnly !== undefined) return Promise.reject(Object.assign(new Error(readOnly), { code: 'bot/read-only' }))
     if (store.mode === 'encrypted' && (store.locked || store.passphrase === null)) return Promise.reject(new Error(LOCKED))
+    const useLease = leaseAware()
+    let lease
+    if (useLease) {
+      lease = rt.teamWriteLease()
+      try {
+        rt.assertTeamWriteLease(lease, 'secrets.json')
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    }
+    const assertLease = () => {
+      if (useLease) {
+        rt.assertTeamWriteLease(lease, 'secrets.json')
+      } else {
+        const currentReadOnly = rt.readOnly()
+        if (currentReadOnly !== undefined) throw Object.assign(new Error(currentReadOnly), { code: 'bot/read-only' })
+      }
+    }
     const payload = { version: 1, secrets: [...secrets.values()], ...(groupTombstones.length > 0 ? { groupTombstones } : {}) }
     let snapshot
     try {
@@ -802,12 +823,14 @@ export function install(rt) {
       return Promise.reject(error)
     }
     const job = writing.then(async () => {
+      assertLease()
       await mkdir(home, { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
         await writeFile(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
         await chmod(temp, 0o600)
-        await replaceFile(temp, path)
+        assertLease()
+        await replaceFile(temp, path, assertLease, { sync: useLease })
         seenStamp = fileStamp()
       } catch (error) {
         await unlink(temp).catch(() => {})
@@ -823,7 +846,7 @@ export function install(rt) {
     if (usedTimer !== null) return
     usedTimer = setTimeout(() => {
       usedTimer = null
-      if (loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) return
+      if (loadedReadOnly || readOnlyNow() || blocked !== undefined) return
       void mutate(() => persist()).catch(() => {})
     }, USED_SAVE_MS)
     usedTimer.unref?.()

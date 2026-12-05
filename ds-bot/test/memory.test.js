@@ -531,11 +531,12 @@ test('memory-history lists a Bot\'s own and team changes, newest first', async (
 })
 
 test('memory-history reads a private Bot\'s own log beside the shared one', async (t) => {
-  const { tool, call, stop, home } = start()
-  t.after(() => stop())
-  const team = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const team = structuredClone(TEAM)
   team.bots.b2.private = true
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  const { tool, call, stop } = start({ home })
+  t.after(() => stop())
   await tool('bot_remember', { text: 'A private fact' }, 'b2')
   await tool('bot_remember', { text: 'Team drinks tea', scope: 'team', always: true }, 'm1')
   const page = await call('memory-history', { botId: 'b2' })
@@ -2177,11 +2178,12 @@ test('a move can finish when its exact destination copy is already saved', async
 })
 
 test('an entry moved out of a private Bot is the only thing of it the shared log sees', async (t) => {
-  const { tool, call, read, stop, home } = start()
-  t.after(() => stop())
-  const team = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const team = structuredClone(TEAM)
   team.bots.b2.private = true
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  const { tool, call, read, stop } = start({ home })
+  t.after(() => stop())
   await tool('bot_remember', { text: 'A private fact' }, 'b2')
   await tool('bot_remember', { text: 'A fact to share' }, 'b2')
   await call('memory-move', { botId: 'b2', scope: 'own', text: 'A fact to share', to: 'team' })
