@@ -1078,15 +1078,12 @@ export function install(rt) {
     const notes = []
     if (bot.role !== roleBefore) notes.push(`Your role is now "${bot.role || '(none)'}"`)
     if (bot.instructions !== instructionsBefore) notes.push(`Your instructions now read:\n${bot.instructions || '(none)'}`)
-    // A held greeting means the model pick is still open: the kickoff it later sends
-    // already reads the new profile, and a notice would start a turn before that.
-    // A Bot editing itself in its own chat just got the tool result in the turn
-    // that made the edit; a notice there would only buy it a second, unsolicited
-    // reply. The same edit made from a group Session reaches no own-chat turn, so
-    // the notice still goes out.
+    // A held greeting already reads the new profile when the model is picked.
+    // A Bot editing itself in its own chat sees the change in the tool result.
+    // An edit from a group Session still leaves a note in the own chat.
     const selfEditInChat = actorId === bot.id && fromSessionId === rt.chatOf(bot.id)
     if (notes.length > 0 && bot.kickoff === undefined && !selfEditInChat) {
-      void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update' })
+      void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update', wake: false })
         .catch(error => rt.warn('ds-bot: profile update for %s not delivered: %s', bot.name, error?.message ?? error))
     }
     // A workspace-only model belongs on the new part, not on a Session that

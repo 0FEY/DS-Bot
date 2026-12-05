@@ -1423,6 +1423,13 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
   })
 }
 
+export function ProfileUpdateCell({ node }) {
+  const source = node.data.source
+  return source?.kind === 'bot' && source.role === 'update'
+    ? h('div', { className: 'bt-event' }, t('Profile updated'))
+    : h(CellEmpty)
+}
+
 export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS)
   const data = node.data
@@ -1476,10 +1483,9 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null
       // The secret card itself shows what the user did; the note to the Bot stays out.
       if (source.role === 'secret' || deferred) return null
+      // A non-waking profile notice still appears as a chat event.
+      if (source.role === 'update') return h(ProfileUpdateCell, { node })
       if (source.role === 'note' || source.role === 'cancelled' || source.silent === true) return null
-      // A profile notice is the user's edit landing in the Bot's chat, not a peer
-      // message: show it as an event, with no exchange to open.
-      if (source.role === 'update') return h('div', { className: 'bt-event' }, t('Profile updated'))
       if (source.role === 'post') {
         // A post logged into a running round already shows there, not again as a trigger.
         if (source.logged !== undefined) return null

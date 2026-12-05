@@ -10,6 +10,7 @@
 //   - buildFallbackContext: non-forked background task recent-context summary
 //   - formatOwnChatBrief: private-chat brief injected into a fresh group session
 import { REPLY_KIND } from './constants.js'
+import { isContextOnlyMessage } from './context-messages.js'
 import { utf8Bytes } from './handoff-budget.js'
 import { clip as clipText, estimateTokens as defaultEstimateTokens, textOf } from './text.js'
 
@@ -242,6 +243,10 @@ export async function buildReplayPack({
   let memoryUpdates = 0
   let memoryUpdateBytes = 0
   const body = (messages ?? []).filter(message => message.role !== 'system')
+  const unanswered = body.slice(body.findLastIndex(message => message.role === 'assistant') + 1)
+    .filter(message => message.role === 'user' && !isContextOnlyMessage(message) && message.source?.handoff !== true)
+  const latestInput = unanswered.at(-1)
+  const currentInputs = new Set(unanswered)
   const latest = body.at(-1)
   const latestNonClock = [...body].reverse().find(message => !isClockSource(message.source))
   const injectFreshOwn = freshMemory?.own !== undefined && !system.includes(ownHeading)
@@ -253,8 +258,9 @@ export async function buildReplayPack({
   const entryTextBytes = blocks => blocks.reduce((sum, block) => sum + (block?.type === 'text' ? utf8Bytes(block.text) : 0), 0)
   for (const message of [...body].reverse()) {
     const sourceKind = message.source?.kind
-    const isCurrentInput = message === latest || message === latestNonClock || preserveSet.has(message)
-    if (!isCurrentInput && isClockSource(message.source)) continue
+    const isCurrentInput = currentInputs.has(message)
+    const keepWhole = message === latestInput || message === latest || message === latestNonClock || preserveSet.has(message)
+    if (!keepWhole && isClockSource(message.source)) continue
     if (sourceKind === ownMemorySource && message !== latestOwnMem) continue
     if (sourceKind === groupMemorySource && message !== latestGroupMem) continue
     const prefix = `${message.role === 'assistant' ? 'You' : message.role === 'tool' ? `Tool result (${message.toolCallId ?? 'call'})` : 'User'}:`
@@ -274,7 +280,7 @@ export async function buildReplayPack({
       memoryUpdateBytes += entryBytes
       continue
     }
-    const whole = isCurrentInput || message === latestHandoff || message === latestOwnMem || message === latestGroupMem
+    const whole = keepWhole || message === latestHandoff || message === latestOwnMem || message === latestGroupMem
     if (!whole) {
       full ||= conversationCount >= replayMessages || picked.length >= replayTotalMax || used + utf8Bytes(prefix) + 1 > replayBytes
       if (full) continue
@@ -287,6 +293,7 @@ export async function buildReplayPack({
       : blocks.length > 0
         ? [{ type: 'text', text: prefix }, ...blocks]
         : [{ type: 'text', text: `${prefix} ` }]
+    if (isCurrentInput) entry.push({ type: 'text', text: '[Current input]' })
     const entryBytes = entryTextBytes(entry)
     if (!whole && used + entryBytes > replayBytes) {
       full = true
@@ -305,7 +312,11 @@ export async function buildReplayPack({
   if (injectFreshOwn) headerParts.push(freshMemory.own)
   if (freshMemory?.group !== undefined) headerParts.push(freshMemory.group)
   headerParts.push('The conversation so far (oldest first):')
-  return mergeTextBlocks([{ type: 'text', text: headerParts.join('\n\n') }, ...picked.flat()])
+  return mergeTextBlocks([
+    { type: 'text', text: headerParts.join('\n\n') },
+    ...picked.flat(),
+    { type: 'text', text: 'Earlier messages and tool actions are reference only. Do not rerun completed work. Answer user messages followed by [Current input] and continue any explicitly pending work described by a handoff or a new tool result.' },
+  ])
 }
 
 // Deterministic condensation digest for non-model local CLI compaction requests.

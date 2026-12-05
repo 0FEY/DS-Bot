@@ -58859,6 +58859,10 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
     return out;
   });
 }
+function ProfileUpdateCell({ node }) {
+  const source = node.data.source;
+  return source?.kind === "bot" && source.role === "update" ? (0, import_react53.createElement)("div", { className: "bt-event" }, t("Profile updated")) : (0, import_react53.createElement)(CellEmpty);
+}
 function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS);
   const data = node.data;
@@ -58897,8 +58901,8 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
       if (source.handoff === true) return (0, import_react53.createElement)(EarlierParts, { sessionId, roster, actions, openFile, useUi, renderUserAttachments: renderEarlierAttachments });
       if (source.role === "kickoff" || source.role === "room" || source.role === "goal" || source.role === "task-handoff" || source.role === "handback") return null;
       if (source.role === "secret" || deferred) return null;
+      if (source.role === "update") return (0, import_react53.createElement)(ProfileUpdateCell, { node });
       if (source.role === "note" || source.role === "cancelled" || source.silent === true) return null;
-      if (source.role === "update") return (0, import_react53.createElement)("div", { className: "bt-event" }, t("Profile updated"));
       if (source.role === "post") {
         if (source.logged !== void 0) return null;
         if (source.failed !== void 0 || source.resumed === true || source.stopped === true || source.done === true || source.resumedPause === true) return null;
@@ -93403,7 +93407,7 @@ function watchBotCompletions({ roster, sessions: sessions2, statuses, unread, ui
 // src/client/index.js
 var import_react126 = require("react");
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
-var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
+var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || String(globalThis.navigator?.platform ?? "").startsWith("Win");
 function apply(ctx) {
   ctx.effect(() => installTitle(document), "ds-bot: window title");
   ctx.effect(() => {
@@ -94476,9 +94480,8 @@ ${rules.join("\n")}` : rules.join("\n");
     // every message.
     () => shadow("conversation.chat.node", { key: "question-reply", priority: BOT_PRIORITY, locale: "chat" }, AnsweredReply),
     () => shadow("conversation.chat.node", { key: "compaction", priority: BOT_PRIORITY, locale: "chat" }, CellEmpty),
-    // A Bot chat leaves DSH's context lines (tool updates, injected context) out; a Bot
-    // message spliced in mid-turn gets an event line from the step that reads it instead.
-    () => shadow("conversation.chat.node", { key: "context", priority: BOT_PRIORITY, locale: "chat" }, CellEmpty),
+    // A profile update is a chat event even when it arrives as a non-waking note.
+    () => shadow("conversation.chat.node", { key: "context", priority: BOT_PRIORITY, locale: "chat" }, ProfileUpdateCell),
     ...canDrawUserMessages(hostDrawsUserText) ? [() => installUserBubble(ctx.slots, () => {
       const offs = ["user", "steering"].map((key) => shadow("conversation.chat.node", { key, priority: BOT_PRIORITY, locale: "chat", inject: face }, UserMessageCell));
       return () => {

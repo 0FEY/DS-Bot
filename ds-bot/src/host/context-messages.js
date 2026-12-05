@@ -28,7 +28,7 @@ export const CONTEXT_ONLY_SOURCE_KINDS = new Set([
 ])
 
 export const isSilentBotSource = source => source?.kind === SOURCE_KIND
-  && (source?.silent === true || ['note', 'cancelled', 'stopped'].includes(source?.role))
+  && (source?.silent === true || ['note', 'cancelled', 'stopped', 'update'].includes(source?.role))
 
 export const isClockSource = source => CLOCK_SOURCE_KINDS.has(source?.kind)
 

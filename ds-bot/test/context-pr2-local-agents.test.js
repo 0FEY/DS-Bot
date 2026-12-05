@@ -11,7 +11,8 @@ import { format } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { isContextOnlyMessage, isContextOnlySource } from '../src/host/context-messages.js'
+import { buildReplayPack } from '../src/host/context-pack.js'
+import { isClockSource, isContextOnlyMessage, isContextOnlySource } from '../src/host/context-messages.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
@@ -218,7 +219,7 @@ test('R1: isContextOnlyMessage classifies clocks, memory snapshots/updates/recal
     assert.equal(isContextOnlyMessage(user('u', 'ctx', { kind })), true, kind)
   }
   assert.equal(isContextOnlyMessage(user('u', 'snap', { kind: 'custom', form: 'snapshot' })), true)
-  for (const role of ['note', 'cancelled', 'stopped']) {
+  for (const role of ['note', 'cancelled', 'stopped', 'update']) {
     assert.equal(isContextOnlyMessage(user('u', 'notice', { kind: 'bot', role })), true, role)
   }
   assert.equal(isContextOnlyMessage(user('u', 'silent', { kind: 'bot', role: 'request', silent: true })), true)
@@ -1046,4 +1047,33 @@ test('Claude Code writes long system prompts to a temp file via --append-system-
   assert.equal(existsSync(parsed.filePath), true, 'prompt file stays readable while process lives')
   await adapter.dispose()
   assert.equal(existsSync(parsed.filePath), false, 'prompt temp file must be cleaned up when process exits')
+})
+
+test('#3204: replay labels unread input and preserves context without treating it as a new task', async () => {
+  const old = user('old', 'Previously answered work')
+  const answer = { id: 'answer', role: 'assistant', content: [{ type: 'text', text: 'Already handled' }] }
+  const update = user('update', 'Profile changed', { kind: 'bot', role: 'update' })
+  const note = user('note', 'Read this later', { kind: 'bot', role: 'note' })
+  const handoff = user('handoff', 'Part opened with a handoff', { kind: 'bot', role: 'handoff', handoff: true })
+  const pending = [user('b', 'First unread request'), user('c', 'Second unread request')]
+  const replay = async (messages, preserve = []) => {
+    const blocks = await buildReplayPack({
+      messages, preserve, isClockSource,
+      ownMemorySource: 'ds-bot-own-memory',
+      groupMemorySource: 'ds-bot-group-memory',
+      memoryUpdateSource: 'ds-bot-memory-update',
+      blocksOfMessage: message => message.content,
+      mergeTextBlocks: values => values,
+      freshMemory: { own: 'Latest memory' },
+      ownHeading: '# Your memory',
+    })
+    return blocks.map(block => block.text).join('\n')
+  }
+  const markers = text => [...text.matchAll(/^User: (.*)\n\[Current input\]$/gm)].map(match => match[1])
+  const active = await replay([old, answer, update, handoff, ...pending, note], [old, ...pending])
+  assert.deepEqual(markers(active), ['First unread request', 'Second unread request'])
+  assert.match(active, /Latest memory[\s\S]*Already handled[\s\S]*Profile changed[\s\S]*Part opened with a handoff[\s\S]*Read this later/)
+  assert.deepEqual(markers(await replay([old, answer])), [])
+  assert.deepEqual(markers(await replay([old, answer, update, handoff, note])), [])
+  assert.deepEqual(markers(await replay([note, pending[0]])), ['First unread request'])
 })
