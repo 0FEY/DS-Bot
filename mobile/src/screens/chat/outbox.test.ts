@@ -26,6 +26,56 @@ test('two identical sends consume distinct host rows across repeated polls', () 
   assert.deepEqual(reconcileOutbox(pending, [echo(1), echo(2)], latest), [])
 })
 
+test('a late poll from a newer part settles two identical sends that straddle the read', () => {
+  const pending = [
+    outgoing('first', [], outboxWindow('old', 2, null)),
+    outgoing('second', [], outboxWindow('old', 4, null)),
+  ]
+  const late = outboxWindow('new', 3, { part: 0 })
+  const echoes = [echo(1), echo(2)]
+  assert.deepEqual(reconcileOutbox(pending, echoes, late), [])
+  const oneLeft = reconcileOutbox(pending, [echo(1)], late)
+  assert.deepEqual(oneLeft.map(entry => entry.item.localId), ['second'])
+  assert.equal(reconcileOutbox(oneLeft, [echo(1)], { ...late, read: 6 }), oneLeft)
+  assert.deepEqual(reconcileOutbox(oneLeft, echoes, { ...late, read: 6 }), [])
+})
+
+test('a deferred echo stays eligible on a fresh read while the consumed echo cannot be reused', () => {
+  const first = outgoing('first', [], outboxWindow('old', 2, null))
+  const second = outgoing('second', [], outboxWindow('old', 4, null))
+  const late = outboxWindow('new', 3, null)
+  const echoes = [echo(1), echo(2)]
+  const oneLeft = reconcileOutbox([first, second], echoes, late)
+  assert.deepEqual(oneLeft.map(entry => entry.item.localId), ['second'])
+  assert.equal(reconcileOutbox(oneLeft, echoes, late), oneLeft)
+  const fresh = { ...late, read: 6 }
+  assert.equal(reconcileOutbox(oneLeft, [echo(1)], fresh), oneLeft)
+  assert.deepEqual(reconcileOutbox(oneLeft, echoes, fresh), [])
+})
+
+test('an archive read before the second acknowledgment cannot spend the second echo', () => {
+  const from = outboxWindow('old', 1, null)
+  const first = outgoing('first', [], from)
+  const second = outgoing('second', [], from)
+  first.confirmedAfter = 2
+  second.confirmedAfter = 4
+  const archive = outboxWindow('new', 3, { part: 1, beforeSeq: 80 })
+  const echoes = [echo(1), echo(2)]
+  const oneLeft = reconcileOutbox([first, second], echoes, archive, true)
+  assert.deepEqual(oneLeft.map(entry => entry.item.localId), ['second'])
+  const fresh = { ...archive, read: 5 }
+  assert.equal(reconcileOutbox(oneLeft, [echo(1)], fresh, true), oneLeft)
+  assert.deepEqual(reconcileOutbox(oneLeft, echoes, fresh, true), [])
+})
+
+test('a delayed page from an earlier part cannot settle a send in the current part', () => {
+  const from = outboxWindow('new', 4, { part: 0 })
+  const pending = [outgoing('second', [], from)]
+  const previous = outboxWindow('old', 3, null)
+  assert.equal(reconcileOutbox(pending, [echo(75)], previous), pending)
+  assert.equal(reconcileOutbox(pending, [echo(75)], { ...previous, read: 6 }), pending)
+})
+
 test('unsubmitted uploads, assistant replies and different attachment counts do not consume a send', () => {
   const upload = outgoing('upload')
   const photo = outgoing('photo', [])

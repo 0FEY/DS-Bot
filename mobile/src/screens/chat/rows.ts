@@ -83,6 +83,7 @@ function sameMessage(item: ChatItem, sent: ChatItem): boolean {
 export function reconcileOutbox(pending: Outgoing[], items: ChatItem[], window: OutboxWindow, archived = false): Outgoing[] {
   const rows = userRows(items, window)
   const remaining = new Set(pending)
+  const consumed: string[] = []
   for (const { item, key } of rows) {
     const seq = journalSeq(item, window.head)
     let match: Outgoing | undefined
@@ -95,20 +96,28 @@ export function reconcileOutbox(pending: Outgoing[], items: ChatItem[], window: 
         // Only a journal sequence can order an archived row within the sending part.
         if (window.part === from.part && (window.head !== from.head || !Number.isSafeInteger(seq) || seq <= from.lastSeq)) continue
       }
-      // Live reads may complete out of order. Within a part the journal wins.
-      const samePart = archived ? window.part === from.part : window.head === from.head
-      const comparable = samePart && Number.isSafeInteger(seq)
-      if (comparable ? seq <= from.lastSeq : window.read <= from.read) continue
+      // A slow read can return a later part. Use journal order when the host
+      // identifies the parts, and read order when the rows cannot be ordered.
+      if (!window.singleSession && window.part !== undefined && from.part !== undefined && window.part !== from.part) {
+        if (window.part < from.part) continue
+      } else {
+        const samePart = archived ? window.part === from.part : window.head === from.head
+        const comparable = samePart && Number.isSafeInteger(seq)
+        if (comparable ? seq <= from.lastSeq : window.read <= from.read) continue
+      }
       match ??= entry
       // Prefer a live send. A failed one can still echo if only its acknowledgment was lost.
       if (entry.item.local !== 'failed') { match = entry; break }
     }
-    if (match !== undefined) remaining.delete(match)
+    if (match !== undefined) {
+      remaining.delete(match)
+      consumed.push(key)
+    }
   }
-  if (remaining.size === pending.length) return pending
-  const keys = rows.map(row => row.key)
+  if (consumed.length === 0) return pending
+  // An unmatched row from a stale read may still confirm a send on a fresh read.
   return Array.from(remaining, entry => entry.attempt === undefined ? entry : {
-    ...entry, attempt: { ...entry.attempt, known: new Set([...entry.attempt.known, ...keys]) },
+    ...entry, attempt: { ...entry.attempt, known: new Set([...entry.attempt.known, ...consumed]) },
   })
 }
 
