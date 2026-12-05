@@ -48,6 +48,20 @@ export function createStagedUploads({
     void unlink(filePath).catch(() => {})
   }
 
+  /** Loops FileHandle.write until every byte in `buf` lands on disk (defends against short writes). */
+  const writeAll = async (handle, buf, position, guard) => {
+    let written = 0
+    while (written < buf.length) {
+      if (guard()) return false
+      const { bytesWritten } = await handle.write(buf, written, buf.length - written, position + written)
+      if (!Number.isInteger(bytesWritten) || bytesWritten <= 0) {
+        throw new Error('Short write while staging upload')
+      }
+      written += bytesWritten
+    }
+    return true
+  }
+
   const closeUpload = async (entry, removeFile = true) => {
     if (removeFile) entry.aborted = true
     inFlight.delete(entry.uploadId)
@@ -311,8 +325,8 @@ export function createStagedUploads({
       entry.handle = handle
       if (disposed || entry.aborted) return
       if (firstLen > 0) {
-        await handle.write(initialBytes, 0, firstLen, 0)
-        entry.offset = firstLen
+        const ok = await writeAll(handle, initialBytes, 0, () => disposed || entry.aborted)
+        if (ok) entry.offset = firstLen
       }
     })()
     entry.inflightOp = op.catch(() => {})
@@ -379,7 +393,8 @@ export function createStagedUploads({
     const writeOp = (async () => {
       if (bytes.length > 0) {
         if (entry.handle === null || entry.aborted || disposed) return
-        await entry.handle.write(bytes, 0, bytes.length, entry.offset)
+        const ok = await writeAll(entry.handle, bytes, entry.offset, () => disposed || entry.aborted)
+        if (!ok) return
         entry.offset = nextOffset
         if (entry.offset > (entry.reservedBytes ?? 0)) entry.reservedBytes = entry.offset
       }

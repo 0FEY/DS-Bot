@@ -287,12 +287,19 @@ export class Gateway {
     if (peer.ws.readyState !== WebSocket.OPEN) return
     const isControl = sender === undefined
     const maxSocket = this.maxSocketBufferedBytes()
+    const maxTotal = this.maxTotalBufferedBytes()
     const currentBuffered = Math.max(peer.queuedBytes, peer.ws.bufferedAmount)
     if (isControl) {
-      // Never cascade-disconnect on global ceiling for small control/error frames;
-      // only guard against an unboundedly wedged individual socket.
-      if (currentBuffered + byteLength > maxSocket * 2) {
+      // Control/error frames never trigger cross-peer victim eviction (avoiding cascade
+      // disconnects), but still enforce a strict per-socket cap and a finite global cap.
+      const maxControlSocket = Math.min(maxSocket, 256 * 1024)
+      const maxControlGlobal = maxTotal + Math.min(maxTotal, 8 * 1024 * 1024)
+      if (currentBuffered + byteLength > maxControlSocket) {
         this.disconnect(peer.id, 'SLOW_CONSUMER')
+        return
+      }
+      if (this.totalQueuedBytes + byteLength > maxControlGlobal) {
+        if (currentBuffered > 0) this.disconnect(peer.id, 'SLOW_CONSUMER')
         return
       }
     } else {
@@ -300,7 +307,6 @@ export class Gateway {
         this.disconnect(peer.id, 'SLOW_CONSUMER')
         return
       }
-      const maxTotal = this.maxTotalBufferedBytes()
       if (this.totalQueuedBytes + byteLength > maxTotal) {
         this.evictSlowestConsumersFor(byteLength, sender.id)
         if (peer.ws.readyState !== WebSocket.OPEN || this.peers.get(peer.id) !== peer) return

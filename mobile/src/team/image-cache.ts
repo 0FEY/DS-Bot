@@ -167,6 +167,89 @@ export const markdownImageCache = new BoundedImageLru(MD_BUDGET_BYTES, MD_MAX_EN
 const inFlightImages = new Map<string, Promise<CachedImage>>()
 const inFlightMarkdown = new Map<string, Promise<CachedImage | null>>()
 
+function decodeBase64Slice(base64: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(base64, 'base64')
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  }
+  const raw = atob(base64)
+  const out = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i)
+  return out
+}
+
+function concatUint8Arrays(parts: Uint8Array[]): Uint8Array {
+  if (parts.length === 1) return parts[0]!
+  let total = 0
+  for (const part of parts) total += part.byteLength
+  const joined = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    joined.set(part, offset)
+    offset += part.byteLength
+  }
+  return joined
+}
+
+interface ChunkedImageMeta {
+  mime?: string
+  data?: string
+  bytes?: string
+  rev?: string
+  unchanged?: boolean
+  preview?: boolean
+  size?: number
+  nextOffset?: number
+  done?: boolean
+}
+
+async function readRemainingImageChunks(
+  endpoint: 'image' | 'markdown-image',
+  field: 'data' | 'bytes',
+  basePayload: Record<string, unknown>,
+  firstMeta: ChunkedImageMeta,
+  firstBinary: Uint8Array | undefined,
+  call: (endpoint: string, payload?: unknown) => Promise<unknown>,
+  callBinary: BinaryCall | undefined,
+): Promise<Uint8Array> {
+  const firstSlice = firstBinary instanceof Uint8Array
+    ? firstBinary
+    : typeof firstMeta[field] === 'string' && firstMeta[field] !== ''
+      ? decodeBase64Slice(firstMeta[field]!)
+      : new Uint8Array(0)
+  const parts: Uint8Array[] = [firstSlice]
+  let offset = firstMeta.nextOffset!
+  const version = firstMeta.rev
+  for (;;) {
+    const req = {
+      ...basePayload,
+      offset,
+      ...(version ? { version } : {}),
+    }
+    let meta: ChunkedImageMeta
+    let bin: Uint8Array | undefined
+    if (callBinary) {
+      const res = await callBinary<ChunkedImageMeta>(endpoint, req)
+      meta = res.value ?? {}
+      bin = res.binary
+    } else {
+      meta = ((await call(endpoint, req)) as ChunkedImageMeta) ?? {}
+    }
+    const slice = bin instanceof Uint8Array
+      ? bin
+      : typeof meta[field] === 'string' && meta[field] !== ''
+        ? decodeBase64Slice(meta[field]!)
+        : new Uint8Array(0)
+    if (meta.nextOffset !== offset + slice.byteLength || (meta.done !== true && slice.byteLength === 0)) {
+      throw new Error('Image transfer failed')
+    }
+    parts.push(slice)
+    offset = meta.nextOffset
+    if (meta.done === true) break
+  }
+  return concatUint8Arrays(parts)
+}
+
 export function fetchChatImageEntry(
   call: (endpoint: string, payload?: unknown) => Promise<unknown>,
   callBinary: BinaryCall | undefined,
@@ -184,21 +267,31 @@ export function fetchChatImageEntry(
   if (existing !== undefined) return existing
 
   const promise = runBounded(async () => {
-    const payload = { sessionId, attachmentId, ...(preview ? { preview: true } : {}), ...(callBinary ? { binary: true } : {}) }
-    let encoded: { uri: string; objectUrl: boolean; bytes: number } | undefined
+    const basePayload: Record<string, unknown> = {
+      sessionId,
+      attachmentId,
+      chunkable: true,
+      ...(preview ? { preview: true } : {}),
+      ...(callBinary ? { binary: true } : {}),
+    }
+    let meta: ChunkedImageMeta
+    let rawBinary: Uint8Array | undefined
     if (callBinary) {
-      const { value, binary } = await callBinary<{ mime?: string; data?: string }>('image', payload)
-      const mime = value?.mime ?? 'image/png'
-      if (binary instanceof Uint8Array && binary.byteLength > 0) {
-        encoded = bytesToImageUri(binary, mime)
-      } else if (typeof value?.data === 'string' && value.data !== '') {
-        encoded = base64ToImageUri(value.data, mime)
-      }
+      const res = await callBinary<ChunkedImageMeta>('image', basePayload)
+      meta = res.value ?? {}
+      rawBinary = res.binary
     } else {
-      const value = (await call('image', payload)) as { mime?: string; data?: string }
-      if (typeof value?.data === 'string' && value.data !== '') {
-        encoded = base64ToImageUri(value.data, value?.mime ?? 'image/png')
-      }
+      meta = ((await call('image', basePayload)) as ChunkedImageMeta) ?? {}
+    }
+    const mime = meta.mime ?? 'image/png'
+    let encoded: { uri: string; objectUrl: boolean; bytes: number } | undefined
+    if (meta.done === false && typeof meta.nextOffset === 'number') {
+      const fullBytes = await readRemainingImageChunks('image', 'data', basePayload, meta, rawBinary, call, callBinary)
+      if (fullBytes.byteLength > 0) encoded = bytesToImageUri(fullBytes, mime)
+    } else if (rawBinary instanceof Uint8Array && rawBinary.byteLength > 0) {
+      encoded = bytesToImageUri(rawBinary, mime)
+    } else if (typeof meta.data === 'string' && meta.data !== '') {
+      encoded = base64ToImageUri(meta.data, mime)
     }
     if (encoded === undefined) throw new Error('Empty image response')
     const entry: CachedImage = { uri: encoded.uri, bytes: encoded.bytes, objectUrl: encoded.objectUrl, isPreview: preview, at: Date.now() }
@@ -233,20 +326,25 @@ export function fetchMarkdownImage(
   const existing = inFlightMarkdown.get(flightKey)
   if (existing !== undefined) return existing
 
-  const runOnce = async (knownRev: string | undefined): Promise<{ meta: { mime?: string; bytes?: string; rev?: string; unchanged?: boolean; preview?: boolean }; rawBinary?: Uint8Array }> => {
+  const basePayload: Record<string, unknown> = {
+    sessionId: params.sessionId,
+    path: params.path,
+    chunkable: true,
+    ...(params.botId ? { botId: params.botId } : {}),
+    ...(params.preview ? { preview: true } : {}),
+    ...(callBinary ? { binary: true } : {}),
+  }
+
+  const runOnce = async (knownRev: string | undefined): Promise<{ meta: ChunkedImageMeta; rawBinary?: Uint8Array }> => {
     const payload = {
-      sessionId: params.sessionId,
-      path: params.path,
-      ...(params.botId ? { botId: params.botId } : {}),
-      ...(params.preview ? { preview: true } : {}),
+      ...basePayload,
       ...(knownRev ? { knownRev } : {}),
-      ...(callBinary ? { binary: true } : {}),
     }
     if (callBinary) {
-      const res = await callBinary<{ mime?: string; bytes?: string; rev?: string; unchanged?: boolean; preview?: boolean }>('markdown-image', payload)
+      const res = await callBinary<ChunkedImageMeta>('markdown-image', payload)
       return { meta: res.value ?? {}, rawBinary: res.binary }
     }
-    return { meta: ((await call('markdown-image', payload)) as { mime?: string; bytes?: string; rev?: string; unchanged?: boolean; preview?: boolean }) ?? {} }
+    return { meta: ((await call('markdown-image', payload)) as ChunkedImageMeta) ?? {} }
   }
 
   const promise = runBounded(async () => {
@@ -261,9 +359,10 @@ export function fetchMarkdownImage(
       cached = markdownImageCache.get(cacheKey)
     }
     if (meta.unchanged === true && cached !== undefined) {
-      const refreshed: CachedImage = { ...cached, rev: meta.rev ?? cached.rev, at: Date.now() }
-      markdownImageCache.set(cacheKey, refreshed)
-      return refreshed
+      // Mutate in place so refCount ownership on the existing Blob URL entry stays unified.
+      cached.rev = meta.rev ?? cached.rev
+      cached.at = Date.now()
+      return cached
     }
 
     const mime = meta.mime ?? 'image/png'
@@ -286,7 +385,10 @@ export function fetchMarkdownImage(
     }
 
     let encoded: { uri: string; objectUrl: boolean; bytes: number } | undefined
-    if (rawBinary instanceof Uint8Array && rawBinary.byteLength > 0) {
+    if (meta.done === false && typeof meta.nextOffset === 'number') {
+      const fullBytes = await readRemainingImageChunks('markdown-image', 'bytes', basePayload, meta, rawBinary, call, callBinary)
+      if (fullBytes.byteLength > 0) encoded = bytesToImageUri(fullBytes, mime)
+    } else if (rawBinary instanceof Uint8Array && rawBinary.byteLength > 0) {
       encoded = bytesToImageUri(rawBinary, mime)
     } else if (typeof meta.bytes === 'string' && meta.bytes !== '') {
       encoded = base64ToImageUri(meta.bytes, mime)

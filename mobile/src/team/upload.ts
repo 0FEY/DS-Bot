@@ -206,9 +206,15 @@ async function uploadLegacy(
   if (signal?.aborted) throw abortError()
   onProgress?.(Math.floor(item.size * 0.5), Math.max(1, item.size))
   const data = bytesToBase64(bytes)
-  const res = item.kind === 'image'
-    ? (await call('stage-image', { mediaType: item.mediaType, name: item.name, data })) as { id: string }
-    : (await call('stage-file', { name: item.name, data })) as { id: string }
+  const rpcPromise = item.kind === 'image'
+    ? (call('stage-image', { mediaType: item.mediaType, name: item.name, data }) as Promise<{ id: string }>)
+    : (call('stage-file', { name: item.name, data }) as Promise<{ id: string }>)
+  // If canceled while the legacy single-shot RPC is in flight, clean up the late-staged id.
+  void rpcPromise.then(
+    (late) => { if (signal?.aborted && typeof late?.id === 'string') void abortStagedAttachment(call, { id: late.id }) },
+    () => {},
+  )
+  const res = await raceAbort(rpcPromise, signal)
   onProgress?.(item.size, Math.max(1, item.size))
   return { id: res.id, kind: item.kind, size: item.size }
 }

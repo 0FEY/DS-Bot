@@ -743,6 +743,37 @@ test('paired phones and browsers transfer images and files over binary relay + D
     assert.equal(mdImg.result.value.bytes, undefined, 'binary markdown-image must omit base64 bytes')
     assert.ok(mdImg.binary instanceof Uint8Array && mdImg.binary.byteLength > 0)
 
+    // 5. Full-resolution >4 MiB markdown image streams in 512 KiB chunks over the 4 MiB tunnel without dropping it.
+    if (key === 'uri') {
+      const bigBytes = Buffer.alloc(5 * 1024 * 1024, 0x42)
+      pngBytes.copy(bigBytes, 0)
+      writeFileSync(join(workDir, 'huge.png'), bigBytes)
+      const assembled = []
+      let first = await client.rpcBinary('bot', {
+        endpoint: 'markdown-image',
+        payload: { sessionId: 'm1', path: 'huge.png', preview: false, binary: true, chunkable: true },
+      })
+      assert.equal(first.result.ok, true)
+      assert.equal(first.result.value.done, false)
+      assert.equal(first.result.value.bytes, undefined)
+      assert.ok(first.binary instanceof Uint8Array && first.binary.byteLength > 0)
+      assembled.push(Buffer.from(first.binary))
+      let offset = first.result.value.nextOffset
+      const version = first.result.value.rev
+      while (offset < bigBytes.length) {
+        const next = await client.rpcBinary('bot', {
+          endpoint: 'markdown-image',
+          payload: { sessionId: 'm1', path: 'huge.png', preview: false, binary: true, offset, version },
+        })
+        assert.equal(next.result.ok, true)
+        assert.equal(next.result.value.bytes, undefined)
+        assembled.push(Buffer.from(next.binary))
+        offset = next.result.value.nextOffset
+        if (next.result.value.done) break
+      }
+      assert.deepEqual(Buffer.concat(assembled), bigBytes)
+    }
+
     await client.close()
   }
 })

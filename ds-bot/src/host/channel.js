@@ -1446,13 +1446,13 @@ export function install(rt) {
           return ok(await rt.mobileEndpoint(endpoint, body, { supportsBinary: meta?.supportsBinary === true }))
         case 'markdown-image':
           await rt.load()
-          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote, supportsBinary: meta?.supportsBinary === true }))
+          return ok(await rt.mobileEndpoint(endpoint, body, { allowAgentArtifacts: !remote, supportsBinary: meta?.supportsBinary === true, remote }))
         case 'image':
           if (remote && body?.parent != null && String(body.parent).trim() !== '') {
             return fail('Session logs are read on the computer', 'bot/refused')
           }
           await rt.load()
-          return ok(await rt.mobileEndpoint(endpoint, body, { supportsBinary: meta?.supportsBinary === true }))
+          return ok(await rt.mobileEndpoint(endpoint, body, { supportsBinary: meta?.supportsBinary === true, remote }))
         case 'answer-question': {
           if (typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
           await rt.load()
@@ -1888,6 +1888,7 @@ export function install(rt) {
               // write permission, Classic ownership, slash syntax, and command availability.
               const ownerId = stagedUploads.resolveOwner(meta)
               let claimedForDispose = []
+              let lastRestore = null
               let restored = false
               const claimAttachments = async (targetSessionId, sig) => {
                 if (ids.length === 0 && fileIds.length === 0) return { submittedAttachments: [], restore: () => {} }
@@ -1984,8 +1985,17 @@ export function install(rt) {
                   throw error
                 }
               }
-              const commandResult = await rt.sessionControlsEndpoint('command-run', { ...body, claimAttachments }, signal)
-              if (!restored) {
+              const commandResult = await rt.sessionControlsEndpoint('command-run', {
+                ...body,
+                claimAttachments: async (targetSessionId, sig) => {
+                  const claimed = await claimAttachments(targetSessionId, sig)
+                  lastRestore = claimed.restore
+                  return claimed
+                },
+              }, signal)
+              if (commandResult?.matched === false && !restored) {
+                lastRestore?.()
+              } else if (!restored) {
                 for (const entry of claimedForDispose) entry.dispose?.()
               }
               return ok(commandResult)

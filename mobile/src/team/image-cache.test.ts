@@ -67,7 +67,7 @@ test('fetchMarkdownImage requests preview first and supports unchanged rev refre
   const refreshed = await fetchMarkdownImage(async () => null, callBinary, {
     sessionId: 's1', path: './chart.png', preview: true, knownRev: first?.rev,
   }, 's1::./chart.png')
-  assert.equal(refreshed?.uri, first?.uri)
+  assert.equal(refreshed, first, 'unchanged refresh must reuse the same refcounted cache entry object')
   assert.equal(payloads.length, 2)
 
   // If the cache entry is evicted while a conditional request is sent, unchanged: true triggers a clean retry without knownRev.
@@ -106,4 +106,24 @@ test('retainImageEntry defers Blob URL revocation until the last mounted consume
   } finally {
     URL.revokeObjectURL = origRevoke
   }
+})
+
+test('fetchChatImage reassembles chunked binary responses seamlessly', async () => {
+  clearAllImageCaches()
+  const part0 = new Uint8Array([1, 2, 3, 4])
+  const part1 = new Uint8Array([5, 6, 7])
+  const callBinary = async (_endpoint: string, payload: unknown) => {
+    const p = payload as { offset?: number; chunkable?: boolean }
+    if (p.offset === undefined) {
+      assert.equal(p.chunkable, true)
+      return { value: { mime: 'image/png', size: 7, nextOffset: 4, done: false } as never, binary: part0 }
+    }
+    assert.equal(p.offset, 4)
+    return { value: { mime: 'image/png', size: 7, nextOffset: 7, done: true } as never, binary: part1 }
+  }
+  const uri = await fetchChatImage(async () => { throw new Error('expected binary') }, callBinary, 's-chunk', 'att-big', false)
+  assert.ok(uri.startsWith('data:image/png;base64,'))
+  const decoded = Buffer.from(uri.slice('data:image/png;base64,'.length), 'base64')
+  assert.deepEqual(decoded, Buffer.from([1, 2, 3, 4, 5, 6, 7]))
+  clearAllImageCaches()
 })
