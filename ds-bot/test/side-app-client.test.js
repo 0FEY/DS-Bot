@@ -223,7 +223,8 @@ test('readableMarkdown disables raw HTML and every image while leaving code unto
   assert.doesNotMatch(output, /https:\/\/evil\.example\/pixel\.png/)
   assert.match(output, /`<b>inline stays<\/b>`/)
   assert.match(output, /<div>fenced stays raw<\/div>/)
-  assert.match(output, /!\[inside fence\]\(x\.png\)/)
+  assert.doesNotMatch(output, /!\[/)
+  assert.match(output, /!\\\[inside fence\]\(x\.png\)/)
 })
 
 test('siblingPath accepts only relative Markdown links and never escapes the workspace', () => {

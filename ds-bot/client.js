@@ -88867,13 +88867,13 @@ ${quoted2}${ask ? `
 ${ask}` : ""}`;
 }
 function fenceMark(line) {
-  const open = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+  const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
   if (open === null) return null;
   if (open[1][0] === "`" && open[2].includes("`")) return null;
   const bare2 = /^\s*$/.test(open[2]);
   return { closes: (fence) => fence.ch === open[1][0] && open[1].length >= fence.len && bare2, ch: open[1][0], len: open[1].length };
 }
-var BLOCK_BREAK = /^\s{0,3}(?:#{1,6}(?:\s|$)|>|(?:[-+*]|\d{1,9}[.)])\s|(?:[-*_]\s*){3,}$)/;
+var BLOCK_BREAK = /^ {0,3}(?:#{1,6}(?:\s|$)|>|(?:[-+*]|1[.)])\s|(?:[-*_] *){3,}$|(?:=+|-+)\s*$|\[\^[^\]\s]+\]:|\$\$)|^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
 function sanitizePlain(segment) {
   return segment.replace(/!\[([^\]]*)\]\([^)]*\)/g, (_, alt) => alt.trim() ? `[${t("Image")}: ${alt.trim()}]` : `[${t("Image")}]`).replace(/!\[/g, "!\\[").replace(/<(?=[/!a-zA-Z])/g, "&lt;");
 }
@@ -88958,7 +88958,7 @@ function readableMarkdown(text) {
     para.push(line);
   }
   flushPara();
-  return out.join("\n");
+  return out.join("\n").replace(/!\[/g, "!\\[");
 }
 var READER_IMAGE_TYPES = /\.(png|jpe?g|gif|webp|avif)$/i;
 var READER_IMAGES_MAX = 24;
@@ -91037,10 +91037,20 @@ function SideAppOpens({ useRoster, useSessions, actions }) {
   const opens = useRoster((state) => state.sideAppOpens ?? null);
   const current2 = useSessions((list) => Object.values(list.byId).find((session) => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
   const [visibleTick, setVisibleTick] = (0, import_react120.useState)(0);
+  const claimant = (0, import_react120.useRef)(`w-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`);
   const claimed = (0, import_react120.useRef)(/* @__PURE__ */ new Set());
-  const retries = (0, import_react120.useRef)(/* @__PURE__ */ new Map());
+  const retryTimers = (0, import_react120.useRef)(/* @__PURE__ */ new Map());
+  const mounted2 = (0, import_react120.useRef)(true);
   const front = (0, import_react120.useRef)(current2);
   front.current = current2;
+  (0, import_react120.useEffect)(() => {
+    mounted2.current = true;
+    return () => {
+      mounted2.current = false;
+      for (const timer3 of retryTimers.current.values()) clearTimeout(timer3);
+      retryTimers.current.clear();
+    };
+  }, []);
   (0, import_react120.useEffect)(() => {
     if (typeof document === "undefined" || typeof document.addEventListener !== "function") return void 0;
     const onVis = () => {
@@ -91051,19 +91061,31 @@ function SideAppOpens({ useRoster, useSessions, actions }) {
   }, []);
   (0, import_react120.useEffect)(() => {
     const hidden = typeof document !== "undefined" && document.hidden === true;
-    for (const open of opensToClaim({ opens, current: current2, hidden, claimed: claimed.current })) {
-      claimed.current.add(open.openId);
-      void call("side-app-opened", { openId: open.openId }).then((answer) => {
-        retries.current.delete(open.openId);
+    const attemptClaim = (open, attempt) => {
+      void call("side-app-opened", { openId: open.openId, claimant: claimant.current }).then((answer) => {
+        if (!mounted2.current) return void 0;
         if (answer?.consumed !== true) return void 0;
         if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== "undefined" && document.hidden === true })) return void 0;
         return actions.openSideApp(open.sessionId, open.descriptor, { auto: true });
       }).catch((error) => {
-        const attempts = (retries.current.get(open.openId) ?? 0) + 1;
-        retries.current.set(open.openId, attempts);
-        if (attempts < 3) claimed.current.delete(open.openId);
+        if (!mounted2.current) return;
         actions.reportError?.(error, "side-app-open");
+        if (attempt >= 3) return;
+        const timer3 = setTimeout(() => {
+          retryTimers.current.delete(open.openId);
+          if (!mounted2.current) return;
+          if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== "undefined" && document.hidden === true })) {
+            claimed.current.delete(open.openId);
+            return;
+          }
+          attemptClaim(open, attempt + 1);
+        }, attempt * 1e3);
+        retryTimers.current.set(open.openId, timer3);
       });
+    };
+    for (const open of opensToClaim({ opens, current: current2, hidden, claimed: claimed.current })) {
+      claimed.current.add(open.openId);
+      attemptClaim(open, 1);
     }
   }, [opens, current2, visibleTick]);
   return null;

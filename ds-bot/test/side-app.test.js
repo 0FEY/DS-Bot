@@ -695,10 +695,13 @@ test('consecutive opens in the same session are surfaced FIFO instead of droppin
   await tool(rt, 'open_reader').execute({ path: 'b.md' }, execIn('s1', root))
   const firstView = rt.sideAppOpensView()
   assert.equal(firstView.s1.displayPath, 'a.html')
-  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: firstView.s1.openId }), { consumed: true })
+  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: firstView.s1.openId, claimant: 'win-a' }), { consumed: true })
+  // Winning claimant retrying after a dropped HTTP response is idempotent, while another window is rejected.
+  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: firstView.s1.openId, claimant: 'win-a' }), { consumed: true })
+  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: firstView.s1.openId, claimant: 'win-b' }), { consumed: false })
   const secondView = rt.sideAppOpensView()
   assert.equal(secondView.s1.displayPath, 'b.md')
-  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: secondView.s1.openId }), { consumed: true })
+  assert.deepEqual(await rt.sideAppEndpoint('side-app-opened', { openId: secondView.s1.openId, claimant: 'win-a' }), { consumed: true })
   assert.deepEqual(rt.sideAppOpensView(), {})
 })
 

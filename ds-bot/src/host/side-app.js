@@ -685,24 +685,24 @@ export function install(rt) {
     return ''
   }
 
-  // Host-controlled sandbox wrapper for the Canvas entry document: confines every
-  // navigation of the nested untrusted Canvas iframe (including self-navigation via
-  // `location.href` or `<meta http-equiv="refresh">`) to this ticket's prefix, even
-  // when the top-level page (e.g. DSH Web) carries no parent CSP.
+  // Host-controlled sandbox wrapper for every HTML document served under a Canvas ticket:
+  // confines every navigation of the nested untrusted Canvas iframe (including self-navigation
+  // via `location.href` or `<meta http-equiv="refresh">`, whether opened in the Canvas pane or
+  // directly in a new tab as an entry or sibling HTML) to this ticket's prefix, even when the
+  // top-level page (e.g. DSH Web) carries no parent CSP.
   const serveRequest = async (ticket, url, req) => {
-    const entryPathname = `${CANVAS_ROUTE}/${ticket.id}/${encodeURIComponent(ticket.entryName)}`
-    let decodedPathname = url.pathname
-    try { decodedPathname = decodeURIComponent(url.pathname) } catch { /* handled by serveAsset */ }
-    const isEntry = url.pathname === entryPathname || decodedPathname === `${CANVAS_ROUTE}/${ticket.id}/${ticket.entryName}`
-    if (!isEntry || url.searchParams.get('__canvas_doc') === '1') {
-      return serveAsset(ticket, url.pathname)
+    const asset = await serveAsset(ticket, url.pathname)
+    if (asset.status !== 200 || url.searchParams.get('__canvas_doc') === '1') {
+      return asset
     }
-    const check = await serveAsset(ticket, url.pathname)
-    if (check.status !== 200) return check
+    const contentType = asset.headers.get('content-type') ?? ''
+    if (!contentType.toLowerCase().startsWith('text/html')) {
+      return asset
+    }
     const origin = requestOrigin(req)
     const params = new URLSearchParams(url.searchParams)
     params.set('__canvas_doc', '1')
-    const innerPath = `${entryPathname}?${params.toString()}`
+    const innerPath = `${url.pathname}?${params.toString()}`
     const innerSrc = origin ? `${origin}${innerPath}` : innerPath
     const frameAllow = origin ? `${origin}${CANVAS_ROUTE}/${ticket.id}/` : "'none'"
     const wrapperCsp = [
@@ -970,17 +970,25 @@ export function install(rt) {
   }
 
   // ---- the open tools -----------------------------------------------------------
-  /** @type {Map<string, {openId:string, app:string, sessionId:string, descriptor:object, at:number}>} */
+  /** @type {Map<string, {openId:string, app:string, sessionId:string, descriptor:object, at:number, claimedBy?:string}>} */
   const pendingOpens = new Map()
   const sweepOpens = (now = Date.now()) => {
     for (const [id, open] of pendingOpens) if (now - open.at > OPEN_KEEP_MS) pendingOpens.delete(id)
   }
 
   async function sideAppOpened(body) {
+    sweepOpens()
     const openId = String(body?.openId ?? '')
+    const claimant = typeof body?.claimant === 'string' && body.claimant !== '' ? body.claimant : undefined
     const open = pendingOpens.get(openId)
     if (open === undefined) return { consumed: false }
-    pendingOpens.delete(openId)
+    if (open.claimedBy !== undefined) {
+      // Idempotent confirmation when the winning window retries after a dropped response,
+      // while competing windows still see consumed: false.
+      return { consumed: claimant !== undefined && open.claimedBy === claimant }
+    }
+    if (claimant !== undefined) open.claimedBy = claimant
+    else pendingOpens.delete(openId)
     return { consumed: true }
   }
 
@@ -1069,7 +1077,7 @@ export function install(rt) {
     sweepOpens()
     const view = {}
     for (const open of pendingOpens.values()) {
-      if (view[open.sessionId] === undefined) {
+      if (open.claimedBy === undefined && view[open.sessionId] === undefined) {
         view[open.sessionId] = { openId: open.openId, ...open.descriptor }
       }
     }

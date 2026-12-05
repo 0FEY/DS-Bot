@@ -27,10 +27,20 @@ export function SideAppOpens({ useRoster, useSessions, actions }) {
   const opens = useRoster(state => state.sideAppOpens ?? null)
   const current = useSessions(list => Object.values(list.byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null)
   const [visibleTick, setVisibleTick] = useState(0)
+  const claimant = useRef(`w-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`)
   const claimed = useRef(new Set())
-  const retries = useRef(new Map())
+  const retryTimers = useRef(new Map())
+  const mounted = useRef(true)
   const front = useRef(current)
   front.current = current
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      for (const timer of retryTimers.current.values()) clearTimeout(timer)
+      retryTimers.current.clear()
+    }
+  }, [])
   useEffect(() => {
     if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
     const onVis = () => { if (!document.hidden) setVisibleTick(n => n + 1) }
@@ -39,21 +49,33 @@ export function SideAppOpens({ useRoster, useSessions, actions }) {
   }, [])
   useEffect(() => {
     const hidden = typeof document !== 'undefined' && document.hidden === true
-    for (const open of opensToClaim({ opens, current, hidden, claimed: claimed.current })) {
-      claimed.current.add(open.openId)
-      // The host drops the open when it is claimed, so claim first and open only if this
-      // window got it and the user is still looking at that conversation.
-      void call('side-app-opened', { openId: open.openId }).then((answer) => {
-        retries.current.delete(open.openId)
+    const attemptClaim = (open, attempt) => {
+      // The host marks the open claimed by this window's claimant id so a retry after a
+      // dropped response is idempotent while other windows still see consumed: false.
+      void call('side-app-opened', { openId: open.openId, claimant: claimant.current }).then((answer) => {
+        if (!mounted.current) return undefined
         if (answer?.consumed !== true) return undefined
         if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== 'undefined' && document.hidden === true })) return undefined
         return actions.openSideApp(open.sessionId, open.descriptor, { auto: true })
       }).catch((error) => {
-        const attempts = (retries.current.get(open.openId) ?? 0) + 1
-        retries.current.set(open.openId, attempts)
-        if (attempts < 3) claimed.current.delete(open.openId)
+        if (!mounted.current) return
         actions.reportError?.(error, 'side-app-open')
+        if (attempt >= 3) return
+        const timer = setTimeout(() => {
+          retryTimers.current.delete(open.openId)
+          if (!mounted.current) return
+          if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== 'undefined' && document.hidden === true })) {
+            claimed.current.delete(open.openId)
+            return
+          }
+          attemptClaim(open, attempt + 1)
+        }, attempt * 1000)
+        retryTimers.current.set(open.openId, timer)
       })
+    }
+    for (const open of opensToClaim({ opens, current, hidden, claimed: claimed.current })) {
+      claimed.current.add(open.openId)
+      attemptClaim(open, 1)
     }
   }, [opens, current, visibleTick])
   return null

@@ -204,25 +204,29 @@ test('reading a file never loads a pixel, a page or a script', () => {
   assert.ok(safe.includes('&lt;script'))
   assert.ok(safe.includes('[Image: logo]'))
   assert.ok(safe.endsWith('[Image]'))
-  // Code stays as written.
+  // Normal code stays as written, while `![` is unconditionally neutralized even inside fences.
   const code = apps.readableMarkdown('```html\n<div>![x](y.png)</div>\n```\nand `<b>inline</b>` here')
-  assert.ok(code.includes('<div>![x](y.png)</div>'))
+  assert.ok(code.includes('<div>!\\[x](y.png)</div>'))
+  assert.equal(code.includes('!['), false)
   assert.ok(code.includes('`<b>inline</b>`'))
 })
 
 test('readableMarkdown tracks fence length and character the way CommonMark does', () => {
-  // A four-backtick block is not closed by a three-backtick line: the image after it is still code.
-  const wide = apps.readableMarkdown(['````', '```', '![x](https://evil.example/x.png)', '````'].join('\n'))
-  assert.ok(wide.includes('![x](https://evil.example/x.png)'))
+  // A four-backtick block is not closed by a three-backtick line: raw HTML after it stays code, while `![` is still neutralized.
+  const wide = apps.readableMarkdown(['````', '```', '<div>keep</div> ![x](https://evil.example/x.png)', '````'].join('\n'))
+  assert.ok(wide.includes('<div>keep</div>'))
+  assert.equal(wide.includes('!['), false)
   // A longer closing run closes a shorter opening one, with nothing after it but whitespace.
   const closed = apps.readableMarkdown(['```', 'code', '````  ', 'text ![y](y.png)'].join('\n'))
   assert.ok(closed.includes('[Image: y]'))
   // An info string after the run means it cannot close a block.
-  const info = apps.readableMarkdown(['```', '```js', '![z](https://evil.example/z.png)', '```'].join('\n'))
-  assert.ok(info.includes('![z](https://evil.example/z.png)'))
+  const info = apps.readableMarkdown(['```', '```js', '<span>keep</span> ![z](https://evil.example/z.png)', '```'].join('\n'))
+  assert.ok(info.includes('<span>keep</span>'))
+  assert.equal(info.includes('!['), false)
   // Tildes never close backticks.
-  const mixed = apps.readableMarkdown(['```', '~~~', '![w](https://evil.example/w.png)', '```'].join('\n'))
-  assert.ok(mixed.includes('![w](https://evil.example/w.png)'))
+  const mixed = apps.readableMarkdown(['```', '~~~', '<em>keep</em> ![w](https://evil.example/w.png)', '```'].join('\n'))
+  assert.ok(mixed.includes('<em>keep</em>'))
+  assert.equal(mixed.includes('!['), false)
   // A leading triple-backtick inline span is not an opening fence, so the image after it is sanitized.
   const inline = apps.readableMarkdown('```npm test``` runs the suite ![x](https://evil.example/x.png)')
   assert.ok(inline.includes('```npm test```'))
@@ -336,24 +340,26 @@ test('pictures inside code fences stay text and the number of pictures is capped
   assert.equal(parts.filter(part => part.kind === 'image').length, apps.READER_IMAGES_MAX)
   assert.ok(parts.at(-1).kind === 'text' && parts.at(-1).text.includes('[Image: n]'))
 })
-test('no Markdown image form survives outside code, while code keeps it verbatim', () => {
+test('no Markdown image form survives anywhere in Reader preview, while normal code stays verbatim', () => {
   const forms = [
     '![a][r]\n\n[r]: https://evil.example/x.png',
     '![r]',
     '![a [b]](https://evil.example/x.png)',
     '![split](\nhttps://evil.example/x.png)',
+    '`![x](y.png)`',
+    '```md\n![x](y.png)\n```',
   ]
   for (const source of forms) {
     const safe = apps.readableMarkdown(source)
     assert.equal(safe.includes('!['), false, `image syntax survived: ${source}`)
   }
   assert.equal(apps.readableMarkdown('![x](https://evil.example/x.png)').includes('!['), false)
-  assert.ok(apps.readableMarkdown('`![x](y.png)`').includes('`![x](y.png)`'), 'inline code stays verbatim')
-  assert.ok(apps.readableMarkdown('```md\n![x](y.png)\n```').includes('\n![x](y.png)\n'), 'fenced code stays verbatim')
+  assert.ok(apps.readableMarkdown('`<div>arr[0]</div>`').includes('`<div>arr[0]</div>`'), 'normal inline code stays verbatim')
+  assert.ok(apps.readableMarkdown('```html\n<script>1</script>\n```').includes('\n<script>1</script>\n'), 'normal fenced code stays verbatim')
 })
 
-test('readableMarkdown follows CommonMark backtick-run matching so mismatched or escaped backticks cannot smuggle remote images', async () => {
-  const mustStrip = [
+test('readableMarkdown blocks remote images across CommonMark, GFM tables, Setext, footnotes, tabs, and math blocks', async () => {
+  const mustBlock = [
     '` ![x](https://evil.example/p.png) ``',
     '`` ![x](https://evil.example/p.png) `',
     '\\` ![x](https://evil.example/p.png) `',
@@ -361,24 +367,31 @@ test('readableMarkdown follows CommonMark backtick-run matching so mismatched or
     '`unclosed\n# ![x](https://evil.example/p.png) `',
     '`unclosed\n> ![x](https://evil.example/p.png) `',
     '`unclosed\n- ![x](https://evil.example/p.png) `',
+    '`unclosed\n===\n![x](https://evil.example/p.png) `',
+    '`h | x\n--- | ---\n![x](https://evil.example/p.png) ` | y',
+    '| `a | ![x](https://evil.example/p.png) ` |\n| --- | --- |',
+    '`unclosed\n[^a]: x\n![x](https://evil.example/p.png) `',
+    '\t```\n![x](https://evil.example/p.png)',
+    '$$\n```\n$$\n![x](https://evil.example/p.png)',
   ]
   let micromark = null
+  let gfm = null
+  let gfmHtml = null
   try {
     ({ micromark } = await import('../../app/node_modules/micromark/index.js'))
+    ;({ gfm, gfmHtml } = await import('../../app/node_modules/micromark-extension-gfm/index.js'))
   } catch { /* ds-bot CI runs without app/node_modules */ }
-  for (const payload of mustStrip) {
+  for (const payload of mustBlock) {
     const clean = apps.readableMarkdown(payload)
-    assert.equal(clean.includes('evil.example'), false, `remote URL must be stripped for ${JSON.stringify(payload)}: ${clean}`)
-    assert.equal(clean.includes('!['), false, `image syntax must be stripped for ${JSON.stringify(payload)}: ${clean}`)
+    assert.equal(clean.includes('!['), false, `image syntax must be neutralized for ${JSON.stringify(payload)}: ${clean}`)
     if (micromark) {
-      const rendered = micromark(clean)
-      assert.equal(/<img\b/i.test(rendered), false, `rendered HTML must contain no <img> for ${JSON.stringify(payload)}: ${rendered}`)
+      const rendered = gfm && gfmHtml
+        ? micromark(clean, { extensions: [gfm()], htmlExtensions: [gfmHtml()] })
+        : micromark(clean)
+      assert.equal(/<img\b/i.test(rendered), false, `rendered GFM HTML must contain no <img> for ${JSON.stringify(payload)}: ${rendered}`)
     }
   }
-  // Exact-length matched double-backtick span wrapping a single backtick stays intact as code.
-  const validCode = apps.readableMarkdown('`` ` ![x](https://evil.example/p.png) ` ``')
-  assert.ok(validCode.includes('`` ` ![x](https://evil.example/p.png) ` ``'))
-  if (micromark) {
-    assert.equal(/<img\b/i.test(micromark(validCode)), false)
-  }
+  // Multi-line inline code containing `2. ` does not falsely interrupt a paragraph (CommonMark §5.2).
+  const multilineCode = apps.readableMarkdown('`code start\n2. <div> end `')
+  assert.ok(multilineCode.includes('2. <div> end `'))
 })

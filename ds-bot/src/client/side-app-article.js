@@ -31,19 +31,22 @@ export function revisionMessage({ displayPath, section, quote, source, request }
   return `${head}\n${quoted}${ask ? `\n\n${ask}` : ''}`
 }
 
-// A fence line as CommonMark reads it: the run may be longer than three, and a line
-// closes the block only when it is the same character, at least as long as the
-// opening run, and carries nothing after the run but whitespace. A backtick opener
-// whose info string still contains a backtick is an inline code span, not a fence.
+// A fence line as CommonMark reads it: 0..3 leading spaces (never a tab, which starts an
+// indented code block), a run of 3+ backticks or tildes, and a closing line of the same
+// character at least as long with only trailing whitespace. A backtick opener whose info
+// string contains a backtick is an inline code span, not a fence.
 function fenceMark(line) {
-  const open = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+  const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
   if (open === null) return null
   if (open[1][0] === '`' && open[2].includes('`')) return null
   const bare = /^\s*$/.test(open[2])
   return { closes: fence => fence.ch === open[1][0] && open[1].length >= fence.len && bare, ch: open[1][0], len: open[1].length }
 }
 
-const BLOCK_BREAK = /^\s{0,3}(?:#{1,6}(?:\s|$)|>|(?:[-+*]|\d{1,9}[.)])\s|(?:[-*_]\s*){3,}$)/
+// Block boundaries that interrupt a paragraph in CommonMark + GFM + TeX math:
+// ATX headings, blockquotes, list items (only `1.`/`1)` can interrupt a paragraph),
+// thematic breaks, Setext underlines, GFM table delimiters, footnote definitions, and `$$`.
+const BLOCK_BREAK = /^ {0,3}(?:#{1,6}(?:\s|$)|>|(?:[-+*]|1[.)])\s|(?:[-*_] *){3,}$|(?:=+|-+)\s*$|\[\^[^\]\s]+\]:|\$\$)|^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/
 
 function sanitizePlain(segment) {
   return segment
@@ -93,7 +96,10 @@ function sanitizeInline(paragraph) {
 /**
  * Markdown text the reader may hand to the renderer: raw HTML tags are shown as text
  * and images become their labels, so reading a file never loads a page, a pixel
- * or a remote address. Fenced and CommonMark inline code stay as written.
+ * or a remote address. Normal code stays as written, while `![` is unconditionally
+ * neutralized across the entire preview output so no CommonMark/GFM/math parser
+ * differential (Setext, tables, footnotes, math blocks) can ever smuggle an `<img>`.
+ * Exact verbatim source lives in the Source tab.
  */
 export function readableMarkdown(text) {
   const lines = String(text ?? '').split('\n')
@@ -131,7 +137,9 @@ export function readableMarkdown(text) {
     para.push(line)
   }
   flushPara()
-  return out.join('\n')
+  // Unconditional security invariant: zero `![` sequences may reach the Markdown renderer.
+  // Inserting `\` immediately after `!` can never be escaped by preceding backslashes.
+  return out.join('\n').replace(/!\[/g, '!\\[')
 }
 
 // What an article may show: these types, from its own folder or one below it.
