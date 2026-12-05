@@ -1,9 +1,19 @@
-// Canonical Card carrier (`ActionCard`, `SettledCard`, `CardShell`, `CardDock`).
+// ViewCard: DS Bot's ONE card, plus `CardShell` (collapsible tool/status row) and
+// `CardDock` (the stack above the composer).
 //
-// Every interactive request card (ask_user, show_view, secrets, connectors, handoffs,
-// work-pause, learning proposals, tool approvals, classic plan/questions) and every
-// collapsible tool/status card builds on these single shared shells instead of
-// inventing new card containers or composer docks.
+// Every request card renders through ViewCard — a show_view blueprint and every host
+// card (ask_user, approvals, secrets, connectors, handoffs, app access, work-pause,
+// learning proposals, classic plan/questions, the model key card) alike — pending or
+// settled, inline in the transcript or raised in the composer dock:
+//
+//   h(ViewCard, { title, buttons, raised }, body)                // a host card
+//   h(ViewCard, { settled: true, title, badge, ... }, detail)    // its settled form
+//   h(ViewCard, { title, view, onSubmit, onDismiss, raised })    // a show_view blueprint
+//
+// A blueprint draws its body with deep-view inside this same frame; `../view-card.js`
+// plugs that renderer in (and re-exports ViewCard), so a host-only card never loads
+// deep-view. Never build a card container of your own (`.bt-q` markup, a private
+// `*-card` shell, a new composer dock): extend ViewCard. ui-architecture-guard enforces it.
 import { createElement as h, useId } from 'react'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon } from '../icons.js'
 import { t } from '../i18n.js'
@@ -36,9 +46,10 @@ function renderActionButton(item, index) {
   }, ...content)
 }
 
-// The single canonical interactive card used in both inline transcript and composer dock.
-export function ActionCard({
+// The pending frame, inline in the transcript or raised in the composer dock.
+function CardFrame({
   mode = 'inline',
+  raised = false,
   as = 'section',
   icon = null,
   dotTone = null,
@@ -81,7 +92,7 @@ export function ActionCard({
 }) {
   const autoTitleId = useId()
   const titleId = givenTitleId ?? (title ? autoTitleId : undefined)
-  const dock = mode === 'dock'
+  const dock = mode === 'dock' || raised === true
   const cardClasses = ['bt-q', dock ? 'bt-q-raised' : '', className].filter(Boolean).join(' ')
   const hasHead = Boolean(icon || dotTone || title || detail || headMeta || badge || onDismiss)
   const footNode = footer !== null && footer !== undefined
@@ -144,8 +155,8 @@ export function ActionCard({
   }, card)
 }
 
-// The single canonical settled/completed card left in the transcript.
-export function SettledCard({
+// The settled frame left in the transcript: compact, optionally expandable.
+function SettledFrame({
   title = null,
   icon = null,
   badge = null,
@@ -217,6 +228,20 @@ export function SettledCard({
   }, children) : null)
 
   return inline ? h('div', { className: 'bt-q-inline' }, body) : body
+}
+
+// show_view blueprints draw through the renderer view-card.js registers.
+let blueprintCard = null
+export function setBlueprintCard(component) { blueprintCard = component }
+
+export function ViewCard(props) {
+  if (props.view !== undefined) {
+    if (blueprintCard === null) throw new Error('ViewCard: import view-card.js to draw a show_view blueprint')
+    return h(blueprintCard, props)
+  }
+  const { settled = false, children, ...rest } = props
+  const kids = children === undefined ? [] : Array.isArray(children) ? children : [children]
+  return h(settled ? SettledFrame : CardFrame, rest, ...kids)
 }
 
 // Unified collapsible read-only / tool / status card shell.

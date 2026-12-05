@@ -39565,8 +39565,9 @@ function renderActionButton(item, index) {
     onClick: item.onClick
   }, ...content);
 }
-function ActionCard({
+function CardFrame({
   mode = "inline",
+  raised = false,
   as = "section",
   icon: icon3 = null,
   dotTone = null,
@@ -39609,7 +39610,7 @@ function ActionCard({
 }) {
   const autoTitleId = (0, import_react4.useId)();
   const titleId = givenTitleId ?? (title ? autoTitleId : void 0);
-  const dock = mode === "dock";
+  const dock = mode === "dock" || raised === true;
   const cardClasses = ["bt-q", dock ? "bt-q-raised" : "", className].filter(Boolean).join(" ");
   const hasHead = Boolean(icon3 || dotTone || title || detail || headMeta || badge || onDismiss);
   const footNode = footer !== null && footer !== void 0 ? footer : Array.isArray(buttons) && buttons.some(Boolean) ? (0, import_react4.createElement)(
@@ -39675,7 +39676,7 @@ function ActionCard({
     onPointerDownCapture
   }, card);
 }
-function SettledCard({
+function SettledFrame({
   title = null,
   icon: icon3 = null,
   badge = null,
@@ -39750,6 +39751,19 @@ function SettledCard({
     }, children) : null
   );
   return inline ? (0, import_react4.createElement)("div", { className: "bt-q-inline" }, body) : body;
+}
+var blueprintCard = null;
+function setBlueprintCard(component) {
+  blueprintCard = component;
+}
+function ViewCard(props) {
+  if (props.view !== void 0) {
+    if (blueprintCard === null) throw new Error("ViewCard: import view-card.js to draw a show_view blueprint");
+    return (0, import_react4.createElement)(blueprintCard, props);
+  }
+  const { settled = false, children, ...rest } = props;
+  const kids = children === void 0 ? [] : Array.isArray(children) ? children : [children];
+  return (0, import_react4.createElement)(settled ? SettledFrame : CardFrame, rest, ...kids);
 }
 function CardShell({
   icon: icon3 = null,
@@ -45508,10 +45522,95 @@ function useDockHold(sessionId, kind, requestId, actions, inline) {
 var import_react21 = require("react");
 var viewT = (key, params) => key === "Send" ? t("Send to Bot") : t(key, params);
 var VIEW_UI = { t: viewT, Markdown: import_dsh_client_ui_primitives.MarkdownText };
-var ViewCard = (props) => (0, import_react21.createElement)(ViewUi.Provider, { value: VIEW_UI }, (0, import_react21.createElement)(WidgetCard, props));
 var withUi = (Component3) => (props) => (0, import_react21.createElement)(ViewUi.Provider, { value: VIEW_UI }, (0, import_react21.createElement)(Component3, props));
 var WidgetView2 = withUi(WidgetView);
 var ViewMenuList2 = withUi(ViewMenuList);
+var ANSWER_TYPES2 = /* @__PURE__ */ new Set(["options", "confirm", "form", "submit", "slider", "choice", "toggle", "number"]);
+var someNode = (node, test) => node !== null && typeof node === "object" && (test(node) || Array.isArray(node.children) && node.children.some((child) => someNode(child, test)));
+var viewHasControls = (view) => someNode(view, (node) => ANSWER_TYPES2.has(node.type));
+var viewHasCharts = (view) => someNode(view, (node) => node.type === "chart");
+function useChartHandles2() {
+  const [, bump] = (0, import_react21.useState)(0);
+  const charts = (0, import_react21.useRef)(/* @__PURE__ */ new Map());
+  const fns = (0, import_react21.useRef)(null);
+  if (fns.current === null) {
+    const refresh = () => bump((value) => value + 1);
+    fns.current = {
+      registerChart: (key, handle) => {
+        charts.current.set(key, handle);
+        refresh();
+        return () => {
+          charts.current.delete(key);
+          refresh();
+        };
+      },
+      refreshCharts: refresh
+    };
+  }
+  return { charts: [...charts.current.values()], ...fns.current };
+}
+function ChartMenu({ charts }) {
+  const [open, setOpen] = (0, import_react21.useState)(false);
+  const root = (0, import_react21.useRef)(null);
+  (0, import_react21.useEffect)(() => {
+    if (!open) return void 0;
+    const away = (event) => {
+      if (!root.current?.contains(event.target)) setOpen(false);
+    };
+    const key = (event) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", away, true);
+    document.addEventListener("keydown", key);
+    return () => {
+      document.removeEventListener("pointerdown", away, true);
+      document.removeEventListener("keydown", key);
+    };
+  }, [open]);
+  const pick2 = (run2) => () => {
+    setOpen(false);
+    run2();
+  };
+  return (0, import_react21.createElement)(
+    "div",
+    { ref: root, className: "dv-view-tools", "data-open": open ? "" : void 0 },
+    (0, import_react21.createElement)("button", { type: "button", className: "dv-view-more", "aria-label": t("Chart options"), "aria-haspopup": "menu", "aria-expanded": open, onClick: () => setOpen((value) => !value) }, (0, import_react21.createElement)(DotsIcon)),
+    open ? (0, import_react21.createElement)(ViewMenuList2, { charts, pick: pick2 }) : null
+  );
+}
+function ViewBody({ view, onSubmit, settled = false, answer = null, busy = false, footStart = null, registerChart, refreshCharts }) {
+  return (0, import_react21.createElement)(
+    "div",
+    { className: "dv-view-body" },
+    (0, import_react21.createElement)(WidgetView2, { view, onSubmit, settled, answer, busy, footStart: settled ? null : footStart, registerChart, refreshCharts })
+  );
+}
+function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismiss, busy = false, raised = false, settled = false, answer = null, className = "" }) {
+  const { charts, registerChart, refreshCharts } = useChartHandles2();
+  const display = !viewHasControls(view);
+  const classes = ["bt-view-card", display ? "bt-view-display" : "", className].filter(Boolean).join(" ");
+  const body = (0, import_react21.createElement)(ViewBody, { view, onSubmit, settled, answer, busy, footStart, registerChart, refreshCharts });
+  const menu = viewHasCharts(view) ? (0, import_react21.createElement)(ChartMenu, { charts }) : null;
+  const ariaLabel = title ? void 0 : t("View");
+  if (settled) {
+    return (0, import_react21.createElement)(ViewCard, { settled: true, inline: false, className: classes, title: title || null, icon: icon3, badge: menu, answered: true, ariaLabel, summary: body });
+  }
+  return (0, import_react21.createElement)(ViewCard, {
+    wrap: false,
+    raised,
+    className: classes,
+    busy,
+    title: title || null,
+    icon: icon3,
+    badge: menu,
+    ariaLabel,
+    onDismiss: onDismiss ?? null,
+    dismissLabel: t("Dismiss view"),
+    dismissTitle: t("Dismiss"),
+    dismissDisabled: busy
+  }, body);
+}
+setBlueprintCard(BlueprintCard);
 
 // src/client/error-boundary.js
 var import_react23 = require("react");
@@ -45763,7 +45862,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
     raised && multi ? (0, import_react24.createElement)("div", { key: "multi", className: "bt-q-detail" }, t("Choose all that apply")) : null
   ].filter(Boolean);
   return (0, import_react24.createElement)(
-    ActionCard,
+    ViewCard,
     {
       mode: raised ? "dock" : "inline",
       as: "form",
@@ -45896,8 +45995,9 @@ function SettledQuestion({ question, answer, closed }) {
   const fold = useFoldCard(cardRef, bodyRef, hasDetail);
   const badge = answered ? null : (0, import_react24.createElement)("span", { className: "bt-q-badge" }, closedLabel(closed));
   return (0, import_react24.createElement)(
-    SettledCard,
+    ViewCard,
     {
+      settled: true,
       inline: false,
       cardRef,
       bodyRef,
@@ -46188,7 +46288,7 @@ function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
     await actions.browserTakeover(bot.id);
     actions.openBrowser?.(bot.id);
   }, false);
-  return (0, import_react26.createElement)(ActionCard, {
+  return (0, import_react26.createElement)(ViewCard, {
     mode: inline ? "inline" : "dock",
     className: "bt-handoff",
     titleId,
@@ -46240,7 +46340,8 @@ function SettledHandoff({ handoff }) {
   const skipped = handoff.outcome === "skipped";
   const returned = handoff.outcome === "returned";
   const title = titleOf(handoff.reason);
-  return (0, import_react26.createElement)(SettledCard, {
+  return (0, import_react26.createElement)(ViewCard, {
+    settled: true,
     title,
     dismissed: skipped,
     badge: skipped || returned ? (0, import_react26.createElement)("span", { className: "bt-q-badge" }, t(skipped ? "Skipped" : "Returned")) : null,
@@ -46455,7 +46556,7 @@ function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     });
   };
   const botName = ask.botName ?? t("a Bot");
-  return (0, import_react27.createElement)(ActionCard, {
+  return (0, import_react27.createElement)(ViewCard, {
     mode: inline ? "inline" : "dock",
     titleId,
     hidden: closed,
@@ -46566,7 +46667,7 @@ function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }) {
     await actions.computerTakeover(bot.id);
     actions.showDetails?.(sessionId, "computer");
   }, false);
-  return (0, import_react27.createElement)(ActionCard, {
+  return (0, import_react27.createElement)(ViewCard, {
     mode: inline ? "inline" : "dock",
     className: "bt-handoff",
     titleId,
@@ -46608,7 +46709,8 @@ function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === "skipped";
   const returned = handoff.outcome === "returned";
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other);
-  return (0, import_react27.createElement)(SettledCard, {
+  return (0, import_react27.createElement)(ViewCard, {
+    settled: true,
     title,
     dismissed: skipped,
     badge: skipped || returned ? (0, import_react27.createElement)("span", { className: "bt-q-badge" }, t(skipped ? "Skipped" : "Returned")) : null,
@@ -46925,39 +47027,26 @@ function SettledView({ id, title, view, answer = null, closed }) {
   useAnswerMorph(cardRef, "view", id);
   const fold = useFoldCard(cardRef, bodyRef, hasDetail);
   const badge = summary.badge ? (0, import_react28.createElement)("span", { className: "bt-q-badge", "data-accent": summary.badge.accent ? "" : void 0 }, summary.badge.text) : null;
-  const head = hasDetail ? (0, import_react28.createElement)(
-    "button",
-    {
-      type: "button",
-      className: "bt-q-head bt-q-fold",
-      "aria-expanded": fold.open,
-      title: fold.open ? t("Show less") : t("Show more"),
-      onClick: fold.toggle
-    },
-    (0, import_react28.createElement)("span", { className: "bt-q-text" }, (0, import_react28.createElement)("span", { className: "bt-q-title" }, prompt)),
+  const hasSummary = summary.options.length > 0 || summary.kvRows.length > 0;
+  return (0, import_react28.createElement)(ViewCard, {
+    settled: true,
+    inline: false,
+    className: "bt-view-settled",
+    cardRef,
+    bodyRef,
+    title: prompt || null,
+    ariaLabel: prompt,
     badge,
-    (0, import_react28.createElement)("span", { className: "bt-q-chevron", "aria-hidden": true }, (0, import_react28.createElement)(ChevronDownIcon))
-  ) : (0, import_react28.createElement)(
-    "div",
-    { className: "bt-q-head" },
-    (0, import_react28.createElement)("div", { className: "bt-q-text" }, (0, import_react28.createElement)("p", { className: "bt-q-title" }, prompt)),
-    badge
-  );
-  const hasSummary = !fold.open && (summary.options.length > 0 || summary.kvRows.length > 0);
-  return (0, import_react28.createElement)(
-    "div",
-    {
-      ref: cardRef,
-      className: summary.answered ? "bt-q bt-q-settled bt-q-answered bt-view-settled" : "bt-q bt-q-settled bt-q-dismissed bt-view-settled",
-      "data-open": fold.open ? "" : void 0,
-      "data-folding": fold.leaving ? "" : void 0,
-      "data-expandable": hasDetail ? "" : void 0,
-      role: "group",
-      "aria-label": prompt,
-      onClick: hasDetail && !fold.open ? fold.onCardClick : void 0
-    },
-    head,
-    hasSummary ? (0, import_react28.createElement)(
+    answered: summary.answered,
+    dismissed: !summary.answered,
+    expandable: hasDetail,
+    open: fold.open,
+    onToggle: fold.toggle,
+    onCardClick: fold.onCardClick,
+    showBody: fold.showBody,
+    leaving: fold.leaving,
+    foldTop: fold.foldTop,
+    summary: hasSummary ? (0, import_react28.createElement)(
       "div",
       { className: "bt-q-list bt-q-summary", role: "group", "aria-label": t("Your answer") },
       summary.options.map(({ label, at: at2 }, index) => (0, import_react28.createElement)(
@@ -46972,14 +47061,8 @@ function SettledView({ id, title, view, answer = null, closed }) {
         (0, import_react28.createElement)("span", { className: "bt-q-kv-key" }, row.key),
         (0, import_react28.createElement)("span", { className: "bt-q-kv-val" }, row.value)
       ))
-    ) : null,
-    fold.showBody ? (0, import_react28.createElement)("div", {
-      ref: bodyRef,
-      className: "bt-q-expand",
-      "data-leaving": fold.leaving ? "" : void 0,
-      style: fold.leaving ? { "--bt-fold-top": `${fold.foldTop}px` } : void 0
-    }, (0, import_react28.createElement)(Card, { title: "", view, settled: true, answer })) : null
-  );
+    ) : null
+  }, (0, import_react28.createElement)(ViewBody, { view, settled: true, answer }));
 }
 function PendingView({ sessionId, view, actions, inline, bare: bare2 = false }) {
   const [answered, setAnswered] = (0, import_react28.useState)(null);
@@ -47147,30 +47230,47 @@ body{
 --dv-ink-violet:var(--bt-ink-violet);--dv-ink-sky:var(--bt-ink-sky);
 --dv-ink-rose:var(--bt-ink-rose);--dv-ink-yellow:var(--bt-ink-yellow);
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
-.bt-q-inline .dv-view{margin:0;width:100%;max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px));order:0}
-.bt-q-inline .dv-q{margin:0;max-width:min(550px,86%);order:0}
-.bt-q-inline>.dv-view-bare{gap:12px;--dv-q-edge:color-mix(in srgb,var(--dv-ink) 10%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 8%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 5%,transparent);background:var(--dv-card);box-shadow:var(--bt-btn-shadow),inset 0 0 0 1px var(--dv-q-edge);border-radius:16px;padding:14px 16px;box-sizing:border-box;font-family:var(--bt-font)}
-body[data-ds-dark-theme] .bt-q-inline>.dv-view-bare{--dv-q-edge:color-mix(in srgb,var(--dv-ink) 16%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 12%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 8%,transparent)}
-@media (max-width:640px){.bt-q-inline>.dv-view-bare{padding:12px 14px}}
-body[data-bt-layout=flat] .bt-q-inline .dv-view,body[data-bt-layout=flat] .bt-q-inline .bt-view-settled{max-width:calc(var(--bt-flat-w,1) * 100%)}
-.bt-q-expand>.dv-view{padding:0;margin:0;max-width:none;background:none;box-shadow:none;border-radius:0;animation:none}
-/* A standalone settled ViewCard keeps only the chosen rows, each under its card letter
-   (a counter, since the core draws no letters on a settled card). Inside an expanded
-   SettledView card (.bt-q-expand), every option stays visible with its letter and
-   description, matching expanded SettledQuestion cards. */
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check){counter-reset:bt-opt}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt{counter-increment:bt-opt;gap:16px;align-items:center}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt:not(:has(.dv-q-check)){visibility:hidden;height:0;min-height:0;padding-block:0;overflow:hidden}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:24px;height:24px;border-radius:8px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:12px;line-height:24px;font-weight:500;text-align:center}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-label{color:var(--bt-ink)}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-desc,.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check) .dv-q-check{display:none}
-.bt-q-expand .dv-q-settled .dv-q-list{counter-reset:bt-opt}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt{counter-increment:bt-opt;gap:16px;padding:6px 8px;cursor:default}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:var(--dv-key,24px);height:var(--dv-key,24px);border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:12px;line-height:var(--dv-key,24px);font-weight:500;text-align:center;font-variant-numeric:tabular-nums}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt:has(.dv-q-desc)::before{margin-top:2px;border-radius:10px;font-size:13px}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt:has(.dv-q-check)::before{background:var(--bt-accent);color:var(--bt-accent-ink)}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt .dv-q-label{color:var(--bt-ink-2)}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt:has(.dv-q-check) .dv-q-label{color:var(--bt-ink)}
+/* A show_view blueprint wears the card frame (.bt-q, ui/card.js) like every other
+   request card. A view that only shows (charts, tables, a status board) reads in the
+   wider message column; in the flat layout every inline card follows the column. */
+.bt-q-inline .bt-q.bt-view-display{max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px))}
+body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) * 100%)}
+.bt-q{--dv-q-edge:var(--bt-q-edge);--dv-q-rule:var(--bt-q-rule);--dv-q-rule-2:var(--bt-q-rule-2)}
+.bt-view-card:hover .dv-view-tools{opacity:1}
+/* Option rows in a blueprint read exactly like a question card's rows. */
+.bt-view-card:not(.bt-q-raised)>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
+.bt-view-card:not(.bt-q-raised)>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}
+.bt-view-card:not(.bt-q-raised) :is(button.dv-q-opt:hover,.dv-q-opt[aria-pressed=true]) .dv-key{background:var(--bt-card);color:var(--bt-ink)}
+.bt-q-raised.bt-view-card>.dv-view-body:has(>.dv-q-list:first-child){padding:0}
+.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-list:first-child{gap:1px;margin:0;padding:8px}
+.bt-q-raised.bt-view-card .dv-q-opt{gap:4px;padding:7px;border-radius:16px;color:var(--bt-ink-2)}
+.bt-q-raised.bt-view-card .dv-q-opt::before{display:none}
+.bt-q-raised.bt-view-card button.dv-q-opt:hover{color:var(--bt-ink)}
+.bt-q-raised.bt-view-card .dv-q-body{padding:2px 6px 0}
+.bt-q-raised.bt-view-card .dv-q-desc{color:color-mix(in srgb,var(--bt-ink) 61%,transparent)}
+.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-foot{padding:0 8px 8px}
+.bt-view-card>.bt-q-head .dv-view-tools{margin:-4px -6px -4px 0}
+.bt-q-raised.bt-view-card>.dv-view-body{padding:4px 16px 14px 20px}
+.bt-q-raised.bt-view-card>.dv-view-body:first-child{padding-top:14px}
+.bt-q-raised.bt-view-card>.dv-view-body .dv-widget-stack .dv-q-list{padding:0;margin:0 -8px}
+.bt-q-raised.bt-view-card>.bt-q-head:has(+.dv-view-body){padding-bottom:4px}
+/* A settled view keeps only the chosen rows, each under its card letter (a counter,
+   since the core draws no letters on a settled card). Inside an expanded settled
+   card (.bt-q-expand), every option stays visible with its letter and description,
+   matching expanded settled question cards. */
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check){counter-reset:bt-opt}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt{counter-increment:bt-opt;gap:16px;align-items:center}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt:not(:has(.dv-q-check)){visibility:hidden;height:0;min-height:0;padding-block:0;overflow:hidden}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:24px;height:24px;border-radius:8px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:12px;line-height:24px;font-weight:500;text-align:center}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-label{color:var(--bt-ink)}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-desc,.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check) .dv-q-check{display:none}
+.bt-q-expand .dv-view-body .dv-q-list{counter-reset:bt-opt}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt{counter-increment:bt-opt;gap:16px;padding:6px 8px;cursor:default}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:var(--dv-key,24px);height:var(--dv-key,24px);border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:12px;line-height:var(--dv-key,24px);font-weight:500;text-align:center;font-variant-numeric:tabular-nums}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt:has(.dv-q-desc)::before{margin-top:2px;border-radius:10px;font-size:13px}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt:has(.dv-q-check)::before{background:var(--bt-accent);color:var(--bt-accent-ink)}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt .dv-q-label{color:var(--bt-ink-2)}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt:has(.dv-q-check) .dv-q-label{color:var(--bt-ink)}
 /* A row of segmented options is only as wide as its labels; at phone widths a
    few longer ones would spill past the card. Let them wrap and let a label wrap
    inside its own button instead. */
@@ -47391,7 +47491,7 @@ function SecretCard({ sessionId, bot, request: request2, roster, actions, inline
     (0, import_react30.createElement)("span", { className: "bt-secret-note-text" }, ...note)
   );
   return (0, import_react30.createElement)(
-    ActionCard,
+    ViewCard,
     {
       as: "div",
       wrap: false,
@@ -47464,7 +47564,8 @@ function SettledSecret({ bot, request: request2, roster }) {
   const canceled = request2.status === "canceled";
   const delivery = request2.delivery ?? "vault";
   const text = canceled ? t("{bot} asked for {name}", { bot: bot.name, name: request2.name }) : request2.status === "allowed" ? t("Allowed {bot} to use {name}", { bot: bot.name, name: request2.name }) : delivery === "ref" ? t("Provided {name} once", { name: request2.name }) : delivery === "file" ? t("Saved {name} to temp file", { name: request2.name }) : t("Saved {name}", { name: request2.name });
-  return (0, import_react30.createElement)(SettledCard, {
+  return (0, import_react30.createElement)(ViewCard, {
+    settled: true,
     inline: false,
     className: "bt-secret bt-secret-done",
     ariaLabel: text,
@@ -48651,23 +48752,29 @@ function ModelKeyCard({ model, actions, onSaved }) {
   };
   const official = model.provider === "deepseek-official";
   return (0, import_react31.createElement)(
-    "div",
-    { className: "bt-q bt-model-key", role: "group", "aria-label": label },
-    (0, import_react31.createElement)("div", { className: "bt-model-key-title" }, (0, import_react31.createElement)(KeyIcon), label),
+    ViewCard,
+    {
+      wrap: false,
+      className: "bt-model-key",
+      ariaLabel: label,
+      busy,
+      icon: (0, import_react31.createElement)(KeyIcon),
+      title: label,
+      error,
+      footer: (0, import_react31.createElement)(
+        "div",
+        { className: "bt-q-foot" },
+        actions.openModels ? (0, import_react31.createElement)("button", { type: "button", className: "bt-q-btn bt-model-key-other", onClick: actions.openModels }, t("Another provider")) : null,
+        (0, import_react31.createElement)("button", { type: "button", className: "bt-q-submit", disabled: !ready, onClick: save }, busy ? t("Saving…") : t("Save"))
+      )
+    },
     (0, import_react31.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react31.createElement)(MaskedInput, { value, onChange: setValue, onEnter: save, label, autoFocus: true })),
     official ? (0, import_react31.createElement)(
       "div",
       { className: "bt-model-key-help" },
       (0, import_react31.createElement)("a", { className: "bt-model-key-link", href: DEEPSEEK_KEYS_URL, target: "_blank", rel: "noopener noreferrer" }, t("Create a key on the DeepSeek platform ↗")),
       (0, import_react31.createElement)("span", { className: "bt-model-key-note" }, t("The API is billed by usage; the account needs a balance first."))
-    ) : null,
-    error ? (0, import_react31.createElement)("div", { className: "bt-secret-error", role: "alert" }, error) : null,
-    (0, import_react31.createElement)(
-      "div",
-      { className: "bt-q-foot" },
-      actions.openModels ? (0, import_react31.createElement)("button", { type: "button", className: "bt-q-btn bt-model-key-other", onClick: actions.openModels }, t("Another provider")) : null,
-      (0, import_react31.createElement)("button", { type: "button", className: "bt-q-submit", disabled: !ready, onClick: save }, busy ? t("Saving…") : t("Save"))
-    )
+    ) : null
   );
 }
 var manageModels = (actions) => actions.openModels ?? (actions.openSettings ? () => actions.openSettings("models") : void 0);
@@ -48807,8 +48914,7 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 .bt-model-chip:disabled:not([aria-busy]){opacity:.5}
 .bt-model-error{margin-left:30px}
 .bt-q.bt-model-key{margin:0 0 0 30px;width:min(480px,calc(100% - 30px));gap:10px}
-.bt-model-key-title{display:flex;align-items:center;gap:6px;font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink-2)}
-.bt-model-key-title svg{flex:none;width:16px;height:16px}
+.bt-model-key .bt-card-icon svg{width:16px;height:16px}
 .bt-model-key .bt-q-foot{margin-top:2px}
 .bt-model-key-help{display:flex;flex-direction:column;gap:2px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
 .bt-model-key-link{align-self:flex-start;color:var(--bt-ink);text-decoration:underline;text-decoration-color:var(--bt-line-2);text-underline-offset:2px}
@@ -81218,7 +81324,8 @@ function ProposalCard({ proposal, initialError = "", onFailure, onResolved, acti
   const kind = t(agents ? "AGENTS.md update" : update ? "Skill update" : "New skill");
   if (outcome) {
     const what = agents ? proposal.folder : proposal.name;
-    return (0, import_react93.createElement)(SettledCard, {
+    return (0, import_react93.createElement)(ViewCard, {
+      settled: true,
       inline: false,
       className: "bt-learning-card bt-learning-settled",
       ariaLabel: `${kind} · ${what}`,
@@ -81234,7 +81341,7 @@ function ProposalCard({ proposal, initialError = "", onFailure, onResolved, acti
   }
   const oldDetail = update && typeof proposal.previous?.description === "string" && proposal.previous.description !== proposal.description ? proposal.previous.description : void 0;
   return (0, import_react93.createElement)(
-    ActionCard,
+    ViewCard,
     {
       wrap: false,
       className: "bt-learning-card",
@@ -84025,7 +84132,7 @@ function WorkPauseCard({ work, roster, actions, inline = false, showViewChat = f
       busyRef.current = false;
     });
   };
-  return (0, import_react99.createElement)(ActionCard, {
+  return (0, import_react99.createElement)(ViewCard, {
     mode: inline ? "inline" : "dock",
     className: "bt-work-pause",
     titleId,

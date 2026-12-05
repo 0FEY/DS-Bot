@@ -3,7 +3,7 @@ import { alwaysAllowScopeLabel, cleanApprovalReason, resolveApprovalReason } fro
 import { isImeComposing } from '../../../ds-bot/src/client/enter-key.js'
 import { hostText, t } from '../../../ds-bot/src/client/i18n.js'
 import { hasEscapeLayer } from '../../../ds-bot/src/client/overlay-hooks.js'
-import { ActionCard } from '../../../ds-bot/src/client/ui/card.js'
+import { ViewCard } from '../../../ds-bot/src/client/ui/card.js'
 
 export { alwaysAllowScopeLabel, cleanApprovalReason, resolveApprovalReason }
 
@@ -161,7 +161,7 @@ function ApprovalCard({ entry, actions, readOnly }) {
     ? (entry.review.status === 'reviewing' ? t('Reviewing this action…') : (entry.review.reason || ''))
     : ''
 
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: 'dock',
     as: 'div',
     wrap: false,

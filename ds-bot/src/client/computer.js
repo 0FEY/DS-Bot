@@ -3,7 +3,7 @@ import { BotAvatar } from './mark.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
-import { ActionCard, SettledCard } from './ui/card.js'
+import { ViewCard } from './ui/card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
@@ -162,7 +162,7 @@ export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     }).finally(() => { busyRef.current = false })
   }
   const botName = ask.botName ?? t('a Bot')
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: inline ? 'inline' : 'dock',
     titleId,
     hidden: closed,
@@ -270,7 +270,7 @@ export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }
     await actions.computerTakeover(bot.id)
     actions.showDetails?.(sessionId, 'computer')
   }, false)
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: inline ? 'inline' : 'dock',
     className: 'bt-handoff',
     titleId,
@@ -313,7 +313,8 @@ export function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
   const returned = handoff.outcome === 'returned'
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other)
-  return h(SettledCard, {
+  return h(ViewCard, {
+    settled: true,
     title,
     dismissed: skipped,
     badge: skipped || returned ? h('span', { className: 'bt-q-badge' }, t(skipped ? 'Skipped' : 'Returned')) : null,
