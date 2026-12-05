@@ -3331,21 +3331,57 @@ export function install(rt) {
   let heldBackRun
   let heldBackAgain = false
   async function hasHeldPartDelivery(target, work) {
-    if (!work.activeDeliveryKey) return false
+    if (!work.activeDeliveryKey) return 'absent'
+    const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
+    const matches = ({ source }) => source?.kind === SOURCE_KIND && source.coordWorkId === work.workId
+      && source.idempotencyKey === work.activeDeliveryKey && source.coordClaimToken === work.claimToken
+    const readColdInbox = async (sid) => {
+      let timer
+      try {
+        return await Promise.race([
+          rt.readSessionInbox(sid),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Object.assign(
+              new Error(`Earlier part inbox read for ${sid} did not finish within ${timeoutMs}ms`),
+              { code: 'session/activation-timeout', sessionId: sid, timeoutMs },
+            )), timeoutMs)
+            timer.unref?.()
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    let unknown = false
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
       if (sid === target || owner.missing || owner.contentBlocked || threadTargetOf(sid, owner) !== target) continue
+      let coldVerified = false
+      if (typeof rt.readSessionInbox === 'function') {
+        let inbox
+        try {
+          inbox = await readColdInbox(sid)
+        } catch {
+          unknown = true
+          continue
+        }
+        if (inbox === undefined) {
+          unknown = true
+          continue
+        }
+        if ([...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])].some(matches)) return 'found'
+        coldVerified = inbox.inboxPresent === true
+        if (coldVerified) continue
+      }
       let agent
       try {
-        const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
         agent = await rt.resolveAgent(sid, { activationTimeoutMs: timeoutMs, activationCancelTimeoutMs: timeoutMs })
       } catch {
+        unknown = true
         continue
       }
-      if ([...agent.inbox.nextStep, ...agent.inbox.nextTurn].some(({ source }) =>
-        source?.kind === SOURCE_KIND && source.coordWorkId === work.workId
-        && source.idempotencyKey === work.activeDeliveryKey && source.coordClaimToken === work.claimToken)) return true
+      if ([...agent.inbox.nextStep, ...agent.inbox.nextTurn].some(matches)) return 'found'
     }
-    return false
+    return unknown ? 'unknown' : 'absent'
   }
 
   function heldBack() {

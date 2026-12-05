@@ -966,6 +966,8 @@ export interface HostRuntime {
   noteDefaultPresetPending: any
   /** @owner src/host/diagnostics.js */
   noteFailure: any
+  /** @owner src/host/dsh-adapter.js */
+  noteHeldPartDeliveryRecovery: any
   /** @owner src/host/turns.js */
   noteLocalAgentEvent: any
   /** @owner src/host/resume.js */

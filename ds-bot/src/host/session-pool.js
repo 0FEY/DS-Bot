@@ -580,6 +580,26 @@ export function install(rt) {
     new Error(`Session activation for ${sessionId} is stuck inside session initialization; restart the host before using this Session again`),
     { code: 'session/activation-stuck', sessionId, restartRequired: true },
   )
+  const settleActivationWaiters = (entry, outcome) => {
+    if (entry.waiterSettled === true) return
+    entry.waiterSettled = true
+    if (outcome?.error !== undefined) entry.rejectWaiters?.(outcome.error)
+    else entry.resolveWaiters?.(outcome?.agent)
+  }
+  const ensureActivationWaiterPromise = (entry) => {
+    if (entry.waiterPromise === undefined) {
+      entry.waiterSettled = false
+      entry.waiterPromise = new Promise((resolve, reject) => {
+        entry.resolveWaiters = resolve
+        entry.rejectWaiters = reject
+      })
+      void entry.promise.then(
+        agent => settleActivationWaiters(entry, { agent }),
+        error => settleActivationWaiters(entry, { error }),
+      )
+    }
+    return entry.waiterPromise
+  }
   const registryExitWait = async (sessionId, stale, deadline) => {
     for (;;) {
       const agents = ownerAgents()
@@ -809,6 +829,7 @@ export function install(rt) {
           if (resuming.get(sessionId) === entry) resuming.delete(sessionId)
         })
         pending = entry
+        ensureActivationWaiterPromise(entry)
         resuming.set(sessionId, entry)
       }
       const activationCancelTimeoutMs = Number(options.activationCancelTimeoutMs)
@@ -827,13 +848,20 @@ export function install(rt) {
             // registry entry behind: the stale attempt is abandoned and a retry may
             // start immediately. Once `agents.resume` has started, the temporary
             // entry stays isolated until initialization either becomes ready or rolls back.
-            if (pending.resumeStarted === true) trackCancelledActivation(sessionId, pending)
+            if (pending.resumeStarted === true) {
+              const cancellation = trackCancelledActivation(sessionId, pending)
+              void cancellation.promise.then((outcome) => {
+                if (outcome?.stuck === true) settleActivationWaiters(pending, { error: activationStuckError(sessionId) })
+              }, () => settleActivationWaiters(pending, { error: activationStuckError(sessionId) }))
+            } else {
+              settleActivationWaiters(pending, { error })
+            }
             if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
           }, Math.max(1, deadline - Date.now()))
           pending.cancelTimer.unref?.()
         }
       }
-      const agent = await waitBounded(pending.promise)
+      const agent = await waitBounded(ensureActivationWaiterPromise(pending))
       assertActiveContext()
       touchSession(sessionId)
       rt.hideBotUnusedTools?.(agent)

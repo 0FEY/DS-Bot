@@ -873,24 +873,31 @@ export function install(rt) {
           return
         }
         if (deliveryStatus?.status === 'not_found' && !deliveryStatus.truncated) {
-          // The original may still be parked in an earlier part for its switch retry. Checking
-          // earlier parts or handing them on is not a failed status read of this session, so a
-          // failure there falls back to the ordinary recovery instead of pausing the work.
-          let held = false
+          // The original may still be parked in an earlier part for its switch retry. A failed
+          // or timed-out earlier-part read is unknown, never proof that the original is absent.
+          let held = 'unknown'
           try {
-            held = await rt.hasHeldPartDelivery?.(sessionId, work) === true
+            held = await rt.hasHeldPartDelivery?.(sessionId, work) ?? 'unknown'
           } catch (error) {
             rt.warn?.('ds-bot: checking earlier parts for %s failed: %s', work.workId, error?.message ?? error)
           }
           // A concurrent part retry may already have moved the original claim
           // since the status query. Let that delivery finish with its original key.
-          if (held || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          if (held === 'found' || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
             liveTaskSessions.add(sessionId)
-            if (held) {
+            if (held === 'found') {
               await rt.heldBack().catch(error => {
                 rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
               })
             }
+            return
+          }
+          // An unreadable earlier part is not evidence that the original is gone:
+          // keep its exact key under recovery ownership until a bounded re-check
+          // proves it absent or the part handoff reattaches that delivery.
+          if (held === 'unknown') {
+            liveTaskSessions.add(sessionId)
+            rt.noteHeldPartDeliveryRecovery?.(work, sessionId)
             return
           }
         }
@@ -1294,7 +1301,10 @@ export function install(rt) {
     if (work.kind === 'room_work'
       && (work.originKind === 'group' || work.originKind === 'group_report')
       && !recovery.roomRelayRecovered) return 'startup_group_relay_recovery'
-    if (!recovery.legacyTasksRecovered && recovery.legacyTaskWorkMatcher?.(work) === true) return 'startup_legacy_task_recovery'
+    if (!recovery.legacyTasksRecovered) {
+      if (recovery.legacyTaskWorkMatcher === undefined) return 'startup_recovery_classifier_pending'
+      if (recovery.legacyTaskWorkMatcher(work) === true) return 'startup_legacy_task_recovery'
+    }
     return undefined
   }
 

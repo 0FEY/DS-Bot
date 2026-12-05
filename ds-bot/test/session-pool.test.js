@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context, symbols } from '@deepseek-ai/cordis'
-import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -18,6 +18,7 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { createRuntime } from '../index.js'
+import { SOURCE_KIND } from '../src/host/constants.js'
 
 const SessionPersistence = typeof Jsonl.apply === 'function' ? Jsonl : Jsonl.default
 
@@ -50,6 +51,7 @@ async function createRealDshHost(t, {
   existingHome,
   existingRootDir,
   extraProviders = [],
+  beforeMount,
 } = {}) {
   const baseDir = existingRootDir ?? mkdtempSync(join(tmpdir(), 'ds-bot-pool-'))
   if (!existingRootDir) tempDirs.push(baseDir)
@@ -213,6 +215,7 @@ async function createRealDshHost(t, {
   }
 
   const workspace = await root.workspaceRegistry.resolveByPath(teamDir) ?? await root.workspaceRegistry.create(teamDir, 'DS Bot')
+  await beforeMount?.(root)
 
   const mountPlugin = async (opts = {}) => {
     let mountedRt
@@ -1242,8 +1245,15 @@ test('real DSH SessionController: pre-write cold activation cancellation lets a 
 
   const first = rt.resolveAgent(sid, { activationTimeoutMs: 140, activationCancelTimeoutMs: 40 })
   const firstRejection = assert.rejects(first, err => err?.code === 'session/activation-timeout')
+  let joinedOutcome
+  const joinedBeforeCancel = rt.resolveAgent(sid).then(
+    () => { joinedOutcome = 'resolved' },
+    error => { joinedOutcome = error.code },
+  )
   await entered.promise
   await firstRejection
+  await settle(() => joinedOutcome === 'session/activation-timeout', 500, 'pre-write cancellation settles a joined unbudgeted caller')
+  await joinedBeforeCancel
 
   const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
   assert.ok(recovered, 'retry resumes immediately instead of waiting for the abandoned pre-write observation')
@@ -1294,4 +1304,118 @@ test('real DSH SessionController: hot reload inherits unready activation ownersh
   const recovered = await rt2.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
   assert.ok(recovered)
   assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
+})
+
+test('real DSH SessionController: a caller joined before hard cancellation exits with activation-stuck while the temporary Agent stays isolated', async (t) => {
+  const { root, rt, teamDir } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    sessionIdleSweepMs: 60_000,
+  })
+  await rt.load()
+  const { sessionId: sid } = await rt.createManagedSession({ cwd: teamDir })
+  await rt.evictIdleSessions({ idleUnloadMs: 0 })
+  assert.equal(root.agents.get(sid), undefined)
+
+  const gate = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let temporary
+  let abortObserved = false
+  const offCreated = root.on('agent/created', async ({ agent, signal }) => {
+    if (agent?.id !== sid || temporary !== undefined) return
+    temporary = agent
+    entered.resolve()
+    signal?.addEventListener('abort', () => { abortObserved = true }, { once: true })
+    await gate.promise
+  })
+  t.after(() => offCreated())
+
+  const first = assert.rejects(
+    rt.resolveAgent(sid, { activationTimeoutMs: 1800, activationCancelTimeoutMs: 500 }),
+    err => err?.code === 'session/activation-timeout',
+  )
+  await entered.promise
+  let joinedOutcome
+  const joinedBeforeCancel = rt.resolveAgent(sid).then(
+    () => { joinedOutcome = 'resolved' },
+    error => { joinedOutcome = error.code },
+  )
+  await settle(() => abortObserved, 1200, 'hard cancellation reached the created listener')
+  await first
+  await settle(() => joinedOutcome === 'session/activation-stuck', 7000, 'joined unbudgeted caller exits boundedly with activation-stuck')
+  await joinedBeforeCancel
+  assert.equal(root.agents.get(sid), temporary, 'physical temporary Agent remains isolated while its created listener is held')
+
+  gate.resolve()
+  await settle(() => root.agents.get(sid) === undefined, 3000, 'cancelled temporary Agent unregisters')
+  const recovered = await rt.resolveAgent(sid, { activationTimeoutMs: 1000, activationCancelTimeoutMs: 1000 })
+  assert.ok(recovered)
+  assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
+})
+
+test('real DSH cold snapshot: an unreadable earlier part never causes a second delivery key', { timeout: 15_000 }, async (t) => {
+  const host = await createRealDshHost(t, {})
+  const { root, rt, teamDir, baseDir, home } = host
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'EarlierPart', role: 'Tester', model: 'pool-test/m1' })
+  const sid = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  const { sessionId: oldSid } = await rt.createManagedSession({ cwd: teamDir })
+  rt.state.switching[oldSid] = { botId: bot.id, next: sid }
+  await rt.save()
+
+  const db = rt.coordDb
+  const workId = 'parked-earlier-part-r5'
+  const key = 'parked-earlier-part-key-r5'
+  const text = 'Unique request in previous part round five'
+  db.createWork({ kind: 'task', originKind: 'bot', workId, botId: bot.id, sessionId: oldSid })
+  db.receiveMessage({ workId, kind: 'request', bodyPreview: text, payload: { role: 'request', text }, wake: true })
+  const claim = db.claimReady({ workId })
+  db.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: oldSid, idempotencyKey: key })
+  root.agents.get(oldSid).send(createUserMessage({ content: [{ type: 'text', text }], source: {
+    kind: SOURCE_KIND, form: 'relay', role: 'request', idempotencyKey: key, transferId: key,
+    coordWorkId: workId, coordClaimToken: claim.claimToken, coordDeliveryKey: key, coordThroughSeq: claim.claimedInboxSeq,
+  } }), 'next-turn', false)
+  await root.sessions.flush(root.sessions.get(oldSid))
+  db.rebindSession(workId, sid)
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-earlier-part-r5-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  let block = true
+  const oldObservation = Promise.withResolvers()
+  t.after(() => oldObservation.resolve())
+  const reopenedHost = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount: fakeRoot => {
+      const observe = fakeRoot.sessionQuery.observeSession
+      fakeRoot.sessionQuery.observeSession = async function (id, opts, ...rest) {
+        if (id === oldSid && block && opts?.projectionMode === 'all') await oldObservation.promise
+        return observe.call(this, id, opts, ...rest)
+      }
+    },
+  })
+  const reopened = reopenedHost.rt
+  reopened.dispatchActivationTimeoutMs = 160
+  assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
+  assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
+
+  await reopened.adoptLiveWork()
+  const after = reopened.coordDb.getWork(workId)
+  assert.equal(after.status, 'running')
+  assert.equal(after.activeDeliveryKey, key, 'unknown earlier-part state preserves the original key')
+  assert.equal(reopenedHost.root.agents.get(sid), undefined, 'startup does not mint a replacement delivery')
+
+  block = false
+  oldObservation.resolve()
+  await reopened.heldBack()
+  const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
+      && e.data?.content?.some(b => b.text?.includes(text)))
+  await settle(() => reopened.coordDb.getWork(workId).status === 'done', 5000, 'original parked delivery settles')
+  assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key])
 })

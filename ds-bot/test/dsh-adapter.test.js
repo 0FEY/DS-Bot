@@ -2116,6 +2116,18 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(rt.hasActiveWorkClaim('w-new-overwrite'), true, 'new work keeps the session slot')
     assert.equal(rt.hasActiveWorkClaim('w-old-overwrite'), false, 'old recheck does not write its claim back')
     assert.equal(rt.coordDb.getWork('w-new-overwrite').status, 'running')
+    rt.reconcileScheduler({ reason: 'test_claim_occupied', kick: false })
+    assert.equal(rt.coordDb.getWork('w-old-overwrite').status, 'running', 'occupied old delivery keeps recovery ownership')
+    assert.equal(rt.coordDb.getWork('w-old-overwrite').activeDeliveryKey, 'dk-old-overwrite')
+
+    agent.status = 'idle'
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-adopt-overwrite', turn: 1, source: agent.followups[0].msg.source })
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-adopt-overwrite', turn: 1, reasonKind: 'completed', text: 'new done', hadUserMessage: true, info: agent.followups[0].msg.source })
+    assert.equal(await eventually(() => rt.coordDb.getWork('w-new-overwrite').status === 'done'), true)
+    assert.equal(await eventually(() => rt.coordDb.getWork('w-old-overwrite').status === 'needs_verification'), true, 'old key is exactly rechecked after the newer turn releases the slot')
+    rt.reconcileScheduler({ reason: 'test_claim_occupied_after_turn', kick: true })
+    assert.equal(rt.coordDb.getWork('w-old-overwrite').activeDeliveryKey, 'dk-old-overwrite', 'old key is never cleared for a re-send without proof of absence')
+    assert.equal(agent.followups.length, 1, 'no replacement delivery is minted for the old work')
     ctx.dispose()
   })
 
@@ -2245,6 +2257,44 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     await adoption
     assert.equal(startupKeepSessions?.has('sess-stuck'), true, 'task retirement keeps a Session whose delivery adoption is still in progress')
     assert.equal(rt.coordDb.getWork('w-stuck-startup').status, 'needs_verification', 'the hung first query is bounded and isolated')
+    ctx.dispose()
+  })
+
+
+  it('startup dispatch barrier fails closed before the legacy task matcher is installed', async () => {
+    const home = makeHome()
+    const agent = makeFakeAgent('sess-legacy-early')
+    const gate = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const ctx = makeFakeCtx({ agentsMap: new Map([['sess-legacy-early', agent]]) })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: {}, rooms: {}, works: {} },
+      load: async () => {},
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async id => ctx.get('agents').get(id),
+      adoptLiveTurnMaps: async () => { entered.resolve(); await gate.promise },
+      startupLegacyTaskWorkMatcher: () => work => work.workId.startsWith('task:'),
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    installResume(rt)
+    rt.reconcileTasksAfterRestart = async () => {}
+    rt.settleRoomBatches = async () => {}
+    rt.reconcileApiRuns = async () => {}
+
+    rt.coordDb.createWork({ workId: 'task:legacy-fail-closed', botId: 'botA', kind: 'task', logicalAddress: 'task:legacy-fail-closed', sessionId: 'sess-legacy-early' })
+    rt.coordDb.receiveMessage({ workId: 'task:legacy-fail-closed', kind: 'request', bodyPreview: 'legacy', payload: { role: 'request', text: 'legacy' }, wake: true })
+    const startup = rt.adoptLiveWork()
+    await entered.promise
+    assert.equal(rt.isAdoptingLiveWork(), true)
+    await rt.kickScheduler()
+    assert.equal(await eventually(() => agent.followups.length > 0, 80), false, 'full scheduler kick cannot race before startup classification exists')
+    assert.equal(rt.coordDb.getWork('task:legacy-fail-closed').status, 'queued')
+    gate.resolve()
+    await startup
     ctx.dispose()
   })
 

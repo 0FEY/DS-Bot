@@ -551,6 +551,62 @@ export function install(rt) {
     owner.deliveryKey = work.activeDeliveryKey
   }
 
+  // Startup can prove that the successor has no copy while an earlier part is still
+  // unreadable. That unknown state must own the delivery just as strongly as a held
+  // adoption: otherwise the runtime sweeper treats a missing current-session D2 row as
+  // permission to mint a second key before the earlier part can hand the original on.
+  function noteHeldPartDeliveryRecovery(work, sessionId) {
+    if (typeof work?.workId !== 'string' || work.workId === ''
+      || typeof work.claimToken !== 'string' || work.claimToken === ''
+      || typeof work.activeDeliveryKey !== 'string' || work.activeDeliveryKey === '') return false
+    let owner = adoptionRecoveryClaims.get(work.workId)
+    if (owner === undefined) {
+      owner = { inflight: 0 }
+      adoptionRecoveryClaims.set(work.workId, owner)
+    }
+    owner.sessionId = typeof sessionId === 'string' && sessionId !== '' ? sessionId : work.sessionId
+    owner.claimToken = work.claimToken
+    owner.deliveryKey = work.activeDeliveryKey
+    owner.heldPart = true
+    return true
+  }
+
+  function verifyHeldPartDeliveryRecovery(workId, owner) {
+    if ((owner?.inflight ?? 0) > 0) return
+    owner.inflight += 1
+    void (async () => {
+      const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+      const work = coordDb?.getWork?.(workId)
+      if (work?.status !== 'running'
+        || work.claimToken !== owner.claimToken
+        || work.activeDeliveryKey !== owner.deliveryKey) {
+        clearAdoptionRecovery(workId)
+        return
+      }
+      if (activeWorkClaims.has(workId)) {
+        clearAdoptionRecovery(workId)
+        return
+      }
+      const target = work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress) ?? owner.sessionId
+      const held = typeof rt.hasHeldPartDelivery === 'function'
+        ? await rt.hasHeldPartDelivery(target, work)
+        : 'unknown'
+      if (held === 'absent') {
+        clearAdoptionRecovery(workId)
+        return
+      }
+      if (held === 'found') {
+        void rt.heldBack?.().catch(error => {
+          rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
+        })
+      }
+    })().catch(error => {
+      rt.warn?.('ds-bot: re-checking an earlier-part delivery for %s failed: %s', workId, error?.message ?? error)
+    }).finally(() => {
+      owner.inflight = Math.max(0, owner.inflight - 1)
+    })
+  }
+
   const adoptionRecoveryProtects = (workId, coordDb) => {
     const owner = adoptionRecoveryClaims.get(workId)
     if (owner === undefined) return false
@@ -608,7 +664,7 @@ export function install(rt) {
         if (owner !== undefined) owner.inflight += 1
         void adoptActiveDelivery(current, sessionId, held.deliveryStatus)
           .then((result) => {
-            if (result?.retrying === true || result?.held === true) return
+            if (result?.retrying === true || result?.held === true || result?.reconciled?.action === 'session_claim_occupied') return
             clearAdoptionRecovery(workId)
           })
           .catch(error => {
@@ -2472,6 +2528,9 @@ export function install(rt) {
     if (isStopped(coordDb)) return { swept: 0, kicked: false }
     restoreTransientRetries()
     for (const sessionId of heldAdoptions.keys()) retryHeldAdoptions(sessionId)
+    for (const [workId, owner] of adoptionRecoveryClaims.entries()) {
+      if (owner?.heldPart === true) verifyHeldPartDeliveryRecovery(workId, owner)
+    }
     void scanPendingDirectContinuations()
     let recoveredRunning = 0
     if (pumping === null) {
@@ -3986,7 +4045,8 @@ export function install(rt) {
           && occupying.claimToken === work.claimToken
           && occupying.deliveryKey === key
         if (occupying !== undefined && !sameDelivery) {
-          return { adopted: false, woken: false, reconciled: { action: 'session_claim_occupied', work: reconciled.work } }
+          rememberHeldAdoption(sessionId, reconciled.work ?? work, rechecked)
+          return { adopted: false, woken: false, held: true, reconciled: { action: 'session_claim_occupied', work: reconciled.work } }
         }
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
@@ -4450,6 +4510,7 @@ export function install(rt) {
     dispatchNote,
     moveSilentNotes,
     movePartDeliveryClaim,
+    noteHeldPartDeliveryRecovery,
     retireForegroundNotes,
     queryDeliveryStatus,
     readSessionEvidence,
