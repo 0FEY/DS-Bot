@@ -458,9 +458,10 @@ function facts(row, detail) {
   const context = model.contextWindow ?? row.info?.contextWindow
   const fallbackContext = context ?? (detail.family === 'pi-ai' ? detail.models?.defaults?.contextWindow : undefined)
   const input = model[key] ?? model.input ?? row.info?.input ?? row.info?.inputModalities ?? (detail.family === 'deepseek' ? undefined : detail.models?.defaults?.input)
+  const hasInheritedReasoning = Array.isArray(row.info?.reasoningLevels) && row.info.reasoningLevels.length > 0
   const reasoning = model.reasoningEfforts === false
     ? false
-    : Boolean((model.reasoningEfforts && typeof model.reasoningEfforts === 'object') || (row.info?.reasoningEfforts && typeof row.info.reasoningEfforts === 'object'))
+    : Boolean((model.reasoningEfforts && typeof model.reasoningEfforts === 'object') || hasInheritedReasoning)
   return { context, fallbackContext, image: Array.isArray(input) && input.includes('image'), reasoning }
 }
 
@@ -879,7 +880,7 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
         }))),
     reasoningLevels.length > 0 ? h(ReasoningEditor, {
       value: model.reasoningEfforts,
-      inherited: info.reasoningEfforts,
+      inherited: info.reasoningLevels,
       isCatalog: !detail.declared && row.info !== null,
       savedValue: detail.models?.overrides?.[row.id]?.reasoningEfforts
         ?? detail.models?.user?.find(item => item?.id === row.id)?.reasoningEfforts,
@@ -893,15 +894,16 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
 }
 
 // A model's reasoning levels: which levels it offers, and the value each one sends.
-// Off only turns reasoning off and sends nothing of its own. On a catalog model whose
-// native reasoning is enabled or unknown (cold start over an existing override), turning
-// the switch off writes `false` rather than omitting it; re-enabling after a cold-start
-// `false` clears the override so Save restores the catalog's true native levels.
+// Off accepts null (omit parameter) or an explicit wire string (e.g. "none" for OpenAI).
+// Built-in catalog models show their native supported level ids without fabricating wire
+// spellings; editing levels creates an explicit override (never silently seeding `off: null`)
+// with editable API values for every selected level and a one-click reset to built-in.
 function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, levels, levelsOnly, disabled, onChange }) {
-  const inheritedEfforts = inherited && typeof inherited === 'object' ? inherited : undefined
+  const inheritedLevels = Array.isArray(inherited) && inherited.length > 0 ? inherited : undefined
+  const customEfforts = value && typeof value === 'object' ? recordOf(value) : undefined
+  const usingInherited = value === undefined && inheritedLevels !== undefined
   const restoringCatalog = isCatalog && savedValue === false && value === undefined && inherited === undefined
-  const on = value === false ? false : (value !== undefined && value !== null ? true : inheritedEfforts !== undefined || restoringCatalog)
-  const efforts = on ? recordOf(value && typeof value === 'object' ? value : inheritedEfforts) : {}
+  const on = value === false ? false : (customEfforts !== undefined || usingInherited || restoringCatalog)
   const shown = levelsOnly ? levels.filter(level => level !== 'off') : levels
   const enable = (next) => {
     if (!next) {
@@ -916,30 +918,43 @@ function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, leve
   }
   const levelSwipe = useSwipeSelect({
     keys: shown,
-    isSelected: level => level in efforts,
+    isSelected: level => (customEfforts ? level in customEfforts : usingInherited ? inheritedLevels.includes(level) : false),
     canCommit: nextSet => [...nextSet].some(level => level !== 'off'),
     disabled: disabled || !on,
-    captureSnapshot: () => ({ ...efforts }),
-    onCommit: (nextSet, savedEfforts) => {
-      const source = savedEfforts ?? efforts
+    captureSnapshot: () => ({ efforts: customEfforts ? { ...customEfforts } : undefined, fromInherited: usingInherited }),
+    onCommit: (nextSet, snapshot) => {
+      const source = snapshot ? snapshot.efforts : customEfforts
+      const fromInherited = snapshot ? snapshot.fromInherited : usingInherited
       const next = {}
       for (const level of shown) {
         if (!nextSet.has(level)) continue
-        next[level] = Object.hasOwn(source, level) ? source[level] : (level === 'off' ? null : level)
+        // Never silently carry an unverified `off: null` from native catalog metadata
+        // (e.g. OpenAI models use `off: "none"` rather than omission). Users can still
+        // select `Off` explicitly in their custom override and set its API value below.
+        if (level === 'off' && fromInherited && inheritedLevels?.includes('off')) continue
+        next[level] = source && Object.hasOwn(source, level) ? source[level] : (level === 'off' ? null : level)
       }
       if (!Object.keys(next).some(item => item !== 'off')) return
       onChange(next)
     },
   })
-  const setWire = (level, wire) => onChange({ ...efforts, [level]: wire })
-  const wired = Object.keys(efforts).filter(level => level !== 'off' && shown.includes(level))
+  const setWire = (level, wire) => {
+    if (!customEfforts) return
+    onChange({ ...customEfforts, [level]: wire })
+  }
+  const wired = customEfforts ? shown.filter(level => level in customEfforts) : []
   return h('div', { className: 'bt-pv-reasoning' },
     h('div', { className: 'bt-pv-inline' },
       h('span', { className: 'bt-pv-inline-label' }, t('Reasoning')),
-      h(Switch, { on, label: t('Reasoning'), disabled, onChange: enable })),
+      h(Switch, { on, label: t('Reasoning'), disabled, onChange: enable }),
+      isCatalog && customEfforts !== undefined && !disabled
+        ? h('button', { type: 'button', className: 'bt-pv-link', onClick: () => onChange(undefined) }, t('Use built-in'))
+        : null),
     on ? h('div', { ...levelSwipe.containerProps, className: 'bt-pv-chips bt-pv-levels', role: 'group', 'aria-label': t('Reasoning levels') },
       shown.map((level, index) => h('button', {
-        key: level, type: 'button', className: 'bt-pv-chip', 'aria-pressed': level in efforts, disabled,
+        key: level, type: 'button', className: 'bt-pv-chip',
+        'aria-pressed': customEfforts ? level in customEfforts : usingInherited ? inheritedLevels.includes(level) : false,
+        disabled,
         ...levelSwipe.itemProps(level, index, disabled),
       }, levelName(level)))) : null,
     restoringCatalog ? h('div', { className: 'bt-pv-row-note' }, t('Save to restore the built-in reasoning levels.')) : null,
@@ -948,9 +963,17 @@ function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, leve
       h('div', { className: 'bt-pv-wire-list' }, wired.map(level => h('label', { key: level, className: 'bt-pv-wire' },
         h('span', null, levelName(level)),
         h('input', {
-          className: 'bt-input bt-pv-mono', value: efforts[level] ?? '', placeholder: level, disabled, spellCheck: false,
-          onChange: event => setWire(level, event.target.value),
-          onBlur: (event) => { if (event.target.value.trim() === '') setWire(level, level) },
+          className: 'bt-input bt-pv-mono',
+          value: customEfforts[level] ?? '',
+          placeholder: level === 'off' ? t('Omit') : level,
+          disabled,
+          spellCheck: false,
+          onChange: event => setWire(level, level === 'off' && event.target.value === '' ? null : event.target.value),
+          onBlur: (event) => {
+            const trimmed = event.target.value.trim()
+            if (level === 'off') { setWire('off', trimmed === '' ? null : trimmed); return }
+            if (trimmed === '') setWire(level, level)
+          },
         }))))) : null)
 }
 

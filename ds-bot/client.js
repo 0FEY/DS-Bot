@@ -3041,6 +3041,8 @@ var init_zh = __esm({
       "Model ids, e.g. gpt-5, o3": "模型 ID，可逗号分隔批量输入，如 gpt-5, o3",
       "At most {max} models can be kept": "最多只能保留 {max} 个模型",
       "Save to restore the built-in reasoning levels.": "保存后将恢复内置推理档位。",
+      "Use built-in": "恢复内置",
+      "Omit": "省略",
       "No model matches": "没有匹配的模型",
       "Reasoning": "推理",
       "Reasoning levels": "推理档位",
@@ -7129,6 +7131,8 @@ var init_ja = __esm({
       "Model ids, e.g. gpt-5, o3": "モデル ID（カンマ区切りで複数可、例: gpt-5, o3）",
       "At most {max} models can be kept": "保持できるモデルは最大 {max} 件です",
       "Save to restore the built-in reasoning levels.": "保存すると組み込みの推論レベルに戻ります。",
+      "Use built-in": "組み込みを使用",
+      "Omit": "省略",
       "No model matches": "一致するモデルはありません",
       "Reasoning": "推論",
       "Reasoning levels": "推論レベル",
@@ -11470,6 +11474,8 @@ var init_ko = __esm({
       "Model ids, e.g. gpt-5, o3": "모델 ID (쉼표로 여러 개 입력 가능, 예: gpt-5, o3)",
       "At most {max} models can be kept": "모델은 최대 {max}개까지 유지할 수 있습니다",
       "Save to restore the built-in reasoning levels.": "저장하면 기본 추론 단계가 복원됩니다.",
+      "Use built-in": "기본값 사용",
+      "Omit": "생략",
       "No model matches": "일치하는 모델이 없습니다",
       "Reasoning": "추론",
       "Reasoning levels": "추론 수준",
@@ -15812,6 +15818,8 @@ var init_es = __esm({
       "Model ids, e.g. gpt-5, o3": "ID de modelos, p. ej. gpt-5, o3",
       "At most {max} models can be kept": "Se pueden conservar como máximo {max} modelos",
       "Save to restore the built-in reasoning levels.": "Guarda para restaurar los niveles de razonamiento integrados.",
+      "Use built-in": "Usar integrado",
+      "Omit": "Omitir",
       "No model matches": "Ningún modelo coincide",
       "Reasoning": "Razonamiento",
       "Reasoning levels": "Niveles de razonamiento",
@@ -20110,6 +20118,8 @@ var init_fr = __esm({
       "Model ids, e.g. gpt-5, o3": "ID des modèles, p. ex. gpt-5, o3",
       "At most {max} models can be kept": "Au plus {max} modèles peuvent être conservés",
       "Save to restore the built-in reasoning levels.": "Enregistrez pour restaurer les niveaux de raisonnement intégrés.",
+      "Use built-in": "Utiliser intégré",
+      "Omit": "Omettre",
       "No model matches": "Aucun modèle ne correspond",
       "Reasoning": "Raisonnement",
       "Reasoning levels": "Niveaux de raisonnement",
@@ -24451,6 +24461,8 @@ var init_de = __esm({
       "Model ids, e.g. gpt-5, o3": "Modell-IDs, z. B. gpt-5, o3",
       "At most {max} models can be kept": "Höchstens {max} Modelle können behalten werden",
       "Save to restore the built-in reasoning levels.": "Speichern, um die integrierten Reasoning-Stufen wiederherzustellen.",
+      "Use built-in": "Standard verwenden",
+      "Omit": "Weglassen",
       "No model matches": "Kein Modell passt",
       "Reasoning": "Reasoning",
       "Reasoning levels": "Reasoning-Stufen",
@@ -74542,7 +74554,8 @@ function facts(row, detail) {
   const context = model.contextWindow ?? row.info?.contextWindow;
   const fallbackContext = context ?? (detail.family === "pi-ai" ? detail.models?.defaults?.contextWindow : void 0);
   const input = model[key] ?? model.input ?? row.info?.input ?? row.info?.inputModalities ?? (detail.family === "deepseek" ? void 0 : detail.models?.defaults?.input);
-  const reasoning = model.reasoningEfforts === false ? false : Boolean(model.reasoningEfforts && typeof model.reasoningEfforts === "object" || row.info?.reasoningEfforts && typeof row.info.reasoningEfforts === "object");
+  const hasInheritedReasoning = Array.isArray(row.info?.reasoningLevels) && row.info.reasoningLevels.length > 0;
+  const reasoning = model.reasoningEfforts === false ? false : Boolean(model.reasoningEfforts && typeof model.reasoningEfforts === "object" || hasInheritedReasoning);
   return { context, fallbackContext, image: Array.isArray(input) && input.includes("image"), reasoning };
 }
 function parseModelIds(raw) {
@@ -75125,7 +75138,7 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
     ),
     reasoningLevels.length > 0 ? (0, import_react83.createElement)(ReasoningEditor, {
       value: model.reasoningEfforts,
-      inherited: info.reasoningEfforts,
+      inherited: info.reasoningLevels,
       isCatalog: !detail.declared && row.info !== null,
       savedValue: detail.models?.overrides?.[row.id]?.reasoningEfforts ?? detail.models?.user?.find((item) => item?.id === row.id)?.reasoningEfforts,
       levels: reasoningLevels,
@@ -75141,10 +75154,11 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
   );
 }
 function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, levels, levelsOnly, disabled, onChange }) {
-  const inheritedEfforts = inherited && typeof inherited === "object" ? inherited : void 0;
+  const inheritedLevels = Array.isArray(inherited) && inherited.length > 0 ? inherited : void 0;
+  const customEfforts = value && typeof value === "object" ? recordOf(value) : void 0;
+  const usingInherited = value === void 0 && inheritedLevels !== void 0;
   const restoringCatalog = isCatalog && savedValue === false && value === void 0 && inherited === void 0;
-  const on = value === false ? false : value !== void 0 && value !== null ? true : inheritedEfforts !== void 0 || restoringCatalog;
-  const efforts = on ? recordOf(value && typeof value === "object" ? value : inheritedEfforts) : {};
+  const on = value === false ? false : customEfforts !== void 0 || usingInherited || restoringCatalog;
   const shown = levelsOnly ? levels.filter((level) => level !== "off") : levels;
   const enable = (next) => {
     if (!next) {
@@ -75159,23 +75173,28 @@ function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, leve
   };
   const levelSwipe = useSwipeSelect({
     keys: shown,
-    isSelected: (level) => level in efforts,
+    isSelected: (level) => customEfforts ? level in customEfforts : usingInherited ? inheritedLevels.includes(level) : false,
     canCommit: (nextSet) => [...nextSet].some((level) => level !== "off"),
     disabled: disabled || !on,
-    captureSnapshot: () => ({ ...efforts }),
-    onCommit: (nextSet, savedEfforts) => {
-      const source = savedEfforts ?? efforts;
+    captureSnapshot: () => ({ efforts: customEfforts ? { ...customEfforts } : void 0, fromInherited: usingInherited }),
+    onCommit: (nextSet, snapshot) => {
+      const source = snapshot ? snapshot.efforts : customEfforts;
+      const fromInherited = snapshot ? snapshot.fromInherited : usingInherited;
       const next = {};
       for (const level of shown) {
         if (!nextSet.has(level)) continue;
-        next[level] = Object.hasOwn(source, level) ? source[level] : level === "off" ? null : level;
+        if (level === "off" && fromInherited && inheritedLevels?.includes("off")) continue;
+        next[level] = source && Object.hasOwn(source, level) ? source[level] : level === "off" ? null : level;
       }
       if (!Object.keys(next).some((item) => item !== "off")) return;
       onChange(next);
     }
   });
-  const setWire = (level, wire) => onChange({ ...efforts, [level]: wire });
-  const wired = Object.keys(efforts).filter((level) => level !== "off" && shown.includes(level));
+  const setWire = (level, wire) => {
+    if (!customEfforts) return;
+    onChange({ ...customEfforts, [level]: wire });
+  };
+  const wired = customEfforts ? shown.filter((level) => level in customEfforts) : [];
   return (0, import_react83.createElement)(
     "div",
     { className: "bt-pv-reasoning" },
@@ -75183,7 +75202,8 @@ function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, leve
       "div",
       { className: "bt-pv-inline" },
       (0, import_react83.createElement)("span", { className: "bt-pv-inline-label" }, t("Reasoning")),
-      (0, import_react83.createElement)(Switch, { on, label: t("Reasoning"), disabled, onChange: enable })
+      (0, import_react83.createElement)(Switch, { on, label: t("Reasoning"), disabled, onChange: enable }),
+      isCatalog && customEfforts !== void 0 && !disabled ? (0, import_react83.createElement)("button", { type: "button", className: "bt-pv-link", onClick: () => onChange(void 0) }, t("Use built-in")) : null
     ),
     on ? (0, import_react83.createElement)(
       "div",
@@ -75192,7 +75212,7 @@ function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, leve
         key: level,
         type: "button",
         className: "bt-pv-chip",
-        "aria-pressed": level in efforts,
+        "aria-pressed": customEfforts ? level in customEfforts : usingInherited ? inheritedLevels.includes(level) : false,
         disabled,
         ...levelSwipe.itemProps(level, index, disabled)
       }, levelName(level)))
@@ -75208,13 +75228,18 @@ function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, leve
         (0, import_react83.createElement)("span", null, levelName(level)),
         (0, import_react83.createElement)("input", {
           className: "bt-input bt-pv-mono",
-          value: efforts[level] ?? "",
-          placeholder: level,
+          value: customEfforts[level] ?? "",
+          placeholder: level === "off" ? t("Omit") : level,
           disabled,
           spellCheck: false,
-          onChange: (event) => setWire(level, event.target.value),
+          onChange: (event) => setWire(level, level === "off" && event.target.value === "" ? null : event.target.value),
           onBlur: (event) => {
-            if (event.target.value.trim() === "") setWire(level, level);
+            const trimmed2 = event.target.value.trim();
+            if (level === "off") {
+              setWire("off", trimmed2 === "" ? null : trimmed2);
+              return;
+            }
+            if (trimmed2 === "") setWire(level, level);
           }
         })
       )))

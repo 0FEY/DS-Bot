@@ -95,16 +95,16 @@ function normalizeReasoningEfforts(raw) {
   return Object.keys(mapped).some(level => level !== 'off') ? mapped : undefined
 }
 
-function effortsFromModelInfo(info) {
+function reasoningLevelsFromModelInfo(info) {
   const efforts = info?.reasoning?.efforts
   if (!Array.isArray(efforts) || efforts.length === 0) return undefined
-  const mapped = {}
+  const levels = []
   for (const effort of efforts) {
     const id = typeof effort?.id === 'string' ? effort.id : ''
-    if (!THINKING_LEVELS.has(id)) continue
-    mapped[id] = id === 'off' ? null : id
+    if (!THINKING_LEVELS.has(id) || levels.includes(id)) continue
+    levels.push(id)
   }
-  return normalizeReasoningEfforts(mapped)
+  return levels.some(level => level !== 'off') ? levels : undefined
 }
 
 function openaiReasoningEfforts(info) {
@@ -557,10 +557,10 @@ export function install(rt) {
     }
   }
 
-  // Cached unmodified catalog reasoning per `provider\0modelId`, observed only when the
-  // user layer has no explicit reasoningEfforts override on that model. Preserves native
-  // catalog levels across `reasoningEfforts: false` saves and avoids repeat lookups.
-  const nativeCatalogEfforts = new Map()
+  // Cached unmodified catalog reasoning level ids per `provider\0modelId`, observed only
+  // when the user layer has no explicit reasoningEfforts override on that model. Stores
+  // supported level ids (never fabricated wire spellings) or `false` for non-reasoning.
+  const nativeCatalogLevels = new Map()
 
   // The models an endpoint (or a provider DSH ships) says it serves. The key typed for
   // the question goes with it and is not stored.
@@ -759,12 +759,10 @@ export function install(rt) {
     const reasoningLevels = isBuiltInGemini
       ? rawLevels.filter(level => ['minimal', 'low', 'medium', 'high'].includes(level))
       : rawLevels
-    // Surface each built-in pi-ai model's native reasoning efforts so the editor can
-    // display inherited reasoning state and write `false` when the user turns it off.
-    // Skip querying resolveModelInfo when the user already overrode reasoningEfforts
-    // (which would mask or distort the native catalog capability), reusing the cached
-    // unmodified catalog value whenever observed. Verified non-reasoning models carry
-    // `reasoningEfforts: false` on `info` to distinguish them from unknown cold-start state.
+    // Surface each built-in pi-ai model's native supported reasoning level ids (without
+    // guessing wire spellings) so the editor can show inherited reasoning state and write
+    // `false` when disabled. Verified non-reasoning models carry `reasoningLevels: false`
+    // to distinguish them from unknown cold-start state over an existing override.
     const nativeReasoning = new Map()
     if (family === 'pi-ai' && !declared && !isNew) {
       const explicitIds = new Set()
@@ -786,8 +784,8 @@ export function install(rt) {
       const toQuery = []
       for (const id of ids) {
         const cacheKey = `${entry.provider}\u0000${id}`
-        if (nativeCatalogEfforts.has(cacheKey)) {
-          nativeReasoning.set(id, nativeCatalogEfforts.get(cacheKey))
+        if (nativeCatalogLevels.has(cacheKey)) {
+          nativeReasoning.set(id, nativeCatalogLevels.get(cacheKey))
         } else if (!explicitIds.has(id) && typeof ctx.llm.resolveModelInfo === 'function') {
           toQuery.push([id, cacheKey])
         }
@@ -796,9 +794,9 @@ export function install(rt) {
         await Promise.all(toQuery.map(async ([id, cacheKey]) => {
           const info = await ctx.llm.resolveModelInfo(entry.provider, id).catch(() => undefined)
           if (info === undefined) return
-          const efforts = effortsFromModelInfo(info) ?? false
-          nativeCatalogEfforts.set(cacheKey, efforts)
-          nativeReasoning.set(id, efforts)
+          const levels = reasoningLevelsFromModelInfo(info) ?? false
+          nativeCatalogLevels.set(cacheKey, levels)
+          nativeReasoning.set(id, levels)
         }))
       }
     }
@@ -833,14 +831,14 @@ export function install(rt) {
           ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
           ...(model.maxTokens ? { maxTokens: model.maxTokens } : {}),
           ...(model.inputModalities ? { input: [...model.inputModalities] } : {}),
-          ...(nativeReasoning.has(model.id) ? { reasoningEfforts: nativeReasoning.get(model.id) } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningLevels: nativeReasoning.get(model.id) } : {}),
         })),
         served: catalog.map(model => ({
           id: model.id,
           ref: model.ref,
           name: model.name,
           ...(model.input ? { input: model.input } : {}),
-          ...(nativeReasoning.has(model.id) ? { reasoningEfforts: nativeReasoning.get(model.id) } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningLevels: nativeReasoning.get(model.id) } : {}),
         })),
         defaults,
         reasoningLevels,

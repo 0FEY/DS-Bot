@@ -600,14 +600,14 @@ test('built-in pi-ai providers expose reasoningLevels, cache native catalog reas
   assert.deepEqual(anthropic.models.reasoningLevels, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
   assert.equal(anthropic.models.levelsOnly, false)
   assert.equal(anthropic.models.maxModels, 500)
-  assert.deepEqual(anthropic.models.installed[0].reasoningEfforts, { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' })
+  assert.deepEqual(anthropic.models.installed[0].reasoningLevels, ['off', 'minimal', 'low', 'medium', 'high'])
   assert.equal(resolveCalls, 1)
 
   // Repeat read reuses the native catalog cache without re-querying resolveModelInfo.
   await rt.providerDetail('anthropic')
   assert.equal(resolveCalls, 1)
 
-  // Saving reasoningEfforts: false and reloading still exposes native catalog reasoning so turning it back on restores native levels.
+  // Saving reasoningEfforts: false and reloading still exposes native catalog reasoning levels so turning it back on restores native levels.
   currentUser.providers.anthropic.modelOverrides = { 'claude-haiku-4-5': { reasoningEfforts: false } }
   const afterDisable = await rt.saveProvider({
     provider: 'anthropic',
@@ -615,13 +615,13 @@ test('built-in pi-ai providers expose reasoningLevels, cache native catalog reas
     patch: { modelOverrides: { 'claude-haiku-4-5': { reasoningEfforts: false } } },
   })
   assert.deepEqual(afterDisable.models.overrides, { 'claude-haiku-4-5': { reasoningEfforts: false } })
-  assert.deepEqual(afterDisable.models.installed[0].reasoningEfforts, { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' })
+  assert.deepEqual(afterDisable.models.installed[0].reasoningLevels, ['off', 'minimal', 'low', 'medium', 'high'])
   assert.equal(resolveCalls, 1)
 
   const google = await rt.providerDetail('google')
   assert.deepEqual(google.models.reasoningLevels, ['minimal', 'low', 'medium', 'high'])
   assert.equal(google.models.levelsOnly, true)
-  assert.deepEqual(google.models.installed[0].reasoningEfforts, { low: 'low', medium: 'medium', high: 'high' })
+  assert.deepEqual(google.models.installed[0].reasoningLevels, ['low', 'medium', 'high'])
 
   // Creating a custom provider with >500 models refuses explicitly rather than silently truncating.
   const tooMany = Array.from({ length: 501 }, (_, i) => ({ id: `m-${i}` }))
