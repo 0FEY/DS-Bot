@@ -6506,8 +6506,21 @@ export function install(rt) {
           return joinRound(room, current, posts, agent)
         }
         sweepDequeuedPosts(running)
+        if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room) return
         if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
-        else startRound(room, posts, agent ?? await rt.resolveAgent(rt.sessionOfRoom(room)))
+        else {
+          const resolvedAgent = agent ?? await rt.resolveAgent(rt.sessionOfRoom(room))
+          if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room) return
+          const live = runningRound(room.id)
+          if (live !== undefined) return joinRound(room, live, posts, resolvedAgent)
+          if (finalizing.has(room.id)) {
+            laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+            return
+          }
+          const left = laterPosts.get(room.id) ?? []
+          laterPosts.delete(room.id)
+          startRound(room, [...left, ...posts], resolvedAgent)
+        }
         return
       }
       if (round.closed || round.abort?.signal.aborted) {
@@ -6758,26 +6771,13 @@ export function install(rt) {
         }
         if (!recoveredFinalized) {
           if (queuedRecoveredSeqs.length > 0) untrackRecoveredDispatches(room.id, queuedRecoveredSeqs)
-          if (runningRound(room.id) === undefined && !finalizing.has(room.id)) {
-            const later = laterPosts.get(room.id) ?? []
-            if (later.length > 0) {
-              const droppedLaterSeqs = later.map(post => post?.ledgerDispatchSeq).filter(Number.isInteger)
-              if (droppedLaterSeqs.length > 0) {
-                untrackRecoveredDispatches(room.id, droppedLaterSeqs)
-                const keptLater = later.filter(post => !Number.isInteger(post?.ledgerDispatchSeq))
-                if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
-                else laterPosts.delete(room.id)
-              }
-            }
-          }
-          if (
-            !controller.signal.aborted
+          const roomHealthy = !controller.signal.aborted
             && !stoppedFinishing.has(room.id)
             && !disposed
             && !rt.deletingRooms?.has(room.id)
             && rt.roomOf(room.id) === room
             && rt.readOnly?.() === undefined
-          ) {
+          if (roomHealthy) {
             const remainingLater = laterPosts.get(room.id) ?? []
             if (!openingFailed && remainingLater.length > 0 && runningRound(room.id) === undefined && !finalizing.has(room.id)) {
               laterPosts.delete(room.id)
@@ -6790,6 +6790,18 @@ export function install(rt) {
             if (hasPendingRoomLedgerWork(room)) schedulePendingRoomLedgerRetry(room.id)
             else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
           } else {
+            if (runningRound(room.id) === undefined && !finalizing.has(room.id)) {
+              const later = laterPosts.get(room.id) ?? []
+              if (later.length > 0) {
+                const droppedLaterSeqs = later.map(post => post?.ledgerDispatchSeq).filter(Number.isInteger)
+                if (droppedLaterSeqs.length > 0) {
+                  untrackRecoveredDispatches(room.id, droppedLaterSeqs)
+                  const keptLater = later.filter(post => !Number.isInteger(post?.ledgerDispatchSeq))
+                  if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
+                  else laterPosts.delete(room.id)
+                }
+              }
+            }
             clearPendingRoomLedgerRetry(room.id)
           }
         }
@@ -6805,12 +6817,16 @@ export function install(rt) {
   }
 
   async function runRoundFrom(room, queued, agent, key, signal, holder, onRecoveredFinalized) {
+    const dispatchedState = queued.some(post => Number.isInteger(post?.ledgerDispatchSeq))
+      ? dispatchedStateOf(rt.ledger?.records?.(bookOf(room.id)) ?? [])
+      : undefined
     const filtered = queued.filter((post) => {
       if (isStoppedRelay(post)) return false
       if (post.botId === undefined && post.kickoff !== true) {
         const rpcId = typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
         const inboxId = typeof post.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
         if (isRoomIdentityCancelled(room, { inboxId, rpcId })) return false
+        if (Number.isInteger(post.ledgerDispatchSeq) && dispatchedState?.dispatchedAll?.has(post.ledgerDispatchSeq) === true) return false
         if (post.logged === undefined && findRoomLedgerHandover(room.id, { inboxId, rpcId }).persisted === true) return false
       }
       return true
@@ -6979,7 +6995,12 @@ export function install(rt) {
       // are never woken, however long the post queued, and nothing is scanned or merged
       // a second time (the admission-time merge is the single one).
       const admissionDuplicateIds = post.dedupAdmitted === true ? new Set((post.dedupDuplicateIds ?? []).filter(Boolean)) : undefined
-      const skipSpeakerIds = post.skipSpeakerIds
+      const doneBotsForPost = Number.isInteger(post.ledgerDispatchSeq)
+        ? dispatchedState?.dispatchedBots?.get(post.ledgerDispatchSeq)
+        : undefined
+      const skipSpeakerIds = doneBotsForPost === undefined || doneBotsForPost.size === 0
+        ? post.skipSpeakerIds
+        : new Set([...(post.skipSpeakerIds ?? []), ...doneBotsForPost])
       const speakers = (admissionDuplicateIds === undefined
         ? opened.speakers
         : opened.speakers.filter(peer => !admissionDuplicateIds.has(peer.id)))
@@ -9258,6 +9279,110 @@ export function install(rt) {
     }
     if (batch.length < pending.length) schedulePendingRoomLedgerRetry(room.id)
     if (batch.length === 0) return 0
+    if (running === undefined && !finalizing.has(room.id)) {
+      const currentLater = laterPosts.get(room.id)
+      if (Array.isArray(currentLater) && currentLater.length > 0) {
+        const pendingBySeq = new Map(pending.map(item => [item.record.seq, item]))
+        const { dispatchedAll } = dispatchedStateOf(rt.ledger?.records?.(bookOf(room.id)) ?? [])
+        const boundEntries = []
+        let laterChanged = false
+        for (const post of currentLater) {
+          if (post?.botId !== undefined || post?.kickoff === true) {
+            boundEntries.push({ post, seq: undefined })
+            continue
+          }
+          const rpcId = typeof post?.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
+          const inboxId = typeof post?.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
+          if (isRoomIdentityCancelled(room, { inboxId, rpcId })) {
+            laterChanged = true
+            continue
+          }
+          const matchedSeq = Number.isInteger(post?.ledgerDispatchSeq)
+            ? post.ledgerDispatchSeq
+            : findMatchingRoomLedgerDispatchRecord(room.id, { inboxId, rpcId })?.seq
+          if (Number.isInteger(matchedSeq) && dispatchedAll?.has(matchedSeq) === true) {
+            laterChanged = true
+            continue
+          }
+          const pendingItem = Number.isInteger(matchedSeq) ? pendingBySeq.get(matchedSeq) : undefined
+          if (pendingItem !== undefined) {
+            const prevSkip = post.skipSpeakerIds
+            const nextSkip = pendingItem.skipSpeakerIds
+            const skipChanged = (prevSkip?.size ?? 0) !== (nextSkip?.size ?? 0)
+              || (prevSkip !== undefined && [...prevSkip].some(id => !nextSkip?.has(id)))
+            if (post.logged !== matchedSeq || post.ledgerDispatchSeq !== matchedSeq || (pendingItem.references !== undefined && post.references === undefined) || skipChanged) {
+              laterChanged = true
+              const boundPost = {
+                ...post,
+                logged: matchedSeq,
+                ledgerDispatchSeq: matchedSeq,
+                ...(pendingItem.references !== undefined && post.references === undefined ? { references: pendingItem.references } : {}),
+                ...(nextSkip !== undefined ? { skipSpeakerIds: nextSkip } : {}),
+              }
+              if (nextSkip === undefined && 'skipSpeakerIds' in boundPost) delete boundPost.skipSpeakerIds
+              boundEntries.push({ post: boundPost, seq: matchedSeq })
+              continue
+            }
+          }
+          boundEntries.push({ post, seq: matchedSeq })
+        }
+        const laterSeqToIndex = new Map()
+        for (let i = 0; i < boundEntries.length; i += 1) {
+          const seq = boundEntries[i].seq
+          if (Number.isInteger(seq) && !laterSeqToIndex.has(seq)) laterSeqToIndex.set(seq, i)
+        }
+        const firstIdx = laterSeqToIndex.get(batch[0].record.seq)
+        if (
+          firstIdx !== undefined
+          && firstIdx > 0
+          && boundEntries.slice(0, firstIdx).every(entry => entry.post?.botId !== undefined || entry.post?.kickoff === true)
+        ) {
+          const leadingBotPosts = boundEntries.slice(0, firstIdx).map(entry => entry.post)
+          const remainingLater = boundEntries.slice(firstIdx).map(entry => entry.post)
+          if (remainingLater.length > 0) laterPosts.set(room.id, remainingLater)
+          else laterPosts.delete(room.id)
+          startRound(room, leadingBotPosts, agent)
+          return leadingBotPosts.length
+        }
+        if (batch.length > 1) {
+          const keptBatch = []
+          let laterCursor = firstIdx === undefined ? 0 : firstIdx
+          for (let i = 0; i < batch.length; i += 1) {
+            const item = batch[i]
+            const idx = laterSeqToIndex.get(item.record.seq)
+            if (idx === undefined) {
+              if (i === 0 || laterCursor === 0) keptBatch.push(item)
+              else break
+            } else if (i === 0) {
+              keptBatch.push(item)
+              laterCursor = idx + 1
+            } else if (idx === laterCursor) {
+              keptBatch.push(item)
+              laterCursor = idx + 1
+            } else {
+              break
+            }
+          }
+          if (keptBatch.length < batch.length) {
+            batch = keptBatch
+            schedulePendingRoomLedgerRetry(room.id)
+          }
+        }
+        const selectedSeqSet = new Set(batch.map(item => item.record.seq))
+        const nextLater = []
+        for (const entry of boundEntries) {
+          if (Number.isInteger(entry.seq) && selectedSeqSet.has(entry.seq)) {
+            laterChanged = true
+            continue
+          }
+          nextLater.push(entry.post)
+        }
+        if (laterChanged) {
+          if (nextLater.length > 0) laterPosts.set(room.id, nextLater)
+          else laterPosts.delete(room.id)
+        }
+      }
+    }
     const batchSeqSet = new Set(batch.map(item => item.record.seq))
     const currentRoomInbox = rt.roomInbox.get(room.id)
     if (Array.isArray(currentRoomInbox) && currentRoomInbox.length > 0 && liveRoomAgent?.status !== 'running') {
@@ -9269,44 +9394,6 @@ export function install(rt) {
       if (keptInbox.length !== currentRoomInbox.length) {
         if (keptInbox.length > 0) rt.roomInbox.set(room.id, keptInbox)
         else rt.roomInbox.delete(room.id)
-      }
-    }
-    if (running === undefined && !finalizing.has(room.id)) {
-      const currentLater = laterPosts.get(room.id)
-      if (Array.isArray(currentLater) && currentLater.length > 0) {
-        const pendingBySeq = new Map(pending.map(item => [item.record.seq, item]))
-        const nextLater = []
-        let changed = false
-        for (const post of currentLater) {
-          if (post?.botId !== undefined) {
-            nextLater.push(post)
-            continue
-          }
-          const matchedSeq = Number.isInteger(post?.ledgerDispatchSeq)
-            ? post.ledgerDispatchSeq
-            : findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId })?.seq
-          if (Number.isInteger(matchedSeq) && batchSeqSet.has(matchedSeq)) {
-            changed = true
-            continue
-          }
-          const pendingItem = Number.isInteger(matchedSeq) ? pendingBySeq.get(matchedSeq) : undefined
-          if (pendingItem !== undefined && (post.logged !== matchedSeq || post.ledgerDispatchSeq !== matchedSeq || (pendingItem.references !== undefined && post.references === undefined))) {
-            changed = true
-            nextLater.push({
-              ...post,
-              logged: matchedSeq,
-              ledgerDispatchSeq: matchedSeq,
-              ...(pendingItem.references !== undefined && post.references === undefined ? { references: pendingItem.references } : {}),
-              ...(pendingItem.skipSpeakerIds !== undefined ? { skipSpeakerIds: pendingItem.skipSpeakerIds } : {}),
-            })
-            continue
-          }
-          nextLater.push(post)
-        }
-        if (changed) {
-          if (nextLater.length > 0) laterPosts.set(room.id, nextLater)
-          else laterPosts.delete(room.id)
-        }
       }
     }
     for (const { record } of batch) {
