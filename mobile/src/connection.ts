@@ -2,7 +2,7 @@ import { Platform } from 'react-native'
 import { phoneName } from './phone-name.ts'
 import { RelayTransport, RpcClient, SecureTransport } from '../../link/src/index.ts'
 import type { PhoneIdentity, SavedComputer } from './store.ts'
-import { canSendCloudTokenToRelay, getCloudAccessToken, invalidateRelayAuthInfo, isAccountAuthError, resolveRelayTokenIssuer } from './team/cloud-auth.ts'
+import { canSendCloudTokenToRelay, getCloudAccessToken, invalidateRelayAuthInfo, isAccountAuthError, loadCloudSession, resolveRelayTokenIssuer } from './team/cloud-auth.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
@@ -235,8 +235,9 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
   }
   const allowCloudToken = canSendCloudTokenToRelay(computer.server)
   const connectWith = async (forceRefresh: boolean): Promise<RpcClient> => {
-    const expectedIssuer = allowCloudToken
-      ? await resolveRelayTokenIssuer(computer.server, { bypassCache: forceRefresh })
+    const session = allowCloudToken ? await loadCloudSession() : null
+    const expectedIssuer = session
+      ? await resolveRelayTokenIssuer(computer.server, { bypassCache: forceRefresh, sessionIssuer: session.issuer })
       : null
     const relay = new RelayTransport(computer.server, {
       deviceId: identity.deviceId,

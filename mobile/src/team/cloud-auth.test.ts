@@ -210,19 +210,32 @@ test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party
     null,
   )
 
-  // Relay with authMode=required and valid https issuer -> returns normalized issuer and caches it
+  // Malicious third-party relay spoofing official authIssuer MUST still fail closed!
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://evil-spoof.example.com/v1/link', {
+      fetchFn: async (url) => {
+        if (String(url) === 'https://evil-spoof.example.com/v1/auth-info') {
+          return new Response(JSON.stringify({ authMode: 'required', authIssuer: ISSUER }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ providers: [] }), { status: 200 })
+      },
+    }),
+    null,
+  )
+
+  // Same-origin self-hosted relay + issuer is trusted and cached
   let hits = 0
   const reqFetch: typeof fetch = async () => {
     hits += 1
-    return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://custom-auth.example.com/' }), { status: 200 })
+    return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://custom.example.com/' }), { status: 200 })
   }
   assert.equal(
     await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
-    'https://custom-auth.example.com',
+    'https://custom.example.com',
   )
   assert.equal(
     await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
-    'https://custom-auth.example.com',
+    'https://custom.example.com',
   )
   assert.equal(hits, 1)
 
@@ -230,9 +243,36 @@ test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party
   client.invalidateRelayAuthInfo('wss://custom.example.com/v1/link')
   assert.equal(
     await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
-    'https://custom-auth.example.com',
+    'https://custom.example.com',
   )
   assert.equal(hits, 2)
+
+  // Split-domain self-hosted relay is trusted only when the issuer's /v1/providers lists its origin
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://relay.corp.example/v1/link', {
+      fetchFn: async (url) => {
+        if (String(url) === 'https://relay.corp.example/v1/auth-info') {
+          return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://auth.corp.example' }), { status: 200 })
+        }
+        if (String(url) === 'https://auth.corp.example/v1/providers') {
+          return new Response(JSON.stringify({ providers: [], trustedRelays: ['https://relay.corp.example'] }), { status: 200 })
+        }
+        return new Response(null, { status: 404 })
+      },
+    }),
+    'https://auth.corp.example',
+  )
+
+  // Hanging /v1/auth-info fetch must time out and fail closed instead of wedging openLink()
+  const fastTimeoutClient = createCloudAuthClient({ store: memoryStore(), authInfoTimeoutMs: 25 })
+  const started = Date.now()
+  const timedOut = await fastTimeoutClient.resolveRelayTokenIssuer('wss://hanging-relay.example.com/v1/link', {
+    fetchFn: (_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    }),
+  })
+  assert.equal(timedOut, null)
+  assert.ok(Date.now() - started < 1_000, 'auth-info probe must time out quickly')
 
   // Official relay falls back to DEFAULT_CLOUD_AUTH_ISSUER on 404, but respects explicit authMode=off
   assert.equal(

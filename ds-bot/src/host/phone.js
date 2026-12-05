@@ -24,12 +24,18 @@ import {
   sealPushEnvelope,
 } from '../../link.js'
 import { BROWSER_ALLOWED } from '../shared/browser-endpoints.js'
+import {
+  DEFAULT_CLOUD_AUTH_ISSUER,
+  canSendCloudTokenToRelay,
+  isOfficialRelayUrl,
+  isRelayTrustedForIssuer,
+  normalizeStrictIssuer,
+  relayAuthInfoUrl,
+} from '../shared/cloud-auth-issuer.js'
 import { computerOnlyError, unclassifiedRemoteError } from '../shared/remote-endpoints.js'
-import { DEFAULT_CLOUD_AUTH_ISSUER, normalizeStrictIssuer } from './cloud-auth.js'
 
 const FILE = 'phone.json'
 const SERVER = /^wss?:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/i
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 const AUTH_INFO_CACHE_MS = 30_000
 const AUTH_INFO_TIMEOUT_MS = 5_000
 const MAX_PUSH_QUEUE = 16
@@ -38,51 +44,39 @@ const PUSH_TEXT_MAX_BYTES = 600
 const PUSH_NAME_MAX_BYTES = 120
 const PUSH_HOST_MAX_BYTES = 80
 export const DEFAULT_SERVER = `wss://relay.dsbot.app${LINK_PATH}`
-export { BROWSER_ALLOWED }
+export { BROWSER_ALLOWED, canSendCloudTokenToRelay, isRelayTrustedForIssuer, relayAuthInfoUrl }
 
-export function canSendCloudTokenToRelay(rawUrl) {
-  try {
-    const parsed = new URL(String(rawUrl ?? ''))
-    if (parsed.username !== '' || parsed.password !== '') return false
-    if (parsed.protocol === 'wss:') return parsed.host.length > 0
-    if (parsed.protocol === 'ws:') return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
-    return false
-  } catch {
-    return false
+async function fetchIssuerTrustedRelays(authIssuer, { fetchFn = fetch, cache, now = () => Date.now() } = {}) {
+  const key = `trusted:${authIssuer}`
+  if (cache) {
+    const cached = cache.get(key)
+    if (cached && now() - cached.at < AUTH_INFO_CACHE_MS) return cached.relays
   }
+  try {
+    const res = await fetchFn(`${authIssuer}/v1/providers`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(AUTH_INFO_TIMEOUT_MS),
+    })
+    if (res.ok) {
+      const json = await res.json().catch(() => null)
+      const relays = Array.isArray(json?.trustedRelays)
+        ? json.trustedRelays.map(entry => normalizeStrictIssuer(entry)).filter(Boolean)
+        : []
+      cache?.set(key, { at: now(), relays })
+      return relays
+    }
+  } catch { /* fail closed: no extra trusted relays */ }
+  return []
 }
 
-export function relayAuthInfoUrl(rawUrl) {
-  if (!canSendCloudTokenToRelay(rawUrl)) return null
-  try {
-    const parsed = new URL(String(rawUrl ?? ''))
-    parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:'
-    parsed.pathname = parsed.pathname.replace(/\/v1\/link\/?$/, '') + '/v1/auth-info'
-    parsed.search = ''
-    parsed.hash = ''
-    return parsed.toString()
-  } catch {
-    return null
-  }
-}
-
-function isOfficialRelayUrl(rawUrl) {
-  try {
-    const parsed = new URL(String(rawUrl ?? ''))
-    if (parsed.protocol !== 'wss:' || parsed.username !== '' || parsed.password !== '') return false
-    if (parsed.hostname.toLowerCase() !== 'relay.dsbot.app') return false
-    if (parsed.port !== '' && parsed.port !== '443') return false
-    return parsed.pathname === LINK_PATH || parsed.pathname === `${LINK_PATH}/`
-  } catch {
-    return false
-  }
-}
-
-export async function resolveRelayCloudIssuer(rawUrl, { fetchFn = fetch, bypassCache = false, cache, now = () => Date.now() } = {}) {
+export async function resolveRelayCloudIssuer(rawUrl, { fetchFn = fetch, bypassCache = false, cache, now = () => Date.now(), sessionIssuer } = {}) {
   const infoUrl = relayAuthInfoUrl(rawUrl)
   if (!infoUrl) return null
+  const normalizedSession = sessionIssuer !== undefined ? normalizeStrictIssuer(sessionIssuer) : null
+  if (sessionIssuer !== undefined && normalizedSession === null) return null
+  const cacheKey = normalizedSession ? `${infoUrl}|${normalizedSession}` : infoUrl
   if (!bypassCache && cache) {
-    const cached = cache.get(infoUrl)
+    const cached = cache.get(cacheKey)
     if (cached && now() - cached.at < AUTH_INFO_CACHE_MS) return cached.issuer
   }
   try {
@@ -93,12 +87,28 @@ export async function resolveRelayCloudIssuer(rawUrl, { fetchFn = fetch, bypassC
     if (res.ok) {
       const json = await res.json().catch(() => null)
       const mode = json?.authMode === 'required' || json?.authMode === 'optional' ? json.authMode : 'off'
-      const safeIssuer = mode === 'off' ? null : normalizeStrictIssuer(json?.authIssuer)
-      cache?.set(infoUrl, { at: now(), issuer: safeIssuer })
-      return safeIssuer
+      const advertisedIssuer = mode === 'off' ? null : normalizeStrictIssuer(json?.authIssuer)
+      let trustedIssuer = null
+      if (advertisedIssuer !== null && (normalizedSession === null || advertisedIssuer === normalizedSession)) {
+        if (isRelayTrustedForIssuer(rawUrl, advertisedIssuer)) {
+          trustedIssuer = advertisedIssuer
+        } else {
+          // Relay claims an issuer on a different origin/host: verify directly with the
+          // authoritative issuer's /v1/providers trustedRelays list before trusting it.
+          const relays = await fetchIssuerTrustedRelays(advertisedIssuer, { fetchFn, cache, now })
+          if (isRelayTrustedForIssuer(rawUrl, advertisedIssuer, relays)) {
+            trustedIssuer = advertisedIssuer
+          }
+        }
+      }
+      cache?.set(cacheKey, { at: now(), issuer: trustedIssuer })
+      return trustedIssuer
     }
   } catch { /* fall through to fail-closed / official-relay fallback */ }
-  return isOfficialRelayUrl(rawUrl) ? DEFAULT_CLOUD_AUTH_ISSUER : null
+  if (isOfficialRelayUrl(rawUrl) && (normalizedSession === null || normalizedSession === DEFAULT_CLOUD_AUTH_ISSUER)) {
+    return DEFAULT_CLOUD_AUTH_ISSUER
+  }
+  return null
 }
 
 function trimUtf8(value, maxBytes) {
@@ -545,18 +555,20 @@ export function install(rt, { fetchFn } = {}) {
       accessToken: data.accessToken,
       ...(allowCloudToken ? {
         getAccountToken: async (opts) => {
+          const view = rt.cloudAuthView?.()
+          if (!view?.signedIn || !view.issuer) return undefined
           const expectedIssuer = await resolveRelayCloudIssuer(targetServer, {
             fetchFn: fetchFn ?? fetch,
             bypassCache: opts?.forceRefresh === true,
             cache: authInfoCache,
+            sessionIssuer: view.issuer,
           })
-          if (!expectedIssuer) return undefined
+          if (!expectedIssuer || expectedIssuer !== view.issuer) return undefined
           return rt.cloudAuthToken?.({ ...opts, issuer: expectedIssuer })
         },
       } : {}),
       onAuthError: () => {
-        const infoUrl = relayAuthInfoUrl(targetServer)
-        if (infoUrl) authInfoCache.delete(infoUrl)
+        authInfoCache.clear()
         rt.notifyLive?.()
       },
       name: hostname(),

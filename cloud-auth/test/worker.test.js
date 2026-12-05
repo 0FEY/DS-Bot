@@ -581,3 +581,19 @@ test('invalid custom Google/GitHub auth URL env vars safely fall back to default
     env.DB.close()
   }
 })
+
+test('/v1/providers advertises sanitized TRUSTED_RELAY_ORIGINS when configured', async () => {
+  resetRateLimits()
+  const env = await makeEnv({
+    TRUSTED_RELAY_ORIGINS: 'https://relay.corp.example/v1/link, http://insecure.example, invalid-url, http://127.0.0.1:8787',
+  })
+  try {
+    const res = await handleRequest(new Request(`${ISSUER}/v1/providers`), env)
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.deepEqual(body.trustedRelays, ['https://relay.corp.example', 'http://127.0.0.1:8787'])
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})

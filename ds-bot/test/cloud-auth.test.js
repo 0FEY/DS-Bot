@@ -217,11 +217,50 @@ test('resolveRelayCloudIssuer fails closed on third-party/off relays and cloudAu
   })
   assert.equal(errIssuer, null)
 
-  // Third-party relay advertising a valid https issuer returns that issuer (caller binds against signed-in issuer)
-  const validIssuer = await phone.resolveRelayCloudIssuer('wss://custom-relay.example.com/v1/link', {
-    fetchFn: async () => new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://other-auth.example.com/' }), { status: 200 }),
+  // Malicious third-party relay spoofing the official authIssuer MUST still be rejected!
+  const spoofedOfficial = await phone.resolveRelayCloudIssuer('wss://evil-relay.example.com/v1/link', {
+    fetchFn: async (url) => {
+      if (String(url) === 'https://evil-relay.example.com/v1/auth-info') {
+        return new Response(JSON.stringify({ authMode: 'required', authIssuer: cloudAuth.DEFAULT_CLOUD_AUTH_ISSUER }), { status: 200 })
+      }
+      if (String(url) === `${cloudAuth.DEFAULT_CLOUD_AUTH_ISSUER}/v1/providers`) {
+        return new Response(JSON.stringify({ providers: [] }), { status: 200 })
+      }
+      return new Response(null, { status: 404 })
+    },
   })
-  assert.equal(validIssuer, 'https://other-auth.example.com')
+  assert.equal(spoofedOfficial, null)
+
+  // Malicious third-party relay spoofing a custom issuer not authorizing it MUST be rejected
+  const spoofedCustom = await phone.resolveRelayCloudIssuer('wss://evil-relay.example.com/v1/link', {
+    fetchFn: async (url) => {
+      if (String(url) === 'https://evil-relay.example.com/v1/auth-info') {
+        return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://other-auth.example.com/' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ providers: [], trustedRelays: ['https://relay.other-auth.example.com'] }), { status: 200 })
+    },
+  })
+  assert.equal(spoofedCustom, null)
+
+  // Same-origin self-hosted relay + issuer is trusted directly
+  const sameOriginIssuer = await phone.resolveRelayCloudIssuer('wss://selfhosted.example.com/v1/link', {
+    fetchFn: async () => new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://selfhosted.example.com/' }), { status: 200 }),
+  })
+  assert.equal(sameOriginIssuer, 'https://selfhosted.example.com')
+
+  // Split-domain self-hosted relay is trusted only when the issuer's /v1/providers explicitly authorizes it
+  const issuerAuthorized = await phone.resolveRelayCloudIssuer('wss://relay.corp.example/v1/link', {
+    fetchFn: async (url) => {
+      if (String(url) === 'https://relay.corp.example/v1/auth-info') {
+        return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://auth.corp.example' }), { status: 200 })
+      }
+      if (String(url) === 'https://auth.corp.example/v1/providers') {
+        return new Response(JSON.stringify({ providers: [], trustedRelays: ['https://relay.corp.example'] }), { status: 200 })
+      }
+      return new Response(null, { status: 404 })
+    },
+  })
+  assert.equal(issuerAuthorized, 'https://auth.corp.example')
 
   // Official relay falls back to DEFAULT_CLOUD_AUTH_ISSUER only when /v1/auth-info is unavailable,
   // and still respects explicit authMode=off

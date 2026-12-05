@@ -8,8 +8,9 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
+import { DEFAULT_CLOUD_AUTH_ISSUER, normalizeStrictIssuer } from '../shared/cloud-auth-issuer.js'
 
-export const DEFAULT_CLOUD_AUTH_ISSUER = 'https://auth.dsbot.app'
+export { DEFAULT_CLOUD_AUTH_ISSUER, normalizeStrictIssuer }
 export const CLOUD_AUTH_PROVIDERS = Object.freeze(['google', 'github', 'zhihu'])
 
 const FILE = 'cloud-auth.json'
@@ -20,19 +21,6 @@ const PROVIDERS_CACHE_MS = 60_000
 const FETCH_TIMEOUT_MS = 15_000
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
-
-export function normalizeStrictIssuer(raw) {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim().replace(/\/+$/, '')
-  if (trimmed === '') return null
-  let parsed
-  try { parsed = new URL(trimmed) } catch { return null }
-  if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return null
-  const isHttps = parsed.protocol === 'https:'
-  const host = parsed.hostname.toLowerCase()
-  const isLoopback = parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1')
-  return isHttps || isLoopback ? parsed.origin : null
-}
 
 function normalizeIssuer(raw) {
   return normalizeStrictIssuer(raw) ?? DEFAULT_CLOUD_AUTH_ISSUER

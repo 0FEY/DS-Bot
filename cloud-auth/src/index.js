@@ -78,6 +78,22 @@ function allowedWebOrigins(env) {
     .filter(Boolean)
 }
 
+function trustedRelayOrigins(env) {
+  return parseList(env?.TRUSTED_RELAY_ORIGINS, [])
+    .map((entry) => {
+      try {
+        const parsed = new URL(entry)
+        if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') return null
+        const host = parsed.hostname.toLowerCase()
+        const isLoopback = parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1')
+        return parsed.protocol === 'https:' || isLoopback ? parsed.origin : null
+      } catch {
+        return null
+      }
+    })
+    .filter(Boolean)
+}
+
 function corsHeaders(request, env) {
   const origin = request.headers.get('origin')
   if (!origin) return {}
@@ -729,11 +745,13 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
 
   if (request.method === 'GET' && (url.pathname === '/v1/providers' || url.pathname === '/v1/config')) {
     const issuer = resolveIssuer(request, env)
+    const trustedRelays = trustedRelayOrigins(env)
     return jsonResponse({
       issuer,
       audience: resolveAudience(env),
       jwks_uri: `${issuer}/.well-known/jwks.json`,
       providers: listConfiguredProviders(env),
+      ...(trustedRelays.length > 0 ? { trustedRelays } : {}),
     }, { status: 200, cache: 'public, max-age=60', request, env })
   }
 
