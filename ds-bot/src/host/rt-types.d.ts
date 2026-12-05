@@ -1284,6 +1284,8 @@ export interface HostRuntime {
   renewMemory: any
   /** @owner src/host/roster.js */
   reorderSections: any
+  /** @owner src/host/feed.js */
+  replayFeed: any
   /** @owner src/host/update.js */
   repoStars: any
   /** @owner src/host/approvals.js */
