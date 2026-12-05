@@ -38562,6 +38562,8 @@ button:hover .bt-you{background:color-mix(in srgb,var(--bt-ink) 9%,var(--bt-side
 body[data-ds-dark-theme] .bt-menu{background:color-mix(in srgb,var(--bt-card) 96%,var(--bt-ink) 4%)}
 .bt-menu button{display:flex;align-items:center;gap:4px;width:100%;min-height:30px;text-align:left;border:0;background:none;border-radius:6px;padding:6px 8px;font:inherit;font-size:13px;line-height:18px;color:var(--bt-ink);cursor:pointer;box-sizing:border-box}
 .bt-menu button:hover{background:var(--bt-hover)}
+.bt-menu button[data-danger]{color:var(--bt-danger)}
+.bt-menu button[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-menu button svg{flex:none;width:16px;height:16px;margin:0 1px}
 .bt-menu .bt-danger{color:var(--bt-danger)}
 .bt-menu-sep{height:.5px;flex:none;background:var(--bt-line-2);margin:4px 8px}
@@ -38682,6 +38684,7 @@ button.bt-select{display:inline-flex;align-items:center;line-height:18px;white-s
 .bt-set-control>.bt-model-trigger:not([data-wide]){min-width:148px;min-height:34px;padding:5px 10px 5px 12px;justify-content:space-between;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-hover);box-shadow:none;font-size:13px}
 .bt-set-control>.bt-model-trigger:not([data-wide]):hover,.bt-set-control>.bt-model-trigger:not([data-wide])[aria-expanded=true]{background:var(--bt-active)}
 .bt-select:hover:not(:disabled){background-color:var(--bt-active)}
+.bt-select[data-danger]{color:var(--bt-danger)}
 .bt-select:disabled{opacity:.45;cursor:default}
 /* The open list is drawn by the system, which follows color-scheme rather than the theme's colors. */
 body[data-ds-dark-theme] .bt-select{color-scheme:dark}
@@ -62060,6 +62063,7 @@ function PreferenceSelect({ label, value, options, disabled, pick: pick2 }) {
       type: "button",
       className: "bt-select",
       "aria-label": label,
+      "data-danger": selected?.danger ? "" : void 0,
       "aria-haspopup": "menu",
       "aria-expanded": menu.isOpen,
       disabled: disabled || options.length === 0,
@@ -62089,6 +62093,7 @@ function PreferenceSelect({ label, value, options, disabled, pick: pick2 }) {
       type: "button",
       role: "menuitemradio",
       "aria-checked": option.id === value,
+      "data-danger": option.danger ? "" : void 0,
       onClick: () => choose(option.id)
     }, (0, import_react59.createElement)("span", { className: "bt-menu-label" }, option.label), option.id === value ? (0, import_react59.createElement)(CheckIcon) : null))), document.body) : null
   );
@@ -62175,7 +62180,7 @@ function permissionOptions(catalog, translate) {
     const builtin = builtins[value];
     const title = name ?? value;
     const label = builtin && (title === value || title === builtin[1]) ? translate(builtin[0]) : /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(title) ? title.split("-").map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : title;
-    return { id: value, label };
+    return value === "danger-full-access" ? { id: value, label, danger: true } : { id: value, label };
   });
 }
 function PermissionPreference({ preferences }) {
@@ -62222,8 +62227,7 @@ function PermissionPreference({ preferences }) {
     import_react59.Fragment,
     null,
     (0, import_react59.createElement)(PreferenceRow, {
-      title: tr2("title"),
-      description: tr2("description"),
+      title: t("Default permissions"),
       value,
       options,
       disabled: snapshot.status !== "ready" || !snapshot.writable || catalog === null,
@@ -78331,9 +78335,10 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
             id: `bt-anchor-${key}`,
             type: "button",
             role: tabbed ? "tab" : void 0,
+            tabIndex: tabbed ? activePart === key ? 0 : -1 : void 0,
             className: "bt-anchor",
             "aria-selected": tabbed ? activePart === key : void 0,
-            "aria-controls": tabbed ? `bt-tabpanel-${key}` : void 0,
+            "aria-controls": tabbed && activePart === key ? `bt-tabpanel-${key}` : void 0,
             "aria-current": !tabbed && activePart === key ? "location" : void 0,
             onClick: () => goPart(key)
           }, t(partLabel2), beta(key)))
