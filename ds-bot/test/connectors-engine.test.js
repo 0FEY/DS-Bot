@@ -2734,6 +2734,167 @@ test('Google mailbox refresh uses discovered/Google token endpoint, deduplicates
   assert.equal(secrets.get(tokenKey), 'google-access-fallback')
 })
 
+const googleRaceHarness = (t) => {
+  const oldId = process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID
+  const oldSecret = process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET
+  process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID = 'google-race-client'
+  process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET = 'google-race-secret'
+  t.after(() => {
+    if (oldId === undefined) delete process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID
+    else process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID = oldId
+    if (oldSecret === undefined) delete process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET
+    else process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET = oldSecret
+  })
+}
+
+test('removing a Gmail account while its in-flight refresh is parked at the credential write leaves no credentials behind', async (t) => {
+  googleRaceHarness(t)
+  const { install } = await import('../src/host/connectors/mail/index.js')
+  const secrets = new Map()
+  const address = addressAt('gmail.com')
+  const tokenKey = mailSecretName(address, 'TOKEN')
+  const refreshKey = mailSecretName(address, 'REFRESH')
+  secrets.set(tokenKey, 'google-access-old')
+  secrets.set(refreshKey, 'google-refresh-private')
+  const liveAccount = { id: 'g1', address, provider: 'gmail', auth: 'google' }
+  const rt = {
+    state: { connectors: { mail: { accounts: { g1: liveAccount } } } },
+    readOnly: () => undefined,
+    loadSecrets: async () => {},
+    secretValue: key => secrets.get(key),
+    secretEndpoint: async (ep, body) => { if (ep === 'secret-delete') secrets.delete(body.name) },
+    save: async () => {},
+    warn: () => {},
+    config: { mail: { fetch: async (url) => {
+      const href = String(url)
+      if (href.includes('openid-configuration') || href.includes('oauth-authorization-server')) return json({
+        issuer: 'https://accounts.google.com',
+        authorization_endpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+        token_endpoint: 'https://oauth2.googleapis.com/token',
+        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+      })
+      if (href === 'https://oauth2.googleapis.com/token') {
+        return json({ access_token: 'google-access-stale', refresh_token: 'google-refresh-stale', token_type: 'Bearer' })
+      }
+      return notFound()
+    } } },
+  }
+  // Gate exactly the rotated access-token write: the refresh is then provably inside
+  // its serialized commit (pre-bump epoch paired with valid tokens, one write in flight)
+  // when the account removal starts on the same per-address serialization.
+  const atWrite = Promise.withResolvers()
+  const writeGate = Promise.withResolvers()
+  const mail = install(rt, {
+    reason: e => String(e),
+    secrets: { writeSecret: async (name, value) => {
+      if (value === 'google-access-stale') {
+        atWrite.resolve()
+        await writeGate.promise
+      }
+      secrets.set(name, value)
+    } },
+  })
+  t.after(() => mail.dispose())
+
+  const refresh = mail._internals.refreshGoogle(liveAccount)
+  await atWrite.promise
+  assert.equal(secrets.get(tokenKey), 'google-access-old', 'the rotated write is parked before it lands')
+  const removing = mail.endpoint('mail-account-remove', { id: 'g1' })
+  // The removal eagerly advances the credential epoch before its asynchronous work;
+  // the in-flight write must notice once it resumes, roll back, and never resurrect.
+  const deadline = Date.now() + 5000
+  while ((mail._internals.credentialEpochs.get(address) ?? 0) === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.ok((mail._internals.credentialEpochs.get(address) ?? 0) > 0, 'the removal eagerly advances the credential epoch while queued behind the write')
+  writeGate.resolve()
+  await removing
+  assert.equal(await refresh, false, 'the superseded refresh must not report success')
+  assert.equal(rt.state.connectors.mail.accounts.g1, undefined, 'the account stays removed')
+  assert.equal(secrets.get(tokenKey), undefined, 'the rotated access token is never resurrected')
+  assert.equal(secrets.get(refreshKey), undefined, 'the rotated refresh token is never resurrected')
+  assert.equal(mail._internals.credentialMutations.has(address), false, 'no serialized mutation entry leaks once the address is idle')
+})
+
+test('re-logging a Gmail account in during an in-flight refresh keeps the fresh credentials the user just authorized', async (t) => {
+  googleRaceHarness(t)
+  const { install } = await import('../src/host/connectors/mail/index.js')
+  const secrets = new Map()
+  const address = addressAt('gmail.com')
+  const tokenKey = mailSecretName(address, 'TOKEN')
+  const refreshKey = mailSecretName(address, 'REFRESH')
+  secrets.set(tokenKey, 'google-access-old')
+  secrets.set(refreshKey, 'google-refresh-private')
+  const liveAccount = { id: 'g1', address, provider: 'gmail', auth: 'google' }
+  const rt = {
+    state: { connectors: { mail: { accounts: { g1: liveAccount } } } },
+    readOnly: () => undefined,
+    loadSecrets: async () => {},
+    secretValue: key => secrets.get(key),
+    secretEndpoint: async (ep, body) => { if (ep === 'secret-delete') secrets.delete(body.name) },
+    save: async () => {},
+    warn: () => {},
+    config: { mail: { fetch: async (url, init) => {
+      const href = String(url)
+      if (href.includes('openid-configuration') || href.includes('oauth-authorization-server')) return json({
+        issuer: 'https://accounts.google.com',
+        authorization_endpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+        token_endpoint: 'https://oauth2.googleapis.com/token',
+        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+      })
+      if (href === 'https://oauth2.googleapis.com/token') {
+        const grant = new URLSearchParams(String(init?.body ?? '')).get('grant_type')
+        if (grant === 'authorization_code') return json({ access_token: 'tok-new', refresh_token: 'ref-new', token_type: 'Bearer' })
+        return json({ access_token: 'google-access-stale', refresh_token: 'google-refresh-stale', token_type: 'Bearer' })
+      }
+      if (href.includes('userinfo')) return json({ email: address })
+      return notFound()
+    } } },
+  }
+  const atWrite = Promise.withResolvers()
+  const writeGate = Promise.withResolvers()
+  const mail = install(rt, {
+    reason: e => String(e),
+    secrets: { writeSecret: async (name, value) => {
+      if (value === 'google-access-stale') {
+        atWrite.resolve()
+        await writeGate.promise
+      }
+      secrets.set(name, value)
+    } },
+  })
+  t.after(() => mail.dispose())
+
+  const refresh = mail._internals.refreshGoogle(liveAccount)
+  await atWrite.promise
+  // The user re-signs in while the refresh is parked at its credential write. The
+  // sign-in's network part runs outside the serialization; its commit queues behind
+  // the refresh write on the same per-address serialization and must win in the end.
+  const begin = await mail.endpoint('mail-account-add', { address, google: true })
+  const authUrl = new URL(begin.pending[0].url)
+  const signingIn = mail.endpoint('mail-sign-in-code', {
+    address,
+    input: `${authUrl.searchParams.get('redirect_uri')}?code=C1&state=${authUrl.searchParams.get('state')}`,
+  })
+  const deadline = Date.now() + 5000
+  while ((mail._internals.credentialEpochs.get(address) ?? 0) === 0 && Date.now() < deadline) {
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.ok((mail._internals.credentialEpochs.get(address) ?? 0) > 0, 'the re-login eagerly advances the credential epoch while queued behind the write')
+  writeGate.resolve()
+  const view = await signingIn
+  assert.equal(await refresh, false, 'the superseded refresh must not commit')
+  assert.equal(secrets.get(tokenKey), 'tok-new', 'the stale rotation never overwrites the token the user just authorized')
+  assert.equal(secrets.get(refreshKey), 'ref-new', 'the stale rotation never overwrites the fresh refresh token')
+  assert.equal(rt.state.connectors.mail.accounts.g1?.address, address, 'the re-login merged into the same account row')
+  assert.equal(view.accounts[0]?.state, 'ready')
+  assert.equal(mail._internals.credentialMutations.has(address), false, 'no serialized mutation entry leaks once the address is idle')
+})
+
 test('Google sign-in requests offline consent, trusts userinfo email, merges re-sign-in, and honors readOnly', async (t) => {
   const oldId = process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID
   const oldSecret = process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET
