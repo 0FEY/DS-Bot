@@ -142,13 +142,20 @@ function start(team, { home: existingHome, keepHome = false, inflight, models = 
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 // A greeting goes out after the team is saved, which can take longer than one settle() on a
-// busy machine.
-const until = async (check) => {
-  const end = Date.now() + 2000
-  while (!check()) {
-    if (Date.now() > end) throw new Error('until: the condition did not hold within 2 s')
-    await settle()
+// busy machine. The budget counts event-loop turns, not wall time: everything these tests
+// await (a save, a delivery, a model selection) costs a fixed number of event-loop turns, so
+// a heavily loaded Windows CI runner — where one 20 ms sleep can take seconds because disk
+// and CPU are contended — still finishes the chain inside the same number of polls, while a
+// genuinely stuck condition fails instead of hiding behind a clock frozen by sync disk I/O.
+const until = async (check, { turns = 500, stepMs = 20 } = {}) => {
+  const began = Date.now()
+  for (let turn = 0; turn < turns; turn += 1) {
+    if (check()) return
+    await new Promise(resolve => setTimeout(resolve, stepMs))
   }
+  if (check()) return
+  const wall = ((Date.now() - began) / 1000).toFixed(1)
+  throw new Error(`until: the condition did not hold within ${turns} event-loop turns (${(turns * stepMs / 1000).toFixed(0)} s at full speed; ${wall} s wall elapsed)`)
 }
 
 test('API-created Bots retain a non-user creator across persistence and receive no Main rights', async t => {
@@ -1217,6 +1224,8 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     })
     const realWriteFile = fsp.writeFile
     let releaseSwitchWrite
+    let resolveSwitchWriteDone
+    const switchWriteDone = new Promise((resolve) => { resolveSwitchWriteDone = resolve })
     let failNextWrites = false
     const switchWritePaused = new Promise((resolve) => {
       let pausedSwitch = false
@@ -1227,6 +1236,11 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
             pausedSwitch = true
             resolve()
             await new Promise(r => { releaseSwitchWrite = r })
+            try {
+              return await realWriteFile(file, data, ...rest)
+            } finally {
+              resolveSwitchWriteDone()
+            }
           }
         }
         return realWriteFile(file, data, ...rest)
@@ -1246,6 +1260,10 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     await archiveHit
     failNextWrites = true
     releaseSwitchWrite()
+    // Wait for the paused temp write to finish on disk (can take >1 tick on Windows)
+    // and for store.js's synchronous `beforeCommit()` guard to reject while `deleteRoom`
+    // is still active before allowing archive failure to unwind `deletingRooms`.
+    await switchWriteDone
     await settle()
     releaseArchiveFail()
     await assert.rejects(deleting, /EIO: gw1 archive failed/)
@@ -1389,7 +1407,13 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
   {
     const first = start(TEAM_WITH_ROOM_PARTS, { keepHome: true })
     const home = first.home
-    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+    let restarted
+    let firstStopped = false
+    t.after(async () => {
+      if (!firstStopped) try { await first.stop() } catch {}
+      if (restarted) try { await restarted.stop() } catch {}
+      rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    })
     await rt.load()
     first.archived.length = 0
     const realArchive = first.ctx.workspaceRegistry.archiveSession
@@ -1418,10 +1442,10 @@ test('R2 P1-3 & P1-5: in-flight restoreCurrent batch cannot leave r3 unarchived,
     assert.notEqual(rt.roomOf('r1'), undefined, 'room must remain intact after gw1 archive EIO')
     assert.equal(first.archived.some(([sid]) => sid === 'gw1'), false)
     await first.stop()
+    firstStopped = true
 
     // Restart a fresh host on the same `home` (loading persisted `state.json` from disk).
-    const restarted = start(undefined, { home, keepHome: true })
-    t.after(restarted.stop)
+    restarted = start(undefined, { home, keepHome: true })
     await rt.load()
     assert.ok(rt.state.rooms.r1?.pendingArchiveSessions?.includes('gw1'),
       'persisted room.pendingArchiveSessions must survive host restart')

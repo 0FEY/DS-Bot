@@ -2221,6 +2221,71 @@ test('Overview tiles/links and anchor bar goPart dismiss an active walkthrough t
   })
 })
 
+test('General and Shortcuts switch as discrete tabs instead of stacking on one scrolling page', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, dep => (
+      dep === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : dep === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+
+    let currentPage = 'general'
+    const opened = []
+    const actions = {
+      openSettings: (page, id) => { currentPage = page; opened.push([page, id ?? null]) },
+      closeSettings: () => {},
+      folders: () => Promise.resolve({ team: '/work' }),
+      setPrefs: () => Promise.resolve(),
+    }
+    const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+      page: currentPage, id: null, roster: baseRoster, actions, dsh: { ownWindow: true, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
+    }))
+
+    try {
+      let tree = draw()
+      const tablist = findAll(tree, n => n.props?.role === 'tablist' && n.props?.className === 'bt-settings-anchors')[0]
+      assert.ok(tablist, 'General domain renders a tablist instead of stacked scroll anchors')
+      const tabs = findAll(tablist, n => n.type === 'button' && n.props?.role === 'tab')
+      assert.deepEqual(tabs.map(textOf), ['General', 'Shortcuts'])
+      assert.equal(tabs[0].props['aria-selected'], true)
+      assert.equal(tabs[0].props.tabIndex, 0)
+      assert.equal(tabs[0].props['aria-controls'], 'bt-tabpanel-general')
+      assert.equal(tabs[1].props['aria-selected'], false)
+      assert.equal(tabs[1].props.tabIndex, -1)
+      assert.equal(tabs[1].props['aria-controls'], undefined)
+      assert.equal(findAll(tree, n => n.props?.className === 'bt-set-part').length, 0, 'General must not stack Shortcuts on the same scrolling page')
+      assert.equal(findAll(tree, n => n.props?.role === 'tabpanel')[0]?.props?.id, 'bt-tabpanel-general')
+      assert.equal(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-sc-page')).length, 0, 'ShortcutsPage is not rendered on the General tab')
+
+      // Clicking the Shortcuts tab switches cleanly to Shortcuts without rendering GeneralPage.
+      tabs[1].props.onClick()
+      assert.equal(currentPage, 'shortcuts')
+      tree = draw()
+      const tabsAfter = findAll(tree, n => n.type === 'button' && n.props?.role === 'tab')
+      assert.equal(tabsAfter[0].props['aria-selected'], false)
+      assert.equal(tabsAfter[0].props.tabIndex, -1)
+      assert.equal(tabsAfter[0].props['aria-controls'], undefined)
+      assert.equal(tabsAfter[1].props['aria-selected'], true)
+      assert.equal(tabsAfter[1].props.tabIndex, 0)
+      assert.equal(tabsAfter[1].props['aria-controls'], 'bt-tabpanel-shortcuts')
+      assert.equal(findAll(tree, n => n.props?.className === 'bt-set-part').length, 0)
+      assert.equal(findAll(tree, n => n.props?.role === 'tabpanel')[0]?.props?.id, 'bt-tabpanel-shortcuts')
+      assert.equal(findAll(tree, n => n.props?.['data-tour'] === 'advanced').length, 0, 'GeneralPage is not rendered on the Shortcuts tab')
+      assert.ok(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-sc-page')).length > 0, 'ShortcutsPage renders on the Shortcuts tab')
+
+      // ArrowLeft on the tablist switches back to General.
+      opened.length = 0
+      const tablistAfter = findAll(tree, n => n.props?.role === 'tablist')[0]
+      tablistAfter.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} })
+      assert.deepEqual(opened, [['general', null]])
+    } finally {
+      harness.unmount()
+    }
+  })
+})
+
 test('SettingsDialog only embeds inline windowPlugins slot on desktop ownWindow, never in DSH Web', async () => {
   const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
   await withGlobals(async () => {

@@ -832,36 +832,74 @@ test('real 2-process concurrent stale-lock reclaim race never produces two holde
   const lockPath = join(home, 'coordination.sqlite.recover.lock')
   const rounds = 8
 
-  const spawnRacer = (goAt, holdMs) => new Promise((resolve, reject) => {
+  const startRacer = () => {
     const child = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { createInterface } from 'node:readline'
       import { homeLock } from ${JSON.stringify(lockModule)}
-      const goAt = ${goAt}
-      const holdMs = ${holdMs}
-      while (Date.now() < goAt) {}
+      const rl = createInterface({ input: process.stdin })
+      const nextLine = () => new Promise((resolve) => rl.once('line', resolve))
+      process.stdout.write('READY\\n')
+      await nextLine() // GO
       const lock = homeLock(${JSON.stringify(lockPath)})
       const conflict = lock.claim()
       if (conflict === undefined) {
         const ownsImmediate = lock.owns()
-        const deadline = Date.now() + holdMs
-        while (Date.now() < deadline) {}
+        process.stdout.write('LOCKED\\n')
+        await nextLine() // RELEASE (parent sends only after the other racer finishes claim)
         const ownsAfterHold = lock.owns()
         const holderToken = lock.read()?.token ?? null
         lock.release()
-        process.stdout.write(JSON.stringify({ won: true, pid: process.pid, ownsImmediate, ownsAfterHold, holderToken }))
+        rl.close()
+        process.stdout.write(JSON.stringify({ won: true, pid: process.pid, ownsImmediate, ownsAfterHold, holderToken }) + '\\n')
       } else {
-        process.stdout.write(JSON.stringify({ won: false, pid: process.pid, ownsAfter: lock.owns(), conflictPid: conflict.pid ?? null }))
+        rl.close()
+        process.stdout.write(JSON.stringify({ won: false, pid: process.pid, ownsAfter: lock.owns(), conflictPid: conflict.pid ?? null }) + '\\n')
       }
-    `], { stdio: ['ignore', 'pipe', 'pipe'] })
-    let stdout = ''
+    `], { stdio: ['pipe', 'pipe', 'pipe'] })
+    child.stdin.on('error', () => {})
+    let buffer = ''
     let stderr = ''
-    child.stdout.on('data', chunk => { stdout += chunk })
-    child.stderr.on('data', chunk => { stderr += chunk })
-    child.once('error', reject)
-    child.once('exit', (code) => {
-      if (code !== 0) reject(new Error(`racer exited ${code}: ${stderr}`))
-      else resolve(JSON.parse(stdout))
+    let resultLine = ''
+    let isLocked = false
+    let resolveReady
+    let resolveClaimed
+    const ready = new Promise((resolve) => { resolveReady = resolve })
+    const claimed = new Promise((resolve) => { resolveClaimed = resolve })
+    child.stdout.on('data', (chunk) => {
+      buffer += chunk
+      let nl
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).replace(/\r$/, '')
+        buffer = buffer.slice(nl + 1)
+        if (line === 'READY') resolveReady()
+        else if (line === 'LOCKED') {
+          isLocked = true
+          resolveClaimed({ locked: true })
+        } else if (line.startsWith('{')) {
+          resultLine = line
+          resolveClaimed({ locked: false })
+        }
+      }
     })
-  })
+    child.stderr.on('data', chunk => { stderr += chunk })
+    const done = new Promise((resolve, reject) => {
+      child.once('error', reject)
+      child.once('exit', (code) => {
+        resolveReady()
+        resolveClaimed({ locked: false })
+        if (code !== 0) reject(new Error(`racer exited ${code}: ${stderr}`))
+        else resolve(JSON.parse(resultLine))
+      })
+    })
+    return {
+      ready,
+      claimed,
+      go: () => { if (!child.stdin.destroyed) child.stdin.write('GO\n') },
+      release: () => { if (isLocked && !child.stdin.destroyed) child.stdin.end('RELEASE\n') },
+      kill: () => { if (child.exitCode === null && child.signalCode === null) try { child.kill() } catch {} },
+      done,
+    }
+  }
 
   for (let round = 0; round < rounds; round++) {
     writeFileSync(lockPath, JSON.stringify({
@@ -872,8 +910,23 @@ test('real 2-process concurrent stale-lock reclaim race never produces two holde
     }))
     const old = new Date(Date.now() - 120_000)
     utimesSync(lockPath, old, old)
-    const goAt = Date.now() + 120
-    const results = await Promise.all([spawnRacer(goAt, 25), spawnRacer(goAt, 25)])
+    const r1 = startRacer()
+    const r2 = startRacer()
+    let results
+    try {
+      await Promise.all([r1.ready, r2.ready])
+      r1.go()
+      r2.go()
+      // Keep any winner holding the lock until BOTH racers have finished `claim()`,
+      // so a slower Windows child can never observe an already-released lock and falsely win.
+      await Promise.all([r1.claimed, r2.claimed])
+      r1.release()
+      r2.release()
+      results = await Promise.all([r1.done, r2.done])
+    } finally {
+      r1.kill()
+      r2.kill()
+    }
     const winners = results.filter(r => r.won)
     const losers = results.filter(r => !r.won)
     assert.equal(winners.length, 1, `round ${round}: expected exactly 1 winner, got ${JSON.stringify(results)}`)

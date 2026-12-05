@@ -3,7 +3,8 @@
 // Kept React-Native-free so unit tests run directly under Node 24.
 
 export const REPO = 'Fei-Craft/DS-Bot'
-export const RELEASES_API_URL = `https://api.github.com/repos/${REPO}/releases?per_page=20`
+export const RELEASES_API_URL = `https://api.github.com/repos/${REPO}/releases?per_page=100`
+const LATEST_RELEASE_API_URL = `https://api.github.com/repos/${REPO}/releases/latest`
 export const LATEST_RELEASE_URL = `https://github.com/${REPO}/releases/latest`
 export const AUTO_CHECK_INTERVAL_MS = 4 * 60 * 60_000
 
@@ -70,6 +71,48 @@ export function isNewerVersion(candidate: string, current: string): boolean {
     return left > right
   }
   return false
+}
+
+export type UpdateChannel = 'stable' | 'alpha'
+
+export function normalizeUpdateChannel(value: unknown): UpdateChannel | null {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'stable' || normalized === 'alpha' ? normalized : null
+}
+
+export function defaultUpdateChannel(currentVersion: string): UpdateChannel {
+  return isPrereleaseVersion(currentVersion) ? 'alpha' : 'stable'
+}
+
+function compareCore(left: [bigint, bigint, bigint], right: [bigint, bigint, bigint]): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (left[i] !== right[i]) return left[i] > right[i] ? 1 : -1
+  }
+  return 0
+}
+
+/**
+ * Monotonic channel-aware update eligibility check:
+ * - `stable` never offers prereleases and, when switching back from an Alpha build,
+ *   waits for a strictly higher core version so it never rolls back to an earlier commit.
+ * - `alpha` advances across newer prereleases and ignores same-core stable releases when
+ *   already running a prerelease of that core.
+ */
+export function isEligibleVersion(candidate: string, current: string, channel?: UpdateChannel): boolean {
+  const cand = parseVersion(candidate)
+  const cur = parseVersion(current)
+  if (cand === null || cur === null) return false
+  const resolved = normalizeUpdateChannel(channel) ?? defaultUpdateChannel(current)
+  if (resolved === 'stable') {
+    if (cand.pre !== null) return false
+    if (cur.pre !== null) return compareCore(cand.core, cur.core) > 0
+    return isNewerVersion(candidate, current)
+  }
+  if (cur.pre !== null && cand.pre === null) {
+    return compareCore(cand.core, cur.core) > 0
+  }
+  return isNewerVersion(candidate, current)
 }
 
 export function isPrereleaseVersion(version: string): boolean {
@@ -175,6 +218,7 @@ interface GitHubRelease {
 
 export interface CheckUpdateOptions {
   currentVersion: string
+  channel?: UpdateChannel
   customMirror?: string
   etag?: string
   fetch?: typeof globalThis.fetch
@@ -231,55 +275,63 @@ async function tryCustomMirrorManifest(
   fetchFn: typeof globalThis.fetch,
   mirrorBase: string,
   currentVersion: string,
-  allowPrerelease: boolean,
+  channel: UpdateChannel,
   userAgent: string,
   urlOpts: { allowLoopbackHttp?: boolean },
 ): Promise<UpdateCheckResult | null> {
-  try {
-    const response = await fetchSafe(fetchFn, `${mirrorBase}/latest-android.json`, {
-      headers: { 'user-agent': userAgent, accept: 'application/json' },
-    }, urlOpts)
-    if (!response.ok) return null
-    const data = await response.json() as Record<string, unknown>
-    const version = typeof data.version === 'string' ? data.version.trim().replace(/^v/u, '') : ''
-    if (!version || parseVersion(version) === null) return null
-    if (isPrereleaseVersion(version) && !allowPrerelease) return { status: 'up-to-date', currentVersion }
-    if (!isNewerVersion(version, currentVersion)) return { status: 'up-to-date', currentVersion }
-    const sha256 = typeof data.sha256 === 'string' && SHA256_RE.test(data.sha256.trim()) ? data.sha256.trim().toLowerCase() : null
-    if (sha256 === null) return null
-    const apkName = typeof data.apkName === 'string' && /^[A-Za-z0-9._-]+\.apk$/u.test(data.apkName)
-      ? data.apkName
-      : androidApkName(version)
-    const mirrorApk = typeof data.apkUrl === 'string'
-      ? data.apkUrl
-      : `${mirrorBase}/${encodeURIComponent(apkName)}`
-    const githubApk = `https://github.com/${REPO}/releases/download/v${encodeURIComponent(version)}/${encodeURIComponent(apkName)}`
-    const downloadUrls = uniqueUrls([mirrorApk, githubApk], urlOpts)
-    if (downloadUrls.length === 0) return null
-    return {
-      status: 'available',
-      release: {
-        version,
-        apkName,
-        sha256,
-        size: typeof data.size === 'number' && data.size > 0 ? data.size : 0,
-        downloadUrls,
-        releasePageUrl: typeof data.releasePageUrl === 'string' && isSafeUpdateUrl(data.releasePageUrl, urlOpts)
-          ? data.releasePageUrl
-          : `https://github.com/${REPO}/releases/tag/v${version}`,
-        notes: typeof data.notes === 'string' ? stripDownloadTable(data.notes) : '',
-        ...(typeof data.publishedAt === 'string' ? { publishedAt: data.publishedAt } : {}),
-      },
+  const manifestFiles = channel === 'alpha' ? ['alpha-android.json', 'latest-android.json'] : ['latest-android.json']
+  let sawValidManifest = false
+  let best: AndroidReleaseInfo | null = null
+  for (const manifestFile of manifestFiles) {
+    try {
+      const response = await fetchSafe(fetchFn, `${mirrorBase}/${manifestFile}`, {
+        headers: { 'user-agent': userAgent, accept: 'application/json' },
+      }, urlOpts)
+      if (!response.ok) continue
+      const data = await response.json() as Record<string, unknown>
+      const version = typeof data.version === 'string' ? data.version.trim().replace(/^v/u, '') : ''
+      if (!version || parseVersion(version) === null) continue
+      sawValidManifest = true
+      if (!isEligibleVersion(version, currentVersion, channel)) continue
+      const sha256 = typeof data.sha256 === 'string' && SHA256_RE.test(data.sha256.trim()) ? data.sha256.trim().toLowerCase() : null
+      if (sha256 === null) continue
+      const apkName = typeof data.apkName === 'string' && /^[A-Za-z0-9._-]+\.apk$/u.test(data.apkName)
+        ? data.apkName
+        : androidApkName(version)
+      const mirrorApk = typeof data.apkUrl === 'string'
+        ? data.apkUrl
+        : `${mirrorBase}/${encodeURIComponent(apkName)}`
+      const githubApk = `https://github.com/${REPO}/releases/download/v${encodeURIComponent(version)}/${encodeURIComponent(apkName)}`
+      const downloadUrls = uniqueUrls([mirrorApk, githubApk], urlOpts)
+      if (downloadUrls.length === 0) continue
+      if (best === null || isNewerVersion(version, best.version)) {
+        best = {
+          version,
+          apkName,
+          sha256,
+          size: typeof data.size === 'number' && data.size > 0 ? data.size : 0,
+          downloadUrls,
+          releasePageUrl: typeof data.releasePageUrl === 'string' && isSafeUpdateUrl(data.releasePageUrl, urlOpts)
+            ? data.releasePageUrl
+            : `https://github.com/${REPO}/releases/tag/v${version}`,
+          notes: typeof data.notes === 'string' ? stripDownloadTable(data.notes) : '',
+          ...(typeof data.publishedAt === 'string' ? { publishedAt: data.publishedAt } : {}),
+        }
+      }
+    } catch {
+      // Try next manifest candidate
     }
-  } catch {
-    return null
   }
+  if (best !== null) return { status: 'available', release: best }
+  if (sawValidManifest) return { status: 'up-to-date', currentVersion }
+  return null
 }
 
 async function fallbackLatestRedirect(
   fetchFn: typeof globalThis.fetch,
   latestUrl: string,
   currentVersion: string,
+  channel: UpdateChannel,
   customMirror: string,
   userAgent: string,
   urlOpts: { allowLoopbackHttp?: boolean },
@@ -290,7 +342,7 @@ async function fallbackLatestRedirect(
   const tagMatch = /\/releases\/tag\/v?([^/?#]+)/u.exec(finalUrl)
   if (tagMatch === null) throw new Error('Could not resolve the latest release version.')
   const version = decodeURIComponent(tagMatch[1]).replace(/^v/u, '')
-  if (!isNewerVersion(version, currentVersion)) return { status: 'up-to-date', currentVersion }
+  if (!isEligibleVersion(version, currentVersion, channel)) return { status: 'up-to-date', currentVersion }
   const apkName = androidApkName(version)
   const baseDownload = `https://github.com/${REPO}/releases/download/v${encodeURIComponent(version)}`
   const sumsUrl = `${baseDownload}/${SUMS_NAME}`
@@ -317,12 +369,13 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
   const fetchFn = options.fetch ?? globalThis.fetch
   const urlOpts = { allowLoopbackHttp: options.allowLoopbackHttp === true }
   const currentVersion = options.currentVersion.trim().replace(/^v/u, '')
-  const allowPrerelease = isPrereleaseVersion(currentVersion)
+  const channel = normalizeUpdateChannel(options.channel) ?? defaultUpdateChannel(currentVersion)
+  const allowPrerelease = channel === 'alpha'
   const userAgent = `DS-Bot-Android/${currentVersion || '0.0.0'}`
   const customMirror = normalizeMirrorBase(options.customMirror ?? '', urlOpts) ?? ''
 
   if (customMirror !== '') {
-    const fromMirror = await tryCustomMirrorManifest(fetchFn, customMirror, currentVersion, allowPrerelease, userAgent, urlOpts)
+    const fromMirror = await tryCustomMirrorManifest(fetchFn, customMirror, currentVersion, channel, userAgent, urlOpts)
     if (fromMirror !== null) return fromMirror
   }
 
@@ -337,7 +390,7 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
     response = await fetchSafe(fetchFn, options.releasesApiUrl ?? RELEASES_API_URL, { headers }, urlOpts)
   } catch (networkError) {
     if (!allowPrerelease) {
-      return fallbackLatestRedirect(fetchFn, options.latestReleaseUrl ?? LATEST_RELEASE_URL, currentVersion, customMirror, userAgent, urlOpts)
+      return fallbackLatestRedirect(fetchFn, options.latestReleaseUrl ?? LATEST_RELEASE_URL, currentVersion, channel, customMirror, userAgent, urlOpts)
     }
     throw networkError
   }
@@ -345,7 +398,7 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
   if (response.status === 304) return { status: 'unchanged' }
   if (!response.ok) {
     if (!allowPrerelease && (response.status === 403 || response.status === 429 || response.status >= 500)) {
-      return fallbackLatestRedirect(fetchFn, options.latestReleaseUrl ?? LATEST_RELEASE_URL, currentVersion, customMirror, userAgent, urlOpts)
+      return fallbackLatestRedirect(fetchFn, options.latestReleaseUrl ?? LATEST_RELEASE_URL, currentVersion, channel, customMirror, userAgent, urlOpts)
     }
     throw new Error(`Update check failed (HTTP ${response.status})`)
   }
@@ -355,18 +408,32 @@ export async function checkAndroidUpdate(options: CheckUpdateOptions): Promise<U
   if (!Array.isArray(releases)) throw new Error('Invalid releases response.')
 
   let chosen: { release: GitHubRelease; version: string; apk: GitHubAsset; sums?: GitHubAsset } | undefined
-  for (const item of releases as GitHubRelease[]) {
-    if (item === null || typeof item !== 'object' || item.draft === true) continue
-    if (item.prerelease === true && !allowPrerelease) continue
+  const consider = (item: GitHubRelease) => {
+    if (item === null || typeof item !== 'object' || item.draft === true) return
+    if (item.prerelease === true && !allowPrerelease) return
     const version = typeof item.tag_name === 'string' ? item.tag_name.replace(/^v/u, '') : ''
-    if (!isNewerVersion(version, currentVersion)) continue
+    if (!isEligibleVersion(version, currentVersion, channel)) return
     const apkName = androidApkName(version)
     const assets = Array.isArray(item.assets) ? item.assets : []
     const apk = assets.find(asset => asset?.name === apkName && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
-    if (apk === undefined) continue
+    if (apk === undefined) return
     const sums = assets.find(asset => asset?.name === SUMS_NAME && isSafeUpdateUrl(asset?.browser_download_url, urlOpts))
     if (chosen === undefined || isNewerVersion(version, chosen.version)) {
       chosen = { release: item, version, apk, sums }
+    }
+  }
+  for (const item of releases as GitHubRelease[]) consider(item)
+
+  if (chosen === undefined && !allowPrerelease && !options.releasesApiUrl && releases.length >= 100) {
+    try {
+      const latestResp = await fetchSafe(fetchFn, LATEST_RELEASE_API_URL, {
+        headers: { accept: 'application/vnd.github+json', 'user-agent': userAgent },
+      }, urlOpts)
+      if (latestResp.ok) {
+        consider(await latestResp.json() as GitHubRelease)
+      }
+    } catch {
+      // Fall back to up-to-date if /releases/latest lookup fails transiently
     }
   }
 

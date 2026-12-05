@@ -41,7 +41,7 @@ import { deferMaximizeOnShow, isAllowedWindowTitle, readWindowBounds, resolveRes
 import { pickPreferredLanguageTag } from './locale-match.mjs'
 import { subframeNavigationAllowed } from './frame-navigation.mjs'
 import { zoomKey, zoomLevel } from './zoom-keys.mjs'
-import { matchForwardedShortcut } from './shortcut-match.mjs'
+import { matchBrowserViewSurfaceAction, matchForwardedShortcut } from './shortcut-match.mjs'
 import { detectInstalledApps, openInExternalApp, OpenInAppStore, withinRoot } from './open-in-app.mjs'
 
 const { rm } = disk.promises
@@ -66,11 +66,14 @@ const IPC = {
   appUpdateState: 'ds-bot:app-update-state', appUpdateCheck: 'ds-bot:app-update-check',
   appUpdateInstall: 'ds-bot:app-update-install', appUpdateOpen: 'ds-bot:app-update-open',
   appUpdateDownload: 'ds-bot:app-update-download', appUpdateAuto: 'ds-bot:app-update-auto',
+  appUpdateChannel: 'ds-bot:app-update-channel',
   appUpdateChanged: 'ds-bot:app-update-changed',
   idleSeconds: 'ds-bot:idle-seconds', computer: 'ds-bot:computer', computerAction: 'ds-bot:computer-action', computerCursor: 'ds-bot:computer-cursor',
   notify: 'ds-bot:notify', notifyStatus: 'ds-bot:notify-status', badge: 'ds-bot:badge',
   trayBots: 'ds-bot:tray-bots', openSession: 'ds-bot:open-session', openSettings: 'ds-bot:open-settings',
   syncShortcuts: 'ds-bot:sync-shortcuts', shortcut: 'ds-bot:shortcut',
+  closeActive: 'ds-bot:close-active', closeActiveReply: 'ds-bot:close-active-reply',
+  reloadActive: 'ds-bot:reload-active', reloadActiveReply: 'ds-bot:reload-active-reply',
   openInAppList: 'ds-bot:open-in-app-list', openInAppOpen: 'ds-bot:open-in-app-open',
   startDrag: 'ds-bot:start-drag', copyImage: 'ds-bot:copy-image', saveImage: 'ds-bot:save-image',
   systemLanguage: 'ds-bot:system-language',
@@ -83,6 +86,8 @@ const MOVE_PROBLEMS = { drive: 'dialog.move.drive', nested: 'dialog.move.nested'
 const MOVE_REASONS = { drive: 'drive', nested: 'nested', workspace: 'workspace', dsh: 'dsh', program: 'program', notEmpty: 'foreign' }
 // A team window that does not say within this time that it shows a card cannot show one.
 const CARD_SHOWN_MS = 2000
+// Maximum wait for the renderer to acknowledge a macOS menu Cmd+W / Cmd+R before falling back.
+const MENU_ACTION_TIMEOUT_MS = 400
 const UPDATE_CHECK_WAIT_MS = 15_000
 const UPDATE_DOWNLOAD_WAIT_MS = 15 * 60_000
 // Under this, the start page notes the drive's free space for the first 10 s (onboarding §3).
@@ -126,7 +131,7 @@ const preferredSystemLanguage = () => pickPreferredLanguageTag(
 let BotBrowserGuests, partitionOf, BotViews, isBotId, probeSource, importFromBrowser, launchBrowserForDebug, listSources, SAFARI_FULL_DISK_ACCESS_URL, safariContainerLibrary, applyCookies, applyImportToTargets, seedOriginsInPartition, CookieImports, parseCookieFile
 let downloadSaver, chooseLocations, defaultPlaces, lang, pickerLabels, pickRoot, programFolder, saveLocations, teamIn, teamsAt, tx, HostProcess
 let copySessions, findTeam, importTeam, restoreSessions, teamInUse, teamSizes, userDshHome, copyData, copyReason, moveProblem, BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES, ImportFlow
-let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readAutoUpdate, writeAutoUpdate, getDshRuntimeVersion, electronUpdater
+let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBundle, readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, normalizeUpdateChannel, getDshRuntimeVersion, electronUpdater
 
 let mainWindow
 let mainReady = false
@@ -266,6 +271,9 @@ let modulesLoading
 let browserGuests
 let botViews
 let activeShortcuts = []
+const pendingCloseActions = new Map()
+const pendingReloadActions = new Map()
+let menuActionSeq = 0
 let cookieImports
 const cachedImportSources = new Map()
 const activeLiveImports = new Map()
@@ -317,7 +325,7 @@ app.on('login', (event, _webContents, details, authInfo, callback) => {
   else callback()
 })
 // The tray icon goes away with the app, and a late answer to the close notice hides nothing.
-app.once('will-quit', () => { shell.dispose(); botViews?.dispose(); updates?.stop(); webFetch?.close(); void chatgpt?.close(); void proxyBridge?.close() })
+app.once('will-quit', () => { clearPendingMenuActions(); shell.dispose(); botViews?.dispose(); updates?.stop(); webFetch?.close(); void chatgpt?.close(); void proxyBridge?.close() })
 
 // A packaged app started through an 8.3 short path or a junction restarts once on the
 // canonical path: the lock below and every path the Host sees then agree with the long
@@ -577,7 +585,7 @@ async function loadModules() {
   ;({ BUNDLES, CHECK_PROFILE, INSTALL_ANCHOR, PROFILE, RETIRED_BUNDLES } = profile)
   ;({ watchReleases, watchUpdates, RELEASE_PAGE } = updatesModule)
   ;({ createMacUpdater, resolveMacAppBundle } = macUpdaterModule)
-  ;({ readAutoUpdate, writeAutoUpdate } = updatePrefsModule)
+  ;({ readUpdatePrefs, writeAutoUpdate, writeUpdateChannel, normalizeUpdateChannel } = updatePrefsModule)
   ;({ getDshRuntimeVersion } = boot)
   electronUpdater = updater.default
   browserGuests = new BotBrowserGuests({
@@ -594,12 +602,23 @@ async function loadModules() {
     onProxyLogin: resolveProxyLogin,
     onInputShortcut: (input) => {
       const id = matchForwardedShortcut(input, activeShortcuts, process.platform)
-      if (!id) return false
-      // Return keyboard focus from the child Bot WebContentsView to the app window so
-      // opened palettes, settings, or the composer accept typing immediately.
-      mainWindow?.webContents.focus()
-      mainWindow?.webContents.send(IPC.shortcut, id)
-      return true
+      if (id) {
+        // Return keyboard focus from the child Bot WebContentsView to the app window so
+        // opened palettes, settings, or the composer accept typing immediately.
+        mainWindow?.webContents.focus()
+        mainWindow?.webContents.send(IPC.shortcut, id)
+        return true
+      }
+      const surfaceAction = matchBrowserViewSurfaceAction(input, process.platform)
+      if (surfaceAction === 'close-active') {
+        mainWindow?.webContents.send(IPC.closeActive, { id: 0, fromBrowserView: true })
+        return true
+      }
+      if (surfaceAction === 'reload-active') {
+        mainWindow?.webContents.send(IPC.reloadActive, { id: 0, fromBrowserView: true })
+        return true
+      }
+      return false
     },
   })
   cookieImports = new CookieImports()
@@ -1170,6 +1189,14 @@ function handleIpc() {
       shift: entry.shift === true,
     }))
   })
+  ipcMain.on(IPC.closeActiveReply, (event, payload) => {
+    if (!fromWindow(event)) return
+    settleMenuAction(pendingCloseActions, payload)
+  })
+  ipcMain.on(IPC.reloadActiveReply, (event, payload) => {
+    if (!fromWindow(event)) return
+    settleMenuAction(pendingReloadActions, payload)
+  })
   ipcMain.handle(IPC.dataLocation, (event) => {
     assertWindow(event)
     return { path: places.dataDir, fixed }
@@ -1444,6 +1471,16 @@ function handleIpc() {
     }
     return updates.setAutoUpdate(enabled)
   })
+  ipcMain.handle(IPC.appUpdateChannel, (event, channel) => {
+    assertWindow(event)
+    const normalized = normalizeUpdateChannel(channel)
+    if (normalized === null) throw new Error('DS Bot: update channel must be "stable" or "alpha"')
+    if (updates === undefined) return null
+    writeUpdateChannel(updatePrefsFile(), normalized)
+    restartPrompt.clear()
+    downloadPrompt.clear()
+    return updates.setChannel(normalized)
+  })
   ipcMain.handle(IPC.proxyGet, (event) => {
     assertWindow(event)
     return currentProxyPrefs()
@@ -1468,6 +1505,7 @@ function handleIpc() {
     if (target !== null && typeof target === 'object') {
       return {
         sessionId: typeof target.sessionId === 'string' ? target.sessionId : '',
+        botId: typeof target.botId === 'string' ? target.botId : '',
         path: typeof target.path === 'string' ? target.path : '',
         dirPath: typeof target.dirPath === 'string' ? target.dirPath : (typeof dirPath === 'string' ? dirPath : ''),
         expectedRoot: typeof target.expectedRoot === 'string' ? target.expectedRoot : '',
@@ -1475,6 +1513,7 @@ function handleIpc() {
     }
     return {
       sessionId: '',
+      botId: '',
       path: typeof target === 'string' ? target : '',
       dirPath: typeof dirPath === 'string' ? dirPath : '',
       expectedRoot: '',
@@ -1855,29 +1894,31 @@ function startUpdates() {
   const feed = process.env.DS_BOT_UPDATE_URL || undefined
   const throwaway = Boolean(process.env.DS_BOT_HOME)
   if (!app.isPackaged || (throwaway && feed === undefined)) return undefined
-  const autoUpdate = readAutoUpdate(updatePrefsFile())
+  const currentVersion = app.getVersion()
+  const { autoUpdate, channel } = readUpdatePrefs(updatePrefsFile(), currentVersion)
   if (process.platform === 'darwin') {
     const bundle = resolveMacAppBundle(process.execPath)
     if (bundle.eligible) {
       const macUpdater = createMacUpdater({
-        current: app.getVersion(),
+        current: currentVersion,
         arch: process.arch,
         appPath: bundle.appPath,
         stagingRoot: join(app.getPath('userData'), 'mac-updates'),
         logFile: join(app.getPath('userData'), 'logs', 'mac-updater.log'),
         fetch: routedFetch,
+        channel,
         quit: () => { app.quit() },
         onWillQuit: (fn) => { app.once('will-quit', fn) },
         shouldInstallOnQuit: () => !relaunching && !shell.isSessionEnding(),
       })
       return watchUpdates({
-        updater: macUpdater, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
+        updater: macUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
         beforeInstall: () => { shell.beginQuit(); return stopHost() },
       })
     }
     console.log(`DS Bot: macOS in-place update unavailable (${bundle.reason}); falling back to release page`)
     return watchReleases({
-      current: app.getVersion(), arch: process.arch, feed, fetch: routedFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
+      current: currentVersion, arch: process.arch, channel, feed, fetch: routedFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
     })
   }
   // electron-updater's Linux updater works only from inside an AppImage (APPIMAGE is set there);
@@ -1886,7 +1927,7 @@ function startUpdates() {
   if (process.platform === 'linux' && process.env.APPIMAGE === undefined) {
     const debArch = { x64: 'amd64', arm64: 'arm64' }[process.arch] ?? process.arch
     return watchReleases({
-      current: app.getVersion(), arch: process.arch, feed, fetch: routedFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
+      current: currentVersion, arch: process.arch, channel, feed, fetch: routedFetch, autoUpdate, ask: throwaway ? undefined : (version, info) => downloadPrompt.prompt(version, info), open: url => electronShell.openExternal(url),
       asset: version => `DS-Bot-${version}-linux-${debArch}.deb`,
     })
   }
@@ -1901,7 +1942,8 @@ function startUpdates() {
     // The update ends the app: the window closes for good, and the Host stops before the
     // installer replaces its files.
     return watchUpdates({
-      updater: electronUpdater.autoUpdater, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
+      updater: electronUpdater.autoUpdater, current: currentVersion, channel, feed, autoUpdate, ask: throwaway ? undefined : (version, info) => restartPrompt.prompt(version, info),
+      createCancellationToken: typeof electronUpdater?.CancellationToken === 'function' ? () => new electronUpdater.CancellationToken() : undefined,
       beforeInstall: () => { shell.beginQuit(); return stopHost() },
     })
   }
@@ -2090,6 +2132,7 @@ function createWindow() {
     if (!isAllowedWindowTitle(title)) event.preventDefault()
   })
   win.on('closed', () => {
+    clearPendingMenuActions(win)
     app.off('before-quit', flushBounds)
     boundsWatcher.dispose()
     if (mainWindow !== win) return
@@ -2112,7 +2155,13 @@ function createWindow() {
     isPackaged: app.isPackaged,
   })
   contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (mainWindow === win && isMainFrame && !isInPlace) mainReady = false
+    if (mainWindow === win && isMainFrame && !isInPlace) {
+      mainReady = false
+      clearPendingMenuActions(win)
+    }
+  })
+  contents.on('render-process-gone', () => {
+    clearPendingMenuActions(win)
   })
   // The session is the same for every window of the app, so the handler is bound once.
   if (!downloadsBound) {
@@ -2196,7 +2245,7 @@ function createWindow() {
     })
   }
   // Hidden or minimized windows pause Bot browser views so off-screen pages stay silent and idle.
-  win.on('hide', () => { botViews?.setWindowHidden(true) })
+  win.on('hide', () => { clearPendingMenuActions(win); botViews?.setWindowHidden(true) })
   win.on('minimize', () => { botViews?.setWindowHidden(true) })
   // The window that is shown again asks for the update that waited for it. A window that was
   // minimized asks for it when it comes back.
@@ -2306,8 +2355,63 @@ function trayImage() {
   return image
 }
 
+function clearPendingMenuActions(target) {
+  for (const map of [pendingCloseActions, pendingReloadActions]) {
+    for (const [id, entry] of [...map.entries()]) {
+      if (target !== undefined && entry.target !== target) continue
+      clearTimeout(entry.timer)
+      map.delete(id)
+    }
+  }
+}
+
+function settleMenuAction(map, payload) {
+  const id = Number.isSafeInteger(payload?.id) ? payload.id : 0
+  if (id <= 0) return
+  const entry = map.get(id)
+  if (!entry) return
+  map.delete(id)
+  clearTimeout(entry.timer)
+  if (payload?.handled === true) return
+  if (entry.target === mainWindow && !entry.target.isDestroyed()) entry.fallback(entry.target)
+}
+
+function dispatchMenuAction(channel, map, focusedWindow, fallback) {
+  const target = focusedWindow ?? BrowserWindow.getFocusedWindow?.()
+  if (!target || target.isDestroyed()) return
+  if (target !== mainWindow) { fallback(target); return }
+  if (!mainReady || target.webContents.isDestroyed() || target.webContents.isLoading?.()) {
+    fallback(target)
+    return
+  }
+  const id = (menuActionSeq += 1)
+  const fromBrowserView = botViews?.hasFocusedView?.() === true
+  const timer = setTimeout(() => {
+    const entry = map.get(id)
+    if (!entry) return
+    map.delete(id)
+    if (entry.target === mainWindow && !entry.target.isDestroyed()) entry.fallback(entry.target)
+  }, MENU_ACTION_TIMEOUT_MS)
+  timer.unref?.()
+  map.set(id, { timer, target, fallback })
+  target.webContents.send(channel, { id, fromBrowserView })
+}
+
+function handleMenuClose(focusedWindow) {
+  dispatchMenuAction(IPC.closeActive, pendingCloseActions, focusedWindow, (win) => {
+    if (!win.isDestroyed()) win.close()
+  })
+}
+
+function handleMenuReload(focusedWindow) {
+  dispatchMenuAction(IPC.reloadActive, pendingReloadActions, focusedWindow, (win) => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.reload()
+  })
+}
+
 function setMenu() {
   if (process.platform !== 'darwin') { Menu.setApplicationMenu(null); return }
+  const text = shellText()
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     {
       label: app.name,
@@ -2321,7 +2425,36 @@ function setMenu() {
         { role: 'quit' },
       ],
     },
-    { role: 'fileMenu' }, { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' },
+    {
+      role: 'fileMenu',
+      submenu: [
+        {
+          label: text.menuClose ?? 'Close',
+          accelerator: 'CommandOrControl+W',
+          click: (_item, focusedWindow) => { handleMenuClose(focusedWindow) },
+        },
+      ],
+    },
+    { role: 'editMenu' },
+    {
+      role: 'viewMenu',
+      submenu: [
+        {
+          label: text.menuReload ?? 'Reload',
+          accelerator: 'CommandOrControl+R',
+          click: (_item, focusedWindow) => { handleMenuReload(focusedWindow) },
+        },
+        { role: 'forceReload' },
+        { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { role: 'resetZoom' },
+        { role: 'zoomIn' },
+        { role: 'zoomOut' },
+        { type: 'separator' },
+        { role: 'togglefullscreen' },
+      ],
+    },
+    { role: 'windowMenu' },
   ]))
 }
 

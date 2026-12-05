@@ -210,7 +210,7 @@ test('ACP prompts omit the DSH skill catalog and runtime context on replay and d
   const adapter = makeAdapter({ acpArgs: ['--record', recordPath], cwdFor: async () => dir })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const context = (id, kind, text) => ({ ...user(id, text), source: { kind, form: 'snapshot' } })
   const privateContext = suffix => [
@@ -299,7 +299,7 @@ test('Devin idle resume reconnects team tools without interrupting a session in 
   const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--keep-loaded-mcp'] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
 
   const send = (sessionId, messages) => collect(adapter.stream(options(sessionId, messages, { provider: 'local-devin-cli' })))
@@ -325,6 +325,111 @@ test('Devin idle resume reconnects team tools without interrupting a session in 
   assert.equal(adapter.live.get('a').engineSession.resumed, true)
   assert.equal(childOf(adapter.live.get('b')), bProcess)
 })
+
+test('Kimi ACP uses a process per session', () => {
+  assert.equal(ENGINES['local-kimi-cli'].sessionPerProcess, true)
+  assert.notEqual(ENGINES['local-kimi-cli'].cwdPerProcess, true)
+})
+
+for (const transport of ['HTTP', 'stdio']) {
+  test(`Kimi idle resume reconnects ${transport} team tools without interrupting another session (#3119)`, async t => {
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-kimi-resume-'))
+    const records = {}
+    const acpArgs = ['--keep-loaded-mcp', ...(transport === 'stdio' ? ['--no-http-mcp'] : [])]
+    const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs })
+    t.after(async () => {
+      await adapter.dispose()
+      rmSync(cwd, { recursive: true, force: true })
+    })
+
+    const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-kimi-cli' })))
+    const useTool = async (id, messages, replyId, result) => {
+      const call = await send(id, messages)
+      assert.equal(call.calls[0]?.name, 'message_bot', call.text)
+      const reply = toolResult(replyId, call.calls[0].id, result)
+      const answer = await send(id, [...messages, reply])
+      assert.equal(answer.text, `tool said: ${result}`)
+      return [...messages, reply]
+    }
+    const exited = async (child) => {
+      if (child.exitCode === null && child.signalCode === null) {
+        await once(child, 'exit', { signal: AbortSignal.timeout(5000) })
+      }
+    }
+    const closeIdle = async (live) => {
+      const closed = once(live.mcp.server, 'close', { signal: AbortSignal.timeout(5000) })
+      await adapter.closeLive(live, { idle: true })
+      await closed
+      assert.equal(live.mcp.server.listening, false)
+    }
+
+    const first = [user('m1', 'call-tool')]
+    const [aHistory, bHistory] = await Promise.all([
+      useTool('a', first, 'm2', 'first result A'),
+      useTool('b', first, 'm2', 'first result B'),
+    ])
+    const a = adapter.live.get('a')
+    const b = adapter.live.get('b')
+    const engine = a.engine
+    const aWorker = engine.workerOf(a.engineSession) ?? engine
+    const bWorker = engine.workerOf(b.engineSession) ?? engine
+    const aChild = aWorker.child
+    const bChild = bWorker.child
+    const savedId = records.a.cliSessionId
+    assert.equal(b.engine, engine)
+    assert.notEqual(a.mcp.url, b.mcp.url)
+    const foreignToken = await fetch(b.mcp.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${a.mcp.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(foreignToken.status, 401)
+    await foreignToken.arrayBuffer()
+
+    await closeIdle(a)
+    await useTool('b', [...bHistory, user('m3', 'call-tool')], 'm4', 'B while A is idle')
+    await useTool('a', [...aHistory, user('m3', 'call-tool')], 'm4', 'A after resume')
+    const resumed = adapter.live.get('a')
+    const resumedWorker = engine.workerOf(resumed.engineSession)
+    const resumedChild = resumedWorker.child
+    assert.notEqual(aChild.pid, bChild.pid)
+    await exited(aChild)
+    assert.notEqual(resumedChild.pid, aChild.pid)
+    assert.equal(resumed.engineSession.resumed, true)
+    assert.equal(records.a.cliSessionId, savedId)
+    assert.notEqual(resumed.mcp.url, a.mcp.url)
+    assert.equal(engine.workerOf(b.engineSession), bWorker)
+    assert.equal(bWorker.child, bChild)
+    assert.equal(bChild.exitCode, null)
+    assert.equal(bChild.signalCode, null)
+
+    const side = await engine.open('side', { cwd, ephemeral: true })
+    const sideChild = engine.workerOf(side).child
+    assert.ok(![resumedChild.pid, bChild.pid].includes(sideChild.pid))
+    assert.equal(engine.workers.size, 3)
+    await engine.closeSession(side)
+    await exited(sideChild)
+    assert.equal(engine.workers.size, 2)
+
+    const listing = engine.listModels({ cwd })
+    assert.equal(engine.probeWorkers.size, 1)
+    const probe = [...engine.probeWorkers][0]
+    const probeChild = probe.child
+    assert.ok(![resumedChild.pid, bChild.pid].includes(probeChild.pid))
+    assert.ok((await listing).length > 0)
+    await exited(probeChild)
+    assert.equal(engine.probeWorkers.size, 0)
+    assert.equal(engine.workers.size, 2)
+    assert.equal(engine.workerOf(resumed.engineSession).child, resumedChild)
+    assert.equal(engine.workerOf(b.engineSession).child, bChild)
+
+    await closeIdle(resumed)
+    await closeIdle(b)
+    await Promise.all([exited(resumedChild), exited(bChild)])
+    assert.equal(engine.workers.size, 0)
+  })
+}
 
 for (const busy of ['once', 'always']) {
   test(`Devin ACP retries the same session and bridge when the saved session is busy: ${busy}`, async t => {
@@ -1811,14 +1916,16 @@ test('codex app-server: thread start and resume send the fields Codex reads', as
     const record = join(mkdtempSync(join(tmpdir(), 'dsb-codex-params-')), 'params.jsonl')
     const records = {}
     const messages = [system('sys', 'You are Kai, a coder.'), user('m1', 'hello')]
-    const first = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    // A Session's folder is stable; the helper's default makes a new one on every call.
+    const cwd = mkdtempSync(join(tmpdir(), 'dsb-codex-cwd-'))
+    const first = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(first.stream(options('s1', messages, { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
       await first.dispose()
     }
     // A new host resumes the thread the first one saved.
-    const second = makeAdapter({ preset, records, codexArgs: ['--record', record] })
+    const second = makeAdapter({ preset, records, codexArgs: ['--record', record], cwdFor: async () => cwd })
     try {
       await collect(second.stream(options('s1', [...messages, user('m2', 'again')], { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))
     } finally {
@@ -2902,7 +3009,7 @@ test('Antigravity retires per-session and ephemeral workers and reconnects its o
   const adapter = makeAdapter({ records, cwdFor: async () => cwd, acpArgs: ['--agy-modes', '--keep-loaded-mcp'] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const send = (id, messages) => collect(adapter.stream(options(id, messages, { provider: 'local-antigravity' })))
   const first = [user('m1', 'call-tool')]
@@ -3345,7 +3452,7 @@ test('the OpenCode picker keeps workspace models from the live catalog', async (
   const adapter = makeAdapter({ cwdFor: async () => cwd, acpArgs: ['--opencode-thoughts', `--opencode-workspace=${cwd}`] })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(cwd, { recursive: true, force: true })
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
   const provider = 'local-opencode'
   await collect(adapter.stream(options('s1', [user('m1', 'Hello')], { provider })))
@@ -4897,7 +5004,7 @@ test('acp: mid-turn exit(1) drains and scrubs stderr without replaying confirmed
   })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
 
   // Unterminated final stdout JSON-RPC line written right before exit(1) flushes on
@@ -4998,7 +5105,7 @@ test('acp: warm Antigravity worker exit(1) before turn confirmation or after bri
   })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true })
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
 
   // 1) Warm worker dies immediately on receiving the second prompt before any confirming event.

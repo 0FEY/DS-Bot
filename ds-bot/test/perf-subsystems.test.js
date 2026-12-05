@@ -1267,7 +1267,7 @@ test('im/index.js sends typing for IM-originated DM and group turns while suppre
     onSaved: () => {},
     approvalsView: () => [],
     displayItems: () => [],
-    sendUser: async (req) => { sentUsers.push(req) },
+    sendUser: async (req) => { sentUsers.push(req); return { sessionId: req.sessionId, durable: true } },
     own: (obj, key) => (obj && Object.hasOwn(obj, key) ? obj[key] : undefined),
   }
   const { adapters } = await import('../src/host/im/platforms/index.js')
@@ -1375,7 +1375,7 @@ test('im/index.js failedSends evicts oldest images when buffered image bytes exc
     onSaved: () => {},
     approvalsView: () => [],
     displayItems: (_sid, events) => events.filter(e => e.type === 'test/bot').map(e => ({ kind: 'bot', text: e.text })),
-    sendUser: async (req) => { sentUsers.push(req) },
+    sendUser: async (req) => { sentUsers.push(req); return { sessionId: req.sessionId, durable: true } },
     mobileEndpoint: async (_ep, { path }) => ({ mime: 'image/png', bytes: bigPngB64, path }),
     own: (obj, key) => (obj && Object.hasOwn(obj, key) ? obj[key] : undefined),
   }

@@ -4416,7 +4416,7 @@ export function ArchivedSessionsPage({ readOnly = false, close, onRestoredSessio
 
 /**
  * Default permission preset (`permission.defaultPreset` / `dsh-permission-presets`)
- * rendered inside `Settings → General → Advanced` for Classic Agent sessions.
+ * rendered inside `Settings → General → New Bots`.
  */
 export function DefaultPermissionPresetItem({ readOnly = false }) {
   const { settingsData, busyKey, error, mutateField } = useEngineSettingsState({ active: true, readOnly })
@@ -4449,15 +4449,13 @@ export function DefaultPermissionPresetItem({ readOnly = false }) {
     : (typeof descriptor.base?.defaultPreset === 'string' && descriptor.base.defaultPreset !== ''
       ? descriptor.base.defaultPreset
       : Object.keys(presetMap)[0] ?? 'workspace-write')
-  const baseValue = typeof descriptor.base?.defaultPreset === 'string' ? descriptor.base.defaultPreset : ''
   const keys = Object.keys(presetMap)
   if (current && !keys.includes(current)) keys.unshift(current)
   const catalog = {
     options: keys.map(value => ({ value, name: presetMap[value]?.name || value })),
   }
-  const options = keys.map(value => ({ value, label: presetName(value, catalog) }))
+  const options = keys.map(value => ({ value, label: presetName(value, catalog), danger: presetDanger(value) }))
   const disabled = Boolean(busyKey) || readOnly || !settingsData?.writable
-  const overridden = hasPath(descriptor.user, ['defaultPreset']) || (baseValue !== '' && current !== baseValue)
 
   const commit = (next) => {
     setPendingDanger(null)
@@ -4465,15 +4463,10 @@ export function DefaultPermissionPresetItem({ readOnly = false }) {
   }
 
   return h('div', { className: 'dsb-engine-field-wrap', 'data-permission-default-preset': '' },
-    h(EngineRow, { label: t('Default preset') },
+    h(EngineRow, { label: t('Default permissions') },
       h('div', { className: 'dsb-engine-inline' },
-        overridden && !disabled ? h('button', {
-          type: 'button',
-          className: 'bt-mini',
-          onClick: () => { setPendingDanger(null); void mutateField(descriptor, { op: 'unset', path: ['defaultPreset'] }) },
-        }, t('Reset')) : null,
         h(SelectMenu, {
-          'aria-label': t('Default preset'),
+          'aria-label': t('Default permissions'),
           value: current,
           disabled,
           options,

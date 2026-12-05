@@ -30,6 +30,11 @@ on:
         description: Auto-merge PR after checks pass, create Release (not Latest), and open main->dev PR
         type: boolean
         default: false
+      source_ref:
+        description: Optional dev commit SHA or Alpha tag (e.g. v0.4.7-alpha.3) to promote instead of origin/dev
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -51,6 +56,7 @@ jobs:
       INPUT_VERSION: ${{ inputs.version }}
       MODE: ${{ inputs.mode }}
       AUTO_PUBLISH: ${{ inputs.auto_publish }}
+      INPUT_SOURCE_REF: ${{ inputs.source_ref }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,7 +105,33 @@ jobs:
             fi
             branch="hotfix/release-$version"
           else
-            base_ref="origin/dev"
+            if [ -n "$INPUT_SOURCE_REF" ]; then
+              if ! [[ "$INPUT_SOURCE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || [[ "$INPUT_SOURCE_REF" == -* ]] || [[ "$INPUT_SOURCE_REF" == *".."* ]]; then
+                echo "::error::Unsafe source_ref: '$INPUT_SOURCE_REF'."
+                exit 1
+              fi
+              resolved_source="$(git rev-parse --verify "${INPUT_SOURCE_REF}^{commit}")"
+              if ! git merge-base --is-ancestor "$resolved_source" origin/dev; then
+                # Alpha tags point at a detached stamp commit whose first parent is the clean dev
+                # commit (recorded in the `Alpha-Source-Sha:` trailer). Unwrap safely when valid.
+                parent_sha="$(git rev-parse --verify "${resolved_source}^" 2>/dev/null || true)"
+                trailer_sha="$(git log -1 --format='%(trailers:key=Alpha-Source-Sha,valueonly)' "$resolved_source" | tr -d '[:space:]')"
+                if [ -n "$parent_sha" ] && [ -n "$trailer_sha" ] && [ "$parent_sha" = "$trailer_sha" ] && git merge-base --is-ancestor "$parent_sha" origin/dev; then
+                  echo "Resolved Alpha stamp commit $INPUT_SOURCE_REF ($resolved_source) to dev source commit $parent_sha."
+                  resolved_source="$parent_sha"
+                else
+                  echo "::error::source_ref '$INPUT_SOURCE_REF' ($resolved_source) is not an ancestor of origin/dev."
+                  exit 1
+                fi
+              fi
+              if git merge-base --is-ancestor "$resolved_source" origin/main; then
+                echo "::error::source_ref '$INPUT_SOURCE_REF' ($resolved_source) is already on origin/main."
+                exit 1
+              fi
+              base_ref="$resolved_source"
+            else
+              base_ref="origin/dev"
+            fi
             branch="chore/release-$version"
           fi
           base_sha="$(git rev-parse "$base_ref")"

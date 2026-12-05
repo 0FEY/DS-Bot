@@ -467,6 +467,7 @@ var init_zh = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "下一轮开始前，它的私聊和 {count} 个群聊都会开新的一段并做好交接。",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "之前的内容还能查看，记忆和指令不变。",
       "Its shared MCP servers and skills do not reach a local agent.": "挂给它的共享 MCP 和技能到不了本地 Agent。",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP 连接器到不了本地 Agent，本地 Agent 使用自己的集成。",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} 还没登录。先登录，否则它的回复会失败。",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "私有 Bot 的隐私规则管不到本地 Agent 自己的工具。",
       "Change and start a new part": "更换并开新的一段",
@@ -1834,6 +1835,9 @@ var init_zh = __esm({
       "Could not check for updates.": "没能检查更新。",
       "Update checks are off.": "已关闭更新检查。",
       "Automatic updates": "自动更新",
+      "Update channel": "更新通道",
+      Stable: "稳定版",
+      Alpha: "Alpha",
       "Automatic updates are off.": "自动更新已关闭。",
       "Checking for updates…": "正在检查更新…",
       "Downloading {version}…": "正在下载 {version}…",
@@ -2572,6 +2576,7 @@ var init_zh = __esm({
       "Reserved system shortcut": "系统保留快捷键，无法绑定",
       "Toggle sidebar": "切换侧边栏",
       "New line": "换行",
+      "Close active tab or overlay": "关闭当前标签页或浮层",
       "Close dialog or menu": "关闭弹窗或菜单",
       "Delivered files": "已交付文件",
       "Mention a Bot": "提及 Bot",
@@ -2586,6 +2591,7 @@ var init_zh = __esm({
       "File truncated for preview": "文件较大，仅展示预览片段",
       "Office preview is unavailable on this host": "当前宿主暂不支持 Office 预览",
       "Binary file cannot be previewed as text": "二进制文件不支持文本预览",
+      "Media format cannot be played in preview": "当前预览器不支持播放此媒体格式",
       "No line differences": "没有行级改动",
       "No changes selected": "未选择改动记录",
       "Changed files": "改动的文件",
@@ -2748,6 +2754,7 @@ var init_zh = __esm({
       "Allow model selection": "允许选择模型",
       "Default provider": "默认提供方",
       "Default preset": "默认预设",
+      "Default permissions": "默认权限",
       "Reasoning effort": "推理强度",
       "Target language": "目标语言",
       "Max turns": "最大轮数",
@@ -2897,6 +2904,7 @@ var init_zh = __esm({
       "1 issue": "1 个问题",
       "Earlier output was dropped": "较早的输出已被截断",
       "Always allow is available on the computer": "“总是允许”仅支持在电脑端操作",
+      "Full access is available on the computer": "“完全权限”仅支持在电脑端操作",
       "Render document": "渲染文档",
       "Convert document": "转换文档",
       "Recalculate spreadsheet": "重算表格",
@@ -3482,6 +3490,7 @@ var init_zh = __esm({
       "Recent steps": "最近的操作",
       "failed": "失败",
       "Allow {name} to use {app}?": "允许 {name} 使用 {app} 吗？",
+      "Allow {name} to use all apps without asking": "允许 {name} 使用所有应用，不再逐个询问",
       "This time": "这一次",
       "Always": "一直允许",
       "Needs your confirmation": "需要你确认",
@@ -4386,6 +4395,7 @@ var init_ja = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "次のターンの前に、個別チャットと {count} 件のグループチャットでそれぞれ引き継ぎを行って新しいパートを開始します。",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "以前のメッセージは引き続き閲覧でき、メモリや指示もそのまま維持されます。",
       "Its shared MCP servers and skills do not reach a local agent.": "共有 MCP サーバーやスキルはローカルエージェントには適用されません。",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP コネクタはローカルエージェントには適用されません。ローカルエージェントは独自の連携を使用します。",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} にサインインしていません。先にサインインしないと応答に失敗します。",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "プライベート Bot のプライバシー規則は、ローカルエージェント独自のツールには適用されません。",
       "Change and start a new part": "変更して新しいパートを開始",
@@ -5513,6 +5523,9 @@ var init_ja = __esm({
       "Could not check for updates.": "アップデートを確認できませんでした。",
       "Update checks are off.": "アップデート確認はオフになっています。",
       "Automatic updates": "自動アップデート",
+      "Update channel": "アップデートチャンネル",
+      "Stable": "安定版",
+      "Alpha": "Alpha",
       "Automatic updates are off.": "自動アップデートはオフです。",
       "Checking for updates…": "アップデートを確認中…",
       "Downloading {version}…": "{version} をダウンロード中…",
@@ -6181,6 +6194,7 @@ var init_ja = __esm({
       "Recent steps": "最近の操作",
       "failed": "失敗",
       "Allow {name} to use {app}?": "{name} に {app} の使用を許可しますか？",
+      "Allow {name} to use all apps without asking": "{name} にすべてのアプリの使用を確認なしで許可",
       "This time": "今回のみ",
       "Always": "常に許可",
       "Needs your confirmation": "確認が必要です",
@@ -6518,6 +6532,7 @@ var init_ja = __esm({
       "Reserved system shortcut": "システム予約済みのショートカットです",
       "Toggle sidebar": "サイドバーの切り替え",
       "New line": "改行",
+      "Close active tab or overlay": "現在のタブまたはオーバーレイを閉じる",
       "Close dialog or menu": "ダイアログまたはメニューを閉じる",
       "Delivered files": "納品ファイル",
       "Mention a Bot": "Bot をメンション",
@@ -6532,6 +6547,7 @@ var init_ja = __esm({
       "File truncated for preview": "プレビュー用に一部のみ表示しています",
       "Office preview is unavailable on this host": "このホストでは Office プレビューを利用できません",
       "Binary file cannot be previewed as text": "バイナリファイルはテキスト表示できません",
+      "Media format cannot be played in preview": "このメディア形式はプレビューで再生できません",
       "No line differences": "行の差分はありません",
       "No changes selected": "変更が選択されていません",
       "Changed files": "変更されたファイル",
@@ -6694,6 +6710,7 @@ var init_ja = __esm({
       "Allow model selection": "モデル選択を許可",
       "Default provider": "デフォルトプロバイダー",
       "Default preset": "デフォルトプリセット",
+      "Default permissions": "デフォルトの権限",
       "Reasoning effort": "推論強度",
       "Target language": "翻訳先言語",
       "Max turns": "最大ターン数",
@@ -6843,6 +6860,7 @@ var init_ja = __esm({
       "1 issue": "1 件の問題",
       "Earlier output was dropped": "以前の出力は省略されました",
       "Always allow is available on the computer": "「常に許可」はパソコン側でのみ使用できます",
+      "Full access is available on the computer": "「フルアクセス」はパソコン側でのみ使用できます",
       "Render document": "ドキュメントを描画",
       "Convert document": "ドキュメントを変換",
       "Recalculate spreadsheet": "スプレッドシートを再計算",
@@ -8626,6 +8644,7 @@ var init_ko = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "다음 차례 전에 개인 대화와 그룹 채팅 {count}개가 각각 인수인계와 함께 새 구간으로 시작됩니다.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "이전 메시지는 계속 읽을 수 있으며, 메모리와 지침은 그대로 유지됩니다.",
       "Its shared MCP servers and skills do not reach a local agent.": "공유된 MCP 서버와 스킬은 로컬 Agent에 전달되지 않습니다.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP 커넥터는 로컬 Agent에 전달되지 않습니다. 로컬 Agent는 자체 연동을 사용합니다.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent}에 로그인되어 있지 않습니다. 먼저 로그인하지 않으면 응답에 실패합니다.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "비공개 Bot의 개인정보 보호 규칙은 로컬 Agent의 자체 도구에는 적용되지 않습니다.",
       "Change and start a new part": "변경 후 새 구간 시작",
@@ -9787,6 +9806,9 @@ var init_ko = __esm({
       "Could not check for updates.": "업데이트를 확인하지 못했습니다.",
       "Update checks are off.": "업데이트 확인이 꺼져 있습니다.",
       "Automatic updates": "자동 업데이트",
+      "Update channel": "업데이트 채널",
+      Stable: "안정판",
+      Alpha: "Alpha",
       "Automatic updates are off.": "자동 업데이트가 꺼져 있습니다.",
       "Checking for updates…": "업데이트 확인 중…",
       "Downloading {version}…": "{version} 다운로드 중…",
@@ -10461,6 +10483,7 @@ var init_ko = __esm({
       "Recent steps": "최근 조작",
       "failed": "실패",
       "Allow {name} to use {app}?": "{name}이(가) {app}을(를) 사용하도록 허용하시겠습니까?",
+      "Allow {name} to use all apps without asking": "{name}이(가) 묻지 않고 모든 앱을 사용하도록 허용",
       "This time": "이번에만",
       "Always": "항상 허용",
       "Needs your confirmation": "사용자 확인 필요",
@@ -10798,6 +10821,7 @@ var init_ko = __esm({
       "Reserved system shortcut": "예약된 시스템 단축키입니다",
       "Toggle sidebar": "사이드바 전환",
       "New line": "줄바꿈",
+      "Close active tab or overlay": "현재 탭 또는 오버레이 닫기",
       "Close dialog or menu": "대화상자 또는 메뉴 닫기",
       "Delivered files": "전달된 파일",
       "Mention a Bot": "Bot 멘션",
@@ -10812,6 +10836,7 @@ var init_ko = __esm({
       "File truncated for preview": "미리 보기를 위해 파일 일부만 표시됩니다",
       "Office preview is unavailable on this host": "이 호스트에서는 Office 미리 보기를 사용할 수 없습니다",
       "Binary file cannot be previewed as text": "바이너리 파일은 텍스트로 미리 볼 수 없습니다",
+      "Media format cannot be played in preview": "미리 보기에서 이 미디어 형식을 재생할 수 없습니다",
       "No line differences": "변경된 줄이 없습니다",
       "No changes selected": "선택된 변경 사항이 없습니다",
       "Changed files": "변경된 파일",
@@ -10974,6 +10999,7 @@ var init_ko = __esm({
       "Allow model selection": "모델 선택 허용",
       "Default provider": "기본 제공자",
       "Default preset": "기본 프리셋",
+      "Default permissions": "기본 권한",
       "Reasoning effort": "추론 강도",
       "Target language": "대상 언어",
       "Max turns": "최대 턴 수",
@@ -11123,6 +11149,7 @@ var init_ko = __esm({
       "1 issue": "문제 1개",
       "Earlier output was dropped": "이전 출력이 생략되었습니다",
       "Always allow is available on the computer": "'항상 허용'은 컴퓨터에서만 사용할 수 있습니다",
+      "Full access is available on the computer": "'전체 권한'은 컴퓨터에서만 사용할 수 있습니다",
       "Render document": "문서 렌더링",
       "Convert document": "문서 변환",
       "Recalculate spreadsheet": "스프레드시트 다시 계산",
@@ -12907,6 +12934,7 @@ var init_es = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Su propio chat y {count} chats grupales iniciarán cada uno una nueva sección con traspaso antes del siguiente turno.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Los mensajes anteriores seguirán siendo legibles. Su memoria e instrucciones no cambiarán.",
       "Its shared MCP servers and skills do not reach a local agent.": "Sus servidores MCP y habilidades compartidas no llegan a un agente local.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "Los conectores MCP no llegan a los agentes locales. Los agentes locales usan sus propias integraciones.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} no ha iniciado sesión. Inicia sesión primero o sus turnos fallarán.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Las reglas de privacidad de un Bot privado no cubren las herramientas de un agente local.",
       "Change and start a new part": "Cambiar e iniciar nueva sección",
@@ -14068,6 +14096,9 @@ var init_es = __esm({
       "Could not check for updates.": "No se pudo buscar actualizaciones.",
       "Update checks are off.": "La búsqueda de actualizaciones está desactivada.",
       "Automatic updates": "Actualizaciones automáticas",
+      "Update channel": "Canal de actualización",
+      Stable: "Estable",
+      Alpha: "Alpha",
       "Automatic updates are off.": "Las actualizaciones automáticas están desactivadas.",
       "Checking for updates…": "Buscando actualizaciones…",
       "Downloading {version}…": "Descargando {version}…",
@@ -14742,6 +14773,7 @@ var init_es = __esm({
       "Recent steps": "Pasos recientes",
       "failed": "falló",
       "Allow {name} to use {app}?": "¿Permitir que {name} use {app}?",
+      "Allow {name} to use all apps without asking": "Permitir que {name} use todas las aplicaciones sin preguntar",
       "This time": "Esta vez",
       "Always": "Siempre",
       "Needs your confirmation": "Requiere tu confirmación",
@@ -15079,6 +15111,7 @@ var init_es = __esm({
       "Reserved system shortcut": "Atajo reservado del sistema",
       "Toggle sidebar": "Mostrar u ocultar la barra lateral",
       "New line": "Nueva línea",
+      "Close active tab or overlay": "Cerrar pestaña o ventana superpuesta activa",
       "Close dialog or menu": "Cerrar diálogo o menú",
       "Delivered files": "Archivos entregados",
       "Mention a Bot": "Mencionar un Bot",
@@ -15093,6 +15126,7 @@ var init_es = __esm({
       "File truncated for preview": "Archivo truncado para la vista previa",
       "Office preview is unavailable on this host": "Vista previa de Office no disponible en este host",
       "Binary file cannot be previewed as text": "El archivo binario no se puede previsualizar como texto",
+      "Media format cannot be played in preview": "Este formato multimedia no se puede reproducir en la vista previa",
       "No line differences": "Sin diferencias de líneas",
       "No changes selected": "Ningún cambio seleccionado",
       "Changed files": "Archivos modificados",
@@ -15255,6 +15289,7 @@ var init_es = __esm({
       "Allow model selection": "Permitir selección de modelo",
       "Default provider": "Proveedor predeterminado",
       "Default preset": "Preajuste predeterminado",
+      "Default permissions": "Permisos predeterminados",
       "Reasoning effort": "Nivel de razonamiento",
       "Target language": "Idioma de destino",
       "Max turns": "Turnos máximos",
@@ -15404,6 +15439,7 @@ var init_es = __esm({
       "1 issue": "1 problema",
       "Earlier output was dropped": "Se descartó la salida anterior",
       "Always allow is available on the computer": "«Permitir siempre» solo está disponible en el equipo",
+      "Full access is available on the computer": "«Acceso total» solo está disponible en el equipo",
       "Render document": "Renderizar documento",
       "Convert document": "Convertir documento",
       "Recalculate spreadsheet": "Recalcular hoja de cálculo",
@@ -17184,6 +17220,7 @@ var init_fr = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Sa discussion privée et {count} discussions de groupe ouvriront chacune une nouvelle partie avec passation avant le prochain tour.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Les messages précédents restent lisibles. Sa mémoire et ses instructions restent inchangées.",
       "Its shared MCP servers and skills do not reach a local agent.": "Ses serveurs MCP et compétences partagés ne sont pas transmis à un agent local.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "Les connecteurs MCP ne sont pas transmis aux agents locaux. Les agents locaux utilisent leurs propres intégrations.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} n’est pas connecté. Connectez-vous d’abord, sinon ses réponses échoueront.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Les règles de confidentialité d’un Bot privé ne couvrent pas les outils d’un agent local.",
       "Change and start a new part": "Modifier et démarrer une nouvelle partie",
@@ -18311,6 +18348,9 @@ var init_fr = __esm({
       "Could not check for updates.": "Impossible de vérifier les mises à jour.",
       "Update checks are off.": "La vérification des mises à jour est désactivée.",
       "Automatic updates": "Mises à jour automatiques",
+      "Update channel": "Canal de mise à jour",
+      "Stable": "Stable",
+      "Alpha": "Alpha",
       "Automatic updates are off.": "Les mises à jour automatiques sont désactivées.",
       "Checking for updates…": "Recherche de mises à jour…",
       "Downloading {version}…": "Téléchargement de {version}…",
@@ -18979,6 +19019,7 @@ var init_fr = __esm({
       "Recent steps": "Actions récentes",
       "failed": "échec",
       "Allow {name} to use {app}?": "Autoriser {name} à utiliser {app} ?",
+      "Allow {name} to use all apps without asking": "Autoriser {name} à utiliser toutes les applications sans demander",
       "This time": "Cette fois-ci",
       "Always": "Toujours",
       "Needs your confirmation": "Nécessite votre confirmation",
@@ -19316,6 +19357,7 @@ var init_fr = __esm({
       "Reserved system shortcut": "Raccourci système réservé",
       "Toggle sidebar": "Afficher ou masquer la barre latérale",
       "New line": "Nouvelle ligne",
+      "Close active tab or overlay": "Fermer l’onglet ou la superposition active",
       "Close dialog or menu": "Fermer la fenêtre ou le menu",
       "Delivered files": "Fichiers livrés",
       "Mention a Bot": "Mentionner un Bot",
@@ -19330,6 +19372,7 @@ var init_fr = __esm({
       "File truncated for preview": "Fichier tronqué pour l'aperçu",
       "Office preview is unavailable on this host": "L'aperçu Office n'est pas disponible sur cet hôte",
       "Binary file cannot be previewed as text": "Le fichier binaire ne peut pas être affiché en texte",
+      "Media format cannot be played in preview": "Ce format multimédia ne peut pas être lu dans l’aperçu",
       "No line differences": "Aucune différence de ligne",
       "No changes selected": "Aucune modification sélectionnée",
       "Changed files": "Fichiers modifiés",
@@ -19492,6 +19535,7 @@ var init_fr = __esm({
       "Allow model selection": "Autoriser la sélection de modèle",
       "Default provider": "Fournisseur par défaut",
       "Default preset": "Préréglage par défaut",
+      "Default permissions": "Autorisations par défaut",
       "Reasoning effort": "Effort de raisonnement",
       "Target language": "Langue cible",
       "Max turns": "Tours max",
@@ -19641,6 +19685,7 @@ var init_fr = __esm({
       "1 issue": "1 problème",
       "Earlier output was dropped": "La sortie précédente a été tronquée",
       "Always allow is available on the computer": "« Toujours autoriser » est uniquement disponible sur l’ordinateur",
+      "Full access is available on the computer": "« Accès complet » est uniquement disponible sur l’ordinateur",
       "Render document": "Afficher le document",
       "Convert document": "Convertir le document",
       "Recalculate spreadsheet": "Recalculer la feuille de calcul",
@@ -21424,6 +21469,7 @@ var init_de = __esm({
       "Its own chat and {count} group chats each start a new part with a handoff before the next turn.": "Vor der nächsten Antwort beginnen sein Einzelchat und {count} Gruppenchats jeweils einen neuen Abschnitt mit Übergabe.",
       "Earlier messages stay readable. Its memory and instructions stay the same.": "Frühere Nachrichten bleiben lesbar. Gedächtnis und Anweisungen bleiben unverändert.",
       "Its shared MCP servers and skills do not reach a local agent.": "Zugewiesene MCP-Server und Skills werden nicht an einen lokalen Agenten weitergegeben.",
+      "MCP connectors do not reach local agents. Local agents use their own integrations.": "MCP-Konnektoren werden nicht an lokale Agenten weitergegeben. Lokale Agenten nutzen ihre eigenen Integrationen.",
       "{agent} is not signed in. Sign in first, or its turns fail.": "{agent} ist nicht angemeldet. Melde dich zuerst an, sonst schlagen Antworten fehl.",
       "The privacy rules of a private Bot do not cover the tools of a local agent.": "Die Datenschutzregeln eines privaten Bots gelten nicht für die eigenen Werkzeuge eines lokalen Agenten.",
       "Change and start a new part": "Ändern und neuen Abschnitt starten",
@@ -22585,6 +22631,9 @@ var init_de = __esm({
       "Could not check for updates.": "Suche nach Updates fehlgeschlagen.",
       "Update checks are off.": "Automatische Update-Prüfung ist deaktiviert.",
       "Automatic updates": "Automatische Updates",
+      "Update channel": "Update-Kanal",
+      Stable: "Stabil",
+      Alpha: "Alpha",
       "Automatic updates are off.": "Automatische Updates sind deaktiviert.",
       "Checking for updates…": "Suche nach Updates…",
       "Downloading {version}…": "{version} wird heruntergeladen…",
@@ -23259,6 +23308,7 @@ var init_de = __esm({
       "Recent steps": "Letzte Schritte",
       "failed": "fehlgeschlagen",
       "Allow {name} to use {app}?": "{name} die Nutzung von {app} erlauben?",
+      "Allow {name} to use all apps without asking": "{name} erlauben, alle Apps ohne Rückfrage zu nutzen",
       "This time": "Diesmal",
       "Always": "Immer erlauben",
       "Needs your confirmation": "Bestätigung erforderlich",
@@ -23596,6 +23646,7 @@ var init_de = __esm({
       "Reserved system shortcut": "Reserviertes System-Tastenkürzel",
       "Toggle sidebar": "Seitenleiste ein-/ausblenden",
       "New line": "Neue Zeile",
+      "Close active tab or overlay": "Aktiven Tab oder Overlay schließen",
       "Close dialog or menu": "Dialog oder Menü schließen",
       "Delivered files": "Gelieferte Dateien",
       "Mention a Bot": "Bot erwähnen",
@@ -23610,6 +23661,7 @@ var init_de = __esm({
       "File truncated for preview": "Datei für Vorschau gekürzt",
       "Office preview is unavailable on this host": "Office-Vorschau auf diesem Host nicht verfügbar",
       "Binary file cannot be previewed as text": "Binärdatei kann nicht als Text angezeigt werden",
+      "Media format cannot be played in preview": "Dieses Medienformat kann in der Vorschau nicht wiedergegeben werden",
       "No line differences": "Keine Zeilenunterschiede",
       "No changes selected": "Keine Änderungen ausgewählt",
       "Changed files": "Geänderte Dateien",
@@ -23772,6 +23824,7 @@ var init_de = __esm({
       "Allow model selection": "Modellauswahl zulassen",
       "Default provider": "Standardanbieter",
       "Default preset": "Standardvoreinstellung",
+      "Default permissions": "Standardberechtigungen",
       "Reasoning effort": "Denkaufwand",
       "Target language": "Zielsprache",
       "Max turns": "Max. Runden",
@@ -23921,6 +23974,7 @@ var init_de = __esm({
       "1 issue": "1 Problem",
       "Earlier output was dropped": "Frühere Ausgabe wurde verworfen",
       "Always allow is available on the computer": "„Immer erlauben“ ist nur auf dem Computer verfügbar",
+      "Full access is available on the computer": "„Vollzugriff“ ist nur auf dem Computer verfügbar",
       "Render document": "Dokument rendern",
       "Convert document": "Dokument konvertieren",
       "Recalculate spreadsheet": "Tabelle neu berechnen",
@@ -25891,7 +25945,7 @@ function bodyOf(def, paint, flat = false) {
     return "";
   }
 }
-var eyeMarkup = ([cx, cy, w, h107, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h107 / 2}" width="${w}" height="${h107}" rx="${w / 2}"/></g>`;
+var eyeMarkup = ([cx, cy, w, h108, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h108 / 2}" width="${w}" height="${h108}" rx="${w / 2}"/></g>`;
 var maskBox = (size) => `maskUnits="userSpaceOnUse" x="${-size}" y="${-size}" width="${size * 3}" height="${size * 3}"`;
 var holes = (def, eyes) => `<rect x="${-def.size}" y="${-def.size}" width="${def.size * 3}" height="${def.size * 3}" fill="#fff"/>${eyes}`;
 var MASK_ID = "%MASK%";
@@ -28529,9 +28583,9 @@ var mirror = (made, s) => {
 };
 var at = (keys, k) => keys.map(([t2, v, e]) => [t2 * k, v, e]);
 var HOP = 0.84;
-function hopTracks(h107, pace = 1) {
+function hopTracks(h108, pace = 1) {
   return {
-    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h107, "out"], [0.36, -h107, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
+    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h108, "out"], [0.36, -h108, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
     sq: at([[0, 0], [0.1, 0.09, "out"], [0.2, -0.09, "out"], [0.36, 0, "inOut"], [0.54, 0, "linear"], [0.6, 0.12, "out"], [0.72, -0.035, "inOut"], [0.84, 0, "inOut"]], pace),
     pitch: at([[0, 0], [0.1, 3], [0.3, -4], [0.56, 2.5], [0.76, 0]], pace)
   };
@@ -28924,13 +28978,13 @@ function capsule(W, H) {
 }
 var LID_ROUND = 0.6;
 var EYE_POINTS = 56;
-function liddedEye(w, h107, top, bottom) {
+function liddedEye(w, h108, top, bottom) {
   const r = w / 2;
-  const a = Math.max(0, h107 / 2 - r);
-  const ry2 = Math.min(r, h107 / 2);
+  const a = Math.max(0, h108 / 2 - r);
+  const ry2 = Math.min(r, h108 / 2);
   const deepest = (lid) => [-r, 0, r].map((x) => lid.at(x));
-  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h107 / 2)) : 0;
-  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h107 / 2 - Math.min(...deepest(bottom)))) : 0;
+  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h108 / 2)) : 0;
+  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h108 / 2 - Math.min(...deepest(bottom)))) : 0;
   const body = (x, y) => a > 0 ? Math.hypot(x, Math.max(Math.abs(y) - a, 0)) - r : (Math.hypot(x / r, y / ry2) - 1) * ry2;
   const inside = (x, y) => {
     let d = body(x, y);
@@ -28938,10 +28992,10 @@ function liddedEye(w, h107, top, bottom) {
     if (bottom) d = smoothMax(d, bottom.distance(x, y, -1), kBottom);
     return d;
   };
-  const upper = top ? Math.max(-h107 / 2, top.at(0)) : -h107 / 2;
-  const lower = bottom ? Math.min(h107 / 2, bottom.at(0)) : h107 / 2;
+  const upper = top ? Math.max(-h108 / 2, top.at(0)) : -h108 / 2;
+  const lower = bottom ? Math.min(h108 / 2, bottom.at(0)) : h108 / 2;
   const cy = (upper + lower) / 2;
-  const reach = Math.hypot(w, h107);
+  const reach = Math.hypot(w, h108);
   const points = [];
   for (let i = 0; i < EYE_POINTS; i += 1) {
     const angle = Math.PI + 2 * Math.PI * i / EYE_POINTS;
@@ -28989,8 +29043,8 @@ function lidOf(y0, slope, bow, width) {
 }
 function smoothMax(a, b2, k) {
   if (k <= 0) return Math.max(a, b2);
-  const h107 = Math.max(k - Math.abs(a - b2), 0) / k;
-  return Math.max(a, b2) + h107 * h107 * k / 4;
+  const h108 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.max(a, b2) + h108 * h108 * k / 4;
 }
 function stroke(centerline, width, out) {
   const n = centerline.length / 2;
@@ -29037,11 +29091,11 @@ function eyePolygons(shape, W, H, side2, closed = 0) {
   const out = [];
   if (shape.kind === "capsule") {
     const w = W * shape.w;
-    const h107 = H * shape.h;
+    const h108 = H * shape.h;
     const inner = -side2;
-    const top = shape.top > 0 ? lidOf(-h107 / 2 + shape.top * h107, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
-    const bottom = shape.bottom > 0 ? lidOf(h107 / 2 - shape.bottom * h107, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h107, w) : null;
-    const points = top || bottom ? liddedEye(w, h107, top, bottom) : capsule(w, h107);
+    const top = shape.top > 0 ? lidOf(-h108 / 2 + shape.top * h108, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
+    const bottom = shape.bottom > 0 ? lidOf(h108 / 2 - shape.bottom * h108, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h108, w) : null;
+    const points = top || bottom ? liddedEye(w, h108, top, bottom) : capsule(w, h108);
     for (let i = 0; i < points.length; i += 2) {
       points[i] += shape.dx * W;
       points[i + 1] += shape.dy * H;
@@ -29400,11 +29454,11 @@ var Avatar = class {
       const w = w0 * settle;
       let rest = dt;
       while (rest > 0) {
-        const h107 = Math.min(rest, 1 / 240);
+        const h108 = Math.min(rest, 1 / 240);
         const a = w * w * (spring2.target - spring2.x) - 2 * zeta * w * spring2.v;
-        spring2.v += a * h107;
-        spring2.x += spring2.v * h107;
-        rest -= h107;
+        spring2.v += a * h108;
+        spring2.x += spring2.v * h108;
+        rest -= h108;
       }
       if (Math.abs(spring2.target - spring2.x) > 1e-3 || Math.abs(spring2.v) > 1e-3) moving = true;
       else {
@@ -29742,8 +29796,8 @@ function capsule2(a, b2, r) {
   const ba = sub(b2, a);
   return (p) => {
     const pa = sub(p, a);
-    const h107 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
-    return len(sub(pa, ba.map((v) => v * h107))) - r;
+    const h108 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
+    return len(sub(pa, ba.map((v) => v * h108))) - r;
   };
 }
 function roundCone(a, b2, r1, r2) {
@@ -29783,8 +29837,8 @@ var box2 = (cx, cy, hx, hy) => (x, y) => {
 };
 var circle2 = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) - r;
 var smin = (k, ...parts) => (p) => parts.map((f) => f(p)).reduce((a, b2) => {
-  const h107 = Math.max(k - Math.abs(a - b2), 0) / k;
-  return Math.min(a, b2) - h107 * h107 * k / 4;
+  const h108 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.min(a, b2) - h108 * h108 * k / 4;
 });
 var clipBelow = (f, y) => (p) => Math.max(f(p), y - p[1]);
 function flatten(d) {
@@ -29925,8 +29979,8 @@ function polygonDistance(loops, x, y) {
       const [x2, y2] = loop2[a];
       const dx = x2 - x1;
       const dy = y2 - y1;
-      const h107 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
-      best = Math.min(best, Math.hypot(x - x1 - dx * h107, y - y1 - dy * h107));
+      const h108 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
+      best = Math.min(best, Math.hypot(x - x1 - dx * h108, y - y1 - dy * h108));
       if (y1 > y !== y2 > y && x < x1 + (y - y1) * dx / dy) inside = !inside;
     }
   }
@@ -30051,8 +30105,8 @@ function createModels({ grid = 260 } = {}) {
         const outer = circle2(0.06, 0, 0.88)(x, y);
         const inner = circle2(-0.52, 0.24, 0.69)(x, y);
         const k = 0.14;
-        const h107 = Math.max(k - Math.abs(outer + inner), 0) / k;
-        return Math.max(outer, -inner) + h107 * h107 * k / 4;
+        const h108 = Math.max(k - Math.abs(outer + inner), 0) / k;
+        return Math.max(outer, -inner) + h108 * h108 * k / 4;
       }, 0.14, 0.22),
       eyes: [[0.14, -0.1], [0.48, -0.1]],
       eye: 0.82
@@ -34059,7 +34113,7 @@ function pollDelay(base, unchanged) {
   return Math.min(base * 2 ** steps, Math.max(base, POLL_MAX_MS));
 }
 function needsIdleSample(computer, settings) {
-  return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground");
+  return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground" || bot?.level === "full");
 }
 
 // src/client/team-core/actions.js
@@ -34881,6 +34935,9 @@ function createUpdateController({
     },
     setOwnAppAutoUpdate: async (enabled) => {
       await getOwnAppUpdates()?.setAutoUpdate?.(enabled === true);
+    },
+    setOwnAppUpdateChannel: async (channel3) => {
+      await getOwnAppUpdates()?.setChannel?.(channel3);
     }
   };
   return { actions, start };
@@ -35590,14 +35647,14 @@ var hslOf = (hex) => {
   if (hi === lo) return [0, 0, l];
   const d = hi - lo;
   const s = d / (1 - Math.abs(2 * l - 1));
-  const h107 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
-  return [h107 < 0 ? h107 + 360 : h107, s, l];
+  const h108 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
+  return [h108 < 0 ? h108 + 360 : h108, s, l];
 };
-var hexOfHsl = (h107, s, l) => {
+var hexOfHsl = (h108, s, l) => {
   const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(h107 / 60 % 2 - 1));
+  const x = c * (1 - Math.abs(h108 / 60 % 2 - 1));
   const m = l - c / 2;
-  const rgb = h107 < 60 ? [c, x, 0] : h107 < 120 ? [x, c, 0] : h107 < 180 ? [0, c, x] : h107 < 240 ? [0, x, c] : h107 < 300 ? [x, 0, c] : [c, 0, x];
+  const rgb = h108 < 60 ? [c, x, 0] : h108 < 120 ? [x, c, 0] : h108 < 180 ? [0, c, x] : h108 < 240 ? [0, x, c] : h108 < 300 ? [x, 0, c] : [c, 0, x];
   return toHex(rgb.map((value) => (value + m) * 255));
 };
 var toward = (from, to, ratio) => toHex(channels(from).map((value, index) => value + (channels(to)[index] - value) * ratio));
@@ -36720,12 +36777,12 @@ function liveSprings(apply2) {
     fresh = false;
     last = stamp;
     const steps = Math.ceil(dt * 240);
-    const h107 = dt / steps;
+    const h108 = dt / steps;
     let moving = false;
     for (const [key, value] of values) {
       for (let index = 0; index < steps; index += 1) {
-        value.v += (-value.k * (value.x - value.to) - value.c * value.v) * h107;
-        value.x += value.v * h107;
+        value.v += (-value.k * (value.x - value.to) - value.c * value.v) * h108;
+        value.x += value.v * h108;
       }
       if (Math.abs(value.x - value.to) < 0.05 && Math.abs(value.v) < 1) {
         value.x = value.to;
@@ -37129,7 +37186,7 @@ function useLinger(value, ms) {
 }
 function stepMenuFocus(menu, event, trigger) {
   if (!menu || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return false;
-  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled)'));
+  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled), a[role^="menuitem"]:not([aria-disabled="true"]), button[role="switch"]:not(:disabled)'));
   if (items.length === 0) return false;
   const target = document.activeElement;
   const current2 = items.indexOf(target);
@@ -37590,9 +37647,9 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-submit{background:var(--bt-accent);color:var(--bt-accent-ink,#fff);animation:bt-q-submit-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing} backwards,bt-veil-in .16s ease-out backwards}
 @keyframes bt-q-submit-in{from{transform:translateX(8px) scale(.9)}}
 .bt-q-submit:hover:not(:disabled){opacity:.86}
-.bt-q-submit:disabled{opacity:.4;cursor:default}
+.bt-q-submit:disabled,.bt-q-btn:disabled{opacity:.4;cursor:default}
 .bt-q-btn{background:var(--bt-hover);color:var(--bt-ink)}
-.bt-q-btn:hover{background:var(--bt-active)}
+.bt-q-btn:hover:not(:disabled){background:var(--bt-active)}
 .bt-q-submit:focus-visible,.bt-q-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-q-foot{display:flex;justify-content:flex-end;gap:8px}
 .bt-q-raised{width:calc(var(--bt-chat-w,748px) - 32px);max-width:calc(100% - 32px);gap:0;padding:0;box-shadow:0 2px 8px rgba(20,20,20,.035),inset 0 0 0 .5px color-mix(in srgb,var(--bt-ink) 5%,transparent)}
@@ -38532,6 +38589,8 @@ button:hover .bt-you{background:color-mix(in srgb,var(--bt-ink) 9%,var(--bt-side
 body[data-ds-dark-theme] .bt-menu{background:color-mix(in srgb,var(--bt-card) 96%,var(--bt-ink) 4%)}
 .bt-menu button{display:flex;align-items:center;gap:4px;width:100%;min-height:30px;text-align:left;border:0;background:none;border-radius:6px;padding:6px 8px;font:inherit;font-size:13px;line-height:18px;color:var(--bt-ink);cursor:pointer;box-sizing:border-box}
 .bt-menu button:hover{background:var(--bt-hover)}
+.bt-menu button[data-danger]{color:var(--bt-danger)}
+.bt-menu button[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-menu button svg{flex:none;width:16px;height:16px;margin:0 1px}
 .bt-menu .bt-danger{color:var(--bt-danger)}
 .bt-menu-sep{height:.5px;flex:none;background:var(--bt-line-2);margin:4px 8px}
@@ -38620,6 +38679,7 @@ body[data-ds-dark-theme] .bt-palette{background:color-mix(in srgb,var(--bt-card)
 .bt-sel:disabled{opacity:.45;cursor:default}
 .bt-sel:focus-visible{outline:none;border-color:var(--bt-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--bt-accent) 22%,transparent)}
 .bt-sel[data-placeholder] .bt-sel-label{color:var(--bt-ink-3)}
+.bt-sel[data-danger]{color:var(--bt-danger)}
 .bt-sel-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-sel-caret{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-ink-3);transition:color .12s ease,${spring(SPRING_SHAPE, "transform")}}
 .bt-sel:hover:not(:disabled) .bt-sel-caret,.bt-sel[aria-expanded=true] .bt-sel-caret{color:var(--bt-ink-2)}
@@ -38640,6 +38700,8 @@ body[data-ds-dark-theme] .bt-menu.bt-sel-menu{background:color-mix(in srgb,var(-
 .bt-menu button.bt-sel-opt{flex:none;justify-content:space-between;gap:8px;min-height:30px;padding:6px 8px}
 .bt-menu.bt-sel-menu[data-compact] button.bt-sel-opt{min-height:28px;padding:4px 8px}
 .bt-menu button.bt-sel-opt[aria-selected=true]{font-weight:500}
+.bt-menu button.bt-sel-opt[data-danger],.bt-menu button.bt-sel-opt[data-danger] .bt-sel-tick{color:var(--bt-danger)}
+.bt-menu button.bt-sel-opt[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-menu button.bt-sel-opt:disabled{opacity:.38;color:var(--bt-ink-3);cursor:default}
 .bt-menu button.bt-sel-opt:disabled:hover{background:none}
 .bt-sel-tick{flex:none;width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-accent)}
@@ -38649,6 +38711,7 @@ button.bt-select{display:inline-flex;align-items:center;line-height:18px;white-s
 .bt-set-control>.bt-model-trigger:not([data-wide]){min-width:148px;min-height:34px;padding:5px 10px 5px 12px;justify-content:space-between;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-hover);box-shadow:none;font-size:13px}
 .bt-set-control>.bt-model-trigger:not([data-wide]):hover,.bt-set-control>.bt-model-trigger:not([data-wide])[aria-expanded=true]{background:var(--bt-active)}
 .bt-select:hover:not(:disabled){background-color:var(--bt-active)}
+.bt-select[data-danger]{color:var(--bt-danger)}
 .bt-select:disabled{opacity:.45;cursor:default}
 /* The open list is drawn by the system, which follows color-scheme rather than the theme's colors. */
 body[data-ds-dark-theme] .bt-select{color-scheme:dark}
@@ -39172,7 +39235,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-news-x:hover{opacity:1;background:color-mix(in srgb,currentColor 18%,transparent)}
 @media (prefers-reduced-motion:reduce){.bt-news,.bt-to-bottom{animation:none}}
 /* The pill over a long reply whose start has scrolled away (reading.js). */
-.bt-reading{position:fixed;z-index:29;display:inline-flex;align-items:center;max-width:min(360px,calc(100vw - 32px));height:28px;padding:0 2px;box-sizing:border-box;border-radius:999px;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);font-family:var(--bt-font);transform-origin:top left;animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out}
+.bt-reading{position:fixed;z-index:24;display:inline-flex;align-items:center;--bt-reading-max-w:min(360px,calc(100vw - 32px));max-width:var(--bt-reading-max-w);height:28px;padding:0 2px;box-sizing:border-box;border-radius:999px;background:var(--bt-glass-bg);-webkit-backdrop-filter:blur(24px) saturate(180%);backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 0 0 .5px var(--bt-glass-rim),var(--bt-glass-shadow);font-family:var(--bt-font);transform-origin:top left;animation:bt-pop-drop ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-veil-in .16s ease-out}
 .bt-reading[data-leaving]{pointer-events:none;animation:bt-pop-out .12s cubic-bezier(.4,0,1,1) forwards}
 .bt-reading>button{display:inline-flex;align-items:center;gap:4px;min-width:0;height:24px;margin:0;padding:0 8px;border:0;border-radius:999px;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-reading>button:hover,.bt-reading>button[aria-expanded=true]{background:var(--bt-hover);color:var(--bt-ink)}
@@ -39180,7 +39243,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-reading>button svg{flex:none;width:14px;height:14px}
 .bt-reading>.bt-reading-up{flex:none;justify-content:center;width:24px;padding:0}
 .bt-reading-label{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.bt-reading>.bt-reading-menu{position:absolute;top:calc(100% + 4px);left:0;max-width:min(360px,calc(100vw - 32px));max-height:min(420px,60vh);overflow-y:auto}
+.bt-reading>.bt-reading-menu{position:absolute;top:calc(100% + 4px);left:0;min-width:min(200px,var(--bt-reading-max-w));max-width:var(--bt-reading-max-w);max-height:min(420px,60vh);overflow-y:auto}
 .bt-reading-menu>button[data-depth="1"]{padding-left:20px}
 .bt-reading-menu>button[data-depth="2"]{padding-left:32px}
 .bt-reading-menu>button[aria-current=true]{color:var(--bt-accent);font-weight:500}
@@ -39757,8 +39820,8 @@ var CARD_CSS = `
 :where(.bt-card-dot[data-tone=green]){background:var(--bt-green)}
 :where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
-:where(.bt-card-btn-danger){color:var(--bt-danger)}
-:where(.bt-card-btn-danger:hover:not(:disabled)){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+.bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
+.bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}
 @media (prefers-reduced-motion:reduce){:where(.bt-q-foot>button){transition:none}}
@@ -40082,6 +40145,32 @@ function useEscape(onClose, active = true, { priority = 0 } = {}) {
       const index = escapeLayers.indexOf(layer);
       if (index !== -1) escapeLayers.splice(index, 1);
       if (escapeLayers.length === 0) detachEscapeListeners();
+    };
+  }, [active, priority]);
+}
+var closeLayers = [];
+function hasCloseLayer() {
+  return closeLayers.length > 0;
+}
+function closeTopCloseLayer() {
+  let top = null;
+  for (const layer of closeLayers) {
+    if (top === null || layer.priority >= top.priority) top = layer;
+  }
+  if (!top) return false;
+  top.ref.current?.();
+  return true;
+}
+function useCloseLayer(onClose, active = true, { priority = 0 } = {}) {
+  const ref = (0, import_react5.useRef)(onClose);
+  ref.current = onClose;
+  (0, import_react5.useEffect)(() => {
+    if (!active) return void 0;
+    const layer = { ref, priority };
+    closeLayers.push(layer);
+    return () => {
+      const index = closeLayers.indexOf(layer);
+      if (index !== -1) closeLayers.splice(index, 1);
     };
   }, [active, priority]);
 }
@@ -40433,6 +40522,7 @@ function SelectMenu({
         type: "button",
         role: "option",
         className: "bt-sel-opt",
+        "data-danger": option.danger ? "" : void 0,
         "aria-selected": isSelected,
         disabled: option.disabled === true,
         title: option.title,
@@ -40473,6 +40563,7 @@ function SelectMenu({
         className: triggerClass,
         "data-variant": variant === "compact" ? "compact" : void 0,
         "data-placeholder": isPlaceholder ? "" : void 0,
+        "data-danger": selected?.danger ? "" : void 0,
         "data-value": value === void 0 || value === null ? "" : String(value),
         "data-tour": dataTour,
         "aria-haspopup": "listbox",
@@ -40756,6 +40847,9 @@ function Dialog({
     else if (layerRef && typeof layerRef === "object") layerRef.current = node2;
   };
   useEscape(() => {
+    onClose?.();
+  }, open && !leaving && typeof onClose === "function", { priority: escapePriority });
+  useCloseLayer(() => {
     onClose?.();
   }, open && !leaving && typeof onClose === "function", { priority: escapePriority });
   useModalFocusTrap(ref, open && !leaving && focusTrap, { initialFocusRef, isolateRootRef: maskRef });
@@ -42068,11 +42162,15 @@ var AGENT_BADGES = {
   "iflow": ["IF", "cyan"]
 };
 var CUSTOM = ["AC", "rose"];
-var logoOf = (engine) => cliOf(engine) === void 0 ? void 0 : AGENT_LOGOS[cliOf(engine)];
+var logoOf = (engine) => {
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_LOGOS, cli) ? AGENT_LOGOS[cli] : void 0;
+};
 var badgeOf = (engine) => {
   if (typeof engine !== "string") return void 0;
   if (engine.startsWith(CUSTOM_PREFIX)) return CUSTOM;
-  return cliOf(engine) === void 0 ? void 0 : AGENT_BADGES[cliOf(engine)];
+  const cli = cliOf(engine);
+  return cli !== void 0 && Object.hasOwn(AGENT_BADGES, cli) ? AGENT_BADGES[cli] : void 0;
 };
 var isLocalRoute = (ref) => badgeOf(String(ref ?? "").split("/")[0]) !== void 0;
 var routeOf = (ref) => String(ref ?? "").split("/")[0];
@@ -46167,13 +46265,14 @@ var LEVELS = [
   ["off", "Off"],
   ["view", "View only"],
   ["background", "Background"],
-  ["foreground", "Foreground"]
+  ["foreground", "Foreground"],
+  ["full", "Full access"]
 ];
 var levelId = (bot) => LEVELS.some(([id]) => id === bot?.computer?.level) ? bot.computer.level : "background";
 function LevelPicker({ bot, actions, run: run2, disabled }) {
   const level = levelId(bot);
   return (0, import_react27.createElement)(SelectMenu, {
-    className: "bt-level-pick",
+    className: level === "full" ? "bt-level-pick bt-level-pick-danger" : "bt-level-pick",
     "aria-label": t("Computer use level"),
     value: level,
     disabled,
@@ -46338,13 +46437,13 @@ function ComputerView({ bot, actions, hooks }) {
     ) : null
   );
 }
-function PendingAppAccess({ ask, actions, inline }) {
+function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = (0, import_react27.useState)(false);
   const busyRef = (0, import_react27.useRef)(false);
   const titleId = (0, import_react27.useId)();
   const keep = useDockHold(ask.sessionId, "computer-app", ask.id, actions, inline);
   const answer = (choice) => {
-    if (busyRef.current) return;
+    if (busyRef.current || readOnly) return;
     busyRef.current = true;
     keep();
     setClosed(true);
@@ -46355,17 +46454,26 @@ function PendingAppAccess({ ask, actions, inline }) {
       busyRef.current = false;
     });
   };
+  const botName = ask.botName ?? t("a Bot");
   return (0, import_react27.createElement)(ActionCard, {
     mode: inline ? "inline" : "dock",
     titleId,
     hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-    title: t("Allow {name} to use {app}?", { name: ask.botName ?? "a Bot", app: ask.appName }),
+    title: t("Allow {name} to use {app}?", { name: botName, app: ask.appName }),
     buttons: [
-      { key: "deny", label: t("Deny"), variant: "secondary", onClick: () => answer("deny") },
-      { key: "once", label: t("This time"), variant: "secondary", onClick: () => answer("once") },
-      { key: "always", label: t("Always"), variant: "primary", onClick: () => answer("always") }
+      { key: "deny", label: t("Deny"), variant: "secondary", disabled: readOnly, onClick: () => answer("deny") },
+      { key: "once", label: t("This time"), variant: "secondary", disabled: readOnly, onClick: () => answer("once") },
+      { key: "always", label: t("Always"), variant: "primary", disabled: readOnly, onClick: () => answer("always") },
+      {
+        key: "full",
+        label: t("Full access"),
+        variant: "danger",
+        disabled: readOnly,
+        title: t("Allow {name} to use all apps without asking", { name: botName }),
+        onClick: () => answer("full")
+      }
     ]
   });
 }
@@ -46416,15 +46524,16 @@ function AppAccessCall({ sessionId, callId, roster, actions, heldCards, hooks })
   const ask = hooks.useComputer?.((map) => Object.values(map.asks ?? {}).find((item) => item.callId === callId));
   if (!bot || ask === void 0 || !actions.computerAppAnswer) return (0, import_react27.createElement)(CellEmpty);
   if (heldCards?.[heldCardKey("computer-app", ask.id)] > 0) return (0, import_react27.createElement)(CellEmpty);
-  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true });
+  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true, readOnly: Boolean(roster?.readOnly) });
 }
 function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster((value) => value.byId[sessionId]);
+  const readOnly = useRoster((value) => Boolean(value?.readOnly));
   const ask = useComputer?.((map) => bot ? Object.values(map.asks ?? {}).find((item) => item.botId === bot.id && item.roomId === void 0) : void 0);
   const drawn = useCards?.((state) => ask?.callId !== void 0 && state[sessionId]?.[ask.callId] > 0) === true;
   const held = useHeldCards?.((state) => state[sessionId]?.[heldCardKey("computer-app", ask?.id)] > 0) === true;
   if (!bot || ask === void 0 || !actions.computerAppAnswer || drawn && !held) return null;
-  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false });
+  return (0, import_react27.createElement)(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly });
 }
 var HANDOFF_TITLES = {
   login: "Sign-in needed",
@@ -46553,6 +46662,7 @@ function ComputerIndicator({ useComputer, useRoster, actions }) {
 var COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-sel.bt-level-pick{max-width:200px}
+.bt-sel.bt-level-pick-danger{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 24%,var(--bt-line-2))}
 .bt-perm-state{font-size:13px;color:var(--bt-ink-2);margin-right:8px}
 .bt-perm-state[data-on]{color:var(--bt-green)}
 .bt-cview{display:flex;flex-direction:column;gap:12px}
@@ -51616,6 +51726,7 @@ function MemoryDialog({ owner, actions, leaving = false }) {
   const now3 = useNow(3e4);
   const close = (0, import_react38.useCallback)(() => actions.closeMemory(), []);
   useEscape(close, !leaving);
+  useCloseLayer(close, !leaving);
   useMenuDismiss(menu, menuRef, dotsRef, () => setMenu(false));
   useMenuDismiss(moveOpen, moveRef, moveAnchor, () => setMoveOpen(false));
   (0, import_react38.useEffect)(() => {
@@ -51874,14 +51985,14 @@ var hslOf2 = (hex) => {
   if (hi === lo) return [0, 0, l];
   const d = hi - lo;
   const s = d / (1 - Math.abs(2 * l - 1));
-  const h107 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
-  return [h107 < 0 ? h107 + 360 : h107, s, l];
+  const h108 = hi === r ? 60 * ((g - b2) / d % 6) : hi === g ? 60 * ((b2 - r) / d + 2) : 60 * ((r - g) / d + 4);
+  return [h108 < 0 ? h108 + 360 : h108, s, l];
 };
-var hexOfHsl2 = (h107, s, l) => {
+var hexOfHsl2 = (h108, s, l) => {
   const c = (1 - Math.abs(2 * l - 1)) * s;
-  const x = c * (1 - Math.abs(h107 / 60 % 2 - 1));
+  const x = c * (1 - Math.abs(h108 / 60 % 2 - 1));
   const m = l - c / 2;
-  const rgb = h107 < 60 ? [c, x, 0] : h107 < 120 ? [x, c, 0] : h107 < 180 ? [0, c, x] : h107 < 240 ? [0, x, c] : h107 < 300 ? [x, 0, c] : [c, 0, x];
+  const rgb = h108 < 60 ? [c, x, 0] : h108 < 120 ? [x, c, 0] : h108 < 180 ? [0, c, x] : h108 < 240 ? [0, x, c] : h108 < 300 ? [x, 0, c] : [c, 0, x];
   return toHex2(rgb.map((value) => (value + m) * 255));
 };
 var MAP = {
@@ -51962,8 +52073,8 @@ function parseVscodeTheme(text, fallbackLabel = "VS Code theme") {
     else if (textReplaced && contrast(mode.text, mode[key]) < READABLE) mode[key] = canvas;
   }
   const flipped = hexOfHsl2(...(() => {
-    const [h107, s, l] = hslOf2(canvas);
-    return [h107, s, 1 - l];
+    const [h108, s, l] = hslOf2(canvas);
+    return [h108, s, 1 - l];
   })());
   const other = deriveThemeMode(flipped, mode.accent, dark ? "light" : "dark");
   const label = typeof parsed.name === "string" && parsed.name.trim() !== "" ? parsed.name.trim() : fallbackLabel;
@@ -53035,26 +53146,42 @@ function ApprovalSettings({ target, group = false, roster, Card: Card2 }) {
 
 // src/client/bot-connectors.js
 var import_react41 = require("react");
+var isLocalAgentBot = (bot) => typeof bot?.engine === "string" && bot.engine !== "" && bot.engine !== "dsh" || isLocalRoute(bot?.model ?? bot?.appliedModel);
 function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled = false }) {
   const data = roster?.connectors;
   const list = (data?.connectors ?? []).filter((c) => c.state === "ready");
   const mailOn = (data?.mail?.accounts ?? []).length > 0;
   if (list.length === 0 && !mailOn) return null;
-  const rows2 = [...list, ...mailOn ? [{ id: "mail", name: t("Mailbox"), offFor: data.mail?.offFor ?? [] }] : []];
-  const switches = rows2.map((connector) => {
-    const off = (connector.offFor ?? []).includes(bot.id);
-    return (0, import_react41.createElement)(SwitchRow, { key: connector.id, label: connector.name, on: !off, disabled, onChange: (checked) => {
-      if (disabled) return;
-      const next = checked ? (connector.offFor ?? []).filter((id) => id !== bot.id) : [...connector.offFor ?? [], bot.id];
-      void run2(actions.connectorSet(connector.id, { offFor: next }));
-    } });
-  });
-  if (Card2) return (0, import_react41.createElement)(Card2, { title: t("Connectors") }, switches);
+  const local = isLocalAgentBot(bot);
+  const mailRow = mailOn ? [{ id: "mail", name: t("Mailbox"), offFor: data.mail?.offFor ?? [] }] : [];
+  const switchFor = (connector, { blocked = false } = {}) => {
+    const off = blocked || (connector.offFor ?? []).includes(bot.id);
+    const rowDisabled = disabled || blocked;
+    return (0, import_react41.createElement)(SwitchRow, {
+      key: connector.id,
+      label: connector.name,
+      on: !off,
+      disabled: rowDisabled,
+      onChange: (checked) => {
+        if (rowDisabled) return;
+        const next = checked ? (connector.offFor ?? []).filter((id) => id !== bot.id) : [...connector.offFor ?? [], bot.id];
+        void run2(actions.connectorSet(connector.id, { offFor: next }));
+      }
+    });
+  };
+  const localNote = local && list.length > 0 ? t("MCP connectors do not reach local agents. Local agents use their own integrations.") : null;
+  const note = localNote ? Card2 ? (0, import_react41.createElement)("div", { key: "local-note", className: "bt-set-row" }, (0, import_react41.createElement)("span", { className: "bt-set-hint" }, localNote)) : (0, import_react41.createElement)("div", { key: "local-note", className: "bt-note" }, localNote) : null;
+  const content = local ? [
+    ...mailRow.map((connector) => switchFor(connector)),
+    ...note ? [note] : [],
+    ...list.map((connector) => switchFor(connector, { blocked: true }))
+  ] : [...list, ...mailRow].map((connector) => switchFor(connector));
+  if (Card2) return (0, import_react41.createElement)(Card2, { title: t("Connectors") }, content);
   return (0, import_react41.createElement)(
     "div",
     { className: "bt-drawer-model" },
     (0, import_react41.createElement)("div", { key: "t", className: "bt-section-title" }, t("Connectors")),
-    switches
+    content
   );
 }
 
@@ -55388,20 +55515,48 @@ function readingBand(scroller) {
   const composer = parseFloat(getComputedStyle(scroller).getPropertyValue("--bt-composer-inset")) || 0;
   return { top: top + GAP, bottom: box.bottom - composer, left: box.left, right: box.right };
 }
+var snapPx = (value) => {
+  const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  return Math.round(value * dpr) / dpr;
+};
 function pillPlace(rect, band, above) {
+  if (band.bottom <= band.top || Number.isFinite(band.right) && band.right <= band.left) return null;
   if (rect.height <= band.bottom - band.top) return null;
   const left = Math.max(rect.left, band.left + GAP);
   const top = above && above.left < left + MAX_WIDTH && above.right > left && above.bottom > band.top ? above.bottom + GAP : band.top;
   if (rect.top >= band.top - GAP || rect.bottom < top + PILL + TAIL) return null;
-  return { top: Math.round(top), left: Math.round(left) };
+  return { top: snapPx(top), left: snapPx(left) };
 }
 var fillsBand = (height, band) => height > (band.bottom - band.top) * 0.75;
+function maxWidthFor(place, band) {
+  if (!place || !Number.isFinite(band.right)) return void 0;
+  return Math.max(120, Math.min(MAX_WIDTH, Math.floor(band.right - place.left - GAP)));
+}
+function applyPlace(node, place) {
+  if (!node || !place) return;
+  const top = `${place.top}px`;
+  const left = `${place.left}px`;
+  if (node.style.top !== top) node.style.top = top;
+  if (node.style.left !== left) node.style.left = left;
+  const maxWidth = place.maxWidth === void 0 ? "" : `${place.maxWidth}px`;
+  if (node.style.maxWidth !== maxWidth) node.style.maxWidth = maxWidth;
+  if (node.style.getPropertyValue("--bt-reading-max-w") !== maxWidth) {
+    if (maxWidth) node.style.setProperty("--bt-reading-max-w", maxWidth);
+    else node.style.removeProperty("--bt-reading-max-w");
+  }
+}
+function placeStyle(place) {
+  if (!place) return void 0;
+  if (place.maxWidth === void 0) return { top: place.top, left: place.left };
+  return { top: place.top, left: place.left, maxWidth: place.maxWidth, "--bt-reading-max-w": `${place.maxWidth}px` };
+}
 var sizes = null;
 var sized = /* @__PURE__ */ new WeakMap();
-function watchSize(node, onSize) {
-  if (typeof ResizeObserver !== "function") return () => {
-  };
-  sizes ??= new ResizeObserver((entries2) => {
+var sizeRefs = /* @__PURE__ */ new WeakMap();
+var watchedScrollerOf = /* @__PURE__ */ new WeakMap();
+function ensureSizeObserver() {
+  if (sizes || typeof ResizeObserver !== "function") return sizes;
+  sizes = new ResizeObserver((entries2) => {
     const bands = /* @__PURE__ */ new Map();
     const bandOf = (scroller) => {
       let band = bands.get(scroller);
@@ -55411,35 +55566,100 @@ function watchSize(node, onSize) {
       }
       return band;
     };
-    for (const entry of entries2) sized.get(entry.target)?.forEach((listener) => listener(bandOf));
+    const dirtyScrollers = /* @__PURE__ */ new Set();
+    for (const entry of entries2) {
+      const target = entry.target;
+      sized.get(target)?.forEach((listener) => listener(bandOf));
+      if (followers2.has(target)) dirtyScrollers.add(target);
+      const scroller = watchedScrollerOf.get(target);
+      if (scroller && followers2.has(scroller)) dirtyScrollers.add(scroller);
+    }
+    if (dirtyScrollers.size > 0) {
+      measureScrollers(dirtyScrollers, bands);
+      if (frame2 !== 0) {
+        let allMeasured = true;
+        for (const scroller of followers2.keys()) {
+          if (!dirtyScrollers.has(scroller)) {
+            allMeasured = false;
+            break;
+          }
+        }
+        if (allMeasured) {
+          cancelAnimationFrame(frame2);
+          frame2 = 0;
+        }
+      }
+    }
   });
+  return sizes;
+}
+function retainObserved(node) {
+  const observer2 = ensureSizeObserver();
+  if (!observer2) return () => {
+  };
+  const next = (sizeRefs.get(node) ?? 0) + 1;
+  sizeRefs.set(node, next);
+  if (next === 1) observer2.observe(node);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const count = (sizeRefs.get(node) ?? 0) - 1;
+    if (count > 0) {
+      sizeRefs.set(node, count);
+      return;
+    }
+    sizeRefs.delete(node);
+    observer2.unobserve(node);
+  };
+}
+function watchSize(node, onSize, ownerScroller) {
+  if (typeof ResizeObserver !== "function") return () => {
+  };
   const listeners4 = sized.get(node) ?? /* @__PURE__ */ new Set();
   sized.set(node, listeners4);
   listeners4.add(onSize);
-  if (listeners4.size === 1) sizes.observe(node);
+  if (ownerScroller) watchedScrollerOf.set(node, ownerScroller);
+  const release = retainObserved(node);
   return () => {
     listeners4.delete(onSize);
     if (listeners4.size === 0) {
       sized.delete(node);
-      sizes.unobserve(node);
+      watchedScrollerOf.delete(node);
     }
+    release();
   };
 }
 var followers2 = /* @__PURE__ */ new Map();
+var scrollerReleases = /* @__PURE__ */ new Map();
 var frame2 = 0;
-function measureScroll() {
-  frame2 = 0;
+function measureScrollers(targets, precomputedBands) {
   const news = document.querySelector(".bt-news[data-direction=up]")?.getBoundingClientRect();
-  for (const [scroller, listeners4] of followers2) {
-    const band = readingBand(scroller);
+  const commits = [];
+  for (const scroller of targets) {
+    const listeners4 = followers2.get(scroller);
+    if (!listeners4 || listeners4.size === 0) continue;
+    const band = precomputedBands?.get(scroller) ?? readingBand(scroller);
     listeners4.forEach((listener) => {
       try {
-        listener(band, news);
+        const commit = listener(band, news);
+        if (typeof commit === "function") commits.push(commit);
       } catch (error) {
         reportError(error);
       }
     });
   }
+  for (const commit of commits) {
+    try {
+      commit();
+    } catch (error) {
+      reportError(error);
+    }
+  }
+}
+function measureScroll() {
+  frame2 = 0;
+  measureScrollers(followers2.keys());
 }
 function scheduleScroll() {
   if (!frame2) frame2 = requestAnimationFrame(measureScroll);
@@ -55449,13 +55669,18 @@ function followScroll(scroller, onFrame) {
   const listeners4 = followers2.get(scroller) ?? /* @__PURE__ */ new Set();
   followers2.set(scroller, listeners4);
   listeners4.add(onFrame);
-  if (listeners4.size === 1) scroller.addEventListener("scroll", scheduleScroll, { passive: true });
+  if (listeners4.size === 1) {
+    scroller.addEventListener("scroll", scheduleScroll, { passive: true });
+    scrollerReleases.set(scroller, retainObserved(scroller));
+  }
   scheduleScroll();
   return () => {
     listeners4.delete(onFrame);
     if (listeners4.size === 0) {
       followers2.delete(scroller);
       scroller.removeEventListener("scroll", scheduleScroll);
+      scrollerReleases.get(scroller)?.();
+      scrollerReleases.delete(scroller);
     }
     if (followers2.size === 0) {
       window.removeEventListener("resize", scheduleScroll);
@@ -55465,14 +55690,24 @@ function followScroll(scroller, onFrame) {
   };
 }
 var glide = (scroller, by) => scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + by), behavior: reducedMotion() ? "auto" : "smooth" });
+function sameOutline(a, b2) {
+  if (a === b2) return true;
+  if (!a || !b2 || a.length !== b2.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index].text !== b2[index].text || a[index].depth !== b2[index].depth) return false;
+  }
+  return true;
+}
 function ReplyGuide({ box, active }) {
   const [scroller, setScroller] = (0, import_react48.useState)(null);
   const [long, setLong] = (0, import_react48.useState)(false);
   const [view, setView] = (0, import_react48.useState)(null);
   const [menu, setMenu] = (0, import_react48.useState)(false);
+  const pill = (0, import_react48.useRef)(null);
+  const placeRef = (0, import_react48.useRef)(null);
   const pop = (0, import_react48.useRef)(null);
   const trigger = (0, import_react48.useRef)(null);
-  const cachedHeadings = (0, import_react48.useRef)(null);
+  const headingsRef = (0, import_react48.useRef)([]);
   (0, import_react48.useEffect)(() => {
     const node = box.current;
     if (active && node) syncHostAncestors(node);
@@ -55480,31 +55715,54 @@ function ReplyGuide({ box, active }) {
     setScroller(own);
     if (!own) {
       setLong(false);
-      cachedHeadings.current = null;
+      headingsRef.current = [];
       return void 0;
     }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)));
-    const stops = [watchSize(node, check), watchSize(own, check)];
+    const stops = [watchSize(node, check, own), watchSize(own, check)];
     return () => stops.forEach((stop) => stop());
   }, [active]);
   (0, import_react48.useEffect)(() => {
     if (!long || !scroller) {
       setView(null);
-      cachedHeadings.current = null;
+      headingsRef.current = [];
       return void 0;
     }
     return followScroll(scroller, (band, news) => {
       const node = box.current;
-      if (!node) return;
+      if (!node) return void 0;
       const place = pillPlace(node.getBoundingClientRect(), band, news);
-      const headings2 = place ? headingsIn(node) : [];
-      cachedHeadings.current = place ? { node, headings: headings2, outline: outlineOf(headings2) } : null;
-      const current2 = sectionAt(headings2.map((heading) => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0);
-      const maxWidth = place && Number.isFinite(band.right) ? Math.max(120, Math.min(MAX_WIDTH, Math.round(band.right - place.left - GAP))) : void 0;
-      const next = place && { ...place, current: current2, maxWidth };
-      setView((prev) => prev && next && Object.keys(next).every((key) => prev[key] === next[key]) ? prev : next);
+      const headings = place ? headingsIn(node) : [];
+      const outline3 = place ? outlineOf(headings) : [];
+      const current2 = sectionAt(headings.map((heading) => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0);
+      const nextPlace = place ? { top: place.top, left: place.left, maxWidth: maxWidthFor(place, band) } : null;
+      const nextView = place ? { current: current2, outline: outline3 } : null;
+      return () => {
+        headingsRef.current = headings;
+        if (nextPlace) {
+          placeRef.current = nextPlace;
+          applyPlace(pill.current, nextPlace);
+        }
+        setView((prev) => prev && nextView && prev.current === nextView.current && sameOutline(prev.outline, nextView.outline) ? prev : nextView);
+      };
     });
   }, [long, scroller]);
+  const activePill = view !== null;
+  (0, import_react48.useEffect)(() => {
+    const node = box.current;
+    if (!long || !scroller || !activePill || !node || typeof MutationObserver !== "function") return void 0;
+    const syncOutline = () => {
+      const headings = headingsIn(node);
+      headingsRef.current = headings;
+      const nextOutline = outlineOf(headings);
+      const top = placeRef.current?.top ?? readingBand(scroller).top;
+      const nextCurrent = sectionAt(headings.map((heading) => heading.getBoundingClientRect().top), top + PILL + SLACK);
+      setView((prev) => prev && (prev.current !== nextCurrent || !sameOutline(prev.outline, nextOutline)) ? { current: nextCurrent, outline: nextOutline } : prev);
+    };
+    const observer2 = new MutationObserver(syncOutline);
+    observer2.observe(node, { childList: true, subtree: true, characterData: true });
+    return () => observer2.disconnect();
+  }, [long, scroller, activePill]);
   (0, import_react48.useEffect)(() => {
     if (view === null) setMenu(false);
   }, [view === null]);
@@ -55534,25 +55792,28 @@ function ReplyGuide({ box, active }) {
     if (menu) (pop.current?.querySelector("[aria-current=true]") ?? pop.current?.querySelector("button"))?.focus();
   }, [menu]);
   const [shown, leaving] = useLinger(view, 120);
+  (0, import_react48.useLayoutEffect)(() => {
+    if (shown) applyPlace(pill.current, placeRef.current);
+  });
   if (!shown || !scroller) return null;
-  const cached = cachedHeadings.current;
-  const cache = cached && cached.node === box.current && cached.headings.every((el) => el.isConnected) ? cached : null;
-  const headings = cache ? cache.headings : box.current ? headingsIn(box.current) : [];
-  const outline2 = cache ? cache.outline : outlineOf(headings);
+  const liveHeadings = box.current ? headingsIn(box.current) : headingsRef.current;
+  const outline2 = box.current ? outlineOf(liveHeadings) : shown.outline ?? [];
   const toStart = () => {
     setMenu(false);
     if (box.current) glide(scroller, box.current.getBoundingClientRect().top - readingBand(scroller).top + GAP);
   };
   const toSection = (index) => {
     setMenu(false);
+    const headings = box.current ? headingsIn(box.current) : headingsRef.current;
     const heading = headings[index];
-    if (heading) glide(scroller, heading.getBoundingClientRect().top - shown.top - PILL - GAP);
+    const top = placeRef.current?.top ?? readingBand(scroller).top;
+    if (heading) glide(scroller, heading.getBoundingClientRect().top - top - PILL - GAP);
   };
   const label = outline2[shown.current]?.text ?? t("Contents");
   return (0, import_react_dom8.createPortal)(
     (0, import_react48.createElement)(
       "div",
-      { className: "bt-reading", "data-leaving": leaving || void 0, style: { top: shown.top, left: shown.left, maxWidth: shown.maxWidth } },
+      { ref: pill, className: "bt-reading", "data-leaving": leaving || void 0, style: placeStyle(placeRef.current) },
       outline2.length === 0 ? (0, import_react48.createElement)("button", { type: "button", className: "bt-reading-start", onClick: toStart }, (0, import_react48.createElement)(ArrowUpIcon), t("Start of reply")) : [
         (0, import_react48.createElement)("button", { key: "start", type: "button", className: "bt-reading-up", "aria-label": t("Back to the start of this reply"), title: t("Back to the start of this reply"), onClick: toStart }, (0, import_react48.createElement)(ArrowUpIcon)),
         (0, import_react48.createElement)("button", {
@@ -56102,6 +56363,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   const closeButton = (0, import_react50.useRef)(null);
   useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton });
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
+  useCloseLayer(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX });
   (0, import_react50.useEffect)(() => {
     if (!open || !sessionId || !attachmentId) {
       setFullSrc(null);
@@ -56587,7 +56849,7 @@ var Bubble = memo(function Bubble2({ text, index, first = true, last = true, ros
   const key = msgKey ? `${msgKey}:${index}` : void 0;
   const labels2 = mdLabels();
   const linked = (0, import_react51.useMemo)(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs]);
-  const openFile = (0, import_react51.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
+  const openFile = (0, import_react51.useMemo)(() => typeof actions?.openFile === "function" ? (target) => actions.openFile(typeof target === "string" ? { path: target, sessionId, ...selfId ? { botId: selfId } : {} } : { ...target, sessionId: target?.sessionId ?? sessionId, ...selfId && !target?.botId ? { botId: selfId } : {} }) : void 0, [actions, sessionId, selfId]);
   const revealFolder = (0, import_react51.useMemo)(() => typeof actions?.revealFolder === "function" ? (target) => actions.revealFolder(typeof target === "string" ? { path: target, sessionId } : { ...target, sessionId: target?.sessionId ?? sessionId }) : void 0, [actions, sessionId]);
   const mediaSessionId = imageSessionId ?? sessionId;
   const body = (0, import_react51.useMemo)(
@@ -59809,7 +60071,7 @@ function TeamSidebar(props) {
   modeRef.current = mode;
   const slideRef = (0, import_react55.useRef)(null);
   if (slideRef.current === null) {
-    const snapPx = (value) => {
+    const snapPx2 = (value) => {
       const dpr = typeof window !== "undefined" && Number(window.devicePixelRatio) > 0 ? window.devicePixelRatio : 1;
       return Math.round(value * dpr) / dpr;
     };
@@ -59824,7 +60086,7 @@ function TeamSidebar(props) {
       finalPushed: pushed,
       activeCols: [],
       activePanes: [],
-      snapPx,
+      snapPx: snapPx2,
       clearInline(restorePanes) {
         for (const col of state.activeCols) col.style.removeProperty("margin-left");
         state.activeCols = [];
@@ -59864,9 +60126,9 @@ function TeamSidebar(props) {
       const col = leftColRef.current;
       const width = state.width;
       if (moving) {
-        const slide = Math.max(0, Math.min(width, snapPx(values.slide)));
-        const margin2 = state.docked ? Math.max(0, snapPx(slide - state.collapsedWidth)) : Math.max(0, snapPx(values.margin));
-        const paneLeft = state.docked ? slide : Math.max(0, snapPx(values.pane));
+        const slide = Math.max(0, Math.min(width, snapPx2(values.slide)));
+        const margin2 = state.docked ? Math.max(0, snapPx2(slide - state.collapsedWidth)) : Math.max(0, snapPx2(values.margin));
+        const paneLeft = state.docked ? slide : Math.max(0, snapPx2(values.pane));
         if (col) {
           col.dataset.sliding = "";
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`;
@@ -60405,12 +60667,16 @@ function pressesShellShortcut(event, id) {
 var NO_SUBSCRIBE2 = () => () => {
 };
 var NO_SNAPSHOT = () => null;
-function AccountLauncher({ seat = true, settingsOpen, actions }) {
+function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, actions: rawActions }) {
+  const actions = rawActions && typeof rawActions.openSettings === "function" ? rawActions : {
+    ...rawActions,
+    ...typeof seatOpenSettings === "function" ? { openSettings: (page) => seatOpenSettings(page) } : {}
+  };
   const [open, setOpen] = (0, import_react55.useState)(false);
   (0, import_react55.useLayoutEffect)(() => {
     if (!seat) return void 0;
-    actions.seatAccount(true);
-    return () => actions.seatAccount(false);
+    actions.seatAccount?.(true);
+    return () => actions.seatAccount?.(false);
   }, [seat]);
   const [box, setBox] = (0, import_react55.useState)(null);
   const button = (0, import_react55.useRef)(null);
@@ -60670,25 +60936,30 @@ function useLandOnMainBot(roster, useSessions, actions) {
     return row ? `${row.id}|${row.blank ? 1 : 0}` : "";
   });
   const lastChat = (0, import_react55.useRef)(null);
-  const plan = landingPlan({ mainView, roster, isAgentSession: actions.isAgentSession, last: lastChat.current });
+  const actionsRef = (0, import_react55.useRef)(actions);
+  actionsRef.current = actions;
+  const plan = landingPlan({ mainView, roster, isAgentSession: actions?.isAgentSession, last: lastChat.current });
   const planRef = (0, import_react55.useRef)(plan);
   planRef.current = plan;
+  const canLand = typeof actions?.landOn === "function";
+  const canOpenSession = typeof actions?.openSession === "function";
   (0, import_react55.useEffect)(() => {
     const current2 = planRef.current;
     lastChat.current = current2.nextLast;
     if (current2.kind === "follow-bot") {
-      actions.landOn(current2.id);
+      actionsRef.current?.landOn?.(current2.id);
       return void 0;
     }
     if (current2.kind === "follow-room") {
-      actions.openSession(current2.id);
+      actionsRef.current?.openSession?.(current2.id);
       return void 0;
     }
     if (current2.kind !== "home") return void 0;
-    const armedSeq = actions.navSeq?.();
-    const timer3 = setTimeout(() => actions.landOn(current2.id, current2.last, armedSeq), current2.delay);
+    if (typeof actionsRef.current?.landOn !== "function") return void 0;
+    const armedSeq = actionsRef.current?.navSeq?.();
+    const timer3 = setTimeout(() => actionsRef.current?.landOn?.(current2.id, current2.last, armedSeq), current2.delay);
     return () => clearTimeout(timer3);
-  }, [plan.key]);
+  }, [plan.key, canLand, canOpenSession]);
 }
 function PluginsButton({ actions }) {
   if (!actions.hasPlugins?.()) return null;
@@ -61819,6 +62090,7 @@ function PreferenceSelect({ label, value, options, disabled, pick: pick2 }) {
       type: "button",
       className: "bt-select",
       "aria-label": label,
+      "data-danger": selected?.danger ? "" : void 0,
       "aria-haspopup": "menu",
       "aria-expanded": menu.isOpen,
       disabled: disabled || options.length === 0,
@@ -61848,6 +62120,7 @@ function PreferenceSelect({ label, value, options, disabled, pick: pick2 }) {
       type: "button",
       role: "menuitemradio",
       "aria-checked": option.id === value,
+      "data-danger": option.danger ? "" : void 0,
       onClick: () => choose(option.id)
     }, (0, import_react59.createElement)("span", { className: "bt-menu-label" }, option.label), option.id === value ? (0, import_react59.createElement)(CheckIcon) : null))), document.body) : null
   );
@@ -61934,7 +62207,7 @@ function permissionOptions(catalog, translate) {
     const builtin = builtins[value];
     const title = name ?? value;
     const label = builtin && (title === value || title === builtin[1]) ? translate(builtin[0]) : /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(title) ? title.split("-").map((part) => part[0].toUpperCase() + part.slice(1)).join(" ") : title;
-    return { id: value, label };
+    return value === "danger-full-access" ? { id: value, label, danger: true } : { id: value, label };
   });
 }
 function PermissionPreference({ preferences }) {
@@ -61981,8 +62254,7 @@ function PermissionPreference({ preferences }) {
     import_react59.Fragment,
     null,
     (0, import_react59.createElement)(PreferenceRow, {
-      title: tr2("title"),
-      description: tr2("description"),
+      title: t("Default permissions"),
       value,
       options,
       disabled: snapshot.status !== "ready" || !snapshot.writable || catalog === null,
@@ -62840,6 +63112,22 @@ function AboutPage({ useUpdate, actions, run: run2, Section: Section2, Row: Row4
         { label: t("Automatic updates") },
         (0, import_react60.createElement)(Switch2, { label: t("Automatic updates"), on: update.ownApp.autoUpdate, onChange: (on) => run2(actions.setOwnAppAutoUpdate(on)) })
       ) : null,
+      ownRow !== null && typeof update.ownApp?.channel === "string" && typeof actions.setOwnAppUpdateChannel === "function" ? (0, import_react60.createElement)(
+        Row4,
+        { label: t("Update channel") },
+        (0, import_react60.createElement)(SelectMenu, {
+          "aria-label": t("Update channel"),
+          value: update.ownApp.channel === "alpha" ? "alpha" : "stable",
+          options: [
+            { value: "stable", label: t("Stable") },
+            { value: "alpha", label: t("Alpha") }
+          ],
+          onChange: (next) => {
+            const currentChannel = update.ownApp.channel === "alpha" ? "alpha" : "stable";
+            if (next && next !== currentChannel) void run2(actions.setOwnAppUpdateChannel(next));
+          }
+        })
+      ) : null,
       dsh?.current ? (0, import_react60.createElement)(Row4, { label: "DeepSeek Harness", hint: dshHint(dsh, dshShown) }, dshControl) : null
     ),
     (0, import_react60.createElement)(
@@ -63678,11 +63966,11 @@ var FileIcon2 = icon(["M6 3.5h5.2a1 1 0 0 1 .7.3l2.3 2.3a1 1 0 0 1 .3.7V15a1.5 1
 var PasteIcon = icon(["M7.5 3.75h5a1 1 0 0 1 1 1v1a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-1a1 1 0 0 1 1-1z", "M6.5 5.25H6A1.5 1.5 0 0 0 4.5 6.75v8A1.5 1.5 0 0 0 6 16.25h8a1.5 1.5 0 0 0 1.5-1.5v-8A1.5 1.5 0 0 0 14 5.25h-.5"]);
 function siteMatchesHost(site, host) {
   const s = String(site ?? "").replace(/^\.+/, "").toLowerCase();
-  const h107 = String(host ?? "").replace(/^\.+/, "").toLowerCase();
-  if (!s || !h107) return false;
-  if (s === h107) return true;
-  if (s.includes(".") && h107.endsWith(`.${s}`)) return true;
-  if (h107.includes(".") && s.endsWith(`.${h107}`)) return true;
+  const h108 = String(host ?? "").replace(/^\.+/, "").toLowerCase();
+  if (!s || !h108) return false;
+  if (s === h108) return true;
+  if (s.includes(".") && h108.endsWith(`.${s}`)) return true;
+  if (h108.includes(".") && s.endsWith(`.${h108}`)) return true;
   return false;
 }
 var hostOfUrl = (url) => {
@@ -63962,6 +64250,9 @@ function ImportHeader({ title, subtitle, mark: mark2, onBack, onClose, busy }) {
 function ImportMenu({ sources, lastSourceId, loading, busy, canPaste, inline = false, onFile, onPaste, onSource, onClose }) {
   const menuRef = (0, import_react63.useRef)(null);
   useEscape(() => {
+    if (!busy) onClose?.();
+  }, !inline && typeof onClose === "function");
+  useCloseLayer(() => {
     if (!busy) onClose?.();
   }, !inline && typeof onClose === "function");
   (0, import_react63.useEffect)(() => {
@@ -64484,6 +64775,10 @@ function ImportCard({ flow, page = { url: "" }, busy, canApply = true, imports, 
     if (stage === "result") onDone();
     else if (!busy || stage === "connecting" || stage === "running") onCancel();
   });
+  useCloseLayer(() => {
+    if (stage === "result") onDone();
+    else if (!busy || stage === "connecting" || stage === "running") onCancel();
+  }, !inline);
   if (stage === "connecting") {
     return (0, import_react63.createElement)(
       "div",
@@ -65313,6 +65608,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
   const chosen = local ? agentModel : model;
   const chosenEffort = local ? agentEffort : effort;
   useEscape(onBack);
+  useCloseLayer(onBack);
   const fallbackName = freshBotName(roster, t("New Bot"));
   const finalName = name.trim() || fallbackName;
   const clash = roster.bots.some((bot) => bot.name.toLowerCase() === finalName.toLowerCase());
@@ -74988,7 +75284,7 @@ var SEARCH_ENTRIES = [
   { id: "memory-review", label: "Automatic memory review", group: "General", page: "general", icon: "general", expandAdvanced: true, requiresMemoryReview: true, keywords: "model memory review provider 自动审查 记忆 模型" },
   { id: "background", label: "Background work", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "background commands after seconds timeout 后台 命令 超时 秒" },
   { id: "notifications", label: "Notifications", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "notify alert desktop badge mute system notifications 通知 提醒 桌面通知 角标 静音" },
-  { id: "permission", label: "Permissions", group: "General", page: "general", icon: "general", expandAdvanced: true, keywords: "permission default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批" },
+  { id: "permission", label: "Default permissions", group: "General", page: "general", icon: "general", keywords: "permission permissions default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批" },
   { id: "mode", label: "Classic Agent mode", group: "General", page: "general", icon: "general", requiresSurface: true, keywords: "bot mode agent mode surface 经典模式 切换" },
   { id: "shortcuts", label: "Keyboard shortcuts", group: "General", page: "shortcuts", icon: "shortcuts", keywords: "shortcut hotkey keybind keyboard browser inbox switch bot mode 快捷键 热键 按键 绑定 浏览器 经典模式 收件箱 切换" },
   { id: "appearance", label: "Appearance", group: "Appearance", page: "appearance", icon: "appearance", keywords: "theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表" },
@@ -75208,6 +75504,7 @@ function SettingsPalette({ roster, extra, dsh, icons, pageAvailable, hasSurface,
     ));
   });
   useEscape(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE });
+  useCloseLayer(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE });
   return (0, import_react84.createElement)(
     "div",
     { className: "bt-set-palette-layer" },
@@ -75423,6 +75720,7 @@ function ShortcutsPage({ roster, actions, surfaceMode = "bot", Section: Section2
       { id: "fixed:stop-esc", label: t("Stop generating"), caps: ["Esc", "Esc"] },
       { id: "fixed:approval-allow", label: t("Allow approval (card focused)"), caps: ["Enter"] },
       { id: "fixed:approval-reject", label: t("Reject approval (card focused)"), caps: ["Esc"] },
+      { id: "fixed:close-active", label: t("Close active tab or overlay"), caps: [modCap, "W"] },
       { id: "fixed:escape", label: t("Close dialog or menu"), caps: ["Esc"] }
     ];
     if (!wanted) return all;
@@ -76800,7 +77098,7 @@ var isMac2 = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(n
 var NAV_GROUPS = [
   { id: "overview", label: "Overview", icon: "overview", pages: [["overview", "Overview"]], section: "top" },
   { id: "account", label: "Account", icon: "account", pages: [["account", "Account"]], section: "main" },
-  { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], section: "main" },
+  { id: "general", label: "General", icon: "general", pages: [["general", "General"], ["shortcuts", "Shortcuts"]], tabbed: true, section: "main" },
   { id: "appearance", label: "Appearance", icon: "appearance", pages: [["appearance", "Appearance"]], section: "main" },
   {
     id: "models",
@@ -76844,6 +77142,7 @@ var GROUP_ALIASES = { team: "bots", connect: "connectors", tools: "computer", gu
 var MERGED_SECTIONS = /* @__PURE__ */ new Set(["general", "models", "plugins", "web-search", "engine-diagnostics", "account"]);
 var DIAGNOSTIC_TARGETS = /* @__PURE__ */ new Set(["shell", "agent-loop", "subagent", "inventory"]);
 var LOOK_ITEMS = ["appearance", "font-size"];
+var NEW_BOT_ITEMS = ["permission"];
 var BASIC_ITEMS = ["language", "composer-enter"];
 var PRIVACY_ITEMS = ["session-log-deepseek"];
 var lookRows = (dsh) => LOOK_ITEMS.filter((id) => (dsh?.items ?? []).some((row) => row.id === id)).map((id) => dshItem(dsh, id));
@@ -76890,8 +77189,9 @@ function SecondsField({ label, value, save, disabled = false }) {
 }
 function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
   const items = (dsh?.items ?? []).map((row) => row.id).filter((id) => id !== "");
+  const newBotDsh = NEW_BOT_ITEMS.filter((id) => items.includes(id));
   const basicDsh = BASIC_ITEMS.filter((id) => items.includes(id));
-  const more = items.filter((id) => !LOOK_ITEMS.includes(id) && !BASIC_ITEMS.includes(id) && !PRIVACY_ITEMS.includes(id));
+  const more = items.filter((id) => !LOOK_ITEMS.includes(id) && !NEW_BOT_ITEMS.includes(id) && !BASIC_ITEMS.includes(id) && !PRIVACY_ITEMS.includes(id));
   const prefs = roster.prefs ?? {};
   const readOnly = Boolean(roster?.readOnly);
   const inAgentMode = Boolean(actions.setSurface && actions.surfaceMode?.() === "agent");
@@ -76941,7 +77241,8 @@ function GeneralPage({ roster, actions, run: run2, dsh, openAdvanced = 0 }) {
           disabled: readOnly
         }),
         prefs.defaultBotPreset ? (0, import_react87.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => run2(actions.setPrefs({ defaultBotPreset: null })) }, t("Reset")) : null
-      )
+      ),
+      ...newBotDsh.map((id) => dshItem(dsh, id))
     ),
     (0, import_react87.createElement)(
       SettingSection,
@@ -77430,6 +77731,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     close();
   }, [palette, close]);
   useEscape(onEscape, !leaving);
+  useCloseLayer(onEscape, !leaving);
   const paletteRef = (0, import_react87.useRef)(palette);
   paletteRef.current = palette;
   const startTour = (0, import_react87.useCallback)((mode) => {
@@ -77547,13 +77849,15 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     if (hit.page === "dsh") go("dsh", hit.dshId);
     else go(hit.page, hit.target);
   };
-  const parts = !section && depth === 0 && activeGroup.pages.length > 1 ? activeGroup.pages : null;
-  const partKeys = parts ? parts.map(([key]) => key) : [];
+  const domainPages = !section && depth === 0 && activeGroup.pages.length > 1 ? activeGroup.pages : null;
+  const tabbed = Boolean(domainPages && activeGroup.tabbed);
+  const parts = domainPages && !tabbed ? domainPages : null;
+  const partKeys = domainPages ? domainPages.map(([key]) => key) : [];
   const [spied, setSpied] = (0, import_react87.useState)(null);
-  const activePart = parts ? partKeys.includes(spied) ? spied : shown : null;
-  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-current="location"]', syncKey: layoutSyncKey });
+  const activePart = parts ? partKeys.includes(spied) ? spied : shown : tabbed ? shown : null;
+  const anchors = useGlide(activePart ?? "", { axis: "x", selector: '[aria-selected="true"], [aria-current="location"]', syncKey: layoutSyncKey });
   (0, import_react87.useEffect)(() => {
-    anchors.box.current?.querySelector?.("[aria-current=location]")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    anchors.box.current?.querySelector?.('[aria-selected="true"], [aria-current=location]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [activePart]);
   const pageKey = parts ? `group:${activeGroup.id}` : `${shown}:${bot?.id ?? (creatingBot ? "new" : null) ?? room2?.id ?? section?.id ?? providerRoute ?? (enginePlugins ? "dsh" : shown === "schedules" ? id ?? "" : "")}`;
   const anchored = (0, import_react87.useRef)(null);
@@ -77742,6 +78046,12 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   };
   const goPart = (key) => {
     if (tourRef.current) dismissTour();
+    if (tabbed) {
+      userScrolled.current = false;
+      pendingAdvancedScroll.current = false;
+      if (key !== shown) actions.openSettings(key);
+      return;
+    }
     userScrolled.current = true;
     pendingAdvancedScroll.current = false;
     heading.current = key;
@@ -77757,7 +78067,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     }
   };
   const onAnchorKeyDown = (event) => {
-    if (!parts) return;
+    if (!domainPages) return;
     const currentIndex = partKeys.indexOf(activePart ?? shown);
     if (currentIndex < 0) return;
     let nextIndex = -1;
@@ -77779,7 +78089,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   if (shown === "usage" && !usageOpened) setUsageOpened(true);
   const errorLine = error ? (0, import_react87.createElement)(
     "div",
-    { className: parts ? "bt-error bt-set-error-pin" : "bt-error", role: "alert", style: parts ? void 0 : { padding: 0 } },
+    { className: domainPages ? "bt-error bt-set-error-pin" : "bt-error", role: "alert", style: domainPages ? void 0 : { padding: 0 } },
     (0, import_react87.createElement)("span", null, error),
     paletteFailures >= 2 ? (0, import_react87.createElement)("button", {
       type: "button",
@@ -77938,7 +78248,24 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     }
     return (0, import_react87.createElement)(
       "div",
-      { key: pageKey, className: "bt-settings-scroll bt-settings-page", "data-move": depthRef.current.move, "data-page": shown },
+      {
+        key: pageKey,
+        ref: scrollRef,
+        role: tabbed ? "tabpanel" : void 0,
+        id: tabbed ? `bt-tabpanel-${shown}` : void 0,
+        "aria-labelledby": tabbed ? `bt-anchor-${shown}` : void 0,
+        className: tabbed ? "bt-settings-scroll bt-settings-page bt-settings-parts" : "bt-settings-scroll bt-settings-page",
+        "data-move": depthRef.current.move,
+        "data-page": shown,
+        onWheel: takeOver,
+        onTouchMove: takeOver,
+        onKeyDown: (event) => {
+          if (SCROLL_KEYS.has(event.key)) takeOver();
+        },
+        onPointerDown: (event) => {
+          if (event.target === event.currentTarget) takeOver();
+        }
+      },
       errorLine,
       (0, import_react87.createElement)(
         PageBoundary,
@@ -78024,7 +78351,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         { className: "bt-settings-main" },
         (0, import_react87.createElement)(
           "div",
-          { className: "bt-settings-head", "data-parts": parts ? "" : void 0 },
+          { className: "bt-settings-head", "data-parts": domainPages ? "" : void 0 },
           back ? (0, import_react87.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": back, title: back, onClick: goBack }, (0, import_react87.createElement)(ChevronLeftIcon)) : null,
           (0, import_react87.createElement)("h2", { key: bot?.id ?? (creatingBot ? "new" : null) ?? room2?.id ?? section?.id ?? providerRoute ?? (enginePlugins ? "dsh" : activeGroup.id) }, bot?.name ?? room2?.name ?? label),
           (0, import_react87.createElement)(
@@ -78038,21 +78365,26 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
             }, (0, import_react87.createElement)(CompassIcon), t("Guide")) : null
           )
         ),
-        parts ? (0, import_react87.createElement)(
-          "nav",
+        domainPages ? (0, import_react87.createElement)(
+          tabbed ? "div" : "nav",
           {
             ref: anchors.box,
+            role: tabbed ? "tablist" : void 0,
             className: "bt-settings-anchors",
-            "aria-label": t("On this page"),
+            "aria-label": tabbed ? t(activeGroup.label) : t("On this page"),
             onKeyDown: onAnchorKeyDown
           },
           (0, import_react87.createElement)("span", { ref: anchors.thumb, className: "bt-thumb", "aria-hidden": true }),
-          parts.map(([key, partLabel2]) => (0, import_react87.createElement)("button", {
+          domainPages.map(([key, partLabel2]) => (0, import_react87.createElement)("button", {
             key,
             id: `bt-anchor-${key}`,
             type: "button",
+            role: tabbed ? "tab" : void 0,
+            tabIndex: tabbed ? activePart === key ? 0 : -1 : void 0,
             className: "bt-anchor",
-            "aria-current": activePart === key ? "location" : void 0,
+            "aria-selected": tabbed ? activePart === key : void 0,
+            "aria-controls": tabbed && activePart === key ? `bt-tabpanel-${key}` : void 0,
+            "aria-current": !tabbed && activePart === key ? "location" : void 0,
             onClick: () => goPart(key)
           }, t(partLabel2), beta(key)))
         ) : null,
@@ -78097,6 +78429,34 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
 
 // src/shared/release-notes-generated.js
 var RELEASE_NOTES = [
+  {
+    "version": "0.4.7",
+    "date": "2026-12-04",
+    "notes": {
+      "zh": {
+        "items": [
+          "系统托盘直接显示近期 Bot 状态与快捷操作，不切窗口也能一眼看清",
+          "聊天排版升级，中文粗体更准确，引用和批注更紧凑，右侧支持音视频预览",
+          "设置里可为新建 Bot 指定默认预设，对话内输入 /new-part 可随时开启干净新段",
+          "侧栏显示等待耗时，折叠分组优先露出待处理 Bot，群内密钥请求自动收进私密收件箱",
+          "电脑操控新增「完全权限」选项，支持关闭语音听写，外部 API 支持收发图片与文件",
+          "界面响应更快更省内存，修复恢复对话报错、macOS 弹窗报错与聊天图片无法复制等问题"
+        ],
+        "intro": "更稳更快，新增托盘状态、排版升级与多项体验改进。"
+      },
+      "en": {
+        "items": [
+          "System tray now shows recent Bot status and quick actions at a glance",
+          "Richer Markdown typography, compact quote chips, and right-panel video and audio preview",
+          "Set a default agent preset for new Bots in Settings, or type /new-part for a fresh part",
+          "Sidebar shows wait times, collapsed groups surface alerts first, and group secrets go to the private Inbox",
+          "Added Full access to Computer use permissions, a dictation toggle, and API image and file attachments",
+          "Faster UI and lower memory use, plus fixes for chat resume failures, macOS error popups, and copying chat images"
+        ],
+        "intro": "Faster and steadier, with tray Bot status, richer Markdown, and cleaner controls."
+      }
+    }
+  },
   {
     "version": "0.4.6",
     "date": "2026-12-03",
@@ -79325,10 +79685,10 @@ function rasterizeToPng(img, { circular = false, side: side2 = 32, inset = 2 } =
     ctx.closePath();
     ctx.clip();
     const w = img.naturalWidth || img.width || side2;
-    const h107 = img.naturalHeight || img.height || side2;
-    const crop = Math.min(w, h107);
+    const h108 = img.naturalHeight || img.height || side2;
+    const crop = Math.min(w, h108);
     const draw = side2 - inset * 2;
-    ctx.drawImage(img, (w - crop) / 2, (h107 - crop) / 2, crop, crop, inset, inset, draw, draw);
+    ctx.drawImage(img, (w - crop) / 2, (h108 - crop) / 2, crop, crop, inset, inset, draw, draw);
     ctx.restore();
   } else {
     const draw = side2 - inset * 2;
@@ -79999,7 +80359,7 @@ function SettingsShell(props) {
   (0, import_react92.useEffect)(() => {
     const appeared = seen.current === void 0 && step !== void 0;
     seen.current = step;
-    if (appeared && settings) actions.closeSettings();
+    if (appeared && settings) actions?.closeSettings?.();
   }, [step, settings]);
   const complete = (id) => {
     finishOnboarding();
@@ -80013,7 +80373,7 @@ function SettingsShell(props) {
   (0, import_react92.useEffect)(() => showing ? actions.holdSettingsLook?.() : void 0, [showing]);
   (0, import_react92.useLayoutEffect)(() => holdSeat?.(), []);
   const open = settings !== null && settings !== void 0;
-  const openSettings = () => actions.openSettings("overview");
+  const openSettings = () => actions?.openSettings?.("overview");
   return (0, import_react92.createElement)(
     import_react92.Fragment,
     null,
@@ -80088,7 +80448,7 @@ function SettingsShell(props) {
       complete: () => complete(step.id),
       openSection: (id) => {
         finishOnboarding();
-        actions.openSettings(...settingsPlace(id));
+        actions?.openSettings?.(...settingsPlace(id));
       }
     }, { only: step.id }) : null
   );
@@ -80362,10 +80722,17 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
   const items = ledgerSource(slots, locale, "settings.general.item", itemRows);
   const steps = ledgerSource(slots, locale, "settings.onboarding", stepRows);
   const seat = seatHold(held);
+  const resolveActions = (incoming) => {
+    const faceActions = face()?.actions;
+    if (typeof faceActions?.openSettings === "function") return faceActions;
+    if (typeof actions?.openSettings === "function") return actions;
+    return incoming ?? faceActions ?? actions;
+  };
   const shellFace = () => {
     const base = face();
     return {
       ...base,
+      actions: resolveActions(base?.actions),
       preferences: settingsPreferences(ctx),
       reconnect: () => callServiceMethod(ctx, "connection", "reconnect"),
       openDesktopUpdate: () => update.open(),
@@ -80384,6 +80751,8 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
       }
     };
   };
+  const BoundSettingsShell = (props) => (0, import_react92.createElement)(SettingsShell, { ...props, actions: resolveActions(props.actions) });
+  BoundSettingsShell.displayName = "DsBot(SettingsShell)";
   const disposers = [
     () => update.dispose(),
     // A profile that turned DSH's shell back on keeps it: the seat's child slots are then
@@ -80398,7 +80767,7 @@ function installSettingsShell(ctx, { face, actions, ui, held }) {
           inject: shellFace,
           children: SETTINGS_CHILDREN,
           store: { create: () => mirror2 }
-        }, SettingsShell);
+        }, BoundSettingsShell);
       } catch (error) {
         mirror2.dispose();
         console.warn("[ds-bot] DSH settings shell is on; DS Bot settings show its own pages only", error);
@@ -81437,11 +81806,17 @@ function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = fals
     )
   );
 }
-function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
+function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly = false }) {
   const [busy, setBusy] = (0, import_react95.useState)(false);
+  const busyRef = (0, import_react95.useRef)(false);
   const answer = (choice) => {
+    if (busyRef.current || readOnly) return;
+    busyRef.current = true;
     setBusy(true);
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => setBusy(false));
+    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => actions.reportError?.(error, "computer")).finally(() => {
+      busyRef.current = false;
+      setBusy(false);
+    });
   };
   const title = t("Allow {name} to use {app}?", { name: bot.name, app: ask.appName });
   return (0, import_react95.createElement)(
@@ -81452,9 +81827,16 @@ function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
     (0, import_react95.createElement)(
       "div",
       { className: "bt-mw-actions" },
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("deny") }, t("Deny")),
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy, onClick: () => answer("once") }, t("This time")),
-      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy, onClick: () => answer("always") }, t("Always"))
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("deny") }, t("Deny")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-btn", disabled: busy || readOnly, onClick: () => answer("once") }, t("This time")),
+      (0, import_react95.createElement)("button", { type: "button", className: "bt-q-submit", disabled: busy || readOnly, onClick: () => answer("always") }, t("Always")),
+      (0, import_react95.createElement)("button", {
+        type: "button",
+        className: "bt-q-btn bt-card-btn-danger",
+        disabled: busy || readOnly,
+        title: t("Allow {name} to use all apps without asking", { name: bot.name }),
+        onClick: () => answer("full")
+      }, t("Full access"))
     )
   );
 }
@@ -81509,7 +81891,7 @@ function MemberApprovals({ entry, bot, actions, readOnly = false }) {
     "div",
     { className: "bt-member-cards" },
     (entry.approvals ?? []).map((approval) => (0, import_react95.createElement)(ApprovalCard, { key: `t:${approval.id}`, approval, bot, actions, readOnly })),
-    (entry.computerAsks ?? []).map((ask) => (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions }))
+    (entry.computerAsks ?? []).map((ask) => (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions, readOnly }))
   );
 }
 function approvalSummary(approvals) {
@@ -81555,7 +81937,7 @@ function ApprovalIslandPod({ approvals, open, room: room2, targetId = room2?.id,
     open ? (0, import_react95.createElement)(
       "div",
       { className: "bt-apv-panel", role: "region", "aria-label": t("Waiting for your approval") },
-      approvals.map((item) => item.kind === "computer-app" ? (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true }) : (0, import_react95.createElement)(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly }))
+      approvals.map((item) => item.kind === "computer-app" ? (0, import_react95.createElement)(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true, readOnly }) : (0, import_react95.createElement)(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly }))
     ) : null
   );
 }
@@ -81619,7 +82001,7 @@ var MEMBER_CSS = `
 .bt-mw-reason{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 .bt-mw-code{display:block;padding:4px 8px;border-radius:6px;background:var(--bt-main);font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .bt-mw-scope{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:11.5px;line-height:16px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-mw-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:4px}
+.bt-mw-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-top:4px}
 .bt-mw-actions>button{height:28px;padding:0 12px;font-size:12px}
 .bt-mw-actions>button:disabled{opacity:.5;cursor:default}
 @media (prefers-reduced-motion:reduce){.bt-mw-pill,.bt-mw-dock[data-leaving] .bt-mw-pill,.bt-mw-face,.bt-mw-label,.bt-member,.bt-mw-card{animation:none}.bt-mw-pill{transition:background-color .12s ease}.bt-member-stop{transition:opacity .12s ease,background-color .12s ease,color .12s ease}}
@@ -83836,6 +84218,7 @@ function CommandPalette({ start, token, roster, actions, useSessions }) {
     setTimeout(() => actions.closePalette(token), PALETTE_EXIT_MS);
   };
   useEscape(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
+  useCloseLayer(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
   const rooms = new Map(roster.rooms.map((room2) => [currentPart(room2), room2]));
   const ids = [...roster.bots.map(currentPart), ...rooms.keys()];
   const found = useSessions((list) => {
@@ -84165,6 +84548,7 @@ function GroupSearch({ room: room2, roster, token, actions }) {
     setTimeout(() => actions.closeGroupSearch(token), EXIT_MS);
   };
   useEscape(close);
+  useCloseLayer(close, true, { priority: ESCAPE_PRIORITY.PALETTE });
   const terms = termsOf(query);
   const text = query.trim();
   (0, import_react102.useEffect)(() => {
@@ -84383,6 +84767,7 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const draftText = () => `${message}${pasted?.text ?? ""}`;
   const close = () => actions.closeOverlay();
   useEscape(close);
+  useCloseLayer(close);
   const wanted = query.trim().toLowerCase();
   const matches3 = roster.bots.filter((bot) => !picked.includes(bot.id) && bot.id !== admin && (wanted === "" || bot.name.toLowerCase().includes(wanted) || (bot.role ?? "").toLowerCase().includes(wanted)));
   const choosingAdmin = group && admin === null;
@@ -84823,7 +85208,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     }
     case "computer": {
       const ask = hooks.asks[item.ref];
-      return ask && bot ? (0, import_react105.createElement)(ComputerAppApprovalCard, { ask, bot, actions: guardedActions }) : compact2("Open in chat", open);
+      return ask && bot ? (0, import_react105.createElement)(ComputerAppApprovalCard, { ask, bot, actions: guardedActions, readOnly: Boolean(roster?.readOnly) }) : compact2("Open in chat", open);
     }
     case "question": {
       const question = roster.questions?.[item.sessionId];
@@ -85003,6 +85388,7 @@ function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, use
     if (who !== "all" && !sources.includes(who)) setWho("all");
   }, [sources.join("|")]);
   useEscape(() => actions.closeInbox?.());
+  useCloseLayer(() => actions.closeInbox?.());
   const completedBots = (useBotCompletions ?? useNothing)((map) => Object.keys(map ?? {}).filter((id) => map[id] === true).sort().join("|"));
   const statusBots = (useSessionStatus ?? useNothing)((map) => (roster.bots ?? []).map((bot) => currentPart(bot)).filter((id) => map?.get?.(id)?.completionUnread === true).join("|"));
   const botUnread = (useBotCompletions ? completedBots : statusBots) ?? "";
@@ -85294,6 +85680,7 @@ function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
     setTimeout(() => actions.closeOverlay(), SHEET_EXIT_MS);
   };
   useEscape(close);
+  useCloseLayer(close);
   (0, import_react107.useEffect)(() => {
     let stop = false;
     let timer3;
@@ -85710,6 +86097,7 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
     actions.closeVoice();
   };
   useEscape(close);
+  useCloseLayer(close);
   const submit = (text) => {
     setHeard(text);
     setPhase("thinking");
@@ -90344,6 +90732,7 @@ function watchBotCompletions({ roster, sessions, statuses, unread, ui, onReconci
 }
 
 // src/client/index.js
+var import_react118 = require("react");
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
 function apply(ctx) {
@@ -90978,6 +91367,7 @@ ${rules.join("\n")}` : rules.join("\n");
       surface.set((state) => ({ ...state, mode }));
       if (mode === "agent" && window.innerWidth >= DSH_NARROW && frame3.getSnapshot().collapsed) ctx.layout.toggleSidebar();
       if (mode !== "bot") return;
+      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null);
       ensureBotHome();
     }
   };
@@ -91025,15 +91415,6 @@ ${rules.join("\n")}` : rules.join("\n");
       }
     }), "ds-bot: bot shortcuts");
   });
-  ctx.effect(() => {
-    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, "settings-shell");
-    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld });
-    return () => {
-      settingsShell?.dispose();
-      settingsShell = null;
-      offStyles();
-    };
-  }, "ds-bot: settings shell");
   const queueFace = (sessionId) => ({
     ...face(),
     hooks: { roster, sessionQueues },
@@ -91224,13 +91605,35 @@ ${rules.join("\n")}` : rules.join("\n");
       };
     }, "ds-bot: one right panel");
   });
+  const pinnedComponents = /* @__PURE__ */ new WeakMap();
+  const pinActions = (Comp) => {
+    let Bound = pinnedComponents.get(Comp);
+    if (Bound === void 0) {
+      Bound = (props) => (0, import_react118.createElement)(Comp, { ...props, actions });
+      Bound.displayName = `DsBot(${Comp.displayName || Comp.name || "Slot"})`;
+      pinnedComponents.set(Comp, Bound);
+    }
+    return Bound;
+  };
+  let sidebarMounts = 0;
+  const SidebarSeat = (props) => {
+    (0, import_react118.useLayoutEffect)(() => {
+      sidebarMounts += 1;
+      return () => {
+        sidebarMounts -= 1;
+      };
+    }, []);
+    return (0, import_react118.createElement)(TeamSidebar, { ...props, actions });
+  };
+  SidebarSeat.displayName = "DsBot(TeamSidebar)";
+  pinnedComponents.set(SidebarSeat, SidebarSeat);
   const BOT_PRIORITY = -100;
   const shadow = (name, options, component) => ctx.slots.inject(name, () => ctx.slots.register({
     name,
     ...options,
     ...options.priority === void 0 ? {} : { priority: freePriority(ctx.slots.entries(name), options) }
-  }, component));
-  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), HeaderPill, BOT_PRIORITY));
+  }, options.inject === void 0 ? component : pinActions(component)));
+  const installHeader = () => ctx.slots.inject("conversation.session.header", () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, showCleanHistory: true }), pinActions(HeaderPill), BOT_PRIORITY));
   let atMenu = null;
   const installAtMenu = () => {
     const fiber = ctx.inject(["inputTriggers"], (scope) => {
@@ -91334,6 +91737,16 @@ ${rules.join("\n")}` : rules.join("\n");
       for (const off of offs) off();
     };
   };
+  ctx.effect(() => {
+    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, "settings-shell");
+    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld });
+    return () => {
+      settingsShell?.dispose();
+      settingsShell = null;
+      offStyles();
+    };
+  }, "ds-bot: settings shell");
+  const sidebarInject = () => ({ actions, hooks: { ...face().hooks, botCompletions } });
   const installShell = () => [
     () => {
       shellSheets += 1;
@@ -91350,7 +91763,7 @@ ${rules.join("\n")}` : rules.join("\n");
     () => installFrameWatch(frame3),
     () => installFrameSync(),
     () => installTheme(),
-    () => shadow("sidebar.workspaces", { priority: BOT_PRIORITY, inject: () => ({ actions, hooks: { ...face().hooks, botCompletions } }) }, TeamSidebar),
+    () => shadow("sidebar.workspaces", { priority: BOT_PRIORITY, inject: sidebarInject }, SidebarSeat),
     () => shadow("sidebar.brand.mark", { priority: BOT_PRIORITY }, BrandMark),
     () => shadow("sidebar.brand.name", { priority: BOT_PRIORITY }, BrandName),
     () => shadow("sidebar.footer.action", { id: "bot-account", order: -200, inject: face }, FooterAccount),
@@ -91565,10 +91978,11 @@ ${rules.join("\n")}` : rules.join("\n");
     let verifyAttempts = 0;
     const verifySidebar = () => {
       if (!groupsFor(surface.getSnapshot()).shell) return;
+      if (sidebarMounts > 0) return;
       let landed = false;
       let declared = true;
       try {
-        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === TeamSidebar);
+        landed = ctx.slots.entries("sidebar.workspaces").some((entry) => entry.component === SidebarSeat || entry.component === TeamSidebar || entry.inject === sidebarInject || entry.options?.inject === sidebarInject);
         declared = ctx.slots.spec?.("sidebar.workspaces") !== void 0;
       } catch {
         declared = false;
