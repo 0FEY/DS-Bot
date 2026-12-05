@@ -99,6 +99,7 @@ export class Gateway {
   private nextBucket = 0
   private readonly links = new Map<string, Link>()
   private readonly linksByHex = new Map<string, Link>()
+  private readonly stalledPeers = new Set<Peer>()
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_RELAY_FRAME_BYTES, perMessageDeflate: false })
   private readonly heartbeat: ReturnType<typeof setInterval>
   private readonly options: GatewayOptions
@@ -194,12 +195,14 @@ export class Gateway {
         if (link.stage !== 'ready' && now - link.created > 30_000) this.drop(link, 'CONNECTION_FAILED')
       }
     }
+    for (const peer of [...this.stalledPeers]) {
+      if (this.peers.get(peer.id) !== peer) { this.stalledPeers.delete(peer); continue }
+      if (peer.pausedAt > 0 && now - peer.pausedAt > BACKPRESSURE_STALL_MS) {
+        this.disconnect(peer.id, 'SLOW_CONSUMER')
+      }
+    }
     for (const peer of [...this.buckets[bucketIdx]]) {
       if (now - peer.lastPong > 3 * HEARTBEAT_MS) { this.disconnect(peer.id, 'CONNECTION_FAILED'); continue }
-      if (peer.pausing.size > 0 && peer.pausedAt > 0 && now - peer.pausedAt > BACKPRESSURE_STALL_MS) {
-        this.disconnect(peer.id, 'SLOW_CONSUMER')
-        continue
-      }
       peer.nonce = randomUUID()
       this.send(peer, createControlFrame('ping', { nonce: peer.nonce }))
     }
@@ -220,11 +223,23 @@ export class Gateway {
     return this.options.maxTotalBufferedBytes ?? DEFAULT_MAX_TOTAL_BUFFERED_BYTES
   }
 
+  private markStalled(receiver: Peer): void {
+    if (receiver.pausedAt === 0) receiver.pausedAt = Date.now()
+    this.stalledPeers.add(receiver)
+  }
+
+  private clearStalled(receiver: Peer): void {
+    receiver.pausedAt = 0
+    this.stalledPeers.delete(receiver)
+  }
+
   private pauseSender(sender: Peer, receiver: Peer): void {
+    this.markStalled(receiver)
+    // Never pause a multiplexed host socket: one slow phone must not freeze other phones or host pongs.
+    if (sender.role === 'host') return
     if (sender.pausedBy.has(receiver)) return
     const wasPaused = sender.pausedBy.size > 0
     sender.pausedBy.add(receiver)
-    if (receiver.pausing.size === 0) receiver.pausedAt = Date.now()
     receiver.pausing.add(sender)
     if (!wasPaused) {
       const sock = (sender.ws as unknown as { _socket?: { pause?: () => void } })._socket
@@ -233,8 +248,8 @@ export class Gateway {
   }
 
   private resumeSendersFor(receiver: Peer): void {
+    this.clearStalled(receiver)
     if (receiver.pausing.size === 0) return
-    receiver.pausedAt = 0
     for (const sender of receiver.pausing) {
       sender.pausedBy.delete(receiver)
       if (sender.pausedBy.size === 0 && sender.ws.readyState === WebSocket.OPEN) {
@@ -249,18 +264,55 @@ export class Gateway {
     this.resumeSendersFor(peer)
     for (const receiver of peer.pausedBy) {
       receiver.pausing.delete(peer)
-      if (receiver.pausing.size === 0) receiver.pausedAt = 0
+      if (receiver.pausing.size === 0 && receiver.queuedBytes <= Math.floor(this.backpressureHighWaterBytes() / 2)) {
+        this.clearStalled(receiver)
+      }
     }
     peer.pausedBy.clear()
   }
 
+  private evictSlowestConsumersFor(neededBytes: number, protectedId?: string): void {
+    const maxTotal = this.maxTotalBufferedBytes()
+    if (this.totalQueuedBytes + neededBytes <= maxTotal) return
+    const candidates = [...this.peers.values()]
+      .filter(candidate => candidate.queuedBytes > 0 && candidate.id !== protectedId)
+      .sort((a, b) => b.queuedBytes - a.queuedBytes)
+    for (const victim of candidates) {
+      if (this.totalQueuedBytes + neededBytes <= maxTotal) break
+      this.disconnect(victim.id, 'SLOW_CONSUMER')
+    }
+  }
+
   private sendRaw(peer: Peer, data: string | Buffer, isBinary: boolean, byteLength: number, sender?: Peer): void {
     if (peer.ws.readyState !== WebSocket.OPEN) return
+    const isControl = sender === undefined
     const maxSocket = this.maxSocketBufferedBytes()
     const currentBuffered = Math.max(peer.queuedBytes, peer.ws.bufferedAmount)
-    if (currentBuffered + byteLength > maxSocket || this.totalQueuedBytes + byteLength > this.maxTotalBufferedBytes()) {
-      this.disconnect(peer.id, 'SLOW_CONSUMER')
-      return
+    if (isControl) {
+      // Never cascade-disconnect on global ceiling for small control/error frames;
+      // only guard against an unboundedly wedged individual socket.
+      if (currentBuffered + byteLength > maxSocket * 2) {
+        this.disconnect(peer.id, 'SLOW_CONSUMER')
+        return
+      }
+    } else {
+      if (currentBuffered + byteLength > maxSocket) {
+        this.disconnect(peer.id, 'SLOW_CONSUMER')
+        return
+      }
+      const maxTotal = this.maxTotalBufferedBytes()
+      if (this.totalQueuedBytes + byteLength > maxTotal) {
+        this.evictSlowestConsumersFor(byteLength, sender.id)
+        if (peer.ws.readyState !== WebSocket.OPEN || this.peers.get(peer.id) !== peer) return
+        if (this.totalQueuedBytes + byteLength > maxTotal) {
+          if (peer.queuedBytes > 0 || byteLength > maxTotal) {
+            this.disconnect(peer.id, 'SLOW_CONSUMER')
+            return
+          }
+          this.evictSlowestConsumersFor(byteLength)
+          if (this.totalQueuedBytes + byteLength > maxTotal) return
+        }
+      }
     }
     peer.queuedBytes += byteLength
     this.totalQueuedBytes += byteLength
@@ -276,7 +328,7 @@ export class Gateway {
       const release = Math.min(byteLength, peer.queuedBytes)
       peer.queuedBytes -= release
       this.totalQueuedBytes = Math.max(0, this.totalQueuedBytes - release)
-      if (peer.pausing.size > 0 && Math.max(peer.queuedBytes, peer.ws.bufferedAmount) <= lowWater) {
+      if ((peer.pausing.size > 0 || peer.pausedAt > 0) && Math.max(peer.queuedBytes, peer.ws.bufferedAmount) <= lowWater) {
         this.resumeSendersFor(peer)
       }
     }
@@ -435,7 +487,10 @@ export class Gateway {
     }
     const connHex = buf.toString('hex', 2, 18)
     const link = this.linksByHex.get(connHex)
-    if (link === undefined || !link.binary || (peer.id !== link.host && peer.id !== link.client)) {
+    if (link === undefined) {
+      throw Object.assign(new LinkError('CONNECTION_NOT_FOUND'), { connectionId: hexToUuid(connHex) })
+    }
+    if (!link.binary || (peer.id !== link.host && peer.id !== link.client)) {
       throw new LinkError('CONNECTION_NOT_FOUND')
     }
     const otherId = peer.id === link.host ? link.client : link.host
@@ -551,6 +606,10 @@ function toBuffer(raw: RawData): Buffer {
   if (Buffer.isBuffer(raw)) return raw
   if (raw instanceof ArrayBuffer) return Buffer.from(raw)
   return Buffer.concat(raw)
+}
+
+function hexToUuid(hex: string): string {
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`
 }
 
 /** Phone apps send no Origin; a browser page may only connect from the Server's own origin. */

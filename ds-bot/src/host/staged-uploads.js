@@ -49,7 +49,11 @@ export function createStagedUploads({
   }
 
   const closeUpload = async (entry, removeFile = true) => {
+    if (removeFile) entry.aborted = true
     inFlight.delete(entry.uploadId)
+    if (entry.inflightOp !== null) {
+      try { await entry.inflightOp } catch { /* ignore */ }
+    }
     const handle = entry.handle
     entry.handle = null
     if (handle !== null) {
@@ -60,7 +64,7 @@ export function createStagedUploads({
 
   const totalDiskBytes = () => {
     let total = 0
-    for (const entry of inFlight.values()) total += entry.offset
+    for (const entry of inFlight.values()) total += Math.max(entry.offset, entry.reservedBytes ?? 0)
     for (const entry of staged.values()) if (entry.path) total += entry.byteLength ?? 0
     for (const entry of stagedFiles.values()) if (entry.path) total += entry.byteLength ?? 0
     return total
@@ -77,7 +81,7 @@ export function createStagedUploads({
 
   const resolveOwner = (meta) => (typeof meta?.deviceId === 'string' && meta.deviceId !== '' ? meta.deviceId : 'local')
 
-  const ownerMatches = (entry, ownerId) => entry.ownerId === undefined || entry.ownerId === ownerId
+  const ownerMatches = (entry, ownerId) => entry.ownerId === ownerId
 
   const sizeLabel = (maxBytes) => (maxBytes >= 1024 * 1024
     ? `${Math.round((maxBytes / (1024 * 1024)) * 10) / 10} MB`
@@ -107,29 +111,33 @@ export function createStagedUploads({
     return { bytes: decoded.bytes }
   }
 
-  const evictDiskStagedForQuota = (neededBytes, now) => {
+  const evictDiskStagedForQuota = (neededBytes, now, ownerId, allowCrossOwner = true) => {
     sweep(now)
-    while (totalDiskBytes() + neededBytes > STAGE_DISK_QUOTA_BYTES) {
+    const pickOldest = (sameOwnerOnly) => {
       let oldestMap = null
       let oldestKey = null
       let oldestAt = Infinity
       for (const [id, entry] of staged) {
-        if (entry.path && entry.at < oldestAt) {
+        if (entry.path && (!sameOwnerOnly || entry.ownerId === ownerId) && entry.at < oldestAt) {
           oldestAt = entry.at
           oldestMap = staged
           oldestKey = id
         }
       }
       for (const [id, entry] of stagedFiles) {
-        if (entry.path && entry.at < oldestAt) {
+        if (entry.path && (!sameOwnerOnly || entry.ownerId === ownerId) && entry.at < oldestAt) {
           oldestAt = entry.at
           oldestMap = stagedFiles
           oldestKey = id
         }
       }
-      if (oldestMap === null || oldestKey === null) return false
-      const victim = oldestMap.get(oldestKey)
-      oldestMap.delete(oldestKey)
+      return oldestMap !== null && oldestKey !== null ? { map: oldestMap, key: oldestKey } : null
+    }
+    while (totalDiskBytes() + neededBytes > STAGE_DISK_QUOTA_BYTES) {
+      const target = pickOldest(true) ?? (allowCrossOwner ? pickOldest(false) : null)
+      if (target === null) return false
+      const victim = target.map.get(target.key)
+      target.map.delete(target.key)
       onEvictFile?.(victim)
       safeUnlink(victim?.path)
     }
@@ -176,6 +184,10 @@ export function createStagedUploads({
   }
 
   const finalizeUpload = async (entry, now = Date.now()) => {
+    if (disposed || entry.aborted || inFlight.get(entry.uploadId) !== entry) {
+      await closeUpload(entry, true)
+      return { ok: false, error: { code: 'bot/stale', message: 'Upload expired or not found. Send it again.', details: {} } }
+    }
     if (entry.expectedSize !== undefined && entry.offset !== entry.expectedSize) {
       await closeUpload(entry, true)
       return { ok: false, error: { code: 'bot/invalid', message: 'Uploaded size did not match expected size', details: {} } }
@@ -184,7 +196,12 @@ export function createStagedUploads({
       await closeUpload(entry, true)
       return { ok: false, error: { code: 'bot/invalid', message: 'This is not a photo DS Bot can send', details: {} } }
     }
+    inFlight.delete(entry.uploadId)
     await closeUpload(entry, false)
+    if (disposed || entry.aborted) {
+      safeUnlink(entry.path)
+      return { ok: false, error: { code: 'bot/stale', message: 'Upload expired or not found. Send it again.', details: {} } }
+    }
     const id = commitStagedEntry({
       kind: entry.kind,
       name: entry.name,
@@ -247,6 +264,9 @@ export function createStagedUploads({
       return { ok: true, value: { id, done: true, offset: bytes.length, size: bytes.length } }
     }
 
+    if (disposed) {
+      return { ok: false, error: { code: 'bot/unavailable', message: 'Uploads are closed', details: {} } }
+    }
     if (inFlight.size >= STAGE_MAX_IN_FLIGHT) {
       return { ok: false, error: { code: 'bot/busy', message: 'Too many uploads in progress. Try again in a moment.', details: {} } }
     }
@@ -254,38 +274,62 @@ export function createStagedUploads({
     if (expectedSize !== undefined && firstLen > expectedSize) {
       return { ok: false, error: { code: 'bot/invalid', message: 'Upload chunk exceeds expected size', details: {} } }
     }
-    if (!evictDiskStagedForQuota(Math.max(firstLen, expectedSize ?? 0), now)) {
+    const reserveBytes = Math.max(firstLen, expectedSize ?? 0)
+    // Require actual payload bytes before evicting another device's staged uploads so
+    // a zero-byte `start` cannot grief other devices' pending attachments.
+    if (!evictDiskStagedForQuota(reserveBytes, now, ownerId, firstLen > 0)) {
       return { ok: false, error: { code: 'bot/refused', message: 'Host upload buffer is full. Try again after pending sends finish.', details: {} } }
     }
 
-    await ensureDir()
+    // Reserve the concurrency slot and disk quota synchronously before any await.
     const uploadId = randomUUID()
     const filePath = join(dir, `${uploadId}.bin`)
-    const handle = await open(filePath, 'wx', 0o600)
     const entry = {
       uploadId,
       kind,
       name,
       mediaType,
       expectedSize,
+      reservedBytes: reserveBytes,
       maxBytes,
       path: filePath,
-      handle,
+      handle: null,
       offset: 0,
       ownerId,
       createdAt: now,
       updatedAt: now,
-      busy: false,
+      busy: true,
+      aborted: false,
+      inflightOp: null,
     }
     inFlight.set(uploadId, entry)
-    try {
+
+    const op = (async () => {
+      await ensureDir()
+      if (disposed || entry.aborted) return
+      const handle = await open(filePath, 'wx', 0o600)
+      entry.handle = handle
+      if (disposed || entry.aborted) return
       if (firstLen > 0) {
         await handle.write(initialBytes, 0, firstLen, 0)
         entry.offset = firstLen
       }
+    })()
+    entry.inflightOp = op.catch(() => {})
+    try {
+      await op
     } catch (error) {
+      entry.inflightOp = null
+      entry.busy = false
       await closeUpload(entry, true)
       throw error
+    } finally {
+      entry.inflightOp = null
+      entry.busy = false
+    }
+    if (disposed || entry.aborted || inFlight.get(uploadId) !== entry) {
+      await closeUpload(entry, true)
+      return { ok: false, error: { code: 'bot/stale', message: 'Upload expired or not found. Send it again.', details: {} } }
     }
     return { ok: true, value: { uploadId, offset: entry.offset, chunkBytes: STAGE_CHUNK_BYTES, maxBytes, done: false } }
   }
@@ -325,28 +369,39 @@ export function createStagedUploads({
       await closeUpload(entry, true)
       return { ok: false, error: { code: 'bot/refused', message: `This file is too large to send (max ${sizeLabel(entry.maxBytes)})`, details: {} } }
     }
-    if (!evictDiskStagedForQuota(bytes.length, now)) {
+    const additionalQuota = Math.max(0, nextOffset - Math.max(entry.offset, entry.reservedBytes ?? 0))
+    if (additionalQuota > 0 && !evictDiskStagedForQuota(additionalQuota, now, ownerId, true)) {
       await closeUpload(entry, true)
       return { ok: false, error: { code: 'bot/refused', message: 'Host upload buffer is full. Try again after pending sends finish.', details: {} } }
     }
 
     entry.busy = true
-    try {
+    const writeOp = (async () => {
       if (bytes.length > 0) {
-        if (entry.handle === null) {
-          return { ok: false, error: { code: 'bot/stale', message: 'Upload expired or not found. Send it again.', details: {} } }
-        }
+        if (entry.handle === null || entry.aborted || disposed) return
         await entry.handle.write(bytes, 0, bytes.length, entry.offset)
         entry.offset = nextOffset
+        if (entry.offset > (entry.reservedBytes ?? 0)) entry.reservedBytes = entry.offset
       }
       entry.updatedAt = now
+    })()
+    entry.inflightOp = writeOp.catch(() => {})
+    try {
+      await writeOp
     } catch (error) {
+      entry.inflightOp = null
+      entry.busy = false
       await closeUpload(entry, true)
       throw error
     } finally {
+      entry.inflightOp = null
       entry.busy = false
     }
 
+    if (disposed || entry.aborted || inFlight.get(uploadId) !== entry) {
+      await closeUpload(entry, true)
+      return { ok: false, error: { code: 'bot/stale', message: 'Upload expired or not found. Send it again.', details: {} } }
+    }
     if (body.final === true) {
       return finalizeUpload(entry, now)
     }

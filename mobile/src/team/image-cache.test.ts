@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { clearAllImageCaches, fetchChatImage, fetchMarkdownImage, previewImageCache } from './image-cache.ts'
+import { clearAllImageCaches, fetchChatImage, fetchMarkdownImage, markdownImageCache, previewImageCache, retainImageEntry } from './image-cache.ts'
 
 test('fetchChatImage deduplicates concurrent requests, bounds concurrency to 3, and caches binary responses', async () => {
   clearAllImageCaches()
@@ -69,5 +69,41 @@ test('fetchMarkdownImage requests preview first and supports unchanged rev refre
   }, 's1::./chart.png')
   assert.equal(refreshed?.uri, first?.uri)
   assert.equal(payloads.length, 2)
+
+  // If the cache entry is evicted while a conditional request is sent, unchanged: true triggers a clean retry without knownRev.
   clearAllImageCaches()
+  const recovered = await fetchMarkdownImage(async () => null, callBinary, {
+    sessionId: 's1', path: './chart.png', preview: true, knownRev: '100:abc:p',
+  }, 's1::./chart.png')
+  assert.ok(recovered?.uri !== undefined, 'must recover from unchanged response after LRU eviction')
+  assert.equal(payloads.length, 4)
+  clearAllImageCaches()
+})
+
+test('retainImageEntry defers Blob URL revocation until the last mounted consumer releases', async () => {
+  clearAllImageCaches()
+  const revoked: string[] = []
+  const origRevoke = URL.revokeObjectURL
+  URL.revokeObjectURL = (url: string) => { revoked.push(url) }
+  try {
+    const entry = { uri: 'blob:test-1', bytes: 1024, objectUrl: true, at: Date.now() }
+    markdownImageCache.set('k1', entry)
+    const releaseA = retainImageEntry(entry)
+    const releaseB = retainImageEntry(entry)
+
+    // Clearing the cache while mounted must NOT revoke yet.
+    clearAllImageCaches()
+    assert.deepEqual(revoked, [])
+
+    releaseA()
+    assert.deepEqual(revoked, [])
+
+    // Final release triggers revocation once.
+    releaseB()
+    assert.deepEqual(revoked, ['blob:test-1'])
+    releaseB()
+    assert.deepEqual(revoked, ['blob:test-1'])
+  } finally {
+    URL.revokeObjectURL = origRevoke
+  }
 })

@@ -117,7 +117,9 @@ export function previewImage(bytes, mime, cacheKey) {
   if (!SHRINKS.has(String(mime).toLowerCase()) || bytes.length < PREVIEW_MIN_BYTES) return Promise.resolve(null)
   const key = typeof cacheKey === 'string' && cacheKey !== '' ? cacheKey : undefined
   if (key !== undefined && inFlightByKey.has(key)) return inFlightByKey.get(key)
-  if (queue.length >= MAX_QUEUE) return Promise.resolve(null)
+  if (queue.length >= MAX_QUEUE) {
+    return Promise.reject(Object.assign(new Error('Preview queue is busy'), { transient: true }))
+  }
   const normalized = String(mime).toLowerCase() === 'image/png' ? 'image/png' : 'image/jpeg'
   const job = new Promise((resolve, reject) => {
     queue.push({ bytes, mime: normalized, resolve, reject })
@@ -125,9 +127,10 @@ export function previewImage(bytes, mime, cacheKey) {
   })
   if (key !== undefined) {
     inFlightByKey.set(key, job)
-    void job.finally(() => {
+    const cleanup = () => {
       if (inFlightByKey.get(key) === job) inFlightByKey.delete(key)
-    })
+    }
+    job.then(cleanup, cleanup)
   }
   return job
 }

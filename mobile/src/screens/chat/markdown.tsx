@@ -6,7 +6,7 @@ import * as Clipboard from 'expo-clipboard'
 import Svg, { Defs, LinearGradient, Rect, Stop, SvgXml } from 'react-native-svg'
 import { lexer, type Token, type Tokens } from 'marked'
 import { useTeam } from '../../team/context.tsx'
-import { fetchMarkdownImage, markdownImageCache } from '../../team/image-cache.ts'
+import { fetchMarkdownImage, markdownImageCache, retainImageEntry, type CachedImage } from '../../team/image-cache.ts'
 import { t } from '../../ui/i18n.ts'
 import { MONO, radius, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import {
@@ -307,14 +307,20 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
   const { call, callBinary } = useTeam()
   const remote = /^https?:\/\//i.test(href) || /^data:image\//i.test(href)
   const cacheKey = remote ? href : `${sessionId ?? ''}:${botId ?? ''}:${href}`
-  const [loaded, setLoaded] = useState<{ uri?: string; svg?: string; rev?: string; isPreview?: boolean } | null>(() => (remote ? { uri: href } : markdownImageCache.get(cacheKey) ?? null))
-  const [fullUri, setFullUri] = useState<string | undefined>(undefined)
+  const [loaded, setLoaded] = useState<CachedImage | null>(() => (remote ? { uri: href, bytes: 0, objectUrl: false, at: Date.now() } : markdownImageCache.get(cacheKey) ?? null))
+  const [fullLoaded, setFullLoaded] = useState<CachedImage | null>(null)
   const [failed, setFailed] = useState(false)
   const [aspect, setAspect] = useState<number>(16 / 9)
   const [open, setOpen] = useState(false)
   const [epoch, setEpoch] = useState(mdImageEpoch)
   const lastKeyRef = useRef(cacheKey)
   const insets = useSafeAreaInsets()
+
+  // Hold Web Blob URLs alive while this image is mounted, even if LRU evicts them.
+  useEffect(() => retainImageEntry(loaded), [loaded])
+  useEffect(() => retainImageEntry(fullLoaded), [fullLoaded])
+  // Drop stale lightbox full-res URI whenever the underlying file rev updates.
+  useEffect(() => { setFullLoaded(null) }, [loaded?.rev, cacheKey])
 
   useEffect(() => {
     const sync = (next: number) => setEpoch(next)
@@ -325,12 +331,12 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
 
   useEffect(() => {
     setFailed(false)
-    if (remote) { setLoaded({ uri: href }); return }
+    if (remote) { setLoaded({ uri: href, bytes: 0, objectUrl: false, at: Date.now() }); return }
     const cached = markdownImageCache.get(cacheKey)
     if (lastKeyRef.current !== cacheKey) {
       lastKeyRef.current = cacheKey
       setLoaded(cached ?? null)
-      setFullUri(undefined)
+      setFullLoaded(null)
     } else if (cached !== undefined) {
       setLoaded(cached)
     }
@@ -362,11 +368,11 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
     let active = true
     void fetchMarkdownImage(call, callBinary, { sessionId, path: href, botId, preview: false }, `${cacheKey}:full`)
       .then(entry => {
-        if (active && entry?.uri !== undefined) setFullUri(entry.uri)
+        if (active && entry?.uri !== undefined) setFullLoaded(entry)
       })
       .catch(() => {})
     return () => { active = false }
-  }, [open, remote, sessionId, href, botId, loaded?.isPreview, call, callBinary, cacheKey])
+  }, [open, remote, sessionId, href, botId, loaded?.isPreview, loaded?.rev, call, callBinary, cacheKey])
 
   const onPress = useCallback(() => {
     if (linkHref && /^https?:\/\//i.test(linkHref)) void Linking.openURL(linkHref).catch(() => {})
@@ -381,7 +387,7 @@ function MarkdownImage({ href, alt, linkHref, p, ink, sessionId, botId }: {
     )
   }
 
-  const viewerUri = fullUri ?? loaded?.uri
+  const viewerUri = fullLoaded?.uri ?? loaded?.uri
 
   return (
     <View style={{ marginVertical: 4 }}>

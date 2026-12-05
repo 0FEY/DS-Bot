@@ -67,6 +67,22 @@ export async function abortStagedAttachment(
   }
 }
 
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(abortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError())
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
 export async function uploadAttachment(
   item: PickedAttachment,
   options: UploadOptions,
@@ -99,7 +115,7 @@ export async function uploadAttachment(
       }
       const res = useBinary
         ? (await callBinary<{ id: string; size: number }>('stage-upload-start', payload, slice, { signal })).value
-        : (await call('stage-upload-start', payload)) as { id: string; size: number }
+        : (await raceAbort(call('stage-upload-start', payload), signal)) as { id: string; size: number }
       onProgress?.(total, Math.max(1, total))
       return { id: res.id, kind: item.kind, size: res.size ?? total }
     }
@@ -117,7 +133,7 @@ export async function uploadAttachment(
     }
     const started = useBinary
       ? (await callBinary<{ uploadId: string; offset: number; chunkBytes?: number }>('stage-upload-start', startPayload, firstSlice, { signal })).value
-      : (await call('stage-upload-start', startPayload)) as { uploadId: string; offset: number; chunkBytes?: number }
+      : (await raceAbort(call('stage-upload-start', startPayload), signal)) as { uploadId: string; offset: number; chunkBytes?: number }
 
     activeUploadId = started.uploadId
     onUploadId?.(activeUploadId)
@@ -143,7 +159,7 @@ export async function uploadAttachment(
       try {
         const ack = useBinary
           ? (await callBinary<{ id?: string; offset: number; done: boolean; size?: number }>('stage-upload-chunk', chunkPayload, slice, { signal })).value
-          : (await call('stage-upload-chunk', chunkPayload)) as { id?: string; offset: number; done: boolean; size?: number }
+          : (await raceAbort(call('stage-upload-chunk', chunkPayload), signal)) as { id?: string; offset: number; done: boolean; size?: number }
         conflictRetries = 0
         offset = ack.offset
         onProgress?.(offset, total)
@@ -162,7 +178,8 @@ export async function uploadAttachment(
       }
     }
 
-    const finished = (await call('stage-upload-finish', { uploadId: activeUploadId })) as { id: string; size?: number }
+    if (signal?.aborted) throw abortError()
+    const finished = (await raceAbort(call('stage-upload-finish', { uploadId: activeUploadId }), signal)) as { id: string; size?: number }
     activeUploadId = undefined
     onProgress?.(total, total)
     return { id: finished.id, kind: item.kind, size: finished.size ?? total }

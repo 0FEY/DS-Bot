@@ -1886,31 +1886,47 @@ export function install(rt) {
               if (new Set(ids).size !== ids.length || new Set(fileIds).size !== fileIds.length) return fail('Duplicate attachment reference', 'bot/invalid')
               // Defer claiming staged attachments and uploading to DSH until `runCommand` validates
               // write permission, Classic ownership, slash syntax, and command availability.
+              const ownerId = stagedUploads.resolveOwner(meta)
+              let claimedForDispose = []
+              let restored = false
               const claimAttachments = async (targetSessionId, sig) => {
                 if (ids.length === 0 && fileIds.length === 0) return { submittedAttachments: [], restore: () => {} }
-                sweepStaged(Date.now())
-                const images = ids.map(id => staged.get(id))
+                stagedUploads.sweep(Date.now())
+                const images = ids.map(id => {
+                  const entry = staged.get(id)
+                  return entry !== undefined && stagedUploads.ownerMatches(entry, ownerId) ? entry : undefined
+                })
                 if (images.some(entry => entry === undefined)) {
                   throw Object.assign(new Error('A photo did not arrive. Send it again.'), { code: 'bot/stale' })
                 }
-                const files = fileIds.map(id => stagedFiles.get(id))
+                const files = fileIds.map(id => {
+                  const entry = stagedFiles.get(id)
+                  return entry !== undefined && stagedUploads.ownerMatches(entry, ownerId) ? entry : undefined
+                })
                 if (files.some(entry => entry === undefined)) {
                   throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
                 }
                 const claimedImages = ids.map((id, i) => [id, images[i]])
                 const claimedFiles = fileIds.map((id, i) => [id, files[i]])
+                claimedForDispose = [...images, ...files]
+                restored = false
                 const restore = () => {
+                  restored = true
                   const now = Date.now()
                   for (const [id, entry] of claimedImages) {
                     if (entry.at >= now - STAGED_MS && !staged.has(id)) {
-                      pruneStaged(staged, entry.byteLength ?? entry.data?.length ?? 0, now)
+                      pruneStaged(staged, entry.path ? 0 : (entry.byteLength ?? entry.data?.length ?? 0), now)
                       staged.set(id, entry)
+                    } else {
+                      entry.dispose?.()
                     }
                   }
                   for (const [id, entry] of claimedFiles) {
                     if (entry.at >= now - STAGED_MS && !stagedFiles.has(id)) {
-                      pruneStaged(stagedFiles, entry.byteLength ?? entry.bytes?.length ?? 0, now)
+                      pruneStaged(stagedFiles, entry.path ? 0 : (entry.byteLength ?? entry.bytes?.length ?? 0), now)
                       stagedFiles.set(id, entry)
+                    } else {
+                      entry.dispose?.()
                     }
                   }
                 }
@@ -1932,15 +1948,22 @@ export function install(rt) {
                         throw Object.assign(new Error('A file did not arrive. Send it again.'), { code: 'bot/stale' })
                       }
                       const sigUse = sig ?? AbortSignal.timeout(30_000)
-                      const receipt = await uploads.uploadStream({
-                        sessionId: targetSessionId,
-                        name: file.name,
-                        data: file.stream !== undefined
-                          ? file.stream(sigUse)
-                          : (async function* () { yield file.bytes })(),
-                        signal: sigUse,
-                      })
-                      uploaded.push({ type: 'file', receiptId: receipt.receiptId })
+                      sigUse.throwIfAborted?.()
+                      const dataStream = file.stream !== undefined
+                        ? file.stream(sigUse)
+                        : (async function* () { yield file.bytes })()
+                      try {
+                        const receipt = await uploads.uploadStream({
+                          sessionId: targetSessionId,
+                          name: file.name,
+                          data: dataStream,
+                          signal: sigUse,
+                        })
+                        uploaded.push({ type: 'file', receiptId: receipt.receiptId })
+                      } catch (err) {
+                        dataStream?.destroy?.()
+                        throw err
+                      }
                     }
                   }
                   const imageBlocks = await Promise.all(images.map(async (entry) => ({
@@ -1961,7 +1984,11 @@ export function install(rt) {
                   throw error
                 }
               }
-              return ok(await rt.sessionControlsEndpoint('command-run', { ...body, claimAttachments }, signal))
+              const commandResult = await rt.sessionControlsEndpoint('command-run', { ...body, claimAttachments }, signal)
+              if (!restored) {
+                for (const entry of claimedForDispose) entry.dispose?.()
+              }
+              return ok(commandResult)
             }
             if (rt.hasSessionControlEndpoint?.(name)) return ok(await rt.sessionControlsEndpoint(name, body, signal))
             return ok(await rt.sessionEndpoint(name, body, signal))
@@ -2536,6 +2563,8 @@ export function install(rt) {
         }
         const timeout = AbortSignal.timeout(60_000)
         const signal = dispatchSignal ? AbortSignal.any([dispatchSignal, timeout]) : timeout
+        if (checkFileDispatch !== undefined) await checkFileDispatch()
+        signal.throwIfAborted()
         const dataStream = file.stream !== undefined
           ? file.stream(signal)
           : (async function* () {
@@ -2544,14 +2573,18 @@ export function install(rt) {
               signal.throwIfAborted()
               yield bytes
             })()
-        if (checkFileDispatch !== undefined) await checkFileDispatch()
-        signal.throwIfAborted()
-        const receipt = await uploads.uploadStream({
-          sessionId,
-          name: sanitizeFileName(file.name) || 'upload.bin',
-          data: dataStream,
-          signal,
-        })
+        let receipt
+        try {
+          receipt = await uploads.uploadStream({
+            sessionId,
+            name: sanitizeFileName(file.name) || 'upload.bin',
+            data: dataStream,
+            signal,
+          })
+        } catch (err) {
+          dataStream?.destroy?.()
+          throw err
+        }
         if (checkFileDispatch !== undefined) await checkFileDispatch()
         fileReceipts?.set(file.id, { sessionId, receiptId: receipt.receiptId })
         blocks.splice(file.contentIndex ?? blocks.length, 0, { type: 'file', receiptId: receipt.receiptId })
@@ -2755,7 +2788,7 @@ export function install(rt) {
         const byteLength = data.length
         pruneStaged(staged, byteLength, now)
         const id = randomUUID()
-        staged.set(id, { mediaType: rawMediaType, data, byteLength, ...(name ? { name } : {}), at: now })
+        staged.set(id, { mediaType: rawMediaType, data, byteLength, ...(name ? { name } : {}), at: now, ownerId: 'local' })
         return jsonRes(ok({ id }), 200)
       }
 
@@ -2819,7 +2852,7 @@ export function install(rt) {
           const now = Date.now()
           pruneStaged(stagedFiles, 0, now)
           const id = randomUUID()
-          stagedFiles.set(id, { name, receiptId: receipt.receiptId, targetSessionId, byteLength: 0, fileSize: totalBytes, at: now })
+          stagedFiles.set(id, { name, receiptId: receipt.receiptId, targetSessionId, byteLength: 0, fileSize: totalBytes, at: now, ownerId: 'local' })
           return jsonRes(ok({ id }), 200)
         } catch (error) {
           if (tooLarge || error?.code === 'bot/refused') {
@@ -2837,7 +2870,7 @@ export function install(rt) {
       const now = Date.now()
       pruneStaged(stagedFiles, read.bytes.length, now)
       const id = randomUUID()
-      stagedFiles.set(id, { name, bytes: read.bytes, byteLength: read.bytes.length, at: now })
+      stagedFiles.set(id, { name, bytes: read.bytes, byteLength: read.bytes.length, at: now, ownerId: 'local' })
       return jsonRes(ok({ id }), 200)
     } catch (error) {
       if (request.signal?.aborted) return jsonRes(fail('Upload aborted', 'bot/aborted'), 200)

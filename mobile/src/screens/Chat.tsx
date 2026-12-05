@@ -460,23 +460,37 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       const images: string[] = []
       const files: string[] = []
       for (const att of entry.attachments) {
-        let stagedId = att.stagedId
-        if (stagedId === undefined && att.promise !== undefined) {
+        const handle = att.handle ?? (att.handle = {})
+        let stagedId = handle.stagedId ?? att.stagedId
+        const inflight = handle.promise ?? att.promise
+        if (stagedId === undefined && inflight !== undefined) {
           try {
-            stagedId = (await att.promise).id
+            stagedId = (await inflight).id
+            handle.stagedId = stagedId
             att.stagedId = stagedId
           } catch {
             // Fall through to a fresh upload attempt.
           }
         }
         if (stagedId === undefined) {
+          const abort = new AbortController()
+          handle.abort = abort
+          handle.uploadId = undefined
           const uploaded = await uploadAttachment(att.item, {
             call,
             callBinary,
             canChunkUpload,
+            signal: abort.signal,
+            onUploadId: (uploadId) => {
+              handle.uploadId = uploadId
+              att.uploadId = uploadId
+            },
           })
           stagedId = uploaded.id
+          handle.stagedId = stagedId
+          handle.uploadId = undefined
           att.stagedId = stagedId
+          att.uploadId = undefined
         }
         if (att.item.kind === 'image') images.push(stagedId)
         else files.push(stagedId)
@@ -501,6 +515,10 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         for (const att of entry.attachments) {
           att.stagedId = undefined
           att.promise = undefined
+          if (att.handle !== undefined) {
+            att.handle.stagedId = undefined
+            att.handle.promise = undefined
+          }
         }
       }
       mark('failed')
@@ -537,9 +555,11 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     if (entry === undefined) return
     if (discard === true) {
       for (const att of entry.attachments) {
-        att.abort?.abort()
-        if (att.uploadId || att.stagedId) {
-          void abortStagedAttachment(call, { uploadId: att.uploadId, id: att.stagedId })
+        ;(att.handle?.abort ?? att.abort)?.abort()
+        const uploadId = att.handle?.uploadId ?? att.uploadId
+        const stagedId = att.handle?.stagedId ?? att.stagedId
+        if (uploadId || stagedId) {
+          void abortStagedAttachment(call, { uploadId, id: stagedId })
         }
         att.item.cleanup?.()
       }

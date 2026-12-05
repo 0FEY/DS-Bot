@@ -11,7 +11,7 @@ import { imPlatform } from '../../../../ds-bot/src/shared/im-platforms.js'
 import { inkColor, radius, type as typeScale, useTheme, type Palette } from '../../ui/tokens.ts'
 import { Markdown, hasBlockContent } from './markdown.tsx'
 import { useTeam } from '../../team/context.tsx'
-import { fetchChatImage, originalImageCache, previewImageCache } from '../../team/image-cache.ts'
+import { fetchChatImageEntry, originalImageCache, previewImageCache, retainImageEntry } from '../../team/image-cache.ts'
 import { formatBytes } from '../../team/upload.ts'
 import { ViewCard } from './view.tsx'
 import { viewHasControls } from './inline-views.ts'
@@ -484,28 +484,41 @@ interface ImageState { uri?: string; error?: string }
 
 function useImages(sessionId: string, refs: ImageRef[]): ImageState[] {
   const { call, callBinary } = useTeam()
-  const [, bump] = useState(0)
+  const [uris, setUris] = useState<Record<string, string>>({})
   const [errors, setErrors] = useState<Record<string, string>>({})
   const key = `${sessionId}:${refs.map(ref => ref.attachmentId).join(',')}`
   useEffect(() => {
     let live = true
+    const releases: (() => void)[] = []
+    const initial: Record<string, string> = {}
     for (const ref of refs) {
       const cacheKey = `${sessionId}:${ref.attachmentId}`
-      if (previewImageCache.get(cacheKey)?.uri !== undefined) continue
-      fetchChatImage(call, callBinary, sessionId, ref.attachmentId, true)
-        .then(() => {
-          if (live) bump(n => n + 1)
+      const hit = previewImageCache.get(cacheKey)
+      if (hit?.uri !== undefined) {
+        releases.push(retainImageEntry(hit))
+        initial[cacheKey] = hit.uri
+        continue
+      }
+      fetchChatImageEntry(call, callBinary, sessionId, ref.attachmentId, true)
+        .then(entry => {
+          if (!live || entry.uri === undefined) return
+          releases.push(retainImageEntry(entry))
+          setUris(prev => (prev[cacheKey] === entry.uri ? prev : { ...prev, [cacheKey]: entry.uri! }))
         })
         .catch(error => {
           const reason = String((error as { code?: string })?.code ?? (error as Error)?.message ?? 'Failed')
           if (live) setErrors(prev => ({ ...prev, [cacheKey]: reason }))
         })
     }
-    return () => { live = false }
+    setUris(initial)
+    return () => {
+      live = false
+      for (const release of releases) release()
+    }
   }, [key, call, callBinary])
   return refs.map(ref => {
     const cacheKey = `${sessionId}:${ref.attachmentId}`
-    const uri = previewImageCache.get(cacheKey)?.uri
+    const uri = uris[cacheKey] ?? previewImageCache.get(cacheKey)?.uri
     return uri !== undefined ? { uri } : errors[cacheKey] !== undefined ? { error: errors[cacheKey] } : {}
   })
 }
@@ -517,16 +530,26 @@ function useOriginal(sessionId: string, ref: ImageRef | undefined): string | und
   const [uri, setUri] = useState<string | undefined>(undefined)
   useEffect(() => {
     if (key === undefined || ref === undefined) { setUri(undefined); return }
-    const kept = originalImageCache.get(key)?.uri
-    setUri(kept)
-    if (kept !== undefined) return
     let live = true
-    fetchChatImage(call, callBinary, sessionId, ref.attachmentId, false)
-      .then(next => {
-        if (live) setUri(next)
+    let release: (() => void) | undefined
+    const kept = originalImageCache.get(key)
+    if (kept?.uri !== undefined) {
+      release = retainImageEntry(kept)
+      setUri(kept.uri)
+      return () => { live = false; release?.() }
+    }
+    setUri(undefined)
+    fetchChatImageEntry(call, callBinary, sessionId, ref.attachmentId, false)
+      .then(entry => {
+        if (!live || entry.uri === undefined) return
+        release = retainImageEntry(entry)
+        setUri(entry.uri)
       })
       .catch(() => {})
-    return () => { live = false }
+    return () => {
+      live = false
+      release?.()
+    }
   }, [key, call, callBinary])
   return uri
 }

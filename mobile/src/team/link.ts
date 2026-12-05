@@ -8,6 +8,7 @@ import { OPTIMISTIC, optimistic, withWrites, type Write } from './optimistic.ts'
 import { fillTeamPhotos } from './photos.ts'
 import { mergeTeamState } from './mark-state.ts'
 import { acquireTransferHold, hasActiveTransferHolds, onTransferHoldsIdle } from './transfer-hold.ts'
+import { clearAllImageCaches } from './image-cache.ts'
 import { t } from '../ui/i18n.ts'
 import type { PhoneIdentity, SavedComputer } from '../store.ts'
 
@@ -211,6 +212,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
     revision.current = -1
     writes.current = []
     liveKey.current = undefined
+    clearAllImageCaches()
     const noticeCursor = createNoticeCursor()
     setTeam(null)
     setOnline(false)
@@ -334,6 +336,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           clientRef.current = undefined
           setOnline(false)
           setLinked(false)
+          setSupportsBinary(false)
           hooksRef.current?.onDisconnected?.()
           clearTimeout(timer)
           if (appStatus !== 'background' || hooksRef.current?.keepAliveInBackground?.() === true) {
@@ -364,6 +367,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           if (clientRef.current === client) clientRef.current = undefined
           setError(t('Update DS Bot on the computer to use this phone.'))
           setLinked(false)
+          setSupportsBinary(false)
           void client.close()
           connecting = false
           scheduleReconnect()
@@ -439,6 +443,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           clientRef.current = undefined
           setOnline(false)
           setLinked(false)
+          setSupportsBinary(false)
           void client.close()
         }
         const intentionalBgClose = bgDisconnected && closedAlready && !rejected(failure)

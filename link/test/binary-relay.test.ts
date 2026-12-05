@@ -224,3 +224,63 @@ test('relay enforces global buffered memory ceiling without crashing', async t =
   // A 64 KiB reply exceeds the 16 KiB relay buffer ceiling and is rejected cleanly as SLOW_CONSUMER.
   await assert.rejects(client.rpc('big', {}))
 })
+
+test('stale binary relay frame for a closed link sends per-link error without disconnecting host or sibling clients', async t => {
+  const server = await startRelayServer()
+  t.after(() => server.close())
+
+  const self = identity()
+  const phoneA = identity()
+  const phoneB = identity()
+  const registry = new DeviceRegistry()
+  let hostSocket: WebSocket | undefined
+
+  const host = new HostLink({
+    url: server.url,
+    identity: self,
+    accessToken: randomToken(),
+    admits: (id, key) => registry.admits(id, key),
+    authorize: (id, key, hello) => registry.authorize(id, key, hello),
+    handle: async (_method, params) => ({ ok: true, params }),
+    createSocket: (url) => {
+      hostSocket = new WebSocket(url)
+      return hostSocket
+    },
+  })
+  host.start()
+  t.after(() => host.stop())
+  await host.waitOnline()
+
+  const codeA = registry.openPairing().code
+  const clientA = new RpcClient(new SecureTransport(
+    new RelayTransport(server.url, { deviceId: phoneA.deviceId, identityKey: phoneA.publicKey, accessToken: randomToken(), targetDeviceId: self.deviceId }),
+    phoneA,
+    { deviceId: self.deviceId, identityKey: self.publicKey },
+    { hello: { pairingCode: codeA } },
+  ))
+  t.after(() => clientA.close())
+  await clientA.connect()
+
+  const codeB = registry.openPairing().code
+  const clientB = new RpcClient(new SecureTransport(
+    new RelayTransport(server.url, { deviceId: phoneB.deviceId, identityKey: phoneB.publicKey, accessToken: randomToken(), targetDeviceId: self.deviceId }),
+    phoneB,
+    { deviceId: self.deviceId, identityKey: self.publicKey },
+    { hello: { pairingCode: codeB } },
+  ))
+  t.after(() => clientB.close())
+  await clientB.connect()
+
+  // Simulate an in-flight binary frame arriving on the host socket for a closed/unknown connectionId.
+  const closedConnBytes = uuidToBytes('11111111-2222-3333-4444-555555555555')!
+  const staleFrame = encodeBinaryRelayFrame(closedConnBytes, 0, new Uint8Array(32))
+  assert.ok(hostSocket !== undefined)
+  hostSocket.send(staleFrame)
+
+  // Give the gateway a moment to process the stale frame; both Host and sibling client B must remain healthy.
+  await new Promise(resolve => setTimeout(resolve, 40))
+  const replyB = await clientB.rpc('ping', { stillAlive: true })
+  assert.deepEqual(replyB, { ok: true, params: { stillAlive: true } })
+  const replyA = await clientA.rpc('ping', { alsoAlive: true })
+  assert.deepEqual(replyA, { ok: true, params: { alsoAlive: true } })
+})

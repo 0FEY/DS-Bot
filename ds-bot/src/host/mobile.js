@@ -676,9 +676,14 @@ export function install(rt) {
     const mime = mediaOf(block.attachment) ?? 'image/png'
     const { width, height } = block.attachment
     if (wantPreview && !hasCachedPreview && !(Math.max(width, height) <= PREVIEW_EDGE)) {
-      // A photo that cannot be shrunk is sent as it is, and remembered as such.
-      const small = await previewImage(bytes, mime, `att:${key}`).catch(() => null)
-      keep(key, small)
+      // A photo that cannot be shrunk is sent as it is, and remembered as such;
+      // transient queue-full/timeout errors are NOT cached so later requests retry.
+      let transientError = false
+      const small = await previewImage(bytes, mime, `att:${key}`).catch(() => {
+        transientError = true
+        return null
+      })
+      if (!transientError) keep(key, small)
       if (small !== null) return shown(key, wantBinary)
     }
     return { mime, ...encodePayloadBytes('data', bytes, wantBinary) }
@@ -779,6 +784,8 @@ export function install(rt) {
     const locatorKey = `${sessionId}\n${wantedId}`
     const cachedLocator = imageLocators.get(locatorKey)
     if (cachedLocator !== undefined && cachedLocator.expires > Date.now() && sessions.includes(cachedLocator.targetId)) {
+      imageLocators.delete(locatorKey)
+      imageLocators.set(locatorKey, cachedLocator)
       return await serveImageBlock(cachedLocator.block, body.preview === true, attachments, wantBinary)
     }
     // Check live and retained session inboxes first so queued images render previews
@@ -1279,8 +1286,12 @@ export function install(rt) {
           return { mime: 'image/jpeg', preview: true, size: cached.length, rev: previewRev, ...encodePayloadBytes('bytes', cached, wantBinary) }
         }
       } else {
-        const small = await previewImage(bytes, mime, `md:${rev}`).catch(() => null)
-        keepMdPreview(rev, small)
+        let transientError = false
+        const small = await previewImage(bytes, mime, `md:${rev}`).catch(() => {
+          transientError = true
+          return null
+        })
+        if (!transientError) keepMdPreview(rev, small)
         if (small !== null) {
           return { mime: 'image/jpeg', preview: true, size: small.length, rev: previewRev, ...encodePayloadBytes('bytes', small, wantBinary) }
         }

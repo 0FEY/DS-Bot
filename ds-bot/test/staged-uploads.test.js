@@ -184,3 +184,80 @@ test('fileChunks pipelines binary chunks in order and reports progress without b
   assert.equal(maxConcurrent, 2, 'should keep 2 chunks in flight to hide relay RTT')
   assert.deepEqual(progress.at(-1), [total, total])
 })
+
+test('concurrent start burst respects STAGE_MAX_IN_FLIGHT and abort during chunk never commits ghost entry', async t => {
+  const { stagedFiles, uploads } = makeHarness()
+  t.after(() => uploads.dispose())
+
+  // 10 simultaneous starts must admit at most 6 in-flight uploads (no TOCTOU bypass).
+  const firstChunk = Uint8Array.from({ length: 16 * 1024 }, (_, i) => i & 0xff)
+  const starts = await Promise.all(Array.from({ length: 10 }, (_, idx) =>
+    uploads.start({ kind: 'file', name: `f-${idx}.bin`, size: 64 * 1024 }, { deviceId: 'dev-burst', binary: firstChunk }),
+  ))
+  const admitted = starts.filter(r => r.ok)
+  const rejected = starts.filter(r => !r.ok)
+  assert.equal(admitted.length, 6)
+  assert.equal(rejected.length, 4)
+  assert.ok(rejected.every(r => r.error.code === 'bot/busy'))
+
+  // Abort racing with final chunk must never leave a ghost staged entry.
+  const target = admitted[0].value.uploadId
+  const remaining = Uint8Array.from({ length: 48 * 1024 }, (_, i) => (i * 3) & 0xff)
+  const [chunkRes, abortRes] = await Promise.all([
+    uploads.chunk({ uploadId: target, offset: firstChunk.byteLength, final: true }, { deviceId: 'dev-burst', binary: remaining }),
+    uploads.abort({ uploadId: target }, { deviceId: 'dev-burst' }),
+  ])
+  assert.equal(abortRes.ok, true)
+  if (chunkRes.ok) {
+    // If chunk won before abort ran, staged entry exists and its file on disk must exist.
+    const entry = stagedFiles.get(chunkRes.value.id)
+    assert.ok(entry !== undefined && existsSync(entry.path))
+  } else {
+    assert.equal(chunkRes.error.code, 'bot/stale')
+    assert.equal(stagedFiles.size, 0)
+  }
+})
+
+test('fileChunks aborts prefetched chunks when consumer breaks early', async () => {
+  const total = 1024 * 1024
+  const chunkSize = 256 * 1024
+  const abortedOffsets = []
+  const callBinary = async (_endpoint, payload, _bin, opts) => {
+    const offset = payload.offset
+    if (offset === 0) {
+      return {
+        value: { name: 'a.bin', mime: 'application/octet-stream', size: total, version: 'v1', nextOffset: chunkSize, done: false },
+        binary: new Uint8Array(chunkSize),
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        resolve({
+          value: { name: 'a.bin', mime: 'application/octet-stream', size: total, version: 'v1', nextOffset: Math.min(total, offset + chunkSize), done: offset + chunkSize >= total },
+          binary: new Uint8Array(Math.min(chunkSize, total - offset)),
+        })
+      }, 200)
+      opts?.signal?.addEventListener('abort', () => {
+        clearTimeout(timer)
+        abortedOffsets.push(offset)
+        reject(new Error('aborted'))
+      }, { once: true })
+    })
+  }
+
+  for await (const part of fileChunks(() => { throw new Error('unused') }, { attachmentId: 'a1' }, { callBinary, pipeline: 2 })) {
+    assert.equal(part.nextOffset, chunkSize)
+    break
+  }
+  // Breaking after chunk 0 should not leak prefetched chunks (none started yet after first yield, or aborted if started).
+  assert.equal(abortedOffsets.length, 0)
+
+  // Now break after chunk 1 while chunk 2 & 3 are prefetched.
+  let seen = 0
+  for await (const part of fileChunks(() => { throw new Error('unused') }, { attachmentId: 'a1' }, { callBinary, pipeline: 2 })) {
+    assert.ok(part.data.byteLength > 0)
+    seen += 1
+    if (seen === 2) break
+  }
+  assert.ok(abortedOffsets.length >= 1, `expected prefetched chunks to be aborted on early break, got ${JSON.stringify(abortedOffsets)}`)
+})

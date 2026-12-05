@@ -623,12 +623,21 @@ test('paired phones and browsers transfer images and files over binary relay + D
     prompt: async (request) => {
       prompts.push(request)
       const list = sessionEvents.get(request.sessionId) ?? []
-      const materialized = (request.content ?? []).map((block) => {
+      const materialized = await Promise.all((request.content ?? []).map(async (block) => {
         if (block?.type === 'file' && uploadedReceipts.has(block.receiptId)) {
           return { type: 'file', attachment: uploadedReceipts.get(block.receiptId) }
         }
+        if (block?.type === 'image' && typeof block.data === 'string') {
+          const ref = await attachments.saveImage({
+            data: Buffer.from(block.data, 'base64'),
+            mediaType: block.mediaType ?? 'image/png',
+            width: 4,
+            height: 4,
+          })
+          return { type: 'image', attachment: ref }
+        }
         return block
-      })
+      }))
       list.push({ type: 'user/message', seq: list.length + 1, data: { id: `u-${list.length + 1}`, content: materialized, source: { kind: 'user', rpcId: request.requestId } } })
       sessionEvents.set(request.sessionId, list)
       return { accepted: true }
@@ -709,17 +718,29 @@ test('paired phones and browsers transfer images and files over binary relay + D
       payload: { attachmentId: savedRef.attachmentId, sessionId: 'm1', offset: 0, binary: true },
     })
     assert.equal(downloaded.result.ok, true)
-    assert.equal(downloaded.result.value.data, undefined, 'binary file-download must omit base64 data')
+    assert.equal(downloaded.result.value.bytes, undefined, 'binary file-download must omit base64 bytes')
     assert.ok(downloaded.binary instanceof Uint8Array && downloaded.binary.byteLength > 0)
     assert.deepEqual(Buffer.from(downloaded.binary), savedFile.subarray(0, downloaded.binary.byteLength))
 
-    // 3. Binary markdown-image with preview: true (zero base64).
+    // 3. Binary chat image endpoint (zero base64).
+    const imgEvent = sessionEvents.get('m1').at(-1)
+    const imgAttachmentId = imgEvent.data.content.find(b => b.type === 'image')?.attachment?.attachmentId
+    assert.ok(imgAttachmentId, `${key} should materialize image attachment`)
+    const fetchedImg = await client.rpcBinary('bot', {
+      endpoint: 'image',
+      payload: { sessionId: 'm1', attachmentId: imgAttachmentId, preview: true, binary: true },
+    })
+    assert.equal(fetchedImg.result.ok, true, `${key} image failed: ${JSON.stringify(fetchedImg.result)}`)
+    assert.equal(fetchedImg.result.value.data, undefined, 'binary image must omit base64 data')
+    assert.ok(fetchedImg.binary instanceof Uint8Array && fetchedImg.binary.byteLength > 0)
+
+    // 4. Binary markdown-image with preview: true (zero base64).
     const mdImg = await client.rpcBinary('bot', {
       endpoint: 'markdown-image',
       payload: { sessionId: 'm1', path: 'chart.png', preview: true, binary: true },
     })
     assert.equal(mdImg.result.ok, true, `${key} markdown-image failed: ${JSON.stringify(mdImg.result)}`)
-    assert.equal(mdImg.result.value.data, undefined, 'binary markdown-image must omit base64 data')
+    assert.equal(mdImg.result.value.bytes, undefined, 'binary markdown-image must omit base64 bytes')
     assert.ok(mdImg.binary instanceof Uint8Array && mdImg.binary.byteLength > 0)
 
     await client.close()

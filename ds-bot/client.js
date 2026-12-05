@@ -56180,39 +56180,96 @@ function decodeBase64Bytes(b64) {
 async function* fileChunks(call2, target, options = {}) {
   const { callBinary, signal, onProgress } = options;
   const pipeline = Math.max(1, Math.min(2, Number.isInteger(options.pipeline) ? options.pipeline : callBinary ? 2 : 1));
-  const fetchChunk = async (offset, version2) => {
-    signal?.throwIfAborted?.();
+  const internalAbort = new AbortController();
+  const onCallerAbort = () => internalAbort.abort(signal?.reason);
+  if (signal) {
+    if (signal.aborted) internalAbort.abort(signal.reason);
+    else signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+  const effectiveSignal = internalAbort.signal;
+  const fetchChunk = async (offset, version, chunkSignal = effectiveSignal) => {
+    chunkSignal.throwIfAborted?.();
     if (callBinary) {
       const { value, binary: binary2 } = await callBinary(
         "file-download",
-        { ...target, offset, binary: true, ...version2 === void 0 ? {} : { version: version2 } },
+        { ...target, offset, binary: true, ...version === void 0 ? {} : { version } },
         void 0,
-        signal ? { signal } : void 0
+        { signal: chunkSignal }
       );
       const bytes = binary2 instanceof Uint8Array ? binary2 : decodeBase64Bytes(value.bytes ?? "");
       return { part: value, bytes };
     }
-    const part = await call2("file-download", { ...target, offset, ...version2 === void 0 ? {} : { version: version2 } });
+    const part = await call2("file-download", { ...target, offset, ...version === void 0 ? {} : { version } });
     return { part, bytes: decodeBase64Bytes(part.bytes ?? "") };
   };
-  const first = await fetchChunk(0, void 0);
-  if (first.part.nextOffset === void 0) {
-    onProgress?.(first.bytes.length, first.part.size ?? first.bytes.length);
+  try {
+    const first = await fetchChunk(0, void 0);
+    if (first.part.nextOffset === void 0) {
+      onProgress?.(first.bytes.length, first.part.size ?? first.bytes.length);
+      yield { ...first.part, data: first.bytes };
+      return;
+    }
+    if (first.part.nextOffset !== first.bytes.length || first.part.done !== true && first.bytes.length === 0) {
+      throw new Error("This file is no longer available");
+    }
+    const totalSize = first.part.size;
+    const version = first.part.version;
+    const chunkStep = first.bytes.length;
+    onProgress?.(first.part.nextOffset, totalSize ?? first.part.nextOffset);
     yield { ...first.part, data: first.bytes };
-    return;
-  }
-  if (first.part.nextOffset !== first.bytes.length || first.part.done !== true && first.bytes.length === 0) {
-    throw new Error("This file is no longer available");
-  }
-  const totalSize = first.part.size;
-  const version = first.part.version;
-  const chunkStep = first.bytes.length;
-  onProgress?.(first.part.nextOffset, totalSize ?? first.part.nextOffset);
-  yield { ...first.part, data: first.bytes };
-  if (first.part.done === true) return;
-  let expectedOffset = first.part.nextOffset;
-  const canPipeline = pipeline > 1 && Number.isSafeInteger(totalSize) && totalSize > expectedOffset && chunkStep > 0;
-  if (!canPipeline) {
+    if (first.part.done === true) return;
+    let expectedOffset = first.part.nextOffset;
+    const canPipeline = pipeline > 1 && Number.isSafeInteger(totalSize) && totalSize > expectedOffset && chunkStep > 0;
+    if (canPipeline) {
+      const queue2 = [];
+      let nextReqOffset = expectedOffset;
+      let fellBackToSequential = false;
+      const enqueue = () => {
+        while (queue2.length < pipeline && nextReqOffset < totalSize) {
+          const reqOffset = nextReqOffset;
+          nextReqOffset += chunkStep;
+          const itemAbort = new AbortController();
+          const onParentAbort = () => itemAbort.abort(effectiveSignal.reason);
+          if (effectiveSignal.aborted) itemAbort.abort(effectiveSignal.reason);
+          else effectiveSignal.addEventListener("abort", onParentAbort, { once: true });
+          const promise = fetchChunk(reqOffset, version, itemAbort.signal).finally(() => {
+            effectiveSignal.removeEventListener("abort", onParentAbort);
+          });
+          promise.catch(() => {
+          });
+          queue2.push({ reqOffset, promise, abort: () => itemAbort.abort() });
+        }
+      };
+      enqueue();
+      try {
+        while (queue2.length > 0) {
+          const head = queue2.shift();
+          const { part, bytes } = await head.promise;
+          if (part.nextOffset !== expectedOffset + bytes.length || part.done !== true && bytes.length === 0 || version !== void 0 && version !== part.version) {
+            throw new Error("This file is no longer available");
+          }
+          expectedOffset = part.nextOffset;
+          onProgress?.(expectedOffset, part.size ?? expectedOffset);
+          if (part.done === true) {
+            yield { ...part, data: bytes };
+            return;
+          }
+          if (bytes.length !== chunkStep) {
+            while (queue2.length > 0) queue2.shift().abort();
+            yield { ...part, data: bytes };
+            fellBackToSequential = true;
+            break;
+          }
+          enqueue();
+          yield { ...part, data: bytes };
+        }
+      } finally {
+        while (queue2.length > 0) queue2.shift().abort();
+      }
+      if (!fellBackToSequential) {
+        throw new Error("This file is no longer available");
+      }
+    }
     for (; ; ) {
       const { part, bytes } = await fetchChunk(expectedOffset, version);
       if (part.nextOffset !== expectedOffset + bytes.length || part.done !== true && bytes.length === 0 || version !== void 0 && version !== part.version) {
@@ -56223,31 +56280,9 @@ async function* fileChunks(call2, target, options = {}) {
       yield { ...part, data: bytes };
       if (part.done === true) return;
     }
-  }
-  const queue2 = [];
-  let nextReqOffset = expectedOffset;
-  const enqueue = () => {
-    while (queue2.length < pipeline && nextReqOffset < totalSize) {
-      const reqOffset = nextReqOffset;
-      nextReqOffset += chunkStep;
-      const promise = fetchChunk(reqOffset, version);
-      promise.catch(() => {
-      });
-      queue2.push({ reqOffset, promise });
-    }
-  };
-  enqueue();
-  while (queue2.length > 0) {
-    const head = queue2.shift();
-    const { part, bytes } = await head.promise;
-    if (part.nextOffset !== expectedOffset + bytes.length || part.done !== true && bytes.length === 0 || version !== void 0 && version !== part.version) {
-      throw new Error("This file is no longer available");
-    }
-    expectedOffset = part.nextOffset;
-    onProgress?.(expectedOffset, part.size ?? expectedOffset);
-    if (part.done !== true) enqueue();
-    yield { ...part, data: bytes };
-    if (part.done === true) return;
+  } finally {
+    internalAbort.abort();
+    signal?.removeEventListener?.("abort", onCallerAbort);
   }
 }
 

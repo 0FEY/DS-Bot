@@ -59,7 +59,10 @@ async function compressWebImage(file: File): Promise<{ blob: Blob; mediaType: st
     canvas.width = w
     canvas.height = h
     const ctx = canvas.getContext('2d')
-    if (ctx === null) return { blob: file, mediaType: mime, name: file.name || 'image.jpg' }
+    if (ctx === null) return { blob: file, mediaType: IMAGE_TYPES.has(mime) ? mime : 'image/jpeg', name: file.name || 'image.jpg' }
+    // Fill white background before JPEG encoding so transparent PNGs/WebPs don't turn black.
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, w, h)
     ctx.drawImage(bitmap, 0, 0, w, h)
     const out = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, 'image/jpeg', JPEG_QUALITY))
     if (out === null || (scale === 1 && out.size >= file.size)) {

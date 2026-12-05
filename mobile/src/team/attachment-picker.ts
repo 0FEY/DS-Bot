@@ -44,7 +44,10 @@ async function prepareNativePhoto(asset: ImagePicker.ImagePickerAsset): Promise<
   // base64: false keeps decoded/encoded photo bytes out of JS heap; chunks stream from disk.
   const out = await manipulateAsync(asset.uri, resize, { compress: 0.82, format: SaveFormat.JPEG, base64: false })
   const size = fileSizeOf(out.uri)
-  if (size === 0) return null
+  if (size === 0) {
+    if (out.uri !== asset.uri) safeDeleteUri(out.uri)
+    return null
+  }
   const baseName = (asset.fileName ?? 'photo').replace(/\.[^.]+$/, '')
   return {
     id: makeId(),

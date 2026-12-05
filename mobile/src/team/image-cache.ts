@@ -20,6 +20,9 @@ export interface CachedImage {
   bytes: number
   objectUrl: boolean
   at: number
+  /** Active UI holders on Web so an evicted Blob URL is revoked only after unmount. */
+  refCount?: number
+  evicted?: boolean
 }
 
 function canUseBlobUrls(): boolean {
@@ -30,9 +33,27 @@ function canUseBlobUrls(): boolean {
     && typeof document !== 'undefined'
 }
 
-function revokeIfBlob(entry: CachedImage | undefined): void {
-  if (entry?.objectUrl && entry.uri !== undefined) {
-    try { URL.revokeObjectURL(entry.uri) } catch { /* ignore */ }
+function revokeNow(entry: CachedImage): void {
+  if (!entry.objectUrl || entry.uri === undefined) return
+  entry.objectUrl = false
+  try { URL.revokeObjectURL(entry.uri) } catch { /* ignore */ }
+}
+
+function revokeOrDefer(entry: CachedImage | undefined): void {
+  if (entry === undefined || !entry.objectUrl) return
+  entry.evicted = true
+  if ((entry.refCount ?? 0) <= 0) revokeNow(entry)
+}
+
+export function retainImageEntry(entry: CachedImage | undefined | null): () => void {
+  if (entry === undefined || entry === null || !entry.objectUrl) return () => {}
+  entry.refCount = (entry.refCount ?? 0) + 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    entry.refCount = Math.max(0, (entry.refCount ?? 1) - 1)
+    if (entry.refCount === 0 && entry.evicted) revokeNow(entry)
   }
 }
 
@@ -81,7 +102,7 @@ class BoundedImageLru {
     const prev = this.map.get(key)
     if (prev !== undefined) {
       this.totalBytes -= prev.bytes
-      if (prev.uri !== entry.uri) revokeIfBlob(prev)
+      if (prev.uri !== entry.uri) revokeOrDefer(prev)
       this.map.delete(key)
     }
     this.map.set(key, entry)
@@ -93,7 +114,7 @@ class BoundedImageLru {
       this.map.delete(oldestKey)
       if (oldest !== undefined) {
         this.totalBytes -= oldest.bytes
-        revokeIfBlob(oldest)
+        revokeOrDefer(oldest)
       }
     }
   }
@@ -111,7 +132,7 @@ class BoundedImageLru {
   }
 
   clear(): void {
-    for (const entry of this.map.values()) revokeIfBlob(entry)
+    for (const entry of this.map.values()) revokeOrDefer(entry)
     this.map.clear()
     this.totalBytes = 0
   }
@@ -143,20 +164,20 @@ export const previewImageCache = new BoundedImageLru(PREVIEW_BUDGET_BYTES, PREVI
 export const originalImageCache = new BoundedImageLru(ORIGINAL_BUDGET_BYTES, ORIGINAL_MAX_ENTRIES)
 export const markdownImageCache = new BoundedImageLru(MD_BUDGET_BYTES, MD_MAX_ENTRIES)
 
-const inFlightImages = new Map<string, Promise<string>>()
+const inFlightImages = new Map<string, Promise<CachedImage>>()
 const inFlightMarkdown = new Map<string, Promise<CachedImage | null>>()
 
-export function fetchChatImage(
+export function fetchChatImageEntry(
   call: (endpoint: string, payload?: unknown) => Promise<unknown>,
   callBinary: BinaryCall | undefined,
   sessionId: string,
   attachmentId: string,
   preview: boolean,
-): Promise<string> {
+): Promise<CachedImage> {
   const cache = preview ? previewImageCache : originalImageCache
   const cacheKey = `${sessionId}:${attachmentId}`
   const hit = cache.get(cacheKey)
-  if (hit?.uri !== undefined) return Promise.resolve(hit.uri)
+  if (hit?.uri !== undefined) return Promise.resolve(hit)
 
   const flightKey = `${preview ? 'p' : 'o'}:${cacheKey}`
   const existing = inFlightImages.get(flightKey)
@@ -164,25 +185,42 @@ export function fetchChatImage(
 
   const promise = runBounded(async () => {
     const payload = { sessionId, attachmentId, ...(preview ? { preview: true } : {}), ...(callBinary ? { binary: true } : {}) }
-    let encoded: { uri: string; objectUrl: boolean; bytes: number }
+    let encoded: { uri: string; objectUrl: boolean; bytes: number } | undefined
     if (callBinary) {
       const { value, binary } = await callBinary<{ mime?: string; data?: string }>('image', payload)
       const mime = value?.mime ?? 'image/png'
-      encoded = binary instanceof Uint8Array
-        ? bytesToImageUri(binary, mime)
-        : base64ToImageUri(value?.data ?? '', mime)
+      if (binary instanceof Uint8Array && binary.byteLength > 0) {
+        encoded = bytesToImageUri(binary, mime)
+      } else if (typeof value?.data === 'string' && value.data !== '') {
+        encoded = base64ToImageUri(value.data, mime)
+      }
     } else {
       const value = (await call('image', payload)) as { mime?: string; data?: string }
-      encoded = base64ToImageUri(value?.data ?? '', value?.mime ?? 'image/png')
+      if (typeof value?.data === 'string' && value.data !== '') {
+        encoded = base64ToImageUri(value.data, value?.mime ?? 'image/png')
+      }
     }
-    cache.set(cacheKey, { uri: encoded.uri, bytes: encoded.bytes, objectUrl: encoded.objectUrl, isPreview: preview, at: Date.now() })
-    return encoded.uri
+    if (encoded === undefined) throw new Error('Empty image response')
+    const entry: CachedImage = { uri: encoded.uri, bytes: encoded.bytes, objectUrl: encoded.objectUrl, isPreview: preview, at: Date.now() }
+    cache.set(cacheKey, entry)
+    return entry
   }).finally(() => {
     if (inFlightImages.get(flightKey) === promise) inFlightImages.delete(flightKey)
   })
 
   inFlightImages.set(flightKey, promise)
   return promise
+}
+
+export async function fetchChatImage(
+  call: (endpoint: string, payload?: unknown) => Promise<unknown>,
+  callBinary: BinaryCall | undefined,
+  sessionId: string,
+  attachmentId: string,
+  preview: boolean,
+): Promise<string> {
+  const entry = await fetchChatImageEntry(call, callBinary, sessionId, attachmentId, preview)
+  return entry.uri!
 }
 
 export function fetchMarkdownImage(
@@ -195,26 +233,33 @@ export function fetchMarkdownImage(
   const existing = inFlightMarkdown.get(flightKey)
   if (existing !== undefined) return existing
 
-  const promise = runBounded(async () => {
+  const runOnce = async (knownRev: string | undefined): Promise<{ meta: { mime?: string; bytes?: string; rev?: string; unchanged?: boolean; preview?: boolean }; rawBinary?: Uint8Array }> => {
     const payload = {
       sessionId: params.sessionId,
       path: params.path,
       ...(params.botId ? { botId: params.botId } : {}),
       ...(params.preview ? { preview: true } : {}),
-      ...(params.knownRev ? { knownRev: params.knownRev } : {}),
+      ...(knownRev ? { knownRev } : {}),
       ...(callBinary ? { binary: true } : {}),
     }
-    let meta: { mime?: string; bytes?: string; rev?: string; unchanged?: boolean; preview?: boolean }
-    let rawBinary: Uint8Array | undefined
     if (callBinary) {
-      const res = await callBinary<typeof meta>('markdown-image', payload)
-      meta = res.value ?? {}
-      rawBinary = res.binary
-    } else {
-      meta = ((await call('markdown-image', payload)) as typeof meta) ?? {}
+      const res = await callBinary<{ mime?: string; bytes?: string; rev?: string; unchanged?: boolean; preview?: boolean }>('markdown-image', payload)
+      return { meta: res.value ?? {}, rawBinary: res.binary }
     }
+    return { meta: ((await call('markdown-image', payload)) as { mime?: string; bytes?: string; rev?: string; unchanged?: boolean; preview?: boolean }) ?? {} }
+  }
 
-    const cached = markdownImageCache.get(cacheKey)
+  const promise = runBounded(async () => {
+    let { meta, rawBinary } = await runOnce(params.knownRev)
+    let cached = markdownImageCache.get(cacheKey)
+    // If the cached entry was LRU-evicted while our conditional request was in flight,
+    // re-fetch once without knownRev so we never turn an unchanged response into a broken image.
+    if (meta.unchanged === true && cached === undefined && params.knownRev !== undefined) {
+      const retried = await runOnce(undefined)
+      meta = retried.meta
+      rawBinary = retried.rawBinary
+      cached = markdownImageCache.get(cacheKey)
+    }
     if (meta.unchanged === true && cached !== undefined) {
       const refreshed: CachedImage = { ...cached, rev: meta.rev ?? cached.rev, at: Date.now() }
       markdownImageCache.set(cacheKey, refreshed)
@@ -234,6 +279,12 @@ export function fetchMarkdownImage(
       return entry
     }
 
+    // If a full-res copy is already cached and this was only a preview request with same rev, reuse it without leaking a Blob URL.
+    if (params.preview && cached !== undefined && cached.isPreview === false && cached.uri !== undefined && (meta.rev === undefined || cached.rev === meta.rev)) {
+      cached.at = Date.now()
+      return cached
+    }
+
     let encoded: { uri: string; objectUrl: boolean; bytes: number } | undefined
     if (rawBinary instanceof Uint8Array && rawBinary.byteLength > 0) {
       encoded = bytesToImageUri(rawBinary, mime)
@@ -250,9 +301,7 @@ export function fetchMarkdownImage(
       objectUrl: encoded.objectUrl,
       at: Date.now(),
     }
-    if (!params.preview || !cached || cached.isPreview !== false) {
-      markdownImageCache.set(cacheKey, entry)
-    }
+    markdownImageCache.set(cacheKey, entry)
     return entry
   }).finally(() => {
     if (inFlightMarkdown.get(flightKey) === promise) inFlightMarkdown.delete(flightKey)
