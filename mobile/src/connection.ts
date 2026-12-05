@@ -5,7 +5,7 @@ import type { PhoneIdentity, SavedComputer } from './store.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
-type BotResult<T> = { ok: true; value: T } | { ok: false; error: { code: string; message: string } }
+type BotResult<T> = { ok: true; value: T } | { ok: false; error: { code: string; message: string; details?: Record<string, unknown> } }
 
 export interface BotTask {
   id: string
@@ -200,6 +200,14 @@ export interface TeamState {
   // Per-Bot own-chat tail updates carried on live() for unchanged-revision polls.
   botTails?: Record<string, { lastAt?: number; lastBotAt?: number; latestTurn?: number; preview?: string }>
   exchangeTurns?: Record<string, number[]>
+  imageLimits?: {
+    maxImageBytes?: number
+    maxFileBytes?: number
+    maxBatchBytes?: number
+    maxImagesPerMessage?: number
+    maxMessageImageBytes?: number
+    mediaTypes?: string[]
+  }
   prefs?: { theme?: string; accent?: string; layout?: string; width?: number; flatWidth?: number; enterToSend?: boolean; motion?: string; effects?: string; usageModelColors?: Record<string, string> }
 }
 
@@ -249,8 +257,21 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
 /** Calls one DS Bot endpoint on the computer, the same one its window calls. */
 export async function callBot<T>(client: RpcClient, endpoint: string, payload: unknown = {}, signal?: AbortSignal): Promise<T> {
   const result = await client.rpc<BotResult<T>>('bot', { endpoint, payload }, { signal })
-  if (!result.ok) throw Object.assign(new Error(result.error.message), { code: result.error.code })
+  if (!result.ok) throw Object.assign(new Error(result.error.message), { code: result.error.code, details: result.error.details })
   return result.value
+}
+
+/** Calls one DS Bot endpoint with an optional raw binary request/response sidecar (zero base64). */
+export async function callBotBinary<T>(
+  client: RpcClient,
+  endpoint: string,
+  payload: unknown = {},
+  binary?: Uint8Array,
+  signal?: AbortSignal,
+): Promise<{ value: T; binary?: Uint8Array }> {
+  const { result, binary: replyBinary } = await client.rpcBinary<BotResult<T>>('bot', { endpoint, payload }, binary, { signal })
+  if (!result.ok) throw Object.assign(new Error(result.error.message), { code: result.error.code, details: result.error.details })
+  return { value: result.value, binary: replyBinary }
 }
 
 /**
@@ -260,6 +281,6 @@ export async function callBot<T>(client: RpcClient, endpoint: string, payload: u
  */
 export async function callBotState<T>(client: RpcClient, endpoint: string, payload: unknown, state: unknown, signal?: AbortSignal): Promise<{ value: T; state?: TeamState }> {
   const result = await client.rpc<BotResult<T> & { state?: TeamState }>('bot', { endpoint, payload, state }, { signal })
-  if (!result.ok) throw Object.assign(new Error(result.error.message), { code: result.error.code })
+  if (!result.ok) throw Object.assign(new Error(result.error.message), { code: result.error.code, details: result.error.details })
   return { value: result.value, state: result.state }
 }

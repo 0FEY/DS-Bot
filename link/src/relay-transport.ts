@@ -1,10 +1,16 @@
 import {
   PROTOCOL_VERSION,
+  RELAY_BINARY_CAPABILITY,
+  RELAY_CAPABILITY,
   acceptNegotiatedCapabilities,
   createControlFrame,
+  decodeBinaryRelayFrame,
   decodeControlFrame,
+  encodeBinaryRelayFrame,
   encodeControlFrame,
   utf8ByteLength,
+  uuidBytesToHex,
+  uuidToBytes,
   type ConnectAcceptedPayload,
   type ConnectRequestPayload,
   type ControlFrameByteLimits,
@@ -34,8 +40,6 @@ export interface RelayTransportOptions {
   createSocket?: (url: string) => WebSocket
 }
 
-const RELAY_CAPABILITY = 'transport.relay'
-
 /** Client side of the Server's Relay: the Server only forwards ciphertext. */
 export class RelayTransport extends BaseTransport implements SecureHandshakeTransport {
   private readonly handshakeHandlers = new Set<(step: number, data: Uint8Array) => void>()
@@ -43,7 +47,12 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
   private bytesSent = 0
   private bytesReceived = 0
   private connectionId?: string
+  private connectionIdBytes?: Uint8Array
+  private connectionIdHex?: string
+  private serverBinaryRelay = false
+  private binaryRelay = false
   private relayCounter = 0
+  private lastReceivedCounter = -1
   /** Why the Host or Server dropped a connection that was already set up, such as a phone no longer paired. */
   closeReason?: Error
   private readyResolve?: () => void
@@ -72,6 +81,11 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
     this.socket = this.options.createSocket?.(this.url) ?? new WebSocket(this.url)
     this.controlFrameLimits = {}
     this.relayCounter = 0
+    this.lastReceivedCounter = -1
+    this.serverBinaryRelay = false
+    this.binaryRelay = false
+    this.connectionIdBytes = undefined
+    this.connectionIdHex = undefined
     this.closeReason = undefined
     this.socket.binaryType = 'arraybuffer'
     await new Promise<void>((resolve, reject) => {
@@ -105,6 +119,9 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
         if (this.socket === socket) {
           this.socket = undefined
           this.connectionId = undefined
+          this.connectionIdBytes = undefined
+          this.connectionIdHex = undefined
+          this.binaryRelay = false
           this.endCurrent = undefined
         }
         if (watchdog !== undefined) clearInterval(watchdog)
@@ -139,6 +156,9 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
         if (this.readyReject !== undefined) this.failConnection(Object.assign(new Error('Relay control channel closed before it was ready'), { code: 'SERVER_UNREACHABLE' }))
         this.socket = undefined
         this.connectionId = undefined
+        this.connectionIdBytes = undefined
+        this.connectionIdHex = undefined
+        this.binaryRelay = false
         this.emitClose()
       }
       watchdog = setInterval(() => {
@@ -159,15 +179,22 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
     if (this.socket?.readyState !== 1) throw new Error('relay transport is not connected')
     if (this.connectionId === undefined) throw new Error('relay connection has not been authorized')
     const socket = this.socket
-    const frame = encodeControlFrame(createControlFrame('relay', {
-      connectionId: this.connectionId,
-      targetDeviceId: this.options.targetDeviceId,
-      counter: this.relayCounter,
-      ciphertext: toBase64Url(data),
-    } satisfies RelayPayload), this.controlFrameLimits)
-    await waitForRelayCapacity(socket, utf8ByteLength(frame))
-    if (this.socket !== socket || socket.readyState !== 1) throw new Error('relay transport is not connected')
-    socket.send(frame)
+    if (this.binaryRelay && this.connectionIdBytes !== undefined) {
+      const frame = encodeBinaryRelayFrame(this.connectionIdBytes, this.relayCounter, data, this.controlFrameLimits)
+      await waitForRelayCapacity(socket, frame.byteLength)
+      if (this.socket !== socket || socket.readyState !== 1) throw new Error('relay transport is not connected')
+      socket.send(frame)
+    } else {
+      const frame = encodeControlFrame(createControlFrame('relay', {
+        connectionId: this.connectionId,
+        targetDeviceId: this.options.targetDeviceId,
+        counter: this.relayCounter,
+        ciphertext: toBase64Url(data),
+      } satisfies RelayPayload), this.controlFrameLimits)
+      await waitForRelayCapacity(socket, utf8ByteLength(frame))
+      if (this.socket !== socket || socket.readyState !== 1) throw new Error('relay transport is not connected')
+      socket.send(frame)
+    }
     this.bytesSent += data.byteLength
     this.relayCounter += 1
   }
@@ -259,12 +286,26 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
   }
 
   private offeredCapabilities(): string[] {
-    return this.options.capabilities ?? [RELAY_CAPABILITY]
+    return this.options.capabilities ?? [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY]
   }
 
   private handleSocketMessage(raw: unknown): void {
     try {
-      if (typeof raw !== 'string') throw new Error('Relay control frames must be text JSON')
+      if (typeof raw !== 'string') {
+        if (!this.binaryRelay || this.connectionIdHex === undefined) {
+          throw new Error('Relay control frames must be text JSON')
+        }
+        const bytes = toUint8Array(raw)
+        if (bytes === undefined) throw new Error('Relay binary frame is invalid')
+        const decoded = decodeBinaryRelayFrame(bytes, this.controlFrameLimits)
+        if (decoded.connectionIdHex !== this.connectionIdHex || decoded.counter <= this.lastReceivedCounter) {
+          throw new Error('Received a relay frame for an unknown connection')
+        }
+        this.lastReceivedCounter = decoded.counter
+        this.bytesReceived += decoded.ciphertext.byteLength
+        this.emit(decoded.ciphertext)
+        return
+      }
       const frame = decodeControlFrame(raw, this.controlFrameLimits)
       if (frame.type === 'hello.ack') {
         const payload = frame.payload as Partial<HelloAckPayload>
@@ -275,6 +316,7 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
           maxRelayFrameBytes: payload.maxRelayFrameBytes,
         }
         if (!negotiated.includes(RELAY_CAPABILITY)) throw new Error('Server did not negotiate the required Relay capability')
+        this.serverBinaryRelay = negotiated.includes(RELAY_BINARY_CAPABILITY)
         this.sendControl('connect.request', { hostDeviceId: this.options.targetDeviceId } satisfies ConnectRequestPayload)
         return
       }
@@ -284,6 +326,10 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
           throw new Error('connect.accepted did not include a connectionId')
         }
         this.connectionId = payload.connectionId
+        const idBytes = this.serverBinaryRelay && payload.binary === true ? uuidToBytes(payload.connectionId) : undefined
+        this.connectionIdBytes = idBytes
+        this.connectionIdHex = idBytes === undefined ? undefined : uuidBytesToHex(idBytes)
+        this.binaryRelay = idBytes !== undefined
         this.finishConnection()
         return
       }
@@ -364,4 +410,11 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
     if (this.handshakeTimer !== undefined) clearTimeout(this.handshakeTimer)
     this.handshakeTimer = undefined
   }
+}
+
+function toUint8Array(raw: unknown): Uint8Array | undefined {
+  if (raw instanceof Uint8Array) return raw
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw)
+  if (ArrayBuffer.isView(raw)) return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+  return undefined
 }

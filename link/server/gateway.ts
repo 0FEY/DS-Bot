@@ -2,13 +2,20 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import {
+  BINARY_RELAY_HEADER_BYTES,
+  BINARY_RELAY_VERSION,
   MAX_CONTROL_FRAME_BYTES,
   MAX_RELAY_BYTES_PER_SECOND,
   MAX_RELAY_FRAMES_PER_SECOND,
   MAX_RELAY_FRAME_BYTES,
   PROTOCOL_VERSION,
+  RELAY_BINARY_CAPABILITY,
+  RELAY_CAPABILITY,
   createControlFrame,
   decodeControlFrame,
+  uuidBytesToHex,
+  uuidToBytes,
+  type ConnectAcceptedPayload,
   type ConnectRequestPayload,
   type ControlFrame,
   type HelloPayload,
@@ -23,13 +30,20 @@ interface Peer {
   id: string
   role: 'host' | 'client'
   capabilities: string[]
+  binaryRelay: boolean
   lastPong: number
   nonce?: string
   bucket: number
+  queuedBytes: number
+  pausedAt: number
+  pausedBy: Set<Peer>
+  pausing: Set<Peer>
 }
 
 interface Link {
   id: string
+  idHex?: string
+  binary: boolean
   host: string
   client: string
   stage: 'pending' | 'accepted' | 'handshake' | 'ready'
@@ -48,18 +62,28 @@ export interface GatewayOptions {
   maxNewDevicesPerHour?: number
   /** Bytes one address may send per hour, so nobody can turn the relay into a bulk tunnel. */
   maxBytesPerHour?: number
+  /** Hard per-socket buffered bytes cap before closing a slow consumer (default 2 MiB). */
+  maxSocketBufferedBytes?: number
+  /** Soft per-socket high-water mark that pauses the paired sender's socket reads (default 256 KiB). */
+  backpressureHighWaterBytes?: number
+  /** Global buffered bytes cap across all sockets to prevent OOM on low-RAM relay hosts (default 64 MiB). */
+  maxTotalBufferedBytes?: number
   /** Take the client address from the last X-Forwarded-For entry. Only behind a proxy that sets it. */
   trustProxy?: boolean
   /** Forget devices not seen for this long. */
   deviceTtlMs?: number
 }
 
-const RELAY_CAPABILITY = 'transport.relay'
 const HEARTBEAT_MS = 25_000
 const HEARTBEAT_BUCKETS = 25
 const HEARTBEAT_TICK_MS = HEARTBEAT_MS / HEARTBEAT_BUCKETS
 const HOUR_MS = 3_600_000
 const DEFAULT_MAX_BYTES_PER_HOUR = 512 * 1024 * 1024
+const DEFAULT_MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024
+const DEFAULT_BACKPRESSURE_HIGH_WATER_BYTES = 256 * 1024
+const DEFAULT_MAX_TOTAL_BUFFERED_BYTES = 64 * 1024 * 1024
+const BACKPRESSURE_STALL_MS = 15_000
+const MIN_NOISE_CIPHERTEXT_BYTES = 16
 
 /**
  * Pairs a phone's control socket with its computer's and forwards their frames.
@@ -74,6 +98,7 @@ export class Gateway {
   private tickCursor = 0
   private nextBucket = 0
   private readonly links = new Map<string, Link>()
+  private readonly linksByHex = new Map<string, Link>()
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_RELAY_FRAME_BYTES, perMessageDeflate: false })
   private readonly heartbeat: ReturnType<typeof setInterval>
   private readonly options: GatewayOptions
@@ -81,6 +106,7 @@ export class Gateway {
   private readonly registrations = new Map<string, { start: number; count: number }>()
   private readonly traffic = new Map<string, { start: number; bytes: number }>()
   private lastPrune = 0
+  private totalQueuedBytes = 0
 
   constructor(options: GatewayOptions) {
     this.options = options
@@ -170,19 +196,106 @@ export class Gateway {
     }
     for (const peer of [...this.buckets[bucketIdx]]) {
       if (now - peer.lastPong > 3 * HEARTBEAT_MS) { this.disconnect(peer.id, 'CONNECTION_FAILED'); continue }
+      if (peer.pausing.size > 0 && peer.pausedAt > 0 && now - peer.pausedAt > BACKPRESSURE_STALL_MS) {
+        this.disconnect(peer.id, 'SLOW_CONSUMER')
+        continue
+      }
       peer.nonce = randomUUID()
       this.send(peer, createControlFrame('ping', { nonce: peer.nonce }))
     }
   }
 
+  private maxSocketBufferedBytes(): number {
+    return this.options.maxSocketBufferedBytes ?? DEFAULT_MAX_SOCKET_BUFFERED_BYTES
+  }
+
+  private backpressureHighWaterBytes(): number {
+    return Math.min(
+      this.options.backpressureHighWaterBytes ?? DEFAULT_BACKPRESSURE_HIGH_WATER_BYTES,
+      Math.max(16 * 1024, Math.floor(this.maxSocketBufferedBytes() / 2)),
+    )
+  }
+
+  private maxTotalBufferedBytes(): number {
+    return this.options.maxTotalBufferedBytes ?? DEFAULT_MAX_TOTAL_BUFFERED_BYTES
+  }
+
+  private pauseSender(sender: Peer, receiver: Peer): void {
+    if (sender.pausedBy.has(receiver)) return
+    const wasPaused = sender.pausedBy.size > 0
+    sender.pausedBy.add(receiver)
+    if (receiver.pausing.size === 0) receiver.pausedAt = Date.now()
+    receiver.pausing.add(sender)
+    if (!wasPaused) {
+      const sock = (sender.ws as unknown as { _socket?: { pause?: () => void } })._socket
+      sock?.pause?.()
+    }
+  }
+
+  private resumeSendersFor(receiver: Peer): void {
+    if (receiver.pausing.size === 0) return
+    receiver.pausedAt = 0
+    for (const sender of receiver.pausing) {
+      sender.pausedBy.delete(receiver)
+      if (sender.pausedBy.size === 0 && sender.ws.readyState === WebSocket.OPEN) {
+        const sock = (sender.ws as unknown as { _socket?: { resume?: () => void } })._socket
+        sock?.resume?.()
+      }
+    }
+    receiver.pausing.clear()
+  }
+
+  private clearBackpressure(peer: Peer): void {
+    this.resumeSendersFor(peer)
+    for (const receiver of peer.pausedBy) {
+      receiver.pausing.delete(peer)
+      if (receiver.pausing.size === 0) receiver.pausedAt = 0
+    }
+    peer.pausedBy.clear()
+  }
+
+  private sendRaw(peer: Peer, data: string | Buffer, isBinary: boolean, byteLength: number, sender?: Peer): void {
+    if (peer.ws.readyState !== WebSocket.OPEN) return
+    const maxSocket = this.maxSocketBufferedBytes()
+    const currentBuffered = Math.max(peer.queuedBytes, peer.ws.bufferedAmount)
+    if (currentBuffered + byteLength > maxSocket || this.totalQueuedBytes + byteLength > this.maxTotalBufferedBytes()) {
+      this.disconnect(peer.id, 'SLOW_CONSUMER')
+      return
+    }
+    peer.queuedBytes += byteLength
+    this.totalQueuedBytes += byteLength
+    const highWater = this.backpressureHighWaterBytes()
+    const lowWater = Math.floor(highWater / 2)
+    if (sender !== undefined && Math.max(peer.queuedBytes, peer.ws.bufferedAmount) >= highWater) {
+      this.pauseSender(sender, peer)
+    }
+    let settled = false
+    const onFlushed = () => {
+      if (settled) return
+      settled = true
+      const release = Math.min(byteLength, peer.queuedBytes)
+      peer.queuedBytes -= release
+      this.totalQueuedBytes = Math.max(0, this.totalQueuedBytes - release)
+      if (peer.pausing.size > 0 && Math.max(peer.queuedBytes, peer.ws.bufferedAmount) <= lowWater) {
+        this.resumeSendersFor(peer)
+      }
+    }
+    try {
+      peer.ws.send(data, isBinary ? { binary: true } : { binary: false }, onFlushed)
+    } catch {
+      onFlushed()
+    }
+  }
+
   private send(peer: Peer, frame: ControlFrame): void {
     if (peer.ws.readyState !== WebSocket.OPEN) return
-    if (peer.ws.bufferedAmount > 4 * MAX_RELAY_FRAME_BYTES) { this.disconnect(peer.id, 'SLOW_CONSUMER'); return }
-    peer.ws.send(JSON.stringify(frame))
+    const text = JSON.stringify(frame)
+    this.sendRaw(peer, text, false, Buffer.byteLength(text))
   }
 
   private drop(link: Link, code: string): void {
     if (!this.links.delete(link.id)) return
+    if (link.idHex !== undefined) this.linksByHex.delete(link.idHex)
     for (const id of [link.host, link.client]) {
       const peer = this.peers.get(id)
       if (peer !== undefined) this.send(peer, createControlFrame('error', { code, message: code, connectionId: link.id, retryable: true }))
@@ -192,7 +305,14 @@ export class Gateway {
   private disconnect(id: string, code: string): void {
     const peer = this.peers.get(id)
     this.peers.delete(id)
-    if (peer !== undefined) this.buckets[peer.bucket].delete(peer)
+    if (peer !== undefined) {
+      this.buckets[peer.bucket].delete(peer)
+      this.clearBackpressure(peer)
+      if (peer.queuedBytes > 0) {
+        this.totalQueuedBytes = Math.max(0, this.totalQueuedBytes - peer.queuedBytes)
+        peer.queuedBytes = 0
+      }
+    }
     for (const link of this.links.values()) if (link.host === id || link.client === id) this.drop(link, code)
     if (peer !== undefined) {
       peer.ws.close(code === 'CONNECTION_REPLACED' ? 4003 : 4001, code)
@@ -215,12 +335,17 @@ export class Gateway {
       if (ws.readyState !== WebSocket.OPEN) return
       let frame: ControlFrame | undefined
       try {
-        if (binary) throw new LinkError('INVALID_MESSAGE')
-        const text = raw.toString()
-        const size = Buffer.byteLength(text)
+        const size = rawByteLength(raw)
         if (Date.now() - windowStart >= 1_000) { windowStart = Date.now(); frames = 0; bytes = 0 }
         if (++frames > MAX_RELAY_FRAMES_PER_SECOND || (bytes += size) > MAX_RELAY_BYTES_PER_SECOND) throw new LinkError('RATE_LIMITED')
         this.chargeBytes(address, size)
+        if (binary) {
+          if (peer === undefined || !peer.binaryRelay) throw new LinkError('INVALID_MESSAGE')
+          if (this.peers.get(peer.id) !== peer) throw new LinkError('AUTH_INVALID')
+          this.handleBinaryRelay(peer, toBuffer(raw))
+          return
+        }
+        const text = raw.toString()
         frame = decodeControlFrame(text, { maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES, maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES })
         if (peer === undefined) {
           peer = this.hello(ws, frame, address)
@@ -228,11 +353,12 @@ export class Gateway {
           return
         }
         if (this.peers.get(peer.id) !== peer) throw new LinkError('AUTH_INVALID')
-        this.handle(peer, frame)
+        this.handle(peer, frame, text, size)
       } catch (error) {
         const code = error instanceof LinkError ? error.code : 'INVALID_MESSAGE'
         // A fault in one link must not close the computer's other phones.
-        const connectionId = (frame?.payload as { connectionId?: unknown } | undefined)?.connectionId
+        const connectionId = (error as { connectionId?: unknown } | undefined)?.connectionId
+          ?? (frame?.payload as { connectionId?: unknown } | undefined)?.connectionId
         if (peer !== undefined && typeof connectionId === 'string' && code !== 'RATE_LIMITED') {
           const link = this.links.get(connectionId)
           if (link !== undefined && (link.host === peer.id || link.client === peer.id)) this.drop(link, code)
@@ -264,9 +390,26 @@ export class Gateway {
     this.disconnect(p.deviceId, 'CONNECTION_REPLACED')
     const bucket = this.nextBucket
     this.nextBucket = (this.nextBucket + 1) % HEARTBEAT_BUCKETS
-    const peer: Peer = { ws, id: p.deviceId, role: p.role, capabilities: p.capabilities, lastPong: Date.now(), bucket }
+    const hasRelay = p.capabilities.includes(RELAY_CAPABILITY)
+    const hasBinaryRelay = hasRelay && p.capabilities.includes(RELAY_BINARY_CAPABILITY)
+    const peer: Peer = {
+      ws,
+      id: p.deviceId,
+      role: p.role,
+      capabilities: p.capabilities,
+      binaryRelay: hasBinaryRelay,
+      lastPong: Date.now(),
+      bucket,
+      queuedBytes: 0,
+      pausedAt: 0,
+      pausedBy: new Set(),
+      pausing: new Set(),
+    }
     this.peers.set(peer.id, peer)
     this.buckets[bucket].add(peer)
+    const negotiatedCapabilities: string[] = []
+    if (hasRelay) negotiatedCapabilities.push(RELAY_CAPABILITY)
+    if (hasBinaryRelay) negotiatedCapabilities.push(RELAY_BINARY_CAPABILITY)
     this.send(peer, createControlFrame('hello.ack', {
       protocol: PROTOCOL_VERSION,
       serverVersion: this.options.serverVersion,
@@ -274,12 +417,39 @@ export class Gateway {
       heartbeatIntervalMs: HEARTBEAT_MS,
       maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
       maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES,
-      capabilities: peer.capabilities.includes(RELAY_CAPABILITY) ? [RELAY_CAPABILITY] : [],
+      capabilities: negotiatedCapabilities,
     }))
     return peer
   }
 
-  private handle(peer: Peer, frame: ControlFrame): void {
+  /**
+   * Zero-copy binary relay forwarding: reads the 26-byte header directly from the Buffer,
+   * validates link state and monotonic counter, and forwards the original Buffer untouched.
+   */
+  private handleBinaryRelay(peer: Peer, buf: Buffer): void {
+    if (buf.byteLength < BINARY_RELAY_HEADER_BYTES + MIN_NOISE_CIPHERTEXT_BYTES
+      || buf.byteLength > MAX_RELAY_FRAME_BYTES
+      || buf[0] !== BINARY_RELAY_VERSION
+      || buf[1] !== 0) {
+      throw new LinkError('INVALID_MESSAGE')
+    }
+    const connHex = buf.toString('hex', 2, 18)
+    const link = this.linksByHex.get(connHex)
+    if (link === undefined || !link.binary || (peer.id !== link.host && peer.id !== link.client)) {
+      throw new LinkError('CONNECTION_NOT_FOUND')
+    }
+    const otherId = peer.id === link.host ? link.client : link.host
+    const other = this.peers.get(otherId)
+    if (other === undefined) throw Object.assign(new LinkError('CONNECTION_FAILED'), { connectionId: link.id })
+    const counter = buf.readUInt32BE(18) * 0x1_0000_0000 + buf.readUInt32BE(22)
+    if (link.stage !== 'ready' || !Number.isSafeInteger(counter) || counter <= (link.counters.get(peer.id) ?? -1)) {
+      throw Object.assign(new LinkError('INVALID_MESSAGE'), { connectionId: link.id })
+    }
+    link.counters.set(peer.id, counter)
+    this.sendRaw(other, buf, true, buf.byteLength, peer)
+  }
+
+  private handle(peer: Peer, frame: ControlFrame, rawText: string, rawBytes: number): void {
     const p = frame.payload as Record<string, unknown>
     if (frame.type === 'ping') { this.send(peer, createControlFrame('pong', { nonce: p.nonce })); return }
     if (frame.type === 'pong') {
@@ -295,13 +465,25 @@ export class Gateway {
     if (frame.type === 'connect.accepted') {
       if (peer.id !== link.host || link.stage !== 'pending') throw new LinkError('INVALID_MESSAGE')
       link.stage = 'accepted'
-      this.send(other, frame)
+      const accepted = frame.payload as Partial<ConnectAcceptedPayload>
+      if (link.binary && accepted.binary !== true) {
+        link.binary = false
+        if (link.idHex !== undefined) {
+          this.linksByHex.delete(link.idHex)
+          link.idHex = undefined
+        }
+      }
+      this.send(other, createControlFrame('connect.accepted', {
+        connectionId: link.id,
+        ...(link.binary ? { binary: true } : {}),
+      }))
       return
     }
     if (frame.type === 'connect.rejected') {
       // The computer may end a link at any stage, for example when a pairing fails.
       if (peer.id !== link.host) throw new LinkError('INVALID_MESSAGE')
       this.links.delete(link.id)
+      if (link.idHex !== undefined) this.linksByHex.delete(link.idHex)
       this.send(other, frame)
       return
     }
@@ -312,17 +494,21 @@ export class Gateway {
       if (step === 1 && peer.id === link.client && link.stage === 'accepted') link.stage = 'handshake'
       else if (step === 2 && peer.id === link.host && link.stage === 'handshake') link.stage = 'ready'
       else throw new LinkError('INVALID_MESSAGE')
-    } else if (frame.type === 'relay') {
+      this.sendRaw(other, rawText, false, rawBytes, peer)
+      return
+    }
+    if (frame.type === 'relay') {
       const { counter, ciphertext } = frame.payload as Partial<RelayPayload>
       if (link.stage !== 'ready' || !Number.isSafeInteger(counter) || typeof ciphertext !== 'string'
         || counter! <= (link.counters.get(peer.id) ?? -1)) {
         throw new LinkError('INVALID_MESSAGE')
       }
       link.counters.set(peer.id, counter!)
-    } else {
-      throw new LinkError('INVALID_MESSAGE')
+      // Forward the already-validated UTF-8 frame verbatim without JSON.stringify re-allocation.
+      this.sendRaw(other, rawText, false, rawBytes, peer)
+      return
     }
-    this.send(other, frame)
+    throw new LinkError('INVALID_MESSAGE')
   }
 
   private connectRequest(peer: Peer, request: Partial<ConnectRequestPayload>): void {
@@ -337,14 +523,34 @@ export class Gateway {
     }
     for (const old of this.links.values()) if (old.client === peer.id) this.drop(old, 'CONNECTION_REPLACED')
     if (this.links.size >= (this.options.maxLinks ?? 1024)) throw new LinkError('RATE_LIMITED')
-    const link: Link = { id: randomUUID(), host: host.id, client: peer.id, stage: 'pending', created: Date.now(), counters: new Map() }
+    const id = randomUUID()
+    const canBinary = peer.binaryRelay && host.binaryRelay
+    const idBytes = canBinary ? uuidToBytes(id) : undefined
+    const idHex = idBytes === undefined ? undefined : uuidBytesToHex(idBytes)
+    const link: Link = { id, idHex, binary: idHex !== undefined, host: host.id, client: peer.id, stage: 'pending', created: Date.now(), counters: new Map() }
     this.links.set(link.id, link)
+    if (idHex !== undefined) this.linksByHex.set(idHex, link)
     this.send(host, createControlFrame('connect.incoming', {
       connectionId: link.id,
       clientDeviceId: peer.id,
       clientIdentityKey: this.options.store.get(peer.id)!.identityKey,
+      ...(link.binary ? { binary: true } : {}),
     }))
   }
+}
+
+function rawByteLength(raw: RawData): number {
+  if (Buffer.isBuffer(raw)) return raw.byteLength
+  if (raw instanceof ArrayBuffer) return raw.byteLength
+  let total = 0
+  for (const part of raw) total += part.byteLength
+  return total
+}
+
+function toBuffer(raw: RawData): Buffer {
+  if (Buffer.isBuffer(raw)) return raw
+  if (raw instanceof ArrayBuffer) return Buffer.from(raw)
+  return Buffer.concat(raw)
 }
 
 /** Phone apps send no Origin; a browser page may only connect from the Server's own origin. */

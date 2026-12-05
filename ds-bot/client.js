@@ -56167,21 +56167,87 @@ function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
 }
 
 // src/shared/file-chunks.js
-async function* fileChunks(call2, target) {
-  let offset = 0;
-  let version;
-  for (; ; ) {
-    const part = await call2("file-download", { ...target, offset, ...version === void 0 ? {} : { version } });
-    const bytes = Uint8Array.from(atob(part.bytes), (char) => char.charCodeAt(0));
-    if (part.nextOffset === void 0) {
-      yield { ...part, data: bytes };
-      return;
+function decodeBase64Bytes(b64) {
+  if (typeof Buffer !== "undefined") {
+    const buf = Buffer.from(b64, "base64");
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const raw = atob(b64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);
+  return out;
+}
+async function* fileChunks(call2, target, options = {}) {
+  const { callBinary, signal, onProgress } = options;
+  const pipeline = Math.max(1, Math.min(2, Number.isInteger(options.pipeline) ? options.pipeline : callBinary ? 2 : 1));
+  const fetchChunk = async (offset, version2) => {
+    signal?.throwIfAborted?.();
+    if (callBinary) {
+      const { value, binary: binary2 } = await callBinary(
+        "file-download",
+        { ...target, offset, binary: true, ...version2 === void 0 ? {} : { version: version2 } },
+        void 0,
+        signal ? { signal } : void 0
+      );
+      const bytes = binary2 instanceof Uint8Array ? binary2 : decodeBase64Bytes(value.bytes ?? "");
+      return { part: value, bytes };
     }
-    if (part.nextOffset !== offset + bytes.length || part.done !== true && bytes.length === 0 || version !== void 0 && version !== part.version) throw new Error("This file is no longer available");
+    const part = await call2("file-download", { ...target, offset, ...version2 === void 0 ? {} : { version: version2 } });
+    return { part, bytes: decodeBase64Bytes(part.bytes ?? "") };
+  };
+  const first = await fetchChunk(0, void 0);
+  if (first.part.nextOffset === void 0) {
+    onProgress?.(first.bytes.length, first.part.size ?? first.bytes.length);
+    yield { ...first.part, data: first.bytes };
+    return;
+  }
+  if (first.part.nextOffset !== first.bytes.length || first.part.done !== true && first.bytes.length === 0) {
+    throw new Error("This file is no longer available");
+  }
+  const totalSize = first.part.size;
+  const version = first.part.version;
+  const chunkStep = first.bytes.length;
+  onProgress?.(first.part.nextOffset, totalSize ?? first.part.nextOffset);
+  yield { ...first.part, data: first.bytes };
+  if (first.part.done === true) return;
+  let expectedOffset = first.part.nextOffset;
+  const canPipeline = pipeline > 1 && Number.isSafeInteger(totalSize) && totalSize > expectedOffset && chunkStep > 0;
+  if (!canPipeline) {
+    for (; ; ) {
+      const { part, bytes } = await fetchChunk(expectedOffset, version);
+      if (part.nextOffset !== expectedOffset + bytes.length || part.done !== true && bytes.length === 0 || version !== void 0 && version !== part.version) {
+        throw new Error("This file is no longer available");
+      }
+      expectedOffset = part.nextOffset;
+      onProgress?.(expectedOffset, part.size ?? expectedOffset);
+      yield { ...part, data: bytes };
+      if (part.done === true) return;
+    }
+  }
+  const queue2 = [];
+  let nextReqOffset = expectedOffset;
+  const enqueue = () => {
+    while (queue2.length < pipeline && nextReqOffset < totalSize) {
+      const reqOffset = nextReqOffset;
+      nextReqOffset += chunkStep;
+      const promise = fetchChunk(reqOffset, version);
+      promise.catch(() => {
+      });
+      queue2.push({ reqOffset, promise });
+    }
+  };
+  enqueue();
+  while (queue2.length > 0) {
+    const head = queue2.shift();
+    const { part, bytes } = await head.promise;
+    if (part.nextOffset !== expectedOffset + bytes.length || part.done !== true && bytes.length === 0 || version !== void 0 && version !== part.version) {
+      throw new Error("This file is no longer available");
+    }
+    expectedOffset = part.nextOffset;
+    onProgress?.(expectedOffset, part.size ?? expectedOffset);
+    if (part.done !== true) enqueue();
     yield { ...part, data: bytes };
     if (part.done === true) return;
-    offset = part.nextOffset;
-    version = part.version;
   }
 }
 

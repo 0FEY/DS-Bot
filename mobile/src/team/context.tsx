@@ -13,12 +13,21 @@ import { DEMO_HELLO, demoLink } from './demo.ts'
 
 export const DEMO = process.env.EXPO_PUBLIC_DSB_DEMO === '1'
 
+export type BinaryCall = <T = unknown>(
+  endpoint: string,
+  payload?: unknown,
+  binary?: Uint8Array,
+  options?: { signal?: AbortSignal },
+) => Promise<{ value: T; binary?: Uint8Array }>
+
 export interface TeamCtx {
   team: TeamState | null
   online: boolean
   linked?: boolean
   error: string | null
   call: (endpoint: string, payload?: unknown) => Promise<unknown>
+  callBinary?: BinaryCall
+  supportsBinary?: boolean
   refresh?: () => void
   computer: SavedComputer | null
   hello?: { api: number | null; capabilities: string[]; boot: string; seq: number } | null
@@ -68,7 +77,19 @@ export function TeamProvider({ computer, identity, children }: { computer: Saved
       }
     })
   }, [link.online, link.hello, link.call, computer.hostDeviceId])
-  const value = useMemo<TeamCtx>(() => ({ team: link.team, online: link.online, linked: link.linked, error: link.error, call: link.call, refresh: link.refresh, computer, hello: link.hello, onFeed: link.onFeed }), [link.team, link.online, link.linked, link.error, link.call, link.refresh, link.hello, link.onFeed, computer])
+  const value = useMemo<TeamCtx>(() => ({
+    team: link.team,
+    online: link.online,
+    linked: link.linked,
+    error: link.error,
+    call: link.call,
+    callBinary: link.supportsBinary ? link.callBinary : undefined,
+    supportsBinary: link.supportsBinary,
+    refresh: link.refresh,
+    computer,
+    hello: link.hello,
+    onFeed: link.onFeed,
+  }), [link.team, link.online, link.linked, link.error, link.call, link.callBinary, link.supportsBinary, link.refresh, link.hello, link.onFeed, computer])
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }
 

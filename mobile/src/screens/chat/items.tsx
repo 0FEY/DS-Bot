@@ -4,13 +4,15 @@ import { ActivityIndicator, Dimensions, Image, Modal, Pressable, ScrollView, Sty
 import * as Clipboard from 'expo-clipboard'
 import * as Haptics from 'expo-haptics'
 import { t, clockLabel, messageClock } from '../../ui/i18n.ts'
-import { CheckIcon } from '../../ui/icons.tsx'
+import { CheckIcon, FileIcon } from '../../ui/icons.tsx'
 import { Avatar } from '../../ui/marks.tsx'
 import type { Bot, ShownView } from '../../connection.ts'
 import { imPlatform } from '../../../../ds-bot/src/shared/im-platforms.js'
 import { inkColor, radius, type as typeScale, useTheme, type Palette } from '../../ui/tokens.ts'
 import { Markdown, hasBlockContent } from './markdown.tsx'
 import { useTeam } from '../../team/context.tsx'
+import { fetchChatImage, originalImageCache, previewImageCache } from '../../team/image-cache.ts'
+import { formatBytes } from '../../team/upload.ts'
 import { ViewCard } from './view.tsx'
 import { viewHasControls } from './inline-views.ts'
 import { handoffTitleOf, relayReplyText, roundEventText, settledQuestionPicks, stripLongNote, type RelayReplyData, type SettledQuestionData } from './settled.ts'
@@ -39,6 +41,7 @@ export interface ChatItem {
   // The IM platform a user message came in over (parts.js viaOf).
   via?: string
   imageRefs?: ImageRef[]
+  fileRefs?: FileRef[]
   files?: FileRef[]
   file?: FileRef
   whole?: { file?: FileRef; length?: number }
@@ -58,8 +61,9 @@ export interface ChatItem {
   ms?: number
   live?: boolean
   texts?: string[]
-  // Photos picked on this phone, shown from the device until the computer has them.
+  // Photos and files picked on this device, shown until the computer echoes them back.
   localImages?: string[]
+  localFiles?: { name: string; bytes?: number }[]
   // A message the phone sent that the computer has not shown back yet.
   local?: 'sending' | 'failed'
   localId?: string
@@ -82,13 +86,6 @@ export function keysOf(items: ChatItem[]): string[] {
   })
 }
 
-// Session data URIs, kept only in memory so nothing touches disk. The chat shows
-// previews; an original is fetched when its photo is opened, and only the last few stay.
-const imageCache = new Map<string, string>()
-const originals = new Map<string, string>()
-const ORIGINALS_KEPT = 6
-const dataUri = (value: unknown) => `data:${(value as { mime?: string })?.mime ?? 'image/png'};base64,${(value as { data?: string })?.data ?? ''}`
-
 // One displayItems row (parts.js). Bubbles: radius 18, padding 7×12, Bot on the
 // theme's bubble color, the user on user/userInk. `prefs.width` caps the Bot
 // bubble at min(width%, 100% - 40); flat layout draws Bot text full width.
@@ -97,8 +94,12 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
   const rowSessionId = item.sessionId ?? sessionId
   const authorBotId = item.botId ?? author?.id
   const wholeFile = item.file?.attachmentId !== undefined ? item.file : item.whole?.file?.attachmentId !== undefined ? item.whole.file : undefined
-  const chips = (item.files ?? []).map(file => {
-    const extMeta = [(file.name.split('.').pop() ?? '').toUpperCase(), file.bytes !== undefined ? `${Math.max(1, Math.round(file.bytes / 1024))} KB` : ''].filter(Boolean).join(' · ')
+  const allFiles: FileRef[] = [
+    ...(item.files ?? []),
+    ...(item.fileRefs ?? []),
+  ]
+  const chips = allFiles.map(file => {
+    const extMeta = [(file.name.split('.').pop() ?? '').toUpperCase(), file.bytes !== undefined ? formatBytes(file.bytes) : ''].filter(Boolean).join(' · ')
     const subMeta = file.description && file.description !== '' ? file.description : extMeta
     const canAct = file.attachmentId !== undefined || file.seq !== undefined
     const target = { ...file, sessionId: file.sessionId ?? rowSessionId }
@@ -280,14 +281,24 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
     // A user message with a code block or table takes the full width, as a Bot's does:
     // a bubble sized to its content cannot hold a block that scrolls sideways.
     const wide = hasBlockContent(item.text ?? '')
+    const localFileChips = (item.localFiles ?? []).map((file, idx) => (
+      <View key={`local-file-${idx}-${file.name}`} style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 6, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: p.line2, backgroundColor: p.card, paddingHorizontal: 10, paddingVertical: 8 }}>
+        <FileIcon size={16} color={p.ink2} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text style={[type.small, { color: p.ink, fontWeight: '500' }]} numberOfLines={1}>{file.name}</Text>
+          {file.bytes !== undefined ? <Text style={[type.caption, { color: p.ink3 }]} numberOfLines={1}>{formatBytes(file.bytes)}</Text> : null}
+        </View>
+      </View>
+    ))
     // Photos with no text show as photos, without a bubble around them.
-    const photosOnly = (item.text ?? '') === '' && chips.length === 0 && ((item.imageRefs?.length ?? 0) > 0 || (item.localImages?.length ?? 0) > 0)
+    const photosOnly = (item.text ?? '') === '' && chips.length === 0 && localFileChips.length === 0 && ((item.imageRefs?.length ?? 0) > 0 || (item.localImages?.length ?? 0) > 0)
     const bubble = (
       <Pressable onLongPress={longPress} onPress={item.local === 'failed' && item.localId !== undefined ? () => onRetry?.(item.localId!) : undefined}
         style={[styles.bubble, styles.userBubble, { backgroundColor: p.user, maxWidth, width: wide ? maxWidth : undefined, opacity: item.local === 'sending' ? 0.7 : 1 },
           photosOnly ? { backgroundColor: 'transparent', paddingHorizontal: 0, paddingVertical: 0 } : null]}>
         {item.text ? <Markdown text={item.text} p={p} textColor={p.userInk} bg={p.user} sessionId={rowSessionId} botId={authorBotId} /> : null}
         {chips}
+        {localFileChips}
         {item.localImages !== undefined && item.localImages.length > 0
           ? <LocalImages uris={item.localImages} />
           : item.imageRefs !== undefined && item.imageRefs.length > 0 && rowSessionId !== undefined
@@ -472,7 +483,7 @@ export function PhotoViewer({ open, onClose }: { open: { sessionId: string; refs
 interface ImageState { uri?: string; error?: string }
 
 function useImages(sessionId: string, refs: ImageRef[]): ImageState[] {
-  const { call } = useTeam()
+  const { call, callBinary } = useTeam()
   const [, bump] = useState(0)
   const [errors, setErrors] = useState<Record<string, string>>({})
   const key = `${sessionId}:${refs.map(ref => ref.attachmentId).join(',')}`
@@ -480,10 +491,9 @@ function useImages(sessionId: string, refs: ImageRef[]): ImageState[] {
     let live = true
     for (const ref of refs) {
       const cacheKey = `${sessionId}:${ref.attachmentId}`
-      if (imageCache.has(cacheKey)) continue
-      call('image', { sessionId, attachmentId: ref.attachmentId, preview: true })
-        .then(value => {
-          imageCache.set(cacheKey, dataUri(value))
+      if (previewImageCache.get(cacheKey)?.uri !== undefined) continue
+      fetchChatImage(call, callBinary, sessionId, ref.attachmentId, true)
+        .then(() => {
           if (live) bump(n => n + 1)
         })
         .catch(error => {
@@ -492,35 +502,32 @@ function useImages(sessionId: string, refs: ImageRef[]): ImageState[] {
         })
     }
     return () => { live = false }
-  }, [key])
+  }, [key, call, callBinary])
   return refs.map(ref => {
     const cacheKey = `${sessionId}:${ref.attachmentId}`
-    const uri = imageCache.get(cacheKey)
+    const uri = previewImageCache.get(cacheKey)?.uri
     return uri !== undefined ? { uri } : errors[cacheKey] !== undefined ? { error: errors[cacheKey] } : {}
   })
 }
 
 // The original of the photo open in the viewer; the preview shows until it arrives.
 function useOriginal(sessionId: string, ref: ImageRef | undefined): string | undefined {
-  const { call } = useTeam()
+  const { call, callBinary } = useTeam()
   const key = ref === undefined ? undefined : `${sessionId}:${ref.attachmentId}`
   const [uri, setUri] = useState<string | undefined>(undefined)
   useEffect(() => {
     if (key === undefined || ref === undefined) { setUri(undefined); return }
-    const kept = originals.get(key)
+    const kept = originalImageCache.get(key)?.uri
     setUri(kept)
     if (kept !== undefined) return
     let live = true
-    call('image', { sessionId, attachmentId: ref.attachmentId })
-      .then(value => {
-        const next = dataUri(value)
-        originals.set(key, next)
-        while (originals.size > ORIGINALS_KEPT) originals.delete(originals.keys().next().value as string)
+    fetchChatImage(call, callBinary, sessionId, ref.attachmentId, false)
+      .then(next => {
         if (live) setUri(next)
       })
       .catch(() => {})
     return () => { live = false }
-  }, [key])
+  }, [key, call, callBinary])
   return uri
 }
 

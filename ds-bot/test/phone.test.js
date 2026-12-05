@@ -6,7 +6,8 @@ import { after, test } from 'node:test'
 import { apply } from '../index.js'
 import { RelayTransport, RpcClient, SecureTransport, deviceIdFor, generateKeyPair, parsePairingUri, randomToken } from '../link.js'
 import { startRelayServer } from '../../link/server/server.ts'
-import { fakeContext } from './fake-ctx.js'
+import { fakeAttachments, fakeContext } from './fake-ctx.js'
+import { PNG } from 'pngjs'
 import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError } from '../src/host/phone.js'
 import { COMPUTER_ONLY_ENDPOINTS, COMPUTER_ONLY_PREFIXES, TEAM_COMPUTER_PREFIX_EXCEPTIONS, TEAM_ENDPOINTS, isClassifiedEndpoint, isComputerOnlyEndpoint, isTeamEndpoint } from '../src/shared/remote-endpoints.js'
 
@@ -579,6 +580,148 @@ test('paired phones and browsers cannot opt into IM-only Antigravity artifacts (
     })
     assert.equal(result.error?.code, 'bot/forbidden', key)
     assert.equal(result.error?.message, 'Image outside workspace', key)
+    await client.close()
+  }
+})
+
+test('paired phones and browsers transfer images and files over binary relay + DSBB without base64', async (t) => {
+  const relay = await startRelayServer()
+  const root = mkdtempSync(join(tmpdir(), 'dsb-phone-media-e2e-'))
+  const home = join(root, 'home')
+  const workDir = join(root, 'work')
+  mkdirSync(home)
+  mkdirSync(workDir)
+  // Valid 4x4 PNG for workspace markdown-image preview and upload tests.
+  const png = new PNG({ width: 4, height: 4 })
+  for (let i = 0; i < png.data.length; i += 4) {
+    png.data[i] = 40; png.data[i + 1] = 120; png.data[i + 2] = 220; png.data[i + 3] = 255
+  }
+  const pngBytes = PNG.sync.write(png)
+  writeFileSync(join(workDir, 'chart.png'), pngBytes)
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    ...TEAM,
+    bots: { m1: { ...TEAM.bots.m1, workDir } },
+  }))
+
+  const attachments = fakeAttachments()
+  const uploadedReceipts = new Map()
+  const fileUploads = {
+    async uploadStream({ name, data }) {
+      const chunks = []
+      for await (const chunk of data) chunks.push(Buffer.from(chunk))
+      const saved = await attachments.saveFile({ data: Buffer.concat(chunks), name })
+      const receiptId = `rcpt-${uploadedReceipts.size + 1}`
+      uploadedReceipts.set(receiptId, saved)
+      return { receiptId }
+    },
+  }
+  const prompts = []
+  const sessionEvents = new Map()
+  const ctx = fakeContext({ services: { attachments, fileUploads } })
+  ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
+  ctx.sessionController = {
+    prompt: async (request) => {
+      prompts.push(request)
+      const list = sessionEvents.get(request.sessionId) ?? []
+      const materialized = (request.content ?? []).map((block) => {
+        if (block?.type === 'file' && uploadedReceipts.has(block.receiptId)) {
+          return { type: 'file', attachment: uploadedReceipts.get(block.receiptId) }
+        }
+        return block
+      })
+      list.push({ type: 'user/message', seq: list.length + 1, data: { id: `u-${list.length + 1}`, content: materialized, source: { kind: 'user', rpcId: request.requestId } } })
+      sessionEvents.set(request.sessionId, list)
+      return { accepted: true }
+    },
+    page: async ({ address, beforeSeq, maxMessages }) => {
+      const all = (sessionEvents.get(address.sessionId) ?? []).filter(event => beforeSeq === undefined || event.seq < beforeSeq)
+      const events = maxMessages === undefined ? all : all.slice(-maxMessages)
+      return { records: events.map(event => ({ event })), hasMore: events.length < all.length }
+    },
+  }
+  ctx.sessions = { get: (id) => ({ id, snapshotEvents: () => [...(sessionEvents.get(id) ?? [])] }), flush: async () => true }
+  const register = ctx.connection.fetch.register
+  ctx.connection.fetch.register = (route) => { ctx.route = route; return register(route) }
+  apply(ctx, { home, github: false })
+  const call = async (endpoint, payload) => (await (await ctx.route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json())
+  t.after(async () => { await ctx.dispose(); await relay.close(); rmSync(root, { recursive: true, force: true, maxRetries: 5 }) })
+
+  await call('phone-set', { server: relay.url, on: true })
+  await until(() => call('state', {}), state => state.value.phone.status === 'online')
+
+  for (const key of ['uri', 'browserUri']) {
+    const paired = await call('phone-pair', {})
+    const offer = parsePairingUri(paired.value.pairing[key])
+    const { client } = phone(offer, { pairingCode: offer.code, name: key === 'uri' ? 'Phone' : 'Web' })
+    await client.connect()
+    assert.equal(client.supportsBinary(), true, `${key} should negotiate binary RPC + binary relay`)
+
+    const hello = await client.rpc('bot', { endpoint: 'hello', payload: {} })
+    assert.equal(hello.ok, true)
+    for (const cap of ['send-images', 'send-files', 'stage-upload-chunks', 'markdown-image-preview']) {
+      assert.ok(hello.value.capabilities.includes(cap), `${key} hello missing capability ${cap}`)
+    }
+
+    // 1. Multi-chunk binary file upload + 1-RTT binary image upload -> send.
+    const chunkA = Uint8Array.from({ length: 256 * 1024 }, (_, i) => (i * 11) & 0xff)
+    const chunkB = Uint8Array.from({ length: 12_345 }, (_, i) => (i * 5 + 9) & 0xff)
+    const totalFileBytes = chunkA.byteLength + chunkB.byteLength
+    const started = await client.rpcBinary('bot', {
+      endpoint: 'stage-upload-start',
+      payload: { kind: 'file', name: `bundle-${key}.bin`, size: totalFileBytes },
+    }, chunkA)
+    assert.equal(started.result.ok, true, `${key} stage-upload-start failed: ${JSON.stringify(started.result)}`)
+    assert.equal(started.result.value.done, false)
+
+    const finished = await client.rpcBinary('bot', {
+      endpoint: 'stage-upload-chunk',
+      payload: { uploadId: started.result.value.uploadId, offset: chunkA.byteLength, final: true },
+    }, chunkB)
+    assert.equal(finished.result.ok, true)
+    assert.equal(finished.result.value.done, true)
+
+    const stagedImg = await client.rpcBinary('bot', {
+      endpoint: 'stage-upload-start',
+      payload: { kind: 'image', mediaType: 'image/png', name: 'snap.png', size: pngBytes.length, final: true },
+    }, new Uint8Array(pngBytes))
+    assert.equal(stagedImg.result.ok, true)
+    assert.equal(stagedImg.result.value.done, true)
+
+    const sent = await client.rpc('bot', {
+      endpoint: 'send',
+      payload: { sessionId: 'm1', text: `media from ${key}`, files: [finished.result.value.id], images: [stagedImg.result.value.id] },
+    })
+    assert.equal(sent.ok, true, `${key} send failed: ${JSON.stringify(sent)}`)
+
+    const lastPrompt = prompts.at(-1)
+    const fileBlock = lastPrompt.content.find(b => b.type === 'file')
+    assert.ok(fileBlock?.receiptId, `${key} should attach file block with receiptId`)
+    const savedRef = uploadedReceipts.get(fileBlock.receiptId)
+    assert.ok(savedRef, `${key} receipt should resolve to saved attachment`)
+    const savedFile = attachments.files.get(savedRef.attachmentId)
+    assert.equal(savedFile.length, totalFileBytes)
+    assert.deepEqual(savedFile.subarray(0, chunkA.byteLength), Buffer.from(chunkA))
+    assert.deepEqual(savedFile.subarray(chunkA.byteLength), Buffer.from(chunkB))
+
+    // 2. Binary file-download (zero base64).
+    const downloaded = await client.rpcBinary('bot', {
+      endpoint: 'file-download',
+      payload: { attachmentId: savedRef.attachmentId, sessionId: 'm1', offset: 0, binary: true },
+    })
+    assert.equal(downloaded.result.ok, true)
+    assert.equal(downloaded.result.value.data, undefined, 'binary file-download must omit base64 data')
+    assert.ok(downloaded.binary instanceof Uint8Array && downloaded.binary.byteLength > 0)
+    assert.deepEqual(Buffer.from(downloaded.binary), savedFile.subarray(0, downloaded.binary.byteLength))
+
+    // 3. Binary markdown-image with preview: true (zero base64).
+    const mdImg = await client.rpcBinary('bot', {
+      endpoint: 'markdown-image',
+      payload: { sessionId: 'm1', path: 'chart.png', preview: true, binary: true },
+    })
+    assert.equal(mdImg.result.ok, true, `${key} markdown-image failed: ${JSON.stringify(mdImg.result)}`)
+    assert.equal(mdImg.result.value.data, undefined, 'binary markdown-image must omit base64 data')
+    assert.ok(mdImg.binary instanceof Uint8Array && mdImg.binary.byteLength > 0)
+
     await client.close()
   }
 })

@@ -178,7 +178,13 @@ function docxBody(archive: Uint8Array) {
   return render(body, 0)
 }
 
-export async function readFilePreview(call: (endpoint: string, payload: object) => Promise<unknown>, file: FileRef, sessionId: string | undefined, signal: AbortSignal): Promise<FilePreview> {
+export async function readFilePreview(
+  call: (endpoint: string, payload: object) => Promise<unknown>,
+  file: FileRef,
+  sessionId: string | undefined,
+  signal: AbortSignal,
+  callBinary?: (endpoint: string, payload: object, binary?: Uint8Array, options?: { signal?: AbortSignal }) => Promise<{ value: any; binary?: Uint8Array }>,
+): Promise<FilePreview> {
   const format = previewFormat(file.name)
   if (format === undefined) throw new PreviewError('unreadable')
   const limit = format === 'docx' ? MAX_DOCX : MAX_TEXT
@@ -187,7 +193,7 @@ export async function readFilePreview(call: (endpoint: string, payload: object) 
   let size = 0
   const releaseHold = acquireTransferHold()
   try {
-    for await (const part of fileChunks(call, fileTarget(file, sessionId))) {
+    for await (const part of fileChunks(call, fileTarget(file, sessionId), { callBinary, signal })) {
       if (signal.aborted) throw new PreviewError('unreadable')
       size += part.data.length
       if (part.size > limit || size > limit) throw new PreviewError('too-large')

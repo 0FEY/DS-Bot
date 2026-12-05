@@ -139,6 +139,7 @@ test('switching to a computer with a lower revision clears the old team and acce
           source: `
             export const openLink = globalThis.__linkTestHooks.openLink
             export const callBot = globalThis.__linkTestHooks.callBot
+            export const callBotBinary = (...args) => (globalThis.__linkTestHooks.callBotBinary ?? globalThis.__linkTestHooks.callBot)(...args)
             export const callBotState = globalThis.__linkTestHooks.callBotState
           `,
         }

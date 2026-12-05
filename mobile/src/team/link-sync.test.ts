@@ -44,6 +44,7 @@ before(async () => {
           source: `
             export const openLink = (...args) => globalThis.__syncTestHooks.openLink(...args)
             export const callBot = (...args) => globalThis.__syncTestHooks.callBot(...args)
+            export const callBotBinary = (...args) => (globalThis.__syncTestHooks.callBotBinary ?? globalThis.__syncTestHooks.callBot)(...args)
             export const callBotState = (...args) => globalThis.__syncTestHooks.callBotState(...args)
           `,
         }
