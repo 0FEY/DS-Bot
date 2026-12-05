@@ -753,16 +753,18 @@ export function install(rt) {
           input: Array.isArray(profile?.defaultInput) && profile.defaultInput.length > 0 ? profile.defaultInput : PI_AI_DEFAULTS.input,
         }
     const retry = fields.includes('retryPolicy') ? retryShapeOf(section, sectionPath(entry, 'retryPolicy')) : undefined
-    const isGemini = api === 'google-generative-ai' || (!declared && entry.provider === 'google')
+    const isBuiltInGemini = !declared && entry.provider === 'google'
+    const isGemini = api === 'google-generative-ai' || isBuiltInGemini
     const rawLevels = family === 'pi-ai' ? reasoningLevelsOf(section) : []
-    const reasoningLevels = isGemini
+    const reasoningLevels = isBuiltInGemini
       ? rawLevels.filter(level => ['minimal', 'low', 'medium', 'high'].includes(level))
       : rawLevels
     // Surface each built-in pi-ai model's native reasoning efforts so the editor can
     // display inherited reasoning state and write `false` when the user turns it off.
     // Skip querying resolveModelInfo when the user already overrode reasoningEfforts
     // (which would mask or distort the native catalog capability), reusing the cached
-    // unmodified catalog value whenever observed.
+    // unmodified catalog value whenever observed. Verified non-reasoning models carry
+    // `reasoningEfforts: false` on `info` to distinguish them from unknown cold-start state.
     const nativeReasoning = new Map()
     if (family === 'pi-ai' && !declared && !isNew) {
       const explicitIds = new Set()
@@ -785,8 +787,7 @@ export function install(rt) {
       for (const id of ids) {
         const cacheKey = `${entry.provider}\u0000${id}`
         if (nativeCatalogEfforts.has(cacheKey)) {
-          const cached = nativeCatalogEfforts.get(cacheKey)
-          if (cached !== null) nativeReasoning.set(id, cached)
+          nativeReasoning.set(id, nativeCatalogEfforts.get(cacheKey))
         } else if (!explicitIds.has(id) && typeof ctx.llm.resolveModelInfo === 'function') {
           toQuery.push([id, cacheKey])
         }
@@ -795,9 +796,9 @@ export function install(rt) {
         await Promise.all(toQuery.map(async ([id, cacheKey]) => {
           const info = await ctx.llm.resolveModelInfo(entry.provider, id).catch(() => undefined)
           if (info === undefined) return
-          const efforts = effortsFromModelInfo(info)
-          nativeCatalogEfforts.set(cacheKey, efforts ?? null)
-          if (efforts !== undefined) nativeReasoning.set(id, efforts)
+          const efforts = effortsFromModelInfo(info) ?? false
+          nativeCatalogEfforts.set(cacheKey, efforts)
+          nativeReasoning.set(id, efforts)
         }))
       }
     }

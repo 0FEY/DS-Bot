@@ -3270,6 +3270,7 @@ export const KO = {
   "Model id": "모델 ID",
   "Model ids, e.g. gpt-5, o3": "모델 ID (쉼표로 여러 개 입력 가능, 예: gpt-5, o3)",
   "At most {max} models can be kept": "모델은 최대 {max}개까지 유지할 수 있습니다",
+  "Save to restore the built-in reasoning levels.": "저장하면 기본 추론 단계가 복원됩니다.",
   "No model matches": "일치하는 모델이 없습니다",
   "Reasoning": "추론",
   "Reasoning levels": "추론 수준",

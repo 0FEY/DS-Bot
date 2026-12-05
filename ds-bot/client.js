@@ -3040,6 +3040,7 @@ var init_zh = __esm({
       "Model id": "模型 ID",
       "Model ids, e.g. gpt-5, o3": "模型 ID，可逗号分隔批量输入，如 gpt-5, o3",
       "At most {max} models can be kept": "最多只能保留 {max} 个模型",
+      "Save to restore the built-in reasoning levels.": "保存后将恢复内置推理档位。",
       "No model matches": "没有匹配的模型",
       "Reasoning": "推理",
       "Reasoning levels": "推理档位",
@@ -7127,6 +7128,7 @@ var init_ja = __esm({
       "Model id": "モデル ID",
       "Model ids, e.g. gpt-5, o3": "モデル ID（カンマ区切りで複数可、例: gpt-5, o3）",
       "At most {max} models can be kept": "保持できるモデルは最大 {max} 件です",
+      "Save to restore the built-in reasoning levels.": "保存すると組み込みの推論レベルに戻ります。",
       "No model matches": "一致するモデルはありません",
       "Reasoning": "推論",
       "Reasoning levels": "推論レベル",
@@ -11467,6 +11469,7 @@ var init_ko = __esm({
       "Model id": "모델 ID",
       "Model ids, e.g. gpt-5, o3": "모델 ID (쉼표로 여러 개 입력 가능, 예: gpt-5, o3)",
       "At most {max} models can be kept": "모델은 최대 {max}개까지 유지할 수 있습니다",
+      "Save to restore the built-in reasoning levels.": "저장하면 기본 추론 단계가 복원됩니다.",
       "No model matches": "일치하는 모델이 없습니다",
       "Reasoning": "추론",
       "Reasoning levels": "추론 수준",
@@ -15808,6 +15811,7 @@ var init_es = __esm({
       "Model id": "ID del modelo",
       "Model ids, e.g. gpt-5, o3": "ID de modelos, p. ej. gpt-5, o3",
       "At most {max} models can be kept": "Se pueden conservar como máximo {max} modelos",
+      "Save to restore the built-in reasoning levels.": "Guarda para restaurar los niveles de razonamiento integrados.",
       "No model matches": "Ningún modelo coincide",
       "Reasoning": "Razonamiento",
       "Reasoning levels": "Niveles de razonamiento",
@@ -20105,6 +20109,7 @@ var init_fr = __esm({
       "Model id": "ID du modèle",
       "Model ids, e.g. gpt-5, o3": "ID des modèles, p. ex. gpt-5, o3",
       "At most {max} models can be kept": "Au plus {max} modèles peuvent être conservés",
+      "Save to restore the built-in reasoning levels.": "Enregistrez pour restaurer les niveaux de raisonnement intégrés.",
       "No model matches": "Aucun modèle ne correspond",
       "Reasoning": "Raisonnement",
       "Reasoning levels": "Niveaux de raisonnement",
@@ -24445,6 +24450,7 @@ var init_de = __esm({
       "Model id": "Modell-ID",
       "Model ids, e.g. gpt-5, o3": "Modell-IDs, z. B. gpt-5, o3",
       "At most {max} models can be kept": "Höchstens {max} Modelle können behalten werden",
+      "Save to restore the built-in reasoning levels.": "Speichern, um die integrierten Reasoning-Stufen wiederherzustellen.",
       "No model matches": "Kein Modell passt",
       "Reasoning": "Reasoning",
       "Reasoning levels": "Reasoning-Stufen",
@@ -74665,6 +74671,11 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     const kept = current2.filter((model) => selected.has(model.id) || keepUnlisted && !returned.has(model.id));
     const have = new Set(kept.map((model) => model.id));
     const added = picker.filter((model) => selected.has(model.id) && !have.has(model.id)).map((model) => adopt(model, detail.family, installedIds.has(model.id) ? void 0 : defaultEfforts));
+    if (kept.length + added.length > maxModels) {
+      setAskError(t("At most {max} models can be kept", { max: maxModels }));
+      return;
+    }
+    setAskError("");
     setList([...kept, ...added]);
     setPicker(null);
   };
@@ -74691,7 +74702,12 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
       (0, import_react83.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "aria-expanded": adding, onClick: () => setAdding((value) => !value) }, (0, import_react83.createElement)(PlusIcon), t("Add"))
     ) : null
   );
-  const body = picker !== null ? (0, import_react83.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker }) : (0, import_react83.createElement)(
+  const body = picker !== null ? (0, import_react83.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, keepUnlisted, error: askError, onClearError: () => {
+    if (askError) setAskError("");
+  }, onCancel: () => {
+    setAskError("");
+    setPicker(null);
+  }, onApply: applyPicker }) : (0, import_react83.createElement)(
     "div",
     { key: "list" },
     adding && editable ? (0, import_react83.createElement)(AddModel, { onAdd: (id) => addRow2(id), onEdit: () => {
@@ -75107,7 +75123,16 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
         })
       )
     ),
-    reasoningLevels.length > 0 ? (0, import_react83.createElement)(ReasoningEditor, { value: model.reasoningEfforts, inherited: info.reasoningEfforts, levels: reasoningLevels, levelsOnly: detail.models?.levelsOnly === true, disabled, onChange: (value) => set("reasoningEfforts", value) }) : null,
+    reasoningLevels.length > 0 ? (0, import_react83.createElement)(ReasoningEditor, {
+      value: model.reasoningEfforts,
+      inherited: info.reasoningEfforts,
+      isCatalog: !detail.declared && row.info !== null,
+      savedValue: detail.models?.overrides?.[row.id]?.reasoningEfforts ?? detail.models?.user?.find((item) => item?.id === row.id)?.reasoningEfforts,
+      levels: reasoningLevels,
+      levelsOnly: detail.models?.levelsOnly === true,
+      disabled,
+      onChange: (value) => set("reasoningEfforts", value)
+    }) : null,
     canDelete ? (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-form-foot" },
@@ -75115,17 +75140,22 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
     ) : null
   );
 }
-function ReasoningEditor({ value, inherited, levels, levelsOnly, disabled, onChange }) {
+function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, levels, levelsOnly, disabled, onChange }) {
   const inheritedEfforts = inherited && typeof inherited === "object" ? inherited : void 0;
-  const on = value === false ? false : value !== void 0 && value !== null ? true : inheritedEfforts !== void 0;
+  const restoringCatalog = isCatalog && savedValue === false && value === void 0 && inherited === void 0;
+  const on = value === false ? false : value !== void 0 && value !== null ? true : inheritedEfforts !== void 0 || restoringCatalog;
   const efforts = on ? recordOf(value && typeof value === "object" ? value : inheritedEfforts) : {};
   const shown = levelsOnly ? levels.filter((level) => level !== "off") : levels;
   const enable = (next) => {
     if (!next) {
-      onChange(inheritedEfforts !== void 0 ? false : void 0);
+      onChange(isCatalog && inherited !== false ? false : void 0);
       return;
     }
-    onChange(inheritedEfforts !== void 0 && value === false ? void 0 : starterEfforts(levels, levelsOnly));
+    if (value === false && isCatalog && inherited !== false) {
+      onChange(void 0);
+      return;
+    }
+    onChange(starterEfforts(levels, levelsOnly));
   };
   const levelSwipe = useSwipeSelect({
     keys: shown,
@@ -75167,6 +75197,7 @@ function ReasoningEditor({ value, inherited, levels, levelsOnly, disabled, onCha
         ...levelSwipe.itemProps(level, index, disabled)
       }, levelName(level)))
     ) : null,
+    restoringCatalog ? (0, import_react83.createElement)("div", { className: "bt-pv-row-note" }, t("Save to restore the built-in reasoning levels.")) : null,
     on && !levelsOnly && wired.length > 0 ? (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-wires" },
@@ -75190,7 +75221,7 @@ function ReasoningEditor({ value, inherited, levels, levelsOnly, disabled, onCha
     ) : null
   );
 }
-function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCancel, onApply }) {
+function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, error = "", onClearError, onCancel, onApply }) {
   const configured = (0, import_react83.useMemo)(() => new Set(rows2.map((row) => row.id)), [rows2]);
   const [selected, setSelected] = (0, import_react83.useState)(() => new Set(candidates.filter((model) => catalogMode || configured.has(model.id) || configured.size === 0).map((model) => model.id)));
   const [query, setQuery] = (0, import_react83.useState)("");
@@ -75207,21 +75238,27 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
     keys: visibleIds,
     isSelected: (id) => selected.has(id),
     touch: false,
-    onCommit: (nextVisible) => setSelected((current2) => {
-      const next = /* @__PURE__ */ new Set();
-      for (const id of current2) if (!visibleSet.has(id)) next.add(id);
-      for (const id of nextVisible) next.add(id);
-      return next;
-    })
-  });
-  const toggleVisible = () => setSelected((current2) => {
-    const next = new Set(current2);
-    for (const model of visible) {
-      if (allVisible) next.delete(model.id);
-      else next.add(model.id);
+    onCommit: (nextVisible) => {
+      onClearError?.();
+      setSelected((current2) => {
+        const next = /* @__PURE__ */ new Set();
+        for (const id of current2) if (!visibleSet.has(id)) next.add(id);
+        for (const id of nextVisible) next.add(id);
+        return next;
+      });
     }
-    return next;
   });
+  const toggleVisible = () => {
+    onClearError?.();
+    setSelected((current2) => {
+      const next = new Set(current2);
+      for (const model of visible) {
+        if (allVisible) next.delete(model.id);
+        else next.add(model.id);
+      }
+      return next;
+    });
+  };
   return (0, import_react83.createElement)(
     "div",
     { className: "bt-pv-picker" },
@@ -75262,6 +75299,7 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
         configured.has(model.id) ? (0, import_react83.createElement)("span", { className: "bt-pv-option-tag" }, t("In list")) : null
       ))
     ),
+    error ? (0, import_react83.createElement)("div", { className: "bt-pv-row-note", "data-error": "", role: "alert" }, error) : null,
     (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-picker-foot" },
@@ -76135,7 +76173,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       )
     ) : null,
     detail.family !== void 0 ? (() => {
-      const isGemini = api === GEMINI || detail.models?.levelsOnly === true;
+      const isGemini = customFields || fields.includes("api") ? api === GEMINI : detail.models?.levelsOnly === true;
       return (0, import_react85.createElement)(ModelsEditor, {
         key: `models-${epoch}`,
         detail: {

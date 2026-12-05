@@ -588,6 +588,11 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     const kept = current.filter(model => selected.has(model.id) || (keepUnlisted && !returned.has(model.id)))
     const have = new Set(kept.map(model => model.id))
     const added = picker.filter(model => selected.has(model.id) && !have.has(model.id)).map(model => adopt(model, detail.family, installedIds.has(model.id) ? undefined : defaultEfforts))
+    if (kept.length + added.length > maxModels) {
+      setAskError(t('At most {max} models can be kept', { max: maxModels }))
+      return
+    }
+    setAskError('')
     setList([...kept, ...added])
     setPicker(null)
   }
@@ -610,7 +615,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'aria-expanded': adding, onClick: () => setAdding(value => !value) }, h(PlusIcon), t('Add'))) : null)
 
   const body = picker !== null
-    ? h(ModelPicker, { key: 'picker', candidates: picker, rows: view.rows, catalogMode: view.mode === 'catalog' && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker })
+    ? h(ModelPicker, { key: 'picker', candidates: picker, rows: view.rows, catalogMode: view.mode === 'catalog' && !overridden, keepUnlisted, error: askError, onClearError: () => { if (askError) setAskError('') }, onCancel: () => { setAskError(''); setPicker(null) }, onApply: applyPicker })
     : h('div', { key: 'list' },
         adding && editable ? h(AddModel, { onAdd: id => addRow(id), onEdit: () => { if (addError) setAddError('') }, onClose: () => { setAdding(false); setAddError('') }, error: addError }) : null,
         long ? h('div', { className: 'bt-pv-filter' },
@@ -872,22 +877,42 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
             ...inputSwipe.itemProps(kind, index, itemDisabled),
           }, h(Icon), label)
         }))),
-    reasoningLevels.length > 0 ? h(ReasoningEditor, { value: model.reasoningEfforts, inherited: info.reasoningEfforts, levels: reasoningLevels, levelsOnly: detail.models?.levelsOnly === true, disabled, onChange: value => set('reasoningEfforts', value) }) : null,
+    reasoningLevels.length > 0 ? h(ReasoningEditor, {
+      value: model.reasoningEfforts,
+      inherited: info.reasoningEfforts,
+      isCatalog: !detail.declared && row.info !== null,
+      savedValue: detail.models?.overrides?.[row.id]?.reasoningEfforts
+        ?? detail.models?.user?.find(item => item?.id === row.id)?.reasoningEfforts,
+      levels: reasoningLevels,
+      levelsOnly: detail.models?.levelsOnly === true,
+      disabled,
+      onChange: value => set('reasoningEfforts', value),
+    }) : null,
     canDelete ? h('div', { className: 'bt-pv-form-foot' },
       h('button', { type: 'button', className: 'bt-pv-link bt-pv-danger', disabled, onClick: onDelete }, h(TrashIcon), t('Remove model'))) : null)
 }
 
 // A model's reasoning levels: which levels it offers, and the value each one sends.
-// Off only turns reasoning off and sends nothing of its own. On a catalog model with
-// inherited reasoning, turning the switch off writes `false` rather than omitting it.
-function ReasoningEditor({ value, inherited, levels, levelsOnly, disabled, onChange }) {
+// Off only turns reasoning off and sends nothing of its own. On a catalog model whose
+// native reasoning is enabled or unknown (cold start over an existing override), turning
+// the switch off writes `false` rather than omitting it; re-enabling after a cold-start
+// `false` clears the override so Save restores the catalog's true native levels.
+function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, levels, levelsOnly, disabled, onChange }) {
   const inheritedEfforts = inherited && typeof inherited === 'object' ? inherited : undefined
-  const on = value === false ? false : (value !== undefined && value !== null ? true : inheritedEfforts !== undefined)
+  const restoringCatalog = isCatalog && savedValue === false && value === undefined && inherited === undefined
+  const on = value === false ? false : (value !== undefined && value !== null ? true : inheritedEfforts !== undefined || restoringCatalog)
   const efforts = on ? recordOf(value && typeof value === 'object' ? value : inheritedEfforts) : {}
   const shown = levelsOnly ? levels.filter(level => level !== 'off') : levels
   const enable = (next) => {
-    if (!next) { onChange(inheritedEfforts !== undefined ? false : undefined); return }
-    onChange(inheritedEfforts !== undefined && value === false ? undefined : starterEfforts(levels, levelsOnly))
+    if (!next) {
+      onChange(isCatalog && inherited !== false ? false : undefined)
+      return
+    }
+    if (value === false && isCatalog && inherited !== false) {
+      onChange(undefined)
+      return
+    }
+    onChange(starterEfforts(levels, levelsOnly))
   }
   const levelSwipe = useSwipeSelect({
     keys: shown,
@@ -917,6 +942,7 @@ function ReasoningEditor({ value, inherited, levels, levelsOnly, disabled, onCha
         key: level, type: 'button', className: 'bt-pv-chip', 'aria-pressed': level in efforts, disabled,
         ...levelSwipe.itemProps(level, index, disabled),
       }, levelName(level)))) : null,
+    restoringCatalog ? h('div', { className: 'bt-pv-row-note' }, t('Save to restore the built-in reasoning levels.')) : null,
     on && !levelsOnly && wired.length > 0 ? h('div', { className: 'bt-pv-wires' },
       h('span', { className: 'bt-pv-inline-label' }, t('API value')),
       h('div', { className: 'bt-pv-wire-list' }, wired.map(level => h('label', { key: level, className: 'bt-pv-wire' },
@@ -930,7 +956,7 @@ function ReasoningEditor({ value, inherited, levels, levelsOnly, disabled, onCha
 
 // What the endpoint (or the installed catalog) offers, checked against the list: Update
 // list adds the newly checked and drops the unchecked; rows it does not list stay.
-function ModelPicker({ candidates, rows, catalogMode, keepUnlisted, onCancel, onApply }) {
+function ModelPicker({ candidates, rows, catalogMode, keepUnlisted, error = '', onClearError, onCancel, onApply }) {
   const configured = useMemo(() => new Set(rows.map(row => row.id)), [rows])
   const [selected, setSelected] = useState(() => new Set(candidates.filter(model => catalogMode || configured.has(model.id) || configured.size === 0).map(model => model.id)))
   const [query, setQuery] = useState('')
@@ -947,21 +973,27 @@ function ModelPicker({ candidates, rows, catalogMode, keepUnlisted, onCancel, on
     keys: visibleIds,
     isSelected: id => selected.has(id),
     touch: false,
-    onCommit: (nextVisible) => setSelected((current) => {
-      const next = new Set()
-      for (const id of current) if (!visibleSet.has(id)) next.add(id)
-      for (const id of nextVisible) next.add(id)
+    onCommit: (nextVisible) => {
+      onClearError?.()
+      setSelected((current) => {
+        const next = new Set()
+        for (const id of current) if (!visibleSet.has(id)) next.add(id)
+        for (const id of nextVisible) next.add(id)
+        return next
+      })
+    },
+  })
+  const toggleVisible = () => {
+    onClearError?.()
+    setSelected((current) => {
+      const next = new Set(current)
+      for (const model of visible) {
+        if (allVisible) next.delete(model.id)
+        else next.add(model.id)
+      }
       return next
-    }),
-  })
-  const toggleVisible = () => setSelected((current) => {
-    const next = new Set(current)
-    for (const model of visible) {
-      if (allVisible) next.delete(model.id)
-      else next.add(model.id)
-    }
-    return next
-  })
+    })
+  }
   return h('div', { className: 'bt-pv-picker' },
     h('div', { className: 'bt-pv-picker-head' },
       h('label', { className: 'bt-pv-search' }, h(SearchIcon),
@@ -979,6 +1011,7 @@ function ModelPicker({ candidates, rows, catalogMode, keepUnlisted, onCancel, on
           h('code', { className: 'bt-pv-option-id' }, model.id),
           model.name && model.name !== model.id ? h('span', { className: 'bt-pv-option-name' }, model.name) : null,
           configured.has(model.id) ? h('span', { className: 'bt-pv-option-tag' }, t('In list')) : null))),
+    error ? h('div', { className: 'bt-pv-row-note', 'data-error': '', role: 'alert' }, error) : null,
     h('div', { className: 'bt-pv-picker-foot' },
       h('span', { className: 'bt-set-hint' }, t('{count} selected', { count: total }), added > 0 ? ` · +${added}` : '', removed > 0 ? ` · −${removed}` : ''),
       h('div', { className: 'bt-pv-picker-actions' },

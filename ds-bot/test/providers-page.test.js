@@ -1140,3 +1140,89 @@ test('batch model add pauses with an inline alert instead of silently dropping m
   click(addBtn())
   assert.equal(byClass('bt-pv-model').length, 3)
 })
+
+test('cold-start built-in catalog overrides: re-enabling after false clears override to restore native levels, and disabling a custom override writes false', async () => {
+  let savedOverrides = {
+    'claude-haiku-4-5': { reasoningEfforts: false },
+    'claude-opus-4-5': { reasoningEfforts: { low: 'low', high: 'high' } },
+  }
+  const detail = () => ({
+    id: 'anthropic', name: 'Anthropic', family: 'pi-ai', declared: false, revision: 1, writable: true, removable: false,
+    key: { ref: 'ANTHROPIC_API_KEY', configured: true, writable: true, masked: 'sk-ant-…1234' }, env: [],
+    fields: ['baseURL', 'models', 'modelOverrides', 'retryPolicy'],
+    displayName: { value: '', placeholder: 'Anthropic' },
+    baseURL: { value: '', placeholder: 'https://api.anthropic.com', env: [] },
+    api: { value: '', choices: ['openai-completions', 'openai-responses', 'anthropic-messages'] },
+    models: {
+      user: null,
+      overrides: savedOverrides,
+      inherited: [],
+      // Simulate cold restart: host skipped resolveModelInfo for overridden ids, so info.reasoningEfforts is absent.
+      installed: [
+        { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', contextWindow: 200000, maxTokens: 64000, input: ['text', 'image'] },
+        { id: 'claude-opus-4-5', name: 'Claude Opus 4.5', contextWindow: 200000, maxTokens: 64000, input: ['text', 'image'] },
+      ],
+      served: [],
+      defaults: { contextWindow: 128000, maxTokens: 16384, input: ['text'] },
+      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      levelsOnly: false,
+      listable: false,
+    },
+    retry: null,
+  })
+  const calls = await open('provider:anthropic', {
+    detail: detail(),
+    roster: teamRoster([]),
+    acts: {
+      saveProvider: async (body) => {
+        calls.save.push(structuredClone(body))
+        if (Object.hasOwn(body.patch ?? {}, 'modelOverrides')) savedOverrides = structuredClone(body.patch.modelOverrides)
+        return { ...detail(), revision: ++serial }
+      },
+    },
+  })
+
+  // 1. Cold-start false override -> turning Reasoning ON clears override (does not synthesize low/medium/high) so Save restores native catalog levels.
+  click(byClass('bt-pv-model-main')[0])
+  const sw = () => all().find(node => node.type === 'button' && node.props.role === 'switch')
+  assert.equal(sw().props['aria-checked'], false)
+  click(sw())
+  assert.equal(sw().props['aria-checked'], true)
+  assert.ok(textOf(all().find(node => node.props?.className === 'bt-pv-row-note')).includes('Save to restore the built-in reasoning levels.'))
+
+  // 2. Cold-start custom override -> turning Reasoning OFF writes explicit `false` (never `undefined`, which would resurrect native reasoning).
+  click(byClass('bt-pv-model-main')[1])
+  assert.equal(sw().props['aria-checked'], true)
+  click(sw())
+  assert.equal(sw().props['aria-checked'], false)
+
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch.modelOverrides), {
+    'claude-opus-4-5': { reasoningEfforts: false },
+  })
+})
+
+test('custom Gemini provider switching protocol back to OpenAI restores full reasoning levels and API value inputs', async () => {
+  const customGemini = relayDetail({
+    api: { value: 'google-generative-ai', choices: ['openai-completions', 'google-generative-ai'] },
+    models: {
+      ...relayDetail().models,
+      user: [{ id: 'gem-1', reasoningEfforts: { low: 'low', high: 'high' } }],
+      served: [],
+      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      levelsOnly: true,
+    },
+  })
+  await open('provider:relay', { detail: customGemini, roster: teamRoster([]) })
+  click(byClass('bt-pv-model-main')[0])
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button').map(textOf), ['Minimal', 'Low', 'Medium', 'High'])
+  assert.equal(byClass('bt-pv-wires').length, 0)
+
+  // Switch protocol to OpenAI Chat Completions: full 7 levels and API value inputs must return immediately without reload.
+  const protoSelect = all().find(node => node.props?.['aria-label'] === 'Protocol')
+  protoSelect.props.onChange('openai-completions')
+  render()
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button').map(textOf), ['Off', 'Minimal', 'Low', 'Medium', 'High', 'Extra high', 'Max'])
+  assert.equal(byClass('bt-pv-wires').length, 1)
+})

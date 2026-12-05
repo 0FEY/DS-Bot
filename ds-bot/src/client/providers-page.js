@@ -490,7 +490,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
           })) : null,
         customFields ? keyField : null)) : null,
     detail.family !== undefined ? (() => {
-      const isGemini = api === GEMINI || detail.models?.levelsOnly === true
+      const isGemini = customFields || fields.includes('api') ? api === GEMINI : detail.models?.levelsOnly === true
       return h(ModelsEditor, {
         key: `models-${epoch}`,
         detail: {

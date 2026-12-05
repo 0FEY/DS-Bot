@@ -3270,6 +3270,7 @@ export const DE = {
   "Model id": "Modell-ID",
   "Model ids, e.g. gpt-5, o3": "Modell-IDs, z. B. gpt-5, o3",
   "At most {max} models can be kept": "Höchstens {max} Modelle können behalten werden",
+  "Save to restore the built-in reasoning levels.": "Speichern, um die integrierten Reasoning-Stufen wiederherzustellen.",
   "No model matches": "Kein Modell passt",
   "Reasoning": "Reasoning",
   "Reasoning levels": "Reasoning-Stufen",

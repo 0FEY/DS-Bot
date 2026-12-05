@@ -2985,6 +2985,7 @@ export const ZH = {
   "Model id": "模型 ID",
   "Model ids, e.g. gpt-5, o3": "模型 ID，可逗号分隔批量输入，如 gpt-5, o3",
   "At most {max} models can be kept": "最多只能保留 {max} 个模型",
+  "Save to restore the built-in reasoning levels.": "保存后将恢复内置推理档位。",
   "No model matches": "没有匹配的模型",
   "Reasoning": "推理",
   "Reasoning levels": "推理档位",
