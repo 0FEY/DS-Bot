@@ -752,11 +752,10 @@ test('Issue #3202: crash snapshot copy survives real worker-thread file churn an
     if (timedOut) {
       await Promise.allSettled(workers.map(w => w.terminate()))
     }
-    const codes = await allExited
-    assert.deepEqual(codes, codes.map(() => 0), `churn workers must exit cleanly: ${codes.join(',')}`)
-    assert.deepEqual(workerErrors, [], `churn workers must not fail: ${workerErrors.join('; ')}`)
+    return { codes: await allExited, timedOut }
   }
 
+  let stopResult
   try {
     const readiness = []
     roles.forEach((role, index) => {
@@ -825,9 +824,13 @@ test('Issue #3202: crash snapshot copy survives real worker-thread file churn an
         assert.equal(error?.code, 'ENOENT', `pass ${pass}: gap-replaced file may only be absent, never partial or corrupt`)
       }
     }
+    stopResult = await stopWorkers()
   } finally {
-    await stopWorkers()
+    if (!stopResult) await stopWorkers()
   }
+  assert.deepEqual(workerErrors, [], `churn workers must not fail: ${workerErrors.join('; ')}`)
+  assert.equal(stopResult.timedOut, false, `churn workers timed out on shutdown: ${stopResult.codes.join(',')}`)
+  assert.deepEqual(stopResult.codes, stopResult.codes.map(() => 0), `churn workers must exit cleanly: ${stopResult.codes.join(',')}`)
 })
 
 test('Issue #3035: confirmed normal Web DM send survives immediate crash right after HTTP 200 and deduplicates retry', async (t) => {
