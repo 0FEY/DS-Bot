@@ -2895,6 +2895,218 @@ test('re-logging a Gmail account in during an in-flight refresh keeps the fresh 
   assert.equal(mail._internals.credentialMutations.has(address), false, 'no serialized mutation entry leaks once the address is idle')
 })
 
+// The refresh deduplication map is bound to the credential epoch and the account's
+// liveness: after a delete plus re-login (each advancing the epoch) a refresh on the
+// new account must never join the doomed in-flight refresh of the old one, and the
+// stale entry's cleanup must never remove the newer entry that superseded it.
+test('a Gmail refresh started after delete plus re-login never joins the doomed in-flight refresh', async (t) => {
+  googleRaceHarness(t)
+  const { install } = await import('../src/host/connectors/mail/index.js')
+  const secrets = new Map()
+  const address = addressAt('gmail.com')
+  const tokenKey = mailSecretName(address, 'TOKEN')
+  const refreshKey = mailSecretName(address, 'REFRESH')
+  secrets.set(tokenKey, 'google-access-old')
+  secrets.set(refreshKey, 'google-refresh-private')
+  const liveAccount = { id: 'g1', address, provider: 'gmail', auth: 'google' }
+  let refreshCalls = 0
+  const firstGate = Promise.withResolvers()
+  const rt = {
+    state: { connectors: { mail: { accounts: { g1: liveAccount } } } },
+    readOnly: () => undefined,
+    loadSecrets: async () => {},
+    secretValue: key => secrets.get(key),
+    secretEndpoint: async (ep, body) => { if (ep === 'secret-delete') secrets.delete(body.name) },
+    save: async () => {},
+    warn: () => {},
+    config: { mail: { fetch: async (url, init) => {
+      const href = String(url)
+      if (href.includes('openid-configuration') || href.includes('oauth-authorization-server')) return json({
+        issuer: 'https://accounts.google.com',
+        authorization_endpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+        token_endpoint: 'https://oauth2.googleapis.com/token',
+        token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+        response_types_supported: ['code'],
+        grant_types_supported: ['authorization_code', 'refresh_token'],
+      })
+      if (href === 'https://oauth2.googleapis.com/token') {
+        const grant = new URLSearchParams(String(init?.body ?? '')).get('grant_type')
+        if (grant === 'authorization_code') return json({ access_token: 'tok-new', refresh_token: 'ref-new', token_type: 'Bearer' })
+        refreshCalls += 1
+        if (refreshCalls === 1) await firstGate.promise
+        return json({ access_token: 'google-access-refreshed', refresh_token: 'ref-rotated', token_type: 'Bearer' })
+      }
+      if (href.includes('userinfo')) return json({ email: address })
+      return notFound()
+    } } },
+  }
+  const mail = install(rt, {
+    reason: e => String(e),
+    secrets: { writeSecret: async (name, value) => secrets.set(name, value) },
+  })
+  t.after(() => mail.dispose())
+
+  const stale = mail._internals.refreshGoogle(liveAccount)
+  // Park the old account's refresh at its network call, then delete and re-add the
+  // account through a full Google re-login: both mutations advance the credential epoch.
+  const deadline1 = Date.now() + 5000
+  while (refreshCalls === 0 && Date.now() < deadline1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(refreshCalls, 1, 'the stale refresh is parked at its network call')
+  try {
+    await mail.endpoint('mail-account-remove', { id: 'g1' })
+    assert.equal(rt.state.connectors.mail.accounts.g1, undefined)
+    const begin = await mail.endpoint('mail-account-add', { address, google: true })
+    const authUrl = new URL(begin.pending[0].url)
+    const view = await mail.endpoint('mail-sign-in-code', {
+      address,
+      input: `${authUrl.searchParams.get('redirect_uri')}?code=C1&state=${authUrl.searchParams.get('state')}`,
+    })
+    assert.equal(secrets.get(refreshKey), 'ref-new', 'the re-login stored the fresh refresh token')
+    const newRow = Object.values(rt.state.connectors.mail.accounts)[0]
+    assert.ok(newRow !== undefined && newRow.address === address)
+    assert.equal(newRow.auth, 'google')
+
+    // The new account's refresh must not await the parked stale one: it has to reach
+    // the token endpoint on its own, with the fresh refresh token, while the stale
+    // network call is still gated.
+    const fresh = mail._internals.refreshGoogle(newRow)
+    const deadline2 = Date.now() + 5000
+    while (refreshCalls < 2 && Date.now() < deadline2) await new Promise(resolve => setImmediate(resolve))
+    assert.equal(refreshCalls, 2, 'the fresh refresh reached the network instead of joining the stale in-flight refresh')
+    assert.equal(await fresh, true, 'the fresh refresh succeeds with the credentials the user just authorized')
+    assert.equal(secrets.get(tokenKey), 'google-access-refreshed')
+    assert.equal(secrets.get(refreshKey), 'ref-rotated')
+    assert.equal(view.accounts[0]?.state, 'ready')
+  } finally {
+    firstGate.resolve()
+  }
+  assert.equal(await stale, false, 'the doomed stale refresh never reports success')
+  assert.equal(secrets.get(tokenKey), 'google-access-refreshed', 'the released stale refresh never overwrites the fresh credentials')
+})
+
+// Error writebacks are credential mutations themselves: they must serialize on the
+// same per-address chain as adds and removals. An invalid_grant that lands while the
+// user is switching the account to an app password must never stamp the new row, and
+// its persistence must never overwrite the re-add the way an unserialized write can.
+test('invalid_grant racing a switch to an app password never stamps or overwrites the new account', async (t) => {
+  googleRaceHarness(t)
+  const { install } = await import('../src/host/connectors/mail/index.js')
+  const secrets = new Map()
+  const address = addressAt('gmail.com')
+  const tokenKey = mailSecretName(address, 'TOKEN')
+  const refreshKey = mailSecretName(address, 'REFRESH')
+  secrets.set(tokenKey, 'google-access-old')
+  secrets.set(refreshKey, 'google-refresh-private')
+  const liveAccount = { id: 'g1', address, provider: 'gmail', auth: 'google' }
+  // Saves persist like a real writer: the content snapshot is frozen when save() is
+  // invoked, and writes settle asynchronously in whatever order the test drains them.
+  // A writeback that bypasses the credential serialization can then land on top of a
+  // later, newer write — the exact overwrite the serialization exists to prevent.
+  const pendingWrites = []
+  let persisted
+  const save = async () => {
+    const entry = Promise.withResolvers()
+    pendingWrites.push({ snapshot: JSON.parse(JSON.stringify(rt.state)), resolve: entry.resolve })
+    await entry.promise
+  }
+  // Verification of the app password parks until the error writeback is in flight, so
+  // the writeback provably starts while the re-add is not yet committed.
+  const verifyGate = Promise.withResolvers()
+  const rt = {
+    state: { connectors: { mail: { accounts: { g1: liveAccount } } } },
+    readOnly: () => undefined,
+    loadSecrets: async () => {},
+    secretValue: key => secrets.get(key),
+    secretEndpoint: async (ep, body) => { if (ep === 'secret-delete') secrets.delete(body.name) },
+    save,
+    warn: () => {},
+    config: { mail: {
+      connect: async () => {
+        await verifyGate.promise
+        return { kind: 'imap', usable: true, async close() {} }
+      },
+      fetch: async (url) => {
+        const href = String(url)
+        if (href.includes('openid-configuration') || href.includes('oauth-authorization-server')) return json({
+          issuer: 'https://accounts.google.com',
+          authorization_endpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
+          token_endpoint: 'https://oauth2.googleapis.com/token',
+          token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
+          response_types_supported: ['code'],
+          grant_types_supported: ['authorization_code', 'refresh_token'],
+        })
+        if (href === 'https://oauth2.googleapis.com/token') return json({ error: 'invalid_grant' }, 400)
+        return notFound()
+      },
+    } },
+  }
+  const mail = install(rt, {
+    reason: e => String(e),
+    secrets: { writeSecret: async (name, value) => secrets.set(name, value) },
+  })
+  t.after(() => mail.dispose())
+
+  const refresh = mail._internals.refreshGoogle(liveAccount)
+  // The user switches the account to an app password; verification parks before the
+  // re-add is committed, so the credential epoch is still the one the refresh captured.
+  const adding = mail.endpoint('mail-account-add', { address, password: 'app-pass' })
+  let addingSettled = false
+  adding.then(() => { addingSettled = true }, () => { addingSettled = true })
+  const deadline = Date.now() + 5000
+  while (pendingWrites.length === 0 && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve))
+  assert.ok(pendingWrites.length > 0, 'the error writeback attempted its save before the re-add was committed')
+  assert.equal(pendingWrites.length, 1, 'only the writeback save is in flight while verification is parked')
+  verifyGate.resolve()
+  // One event-loop round lets every microtask-only chain settle as far as the writes
+  // currently in flight allow. Completing the newest write in each round reproduces
+  // what an unserialized writeback is exposed to: the re-add's write is already in
+  // flight next to it and completes first, leaving the stale writeback write to land
+  // on top — the overwrite the serialization must prevent. A serialized writeback
+  // instead finishes before the re-add's mutation is even allowed to start.
+  for (let round = 0; round < 20 && !addingSettled; round += 1) {
+    await new Promise(resolve => setImmediate(resolve))
+    const write = pendingWrites.pop()
+    if (write !== undefined) {
+      persisted = write.snapshot
+      write.resolve()
+    }
+  }
+  await adding
+  assert.equal(await refresh, false)
+
+  const row = Object.values(rt.state.connectors.mail.accounts)[0]
+  assert.ok(row !== undefined && row.address === address)
+  assert.equal(row.auth, 'password', 'the app-password account replaced the Google row')
+  assert.equal(row.error, undefined, 'the new account is not stamped with the stale sign-in error')
+  assert.ok(persisted !== undefined, 'the re-add was persisted')
+  const persistedRows = Object.values(persisted.connectors.mail.accounts)
+  assert.equal(persistedRows.length, 1)
+  assert.equal(persistedRows[0].auth, 'password', 'the persisted end state keeps the app-password account')
+  assert.equal(persistedRows[0].error, undefined, 'the persisted end state is not overwritten by the stale error writeback')
+})
+
+// Legacy duplicate rows can differ only in address casing. Their vault keys normalize
+// to the same secret name, so removing one row must treat the secret as shared.
+test('removing one of two mixed-case rows for the same mailbox keeps the shared secret', async (t) => {
+  const upper = 'Jane.Doe@example.com'
+  const lower = 'jane.doe@example.com'
+  assert.equal(mailSecretName(upper, 'PASSWORD'), mailSecretName(lower, 'PASSWORD'))
+  const row = (id, address) => ({ id, address, provider: 'other', auth: 'password', imap: { host: 'imap.example.com', port: 993, secure: true }, smtp: { host: 'smtp.example.com', port: 465, secure: true }, createdAt: 1 })
+  const home = teamHome({ connectors: { mail: { accounts: { ma: row('ma', upper), mb: row('mb', lower) } } } })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false, mail: { connect: async () => fakeSession() } })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: mailSecretName(upper, 'PASSWORD'), value: 'PASSP', scope: [] })
+  await rt.connectorEndpoint('mail-account-remove', { id: 'ma' })
+  await rt.loadSecrets()
+  assert.equal(rt.secretValue(mailSecretName(lower, 'PASSWORD')), 'PASSP', 'the surviving mixed-case row keeps the shared secret')
+  assert.deepEqual(rt.mailView().accounts.map(a => a.id), ['mb'])
+  await rt.connectorEndpoint('mail-account-remove', { id: 'mb' })
+  await rt.loadSecrets()
+  assert.equal(rt.secretValue(mailSecretName(lower, 'PASSWORD')), undefined, 'removing the last row drops the secret')
+})
+
 test('Google sign-in requests offline consent, trusts userinfo email, merges re-sign-in, and honors readOnly', async (t) => {
   const oldId = process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_ID
   const oldSecret = process.env.DS_BOT_GOOGLE_OAUTH_CLIENT_SECRET
