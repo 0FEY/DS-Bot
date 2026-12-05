@@ -326,6 +326,7 @@ export function install(rt) {
     coordExactSeq,
     coordClaimToken,
     coordDeliveryKey,
+    ledgerDispatchSeqs,
     shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
@@ -337,6 +338,9 @@ export function install(rt) {
     const resolvedWorkRef = workRef ?? rt.workRefOf?.(role === 'reply' ? replyTo : askWork ?? work ?? exchangeId)
     const idemKey = idempotencyKey ?? exchangeId
     const resolvedTransferId = transferId ?? (wake === false ? undefined : randomUUID())
+    const validLedgerDispatchSeqs = Array.isArray(ledgerDispatchSeqs)
+      ? ledgerDispatchSeqs.filter(Number.isInteger)
+      : []
     const source = {
       kind: SOURCE_KIND,
       form: 'relay',
@@ -372,6 +376,7 @@ export function install(rt) {
       ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
       ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
       ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
+      ...(validLedgerDispatchSeqs.length > 0 ? { ledgerDispatchSeqs: validLedgerDispatchSeqs } : {}),
     }
     const targetSessionId = sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : undefined) ?? rt.chatOf(toId)
     const bookPeer = fromId !== undefined && from !== undefined

@@ -3346,9 +3346,12 @@ test('switching off a running review ignores its late answer and persists across
 })
 
 test('config.memoryReview false leaves memory to the Bots\' own bot_remember calls', async (t) => {
+  const withReview = start({ config: { memoryReview: true, memoryReviewDelayMs: 0 } })
+  t.after(() => withReview.stop())
   const { ctx, call, section, requests, stop } = start({ config: { memoryReview: false, memoryReviewDelayMs: 0 } })
   t.after(() => stop())
-  assert.equal(ctx.calls.filter(entry => entry === 'on agent/status').length, 6)
+  const statusListeners = target => target.calls.filter(entry => entry === 'on agent/status').length
+  assert.equal(statusListeners(ctx), statusListeners(withReview.ctx) - 1)
   await call('state', {})
   assert.match(section('b2'), /Call it in that same turn, before you reply/)
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })

@@ -3395,3 +3395,192 @@ test('PR #3128 R6 P2: pre-step stripping stale committed nextTurn head re-wakes 
   assert.equal(agent.inbox.nextTurn.some(m => m.source?.rpcId === freshRid), false, 'fresh input must not remain stranded in nextTurn')
   await settle(() => !host.rt.roomActive(room.id), 5000, 'room round for fresh input should settle')
 })
+
+test('PR #3128 R7 P1-1: crash after member admission was flushed but before onDelivered persisted dispatched must not execute the same invite twice', { timeout: 15000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `ADMITTED-R7-${randomUUID()}`
+  const text = `@${writer.name} ${marker}`
+  const admitted = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const origDeliver = host.rt.deliver
+  let latched = false
+  host.rt.deliver = async function (args) {
+    const result = await origDeliver.call(this, args)
+    if (!latched && args.roomId === room.id && args.toId === writer.id && args.role === 'room' && args.text.includes(marker)) {
+      latched = true
+      try {
+        const writerSid = args.sessionId
+        const { agent: member } = await host.root.sessionController.resolveAgent(writerSid)
+        await settle(
+          () => member.session.snapshotEvents().some(ev => ev.type === 'user/message' && textOf(ev.data).includes(marker)),
+          5000,
+          'target native member receipt',
+        )
+        await member.whenIdle()
+        assert.equal(await host.root.sessions.flush(member.session), true)
+        await host.rt.save()
+        const raw = host.rt.ledger.records(`group-${room.id}`)
+        const target = raw.find(rec => rec.rpcId === rid && rec.event === undefined)
+        assert.equal(target?.dispatch, 'pending')
+        assert.equal(raw.some(rec => rec.event === 'dispatched' && rec.targetSeq === target.seq && rec.botId === writer.id), false)
+        const expectedKey = `room-ledger:${room.id}:${target.seq}:${writer.id}`
+        assert.equal(args.exchangeId, expectedKey, 'ledger user invite must derive deterministic exchangeId')
+        assert.equal(args.idempotencyKey, expectedKey, 'ledger user invite must derive deterministic idempotencyKey')
+        admitted.resolve({ writerSid, targetSeq: target.seq, expectedKey, snapshot: host.snapshotCrashDisk() })
+      } catch (error) {
+        admitted.reject(error)
+      }
+      await release.promise
+    }
+    return result
+  }
+  t.after(() => {
+    release.resolve()
+    host.rt.deliver = origDeliver
+  })
+
+  agent.inbox.append('next-turn', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } }))
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+  const { writerSid, targetSeq, expectedKey, snapshot } = await Promise.race([
+    admitted.promise,
+    delay(5000).then(() => assert.fail('writer delivery boundary not reached')),
+  ])
+  release.resolve()
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'original host round should settle')
+
+  // Fork the exact pre-onDelivered crash snapshot to verify both HTTP same-ID retry and direct DSH wake.
+  const directDir = mkdtempSync(join(tmpdir(), 'ds-bot-r7-p1-1-direct-'))
+  tempDirs.push(directDir)
+  cpSync(snapshot, directDir, { recursive: true })
+
+  const receiptsOf = events => events.filter(ev => ev.type === 'user/message' && textOf(ev.data).includes(marker))
+
+  // Path A: HTTP same-ID retry on restarted host.
+  const restored = await createRealDshWebHost(t, { baseDir: snapshot })
+  const beforeEvidence = await restored.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(beforeEvidence.status, 'ok')
+  const beforeReceipts = receiptsOf(beforeEvidence.events)
+  assert.equal(beforeReceipts.length, 1, 'crash snapshot must already have 1 durable member execution')
+  assert.equal(beforeReceipts[0].data?.source?.exchangeId, expectedKey)
+  assert.equal(beforeReceipts[0].data?.source?.idempotencyKey, expectedKey)
+  assert.deepEqual(beforeReceipts[0].data?.source?.ledgerDispatchSeqs, [targetSeq])
+  assert.ok(beforeEvidence.events.some(ev => ev.seq > beforeReceipts[0].seq && ev.type === 'assistant/message'))
+
+  const persistedRow = restored.rt.findRoomLedgerRpc(room.id, rid)
+  assert.equal(persistedRow.persisted, true)
+  assert.equal(persistedRow.record.dispatch, 'pending')
+  assert.equal(
+    restored.rt.ledger.records(`group-${room.id}`).some(rec => rec.event === 'dispatched' && rec.targetSeq === targetSeq),
+    false,
+  )
+
+  assert.deepEqual(
+    (await restored.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !restored.rt.roomActive(room.id), 5000, 'recovery round should stay idle or finish')
+  const { agent: targetAfterRetry } = await restored.root.sessionController.resolveAgent(writerSid)
+  await targetAfterRetry.whenIdle()
+  assert.equal(await restored.root.sessions.flush(targetAfterRetry.session), true)
+  await restored.rt.ledger.flush()
+
+  const afterRetry = await restored.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(afterRetry.status, 'ok')
+  const seenAfterRetry = receiptsOf(afterRetry.events)
+  const repliesAfterRetry = afterRetry.events.filter(ev => ev.seq > beforeReceipts[0].seq && ev.type === 'assistant/message')
+  assert.equal(seenAfterRetry.length, 1, 'HTTP retry must not repeat a member execution already on disk')
+  assert.equal(repliesAfterRetry.length, 1, 'Writer must still have strictly 1 assistant reply')
+  assert.equal(
+    restored.rt.ledger.records(`group-${room.id}`).some(rec => rec.event === 'dispatched' && rec.targetSeq === targetSeq && rec.botId === writer.id),
+    true,
+    'recovery must backfill the missing dispatched marker on disk',
+  )
+
+  // Path B: Direct DSH room hydration (`agent/created`) without HTTP retry.
+  const direct = await createRealDshWebHost(t, { baseDir: directDir })
+  const { agent: directRoomAgent } = await direct.root.sessionController.resolveAgent(sid)
+  await directRoomAgent.whenIdle()
+  await settle(() => !direct.rt.roomActive(room.id), 5000, 'direct wake recovery should settle')
+  const { agent: directWriter } = await direct.root.sessionController.resolveAgent(writerSid)
+  await directWriter.whenIdle()
+  assert.equal(await direct.root.sessions.flush(directWriter.session), true)
+  const afterDirect = await direct.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(afterDirect.status, 'ok')
+  assert.equal(receiptsOf(afterDirect.events).length, 1, 'direct DSH wake must not repeat a member execution already on disk')
+  assert.equal(
+    direct.rt.ledger.records(`group-${room.id}`).some(rec => rec.event === 'dispatched' && rec.targetSeq === targetSeq && rec.botId === writer.id),
+    true,
+    'direct wake recovery must backfill the missing dispatched marker on disk',
+  )
+})
+
+test('PR #3128 R7 P1-2: stop-room-work durably cancels waiting ledger-owned invite and same-ID retry or cold restart must not revive it', { timeout: 15000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { host, room, sid, agent, round, chief } = await setupActiveGroupForR6(t)
+  const rid = randomUUID()
+  const marker = `CANCELLED-R7-${randomUUID()}`
+  const text = `@${chief.name} ${marker}`
+
+  agent.inbox.append('next-turn', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', rpcId: rid } }))
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  round.nudge()
+  await settle(() => {
+    const hit = host.rt.findRoomLedgerRpc(room.id, rid)
+    return hit.persisted && round.slots.some(s => s.id === chief.id && s.status === 'waiting' && s.ledgerDispatchSeqs?.has(hit.record.seq))
+  }, 5000, 'a ledger-owned invite waits behind the running admin')
+
+  const targetSeq = host.rt.findRoomLedgerRpc(room.id, rid).record.seq
+  const adminSid = host.rt.roomOf(room.id).sessions[chief.id]
+  const { agent: member } = await host.root.sessionController.resolveAgent(adminSid)
+  const countMemberReceipts = targetAgent => targetAgent.session.snapshotEvents()
+    .filter(ev => ev.type === 'user/message' && textOf(ev.data).includes(marker)).length
+  assert.equal(countMemberReceipts(member), 0)
+
+  const stopped = await host.postBot('stop-room-work', { roomId: room.id })
+  assert.deepEqual(stopped.body, { ok: true, value: true })
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'stop must close active round')
+  assert.equal(
+    host.rt.ledger.records(`group-${room.id}`).some(rec => rec.event === 'dispatched' && rec.targetSeq === targetSeq && rec.all === true && rec.cancelled === true),
+    true,
+    'stop-room-work must durably persist cancelled control record before returning',
+  )
+  assert.equal(countMemberReceipts(member), 0)
+
+  // Same-ID retry on the same host must ack receipt without reviving stopped work.
+  assert.deepEqual(
+    (await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'retry should not revive stopped work')
+  await member.whenIdle()
+  assert.equal(countMemberReceipts(member), 0, 'same-ID retry must not restart work the user stopped')
+
+  // Cold restart from disk: neither direct wake nor same-ID retry may revive the stopped invite.
+  assert.equal(await host.root.sessions.flush(member.session), true)
+  await host.rt.save()
+  const restarted = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  const { agent: coldRoom } = await restarted.root.sessionController.resolveAgent(sid)
+  await coldRoom.whenIdle()
+  assert.deepEqual(
+    (await restarted.postBot('send', { sessionId: room.id, requestId: rid, text })).body,
+    { ok: true, value: true },
+  )
+  await settle(() => !restarted.rt.roomActive(room.id), 5000, 'cold restart retry must not revive stopped work')
+  const { agent: coldMember } = await restarted.root.sessionController.resolveAgent(adminSid)
+  await coldMember.whenIdle()
+  assert.equal(countMemberReceipts(coldMember), 0, 'cold restart must respect persisted cancelled marker')
+})
