@@ -1121,6 +1121,21 @@ export function createPlaywrightBrowserFetch({
     let cdp
     let blockedRedirectHost
     let unsupportedContentType
+    // In-flight main-frame navigation response inspections (serverAddr SSRF checks and
+    // status/MIME capture). Every check must be drained — bounded by the deadline — before
+    // the latches are read or any page content is extracted, because `res.serverAddr()` is an
+    // async CDP RPC that can settle after page.goto()/networkidle have already resolved.
+    const pendingResponseChecks = new Set()
+    const seenResponses = new WeakSet()
+    let responseCheckQueue = Promise.resolve()
+    // Wait until every response inspection in flight has settled. Bounded by deadline.signal
+    // so a hung serverAddr() RPC cannot stall the fetch past timeoutMs or caller abort.
+    const drainResponseChecks = async () => {
+      while (pendingResponseChecks.size > 0) {
+        // allSettled iterates the Set synchronously, snapshotting the in-flight checks.
+        await raceWithSignal(Promise.allSettled(pendingResponseChecks), deadline.signal)
+      }
+    }
     const onAbort = () => { void browser?.close?.().catch(() => {}) }
     deadline.signal.addEventListener('abort', onAbort, { once: true })
 
@@ -1174,13 +1189,13 @@ export function createPlaywrightBrowserFetch({
         if (parsed.username.length > 0 || parsed.password.length > 0) return false
         if (!policy.initialPrivateLiteral) {
           if (!policy.isTargetHostAllowed(parsed.hostname)) {
-            if (isDocument) blockedRedirectHost = parsed.hostname
+            if (isDocument) blockedRedirectHost ||= parsed.hostname
             return false
           }
           try {
             const records = await raceWithSignal(resolveHostAddresses(parsed.hostname, lookup), deadline.signal)
             if (!policy.areResolvedRecordsAllowed(parsed.hostname, records)) {
-              if (isDocument) blockedRedirectHost = parsed.hostname
+              if (isDocument) blockedRedirectHost ||= parsed.hostname
               return false
             }
           } catch {
@@ -1214,15 +1229,15 @@ export function createPlaywrightBrowserFetch({
 
       let latestStatus
       let latestContentType = ''
-      page.on('response', async (res) => {
-        const req = res.request()
-        if (!req.isNavigationRequest() || res.frame() !== page.mainFrame()) return
+      const inspectResponse = async (res) => {
+        const req = res.request?.()
         if (!policy.initialPrivateLiteral && typeof res.serverAddr === 'function') {
           const addr = await res.serverAddr().catch(() => null)
           let reqHost = ''
-          try { reqHost = new URL(req.url()).hostname } catch {}
+          try { reqHost = new URL(req?.url?.() ?? '').hostname } catch {}
           if (addr?.ipAddress && !policy.isConnectedIpAllowed(reqHost, addr.ipAddress)) {
-            blockedRedirectHost = addr.ipAddress
+            // Latch the first blocked connected IP; later responses must never clear or mask it.
+            blockedRedirectHost ||= addr.ipAddress
             void cdp?.send('Page.stopLoading').catch(() => {})
             void browser?.close?.().catch(() => {})
             return
@@ -1237,11 +1252,29 @@ export function createPlaywrightBrowserFetch({
         if (ct && classifyContentType(ct) === undefined && !BLOCKED_STATUSES.has(status)) {
           unsupportedContentType = ct
         }
-      })
+      }
+      const trackResponse = (res) => {
+        if (!res || seenResponses.has(res)) return
+        const req = res.request?.()
+        if (typeof req?.isNavigationRequest === 'function' && !req.isNavigationRequest()) return
+        if (typeof res.frame === 'function' && res.frame() !== page.mainFrame()) return
+        seenResponses.add(res)
+        // Serialize inspections in emission order so status/MIME capture of a later navigation
+        // hop cannot be overwritten by an earlier hop whose serverAddr RPC resolved later.
+        const check = responseCheckQueue.then(() => inspectResponse(res)).catch(() => {})
+        responseCheckQueue = check
+        pendingResponseChecks.add(check)
+        void check.then(() => pendingResponseChecks.delete(check))
+      }
+      page.on('response', trackResponse)
 
       const navTimeout = Math.max(1_000, timeoutMs - 3_000)
       const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: navTimeout })
       await page.waitForLoadState('networkidle', { timeout: 2_500 }).catch(() => {})
+      // The response returned by page.goto() is the final main-frame navigation response; the
+      // 'response' event for it may lag or never be emitted, so inspect it directly (deduped).
+      if (response) trackResponse(response)
+      await drainResponseChecks()
       if (deadline.signal.aborted) throw translateTransportError(deadline.signal.reason, deadline, signal)
       if (blockedRedirectHost) {
         throw new WebError(`redirect from public host to private address (${blockedRedirectHost}) is blocked`, 'WEB_REDIRECT_BLOCKED')
@@ -1284,6 +1317,16 @@ export function createPlaywrightBrowserFetch({
         })
       const truncated = raw.length > maxBodyChars
       const content = truncated ? raw.slice(0, maxBodyChars) : raw
+      // A late client-side navigation (meta refresh, JS redirect) can race extraction: drain any
+      // response that arrived during evaluate() before trusting the extracted content. Abort and
+      // timeout rejections must propagate into the catch path, never be swallowed into a success.
+      await drainResponseChecks()
+      if (blockedRedirectHost) {
+        throw new WebError(`redirect from public host to private address (${blockedRedirectHost}) is blocked`, 'WEB_REDIRECT_BLOCKED')
+      }
+      if (unsupportedContentType) {
+        throw new WebError(`unsupported content type "${unsupportedContentType}"`, 'WEB_UNSUPPORTED_CONTENT_TYPE')
+      }
       return {
         url: finalUrl,
         statusCode,
@@ -1291,6 +1334,10 @@ export function createPlaywrightBrowserFetch({
         truncated,
       }
     } catch (error) {
+      // page.goto() may have rejected before a slow serverAddr() verdict latched (or because our
+      // own Page.stopLoading/browser.close() interrupted it); drain in-flight inspections first
+      // so the security verdict is never masked by the resulting transport noise.
+      await drainResponseChecks().catch(() => {})
       if (blockedRedirectHost) {
         throw new WebError(`redirect from public host to private address (${blockedRedirectHost}) is blocked`, 'WEB_REDIRECT_BLOCKED', { cause: error })
       }

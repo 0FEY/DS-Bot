@@ -1029,3 +1029,58 @@ export function install(rt) {
     isPrivateSession,
   }
 }
+
+export function telemetryRoutes(rt) {
+  const refuseRemote = (message) => Object.assign(new Error(message), { code: 'bot/refused' })
+  const requireWritable = () => {
+    const readOnly = rt.readOnly?.()
+    if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
+  }
+  return {
+    'telemetry-status': {
+      readOnly: true,
+      handler: ({ remote }) => {
+        if (remote) throw refuseRemote('Privacy settings can only be viewed on this computer')
+        return rt.telemetry.status()
+      },
+    },
+    'telemetry-update': {
+      readOnly: false,
+      handler: async ({ body, remote }) => {
+        if (remote) throw refuseRemote('Privacy settings can only be changed on this computer')
+        requireWritable()
+        return await rt.telemetry.update(body ?? {})
+      },
+    },
+    'telemetry-reset-id': {
+      readOnly: false,
+      handler: async ({ remote }) => {
+        if (remote) throw refuseRemote('Privacy settings can only be changed on this computer')
+        requireWritable()
+        return await rt.telemetry.resetId()
+      },
+    },
+    'telemetry-clear-log': {
+      readOnly: false,
+      handler: async ({ remote }) => {
+        if (remote) throw refuseRemote('Privacy settings can only be changed on this computer')
+        requireWritable()
+        return await rt.telemetry.clearLog()
+      },
+    },
+    'telemetry-client-error': {
+      readOnly: true,
+      handler: async ({ body, remote }) => {
+        if (remote) throw refuseRemote('Privacy settings can only be changed on this computer')
+        await rt.telemetry.noteError({
+          source: 'renderer',
+          errorName: typeof body?.errorName === 'string' ? body.errorName : 'Error',
+          code: typeof body?.errorCode === 'string' ? body.errorCode : undefined,
+          where: typeof body?.where === 'string' ? body.where : undefined,
+          stack: typeof body?.stack === 'string' ? body.stack : undefined,
+        })
+        return true
+      },
+    },
+  }
+}

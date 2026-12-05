@@ -744,22 +744,42 @@ test('saving settings (im-update) while Slack send stalls on a 503 body preserve
   }))
   const ctx = fakeContext()
   const prompts = []
+  const agents = new Map()
+  const agentOf = (id) => {
+    if (!agents.has(id)) {
+      agents.set(id, {
+        id,
+        session: { id, requestHeader: () => undefined },
+        followup() {}, steer() {}, cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      })
+    }
+    return agents.get(id)
+  }
   Object.assign(ctx, {
     llm: { listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
-      prompt: async (request) => { prompts.push(request); return { ok: true } },
-      resolveAgent: async sessionId => ({
-        id: sessionId,
-        session: { id: sessionId, requestHeader: () => undefined },
-        followup() {}, steer() {}, cancel() {},
-        inbox: { nextStep: [], nextTurn: [], remove: () => false },
-        async whenIdle() {},
-      }),
+      prompt: async (request) => {
+        prompts.push(request)
+        // Record the admission on the receiving session the way a live DSH Session
+        // exposes it, so the real confirmSessionFlushed can verify durability.
+        const session = agentOf(request.sessionId).session
+        if (session !== undefined && !Array.isArray(session.promptEvents)) {
+          session.promptEvents = []
+          session.snapshotEvents = () => [...session.promptEvents]
+        }
+        session?.promptEvents.push({ type: 'user/message', data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } } })
+        return { ok: true }
+      },
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
     },
-    sessions: { flush: async () => {} },
+    sessions: { flush: async () => true },
   })
+  const imDurabilityGet = ctx.get
+  ctx.get = name => (name === 'agents' ? agents : imDurabilityGet(name))
   const rt = createRuntime(ctx, { home, im: { slack: { api } } })
   t.after(async () => {
     for (const sock of stalledSockets) { try { sock.destroy() } catch { /* down */ } }

@@ -342,6 +342,56 @@ test('token and model errors have only safe fixed local messages and state codes
   }
 })
 
+test('a credential error still carrying the connected state never becomes 503 chatgpt_connected', async t => {
+  for (const state of ['connected', 'signed-out']) {
+    const f = await fixture(t, { error: Object.assign(new Error('synthetic-secret'), { state }) })
+    for (const response of [await f.post(), await fetch(`${f.baseURL}/models`, { headers: { authorization: `Bearer ${f.secret}` } })]) {
+      assert.equal(response.status, 401)
+      const body = await response.text()
+      assert.ok(body.includes('chatgpt_needs-sign-in'))
+      assert.ok(!body.includes('chatgpt_connected'))
+      assert.ok(!body.includes('synthetic-secret'))
+    }
+  }
+})
+
+test('relay answers 401 chatgpt_needs-sign-in for responses racing an in-flight sign-out', async t => {
+  let resolveSignOut
+  let signedOut = false
+  const signIn = {
+    status: () => ({ state: signedOut ? 'signed-out' : 'connected' }),
+    getAccessToken: async () => {
+      if (!signedOut) return 'synthetic-access'
+      // Mirroring the real state machine: while revocation is still in flight the state
+      // may not have flipped yet, but the error must still fail closed as signed-out.
+      throw Object.assign(new Error('synthetic-secret'), { state: 'signed-out', code: 'sign-in-required' })
+    },
+    refresh: async () => {},
+    listModels: async () => [],
+    signOut: () => new Promise(resolve => { resolveSignOut = () => { signedOut = true; resolve({ state: 'signed-out' }) } }),
+  }
+  const upstream = createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end('data: synthetic-event\n\ndata: [DONE]\n\n') })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const relay = await createChatGPTRelay({ signIn, responsesUrl: `http://127.0.0.1:${upstream.address().port}/v1/responses`,
+    fetch: (url, init) => fetch(url, init) })
+  t.after(async () => { await relay.close(); upstream.closeAllConnections(); await new Promise(resolve => upstream.close(resolve)) })
+  const { baseURL, secret } = relay.route()
+  const post = () => fetch(`${baseURL}/responses`, { method: 'POST', headers: { authorization: `Bearer ${secret}` }, body: JSON.stringify({ input: [] }) })
+
+  assert.equal((await post()).status, 200, 'serving normally before sign-out')
+  const signingOut = signIn.signOut()
+  signedOut = true
+  const response = await post()
+  assert.equal(response.status, 401)
+  const body = await response.json()
+  assert.equal(body.error.code, 'chatgpt_needs-sign-in')
+  resolveSignOut()
+  await signingOut
+  const after = await post()
+  assert.equal(after.status, 401)
+  assert.equal((await after.json()).error.code, 'chatgpt_needs-sign-in')
+})
+
 test('disconnecting an SSE client aborts the upstream request', async t => {
   let disconnected
   const closed = new Promise(resolve => { disconnected = resolve })

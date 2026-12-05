@@ -2,10 +2,11 @@
 // login-shell PATH plus the usual install folders, and an environment that
 // keeps their own sign-in but leaks nothing of ours.
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, isAbsolute, join, posix, win32 } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { StringDecoder } from 'node:string_decoder'
 import { compareSemver, parseSemver } from '../../shared/semver.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
@@ -682,9 +683,23 @@ function isNonEmptyValue(value) {
   return Boolean(value)
 }
 
+// `{ provider: { type, access, refresh } }`: at least one entry must hold a real credential.
+// `type` only says which kind of credential the entry would carry, so an entry that has just
+// `type: "oauth"` and no token yet is not a session. Any other field counts, so a renamed
+// credential field still reads as signed in rather than hiding the Sign in button.
+const CREDENTIAL_METADATA = new Set(['type'])
+function isCredentialMap(data) {
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) return false
+  return Object.values(data).some(entry => entry !== null && typeof entry === 'object' && !Array.isArray(entry)
+    && Object.entries(entry).some(([key, value]) => !CREDENTIAL_METADATA.has(key) && isNonEmptyString(value)))
+}
+
 function readJsonFile(file) {
   try {
-    return JSON.parse(readFileSync(file, 'utf8'))
+    const text = readFileSync(file, 'utf8')
+    // A file written on Windows can start with a byte-order mark; `JSON.parse` rejects it, and the
+    // catch below would then report a perfectly good credential file as unreadable.
+    return JSON.parse(text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text)
   } catch {
     return undefined
   }
@@ -738,11 +753,14 @@ function hasTomlTopLevelStrings(file, keys) {
   }
 }
 
-function probeFile(file, { loggedOut, has = [], stringGroups = [], tomlStrings = [] } = {}) {
+function probeFile(file, { loggedOut, has = [], stringGroups = [], tomlStrings = [], objectValues = false } = {}) {
   if (!isFile(file) || (loggedOut !== undefined && isFile(`${file}${loggedOut}`))) return null
-  if (has.length > 0 || stringGroups.length > 0) {
+  if (has.length > 0 || stringGroups.length > 0 || objectValues) {
     const data = readJsonFile(file)
     if (data === undefined) return null
+    // A map of provider -> credential object. A logout can leave the map and its provider keys
+    // behind with nothing in them, so an entry counts only when it carries a string value.
+    if (objectValues && !isCredentialMap(data)) return null
     if (has.length > 0 && !has.every(path => isNonEmptyValue(pathValue(data, path)))) return null
     if (stringGroups.length > 0 && !stringGroups.some(group => group.every(path => isNonEmptyString(pathValue(data, path))))) return null
   }
@@ -782,6 +800,147 @@ function probeGrokAuth(home, platform, env, isolated) {
     return expiresAt > Date.now()
   })
   return signedIn ? true : null
+}
+
+// `kimi-cli` is one route over two installs. Kimi Code 2.x reads `KIMI_CODE_HOME`, then
+// `~/.kimi-code`, and finally the Kimi CLI 1.x share dir (`KIMI_SHARE_DIR` or `~/.kimi`).
+// An explicit `KIMI_CODE_HOME` is the whole answer: falling back from it would borrow a
+// login from an install the user pointed away from.
+function probeKimiAuth(home, platform, env, isolated) {
+  const file = ['credentials', 'kimi-code.json']
+  const candidates = []
+  const codeHome = rawEnvValue(env, 'KIMI_CODE_HOME', platform).trim()
+  if (codeHome !== '') {
+    if (!isAbsoluteFor(codeHome, platform)) return null
+    candidates.push(join(codeHome, ...file))
+  } else if (!isolated) {
+    const codeDir = join(home, '.kimi-code')
+    candidates.push(join(codeDir, ...file))
+    // Kimi Code 2.x reads the 1.x share dir only while migrating, and OAuth credentials are not
+    // migrated. So a 1.x file beside a 2.x home is a leftover: trusting it would report a login
+    // that the 2.x install no longer has.
+    if (!existsSync(codeDir)) {
+      const shareDir = rawEnvValue(env, 'KIMI_SHARE_DIR', platform).trim()
+      // A relative share dir is unknown, exactly as a relative KIMI_CODE_HOME is: guessing the
+      // default home there would report a login from a directory the CLI never reads.
+      if (shareDir !== '' && !isAbsoluteFor(shareDir, platform)) return null
+      candidates.push(shareDir !== '' ? join(shareDir, ...file) : join(home, '.kimi', ...file))
+    }
+  }
+  // A credential file is a session only while it still carries a token.
+  const tokens = { stringGroups: [[['refresh_token']], [['access_token']]] }
+  return candidates.some(candidate => probeFile(candidate, tokens) === true) ? true : null
+}
+
+// OpenCode 2.x keeps its login in `<data dir>/opencode.db`, table `credential`; `auth.json` is a
+// v1 leftover that 2.x neither writes nor deletes. So a 2.x install answers from its database,
+// and the leftover file is not consulted at all — a migrated user who signed out in 2.x would
+// otherwise look signed in forever, with the Sign in button hidden.
+const OPENCODE_AUTH_JSON = {
+  default: { env: 'XDG_DATA_HOME', base: ['.local', 'share'], path: ['opencode', 'auth.json'] },
+  objectValues: true,
+}
+
+// The directory the app keeps its data in, or `null` when an override is set but cannot be resolved
+// (a relative path depends on the CLI's working directory, which the inventory does not know).
+// OpenCode resolves its data directory through xdg-basedir on every platform — there is no
+// macOS or Windows branch to mirror, and both read XDG_DATA_HOME like Linux does.
+function openCodeDataDir(home, platform, env, isolated) {
+  const override = rawEnvValue(env, 'XDG_DATA_HOME', platform).trim()
+  if (override !== '' && !isAbsoluteFor(override, platform)) return null
+  if (override !== '') return join(override, 'opencode')
+  return isolated ? undefined : join(home, '.local', 'share', 'opencode')
+}
+
+// `opencode.db` plus any preview-channel `opencode-<channel>.db` in the data directory.
+function openCodeDatabases(dir) {
+  if (dir === undefined) return []
+  try {
+    return readdirSync(dir)
+      .filter(name => /^opencode(-.+)?\.db$/u.test(name))
+      .sort()
+      .map(name => join(dir, name))
+  } catch {
+    return []
+  }
+}
+
+// What the app's database says about a login, read only and without waiting: a probe that answers
+// "unknown" is worth more than one that holds the CLI's lock.
+//   a number  — the `credential` table exists and holds that many rows (0 means signed out)
+//   'no-table' — a 1.x database: it stores sessions, and its login stayed in auth.json
+//   undefined — cannot be read at all
+function openCodeCredentials(file) {
+  let db
+  try {
+    db = new DatabaseSync(file, { readOnly: true })
+    db.exec('PRAGMA busy_timeout = 0')
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'credential'").get()
+    if (table === undefined) return 'no-table'
+    return Number(db.prepare('SELECT COUNT(*) AS n FROM credential').get()?.n ?? 0)
+  } catch {
+    return undefined
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+
+// `OPENCODE_DB` may be absolute, `:memory:`, or relative to the data directory. A Windows drive
+// with no separator (`C:custom.db`) is relative to that drive's working directory, which the
+// inventory cannot know — the CLI resolves it somewhere else entirely. The check runs on every
+// platform: on POSIX `C:custom.db` is an ordinary relative name, and reading it as unknown costs
+// a status the user could have had, which is the safe direction.
+const isDriveRelative = value => /^[A-Za-z]:(?![\\/])/u.test(value)
+
+function openCodeDatabaseFiles(home, platform, env, isolated, override) {
+  if (override !== '') {
+    if (override === ':memory:') return null
+    if (isAbsoluteFor(override, platform)) return [override]
+    if (isDriveRelative(override)) return null
+    // A plain relative name is joined onto the data directory, exactly as the CLI resolves it.
+    const dir = openCodeDataDir(home, platform, env, isolated)
+    return dir === undefined || dir === null ? null : [join(dir, override)]
+  }
+  const dir = openCodeDataDir(home, platform, env, isolated)
+  // An unusable data directory is unknown, not a reason to read the v1 file instead.
+  if (dir === null) return null
+  return openCodeDatabases(dir)
+}
+
+function probeOpenCodeAuth(home, platform, env, isolated) {
+  const override = rawEnvValue(env, 'OPENCODE_DB', platform).trim()
+  const databases = openCodeDatabaseFiles(home, platform, env, isolated, override)
+  if (databases === null) return null
+
+  // Any credential counts: which `integration_id` means "signed in to a model" is not pinned
+  // down, and filtering on a guess would report a signed-in user as signed out. `active` is no
+  // use either — 2.x inserts without it, so it stays false/NULL even for a live login.
+  let sawCredentialTable = false
+  let sawLoginDatabase = false
+  let sawUnreadableDatabase = false
+  for (const file of databases) {
+    const stored = openCodeCredentials(file)
+    if (stored === 'no-table') {
+      // A 1.x database: it holds sessions, and its login is still the v1 file.
+      sawLoginDatabase = true
+      continue
+    }
+    if (stored === undefined) {
+      sawUnreadableDatabase = true
+      continue
+    }
+    sawCredentialTable = true
+    if (stored > 0) return true
+  }
+  // A database that knows about credentials speaks for the install, even when it holds none: that
+  // is what a 2.x logout leaves behind, and the v1 file must not undo it.
+  if (sawCredentialTable) return null
+  // A database we could not read might be the 2.x one, so the v1 file cannot answer for the install.
+  if (sawUnreadableDatabase) return null
+  // Only 1.x databases (or none at all): the login is the v1 file.
+  if (databases.length > 0 && !sawLoginDatabase) return null
+  const file = resolvePlatformFile(OPENCODE_AUTH_JSON, home, platform, env, { isolated })
+  return file === undefined ? null : probeFile(file, OPENCODE_AUTH_JSON)
 }
 
 function resolvePlatformFile(spec, home, platform, env, { isolated = false } = {}) {
@@ -844,9 +1003,11 @@ function probeOne(executable, check, { home, platform, env, extraEnv, isolated, 
       : Promise.resolve(null)
   }
   if (check.grokAuth === true) return Promise.resolve(probeGrokAuth(home, platform, fileEnv, isIsolated))
+  if (check.kimiAuth === true) return Promise.resolve(probeKimiAuth(home, platform, fileEnv, isIsolated))
+  if (check.openCodeAuth === true) return Promise.resolve(probeOpenCodeAuth(home, platform, fileEnv, isIsolated))
   if (check.file !== undefined) {
     const file = resolveSimpleFile(check, home, platform, fileEnv, { isolated: isIsolated })
-    return Promise.resolve(file === undefined ? null : probeFile(file))
+    return Promise.resolve(file === undefined ? null : probeFile(file, check))
   }
   if (check.appDataFile !== undefined) {
     if (isIsolated) return Promise.resolve(null)

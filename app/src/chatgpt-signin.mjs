@@ -89,8 +89,13 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
   const setState = next => { state = next; publish() }
   let refreshInFlight
   let activeSignIn
-  let signingOut = false
+  let signingOutCount = 0
   let credentialWriteFailed = false
+  let credentialReadFailed = false
+  // Monotonic epoch bumped whenever credentials or account identity are committed or
+  // invalidated. In-flight operations outside the serialized queue (notably listModels)
+  // capture it and must not apply state transitions or cache updates once it moved on.
+  let authEpoch = 0
   const modelReasoning = new Map()
   let queue = Promise.resolve()
   const exclusive = work => {
@@ -98,13 +103,25 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
     queue = result.catch(() => {})
     return result
   }
-  const fail = (next, code) => { setState(next); return new ChatGPTSignInError(next, code) }
+  // fail() only constructs a typed error. State transitions are applied explicitly at each
+  // operation boundary (applyState / setState), so errors raised inside shared helpers or
+  // swallowed paths (signOut revocation) can never mutate state as a side effect.
+  const fail = (next, code) => new ChatGPTSignInError(next, code)
+  // Entering sign-in, a lockout or a sign-out invalidates every operation still holding
+  // credentials or catalog data minted before it.
+  const applyState = next => {
+    if ((next === 'needs-sign-in' || next === 'signed-out' || next === 'signing-in') && state !== next) authEpoch += 1
+    setState(next)
+  }
   const checkSupported = () => {
     supportChecked = true
     return store.supported()
   }
   const supported = () => {
-    if (!checkSupported()) throw fail('unsupported', 'secure-storage-unavailable')
+    if (!checkSupported()) {
+      setState('unsupported')
+      throw fail('unsupported', 'secure-storage-unavailable')
+    }
   }
   try {
     if (platform === 'darwin') {
@@ -120,7 +137,13 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
     } else {
       record = await store.read()
     }
-  } catch { state = 'temporarily-unavailable' }
+  } catch {
+    // The existing ciphertext could not be decrypted or parsed (corrupt file, locked
+    // keychain). Fail closed for the process lifetime: writing anything would risk
+    // destroying credentials that may still be valid on disk.
+    credentialReadFailed = true
+    state = 'temporarily-unavailable'
+  }
   const connectionState = () => record?.tokens ? (record.tokens.scopes.includes(PLAN_SCOPE) ? 'connected' : 'plan-usage-off')
     : record?.needsSignIn ? 'needs-sign-in' : 'signed-out'
   if (record) state = connectionState()
@@ -128,6 +151,7 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
     supported()
     try { await store.write(next) } catch {
       credentialWriteFailed = true
+      setState('temporarily-unavailable')
       throw fail('temporarily-unavailable', 'secure-storage-failed')
     }
     credentialWriteFailed = false
@@ -240,8 +264,8 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
     const combined = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])])
     return exclusive(async () => {
       supported()
-      if (state === 'temporarily-unavailable' && !record) throw fail(state, 'secure-storage-failed')
-      setState('signing-in')
+      if (credentialReadFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
+      applyState('signing-in')
       let server
       let removeAbort = () => {}
       try {
@@ -305,11 +329,16 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
         combined.throwIfAborted()
         await save({ ...record, clientId, issuer: config.issuer, subject: claims.sub,
           account: { ...(typeof claims.email === 'string' ? { email: claims.email } : {}), ...(typeof claims.name === 'string' ? { name: claims.name } : {}) }, tokens, needsSignIn: false })
+        authEpoch += 1
         setState(connectionState())
         return status()
       } catch (error) {
-        if (combined.aborted) throw fail(connectionState(), 'sign-in-cancelled')
-        if (error instanceof ChatGPTSignInError) { setState(error.state); throw error }
+        if (combined.aborted) {
+          applyState(connectionState())
+          throw fail(connectionState(), 'sign-in-cancelled')
+        }
+        if (error instanceof ChatGPTSignInError) { applyState(error.state); throw error }
+        applyState(connectionState())
         throw fail(connectionState(), 'sign-in-failed')
       } finally {
         removeAbort()
@@ -319,46 +348,70 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
   }
   const refresh = () => {
     refreshInFlight ??= exclusive(async () => {
-      supported()
-      if (credentialWriteFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
-      if (!record?.tokens?.refreshToken || state === 'needs-sign-in') throw fail('needs-sign-in', 'sign-in-required')
-      const config = await discover()
-      if (record.issuer !== config.issuer) throw fail('needs-sign-in', 'issuer-changed')
-      const response = await post(config.token_endpoint, { grant_type: 'refresh_token', client_id: record.clientId,
-        refresh_token: record.tokens.refreshToken, resource: RESOURCE })
-      if (!response.ok) {
-        if (response.status >= 400 && response.status < 500) {
-          const body = await json(response)
-          if (TERMINAL.has(body?.error)) { await clearTokens(true); throw fail('needs-sign-in', 'refresh-rejected') }
+      try {
+        supported()
+        if (credentialReadFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
+        if (credentialWriteFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
+        if (!record?.tokens?.refreshToken || state === 'needs-sign-in') throw fail('needs-sign-in', 'sign-in-required')
+        const config = await discover()
+        if (record.issuer !== config.issuer) throw fail('needs-sign-in', 'issuer-changed')
+        const response = await post(config.token_endpoint, { grant_type: 'refresh_token', client_id: record.clientId,
+          refresh_token: record.tokens.refreshToken, resource: RESOURCE })
+        if (!response.ok) {
+          if (response.status >= 400 && response.status < 500) {
+            const body = await json(response)
+            if (TERMINAL.has(body?.error)) { await clearTokens(true); throw fail('needs-sign-in', 'refresh-rejected') }
+          }
+          success(response)
         }
-        success(response)
+        const body = await json(response)
+        if (body?.id_token !== undefined) await validateIdentity(body.id_token, config, record.clientId)
+        const tokens = tokenSet(body, record.tokens)
+        await save({ ...record, tokens, needsSignIn: false })
+        setState(connectionState())
+        return status()
+      } catch (error) {
+        // refresh runs inside the serialized queue, so its errors are never stale and
+        // their typed state is the correct transition for the machine.
+        if (error instanceof ChatGPTSignInError) applyState(error.state)
+        throw error
       }
-      const body = await json(response)
-      if (body?.id_token !== undefined) await validateIdentity(body.id_token, config, record.clientId)
-      const tokens = tokenSet(body, record.tokens)
-      await save({ ...record, tokens, needsSignIn: false })
-      setState(connectionState())
-      return status()
     }).finally(() => { refreshInFlight = undefined })
     return refreshInFlight
   }
+  // Tokens that are gone or locked out must never be reported with the still-'connected'
+  // state: a sign-in-required error while sign-out is in flight is already a sign-out.
+  const signInRequired = () => {
+    if (signingOutCount > 0) return new ChatGPTSignInError('signed-out', 'sign-in-required')
+    if ((state === 'connected' || state === 'plan-usage-off') && !record?.tokens) return new ChatGPTSignInError('signed-out', 'sign-in-required')
+    return new ChatGPTSignInError(state, 'sign-in-required')
+  }
   const getAccessToken = async () => {
     supported()
+    if (credentialReadFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
     if (credentialWriteFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
-    if (signingOut || !record?.tokens || state === 'needs-sign-in' || state === 'signing-in') throw new ChatGPTSignInError(state, 'sign-in-required')
+    const unavailable = () => signingOutCount > 0 || !record?.tokens || state === 'needs-sign-in' || state === 'signing-in'
+    if (unavailable()) throw signInRequired()
     if (refreshInFlight) await refreshInFlight
-    if (signingOut || !record?.tokens) throw new ChatGPTSignInError(state, 'sign-in-required')
+    if (unavailable()) throw signInRequired()
     if (record.tokens.expiresAt - now() < 5 * 60_000) await refresh()
-    if (signingOut || !record?.tokens) throw new ChatGPTSignInError(state, 'sign-in-required')
+    if (unavailable()) throw signInRequired()
     recoverConnection()
-    if (!record.tokens.scopes.includes(PLAN_SCOPE)) throw fail('plan-usage-off', 'plan-usage-required')
+    if (!record.tokens.scopes.includes(PLAN_SCOPE)) {
+      setState('plan-usage-off')
+      throw fail('plan-usage-off', 'plan-usage-required')
+    }
     return record.tokens.accessToken
   }
   const signOut = () => {
-    signingOut = true
+    // Reject before touching the counter or aborting an active sign-in: a fail-closed
+    // credential store makes this sign-out doomed from the start.
+    if (credentialReadFailed) return Promise.reject(fail('temporarily-unavailable', 'secure-storage-failed'))
+    signingOutCount += 1
     activeSignIn?.abort()
     return exclusive(async () => {
       supported()
+      if (credentialReadFailed) throw fail('temporarily-unavailable', 'secure-storage-failed')
       let revoked = false
       try {
         if (record?.tokens?.refreshToken) {
@@ -371,27 +424,40 @@ export async function createChatGPTSignIn({ userData, safeStorage, fs, platform 
       } catch {}
       await clearTokens(false)
       modelReasoning.clear()
-      setState('signed-out')
+      applyState('signed-out')
       return { ...status(), remoteRevocationConfirmed: revoked }
-    }).finally(() => { signingOut = false })
+    }).finally(() => { signingOutCount -= 1 })
   }
   const listModels = async () => {
+    const epoch = authEpoch
     const token = await getAccessToken()
-    const response = await request(endpoints.models_endpoint ?? `${RESOURCE}/models`, { headers: { authorization: `Bearer ${token}` } })
-    success(response)
-    const body = await json(response)
-    if (!Array.isArray(body?.models)) throw fail('temporarily-unavailable', 'invalid-models')
-    recoverConnection()
-    modelReasoning.clear()
-    for (const model of body.models) {
-      const slug = typeof model?.slug === 'string' ? model.slug.trim().toLowerCase() : ''
-      if (!slug) continue
-      const efforts = reasoningEffortsOf(model)
-      if (efforts === false) modelReasoning.set(slug, false)
-      else if (efforts !== undefined) modelReasoning.set(slug, true)
+    try {
+      const response = await request(endpoints.models_endpoint ?? `${RESOURCE}/models`, { headers: { authorization: `Bearer ${token}` } })
+      success(response)
+      const body = await json(response)
+      if (!Array.isArray(body?.models)) throw fail('temporarily-unavailable', 'invalid-models')
+      // The models request outlives the token it was minted under: a sign-out, re-auth or
+      // identity lockout completing while it was in flight must neither be overwritten by
+      // this stale outcome nor have the reasoning cache repopulated behind its back.
+      if (epoch === authEpoch) {
+        recoverConnection()
+        modelReasoning.clear()
+        for (const model of body.models) {
+          const slug = typeof model?.slug === 'string' ? model.slug.trim().toLowerCase() : ''
+          if (!slug) continue
+          const efforts = reasoningEffortsOf(model)
+          if (efforts === false) modelReasoning.set(slug, false)
+          else if (efforts !== undefined) modelReasoning.set(slug, true)
+        }
+      }
+      return body.models.filter(model => model?.visibility === 'list' && typeof model.slug === 'string' && typeof model.display_name === 'string')
+        .map(modelSummary)
+    } catch (error) {
+      // The caller still receives the failure; only the global state transition is
+      // suppressed when the credentials this request ran under were since invalidated.
+      if (epoch === authEpoch && error instanceof ChatGPTSignInError) applyState(error.state)
+      throw error
     }
-    return body.models.filter(model => model?.visibility === 'list' && typeof model.slug === 'string' && typeof model.display_name === 'string')
-      .map(modelSummary)
   }
   const isReasoningModel = id => (typeof id === 'string' ? modelReasoning.get(id.trim().toLowerCase()) : undefined)
   return { signIn, refresh, signOut, getAccessToken, listModels, isReasoningModel, status }

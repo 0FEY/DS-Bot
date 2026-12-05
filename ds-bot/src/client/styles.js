@@ -1258,6 +1258,8 @@ button:hover .bt-you{background:color-mix(in srgb,var(--bt-ink) 9%,var(--bt-side
 body[data-ds-dark-theme] .bt-menu{background:color-mix(in srgb,var(--bt-card) 96%,var(--bt-ink) 4%)}
 .bt-menu button{display:flex;align-items:center;gap:4px;width:100%;min-height:30px;text-align:left;border:0;background:none;border-radius:6px;padding:6px 8px;font:inherit;font-size:13px;line-height:18px;color:var(--bt-ink);cursor:pointer;box-sizing:border-box}
 .bt-menu button:hover{background:var(--bt-hover)}
+.bt-menu button[data-danger]{color:var(--bt-danger)}
+.bt-menu button[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-menu button svg{flex:none;width:16px;height:16px;margin:0 1px}
 .bt-menu .bt-danger{color:var(--bt-danger)}
 .bt-menu-sep{height:.5px;flex:none;background:var(--bt-line-2);margin:4px 8px}
@@ -1347,6 +1349,7 @@ body[data-ds-dark-theme] .bt-palette{background:color-mix(in srgb,var(--bt-card)
 .bt-sel:disabled{opacity:.45;cursor:default}
 .bt-sel:focus-visible{outline:none;border-color:var(--bt-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--bt-accent) 22%,transparent)}
 .bt-sel[data-placeholder] .bt-sel-label{color:var(--bt-ink-3)}
+.bt-sel[data-danger]{color:var(--bt-danger)}
 .bt-sel-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-sel-caret{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-ink-3);transition:color .12s ease,${spring(SPRING_SHAPE, 'transform')}}
 .bt-sel:hover:not(:disabled) .bt-sel-caret,.bt-sel[aria-expanded=true] .bt-sel-caret{color:var(--bt-ink-2)}
@@ -1367,6 +1370,8 @@ body[data-ds-dark-theme] .bt-menu.bt-sel-menu{background:color-mix(in srgb,var(-
 .bt-menu button.bt-sel-opt{flex:none;justify-content:space-between;gap:8px;min-height:30px;padding:6px 8px}
 .bt-menu.bt-sel-menu[data-compact] button.bt-sel-opt{min-height:28px;padding:4px 8px}
 .bt-menu button.bt-sel-opt[aria-selected=true]{font-weight:500}
+.bt-menu button.bt-sel-opt[data-danger],.bt-menu button.bt-sel-opt[data-danger] .bt-sel-tick{color:var(--bt-danger)}
+.bt-menu button.bt-sel-opt[data-danger]:hover{background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 .bt-menu button.bt-sel-opt:disabled{opacity:.38;color:var(--bt-ink-3);cursor:default}
 .bt-menu button.bt-sel-opt:disabled:hover{background:none}
 .bt-sel-tick{flex:none;width:15px;height:15px;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-accent)}
@@ -1376,6 +1381,7 @@ button.bt-select{display:inline-flex;align-items:center;line-height:18px;white-s
 .bt-set-control>.bt-model-trigger:not([data-wide]){min-width:148px;min-height:34px;padding:5px 10px 5px 12px;justify-content:space-between;border-radius:8px;border:.5px solid var(--bt-line-2);background:var(--bt-hover);box-shadow:none;font-size:13px}
 .bt-set-control>.bt-model-trigger:not([data-wide]):hover,.bt-set-control>.bt-model-trigger:not([data-wide])[aria-expanded=true]{background:var(--bt-active)}
 .bt-select:hover:not(:disabled){background-color:var(--bt-active)}
+.bt-select[data-danger]{color:var(--bt-danger)}
 .bt-select:disabled{opacity:.45;cursor:default}
 /* The open list is drawn by the system, which follows color-scheme rather than the theme's colors. */
 body[data-ds-dark-theme] .bt-select{color-scheme:dark}

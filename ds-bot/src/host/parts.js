@@ -2944,7 +2944,8 @@ export function install(rt) {
       // misclassify a recovery re-enqueue as fresh user input that clears the guard.
       if (recoveryEntry !== undefined) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, copy)
       if (isSilentRelay(message)) {
-        if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
+        agent.inject(copy)
+        flushNeeded = true
       } else if (isWakingSource(message.source)) {
         followupPartInput(agent, copy, heldOrigins?.get(message))
         flushNeeded = true
