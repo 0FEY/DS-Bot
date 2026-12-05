@@ -52,6 +52,7 @@ async function createRealDshHost(t, {
   existingRootDir,
   extraProviders = [],
   beforeMount,
+  afterRuntime,
 } = {}) {
   const baseDir = existingRootDir ?? mkdtempSync(join(tmpdir(), 'ds-bot-pool-'))
   if (!existingRootDir) tempDirs.push(baseDir)
@@ -229,6 +230,7 @@ async function createRealDshHost(t, {
           sessionIdleSweepMs: opts.sessionIdleSweepMs ?? sessionIdleSweepMs,
           memory: false,
         })
+        afterRuntime?.(mountedRt)
       },
     }
     const mountedFiber = root.plugin(plugin)
@@ -1815,4 +1817,115 @@ test('real DSH retired legacy task switching entry shares foreground heldBack ow
     releaseFlush.resolve()
     await firstHeldBack?.catch(() => {})
   }
+})
+
+test('real DSH cold startup: heldBack automatically hands off to the new foreground key when legacy task migration rekeys a sampled source', { timeout: 20_000 }, async (t) => {
+  const warm = await createRealDshHost(t, {})
+  const { root, rt, home, baseDir, teamDir } = warm
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Cold Rekey Fixture', role: 'Tester', model: 'pool-test/m1' })
+  const dm = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(dm)?.status === 'idle' && root.agents.get(dm)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+
+  const { sessionId: sourceId } = await rt.createManagedSession({ cwd: teamDir })
+  const { sessionId: taskTarget } = await rt.createManagedSession({ cwd: teamDir })
+  const sourceAgent = root.agents.get(sourceId)
+  const transferId = 'cold-rekey-auto-handoff'
+  const text = 'Pending legacy task input must auto-forward after rekey'
+  sourceAgent.send(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', transferId } }), 'next-turn', false)
+  await root.sessions.flush(sourceAgent.session)
+
+  const taskId = 'cold-rekey-legacy-task'
+  ;(rt.state.bots[bot.id].tasks ??= []).push({
+    id: taskId,
+    sessionId: taskTarget,
+    title: 'Active legacy task',
+    status: 'running',
+    segments: [{ sessionId: sourceId, endedAt: Date.now() }],
+  })
+  rt.state.switching[sourceId] = { botId: bot.id, next: taskTarget }
+  await rt.save()
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-cold-rekey-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  const handOnHeldEntered = Promise.withResolvers()
+  const migrationMayStart = Promise.withResolvers()
+  const recoveryMayScan = Promise.withResolvers()
+  const migrated = Promise.withResolvers()
+  t.after(() => {
+    migrationMayStart.resolve()
+    recoveryMayScan.resolve()
+  })
+  let heldPaused = false
+  const reopened = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount: host => host.provide('schedule', { catalog: async () => [], list: async () => [] }),
+    afterRuntime(cold) {
+      const load = cold.load
+      cold.load = (...args) => {
+        const stack = new Error().stack
+        if (!heldPaused && stack?.split('\n')[2]?.includes('at handOnHeld')) {
+          heldPaused = true
+          handOnHeldEntered.resolve()
+          return recoveryMayScan.promise.then(() => load(...args))
+        }
+        return load(...args)
+      }
+      const maps = cold.adoptLiveTurnMaps
+      cold.adoptLiveTurnMaps = async (...args) => {
+        await migrationMayStart.promise
+        return maps?.(...args)
+      }
+      const migrate = cold.reconcileTasksAfterRestart
+      cold.reconcileTasksAfterRestart = async (...args) => {
+        const outcome = await migrate(...args)
+        migrated.resolve(outcome)
+        return outcome
+      }
+    },
+  })
+
+  const cold = reopened.rt
+  assert.equal(cold.schedulesPending(), false)
+  await Promise.race([
+    handOnHeldEntered.promise,
+    delay(5000).then(() => { throw new Error('startup recovery never entered handOnHeld') }),
+  ])
+  assert.equal(cold.state.bots[bot.id].tasks.find(x => x.id === taskId)?.status, 'running')
+  // Wait past the 3s startup timer so both startup entry points sample the legacy task key.
+  await delay(3300)
+  assert.equal(cold.taskOwners.has(taskTarget), true)
+
+  migrationMayStart.resolve()
+  const outcome = await Promise.race([
+    migrated.promise,
+    delay(5000).then(() => { throw new Error('startup did not retire legacy task') }),
+  ])
+  assert.equal(outcome.retiredStateTasks, 1)
+  assert.equal(cold.taskOwners.has(taskTarget), false)
+
+  recoveryMayScan.resolve()
+  await cold.adoptLiveWork()
+
+  const count = sid => (reopened.root.agents.get(sid)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.source?.transferId === transferId).length
+  const calls = () => [...reopened.seenPrompts.values()].flat()
+    .filter(history => history.some(m => m.role === 'user' && m.text.includes(text))).length
+
+  // Without calling heldBack() manually or sending a new message, DM must auto-receive strictly once.
+  await settle(
+    () => count(dm) === 1 && reopened.root.agents.get(dm)?.status === 'idle' && cold.state.switching[sourceId] === undefined,
+    5000,
+    'rekeyed heldBack source must auto-forward to foreground chat and clear state.switching',
+  )
+  const inbox = await cold.readSessionInbox(sourceId)
+  assert.equal(inbox.nextTurn.some(m => m.source?.transferId === transferId), false, 'source inbox copy must be cleared')
+  assert.equal(count(taskTarget), 0, 'retired task target must never receive a copy')
+  assert.equal(calls(), 1, 'forwarded input must reach the model strictly once')
 })

@@ -3429,8 +3429,16 @@ export function install(rt) {
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
       if (heldBackKeyOf(sessionId, owner) !== key) continue
       const target = threadTargetOf(sessionId, owner)
-      if (target === sessionId) units.push({ kind: 'same', key, sessionId })
-      else if (!targets.has(target)) targets.set(target, { kind: 'target', key, target })
+      if (target === sessionId) {
+        units.push({ kind: 'same', key, sessionId, sources: [sessionId] })
+      } else {
+        let unit = targets.get(target)
+        if (unit === undefined) {
+          unit = { kind: 'target', key, target, sources: [] }
+          targets.set(target, unit)
+        }
+        unit.sources.push(sessionId)
+      }
     }
     units.push(...targets.values())
     return units
@@ -3444,23 +3452,39 @@ export function install(rt) {
     }
     run = { again: false, promise: undefined }
     heldBackRuns.set(key, run)
+    const handoffKeys = new Set()
     run.promise = (async () => {
-      do {
-        run.again = false
-        const units = heldBackUnitsFor(key)
-        let failure
-        for (const unit of units) {
-          try {
-            await handOnHeld(unit)
-          } catch (error) {
-            failure ??= error
+      try {
+        do {
+          run.again = false
+          const units = heldBackUnitsFor(key)
+          let failure
+          for (const unit of units) {
+            try {
+              const drift = await handOnHeld(unit)
+              if (drift?.driftedSameKey === true) run.again = true
+              for (const nextKey of drift?.driftedKeys ?? []) {
+                if (nextKey !== key) handoffKeys.add(nextKey)
+              }
+            } catch (error) {
+              failure ??= error
+            }
           }
+          if (failure !== undefined) throw failure
+        } while (run.again)
+      } finally {
+        if (heldBackRuns.get(key) === run) heldBackRuns.delete(key)
+      }
+      if (handoffKeys.size > 0) {
+        const nextRuns = [...handoffKeys].map(nextKey => runHeldBackKey(nextKey))
+        if (nextRuns.length === 1) await nextRuns[0]
+        else {
+          const settled = await Promise.allSettled(nextRuns)
+          const failed = settled.find(result => result.status === 'rejected')
+          if (failed !== undefined) throw failed.reason
         }
-        if (failure !== undefined) throw failure
-      } while (run.again)
-    })().finally(() => {
-      if (heldBackRuns.get(key) === run) heldBackRuns.delete(key)
-    })
+      }
+    })()
     return run.promise
   }
 
@@ -3553,8 +3577,27 @@ export function install(rt) {
 
   async function handOnHeld(unit) {
     await rt.load()
-    if (rt.readOnly() !== undefined) return
+    if (rt.readOnly() !== undefined) return { driftedKeys: new Set(), driftedSameKey: false }
     let retryNeeded = false
+    const driftedKeys = new Set()
+    let driftedSameKey = false
+    const noteSourceDrift = (sid) => {
+      const owner = state.switching?.[sid]
+      if (owner === undefined) return
+      const currentKey = heldBackKeyOf(sid, owner)
+      if (unit?.key !== undefined && currentKey !== unit.key) {
+        driftedKeys.add(currentKey)
+        return
+      }
+      const currentTarget = threadTargetOf(sid, owner)
+      if (
+        (unit?.kind === 'same' && currentTarget !== sid)
+        || (unit?.kind === 'target' && (currentTarget === sid || currentTarget !== unit.target))
+      ) {
+        driftedSameKey = true
+      }
+    }
+    for (const sid of unit?.sources ?? []) noteSourceDrift(sid)
     const samePart = []
     const byTarget = new Map()
     let insertionIndex = 0
@@ -3664,7 +3707,9 @@ export function install(rt) {
       // switching or already moved on to a newer part, defer so we never deliver handoffs,
       // input, or reminders onto a retiring part.
       if (switches.has(target)
-        || ready.some(entry => activeHeldSources.has(entry.sessionId) || threadTargetOf(entry.sessionId, entry.owner) !== target)) {
+        || ready.some(entry => activeHeldSources.has(entry.sessionId)
+          || (unit?.key !== undefined && heldBackKeyOf(entry.sessionId, entry.owner) !== unit.key)
+          || threadTargetOf(entry.sessionId, entry.owner) !== target)) {
         retryNeeded = true
         continue
       }
@@ -3820,6 +3865,7 @@ export function install(rt) {
     }
     if (!retryNeeded) heldRetryCount = 0
     else scheduleHeldBackRetry()
+    return { driftedKeys, driftedSameKey }
   }
 
   // `hard`: past the hard line or the window, the part moves on even without a note
