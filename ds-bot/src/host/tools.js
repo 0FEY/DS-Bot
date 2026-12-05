@@ -29,8 +29,7 @@ import { foregroundAddress, ownChatSessions } from './threads.js'
 import { captureMentionRefs, mentionSpans } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
 import { inlineToolSchemaRefs, plainToolSchema } from './tool-schema.js'
-import { viewCardText } from './parts.js'
-import { checkShownView, showViewDescription, showViewParameters } from 'deep-view/core'
+import { checkShownView, showViewDescription, showViewParameters, viewCardText } from 'deep-view/core'
 import { BUILTIN_PACKS, install as installBuiltinPacks } from './builtin-packs.js'
 
 export const output = { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] }
@@ -467,7 +466,23 @@ export function install(rt) {
         ...(workRef ? { workRef } : {}),
       },
     })
-    const fgWork = writableCoordDb() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
+    const dispatchLease = rt.teamWriteLease?.()
+    const hasLiveWriteLease = () => {
+      if (rt.readOnly?.() !== undefined) return false
+      if (typeof rt.teamWriteLease !== 'function') return true
+      if (dispatchLease === undefined) return false
+      if (typeof rt.assertTeamWriteLease === 'function') {
+        try {
+          rt.assertTeamWriteLease(dispatchLease)
+        } catch {
+          return false
+        }
+      } else if (rt.teamWriteLease() === undefined) {
+        return false
+      }
+      return true
+    }
+    const fgWork = writableCoordDb() && hasLiveWriteLease() ? rt.ensureForegroundWorkForBot?.(targetId) : undefined
     const notePayload = {
       role,
       text,
@@ -481,7 +496,7 @@ export function install(rt) {
       exchangeId,
     }
     if (typeof rt.dispatchNote === 'function') {
-      await rt.dispatchNote(targetAddr, message, {
+      const dispatchResult = await rt.dispatchNote(targetAddr, message, {
         ...(fgWork ? { workId: fgWork.workId } : {}),
         ...(resolvedSession ? { sessionId: resolvedSession } : {}),
         senderAddress: senderAddress ?? (senderId ? foregroundAddress(senderId) : 'system:user'),
@@ -491,6 +506,36 @@ export function install(rt) {
         bodyPreview: oneLine(text, 400),
         payload: notePayload,
       })
+      const deliveredNow = dispatchResult === undefined
+        ? true
+        : (dispatchResult === true || dispatchResult?.delivered === true)
+      const queuedInDb = dispatchResult?.queuedInDb === true
+      const leaseStillValid = hasLiveWriteLease()
+      if (!deliveredNow && !queuedInDb) {
+        const readOnlyReason = rt.readOnly?.()
+        const error = new Error(
+          readOnlyReason !== undefined
+            ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+            : !leaseStillValid
+              ? 'Not sent: silent note could not be delivered because this host lost the team write lease.'
+              : 'Not sent: silent note could not be delivered to the target Bot.',
+        )
+        error.code = readOnlyReason !== undefined ? 'bot/read-only' : (!leaseStillValid ? 'ELOCKLOST' : 'bot/note-not-delivered')
+        error.delivered = false
+        error.queued = false
+        throw error
+      }
+      if (!leaseStillValid) {
+        const error = new Error(
+          deliveredNow
+            ? 'Silent note was delivered, but this host lost the team write lease before finalizing history; do not retry blindly.'
+            : 'Silent note was queued in the coordination store, but this host lost the team write lease before delivery could be confirmed; do not retry blindly.',
+        )
+        error.code = 'ELOCKLOST'
+        error.delivered = deliveredNow
+        error.queued = queuedInDb
+        throw error
+      }
       void Promise.resolve(rt.recordPairExchange?.({
         id: exchangeId,
         from: senderId,
@@ -501,8 +546,20 @@ export function install(rt) {
         workRef,
         length,
         files,
+        delivered: deliveredNow || queuedInDb,
       })).catch(err => rt.warn?.('ds-bot: recording pair exchange failed: %s', err?.message ?? err))
       return exchangeId
+    }
+    if (!hasLiveWriteLease()) {
+      const readOnlyReason = rt.readOnly?.()
+      const error = new Error(
+        readOnlyReason !== undefined
+          ? `Not sent: silent note could not be delivered (${readOnlyReason})`
+          : 'Not sent: silent note could not be delivered because this host lost the team write lease.',
+      )
+      error.code = readOnlyReason !== undefined ? 'bot/read-only' : 'ELOCKLOST'
+      error.delivered = false
+      throw error
     }
     if (fgWork !== undefined) {
       rt.coordDb.receiveMessage({
@@ -767,9 +824,24 @@ export function install(rt) {
         : finalStatus === 'queued'
           ? 'queued'
           : 'running'
+      // A work queued behind another's write lock is not "busy": name the lock instead of the
+      // target, and resolve the holder to a display name — a Bot id stays on the host.
+      const workspaceHolder = finalStatus === 'queued' && !transientIo && finalWork?.workspaceMode === 'write'
+        ? rt.coordDb?.workspaceWriteHolder?.(finalWork?.workspaceDir, created.workId)
+        : undefined
+      const holderName = workspaceHolder === undefined
+        ? undefined
+        : rt.botOf?.(workspaceHolder.bot_id)?.name ?? 'another Bot'
+      // Only a lock held by someone else, while the target itself is free, makes the folder the
+      // reason. A busy target — or its own earlier work holding the folder — is just busy.
+      const holderIsTarget = workspaceHolder !== undefined
+        && (workspaceHolder.bot_id === target.id || workspaceHolder.bot_id === rt.chatOf?.(target.id))
+      const waitingOnOther = holderName !== undefined && !holderIsTarget && status === 'idle'
       const queuedReason = transientIo
         ? 'queued for retry after a transient I/O error; not delivered yet'
-        : `queued while ${target.name} is busy`
+        : waitingOnOther
+          ? `queued for the write lock on ${finalWork?.workspaceDir}, held by ${holderName}`
+          : `queued while ${target.name} is busy`
       const ioLabel = dispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
       const receipts = {
         needs_verification: `Delivery of${workNoun} to ${target.name} hit ${ioLabel} and could not be verified, so${theWork} is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution) and do not wait or poll.`,
@@ -782,7 +854,10 @@ export function install(rt) {
           ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
           : `Delegated${label} to ${target.name}. Its result returns automatically and closes${theWork} when done; do not wait or poll.`,
       }
-      const sent = receipts[receiptState]
+      // The lock is already named in the receipt; only say what happens next.
+      const sent = holderName === undefined
+        ? receipts[receiptState]
+        : `${receipts[receiptState]} It starts on its own once that work finishes.`
       const notes = [
         status === 'idle' ? '' : `${target.name} now: ${status}.`,
         asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',
@@ -2312,6 +2387,27 @@ export function install(rt) {
     || isFiberInactive(agent.ctx?.fiber)
     || (agent.session?.id !== undefined && rt.isSessionDisposing?.(agent.session.id) === true)
 
+  // Track room orchestrator Sessions with a live turn so a part that rotates out
+  // mid-turn keeps `group_relay` registered until its turn actually ends (preventing
+  // `UNKNOWN_TOOL` on an already-selected `group_relay` call across a part switch).
+  // Match the CURRENT room Session strictly via `rt.sessionOfRoom(room) === id` (never
+  // `rt.roomOf(id) !== undefined` alone, since a room's canonical `room.id` equals its
+  // first part's Session id even after the first part rotates out).
+  const liveRoomPartTurns = new Set()
+  const isCurrentRoomSession = (id) => {
+    const room = rt.roomOf(id)
+    return room !== undefined && rt.sessionOfRoom?.(room) === id && rt.deletingRooms?.has(room.id) !== true
+  }
+  const isActiveRotatedRoomPart = (id) => {
+    const past = rt.pastOwners?.get(id)
+    if (past === undefined || past.botId !== undefined || past.roomId === undefined) return false
+    const room = rt.roomOf(past.roomId)
+    if (room === undefined || rt.deletingRooms?.has(room.id) === true) return false
+    if (liveRoomPartTurns.has(id) || rt.live?.get(id)?.turn !== undefined) return true
+    return scoped.get(id)?.agent?.status === 'running'
+  }
+  const isRoomRelaySession = (id) => isCurrentRoomSession(id) || isActiveRotatedRoomPart(id)
+
   const syncScopedSession = (id) => {
     if (id === undefined) return
     const held = scoped.get(id)
@@ -2320,7 +2416,7 @@ export function install(rt) {
   const syncScopedTools = () => {
     withToolMutation(undefined, () => {
       for (const id of Array.from(scoped.keys())) {
-        if (!rt.isBotSession(id) && rt.roomOf(id) === undefined) unscope(id)
+        if (!rt.isBotSession(id) && !isRoomRelaySession(id)) unscope(id)
       }
       const agents = ctx.get?.('agents')
       const seen = new Set()
@@ -2364,7 +2460,7 @@ export function install(rt) {
     const id = agent.session?.id
     withToolMutation(id, () => {
       const owns = rt.isBotSession(id)
-      const relayOnly = !owns && rt.roomOf(id) !== undefined
+      const relayOnly = !owns && isRoomRelaySession(id)
       const wanted = owns || relayOnly
       let held = scoped.get(id)
       const self = owns ? rt.botOf(rt.selfOf(id)) : undefined
@@ -2408,15 +2504,21 @@ export function install(rt) {
               held.disposers.push(dispose)
             }
             ;(held.added ??= new Set()).add(def.name)
+            held.foreign?.delete(def.name)
             held.unlisted.add(def.name)
           } catch (error) {
-            if (/already registered/i.test(String(error?.message ?? error))) continue
+            if (/already registered/i.test(String(error?.message ?? error))) {
+              // Another scope holds the name: retrying cannot free it, so it must not keep the
+              // retry timer alive. The next prompt assembly tries again once that scope lets go.
+              ;(held.foreign ??= new Set()).add(def.name)
+              continue
+            }
             if (held.missed?.has(def.name) === true) continue
             ;(held.missed ??= new Set()).add(def.name)
             rt.warn('ds-bot: team tool %s not added to %s: %s', def.name, id, error)
           }
         }
-        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name))) {
+        if ([...rt.teamTools, ...(localBot ? (rt.localAgentTools ?? []) : [])].some(def => (!relayOnly || def.name === 'group_relay') && (relayOnly || !hiddenScoped.has(def.name)) && !scopedDenied.has(def.name) && (relayOnly || !connectorDenied(def.name)) && !held.added?.has(def.name) && !held.foreign?.has(def.name))) {
           retryBotTools(agent, held)
         } else {
           clearTimeout(held.retryTimer)
@@ -3232,11 +3334,23 @@ export function install(rt) {
     }
   }
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'turn/start') {
+      const id = session?.id
+      if (id !== undefined) {
+        const past = rt.pastOwners?.get(id)
+        if (rt.roomOf(id) !== undefined || (past !== undefined && past.botId === undefined && past.roomId !== undefined)) {
+          liveRoomPartTurns.add(id)
+        }
+      }
+      return
+    }
     if (event.type === 'turn/end') {
       const id = session?.id
       if (id !== undefined) {
+        liveRoomPartTurns.delete(id)
         calledInPosts.delete(id)
         keptUp.delete(id)
+        if (scoped.get(id)?.relay === true && !isCurrentRoomSession(id)) unscope(id)
       }
       return
     }
@@ -3248,11 +3362,13 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id ?? agent?.session?.id
     if (id === undefined) return
+    liveRoomPartTurns.delete(id)
     if (scoped.get(id)?.agent === agent) unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
   })
   rt.onSessionReleased?.((id) => {
+    liveRoomPartTurns.delete(id)
     unscope(id)
     calledInPosts.delete(id)
     keptUp.delete(id)
@@ -3393,7 +3509,8 @@ export function install(rt) {
       output,
       async execute(args, exec) {
         try {
-          return await rt[name === 'use_pack' ? 'usePack' : 'dropPack'](exec.agent?.session?.id ?? exec.agent?.id, args.name)
+          const runPackAction = name === 'use_pack' ? rt.usePack : rt.dropPack
+          return await runPackAction(exec.agent?.session?.id ?? exec.agent?.id, args.name)
         } catch (error) { return error.message }
       },
     }))

@@ -1368,6 +1368,109 @@ test('Overview fixes a missing API key in place, marks the Bots it stops, and su
   })
 })
 
+test('Overview lists a Bot the model stopped once, and the Bots list shows engine, privacy, fix and model from the roster', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+    const bots = [
+      { id: 'chief', name: 'Chief', model: 'deepseek/deepseek-chat' },
+      { id: 'writer', name: 'Writer', model: 'anthropic/claude-sonnet', blocked: { code: 'auth', status: 401, at: 1 } },
+      { id: 'coder', name: 'Coder', model: 'deepseek/deepseek-chat', engine: 'local-codex-cli', private: true, blocked: { code: 'quota', at: 2 } },
+    ]
+    const roster = {
+      ...baseRoster,
+      bots,
+      byId: Object.fromEntries(bots.map(bot => [bot.id, bot])),
+      models: [
+        { ref: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', provider: 'deepseek', providerName: 'DeepSeek', served: true },
+        { ref: 'anthropic/claude-sonnet', name: 'Claude Sonnet', provider: 'anthropic', providerName: 'Anthropic', needsKey: true },
+      ],
+    }
+    const calls = []
+    const actions = {
+      openSettings() {},
+      closeSettings() { calls.push(['closeSettings']) },
+      openSession(id) { calls.push(['openSession', id]) },
+      setPrefs: () => Promise.resolve(),
+      providers: () => Promise.resolve({
+        available: true, revision: 1, addable: [],
+        providers: [
+          { id: 'deepseek', name: 'DeepSeek', key: { configured: true, writable: true }, models: [{ ref: 'deepseek/deepseek-chat', name: 'DeepSeek Chat' }] },
+          { id: 'anthropic', name: 'Anthropic', key: { configured: false, writable: true }, models: [{ ref: 'anthropic/claude-sonnet', name: 'Claude Sonnet' }] },
+        ],
+      }),
+      schedules: () => Promise.resolve({ available: true, tasks: [] }),
+    }
+    const draw = (page, extra = actions) => harness.render(harness.React.createElement(SettingsDialog, { page, id: null, roster, actions: extra, useUpdate: sel => sel({}) }))
+    // Before the providers answer, keyless Writer waits for its key row instead of showing a failure.
+    const first = findAll(draw('overview'), n => n.props?.className === 'bt-ov-alert')
+    assert.deepEqual(first.map(alert => textOf(findAll(alert, n => n.props?.className === 'bt-ov-alert-title')[0])), ['Coder'])
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const tree = draw('overview')
+
+    // Writer lacks a key and is blocked: the key row names it, so it gets no row of its own.
+    const alerts = findAll(tree, n => n.props?.className === 'bt-ov-alert')
+    assert.equal(alerts.length, 2)
+    assert.match(textOf(alerts[0]), /Anthropic needs an API key/)
+    assert.match(textOf(alerts[0]), /Used by Writer/)
+    const titles = alerts.map(alert => textOf(findAll(alert, n => n.props?.className === 'bt-ov-alert-title')[0]))
+    assert.deepEqual(titles, ['Anthropic needs an API key', 'Coder'])
+    assert.equal(textOf(findAll(alerts[1], n => n.props?.className === 'bt-ov-alert-meta')[0]), 'The model failed (quota)')
+    const open = findAll(alerts[1], n => n.type === 'button' && textOf(n) === 'Open chat')[0]
+    open.props.onClick()
+    assert.deepEqual(calls, [['closeSettings'], ['openSession', 'coder']])
+
+    // Without a way to open a chat the row still shows, with no button.
+    harness.unmount()
+    const noOpen = { ...actions, openSession: undefined }
+    draw('overview', noOpen)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview', noOpen)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const bare = findAll(draw('overview', noOpen), n => n.props?.className === 'bt-ov-alert')
+    assert.equal(bare.length, 2)
+    assert.equal(findAll(bare[1], n => n.type === 'button').length, 0)
+    assert.equal(findAll(bare[1], n => n.props?.className === 'bt-badge bt-badge-main').length, 0)
+
+    // A stopped Main Bot wears its star in the row.
+    harness.unmount()
+    roster.mainBotIds = ['chief', 'coder']
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const starred = findAll(draw('overview'), n => n.props?.className === 'bt-ov-alert')
+    assert.equal(findAll(starred[1], n => n.props?.className === 'bt-badge bt-badge-main').length, 1)
+    roster.mainBotIds = ['chief']
+
+    harness.unmount()
+    const list = draw('bots')
+    const rows = findAll(list, n => n.type === 'button' && n.props?.className === 'bt-set-row')
+    const rowOf = name => rows.find(row => textOf(findAll(row, n => n.props?.className === 'bt-row-title')[0]) === name)
+    const tagsOf = row => findAll(row, n => n.props?.className === 'bt-tag').map(textOf)
+    const coder = rowOf('Coder')
+    assert.equal(findAll(coder, n => n.props?.className === 'bt-agent-badge').length, 1)
+    assert.deepEqual(tagsOf(coder), ['Private', 'Needs fix'])
+    assert.equal(findAll(coder, n => n.props?.['data-tone'] === 'warn').length, 1)
+    assert.equal(textOf(findAll(coder, n => n.props?.className === 'bt-set-hint bt-set-bot-model')[0]), 'DeepSeek Chat')
+    const chief = rowOf('Chief')
+    assert.equal(findAll(chief, n => n.props?.className === 'bt-agent-badge').length, 0)
+    assert.deepEqual(tagsOf(chief), ['Main Bot'])
+    assert.deepEqual(tagsOf(rowOf('Writer')), ['Needs fix'])
+    const stylesSrc = readFileSync(join(repoRoot, 'ds-bot/src/client/styles.js'), 'utf8')
+    assert.ok(!/^[.]bt-set-model[{]/m.test(stylesSrc), 'General page model rows share .bt-set-model and must not get the Bots-list width cap')
+    assert.ok(stylesSrc.includes('.bt-set-bot .bt-tag{flex:0 1 auto;min-width:0}'), 'Bots-list tags shrink in narrow rows')
+    harness.unmount()
+  })
+})
+
 test('General Locations shows Data location from folders() fallback when dsBotApp is absent', async () => {
   const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
   await withGlobals(async () => {
@@ -2112,6 +2215,71 @@ test('Overview tiles/links and anchor bar goPart dismiss an active walkthrough t
       assert.equal(currentPage, 'groups')
       tree = draw()
       assert.equal(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-tour-card')).length, 0, 'goPart dismissed active tour')
+    } finally {
+      harness.unmount()
+    }
+  })
+})
+
+test('General and Shortcuts switch as discrete tabs instead of stacking on one scrolling page', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, dep => (
+      dep === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : dep === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+
+    let currentPage = 'general'
+    const opened = []
+    const actions = {
+      openSettings: (page, id) => { currentPage = page; opened.push([page, id ?? null]) },
+      closeSettings: () => {},
+      folders: () => Promise.resolve({ team: '/work' }),
+      setPrefs: () => Promise.resolve(),
+    }
+    const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+      page: currentPage, id: null, roster: baseRoster, actions, dsh: { ownWindow: true, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
+    }))
+
+    try {
+      let tree = draw()
+      const tablist = findAll(tree, n => n.props?.role === 'tablist' && n.props?.className === 'bt-settings-anchors')[0]
+      assert.ok(tablist, 'General domain renders a tablist instead of stacked scroll anchors')
+      const tabs = findAll(tablist, n => n.type === 'button' && n.props?.role === 'tab')
+      assert.deepEqual(tabs.map(textOf), ['General', 'Shortcuts'])
+      assert.equal(tabs[0].props['aria-selected'], true)
+      assert.equal(tabs[0].props.tabIndex, 0)
+      assert.equal(tabs[0].props['aria-controls'], 'bt-tabpanel-general')
+      assert.equal(tabs[1].props['aria-selected'], false)
+      assert.equal(tabs[1].props.tabIndex, -1)
+      assert.equal(tabs[1].props['aria-controls'], undefined)
+      assert.equal(findAll(tree, n => n.props?.className === 'bt-set-part').length, 0, 'General must not stack Shortcuts on the same scrolling page')
+      assert.equal(findAll(tree, n => n.props?.role === 'tabpanel')[0]?.props?.id, 'bt-tabpanel-general')
+      assert.equal(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-sc-page')).length, 0, 'ShortcutsPage is not rendered on the General tab')
+
+      // Clicking the Shortcuts tab switches cleanly to Shortcuts without rendering GeneralPage.
+      tabs[1].props.onClick()
+      assert.equal(currentPage, 'shortcuts')
+      tree = draw()
+      const tabsAfter = findAll(tree, n => n.type === 'button' && n.props?.role === 'tab')
+      assert.equal(tabsAfter[0].props['aria-selected'], false)
+      assert.equal(tabsAfter[0].props.tabIndex, -1)
+      assert.equal(tabsAfter[0].props['aria-controls'], undefined)
+      assert.equal(tabsAfter[1].props['aria-selected'], true)
+      assert.equal(tabsAfter[1].props.tabIndex, 0)
+      assert.equal(tabsAfter[1].props['aria-controls'], 'bt-tabpanel-shortcuts')
+      assert.equal(findAll(tree, n => n.props?.className === 'bt-set-part').length, 0)
+      assert.equal(findAll(tree, n => n.props?.role === 'tabpanel')[0]?.props?.id, 'bt-tabpanel-shortcuts')
+      assert.equal(findAll(tree, n => n.props?.['data-tour'] === 'advanced').length, 0, 'GeneralPage is not rendered on the Shortcuts tab')
+      assert.ok(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-sc-page')).length > 0, 'ShortcutsPage renders on the Shortcuts tab')
+
+      // ArrowLeft on the tablist switches back to General.
+      opened.length = 0
+      const tablistAfter = findAll(tree, n => n.props?.role === 'tablist')[0]
+      tablistAfter.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} })
+      assert.deepEqual(opened, [['general', null]])
     } finally {
       harness.unmount()
     }

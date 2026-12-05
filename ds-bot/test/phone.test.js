@@ -81,6 +81,13 @@ test('a phone pairs with the QR code and calls the same endpoints as the window'
   assert.equal(refused.error.code, 'bot/refused')
   const quota = await link.client.rpc('bot', { endpoint: 'local-agent-quota', payload: { route: 'local-antigravity' } })
   assert.equal(quota.error.code, 'bot/refused')
+  // Migrated domain routes stay subject to the same remote boundary over the live link.
+  const diag = await link.client.rpc('bot', { endpoint: 'diagnostics', payload: {} })
+  assert.equal(diag.ok, true)
+  assert.equal(typeof diag.value.markdown, 'string')
+  const telemetry = await link.client.rpc('bot', { endpoint: 'telemetry-status', payload: {} })
+  assert.equal(telemetry.ok, false)
+  assert.equal(telemetry.error.code, 'bot/refused')
 
   const listed = (await desk.call('state', {})).value.phone
   assert.equal(listed.pairing, null)
@@ -167,6 +174,10 @@ test('remote state and live polls never disclose pairing offers, including attac
       assert.equal(answer.ok, true)
       const view = answer.state ?? answer.value
       assert.equal(Object.hasOwn(view, 'api'), false)
+      assert.equal(Object.hasOwn(view, 'telemetryPrompt'), false)
+      assert.equal(Object.hasOwn(view, 'releaseNotes'), false)
+      assert.equal(Object.hasOwn(view, 'userQuestions'), false)
+      assert.equal(Object.hasOwn(view, 'sessionQueues'), false)
       assert.ok(view.phone)
       assert.equal(Object.hasOwn(view.phone, 'pairing'), false)
       for (const uri of [opened.uri, opened.browserUri]) {
@@ -180,30 +191,29 @@ test('remote state and live polls never disclose pairing offers, including attac
 })
 
 test('the host enforces a default-deny browser allowlist across every channel route, and fails closed on unknown devices', async t => {
-  const channelSrc = readFileSync(new URL('../src/host/channel.js', import.meta.url), 'utf8')
-  const computerSrc = readFileSync(new URL('../src/host/computer/index.js', import.meta.url), 'utf8')
-  const workspaceSrc = readFileSync(new URL('../src/host/workspace-panel.js', import.meta.url), 'utf8')
-  const engineSrc = readFileSync(new URL('../src/host/engine-settings.js', import.meta.url), 'utf8')
-  const feedbackSrc = readFileSync(new URL('../src/host/message-feedback.js', import.meta.url), 'utf8')
-  const pluginsSrc = readFileSync(new URL('../src/host/plugins/index.js', import.meta.url), 'utf8')
-  const sessionSrc = readFileSync(new URL('../src/host/session-follow.js', import.meta.url), 'utf8')
-  const sessionControlsSrc = readFileSync(new URL('../src/host/session-controls.js', import.meta.url), 'utf8')
-  const connectorsSrc = readFileSync(new URL('../src/host/connectors/index.js', import.meta.url), 'utf8')
+  const routeHome = mkdtempSync(join(tmpdir(), 'dsb-routes-'))
+  const routeDesk = open(routeHome)
+  t.after(async () => { await routeDesk.ctx.dispose(); rmSync(routeHome, { recursive: true, force: true, maxRetries: 5 }) })
+
+  // Enumerate all reachable host routes from the live channel registry (registered domain
+  // routes + remaining inline cases + prefix-dispatched domains) instead of regex-scanning
+  // channel.js, so migrated routes cannot escape remote security classification.
+  const runtimeRoutes = routeDesk.rt.channelRoutes()
+  const allHostRoutes = new Set(runtimeRoutes.map(entry => entry.endpoint))
+  const directChannelRoutes = new Set(runtimeRoutes.filter(entry => entry.kind === 'registered' || entry.kind === 'inline').map(entry => entry.endpoint))
+  const registeredRoutes = new Set(runtimeRoutes.filter(entry => entry.kind === 'registered').map(entry => entry.endpoint))
+  const computerRoutes = runtimeRoutes.filter(entry => entry.domain === 'computer').map(entry => entry.endpoint)
+  const sessionControlRoutes = runtimeRoutes.filter(entry => entry.domain === 'session-controls').map(entry => entry.endpoint)
   const gatedSrc = readFileSync(new URL('../../mobile/src/team/gated.ts', import.meta.url), 'utf8')
-  const channelRoutes = new Set([...channelSrc.matchAll(/case\s+'([^']+)':/g)].map(match => match[1]))
-  const computerRoutes = [...computerSrc.matchAll(/case\s+'([^']+)':/g)].map(match => `computer-${match[1]}`)
-  const workspaceBody = workspaceSrc.slice(workspaceSrc.indexOf('async function workspaceEndpoint'), workspaceSrc.indexOf('async function terminalEndpoint'))
-  const terminalBody = workspaceSrc.slice(workspaceSrc.indexOf('async function terminalEndpoint'), workspaceSrc.indexOf('async function terminalDispose'))
-  const workspaceRoutes = [...workspaceBody.matchAll(/name === '([^']+)'/g)].map(match => `workspace-${match[1]}`)
-  const terminalRoutes = [...terminalBody.matchAll(/name === '([^']+)'/g)].map(match => `terminal-${match[1]}`)
-  const engineRoutes = [...engineSrc.matchAll(/case\s+'([^']+)':/g)].map(match => `engine-${match[1]}`)
-  const feedbackRoutes = [...feedbackSrc.matchAll(/case\s+'([^']+)':/g)].map(match => `engine-feedback-${match[1]}`)
-  const pluginRoutes = [...pluginsSrc.matchAll(/case\s+'([^']+)':/g)].map(match => `plugins-${match[1]}`)
-  const sessionRoutes = [...sessionSrc.matchAll(/name !== '([^']+)'/g)].map(match => `session-${match[1]}`)
-  const sessionControlRoutes = [...sessionControlsSrc.matchAll(/case\s+'([^']+)':/g)].map(match => `session-${match[1]}`)
-  const connectorRoutes = [...connectorsSrc.matchAll(/async '([^']+)'\(/g)].map(match => match[1])
   const gatedRoutes = new Set([...gatedSrc.matchAll(/'([^']+)'/g)].map(match => match[1]))
-  const allHostRoutes = new Set([...channelRoutes, ...computerRoutes, ...workspaceRoutes, ...terminalRoutes, ...engineRoutes, ...feedbackRoutes, ...pluginRoutes, ...sessionRoutes, ...sessionControlRoutes, ...connectorRoutes])
+
+  // Sanity-check that migrated domains and every prefix family are present in the live inventory.
+  for (const migrated of ['diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-update', 'telemetry-reset-id', 'telemetry-clear-log', 'telemetry-client-error']) {
+    assert.equal(registeredRoutes.has(migrated), true, `expected ${migrated} to be registered in the live channel registry`)
+  }
+  for (const requiredPrefix of ['computer-', 'workspace-', 'terminal-', 'engine-', 'engine-feedback-', 'plugins-', 'session-', 'job-', 'connector-']) {
+    assert.equal([...allHostRoutes].some(endpoint => endpoint.startsWith(requiredPrefix)), true, `expected live routes for prefix ${requiredPrefix}`)
+  }
 
   // Every host endpoint is explicitly classified. A new endpoint fails here until a
   // maintainer decides whether it acts on the team or on this computer.
@@ -222,13 +232,22 @@ test('the host enforces a default-deny browser allowlist across every channel ro
   assert.equal(isComputerOnlyEndpoint('computer-not-an-endpoint'), true, 'computer-* prefix wins over the team set outside named exceptions')
   TEAM_ENDPOINTS.delete('computer-not-an-endpoint')
   for (const endpoint of BROWSER_ALLOWED) assert.equal(isTeamEndpoint(endpoint), true, `browser endpoint ${endpoint} is not a team endpoint`)
-  for (const endpoint of TEAM_ENDPOINTS) assert.equal(allHostRoutes.has(endpoint) || endpoint === 'hello' || endpoint === 'notices' || endpoint === 'push-register' || endpoint === 'push-unregister', true, `team endpoint ${endpoint} is not a real host route`)
+  for (const endpoint of TEAM_ENDPOINTS) assert.equal(allHostRoutes.has(endpoint) || endpoint === 'push-register' || endpoint === 'push-unregister', true, `team endpoint ${endpoint} is not a real host route`)
 
-  // Every allowlisted endpoint must be a real host route and strictly disjoint from GATED.
+  // Every allowlisted endpoint must be a real host route (registered or inline) and strictly disjoint from GATED.
   for (const endpoint of BROWSER_ALLOWED) {
-    assert.equal(channelRoutes.has(endpoint), true, `allowlisted route ${endpoint} missing from channel.js`)
+    assert.equal(directChannelRoutes.has(endpoint), true, `allowlisted route ${endpoint} missing from live channel routes`)
     assert.equal(gatedRoutes.has(endpoint), false, `gated route ${endpoint} must never be in BROWSER_ALLOWED`)
   }
+  // A newly registered unclassified route must surface in runtime enumeration and fail closed remotely.
+  routeDesk.rt.registerChannelRoutes('audit-probe', {
+    'probe-unclassified-action': { readOnly: true, handler: () => true },
+  })
+  assert.equal(routeDesk.rt.channelRoutes().some(entry => entry.endpoint === 'probe-unclassified-action'), true)
+  assert.equal(isClassifiedEndpoint('probe-unclassified-action'), false)
+  assert.equal(remoteAccessError({ deviceId: 'x', kind: 'phone' }, 'probe-unclassified-action').code, 'bot/refused')
+  assert.equal(remoteAccessError({ deviceId: 'x', kind: 'browser' }, 'probe-unclassified-action').code, 'bot/refused')
+
   // High-risk RCE, vault, provider, IM, mail, local-agent, computer-use, and unknown routes must be denied to browsers.
   const mustDenyBrowser = [
     ...gatedRoutes,
@@ -289,7 +308,7 @@ test('the host enforces a default-deny browser allowlist across every channel ro
   await rt.phoneEndpoint('phone-set', { server: server.url, on: true })
   await until(async () => rt.phoneView(), view => view.status === 'online')
 
-  const deniedEndpoints = [...allHostRoutes].filter(endpoint => !endpoint.startsWith('phone-') && !endpoint.startsWith('api-') && !endpoint.startsWith('speech-') && !endpoint.startsWith('telemetry-') && !BROWSER_ALLOWED.has(endpoint))
+  const deniedEndpoints = [...allHostRoutes].filter(endpoint => !endpoint.startsWith('phone-') && !endpoint.startsWith('api-') && !endpoint.startsWith('speech-') && !BROWSER_ALLOWED.has(endpoint))
   deniedEndpoints.push('future-unlisted-endpoint')
   for (const kind of ['browser', 'phone']) {
     const view = await rt.phoneEndpoint('phone-pair', {})
@@ -316,13 +335,13 @@ test('the host enforces a default-deny browser allowlist across every channel ro
     const subImgAnswer = await link.client.rpc('bot', { endpoint: 'image', payload: { sessionId: 'sub-child-1', parent: 'agent-s1', attachmentId: 'att-1' } })
     assert.equal(subImgAnswer.ok, false)
     assert.equal(subImgAnswer.error.code, 'bot/refused')
-    for (const endpoint of ['state', 'send', 'chat', 'secret-cancel', 'connector-request-cancel']) {
+    for (const endpoint of ['state', 'send', 'chat', 'diagnostics', 'secret-cancel', 'connector-request-cancel']) {
       assert.equal((await link.client.rpc('bot', { endpoint })).ok, true, `${kind} should reach ${endpoint}`)
     }
     await link.client.close()
   }
-  const browserServed = served.slice(0, 5)
-  assert.deepEqual(browserServed, ['state', 'send', 'chat', 'secret-cancel', 'connector-request-cancel'])
+  const browserServed = served.slice(0, 6)
+  assert.deepEqual(browserServed, ['state', 'send', 'chat', 'diagnostics', 'secret-cancel', 'connector-request-cancel'])
 })
 
 test('a browser device may stop a Bot background task, as it may stop a chat', () => {
@@ -520,6 +539,11 @@ test('paired browsers cannot see or answer Classic Agent approvals in state, liv
   assert.equal(phoneAlways.ok, false)
   assert.equal(phoneAlways.error.code, 'bot/refused')
   assert.equal(answered.length, 0)
+
+  // Paired phones are also refused `answer: 'full'` on computer-app-answer (Full access is computer-only).
+  const phoneComputerFull = await phoneLink.client.rpc('bot', { endpoint: 'computer-app-answer', payload: { id: 'ask-1', answer: 'full' } })
+  assert.equal(phoneComputerFull.ok, false)
+  assert.equal(phoneComputerFull.error.code, 'bot/refused')
 
   // Browser is refused when trying to answer a Classic Agent approval, but may still answer a Bot approval.
   const denied = await browserLink.client.rpc('bot', { endpoint: 'approval-answer', payload: { id: 'appr-agent', choice: 'allow' } })

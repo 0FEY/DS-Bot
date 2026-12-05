@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { describe, test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isNewer, watchReleases, watchUpdates } from '../src/updates.mjs'
+import { isEligibleUpdate, isNewer, watchReleases, watchUpdates } from '../src/updates.mjs'
 
 // electron-updater's AppUpdater, as far as the app uses it. `found` makes the answer of a
 // check that finds a version, with the download that autoDownload starts.
@@ -29,9 +29,9 @@ class FakeUpdater extends EventEmitter {
     this.emit(result.isUpdateAvailable ? 'update-available' : 'update-not-available', result.updateInfo)
     return Promise.resolve(result)
   }
-  downloadUpdate() {
+  downloadUpdate(token) {
     this.downloads += 1
-    return this.downloadHandler ? this.downloadHandler() : Promise.resolve(['installer.exe'])
+    return this.downloadHandler ? this.downloadHandler(token) : Promise.resolve(['installer.exe'])
   }
   setFeedURL(options) { this.feeds.push(options) }
   quitAndInstall(...args) { this.installs.push(args) }
@@ -90,7 +90,7 @@ describe('watchReleases', () => {
     t.after(updates.stop)
     assert.equal(await updates.latest(), null)
     assert.deepEqual(calls[0], {
-      url: 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=20',
+      url: 'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
       options: { headers: { accept: 'application/vnd.github+json', 'user-agent': 'DS-Bot/0.1.7' } },
     })
 
@@ -324,9 +324,9 @@ describe('watchReleases', () => {
       current: '0.1.7', arch: 'arm64', fetch: async () => releaseResponse([release('0.1.7')]), log: quietLog(),
     })
     t.after(none.stop)
-    assert.deepEqual(none.state(), { phase: 'checking', autoUpdate: true })
+    assert.deepEqual(none.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
     assert.equal(await none.latest(), null)
-    assert.deepEqual(none.state(), { phase: 'current', autoUpdate: true })
+    assert.deepEqual(none.state(), { phase: 'current', autoUpdate: true, channel: 'stable' })
 
     const page = 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.1.9'
     const found = watchReleases({
@@ -334,7 +334,7 @@ describe('watchReleases', () => {
     })
     t.after(found.stop)
     assert.deepEqual(await found.latest(), { version: '0.1.9', page })
-    assert.deepEqual(found.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: true })
+    assert.deepEqual(found.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: true, channel: 'stable' })
   })
 
   test('a failed check reports failed: HTTP error, bad JSON, non-array, thrown', async (t) => {
@@ -348,7 +348,7 @@ describe('watchReleases', () => {
       const updates = watchReleases({ current: '0.1.7', arch: 'arm64', fetch, log: quietLog() })
       t.after(updates.stop)
       assert.equal(await updates.latest(), null)
-      assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: true })
+      assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: true, channel: 'stable' })
     }
   })
 
@@ -361,18 +361,18 @@ describe('watchReleases', () => {
       log: quietLog(),
     })
     t.after(updates.stop)
-    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
     updates.check()
     assert.equal(calls, 1)
     gate(releaseResponse([release('0.1.7')]))
     await updates.latest()
-    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true, channel: 'stable' })
     updates.check()
     assert.equal(calls, 2)
-    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
     gate(releaseResponse([release('0.1.7')]))
     await updates.latest()
-    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true, channel: 'stable' })
   })
 
   test('listeners hear every state change until they unsubscribe', async (t) => {
@@ -410,7 +410,7 @@ describe('watchReleases', () => {
     t.after(updates.stop)
 
     assert.equal(calls, 0)
-    assert.deepEqual(updates.state(), { phase: 'idle', autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'idle', autoUpdate: false, channel: 'stable' })
     t.mock.timers.tick(8 * 60 * 60_000)
     assert.equal(calls, 0)
 
@@ -419,11 +419,11 @@ describe('watchReleases', () => {
     assert.deepEqual(await updates.latest(), { version: '0.1.9', page })
     assert.equal(calls, 1)
     assert.deepEqual(asked, [])
-    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: false, channel: 'stable' })
 
     // Re-enabling starts the timer; turning back off stops it.
     updates.setAutoUpdate(true)
-    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: true, channel: 'stable' })
     t.mock.timers.tick(4 * 60 * 60_000)
     await updates.latest()
     assert.equal(calls, 2)
@@ -446,7 +446,7 @@ describe('watchReleases', () => {
     updates.setAutoUpdate(true)
     assert.equal(calls, 1)
     await updates.latest()
-    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true, channel: 'stable' })
   })
 
   test('turning autoUpdate off while a check is in flight suppresses prompt and clears latest', async (t) => {
@@ -461,14 +461,14 @@ describe('watchReleases', () => {
       log: quietLog(),
     })
     t.after(updates.stop)
-    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
 
     updates.setAutoUpdate(false)
     assert.equal(await updates.latest(), null)
     gate(releaseResponse([release('0.1.9', { page })]))
     await sleep(10)
     assert.deepEqual(asked, [])
-    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', page, autoUpdate: false, channel: 'stable' })
   })
 })
 
@@ -587,13 +587,13 @@ describe('watchUpdates', () => {
     const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog() })
     t.after(updates.stop)
     // The first check already answered: nothing newer.
-    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true, channel: 'stable' })
     updater.emit('checking-for-update')
-    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
     updater.emit('update-available', { version: '0.1.9' })
-    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: true, channel: 'stable' })
     updater.emit('update-downloaded', { version: '0.1.9' })
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true, channel: 'stable' })
   })
 
   test('the download reports its per cent and MB, once per whole per cent', (t) => {
@@ -612,11 +612,11 @@ describe('watchUpdates', () => {
     updater.emit('download-progress', { percent: 38.1, transferred: 80.6 * MB, total: 212 * MB })
     updater.emit('download-progress', { percent: Number.NaN })
     assert.deepEqual(seen.slice(1), [
-      { phase: 'downloading', version: '0.1.9', percent: 37, received: 78, total: 212, autoUpdate: true },
-      { phase: 'downloading', version: '0.1.9', percent: 38, received: 81, total: 212, autoUpdate: true },
+      { phase: 'downloading', version: '0.1.9', percent: 37, received: 78, total: 212, autoUpdate: true, channel: 'stable' },
+      { phase: 'downloading', version: '0.1.9', percent: 38, received: 81, total: 212, autoUpdate: true, channel: 'stable' },
     ])
     updater.emit('update-downloaded', { version: '0.1.9' })
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true, channel: 'stable' })
   })
 
   test('a failed check or download reports failed, unless an update is already downloaded', (t) => {
@@ -624,13 +624,13 @@ describe('watchUpdates', () => {
     const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog() })
     t.after(updates.stop)
     updater.emit('error', new Error('offline'))
-    assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: true, channel: 'stable' })
     updater.emit('update-available', { version: '0.1.9' })
     updater.emit('error', new Error('sha512 checksum mismatch'))
-    assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: true, channel: 'stable' })
     updater.emit('update-downloaded', { version: '0.1.9' })
     updater.emit('error', new Error('offline'))
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true, channel: 'stable' })
   })
 
   test('check() runs the timer\'s check, but not while checking, downloading or downloaded', (t) => {
@@ -639,7 +639,7 @@ describe('watchUpdates', () => {
     const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog() })
     t.after(updates.stop)
     // The first check is still on: the updater has not answered it yet.
-    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
     updates.check()
     assert.equal(updater.checks, 1)
     updater.wait = false
@@ -686,7 +686,7 @@ describe('watchUpdates', () => {
     assert.equal(updater.autoDownload, false)
     assert.equal(updater.autoInstallOnAppQuit, false)
     assert.equal(updater.checks, 0)
-    assert.deepEqual(updates.state(), { phase: 'idle', autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'idle', autoUpdate: false, channel: 'stable' })
 
     t.mock.timers.tick(8 * 60 * 60_000)
     assert.equal(updater.checks, 0)
@@ -696,20 +696,20 @@ describe('watchUpdates', () => {
     await updates.latest()
     assert.equal(updater.checks, 1)
     assert.equal(updater.downloads, 0)
-    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false, channel: 'stable' })
 
     // Manual download downloads without popping the restart prompt or arming quit-install.
     updates.download()
     await sleep(0)
     assert.equal(updater.downloads, 1)
     assert.deepEqual(asked, [])
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: false, channel: 'stable' })
 
     // Re-enabling updates flags for future runs, while keeping autoInstall false for this download.
     updates.setAutoUpdate(true)
     assert.equal(updater.autoDownload, true)
     assert.equal(updater.autoInstallOnAppQuit, true)
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: true, channel: 'stable' })
   })
 
   test('turning autoUpdate off cancels an active background download and disarms quit-install', async (t) => {
@@ -724,13 +724,13 @@ describe('watchUpdates', () => {
     const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog() })
     t.after(updates.stop)
     await sleep(0)
-    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: true, channel: 'stable' })
 
     updates.setAutoUpdate(false)
     assert.equal(cancelled, 1)
     assert.equal(updater.autoDownload, false)
     assert.equal(updater.autoInstallOnAppQuit, false)
-    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false, channel: 'stable' })
   })
 
   test('turning autoUpdate off after an automatic download disarms autoInstallOnAppQuit', (t) => {
@@ -738,25 +738,25 @@ describe('watchUpdates', () => {
     const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog() })
     t.after(updates.stop)
     updater.emit('update-downloaded', { version: '0.1.9' })
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true, channel: 'stable' })
 
     updates.setAutoUpdate(false)
     assert.equal(updater.autoInstallOnAppQuit, false)
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: false, channel: 'stable' })
 
     // Turning it back on restores autoInstall because electron-updater registered its quit handler
     // when autoInstallOnAppQuit was true at download time.
     updates.setAutoUpdate(true)
     assert.equal(updater.autoInstallOnAppQuit, true)
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: true, autoUpdate: true, channel: 'stable' })
 
     // Monotonicity: once BaseUpdater registered its quit handler, a later download while
     // autoUpdate is off does not unregister it; re-enabling still reports autoInstall=true.
     updates.setAutoUpdate(false)
     updater.emit('update-downloaded', { version: '0.1.10' })
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.10', autoInstall: false, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.10', autoInstall: false, autoUpdate: false, channel: 'stable' })
     updates.setAutoUpdate(true)
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.10', autoInstall: true, autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.10', autoInstall: true, autoUpdate: true, channel: 'stable' })
   })
 
   test('manual download waits for cancelled background download cleanup before invoking downloadUpdate', async (t) => {
@@ -792,16 +792,16 @@ describe('watchUpdates', () => {
     const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog() })
     t.after(updates.stop)
     await sleep(0)
-    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: true, channel: 'stable' })
 
     // Cancel background download; cleanup is still pending.
     updates.setAutoUpdate(false)
     assert.equal(await updates.latest(), null, 'disabling clears latest() so fail/offerUpdate never acts on stale download')
-    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false, channel: 'stable' })
 
     // User immediately clicks manual Download before cleanup completes.
     updates.download()
-    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: false, channel: 'stable' })
     // Stale progress from cancelled background download is ignored during cleanup.
     updater.emit('download-progress', { percent: 91, transferred: 91 * 1024 * 1024, total: 100 * 1024 * 1024 })
     assert.equal(updates.state().percent, undefined)
@@ -810,7 +810,7 @@ describe('watchUpdates', () => {
     await finishCleanup()
     await sleep(10)
     assert.equal(updater.downloads, 1)
-    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'downloaded', version: '0.1.9', autoInstall: false, autoUpdate: false, channel: 'stable' })
   })
 
   test('disabling autoUpdate mid-check cancels a newly started download, and manual download is not cancelled by toggles', async (t) => {
@@ -835,35 +835,216 @@ describe('watchUpdates', () => {
     })
     await sleep(10)
     assert.equal(cancelled, 1)
-    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'available', version: '0.1.9', canDownload: true, autoUpdate: false, channel: 'stable' })
 
     // Start manual download that rejects without emitting an error event.
     let rejectManual
     updater.downloadHandler = () => new Promise((_res, rej) => { rejectManual = rej })
     updates.download()
     await sleep(0)
-    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: false, channel: 'stable' })
     // Toggling autoUpdate on and back off does not cancel a manual download.
     updates.setAutoUpdate(true)
     updates.setAutoUpdate(false)
-    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'downloading', version: '0.1.9', autoUpdate: false, channel: 'stable' })
 
     rejectManual(new Error('network reset'))
     await sleep(10)
-    assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'failed', autoUpdate: false, channel: 'stable' })
   })
 
   test('enabling autoUpdate from idle or failed runs check even when checkForUpdates settles without events', async (t) => {
     const updater = new FakeUpdater()
     updater.checkForUpdates = () => { updater.checks += 1; return Promise.resolve(null) }
-    const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog(), autoUpdate: false })
+    const updates = watchUpdates({ updater, beforeInstall: async () => {}, log: quietLog(), autoUpdate: false, channel: 'stable' })
     t.after(updates.stop)
-    assert.deepEqual(updates.state(), { phase: 'idle', autoUpdate: false })
+    assert.deepEqual(updates.state(), { phase: 'idle', autoUpdate: false, channel: 'stable' })
 
     updates.setAutoUpdate(true)
     assert.equal(updater.checks, 1)
-    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'checking', autoUpdate: true, channel: 'stable' })
     await updates.latest()
-    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true })
+    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true, channel: 'stable' })
+  })
+})
+
+describe('update channels and anti-rollback', () => {
+  test('isEligibleUpdate enforces monotonic channel progression and prevents same-core rollback', () => {
+    // Stable channel ignores prereleases and accepts newer stable releases.
+    assert.equal(isEligibleUpdate('0.4.7-alpha.1', '0.4.6', 'stable'), false)
+    assert.equal(isEligibleUpdate('0.4.7', '0.4.6', 'stable'), true)
+    // Stable user opting into alpha receives newer alpha immediately.
+    assert.equal(isEligibleUpdate('0.4.7-alpha.1', '0.4.6', 'alpha'), true)
+    // Alpha user advances monotonically across alphas.
+    assert.equal(isEligibleUpdate('0.4.7-alpha.2', '0.4.7-alpha.1', 'alpha'), true)
+    assert.equal(isEligibleUpdate('0.4.8-alpha.1', '0.4.7-alpha.3', 'alpha'), true)
+    // Alpha user on 0.4.7-alpha.3 does NOT roll back to a same-core promoted stable 0.4.7.
+    assert.equal(isEligibleUpdate('0.4.7', '0.4.7-alpha.3', 'alpha'), false)
+    assert.equal(isEligibleUpdate('0.4.7', '0.4.7-alpha.3', 'stable'), false)
+    // Switching back from 0.4.7-alpha.3 to stable lands cleanly on 0.4.8+.
+    assert.equal(isEligibleUpdate('0.4.8', '0.4.7-alpha.3', 'stable'), true)
+    assert.equal(isEligibleUpdate('0.4.8', '0.4.7-alpha.3', 'alpha'), true)
+  })
+
+  test('watchReleases switches channels dynamically and ignores stale responses', async (t) => {
+    const releases = [
+      release('0.4.7-alpha.2', { prerelease: true }),
+      release('0.4.6'),
+    ]
+    const updates = watchReleases({
+      current: '0.4.6',
+      arch: 'arm64',
+      channel: 'stable',
+      fetch: async () => releaseResponse(releases),
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+    assert.equal(await updates.latest(), null)
+    assert.deepEqual(updates.state(), { phase: 'current', autoUpdate: true, channel: 'stable' })
+
+    updates.setChannel('alpha')
+    const found = await updates.latest()
+    assert.equal(found?.version, '0.4.7-alpha.2')
+    assert.equal(updates.state().channel, 'alpha')
+    assert.equal(updates.state().phase, 'available')
+
+    updates.setChannel('stable')
+    assert.equal(await updates.latest(), null)
+    assert.equal(updates.state().channel, 'stable')
+    assert.equal(updates.state().phase, 'current')
+  })
+
+  test('watchUpdates syncs electron-updater channel/allowPrerelease, disables allowDowngrade, and blocks same-core rollback', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.7-alpha.3'
+    let _channel = 'latest'
+    Object.defineProperty(updater, 'channel', {
+      enumerable: true,
+      get() { return _channel },
+      set(val) {
+        _channel = val
+        // Reproduce electron-updater side effect: setting channel flips allowDowngrade=true.
+        updater.allowDowngrade = true
+      },
+    })
+    updater.isUpdateAvailable = async (info) => info.version !== updater.currentVersion
+
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.7-alpha.3',
+      channel: 'alpha',
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+    assert.equal(updater.allowPrerelease, true)
+    assert.equal(updater.channel, 'alpha')
+    assert.equal(updater.allowDowngrade, false)
+    assert.equal(await updater.isUpdateAvailable({ version: '0.4.7' }), false, 'same-core stable must be blocked on alpha')
+    assert.equal(await updater.isUpdateAvailable({ version: '0.4.8-alpha.1' }), true)
+
+    updates.setChannel('stable')
+    assert.equal(updater.allowPrerelease, false)
+    assert.equal(updater.channel, 'latest')
+    assert.equal(updater.allowDowngrade, false, 'allowDowngrade must remain false after channel switch')
+    assert.equal(await updater.isUpdateAvailable({ version: '0.4.7' }), false, 'same-core stable must be blocked when returning from alpha')
+    assert.equal(await updater.isUpdateAvailable({ version: '0.4.8' }), true, 'next-core stable is eligible')
+  })
+
+  test('switching from alpha to stable disarms already-downloaded alpha (quit + explicit install) and cancels in-flight manual download', async (t) => {
+    const updater = new FakeUpdater()
+    updater.currentVersion = '0.4.6'
+    let quitInstalled = 0
+    updater.quitAndInstall = () => { quitInstalled += 1 }
+    const updates = watchUpdates({
+      updater,
+      current: '0.4.6',
+      channel: 'alpha',
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(updates.stop)
+
+    // 1. Download an alpha update while on alpha channel.
+    updater.emit('update-downloaded', { version: '0.4.7-alpha.2' })
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updater.autoInstallOnAppQuit, true)
+
+    // 2. Switch back to stable: UI leaves downloaded, quit-install is disarmed, and install() refuses.
+    updates.setChannel('stable')
+    assert.equal(updater.autoInstallOnAppQuit, false, 'electron-updater quit handler must be disarmed after opting out of alpha')
+    await updates.install()
+    assert.equal(quitInstalled, 0, 'explicit install() must refuse disarmed alpha')
+
+    // Toggling autoUpdate off and back on must NOT re-arm the disarmed alpha download.
+    updates.setAutoUpdate(false)
+    updates.setAutoUpdate(true)
+    assert.equal(updater.autoInstallOnAppQuit, false)
+
+    // 3. A racing late update-downloaded event for an ineligible alpha is ignored and keeps quit-install disarmed.
+    updater.emit('update-downloaded', { version: '0.4.7-alpha.3' })
+    assert.notEqual(updates.state().phase, 'downloaded')
+    assert.equal(updater.autoInstallOnAppQuit, false)
+
+    // 4. An eligible stable update later re-arms quit-install cleanly.
+    updater.emit('update-downloaded', { version: '0.4.7' })
+    assert.equal(updates.state().phase, 'downloaded')
+    assert.equal(updates.state().version, '0.4.7')
+    assert.equal(updater.autoInstallOnAppQuit, true)
+
+    // 5. In-progress manual download is cancelled with a CancellationToken when switching channels.
+    const manualUpdater = new FakeUpdater()
+    manualUpdater.currentVersion = '0.4.6'
+    let receivedToken = null
+    let rejectManual
+    manualUpdater.found = () => ({ isUpdateAvailable: true, updateInfo: { version: '0.4.7-alpha.4' }, downloadPromise: null })
+    manualUpdater.downloadHandler = (token) => {
+      receivedToken = token
+      return new Promise((_res, rej) => { rejectManual = rej })
+    }
+    const manual = watchUpdates({
+      updater: manualUpdater,
+      current: '0.4.6',
+      channel: 'alpha',
+      autoUpdate: false,
+      beforeInstall: async () => {},
+      log: quietLog(),
+    })
+    t.after(manual.stop)
+    manual.check()
+    await manual.latest()
+    assert.equal(manual.state().phase, 'available')
+    manual.download()
+    await sleep(0)
+    assert.equal(manual.state().phase, 'downloading')
+    assert.ok(receivedToken, 'downloadUpdate must receive a cancellation token')
+    assert.equal(receivedToken.cancelled, false)
+
+    manualUpdater.found = () => ({ isUpdateAvailable: false, updateInfo: { version: '0.4.6' } })
+    manual.setChannel('stable')
+    assert.equal(receivedToken.cancelled, true, 'switching channels must cancel in-progress manual download')
+    rejectManual(new Error('cancelled'))
+    await manual.latest()
+    assert.equal(manual.state().channel, 'stable')
+    assert.equal(manual.state().phase, 'current')
+  })
+
+  test('watchReleases falls back to /releases/latest on stable channel when 100 prereleases fill page 1', async (t) => {
+    const urls = []
+    const prereleases = Array.from({ length: 100 }, (_, i) => release(`0.4.9-alpha.${i + 1}`, { prerelease: true }))
+    const stableRelease = release('0.4.8', { page: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.8' })
+    const fetch = async (url) => {
+      urls.push(String(url))
+      if (String(url).endsWith('/releases/latest')) return releaseResponse(stableRelease)
+      return releaseResponse(prereleases)
+    }
+    const updates = watchReleases({ current: '0.4.7', arch: 'arm64', channel: 'stable', fetch, ask: async () => false, log: quietLog() })
+    t.after(updates.stop)
+    const found = await updates.latest()
+    assert.equal(found?.version, '0.4.8')
+    assert.deepEqual(urls, [
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+      'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+    ])
   })
 })

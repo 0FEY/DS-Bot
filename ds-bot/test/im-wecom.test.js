@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { createServer as createTcpServer } from 'node:net'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
 import { chunkMarkdown } from '../src/host/im/format.js'
@@ -14,7 +16,7 @@ const execFileP = promisify(execFile)
 // exact case, so a lowercase handshake gets a 404. And like the real gateway it
 // refuses an aibot_send_msg without a non-empty string chatid: the conversation
 // id travels in `chatid` for group and direct chats alike, never in `userid`.
-async function fakeWecom({ rejectStatus, subscribeReply } = {}) {
+async function fakeWecom({ rejectStatus, subscribeReply, respondReply } = {}) {
   const packets = []
   const upgrades = []
   const wss = await fakeWsServer({
@@ -34,6 +36,12 @@ async function fakeWecom({ rejectStatus, subscribeReply } = {}) {
         packets.push(packet)
         if (packet.cmd === 'aibot_subscribe') {
           ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, ...(subscribeReply ?? { errcode: 0, errmsg: 'ok' }) }))
+        }
+        if (packet.cmd === 'aibot_respond_msg') {
+          const reply = typeof respondReply === 'function' ? respondReply(packet) : (respondReply ?? { errcode: 0, errmsg: 'ok' })
+          if (reply !== undefined) {
+            ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, ...reply }))
+          }
         }
         if (packet.cmd === 'aibot_send_msg') {
           const chatid = packet.body?.chatid
@@ -894,6 +902,9 @@ test('a missing subscribe receipt times out, reconnects, and never marks ready o
       })
     },
   })
+  // Node HTTP upgrade sockets have allowHalfOpen enabled; apply passive TCP EOF
+  // half-close so server-side close fires when the client terminates the socket.
+  wss.server.on('upgrade', (_req, socket) => socket.on('end', () => socket.end()))
   const statuses = []
   const baseEnv = env({ url: wss.url, close: () => wss.close() })
   const handle = wecom.connect(
@@ -907,4 +918,290 @@ test('a missing subscribe receipt times out, reconnects, and never marks ready o
   await until(() => connectionCount >= 2 && statuses.some(status => status.state === 'ready'), 5000)
   const res = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'after reconnect' })
   assert.equal(res.messageId, 'm-sub-ok')
+})
+
+// A raw TCP server that accepts the connection and reads the HTTP Upgrade
+// request but never sends 101 Switching Protocols: the handshake+subscribe
+// deadline must fire BEFORE open, terminate the CONNECTING socket without
+// crashing with an unhandled ws 'error', and reconnect cleanly.
+test('a hung WebSocket Upgrade handshake times out before open, terminates cleanly, and reconnects', async (t) => {
+  const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+  const encodeTextFrame = (text) => {
+    const payload = Buffer.from(text, 'utf8')
+    const head = payload.length < 126 ? Buffer.from([0x81, payload.length]) : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff])
+    return Buffer.concat([head, payload])
+  }
+  const sockets = []
+  let attempts = 0
+  let firstSawUpgrade = false
+  let firstClosed = false
+  const server = createTcpServer((socket) => {
+    sockets.push(socket)
+    const idx = ++attempts
+    let rawReq = ''
+    let upgraded = false
+    let frameBuf = Buffer.alloc(0)
+    socket.on('end', () => {
+      if (idx === 1) firstClosed = true
+      socket.end()
+    })
+    socket.on('close', () => { if (idx === 1) firstClosed = true })
+    socket.on('error', () => {})
+    socket.on('data', (chunk) => {
+      if (!upgraded) {
+        rawReq += chunk.toString('latin1')
+        if (!rawReq.includes('\r\n\r\n')) return
+        if (idx === 1) {
+          // Accept TCP + HTTP Upgrade request and deliberately never respond.
+          firstSawUpgrade = rawReq.includes('Upgrade: websocket')
+          return
+        }
+        const keyMatch = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(rawReq)
+        const accept = createHash('sha1').update((keyMatch?.[1]?.trim() ?? '') + GUID).digest('base64')
+        upgraded = true
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+        return
+      }
+      frameBuf = Buffer.concat([frameBuf, chunk])
+      while (frameBuf.length >= 2) {
+        const masked = (frameBuf[1] & 0x80) !== 0
+        let len = frameBuf[1] & 0x7f
+        let at = 2
+        if (len === 126) { if (frameBuf.length < 4) break; len = frameBuf.readUInt16BE(2); at = 4 }
+        const maskAt = at
+        if (masked) at += 4
+        if (frameBuf.length < at + len) break
+        const payload = Buffer.from(frameBuf.subarray(at, at + len))
+        if (masked) {
+          const mask = frameBuf.subarray(maskAt, maskAt + 4)
+          for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
+        }
+        frameBuf = frameBuf.subarray(at + len)
+        const packet = JSON.parse(payload.toString('utf8'))
+        if (packet.cmd === 'aibot_subscribe') {
+          socket.write(encodeTextFrame(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' })))
+        }
+      }
+    })
+  })
+  t.after(() => {
+    for (const sock of sockets) { try { sock.destroy() } catch { /* down */ } }
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const wsUrl = `ws://127.0.0.1:${server.address().port}`
+  const statuses = []
+  const handle = wecom.connect(
+    FIELDS,
+    {
+      fetch: globalThis.fetch,
+      config: { gateway: wsUrl, subscribeTimeoutMs: 120 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn() {} },
+    },
+    { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) },
+  )
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => firstSawUpgrade, 80), true, 'first connection sent Upgrade request')
+  assert.equal(await until(() => firstClosed, 80), true, 'handshake deadline terminated the hung CONNECTING socket')
+  assert.equal(await until(() => attempts >= 2 && statuses.some(status => status.state === 'ready'), 120), true, 'reconnect completed upgrade + subscribe and reached ready')
+})
+
+test('a passive aibot_respond_msg rate-limit (45009) rejects retryably instead of reporting send success', async (t) => {
+  let passiveAttempt = 0
+  const fake = await fakeWecom({
+    respondReply: () => {
+      passiveAttempt += 1
+      if (passiveAttempt === 1) return { errcode: 45009, errmsg: 'api freq out of limit' }
+      if (passiveAttempt === 2) return { errcode: 0, errmsg: 'ok' }
+      return { errcode: 40058, errmsg: 'invalid passive reply' }
+    },
+  })
+  const messages = []
+  const statuses = []
+  const handle = wecom.connect(FIELDS, env(fake), { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-rate' }, body: { msgid: 'm-rate', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' } } })
+  await until(() => messages.length === 1)
+
+  // First passive reply gets 45009 rate limit: must reject as retryable (NOT resolve as success).
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'rate limited reply' }),
+    error => /api freq out of limit/.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  // Retry succeeds on errcode 0.
+  await assert.doesNotReject(() => handle.send({ key: 'u1', kind: 'direct' }, { text: 'rate limited reply' }))
+  // Non-transient passive refusal is marked permanent.
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'bad passive' }),
+    error => /invalid passive reply/.test(error.message) && error.permanent === true,
+  )
+})
+
+test('a timed-out passive req_id is retired and serialized so late acks never settle later sends', async (t) => {
+  const sentPackets = []
+  let activeAttempts = 0
+  const wss = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws) {
+      ws.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        sentPackets.push(packet)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          return
+        }
+        if (packet.cmd === 'aibot_respond_msg') {
+          // Deliberately withhold ack so passive reply #1 times out.
+          return
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          activeAttempts += 1
+          if (activeAttempts === 1) {
+            // Replay #1's late success ack on the poisoned passive req_id right
+            // before sending #2's 45009 rate limit on its own fresh req_id.
+            ws.send(JSON.stringify({ headers: { req_id: 'req-poison' }, errcode: 0, errmsg: 'ok' }))
+            ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 45009, errmsg: 'api freq out of limit' }))
+            return
+          }
+          if (activeAttempts === 2) {
+            ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, body: { msgid: 'm-active-ok' } }))
+            return
+          }
+          // Concurrent fallback test: late success ack for req-serial followed by 45009 for the fallback send.
+          ws.send(JSON.stringify({ headers: { req_id: 'req-serial' }, errcode: 0, errmsg: 'ok' }))
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 45009, errmsg: 'api freq out of limit' }))
+        }
+      })
+    },
+  })
+  const messages = []
+  const statuses = []
+  const baseEnv = env({ url: wss.url, close: () => wss.close() })
+  const handle = wecom.connect(
+    FIELDS,
+    { ...baseEnv, config: { ...baseEnv.config, sendTimeoutMs: 60 } },
+    { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: status => statuses.push(status) },
+  )
+  t.after(() => { handle.stop(); wss.close() })
+  const ws = await until(() => wss.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+
+  // 1. Sequential case: passive reply #1 times out -> req-poison is retired ->
+  // reply #2 falls back to active aibot_send_msg with a fresh req_id and honors
+  // its own 45009 instead of being falsely settled by #1's late success ack.
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-poison' }, body: { msgid: 'm-p1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'hi' } } }))
+  await until(() => messages.length === 1)
+
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'passive #1' }),
+    error => /did not answer/.test(error.message) && error.unknown === true,
+  )
+
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'reply #2' }),
+    error => /api freq out of limit/.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  const passiveOnPoison = sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-poison')
+  assert.equal(passiveOnPoison.length, 1, 'timed-out req_id must never be reused by reply #2')
+  const firstActive = sentPackets.find(p => p.cmd === 'aibot_send_msg')
+  assert.ok(firstActive !== undefined, 'reply #2 fell back to active aibot_send_msg')
+  assert.equal(firstActive.body.chatid, 'u1')
+  assert.notEqual(firstActive.headers.req_id, 'req-poison')
+
+  // Even if the poisoned req_id arrives again in the same socket session, it stays retired.
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-poison' }, body: { msgid: 'm-p2', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'again' } } }))
+  await until(() => messages.length === 2)
+  const res3 = await handle.send({ key: 'u1', kind: 'direct' }, { text: 'reply #3' })
+  assert.equal(res3.messageId, 'm-active-ok')
+  assert.equal(sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-poison').length, 1, 'retired req_id stays blacklisted')
+
+  // 2. Concurrent case: two passive sends on the same req_id serialize so only
+  // one frame goes out on req-serial; when #1 times out, #2 sees req-serial
+  // retired and falls back cleanly to aibot_send_msg instead of sharing req-serial.
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-serial' }, body: { msgid: 'm-s1', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'concurrent' } } }))
+  await until(() => messages.length === 3)
+
+  const sendA = handle.send({ key: 'u1', kind: 'direct' }, { text: 'concurrent #1' })
+  const sendB = handle.send({ key: 'u1', kind: 'direct' }, { text: 'concurrent #2' })
+  await until(() => sentPackets.some(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-serial'))
+  assert.equal(
+    sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-serial').length,
+    1,
+    'second passive send waits while first is in flight on the same req_id',
+  )
+  await assert.rejects(sendA, error => /did not answer/.test(error.message) && error.unknown === true)
+  await assert.rejects(sendB, error => /api freq out of limit/.test(error.message) && error.permanent !== true && error.stopped !== true)
+  assert.equal(
+    sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-serial').length,
+    1,
+    'queued second send never reuses the timed-out req_id and falls back to active send',
+  )
+})
+
+test('after 1000 timed-out passive req_ids on one socket session, passive reuse stays disabled instead of evicting old IDs', async (t) => {
+  const sentPackets = []
+  const wss = await fakeWsServer({
+    checkUpgrade: () => undefined,
+    onSocket(ws) {
+      ws.on('message', (raw) => {
+        const packet = JSON.parse(raw)
+        sentPackets.push(packet)
+        if (packet.cmd === 'aibot_subscribe') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok' }))
+          return
+        }
+        if (packet.cmd === 'aibot_send_msg') {
+          ws.send(JSON.stringify({ headers: { req_id: packet.headers.req_id }, errcode: 0, errmsg: 'ok', body: { msgid: 'm-active' } }))
+        }
+      })
+    },
+  })
+  const statuses = []
+  let callbackCount = 0
+  const handle = wecom.connect(
+    FIELDS,
+    {
+      fetch: globalThis.fetch,
+      config: { gateway: wss.url, sendTimeoutMs: 15 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn() {} },
+    },
+    { onMessage: () => { callbackCount += 1 }, onAction: () => {}, onStatus: status => statuses.push(status) },
+  )
+  t.after(() => { handle.stop(); wss.close() })
+  const ws = await until(() => wss.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+
+  // Retire 1,001 distinct passive req_ids in parallel batches (1ms timeout each)
+  // to exceed LAST_REQ_ID_MAX (1,000) within a single socket session.
+  for (let batch = 0; batch < 21; batch += 1) {
+    const start = batch * 50
+    const end = Math.min(1001, start + 50)
+    const tasks = []
+    for (let i = start; i < end; i += 1) {
+      const chatKey = `u-${i}`
+      const reqId = `req-evict-${i}`
+      ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: reqId }, body: { msgid: `m-${i}`, msgtype: 'text', chattype: 'single', from: { userid: chatKey }, text: { content: 'hi' } } }))
+      tasks.push({ chatKey, reqId })
+    }
+    await until(() => callbackCount >= end)
+    await Promise.allSettled(tasks.map(({ chatKey }) => handle.send({ key: chatKey, kind: 'direct' }, { text: 'timeout' })))
+  }
+
+  // Replaying the very first timed-out req_id must NOT re-enable passive reply;
+  // it must go through active aibot_send_msg instead.
+  const beforePassive = sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-evict-0').length
+  ws.send(JSON.stringify({ cmd: 'aibot_msg_callback', headers: { req_id: 'req-evict-0' }, body: { msgid: 'm-replay-0', msgtype: 'text', chattype: 'single', from: { userid: 'u-0' }, text: { content: 'replay' } } }))
+  await until(() => callbackCount >= 1002)
+  const res = await handle.send({ key: 'u-0', kind: 'direct' }, { text: 'after 1000 timeouts' })
+  assert.equal(res.messageId, 'm-active')
+  assert.equal(
+    sentPackets.filter(p => p.cmd === 'aibot_respond_msg' && p.headers?.req_id === 'req-evict-0').length,
+    beforePassive,
+    'earliest timed-out req_id must never be reused even after >1000 timeouts in one socket session',
+  )
 })

@@ -86,14 +86,21 @@ export function install(rt) {
   const folderAt = (base, input) => realpath(resolve(base, input)).catch(() => undefined)
   // Where a Session works: the folder DSH has for it, else the one DS Bot made it for.
   const sessionFolder = (session) => {
-    const reported = session?.header === undefined ? undefined : ctx.get?.('workingDirectory')?.get?.(session) ?? session.header.cwd
+    // A local Agent runs its CLI in the folder DS Bot gives it. DSH creates that Session with the
+    // team folder, so the cwd it reports would outrank the Bot's own or the group's folder. An
+    // archived segment is the exception: its cwd is where it really ran, and its files stay there.
+    const archived = rt.pastOwners?.has?.(session?.id) === true
+    const reported = session?.header === undefined || (!archived && rt.isLocalAgentSession?.(session?.id) === true)
+      ? undefined
+      : ctx.get?.('workingDirectory')?.get?.(session) ?? session.header.cwd
     if (reported !== undefined) return reported
     const id = session?.id
     const room = rt.roomOf(id)
     if (room !== undefined) return workDirOf({ roomId: room.id }) ?? teamFolder()
     const taskEntry = rt.taskBySession?.(id)?.task
     if (taskEntry?.workDir !== undefined) return taskEntry.workDir ?? teamFolder()
-    return workDirOf({ botId: rt.selfOf?.(id), roomId: rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId }) ?? teamFolder()
+    // An archived group segment is out of `groupOwners`; its room is the one it ran in.
+    return workDirOf({ botId: rt.selfOf?.(id), roomId: rt.groupOwners?.get(id)?.roomId ?? rt.taskOwners?.get(id)?.roomId ?? rt.pastOwners?.get(id)?.roomId }) ?? teamFolder()
   }
   // The desktop app runs its own DSH and names the user's, which Bots must not write either.
   const dataRoots = () => [rt.dshHome, rt.home, process.env.DS_BOT_USER_DSH_HOME?.trim()].filter(Boolean)

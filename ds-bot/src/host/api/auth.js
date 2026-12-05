@@ -39,20 +39,36 @@ function readJson(path, fallback) {
   try { return JSON.parse(readFileSync(path, 'utf8')) } catch { return fallback }
 }
 
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4))
+
+function renameSyncWithRetry(temp, target, { attempts = 8 } = {}) {
+  let lastError
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      renameSync(temp, target)
+      return
+    } catch (error) {
+      lastError = error
+      if (!RENAME_RETRY_CODES.has(error?.code) || i === attempts - 1) throw error
+      Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, 25 * (i + 1))
+    }
+  }
+  throw lastError
+}
+
 function writeJsonAtomic(path, data) {
   mkdirSync(join(path, '..'), { recursive: true })
   const temp = `${path}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
   try {
     writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(temp, 0o600) } catch { /* windows */ }
-    renameSync(temp, path)
+    renameSyncWithRetry(temp, path)
   } finally {
     // Never strand a temp file next to the token store when the rename fails.
     try { if (existsSync(temp)) rmSync(temp, { force: true }) } catch { /* best-effort */ }
   }
 }
-
-const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
 
 // Windows antivirus/search indexing transiently locks freshly written files;
 // retry the atomic rename a few times before giving up.
@@ -297,15 +313,14 @@ export function createApiAuth(rt) {
     if (typeof listener !== 'function') return () => {}
     const wasEmpty = tokenChangeListeners.size === 0
     // Catch up synchronously before registering so a cross-process edit made
-    // while no watcher was active is immediately visible to the caller's own
-    // post-subscribe authorization check without invoking `listener` before
-    // the returned unsubscribe handle is assigned.
-    syncTokensIfChangedSync()
+    // while no watcher was active (including coarse-timestamp same-size in-place
+    // edits when starting from idle) is immediately visible without invoking
+    // `listener` before the returned unsubscribe handle is assigned, and without
+    // leaving an overlapping async read handle open against an immediate sync write.
+    if (wasEmpty) reloadTokens()
+    else syncTokensIfChangedSync()
     tokenChangeListeners.add(listener)
     syncTokenWatcher()
-    // Belt-and-suspenders async catch-up when starting the watcher from idle,
-    // covering coarse-timestamp same-size in-place edits made prior to watch().
-    if (wasEmpty) triggerExternalReload()
     let active = true
     return () => {
       if (!active) return
@@ -401,21 +416,23 @@ export function createApiAuth(rt) {
   // error (Windows file locks) or a torn parse must NEVER wipe the in-memory
   // token set: it is the last good snapshot and dropping it would revoke every
   // token and kill active SSE streams.
-  const loadTokensSync = () => {
+  const readTokensSyncResult = () => {
     try {
-      return JSON.parse(readFileSync(tokensPath, 'utf8'))
+      return { ok: true, raw: JSON.parse(readFileSync(tokensPath, 'utf8')) }
     } catch (error) {
-      return error?.code === 'ENOENT' ? [] : tokens
+      return error?.code === 'ENOENT' ? { ok: true, raw: [] } : { ok: false, raw: tokens }
     }
   }
 
-  const loadTokensAsync = async () => {
+  const readTokensAsyncResult = async () => {
     try {
-      return JSON.parse(await readFile(tokensPath, 'utf8'))
+      return { ok: true, raw: JSON.parse(await readFile(tokensPath, 'utf8')) }
     } catch (error) {
-      return error?.code === 'ENOENT' ? [] : tokens
+      return error?.code === 'ENOENT' ? { ok: true, raw: [] } : { ok: false, raw: tokens }
     }
   }
+
+  const loadTokensSync = () => readTokensSyncResult().raw
 
   const loadUsageSync = () => {
     try {
@@ -467,7 +484,8 @@ export function createApiAuth(rt) {
     if (currentStat === null || sameTokensStat(currentStat, lastTokensStat)) return
     syncingTokens = true
     try {
-      const raw = loadTokensSync()
+      const { ok, raw } = readTokensSyncResult()
+      if (!ok) return
       appliedReloadGen = ++tokenReloadGen
       lastTokensStat = currentStat
       applyLoadedTokens(raw)
@@ -479,7 +497,8 @@ export function createApiAuth(rt) {
   const reloadTokens = () => {
     loadUsageSync()
     const statBefore = statTokensSync()
-    const raw = loadTokensSync()
+    const { ok, raw } = readTokensSyncResult()
+    if (!ok) return tokens
     appliedReloadGen = ++tokenReloadGen
     if (statBefore !== null) lastTokensStat = statBefore
     return applyLoadedTokens(raw)
@@ -491,8 +510,8 @@ export function createApiAuth(rt) {
     const seqBefore = tokenMutationSeq
     const gen = ++tokenReloadGen
     const statBefore = await statTokensAsync()
-    const raw = await loadTokensAsync()
-    if (seqBefore !== tokenMutationSeq || gen < appliedReloadGen) return tokens
+    const { ok, raw } = await readTokensAsyncResult()
+    if (!ok || seqBefore !== tokenMutationSeq || gen < appliedReloadGen) return tokens
     appliedReloadGen = gen
     if (statBefore !== null) lastTokensStat = statBefore
     return applyLoadedTokens(raw)

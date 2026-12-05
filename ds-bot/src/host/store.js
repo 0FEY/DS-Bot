@@ -413,7 +413,7 @@ export function install(rt) {
       return ''
     }
   }
-  const lock = homeLock(join(home, 'state.lock'))
+  const lock = homeLock(join(home, 'state.lock'), { onWarn: warn })
   const ownsLock = () => {
     const owned = lock.owns()
     if (!owned) lockOwned = false
@@ -1200,15 +1200,18 @@ export function install(rt) {
   )
 
   let queued
-  const save = ({ required = false, stage, commit } = {}) => {
-    if (stopped) return required ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
+  const save = ({ required = false, stage, commit, lease, beforeCommit, syncRename = false } = {}) => {
+    if (stopped) return required || lease !== undefined ? Promise.reject(new Error('The Bot team cannot be saved after this host stopped.')) : writing
+    if (lease !== undefined) {
+      try { assertTeamWriteLease(lease) } catch (error) { return Promise.reject(error) }
+    }
     indexSessions()
     // A reading host keeps the file's revision, so its window does not skip the next change.
     if (!writable()) return required ? Promise.reject(new Error(`This host cannot save the Bot team: ${readOnly()}`)) : writing
     // If reclaiming the lock or an earlier check queued an external-state adoption,
     // a required save's pre-adopt mutation is superseded and must never report success
     // by riding the write of the adopted state (#2576).
-    if (required && adopting !== undefined) {
+    if ((required || lease !== undefined) && adopting !== undefined) {
       const rejectSuperseded = () => {
         const ro = readOnly()
         if (ro !== undefined) throw new Error(`This host cannot save the Bot team: ${ro}`)
@@ -1217,15 +1220,24 @@ export function install(rt) {
       return adopting.then(rejectSuperseded, rejectSuperseded)
     }
     const epoch = lockEpoch
+    const serial = lockLeaseSerial
     const settle = result => {
       if (result?.skipped !== undefined && required) throw new Error(`This host cannot save the Bot team: ${result.skipped}`)
       if (required && (lockEpoch !== epoch || result?.epoch !== epoch)) throw adoptedSaveError()
     }
     // Transactional saves serialize on `writing` with their own dedicated write step,
     // never joining or letting concurrent `save()` calls coalesce onto uncommitted state.
-    if (typeof stage === 'function' || typeof commit === 'function') {
+    if (typeof stage === 'function' || typeof commit === 'function' || lease !== undefined || typeof beforeCommit === 'function') {
       queued = undefined
-      const job = queueWrite({ stage, commit, expectedEpoch: required ? epoch : undefined })
+      const job = queueWrite({
+        stage,
+        commit,
+        beforeCommit,
+        syncRename,
+        expectedEpoch: required ? epoch : undefined,
+        expectedSerial: required && !lockBroken ? serial : undefined,
+        lease,
+      })
       return job.then(settle)
     }
     // A save made while another waits in the queue joins it: that write takes its
@@ -1243,7 +1255,7 @@ export function install(rt) {
       return queued.then(settle)
     })
   }
-  const queueWrite = ({ stage, commit, expectedEpoch } = {}) => {
+  const queueWrite = ({ stage, commit, beforeCommit, syncRename = false, expectedEpoch, expectedSerial, lease } = {}) => {
     const run = writing.then(async () => {
       if (queued === job) queued = undefined
       // Re-check writability once the queued write runs: an adopt queued before
@@ -1252,8 +1264,12 @@ export function install(rt) {
         warnReadOnly()
         return { skipped: readOnly(), epoch: lockEpoch }
       }
+      if (lease !== undefined) assertTeamWriteLease(lease)
       if (expectedEpoch !== undefined && lockEpoch !== expectedEpoch) {
         throw adoptedSaveError()
+      }
+      if (expectedSerial !== undefined && !lockBroken && lockLeaseSerial !== expectedSerial) {
+        throw leaseLockLostError()
       }
       // The snapshot is taken here, so a save made while an adopt was pending
       // writes the adopted state, not the stale one it had. For transactional
@@ -1283,7 +1299,12 @@ export function install(rt) {
       try {
         await mkdir(home, { recursive: true })
         const ensureLock = () => {
+          if (lease !== undefined) assertTeamWriteLease(lease)
           if (lockEpoch !== epoch) throw adoptedSaveError()
+          if (expectedSerial !== undefined && !lockBroken && lockLeaseSerial !== expectedSerial) {
+            throw leaseLockLostError()
+          }
+          if (typeof beforeCommit === 'function') beforeCommit()
           if (lockBroken) return
           const owned = ownsLock()
           // An outside edit under this host's lock goes through the adopt step
@@ -1304,13 +1325,20 @@ export function install(rt) {
         // as an empty team (#2238).
         await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
         ensureLock()
-        await replaceFile(temp, statePath, ensureLock)
-        if (typeof stage === 'function' || typeof commit === 'function') {
-          state.revision += 1
-          if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
-          commit?.()
-          indexSessions()
+        let committed = false
+        const applyCommit = () => {
+          if (committed) return
+          committed = true
+          if (typeof stage === 'function' || typeof commit === 'function') {
+            state.revision += 1
+            if (state.exchanges.length > MAX_EXCHANGES) state.exchanges = state.exchanges.slice(-MAX_EXCHANGES)
+            commit?.()
+            indexSessions()
+          }
         }
+        const sync = lease !== undefined || syncRename === true
+        await replaceFile(temp, statePath, ensureLock, { sync, onReplaced: sync ? applyCommit : undefined })
+        applyCommit()
         seen = await stampAsync()
         rt.capabilitiesStateSaved?.()
         for (const listener of savedListeners) {
@@ -1324,7 +1352,7 @@ export function install(rt) {
     })
     writing = run.catch(() => {})
     const job = run.catch(error => {
-      warn('ds-bot: state write failed: %s', error)
+      if (error?.retryStage !== true) warn('ds-bot: state write failed: %s', error)
       throw error
     })
     return job
@@ -1448,14 +1476,39 @@ export function install(rt) {
     }
     const held = [...chatOwners.keys(), ...groupOwners.keys(), ...roomOwners.keys()].filter(id => archived.has(id))
     if (held.length === 0) return
+    // A room deleteRoom() is carrying out archives its Sessions BEFORE the room record
+    // leaves the state, so an overlapping save() indexes the still-present room and
+    // would resurrect every Session it just archived — deletion then finishes with a
+    // live, un-archived Session behind. Sessions of a room on its way out stay down:
+    // deleteRoom re-archives them once the record is gone (and this lookup can no
+    // longer fire), and if the deletion itself fails, the room leaves the deleting set
+    // and the next save takes the Sessions back out for the retry.
+    const isSessionRestorable = (sessionId) => {
+      if (!chatOwners.has(sessionId) && !groupOwners.has(sessionId) && !roomOwners.has(sessionId)) return false
+      const deletingRooms = rt.deletingRooms
+      if (deletingRooms instanceof Set && deletingRooms.size > 0) {
+        const direct = roomOwners.get(sessionId)
+        if (direct !== undefined && deletingRooms.has(direct)) return false
+        const owner = groupOwners.get(sessionId)
+        if (owner?.roomId !== undefined && deletingRooms.has(owner.roomId)) return false
+      }
+      return true
+    }
+    const restorable = held.filter(isSessionRestorable)
+    if (restorable.length === 0) return
     restoring = (async () => {
-      for (const sessionId of held) {
+      for (const sessionId of restorable) {
+        // Re-check right before each `unarchiveSession` call so a room that entered
+        // `deleteRoom()` (or left `state.rooms`) while earlier items awaited is never
+        // un-archived after deletion starts.
+        if (!isSessionRestorable(sessionId)) continue
         await registry.unarchiveSession(sessionId)
           .then(() => warn('ds-bot: current Session %s was archived in DSH; taken back out', sessionId))
           .catch(error => warn('ds-bot: current Session %s is archived in DSH and could not be taken out: %s', sessionId, error))
       }
     })().finally(() => { restoring = undefined })
   }
+  const waitForRestore = () => restoring ?? Promise.resolve()
   const indexSessions = () => {
     chatOwners.clear()
     taskOwners.clear()
@@ -1565,6 +1618,7 @@ export function install(rt) {
       rt.forgetSessionTurn?.(segId)
       rt.forgetHeldSteps?.(segId)
       rt.forgetSessionModel?.(segId)
+      void ctx.workspaceRegistry.archiveSession(segId, { stopActivity: true }).catch(() => {})
     }
     const notesDeleted = segIds.length > 0 ? deleteSegmentNotes(segIds) : Promise.resolve()
     if (room.segments !== undefined) delete room.segments[botId]
@@ -1647,7 +1701,7 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, own, onSaved, onAdopted, closeCard,
+    state, load, save, refresh, readOnly, hasLoaded, hasExistingTeamData, retireParts, isRetiring, syncReadOnly, waitForRestore, own, onSaved, onAdopted, closeCard,
     readSegmentNote, readSegmentNoteAsync, preloadSegmentNotes, writeSegmentNote, deleteSegmentNotes,
     teamWriteAccess, teamWriteLease, assertTeamWriteLease,
     botOf, roomOf, isMain, chatOf, sessionOfRoom, selfOf, isBotSession, isTeamSession,

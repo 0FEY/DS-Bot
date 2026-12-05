@@ -188,6 +188,21 @@ export function install(rt) {
   const pushQueues = new Map()
   const pushDraining = new Set()
   let pushAbort = new AbortController()
+  // In-memory version of each device's push registration, deviceId → { version, endpoint }.
+  // A push delivery to a rotated-away endpoint can finish after the phone registered its
+  // new one, so a 404/410 only evicts when the live registration still is the version the
+  // request went out with. Kept out of phone.json: a registration loaded from disk lazily
+  // gets the next version on first use, which is fine because nothing older is in flight.
+  const pushRegistrations = new Map()
+  let pushVersionCounter = 0
+
+  const pushVersionFor = (device) => {
+    const known = pushRegistrations.get(device.deviceId)
+    if (known !== undefined && known.endpoint === device.push.endpoint) return known
+    const fresh = { version: ++pushVersionCounter, endpoint: device.push.endpoint }
+    pushRegistrations.set(device.deviceId, fresh)
+    return fresh
+  }
 
   const hasPushDevices = () => registry?.list().some(entry => entry.kind === 'phone' && entry.push !== undefined) === true
 
@@ -196,6 +211,8 @@ export function install(rt) {
   }
 
   const deliverPush = async (device, notice, urgency, signal) => {
+    const registration = device.push
+    const sentWith = registration === undefined ? undefined : pushVersionFor(device)
     const hostIdentity = identity()
     const boot = rt.noticeCursor?.()?.boot
     const compactNotice = {
@@ -209,11 +226,11 @@ export function install(rt) {
       ...(typeof boot === 'string' ? { boot } : {}),
       notice: compactNotice,
     })
-    if (device.push.kind === 'unifiedpush') {
+    if (registration?.kind === 'unifiedpush') {
       const bodyText = JSON.stringify(envelope)
       let status = 0
       if (typeof rt.pushFetch === 'function') {
-        const response = await rt.pushFetch(device.push.endpoint, {
+        const response = await rt.pushFetch(registration.endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ttl: '86400', urgency },
           body: bodyText,
@@ -224,7 +241,7 @@ export function install(rt) {
         await response.body?.cancel?.().catch(() => {})
       } else {
         const res = await postUnifiedPush(
-          device.push.endpoint,
+          registration.endpoint,
           bodyText,
           urgency,
           signal,
@@ -234,9 +251,18 @@ export function install(rt) {
         status = res.status
       }
       if (status === 404 || status === 410) {
-        registry?.setPush(device.deviceId, undefined)
-        clearPushQueue(device.deviceId)
-        reconcileFeed()
+        // The endpoint answered Gone, but this delivery may have started before the phone
+        // rotated or dropped its subscription: a newer registration must survive the late
+        // answer. Evict only when the live registration still is the version and endpoint
+        // this request went out with, and leave the queue alone when it is not.
+        const current = registry?.list().find(entry => entry.deviceId === device.deviceId)
+        const live = current?.push === undefined ? undefined : pushRegistrations.get(device.deviceId)
+        if (live !== undefined && live.version === sentWith.version && live.endpoint === sentWith.endpoint && current.push.endpoint === sentWith.endpoint) {
+          registry?.setPush(device.deviceId, undefined)
+          pushRegistrations.delete(device.deviceId)
+          clearPushQueue(device.deviceId)
+          reconcileFeed()
+        }
       }
     }
   }
@@ -361,6 +387,9 @@ export function install(rt) {
     if (endpoint === 'approval-answer' && payload?.choice === 'always') {
       return { code: 'bot/refused', message: 'Always allow is available on the computer', details: {} }
     }
+    if (endpoint === 'computer-app-answer' && payload?.answer === 'full') {
+      return { code: 'bot/refused', message: 'Full access is available on the computer', details: {} }
+    }
     if (endpoint === 'image' && hasParentArg(payload)) {
       return device.kind !== 'phone'
         ? BROWSER_DENIED
@@ -394,11 +423,16 @@ export function install(rt) {
         return { ok: false, error: { code: 'bot/invalid', message: 'Push endpoint must be a valid https:// URL', details: {} } }
       }
       registry.setPush(device.deviceId, { kind: 'unifiedpush', endpoint: payload.endpoint, updatedAt: Date.now() })
+      pushRegistrations.set(device.deviceId, { version: ++pushVersionCounter, endpoint: payload.endpoint })
       reconcileFeed()
+      // Notices queued before this registration may have been waiting on a delivery that
+      // the old endpoint never finished; the new endpoint can carry them now.
+      drainPushQueue(device.deviceId)
       return { ok: true, value: { registered: true, kind: 'unifiedpush' } }
     }
     if (endpoint === 'push-unregister') {
       registry.setPush(device.deviceId, undefined)
+      pushRegistrations.delete(device.deviceId)
       clearPushQueue(device.deviceId)
       reconcileFeed()
       return { ok: true, value: { registered: false } }
@@ -511,6 +545,7 @@ export function install(rt) {
       case 'phone-remove': {
         const id = String(body.id ?? '')
         if (!registry.revoke(id)) throw invalid('This phone is not paired')
+        pushRegistrations.delete(id)
         clearPushQueue(id)
         link?.disconnect(id)
         reconcileFeed()
