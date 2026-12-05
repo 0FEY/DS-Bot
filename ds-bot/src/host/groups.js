@@ -2449,7 +2449,25 @@ export function install(rt) {
     }
     return created
   }
-  const findRoomLedgerRpc = (roomId, rpcId) => findRoomLedgerHandover(roomId, { rpcId })
+  const findRoomLedgerRpc = (roomId, rpcId) => {
+    const handover = findRoomLedgerHandover(roomId, { rpcId })
+    if (handover.persisted === true) return handover
+    const trimmedRpcId = typeof rpcId === 'string' ? rpcId.trim() : ''
+    if (typeof roomId === 'string' && roomId !== '' && trimmedRpcId !== '') {
+      const book = bookOf(roomId)
+      if (typeof rt.ledger?.hasBook !== 'function' || rt.ledger.hasBook(book)) {
+        const records = rt.ledger?.records?.(book) ?? []
+        for (let i = records.length - 1; i >= 0; i -= 1) {
+          const rec = records[i]
+          if (rec?.event !== 'dispatched' || rec.all !== true || rec.cancelled !== true) continue
+          if (typeof rec.rpcId !== 'string' || rec.rpcId.trim() !== trimmedRpcId) continue
+          const persisted = typeof rt.ledger.isPersisted === 'function' ? rt.ledger.isPersisted(book, rec) === true : true
+          if (persisted) return { found: true, persisted: true, cancelled: true, record: rec }
+        }
+      }
+    }
+    return handover
+  }
   const roomLedgerGen = roomId => (
     typeof roomId === 'string' && roomId !== ''
       ? (rt.ledger?.persistedGen?.(bookOf(roomId)) ?? 0) + (sessionClaimedGen.get(roomId) ?? 0)
@@ -2468,7 +2486,7 @@ export function install(rt) {
           ? message.source.rpcId.trim()
           : undefined
         if (inboxId === undefined && rpcId === undefined) continue
-        if (findRoomLedgerHandover(room.id, { inboxId, rpcId }).persisted !== true) continue
+        if (findRoomLedgerHandover(room.id, { inboxId, rpcId }).persisted !== true && !isRoomIdentityCancelled(room, { inboxId, rpcId })) continue
         if (agent.inbox.remove(message.id) === true) removed += 1
       }
     }
@@ -6322,6 +6340,43 @@ export function install(rt) {
   // A post whose line landed after its round closed waits here for the next round, which
   // opens right away when nothing else is running. The line is already on the book, so the
   // post carries `logged` and the relay says it without numbering it again.
+  const hasBlockingPendingLedgerHead = (room, incomingPosts = []) => {
+    if (room === undefined || disposed || rt.deletingRooms?.has(room.id) || rt.readOnly?.() !== undefined) return false
+    const incomingSeqs = new Set()
+    const incomingKeys = new Set()
+    for (const post of incomingPosts) {
+      if (Number.isInteger(post?.ledgerDispatchSeq)) incomingSeqs.add(post.ledgerDispatchSeq)
+      if (Number.isInteger(post?.logged)) incomingSeqs.add(post.logged)
+      if (post?.botId === undefined && post?.kickoff !== true) {
+        for (const k of roomIdentityKeysOf({ inboxId: post?.messageId, rpcId: post?.rpcId })) incomingKeys.add(k)
+      }
+    }
+    const pending = pendingRoomLedgerDispatches(room)
+    if (pending.some((item) => {
+      const rec = item.record
+      if (incomingSeqs.has(rec.seq)) return false
+      const recKeys = roomIdentityKeysOf({ inboxId: rec.messageId, rpcId: rec.rpcId })
+      if (recKeys.some(k => incomingKeys.has(k))) return false
+      return true
+    })) return true
+    if (pendingColdRoomReconstructions.has(room.id)) {
+      if ((laterPosts.get(room.id)?.length ?? 0) > 0) return true
+      const liveSession = liveSessionOf(rt.sessionOfRoom(room))
+      const events = typeof liveSession?.snapshotEvents === 'function' ? liveSession.snapshotEvents() : undefined
+      if (Array.isArray(events) && events.length > 0) {
+        const unhandled = collectUnhandledNativeRoomTurns(events, { includeOpenTurn: false, includeAsyncRelayed: true })
+        for (const turn of unhandled) {
+          const keys = roomIdentityKeysOf({ inboxId: turn.inboxId, rpcId: turn.rpcId })
+          if (keys.length === 0) continue
+          if (keys.some(k => incomingKeys.has(k))) continue
+          if (isRoomIdentityCancelled(room, { inboxId: turn.inboxId, rpcId: turn.rpcId })) continue
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   const holdForNextRound = async (room, posts) => {
     const gen = roomStopGen.get(room.id) ?? 0
     const stamped = posts.map(post => (post && typeof post === 'object' && !Number.isInteger(post.stopGen) ? { ...post, stopGen: gen } : post))
@@ -6547,6 +6602,11 @@ export function install(rt) {
           if (live !== undefined) return joinRound(room, live, posts, resolvedAgent)
           if (finalizing.has(room.id)) {
             laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+            return
+          }
+          if (hasBlockingPendingLedgerHead(room, posts)) {
+            laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
+            schedulePendingRoomLedgerRetry(room.id)
             return
           }
           const left = laterPosts.get(room.id) ?? []
@@ -6813,6 +6873,10 @@ export function install(rt) {
           if (roomHealthy) {
             const remainingLater = laterPosts.get(room.id) ?? []
             if (!openingFailed && remainingLater.length > 0 && runningRound(room.id) === undefined && !finalizing.has(room.id)) {
+              if (hasBlockingPendingLedgerHead(room, remainingLater)) {
+                schedulePendingRoomLedgerRetry(room.id)
+                return
+              }
               laterPosts.delete(room.id)
               startRound(room, remainingLater, agent)
               return
@@ -7368,7 +7432,10 @@ export function install(rt) {
       const running = runningRound(room.id)
       if (running !== undefined) await joinRound(room, running, queued, exec.agent)
       else if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...queued])
-      else {
+      else if (hasBlockingPendingLedgerHead(room, queued)) {
+        laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...queued])
+        schedulePendingRoomLedgerRetry(room.id)
+      } else {
         const left = laterPosts.get(room.id) ?? []
         laterPosts.delete(room.id)
         startRound(room, [...left, ...queued], exec.agent, exec.callId, anchor)
@@ -8789,6 +8856,22 @@ export function install(rt) {
     for (const byRoom of inflightDequeuedPosts.values()) {
       for (const post of byRoom.get(room.id) ?? []) collectUserPostCancel(post)
     }
+    const liveRoomAgent = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+    if (liveRoomAgent?.inbox !== undefined) {
+      for (const laneName of ['nextStep', 'nextTurn']) {
+        for (const message of Array.from(liveRoomAgent.inbox[laneName] ?? [])) {
+          if (message?.source?.kind !== 'user') continue
+          const inboxId = typeof message.id === 'string' && message.id !== '' ? message.id : undefined
+          const rpcId = typeof message.source?.rpcId === 'string' && message.source.rpcId.trim() !== ''
+            ? message.source.rpcId.trim()
+            : undefined
+          if (inboxId === undefined && rpcId === undefined) continue
+          const matchedSeq = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId, rpcId })?.seq
+          if (Number.isInteger(matchedSeq)) collectSeq(matchedSeq, { inboxId, rpcId })
+          else collectIdentityCancel({ inboxId, rpcId })
+        }
+      }
+    }
     // Also cancel any live room-session user turn whose original ledger append rolled back
     // (no ledger row in `records` and no `tool/call` / `assistant/message` yet), so `stop-room-work`
     // before live or cold reconstruction commits cannot be undone on subsequent recovery.
@@ -8852,6 +8935,9 @@ export function install(rt) {
       const kept = stripCancelledLedgerPosts(currentInbox)
       if (kept.length > 0) rt.roomInbox.set(room.id, kept)
       else rt.roomInbox.delete(room.id)
+    }
+    if (cancelled > 0 && liveRoomAgent !== undefined) {
+      pruneCommittedRoomInbox(room, liveRoomAgent)
     }
     return cancelled
   }
@@ -9163,6 +9249,34 @@ export function install(rt) {
       clearPendingRoomLedgerRetry(room.id)
       return 0
     }
+    const drainIdleLaterPostsIfUnblocked = () => {
+      if (
+        runningRound(room.id) !== undefined
+        || finalizing.has(room.id)
+        || inFlightRecoveredDispatches.has(room.id)
+        || hasPendingRoomLedgerWork(room)
+      ) return 0
+      const idleLater = laterPosts.get(room.id)
+      if (!Array.isArray(idleLater) || idleLater.length === 0) return 0
+      const liveLater = idleLater.filter(post => !isPostStoppedByRoomGen(room, post))
+      laterPosts.delete(room.id)
+      if (liveLater.length === 0) return 0
+      const currentGen = roomStopGen.get(room.id) ?? 0
+      const runnable = currentGen > 0
+        ? liveLater.filter(post => !Number.isInteger(post?.stopGen) || post.stopGen >= currentGen)
+        : liveLater
+      if (runnable.length === 0) {
+        laterPosts.set(room.id, liveLater)
+        return 0
+      }
+      if (runnable.length < liveLater.length) {
+        const runnableSet = new Set(runnable)
+        laterPosts.set(room.id, liveLater.filter(post => !runnableSet.has(post)))
+      }
+      clearPendingRoomLedgerRetry(room.id)
+      startRound(room, runnable, agent ?? ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room)))
+      return runnable.length
+    }
     const initial = pendingRoomLedgerDispatches(room)
     const hadUnpersistedSupersedes = hasUnpersistedRoomSupersedes(room.id)
     if (initial.length === 0 && !hadUnpersistedSupersedes) {
@@ -9170,6 +9284,7 @@ export function install(rt) {
         schedulePendingRoomLedgerRetry(room.id)
       } else if (!inFlightRecoveredDispatches.has(room.id)) {
         clearPendingRoomLedgerRetry(room.id)
+        return drainIdleLaterPostsIfUnblocked()
       }
       return 0
     }
@@ -9294,6 +9409,7 @@ export function install(rt) {
         schedulePendingRoomLedgerRetry(room.id)
       } else if (!inFlightRecoveredDispatches.has(room.id)) {
         clearPendingRoomLedgerRetry(room.id)
+        return drainIdleLaterPostsIfUnblocked()
       }
       return 0
     }
@@ -9369,6 +9485,7 @@ export function install(rt) {
       schedulePendingRoomLedgerRetry(room.id)
     } else if (pending.length === 0 && !inFlightRecoveredDispatches.has(room.id)) {
       clearPendingRoomLedgerRetry(room.id)
+      return drainIdleLaterPostsIfUnblocked()
     }
     if (pending.length === 0) return 0
     if (!hasDeferred) {
