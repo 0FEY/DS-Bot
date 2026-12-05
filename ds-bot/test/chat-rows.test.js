@@ -35,7 +35,7 @@ runInNewContext(bundle.outputFiles[0].text, {
   },
   queueMicrotask,
 })
-const { Bubbles, ChatRows, ThinkingRow, thinkingPreviewLine, syncGroupChains, claimLines, GroupMessage, TriggerCell, earlierClosedKey, mergeEarlierPage, earlierItems } = module.exports
+const { Bubbles, ChatRows, ThinkingRow, thinkingPreviewLine, syncGroupChains, claimLines, GroupMessage, TriggerCell, earlierClosedKey, mergeEarlierPage, earlierItems, earlierJumpHit, earlierJumpStep } = module.exports
 
 const roster = { byId: { b: { id: 'b', name: 'Writer' } }, roomsById: {} }
 const MINUTE = 60_000
@@ -358,4 +358,25 @@ test('MessageTools copy uses writeClipboard fallback and reports clipboard failu
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(reported.length, 1)
   assert.equal(reported[0][1], 'copy')
+})
+
+test('earlierJumpHit finds the target line in a page of posts, including stacked ids', () => {
+  assert.equal(earlierJumpHit([], 'line:42'), false)
+  assert.equal(earlierJumpHit([{ kind: 'post', messageId: 'line:41' }], 'line:42'), false)
+  assert.equal(earlierJumpHit([{ kind: 'post', messageId: 'line:42' }], 'line:42'), true)
+  assert.equal(earlierJumpHit([{ kind: 'post', messageId: 'line:40', messageIds: ['line:40', 'line:42'] }], 'line:42'), true)
+  assert.equal(earlierJumpHit([{ kind: 'user', messageId: 'line:42' }], 'line:42'), false)
+  assert.equal(earlierJumpHit([{ kind: 'post', messageId: 'line:42' }], undefined), false)
+})
+
+test('earlierJumpStep steers paging until the target mounts or history ends', () => {
+  const base = { pages: [], cursor: { part: 0 }, loading: false, failed: false }
+  assert.equal(earlierJumpStep(base, { messageId: 'line:42', pages: 0, retried: false }), 'page')
+  assert.equal(earlierJumpStep({ ...base, loading: true }, { messageId: 'line:42', pages: 0, retried: false }), 'wait')
+  const hit = { ...base, pages: [{ partIndex: 0, items: [{ kind: 'post', messageId: 'line:42' }] }] }
+  assert.equal(earlierJumpStep(hit, { messageId: 'line:42', pages: 1, retried: false }), 'hit')
+  assert.equal(earlierJumpStep({ ...base, cursor: null }, { messageId: 'line:42', pages: 3, retried: false }), 'done')
+  assert.equal(earlierJumpStep({ ...base, failed: true }, { messageId: 'line:42', pages: 1, retried: false }), 'retry')
+  assert.equal(earlierJumpStep({ ...base, failed: true }, { messageId: 'line:42', pages: 1, retried: true }), 'error')
+  assert.equal(earlierJumpStep(base, { messageId: 'line:42', pages: 20, retried: false }), 'capped')
 })

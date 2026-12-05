@@ -22,7 +22,7 @@ import { appearanceCss, backgroundShown, disposePictureCache, effectiveBackgroun
 import { dshAppearanceCss } from './appearance-dsh.js'
 import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart } from './text.js'
-import { jumpToMessageThroughHistory, messageJumpTarget } from './message-jump.js'
+import { jumpToMessageThroughHistory, messageJumpTarget, sessionHistoryPaging } from './message-jump.js'
 import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
 import { UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
@@ -642,21 +642,27 @@ export function apply(ctx) {
     }
   }
   // The session history behind one chat, for a message jump that reaches past the
-  // mounted window. `loadOlder` never throws: a failing page resolves inside the
-  // controller and simply ends at the cap or the end of the stream.
+  // mounted window.
   const historyPaging = (sessionId) => {
     try {
-      const session = ctx.sessions.binding(sessionId)?.session
-      return session === undefined ? null : {
-        ready: () => session.openState === 'open',
-        hasMore: () => session.hasMore === true,
-        loading: () => session.loadingOlder === true,
-        loadOlder: () => { void session.loadOlder() },
-      }
+      return sessionHistoryPaging(ctx.sessions.binding(sessionId)?.session)
     } catch {
       return null
     }
   }
+  // #3091: a group chat's messages continue in its collapsed earlier parts, which the
+  // host pages separately from the session stream. The jump driver starts that walk
+  // through the ui store; EarlierParts — the surface that owns the cursor — does the
+  // paging and reports the verdict back through `finishEarlierJump`.
+  const earlierContinuation = (sessionId, messageId) => {
+    if (typeof messageId !== 'string' || !messageId.startsWith('line:')) return undefined
+    return {
+      start: () => ui.set(state => ({ ...state, jumpEarlier: { sessionId, messageId, status: 'loading' } })),
+      done: () => ui.getSnapshot().jumpEarlier?.status === 'done',
+      failed: () => ui.getSnapshot().jumpEarlier?.status === 'error',
+    }
+  }
+  const clearEarlierJump = () => ui.set(state => (state.jumpEarlier === undefined || state.jumpEarlier === null ? state : { ...state, jumpEarlier: null }))
   const actions = {
     ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites }),
     ...createStoreActions({ store, clearPanelYieldOnToggle: true }),
@@ -695,9 +701,12 @@ export function apply(ctx) {
       const jump = messageJumpTarget(id, message)
       const seq = nav.actions.navSeq()
       cancelMessageJump?.()
+      clearEarlierJump()
       cancelMessageJump = jump && target === id
         ? jumpToMessageThroughHistory(document, jump, mainView, () => seq === nav.actions.navSeq(), historyPaging(target), {
+          continuation: jump.group === true ? earlierContinuation(target, jump.messageId) : undefined,
           onFinished: (outcome) => {
+            clearEarlierJump()
             // #3091: a jump that cannot land must be told, not dropped in silence.
             if (outcome === 'exhausted') actions.notice(t('Message not found in history'))
             else if (outcome === 'limited') actions.notice(t('Message is further back; scroll up to load more'))

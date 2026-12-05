@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cancelJumpToMountedMessage, findMessageRow, jumpToMountedMessage, jumpToMessageThroughHistory, messageAnchor, messageJumpTarget } from '../src/client/message-jump.js'
+import { cancelJumpToMountedMessage, findMessageRow, jumpToMountedMessage, jumpToMessageThroughHistory, messageAnchor, messageJumpTarget, sessionHistoryPaging } from '../src/client/message-jump.js'
 import { stackReplies } from '../src/shared/group-replies.js'
 
 test('a palette response hit prefers the reply when its prompt has the same text', () => {
@@ -234,5 +234,164 @@ test('jumpToMessageThroughHistory without paging support ends unavailable after 
   })
   await new Promise(resolve => setTimeout(resolve, 400))
   cancel()
+  assert.deepEqual(outcomes, ['unavailable'])
+})
+
+test('jumpToMessageThroughHistory never reports after cancel or supersede', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  const outcomes = []
+  const paging = { ready: () => true, hasMore: () => true, loading: () => false, loadOlder: () => {} }
+  const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
+    settleMs: 0, maxPages: 5,
+    onFinished: outcome => outcomes.push(['first', outcome]),
+  })
+  // Superseded by a newer jump on the same root: the first must stay silent.
+  jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
+    settleMs: 0, maxPages: 5,
+    onFinished: outcome => outcomes.push(['second', outcome]),
+  })
+  cancel()
+  await new Promise(resolve => setTimeout(resolve, 1200))
+  assert.equal(outcomes.filter(([which]) => which === 'first').length, 0)
+  assert.equal(outcomes.filter(([which]) => which === 'second').length, 1)
+  assert.equal(outcomes.find(([which]) => which === 'second')[1], 'limited')
+})
+
+test('sessionHistoryPaging adapts the session-controller object shape', () => {
+  const session = {
+    openState: 'cold', hasMore: false, loadingOlder: false, historyLoadStatus: 'idle',
+    loadOlder() { this.loadOlderCalls = (this.loadOlderCalls ?? 0) + 1 },
+  }
+  const paging = sessionHistoryPaging(session)
+  assert.equal(paging.ready(), false)
+  assert.equal(paging.hasMore(), false)
+  assert.equal(paging.loading(), false)
+  assert.equal(paging.failed(), false)
+  paging.loadOlder()
+  assert.equal(session.loadOlderCalls, 1)
+  session.openState = 'open'
+  session.hasMore = true
+  session.loadingOlder = true
+  assert.equal(paging.ready(), true)
+  assert.equal(paging.hasMore(), true)
+  assert.equal(paging.loading(), true)
+  session.loadingOlder = false
+  session.historyLoadStatus = 'error'
+  assert.equal(paging.failed(), true)
+  assert.equal(sessionHistoryPaging(undefined), null)
+})
+
+test('jumpToMessageThroughHistory stops retrying a failing page instead of burning the budget', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  const outcomes = []
+  let pages = 0
+  const paging = {
+    ready: () => true,
+    hasMore: () => true,
+    loading: () => false,
+    failed: () => true,
+    loadOlder: () => { pages += 1 },
+  }
+  jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
+    settleMs: 0, maxPages: 20,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.deepEqual(outcomes, ['unavailable'])
+  assert.ok(pages <= 3, `failing pages retried at most a couple of times, got ${pages}`)
+})
+
+test('jumpToMessageThroughHistory resolves a stream lost mid-paging instead of polling forever', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  const outcomes = []
+  let open = true
+  let pages = 0
+  const paging = {
+    ready: () => open,
+    hasMore: () => true,
+    loading: () => false,
+    loadOlder: () => {
+      pages += 1
+      if (pages === 1) open = false
+    },
+  }
+  jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
+    settleMs: 0, maxPages: 20,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 6500))
+  assert.deepEqual(outcomes, ['unavailable'])
+})
+
+test('jumpToMessageThroughHistory starts the earlier-parts continuation when the session stream runs out', async () => {
+  const attrs = messageAnchor('room-part-1', undefined, 'response', 'line:42')
+  const mounted = []
+  const row = { getAttribute: name => attrs[name], scrollIntoView() {}, classList: { add() {}, remove() {} } }
+  const root = { querySelectorAll: selector => (selector === '[data-bt-message-id]' ? [...mounted] : []) }
+  const target = messageJumpTarget('room-part-2', {
+    group: true, role: 'response', messageId: 'line:42',
+    sessionIds: ['room-part-2', 'room-part-1'],
+  })
+  const outcomes = []
+  let started = 0
+  const continuation = {
+    start: () => { started += 1 },
+    done: () => false,
+    failed: () => false,
+  }
+  // The session stream is already exhausted: without the continuation this is the old
+  // false "exhausted". The continuation starts instead, the earlier part mounts the
+  // row, and the jump is found.
+  const paging = { ready: () => true, hasMore: () => false, loading: () => false, loadOlder: () => { throw new Error('must not page') } }
+  jumpToMessageThroughHistory(root, target, () => 'room-part-2', () => true, paging, {
+    settleMs: 0,
+    continuation,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.ok(started >= 1, `continuation started, got ${started}`)
+  assert.equal(outcomes.length, 0, 'no verdict while earlier parts still load')
+  mounted.push(row)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.deepEqual(outcomes, ['found'])
+})
+
+test('jumpToMessageThroughHistory reports exhausted only once the continuation is done too', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-part-2', { group: true, role: 'response', messageId: 'line:42' })
+  const outcomes = []
+  let done = false
+  const continuation = {
+    start: () => { setTimeout(() => { done = true }, 100) },
+    done: () => done,
+    failed: () => false,
+  }
+  const paging = { ready: () => true, hasMore: () => false, loading: () => false, loadOlder: () => { throw new Error('must not page') } }
+  jumpToMessageThroughHistory(root, target, () => 'room-part-2', () => true, paging, {
+    settleMs: 0,
+    continuation,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(outcomes.length, 0, 'not exhausted while the earlier parts still walk')
+  await new Promise(resolve => setTimeout(resolve, 500))
+  assert.deepEqual(outcomes, ['exhausted'])
+})
+
+test('jumpToMessageThroughHistory reports a failed continuation as unavailable', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-part-2', { group: true, role: 'response', messageId: 'line:42' })
+  const outcomes = []
+  const continuation = { start: () => {}, done: () => false, failed: () => true }
+  const paging = { ready: () => true, hasMore: () => false, loading: () => false, loadOlder: () => { throw new Error('must not page') } }
+  jumpToMessageThroughHistory(root, target, () => 'room-part-2', () => true, paging, {
+    settleMs: 0,
+    continuation,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 400))
   assert.deepEqual(outcomes, ['unavailable'])
 })

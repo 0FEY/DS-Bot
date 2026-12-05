@@ -35380,6 +35380,9 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     // A message with no failure behind it (a review that expired, a window without the
     // column): a toast, but not in the client-error log.
     notice: (text) => ui.set((state) => ({ ...state, toast: { text, token: Date.now() } })),
+    // #3091: the earlier-parts surface reports how a steered jump walk ended, for the
+    // jump driver's continuation channel. 'loading' re-arms the walk; null clears it.
+    finishEarlierJump: (status) => ui.set((state) => state.jumpEarlier === void 0 || state.jumpEarlier === null ? state : status === null ? { ...state, jumpEarlier: null } : { ...state, jumpEarlier: { ...state.jumpEarlier, status } }),
     dismissToast: (token) => ui.set((state) => state.toast && (token === void 0 || state.toast.token === token) ? { ...state, toast: null } : state),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === void 0 || !Number.isFinite(turn) || !Number.isFinite(time)) return;
@@ -37420,7 +37423,16 @@ function jumpToMountedMessage(root, target, currentSession, isCurrent) {
   return cancel;
 }
 var PAGE_GAP_MS = 150;
-function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, paging, { settleMs = 2e3, maxPages = 20, onFinished } = {}) {
+var sessionHistoryPaging = (session) => session === void 0 || session === null ? null : {
+  ready: () => session.openState === "open",
+  hasMore: () => session.hasMore === true,
+  loading: () => session.loadingOlder === true,
+  failed: () => session.historyLoadStatus === "error",
+  loadOlder: () => {
+    void session.loadOlder();
+  }
+};
+function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, paging, { settleMs = 2e3, maxPages = 20, maxDurationMs = 45e3, continuation, onFinished } = {}) {
   if (root !== null && typeof root === "object") cancelJumpToMountedMessage(root);
   const started = Date.now();
   let timer3 = 0;
@@ -37429,6 +37441,10 @@ function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, pa
   let outcome = null;
   let pages = 0;
   let lastPageAt = 0;
+  let pageFailures = 0;
+  let notReadySince = null;
+  let wasLoading = false;
+  let continuationStarted = false;
   const cancel = () => {
     if (cancelled) return;
     cancelled = true;
@@ -37468,16 +37484,57 @@ function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, pa
       else timer3 = setTimeout(tick, 50);
       return;
     }
+    if (now3 - started >= maxDurationMs) {
+      finish(continuation ? "limited" : "exhausted");
+      return;
+    }
     if (paging.loading?.() === true) {
+      wasLoading = true;
       timer3 = setTimeout(tick, 50);
       return;
     }
+    if (paging.failed?.() === true) {
+      pageFailures += 1;
+      if (pageFailures >= 2) {
+        finish("unavailable");
+        return;
+      }
+    } else if (wasLoading) {
+      pageFailures = 0;
+    }
+    wasLoading = false;
     if (paging.ready?.() !== true) {
-      if (pages === 0 && now3 - started >= settleMs) finish("unavailable");
-      else timer3 = setTimeout(tick, 100);
+      if (pages === 0 && now3 - started >= settleMs) {
+        finish("unavailable");
+        return;
+      }
+      notReadySince = notReadySince ?? now3;
+      if (pages > 0 && now3 - notReadySince >= 5e3) {
+        finish("unavailable");
+        return;
+      }
+      timer3 = setTimeout(tick, 100);
       return;
     }
+    notReadySince = null;
     if (paging.hasMore?.() !== true) {
+      if (continuation) {
+        if (!continuationStarted) {
+          continuationStarted = true;
+          try {
+            continuation.start?.();
+          } catch {
+          }
+        }
+        if (continuation.failed?.() === true) {
+          finish("unavailable");
+          return;
+        }
+        if (!continuation.done()) {
+          timer3 = setTimeout(tick, 100);
+          return;
+        }
+      }
       finish("exhausted");
       return;
     }
@@ -58871,6 +58928,19 @@ function earlierItems(pages, { cursor, loading } = {}) {
   }
   return { items, hasContent: items.some((item) => item.kind !== "divider") };
 }
+function earlierJumpHit(items, messageId) {
+  if (typeof messageId !== "string" || messageId === "") return false;
+  return (items ?? []).some((item) => item?.kind === "post" && (item.messageId === messageId || Array.isArray(item.messageIds) && item.messageIds.includes(messageId)));
+}
+var EARLIER_JUMP_MAX_PAGES = 20;
+function earlierJumpStep(view, { messageId, pages, retried }) {
+  if (view.loading === true) return "wait";
+  if (view.pages.some((page) => earlierJumpHit(page.items, messageId))) return "hit";
+  if (view.failed === true) return retried ? "error" : "retry";
+  if (view.cursor == null) return "done";
+  if (pages >= EARLIER_JUMP_MAX_PAGES) return "capped";
+  return "page";
+}
 function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
   const [view, setView] = (0, import_react54.useState)({ pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
   const top = (0, import_react54.useRef)(null);
@@ -58904,6 +58974,34 @@ function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserA
     });
   };
   const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards);
+  const jumpState = useUi?.((state) => state?.jumpEarlier?.sessionId === sessionId && state?.jumpEarlier?.status === "loading" ? state.jumpEarlier : null) ?? null;
+  const jumpFor = (0, import_react54.useRef)(null);
+  const jumpPages = (0, import_react54.useRef)(0);
+  const jumpRetried = (0, import_react54.useRef)(false);
+  const jumpDoneFor = (0, import_react54.useRef)(null);
+  (0, import_react54.useEffect)(() => {
+    if (jumpState === null || jumpDoneFor.current === jumpState) return void 0;
+    if (jumpFor.current !== jumpState) {
+      jumpFor.current = jumpState;
+      jumpPages.current = 0;
+      jumpRetried.current = false;
+    }
+    const step = earlierJumpStep(view, { messageId: jumpState.messageId, pages: jumpPages.current, retried: jumpRetried.current });
+    if (step === "page") {
+      jumpPages.current += 1;
+      load(view.cursor);
+    } else if (step === "retry") {
+      jumpRetried.current = true;
+      jumpPages.current += 1;
+      const retryCursor = view.cursor;
+      const timer3 = setTimeout(() => load(retryCursor), 1e3);
+      return () => clearTimeout(timer3);
+    } else if (step === "done" || step === "error") {
+      jumpDoneFor.current = jumpState;
+      actions.finishEarlierJump?.(step === "error" ? "error" : "done");
+    }
+    return void 0;
+  }, [jumpState, view]);
   (0, import_react54.useEffect)(() => {
     generation.current += 1;
     busy.current = false;
@@ -94264,19 +94362,20 @@ ${rules.join("\n")}` : rules.join("\n");
   };
   const historyPaging = (sessionId) => {
     try {
-      const session = ctx.sessions.binding(sessionId)?.session;
-      return session === void 0 ? null : {
-        ready: () => session.openState === "open",
-        hasMore: () => session.hasMore === true,
-        loading: () => session.loadingOlder === true,
-        loadOlder: () => {
-          void session.loadOlder();
-        }
-      };
+      return sessionHistoryPaging(ctx.sessions.binding(sessionId)?.session);
     } catch {
       return null;
     }
   };
+  const earlierContinuation = (sessionId, messageId) => {
+    if (typeof messageId !== "string" || !messageId.startsWith("line:")) return void 0;
+    return {
+      start: () => ui.set((state) => ({ ...state, jumpEarlier: { sessionId, messageId, status: "loading" } })),
+      done: () => ui.getSnapshot().jumpEarlier?.status === "done",
+      failed: () => ui.getSnapshot().jumpEarlier?.status === "error"
+    };
+  };
+  const clearEarlierJump = () => ui.set((state) => state.jumpEarlier === void 0 || state.jumpEarlier === null ? state : { ...state, jumpEarlier: null });
   const actions = {
     ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites }),
     ...createStoreActions({ store, clearPanelYieldOnToggle: true }),
@@ -94321,8 +94420,11 @@ ${rules.join("\n")}` : rules.join("\n");
       const jump = messageJumpTarget(id, message);
       const seq = nav.actions.navSeq();
       cancelMessageJump?.();
+      clearEarlierJump();
       cancelMessageJump = jump && target === id ? jumpToMessageThroughHistory(document, jump, mainView, () => seq === nav.actions.navSeq(), historyPaging(target), {
+        continuation: jump.group === true ? earlierContinuation(target, jump.messageId) : void 0,
         onFinished: (outcome) => {
+          clearEarlierJump();
           if (outcome === "exhausted") actions.notice(t("Message not found in history"));
           else if (outcome === "limited") actions.notice(t("Message is further back; scroll up to load more"));
           else if (outcome === "unavailable") actions.notice(t("Could not load earlier messages"));

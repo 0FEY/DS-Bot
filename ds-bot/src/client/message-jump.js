@@ -114,6 +114,20 @@ export function jumpToMountedMessage(root, target, currentSession, isCurrent) {
 const PAGE_GAP_MS = 150
 
 /**
+ * Adapt a DSH session-controller session object to the paging interface
+ * `jumpToMessageThroughHistory` consumes. `loadOlder` never throws: a failing page
+ * resolves inside the controller and simply ends at the cap or the end of the stream,
+ * which `failed()` surfaces through `historyLoadStatus`.
+ */
+export const sessionHistoryPaging = (session) => session === undefined || session === null ? null : {
+  ready: () => session.openState === 'open',
+  hasMore: () => session.hasMore === true,
+  loading: () => session.loadingOlder === true,
+  failed: () => session.historyLoadStatus === 'error',
+  loadOlder: () => { void session.loadOlder() },
+}
+
+/**
  * Jump to a message that may sit outside the mounted window: poll the DOM exactly like
  * `jumpToMountedMessage`, and once `settleMs` passes without a hit, page the session's
  * older history in until the row mounts, the history runs out, or the page cap is hit.
@@ -122,14 +136,25 @@ const PAGE_GAP_MS = 150
  * like `jumpToMountedMessage`, except the failure is reported instead of silent):
  * - ready(): the history stream can take a page right now
  * - loading(): a page is in flight
+ * - failed(): the last page failed to load
  * - hasMore(): older events remain
  * - loadOlder(): start one page; it must not throw
+ *
+ * A group chat's history continues outside the session's event stream, in the collapsed
+ * earlier parts the host pages separately. `continuation` drives and reports that
+ * second channel:
+ * - start(): tell the earlier-parts surface to walk its pages back
+ * - done(): the earlier parts ran out — the conversation is truly exhausted
+ * - failed(): the earlier parts failed to load — the search cannot complete
+ * When it is given, the end of the session stream is not the end of the search: the
+ * driver keeps polling the DOM while earlier parts load, for at most `maxDurationMs`,
+ * and reports 'limited' (try scrolling up) instead of the false 'exhausted'.
  *
  * `onFinished` fires exactly once with 'found' | 'exhausted' | 'limited' | 'unavailable',
  * unless the jump is cancelled or superseded first — a cancelled jump never reports.
  * @returns {() => void} cancel the jump
  */
-export function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, paging, { settleMs = 2000, maxPages = 20, onFinished } = {}) {
+export function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, paging, { settleMs = 2000, maxPages = 20, maxDurationMs = 45_000, continuation, onFinished } = {}) {
   if (root !== null && typeof root === 'object') cancelJumpToMountedMessage(root)
   const started = Date.now()
   let timer = 0
@@ -138,6 +163,10 @@ export function jumpToMessageThroughHistory(root, target, currentSession, isCurr
   let outcome = null
   let pages = 0
   let lastPageAt = 0
+  let pageFailures = 0
+  let notReadySince = null
+  let wasLoading = false
+  let continuationStarted = false
   const cancel = () => {
     if (cancelled) return
     cancelled = true
@@ -173,17 +202,48 @@ export function jumpToMessageThroughHistory(root, target, currentSession, isCurr
       else timer = setTimeout(tick, 50)
       return
     }
-    if (paging.loading?.() === true) { timer = setTimeout(tick, 50); return }
+    // Beyond the hard cap a jump must always resolve: while earlier parts still load,
+    // the honest verdict is "further back", not "not found".
+    if (now - started >= maxDurationMs) { finish(continuation ? 'limited' : 'exhausted'); return }
+    if (paging.loading?.() === true) { wasLoading = true; timer = setTimeout(tick, 50); return }
+    if (paging.failed?.() === true) {
+      // A failed page must not burn the page budget on a retry loop: one retry is
+      // reasonable, a stream of them means the history cannot be loaded at all.
+      pageFailures += 1
+      if (pageFailures >= 2) { finish('unavailable'); return }
+    } else if (wasLoading) {
+      // A page completed without an error: the failure streak is over.
+      pageFailures = 0
+    }
+    wasLoading = false
     if (paging.ready?.() !== true) {
       // The stream is not open yet, and a cold stream reports hasMore false before it
-      // has loaded anything — readiness must gate every verdict. Without ever starting
-      // a page there is no other end, so an unopenable history resolves as unavailable
-      // rather than polling forever.
-      if (pages === 0 && now - started >= settleMs) finish('unavailable')
-      else timer = setTimeout(tick, 100)
+      // has loaded anything — readiness must gate every verdict. An unopenable history
+      // (never opened, or lost mid-paging) resolves as unavailable rather than polling
+      // forever: no progress for five straight seconds has no other end.
+      if (pages === 0 && now - started >= settleMs) { finish('unavailable'); return }
+      notReadySince = notReadySince ?? now
+      if (pages > 0 && now - notReadySince >= 5000) { finish('unavailable'); return }
+      timer = setTimeout(tick, 100)
       return
     }
-    if (paging.hasMore?.() !== true) { finish('exhausted'); return }
+    notReadySince = null
+    if (paging.hasMore?.() !== true) {
+      // The session stream is exhausted. A conversation that continues in collapsed
+      // earlier parts is not: start that channel once, then keep polling the DOM
+      // while it loads — the end of it is the end of the search, and its failure
+      // is a load failure, not "not found".
+      if (continuation) {
+        if (!continuationStarted) {
+          continuationStarted = true
+          try { continuation.start?.() } catch {}
+        }
+        if (continuation.failed?.() === true) { finish('unavailable'); return }
+        if (!continuation.done()) { timer = setTimeout(tick, 100); return }
+      }
+      finish('exhausted')
+      return
+    }
     if (pages >= maxPages) { finish('limited'); return }
     if (now - lastPageAt < PAGE_GAP_MS) { timer = setTimeout(tick, lastPageAt + PAGE_GAP_MS - now + 10); return }
     pages += 1
