@@ -87,7 +87,7 @@ test('isTailscaleIp, normalizeWsServerUrl, and SSH validators enforce strict bou
   assert.throws(() => validateSshTarget('alice@host/path'), /without spaces/)
   assert.throws(() => validateSshTarget('alice@host evil'), /without spaces/)
   assert.throws(() => validateIdentityFile('-f'), /invalid/)
-  assert.equal(validateIdentityFile('/Users/alice/.ssh/id_ed25519'), '/Users/alice/.ssh/id_ed25519')
+  assert.equal(validateIdentityFile('~/.ssh/id_ed25519'), '~/.ssh/id_ed25519')
 
   const cmds = buildSshCommands({
     localPort: 8789,
@@ -194,7 +194,7 @@ test('SshTunnelBridge passes -- before target, transitions online, and surfaces 
   const bridge = new SshTunnelBridge({
     target: 'alice@vps.example.com',
     sshPort: 2222,
-    identityFile: '/home/alice/.ssh/id_ed25519',
+    identityFile: '~/.ssh/id_ed25519',
     remoteBind: '127.0.0.1',
     remotePort: 9000,
     localPort: 8789,
