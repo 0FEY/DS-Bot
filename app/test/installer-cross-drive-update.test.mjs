@@ -196,7 +196,7 @@ function extractFunctions(lines) {
  * Minimal faithful NSIS VM implementing the exact instructions used in `app/build/installer.nsh`
  * against a simulated Windows filesystem with cross-device Rename errors and locked-file tracking.
  */
-function createNsisVm({ buildUninstaller = false, files = [], dirs = [], locked = [], registry = {}, vars = {}, flags = {} } = {}) {
+function createNsisVm({ buildUninstaller = false, files = [], dirs = [], locked = [], contents = {}, registry = {}, vars = {}, flags = {}, strictWildcard = false } = {}) {
   const prep = preprocessNsis(installerNsh, buildUninstaller ? { BUILD_UNINSTALLER: '' } : {})
   const headerLines = prep.expandMacro('customHeader')
   const { functions } = extractFunctions(headerLines)
@@ -211,6 +211,8 @@ function createNsisVm({ buildUninstaller = false, files = [], dirs = [], locked 
   const fileSet = new Map() // lowerKey -> originalPath
   const dirSet = new Map()  // lowerKey -> originalPath
   const lockedSet = new Set(locked.map(keyOf))
+  const contentMap = new Map() // lowerKey -> string
+  for (const [k, v] of Object.entries(contents)) contentMap.set(keyOf(k), v)
 
   const ensureParentDirs = (p) => {
     const n = normPath(p)
@@ -272,7 +274,10 @@ function createNsisVm({ buildUninstaller = false, files = [], dirs = [], locked 
   const hasEntry = (rawPath) => {
     if (rawPath.endsWith('\\*.*')) {
       const base = keyOf(rawPath.slice(0, -4))
-      return dirSet.has(base)
+      if (!dirSet.has(base)) return false
+      if (!strictWildcard) return true
+      const prefix = `${base}\\`
+      return [...fileSet.keys(), ...dirSet.keys()].some(k => k.startsWith(prefix))
     }
     const k = keyOf(rawPath)
     return fileSet.has(k) || dirSet.has(k)
@@ -621,23 +626,31 @@ function createNsisVm({ buildUninstaller = false, files = [], dirs = [], locked 
         case 'Rename': {
           const src = normPath(expandVars(args[0]))
           const dst = normPath(expandVars(args[1]))
+          const sk = keyOf(src)
+          const dk = keyOf(dst)
           if (driveOf(src) !== driveOf(dst)) {
             state.crossDeviceRenameAttempts.push({ src, dst })
             state.errors = true
-          } else if (!fileSet.has(keyOf(src)) || lockedSet.has(keyOf(src)) || fileSet.has(keyOf(dst))) {
+          } else if (!fileSet.has(sk) || lockedSet.has(sk) || fileSet.has(dk)) {
             state.errors = true
           } else {
-            fileSet.delete(keyOf(src))
-            fileSet.set(keyOf(dst), dst)
+            fileSet.delete(sk)
+            fileSet.set(dk, dst)
+            if (contentMap.has(sk)) {
+              contentMap.set(dk, contentMap.get(sk))
+              contentMap.delete(sk)
+            }
           }
           break
         }
         case 'Delete': {
           const p = normPath(expandVars(args[0]))
-          if (lockedSet.has(keyOf(p)) || !fileSet.has(keyOf(p))) {
+          const pk = keyOf(p)
+          if (lockedSet.has(pk) || !fileSet.has(pk)) {
             state.errors = true
           } else {
-            fileSet.delete(keyOf(p))
+            fileSet.delete(pk)
+            contentMap.delete(pk)
           }
           break
         }
@@ -652,7 +665,10 @@ function createNsisVm({ buildUninstaller = false, files = [], dirs = [], locked 
             for (const k of fileSet.keys()) {
               if (k.startsWith(prefix)) {
                 if (lockedSet.has(k)) hadLocked = true
-                else fileSet.delete(k)
+                else {
+                  fileSet.delete(k)
+                  contentMap.delete(k)
+                }
               }
             }
             if (!hadLocked) {
@@ -696,6 +712,7 @@ function createNsisVm({ buildUninstaller = false, files = [], dirs = [], locked 
     state,
     fileSet,
     dirSet,
+    contentMap,
     callFunction(name, ...args) {
       const fnBody = functions.get(name)
       assert.ok(fnBody, `missing function ${name}`)
@@ -893,11 +910,21 @@ describe('NSIS path-safety and drive helpers', () => {
       'D:\\..',
       'D:\\Apps\\..',
       'D:\\Apps\\.',
+      'D:\\x\\..\\..',
+      'D:\\a\\..\\b',
+      'D:/a/../b',
+      'D:\\a\\../b',
+      'D:/a/..\\b',
+      'D:\\a\\.\\b',
+      'D:\\.\\.',
       'D:DS Bot',
       'relative\\DS Bot',
       '\\\\server',
       '\\\\server\\share',
       '\\\\server\\share\\',
+      '\\\\server\\share\\a\\..\\..',
+      '\\\\server\\.\\share',
+      '\\\\.\\C:\\DS Bot',
       '\\\\?\\C:\\',
       '\\\\\\a\\b',
     ]) {
@@ -907,6 +934,9 @@ describe('NSIS path-safety and drive helpers', () => {
       'D:\\DS Bot',
       'D:\\Apps\\DS Bot',
       'D:\\Apps\\DS Bot\\',
+      'D:\\Apps\\.dsbot',
+      'D:\\Apps\\..hidden',
+      'D:\\Apps\\v1..2\\DS Bot',
       'c:\\Users\\alice\\AppData\\Local\\Programs\\DS Bot',
       '\\\\fileserver\\apps\\DS Bot',
       '\\\\fileserver\\apps\\team\\DS Bot\\',
@@ -1078,6 +1108,95 @@ describe('customRemoveFiles (future uninstallers)', () => {
     assert.equal(vm.state.aborted, null)
     assert.equal(vm.dirSet.has(instDir.toLowerCase()), false)
   })
+
+  test('cross-drive --updated clears a pre-existing empty .dsb-old directory (even when wildcard match on empty dir is false)', () => {
+    const instDir = 'D:\\Apps\\DS Bot'
+    for (const strictWildcard of [false, true]) {
+      const vm = createNsisVm({
+        buildUninstaller: true,
+        strictWildcard,
+        vars: { INSTDIR: instDir },
+        flags: { isUpdated: true },
+        dirs: [`${instDir}\\.dsb-old`],
+        files: [
+          `${instDir}\\DS Bot.exe`,
+          `${instDir}\\resources\\app.asar`,
+        ],
+      })
+      vm.runMacro('customRemoveFiles')
+      assert.equal(vm.state.aborted, null, `must succeed with strictWildcard=${strictWildcard}`)
+      assert.equal(vm.dirSet.has(instDir.toLowerCase()), false)
+      assert.equal(vm.dirSet.has(`${instDir}\\.dsb-old`.toLowerCase()), false)
+    }
+  })
+
+  test('cross-drive --updated clears a pre-existing regular file named .dsb-old', () => {
+    const instDir = 'D:\\Apps\\DS Bot'
+    const vm = createNsisVm({
+      buildUninstaller: true,
+      vars: { INSTDIR: instDir },
+      flags: { isUpdated: true },
+      files: [
+        `${instDir}\\DS Bot.exe`,
+        `${instDir}\\resources\\app.asar`,
+        `${instDir}\\.dsb-old`,
+      ],
+    })
+    vm.runMacro('customRemoveFiles')
+    assert.equal(vm.state.aborted, null)
+    assert.equal(vm.dirSet.has(instDir.toLowerCase()), false)
+  })
+
+  test('cross-drive --updated rescues non-empty .dsb-old leftovers without clobbering existing files before aborting on lock', () => {
+    const instDir = 'D:\\Apps\\DS Bot'
+    const vm = createNsisVm({
+      buildUninstaller: true,
+      vars: { INSTDIR: instDir },
+      flags: { isUpdated: true },
+      files: [
+        `${instDir}\\resources\\app.asar`,
+        `${instDir}\\.dsb-old\\DS Bot.exe`,
+        `${instDir}\\.dsb-old\\resources\\extra.dll`,
+        `${instDir}\\.dsb-old\\resources\\app.asar`,
+      ],
+      contents: {
+        [`${instDir}\\resources\\app.asar`]: 'live-asar',
+        [`${instDir}\\.dsb-old\\DS Bot.exe`]: 'rescued-exe',
+        [`${instDir}\\.dsb-old\\resources\\extra.dll`]: 'rescued-dll',
+        [`${instDir}\\.dsb-old\\resources\\app.asar`]: 'stale-duplicate',
+      },
+      locked: [`${instDir}\\resources\\app.asar`],
+    })
+    vm.runMacro('customRemoveFiles')
+    assert.notEqual(vm.state.aborted, null)
+    assert.equal(vm.fileSet.has(`${instDir}\\DS Bot.exe`.toLowerCase()), true)
+    assert.equal(vm.fileSet.has(`${instDir}\\resources\\extra.dll`.toLowerCase()), true)
+    assert.equal(vm.fileSet.has(`${instDir}\\resources\\app.asar`.toLowerCase()), true)
+    assert.equal(vm.contentMap.get(`${instDir}\\resources\\app.asar`.toLowerCase()), 'live-asar')
+    assert.equal(vm.contentMap.get(`${instDir}\\DS Bot.exe`.toLowerCase()), 'rescued-exe')
+    assert.equal(vm.contentMap.get(`${instDir}\\resources\\extra.dll`.toLowerCase()), 'rescued-dll')
+    assert.equal(vm.dirSet.has(`${instDir}\\.dsb-old`.toLowerCase()), false)
+  })
+
+  test('cross-drive --updated aborts safely if a leftover file inside .dsb-old is locked', () => {
+    const instDir = 'D:\\Apps\\DS Bot'
+    const vm = createNsisVm({
+      buildUninstaller: true,
+      vars: { INSTDIR: instDir },
+      flags: { isUpdated: true },
+      files: [
+        `${instDir}\\DS Bot.exe`,
+        `${instDir}\\resources\\app.asar`,
+        `${instDir}\\.dsb-old\\stuck.dll`,
+      ],
+      locked: [`${instDir}\\.dsb-old\\stuck.dll`],
+    })
+    vm.runMacro('customRemoveFiles')
+    assert.notEqual(vm.state.aborted, null)
+    assert.equal(vm.fileSet.has(`${instDir}\\DS Bot.exe`.toLowerCase()), true)
+    assert.equal(vm.fileSet.has(`${instDir}\\resources\\app.asar`.toLowerCase()), true)
+    assert.equal(vm.fileSet.has(`${instDir}\\.dsb-old\\stuck.dll`.toLowerCase()), true)
+  })
 })
 
 describe('customUnInstallCheck / customUnInstallCheckCurrentUser (legacy v0.4.2-0.4.7 uninstaller recovery)', () => {
@@ -1234,5 +1353,144 @@ describe('customUnInstallCheck / customUnInstallCheckCurrentUser (legacy v0.4.2-
     vmOk.runMacro('customUnInstallCheck')
     assert.equal(vmOk.state.quit, false)
     assert.equal(vmOk.fileSet.has('d:\\apps\\ds bot\\ds bot.exe'), true)
+  })
+
+  test('recovers cleanly when an empty .dsb-old directory already exists in $INSTDIR', () => {
+    const instDir = 'D:\\Apps\\DS Bot'
+    for (const strictWildcard of [false, true]) {
+      const vm = createNsisVm({
+        strictWildcard,
+        vars: { INSTDIR: instDir, R0: '2' },
+        flags: { Silent: true, isUpdated: true },
+        registry: { [regKey]: instDir },
+        dirs: [`${instDir}\\.dsb-old`],
+        files: [
+          `${instDir}\\DS Bot.exe`,
+          `${instDir}\\resources\\app.asar`,
+          rollbackAsar,
+          rollbackExe,
+        ],
+      })
+      vm.runMacro('customUnInstallCheck')
+      assert.equal(vm.state.quit, false, `must recover with strictWildcard=${strictWildcard}`)
+      assert.equal(vm.state.vars.R0, '0')
+      assert.equal(vm.dirSet.has(instDir.toLowerCase()), false)
+    }
+  })
+
+  test('rescues non-empty .dsb-old leftovers during cross-drive recovery when retry hits a locked file', () => {
+    const instDir = 'D:\\Apps\\DS Bot'
+    const vm = createNsisVm({
+      vars: { INSTDIR: instDir, R0: '2' },
+      flags: { Silent: true, isUpdated: true },
+      registry: { [regKey]: instDir },
+      files: [
+        `${instDir}\\DS Bot.exe`,
+        `${instDir}\\resources\\app.asar`,
+        `${instDir}\\.dsb-old\\resources\\extra.dll`,
+        rollbackAsar,
+        rollbackExe,
+      ],
+      locked: [`${instDir}\\resources\\app.asar`],
+    })
+    vm.runMacro('customUnInstallCheck')
+    assert.equal(vm.state.quit, true)
+    assert.equal(vm.state.errorLevel, 2)
+    assert.equal(vm.fileSet.has(`${instDir}\\DS Bot.exe`.toLowerCase()), true)
+    assert.equal(vm.fileSet.has(`${instDir}\\resources\\app.asar`.toLowerCase()), true)
+    assert.equal(vm.fileSet.has(`${instDir}\\resources\\extra.dll`.toLowerCase()), true)
+    assert.equal(vm.dirSet.has(`${instDir}\\.dsb-old`.toLowerCase()), false)
+  })
+
+  test('recovers UNC $INSTDIR vs local $PLUGINSDIR (and local $INSTDIR vs UNC $PLUGINSDIR) while rejecting same-UNC or empty $PLUGINSDIR', () => {
+    const uncInstDir = '\\\\fileserver\\apps\\DS Bot'
+    const vmUncInst = createNsisVm({
+      vars: { INSTDIR: uncInstDir, R0: '2' },
+      flags: { Silent: true, isUpdated: true },
+      registry: { [regKey]: uncInstDir },
+      files: [
+        `${uncInstDir}\\DS Bot.exe`,
+        `${uncInstDir}\\resources\\app.asar`,
+        rollbackAsar,
+        rollbackExe,
+      ],
+    })
+    vmUncInst.runMacro('customUnInstallCheck')
+    assert.equal(vmUncInst.state.quit, false)
+    assert.equal(vmUncInst.state.vars.R0, '0')
+    assert.equal(vmUncInst.state.crossDeviceRenameAttempts.length, 0)
+    assert.equal(vmUncInst.dirSet.has(uncInstDir.toLowerCase()), false)
+
+    // Locked file on UNC share must still restore and Quit.
+    const vmUncLocked = createNsisVm({
+      vars: { INSTDIR: uncInstDir, R0: '2' },
+      flags: { Silent: true, isUpdated: true },
+      registry: { [regKey]: uncInstDir },
+      files: [
+        `${uncInstDir}\\DS Bot.exe`,
+        `${uncInstDir}\\resources\\app.asar`,
+        rollbackAsar,
+        rollbackExe,
+      ],
+      locked: [`${uncInstDir}\\resources\\app.asar`],
+    })
+    vmUncLocked.runMacro('customUnInstallCheck')
+    assert.equal(vmUncLocked.state.quit, true)
+    assert.equal(vmUncLocked.state.errorLevel, 2)
+    assert.equal(vmUncLocked.fileSet.has(`${uncInstDir}\\DS Bot.exe`.toLowerCase()), true)
+    assert.equal(vmUncLocked.fileSet.has(`${uncInstDir}\\resources\\app.asar`.toLowerCase()), true)
+
+    // Local $INSTDIR vs UNC $PLUGINSDIR is also cross-volume.
+    const localInstDir = 'D:\\Apps\\DS Bot'
+    const vmUncPlugins = createNsisVm({
+      vars: { INSTDIR: localInstDir, PLUGINSDIR: '\\\\nas\\temp\\ns1.tmp', R0: '2' },
+      flags: { Silent: true, isUpdated: true },
+      registry: { [regKey]: localInstDir },
+      files: [
+        `${localInstDir}\\DS Bot.exe`,
+        `${localInstDir}\\resources\\app.asar`,
+        rollbackAsar,
+        rollbackExe,
+      ],
+    })
+    vmUncPlugins.runMacro('customUnInstallCheck')
+    assert.equal(vmUncPlugins.state.quit, false)
+    assert.equal(vmUncPlugins.state.vars.R0, '0')
+    assert.equal(vmUncPlugins.dirSet.has(localInstDir.toLowerCase()), false)
+
+    // Empty $PLUGINSDIR or both-UNC must NOT recover.
+    for (const badCase of [
+      { label: 'empty PLUGINSDIR', instDir: localInstDir, pluginsDir: '' },
+      { label: 'both UNC', instDir: uncInstDir, pluginsDir: '\\\\fileserver\\apps\\temp' },
+    ]) {
+      const vm = createNsisVm({
+        vars: { INSTDIR: badCase.instDir, PLUGINSDIR: badCase.pluginsDir, R0: '2' },
+        flags: { Silent: true, isUpdated: true },
+        registry: { [regKey]: badCase.instDir },
+        files: [
+          `${badCase.instDir}\\DS Bot.exe`,
+          `${badCase.instDir}\\resources\\app.asar`,
+          rollbackAsar,
+          rollbackExe,
+        ],
+      })
+      vm.runMacro('customUnInstallCheck')
+      assert.equal(vm.state.quit, true, `must Quit for ${badCase.label}`)
+      assert.equal(vm.state.errorLevel, 2)
+      assert.equal(vm.state.rmDirTargets.length, 0)
+    }
+  })
+
+  test('rejects mid-path traversal during cross-drive recovery', () => {
+    const badDir = 'D:\\Apps\\..\\..'
+    const vm = createNsisVm({
+      vars: { INSTDIR: badDir, R0: '2' },
+      flags: { Silent: true, isUpdated: true },
+      registry: { [regKey]: badDir },
+      files: [`${badDir}\\DS Bot.exe`, `${badDir}\\resources\\app.asar`, rollbackAsar, rollbackExe],
+    })
+    vm.runMacro('customUnInstallCheck')
+    assert.equal(vm.state.quit, true)
+    assert.equal(vm.state.rmDirTargets.length, 0)
   })
 })

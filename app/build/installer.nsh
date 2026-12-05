@@ -72,7 +72,7 @@
   FunctionEnd
 
   ; Return "1" only for an absolute non-root local path (X:\sub...) or non-root UNC
-  ; path (\\host\share\sub...) without trailing "." / ".." segments; else "0".
+  ; path (\\host\share\sub...) without "." / ".." segments anywhere; else "0".
   Function "${PREFIX}dsbIsValidNonRootPath"
     Exch $R0
     Push $R1
@@ -90,16 +90,26 @@
       Goto pathCheckDone
     ${EndIf}
 
-    StrCpy $R2 $R1 2 -2
-    ${If} $R2 == "\."
-    ${OrIf} $R2 == "/."
-      Goto pathCheckDone
-    ${EndIf}
-    StrCpy $R2 $R1 3 -3
-    ${If} $R2 == "\.."
-    ${OrIf} $R2 == "/.."
-      Goto pathCheckDone
-    ${EndIf}
+    StrCpy $R2 0
+    StrCpy $R4 ""
+    ${Do}
+      StrCpy $R3 $R1 1 $R2
+      ${If} $R3 == ""
+      ${OrIf} $R3 == "\"
+      ${OrIf} $R3 == "/"
+        ${If} $R4 == "."
+        ${OrIf} $R4 == ".."
+          Goto pathCheckDone
+        ${EndIf}
+        ${If} $R3 == ""
+          ${ExitDo}
+        ${EndIf}
+        StrCpy $R4 ""
+      ${Else}
+        StrCpy $R4 "$R4$R3"
+      ${EndIf}
+      IntOp $R2 $R2 + 1
+    ${Loop}
 
     Push $R1
     Call "${PREFIX}dsbGetDriveLetter"
@@ -258,10 +268,21 @@
     Push $R2
 
     StrCpy $R1 "$R0\${DSB_STAGE_DIR_NAME}"
-    ${If} ${FileExists} "$R1\*.*"
-      RMDir /r "$R1"
-    ${ElseIf} ${FileExists} "$R1"
+    ${If} ${FileExists} "$R1"
+      ; Rescue any files left behind by an interrupted staging/restore pass without
+      ; clobbering existing destinations (Rename fails when target exists).
+      ${If} ${FileExists} "$R1\*.*"
+        StrCpy $dsbMoveSrc "$R1"
+        StrCpy $dsbMoveDst "$R0"
+        StrCpy $dsbMoveMode "restore"
+        Push ""
+        Call "${PREFIX}dsbMoveTree"
+        Pop $R2
+      ${EndIf}
+      ClearErrors
       Delete "$R1"
+      RMDir /r "$R1"
+      ClearErrors
     ${EndIf}
     ${If} ${FileExists} "$R1"
       StrCpy $R0 "Can't clear staging directory $R1"
@@ -431,9 +452,24 @@
       Push $PLUGINSDIR
       Call dsbGetDriveLetter
       Pop $R3
-      ${If} $R2 == ""
-      ${OrIf} $R3 == ""
-      ${OrIf} $R2 == $R3
+      ${If} $R2 != ""
+      ${AndIf} $R3 != ""
+        ${If} $R2 == $R3
+          Goto cleanupDone
+        ${EndIf}
+      ${ElseIf} $R2 == ""
+      ${AndIf} $R3 != ""
+        ; $R1 passed dsbIsValidNonRootPath without a drive letter, so it is a UNC path
+        ; while $PLUGINSDIR is on a local drive.
+        StrCpy $R2 "UNC"
+      ${ElseIf} $R2 != ""
+      ${AndIf} $R3 == ""
+        StrCpy $R4 $PLUGINSDIR 2 0
+        ${If} $R4 != "\\"
+          Goto cleanupDone
+        ${EndIf}
+        StrCpy $R3 "UNC"
+      ${Else}
         Goto cleanupDone
       ${EndIf}
 
