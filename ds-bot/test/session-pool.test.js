@@ -1501,3 +1501,161 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
   await reopened.heldBack()
   assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key], 'the original key is submitted exactly once')
 })
+
+test('real DSH cold snapshot: pending handoff capability activation is bounded and later targets are independent', { timeout: 12_000 }, async (t) => {
+  const original = await createRealDshHost(t, {})
+  const { root, rt, home, teamDir, baseDir } = original
+  await rt.adoptLiveWork()
+  async function prepare(label) {
+    const bot = await rt.createBot({ name: label, role: 'Test member', model: 'pool-test/m1' })
+    const target = rt.chatOf(bot.id)
+    await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, `${label} kickoff settled`)
+    const { sessionId: source } = await rt.createManagedSession({ cwd: teamDir })
+    const text = `Preserved request for ${label}`
+    root.agents.get(source).send(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', transferId: label } }), 'next-turn', false)
+    await root.sessions.flush(root.sessions.get(source))
+    return { bot, source, target, text }
+  }
+  const blocked = await prepare('Blocked Target')
+  const ready = await prepare('Already Indexed')
+  const late = await prepare('Later Handoff')
+  rt.state.capabilities ??= {}
+  rt.state.capabilities.items ??= {}
+  rt.state.capabilities.items['fixture-skill'] = { kind: 'skill', name: 'fixture-skill', content: 'Fixture instructions.', createdBy: blocked.bot.id, createdAt: 1, updatedAt: 1 }
+  rt.state.bots[blocked.bot.id].capabilities = ['fixture-skill']
+  const owner = ({ bot, target }) => ({ botId: bot.id, next: target })
+  rt.state.switching[blocked.source] = { ...owner(blocked), handoffPending: true, handoffMeta: { bare: true } }
+  rt.state.switching[ready.source] = owner(ready)
+  await rt.save()
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-r6-handoff-positive-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  const observationEntered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let block = true
+  const restarted = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount(r) {
+      const observe = r.sessionQuery.observeSession
+      r.sessionQuery.observeSession = async function (sid, opts, ...rest) {
+        if (block && sid === blocked.target && opts === undefined) {
+          observationEntered.resolve()
+          await release.promise
+        }
+        return observe.call(this, sid, opts, ...rest)
+      }
+    },
+  })
+  const { root: rr, rt: recovered } = restarted
+  const deliveries = entry => (rr.agents.get(entry.target)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.content?.some(b => b.text?.includes(entry.text)))
+  const optionsSeen = []
+  const resolveAgent = recovered.resolveAgent
+  recovered.resolveAgent = (sid, options) => {
+    if (sid === blocked.target) optionsSeen.push(options ?? null)
+    return resolveAgent(sid, options)
+  }
+  recovered.dispatchActivationTimeoutMs = 80
+  recovered.dispatchActivationCancelTimeoutMs = 160
+  let initial
+  try {
+    await recovered.adoptLiveWork()
+    assert.equal(recovered.state.switching[blocked.source]?.handoffPending, true)
+    assert.deepEqual(recovered.state.bots[blocked.bot.id].capabilities, ['fixture-skill'])
+    initial = recovered.heldBack()
+    await Promise.race([
+      observationEntered.promise,
+      delay(1200).then(() => { throw new Error('blocked target activation never started') }),
+    ])
+    await settle(() => deliveries(ready).length === 1, 1000, 'independent target included in initial batch forwards while the blocked target is stuck')
+    recovered.state.switching[late.source] = owner(late)
+    await recovered.save()
+    const recheck = recovered.heldBack()
+    await settle(() => deliveries(late).length === 1, 1200, 'later independent target forwards without waiting for the blocked target')
+    assert.equal(deliveries(blocked).length, 0)
+    assert.deepEqual(optionsSeen[0], { activationTimeoutMs: 80, activationCancelTimeoutMs: 160 })
+    block = false
+    release.resolve()
+    await recheck
+    await recovered.heldBack()
+    await settle(() => deliveries(blocked).length === 1, 2500, 'blocked target forwards after its activation is released')
+    assert.equal(deliveries(ready).length, 1)
+    assert.equal(deliveries(late).length, 1)
+    assert.equal(deliveries(blocked).length, 1)
+  } finally {
+    block = false
+    release.resolve()
+    await initial
+  }
+})
+
+test('real DSH cold snapshot: queued legacy direct card waits for upgrade migration', { timeout: 10_000 }, async (t) => {
+  const { root, rt, home, baseDir } = await createRealDshHost(t, {})
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Legacy Card Fixture', role: 'Test member', model: 'pool-test/m1' })
+  const sid = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  const workId = 'task:r6-already-enqueued-legacy-card-positive'
+  const key = 'coord-direct:r6-parked-legacy-card-positive'
+  const continuation = 'r6-parked-legacy-card-positive-token'
+  const text = 'Fixture card text from the previous runtime'
+  const content = [{ type: 'text', text }]
+  const db = rt.coordDb
+  db.createWork({ workId, botId: bot.id, kind: 'task', sessionId: sid })
+  db.receiveMessage({ workId, kind: 'request', bodyPreview: 'Legacy task fixture', payload: { role: 'request', text: 'Legacy task fixture' }, wake: true })
+  const src = { kind: 'user-question-reply', coordWorkId: workId, coordDirectContinuation: true, idempotencyKey: key, coordContinuationToken: continuation }
+  const item = { workId, sessionId: sid, idempotencyKey: key, continuationToken: continuation, state: 'pending', content, source: src }
+  db.updateWorkMeta(workId, meta => ({ ...meta, pendingDirectContinuations: [item] }))
+  const claim = db.claimDirectContinuation({ workId, sessionId: sid, idempotencyKey: key, continuationToken: continuation })
+  assert.equal(claim.claimed, true)
+  root.agents.get(sid).send(createUserMessage({ content, source: { ...src, coordClaimToken: claim.claimToken, coordDeliveryKey: key } }), 'next-turn', false, { idempotencyKey: key })
+  await root.sessions.flush(root.sessions.get(sid))
+  db.updateWorkMeta(workId, meta => ({ ...meta, pendingDirectContinuations: [{ ...item, state: 'enqueued', claimToken: claim.claimToken }] }))
+  const pick = e => e.type === 'user/message' && e.data?.source?.idempotencyKey === key
+  assert.equal(root.agents.get(sid).session.snapshotEvents().filter(pick).length, 0)
+  assert.equal((await rt.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'queued')
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-r6-legacy-card-positive-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  const reopened = await createRealDshHost(t, { existingHome: snapshotHome, existingRootDir: snapshotDir })
+  const recovered = reopened.rt
+  const committed = () => (reopened.root.agents.get(sid)?.session.snapshotEvents() ?? []).filter(pick).length
+  const calls = () => [...reopened.seenPrompts.values()].flat().filter(history => history.some(m => m.role === 'user' && m.text.includes(text))).length
+  let targetActivations = 0
+  const resolveAgent = recovered.resolveAgent
+  recovered.resolveAgent = (sessionId, options) => {
+    if (sessionId === sid) targetActivations += 1
+    return resolveAgent(sessionId, options)
+  }
+  const migrationEntered = Promise.withResolvers()
+  const migration = recovered.reconcileTasksAfterRestart
+  recovered.reconcileTasksAfterRestart = (...args) => {
+    migrationEntered.resolve({
+      committed: committed(),
+      modelCalls: calls(),
+      targetActivations,
+      workStatus: recovered.coordDb.getWork(workId).status,
+    })
+    return migration(...args)
+  }
+  const startup = recovered.adoptLiveWork()
+  const timeout = label => delay(1800).then(() => { throw new Error(label) })
+  const atMigrationEntry = await Promise.race([migrationEntered.promise, timeout('legacy migration did not reach its gate')])
+  assert.equal(atMigrationEntry.committed, 0)
+  assert.equal(atMigrationEntry.modelCalls, 0)
+  assert.equal(atMigrationEntry.targetActivations, 0)
+  assert.equal(atMigrationEntry.workStatus, 'running')
+  await startup
+  assert.equal(recovered.coordDb.getWork(workId).status, 'stopped')
+  assert.equal(committed(), 0)
+  assert.equal(calls(), 0)
+})

@@ -3126,8 +3126,9 @@ export function install(rt) {
   // Recovers a handoff package that was not yet flushed to `target` when the process
   // crashed or errored between flipping the current-part pointer and flushing flush #1.
   async function ensureHandoffDelivered(oldSessionId, owner, targetId, { metaOverride, fallbackSessionId, entries = [] } = {}) {
-    await rt.ensureCapabilities(targetId)
-    const fresh = await rt.resolveAgent(targetId, partActivationOptions())
+    const activationOptions = partActivationOptions()
+    await rt.ensureCapabilities(targetId, activationOptions)
+    const fresh = await rt.resolveAgent(targetId, activationOptions)
     const meta = metaOverride ?? owner.handoffMeta ?? {}
     const expectedExchangeId = meta.info?.exchangeId
     const matchesExistingHandoff = (m) => {
@@ -3333,8 +3334,7 @@ export function install(rt) {
     })
   }
 
-  let heldBackRun
-  let heldBackAgain = false
+  const heldBackRuns = new Map()
   async function hasHeldPartDelivery(target, work) {
     if (!work.activeDeliveryKey) return 'absent'
     const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
@@ -3389,33 +3389,58 @@ export function install(rt) {
     return unknown ? 'unknown' : 'absent'
   }
 
-  function heldBack() {
-    if (heldBackRun !== undefined) {
-      heldBackAgain = true
-      return heldBackRun
+  function heldBackUnitsFor(key) {
+    // Each successor (and each same-part rollback) is an independent recovery unit:
+    // one cold source activation may consume its own bounded budget, but it must not
+    // hold back input owned by another target Session.
+    const units = []
+    const targets = new Map()
+    for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+      const target = threadTargetOf(sessionId, owner)
+      if (target !== key) continue
+      if (target === sessionId) units.push({ kind: 'same', sessionId })
+      else if (!targets.has(target)) targets.set(target, { kind: 'target', target })
     }
-    heldBackRun = (async () => {
+    units.push(...targets.values())
+    return units
+  }
+
+  function runHeldBackTarget(key) {
+    let run = heldBackRuns.get(key)
+    if (run !== undefined) {
+      run.again = true
+      return run.promise
+    }
+    run = { again: false, promise: undefined }
+    heldBackRuns.set(key, run)
+    run.promise = (async () => {
       do {
-        heldBackAgain = false
-        // Each successor (and each same-part rollback) is an independent recovery unit:
-        // one cold source activation may consume its own bounded budget, but it must not
-        // hold back input owned by another target Session.
-        const units = []
-        const targets = new Map()
-        for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
-          const target = threadTargetOf(sessionId, owner)
-          if (target === sessionId) units.push({ kind: 'same', sessionId })
-          else if (!targets.has(target)) targets.set(target, { kind: 'target', target })
-        }
-        units.push(...targets.values())
+        run.again = false
+        const units = heldBackUnitsFor(key)
         if (units.length > 0) {
           const settled = await Promise.allSettled(units.map(unit => handOnHeld(unit)))
           const failed = settled.find(result => result.status === 'rejected')
           if (failed !== undefined) throw failed.reason
         }
-      } while (heldBackAgain)
-    })().finally(() => { heldBackRun = undefined })
-    return heldBackRun
+      } while (run.again)
+    })().finally(() => {
+      if (heldBackRuns.get(key) === run) heldBackRuns.delete(key)
+    })
+    return run.promise
+  }
+
+  function heldBack() {
+    const keys = new Set()
+    for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+      keys.add(threadTargetOf(sessionId, owner))
+    }
+    const runs = [...keys].map(key => runHeldBackTarget(key))
+    if (runs.length === 0) return Promise.resolve()
+    if (runs.length === 1) return runs[0]
+    return Promise.allSettled(runs).then((settled) => {
+      const failed = settled.find(result => result.status === 'rejected')
+      if (failed !== undefined) throw failed.reason
+    })
   }
   // Orders multiple unfinished switching parts targeting the same successor from
   // oldest to newest using the thread's recorded parts list (falling back to

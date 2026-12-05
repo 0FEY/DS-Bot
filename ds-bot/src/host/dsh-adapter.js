@@ -3902,6 +3902,11 @@ export function install(rt) {
     if (!snapshotStillMatches()) {
       return { adopted: false, woken: false, reconciled: { action: 'stale_snapshot' } }
     }
+    const startupHold = rt.startupDispatchHoldReason?.(work)
+    if (deliveryStatus?.status === 'queued'
+      && (startupHold === 'startup_legacy_task_recovery' || startupHold === 'startup_recovery_classifier_pending')) {
+      return { adopted: false, woken: false, startupHeld: true, startupHoldReason: startupHold }
+    }
     let claimRecord = claimFromWork(work)
     const occupying = pruneStaleActiveClaim(sessionId)
     if (occupying !== undefined) {
