@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { serviceOf } from './services.js'
@@ -1259,8 +1259,6 @@ export function install(rt) {
   const SCHEDULER_RETRY_INITIAL_MS = 2_000
   const SCHEDULER_RETRY_MAX_MS = 10_000
   const SCHEDULER_RECONCILE_INTERVAL_MS = 10_000
-  const DISPATCH_ACTIVATION_TIMEOUT_MS = 30_000
-  const DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS = 120_000
   const DISPATCH_FLUSH_TIMEOUT_MS = 10_000
   let disposed = false
   let pumping = null
@@ -1713,6 +1711,8 @@ export function install(rt) {
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
     if (isStopped(coordDb)) return undefined
     const workId = source.coordWorkId
+    const work = coordDb.getWork(workId)
+    if (rt.startupDispatchHoldReason?.(work) !== undefined) return undefined
     const deliveryKey = typeof source.idempotencyKey === 'string' && source.idempotencyKey !== ''
       ? source.idempotencyKey
       : `coord-direct:${workId}:${typeof source.callId === 'string' && source.callId !== '' ? source.callId : randomUUID()}`
@@ -2036,6 +2036,11 @@ export function install(rt) {
       let works = []
       try { works = coordDb.listWorks({ activeOnly: true, limit: null }) } catch { return }
       for (const work of works) {
+        // Direct card continuations are claims too: they use exactly the startup
+        // arbitration barrier as ordinary claimReady candidates. While classification
+        // is pending (or upgrade migration still owns a legacy task), the durable item
+        // stays pending instead of being committed early and then stopped.
+        if (rt.startupDispatchHoldReason?.(work) !== undefined) continue
         for (const item of pendingContinuationsOf(work)) {
           // Pumps synchronously claim their Session before their first await. Starting
           // them without awaiting keeps one cold activation from blocking every other

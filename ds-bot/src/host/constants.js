@@ -40,6 +40,10 @@ export const ROOM_REPLY_TIMEOUT_MS = 240_000
 // Lines a member writes less than this apart while it works reach its group together.
 export const ROOM_STEP_GAP_MS = 30_000
 export const SOURCE_KIND = 'bot'
+// Cold session activation uses the same bounded budget everywhere: dispatch waits
+// for the first budget, then hard-cancels initialization after the second.
+export const DISPATCH_ACTIVATION_TIMEOUT_MS = 30_000
+export const DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS = 120_000
 export const VAULT_SHELL_TOOL = 'vault_shell'
 // The fixed reply that opens a fresh conversation part; it is never shown or sent on.
 export const HANDOFF_ACK = 'Noted. I have my handoff note and carry on from here.'

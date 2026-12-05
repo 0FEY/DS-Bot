@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { LlmError, createAssistantMessage, createSystemMessage, createUserMessage, isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
 import { openTurnAt } from './btw.js'
-import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND, VAULT_SHELL_TOOL } from './constants.js'
+import { AUTO_SWITCH_RESUME_LIMIT, DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
 import { INPUT_CONTENT_BLOCKED, isContentModerationFailure, isContextOverflowMessage, isOutputConfigLimitMessage, isRequestTooLargeMessage, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 import { isConsecutiveRecoverableCode } from '../shared/failure-recovery.js'
@@ -2893,6 +2893,11 @@ export function install(rt) {
       : base
   }
 
+  const partActivationOptions = () => ({
+    activationTimeoutMs: Math.max(1, Number(rt.dispatchActivationTimeoutMs) || DISPATCH_ACTIVATION_TIMEOUT_MS),
+    activationCancelTimeoutMs: Math.max(1, Number(rt.dispatchActivationCancelTimeoutMs) || DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS),
+  })
+
   function followupPartInput(agent, message, heldSessionId) {
     const restoreClaim = rt.movePartDeliveryClaim?.(message, agent.id, heldSessionId)
     try {
@@ -2907,8 +2912,8 @@ export function install(rt) {
   // old part, and a turn stopped for a switch hands on what it claimed.
   async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false, onForwarded, heldOrigins } = {}) {
     if (target === undefined || messages.length === 0) return
-    await rt.ensureCapabilities(target)
-    const agent = await rt.resolveAgent(target)
+    await rt.ensureCapabilities(target, partActivationOptions())
+    const agent = await rt.resolveAgent(target, partActivationOptions())
     // A retry after a forward that stopped halfway must not deliver the same input twice,
     // including prompts the target already claimed out of its inbox before flush failed.
     const { seenTransferIds, seenExchangeIds } = collectTargetSeen(agent)
@@ -3122,7 +3127,7 @@ export function install(rt) {
   // crashed or errored between flipping the current-part pointer and flushing flush #1.
   async function ensureHandoffDelivered(oldSessionId, owner, targetId, { metaOverride, fallbackSessionId, entries = [] } = {}) {
     await rt.ensureCapabilities(targetId)
-    const fresh = await rt.resolveAgent(targetId)
+    const fresh = await rt.resolveAgent(targetId, partActivationOptions())
     const meta = metaOverride ?? owner.handoffMeta ?? {}
     const expectedExchangeId = meta.info?.exchangeId
     const matchesExistingHandoff = (m) => {
@@ -3374,7 +3379,7 @@ export function install(rt) {
       }
       let agent
       try {
-        agent = await rt.resolveAgent(sid, { activationTimeoutMs: timeoutMs, activationCancelTimeoutMs: timeoutMs })
+        agent = await rt.resolveAgent(sid, { activationTimeoutMs: timeoutMs, activationCancelTimeoutMs: partActivationOptions().activationCancelTimeoutMs })
       } catch {
         unknown = true
         continue
@@ -3392,7 +3397,22 @@ export function install(rt) {
     heldBackRun = (async () => {
       do {
         heldBackAgain = false
-        await handOnHeld()
+        // Each successor (and each same-part rollback) is an independent recovery unit:
+        // one cold source activation may consume its own bounded budget, but it must not
+        // hold back input owned by another target Session.
+        const units = []
+        const targets = new Map()
+        for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+          const target = threadTargetOf(sessionId, owner)
+          if (target === sessionId) units.push({ kind: 'same', sessionId })
+          else if (!targets.has(target)) targets.set(target, { kind: 'target', target })
+        }
+        units.push(...targets.values())
+        if (units.length > 0) {
+          const settled = await Promise.allSettled(units.map(unit => handOnHeld(unit)))
+          const failed = settled.find(result => result.status === 'rejected')
+          if (failed !== undefined) throw failed.reason
+        }
       } while (heldBackAgain)
     })().finally(() => { heldBackRun = undefined })
     return heldBackRun
@@ -3471,7 +3491,7 @@ export function install(rt) {
     }
   }
 
-  async function handOnHeld() {
+  async function handOnHeld(unit) {
     await rt.load()
     if (rt.readOnly() !== undefined) return
     let retryNeeded = false
@@ -3480,6 +3500,8 @@ export function install(rt) {
     let insertionIndex = 0
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
       const target = threadTargetOf(sessionId, owner)
+      if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
+      if (unit?.kind === 'target' && (target === sessionId || target !== unit.target)) continue
       if (target === sessionId) {
         samePart.push({ sessionId, owner })
       } else {
@@ -3501,7 +3523,7 @@ export function install(rt) {
         if (orphanPending) retryNeeded = true
         let wokeNow = false
         if (owner.contentBlocked !== true && owner.woken !== true) {
-          const agent = await rt.resolveAgent(sessionId)
+          const agent = await rt.resolveAgent(sessionId, partActivationOptions())
           if (switches.has(sessionId)) continue
           if (owner.toolHistoryRepair === true) {
             const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
@@ -3546,7 +3568,7 @@ export function install(rt) {
           continue
         }
         try {
-          const agent = await rt.resolveAgent(entry.sessionId)
+          const agent = await rt.resolveAgent(entry.sessionId, partActivationOptions())
           if (switches.has(entry.sessionId)) {
             entry.active = true
             blockedIdx = i

@@ -886,7 +886,12 @@ export function install(rt) {
           if (held === 'found' || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
             liveTaskSessions.add(sessionId)
             if (held === 'found') {
-              await rt.heldBack().catch(error => {
+              rt.noteHeldPartDeliveryRecovery?.(work, sessionId)
+              // The physical earlier-part handoff has its own activation budget and keeps
+              // ownership of the original key. Startup must only establish that ownership;
+              // waiting for a cold source Session here would hold unrelated binding, group,
+              // and scheduler recovery hostage behind one stuck part.
+              void rt.heldBack().catch(error => {
                 rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
               })
             }

@@ -1419,3 +1419,85 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
   await settle(() => reopened.coordDb.getWork(workId).status === 'done', 5000, 'original parked delivery settles')
   assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key])
 })
+
+test('real DSH cold snapshot: a found earlier part hands on independently of startup recovery', { timeout: 15_000 }, async (t) => {
+  const host = await createRealDshHost(t, {})
+  const { root, rt, teamDir, baseDir, home } = host
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'EarlierPartFound', role: 'Tester', model: 'pool-test/m1' })
+  const sid = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  const { sessionId: oldSid } = await rt.createManagedSession({ cwd: teamDir })
+  rt.state.switching[oldSid] = { botId: bot.id, next: sid }
+  await rt.save()
+
+  const db = rt.coordDb
+  const workId = 'parked-earlier-part-found-r6'
+  const key = 'parked-earlier-part-found-key-r6'
+  const text = 'Unique request in previous part round six'
+  db.createWork({ kind: 'task', originKind: 'bot', workId, botId: bot.id, sessionId: oldSid })
+  db.receiveMessage({ workId, kind: 'request', bodyPreview: text, payload: { role: 'request', text }, wake: true })
+  const claim = db.claimReady({ workId })
+  db.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: oldSid, idempotencyKey: key })
+  root.agents.get(oldSid).send(createUserMessage({ content: [{ type: 'text', text }], source: {
+    kind: SOURCE_KIND, form: 'relay', role: 'request', idempotencyKey: key, transferId: key,
+    coordWorkId: workId, coordClaimToken: claim.claimToken, coordDeliveryKey: key, coordThroughSeq: claim.claimedInboxSeq,
+  } }), 'next-turn', false)
+  await root.sessions.flush(root.sessions.get(oldSid))
+  db.rebindSession(workId, sid)
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-earlier-part-found-r6-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  await root.fiber.dispose()
+
+  let block = true
+  let activationObservations = 0
+  const oldObservation = Promise.withResolvers()
+  t.after(() => { block = false; oldObservation.resolve() })
+  const reopenedHost = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount: fakeRoot => {
+      const observe = fakeRoot.sessionQuery.observeSession
+      fakeRoot.sessionQuery.observeSession = async function (id, opts, ...rest) {
+        // The cold inbox proof uses projectionMode=all and stays fast. Only the physical
+        // activation read (no projection option) is held, reproducing a stuck source part.
+        if (id === oldSid && block && opts === undefined) {
+          activationObservations += 1
+          await oldObservation.promise
+        }
+        return observe.call(this, id, opts, ...rest)
+      }
+    },
+  })
+  const reopened = reopenedHost.rt
+  reopened.dispatchActivationTimeoutMs = 160
+  reopened.dispatchActivationCancelTimeoutMs = 160
+  assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
+  assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
+
+  const pendingWorkId = 'unbound-during-held-part-r6'
+  reopened.coordDb.createWork({ workId: pendingWorkId, kind: 'task', originKind: 'bot', botId: bot.id, logicalAddress: `task:${pendingWorkId}`, meta: { pendingSessionBind: true } })
+  reopened.coordDb.receiveMessage({ workId: pendingWorkId, kind: 'request', bodyPreview: 'Bind during held-part recovery', payload: { role: 'request', text: 'Bind during held-part recovery' }, wake: true })
+
+  const startup = reopened.adoptLiveWork()
+  await settle(() => activationObservations > 0, 1500, 'held-part physical activation started')
+  await settle(() => reopened.isAdoptingLiveWork() === false, 1800, 'startup recovery finishes without waiting for the stuck source part')
+  await startup
+  await settle(() => reopened.coordDb.getWork(pendingWorkId).status === 'done', 2500, 'pendingSessionBind delegation completes while the old part is still stuck')
+  assert.equal(reopened.coordDb.getWork(pendingWorkId).sessionId, sid)
+  assert.equal(reopened.coordDb.getWork(workId).status, 'running')
+  assert.equal(reopened.coordDb.getWork(workId).activeDeliveryKey, key, 'stuck handoff preserves the original key')
+
+  block = false
+  oldObservation.resolve()
+  const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
+    .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
+      && e.data?.content?.some(b => b.text?.includes(text)))
+  await settle(() => reopened.coordDb.getWork(workId).status === 'done', 5000, 'original parked delivery settles after activation is released')
+  await reopened.heldBack()
+  assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key], 'the original key is submitted exactly once')
+})
