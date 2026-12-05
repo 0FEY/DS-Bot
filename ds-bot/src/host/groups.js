@@ -504,6 +504,7 @@ export function install(rt) {
     }
     laterPosts.delete(roomId)
     stoppedFinishing.delete(roomId)
+    roomStopGen.delete(roomId)
     inFlightRoomDrains.delete(roomId)
     pendingSessionHandovers.delete(roomId)
     sessionClaimedSeqs.delete(roomId)
@@ -2341,17 +2342,17 @@ export function install(rt) {
         hadFailure = true
         pendingColdRoomReconstructions.add(room.id)
         schedulePendingRoomLedgerRetry(room.id)
-        continue
+        break
       }
       if (hasExistingLedgerDispatch(rpcId, inboxId) || isRoomIdentityCancelled(room, identity)) continue
       if (findInFlightRoomDrain(room.id, identity) !== undefined) {
         hadConcurrentInFlight = true
-        continue
+        break
       }
       let inFlight = reconstructingRoomLedger.get(room.id)
       if (inFlight !== undefined && keys.some(k => inFlight.has(k))) {
         hadConcurrentInFlight = true
-        continue
+        break
       }
       if (inFlight === undefined) {
         inFlight = new Set()
@@ -2385,14 +2386,14 @@ export function install(rt) {
           pendingColdRoomReconstructions.add(room.id)
           schedulePendingRoomLedgerRetry(room.id)
           rt.warn?.('ds-bot: cold reconstruction of orphaned native turn for %s failed: %s', room.id, error?.message ?? error)
-          continue
+          break
         }
         if (typeof rt.ledger.isPersisted === 'function' && rt.ledger.isPersisted(book, rec) !== true) {
           clearSessionClaimedSeq(room.id, rec.seq)
           hadFailure = true
           pendingColdRoomReconstructions.add(room.id)
           schedulePendingRoomLedgerRetry(room.id)
-          continue
+          break
         }
         const currentInbox = rt.roomInbox.get(room.id)
         if (Array.isArray(currentInbox) && currentInbox.length > 0) {
@@ -3414,6 +3415,14 @@ export function install(rt) {
   // dedup outcome); the whole lane is swept when its round closes so nothing can leak.
   /** @type {Map<object, Map<string, object[]>>} round -> roomId -> dequeued posts in flight */
   const inflightDequeuedPosts = new Map()
+  const stoppedDequeuedPosts = new WeakSet()
+  /** @type {Map<string, number>} */
+  const roomStopGen = new Map()
+  const bumpRoomStopGen = (roomId) => {
+    if (typeof roomId === 'string' && roomId !== '') {
+      roomStopGen.set(roomId, (roomStopGen.get(roomId) ?? 0) + 1)
+    }
+  }
   const noteDequeuedPosts = (roundKey, roomId, posts) => {
     if (roundKey === undefined || roundKey === null || !Array.isArray(posts) || posts.length === 0) return
     let byRoom = inflightDequeuedPosts.get(roundKey)
@@ -6488,6 +6497,19 @@ export function install(rt) {
   }
 
   async function joinRound(room, running, posts, agent) {
+    const stopGenAtEntry = roomStopGen.get(room.id) ?? 0
+    const filterJoinPosts = (list, stoppedContext) => list.filter((post) => {
+      if (stoppedDequeuedPosts.has(post) || isStoppedRelay(post)) return false
+      if (stoppedContext && isBotPendingPost(post)) return false
+      if (post?.botId === undefined && post?.kickoff !== true) {
+        const rpcId = typeof post?.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
+        const inboxId = typeof post?.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
+        if (isRoomIdentityCancelled(room, { inboxId, rpcId })) return false
+      }
+      return true
+    })
+    posts = filterJoinPosts(posts, false)
+    if (posts.length === 0) return
     // The posts left every scanned queue the moment `group_relay` dequeued them, but the
     // round that decides them admits nothing durable before this function returns: they are
     // visible to admission dedup under the owner key of the round lane the whole way —
@@ -6497,6 +6519,14 @@ export function install(rt) {
     let round
     try {
       round = running.starting ? await running.ready : running
+      const stoppedWhileWaiting = running.abort?.signal.aborted === true
+        || round?.abort?.signal.aborted === true
+        || (roomStopGen.get(room.id) ?? 0) !== stopGenAtEntry
+      posts = filterJoinPosts(posts, stoppedWhileWaiting)
+      if (posts.length === 0) {
+        sweepDequeuedPosts(running)
+        return
+      }
       if (round === undefined) {
         const current = runningRound(room.id)
         if (current !== undefined) {
@@ -6510,7 +6540,8 @@ export function install(rt) {
         if (finalizing.has(room.id)) laterPosts.set(room.id, [...(laterPosts.get(room.id) ?? []), ...posts])
         else {
           const resolvedAgent = agent ?? await rt.resolveAgent(rt.sessionOfRoom(room))
-          if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room) return
+          posts = filterJoinPosts(posts, (roomStopGen.get(room.id) ?? 0) !== stopGenAtEntry)
+          if (posts.length === 0 || disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room) return
           const live = runningRound(room.id)
           if (live !== undefined) return joinRound(room, live, posts, resolvedAgent)
           if (finalizing.has(room.id)) {
@@ -6540,7 +6571,7 @@ export function install(rt) {
     try {
     const members = room.members.map(rt.botOf).filter(Boolean)
     for (const post of posts) {
-      if (post.logged !== undefined || isStoppedRelay(post)) continue
+      if (post.logged !== undefined || isStoppedRelay(post) || stoppedDequeuedPosts.has(post)) continue
       const resumedIds = post.resumedWorkIds ?? takePendingResumedWorks(post.exchangeId)
       if (post.resumedPause === true || resumedIds !== undefined) {
         for (const wId of resumedIds ?? []) {
@@ -6639,6 +6670,7 @@ export function install(rt) {
     }
     adoptedRoomMonitors.clear()
     laterPosts.clear()
+    roomStopGen.clear()
     inFlightRoomDrains.clear()
     pendingSessionHandovers.clear()
     sessionClaimedSeqs.clear()
@@ -6821,7 +6853,7 @@ export function install(rt) {
       ? dispatchedStateOf(rt.ledger?.records?.(bookOf(room.id)) ?? [])
       : undefined
     const filtered = queued.filter((post) => {
-      if (isStoppedRelay(post)) return false
+      if (isStoppedRelay(post) || stoppedDequeuedPosts.has(post)) return false
       if (post.botId === undefined && post.kickoff !== true) {
         const rpcId = typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? post.rpcId.trim() : undefined
         const inboxId = typeof post.messageId === 'string' && post.messageId.trim() !== '' ? post.messageId.trim() : undefined
@@ -8528,12 +8560,14 @@ export function install(rt) {
   rt.stopMemberWork = stopMemberWork
 
   async function cancelRoomQueues(room) {
+    bumpRoomStopGen(room.id)
     const cancelPending = (list) => {
       const kept = []
       for (const post of list) {
         if (isBotPendingPost(post)) {
           rememberStoppedRelay(post.exchangeId)
           rememberStoppedRelay(post.reportId)
+          stoppedDequeuedPosts.add(post)
         } else {
           kept.push(post)
         }
@@ -8546,6 +8580,17 @@ export function install(rt) {
     const keptInbox = cancelPending(rt.roomInbox.get(room.id) ?? [])
     if (keptInbox.length > 0) rt.roomInbox.set(room.id, keptInbox)
     else rt.roomInbox.delete(room.id)
+    for (const byRoom of inflightDequeuedPosts.values()) {
+      const list = byRoom.get(room.id)
+      if (!Array.isArray(list) || list.length === 0) continue
+      for (const post of list) {
+        if (isBotPendingPost(post)) {
+          rememberStoppedRelay(post.exchangeId)
+          rememberStoppedRelay(post.reportId)
+          stoppedDequeuedPosts.add(post)
+        }
+      }
+    }
     try {
       const roomAgent = await rt.resolveAgent(rt.sessionOfRoom(room))
       if (typeof roomAgent?.inbox?.remove === 'function') {
@@ -8784,6 +8829,18 @@ export function install(rt) {
     }
     const round = rt.roomActive(room.id)
     clearPendingRoomLedgerRetry(room.id)
+    bumpRoomStopGen(room.id)
+    for (const byRoom of inflightDequeuedPosts.values()) {
+      const list = byRoom.get(room.id)
+      if (!Array.isArray(list) || list.length === 0) continue
+      for (const post of list) {
+        if (isBotPendingPost(post)) {
+          rememberStoppedRelay(post.exchangeId)
+          rememberStoppedRelay(post.reportId)
+          stoppedDequeuedPosts.add(post)
+        }
+      }
+    }
     let coldRoomEvents
     const hadPendingColdReconstruction = pendingColdRoomReconstructions.has(room.id)
     if (liveSessionOf(rt.sessionOfRoom(room)) === undefined && typeof rt.readSessionEvidence === 'function') {
@@ -9211,10 +9268,15 @@ export function install(rt) {
     // between snapshot and claim) so concurrent callers can never double-dispatch the same seq.
     let pending = pendingRoomLedgerDispatches(room, { resolveReferences })
     let hasMissingReferences = false
+    let minBlockedSeq
+    const noteBlockedSeq = (seq) => {
+      if (Number.isInteger(seq) && (minBlockedSeq === undefined || seq < minBlockedSeq)) minBlockedSeq = seq
+    }
     if (pending.length > 0) {
       pending = pending.filter((item) => {
         if (item.record.hasReferences === true && item.references === undefined) {
           hasMissingReferences = true
+          noteBlockedSeq(item.record.seq)
           return false
         }
         return true
@@ -9244,11 +9306,20 @@ export function install(rt) {
         ])
         if (held.size === 0) return item
         const speakers = item.speakers.filter(peer => !held.has(peer.id))
-        if (speakers.length === 0) return undefined
+        if (speakers.length === 0) {
+          // Non-terminal holds (in-flight claim or unreadable member receipt proof) block later
+          // items from jumping ahead; fully cancelled items are terminal and do not block FIFO.
+          const hasTransientHold = item.speakers.some(peer => claimedBySeq.get(seq)?.has(peer.id) || unknownBySeq.get(seq)?.has(peer.id))
+          if (hasTransientHold) noteBlockedSeq(seq)
+          return undefined
+        }
         const skipSpeakerIds = new Set(item.skipSpeakerIds ?? [])
         for (const id of held) skipSpeakerIds.add(id)
         return { ...item, speakers, skipSpeakerIds }
       }).filter(Boolean)
+    }
+    if (minBlockedSeq !== undefined && pending.length > 0) {
+      pending = pending.filter(item => !Number.isInteger(item.record.seq) || item.record.seq < minBlockedSeq)
     }
     const hasDeferred = hasMissingReferences || unknownBySeq.size > 0 || claimedBySeq.size > 0 || hasUnpersistedRoomSupersedes(room.id) || failedRoomLedgerHandovers.has(room.id) || pendingColdRoomReconstructions.has(room.id)
     if (hasDeferred) {
@@ -9283,7 +9354,8 @@ export function install(rt) {
       const currentLater = laterPosts.get(room.id)
       if (Array.isArray(currentLater) && currentLater.length > 0) {
         const pendingBySeq = new Map(pending.map(item => [item.record.seq, item]))
-        const { dispatchedAll } = dispatchedStateOf(rt.ledger?.records?.(bookOf(room.id)) ?? [])
+        const bookRecords = rt.ledger?.records?.(bookOf(room.id)) ?? []
+        const { dispatchedAll } = dispatchedStateOf(bookRecords)
         const boundEntries = []
         let laterChanged = false
         for (const post of currentLater) {
@@ -9301,6 +9373,10 @@ export function install(rt) {
             ? post.ledgerDispatchSeq
             : findMatchingRoomLedgerDispatchRecord(room.id, { inboxId, rpcId })?.seq
           if (Number.isInteger(matchedSeq) && dispatchedAll?.has(matchedSeq) === true) {
+            laterChanged = true
+            continue
+          }
+          if (!Number.isInteger(matchedSeq) && isAsyncRelayCoveredByCompletedRound(bookRecords, { inboxId, rpcId })) {
             laterChanged = true
             continue
           }
@@ -9332,17 +9408,25 @@ export function install(rt) {
           if (Number.isInteger(seq) && !laterSeqToIndex.has(seq)) laterSeqToIndex.set(seq, i)
         }
         const firstIdx = laterSeqToIndex.get(batch[0].record.seq)
-        if (
-          firstIdx !== undefined
-          && firstIdx > 0
-          && boundEntries.slice(0, firstIdx).every(entry => entry.post?.botId !== undefined || entry.post?.kickoff === true)
-        ) {
-          const leadingBotPosts = boundEntries.slice(0, firstIdx).map(entry => entry.post)
-          const remainingLater = boundEntries.slice(firstIdx).map(entry => entry.post)
-          if (remainingLater.length > 0) laterPosts.set(room.id, remainingLater)
-          else laterPosts.delete(room.id)
-          startRound(room, leadingBotPosts, agent)
-          return leadingBotPosts.length
+        if (firstIdx !== undefined && firstIdx > 0) {
+          const prefix = boundEntries.slice(0, firstIdx)
+          if (prefix.every(entry => entry.post?.botId !== undefined || entry.post?.kickoff === true)) {
+            const leadingBotPosts = prefix.map(entry => entry.post)
+            const remainingLater = boundEntries.slice(firstIdx).map(entry => entry.post)
+            if (remainingLater.length > 0) laterPosts.set(room.id, remainingLater)
+            else laterPosts.delete(room.id)
+            startRound(room, leadingBotPosts, agent)
+            return leadingBotPosts.length
+          }
+          // An earlier non-terminal user post in `laterPosts` is temporarily unready
+          // (e.g. awaiting ledger reconstruction or readable member receipt proof): keep its
+          // FIFO slot and defer `batch` until it becomes ready or terminates.
+          if (laterChanged) laterPosts.set(room.id, boundEntries.map(entry => entry.post))
+          if (prefix.some(entry => entry.post?.botId === undefined && entry.post?.kickoff !== true && !Number.isInteger(entry.seq))) {
+            pendingColdRoomReconstructions.add(room.id)
+          }
+          schedulePendingRoomLedgerRetry(room.id)
+          return 0
         }
         if (batch.length > 1) {
           const keptBatch = []
