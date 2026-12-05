@@ -1118,6 +1118,8 @@ export interface HostRuntime {
   prepareRoomFolderCheck: any
   /** @owner src/host/secrets.js */
   prepareSecretEnvForSession: any
+  /** @owner src/host/models.js */
+  prepareStateCatalog: any
   /** @owner src/host/roster.js */
   presetProblem: any
   /** @owner src/host/privacy.js */

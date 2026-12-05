@@ -992,7 +992,7 @@ export function install(rt) {
         case 'state': {
           if (typeof body.locale === 'string' && /^[a-z]{2,3}(-[\w-]+)?$/i.test(body.locale)) uiLocale = body.locale
           if (readOnly === undefined) await rt.bootstrap()
-          await rt.catalog()
+          await rt.prepareStateCatalog()
           await rt.loadSecrets()
           const answer = liveAnswer()
           const { api: _, telemetryPrompt: _tp, releaseNotes: _rn, userQuestions: _uq, sessionQueues: _sq, sideAppOpens: _sao, ...remoteLive } = answer.value
@@ -1345,9 +1345,9 @@ export function install(rt) {
           return ok(true)
         case 'session-fork':
           await rt.load()
-          return ok(await rt.forkAgentSession(String(body.sessionId ?? ''), {
-            ...(Number.isSafeInteger(body.atSeq) ? { atSeq: body.atSeq } : {}),
-          }))
+          return ok(await rt.forkAgentSession(
+            String(body.sessionId ?? ''), Number.isSafeInteger(body.atSeq) ? { atSeq: body.atSeq } : {},
+          ))
         case 'remove-agent':
           await rt.load()
           await rt.removeAgent(body.agentId)
@@ -2971,7 +2971,7 @@ export function install(rt) {
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
-      for (const finish of [...activeHandoffWaiters]) finish()
+      for (const finish of Array.from(activeHandoffWaiters)) finish()
       staged.clear()
       stagedFiles.clear()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.()])
