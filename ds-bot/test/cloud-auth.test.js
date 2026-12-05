@@ -374,3 +374,49 @@ test('signing in while already online in optional mode immediately reconnects wi
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('starting or cancelling a sign-in leaves connected phones online', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsbot-cloud-start-keeps-link-'))
+  const authServer = await startLocalAuthServer()
+  const relay = await startRelayServer({})
+  const cleanups = []
+  const statuses = []
+  const rt = {
+    home,
+    config: { cloudAuthIssuer: authServer.issuer },
+    ctx: { effect: (fn) => { cleanups.push(fn()) } },
+    state: { revision: 1 },
+    load: async () => {},
+    readOnly: () => undefined,
+    feedTap: () => () => {},
+    notifyLive: () => {
+      const status = rt.phoneView?.().status
+      if (status !== undefined && statuses.at(-1) !== status) statuses.push(status)
+    },
+    loadSecrets: async () => {},
+    secretValue: () => undefined,
+    secretEndpoint: async () => {},
+  }
+  try {
+    cloudAuth.install(rt)
+    phone.install(rt)
+    rt.phoneServe(async () => ({ ok: true, value: {} }))
+    await rt.phoneEndpoint('phone-set', { server: relay.url, on: true })
+    await waitFor(() => rt.phoneView().status === 'online')
+
+    // Neither starts nor cancels a session: the account state is unchanged, so the
+    // Relay link must not be torn down under the phones already on it.
+    statuses.length = 0
+    await rt.cloudAuthEndpoint('cloud-auth-start', { provider: 'google' })
+    assert.equal(rt.cloudAuthView().pending?.provider, 'google')
+    await rt.cloudAuthEndpoint('cloud-auth-cancel')
+    await new Promise(resolve => setTimeout(resolve, 200))
+    assert.deepEqual(statuses.filter(status => status !== 'online'), [])
+    assert.equal(rt.phoneView().status, 'online')
+  } finally {
+    for (const stop of cleanups) await stop?.()
+    await relay.close()
+    await authServer.close()
+    rmSync(home, { recursive: true, force: true })
+  }
+})

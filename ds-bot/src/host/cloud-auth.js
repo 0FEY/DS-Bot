@@ -129,10 +129,14 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
     try { current.listener.close() } catch { /* already closed */ }
   }
 
+  // The phone link reconnects only when the session itself changes (signed in, signed
+  // out, expired): a reconnect drops every phone on the Relay. A sign-in that is
+  // started, cancelled or fails changes only what the settings page shows.
   const notifyChanged = () => {
     rt.phoneOnCloudAuthChanged?.()
     rt.notifyLive?.()
   }
+  const notifyView = () => rt.notifyLive?.()
 
   const fetchProviders = async (force = false) => {
     const base = issuer()
@@ -292,7 +296,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
 
         if (returnedError) {
           lastError = returnedError === 'access_denied' ? 'Sign-in was cancelled.' : 'Sign-in failed. Please try again.'
-          notifyChanged()
+          notifyView()
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
             .end(callbackHtml({ ok: false, title: 'Sign-in not completed', body: 'You can close this tab and return to DS Bot.' }))
           return
@@ -300,12 +304,13 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
 
         if (!returnedCode) {
           lastError = 'Missing authorization code.'
-          notifyChanged()
+          notifyView()
           res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
             .end(callbackHtml({ ok: false, title: 'Sign-in failed', body: 'You can close this tab and return to DS Bot.' }))
           return
         }
 
+        let sessionTouched = false
         try {
           const tokenRes = await request(`${base}/v1/token`, {
             method: 'POST',
@@ -322,6 +327,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
           if (!tokenRes.ok || typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') {
             throw new Error('Token exchange failed')
           }
+          sessionTouched = true
           accessToken = json.access_token
           accessIssuer = base
           const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
@@ -339,7 +345,8 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
             .end(callbackHtml({ ok: true, title: 'Signed in to DS Bot', body: 'You can close this tab and return to DS Bot.' }))
         } catch {
           lastError = 'Could not finish signing in. Check your network and try again.'
-          notifyChanged()
+          if (sessionTouched) notifyChanged()
+          else notifyView()
           res.writeHead(500, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
             .end(callbackHtml({ ok: false, title: 'Sign-in failed', body: 'Return to DS Bot and try again.' }))
         }
@@ -366,7 +373,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
       if (pending?.listener === listener) {
         closePending()
         lastError = 'Sign-in timed out. Try again.'
-        notifyChanged()
+        notifyView()
       }
     }, SIGNIN_TIMEOUT_MS)
     timer.unref?.()
@@ -379,7 +386,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
       startedAt: Date.now(),
       timer,
     }
-    notifyChanged()
+    notifyView()
     return { ...rt.cloudAuthView(), authorizeUrl: pending.authorizeUrl }
   }
 
@@ -418,7 +425,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
       case 'cloud-auth-cancel':
         closePending()
         lastError = null
-        notifyChanged()
+        notifyView()
         return rt.cloudAuthView()
       case 'cloud-auth-signout':
         return signOut()
