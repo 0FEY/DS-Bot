@@ -1087,10 +1087,12 @@ export function install(rt) {
   })
   // Creation waits for these listeners, so a new Agent's first request already has its
   // tools and skill catalog. agent/pre-step is too late: a step assembles its tools first.
-  ctx.on('agent/created', async function prepareCapabilities({ agent }) {
+  ctx.on('agent/created', async function prepareCapabilities({ agent, signal }) {
     trackAgent(agent)
     try {
+      signal?.throwIfAborted?.()
       await rt.load()
+      signal?.throwIfAborted?.()
       const bot = botOfSession(agent.session.id)
       const sessionId = agent.session.id
       if ((bot?.capabilities ?? []).length > 0 || (loaded.get(sessionId)?.size ?? 0) > 0) await prepare(agent, sessionId)

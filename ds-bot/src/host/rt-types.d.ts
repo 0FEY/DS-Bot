@@ -1528,6 +1528,8 @@ export interface HostRuntime {
   spawnBotHandoffTask: any
   /** @owner src/host/bot-tasks.js */
   startTask: any
+  /** @owner src/host/resume.js */
+  startupDispatchHoldReason: any
   /** @owner src/host/bot-tasks.js */
   startupLegacyTaskWorkMatcher: any
   /** @owner src/host/store.js */

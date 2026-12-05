@@ -1006,8 +1006,13 @@ test('real DSH SessionController: cancelled cold activation is not handed out be
 
   await assert.rejects(
     rt.resolveAgent(sid, { activationTimeoutMs: 500, activationCancelTimeoutMs: 1500 }),
-    err => err?.code === 'session/activation-timeout',
-    'a retry must wait for rollback instead of adopting the cancelling temporary Agent',
+    err => err?.code === 'session/activation-stuck',
+    'a retry must fail boundedly instead of adopting the cancelling temporary Agent',
+  )
+  await assert.rejects(
+    rt.resolveAgent(sid, { activationTimeoutMs: 500, activationCancelTimeoutMs: 1500 }),
+    err => err?.code === 'session/activation-stuck',
+    'the stuck Session stays isolated instead of repeatedly waiting or fast-pathing the temporary Agent',
   )
   assert.equal(root.agents.get(sid), temporary, 'temporary Agent is still rolling back while the created listener is held')
 

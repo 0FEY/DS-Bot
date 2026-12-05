@@ -172,6 +172,7 @@ export function install(rt) {
   const apiRunsPath = join(home, 'api-runs.json')
   /** @type {{ promise: Promise<void>, skipped: boolean } | null} */
   let adopting = null
+  let startupRecovery = null
   let migratedLegacy = false
   let disposed = false
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
@@ -684,6 +685,14 @@ export function install(rt) {
       return current.promise.then(() => (current.skipped ? adoptLiveWork({ lazy: false }) : undefined))
     }
     const run = { promise: null, skipped: false }
+    const recovery = {
+      legacyTaskWorkMatcher: undefined,
+      legacyTasksRecovered: false,
+      roomRelayRecovered: false,
+      pendingBindsRecovered: false,
+    }
+    run.recovery = recovery
+    startupRecovery = recovery
     adopting = run
     run.promise = (async () => {
       await rt.load()
@@ -813,14 +822,19 @@ export function install(rt) {
       const deliveryStatusTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
       const queryStartupDeliveryStatus = async (sessionId, query) => {
         const timeoutMs = deliveryStatusTimeoutMs()
+        const controller = new AbortController()
         let timer
         return Promise.race([
-          rt.queryDeliveryStatus(sessionId, query),
+          rt.queryDeliveryStatus(sessionId, query, { signal: controller.signal }),
           new Promise((_, reject) => {
-            timer = setTimeout(() => reject(Object.assign(
-              new Error(`Delivery status check for ${sessionId} did not finish within ${timeoutMs}ms`),
-              { code: 'coordination/dispatch-timeout', sessionId, timeoutMs },
-            )), timeoutMs)
+            timer = setTimeout(() => {
+              const error = Object.assign(
+                new Error(`Delivery status check for ${sessionId} did not finish within ${timeoutMs}ms`),
+                { code: 'coordination/dispatch-timeout', sessionId, timeoutMs },
+              )
+              controller.abort(error)
+              reject(error)
+            }, timeoutMs)
             timer.unref?.()
           }),
         ]).finally(() => clearTimeout(timer))
@@ -1004,6 +1018,7 @@ export function install(rt) {
       const interruptedWorkIds = new Set(interrupted.map(work => work.workId))
       const queuedBeforeInterruptedRecovery = coordDb.listWorks({ statuses: ['queued'], limit: null })
       const isStartupLegacyTaskWork = rt.startupLegacyTaskWorkMatcher?.() ?? (work => rt.isStartupLegacyTaskWork?.(work) === true)
+      recovery.legacyTaskWorkMatcher = isStartupLegacyTaskWork
       const startupLegacyWorkIds = new Set(
         queuedBeforeInterruptedRecovery
           .filter(work => isStartupLegacyTaskWork(work) === true)
@@ -1125,8 +1140,10 @@ export function install(rt) {
         })
       }
       await rt.reconcileTasksAfterRestart?.(liveTaskSessions)
+      recovery.legacyTasksRecovered = true
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.()
+      recovery.roomRelayRecovered = true
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileApiRuns?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
@@ -1146,6 +1163,7 @@ export function install(rt) {
       } catch (error) {
         rt.warn?.('ds-bot: recovering unbound delegations on startup failed: %s', error?.message ?? error)
       }
+      recovery.pendingBindsRecovered = true
       // Invariant sweep, always last before the scheduler wakes: no live work may sit in
       // `waiting` with zero open required waits. Every wait-closing path repairs its waiter
       // atomically now, but a database recovered from a crash before those repairs existed
@@ -1170,6 +1188,7 @@ export function install(rt) {
       }
       await rt.kickScheduler?.()
     })().finally(() => {
+      if (startupRecovery === recovery) startupRecovery = null
       if (adopting === run) adopting = null
     })
     return run.promise
@@ -1268,9 +1287,21 @@ export function install(rt) {
     return out
   }
 
+  const startupDispatchHoldReason = (work) => {
+    const recovery = startupRecovery
+    if (recovery === null || work === undefined || work === null) return undefined
+    if (work.meta?.pendingSessionBind === true && !recovery.pendingBindsRecovered) return 'startup_pending_session_bind'
+    if (work.kind === 'room_work'
+      && (work.originKind === 'group' || work.originKind === 'group_report')
+      && !recovery.roomRelayRecovered) return 'startup_group_relay_recovery'
+    if (!recovery.legacyTasksRecovered && recovery.legacyTaskWorkMatcher?.(work) === true) return 'startup_legacy_task_recovery'
+    return undefined
+  }
+
   Object.assign(rt, {
     adoptLiveWork,
     isAdoptingLiveWork: () => adopting !== null,
+    startupDispatchHoldReason,
     migrateLegacyToCoordDb,
     hasPendingRecovery,
     hasPendingTaskReport,

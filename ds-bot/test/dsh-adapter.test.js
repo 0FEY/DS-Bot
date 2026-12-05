@@ -2019,11 +2019,114 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
   })
 
 
+  it('protects a held startup adoption across its backoff so runtime reconcile cannot replay the parked request', async () => {
+    const home = makeHome()
+    const agentsMap = new Map()
+    const agent = makeFakeAgent('sess-held-backoff')
+    agent.inbox.nextTurn.push({ id: 'm-held-backoff', content: [{ type: 'text', text: 'wake me' }], source: { kind: SOURCE_KIND, idempotencyKey: 'dk-held-backoff' } })
+    const ctx = makeFakeCtx({ agentsMap })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: {}, rooms: {}, works: {} },
+      readOnly: () => undefined,
+      warn: () => {},
+      dispatchActivationTimeoutMs: 20,
+      schedulerRetryInitialMs: 10,
+      schedulerRetryMaxMs: 20,
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    rt.coordDb.createWork({ workId: 'w-held-backoff', botId: 'botA', kind: 'task', sessionId: 'sess-held-backoff' })
+    rt.coordDb.receiveMessage({ workId: 'w-held-backoff', kind: 'request', bodyPreview: 'wake me', payload: { role: 'request', text: 'wake me' }, wake: true })
+    const claim = rt.coordDb.claimReady({ workId: 'w-held-backoff' })
+    rt.coordDb.beginDeliveryAttempt({ workId: 'w-held-backoff', claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-held-backoff', idempotencyKey: 'dk-held-backoff' })
+
+    const activationGate = Promise.withResolvers()
+    let resolveCalls = 0
+    rt.resolveAgent = async () => {
+      resolveCalls += 1
+      await activationGate.promise
+      agentsMap.set('sess-held-backoff', agent)
+      return agent
+    }
+    const first = await rt.adoptActiveDelivery(rt.coordDb.getWork('w-held-backoff'), 'sess-held-backoff', { status: 'queued' })
+    assert.equal(first.retrying, true)
+
+    const reconciled = rt.reconcileScheduler({ reason: 'test_held_backoff', kick: true })
+    assert.equal(reconciled.swept, 0, 'held adoption ownership blocks synchronous stranded-running requeue')
+    const protectedWork = rt.coordDb.getWork('w-held-backoff')
+    assert.equal(protectedWork.status, 'running')
+    assert.equal(protectedWork.activeDeliveryKey, 'dk-held-backoff')
+
+    assert.equal(await eventually(() => resolveCalls >= 2), true, 'held adoption retry starts after its backoff')
+    activationGate.resolve()
+    assert.equal(await eventually(() => agent.followups.length === 1), true, 'the parked request is woken exactly once')
+    assert.equal(agent.followups[0].msg.source?.idempotencyKey, 'dk-held-backoff')
+    assert.equal(rt.coordDb.getWork('w-held-backoff').activeDeliveryKey, 'dk-held-backoff')
+    ctx.dispose()
+  })
+
+  it('does not let an old adoption recheck overwrite a newer claim on the same session', async () => {
+    const home = makeHome()
+    const agent = makeFakeAgent('sess-adopt-overwrite')
+    const statusEntered = Promise.withResolvers()
+    const releaseStatus = Promise.withResolvers()
+    const ctx = makeFakeCtx({
+      agentsMap: new Map([['sess-adopt-overwrite', agent]]),
+      nativeDeliveryStatus: async ({ idempotencyKey }) => {
+        if (idempotencyKey === 'dk-old-overwrite') {
+          statusEntered.resolve()
+          await releaseStatus.promise
+          return { status: 'queued', consumed: false, toolCalls: 0, interruptedTools: [] }
+        }
+        return { status: 'not_found', consumed: false, toolCalls: 0, interruptedTools: [] }
+      },
+    })
+    const rt = {
+      ctx,
+      home,
+      state: { bots: {}, rooms: {}, works: {} },
+      readOnly: () => undefined,
+      warn: () => {},
+      resolveAgent: async () => agent,
+      dispatchActivationTimeoutMs: 1000,
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+
+    rt.coordDb.createWork({ workId: 'w-old-overwrite', botId: 'botA', kind: 'task', sessionId: 'sess-adopt-overwrite' })
+    rt.coordDb.receiveMessage({ workId: 'w-old-overwrite', kind: 'request', bodyPreview: 'old', payload: { role: 'request', text: 'old' }, wake: true })
+    const oldClaim = rt.coordDb.claimReady({ workId: 'w-old-overwrite' })
+    rt.coordDb.beginDeliveryAttempt({ workId: 'w-old-overwrite', claimToken: oldClaim.claimToken, throughSeq: oldClaim.claimedInboxSeq, sessionId: 'sess-adopt-overwrite', idempotencyKey: 'dk-old-overwrite' })
+
+    const adoption = rt.adoptActiveDelivery(rt.coordDb.getWork('w-old-overwrite'), 'sess-adopt-overwrite', { status: 'queued' })
+    await statusEntered.promise
+
+    rt.coordDb.createWork({ workId: 'w-new-overwrite', botId: 'botA', kind: 'task', sessionId: 'sess-adopt-overwrite' })
+    rt.coordDb.receiveMessage({ workId: 'w-new-overwrite', kind: 'request', bodyPreview: 'new', payload: { role: 'request', text: 'new' }, wake: true })
+    await rt.kickScheduler({ workId: 'w-new-overwrite' })
+    assert.equal(agent.followups.length, 1, 'new work legally takes the released session claim')
+    assert.equal(rt.hasActiveWorkClaim('w-new-overwrite'), true)
+    agent.status = 'running'
+
+    releaseStatus.resolve()
+    const result = await adoption
+    assert.equal(result.reconciled?.action, 'session_claim_occupied')
+    assert.equal(rt.hasActiveWorkClaim('w-new-overwrite'), true, 'new work keeps the session slot')
+    assert.equal(rt.hasActiveWorkClaim('w-old-overwrite'), false, 'old recheck does not write its claim back')
+    assert.equal(rt.coordDb.getWork('w-new-overwrite').status, 'running')
+    ctx.dispose()
+  })
+
+
   it('startup early dispatch skips pending session binds and group room work', async () => {
     const home = makeHome()
+    const healthyAgent = makeFakeAgent('sess-healthy-startup-kick')
     const stuckStatusEntered = Promise.withResolvers()
     const releaseStatus = Promise.withResolvers()
     const ctx = makeFakeCtx({
+      agentsMap: new Map([['sess-healthy-startup-kick', healthyAgent]]),
       nativeDeliveryStatus: async ({ sessionId }) => {
         if (sessionId === 'sess-stuck-bind-test') {
           stuckStatusEntered.resolve()
@@ -2063,6 +2166,8 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     rt.coordDb.receiveMessage({ workId: 'w-slow-interrupted-startup', kind: 'request', bodyPreview: 'slow', payload: { role: 'request', text: 'slow' }, wake: true })
     const claim = rt.coordDb.claimReady({ workId: 'w-slow-interrupted-startup' })
     rt.coordDb.beginDeliveryAttempt({ workId: 'w-slow-interrupted-startup', claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-stuck-bind-test', idempotencyKey: 'dk-slow-startup' })
+    rt.coordDb.createWork({ workId: 'w-healthy-startup-kick', botId: 'botHealthy', kind: 'task', sessionId: 'sess-healthy-startup-kick' })
+    rt.coordDb.receiveMessage({ workId: 'w-healthy-startup-kick', kind: 'request', bodyPreview: 'healthy', payload: { role: 'request', text: 'healthy' }, wake: true })
 
     const originalYield = rt.coordDb.yieldWork
     let groupRawYielded = false
@@ -2073,9 +2178,14 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
 
     const startup = rt.adoptLiveWork()
     await stuckStatusEntered.promise
+    assert.equal(await eventually(() => healthyAgent.followups.length === 1), true, 'independent healthy work still dispatches during startup')
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-healthy-startup-kick', turn: 1, source: healthyAgent.followups[0].msg.source })
+    rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-healthy-startup-kick', turn: 1, reasonKind: 'completed', text: 'healthy done', hadUserMessage: true, info: healthyAgent.followups[0].msg.source })
     await new Promise(resolve => setTimeout(resolve, 50))
     assert.notEqual(rt.coordDb.getWork('w-pending-bind-startup').status, 'failed', 'pendingSessionBind work is not force-failed before binding recovery')
     assert.equal(groupRawYielded, false, 'group room_work is not raw-claimed before group relay reconciliation')
+    assert.equal(rt.coordDb.getWork('w-pending-bind-startup').status, 'queued', 'full scheduler kick leaves the unbound delegation recoverable')
+    assert.equal(rt.coordDb.getWork('w-group-room-startup').status, 'queued', 'full scheduler kick leaves relay-managed room work untouched')
     releaseStatus.resolve()
     await startup
     assert.equal(rt.coordDb.getWork('w-pending-bind-startup').sessionId, 'sess-bot-bind', 'binding recovery binds the interrupted delegation')

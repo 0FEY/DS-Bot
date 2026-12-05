@@ -474,8 +474,10 @@ export function install(rt) {
   const activeClaims = new Map()
   /** @type {Map<string, string>} workId -> sessionId */
   const activeWorkClaims = new Map()
-  /** @type {Map<string, Map<string, {work:object, deliveryStatus:object}>>} sessionId -> workId -> parked startup adoption waiting for the active turn */
+  /** @type {Map<string, Map<string, {work:object, deliveryStatus:object, retryAfter?:number}>>} sessionId -> workId -> parked startup adoption waiting for the active turn */
   const heldAdoptions = new Map()
+  /** @type {Map<string, {sessionId:string, claimToken:string, deliveryKey:string, inflight:number}>} workId -> recovery ownership retained across held-adoption backoff and retry handoff */
+  const adoptionRecoveryClaims = new Map()
   /** @type {Map<string, ReturnType<typeof setTimeout>>} sessionId -> delayed adoption retry timer */
   const heldAdoptionRetryTimers = new Map()
   /** @type {Map<string, number>} workId -> pre-wake activation retry count */
@@ -524,11 +526,40 @@ export function install(rt) {
     return true
   }
 
+  function clearAdoptionRecovery(workId) {
+    if (typeof workId !== 'string' || workId === '') return
+    adoptionRecoveryClaims.delete(workId)
+    adoptionActivationRetryAttempts.delete(workId)
+    for (const [sid, byWork] of heldAdoptions.entries()) {
+      byWork.delete(workId)
+      if (byWork.size === 0) heldAdoptions.delete(sid)
+    }
+  }
+
   function rememberHeldAdoption(sessionId, work, deliveryStatus, { retryAfter } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof work?.workId !== 'string' || work.workId === '') return
     let byWork = heldAdoptions.get(sessionId)
     if (byWork === undefined) heldAdoptions.set(sessionId, byWork = new Map())
     byWork.set(work.workId, { work: { ...work }, deliveryStatus, retryAfter })
+    let owner = adoptionRecoveryClaims.get(work.workId)
+    if (owner === undefined) {
+      owner = { inflight: 0 }
+      adoptionRecoveryClaims.set(work.workId, owner)
+    }
+    owner.sessionId = sessionId
+    owner.claimToken = work.claimToken
+    owner.deliveryKey = work.activeDeliveryKey
+  }
+
+  const adoptionRecoveryProtects = (workId, coordDb) => {
+    const owner = adoptionRecoveryClaims.get(workId)
+    if (owner === undefined) return false
+    const current = coordDb?.getWork?.(workId)
+    if (current?.status === 'running'
+      && current.claimToken === owner.claimToken
+      && current.activeDeliveryKey === owner.deliveryKey) return true
+    clearAdoptionRecovery(workId)
+    return false
   }
 
   const heldAdoptionRetryDelayMs = (workId) => {
@@ -564,21 +595,35 @@ export function install(rt) {
         const current = coordDb.getWork(workId)
         const key = held.work.activeDeliveryKey
         if (!current || current.status !== 'running' || current.claimToken !== held.work.claimToken || current.activeDeliveryKey !== key) {
-          byWork.delete(workId)
-          adoptionActivationRetryAttempts.delete(workId)
+          clearAdoptionRecovery(workId)
           continue
         }
+        const owner = adoptionRecoveryClaims.get(workId)
+        if ((owner?.inflight ?? 0) > 0) continue
         const waitMs = Number.isFinite(held.retryAfter) ? held.retryAfter - Date.now() : 0
         if (waitMs > 0) {
           scheduleHeldAdoptionRetry(sessionId, waitMs)
           continue
         }
-        byWork.delete(workId)
+        if (owner !== undefined) owner.inflight += 1
         void adoptActiveDelivery(current, sessionId, held.deliveryStatus)
           .then((result) => {
-            if (result?.adopted === true || result?.woken === true) adoptionActivationRetryAttempts.delete(workId)
+            if (result?.retrying === true || result?.held === true) return
+            clearAdoptionRecovery(workId)
           })
-          .catch(error => rt.warn?.('ds-bot: adopting held delivery for %s on %s failed: %s', workId, sessionId, error?.message ?? error))
+          .catch(error => {
+            rt.warn?.('ds-bot: adopting held delivery for %s on %s failed: %s', workId, sessionId, error?.message ?? error)
+            const latestHeld = byWork.get(workId)
+            if (latestHeld !== undefined && !Number.isFinite(latestHeld.retryAfter)) {
+              const retryAfter = Date.now() + heldAdoptionRetryDelayMs(workId)
+              latestHeld.retryAfter = retryAfter
+              scheduleHeldAdoptionRetry(sessionId, retryAfter - Date.now())
+            }
+          })
+          .finally(() => {
+            if (owner !== undefined) owner.inflight = Math.max(0, owner.inflight - 1)
+            if (byWork.size === 0 && heldAdoptions.get(sessionId) === byWork) heldAdoptions.delete(sessionId)
+          })
       }
       if (byWork.size === 0 && heldAdoptions.get(sessionId) === byWork) heldAdoptions.delete(sessionId)
     })
@@ -708,6 +753,7 @@ export function install(rt) {
   const emittedWorkRefs = new WeakSet()
   const emitWorkSettled = (payload) => {
     const work = payload?.work
+    if (typeof work?.workId === 'string') clearAdoptionRecovery(work.workId)
     if (work && typeof work === 'object') {
       if (emittedWorkRefs.has(work)) return
       emittedWorkRefs.add(work)
@@ -1204,6 +1250,22 @@ export function install(rt) {
       Promise.resolve(promise),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(dispatchStageTimeout(stage, sessionId, timeoutMs)), timeoutMs)
+        timer.unref?.()
+      }),
+    ]).finally(() => clearTimeout(timer))
+  }
+  const queryDeliveryStatusCancellable = (sessionId, query, timeoutMs) => {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return queryDeliveryStatus(sessionId, query)
+    const controller = new AbortController()
+    let timer
+    return Promise.race([
+      queryDeliveryStatus(sessionId, query, { signal: controller.signal }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const error = dispatchStageTimeout('delivery status check', sessionId, timeoutMs)
+          controller.abort(error)
+          reject(error)
+        }, timeoutMs)
         timer.unref?.()
       }),
     ]).finally(() => clearTimeout(timer))
@@ -2272,7 +2334,7 @@ export function install(rt) {
     if (isStopped(coordDb) || typeof coordDb.requeueStrandedRunningWork !== 'function') {
       return { requeued: false, reason: 'stopped' }
     }
-    if (isWorkDispatching(workId) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+    if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, coordDb) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
       return { requeued: false, reason: 'in_flight' }
     }
     const work = coordDb.getWork(workId)
@@ -2284,6 +2346,10 @@ export function install(rt) {
     }
     const activeClaim = claimSid !== undefined ? activeClaims.get(claimSid) : undefined
     const hasLiveClaimRecord = activeClaim !== undefined && activeClaim.workId === workId
+    const hasLiveAgentEvidence = [...candidateSids].some(sid => ctx.get?.('agents')?.get?.(sid) !== undefined)
+    if (!hasLiveAgentEvidence && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+      return { requeued: false, reason: 'delivery_unverified' }
+    }
     // If an in-memory claim still points at this work (e.g. a mock agent before its turn
     // flipped status), only requeue synchronously when strictly newer unread waking input
     // arrived after the claimed inbox watermark (such as an `answer_work` reply after `ask_back`).
@@ -2307,7 +2373,7 @@ export function install(rt) {
   // so live/unverified mock deliveries are never stolen.
   const recoverStrandedRunningWorkAsync = async (workId, { reason = 'stranded_running_requeue', kick = false } = {}) => {
     const syncRes = recoverStrandedRunningWork(workId, { reason })
-    if (syncRes?.requeued === true || syncRes?.reason !== 'no_unread_waking') return syncRes
+    if (syncRes?.requeued === true || (syncRes?.reason !== 'no_unread_waking' && syncRes?.reason !== 'delivery_unverified')) return syncRes
     const existing = pendingStrandedVerifications.get(workId)
     if (existing !== undefined) return existing
     let coordDb
@@ -2329,7 +2395,7 @@ export function install(rt) {
     const checkPromise = (async () => {
       let status
       try {
-        status = await queryDeliveryStatus(querySid, { idempotencyKey: snapshot.activeDeliveryKey })
+        status = await queryDeliveryStatusCancellable(querySid, { idempotencyKey: snapshot.activeDeliveryKey }, activationTimeoutMs())
       } catch {
         return { requeued: false, reason: 'delivery_status_error' }
       }
@@ -2344,7 +2410,7 @@ export function install(rt) {
       if (isStopped(latestDb) || typeof latestDb.requeueStrandedRunningWork !== 'function') {
         return { requeued: false, reason: 'stopped' }
       }
-      if (isWorkDispatching(workId) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
+      if (isWorkDispatching(workId) || adoptionRecoveryProtects(workId, latestDb) || rt.isAdoptingLiveWork?.() === true || pendingAttachWorks.has(workId) || pendingTurnVerifications.has(workId) || stoppingWorkIds.has(workId)) {
         return { requeued: false, reason: 'in_flight' }
       }
       const latest = latestDb.getWork(workId)
@@ -2414,7 +2480,7 @@ export function install(rt) {
           const rec = recoverStrandedRunningWork(work.workId, { reason })
           if (rec?.requeued === true) {
             recoveredRunning += 1
-          } else if (rec?.reason === 'no_unread_waking' && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
+          } else if ((rec?.reason === 'no_unread_waking' || rec?.reason === 'delivery_unverified') && typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') {
             const claimSid = activeWorkClaims.get(work.workId)
             const querySid = claimSid ?? work.sessionId ?? rt.resolveLogicalSession?.(work.logicalAddress)
             if (hasDeliveryStatusBackend(querySid)) {
@@ -2819,12 +2885,7 @@ export function install(rt) {
       try {
         status = sendAttempted !== true
           ? { status: 'not_found' }
-          : await boundedDispatchStage(
-            Promise.resolve().then(() => queryDeliveryStatus(sessionId, { idempotencyKey: deliveryKey })),
-            'delivery status check',
-            sessionId,
-            activationTimeoutMs(),
-          )
+          : await queryDeliveryStatusCancellable(sessionId, { idempotencyKey: deliveryKey }, activationTimeoutMs())
       } catch (statusError) {
         if (!hasDispatchLease(coordDb, dispatchLease) || isWriteLeaseLossError(statusError)) return 'stopped'
         rt.warn?.('ds-bot: delivery status check after dispatch error for %s failed: %s', work.workId, statusError?.message ?? statusError)
@@ -2941,6 +3002,7 @@ export function install(rt) {
                   respectWorkspaceLock: true,
                   excludeWorkIds: deferredWorkIds,
                   excludeSessionIds: collectBusySessions(),
+                  candidateFilter: candidate => rt.startupDispatchHoldReason?.(candidate) === undefined,
                 })
                 if (!claim) return false
                 beginWorkDispatch(claim.work.workId)
@@ -3134,7 +3196,7 @@ export function install(rt) {
             const verifyPromise = (async () => {
               let status
               try {
-                status = await queryDeliveryStatus(sessionId, { idempotencyKey: activeSnapshot.deliveryKey })
+                status = await queryDeliveryStatusCancellable(sessionId, { idempotencyKey: activeSnapshot.deliveryKey }, activationTimeoutMs())
               } catch (error) {
                 if (!disposed) rt.warn?.('ds-bot: delivery ownership check for work %s failed: %s', activeSnapshot.workId, error?.message ?? error)
                 return
@@ -3876,12 +3938,7 @@ export function install(rt) {
       // Message already left the inbox between cold read and hydration: re-query D2 and reconcile.
       releaseClaimRecord(sessionId, claimRecord)
       if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
-      const rechecked = await boundedDispatchStage(
-        Promise.resolve().then(() => queryDeliveryStatus(sessionId, { idempotencyKey: key })),
-        'delivery status check',
-        sessionId,
-        activationTimeoutMs(),
-      )
+      const rechecked = await queryDeliveryStatusCancellable(sessionId, { idempotencyKey: key }, activationTimeoutMs())
       if (!hasDispatchLease(coordDb, dispatchLease)) return { adopted: false, woken: false }
       // Live agent is idle and the parked message is missing from `agent.inbox`, yet cold D2
       // inspection still reports `queued`. Never re-insert a dead `activeClaims` entry (deadlock)
@@ -3902,6 +3959,7 @@ export function install(rt) {
           })
         })
         if (paused === undefined) return { adopted: false, woken: false }
+        clearAdoptionRecovery(work.workId)
         if (paused.wokenParents?.length > 0) void kickScheduler()
         return { adopted: false, woken: false, paused }
       }
@@ -3922,6 +3980,14 @@ export function install(rt) {
         markWorkDeliveredPairs(work, claimRecord.throughSeq, sessionId, { consumesInbox: claimRecord.consumesInbox })
       }
       if (reconciled.action === 'adopt_live') {
+        const occupying = pruneStaleActiveClaim(sessionId)
+        const sameDelivery = occupying !== undefined
+          && occupying.workId === work.workId
+          && occupying.claimToken === work.claimToken
+          && occupying.deliveryKey === key
+        if (occupying !== undefined && !sameDelivery) {
+          return { adopted: false, woken: false, reconciled: { action: 'session_claim_occupied', work: reconciled.work } }
+        }
         activeClaims.set(sessionId, claimRecord)
         activeWorkClaims.set(work.workId, sessionId)
         seedAdoptedLiveTurnEvidence(sessionId, key, rechecked, work.activeTurn)
@@ -3987,6 +4053,7 @@ export function install(rt) {
         }
         throw fallbackError
       }
+      if (outcome !== undefined) clearAdoptionRecovery(work.workId)
       if (outcome?.kind === 'settled' && outcome.result.settled) {
         emitWorkSettled({ outcome: 'failed', ...outcome.result })
       }
@@ -4158,6 +4225,7 @@ export function install(rt) {
     activeClaims.clear()
     activeWorkClaims.clear()
     heldAdoptions.clear()
+    adoptionRecoveryClaims.clear()
     adoptionActivationRetryAttempts.clear()
     for (const timer of heldAdoptionRetryTimers.values()) clearTimeout(timer)
     heldAdoptionRetryTimers.clear()

@@ -2170,6 +2170,7 @@ export function openCoordinationDb({
     respectWorkspaceLock = false,
     excludeWorkIds,
     excludeSessionIds,
+    candidateFilter,
   } = {}) {
     const excluded = excludeWorkIds instanceof Set
       ? excludeWorkIds
@@ -2192,6 +2193,7 @@ export function openCoordinationDb({
           continue
         }
         if (excludedSessions && work.kind !== 'foreground' && work.session_id && excludedSessions.has(work.session_id)) continue
+        if (typeof candidateFilter === 'function' && candidateFilter(mapWork(work)) !== true) continue
         // Foreground chat is never blocked by background writable tasks on the same folder.
         if (respectWorkspaceLock && work.kind !== 'foreground' && work.workspace_mode === 'write' && work.workspace_dir) {
           const conflict = stmt.hasWorkspaceWriteConflict.get(work.workspace_dir, work.work_id)

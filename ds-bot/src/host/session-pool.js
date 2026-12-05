@@ -572,19 +572,23 @@ export function install(rt) {
 
   const REGISTRY_EXIT_WAIT_TIMEOUT_MS = 5_000
   const REGISTRY_EXIT_POLL_MS = 50
-  const registryExitWait = async (sessionId, stale) => {
-    const deadline = Date.now() + REGISTRY_EXIT_WAIT_TIMEOUT_MS
+  const sleepUnref = ms => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+  const activationStuckError = sessionId => Object.assign(
+    new Error(`Session activation for ${sessionId} is stuck inside session initialization; restart the host before using this Session again`),
+    { code: 'session/activation-stuck', sessionId, restartRequired: true },
+  )
+  const registryExitWait = async (sessionId, stale, deadline) => {
     for (;;) {
       const agents = ownerAgents()
-      if (agents?.get?.(sessionId) !== stale) return
+      if (agents?.get?.(sessionId) !== stale) return true
       if (Date.now() >= deadline) {
         rt.warn?.('ds-bot: timed out waiting for cancelled session activation %s to leave the agent registry', sessionId)
-        return
+        return false
       }
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, REGISTRY_EXIT_POLL_MS)
-        timer.unref?.()
-      })
+      await sleepUnref(REGISTRY_EXIT_POLL_MS)
     }
   }
 
@@ -594,21 +598,52 @@ export function install(rt) {
     const cancellation = {
       staleAgent: ownerAgents()?.get?.(sessionId),
       promise: undefined,
+      stuck: false,
+    }
+    const clearIfCurrent = () => {
+      if (cancelling.get(sessionId) === cancellation) cancelling.delete(sessionId)
+    }
+    const watchUntilCleanup = () => {
+      void (async () => {
+        const settled = await entry.promise.then(
+          agent => ({ agent }),
+          error => ({ error }),
+        )
+        if (settled.agent !== undefined) return
+        const stale = cancellation.staleAgent ?? ownerAgents()?.get?.(sessionId)
+        if (stale === undefined) return
+        while (ownerAgents()?.get?.(sessionId) === stale) await sleepUnref(250)
+      })().finally(clearIfCurrent)
     }
     cancellation.promise = (async () => {
-      const settled = await entry.promise.then(
-        agent => ({ agent }),
-        error => ({ error }),
-      )
+      const deadline = Date.now() + REGISTRY_EXIT_WAIT_TIMEOUT_MS
+      const settled = await Promise.race([
+        entry.promise.then(
+          agent => ({ agent }),
+          error => ({ error }),
+        ),
+        sleepUnref(Math.max(1, deadline - Date.now())).then(() => ({ timeout: true })),
+      ])
+      if (settled.timeout === true) {
+        cancellation.stuck = true
+        rt.warn?.('ds-bot: cancelled session activation %s did not finish rolling back within %dms', sessionId, REGISTRY_EXIT_WAIT_TIMEOUT_MS)
+        watchUntilCleanup()
+        return { stuck: true }
+      }
       // A resume that won the race with cancellation is ready and may be reused;
       // a failed/cancelled one must first leave the exact temporary registry entry.
-      if (settled.agent !== undefined) return
+      if (settled.agent !== undefined) return { stuck: false }
       const stale = cancellation.staleAgent ?? ownerAgents()?.get?.(sessionId)
-      if (stale === undefined) return
-      await registryExitWait(sessionId, stale)
-    })().finally(() => {
-      if (cancelling.get(sessionId) === cancellation) cancelling.delete(sessionId)
-    })
+      if (stale === undefined) return { stuck: false }
+      const removed = await registryExitWait(sessionId, stale, deadline)
+      if (removed) return { stuck: false }
+      cancellation.stuck = true
+      watchUntilCleanup()
+      return { stuck: true }
+    })()
+    cancellation.promise.then((outcome) => {
+      if (outcome?.stuck !== true) clearIfCurrent()
+    }, clearIfCurrent)
     cancelling.set(sessionId, cancellation)
     return cancellation
   }
@@ -738,7 +773,12 @@ export function install(rt) {
 
       const rollback = cancelling.get(sessionId)
       if (rollback !== undefined) {
-        await waitBounded(rollback.promise)
+        if (rollback.stuck === true) throw activationStuckError(sessionId)
+        // `rollback.promise` is itself bounded: after the cancellation grace a stuck
+        // Session stays isolated instead of re-entering the registry fast path or
+        // making every caller wait for the full activation timeout again.
+        const outcome = await rollback.promise
+        if (rollback.stuck === true || outcome?.stuck === true) throw activationStuckError(sessionId)
         continue
       }
 

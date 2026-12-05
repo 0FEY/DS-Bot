@@ -3336,7 +3336,8 @@ export function install(rt) {
       if (sid === target || owner.missing || owner.contentBlocked || threadTargetOf(sid, owner) !== target) continue
       let agent
       try {
-        agent = await rt.resolveAgent(sid)
+        const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
+        agent = await rt.resolveAgent(sid, { activationTimeoutMs: timeoutMs, activationCancelTimeoutMs: timeoutMs })
       } catch {
         continue
       }
