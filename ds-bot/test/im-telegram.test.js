@@ -486,6 +486,13 @@ test('over-limit formatted or escaped answers emit valid HTML and non-empty plai
   assert.ok(pointCount(ltPatch.params.text) <= 4096)
   assert.ok(!/(^|[^&])(?:amp|lt|gt|quot);/.test(ltPatch.params.text), 'must not split HTML entities at the cut boundary')
   assert.equal(ltPatch.params.text.match(/&lt;/g)?.length, 1024, 'fills full 4096-char HTML budget with intact &lt; entities')
+
+  // Case 3: over-limit astral emoji answer counts code points (1 per emoji, not 2 UTF-16 units).
+  const emojiAnswer = `— ${'😀'.repeat(4097)}`
+  await handle.edit({ key: '5' }, 85, { text: `${card}\n${emojiAnswer}`, sentLength: card.length })
+  const emojiPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 85)
+  assert.ok(emojiPatch, 'editMessageText called for over-limit emoji answer')
+  assert.equal(pointCount(emojiPatch.params.text), 4096, 'keeps full 4096 emoji code points instead of halving to 2048')
 })
 
 test('trimming a formatted card down to tag-only budget strips empty tags without a stray leading newline', async (t) => {
@@ -502,6 +509,16 @@ test('trimming a formatted card down to tag-only budget strips empty tags withou
   assert.ok(!patch.params.text.startsWith('<b></b>'), 'empty tag wrapper is stripped')
   assert.ok(!patch.params.text.startsWith('\n'), 'no stray leading newline when head trims to empty')
   assert.ok(patch.params.text.startsWith('— xxx'), 'starts directly with the answer')
+
+  // Nested `<pre><code></code></pre>` when budget is 24 code points is also stripped cleanly.
+  const fencedCard = '```\nabc\n```'
+  const nestedAnswer = `— ${'x'.repeat(4069)}`
+  await handle.edit({ key: '5' }, 86, { text: `${fencedCard}\n${nestedAnswer}`, sentLength: fencedCard.length })
+  const nestedPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 86)
+  assert.ok(nestedPatch, 'editMessageText called for nested empty-tag card')
+  assert.ok(pointCount(nestedPatch.params.text) <= 4096)
+  assert.ok(!nestedPatch.params.text.includes('<pre>'), 'nested empty <pre><code></code></pre> is stripped')
+  assert.ok(!nestedPatch.params.text.startsWith('\n'), 'no stray leading newline after nested strip')
 })
 
 test('a settled multi-message card edits its last chunk, not the head of the card', async (t) => {

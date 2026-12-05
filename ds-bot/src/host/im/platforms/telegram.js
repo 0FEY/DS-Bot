@@ -432,20 +432,21 @@ export default {
 const points = text => Array.from(text).length
 
 const escapeHtmlChar = ch => (ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch)
+const escapedPoints = ch => (ch === '&' ? 5 : ch === '<' || ch === '>' ? 4 : 1)
 
 // Longest trailing suffix of plain text whose plain and HTML-escaped forms both fit in `limit`
 // code points. Used when the appended tail itself exceeds a single Telegram message so we never
 // emit broken tags/entities or drop the answer on plain-text fallback.
 function plainTailPair(tail, limit) {
-  const plain = toPlain(tail).trim()
-  if (plain === '') return { html: '', text: '' }
+  const plain = toPlain(tail)
+  if (plain.trim() === '') return null
   const chars = Array.from(plain)
   const kept = []
   let htmlLen = 0
   let textLen = 0
   for (let i = chars.length - 1; i >= 0; i -= 1) {
     const ch = chars[i]
-    const escLen = escapeHtmlChar(ch).length
+    const escLen = escapedPoints(ch)
     if (htmlLen + escLen > limit || textLen + 1 > limit) break
     kept.push(ch)
     htmlLen += escLen
@@ -482,7 +483,7 @@ function editedPair(text, sentLength) {
     // The appended tail alone exceeds one message (where `chunkTelegram` force-cuts HTML and
     // plain text independently, risking unclosed tags, broken entities, or an empty plain-text
     // slice). Keep the full trailing suffix of the answer, matching Discord and Feishu.
-    return plainTailPair(tail, TEXT_LIMIT)
+    return plainTailPair(tail, TEXT_LIMIT) ?? chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   }
   const tailPair = tailChunks[0]
   // The parts join with the line break the leading newline of `tail` meant, so that
@@ -545,9 +546,11 @@ function trimHtml(html, budget) {
     at = next
   }
   let result = out + stack.slice().reverse().map(open => `</${open}>`).join('')
-  while (/<([a-z]+)(?:\s[^>]*)?><\/\1>$/.test(result)) {
-    result = result.replace(/<([a-z]+)(?:\s[^>]*)?><\/\1>$/, '')
-  }
+  let prev
+  do {
+    prev = result
+    result = result.replace(/<([a-z]+)(?:\s[^>]*)?><\/\1>(?=(?:<\/[a-z]+>)*$)/, '')
+  } while (result !== prev)
   return result
 }
 
