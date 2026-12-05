@@ -113,7 +113,11 @@ export function AgentSignInRow({ agent, quotaAction }) {
   const { copy, message } = useCopySignIn(agent.signIn)
   const version = shortVersion(agent.version)
   const canSignIn = Boolean(agent.signIn) && agent.signedIn !== true
-  const status = agent.signedIn === true ? t('Signed in') : agent.signedIn === false ? t('Not signed in') : null
+  // A CLI with no sign-in check cannot answer, so say unknown instead of leaving the
+  // row looking signed out (#2648). A check that answered null still means signed out.
+  const status = agent.signedIn === true ? t('Signed in')
+    : agent.signedIn === false ? t('Not signed in')
+      : agent.signInCheckable === false ? t('Sign-in unknown') : null
   return h('div', { className: 'bt-set-row bt-la-row' },
     h(AgentLogo, { route: agent.route, name: agent.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
     h('div', { className: 'bt-set-copy bt-la-copy' },
@@ -195,7 +199,8 @@ function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlur
   const canSignIn = profile.available !== false && Boolean(profile.signIn) && profile.signedIn !== true
   const status = profile.available === false ? t('Not installed')
     : profile.signedIn === true ? t('Signed in')
-      : profile.signedIn === false ? t('Not signed in') : null
+      : profile.signedIn === false ? t('Not signed in')
+        : profile.signInCheckable === false ? t('Sign-in unknown') : null
   return h('div', { className: 'bt-set-row bt-la-row' },
     h(AgentLogo, { route: profile.route, name: profile.displayName ?? profile.name, size: 32, className: 'bt-cli-logo bt-la-logo' }),
     h('div', { className: 'bt-set-copy bt-la-copy' },

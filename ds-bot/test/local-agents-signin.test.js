@@ -253,6 +253,46 @@ test('Antigravity with unknown sign-in renders its logo, Sign in button, no stat
   assert.deepEqual(written, ['agy acp --login'])
 })
 
+test('a CLI with no sign-in check shows Sign-in unknown instead of looking signed out (#2648)', () => {
+  props = {
+    agent: { route: 'local-copilot-cli', name: 'GitHub Copilot', path: '/opt/homebrew/bin/copilot', version: '1.0.0', signIn: 'copilot', signedIn: null, signInCheckable: false },
+    Row,
+  }
+  render()
+  const state = collect(n => String(n.props?.className ?? '').includes('bt-la-state'))[0]
+  assert.ok(state, 'shows a sign-in state')
+  assert.equal(text(state), 'Sign-in unknown')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 1, 'keeps the Sign in action')
+})
+
+test('a CLI whose sign-in check answered null still reads as signed out, not unknown (#2648)', () => {
+  props = {
+    agent: { route: 'local-opencode', name: 'OpenCode', path: '/opt/homebrew/bin/opencode', version: 'v2.2.5', signIn: 'opencode auth login', signedIn: null, signInCheckable: true },
+    Row,
+  }
+  render()
+  assert.equal(collect(n => String(n.props?.className ?? '').includes('bt-la-state')).length, 0, 'a check that answered null is not labelled unknown')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 1, 'shows Sign in when signed out')
+})
+
+test('a profile whose CLI has no sign-in check shows Sign-in unknown (#2648)', () => {
+  const view = {
+    available: true,
+    detected: [],
+    custom: [],
+    profiles: [{
+      id: 'work', baseRoute: 'local-minimax-code', route: 'local-minimax-code@work', name: 'work',
+      displayName: 'MiniMax Code (work)', available: true, version: '1.0.0', signIn: 'mcode', signedIn: null, signInCheckable: false,
+    }],
+  }
+  slots.length = 0
+  slots.push(view)
+  active = () => expand(module.exports.LocalAgentsPage({ run: () => {}, Row }))
+  rerender()
+  assert.match(text(concrete), /Sign-in unknown/)
+  assert.equal(collect(n => n.type === 'button' && text(n) === 'Sign in').length, 1, 'keeps the Sign in action')
+})
+
 test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager, or file fallbacks (#2479, #2684)', async (t) => {
   const { signedIn } = ENGINES['local-antigravity']
   const agy = '/bench/bin/agy'
@@ -841,4 +881,31 @@ test('probeSignIns retries inconclusive null after 20s, skips probe-less CLIs, d
   gates.push(() => { throw new Error('probe crashed') })
   const degraded = await rt.localAgentsEndpoint('local-agent-refresh', {})
   assert.equal(devinOf(degraded), null)
+})
+
+test('a detected CLI without a sign-in check reports signInCheckable=false so the page can say unknown (#2648)', async (t) => {
+  await refreshSearchDirs()
+  const saved = { ...ENGINES }
+  for (const route of Object.keys(ENGINES)) delete ENGINES[route]
+  ENGINES['local-devin-cli'] = { ...saved['local-devin-cli'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
+  ENGINES['local-minimax-code'] = { ...saved['local-minimax-code'], command: process.execPath, commands: [process.execPath], version: ['-v'] }
+  t.after(() => {
+    for (const route of Object.keys(ENGINES)) delete ENGINES[route]
+    Object.assign(ENGINES, saved)
+  })
+
+  const owner = new Context()
+  const llm = new LlmRuntime(owner)
+  const ctx = fakeContext({ services: { llm } })
+  const rt = { ctx, state: { bots: {}, localAgents: { custom: [], sessions: {} } }, save: async () => {} }
+  t.after(async () => { await ctx.dispose(); await owner.fiber.dispose() })
+  installLocalAgents(rt, { probeSignIn: async () => null })
+
+  const list = await rt.localAgentsEndpoint('local-agents', {})
+  const entryOf = route => list.detected.find(entry => entry.route === route)
+  assert.equal(entryOf('local-devin-cli').signedIn, null)
+  assert.equal(entryOf('local-devin-cli').signInCheckable, true, 'a CLI with a check is checkable')
+  assert.equal(entryOf('local-minimax-code').signedIn, null)
+  assert.equal(entryOf('local-minimax-code').signInCheckable, false, 'a CLI with no check is not checkable')
+  assert.equal(ENGINES['local-minimax-code'].signedIn, undefined, 'the fixture really has no sign-in check')
 })

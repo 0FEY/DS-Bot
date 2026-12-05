@@ -613,6 +613,9 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map(entry => ({
     route: entry.route, name: entry.name, path: entry.path, version: entry.version ?? null, signIn: entry.signIn,
     signedIn: entry.signedIn ?? null, supportsProfiles: supportsProfiles(entry.route),
+    // Whether this CLI has a sign-in check at all. Without one, `signedIn` stays null
+    // and the page says "Sign-in unknown" instead of reading null as "not signed in" (#2648).
+    signInCheckable: signedInFor(ENGINES[entry.route], entry.path) !== undefined,
     supportsQuota: supportsQuota(ENGINES[entry.route]?.quota, entry.version),
   }))
   const profileViewOf = (profile) => {
@@ -634,6 +637,9 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       version: baseFound?.version ?? null,
       signIn: signInFor(spec, baseFound?.path),
       signedIn: baseFound ? (pState?.signedIn ?? null) : null,
+      // Same distinction as `detected()`: a profile of a CLI without a sign-in check
+      // is unknown, not "not signed in" (#2648).
+      signInCheckable: baseFound !== undefined && signedInFor(spec, baseFound?.path) !== undefined,
     }
   }
   const profilesView = () => store().profiles
