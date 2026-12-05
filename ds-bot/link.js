@@ -13535,10 +13535,13 @@ var DirectHostLink = class {
   startPromise;
   statusWaiters = /* @__PURE__ */ new Set();
   constructor(options) {
+    if (typeof options.host !== "string" || options.host.trim() === "") {
+      throw new Error("DirectHostLink requires an explicit bind host (e.g. 127.0.0.1 or a Tailscale IP).");
+    }
     if (deviceIdFor(options.identity.publicKey) !== options.identity.deviceId) {
       throw new Error("The computer's device id does not match its identity key.");
     }
-    this.options = options;
+    this.options = { ...options, host: options.host.trim() };
   }
   get status() {
     return this.currentStatus;
@@ -13568,7 +13571,9 @@ var DirectHostLink = class {
     this.lastError = void 0;
     this.setStatus("connecting");
     this.startPromise = this.listen().catch((error) => {
+      this.cleanupServerOnFailure();
       if (!this.running) return;
+      this.running = false;
       this.lastError = error instanceof Error ? error.message : String(error);
       this.setStatus("offline");
     });
@@ -13612,13 +13617,45 @@ var DirectHostLink = class {
     this.server = void 0;
     if (server !== void 0) {
       server.closeAllConnections();
-      await new Promise((resolve) => server.close(() => resolve()));
+      await new Promise((resolve) => {
+        if (!server.listening) {
+          try {
+            server.close(() => resolve());
+          } catch {
+            resolve();
+          }
+          return;
+        }
+        server.close(() => resolve());
+      });
     }
     if (pending !== void 0) await pending.catch(() => {
     });
     this.boundHost = void 0;
     this.boundPort = void 0;
     this.setStatus("stopped");
+  }
+  cleanupServerOnFailure() {
+    const wss = this.wss;
+    this.wss = void 0;
+    try {
+      wss?.close();
+    } catch {
+    }
+    const server = this.server;
+    this.server = void 0;
+    if (server !== void 0) {
+      try {
+        server.closeAllConnections();
+      } catch {
+      }
+      try {
+        server.close();
+      } catch {
+      }
+    }
+    this.boundHost = void 0;
+    this.boundPort = void 0;
   }
   connectedDevices() {
     return [...this.tunnels.values()].filter((tunnel) => tunnel.stage === "ready").map((tunnel) => tunnel.deviceId);
@@ -13684,7 +13721,7 @@ var DirectHostLink = class {
         socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
         return;
       }
-      if (!sameOrigin(req)) {
+      if (req.headers.origin !== void 0) {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         return;
       }
@@ -13715,22 +13752,30 @@ var DirectHostLink = class {
     this.wss = wss;
     this.server = server;
     await new Promise((resolve, reject) => {
-      const onError = (error) => {
+      const cleanup = () => {
+        server.off("error", onError);
         server.off("listening", onListening);
+        server.off("close", onClose);
+      };
+      const onError = (error) => {
+        cleanup();
         reject(error);
       };
       const onListening = () => {
-        server.off("error", onError);
+        cleanup();
+        resolve();
+      };
+      const onClose = () => {
+        cleanup();
         resolve();
       };
       server.once("error", onError);
       server.once("listening", onListening);
+      server.once("close", onClose);
       server.listen(this.options.port, this.options.host);
     });
-    if (!this.running) {
-      server.closeAllConnections();
-      await new Promise((resolve) => server.close(() => resolve()));
-      wss.close();
+    if (!this.running || !server.listening) {
+      this.cleanupServerOnFailure();
       return;
     }
     const addr = server.address();
@@ -13750,7 +13795,11 @@ var DirectHostLink = class {
       }
       if (peer.helloDone && peer.ws.readyState === import_websocket.default.OPEN) {
         peer.nonce = randomUUID();
-        this.sendControl(peer.ws, "ping", { nonce: peer.nonce });
+        try {
+          this.sendControl(peer.ws, "ping", { nonce: peer.nonce });
+        } catch {
+          this.closePeer(peer);
+        }
       }
     }
   }
@@ -13796,7 +13845,7 @@ var DirectHostLink = class {
         } catch {
         }
       }
-      this.closePeer(peer);
+      this.gracefulClosePeer(peer, 4001, code);
     }
   }
   handleHello(peer, payload) {
@@ -13877,9 +13926,6 @@ var DirectHostLink = class {
       this.dropTunnel(peer.tunnel, "CONNECTION_REPLACED");
       peer.tunnel = void 0;
     }
-    for (const existing of [...this.tunnels.values()]) {
-      if (existing.deviceId === clientDeviceId) this.dropTunnel(existing, "CONNECTION_REPLACED");
-    }
     const connectionId = randomUUID();
     if (this.tunnels.size >= (this.options.maxTunnels ?? 16)) {
       this.sendControl(peer.ws, "connect.rejected", { connectionId, code: "HOST_BUSY", message: "HOST_BUSY" });
@@ -13936,6 +13982,11 @@ var DirectHostLink = class {
       if (tunnel.handshakeTimer !== void 0) {
         clearTimeout(tunnel.handshakeTimer);
         tunnel.handshakeTimer = void 0;
+      }
+      for (const existing of [...this.tunnels.values()]) {
+        if (existing !== tunnel && existing.deviceId === tunnel.deviceId) {
+          this.dropTunnel(existing, "CONNECTION_REPLACED");
+        }
       }
       tunnel.stage = "ready";
       this.options.onReadyCount?.(this.connectedDevices().length);
@@ -14030,6 +14081,28 @@ var DirectHostLink = class {
       } catch {
       }
     }
+    if (code === "DEVICE_REVOKED" || code === "SEND_FAILED" || code === "CONNECTION_REPLACED") {
+      const owningPeer = [...this.peers].find((peer) => peer.ws === tunnel.ws);
+      if (owningPeer !== void 0) this.gracefulClosePeer(owningPeer, 4001, code);
+    }
+  }
+  gracefulClosePeer(peer, closeCode, reason) {
+    this.cleanupPeer(peer);
+    try {
+      peer.ws.close(closeCode, reason.slice(0, 120));
+      const timer = setTimeout(() => {
+        try {
+          peer.ws.terminate();
+        } catch {
+        }
+      }, 250);
+      timer.unref();
+    } catch {
+      try {
+        peer.ws.terminate();
+      } catch {
+      }
+    }
   }
   cleanupPeer(peer) {
     if (!this.peers.has(peer)) return;
@@ -14056,15 +14129,6 @@ var DirectHostLink = class {
     ws.send(encodeControlFrame(createControlFrame(type, payload), LIMITS));
   }
 };
-function sameOrigin(req) {
-  const origin = req.headers.origin;
-  if (origin === void 0) return true;
-  try {
-    return new URL(origin).host === req.headers.host;
-  } catch {
-    return false;
-  }
-}
 export {
   BaseTransport,
   DeviceRegistry,

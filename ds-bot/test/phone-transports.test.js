@@ -83,6 +83,8 @@ test('isTailscaleIp, normalizeWsServerUrl, and SSH validators enforce strict bou
   assert.equal(validateSshTarget('alice@vps.example.com'), 'alice@vps.example.com')
   assert.equal(validateSshTarget('my-vps'), 'my-vps')
   assert.throws(() => validateSshTarget('-oProxyCommand=evil'), /leading dash/)
+  assert.throws(() => validateSshTarget('alice@-vps.example.com'), /leading dash/)
+  assert.throws(() => validateSshTarget('alice@host/path'), /without spaces/)
   assert.throws(() => validateSshTarget('alice@host evil'), /without spaces/)
   assert.throws(() => validateIdentityFile('-f'), /invalid/)
   assert.equal(validateIdentityFile('/Users/alice/.ssh/id_ed25519'), '/Users/alice/.ssh/id_ed25519')
@@ -93,14 +95,14 @@ test('isTailscaleIp, normalizeWsServerUrl, and SSH validators enforce strict bou
     remotePort: 9001,
     target: 'alice@vps.example.com',
     sshPort: 2222,
-    identityFile: '/Users/alice/my key',
+    identityFile: '~/.ssh/my key',
     hostLabel: 'macbook.local',
   })
   assert.equal(
     cmds.reverseForward,
-    "ssh -N -R 127.0.0.1:9001:127.0.0.1:8789 -p 2222 -i '/Users/alice/my key' alice@vps.example.com",
+    "ssh -N -R 127.0.0.1:9001:127.0.0.1:8789 -p 2222 -i ~/'.ssh/my key' -- alice@vps.example.com",
   )
-  assert.equal(cmds.localForward, 'ssh -N -L 8789:127.0.0.1:8789 macbook.local')
+  assert.equal(cmds.localForward, 'ssh -N -L 8789:127.0.0.1:8789 -- macbook.local')
 })
 
 test('probeTailscale parses CLI JSON and falls back to CGNAT interfaces when CLI is missing', async () => {
@@ -127,11 +129,23 @@ test('probeTailscale parses CLI JSON and falls back to CGNAT interfaces when CLI
   assert.equal(fromCli.dnsName, 'studio.tail1234.ts.net')
   assert.equal(fromCli.httpsEnabled, true)
 
+  // Without CLI, non-Tailscale CGNAT interfaces (e.g. ISP en0 or generic utun) must NOT be misidentified.
+  const ignoredCgnat = await probeTailscale({
+    execFileFn: async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }) },
+    networkInterfacesFn: () => ({
+      en0: [{ address: '100.64.10.5', family: 'IPv4', internal: false }],
+      utun4: [{ address: '100.99.2.3', family: 'IPv4', internal: false }],
+    }),
+  })
+  assert.equal(ignoredCgnat.installed, false)
+  assert.equal(ignoredCgnat.running, false)
+
+  // Explicitly named tailscale0 interface still works when CLI is absent.
   const fromIface = await probeTailscale({
     execFileFn: async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }) },
     networkInterfacesFn: () => ({
       en0: [{ address: '192.168.1.5', family: 'IPv4', internal: false }],
-      utun4: [{ address: '100.99.2.3', family: 'IPv4', internal: false }],
+      tailscale0: [{ address: '100.99.2.3', family: 'IPv4', internal: false }],
     }),
   })
   assert.equal(fromIface.installed, true)
@@ -204,12 +218,15 @@ test('SshTunnelBridge passes -- before target, transitions online, and surfaces 
   assert.equal(args[args.length - 1], 'alice@vps.example.com')
   assert.ok(args.includes('-R'))
   assert.ok(args.includes('127.0.0.1:9000:127.0.0.1:8789'))
+  assert.ok(args.includes('LogLevel=VERBOSE'))
 
+  // Real verbose stderr confirmation transitions online immediately.
+  spawned[0].child.stderr.emit('data', 'debug1: remote forward success for: listen 127.0.0.1:9000, connect 127.0.0.1:8789\n')
   await until(() => bridge.status, s => s === 'online')
   assert.equal(bridge.error, undefined)
 
-  // Simulate remote disconnect with stderr reason.
-  spawned[0].child.stderr.emit('data', 'Warning: remote port forwarding failed for listen port 9000\n')
+  // Simulate remote disconnect with debug lines + real error line.
+  spawned[0].child.stderr.emit('data', 'Warning: remote port forwarding failed for listen port 9000\ndebug1: Exit status -1\n')
   spawned[0].child.exitCode = 255
   spawned[0].child.emit('exit', 255, null)
   assert.equal(bridge.status, 'offline')
@@ -244,6 +261,13 @@ test('testRelayServer checks /v1/auth-info and falls back to /healthz', async ()
   const bad = await testRelayServer('http://not-ws.example.com')
   assert.equal(bad.ok, false)
   assert.match(bad.error, /ws:\/\/ or wss:\/\//)
+
+  // Non-relay server returning 200 HTML must NOT pass as reachable relay.
+  const htmlServer = await testRelayServer('wss://not-a-relay.example.com', {
+    fetchFn: async () => new Response('<html>hello</html>', { status: 200 }),
+  })
+  assert.equal(htmlServer.ok, false)
+  assert.match(htmlServer.error, /valid DS Bot relay/)
 })
 
 test('host phone module supports SSH manual direct pairing, Tailscale Serve lifecycle, and legacy migration', async (t) => {

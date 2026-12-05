@@ -17,11 +17,14 @@ export const DEFAULT_SSH_PORT = 22
 const PROBE_TIMEOUT_MS = 4_000
 const SERVE_TIMEOUT_MS = 8_000
 const TEST_TIMEOUT_MS = 6_000
-const DEFAULT_SSH_READY_GRACE_MS = 1_200
+const TEST_MAX_BODY_BYTES = 16 * 1024
+const DEFAULT_SSH_CONNECT_TIMEOUT_SEC = 15
+const DEFAULT_SSH_READY_GRACE_MS = (DEFAULT_SSH_CONNECT_TIMEOUT_SEC + 1) * 1_000
+const DEFAULT_SSH_MIN_STABLE_MS = 10_000
 const DEFAULT_SSH_RETRY_MS = [2_000, 30_000]
 const MAX_STDERR_LINE = 240
 
-const SERVER_RE = /^wss?:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/i
+const SERVER_RE = /^wss?:\/\/[^\s/?#@\\]+(\/[^\s?#\\]*)?$/i
 const DNS_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i
 
 function hasControlChar(text) {
@@ -50,7 +53,11 @@ export function normalizeWsServerUrl(raw) {
   if (parsed.username !== '' || parsed.password !== '') {
     throw new Error('The Server address must not include credentials')
   }
-  return parsed.pathname === '/' ? `${entered}${LINK_PATH}` : entered
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '')
+  if (normalizedPath === '' || normalizedPath === '/') {
+    return `${parsed.origin}${LINK_PATH}`
+  }
+  return `${parsed.origin}${normalizedPath}`
 }
 
 export function normalizePort(raw, fallback, { min = 1, max = 65535, allowZero = false } = {}) {
@@ -65,7 +72,16 @@ export function normalizePort(raw, fallback, { min = 1, max = 65535, allowZero =
 export function validateSshTarget(raw) {
   const target = String(raw ?? '').trim()
   if (target === '') return ''
-  if (target.length > 255 || target.startsWith('-') || /\s/.test(target) || hasControlChar(target)) {
+  const at = target.lastIndexOf('@')
+  const hostPart = at >= 0 ? target.slice(at + 1) : target
+  if (
+    target.length > 255
+    || target.startsWith('-')
+    || hostPart === ''
+    || hostPart.startsWith('-')
+    || /[\s/?#\\]/.test(target)
+    || hasControlChar(target)
+  ) {
     throw new Error('SSH target must be a valid host (e.g. user@server) without spaces or a leading dash')
   }
   return target
@@ -99,22 +115,25 @@ export function tailscaleCandidates(platform = process.platform) {
   return ['tailscale', '/usr/bin/tailscale', '/usr/local/bin/tailscale']
 }
 
-function findTailscaleInterfaceIp(networkInterfacesFn = nodeNetworkInterfaces) {
+function findTailscaleInterfaceIp(networkInterfacesFn = nodeNetworkInterfaces, { strictNameOnly = false } = {}) {
   let ifaces
   try { ifaces = networkInterfacesFn() } catch { return null }
-  let fallbackIp = null
+  let utunFallback = null
   for (const [name, list] of Object.entries(ifaces ?? {})) {
     if (!Array.isArray(list)) continue
-    const looksLikeTs = /^(?:utun|tailscale|ts)/i.test(name) || /tailscale/i.test(name)
+    const isExplicitTs = /^tailscale/i.test(name) || /tailscale/i.test(name)
+    const isUtun = /^(?:utun|ts)/i.test(name)
+    if (strictNameOnly && !isExplicitTs) continue
+    if (!isExplicitTs && !isUtun) continue
     for (const entry of list) {
       if (!entry || entry.internal) continue
       const family = typeof entry.family === 'number' ? entry.family : (entry.family === 'IPv4' ? 4 : 6)
       if (family !== 4 || !isTailscaleIp(entry.address)) continue
-      if (looksLikeTs) return entry.address
-      if (fallbackIp === null) fallbackIp = entry.address
+      if (isExplicitTs) return entry.address
+      if (utunFallback === null) utunFallback = entry.address
     }
   }
-  return fallbackIp
+  return strictNameOnly ? null : utunFallback
 }
 
 function defaultExecFile(file, args, options) {
@@ -181,7 +200,9 @@ export async function probeTailscale({
     }
   }
 
-  const fallbackIp = findTailscaleInterfaceIp(networkInterfacesFn)
+  // Without the Tailscale CLI, only trust explicitly named `tailscale*` interfaces so
+  // ISP CGNAT, corporate VPNs, or macOS iCloud Private Relay `utun*` interfaces are never misbound.
+  const fallbackIp = findTailscaleInterfaceIp(networkInterfacesFn, { strictNameOnly: true })
   if (fallbackIp !== null) {
     return {
       installed: true,
@@ -269,6 +290,7 @@ export class SshTunnelBridge {
     localPort = DEFAULT_DIRECT_PORT,
     spawnFn = nodeSpawn,
     readyGraceMs = DEFAULT_SSH_READY_GRACE_MS,
+    minStableMs = DEFAULT_SSH_MIN_STABLE_MS,
     retryMs = DEFAULT_SSH_RETRY_MS,
     onStatus,
   }) {
@@ -281,6 +303,7 @@ export class SshTunnelBridge {
     this.localPort = normalizePort(localPort, DEFAULT_DIRECT_PORT, { min: 1, max: 65535 })
     this.spawnFn = spawnFn
     this.readyGraceMs = readyGraceMs
+    this.minStableMs = Math.min(minStableMs, readyGraceMs)
     this.retryMs = retryMs
     this.onStatus = onStatus
 
@@ -301,7 +324,8 @@ export class SshTunnelBridge {
       '-o', 'ExitOnForwardFailure=yes',
       '-o', 'ServerAliveInterval=30',
       '-o', 'ServerAliveCountMax=3',
-      '-o', 'ConnectTimeout=15',
+      '-o', `ConnectTimeout=${DEFAULT_SSH_CONNECT_TIMEOUT_SEC}`,
+      '-o', 'LogLevel=VERBOSE',
     ]
     if (this.sshPort !== DEFAULT_SSH_PORT) args.push('-p', String(this.sshPort))
     if (this.identityFile) args.push('-i', this.identityFile)
@@ -375,20 +399,27 @@ export class SshTunnelBridge {
       return
     }
     this.child = child
-    let established = false
+    let establishedAt = 0
 
-    child.stderr?.on('data', (chunk) => {
-      stderrBuf = `${stderrBuf}${String(chunk)}`.slice(-2048)
-    })
-
-    this.readyTimer = setTimeout(() => {
-      this.readyTimer = null
-      if (!this.running || this.child !== child || child.exitCode !== null) return
-      established = true
-      this.delay = this.retryMs[0]
+    const markOnline = () => {
+      if (!this.running || this.child !== child || child.exitCode !== null || establishedAt > 0) return
+      if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
+      establishedAt = Date.now()
       this.error = undefined
       this.setStatus('online')
-    }, this.readyGraceMs)
+    }
+
+    child.stderr?.on('data', (chunk) => {
+      const text = String(chunk)
+      stderrBuf = `${stderrBuf}${text}`.slice(-4096)
+      if (/remote forward success|Allocated port \d+/i.test(stderrBuf)) {
+        markOnline()
+      }
+    })
+
+    // Fallback when a custom ssh wrapper or quiet build omits verbose forward logs;
+    // fires only after ConnectTimeout so unreachable hosts never flash false online.
+    this.readyTimer = setTimeout(markOnline, this.readyGraceMs)
     this.readyTimer.unref?.()
 
     const onEnd = (code, signal, err) => {
@@ -399,12 +430,14 @@ export class SshTunnelBridge {
         this.setStatus('stopped')
         return
       }
-      const stderrLine = lastNonEmptyLine(stderrBuf)
+      const stderrLine = lastMeaningfulSshError(stderrBuf)
       this.error = err
         ? firstLine(err.message || String(err))
         : stderrLine || (signal ? `SSH tunnel terminated (${signal})` : `SSH tunnel exited (code ${code ?? 1})`)
       this.setStatus('offline')
-      if (established) this.delay = this.retryMs[0]
+      if (establishedAt > 0 && Date.now() - establishedAt >= this.minStableMs) {
+        this.delay = this.retryMs[0]
+      }
       this.scheduleRetry()
     }
 
@@ -426,6 +459,10 @@ export class SshTunnelBridge {
 
 function shellQuote(arg) {
   const str = String(arg)
+  if (str.startsWith('~/')) {
+    const rest = str.slice(2)
+    return /^[a-zA-Z0-9._:@/=-]*$/.test(rest) ? str : `~/${`'${rest.replace(/'/g, `'\\''`)}'`}`
+  }
   if (/^[a-zA-Z0-9._:@/=-]+$/.test(str)) return str
   return `'${str.replace(/'/g, `'\\''`)}'`
 }
@@ -444,8 +481,8 @@ export function buildSshCommands({
   const keyFlag = identityFile ? ` -i ${shellQuote(identityFile)}` : ''
   const bind = remoteBind === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1'
   return {
-    reverseForward: `ssh -N -R ${bind}:${remotePort}:127.0.0.1:${localPort}${portFlag}${keyFlag} ${safeTarget}`,
-    localForward: `ssh -N -L ${localPort}:127.0.0.1:${localPort} ${shellQuote(hostLabel)}`,
+    reverseForward: `ssh -N -R ${bind}:${remotePort}:127.0.0.1:${localPort}${portFlag}${keyFlag} -- ${safeTarget}`,
+    localForward: `ssh -N -L ${localPort}:127.0.0.1:${localPort} -- ${shellQuote(hostLabel)}`,
   }
 }
 
@@ -453,7 +490,35 @@ export function extractSshHostname(target) {
   const clean = String(target ?? '').trim()
   if (!clean) return ''
   const at = clean.lastIndexOf('@')
-  return (at >= 0 ? clean.slice(at + 1) : clean).trim()
+  const host = (at >= 0 ? clean.slice(at + 1) : clean).trim()
+  if (!host) return ''
+  if (host.includes(':') && !host.startsWith('[')) return `[${host}]`
+  return host
+}
+
+async function readBoundedText(res, maxBytes = TEST_MAX_BODY_BYTES) {
+  const reader = res.body?.getReader?.()
+  if (!reader) {
+    const text = await res.text()
+    return text.length > maxBytes ? null : text
+  }
+  const chunks = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock?.()
+  }
+  return Buffer.concat(chunks.map(c => Buffer.from(c))).toString('utf8')
 }
 
 export async function testRelayServer(rawUrl, { fetchFn = fetch } = {}) {
@@ -472,8 +537,6 @@ export async function testRelayServer(rawUrl, { fetchFn = fetch } = {}) {
   const authUrl = `${base.origin}${prefix}/v1/auth-info`
 
   const started = Date.now()
-  let authMode = 'unknown'
-  let authIssuer = null
   try {
     const authRes = await fetchFn(authUrl, {
       headers: { accept: 'application/json' },
@@ -482,24 +545,31 @@ export async function testRelayServer(rawUrl, { fetchFn = fetch } = {}) {
     })
     const latencyMs = Math.max(1, Date.now() - started)
     if (authRes.ok) {
-      const json = await authRes.json().catch(() => null)
-      if (json && typeof json === 'object') {
-        authMode = json.authMode === 'required' || json.authMode === 'optional' || json.authMode === 'off'
-          ? json.authMode
-          : 'off'
-        authIssuer = typeof json.authIssuer === 'string' ? json.authIssuer : null
+      const body = await readBoundedText(authRes)
+      let json = null
+      try { json = body !== null ? JSON.parse(body) : null } catch { json = null }
+      if (json && typeof json === 'object' && (json.authMode === 'required' || json.authMode === 'optional' || json.authMode === 'off')) {
+        const authIssuer = typeof json.authIssuer === 'string' ? json.authIssuer : null
+        return { ok: true, url: normalized, latencyMs, authMode: json.authMode, authIssuer, status: authRes.status }
       }
-      return { ok: true, url: normalized, latencyMs, authMode, authIssuer, status: authRes.status }
+      return { ok: false, url: normalized, latencyMs, status: authRes.status, error: 'Server did not return valid DS Bot relay auth info' }
     }
-    // Older self-hosted relay servers without /v1/auth-info still answer /healthz.
+    await authRes.body?.cancel?.().catch(() => {})
+    // Older self-hosted relay servers without /v1/auth-info still answer /healthz with "ok".
+    const healthStarted = Date.now()
     const healthRes = await fetchFn(healthUrl, {
       redirect: 'error',
       signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
     })
-    const healthLatency = Math.max(1, Date.now() - started)
+    const healthLatency = Math.max(1, Date.now() - healthStarted)
     if (healthRes.ok) {
-      return { ok: true, url: normalized, latencyMs: healthLatency, authMode: 'off', authIssuer: null, status: healthRes.status }
+      const text = await readBoundedText(healthRes, 128)
+      if (text !== null && text.trim().toLowerCase() === 'ok') {
+        return { ok: true, url: normalized, latencyMs: healthLatency, authMode: 'off', authIssuer: null, status: healthRes.status }
+      }
+      return { ok: false, url: normalized, latencyMs: healthLatency, status: healthRes.status, error: 'Server did not answer as a DS Bot relay' }
     }
+    await healthRes.body?.cancel?.().catch(() => {})
     return { ok: false, url: normalized, latencyMs: healthLatency, status: healthRes.status, error: `Server answered HTTP ${healthRes.status}` }
   } catch (error) {
     return {
@@ -515,8 +585,13 @@ function firstLine(text) {
   return line.length > MAX_STDERR_LINE ? `${line.slice(0, MAX_STDERR_LINE)}…` : line
 }
 
-function lastNonEmptyLine(text) {
+function lastMeaningfulSshError(text) {
   const lines = String(text ?? '').split(/\r?\n/).map(s => s.trim()).filter(Boolean)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]
+    if (/^(?:debug\d+:|OpenSSH_|Authenticated to |Transferred: |Bytes per second:)/i.test(line)) continue
+    return line.length > MAX_STDERR_LINE ? `${line.slice(0, MAX_STDERR_LINE)}…` : line
+  }
   const last = lines[lines.length - 1] ?? ''
   return last.length > MAX_STDERR_LINE ? `${last.slice(0, MAX_STDERR_LINE)}…` : last
 }

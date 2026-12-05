@@ -1061,7 +1061,7 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-phone-ok .bt-set-hint{color:var(--bt-green)}
 .bt-phone-warn .bt-set-hint{color:var(--bt-danger)}
 .bt-phone-error{padding:0 4px}
-.bt-phone-fields{display:flex;flex-direction:column;gap:12px;padding:12px 16px;border-top:1px solid var(--bt-line)}
+.bt-phone-fields{display:flex;flex-direction:column;gap:12px;padding:12px 16px;border-top:.5px solid var(--bt-line)}
 .bt-phone-port-url{display:grid;grid-template-columns:136px minmax(0,1fr);gap:10px}
 @media(max-width:600px){.bt-phone-port-url{grid-template-columns:1fr}}
 .bt-phone-form-foot{display:flex;justify-content:flex-end}

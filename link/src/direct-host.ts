@@ -123,10 +123,13 @@ export class DirectHostLink {
   private readonly statusWaiters = new Set<() => void>()
 
   constructor(options: DirectHostLinkOptions) {
+    if (typeof options.host !== 'string' || options.host.trim() === '') {
+      throw new Error('DirectHostLink requires an explicit bind host (e.g. 127.0.0.1 or a Tailscale IP).')
+    }
     if (deviceIdFor(options.identity.publicKey) !== options.identity.deviceId) {
       throw new Error('The computer\'s device id does not match its identity key.')
     }
-    this.options = options
+    this.options = { ...options, host: options.host.trim() }
   }
 
   get status(): HostLinkStatus { return this.currentStatus }
@@ -151,7 +154,9 @@ export class DirectHostLink {
     this.lastError = undefined
     this.setStatus('connecting')
     this.startPromise = this.listen().catch((error: unknown) => {
+      this.cleanupServerOnFailure()
       if (!this.running) return
+      this.running = false
       this.lastError = error instanceof Error ? error.message : String(error)
       this.setStatus('offline')
     })
@@ -197,12 +202,32 @@ export class DirectHostLink {
     this.server = undefined
     if (server !== undefined) {
       server.closeAllConnections()
-      await new Promise<void>(resolve => server.close(() => resolve()))
+      await new Promise<void>(resolve => {
+        if (!server.listening) {
+          try { server.close(() => resolve()) } catch { resolve() }
+          return
+        }
+        server.close(() => resolve())
+      })
     }
     if (pending !== undefined) await pending.catch(() => {})
     this.boundHost = undefined
     this.boundPort = undefined
     this.setStatus('stopped')
+  }
+
+  private cleanupServerOnFailure(): void {
+    const wss = this.wss
+    this.wss = undefined
+    try { wss?.close() } catch {}
+    const server = this.server
+    this.server = undefined
+    if (server !== undefined) {
+      try { server.closeAllConnections() } catch {}
+      try { server.close() } catch {}
+    }
+    this.boundHost = undefined
+    this.boundPort = undefined
   }
 
   connectedDevices(): string[] {
@@ -275,7 +300,9 @@ export class DirectHostLink {
         socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
         return
       }
-      if (!sameOrigin(req)) {
+      // DirectHostLink serves no /web/ page, so any browser-supplied Origin is refused
+      // to prevent DNS-rebinding or cross-origin pages from probing the local listener.
+      if (req.headers.origin !== undefined) {
         socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
         return
       }
@@ -308,23 +335,31 @@ export class DirectHostLink {
     this.server = server
 
     await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => {
+      const cleanup = (): void => {
+        server.off('error', onError)
         server.off('listening', onListening)
+        server.off('close', onClose)
+      }
+      const onError = (error: Error): void => {
+        cleanup()
         reject(error)
       }
       const onListening = (): void => {
-        server.off('error', onError)
+        cleanup()
+        resolve()
+      }
+      const onClose = (): void => {
+        cleanup()
         resolve()
       }
       server.once('error', onError)
       server.once('listening', onListening)
+      server.once('close', onClose)
       server.listen(this.options.port, this.options.host)
     })
 
-    if (!this.running) {
-      server.closeAllConnections()
-      await new Promise<void>(resolve => server.close(() => resolve()))
-      wss.close()
+    if (!this.running || !server.listening) {
+      this.cleanupServerOnFailure()
       return
     }
 
@@ -346,7 +381,11 @@ export class DirectHostLink {
       }
       if (peer.helloDone && peer.ws.readyState === WebSocket.OPEN) {
         peer.nonce = randomUUID()
-        this.sendControl(peer.ws, 'ping', { nonce: peer.nonce })
+        try {
+          this.sendControl(peer.ws, 'ping', { nonce: peer.nonce })
+        } catch {
+          this.closePeer(peer)
+        }
       }
     }
   }
@@ -392,7 +431,7 @@ export class DirectHostLink {
       } else {
         try { this.sendControl(peer.ws, 'error', { code, message }) } catch {}
       }
-      this.closePeer(peer)
+      this.gracefulClosePeer(peer, 4001, code)
     }
   }
 
@@ -474,10 +513,8 @@ export class DirectHostLink {
       this.dropTunnel(peer.tunnel, 'CONNECTION_REPLACED')
       peer.tunnel = undefined
     }
-    // Replace any existing tunnel from the same client device cleanly.
-    for (const existing of [...this.tunnels.values()]) {
-      if (existing.deviceId === clientDeviceId) this.dropTunnel(existing, 'CONNECTION_REPLACED')
-    }
+    // Do NOT evict other peers' active tunnels for clientDeviceId before Noise IK
+    // proof-of-possession succeeds in handleHandshake().
     const connectionId = randomUUID()
     if (this.tunnels.size >= (this.options.maxTunnels ?? 16)) {
       this.sendControl(peer.ws, 'connect.rejected', { connectionId, code: 'HOST_BUSY', message: 'HOST_BUSY' })
@@ -535,6 +572,13 @@ export class DirectHostLink {
       if (tunnel.handshakeTimer !== undefined) {
         clearTimeout(tunnel.handshakeTimer)
         tunnel.handshakeTimer = undefined
+      }
+      // Now that Noise IK + authorize() verified possession of the device's private key,
+      // replace any older tunnel belonging to the same device.
+      for (const existing of [...this.tunnels.values()]) {
+        if (existing !== tunnel && existing.deviceId === tunnel.deviceId) {
+          this.dropTunnel(existing, 'CONNECTION_REPLACED')
+        }
       }
       tunnel.stage = 'ready'
       this.options.onReadyCount?.(this.connectedDevices().length)
@@ -631,6 +675,21 @@ export class DirectHostLink {
     if (code !== undefined && tunnel.ws.readyState === WebSocket.OPEN) {
       try { this.sendControl(tunnel.ws, 'connect.rejected', { connectionId: tunnel.connectionId, code, message: code }) } catch {}
     }
+    if (code === 'DEVICE_REVOKED' || code === 'SEND_FAILED' || code === 'CONNECTION_REPLACED') {
+      const owningPeer = [...this.peers].find(peer => peer.ws === tunnel.ws)
+      if (owningPeer !== undefined) this.gracefulClosePeer(owningPeer, 4001, code)
+    }
+  }
+
+  private gracefulClosePeer(peer: ClientPeer, closeCode: number, reason: string): void {
+    this.cleanupPeer(peer)
+    try {
+      peer.ws.close(closeCode, reason.slice(0, 120))
+      const timer = setTimeout(() => { try { peer.ws.terminate() } catch {} }, 250)
+      timer.unref()
+    } catch {
+      try { peer.ws.terminate() } catch {}
+    }
   }
 
   private cleanupPeer(peer: ClientPeer): void {
@@ -656,11 +715,4 @@ export class DirectHostLink {
     if (ws.readyState !== WebSocket.OPEN) throw new Error('The client connection is not open.')
     ws.send(encodeControlFrame(createControlFrame(type, payload), LIMITS))
   }
-}
-
-/** Phone apps send no Origin; a browser page may only connect from the same host. */
-function sameOrigin(req: IncomingMessage): boolean {
-  const origin = req.headers.origin
-  if (origin === undefined) return true
-  try { return new URL(origin).host === req.headers.host } catch { return false }
 }

@@ -122,7 +122,7 @@ test('DirectHostLink rejects wrong hostDeviceId and cross-origin browser upgrade
   await assert.rejects(() => wrong.client.connect(), /offline/i)
   await wrong.client.close()
 
-  // Cross-origin upgrade is refused with 403.
+  // Any Origin header (including same-host DNS rebinding) is refused with 403.
   const { WebSocket: NodeWs } = await import('ws')
   await new Promise<void>((resolve, reject) => {
     const ws = new NodeWs(link.url!, { headers: { origin: 'https://evil.example' } })
@@ -139,4 +139,61 @@ test('DirectHostLink rejects wrong hostDeviceId and cross-origin browser upgrade
       reject(new Error('cross-origin upgrade should not open'))
     })
   })
+  // Empty bind host is rejected at construction so server.listen never falls back to 0.0.0.0.
+  assert.throws(() => new DirectHostLink({
+    host: '   ',
+    port: 0,
+    identity: host,
+    admits: () => false,
+    authorize: () => false,
+    handle: async () => null,
+  }), /explicit bind host/)
+})
+
+test('DirectHostLink does not evict an authenticated phone on unauthenticated connect.request spoofing', async (t) => {
+  const host = identity()
+  const registry = new DeviceRegistry()
+  const link = new DirectHostLink({
+    host: '127.0.0.1',
+    port: 0,
+    identity: host,
+    admits: (id, key) => registry.admits(id, key),
+    authorize: (id, key, hello) => registry.authorize(id, key, hello),
+    handle: async (method) => ({ ok: method }),
+  })
+  t.after(() => link.stop())
+  link.start()
+  await link.waitOnline()
+
+  const { code } = registry.openPairing()
+  const legit = connectPhone(link.url!, host, { name: 'Legit', pairingCode: code })
+  t.after(() => legit.client.close())
+  await legit.client.connect()
+
+  // Attacker knows legit's publicKey/deviceId, opens raw WS, sends hello + connect.request,
+  // but cannot finish Noise IK without legit's private key.
+  const { WebSocket: NodeWs } = await import('ws')
+  const { createControlFrame, encodeControlFrame } = await import('../src/frames.ts')
+  const attacker = new NodeWs(link.url!)
+  t.after(() => { try { attacker.terminate() } catch {} })
+  await new Promise<void>((resolve, reject) => {
+    attacker.once('open', () => resolve())
+    attacker.once('error', reject)
+  })
+  attacker.send(encodeControlFrame(createControlFrame('hello', {
+    role: 'client',
+    deviceId: legit.phone.deviceId,
+    identityKey: legit.phone.publicKey,
+    accessToken: 'spoofed',
+    protocols: [1],
+    capabilities: ['transport.relay'],
+  })))
+  await new Promise<void>(resolve => attacker.once('message', () => resolve()))
+  attacker.send(encodeControlFrame(createControlFrame('connect.request', { hostDeviceId: host.deviceId })))
+  await new Promise<void>(resolve => attacker.once('message', () => resolve()))
+
+  // Legitimate phone session must still be alive and answer RPCs!
+  const res = await legit.client.rpc('bot', { endpoint: 'ping' })
+  assert.deepEqual(res, { ok: 'bot' })
+  assert.deepEqual(link.connectedDevices(), [legit.phone.deviceId])
 })

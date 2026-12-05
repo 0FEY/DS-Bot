@@ -134,6 +134,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
   const [probing, setProbing] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState(null)
+  const testGen = useRef(0)
   const [error, setError] = useState(null)
   const [copiedKey, setCopiedKey] = useState(null)
   const copyTimer = useRef(null)
@@ -209,12 +210,15 @@ export function PhonePage({ roster, actions, Section, Row }) {
 
   const switchMode = (nextMode) => {
     if (readOnly || busy || nextMode === mode) return
+    testGen.current += 1
+    setTesting(false)
     setTestResult(null)
     void run(actions.phoneSet({ mode: nextMode }))
   }
 
   const saveCustomServer = () => {
-    if (readOnly || busy) return
+    if (readOnly || busy || server.trim() === savedCustomServer) return
+    testGen.current += 1
     setTestResult(null)
     void run(actions.phoneSet({ mode: 'custom-relay', server: server.trim() }))
   }
@@ -222,16 +226,25 @@ export function PhonePage({ roster, actions, Section, Row }) {
   const runRelayTest = () => {
     if (!actions.phoneTest || testing) return
     const target = server.trim()
+    const myGen = ++testGen.current
     setTesting(true)
     setTestResult(null)
     setError(null)
     void Promise.resolve(actions.phoneTest(target))
-      .then((res) => { setTestResult(res ?? { ok: false, error: t('Could not reach the Server') }) })
-      .catch((failure) => { setTestResult({ ok: false, error: failure?.message ?? String(failure) }) })
-      .finally(() => setTesting(false))
+      .then((res) => {
+        if (testGen.current !== myGen) return
+        setTestResult(res ?? { ok: false, error: t('Could not reach the Server') })
+      })
+      .catch((failure) => {
+        if (testGen.current !== myGen) return
+        setTestResult({ ok: false, error: failure?.message ?? String(failure) })
+      })
+      .finally(() => {
+        if (testGen.current === myGen) setTesting(false)
+      })
   }
 
-  const tsDirty = tsServePort.trim() !== String(ts.servePort)
+  const tsDirty = (ts.useServe && tsServePort.trim() !== String(ts.servePort))
     || tsLocalPort.trim() !== String(ts.localPort)
     || tsPublicUrl.trim() !== ts.publicUrl
 
@@ -240,17 +253,19 @@ export function PhonePage({ roster, actions, Section, Row }) {
     void run(actions.phoneSet({
       mode: 'tailscale',
       tailscale: {
-        servePort: tsServePort.trim(),
+        ...(ts.useServe ? { servePort: tsServePort.trim() } : {}),
         localPort: tsLocalPort.trim(),
         publicUrl: tsPublicUrl.trim(),
       },
     }))
   }
 
-  const sshDirty = sshTarget.trim() !== ssh.target
+  const sshDirty = (ssh.managed && (
+    sshTarget.trim() !== ssh.target
     || sshPort.trim() !== String(ssh.sshPort)
     || sshIdentityFile.trim() !== ssh.identityFile
     || sshRemotePort.trim() !== String(ssh.remotePort)
+  ))
     || sshLocalPort.trim() !== String(ssh.localPort)
     || sshPublicUrl.trim() !== ssh.publicUrl
 
@@ -259,10 +274,12 @@ export function PhonePage({ roster, actions, Section, Row }) {
     void run(actions.phoneSet({
       mode: 'ssh',
       ssh: {
-        target: sshTarget.trim(),
-        sshPort: sshPort.trim(),
-        identityFile: sshIdentityFile.trim(),
-        remotePort: sshRemotePort.trim(),
+        ...(ssh.managed ? {
+          target: sshTarget.trim(),
+          sshPort: sshPort.trim(),
+          identityFile: sshIdentityFile.trim(),
+          remotePort: sshRemotePort.trim(),
+        } : {}),
         localPort: sshLocalPort.trim(),
         publicUrl: sshPublicUrl.trim(),
       },
@@ -275,6 +292,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
       void run(actions.phonePair())
       return
     }
+    if (phone.on && phone.status === 'offline') return
     wantPairRef.current = true
     setWantPair(true)
     if (!phone.on) {
@@ -354,7 +372,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
           spellCheck: false,
           disabled: busy || readOnly,
           'aria-label': t('Server'),
-          onChange: event => { setServer(event.target.value); setTestResult(null) },
+          onChange: event => { testGen.current += 1; setTesting(false); setServer(event.target.value); setTestResult(null) },
           onKeyDown: event => { if (event.key === 'Enter') saveCustomServer() },
         }),
         actions.phoneTest ? h('button', {
@@ -371,6 +389,8 @@ export function PhonePage({ roster, actions, Section, Row }) {
         }, t('Save'))) : null,
       mode === 'custom-relay' && testResult ? h('div', {
         className: `bt-set-row bt-phone-test ${testResult.ok ? 'bt-phone-ok' : 'bt-phone-warn'}`,
+        role: 'status',
+        'aria-live': 'polite',
       }, h('span', { className: 'bt-set-hint' }, testResult.ok
         ? t('Reachable ({ms} ms)', { ms: testResult.latencyMs })
         : (testResult.error || t('Could not reach the Server')))) : null,
@@ -403,7 +423,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
             void run(actions.phoneSet({ mode: 'tailscale', tailscale: { useServe } }))
           },
         })),
-        h('div', { key: 'ts-fields', className: 'bt-phone-fields' },
+        h('form', { key: 'ts-fields', className: 'bt-phone-fields', onSubmit: e => { e.preventDefault(); saveTailscale() } },
           ts.useServe ? [
             h('div', { key: 'ts-ports', className: 'bt-set-form-row' },
               h('label', { className: 'bt-set-field' },
@@ -438,7 +458,6 @@ export function PhonePage({ roster, actions, Section, Row }) {
                 disabled: busy || readOnly,
                 'aria-label': t('Public address'),
                 onChange: e => setTsPublicUrl(e.target.value),
-                onKeyDown: e => { if (e.key === 'Enter') saveTailscale() },
               })),
           ] : h('div', { className: 'bt-phone-port-url' },
             h('label', { className: 'bt-set-field' },
@@ -462,15 +481,26 @@ export function PhonePage({ roster, actions, Section, Row }) {
                 disabled: busy || readOnly,
                 'aria-label': t('Public address'),
                 onChange: e => setTsPublicUrl(e.target.value),
-                onKeyDown: e => { if (e.key === 'Enter') saveTailscale() },
               }))),
           tsDirty && !readOnly ? h('div', { className: 'bt-phone-form-foot' },
-            h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: busy, onClick: saveTailscale }, t('Save'))) : null),
+            h('button', { type: 'submit', className: 'bt-send bt-soft-sm', disabled: busy }, t('Save'))) : null),
         phone.server ? h(Row, { key: 'ts-addr', label: t('Endpoint'), hint: phone.server }) : null,
       ] : null,
 
       // SSH tunnel details
       mode === 'ssh' ? [
+        phone.probe?.ssh?.available === false ? h(Row, {
+          key: 'ssh-missing',
+          label: 'SSH',
+          hint: t('OpenSSH not found'),
+          className: 'bt-phone-warn',
+        },
+        h('button', {
+          type: 'button',
+          className: 'bt-soft bt-soft-sm',
+          disabled: probing || !actions.phoneProbe,
+          onClick: triggerProbe,
+        }, probing ? t('Checking…') : t('Refresh'))) : null,
         h(Row, {
           key: 'ssh-managed',
           label: t('Reverse tunnel'),
@@ -485,19 +515,24 @@ export function PhonePage({ roster, actions, Section, Row }) {
             void run(actions.phoneSet({ mode: 'ssh', ssh: { managed } }))
           },
         })),
-        ssh.managed ? h(Row, { key: 'ssh-bind', label: t('Remote bind') },
-          h(Segmented, { label: t('Remote bind'), value: ssh.remoteBind },
-            ['127.0.0.1', '0.0.0.0'].map(bind => h('button', {
-              key: bind,
-              type: 'button',
-              'aria-pressed': ssh.remoteBind === bind,
-              disabled: busy || readOnly,
-              onClick: () => {
-                if (readOnly || busy || ssh.remoteBind === bind) return
-                void run(actions.phoneSet({ mode: 'ssh', ssh: { remoteBind: bind } }))
-              },
-            }, bind)))) : null,
-        h('div', { key: 'ssh-fields', className: 'bt-phone-fields' },
+        ssh.managed ? h(Row, {
+          key: 'ssh-bind',
+          label: t('Remote bind'),
+          hint: ssh.remoteBind === '0.0.0.0' ? t('Exposes port on all interfaces; use a wss:// proxy') : null,
+          className: ssh.remoteBind === '0.0.0.0' ? 'bt-phone-warn' : '',
+        },
+        h(Segmented, { label: t('Remote bind'), value: ssh.remoteBind },
+          ['127.0.0.1', '0.0.0.0'].map(bind => h('button', {
+            key: bind,
+            type: 'button',
+            'aria-pressed': ssh.remoteBind === bind,
+            disabled: busy || readOnly,
+            onClick: () => {
+              if (readOnly || busy || ssh.remoteBind === bind) return
+              void run(actions.phoneSet({ mode: 'ssh', ssh: { remoteBind: bind } }))
+            },
+          }, bind)))) : null,
+        h('form', { key: 'ssh-fields', className: 'bt-phone-fields', onSubmit: e => { e.preventDefault(); saveSsh() } },
           ssh.managed ? [
             h('div', { key: 'ssh-row-1', className: 'bt-set-form-row' },
               h('label', { className: 'bt-set-field' },
@@ -566,7 +601,6 @@ export function PhonePage({ roster, actions, Section, Row }) {
                 disabled: busy || readOnly,
                 'aria-label': t('Public address'),
                 onChange: e => setSshPublicUrl(e.target.value),
-                onKeyDown: e => { if (e.key === 'Enter') saveSsh() },
               })),
           ] : h('div', { className: 'bt-phone-port-url' },
             h('label', { className: 'bt-set-field' },
@@ -590,10 +624,9 @@ export function PhonePage({ roster, actions, Section, Row }) {
                 disabled: busy || readOnly,
                 'aria-label': t('Public address'),
                 onChange: e => setSshPublicUrl(e.target.value),
-                onKeyDown: e => { if (e.key === 'Enter') saveSsh() },
               }))),
           sshDirty && !readOnly ? h('div', { className: 'bt-phone-form-foot' },
-            h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: busy, onClick: saveSsh }, t('Save'))) : null),
+            h('button', { type: 'submit', className: 'bt-send bt-soft-sm', disabled: busy }, t('Save'))) : null),
         h('div', { key: 'ssh-cmd', className: 'bt-set-row bt-phone-cmd' },
           h('code', { className: 'bt-phone-code' }, sshCommand),
           h('button', {
@@ -626,7 +659,12 @@ export function PhonePage({ roster, actions, Section, Row }) {
               h('span', { key: 'wait', className: 'bt-set-hint' }, t('Waiting for connection…')),
               h('button', { key: 'cancel', type: 'button', className: 'bt-soft bt-soft-sm', onClick: () => { wantPairRef.current = false; setWantPair(false) } }, t('Cancel')),
             ]
-          : h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: busy || readOnly, onClick: startPair }, online ? t('Show QR code') : t('Turn on & pair'))),
+          : h('button', {
+            type: 'button',
+            className: 'bt-send bt-soft-sm',
+            disabled: busy || readOnly || (phone.on && phone.status === 'offline'),
+            onClick: startPair,
+          }, online ? t('Show QR code') : phone.on ? t('Connecting…') : t('Turn on & pair'))),
       h(Row, { key: 'app', label: t('Android beta') },
         h('a', { className: 'bt-soft bt-soft-sm', href: APP_DOWNLOAD, target: '_blank', rel: 'noopener noreferrer' }, t('Download')))),
 

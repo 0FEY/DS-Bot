@@ -394,7 +394,7 @@ test('the link strips pairing offers from feed events without changing the deskt
     tap('live', data)
     const event = await until(async () => events[0], Boolean)
     assert.equal(event.event, 'live')
-    const { pairing, ssh: _ssh, tailscale: _ts, probe: _probe, listening: _listening, ...remote } = desktop
+    const { pairing, customServer: _cs, ssh: _ssh, tailscale: _ts, probe: _probe, listening: _listening, ...remote } = desktop
     assert.deepEqual(event.data, { ...data, phone: remote })
     assert.ok(data.phone.pairing.uri)
     assert.ok(data.phone.pairing.browserUri)

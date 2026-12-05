@@ -236,6 +236,7 @@ export function remoteState(state, { browser = false } = {}) {
   if (next.phone && typeof next.phone === 'object') {
     const phone = { ...next.phone }
     delete phone.pairing
+    delete phone.customServer
     delete phone.ssh
     delete phone.probe
     delete phone.tailscale
@@ -679,16 +680,19 @@ export function install(rt, {
     pushQueues.clear()
     feedUntap?.()
     feedUntap = null
-    const p = Promise.all([
+    // Chain teardown after any in-flight start/stop transition so a superseded
+    // `TailscaleServeBridge.start()` or `DirectHostLink.listen()` finishes and rolls
+    // back before the next generation starts or `ctx.dispose()` resolves.
+    const next = stopTail.then(() => Promise.all([
       runningSsh?.stop(),
       runningServe?.stop(),
       running?.stop(),
-    ]).then(() => undefined, () => undefined)
-    stopTail = stopTail.then(() => p)
-    return p
+    ])).then(() => undefined, () => undefined)
+    stopTail = next
+    return next
   }
 
-  const commonHandlers = () => ({
+  const commonHandlers = (myGen) => ({
     identity: identity(),
     name: hostname(),
     admits: (deviceId, key) => registry.admits(deviceId, key),
@@ -699,13 +703,17 @@ export function install(rt, {
     // Feed events ride the link while a phone is connected, and also when an
     // offline phone has an E2E push subscription registered.
     onReadyCount: count => {
+      if (myGen !== runGen) return
       readyCount = count
       reconcileFeed()
     },
-    onStatus: () => { rt.notifyLive?.() },
+    onStatus: () => {
+      if (myGen !== runGen) return
+      rt.notifyLive?.()
+    },
   })
 
-  const startRelayLink = (targetServer) => {
+  const startRelayLink = (targetServer, myGen) => {
     if (!targetServer) {
       transportStatus = 'offline'
       transportError = 'Enter a custom Relay Server URL'
@@ -714,7 +722,7 @@ export function install(rt, {
     }
     const allowCloudToken = canSendCloudTokenToRelay(targetServer)
     link = new HostLink({
-      ...commonHandlers(),
+      ...commonHandlers(myGen),
       url: targetServer,
       accessToken: data.accessToken,
       ...(allowCloudToken ? {
@@ -732,6 +740,7 @@ export function install(rt, {
         },
       } : {}),
       onAuthError: () => {
+        if (myGen !== runGen) return
         authInfoCache.clear()
         rt.notifyLive?.()
       },
@@ -744,83 +753,85 @@ export function install(rt, {
     const ts = tailscaleConfig()
     transportStatus = 'connecting'
     transportError = undefined
-    void (async () => {
-      await stopTail
-      if (myGen !== runGen) return
-      const probed = await runProbe()
-      if (myGen !== runGen) return
-      const info = probed.tailscale
-      if (!info?.running) {
-        transportStatus = 'offline'
-        transportError = info?.error ?? 'Tailscale is not running on this computer'
-        rt.notifyLive?.()
-        return
-      }
-      if (ts.useServe) {
-        if (!info.cliPath) {
-          transportStatus = 'offline'
-          transportError = 'Tailscale CLI not found; switch off Tailscale HTTPS to bind the Tailscale IP directly'
-          rt.notifyLive?.()
-          return
-        }
-        if (!info.dnsName) {
-          transportStatus = 'offline'
-          transportError = 'Tailscale MagicDNS is not enabled on this Tailnet'
-          rt.notifyLive?.()
-          return
-        }
-      } else if (!info.ip) {
-        transportStatus = 'offline'
-        transportError = 'No Tailscale IPv4 address detected on this computer'
-        rt.notifyLive?.()
-        return
-      }
-
-      const bindHost = ts.useServe ? '127.0.0.1' : info.ip
-      const direct = new DirectHostLink({
-        ...commonHandlers(),
-        host: bindHost,
-        port: ts.localPort,
-      })
-      link = direct
-      direct.start()
-      reconcileFeed()
+    const job = stopTail.then(async () => {
+      let direct = null
+      let bridge = null
       try {
+        if (myGen !== runGen) return
+        const probed = await runProbe()
+        if (myGen !== runGen) return
+        const info = probed.tailscale
+        if (!info?.running) {
+          transportStatus = 'offline'
+          transportError = info?.error ?? 'Tailscale is not running on this computer'
+          rt.notifyLive?.()
+          return
+        }
+        if (ts.useServe) {
+          if (!info.cliPath) {
+            transportStatus = 'offline'
+            transportError = 'Tailscale CLI not found; switch off Tailscale HTTPS to bind the Tailscale IP directly'
+            rt.notifyLive?.()
+            return
+          }
+          if (!info.dnsName) {
+            transportStatus = 'offline'
+            transportError = 'Tailscale MagicDNS is not enabled on this Tailnet'
+            rt.notifyLive?.()
+            return
+          }
+        } else if (!info.ip) {
+          transportStatus = 'offline'
+          transportError = 'No Tailscale IPv4 address detected on this computer'
+          rt.notifyLive?.()
+          return
+        }
+
+        const bindHost = ts.useServe ? '127.0.0.1' : info.ip
+        direct = new DirectHostLink({
+          ...commonHandlers(myGen),
+          host: bindHost,
+          port: ts.localPort,
+        })
+        link = direct
+        direct.start()
+        reconcileFeed()
         await direct.waitOnline(10_000)
+        if (myGen !== runGen) {
+          await direct.stop()
+          return
+        }
+
+        if (ts.useServe) {
+          bridge = new TailscaleServeBridge({
+            cliPath: info.cliPath,
+            servePort: ts.servePort,
+            localPort: direct.listeningPort ?? ts.localPort,
+            ...(execFileFn ? { execFileFn } : {}),
+          })
+          await bridge.start()
+          if (myGen !== runGen) {
+            await bridge.stop()
+            await direct.stop()
+            return
+          }
+          serveBridge = bridge
+        }
+        transportStatus = 'online'
+        transportError = undefined
+        rt.notifyLive?.()
       } catch (error) {
-        if (myGen !== runGen) { await direct.stop(); return }
+        await bridge?.stop().catch(() => {})
+        await direct?.stop().catch(() => {})
+        if (myGen !== runGen) return
+        if (link === direct) link = null
+        if (serveBridge === bridge) serveBridge = null
         transportStatus = 'offline'
         transportError = error?.message ?? String(error)
         rt.notifyLive?.()
-        return
       }
-      if (myGen !== runGen) { await direct.stop(); return }
-
-      if (ts.useServe) {
-        const bridge = new TailscaleServeBridge({
-          cliPath: info.cliPath,
-          servePort: ts.servePort,
-          localPort: direct.listeningPort ?? ts.localPort,
-          ...(execFileFn ? { execFileFn } : {}),
-        })
-        try {
-          await bridge.start()
-        } catch (error) {
-          await direct.stop()
-          if (myGen !== runGen) return
-          link = null
-          transportStatus = 'offline'
-          transportError = error?.message ?? String(error)
-          rt.notifyLive?.()
-          return
-        }
-        if (myGen !== runGen) { await bridge.stop(); await direct.stop(); return }
-        serveBridge = bridge
-      }
-      transportStatus = 'online'
-      transportError = undefined
-      rt.notifyLive?.()
-    })()
+    })
+    stopTail = job.then(() => undefined, () => undefined)
   }
 
   const startSshLink = (myGen) => {
@@ -834,55 +845,63 @@ export function install(rt, {
     transportStatus = 'connecting'
     transportError = undefined
 
-    void (async () => {
-      await stopTail
-      if (myGen !== runGen) return
-      const direct = new DirectHostLink({
-        ...commonHandlers(),
-        host: '127.0.0.1',
-        port: ssh.localPort,
-      })
-      link = direct
-      direct.start()
-      reconcileFeed()
+    const job = stopTail.then(async () => {
+      let direct = null
+      let bridge = null
       try {
+        if (myGen !== runGen) return
+        direct = new DirectHostLink({
+          ...commonHandlers(myGen),
+          host: '127.0.0.1',
+          port: ssh.localPort,
+        })
+        link = direct
+        direct.start()
+        reconcileFeed()
         await direct.waitOnline(10_000)
+        if (myGen !== runGen) {
+          await direct.stop()
+          return
+        }
+
+        if (!ssh.managed) {
+          transportStatus = 'online'
+          transportError = undefined
+          rt.notifyLive?.()
+          return
+        }
+
+        bridge = new SshTunnelBridge({
+          target: ssh.target,
+          sshPort: ssh.sshPort,
+          identityFile: ssh.identityFile,
+          remoteBind: ssh.remoteBind,
+          remotePort: ssh.remotePort,
+          localPort: direct.listeningPort ?? ssh.localPort,
+          ...(spawnFn ? { spawnFn } : {}),
+          ...(sshReadyGraceMs !== undefined ? { readyGraceMs: sshReadyGraceMs } : {}),
+          onStatus: (status) => {
+            if (myGen !== runGen) return
+            transportStatus = status
+            transportError = bridge.error
+            rt.notifyLive?.()
+          },
+        })
+        sshBridge = bridge
+        bridge.start()
+        rt.notifyLive?.()
       } catch (error) {
-        if (myGen !== runGen) { await direct.stop(); return }
+        await bridge?.stop().catch(() => {})
+        await direct?.stop().catch(() => {})
+        if (myGen !== runGen) return
+        if (link === direct) link = null
+        if (sshBridge === bridge) sshBridge = null
         transportStatus = 'offline'
         transportError = error?.message ?? String(error)
         rt.notifyLive?.()
-        return
       }
-      if (myGen !== runGen) { await direct.stop(); return }
-
-      if (!ssh.managed) {
-        transportStatus = 'online'
-        transportError = undefined
-        rt.notifyLive?.()
-        return
-      }
-
-      const bridge = new SshTunnelBridge({
-        target: ssh.target,
-        sshPort: ssh.sshPort,
-        identityFile: ssh.identityFile,
-        remoteBind: ssh.remoteBind,
-        remotePort: ssh.remotePort,
-        localPort: direct.listeningPort ?? ssh.localPort,
-        ...(spawnFn ? { spawnFn } : {}),
-        ...(sshReadyGraceMs !== undefined ? { readyGraceMs: sshReadyGraceMs } : {}),
-        onStatus: (status) => {
-          if (myGen !== runGen) return
-          transportStatus = status
-          transportError = bridge.error
-          rt.notifyLive?.()
-        },
-      })
-      sshBridge = bridge
-      bridge.start()
-      rt.notifyLive?.()
-    })()
+    })
+    stopTail = job.then(() => undefined, () => undefined)
   }
 
   const reconcile = () => {
@@ -900,7 +919,7 @@ export function install(rt, {
     activeKey = nextKey
     const myGen = ++runGen
     if (mode === 'official' || mode === 'custom-relay') {
-      startRelayLink(serverUrl())
+      startRelayLink(serverUrl(), myGen)
     } else if (mode === 'tailscale') {
       startTailscaleLink(myGen)
     } else if (mode === 'ssh') {
