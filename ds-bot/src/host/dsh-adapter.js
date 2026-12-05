@@ -3571,6 +3571,7 @@ export function install(rt) {
                 pauseDetail: {
                   failure,
                   toolCalls: toolCalls ?? null,
+                  toolNames: Array.isArray(event.toolNames) ? event.toolNames.slice(0, 20) : [],
                   evidence: toolCalls === undefined ? 'unavailable' : 'turn_tool_calls',
                   inputCommitted: deliveryCommitted,
                   deliveryKey: active.deliveryKey,

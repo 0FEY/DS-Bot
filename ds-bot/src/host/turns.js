@@ -727,11 +727,13 @@ export function install(rt) {
             const name = String(ev.data?.name ?? '')
             if (name !== PROGRAM_TOOL) {
               entry.toolCount = (entry.toolCount ?? 0) + 1
+              if (name !== '') (entry.toolNames ??= []).push(name)
               if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
             }
           } else if (ev?.type === 'tool/ptc-dispatch-start') {
             const name = String(ev.data?.name ?? '')
             entry.toolCount = (entry.toolCount ?? 0) + 1
+            if (name !== '') (entry.toolNames ??= []).push(name)
             if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
           } else if (ev?.type === 'tool/result' || ev?.type === 'tool/ptc-dispatch') {
             const isError = ev.data?.isError === true || ev.data?.ok === false || ev.data?.error !== undefined
@@ -1722,6 +1724,7 @@ export function install(rt) {
           break
         }
         entry.toolCount = (entry.toolCount ?? 0) + 1
+        if (name !== '') (entry.toolNames ??= []).push(name)
         if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
         if (callId !== undefined) {
           guardOf(id).pendingArgs.set(callId, { name, sig: callSignatureOf(name, rawArgs), program: false })
@@ -1737,6 +1740,7 @@ export function install(rt) {
         const rawArgs = JSON.stringify(event.data?.arguments ?? {})
         startCall(id, entry, subCallId, name, rawArgs)
         entry.toolCount = (entry.toolCount ?? 0) + 1
+        if (name !== '') (entry.toolNames ??= []).push(name)
         if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
         if (subCallId !== undefined) {
           guardOf(id).pendingArgs.set(subCallId, { name, sig: callSignatureOf(name, rawArgs) })
@@ -1874,6 +1878,7 @@ export function install(rt) {
         entry.step = undefined
         entry.info = undefined
         entry.toolCount = 0
+        entry.toolNames = []
         entry.localSideEffectTools = 0
         entry.workToolCount = 0
         entry.uiToolCount = 0
@@ -2283,6 +2288,7 @@ export function install(rt) {
         const localRoom = entry.local === true && speaksInGroup(id, info)
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
+        const toolNames = entry.toolNames ?? []
         const localSideEffectTools = entry.localSideEffectTools ?? 0
         const workToolCount = entry.workToolCount ?? 0
         const uiToolCount = entry.uiToolCount ?? 0
@@ -2302,6 +2308,7 @@ export function install(rt) {
         entry.localProgress = undefined
         entry.step = undefined
         entry.toolCount = 0
+        entry.toolNames = []
         entry.localSideEffectTools = 0
         entry.workToolCount = 0
         entry.uiToolCount = 0
@@ -2580,6 +2587,7 @@ export function install(rt) {
             ...(failure !== undefined ? { failure } : {}),
             text: replyText(),
             toolCount: toolCount + localSideEffectTools,
+            toolNames,
             workToolCount,
             uiToolCount,
             info,

@@ -1922,7 +1922,15 @@ export function install(rt) {
       for (const work of activeWorks) {
         if (work.originKind === 'request_dedup') continue
         if (work.status === 'paused' || work.status === 'needs_verification') {
-          lines.push(`paused work ${work.workRef ?? work.workId} (${work.pauseReason ?? work.status}; waiting for the user to continue or cancel)`)
+          if (work.status === 'needs_verification' && work.kind !== 'foreground') {
+            // #1656: a delegated work interrupted mid-turn must never read as "still working"
+            // or as waiting for the user — it is held for verification and its caller decides.
+            lines.push(`interrupted work ${work.workRef ?? work.workId} (paused awaiting verification after a mid-turn transport failure; its caller was notified to cancel it or delegate it afresh)`)
+          } else if (work.status === 'needs_verification') {
+            lines.push(`held work ${work.workRef ?? work.workId} (${work.pauseReason ?? work.status}; waiting for the user to continue or cancel)`)
+          } else {
+            lines.push(`paused work ${work.workRef ?? work.workId} (${work.pauseReason ?? work.status}; waiting for the user to continue or cancel)`)
+          }
           continue
         }
         const openWaits = db.listWaits({ workId: work.workId, status: 'open', limit: 20 })
