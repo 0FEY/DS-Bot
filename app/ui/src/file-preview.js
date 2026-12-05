@@ -1549,6 +1549,8 @@ export function FilePreview({
   loadingMore = false,
   onOpenFile = null,
   onRevealFolder = null,
+  sideApp = null,
+  onOpenInSideApp = null,
   onOpenInDefaultApp = null,
   onRevealInFolder = null,
   openApps = [],
@@ -1701,6 +1703,12 @@ export function FilePreview({
           'aria-pressed': mode === 'source',
           onClick: () => setMode('source'),
         }, t('Source'))) : null,
+      sideApp && typeof onOpenInSideApp === 'function' ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm dsb-pv-sideapp-btn',
+        title: t('Open in {app}', { app: sideApp.title }),
+        onClick: onOpenInSideApp,
+      }, sideApp.icon ? h(sideApp.icon) : null, sideApp.title) : null,
       file.kind === 'html' && mode === 'preview' ? h('button', {
         type: 'button',
         className: 'bt-soft bt-soft-sm dsb-pv-interactive-btn',

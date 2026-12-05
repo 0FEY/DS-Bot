@@ -5,6 +5,7 @@ import { readSidebar, SIDEBAR_MAX, SIDEBAR_MIN, toggledPref, writeSidebar } from
 import { createQuestionDrafts } from '../question-draft.js'
 import { migrateReactionKeys } from '../reaction-key.js'
 import { noteLeft, setUnread, sharedMap, toggleReaction } from '../shared-map.js'
+import { persistAll, restoreAll } from '../side-apps.js'
 import { migrateStorage, STORAGE } from '../storage.js'
 import { readMode } from '../surface.js'
 import { createSource, EMPTY_ROSTER, partForRoster, seenKeyOf } from './roster.js'
@@ -38,6 +39,14 @@ export function persistPrefs(prefs, storage = globalThis.localStorage) {
   } catch { /* storage unavailable */ }
 }
 
+function readFileTabs(storage) {
+  try { return restoreAll(JSON.parse(storage?.getItem?.(STORAGE.sideApps) ?? 'null')) } catch { return {} }
+}
+
+function writeFileTabs(all, storage) {
+  try { storage?.setItem?.(STORAGE.sideApps, JSON.stringify(persistAll(all))) } catch { /* storage unavailable */ }
+}
+
 export function createTeamStore({
   storage = globalThis.localStorage,
   extraUi = null,
@@ -61,6 +70,9 @@ export function createTeamStore({
     tab: null,
     side: null,
     task: null,
+    fileTabs: readFileTabs(storage),
+    fileTab: null,
+    draft: null,
     taskDeck: null,
     newChat: null,
     exchange: null,
@@ -90,6 +102,15 @@ export function createTeamStore({
     messageJump: null,
     ...(extraUi ?? {}),
   })
+  {
+    let last = ui.getSnapshot().fileTabs
+    ui.subscribe(() => {
+      const next = ui.getSnapshot().fileTabs
+      if (next === last) return
+      last = next
+      writeFileTabs(next, storage)
+    })
+  }
 
   let sidebarSaved = readSidebar(storage)
   const sidebarPref = createSource(sidebarSaved.pref)

@@ -66,6 +66,8 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['goal.js', resolve(lazyClientDir, 'goal-lazy.js')],
   ['member-status.js', resolve(lazyClientDir, 'member-status-lazy.js')],
   ['model-menu.js', resolve(lazyClientDir, 'model-menu-lazy.js')],
+  ['side-app-card.js', resolve(lazyClientDir, 'side-app-card-lazy.js')],
+  ['reload-recovery.js', resolve(lazyClientDir, 'reload-recovery-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
@@ -121,6 +123,7 @@ const EAGER_CSS_SPECS = [
   ['browser-pane.js', ['BROWSER_CSS']],
   ['computer.js', ['COMPUTER_CSS']],
   ['side-chat.js', ['SIDE_CSS']],
+  ['side-app-styles.js', ['SIDE_APP_CSS']],
   ['goal.js', ['GOAL_CSS']],
   ['task-board.js', ['TASK_CSS']],
   ['group-delegations.js', ['DELEGATIONS_CSS']],

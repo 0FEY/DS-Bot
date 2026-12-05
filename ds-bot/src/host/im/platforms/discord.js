@@ -299,14 +299,17 @@ export default {
         if (!response.ok) throw errorOf(body, response.status)
         return { messageId: String(body?.id ?? '') }
       },
-      edit: async (chat, messageId, { text, buttons }) => {
+      edit: async (chat, messageId, { text, buttons, sentLength }) => {
         const components = buttons?.length > 0
           ? [{ type: 1, components: buttons.slice(0, 5).map(button => ({ type: 2, style: 1, label: button.label.slice(0, 80), custom_id: button.data })) }]
           : []
         // Discord renders Markdown in `content`, so an edit that goes through `toPlain`
         // silently drops every emphasis, code fence and link the message had: a streamed
         // reply looked formatted while it was being sent and plain once it was edited.
-        const body = chunkMarkdown(String(text ?? ''), TEXT_LIMIT, { unit: 'utf16' })[0] ?? ''
+        // `send` spreads a long reply over several messages and returns the last one, so
+        // the edit has to write that last chunk: the head of the reply belongs to the
+        // first message and put it back in the last one, over that message's own tail.
+        const body = editedBody(text, sentLength)
         await rest(`/channels/${chat.key}/messages/${messageId}`, { method: 'PATCH', body: { content: body, components } })
       },
       typing: async (chat) => rest(`/channels/${chat.key}/typing`).then(() => {}, () => {}),
@@ -331,3 +334,107 @@ async function request(env, fields, path) {
   if (!response.ok) throw errorOf(body, response.status)
   return body
 }
+
+// The body an edit has to write. `send` spreads a long reply over several messages and
+// answers with the last one, so the edit belongs to that message's own chunk. A settled
+// card arrives as the card plus `\n— <answer>`: cutting the combined text again moves
+// every boundary, and a card already near the limit comes out as the answer alone. Cut
+// the part that was already sent, then append what came after it, giving up the tail of
+// the card only when the answer needs the room.
+function editedBody(text, sentLength) {
+  const whole = String(text ?? '')
+  if (sentLength === undefined || sentLength >= whole.length) return chunkMarkdown(whole, TEXT_LIMIT, { unit: 'utf16' }).at(-1) ?? ''
+  const sent = whole.slice(0, Math.max(0, sentLength))
+  const tail = whole.slice(Math.max(0, sentLength))
+  // Discord caps a message at 2,000 UTF-16 units, so the room this answer leaves and the
+  // trim of the card's last chunk are measured in units, not code points: `Array.from`
+  // counted an astral character in the answer as one, which made the update two units
+  // longer than the card it replaced. Discord rejects that PATCH, the old card stays on
+  // screen with its buttons, and the dispatcher has already marked it edited.
+  const room = TEXT_LIMIT - tail.length
+  if (room <= 0) return unitsFromEnd(tail, TEXT_LIMIT)
+  const head = chunkMarkdown(sent, TEXT_LIMIT, { unit: 'utf16' }).at(-1) ?? ''
+  let kept = unitsFromStart(head, room)
+  // Reserving room for the answer by trimming the end of an already-sent chunk can cut
+  // away the closing fence of a card that ends in a code block. Only that case is
+  // repaired: the block has to be closed in `head` and left open by the trim. A card
+  // that was already inside a fence (one opened in an earlier chunk), and a card the
+  // trim never touched, are left exactly as they were.
+  const before = openFence(head)
+  const after = openFence(kept)
+  if (before === null && after !== null) kept = keepFence(head, after, room)
+  return kept + tail
+}
+
+// The last fence still open at the end of `text`, with where its line starts, or null
+// when every block is closed. A closing fence repeats the marker and carries no info
+// string; a backtick fence whose info string holds a backtick (```` ```npm test``` ````)
+// is an inline code span and opens nothing (CommonMark §4.5). Lines are matched without
+// their CR so a card written on Windows closes where it looks closed.
+function openFence(text) {
+  let open = null
+  let start = null
+  let offset = 0
+  for (const raw of text.split('\n')) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw.endsWith('\r') ? raw.slice(0, -1) : raw)
+    if (fence) {
+      if (!open) {
+        if (fence[1][0] === '~' || !fence[2].includes('`')) {
+          open = fence[1]
+          start = offset
+        }
+      } else if (fence[1][0] === open[0] && fence[1].length >= open.length && fence[2].trim() === '') {
+        open = null
+        start = null
+      }
+    }
+    offset += raw.length + 1
+  }
+  return start === null ? null : { start, marker: open }
+}
+
+// The trim cut into a block that was closed before it. The block is what the card asks
+// about — an approval card without its command is worthless — so it is carried whole and
+// the prose before it gives way. When the block alone is over budget it is closed again
+// on a whole line, and only a block with no room left at all is dropped.
+function keepFence(head, { start, marker }, room) {
+  const block = head.slice(start)
+  if (block.length <= room) {
+    const prefix = unitsFromStart(head.slice(0, start), room - block.length)
+    // A fence has to start its own line, so the prose stops at the last line break.
+    return prefix.slice(0, prefix.lastIndexOf('\n') + 1) + block
+  }
+  const closing = `\n${marker}`
+  // A long answer can leave less room than the closing marker itself. There is then no
+  // room for the block at all: falling through to the prose trim is the only outcome
+  // inside the budget, and `slice(0, -n)` must never be asked for it.
+  if (room - closing.length > 0) {
+    const body = unitsFromStart(block, room - closing.length)
+    const cut = body.lastIndexOf('\n')
+    if (cut > 0) return body.slice(0, cut) + closing
+  }
+  return unitsFromStart(head.slice(0, start).trimEnd(), room)
+}
+
+// The first `count` UTF-16 units of `text`, never ending on the high half of an astral
+// character: a unit offset can land between the two surrogates of one character. A
+// negative count is nothing left, not "everything but the last few units": keeping a
+// fence closed can leave less room than the closing marker itself, and `slice(0, -n)`
+// returned the block minus its tail — a PATCH far over the 2,000-unit cap.
+function unitsFromStart(text, count) {
+  const limit = Math.max(0, count)
+  if (text.length <= limit) return text
+  const at = limit > 0 && isHighSurrogate(text.charCodeAt(limit - 1)) ? limit - 1 : limit
+  return text.slice(0, at)
+}
+
+// The last `count` UTF-16 units of `text`, for the same reason from the other end.
+function unitsFromEnd(text, count) {
+  const limit = Math.max(0, count)
+  if (text.length <= limit) return text
+  const from = text.length - limit
+  return text.slice(isLowSurrogate(text.charCodeAt(from)) ? from + 1 : from)
+}
+
+const isHighSurrogate = code => code >= 0xd800 && code <= 0xdbff
+const isLowSurrogate = code => code >= 0xdc00 && code <= 0xdfff
