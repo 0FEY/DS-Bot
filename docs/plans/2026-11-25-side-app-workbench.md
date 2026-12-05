@@ -25,7 +25,7 @@ DS Bot 聊天右侧始终只保留**唯一一个统一侧边栏容器（`BotPane
 ## 3. Canvas 与 Reader 交互
 
 - **Canvas**：仅激活 Render 标签时挂载沙箱 iframe，双帧无白屏切换，支持 Fit / Phone / Tablet 宽度与 Live 暂停/手动刷新；入口 HTML 上限 8 MiB，源码读取上限 4 MiB。
-- **Reader**：宽面板常驻目录、窄面板折叠为下拉目录，刷新恢复阅读锚点；关闭原始 HTML 与外部图片自动请求，仅通过会话授权的 `side-app-bytes` 读取同目录图片（MIME 白名单 + 4 MiB 上限）；选段「Ask Bot」默认追加至当前会话输入框（`Add to chat`），保留已有草稿，次操作显式 `Send`。
+- **Reader**：宽面板常驻目录、窄面板折叠为下拉目录，刷新恢复阅读锚点；关闭原始 HTML 与外部图片自动请求，仅通过会话授权的 `side-app-bytes` 读取同目录图片（MIME 白名单 + 4 MiB 上限）；选段「Ask Bot」默认追加至当前会话输入框（`Add to chat`），保留已有输入内容，次操作显式 `Send`。
 - **Changes / Diff**：优先使用宿主在当轮 `write` / `edit` / `apply_patch` 捕获的同会话 `before/after` 基底；外部编辑或基底不可用时降级为标签首次快照或最近一次 `Mark reviewed` 快照。
 
 ## 4. 前后端契约与安全边界
