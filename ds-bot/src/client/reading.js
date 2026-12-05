@@ -114,6 +114,39 @@ const sized = new WeakMap()
 const sizeRefs = new WeakMap()
 const watchedScrollerOf = new WeakMap()
 
+// One IntersectionObserver per scroller gates ResizeObserver/getBoundingClientRect to
+// replies near the viewport so off-screen history keeps `content-visibility: auto` intact.
+const nearObservers = new WeakMap()
+function watchNearViewport(scroller, node, onChange) {
+  if (typeof IntersectionObserver !== 'function') {
+    onChange(true)
+    return () => {}
+  }
+  let entry = nearObservers.get(scroller)
+  if (!entry) {
+    const listeners = new Map()
+    const observer = new IntersectionObserver((records) => {
+      for (let i = 0; i < records.length; i += 1) {
+        const rec = records[i]
+        const cb = listeners.get(rec.target)
+        if (cb) cb(rec.isIntersecting)
+      }
+    }, { root: scroller, rootMargin: '250px 0px' })
+    entry = { observer, listeners }
+    nearObservers.set(scroller, entry)
+  }
+  entry.listeners.set(node, onChange)
+  entry.observer.observe(node)
+  return () => {
+    entry.listeners.delete(node)
+    entry.observer.unobserve(node)
+    if (entry.listeners.size === 0) {
+      entry.observer.disconnect()
+      nearObservers.delete(scroller)
+    }
+  }
+}
+
 function ensureSizeObserver() {
   if (sizes || typeof ResizeObserver !== 'function') return sizes
   sizes = new ResizeObserver((entries) => {
@@ -272,10 +305,35 @@ export function ReplyGuide({ box, active }) {
     if (active && node) syncHostAncestors(node)
     const own = active && node ? node.closest('[data-bt-scroll]') : null
     setScroller(own)
-    if (!own) { setLong(false); headingsRef.current = []; return undefined }
+    if (!own) {
+      setLong(false)
+      headingsRef.current = []
+      return undefined
+    }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)))
-    const stops = [watchSize(node, check, own), watchSize(own, check)]
-    return () => stops.forEach(stop => stop())
+    if (typeof IntersectionObserver !== 'function') {
+      const stops = [watchSize(node, check, own), watchSize(own, check)]
+      return () => stops.forEach(stop => stop())
+    }
+    let sizeStops = null
+    const stopNear = watchNearViewport(own, node, (isNear) => {
+      if (isNear) {
+        if (sizeStops === null) sizeStops = [watchSize(node, check, own), watchSize(own, check)]
+      } else {
+        if (sizeStops !== null) {
+          sizeStops.forEach(stop => stop())
+          sizeStops = null
+        }
+        setLong(false)
+      }
+    })
+    return () => {
+      stopNear()
+      if (sizeStops !== null) {
+        sizeStops.forEach(stop => stop())
+        sizeStops = null
+      }
+    }
   }, [active])
   useEffect(() => {
     if (!long || !scroller) { setView(null); headingsRef.current = []; return undefined }

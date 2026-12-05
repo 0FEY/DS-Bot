@@ -1514,6 +1514,12 @@ export interface HostRuntime {
   shouldMoveForeground: any
   /** @owner src/host/bot-tasks.js */
   shouldSpawnPeerTask: any
+  /** @owner src/host/side-app.js */
+  sideAppEndpoint: any
+  /** @owner src/host/side-app.js */
+  sideAppInternals: any
+  /** @owner src/host/side-app.js */
+  sideAppOpensView: any
   /** @owner src/host/side.js */
   sideAsk: any
   /** @owner src/host/side.js */

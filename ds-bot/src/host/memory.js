@@ -363,17 +363,39 @@ export function install(rt) {
   const mainLimit = scope => state.prefs.memoryLimits?.[scope.kind] ?? MEMORY_LIMITS[scope.kind]
   const fileName = file => (file.topic === undefined ? MAIN : `topic [[${file.topic}]]`)
 
-  async function writeText(path, text, check) {
+  const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
+  const canWriteNow = () => rt.readOnly() === undefined && (!leaseAware() || rt.teamWriteLease() !== undefined)
+  const assertWriteLease = (lease, context = 'memory') => {
+    const readOnly = rt.readOnly()
+    if (readOnly !== undefined) throw Object.assign(new Error(`Memory cannot change now: ${readOnly}`), { code: 'bot/read-only' })
+    if (leaseAware()) rt.assertTeamWriteLease(lease, context)
+  }
+  const captureWriteLease = (context = 'memory') => {
+    const readOnly = rt.readOnly()
+    if (readOnly !== undefined) throw Object.assign(new Error(`Memory cannot change now: ${readOnly}`), { code: 'bot/read-only' })
+    if (!leaseAware()) return undefined
+    const lease = rt.teamWriteLease()
+    rt.assertTeamWriteLease(lease, context)
+    return lease
+  }
+
+  async function writeText(path, text, check, lease) {
+    const useLease = leaseAware()
+    const activeLease = lease !== undefined ? lease : captureWriteLease('memory')
+    const fence = () => {
+      assertWriteLease(activeLease, 'memory')
+      check?.()
+    }
+    fence()
     await mkdir(dirname(path), { recursive: true })
     // The temporary name sits next to the file and stays short however long the
     // file's own name is: a legal name near the system's per-name limit must
     // still write, and one made of the whole path would not.
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
-    await writeFile(temp, text, 'utf8')
-    if (check === undefined) return replaceFile(temp, path)
     try {
-      check()
-      await replaceFile(temp, path, check)
+      await writeFile(temp, text, 'utf8')
+      fence()
+      await replaceFile(temp, path, fence, { sync: useLease })
     } catch (error) {
       await unlink(temp).catch(() => {})
       throw error
@@ -407,26 +429,33 @@ export function install(rt) {
 
   // The files of a change, in the order they are written. Every action is idempotent so
   // recovering an interrupted change produces the exact same bytes on disk.
-  async function applySteps(steps) {
+  async function applySteps(steps, lease) {
+    const activeLease = lease !== undefined ? lease : captureWriteLease('memory')
     for (const step of steps) {
+      assertWriteLease(activeLease, 'memory')
       const path = inside(root, step.path)
       if (step.action === 'remove') {
+        assertWriteLease(activeLease, 'memory')
         await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
       } else if (step.action === 'append') {
         await mkdir(dirname(path), { recursive: true })
         const size = await statSizeAsync(path)
         if (size < step.offset) throw new Error(`Cannot append to ${step.path} at offset ${step.offset}: file size is ${size}`)
+        assertWriteLease(activeLease, 'memory')
         if (size > step.offset) await truncate(path, step.offset)
+        assertWriteLease(activeLease, 'memory')
         await appendFile(path, step.text, 'utf8')
       } else if (step.action === 'truncate') {
         if (step.offset === 0) {
+          assertWriteLease(activeLease, 'memory')
           await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
         } else {
           const size = await statSizeAsync(path)
+          assertWriteLease(activeLease, 'memory')
           if (size > step.offset) await truncate(path, step.offset)
         }
       } else {
-        await writeText(path, step.text)
+        await writeText(path, step.text, undefined, activeLease)
       }
     }
   }
@@ -505,7 +534,9 @@ export function install(rt) {
   // row was being appended. A half row is not proof that anything was done: it is
   // kept beside the log as the evidence it is, the log is cut back to the rows that
   // are whole, and the row after it starts on a line of its own.
-  async function journalRow(row) {
+  async function journalRow(row, lease) {
+    const activeLease = lease !== undefined ? lease : captureWriteLease('memory/journal')
+    assertWriteLease(activeLease, 'memory/journal')
     const { path, torn } = journalFor(row.scope, row.op)
     const { start, text } = await journalTailAsync(path)
     if (journalled(text, row.id)) {
@@ -515,7 +546,9 @@ export function install(rt) {
     const cut = text.lastIndexOf('\n') + 1
     const half = text.slice(cut)
     const line = JSON.stringify(row)
+    assertWriteLease(activeLease, 'memory/journal')
     await mkdir(dirname(path), { recursive: true })
+    assertWriteLease(activeLease, 'memory/journal')
     if (half === '') {
       await appendFile(path, `${line}\n`, 'utf8')
       rememberRow(row)
@@ -529,7 +562,9 @@ export function install(rt) {
       return true
     }
     await appendFile(torn, `${half}\n`, 'utf8')
+    assertWriteLease(activeLease, 'memory/journal')
     await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
+    assertWriteLease(activeLease, 'memory/journal')
     await appendFile(path, `${line}\n`, 'utf8')
     rememberRow(row)
     return true
@@ -997,6 +1032,7 @@ export function install(rt) {
   }
 
   async function publish({ op, scope, steps, row, signal, pin }) {
+    const lease = captureWriteLease('memory')
     const roomId = scope.startsWith('group:') ? scope.slice(6) : roomIdOf(row.session)
     if (roomId !== undefined) {
       const introduced = [row.actorName]
@@ -1029,11 +1065,12 @@ export function install(rt) {
     await writeText(pendingPath(root), text, signal === undefined ? undefined : () => {
       signal.throwIfAborted()
       if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
-    })
+    }, lease)
     try {
-      await applySteps(steps)
-      await journalRow(record.row)
+      await applySteps(steps, lease)
+      await journalRow(record.row, lease)
       droppedCache.clear()
+      assertWriteLease(lease, 'memory')
       await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
     } catch (error) {
       rt.warn('ds-bot: memory change %s is pending: %s', id, error)
@@ -1045,12 +1082,15 @@ export function install(rt) {
   // that go with them. A change that was already finished is not finished again, so
   // its row is not written twice.
   async function recoverPending() {
-    if (rt.readOnly() !== undefined) return
+    if (!canWriteNow()) return
+    const lease = captureWriteLease('memory/recover')
     const record = await readPendingAsync(root)
     if (record === undefined) return
-    await applySteps(record.steps)
-    await journalRow(record.row)
+    assertWriteLease(lease, 'memory/recover')
+    await applySteps(record.steps, lease)
+    await journalRow(record.row, lease)
     droppedCache.clear()
+    assertWriteLease(lease, 'memory/recover')
     await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
   }
 
@@ -1097,8 +1137,7 @@ export function install(rt) {
   // nor does a deleted Bot write the team memory, or one no longer Main Bot or group
   // admin, or a group's memory once it has left the group.
   const writable = (scope, actor) => {
-    const readOnly = rt.readOnly()
-    if (readOnly !== undefined) throw new Error(`Memory cannot change now: ${readOnly}`)
+    captureWriteLease('memory')
     const botActor = actor?.id === 'user' ? undefined : actor?.id
     const gone = [scope.kind === 'bot' ? scope.botId : undefined, botActor].some(id => id !== undefined && rt.botOf(id) === undefined)
     if (gone) throw Object.assign(new Error('That Bot has been deleted'), { code: GONE })
@@ -1479,9 +1518,11 @@ export function install(rt) {
     recallCache.delete(dir)
     tailsRead.delete(join(dir, 'journal.jsonl'))
     return queued(async () => {
-      if (rt.readOnly() !== undefined) return
+      if (!canWriteNow()) return
+      const lease = captureWriteLease('memory/archive')
       // A change that was interrupted is finished first, so the archive holds it.
       await recoverPending()
+      assertWriteLease(lease, 'memory/archive')
       await unlink(join(root, 'summaries', `${safeId(botId)}.json`)).catch(() => {})
       if (!await existsAsync(dir)) {
         mainCache.delete(dir)
@@ -1490,7 +1531,9 @@ export function install(rt) {
         return
       }
       const name = `${safeId(botId)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
+      assertWriteLease(lease, 'memory/archive')
       await mkdir(join(root, 'archive'), { recursive: true })
+      assertWriteLease(lease, 'memory/archive')
       await rename(dir, join(root, 'archive', name))
       mainCache.delete(dir)
       recallCache.delete(dir)
@@ -1498,7 +1541,7 @@ export function install(rt) {
       await pruneSnapshotsAsync()
       // The memory is in the archive from here: a log row that cannot be written must not
       // hide where it went, which the privacy guard needs to keep a private archive closed.
-      await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(ownScope(botId)), actor: 'user', actorName: 'user', botName: bot?.name, to: `archive/${name}` })
+      await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(ownScope(botId)), actor: 'user', actorName: 'user', botName: bot?.name, to: `archive/${name}` }, lease)
         .catch(error => rt.warn('ds-bot: archive of the memory of %s not logged: %s', bot?.name ?? botId, error))
       return join(root, 'archive', name)
     }).catch(error => rt.warn('ds-bot: memory of %s not archived: %s', bot?.name ?? botId, error))
@@ -1519,9 +1562,11 @@ export function install(rt) {
     recallCache.delete(dir)
     tailsRead.delete(join(dir, 'journal.jsonl'))
     return queued(async () => {
-      if (rt.readOnly() !== undefined) return
+      if (!canWriteNow()) return
+      const lease = captureWriteLease('memory/archive')
       // A change that was interrupted is finished first, so the archive holds it.
       await recoverPending()
+      assertWriteLease(lease, 'memory/archive')
       await unlink(summaryPath(room.id)).catch(() => {})
       if (!await existsAsync(dir)) {
         mainCache.delete(dir)
@@ -1530,13 +1575,15 @@ export function install(rt) {
         return
       }
       const name = `group-${safeId(room.id)}-${new Date().toISOString().replace(/[:.]/g, '-')}`
+      assertWriteLease(lease, 'memory/archive')
       await mkdir(join(root, 'archive'), { recursive: true })
+      assertWriteLease(lease, 'memory/archive')
       await rename(dir, join(root, 'archive', name))
       mainCache.delete(dir)
       recallCache.delete(dir)
       tailsRead.delete(join(dir, 'journal.jsonl'))
       await pruneSnapshotsAsync()
-      await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(groupScope(room.id)), actor: 'user', actorName: 'user', groupName: room.name, to: `archive/${name}` })
+      await journalRow({ id: randomUUID(), time: nextRowTime(), op: 'archive', scope: scopeKey(groupScope(room.id)), actor: 'user', actorName: 'user', groupName: room.name, to: `archive/${name}` }, lease)
     }).catch(error => rt.warn('ds-bot: memory of group %s not archived: %s', room.name, error))
   }
 
@@ -1786,10 +1833,12 @@ export function install(rt) {
     }
   }
   function writeFileAtomicSync(path, text) {
+    const lease = captureWriteLease('memory/snapshot')
     mkdirSync(dirname(path), { recursive: true })
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     try {
       writeFileSync(temp, text, 'utf8')
+      assertWriteLease(lease, 'memory/snapshot')
       replaceFileSync(temp, path)
     } catch (error) {
       try { unlinkSync(temp) } catch { /* ignore */ }
@@ -1816,7 +1865,7 @@ export function install(rt) {
     seenTimes.set(sessionId, time)
     if (ids !== undefined) seenAtIds.set(sessionId, new Set(ids))
     else if (prev !== time) seenAtIds.delete(sessionId)
-    if (rt.readOnly() !== undefined) return
+    if (!canWriteNow()) return
     try {
       writeFileAtomicSync(seenPath(sessionId), time)
     } catch (error) {
@@ -1825,7 +1874,7 @@ export function install(rt) {
     const stem = safeId(sessionId)
     if (snapshotOps.has(stem)) {
       void withSnapshotWrite(sessionId, async () => {
-        if (rt.readOnly() === undefined && seenTimes.get(sessionId) === time) {
+        if (canWriteNow() && seenTimes.get(sessionId) === time) {
           await writeText(seenPath(sessionId), time).catch(() => {})
         }
       })
@@ -1836,10 +1885,10 @@ export function install(rt) {
     seenTimes.set(sessionId, time)
     if (ids !== undefined) seenAtIds.set(sessionId, new Set(ids))
     else if (prev !== time) seenAtIds.delete(sessionId)
-    if (rt.readOnly() !== undefined) return
+    if (!canWriteNow()) return
     try {
       await withSnapshotWrite(sessionId, async () => {
-        if (rt.readOnly() !== undefined || seenTimes.get(sessionId) !== time) return
+        if (!canWriteNow() || seenTimes.get(sessionId) !== time) return
         await writeText(seenPath(sessionId), time)
       })
     } catch (error) {
@@ -1896,9 +1945,9 @@ export function install(rt) {
         if (snap.failed === undefined) {
           frozen.set(sessionId, snap.text)
           const stem = safeId(sessionId)
-          if (snapshotOps.has(stem) && rt.readOnly() === undefined) {
+          if (snapshotOps.has(stem) && canWriteNow()) {
             void withSnapshotWrite(sessionId, async () => {
-              if (rt.readOnly() === undefined && frozen.get(sessionId) === snap.text) {
+              if (canWriteNow() && frozen.get(sessionId) === snap.text) {
                 await writeText(path, snap.text).catch(() => {})
               }
             })
@@ -2076,14 +2125,14 @@ export function install(rt) {
       group = readGroup.text
     }
     const ownFullLegacy = hasLegacySystemEntries ? `${memoryRulesSection(bot)}\n\n${ownBody.text}` : undefined
-    if (rt.readOnly() === undefined) {
+    if (canWriteNow()) {
       try {
         if (ownFullLegacy !== undefined) {
           writeFileAtomicSync(path, ownFullLegacy)
           const stem = safeId(sessionId)
           if (snapshotOps.has(stem)) {
             void withSnapshotWrite(sessionId, async () => {
-              if (rt.readOnly() === undefined && frozen.get(sessionId) === ownFullLegacy) {
+              if (canWriteNow() && frozen.get(sessionId) === ownFullLegacy) {
                 await writeText(path, ownFullLegacy).catch(() => {})
               }
             })
@@ -3102,7 +3151,7 @@ export function install(rt) {
       const value = { hash, text: text.slice(0, SUMMARY_TEXT_MAX), at: Date.now() }
       summaries.set(panel.id, value)
       summaryFailures.delete(panel.id)
-      if (rt.readOnly() === undefined) await writeText(summaryPath(panel.id), JSON.stringify(value, null, 2))
+      if (canWriteNow()) await writeText(summaryPath(panel.id), JSON.stringify(value, null, 2))
     })().catch((error) => {
       summaryFailures.set(panel.id, { hash, model, message: error?.message ?? String(error) })
       rt.warn('ds-bot: memory summary for %s failed: %s', panel.name, error)

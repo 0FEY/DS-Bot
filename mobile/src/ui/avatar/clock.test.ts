@@ -5,9 +5,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { SHAPES } from '../../../../ds-bot/src/client/characters.js'
+import { SHAPES } from '../../../../ds-bot/src/shared/characters.js'
 import { DOZE_MS } from '../../../../ds-bot/src/client/avatar/stage.js'
-import { REST_MS } from '../../../../ds-bot/src/client/motion-rest.js'
+import { REST_MS } from '../../../../ds-bot/src/shared/motion-rest.js'
 import { Clock, IDLE_WAIT_MS, LiveMark, motionCapabilities, SLICE_MS, type Host, type Picture, type Signals } from './clock.ts'
 import { shownState } from './shown.ts'
 

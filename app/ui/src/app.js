@@ -924,6 +924,15 @@ export function App({ initialTeam } = {}) {
     actions.reportError(error, 'workspace')
   }, [actions])
   const rightPluginEntries = useSlotEntries(slots, RIGHT_PANE_TAB_SLOT)
+  useEffect(() => {
+    if (rightPluginEntries.length === 0) return undefined
+    let active = true
+    let dispose = null
+    void import('./lazy-client/right-plugin-bridge.js').then(({ syncPluginSideApps }) => {
+      if (active) dispose = syncPluginSideApps(rightPluginEntries)
+    }).catch(() => {})
+    return () => { active = false; dispose?.() }
+  }, [rightPluginEntries])
   const workspaceTabs = useMemo(
     () => buildWorkspaceTabs(rightPanel, rightPluginEntries),
     [rightPanel, rightPluginEntries, localeVersion],

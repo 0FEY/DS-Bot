@@ -96,7 +96,7 @@ test('built ui/dist stays within eager JS budget, extracts ds-bot CSS into stati
   assert.match(cssText, /\.bt-bubble/, 'build-time extracted ds-bot conversation CSS must live in static index.css')
 
   const allAssets = readdirSync(join(distDir, 'assets'))
-  for (const prefix of ['settings-', 'right-panel-', 'browser-pane-', 'live-', 'model-menu-', 'secret-card-', 'connectors-', 'goal-', 'member-status-', 'widget-cell-', 'computer-', 'learning-card-', 'questions-', 'approval-dock-', 'agent-badge-', 'image-lightbox-', 'queue-dock-']) {
+  for (const prefix of ['settings-', 'right-panel-', 'browser-pane-', 'live-', 'model-menu-', 'secret-card-', 'connectors-', 'goal-', 'member-status-', 'widget-cell-', 'computer-', 'learning-card-', 'questions-', 'approval-dock-', 'agent-badge-', 'image-lightbox-', 'queue-dock-', 'side-app-card-', 'reload-recovery-']) {
     assert.ok(
       allAssets.some(f => f.startsWith(prefix) && f.endsWith('.js')),
       `expected lazy chunk starting with "${prefix}" in ui/dist/assets/`,
