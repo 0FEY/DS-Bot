@@ -3335,6 +3335,7 @@ export function install(rt) {
   }
 
   const heldBackRuns = new Map()
+  const activeHeldSources = new Set()
   async function hasHeldPartDelivery(target, work) {
     if (!work.activeDeliveryKey) return 'absent'
     const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
@@ -3396,8 +3397,17 @@ export function install(rt) {
   // recover in parallel.
   function heldBackKeyOf(sessionId, owner) {
     if (owner?.botId !== undefined) {
-      const thread = threadOfPart(rt.botOf(owner.botId), sessionId)
-      if (thread?.thread === 'task') return taskAddress(thread.taskId) ?? `task:${thread.taskId}`
+      const bot = rt.botOf(owner.botId)
+      const thread = threadOfPart(bot, sessionId)
+      if (thread?.thread === 'task') {
+        const live = threadCurrentOfPart(bot, sessionId)
+        if (live !== undefined || (owner.next !== undefined && rt.taskOwners?.has(owner.next))) {
+          return taskAddress(thread.taskId) ?? `task:${thread.taskId}`
+        }
+        return owner.roomId !== undefined
+          ? `room:${owner.roomId}`
+          : (foregroundAddress(owner.botId) ?? `dm:${owner.botId}`)
+      }
       if (owner.roomId !== undefined) return roomMemberAddress(owner.roomId, owner.botId) ?? `room:${owner.roomId}:${owner.botId}`
       if (thread?.thread === 'current') return foregroundAddress(owner.botId) ?? `dm:${owner.botId}`
       if (owner.next !== undefined) {
@@ -3419,8 +3429,8 @@ export function install(rt) {
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
       if (heldBackKeyOf(sessionId, owner) !== key) continue
       const target = threadTargetOf(sessionId, owner)
-      if (target === sessionId) units.push({ kind: 'same', sessionId })
-      else if (!targets.has(target)) targets.set(target, { kind: 'target', target })
+      if (target === sessionId) units.push({ kind: 'same', key, sessionId })
+      else if (!targets.has(target)) targets.set(target, { kind: 'target', key, target })
     }
     units.push(...targets.values())
     return units
@@ -3549,6 +3559,7 @@ export function install(rt) {
     const byTarget = new Map()
     let insertionIndex = 0
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+      if (unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
       const target = threadTargetOf(sessionId, owner)
       if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
       if (unit?.kind === 'target' && (target === sessionId || target !== unit.target)) continue
@@ -3566,7 +3577,11 @@ export function install(rt) {
     }
 
     for (const { sessionId, owner } of samePart) {
-      if (switches.has(sessionId)) continue
+      if (switches.has(sessionId) || activeHeldSources.has(sessionId)) {
+        if (activeHeldSources.has(sessionId)) retryNeeded = true
+        continue
+      }
+      activeHeldSources.add(sessionId)
       try {
         const hadFresh = owner.freshId !== undefined
         const orphanPending = await retireOrphanFresh(sessionId, owner)
@@ -3600,6 +3615,8 @@ export function install(rt) {
       } catch (error) {
         retryNeeded = true
         rt.warn('ds-bot: input kept in part %s was not handed on: %s', sessionId, error)
+      } finally {
+        activeHeldSources.delete(sessionId)
       }
     }
 
@@ -3608,9 +3625,10 @@ export function install(rt) {
       let blockedIdx = -1
       for (let i = 0; i < group.length; i += 1) {
         const entry = group[i]
-        if (switches.has(entry.sessionId)) {
+        if (switches.has(entry.sessionId) || activeHeldSources.has(entry.sessionId)) {
           entry.active = true
           blockedIdx = i
+          if (activeHeldSources.has(entry.sessionId)) retryNeeded = true
           continue
         }
         if (entry.owner.missing === true || entry.owner.contentBlocked === true) {
@@ -3645,11 +3663,13 @@ export function install(rt) {
       // Re-verify destination after async source resolution: if the destination started
       // switching or already moved on to a newer part, defer so we never deliver handoffs,
       // input, or reminders onto a retiring part.
-      if (switches.has(target) || ready.some(entry => threadTargetOf(entry.sessionId, entry.owner) !== target)) {
+      if (switches.has(target)
+        || ready.some(entry => activeHeldSources.has(entry.sessionId) || threadTargetOf(entry.sessionId, entry.owner) !== target)) {
         retryNeeded = true
         continue
       }
 
+      for (const entry of ready) activeHeldSources.add(entry.sessionId)
       try {
         // Re-arm tool-history recovery on `target` before delivering handoffs or held
         // input so a retry after new-part init failure or host restart keeps the 1-attempt
@@ -3739,6 +3759,8 @@ export function install(rt) {
         retryNeeded = true
         rt.warn('ds-bot: input kept in parts targeting %s was not handed on: %s', target, error)
         continue
+      } finally {
+        for (const entry of ready) activeHeldSources.delete(entry.sessionId)
       }
 
       for (const { sessionId, owner } of ready) {

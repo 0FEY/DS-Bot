@@ -1583,8 +1583,10 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
     assert.deepEqual(optionsSeen[0], { activationTimeoutMs: 80, activationCancelTimeoutMs: 160 })
     block = false
     release.resolve()
-    await settle(() => handoffCommitted(blocked), 2500, 'blocked target handoff commits after its activation is released')
+    await initial
     await recheck
+    await recovered.heldBack()
+    await settle(() => handoffCommitted(blocked), 2500, 'blocked target handoff commits after its activation is released')
     await recovered.heldBack()
     await settle(() => deliveries(blocked).length === 1, 1500, 'blocked target forwards after its activation is released')
     assert.equal(deliveries(ready).length, 1)
@@ -1725,4 +1727,92 @@ test('real DSH cold snapshot: queued legacy direct card waits for upgrade migrat
   assert.equal(recovered.coordDb.getWork(workId).status, 'stopped')
   assert.equal(committed(), 0)
   assert.equal(calls(), 0)
+})
+
+test('real DSH retired legacy task switching entry shares foreground heldBack ownership across B->C retarget', { timeout: 15_000 }, async (t) => {
+  const { root, rt, teamDir, seenPrompts } = await createRealDshHost(t, {})
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Migrated Retarget Fixture', role: 'Tester', model: 'pool-test/m1' })
+  const targetB = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(targetB)?.status === 'idle' && root.agents.get(targetB)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+
+  const { sessionId: sourceA } = await rt.createManagedSession({ cwd: teamDir })
+  const { sessionId: taskSource } = await rt.createManagedSession({ cwd: teamDir })
+  const { sessionId: taskTarget } = await rt.createManagedSession({ cwd: teamDir })
+  const task = {
+    id: 'legacy-retarget-task',
+    title: 'Retired legacy task',
+    status: 'running',
+    sessionId: taskTarget,
+    segments: [{ sessionId: taskSource, endedAt: Date.now() - 1500 }],
+  }
+  rt.state.bots[bot.id].segments = [{ sessionId: sourceA, endedAt: Date.now() - 1000 }]
+  ;(rt.state.bots[bot.id].tasks ??= []).push(task)
+  rt.state.switching[sourceA] = { botId: bot.id }
+  rt.state.switching[taskSource] = { botId: bot.id, next: taskTarget }
+  await rt.save()
+  const retired = await rt.reconcileTasksAfterRestart()
+  assert.equal(retired.retiredStateTasks, 1)
+  assert.equal(task.status, 'stopped')
+  assert.equal(rt.taskOwners.has(taskTarget), false)
+
+  const transferId = 'transfer-migrated-retarget-unique'
+  const marker = 'UNIQUE_MIGRATED_RETARGET_MARKER'
+  const sourceAgent = root.agents.get(sourceA)
+  sourceAgent.send(createUserMessage({
+    content: [{ type: 'text', text: marker }],
+    source: { kind: 'user', transferId },
+  }), 'next-turn', false, { idempotencyKey: transferId })
+  await root.sessions.flush(sourceAgent.session)
+
+  const flushEntered = Promise.withResolvers()
+  const releaseFlush = Promise.withResolvers()
+  t.after(() => releaseFlush.resolve())
+  let delayedFlush = false
+  const origFlush = root.sessions.flush.bind(root.sessions)
+  root.sessions.flush = async (session) => {
+    const result = await origFlush(session)
+    const hasMarker = session?.id === targetB
+      && session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.transferId === transferId)
+    if (!delayedFlush && hasMarker) {
+      delayedFlush = true
+      flushEntered.resolve()
+      await releaseFlush.promise
+    }
+    return result
+  }
+
+  let firstHeldBack
+  try {
+    firstHeldBack = rt.heldBack()
+    await Promise.race([
+      flushEntered.promise,
+      delay(5000).then(() => { throw new Error('initial B forward flush never entered') }),
+    ])
+    const countTransfer = sid => (root.agents.get(sid)?.session.snapshotEvents() ?? [])
+      .filter(e => e.type === 'user/message' && e.data?.source?.transferId === transferId).length
+    assert.equal(countTransfer(targetB), 1)
+    await settle(() => root.agents.get(targetB)?.status === 'idle', 5000, 'targetB turn settled before retarget')
+
+    const targetC = (await rt.recoverNewPart(bot.id, targetB, { manual: true, clean: true })).sessionId
+    await settle(() => rt.chatOf(bot.id) === targetC && targetC !== targetB && root.agents.get(targetC)?.status === 'idle', 2500, 'manual new part completed')
+
+    const secondHeldBack = rt.heldBack()
+    await delay(500)
+    assert.equal(countTransfer(targetC), 0, 'retargeted C must not receive a duplicate forward while A->B flush is in flight')
+
+    releaseFlush.resolve()
+    await Promise.all([firstHeldBack, secondHeldBack])
+    await rt.heldBack()
+
+    assert.equal(countTransfer(targetB), 1)
+    assert.equal(countTransfer(targetC), 0)
+    const modelCalls = [...seenPrompts.values()].flat()
+      .filter(history => history.some(m => m.role === 'user' && m.text.includes(marker))).length
+    assert.equal(modelCalls, 1)
+  } finally {
+    root.sessions.flush = origFlush
+    releaseFlush.resolve()
+    await firstHeldBack?.catch(() => {})
+  }
 })
