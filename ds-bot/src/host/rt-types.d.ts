@@ -16,6 +16,8 @@ export interface HostRuntime {
   actionableGroupSecretSession: any
   /** @owner src/host/groups.js */
   activeRoomBatchKey: any
+  /** @owner src/host/turns.js */
+  activeRoomSubagentTurn: any
   /** @owner src/host/bot-tasks.js */
   activeRoomTasks: any
   /** @owner src/host/turns.js */
@@ -214,6 +216,8 @@ export interface HostRuntime {
   cancelWorkByUser: any
   /** @owner src/host/bot-tasks.js */
   canMoveForeground: any
+  /** @owner src/host/turns.js */
+  canStopRoomActivity: any
   /** @owner src/host/secrets.js */
   canUseSecret: any
   /** @owner src/host/capabilities.js */
@@ -615,6 +619,8 @@ export interface HostRuntime {
   /** @owner src/host/groups.js */
   greetRoom: any
   /** @owner src/host/groups.js */
+  groupActivityContext: any
+  /** @owner src/host/groups.js */
   groupLine: any
   /** @owner src/host/groups.js */
   groupLinesAfter: any
@@ -632,6 +638,8 @@ export interface HostRuntime {
   groupSecretSession: any
   /** @owner src/host/store.js */
   groupSessionsOf: any
+  /** @owner src/host/approvals.js */
+  groupTurnApprovalIds: any
   /** @owner src/host/secrets.js */
   groupVaultMask: any
   /** @owner src/host/secrets.js */
@@ -672,6 +680,8 @@ export interface HostRuntime {
   hasPendingRecovery: any
   /** @owner src/host/resume.js */
   hasPendingTaskReport: any
+  /** @owner src/host/turns.js */
+  hasRoomActivityJobs: any
   /** @owner src/host/room-reports.js */
   hasRoomReportFor: any
   /** @owner src/host/bot-tasks.js */
@@ -1550,8 +1560,12 @@ export interface HostRuntime {
   stopMemberWork: any
   /** @owner src/host/groups.js */
   stopOtherRoomWork: any
+  /** @owner src/host/turns.js */
+  stoppedRoomBackgroundAt: any
   /** @owner src/host/bot-tasks.js */
   stopRetiringTasks: any
+  /** @owner src/host/turns.js */
+  stopRoomActivity: any
   /** @owner src/host/groups.js */
   stopRoomRound: any
   /** @owner src/host/bot-tasks.js */
