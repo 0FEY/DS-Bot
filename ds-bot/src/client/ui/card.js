@@ -202,10 +202,10 @@ function SettledFrame({
       h('span', { className: 'bt-q-text' }, title ? h('span', { className: 'bt-q-title' }, title) : null),
       statusTrailing,
       h('span', { className: 'bt-q-chevron', 'aria-hidden': true }, h(ChevronDownIcon)))
-    : h('div', { className: 'bt-q-head' },
+    : (icon || title || statusTrailing) ? h('div', { className: 'bt-q-head' },
         icon ? h('span', { className: 'bt-card-icon', 'aria-hidden': true }, icon) : null,
         h('div', { className: 'bt-q-text' }, title ? h('p', { className: 'bt-q-title' }, title) : null),
-        statusTrailing)
+        statusTrailing) : null
 
   const body = h('div', {
     ref: cardRef,
@@ -302,7 +302,7 @@ export function CardDock({ className = '', children }) {
 export const CARD_CSS = `
 :where(.bt-card-dock){display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;min-width:0}
 :where(.bt-card-dock:empty){display:none}
-:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center}
+:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:22px}
 :where(.bt-card-dot){flex:none;width:8px;height:8px;margin-top:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
 :where(.bt-card-dot[data-tone=star]){background:var(--bt-star)}
 :where(.bt-card-dot[data-tone=warn]){background:var(--bt-warn)}
@@ -311,6 +311,9 @@ export const CARD_CSS = `
 :where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
 .bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
+.bt-q-submit .bt-card-kbd{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 44%,transparent);font-weight:600;opacity:1}
+.bt-q:not(.bt-q-raised)>.bt-card-error{margin:0}
+.bt-q-raised>.bt-card-error{margin:0 16px 8px 20px}
 .bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}

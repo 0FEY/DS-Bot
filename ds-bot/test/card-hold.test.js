@@ -693,7 +693,7 @@ test('settled question and settled view cards expand and collapse cleanly with l
   const vExpand = find(vTree, node => node.props?.className?.includes('bt-q-expand'))
   assert.ok(vExpand)
   const viewBody = [childOf(vExpand)].flat(Infinity)[0]
-  assert.equal(viewBody.props.settled, true)
+  assert.equal(viewBody.type.name, 'SettledViewBody', 'the expanded body keeps the chart menu wiring')
   assert.deepEqual(plain(viewBody.props.view), viewBlueprint)
   find(vTree, node => node.props?.className?.includes('bt-q-fold')).props.onClick()
   vTree = vInstance.render()

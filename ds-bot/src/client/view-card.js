@@ -1,4 +1,4 @@
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { ViewMenuList as CoreViewMenuList, WidgetView as CoreWidgetView, ViewUi } from 'deep-view/react'
 import { MarkdownText } from './dsh-primitives.js'
 import { DotsIcon } from './icons.js'
@@ -71,6 +71,14 @@ function ChartMenu({ charts }) {
 export function ViewBody({ view, onSubmit, settled = false, answer = null, busy = false, footStart = null, registerChart, refreshCharts }) {
   return h('div', { className: 'dv-view-body' },
     h(WidgetView, { view, onSubmit, settled, answer, busy, footStart: settled ? null : footStart, registerChart, refreshCharts }))
+}
+
+// A settled view's expanded body keeps the chart ⋯ menu (table view, copy, save).
+export function SettledViewBody({ view, answer = null }) {
+  const { charts, registerChart, refreshCharts } = useChartHandles()
+  const body = h(ViewBody, { view, settled: true, answer, registerChart, refreshCharts })
+  if (!viewHasCharts(view)) return body
+  return h(Fragment, null, h('div', { className: 'bt-view-expand-tools' }, h(ChartMenu, { charts })), body)
 }
 
 // A show_view blueprint in the card frame. A view that only shows (a chart, a table,

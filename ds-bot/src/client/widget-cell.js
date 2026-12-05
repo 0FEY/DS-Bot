@@ -10,7 +10,7 @@ import { heldCardKey } from './sources.js'
 import { DEEP_VIEW_CSS } from 'deep-view/react'
 import { asText, checkShownView, choiceValue, inputDefault, resolve, viewInputs, viewScope } from 'deep-view/core'
 import { wrapCellBoundary } from './error-boundary.js'
-import { ViewBody, ViewCard, ViewMenuList, WidgetView } from './view-card.js'
+import { SettledViewBody, ViewCard, ViewMenuList, WidgetView } from './view-card.js'
 
 const Card = ViewCard
 export { ViewCard, ViewMenuList, WidgetView }
@@ -154,7 +154,7 @@ export function SettledView({ id, title, view, answer = null, closed }) {
       summary.kvRows.map((row, index) => h('div', { key: `${row.key}-${index}`, className: 'bt-q-kv-row' },
         h('span', { className: 'bt-q-kv-key' }, row.key),
         h('span', { className: 'bt-q-kv-val' }, row.value)))) : null,
-  }, h(ViewBody, { view, settled: true, answer }))
+  }, h(SettledViewBody, { view, answer }))
 }
 
 // A view waiting for its answer, inline at its call or raised in the dock. Keeps its
@@ -335,7 +335,8 @@ body{
 .bt-q-inline .bt-q.bt-view-display{max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px))}
 body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) * 100%)}
 .bt-q{--dv-q-edge:var(--bt-q-edge);--dv-q-rule:var(--bt-q-rule);--dv-q-rule-2:var(--bt-q-rule-2)}
-.bt-view-card:hover .dv-view-tools{opacity:1}
+.bt-view-card:hover .dv-view-tools,.bt-view-settled:hover .dv-view-tools{opacity:1}
+.bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
 /* Option rows in a blueprint read exactly like a question card's rows. */
 .bt-view-card:not(.bt-q-raised)>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
 .bt-view-card:not(.bt-q-raised)>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}

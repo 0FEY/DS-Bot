@@ -39721,13 +39721,13 @@ function SettledFrame({
     (0, import_react4.createElement)("span", { className: "bt-q-text" }, title ? (0, import_react4.createElement)("span", { className: "bt-q-title" }, title) : null),
     statusTrailing,
     (0, import_react4.createElement)("span", { className: "bt-q-chevron", "aria-hidden": true }, (0, import_react4.createElement)(ChevronDownIcon))
-  ) : (0, import_react4.createElement)(
+  ) : icon3 || title || statusTrailing ? (0, import_react4.createElement)(
     "div",
     { className: "bt-q-head" },
     icon3 ? (0, import_react4.createElement)("span", { className: "bt-card-icon", "aria-hidden": true }, icon3) : null,
     (0, import_react4.createElement)("div", { className: "bt-q-text" }, title ? (0, import_react4.createElement)("p", { className: "bt-q-title" }, title) : null),
     statusTrailing
-  );
+  ) : null;
   const body = (0, import_react4.createElement)(
     "div",
     {
@@ -39826,7 +39826,7 @@ function CardDock({ className = "", children }) {
 var CARD_CSS = `
 :where(.bt-card-dock){display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;min-width:0}
 :where(.bt-card-dock:empty){display:none}
-:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center}
+:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:22px}
 :where(.bt-card-dot){flex:none;width:8px;height:8px;margin-top:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
 :where(.bt-card-dot[data-tone=star]){background:var(--bt-star)}
 :where(.bt-card-dot[data-tone=warn]){background:var(--bt-warn)}
@@ -39835,6 +39835,9 @@ var CARD_CSS = `
 :where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
 .bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
+.bt-q-submit .bt-card-kbd{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 44%,transparent);font-weight:600;opacity:1}
+.bt-q:not(.bt-q-raised)>.bt-card-error{margin:0}
+.bt-q-raised>.bt-card-error{margin:0 16px 8px 20px}
 .bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}
@@ -45585,6 +45588,12 @@ function ViewBody({ view, onSubmit, settled = false, answer = null, busy = false
     (0, import_react21.createElement)(WidgetView2, { view, onSubmit, settled, answer, busy, footStart: settled ? null : footStart, registerChart, refreshCharts })
   );
 }
+function SettledViewBody({ view, answer = null }) {
+  const { charts, registerChart, refreshCharts } = useChartHandles2();
+  const body = (0, import_react21.createElement)(ViewBody, { view, settled: true, answer, registerChart, refreshCharts });
+  if (!viewHasCharts(view)) return body;
+  return (0, import_react21.createElement)(import_react21.Fragment, null, (0, import_react21.createElement)("div", { className: "bt-view-expand-tools" }, (0, import_react21.createElement)(ChartMenu, { charts })), body);
+}
 function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismiss, busy = false, raised = false, settled = false, answer = null, className = "" }) {
   const { charts, registerChart, refreshCharts } = useChartHandles2();
   const display = !viewHasControls(view);
@@ -46463,10 +46472,11 @@ function useAnswer(send, readOnly) {
     try {
       await send(choice);
     } catch (failure) {
-      if (mountedRef.current) setError(hostText(failure?.message ?? String(failure)));
-    } finally {
       busyRef.current = false;
-      if (mountedRef.current) setBusy(false);
+      if (mountedRef.current) {
+        setError(hostText(failure?.message ?? String(failure)));
+        setBusy(false);
+      }
     }
   }, [send, readOnly]);
   return { busy, error, answer };
@@ -46557,7 +46567,7 @@ function ToolApprovalCard({
       ] : onOpenChat ? [{ key: "open", label: openChatLabel || t("Open chat"), variant: "secondary", onClick: onOpenChat }] : null
     },
     code ? (0, import_react27.createElement)("pre", { className: "bt-approval-code" }, (0, import_react27.createElement)("code", null, code)) : null,
-    detailText ? (0, import_react27.createElement)("p", { className: "bt-approval-text" }, detailText) : null,
+    detailText && detailText !== title ? (0, import_react27.createElement)("p", { className: "bt-approval-text" }, detailText) : null,
     reason ? (0, import_react27.createElement)("p", { className: "bt-approval-reason" }, reason) : null,
     reviewNote ? (0, import_react27.createElement)("p", { className: "bt-approval-review", role: "status" }, reviewNote) : null,
     scopeText ? (0, import_react27.createElement)("p", { className: "bt-approval-scope" }, scopeText) : null
@@ -46572,6 +46582,7 @@ function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = nul
     ...frame3,
     className: ["bt-approval", className].filter(Boolean).join(" "),
     icon: icon3,
+    dotTone: icon3 ? null : "star",
     headMeta,
     busy,
     error,
@@ -46600,8 +46611,12 @@ function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = nul
   });
 }
 var APPROVAL_CARD_CSS = `
-.bt-q.bt-approval-fill{width:100%;max-width:none;box-sizing:border-box}
-.bt-q.bt-approval.bt-q-raised{width:100%;max-width:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-star) 35%,var(--bt-line)),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
+.bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
+/* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
+.bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
+.bt-q.bt-approval-flat .bt-card-dot{display:none}
+.dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
+.bt-q.bt-approval.bt-q-raised{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-star) 35%,var(--bt-line)),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .bt-q.bt-approval.bt-q-raised:focus-within{box-shadow:inset 0 0 0 1.5px var(--bt-accent),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-approval-tool{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-family:var(--bt-mono);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
@@ -46611,6 +46626,7 @@ var APPROVAL_CARD_CSS = `
 .bt-approval-scope{margin:0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-q.bt-approval:not(.bt-q-raised){gap:8px}
 .bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:4px}
+.bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
 .bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-text,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
 .bt-approval .bt-card-kbd{display:none}
 .bt-approval:focus-within .bt-card-kbd{display:inline-flex}
@@ -46804,7 +46820,7 @@ function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     setClosed(true);
     return Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
       setClosed(false);
-      actions.reportError?.(error, "computer");
+      throw error;
     });
   };
   return (0, import_react28.createElement)(AppAccessCard, {
@@ -47303,7 +47319,7 @@ function SettledView({ id, title, view, answer = null, closed }) {
         (0, import_react29.createElement)("span", { className: "bt-q-kv-val" }, row.value)
       ))
     ) : null
-  }, (0, import_react29.createElement)(ViewBody, { view, settled: true, answer }));
+  }, (0, import_react29.createElement)(SettledViewBody, { view, answer }));
 }
 function PendingView({ sessionId, view, actions, inline, bare: bare2 = false }) {
   const [answered, setAnswered] = (0, import_react29.useState)(null);
@@ -47477,7 +47493,8 @@ body{
 .bt-q-inline .bt-q.bt-view-display{max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px))}
 body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) * 100%)}
 .bt-q{--dv-q-edge:var(--bt-q-edge);--dv-q-rule:var(--bt-q-rule);--dv-q-rule-2:var(--bt-q-rule-2)}
-.bt-view-card:hover .dv-view-tools{opacity:1}
+.bt-view-card:hover .dv-view-tools,.bt-view-settled:hover .dv-view-tools{opacity:1}
+.bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
 /* Option rows in a blueprint read exactly like a question card's rows. */
 .bt-view-card:not(.bt-q-raised)>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
 .bt-view-card:not(.bt-q-raised)>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}

@@ -69,7 +69,8 @@ export function matchApprovalShortcut(event, {
   return null
 }
 
-// One answer at a time; a failure shows on the card and frees the buttons.
+// One answer at a time. A sent answer keeps the buttons off until the host
+// withdraws the card; a failure shows on the card and frees them.
 function useAnswer(send, readOnly) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -87,10 +88,11 @@ function useAnswer(send, readOnly) {
     try {
       await send(choice)
     } catch (failure) {
-      if (mountedRef.current) setError(hostText(failure?.message ?? String(failure)))
-    } finally {
       busyRef.current = false
-      if (mountedRef.current) setBusy(false)
+      if (mountedRef.current) {
+        setError(hostText(failure?.message ?? String(failure)))
+        setBusy(false)
+      }
     }
   }, [send, readOnly])
   return { busy, error, answer }
@@ -181,7 +183,7 @@ export function ToolApprovalCard({
         : null,
   },
   code ? h('pre', { className: 'bt-approval-code' }, h('code', null, code)) : null,
-  detailText ? h('p', { className: 'bt-approval-text' }, detailText) : null,
+  detailText && detailText !== title ? h('p', { className: 'bt-approval-text' }, detailText) : null,
   reason ? h('p', { className: 'bt-approval-reason' }, reason) : null,
   reviewNote ? h('p', { className: 'bt-approval-review', role: 'status' }, reviewNote) : null,
   scopeText ? h('p', { className: 'bt-approval-scope' }, scopeText) : null)
@@ -201,6 +203,7 @@ export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswe
     ...frame,
     className: ['bt-approval', className].filter(Boolean).join(' '),
     icon,
+    dotTone: icon ? null : 'star',
     headMeta,
     busy,
     error,
@@ -222,8 +225,12 @@ export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswe
 }
 
 export const APPROVAL_CARD_CSS = `
-.bt-q.bt-approval-fill{width:100%;max-width:none;box-sizing:border-box}
-.bt-q.bt-approval.bt-q-raised{width:100%;max-width:none;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-star) 35%,var(--bt-line)),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
+.bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
+/* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
+.bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
+.bt-q.bt-approval-flat .bt-card-dot{display:none}
+.dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
+.bt-q.bt-approval.bt-q-raised{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-star) 35%,var(--bt-line)),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .bt-q.bt-approval.bt-q-raised:focus-within{box-shadow:inset 0 0 0 1.5px var(--bt-accent),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-approval-tool{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-family:var(--bt-mono);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
@@ -233,6 +240,7 @@ export const APPROVAL_CARD_CSS = `
 .bt-approval-scope{margin:0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-q.bt-approval:not(.bt-q-raised){gap:8px}
 .bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:4px}
+.bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
 .bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-text,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
 .bt-approval .bt-card-kbd{display:none}
 .bt-approval:focus-within .bt-card-kbd{display:inline-flex}

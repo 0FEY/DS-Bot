@@ -312,9 +312,9 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
 
         // A waiting approval is the one approval card, not a task summary.
         isApproval && approvalItem.kind === 'computer-app'
-          ? h(AppAccessCard, { ask: approvalItem.ask, botName: ownerBot?.name, actions, readOnly, as: 'div', wrap: false, className: 'bt-approval-fill bt-btask-approval' })
+          ? h(AppAccessCard, { key: itemKey, ask: approvalItem.ask, botName: ownerBot?.name, actions, readOnly, as: 'div', wrap: false, className: 'bt-approval-fill bt-approval-flat' })
           : isApproval
-            ? h(ToolApprovalCard, { approval: approvalItem.approval, actions, readOnly, className: 'bt-approval-fill bt-btask-approval' })
+            ? h(ToolApprovalCard, { key: itemKey, approval: approvalItem.approval, actions, readOnly, title: item.title, className: 'bt-approval-fill bt-approval-flat' })
             : h('div', { className: 'bt-btask-title' }, item.title),
 
         !isApproval && task
@@ -714,7 +714,6 @@ export const TASKS_CSS = `
 
 .bt-btask-title{font-size:15px;line-height:21px;font-weight:600;letter-spacing:-.012em;color:var(--bt-ink);overflow-wrap:anywhere}
 
-/* Clean inset monospace command strip (zero card-in-card clutter) */
 
 .bt-btask-desc{font-size:13px;line-height:19px;color:var(--bt-ink-2);white-space:pre-wrap;overflow-wrap:anywhere}
 .bt-btask-err{font-size:12px;line-height:17px;color:var(--bt-danger);padding:7px 10px;border-radius:10px;background:var(--bt-danger-soft)}

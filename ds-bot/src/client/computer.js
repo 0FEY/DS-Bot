@@ -156,7 +156,7 @@ export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     setClosed(true)
     return Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
       setClosed(false)
-      actions.reportError?.(error, 'computer')
+      throw error
     })
   }
   return h(AppAccessCard, {
