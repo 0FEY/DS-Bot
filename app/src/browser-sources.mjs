@@ -1725,8 +1725,8 @@ function sleepMs(ms, signal) {
  */
 export function appBoundRows(dbPath) {
   let db
-  try { db = new DatabaseSync(dbPath, { readOnly: true }) } catch { return null }
   try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
     if (!hasTable(db, 'cookies')) return { locked: [], readable: 0 }
     const rows = db.prepare('SELECT name, host_key AS domain, hex(substr(encrypted_value, 1, 3)) AS prefix FROM cookies').all()
     const locked = []
@@ -1737,7 +1737,11 @@ export function appBoundRows(dbPath) {
       } else readable += 1
     })
     return { locked, readable }
-  } finally { db.close() }
+  } catch {
+    return null
+  } finally {
+    db?.close()
+  }
 }
 
 async function harvestCloned(source, workDir, opts = {}) {
