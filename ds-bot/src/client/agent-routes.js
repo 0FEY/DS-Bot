@@ -9,12 +9,16 @@ export { AGENT_BADGES, isLocalRoute, routeOf, splitProfileRoute } from './agent-
 
 const CUSTOM = ['AC', 'rose']
 
-export const logoOf = engine => (cliOf(engine) === undefined ? undefined : AGENT_LOGOS[cliOf(engine)])
+export const logoOf = (engine) => {
+  const cli = cliOf(engine)
+  return cli !== undefined && Object.hasOwn(AGENT_LOGOS, cli) ? AGENT_LOGOS[cli] : undefined
+}
 
 export const badgeOf = (engine) => {
   if (typeof engine !== 'string') return undefined
   if (engine.startsWith(CUSTOM_PREFIX)) return CUSTOM
-  return cliOf(engine) === undefined ? undefined : AGENT_BADGES[cliOf(engine)]
+  const cli = cliOf(engine)
+  return cli !== undefined && Object.hasOwn(AGENT_BADGES, cli) ? AGENT_BADGES[cli] : undefined
 }
 
 // The models a pick can go to from `ref`: a local agent lists only its own, and

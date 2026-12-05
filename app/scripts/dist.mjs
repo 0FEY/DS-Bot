@@ -4,6 +4,7 @@
 // minutes at a time. Finished downloads stay in electron-builder's cache, so a new run picks up
 // where the failed one stopped.
 import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
@@ -81,8 +82,29 @@ export async function dist(args, options = {}) {
   }
 }
 
+/**
+ * Derive electron-builder publish channel CLI flags from the package version when the caller
+ * has not explicitly overridden `publish.channel`. Pre-release builds like `0.4.7-alpha.1`
+ * emit `alpha.yml` / `alpha-linux.yml` so alpha users receive updates on their own channel
+ * without touching stable `latest.yml`.
+ * @param {string} version
+ * @param {string[]} [cliArgs]
+ * @returns {string[]}
+ */
+export function publishChannelArgs(version, cliArgs = []) {
+  if (cliArgs.some(arg => /(?:^--config\.publish\.channel(?:=|$)|^-c\.publish\.channel(?:=|$))/u.test(String(arg)))) {
+    return []
+  }
+  const match = /^\d+\.\d+\.\d+-([a-z][0-9a-z-]*)(?:\.|$)/iu.exec(String(version ?? '').trim())
+  if (match === null) return []
+  const preChannel = match[1].toLowerCase()
+  return preChannel === 'alpha' || preChannel === 'beta' ? [`-c.publish.channel=${preChannel}`] : []
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { code, signal } = await dist(['--publish', 'never', ...process.argv.slice(2)])
+  const cliArgs = process.argv.slice(2)
+  const pkgVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+  const { code, signal } = await dist(['--publish', 'never', ...publishChannelArgs(pkgVersion, cliArgs), ...cliArgs])
   if (signal !== null) process.kill(process.pid, signal)
   process.exitCode = code ?? 1
 }

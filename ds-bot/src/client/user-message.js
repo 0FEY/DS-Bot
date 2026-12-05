@@ -13,7 +13,7 @@ import { CheckIcon, CloseIcon, CopyIcon, EyeIcon, FileIcon, HideIcon, ImageIcon 
 import { t } from './i18n.js'
 import { lruGet, lruSet } from './memo.js'
 import { noHover } from './motion.js'
-import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useCloseLayer, useEscape, useModalFocusTrap } from './overlay-hooks.js'
 import { messagePopupRoot } from './popup-ownership.js'
 import { clockLabel, clockTime, messageClock } from './text.js'
 import { messageAnchor } from './message-jump.js'
@@ -211,6 +211,7 @@ function EarlierImageLightbox({ popupRoot, previewSrc, sessionId, attachmentId, 
   const closeButton = useRef(null)
   useModalFocusTrap(dialog, open && popupRoot !== popupRoot.ownerDocument.body, { initialFocusRef: closeButton })
   useEscape(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
+  useCloseLayer(onClose, open, { priority: ESCAPE_PRIORITY.LIGHTBOX })
   useEffect(() => {
     if (!open || !sessionId || !attachmentId) {
       setFullSrc(null)

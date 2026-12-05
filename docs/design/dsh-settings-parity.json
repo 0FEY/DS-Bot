@@ -158,7 +158,7 @@
     },
     "settings.general.item::permission::dsh-client-ui-permission-presets": {
       "status": "implemented",
-      "location": "Settings -> General -> Advanced -> Default preset",
+      "location": "Settings -> General -> New Bots -> Default permissions",
       "anchors": [
         {
           "file": "app/ui/src/engine-settings-bridge.js",
@@ -731,7 +731,7 @@
     },
     "dsh-permission-presets::defaultPreset": {
       "status": "implemented",
-      "location": "Settings -> General -> Advanced -> Default preset",
+      "location": "Settings -> General -> New Bots -> Default permissions",
       "anchors": [
         {
           "file": "app/ui/src/engine-settings.js",

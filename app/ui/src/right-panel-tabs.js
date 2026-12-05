@@ -54,6 +54,7 @@ function resolveOpenPreviews(panel) {
         path: entry.path,
         line: entry.line ?? null,
         sessionId: entry.sessionId ?? null,
+        botId: entry.botId ?? null,
         root: entry.root ?? null,
         fallback: typeof entry.fallback === 'function' ? entry.fallback : null,
       })

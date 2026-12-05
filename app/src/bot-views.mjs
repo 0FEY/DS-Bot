@@ -43,6 +43,7 @@ export class BotViews {
   #dormant = new Map()
   #tokens = new Map()
   #clients = new Map()
+  #drainingClients = new Map()
   #server
   #wss
   #address
@@ -437,13 +438,17 @@ export class BotViews {
 
   async forget(botId) {
     for (const [token, id] of this.#tokens) if (id === botId) this.#tokens.delete(token)
-    const clients = [...(this.#clients.get(botId) ?? [])]
+    const clients = new Set([
+      ...(this.#clients.get(botId) ?? []),
+      ...(this.#drainingClients.get(botId) ?? []),
+    ])
     for (const client of clients) {
       void client.end?.()
       try { client.socket.close() } catch {}
       try { client.socket.terminate?.() } catch {}
     }
     this.#clients.delete(botId)
+    this.#drainingClients.delete(botId)
     for (const entry of [...this.#views.values()]) if (entry.botId === botId) await this.close(botId, entry.tabId)
     for (const [tabId, dormant] of [...this.#dormant]) {
       if (dormant.botId === botId) {
@@ -547,6 +552,15 @@ export class BotViews {
     }
   }
 
+  hasFocusedView() {
+    for (const entry of this.#views.values()) {
+      if (entry.visible && !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused?.()) {
+        return true
+      }
+    }
+    return false
+  }
+
   dispose() {
     this.#disposed = true
     if (this.#idleTimer !== null) { clearInterval(this.#idleTimer); this.#idleTimer = null }
@@ -560,18 +574,20 @@ export class BotViews {
       this.#releaseDebugger(entry)
       if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close({ waitForBeforeUnload: false })
     }
-    for (const clients of this.#clients.values()) {
-      for (const client of clients) {
-        void client.end?.()
-        try { client.socket.close() } catch {}
-        try { client.socket.terminate?.() } catch {}
-      }
+    const allClients = new Set()
+    for (const clients of this.#clients.values()) for (const client of clients) allClients.add(client)
+    for (const clients of this.#drainingClients.values()) for (const client of clients) allClients.add(client)
+    for (const client of allClients) {
+      void client.end?.()
+      try { client.socket.close() } catch {}
+      try { client.socket.terminate?.() } catch {}
     }
     this.#views.clear()
     this.#dormant.clear()
     this.#waiting.clear()
     this.#tokens.clear()
     this.#clients.clear()
+    this.#drainingClients.clear()
     this.#wss.close()
     this.#server.close()
   }
@@ -590,8 +606,16 @@ export class BotViews {
     for (const client of clients) {
       try { client.socket.close() } catch {}
       try { client.socket.terminate?.() } catch {}
+      this.#dropDrainingClient(botId, client)
     }
     return true
+  }
+
+  #dropDrainingClient(botId, clientState) {
+    const draining = this.#drainingClients.get(botId)
+    if (draining === undefined) return
+    draining.delete(clientState)
+    if (draining.size === 0) this.#drainingClients.delete(botId)
   }
 
   #touch(entry) {
@@ -955,6 +979,14 @@ export class BotViews {
       sessions.clear()
       clients.delete(clientState)
       if (clients.size === 0 && this.#clients.get(botId) === clients) this.#clients.delete(botId)
+      // Keep open sockets visible to concurrent forget()/dispose() while hold() awaits
+      // native child detaches, so they can be closed immediately without waiting.
+      if (socket.readyState !== 3) {
+        const drainingSet = this.#drainingClients.get(botId) ?? new Set()
+        drainingSet.add(clientState)
+        this.#drainingClients.set(botId, drainingSet)
+        socket.once('close', () => this.#dropDrainingClient(botId, clientState))
+      }
       return ending
     }
     clientState.end = end

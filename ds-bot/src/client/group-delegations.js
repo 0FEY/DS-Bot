@@ -62,6 +62,9 @@ export function GroupDelegations({ room, roster, actions, useWork }) {
     if (typeof document !== 'undefined' && document.querySelector('[data-rightbar-fullscreen]')) {
       actions.closeOverlay?.()
     }
+    if (typeof document !== 'undefined' && document.querySelector('.bt-panel[data-overlay]')) {
+      actions.closePanel?.()
+    }
   }
 
   return h('div', { className: 'bt-delegations' },

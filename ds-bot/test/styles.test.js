@@ -489,3 +489,33 @@ test('command and group search palettes use light/dark calibrated backdrop and o
   assert.doesNotMatch(css, /\.bt-palette\{[^}]*background:var\(--bt-glass-bg\)/)
   assert.match(css, /body\[data-ds-dark-theme\] \.bt-palette\{background:color-mix\(in srgb,var\(--bt-card\) 96%,var\(--bt-ink\) 4%\);border-color:var\(--bt-line-2\)\}/)
 })
+
+test('Windows frameless right panel compacts drawer top and subhead below the caption band', () => {
+  const { module } = bench([])
+  const evalPanelRow = (htmlAttrs, os) => {
+    const { window } = new JSDOM(`<!doctype html><html ${htmlAttrs}><head></head><body data-bt-os="${os}"><aside class="bt-panel"><div class="bt-panel-view"><div class="bt-drawer-top" data-window-drag=""></div><div class="bt-subhead" data-window-drag=""></div></div></aside></body></html>`)
+    const style = window.document.createElement('style')
+    style.textContent = module.exports.SHELL_CSS
+    window.document.head.appendChild(style)
+    const drawerTop = window.getComputedStyle(window.document.querySelector('.bt-drawer-top'))
+    const subhead = window.getComputedStyle(window.document.querySelector('.bt-subhead'))
+    return {
+      drawerTop: { minHeight: drawerTop.minHeight, paddingTop: drawerTop.paddingTop, paddingBottom: drawerTop.paddingBottom },
+      subhead: { minHeight: subhead.minHeight, paddingTop: subhead.paddingTop, paddingBottom: subhead.paddingBottom },
+    }
+  }
+
+  // Windows frameless: real CSS cascade overrides base 52px / [data-window-drag] 11px padding.
+  const win = evalPanelRow('data-windows-titlebar=""', 'windows')
+  assert.deepEqual(win.drawerTop, { minHeight: '40px', paddingTop: '6px', paddingBottom: '2px' })
+  assert.deepEqual(win.subhead, { minHeight: '40px', paddingTop: '6px', paddingBottom: '2px' })
+
+  // Windows fullscreen and macOS frameless keep the standard 52px / 11px top row.
+  const winFs = evalPanelRow('data-windows-titlebar="" data-fullscreen=""', 'windows')
+  assert.equal(winFs.drawerTop.minHeight, '52px')
+  assert.equal(winFs.drawerTop.paddingTop, '11px')
+
+  const mac = evalPanelRow('data-windows-titlebar=""', 'macos')
+  assert.equal(mac.drawerTop.minHeight, '52px')
+  assert.equal(mac.drawerTop.paddingTop, '11px')
+})

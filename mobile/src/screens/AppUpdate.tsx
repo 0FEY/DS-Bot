@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { readPrefs, writePrefs } from '../store.ts'
-import { formatMegabytes, LATEST_RELEASE_URL } from '../team/app-update.ts'
-import { saveUpdateMirror, useAppUpdate } from '../team/app-update-store.ts'
+import { defaultUpdateChannel, formatMegabytes, LATEST_RELEASE_URL, normalizeUpdateChannel, type UpdateChannel } from '../team/app-update.ts'
+import { saveUpdateChannel, saveUpdateMirror, useAppUpdate } from '../team/app-update-store.ts'
 import { t } from '../ui/i18n.ts'
 import { radius, type as typeScale, useTheme } from '../ui/tokens.ts'
 import {
@@ -16,6 +16,7 @@ export function AppUpdate({ navigation }: any) {
   const { p } = useTheme()
   const update = useAppUpdate()
   const [autoCheck, setAutoCheck] = useState(true)
+  const [channel, setChannel] = useState<UpdateChannel>(update.channel)
   const [mirror, setMirror] = useState('')
   const [editingMirror, setEditingMirror] = useState(false)
   const [mirrorDraft, setMirrorDraft] = useState('')
@@ -24,15 +25,23 @@ export function AppUpdate({ navigation }: any) {
   useEffect(() => {
     void readPrefs().then(prefs => {
       setAutoCheck(prefs.autoUpdate !== 'off')
+      setChannel(normalizeUpdateChannel(prefs.updateChannel) ?? defaultUpdateChannel(update.currentVersion))
       const saved = prefs.updateMirror ?? ''
       setMirror(saved)
       setMirrorDraft(saved)
     })
-  }, [])
+  }, [update.currentVersion])
 
   const toggleAutoCheck = (on: boolean) => {
     setAutoCheck(on)
     void writePrefs({ autoUpdate: on ? 'on' : 'off' })
+  }
+
+  const pickChannel = async (next: UpdateChannel) => {
+    if (next === channel) return
+    setChannel(next)
+    await saveUpdateChannel(next)
+    void update.check()
   }
 
   const commitMirror = async () => {
@@ -191,6 +200,28 @@ export function AppUpdate({ navigation }: any) {
             end={<Switch value={autoCheck} onValueChange={toggleAutoCheck} trackColor={{ false: p.line2, true: p.accent }} thumbColor={p.knob} />}
           />
           <Row
+            label={t('Update channel')}
+            end={
+              <View style={[styles.channelSeg, { backgroundColor: p.hover }]}>
+                {(['stable', 'alpha'] as const).map(id => {
+                  const active = channel === id
+                  return (
+                    <Pressable
+                      key={id}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      onPress={() => void pickChannel(id)}
+                      style={[styles.channelBtn, active && { backgroundColor: p.card }]}>
+                      <Text style={[typeScale.small, { color: active ? p.ink : p.ink2, fontWeight: active ? '600' : '400' }]}>
+                        {id === 'alpha' ? t('Alpha') : t('Stable')}
+                      </Text>
+                    </Pressable>
+                  )
+                })}
+              </View>
+            }
+          />
+          <Row
             label={t('Download mirror')}
             value={mirror || t('Default')}
             onPress={() => { setEditingMirror(open => !open); setMirrorError(null) }}
@@ -243,4 +274,6 @@ const styles = StyleSheet.create({
   field: { borderWidth: 1, borderRadius: radius.input, paddingHorizontal: 12, minHeight: 42, paddingVertical: 6 },
   mirrorActions: { flexDirection: 'row', justifyContent: 'flex-end', gap: 8, marginTop: 10 },
   smallBtn: { borderRadius: radius.input, paddingHorizontal: 14, minHeight: 36, alignItems: 'center', justifyContent: 'center' },
+  channelSeg: { flexDirection: 'row', borderRadius: radius.pill, padding: 2, gap: 2 },
+  channelBtn: { borderRadius: radius.pill, paddingHorizontal: 10, minHeight: 28, alignItems: 'center', justifyContent: 'center' },
 })

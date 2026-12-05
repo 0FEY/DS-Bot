@@ -13,7 +13,123 @@ import { BACKGROUND_AFTER_MAX_SEC, COLORS, EXTRA_COLORS, MAX_USAGE_MODEL_COLORS,
 import { presentedFileName } from '../shared/group-replies.js'
 import { COMPUTER_APPEARANCE_FIELDS } from '../shared/appearance.js'
 import { listClassicSubagents, readClassicTrace } from './classic-session.js'
+import { errorCode } from './errors.js'
 import { windowError } from './session-follow.js'
+import { createChannelRegistry } from './channel-registry.js'
+import { diagnosticsRoutes } from './diagnostics.js'
+import { telemetryRoutes } from './telemetry.js'
+
+// Remaining inline `switch (endpoint)` cases in `handle()` below. Kept in exact parity with
+// the AST of `switch (endpoint)` (guarded by `test/channel-registry.test.js`) and ratcheted
+// down as domains migrate to `registerChannelRoutes`.
+export const INLINE_CHANNEL_ROUTES = Object.freeze([
+  'state', 'models', 'presets', 'efforts', 'thinking', 'providers',
+  'chatgpt', 'chatgpt-sign-in', 'chatgpt-cancel', 'chatgpt-sign-out', 'chatgpt-models',
+  'provider-key', 'provider-add', 'provider-models', 'provider-detail', 'provider-save', 'provider-remove',
+  'duplicate-bot', 'set-prefs', 'exchange', 'exchange-text', 'file-text', 'earlier',
+  'session-trace', 'session-subagents', 'session-mentions',
+  'chat', 'run-stats', 'usage', 'room-progress', 'group-search', 'changes-check', 'group-rows', 'group-relay-replies',
+  'create-bot', 'update-bot', 'abandon-work', 'resume-work', 'cancel-work', 'resume-room-pause',
+  'resume', 'new-part', 'recover-session',
+  'background-add', 'background-picture', 'set-chat-background',
+  'avatar-library', 'avatar-import', 'avatar-delete',
+  'delete-bot', 'private-release', 'set-main', 'create-room', 'update-room', 'room-todo',
+  'folders', 'folder-pick', 'folder-list', 'folder-mkdir', 'team-workspace',
+  'add-agent', 'agent-chat', 'agent-session', 'agent-adopt', 'agent-archive', 'agent-rename', 'session-fork', 'remove-agent',
+  'set-flags', 'section-save', 'section-order', 'section-delete', 'delete-room',
+  'approval-answer', 'stop-member-work', 'stop-room-work',
+  'goal-draft', 'goal-control', 'task-note', 'task-cancel',
+  'stop-chat', 'stop-agent', 'stop-subagent', 'dismiss-question', 'dismiss-view',
+  'secret-set', 'secret-allow', 'secret-cancel', 'secret-update', 'secret-delete', 'secret-store', 'secret-unlock', 'secret-encrypt', 'secret-decrypt', 'secret-refresh-external',
+  'connector-connect', 'connector-disconnect', 'connector-retry', 'connector-sign-in-code', 'connector-cancel', 'connector-client', 'connector-set', 'connector-add', 'connector-remove', 'connector-import-scan', 'connector-import', 'connector-request-cancel',
+  'mail-account-add', 'mail-account-remove', 'mail-rule-set', 'mail-send-answer', 'mail-sign-in-code',
+  'phone-set', 'phone-pair', 'phone-pair-cancel', 'phone-remove',
+  'api-set', 'api-token-create', 'api-token-update', 'api-token-revoke', 'api-audit', 'api-audit-clear',
+  'capability-save', 'capability-delete', 'capability-approve', 'bot-capability',
+  'schedules', 'schedule-enable', 'schedule-create', 'schedule-delete', 'schedule-pause',
+  'memory-view', 'memory-ask', 'memory-pin', 'memory-tidy-undo', 'memory-layer', 'memory-move', 'memory-forget', 'memory-history', 'memory-restore',
+  'learning-answer',
+  'hello', 'notices', 'avatar', 'room-chat', 'file-download', 'usage-summary', 'memory-edit', 'memory-add', 'markdown-image', 'image',
+  'answer-question', 'view-reply', 'stage-image', 'stage-file', 'send', 'btw-delete',
+  'side-new', 'side-ask', 'side-cancel', 'side-close',
+  'update-check', 'update-install', 'release-notes-claim', 'dsh-update-install', 'repo-stars',
+  'browser-frame', 'browser-wait', 'browser-result', 'browser-takeover', 'browser-give-back', 'browser-stop',
+  'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
+  'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove', 'local-agent-profile-add', 'local-agent-profile-update', 'local-agent-profile-remove',
+  'bot-move-to-background', 'bot-steer-queue', 'bot-stop-task', 'bot-task-send', 'bot-task-read',
+  'deepseek-services', 'deepseek-services-config', 'deepseek-synthesize',
+  'speech-catalog', 'speech-configure', 'speech-prepare', 'speech-cancel', 'speech-transcribe',
+])
+
+// Prefix-dispatched route families handled by the `default:` fallback of `handle()`.
+// Verified 1-for-1 against every dispatcher's AST in `test/channel-registry.test.js`.
+export const PREFIX_CHANNEL_ROUTES = Object.freeze([
+  Object.freeze({
+    domain: 'computer',
+    prefix: 'computer-',
+    names: Object.freeze([
+      'set-enabled', 'cursor-wait', 'set-level', 'revoke-app', 'provider-retry', 'system-status',
+      'permission', 'open-settings', 'stop', 'takeover', 'handback', 'allow-foreground',
+      'user-active', 'shot', 'app-answer', 'hold-answer',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'workspace',
+    prefix: 'workspace-',
+    names: Object.freeze(['changes', 'unwatch', 'search', 'read', 'open', 'list', 'watch']),
+  }),
+  Object.freeze({
+    domain: 'terminal',
+    prefix: 'terminal-',
+    names: Object.freeze(['shells', 'list', 'open', 'read', 'clear', 'rename', 'input', 'resize', 'close']),
+  }),
+  Object.freeze({
+    domain: 'engine',
+    prefix: 'engine-',
+    names: Object.freeze([
+      'settings-list', 'settings-open-file', 'settings-mutate',
+      'account-state', 'account-signin', 'account-cancel', 'account-signout', 'account-running-tasks',
+      'plugins-list', 'plugins-inventory', 'plugins-open-ui-dir', 'plugins-exempt-version',
+      'plugins-toggle-bundle', 'plugins-toggle-plugin', 'plugins-install', 'plugins-remove',
+      'presets-list', 'presets-read', 'presets-default',
+      'archived-list', 'archived-unarchive',
+      'web-providers', 'credentials-describe', 'credentials-set', 'credentials-unset',
+      'model-catalog', 'classic-sessions', 'inactive-sessions-set', 'inactive-sessions',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'engine-feedback',
+    prefix: 'engine-feedback-',
+    names: Object.freeze(['list', 'put', 'delete']),
+  }),
+  Object.freeze({
+    domain: 'plugins',
+    prefix: 'plugins-',
+    names: Object.freeze([
+      'list', 'catalog-refresh', 'install', 'toggle', 'remove', 'update',
+      'slot-set', 'bot-toggle', 'consent', 'custom-save', 'custom-remove',
+      'source-save', 'source-remove', 'retry', 'versions', 'detail',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'session-follow',
+    prefix: 'session-',
+    names: Object.freeze(['page']),
+  }),
+  Object.freeze({
+    domain: 'session-controls',
+    prefix: 'session-',
+    names: Object.freeze([
+      'controls', 'model', 'permission', 'commands', 'command-run', 'skills', 'files',
+      'question-answer', 'question-dismiss', 'question-hold', 'queue-update', 'feedback',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'jobs',
+    prefix: 'job-',
+    names: Object.freeze(['list', 'read', 'kill']),
+  }),
+])
 
 const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const STAGED_MS = 30 * 60_000
@@ -109,18 +225,11 @@ export function runStatsValues(values, localContext) {
 }
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
-// Programming and file system errors are DS Bot's own faults, logged with their stack;
-// any other error is a refusal whose message is meant for the user.
-const isInternal = error => error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError
-  || error instanceof SyntaxError || (typeof error?.code === 'string' && /^E[A-Z_]+$/.test(error.code))
 const MEMORY_LIMIT_SCOPES = new Set(['group', 'bot', 'team'])
 const MEMORY_LIMIT_MIN = 1_000
 const MEMORY_LIMIT_MAX = 200_000
 
-export function errorCode(error) {
-  if (typeof error?.code === 'string' && error.code.startsWith('bot/')) return error.code
-  return isInternal(error) ? 'bot/internal' : 'bot/refused'
-}
+export { errorCode }
 
 export function install(rt) {
   installBtw(rt)
@@ -597,10 +706,21 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail'])
+  // Explicitly registered domain routes declare `readOnly: true` on their own entries.
+  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail'])
   READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
   READS.add('local-agent-quota')
+
+  const registry = createChannelRegistry({
+    inlineRoutes: INLINE_CHANNEL_ROUTES,
+    prefixRoutes: PREFIX_CHANNEL_ROUTES,
+  })
+  const registerChannelRoutes = (domain, routes) => registry.register(domain, routes)
+
+  // Explicit single-place composition of domain route tables (#3140 Step 2).
+  registerChannelRoutes('diagnostics', diagnosticsRoutes(rt))
+  registerChannelRoutes('telemetry', telemetryRoutes(rt))
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
   READS.add('chat-model-choices')
@@ -871,10 +991,17 @@ export function install(rt) {
         for (const key of Object.keys(modelRequests)) if (body[key] !== undefined) requests[key] = ++modelRequests[key]
       }
       await rt.refresh()
+      const registered = registry.get(endpoint)
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) {
         rt.refreshCoordDb?.()
-        if (!READS.has(endpoint) && endpoint !== 'session-trace' && endpoint !== 'session-subagents') return fail(readOnly, 'bot/read-only')
+        const allowedInReadOnly = registered !== undefined
+          ? registered.readOnly === true
+          : (READS.has(endpoint) || endpoint === 'session-trace' || endpoint === 'session-subagents')
+        if (!allowedInReadOnly) return fail(readOnly, 'bot/read-only')
+      }
+      if (registered !== undefined) {
+        return ok(await registered.handler({ body, signal, remote, meta, readOnly }))
       }
       switch (endpoint) {
         case 'state': {
@@ -1547,33 +1674,50 @@ export function install(rt) {
           const fileIds = Array.isArray(body.files) ? body.files.map(String) : []
           if ((text === '' && ids.length === 0 && fileIds.length === 0) || typeof body.sessionId !== 'string') return fail('Nothing to send', 'bot/invalid')
           if (new Set(ids).size !== ids.length || new Set(fileIds).size !== fileIds.length) return fail('Duplicate attachment reference', 'bot/invalid')
+          const callerRequestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : undefined
+          const requestId = callerRequestId ?? randomUUID()
+          const mode = body.mode === 'steer' ? 'steer' : 'queue'
           sweepStaged(Date.now())
           const images = ids.map(id => staged.get(id))
-          if (images.some(entry => entry === undefined)) return fail('A photo did not arrive. Send it again.', 'bot/stale')
+          const missingImage = images.some(entry => entry === undefined)
           const files = fileIds.map(id => stagedFiles.get(id))
-          if (files.some(entry => entry === undefined)) return fail('A file did not arrive. Send it again.', 'bot/stale')
+          const missingFile = files.some(entry => entry === undefined)
+          if (missingImage || missingFile) {
+            if (callerRequestId !== undefined) {
+              await rt.load()
+              const targetSessionId = resolveSendTarget(body.sessionId)
+              const admittedBefore = await rt.findAdmittedForSend?.({
+                ref: body.sessionId,
+                sessionId: targetSessionId,
+                requestId: callerRequestId,
+                callerSupplied: true,
+              })
+              if (admittedBefore?.admitted === true) {
+                const confirmed = await confirmSendForHttp(
+                  {
+                    sessionId: admittedBefore.sessionId,
+                    requestId: callerRequestId,
+                    durable: admittedBefore.durable === true,
+                    userMessage: admittedBefore.userMessage === true,
+                  },
+                  callerRequestId,
+                  body.sessionId,
+                )
+                return isConfirmedDurableNow(confirmed)
+                  ? ok(true)
+                  : fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+              }
+            }
+            return missingImage
+              ? fail('A photo did not arrive. Send it again.', 'bot/stale')
+              : fail('A file did not arrive. Send it again.', 'bot/stale')
+          }
           // Claim entries before awaiting so concurrent duplicate sends cannot replay them.
           const claimedImages = ids.map((id, i) => [id, images[i]])
           const claimedFiles = fileIds.map((id, i) => [id, files[i]])
           for (const id of ids) staged.delete(id)
           for (const id of fileIds) stagedFiles.delete(id)
-          const requestId = typeof body.requestId === 'string' && body.requestId.trim() !== '' ? body.requestId.trim() : undefined
-          const mode = body.mode === 'steer' ? 'steer' : 'queue'
-          try {
-            await rt.load()
-            await rt.sendUser({
-              sessionId: body.sessionId,
-              ...(requestId !== undefined ? { requestId } : {}),
-              ownerComposer: meta?.ownerComposer === true,
-              mode,
-              content: [
-                ...(text === '' ? [] : [{ type: 'text', text }]),
-                ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
-              ],
-              ...(files.length > 0 ? { files } : {}),
-            })
-            return ok(true)
-          } catch (error) {
+          const restoreClaimed = () => {
             const now = Date.now()
             for (const [id, entry] of claimedImages) {
               if (entry.at >= now - STAGED_MS && !staged.has(id)) {
@@ -1587,8 +1731,40 @@ export function install(rt) {
                 stagedFiles.set(id, entry)
               }
             }
+          }
+          let delivered
+          try {
+            await rt.load()
+            delivered = await rt.sendUser({
+              sessionId: body.sessionId,
+              requestId,
+              callerSupplied: callerRequestId !== undefined,
+              ownerComposer: meta?.ownerComposer === true,
+              mode,
+              content: [
+                ...(text === '' ? [] : [{ type: 'text', text }]),
+                ...images.map(({ mediaType, data, name }) => ({ type: 'image', mediaType, data, ...(name ? { name } : {}) })),
+              ],
+              ...(files.length > 0 ? { files } : {}),
+            })
+          } catch (error) {
+            restoreClaimed()
             throw error
           }
+          // Once DSH accepts the prompt, the attachments belong to that admitted message and
+          // must not be restored to staging even if durability confirmation subsequently fails.
+          // Restore only when the prompt was already admitted earlier or deferred before prompt.
+          if (delivered?.alreadyAdmitted === true || delivered?.deferred === true) {
+            restoreClaimed()
+          }
+          if (delivered?.deferred === true) {
+            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: delivered.requestId ?? requestId })
+          }
+          const confirmed = await confirmSendForHttp(delivered, requestId, body.sessionId)
+          if (!isConfirmedDurableNow(confirmed)) {
+            return fail('The message could not be confirmed saved to disk. Retry with the same requestId.', 'bot/unavailable', { requestId: confirmed.requestId })
+          }
+          return ok(true)
         }
         case 'btw-delete': {
           if (typeof body.sessionId !== 'string' || body.sessionId === '' || typeof body.cardId !== 'string' || body.cardId === '') return fail('Nothing to delete', 'bot/invalid')
@@ -1790,45 +1966,6 @@ export function install(rt) {
           }
           return ok(await speech.transcribe(req, signal ?? new AbortController().signal))
         }
-        case 'diagnostics':
-          await rt.load()
-          return ok(await rt.diagnostics.report(body))
-        case 'diagnostics-log':
-          return ok(await rt.diagnostics.logText())
-        case 'diagnostics-clear':
-          await rt.diagnostics.clear()
-          return ok(true)
-        case 'telemetry-status':
-          if (remote) return fail('Privacy settings can only be viewed on this computer', 'bot/refused')
-          return ok(rt.telemetry.status())
-        case 'telemetry-update': {
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          const readOnly = rt.readOnly()
-          if (readOnly !== undefined) return fail(readOnly, 'bot/read-only')
-          return ok(await rt.telemetry.update(body ?? {}))
-        }
-        case 'telemetry-reset-id': {
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          const readOnly = rt.readOnly()
-          if (readOnly !== undefined) return fail(readOnly, 'bot/read-only')
-          return ok(await rt.telemetry.resetId())
-        }
-        case 'telemetry-clear-log': {
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          const readOnly = rt.readOnly()
-          if (readOnly !== undefined) return fail(readOnly, 'bot/read-only')
-          return ok(await rt.telemetry.clearLog())
-        }
-        case 'telemetry-client-error':
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          await rt.telemetry.noteError({
-            source: 'renderer',
-            errorName: typeof body?.errorName === 'string' ? body.errorName : 'Error',
-            code: typeof body?.errorCode === 'string' ? body.errorCode : undefined,
-            where: typeof body?.where === 'string' ? body.where : undefined,
-            stack: typeof body?.stack === 'string' ? body.stack : undefined,
-          })
-          return ok(true)
         default:
           if (endpoint.startsWith('session-')) {
             const name = endpoint.slice('session-'.length)
@@ -1916,6 +2053,9 @@ export function install(rt) {
           if (endpoint.startsWith('engine-feedback-')) return ok(await rt.feedbackEndpoint(endpoint.slice('engine-feedback-'.length), body, signal))
           if (endpoint.startsWith('engine-')) return ok(await rt.engineEndpoint(endpoint.slice('engine-'.length), body, signal, meta))
           if (endpoint.startsWith('computer-')) {
+            if (remote && endpoint === 'computer-app-answer' && body?.answer === 'full') {
+              return fail('Full access is available on the computer', 'bot/refused')
+            }
             await rt.load()
             return ok(await rt.computerEndpoint(endpoint.slice('computer-'.length), body, signal))
           }
@@ -1942,6 +2082,8 @@ export function install(rt) {
   }
 
   rt.channelCall = handle
+  rt.registerChannelRoutes = registerChannelRoutes
+  rt.channelRoutes = () => registry.list()
   rt.phoneServe((endpoint, payload, signal) => handle(endpoint, payload, signal, { remote: true, ownerComposer: true }))
 
   const ownerPrompts = new Map()
@@ -1979,19 +2121,479 @@ export function install(rt) {
     return undefined
   }
 
-  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
-    const callerSupplied = providedRequestId !== undefined
+  function resolveSendTarget(ref) {
+    const past = rt.pastOwners.get(ref)
+    const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
+    return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
+  }
+
+  function eventsHaveRequestState(events, requestId) {
+    let hasUserMessage = false
+    let hasPendingInbox = false
+    let hasClaimed = false
+    if (!Array.isArray(events) || typeof requestId !== 'string' || requestId === '') {
+      return { hasUserMessage, hasPendingInbox, hasClaimed }
+    }
+    const pending = { 'next-turn': [], 'next-step': [] }
+    const claimed = new Set()
+    for (const ev of events) {
+      if (ev?.type === 'turn/end') claimed.clear()
+      if (ev?.type === 'user/message') {
+        if (ev.data?.id === requestId
+          || ev.data?.message?.id === requestId
+          || ev.data?.source?.rpcId === requestId) {
+          hasUserMessage = true
+        }
+      } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
+        const inbox = pending[ev.data.target]
+        if (inbox !== undefined) {
+          const start = ev.data.start
+          const removedCount = ev.data.removedCount ?? 0
+          const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
+          if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
+            && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
+            const removed = inbox.splice(start, removedCount, ...inserted)
+            if (inserted.length === 0 && ev.data.outcome !== 'canceled') {
+              for (const msg of removed) {
+                if (msg?.id !== undefined) claimed.add(msg.id)
+                if (msg?.source?.rpcId !== undefined) claimed.add(msg.source.rpcId)
+              }
+            }
+          }
+        }
+      }
+    }
+    for (const list of [pending['next-turn'], pending['next-step']]) {
+      if (list.some(msg => msg?.id === requestId || msg?.source?.rpcId === requestId)) {
+        hasPendingInbox = true
+        break
+      }
+    }
+    hasClaimed = claimed.has(requestId)
+    return { hasUserMessage, hasPendingInbox, hasClaimed }
+  }
+
+  function sessionRequestState(sid, requestId) {
+    if (typeof sid !== 'string' || sid === '' || typeof requestId !== 'string' || requestId === '') {
+      return { live: false, hasUserMessage: false, hasPendingInbox: false, hasClaimed: false, hasEvidence: false }
+    }
+    const agent = ctx.get?.('agents')?.get?.(sid)
+    const session = agent?.session ?? ctx.sessions?.get?.(sid)
+    if (agent === undefined && session === undefined) {
+      return { live: false, hasUserMessage: false, hasPendingInbox: false, hasClaimed: false, hasEvidence: false }
+    }
+    let hasPendingInbox = false
+    for (const list of [agent?.inbox?.nextStep ?? [], agent?.inbox?.nextTurn ?? []]) {
+      if (list.some(msg => msg?.id === requestId || msg?.source?.rpcId === requestId)) {
+        hasPendingInbox = true
+        break
+      }
+    }
+    if (typeof session?.snapshotEvents === 'function') {
+      const evState = eventsHaveRequestState(session.snapshotEvents(), requestId)
+      const hasUserMessage = evState.hasUserMessage
+      hasPendingInbox = hasPendingInbox || evState.hasPendingInbox
+      const hasClaimed = agent?.status === 'running' && evState.hasClaimed && !hasUserMessage && !hasPendingInbox
+      return {
+        live: true,
+        hasUserMessage,
+        hasPendingInbox,
+        hasClaimed,
+        hasEvidence: hasUserMessage || hasPendingInbox || hasClaimed,
+      }
+    }
+    let hasUserMessage = false
+    for (const msg of session?.deriveMessages?.() ?? []) {
+      if (msg?.role === 'user' && (msg.id === requestId || msg.source?.rpcId === requestId)) {
+        hasUserMessage = true
+        break
+      }
+    }
+    return {
+      live: true,
+      hasUserMessage,
+      hasPendingInbox,
+      hasClaimed: false,
+      hasEvidence: hasUserMessage || hasPendingInbox,
+    }
+  }
+
+  function isSupersededPart(sid) {
+    if (rt.pastOwners?.has?.(sid) !== true) return false
+    if (rt.isBotSession?.(sid) === true || rt.roomOwners?.has?.(sid) === true) return false
+    const current = resolveSendTarget(sid)
+    return typeof current === 'string' && current !== '' && current !== sid
+  }
+
+  function replacementSessionsFor(deliveredSid, ref) {
+    const candidates = []
+    const seen = new Set()
+    const add = (sid) => {
+      if (typeof sid !== 'string' || sid === '' || seen.has(sid)) return
+      seen.add(sid)
+      candidates.push(sid)
+    }
+    const addBotReplacements = (bot) => {
+      if (bot === undefined) return
+      add(rt.chatOf?.(bot.id))
+      add(bot.sessionId)
+      const segments = Array.isArray(bot.segments) ? bot.segments : []
+      const idx = segments.findIndex(seg => seg?.sessionId === deliveredSid)
+      if (idx !== -1) {
+        for (let i = segments.length - 1; i > idx && i >= segments.length - 6; i -= 1) {
+          add(segments[i]?.sessionId)
+        }
+      }
+    }
+    const addRoomReplacements = (room) => {
+      if (room === undefined) return
+      add(rt.sessionOfRoom?.(room))
+      const parts = Array.isArray(room.parts) ? room.parts : []
+      const idOf = part => (typeof part === 'string' ? part : part?.sessionId)
+      const idx = parts.findIndex(part => idOf(part) === deliveredSid)
+      if (idx !== -1) {
+        for (let i = parts.length - 1; i > idx && i >= parts.length - 4; i -= 1) {
+          add(idOf(parts[i]))
+        }
+      }
+    }
+    add(resolveSendTarget(deliveredSid))
+    if (ref !== undefined) add(resolveSendTarget(ref))
+    const switching = state.switching?.[deliveredSid]
+    if (typeof switching?.next === 'string') add(switching.next)
+
+    const resolveOwner = (id) => {
+      if (typeof id !== 'string' || id === '') return
+      const directBot = rt.botOf?.(id)
+      if (directBot !== undefined) { addBotReplacements(directBot); return }
+      const chatBotId = rt.chatOwners?.get?.(id)
+      if (chatBotId !== undefined) addBotReplacements(rt.botOf?.(chatBotId))
+      const directRoom = rt.roomOf?.(id)
+      if (directRoom !== undefined) { addRoomReplacements(directRoom); return }
+      const past = rt.pastOwners?.get?.(id)
+      if (past !== undefined) {
+        if (past.roomId !== undefined) addRoomReplacements(rt.roomOf?.(past.roomId))
+        else if (past.botId !== undefined) addBotReplacements(rt.botOf?.(past.botId))
+      }
+      const taskOwner = rt.taskOwners?.get?.(id)
+      if (taskOwner !== undefined) {
+        if (taskOwner.roomId !== undefined) addRoomReplacements(rt.roomOf?.(taskOwner.roomId))
+        else if (taskOwner.botId !== undefined) addBotReplacements(rt.botOf?.(taskOwner.botId))
+      }
+    }
+    resolveOwner(deliveredSid)
+    if (ref !== undefined && ref !== deliveredSid) resolveOwner(ref)
+    if (switching?.roomId !== undefined) addRoomReplacements(rt.roomOf?.(switching.roomId))
+    else if (switching?.botId !== undefined) addBotReplacements(rt.botOf?.(switching.botId))
+    return candidates
+  }
+
+  const activeHandoffWaiters = new Set()
+
+  function waitForHandoffSettlement(deliveredSid, requestId, ref, isInFlight, timeoutMs = 5000) {
+    return new Promise((resolve) => {
+      let settled = false
+      let offEvent
+      let interval
+      let timer
+      const finish = () => {
+        if (settled) return
+        settled = true
+        activeHandoffWaiters.delete(finish)
+        clearTimeout(timer)
+        clearInterval(interval)
+        offEvent?.()
+        resolve()
+      }
+      const hasReplacementEvidence = () => {
+        for (const candidateSid of replacementSessionsFor(deliveredSid, ref)) {
+          if (candidateSid === deliveredSid) continue
+          const st = sessionRequestState(candidateSid, requestId)
+          if (st.live && st.hasEvidence && (!isSupersededPart(candidateSid) || st.hasUserMessage)) return true
+        }
+        return false
+      }
+      const check = () => {
+        if (hasReplacementEvidence() || !isInFlight()) finish()
+      }
+      if (typeof ctx.on === 'function') {
+        offEvent = ctx.on('session/event', (_evSession, ev) => {
+          if (ev?.type === 'user/message' || ev?.type === 'agent/inbox/spliced' || ev?.type === 'turn/end') check()
+        })
+      }
+      activeHandoffWaiters.add(finish)
+      interval = setInterval(check, 25)
+      interval.unref?.()
+      // Keep the bounded timeout timer ref'd while waiting for an active handoff so
+      // in-process callers (and Node 22's test runner) do not exit the event loop early;
+      // dispose clears every waiter immediately so host shutdown never hangs.
+      timer = setTimeout(finish, timeoutMs)
+      check()
+    })
+  }
+
+  async function confirmSendDurable(delivered, fallbackRequestId, ref) {
+    const confirmedRequestId = typeof delivered?.requestId === 'string' && delivered.requestId !== ''
+      ? delivered.requestId
+      : fallbackRequestId
+    const deliveredSid = typeof delivered?.sessionId === 'string' && delivered.sessionId !== ''
+      ? delivered.sessionId
+      : undefined
+    // Re-check supersession for inbox-only durability flags across async hops
+    // (e.g. a real part switch committing between `findAdmittedForSend` and here).
+    if (delivered?.durable === true
+      && (delivered?.userMessage === true || (deliveredSid !== undefined && !isSupersededPart(deliveredSid)))) {
+      return {
+        durable: true,
+        requestId: confirmedRequestId,
+        sessionId: deliveredSid,
+        userMessage: delivered?.userMessage === true,
+      }
+    }
+    if (deliveredSid === undefined || typeof rt.confirmSessionFlushed !== 'function') {
+      return { durable: false, requestId: confirmedRequestId }
+    }
+
+    let confirmedSid
+    let confirmedUserMessage = false
+    const recordConfirmed = (sid, userMessage) => {
+      confirmedSid = sid
+      confirmedUserMessage = userMessage === true
+      return true
+    }
+    const durableResult = () => ({
+      durable: true,
+      requestId: confirmedRequestId,
+      sessionId: confirmedSid,
+      userMessage: confirmedUserMessage,
+    })
+
+    const tryConfirm = async (sid) => {
+      try {
+        return await rt.confirmSessionFlushed(sid, confirmedRequestId) === true
+      } catch {
+        return false
+      }
+    }
+
+    // `confirmSessionFlushed` re-checks supersession on its own verified inbox-only
+    // acks, but it also returns true for evidence shapes it cannot classify (stub
+    // sessions without snapshotEvents), and its caller must never ack a retired
+    // part whose only proof is a stranded, unconsumed inbox entry: such a part
+    // never runs again, so the replacement part is where durability must be shown.
+    // A `user/message` on the retired part is different — a turn that started there
+    // stays append-only on its transcript and counts as durable history.
+    const durableEvidenceOnPart = async (sid) => {
+      const st = sessionRequestState(sid, confirmedRequestId)
+      if (!isSupersededPart(sid)) return recordConfirmed(sid, st.hasUserMessage === true)
+      if (st.live) return st.hasUserMessage === true ? recordConfirmed(sid, true) : false
+      // Rarely the session detaches right after its flush resolved; fall back to one
+      // persisted read and fail closed when it cannot be proven to be a started turn.
+      if (typeof rt.readSessionEvidence !== 'function') return false
+      try {
+        const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+        if (read?.status !== 'ok' || read.persisted !== true) return false
+        return eventsHaveRequestState(read.events, confirmedRequestId).hasUserMessage === true
+          ? recordConfirmed(sid, true)
+          : false
+      } catch {
+        return false
+      }
+    }
+
+    const confirmPartDurable = async (sid) => {
+      if (!await tryConfirm(sid)) return false
+      return await durableEvidenceOnPart(sid)
+    }
+
+    const confirmLiveCandidate = async (sid) => {
+      const st = sessionRequestState(sid, confirmedRequestId)
+      if (!st.live || !st.hasEvidence) return false
+      if (isSupersededPart(sid) && !st.hasUserMessage) return false
+      if (await confirmPartDurable(sid)) return true
+      // If a part-switch parked the claimed prompt back into this part's inbox while
+      // confirmSessionFlushed was waiting for claimed admission, re-confirm once now
+      // that it sits in the inbox (still fails closed if flush fails).
+      const switchedInPlace = rt.live?.get?.(sid)?.switched === true
+        || rt.live?.get?.(sid)?.lastSwitched === true
+        || rt.isSwitchingPart?.(sid) === true
+      if (switchedInPlace) {
+        const after = sessionRequestState(sid, confirmedRequestId)
+        if (after.live && after.hasEvidence && (!isSupersededPart(sid) || after.hasUserMessage)) {
+          if (await confirmPartDurable(sid)) return true
+        }
+      }
+      return false
+    }
+
+    const confirmPersistedCold = async (sid) => {
+      if (typeof rt.readSessionEvidence !== 'function') return false
+      try {
+        const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+        if (read?.status === 'ok' && read.persisted === true) {
+          const disk = eventsHaveRequestState(read.events, confirmedRequestId)
+          if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
+            rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
+            return recordConfirmed(sid, disk.hasUserMessage)
+          }
+          return false
+        }
+        if (read?.status !== 'ok' && read?.status !== 'not_found') return false
+        // Either `readSessionEvidence` switched to live (or an unverified reader) while
+        // awaiting persistence I/O, or the session attached right as `stat` saw not_found.
+        // Never treat an unverified/live read as disk evidence: prove durability via
+        // `confirmLiveCandidate(sid)` if live, or do one persisted re-check if it
+        // already detached cleanly.
+        const after = sessionRequestState(sid, confirmedRequestId)
+        if (after.live) {
+          return await confirmLiveCandidate(sid)
+        }
+        if (read?.status === 'ok') {
+          const recheck = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+          if (recheck?.status === 'ok' && recheck.persisted === true) {
+            const disk = eventsHaveRequestState(recheck.events, confirmedRequestId)
+            if (disk.hasUserMessage || (disk.hasPendingInbox && !isSupersededPart(sid))) {
+              rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: disk.hasUserMessage })
+              return recordConfirmed(sid, disk.hasUserMessage)
+            }
+          }
+        }
+        return false
+      } catch {
+        return false
+      }
+    }
+
+    // 1. Primary path: confirm the exact session that accepted the prompt, unless it is
+    // already a superseded past part without a logged user/message (whose pre-step will
+    // forward the prompt onto its replacement part).
+    const initialDeliveredState = sessionRequestState(deliveredSid, confirmedRequestId)
+    if (!isSupersededPart(deliveredSid) || initialDeliveredState.hasUserMessage) {
+      if (await confirmPartDurable(deliveredSid)) {
+        return durableResult()
+      }
+      const switchedInPlace = rt.live?.get?.(deliveredSid)?.switched === true
+        || rt.live?.get?.(deliveredSid)?.lastSwitched === true
+        || rt.isSwitchingPart?.(deliveredSid) === true
+      if (switchedInPlace) {
+        const after = sessionRequestState(deliveredSid, confirmedRequestId)
+        if (after.live && after.hasEvidence && (!isSupersededPart(deliveredSid) || after.hasUserMessage)) {
+          if (await confirmPartDurable(deliveredSid)) {
+            return durableResult()
+          }
+        }
+      }
+      if (!sessionRequestState(deliveredSid, confirmedRequestId).live && await confirmPersistedCold(deliveredSid)) {
+        return durableResult()
+      }
+    } else if (!initialDeliveredState.live && await confirmPersistedCold(deliveredSid)) {
+      return durableResult()
+    }
+
+    // 2. Part-switch / foreground handoff fallback: confirm only a replacement part of the
+    // same Bot or Room that actually holds evidence of confirmedRequestId.
+    const tryConfirmReplacements = async () => {
+      for (let hop = 0; hop < 4; hop += 1) {
+        const candidates = replacementSessionsFor(deliveredSid, ref)
+        let sawHandoffProgress = false
+        for (const candidateSid of candidates) {
+          if (candidateSid === deliveredSid) continue
+          const st = sessionRequestState(candidateSid, confirmedRequestId)
+          if (st.live) {
+            if (!st.hasEvidence) continue
+            if (isSupersededPart(candidateSid) && !st.hasUserMessage) {
+              sawHandoffProgress = true
+              continue
+            }
+            if (await confirmLiveCandidate(candidateSid)) return true
+            if (isSupersededPart(candidateSid) || rt.isSwitchingPart?.(candidateSid) === true) {
+              sawHandoffProgress = true
+            }
+            continue
+          }
+          const wasSuperseded = isSupersededPart(candidateSid)
+          if (await confirmPersistedCold(candidateSid)) return true
+          if ((!wasSuperseded && isSupersededPart(candidateSid))
+            || rt.isSwitchingPart?.(candidateSid) === true
+            || (sessionRequestState(candidateSid, confirmedRequestId).live && isSupersededPart(candidateSid))) {
+            sawHandoffProgress = true
+          }
+        }
+        if (!sawHandoffProgress) break
+      }
+      return false
+    }
+
+    if (await tryConfirmReplacements()) {
+      return durableResult()
+    }
+
+    // 3. In-flight switch / superseded-part forward: wait briefly for handoff settlement
+    // before checking the receiving replacement part (or rolled-back original part).
+    const handoffInFlight = () => {
+      if (rt.isSwitchingPart?.(deliveredSid) === true) {
+        const st = sessionRequestState(deliveredSid, confirmedRequestId)
+        if (!st.hasEvidence || isSupersededPart(deliveredSid)) return true
+      }
+      if (isSupersededPart(deliveredSid)) {
+        const st = sessionRequestState(deliveredSid, confirmedRequestId)
+        if (st.live && (st.hasPendingInbox || st.hasClaimed)) return true
+      }
+      return false
+    }
+
+    if (handoffInFlight()) {
+      await waitForHandoffSettlement(deliveredSid, confirmedRequestId, ref, handoffInFlight)
+      if (await tryConfirmReplacements()) {
+        return durableResult()
+      }
+      if (!isSupersededPart(deliveredSid) && await confirmLiveCandidate(deliveredSid)) {
+        return durableResult()
+      }
+    }
+
+    return { durable: false, requestId: confirmedRequestId }
+  }
+
+  // Synchronous zero-await check called right before returning HTTP `ok(true)` so a
+  // part switch committing on the microtask hop after `confirmSendForHttp` resolves
+  // can never turn a retired inbox-only proof into a false 200 ack.
+  function isConfirmedDurableNow(confirmed) {
+    if (confirmed?.durable !== true) return false
+    if (confirmed.userMessage === true) return true
+    if (typeof confirmed.sessionId !== 'string' || confirmed.sessionId === '') return false
+    if (!isSupersededPart(confirmed.sessionId)) return true
+    return sessionRequestState(confirmed.sessionId, confirmed.requestId).hasUserMessage === true
+  }
+
+  // Final guard around `confirmSendDurable`: if a part switch retired the inbox-only
+  // confirmed part on the microtask hop between resolution and return, re-verify once
+  // against the replacement part (and fail closed if still superseded).
+  async function confirmSendForHttp(delivered, fallbackRequestId, ref) {
+    let confirmed = await confirmSendDurable(delivered, fallbackRequestId, ref)
+    if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
+      confirmed = await confirmSendDurable({ ...delivered, durable: false }, fallbackRequestId, ref)
+    }
+    if (confirmed.durable === true && !isConfirmedDurableNow(confirmed)) {
+      return { durable: false, requestId: confirmed.requestId }
+    }
+    return confirmed
+  }
+
+  async function sendUser({ sessionId: ref, content, files = [], requestId: providedRequestId, callerSupplied = providedRequestId !== undefined, mode = 'queue', ownerComposer = false, checkFileDispatch, beforePrompt, dispatchSignal, fileReceipts }) {
     const requestId = providedRequestId ?? randomUUID()
     const beforeGroupPrompt = rt.prepareApiGroupPrompt?.(requestId)
-    const resolveTarget = () => {
-      const past = rt.pastOwners.get(ref)
-      const room = rt.roomOf(ref) ?? (past?.roomId !== undefined ? rt.roomOf(past.roomId) : undefined)
-      return ownThreadTarget(ref, past) ?? (room !== undefined ? rt.sessionOfRoom(room) : ref)
-    }
+    const resolveTarget = () => resolveSendTarget(ref)
     const sessionId = resolveTarget()
     const admittedBefore = await rt.findAdmittedForSend?.({ ref, sessionId, requestId, callerSupplied })
     if (admittedBefore?.admitted === true) {
-      return { sessionId: admittedBefore.sessionId, alreadyAdmitted: true, durable: admittedBefore.durable === true }
+      return {
+        sessionId: admittedBefore.sessionId,
+        requestId,
+        alreadyAdmitted: true,
+        durable: admittedBefore.durable === true,
+        userMessage: admittedBefore.userMessage === true,
+      }
     }
     let blocks = content
     const hasFiles = Array.isArray(files) && files.length > 0
@@ -2073,15 +2675,15 @@ export function install(rt) {
         }
       }
       try {
-        if (!await sendPrompt(promptMode)) return { sessionId, deferred: true }
+        if (!await sendPrompt(promptMode)) return { sessionId, requestId, deferred: true }
       } catch (error) {
         if (promptMode !== 'steer' || error?.code !== 'session/steer-unavailable') throw error
-        if (!await sendPrompt('queue')) return { sessionId, deferred: true }
+        if (!await sendPrompt('queue')) return { sessionId, requestId, deferred: true }
       }
       rt.clearCorruptSession?.(sessionId)
       accepted = true
       rt.noteSendPrompted?.(sessionId, requestId)
-      return { sessionId, alreadyAdmitted: false, durable: false }
+      return { sessionId, requestId, alreadyAdmitted: false, durable: false }
     } finally {
       if (registerOwner && !accepted) forgetOwnerPrompt(sessionId, requestId)
     }
@@ -2329,6 +2931,14 @@ export function install(rt) {
       requestBody: 'streaming',
       fetch: handleBinaryUpload,
     })
+    const stopMediaRoute = typeof rt.workspaceMediaRequest === 'function'
+      ? ctx.connection.fetch.register({
+        path: `${ROUTE}/workspace-media`,
+        methods: ['GET', 'HEAD'],
+        requestBody: 'buffered',
+        fetch: rt.workspaceMediaRequest,
+      })
+      : null
     const stopRoute = ctx.connection.fetch.register({
       path: ROUTE,
       methods: ['POST'],
@@ -2350,6 +2960,7 @@ export function install(rt) {
       staged.clear()
       stagedFiles.clear()
       stopRoute?.()
+      stopMediaRoute?.()
       stopUploadRoute?.()
       return rt.terminalDispose?.()
     }
@@ -2361,6 +2972,7 @@ export function install(rt) {
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
+      for (const finish of [...activeHandoffWaiters]) finish()
       staged.clear()
       stagedFiles.clear()
       return Promise.all([rt.btwDispose?.(), rt.sideDispose?.()])

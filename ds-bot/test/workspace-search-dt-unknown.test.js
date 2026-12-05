@@ -42,8 +42,8 @@ const patchReaddirUnknown = (t, root) => {
 
 const workspace = (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-ws-dtu-'))
-  t.after(() => { rmSync(dir, { recursive: true, force: true }) })
-  return realpathSync(dir)
+  t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }) })
+  return realpathSync.native(dir)
 }
 
 const createSearcher = () => createWorkspaceSearcher({
@@ -245,4 +245,62 @@ test('known-type dirents never pay for the DT_UNKNOWN lstat fallback', async (t)
   const { entries } = await searchAll(createSearcher(), { realRoot: root, query: 'perf-file' })
   assert.equal(entries.length, 2)
   assert.equal(lstatCalls, 0, 'normal filesystems with known d_type must not incur extra lstat calls')
+})
+
+test('#3051: readdir({ withFileTypes: true }) failing mid-scan falls back to plain readdir + per-entry lstat without dropping healthy siblings', async (t) => {
+  const root = workspace(t)
+  writeFileSync(join(root, 'healthy-a.txt'), 'x')
+  writeFileSync(join(root, 'healthy-b.txt'), 'x')
+  writeFileSync(join(root, 'vanished.txt'), 'x')
+
+  // Simulate Node 24's internal lstat on a DT_UNKNOWN entry failing inside
+  // readdir({ withFileTypes: true }) with ENOENT while plain readdir(dir) still
+  // lists the directory and per-entry lstat fails only on the vanished entry.
+  const realReaddir = fsp.readdir
+  const realLstat = fsp.lstat
+  fsp.readdir = async (path, options) => {
+    if (options?.withFileTypes === true && String(path) === root) {
+      throw Object.assign(new Error('ENOENT: no such file or directory, lstat vanished.txt'), { code: 'ENOENT' })
+    }
+    return realReaddir(path, options)
+  }
+  fsp.lstat = async (path, options) => {
+    if (String(path) === join(root, 'vanished.txt')) {
+      throw Object.assign(new Error('ENOENT: vanished'), { code: 'ENOENT' })
+    }
+    return realLstat(path, options)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fsp.readdir = realReaddir
+    fsp.lstat = realLstat
+    syncBuiltinESMExports()
+  })
+
+  const { entries, result } = await searchAll(createSearcher(), { realRoot: root, query: 'healthy' })
+  assert.deepEqual(entries.map(e => e.path), ['healthy-a.txt', 'healthy-b.txt'], 'healthy siblings must still be returned when withFileTypes fails on one vanishing entry')
+  assert.equal(result.done, true)
+  assert.equal(result.incomplete, false, 'a single vanishing entry must not mark the search incomplete')
+  assert.deepEqual(result.incompleteReasons, [])
+
+  // Same recovery when withFileTypes fails with EACCES on one unreadable entry: healthy
+  // siblings still surface, and the single unreadable entry marks permission incompleteness.
+  fsp.readdir = async (path, options) => {
+    if (options?.withFileTypes === true && String(path) === root) {
+      throw Object.assign(new Error('EACCES: permission denied, lstat vanished.txt'), { code: 'EACCES' })
+    }
+    return realReaddir(path, options)
+  }
+  fsp.lstat = async (path, options) => {
+    if (String(path) === join(root, 'vanished.txt')) {
+      throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' })
+    }
+    return realLstat(path, options)
+  }
+  syncBuiltinESMExports()
+
+  const denied = await searchAll(createSearcher(), { realRoot: root, query: 'healthy' })
+  assert.deepEqual(denied.entries.map(e => e.path), ['healthy-a.txt', 'healthy-b.txt'])
+  assert.equal(denied.result.incomplete, true)
+  assert.deepEqual(denied.result.incompleteReasons, ['permission'])
 })

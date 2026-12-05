@@ -468,9 +468,21 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         try {
           rawEntries = await readdir(current.dirAbs, { withFileTypes: true })
         } catch (err) {
-          if (err?.code === 'EACCES' || err?.code === 'EPERM') session.incompleteReasons.add('permission')
-          else session.incompleteReasons.add('unreadable')
-          continue
+          // On Node 24+, `readdir({ withFileTypes: true })` internally calls `lstat` on
+          // `DT_UNKNOWN` entries (NFS/FUSE/overlayfs/etc.). If a single child entry vanishes
+          // (`ENOENT`) or denies access (`EACCES`/`EPERM`) mid-scan, the whole `readdir`
+          // rejects even though the directory itself is readable. Fall back to plain
+          // `readdir(dir)` (entry names only) and let per-entry `lstat` below skip only the
+          // affected entry without dropping healthy siblings.
+          try {
+            const names = await readdir(current.dirAbs)
+            rawEntries = names.map(name => ({ name, unknownType: true }))
+          } catch (fallbackErr) {
+            const code = fallbackErr?.code ?? err?.code
+            if (code === 'EACCES' || code === 'EPERM') session.incompleteReasons.add('permission')
+            else session.incompleteReasons.add('unreadable')
+            continue
+          }
         }
 
         rawEntries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
@@ -506,14 +518,15 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         // symlink cycle would be descended until `maxDepth`. Resolve the real kind
         // once via `lstat` (not `stat`: symlinks must stay symlinks); filesystems
         // with known types never pay for this extra call.
-        let isSymlink = entry.isSymbolicLink()
-        let direntIsDir = entry.isDirectory()
-        let direntIsFile = entry.isFile()
+        let isSymlink = entry.unknownType === true ? false : entry.isSymbolicLink()
+        let direntIsDir = entry.unknownType === true ? false : entry.isDirectory()
+        let direntIsFile = entry.unknownType === true ? false : entry.isFile()
         if (!isSymlink && !direntIsDir && !direntIsFile) {
           let lst
           try {
             lst = await lstat(full)
-          } catch {
+          } catch (err) {
+            if (err?.code === 'EACCES' || err?.code === 'EPERM') session.incompleteReasons.add('permission')
             continue
           }
           isSymlink = lst.isSymbolicLink()
