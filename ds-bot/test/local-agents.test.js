@@ -339,6 +339,41 @@ test('claude: queued input is delivered as the next prompt inside the same step 
   assert.match(second.text, /ok: blue/)
 })
 
+// #1170 settled/queue interleaving: when the answer rides the open bridged
+// call (no conclusion tool result in the step) and further input arrives in
+// the same step, the answer must reach the CLI exactly once — as that call's
+// tool result — and the input exactly once, after it, as the next prompt. The
+// settled continuation must not fire a second copy: the CLI produces output
+// for the answered call, so the drain's continuation path (index === 0) never
+// triggers and is discarded instead.
+test('claude: a settled answer and simultaneous input during the wait each arrive exactly once, in order (#1170)', async (t) => {
+  const adapter = makeAdapter({ claudeArgs: ['--drop-mid-tool-input'] })
+  t.after(() => adapter.dispose())
+  const claudeOptions = (messages) => options('s1170d', messages, { provider: 'local-claude-code' })
+  const first = await collect(adapter.stream(claudeOptions([user('m1', 'please call-tool now')])))
+  assert.equal(first.finish.kind, 'tool-calls')
+  assert.equal(first.calls[0]?.name, 'message_bot')
+  // No tool result in this step: the user's answer is consumed as the open
+  // bridged call's answer (settled), and the extra input must queue.
+  const second = await collect(adapter.stream(claudeOptions([
+    user('m1', 'please call-tool now'),
+    user('m2', 'blue'),
+    user('m3', 'and then green'),
+  ])))
+  assert.equal(second.finish.kind, 'stop')
+  // The answer reaches the CLI once, as the tool result it was waiting on.
+  assert.equal(second.text.split('tool said: blue').length - 1, 1, `answer must arrive exactly once: ${second.text}`)
+  // The extra input reaches it once, as the next prompt after the turn closes.
+  assert.equal(second.text.split('ok: and then green').length - 1, 1, `input must arrive exactly once: ${second.text}`)
+  // In order: the tool result continuation first, the queued input after.
+  assert.ok(
+    second.text.indexOf('tool said: blue') < second.text.indexOf('ok: and then green'),
+    `order must be answer-then-input: ${second.text}`,
+  )
+  // The settled continuation text never reaches the CLI as a duplicate copy.
+  assert.ok(!second.text.includes('The calls that were waiting on the user are settled'), `continuation must not duplicate the answer: ${second.text}`)
+})
+
 // #1170 normal path must not regress: input after the turn settled goes out
 // straight away, no queue involved.
 test('claude: input after the bridged turn ended starts its own turn (#1170)', async (t) => {
