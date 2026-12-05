@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, test } from 'node:test'
 import {
@@ -777,8 +777,9 @@ test('workspace serial policy for writable tasks vs parallel readonly/isolated t
 test('a work waiting for a folder write lock says so once, naming the holder', (t) => {
   const warned = []
   const { db } = makeDb(t, { onWarn: (...args) => warned.push(args) })
-  const holder = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
-  const waiting = db.createWork({ botId: 'botB', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
+  const repoDir = resolve('/repo')
+  const holder = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  const waiting = db.createWork({ botId: 'botB', kind: 'task', workspaceDir: repoDir, workspaceMode: 'write' }).work
   for (const w of [holder, waiting]) db.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'run' })
 
   assert.equal(db.claimReady({ respectWorkspaceLock: true }).work.workId, holder.workId)
@@ -788,7 +789,7 @@ test('a work waiting for a folder write lock says so once, naming the holder', (
   const lines = warned.filter(args => String(args[0]).includes('waiting for the write lock'))
   assert.equal(lines.length, 1, 'one line per work, not one per pass')
   assert.equal(lines[0][1], waiting.workId, 'it names the waiting work')
-  assert.equal(lines[0][2], '/repo', 'and the folder')
+  assert.equal(lines[0][2], repoDir, 'and the folder')
   assert.equal(lines[0][3], 'botA', 'and the Bot holding it')
 
   // The holder's own work never reports waiting for itself.

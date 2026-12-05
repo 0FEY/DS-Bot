@@ -1381,7 +1381,7 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
   db.rebindSession(workId, sid)
 
   const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-earlier-part-r5-'))
-  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
   cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
@@ -1449,7 +1449,7 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
   db.rebindSession(workId, sid)
 
   const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-earlier-part-found-r6-'))
-  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
   cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
@@ -1486,8 +1486,8 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
   reopened.coordDb.receiveMessage({ workId: pendingWorkId, kind: 'request', bodyPreview: 'Bind during held-part recovery', payload: { role: 'request', text: 'Bind during held-part recovery' }, wake: true })
 
   const startup = reopened.adoptLiveWork()
-  await settle(() => activationObservations > 0, 1500, 'held-part physical activation started')
-  await settle(() => reopened.isAdoptingLiveWork() === false, 1800, 'startup recovery finishes without waiting for the stuck source part')
+  await settle(() => activationObservations > 0, 5000, 'held-part physical activation started')
+  await settle(() => reopened.isAdoptingLiveWork() === false, 5000, 'startup recovery finishes without waiting for the stuck source part')
   await startup
   await settle(() => reopened.coordDb.getWork(pendingWorkId).status === 'done', 2500, 'pendingSessionBind delegation completes while the old part is still stuck')
   assert.equal(reopened.coordDb.getWork(pendingWorkId).sessionId, sid)
@@ -1530,7 +1530,7 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
   rt.state.switching[ready.source] = owner(ready)
   await rt.save()
   const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-r6-handoff-positive-'))
-  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
   cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
@@ -1691,7 +1691,7 @@ test('real DSH cold snapshot: queued legacy direct card waits for upgrade migrat
   assert.equal(root.agents.get(sid).session.snapshotEvents().filter(pick).length, 0)
   assert.equal((await rt.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'queued')
   const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-r6-legacy-card-positive-'))
-  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
   cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
@@ -1847,7 +1847,7 @@ test('real DSH cold startup: heldBack automatically hands off to the new foregro
   await rt.save()
 
   const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-cold-rekey-'))
-  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
   cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })

@@ -463,7 +463,7 @@ export function generateRtTypes(scan, baseline) {
 
 export function isRtTypesFresh(scan, baseline, typesPath = TYPES_PATH) {
   if (!existsSync(typesPath)) return false
-  return readFileSync(typesPath, 'utf8') === generateRtTypes(scan, baseline)
+  return readFileSync(typesPath, 'utf8').replaceAll('\r\n', '\n') === generateRtTypes(scan, baseline)
 }
 
 function main() {

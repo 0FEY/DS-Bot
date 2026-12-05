@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -459,7 +459,7 @@ const TEAM = () => ({
   revision: 0,
 })
 
-async function start({ seed, home } = {}) {
+async function start({ seed, home, runtimeWriteBarrier } = {}) {
   let fake
   if (home === undefined) {
     home = mkdtempSync(join(tmpdir(), 'dsb-imdur-'))
@@ -519,6 +519,7 @@ async function start({ seed, home } = {}) {
   const real = adapters.telegram
   adapters.telegram = fake
   const rt = createRuntime(ctx, { home })
+  if (runtimeWriteBarrier !== undefined) rt.imRuntimeWriteBarrier = runtimeWriteBarrier
   const close = async () => {
     adapters.telegram = real
     await ctx.dispose()
@@ -1213,16 +1214,16 @@ test('host P1-6: a failed migration write leaves no broken runtime behind and th
   const s = await start({ home })
   t.after(s.stop)
   await delay(50)
-  // Read-only directory: the migration write fails, and nothing may be published.
+  // Simulated write failure: the migration write fails, and nothing may be published.
   // The second chat key exists so the retry runs the exact same load path.
-  chmodSync(imHome, 0o555)
-  t.after(() => { try { chmodSync(imHome, 0o755) } catch {} })
+  s.rt.imRuntimeWriteBarrier = async () => { throw Object.assign(new Error('EACCES: simulated read-only runtime dir'), { code: 'EACCES' }) }
+  t.after(() => { s.rt.imRuntimeWriteBarrier = undefined })
   await assert.rejects(
     s.rt.imEndpoint('im-chat', { id: connId, chatKey: 'dm-x', remove: true }),
     undefined,
     'the load rejects when the migration write cannot land',
   )
-  chmodSync(imHome, 0o755)
+  s.rt.imRuntimeWriteBarrier = undefined
   assert.equal(await s.rt.imEndpoint('im-chat', { id: connId, chatKey: 'dm-y', remove: true }), true,
     'the retry after unblocking the write runs the whole load again and succeeds')
   const written = JSON.parse(readFileSync(file, 'utf8'))
@@ -1860,15 +1861,14 @@ test('host R3 P1-2: a failed cursor reset parks the committed swap until the rec
   const realCheck = s.fake.check
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
   s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
-  const imDir = join(s.home, 'im')
-  chmodSync(imDir, 0o555)
-  t.after(() => { try { chmodSync(imDir, 0o755) } catch {} })
+  s.rt.imRuntimeWriteBarrier = async () => { throw Object.assign(new Error('EACCES: simulated read-only runtime dir'), { code: 'EACCES' }) }
+  t.after(() => { s.rt.imRuntimeWriteBarrier = undefined })
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } }),
     undefined,
     'the update reports the failure loudly — the swap could not be completed',
   )
-  chmodSync(imDir, 0o755)
+  s.rt.imRuntimeWriteBarrier = undefined
   s.fake.check = realCheck
   const one = s.rt.state.im.connections[conn.id]
   await delay(150)
@@ -2091,10 +2091,10 @@ test('host R4 P2-2: im-remove concurrent with an in-flight disk write leaves no 
   const conn = await add(s)
   await until(() => s.fake.connects >= 1)
   const file = join(s.home, 'im', `${conn.id}.json`)
-  const entered = Promise.withResolvers()
+  let entered = false
   const release = Promise.withResolvers()
   s.rt.imRuntimeWriteBarrier = async () => {
-    entered.resolve()
+    entered = true
     await release.promise
   }
   t.after(() => {
@@ -2104,7 +2104,7 @@ test('host R4 P2-2: im-remove concurrent with an in-flight disk write leaves no 
   s.fake.env.runtime.set({ cursor: 'cur-barrier' })
   // Deterministic sync point: the write is provably in flight — temp written,
   // rename not done — before the removal even starts.
-  await entered.promise
+  await until(() => entered)
   // Second deterministic sync point: the removal must be provably INSIDE its
   // write-drain wait — blocked behind the in-flight write — before the write
   // is released. A fixed delay only guesses at that; the drain probe is the
@@ -2242,15 +2242,14 @@ test('host R4 P1-3: a failed cursor reset keeps the in-memory cursor while the c
   const realCheck = s.fake.check
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
   s.fake.accountFor = () => ({ id: 'bot2', name: '@otherbot' })
-  const imDir = join(s.home, 'im')
-  chmodSync(imDir, 0o555)
-  t.after(() => { try { chmodSync(imDir, 0o755) } catch {} })
+  s.rt.imRuntimeWriteBarrier = async () => { throw Object.assign(new Error('EACCES: simulated read-only runtime dir'), { code: 'EACCES' }) }
+  t.after(() => { s.rt.imRuntimeWriteBarrier = undefined })
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, enabled: false, botId: 'a', fields: { token: 'tok-other' } }),
     undefined,
     'the update reports the incomplete swap loudly',
   )
-  chmodSync(imDir, 0o755)
+  s.rt.imRuntimeWriteBarrier = undefined
   s.fake.check = realCheck
   assert.equal(one.enabled, false, 'the enabled mutation committed with the swap')
   assert.equal(one.account?.id, 'bot2', 'the account committed before the reset failed')
@@ -2534,17 +2533,15 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
   // Park the NEXT write at the barrier, then queue one more behind it: the
   // second write provably chains before the swap's reset write, so it is the
   // exact write that used to serialize the half-cleared memory.
-  const firstParked = Promise.withResolvers()
+  let firstParked = false
   const releaseFirst = Promise.withResolvers()
   let barrierCalls = 0
   let resetWriteEntered = 0
-  const imDir = join(s.home, 'im')
-  const dirGuard = { armed: false }
   s.rt.imRuntimeWriteBarrier = async (id, temp) => {
     barrierCalls += 1
     const snapshot = JSON.parse(readFileSync(temp, 'utf8'))
     if (barrierCalls === 1) {
-      firstParked.resolve()
+      firstParked = true
       await releaseFirst.promise
       return
     }
@@ -2553,17 +2550,15 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
       // This is exactly where its failure must leave the pre-reset cursor
       // state behind on disk AND in memory.
       resetWriteEntered += 1
-      dirGuard.armed = true
-      chmodSync(imDir, 0o555)
+      throw Object.assign(new Error('EACCES: simulated read-only runtime dir'), { code: 'EACCES' })
     }
   }
   t.after(() => {
     s.rt.imRuntimeWriteBarrier = undefined
     releaseFirst.resolve()
-    try { chmodSync(imDir, 0o755) } catch {}
   })
   s.fake.env.runtime.set({ offset: 93 })
-  await firstParked.promise
+  await until(() => firstParked)
   // A further mutation chains its own write behind the parked one BEFORE the
   // swap starts — the write that must never see a half-reset memory state.
   s.fake.env.runtime.set({ offset: 94 })
@@ -2579,7 +2574,7 @@ test('host R5 P1-2: a failed atomic cursor reset never half-clears disk or memor
     'the swap reports the incomplete reset loudly',
   )
   assert.ok(resetWriteEntered >= 1, 'the reset write genuinely reached the disk barrier')
-  chmodSync(imDir, 0o755)
+  s.rt.imRuntimeWriteBarrier = undefined
   s.fake.check = realCheck
   assert.equal(s.fake.env.runtime.get().offset, 94, 'the in-memory cursor was never cleared — the reset is all-or-nothing')
   assert.equal(readDisk()?.runtime?.offset, 94, 'the disk still carries the old account\'s cursor — no half-cleared write landed')
@@ -2985,20 +2980,22 @@ test('host R6 P1-1: an interrupted committed swap finishes its cursor reset befo
   mkdirSync(join(home, 'im'), { recursive: true })
   const file = join(home, 'im', `${connId}.json`)
   writeFileSync(file, JSON.stringify({ runtime: { offset: 88 }, cards: {}, legacyViewCodeCutoff: 0, privacyCardsScrubbed: true }))
-  // The reset cannot persist while the runtime directory is read-only: the
+  // The reset cannot persist while the runtime write fails: the
   // runner must stay parked exactly there — never polling the new account's
   // backlog against the old account's offset.
-  chmodSync(join(home, 'im'), 0o555)
   t.after(() => {
-    try { chmodSync(join(home, 'im'), 0o755) } catch {}
     rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
-  const s = await start({ home })
+  const s = await start({
+    home,
+    runtimeWriteBarrier: async () => { throw Object.assign(new Error('EACCES: simulated read-only runtime dir'), { code: 'EACCES' }) },
+  })
+  t.after(() => { s.rt.imRuntimeWriteBarrier = undefined })
   t.after(s.close)
   await delay(300)
   assert.equal(s.fake.connects ?? 0, 0, 'no runner started while the reset could not be persisted')
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).runtime?.offset, 88, 'the old cursor is still on disk')
-  chmodSync(join(home, 'im'), 0o755)
+  s.rt.imRuntimeWriteBarrier = undefined
   s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
   await s.rt.imEndpoint('im-retry', { id: connId })
   const cleared = await until(() => {

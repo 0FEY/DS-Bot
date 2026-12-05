@@ -35,6 +35,8 @@ const react = {
   },
   useMemo: make => make(),
   useCallback: fn => fn,
+  createContext: (value) => { const ctx = { value }; ctx.Provider = ({ children }) => children; return ctx },
+  useContext: ctx => ctx.value,
 }
 react.useLayoutEffect = react.useEffect
 

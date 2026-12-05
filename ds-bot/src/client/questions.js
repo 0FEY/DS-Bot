@@ -9,7 +9,7 @@ import { useDockHold } from './card-hold.js'
 import { blockingQuestionId } from './question-draft.js'
 import { SPRING_SHAPE, SPRING_SLIDE, reducedEffects, reducedMotion, useMorph } from './motion.js'
 import { heldCardKey } from './sources.js'
-import { ActionCard, SettledCard } from './ui/card.js'
+import { ViewCard } from './ui/card.js'
 import { wrapCellBoundary } from './error-boundary.js'
 
 // -------------------------------------------------------------------------
@@ -101,7 +101,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
     withheld ? h('div', { key: 'im', className: 'bt-q-detail' }, t("This question wasn't sent to {platform}; answer it here.", { platform: platform ? t(platform) : 'IM' })) : null,
     raised && multi ? h('div', { key: 'multi', className: 'bt-q-detail' }, t('Choose all that apply')) : null,
   ].filter(Boolean)
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: raised ? 'dock' : 'inline',
     as: 'form',
     wrap: false,
@@ -244,7 +244,8 @@ export function SettledQuestion({ question, answer, closed }) {
   useAnswerMorph(cardRef, 'question', question?.id)
   const fold = useFoldCard(cardRef, bodyRef, hasDetail)
   const badge = answered ? null : h('span', { className: 'bt-q-badge' }, closedLabel(closed))
-  return h(SettledCard, {
+  return h(ViewCard, {
+    settled: true,
     inline: false,
     cardRef,
     bodyRef,
