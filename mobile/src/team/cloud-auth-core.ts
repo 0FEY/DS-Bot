@@ -130,29 +130,40 @@ export function isRelayTrustedForIssuer(
 const DEFAULT_AUTH_INFO_TIMEOUT_MS = 5_000
 const DEFAULT_TOKEN_TIMEOUT_MS = 15_000
 
-async function fetchWithTimeout(
+async function fetchJsonWithTimeout<T>(
   fetchFn: typeof fetch,
   url: string,
   init: RequestInit,
   timeoutMs: number,
-): Promise<Response> {
-  if (typeof AbortController !== 'function' || timeoutMs <= 0) {
-    return fetchFn(url, init)
-  }
-  const controller = new AbortController()
-  const timer = setTimeout(() => { controller.abort() }, timeoutMs) as ReturnType<typeof setTimeout> & { unref?: () => void }
-  timer.unref?.()
+): Promise<{ ok: boolean; status: number; json: T | null }> {
+  const controller = typeof AbortController === 'function' && timeoutMs > 0 ? new AbortController() : null
   const upstream = init.signal
-  const onUpstreamAbort = () => { controller.abort() }
-  if (upstream) {
+  const onUpstreamAbort = () => { controller?.abort() }
+  if (controller && upstream) {
     if (upstream.aborted) controller.abort()
     else upstream.addEventListener('abort', onUpstreamAbort, { once: true })
   }
+  let timer: (ReturnType<typeof setTimeout> & { unref?: () => void }) | undefined
+  const timeoutPromise = timeoutMs > 0
+    ? new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller?.abort()
+        reject(new Error('Request timed out'))
+      }, timeoutMs) as ReturnType<typeof setTimeout> & { unref?: () => void }
+      timer.unref?.()
+    })
+    : null
+  const work = (async () => {
+    const res = await fetchFn(url, controller ? { ...init, signal: controller.signal } : init)
+    const json = await res.json().catch(() => null) as T | null
+    return { ok: res.ok, status: res.status, json }
+  })()
   try {
-    return await fetchFn(url, { ...init, signal: controller.signal })
+    return timeoutPromise ? await Promise.race([work, timeoutPromise]) : await work
   } finally {
-    clearTimeout(timer)
+    if (timer !== undefined) clearTimeout(timer)
     upstream?.removeEventListener('abort', onUpstreamAbort)
+    void work.catch(() => {})
   }
 }
 
@@ -269,9 +280,14 @@ export function createCloudAuthClient(deps: {
       if (cached && now() - cached.at < 30_000) return { ok: true, info: cached.info }
     }
     try {
-      const res = await fetchWithTimeout(fetchFn, url, { headers: { accept: 'application/json' } }, authInfoTimeoutMs)
-      if (!res.ok) return { ok: false, info: { authMode: 'off' } }
-      const json = await res.json() as Partial<RelayAuthInfo>
+      const res = await fetchJsonWithTimeout<Partial<RelayAuthInfo>>(
+        fetchFn,
+        url,
+        { headers: { accept: 'application/json' } },
+        authInfoTimeoutMs,
+      )
+      if (!res.ok || !res.json) return { ok: false, info: { authMode: 'off' } }
+      const json = res.json
       const mode = json.authMode === 'required' || json.authMode === 'optional' ? json.authMode : 'off'
       const safeIssuer = normalizeCloudAuthIssuer(typeof json.authIssuer === 'string' ? json.authIssuer : undefined)
       const info: RelayAuthInfo = {
@@ -295,14 +311,14 @@ export function createCloudAuthClient(deps: {
       if (cached && now() - cached.at < 30_000) return cached.relays
     }
     try {
-      const res = await fetchWithTimeout(
+      const res = await fetchJsonWithTimeout<{ trustedRelays?: unknown }>(
         fetchFn,
         `${authIssuer}/v1/providers`,
         { headers: { accept: 'application/json' } },
         authInfoTimeoutMs,
       )
       if (!res.ok) return []
-      const json = await res.json() as { trustedRelays?: unknown }
+      const json = res.json
       const relays = Array.isArray(json?.trustedRelays)
         ? json.trustedRelays
           .map(entry => (typeof entry === 'string' ? normalizeCloudAuthIssuer(entry) : null))
@@ -359,14 +375,14 @@ export function createCloudAuthClient(deps: {
     }))
     if (!safeIssuer) return { providers: fallback, reachable: false }
     try {
-      const res = await fetchWithTimeout(
+      const res = await fetchJsonWithTimeout<{ providers?: { id?: unknown; label?: unknown }[] }>(
         fetchFn,
         `${safeIssuer}/v1/providers`,
         { headers: { accept: 'application/json' } },
         authInfoTimeoutMs,
       )
-      if (!res.ok) return { providers: fallback, reachable: false }
-      const json = await res.json() as { providers?: { id?: unknown; label?: unknown }[] }
+      if (!res.ok || !res.json) return { providers: fallback, reachable: false }
+      const json = res.json
       const items = Array.isArray(json?.providers)
         ? json.providers
           .filter((entry): entry is { id: CloudAuthProviderId; label?: string } => (
@@ -512,7 +528,12 @@ export function createCloudAuthClient(deps: {
       return { ok: false, error: 'Missing authorization code.', pendingOffer }
     }
 
-    const res = await fetchWithTimeout(fetchFn, `${safeIssuer}/v1/token`, {
+    const res = await fetchJsonWithTimeout<{
+      access_token?: string
+      refresh_token?: string
+      expires_in?: number
+      user?: CloudAuthUser
+    }>(fetchFn, `${safeIssuer}/v1/token`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({
@@ -523,12 +544,7 @@ export function createCloudAuthClient(deps: {
         device_label: options.isWeb ? 'Web remote' : 'Mobile app',
       }),
     }, tokenTimeoutMs)
-    const json = await res.json().catch(() => null) as {
-      access_token?: string
-      refresh_token?: string
-      expires_in?: number
-      user?: CloudAuthUser
-    } | null
+    const json = res.json
     if (!res.ok || typeof json?.access_token !== 'string' || typeof json?.refresh_token !== 'string') {
       return { ok: false, error: 'Could not finish signing in. Please try again.', pendingOffer }
     }
@@ -564,17 +580,17 @@ export function createCloudAuthClient(deps: {
     if (refreshInFlight !== null) return refreshInFlight
 
     refreshInFlight = (async () => {
-      const res = await fetchWithTimeout(fetchFn, `${session.issuer}/v1/token`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refreshToken }),
-      }, tokenTimeoutMs)
-      const json = await res.json().catch(() => null) as {
+      const res = await fetchJsonWithTimeout<{
         access_token?: string
         refresh_token?: string
         expires_in?: number
         user?: CloudAuthUser
-      } | null
+      }>(fetchFn, `${session.issuer}/v1/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refreshToken }),
+      }, tokenTimeoutMs)
+      const json = res.json
       if (!res.ok) {
         if (res.status === 400 || res.status === 401) await clearCloudSession()
         return undefined
@@ -604,7 +620,7 @@ export function createCloudAuthClient(deps: {
     const session = await loadCloudSession()
     await clearCloudSession()
     if (session) {
-      await fetchWithTimeout(fetchFn, `${session.issuer}/v1/logout`, {
+      await fetchJsonWithTimeout(fetchFn, `${session.issuer}/v1/logout`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ refresh_token: session.refreshToken }),

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { generateSigningJwk } from '../../../cloud-auth/src/crypto.js'
@@ -263,8 +264,8 @@ test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party
     'https://auth.corp.example',
   )
 
-  // Hanging /v1/auth-info fetch must time out and fail closed instead of wedging openLink()
-  const fastTimeoutClient = createCloudAuthClient({ store: memoryStore(), authInfoTimeoutMs: 25 })
+  // Hanging /v1/auth-info fetch (both headers AND slow/stalled body over real HTTP) must time out and fail closed
+  const fastTimeoutClient = createCloudAuthClient({ store: memoryStore(), authInfoTimeoutMs: 40 })
   const started = Date.now()
   const timedOut = await fastTimeoutClient.resolveRelayTokenIssuer('wss://hanging-relay.example.com/v1/link', {
     fetchFn: (_url, init) => new Promise((_resolve, reject) => {
@@ -272,7 +273,29 @@ test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party
     }),
   })
   assert.equal(timedOut, null)
-  assert.ok(Date.now() - started < 1_000, 'auth-info probe must time out quickly')
+  assert.ok(Date.now() - started < 1_000, 'auth-info header probe must time out quickly')
+
+  const openSockets = new Set<import('node:net').Socket>()
+  const stalledBodyServer = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"authMode":"required"')
+    // Intentionally never end the response body to simulate a stalled slow-drip server
+  })
+  stalledBodyServer.on('connection', (sock) => {
+    openSockets.add(sock)
+    sock.on('close', () => { openSockets.delete(sock) })
+  })
+  await new Promise<void>(resolve => stalledBodyServer.listen(0, '127.0.0.1', resolve))
+  const stalledPort = (stalledBodyServer.address() as { port: number }).port
+  try {
+    const bodyStart = Date.now()
+    const bodyTimedOut = await fastTimeoutClient.resolveRelayTokenIssuer(`ws://127.0.0.1:${stalledPort}/v1/link`)
+    assert.equal(bodyTimedOut, null)
+    assert.ok(Date.now() - bodyStart < 1_000, 'stalled /v1/auth-info body read must time out quickly')
+  } finally {
+    for (const sock of openSockets) sock.destroy()
+    await new Promise<void>(resolve => stalledBodyServer.close(() => resolve()))
+  }
 
   // Official relay falls back to DEFAULT_CLOUD_AUTH_ISSUER on 404, but respects explicit authMode=off
   assert.equal(
