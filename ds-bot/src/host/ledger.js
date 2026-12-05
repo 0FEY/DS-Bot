@@ -980,7 +980,9 @@ export function install(rt) {
       const dropped = new Set(added)
       entry.records = entry.records.filter(record => !dropped.has(record))
       entry.view = undefined
-      for (const record of added) if (entry.bySeq.get(record.seq) === record) entry.bySeq.delete(record.seq)
+      // Rebuilt rather than deleted one by one, as in the append rollback: range walks
+      // bySeq and must not keep a seq of a record that is no longer there.
+      entry.bySeq = index(entry.records)
       if (wasTorn) entry.torn = true
       entry.size = -1
       const rolledBytes = Math.max(0, entry.bytes - deltaBytes)
@@ -1054,113 +1056,148 @@ export function install(rt) {
           setBook(book, seeded)
           liveAtRead = seeded
         }
-        const useMemory = liveAtRead !== undefined && !liveAtRead.readOnly
-        const current = useMemory ? liveAtRead.records.filter(record => !excluded.has(record)) : []
-        const existingIds = new Set()
-        for (const record of current) {
-          if (record?.event === undefined && typeof record?.id === 'string' && record.id !== '') {
-            existingIds.add(record.id)
+        // A book with no file and no cache entry yet has no parsed objects to share: a
+        // synchronous open() (or the importer behind it) racing the write below seeds the
+        // cache with records this snapshot does not hold, and writing this snapshot over
+        // the racer's freshly created file would lose them while the positional memory
+        // commit doubled them. The guard below refuses that rename (`EREMERGE`) and the
+        // coverage is recomputed against the racer's cache entry, so import and merge
+        // deduplicate into one sequence instead of clobbering each other. A cache entry
+        // replacing the one this coverage read (as a read-only flap re-read parses, with
+        // identities no commit walk could match) is refused outright (`ESUPERSEDED`): the
+        // merge fails rather than doubling the book or keeping un-transformed records.
+        for (let retries = 0; ; retries += 1) {
+          const useMemory = liveAtRead !== undefined && !liveAtRead.readOnly
+          const current = useMemory ? liveAtRead.records.filter(record => !excluded.has(record)) : []
+          const existingIds = new Set()
+          for (const record of current) {
+            if (record?.event === undefined && typeof record?.id === 'string' && record.id !== '') {
+              existingIds.add(record.id)
+            }
           }
-        }
-        const deduped = []
-        const seenIncoming = new Map()
-        for (const record of list) {
-          if (typeof record.id === 'string' && record.id !== '') {
-            if (existingIds.has(record.id)) continue
-            const prevAt = seenIncoming.get(record.id)
-            if (prevAt !== undefined) deduped[prevAt] = record
-            else {
-              seenIncoming.set(record.id, deduped.length)
+          const deduped = []
+          const seenIncoming = new Map()
+          for (const record of list) {
+            if (typeof record.id === 'string' && record.id !== '') {
+              if (existingIds.has(record.id)) continue
+              const prevAt = seenIncoming.get(record.id)
+              if (prevAt !== undefined) deduped[prevAt] = record
+              else {
+                seenIncoming.set(record.id, deduped.length)
+                deduped.push(record)
+              }
+            } else {
               deduped.push(record)
             }
-          } else {
-            deduped.push(record)
           }
-        }
-        if (existingOnDisk && deduped.length === 0 && transform === undefined) return true
-        const combined = deduped.length > 0 ? [...deduped, ...current] : current
-        const merged = transform === undefined ? combined : combined.map(transform)
-        if (existingOnDisk && deduped.length === 0 && merged.every((record, i) => record === current[i])) return true
-        if (merged.length === 0) return true
-        const snapshot = merged.map(record => `${JSON.stringify(record)}\n`).join('')
-        await mkdir(dir, { recursive: true })
-        if (!writes() || (dropGen.get(book) ?? 0) !== gen) return false
-        const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-        // Commit memory in place, positionally, atomically with the rename: the merged
-        // sequence (incoming legacy records ahead of the transformed coverage) takes the
-        // place of the first covered record, and every record added after this call —
-        // appended at the tail or prepended at the head, where it sits in memory by now —
-        // is preserved exactly where it is. When there is nothing covered, the incoming
-        // records are the oldest of the book and go ahead of everything else. The commit
-        // rides replaceFile's sync rename so no open() can re-read the new file into the
-        // cache in between and make the walk below double the incoming records.
-        const nextBytes = Buffer.byteLength(snapshot)
-        let committed = false
-        const commitMemory = () => {
-          if (committed) return
-          committed = true
-          const live = books.get(book)
-          if (live !== undefined && !live.readOnly) {
-            const next = []
-            let coveredAt = 0
-            let inserted = false
-            for (const record of live.records) {
-              if (excluded.has(record) || coveredAt >= current.length || record !== current[coveredAt]) {
-                next.push(record)
-                continue
+          if (existingOnDisk && deduped.length === 0 && transform === undefined) return true
+          const combined = deduped.length > 0 ? [...deduped, ...current] : current
+          const merged = transform === undefined ? combined : combined.map(transform)
+          if (existingOnDisk && deduped.length === 0 && merged.every((record, i) => record === current[i])) return true
+          if (merged.length === 0) return true
+          const snapshot = merged.map(record => `${JSON.stringify(record)}\n`).join('')
+          await mkdir(dir, { recursive: true })
+          if (!writes() || (dropGen.get(book) ?? 0) !== gen) return false
+          const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
+          // Commit memory in place, positionally, atomically with the rename: the merged
+          // sequence (incoming legacy records ahead of the transformed coverage) takes the
+          // place of the first covered record, and every record added after this call —
+          // appended at the tail or prepended at the head, where it sits in memory by now —
+          // is preserved exactly where it is. When there is nothing covered, the incoming
+          // records are the oldest of the book and go ahead of everything else. The commit
+          // rides replaceFile's sync rename so no open() can re-read the new file into the
+          // cache in between and make the walk below double the incoming records. The
+          // guard keeps the cache entry identical to the one the coverage was read from,
+          // so live memory here holds exactly the coverage plus the exclusion set — every
+          // excluded record is preserved where it sits, and a record matching neither
+          // (which the invariant says cannot exist) is dropped rather than kept next to
+          // its transformed replacement.
+          const nextBytes = Buffer.byteLength(snapshot)
+          let committed = false
+          const commitMemory = () => {
+            if (committed) return
+            committed = true
+            const live = books.get(book)
+            if (live !== undefined && !live.readOnly) {
+              const next = []
+              let coveredAt = 0
+              let inserted = false
+              for (const record of live.records) {
+                if (excluded.has(record)) {
+                  next.push(record)
+                  continue
+                }
+                if (coveredAt >= current.length || record !== current[coveredAt]) continue
+                if (!inserted) {
+                  inserted = true
+                  next.push(...merged)
+                }
+                coveredAt += 1
               }
-              if (!inserted) {
-                inserted = true
-                next.push(...merged)
-              }
-              coveredAt += 1
+              if (!inserted) next.unshift(...merged)
+              totalBytes += nextBytes - live.bytes
+              live.records = next
+              live.bySeq = index(next)
+              live.view = undefined
+              live.size = nextBytes
+              live.bytes = nextBytes
+              live.torn = false
+              touch(book, live)
+              evict(book)
+            } else {
+              setBook(book, {
+                records: merged,
+                bySeq: index(merged),
+                size: nextBytes,
+                bytes: nextBytes,
+                ino: 0,
+                dev: 0,
+                readOnly: false,
+                torn: false,
+              })
             }
-            if (!inserted) next.unshift(...merged)
-            totalBytes += nextBytes - live.bytes
-            live.records = next
-            live.bySeq = index(next)
-            live.view = undefined
-            live.size = nextBytes
-            live.bytes = nextBytes
-            live.torn = false
-            touch(book, live)
-            evict(book)
-          } else {
-            setBook(book, {
-              records: merged,
-              bySeq: index(merged),
-              size: nextBytes,
-              bytes: nextBytes,
-              ino: 0,
-              dev: 0,
-              readOnly: false,
-              torn: false,
-            })
           }
-        }
-        const guard = () => {
-          if (!writes() || (dropGen.get(book) ?? 0) !== gen) {
-            const error = new Error('ds-bot: ledger merge superseded')
-            error.code = 'ESUPERSEDED'
+          const guard = () => {
+            const superseded = () => {
+              const error = new Error('ds-bot: ledger merge superseded')
+              error.code = 'ESUPERSEDED'
+              throw error
+            }
+            if (!writes() || (dropGen.get(book) ?? 0) !== gen) superseded()
+            const liveNow = books.get(book)
+            if (liveAtRead !== undefined && liveNow !== liveAtRead) superseded()
+            if (liveAtRead === undefined && liveNow !== undefined) {
+              const error = new Error('ds-bot: ledger merge must re-read its coverage')
+              error.code = 'EREMERGE'
+              throw error
+            }
+          }
+          try {
+            // Flushed before the rename: after a crash or power loss, a renamed file whose
+            // data never reached the disk can come back empty (#2238).
+            await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
+            if (!writes() || (dropGen.get(book) ?? 0) !== gen) {
+              await unlink(temp).catch(() => {})
+              return false
+            }
+            await replaceFile(temp, pathOf(book), guard, { sync: true, onReplaced: commitMemory })
+          } catch (error) {
+            if (error?.code === 'EREMERGE' && retries < 2) {
+              await unlink(temp).catch(() => {})
+              // Recompute against the cache entry the racer seeded; one it cannot be
+              // merged into (stale read-only, import still pending) supersedes instead.
+              const liveNow = books.get(book)
+              if (liveNow === undefined || liveNow.readOnly || liveNow.pendingImport !== undefined) return false
+              liveAtRead = liveNow
+              continue
+            }
+            await unlink(temp).catch(() => {})
+            if (error?.code === 'ESUPERSEDED' || error?.code === 'EREMERGE') return false
             throw error
           }
+          if (!committed) commitMemory()
+          return true
         }
-        try {
-          // Flushed before the rename: after a crash or power loss, a renamed file whose
-          // data never reached the disk can come back empty (#2238).
-          await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
-          if (!writes() || (dropGen.get(book) ?? 0) !== gen) {
-            await unlink(temp).catch(() => {})
-            return false
-          }
-          await replaceFile(temp, pathOf(book), guard, { sync: true, onReplaced: commitMemory })
-        } catch (error) {
-          await unlink(temp).catch(() => {})
-          if (error?.code === 'ESUPERSEDED') return false
-          throw error
-        }
-        if (!committed) commitMemory()
-        return true
       } finally {
         untrack()
       }
