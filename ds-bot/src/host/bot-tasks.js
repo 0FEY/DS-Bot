@@ -246,17 +246,32 @@ export function install(rt) {
   // pending in the replayed inbox (durable input, but only consumable while the part
   // is live — a retired part never runs again, so a pending inbox entry stranded
   // there is no proof the owning conversation durably has the message).
-  const classifyAdmittedEvidence = (events) => {
+  const isRoomSessionId = (sid) => logicalOwnerOf(sid)?.roomId !== undefined
+
+  const classifyAdmittedEvidence = (events, { includeCompletedRoomClaims = false } = {}) => {
     const admitted = new Set()
     const userMessages = new Set()
-    if (!Array.isArray(events)) return { admitted, userMessages }
+    const completedClaims = new Set()
+    if (!Array.isArray(events)) return { admitted, userMessages, completedClaims }
     const pending = { 'next-turn': [], 'next-step': [] }
+    const turnClaimed = new Set()
     for (const ev of events) {
+      if (ev?.type === 'turn/end') {
+        if (includeCompletedRoomClaims && ev.data?.reason?.kind === 'completed') {
+          for (const id of turnClaimed) {
+            admitted.add(id)
+            completedClaims.add(id)
+          }
+        }
+        turnClaimed.clear()
+        continue
+      }
       if (ev?.type === 'user/message') {
         for (const id of [ev.data?.id, ev.data?.message?.id, ev.data?.source?.rpcId]) {
           if (id !== undefined) {
             admitted.add(id)
             userMessages.add(id)
+            turnClaimed.delete(id)
           }
         }
       } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
@@ -267,7 +282,14 @@ export function install(rt) {
           const inserted = Array.isArray(ev.data.inserted) ? ev.data.inserted : []
           if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
             && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
-            inbox.splice(start, removedCount, ...inserted)
+            const removed = inbox.splice(start, removedCount, ...inserted)
+            if (includeCompletedRoomClaims && inserted.length === 0 && ev.data.outcome !== 'canceled') {
+              for (const msg of removed) {
+                if (msg?.source?.kind !== 'user') continue
+                if (msg?.id !== undefined) turnClaimed.add(msg.id)
+                if (msg?.source?.rpcId !== undefined) turnClaimed.add(msg.source.rpcId)
+              }
+            }
           }
         }
       }
@@ -278,20 +300,27 @@ export function install(rt) {
         if (msg?.source?.rpcId !== undefined) admitted.add(msg.source.rpcId)
       }
     }
-    return { admitted, userMessages }
+    return { admitted, userMessages, completedClaims }
   }
 
-  const collectAdmittedIdsFromEvents = (events, claimed) => {
-    if (claimed === undefined) return classifyAdmittedEvidence(events).admitted
+  const collectAdmittedIdsFromEvents = (events, claimed, { includeCompletedRoomClaims = false } = {}) => {
+    if (claimed === undefined) return classifyAdmittedEvidence(events, { includeCompletedRoomClaims }).admitted
     const found = new Set()
     if (!Array.isArray(events)) return found
     const pending = { 'next-turn': [], 'next-step': [] }
+    const turnClaimed = new Set()
     for (const ev of events) {
-      if (ev?.type === 'turn/end') claimed.clear()
+      if (ev?.type === 'turn/end') {
+        if (includeCompletedRoomClaims && ev.data?.reason?.kind === 'completed') {
+          for (const id of turnClaimed) found.add(id)
+        }
+        turnClaimed.clear()
+        claimed.clear()
+      }
       if (ev?.type === 'user/message') {
-        if (ev.data?.id !== undefined) found.add(ev.data.id)
-        if (ev.data?.message?.id !== undefined) found.add(ev.data.message.id)
-        if (ev.data?.source?.rpcId !== undefined) found.add(ev.data.source.rpcId)
+        if (ev.data?.id !== undefined) { found.add(ev.data.id); turnClaimed.delete(ev.data.id) }
+        if (ev.data?.message?.id !== undefined) { found.add(ev.data.message.id); turnClaimed.delete(ev.data.message.id) }
+        if (ev.data?.source?.rpcId !== undefined) { found.add(ev.data.source.rpcId); turnClaimed.delete(ev.data.source.rpcId) }
       } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
         const inbox = pending[ev.data.target]
         if (inbox !== undefined) {
@@ -305,6 +334,10 @@ export function install(rt) {
               for (const msg of removed) {
                 claimed.add(msg?.id)
                 claimed.add(msg?.source?.rpcId)
+                if (includeCompletedRoomClaims && msg?.source?.kind === 'user') {
+                  if (msg?.id !== undefined) turnClaimed.add(msg.id)
+                  if (msg?.source?.rpcId !== undefined) turnClaimed.add(msg.source.rpcId)
+                }
               }
             }
           }
@@ -362,7 +395,9 @@ export function install(rt) {
     for (const list of [agent.inbox?.nextStep ?? [], agent.inbox?.nextTurn ?? []]) {
       if (list.some(msg => candidates.has(msg?.id) || candidates.has(msg?.source?.rpcId))) return true
     }
-    const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.())
+    const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.(), undefined, {
+      includeCompletedRoomClaims: isRoomSessionId(agent.id),
+    })
     return [...candidates].some(id => admitted.has(id))
   }
 
@@ -393,16 +428,20 @@ export function install(rt) {
   // evidence once earned.
   const liveAdmissionKind = (sid, requestId) => {
     if (typeof sid !== 'string' || sid === '' || requestId === undefined) return undefined
+    const includeCompletedRoomClaims = isRoomSessionId(sid)
     const inspectEvents = (events) => {
       if (!Array.isArray(events)) return undefined
       const claimed = new Set()
-      const admitted = collectAdmittedIdsFromEvents(events, claimed)
+      const admitted = collectAdmittedIdsFromEvents(events, claimed, { includeCompletedRoomClaims })
       // user/message first: an append-only transcript receipt outranks every
       // volatile inbox shape the same id may also appear under.
       const userMessage = events.some(ev => ev?.type === 'user/message' && (
         ev.data?.id === requestId || ev.data?.message?.id === requestId || ev.data?.source?.rpcId === requestId
       ))
       if (userMessage) return 'userMessage'
+      if (includeCompletedRoomClaims && classifyAdmittedEvidence(events, { includeCompletedRoomClaims: true }).completedClaims.has(requestId)) {
+        return 'userMessage'
+      }
       // Pending-in-inbox outranks the claim: both are reconstructed from the
       // same splice history, so an id still pending is the durable shape.
       const pending = { 'next-turn': [], 'next-step': [] }
@@ -518,6 +557,9 @@ export function install(rt) {
         || ev.data?.source?.rpcId === requestId
       ),
     )
+    const includeCompletedRoomClaims = owner?.roomId !== undefined
+    const hasCompletedRoomClaimIn = events => includeCompletedRoomClaims
+      && classifyAdmittedEvidence(events, { includeCompletedRoomClaims: true }).completedClaims.has(requestId)
     const hasUserMessageNow = () => hasUserMessageIn(session.snapshotEvents?.() ?? [])
     // Inbox-only evidence acks durable only while the part is still live: if a part
     // switch committed while `flush()` was awaiting, this session is now a retired
@@ -530,7 +572,7 @@ export function install(rt) {
       for (let pass = 0; pass < 4; pass += 1) {
         if (hasPersistedRoomLedger()) return true
         let before = session.snapshotEvents?.() ?? []
-        let hadUserMessageBeforeFlush = hasUserMessageIn(before)
+        let hadUserMessageBeforeFlush = hasUserMessageIn(before) || hasCompletedRoomClaimIn(before)
         const hadDurableInboxBeforeFlush = !hadUserMessageBeforeFlush
           && collectAdmittedIdsFromEvents(before).has(requestId)
         if (!hadUserMessageBeforeFlush && !hadDurableInboxBeforeFlush) {
@@ -781,7 +823,7 @@ export function install(rt) {
       }
       const session = ctx.sessions?.get?.(sid)
       if (session !== undefined) {
-        if (collectAdmittedIdsFromEvents(session.snapshotEvents?.()).has(requestId)) {
+        if (collectAdmittedIdsFromEvents(session.snapshotEvents?.(), undefined, { includeCompletedRoomClaims: isRoomSessionId(sid) }).has(requestId)) {
           noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }
@@ -854,19 +896,19 @@ export function install(rt) {
         if (meta.scoped !== false && readFailure === undefined) readFailure = read.error
         continue
       }
-      const classified = classifyAdmittedEvidence(read.events)
+      const classified = classifyAdmittedEvidence(read.events, { includeCompletedRoomClaims: isRoomSessionId(sid) })
       const foundIds = classified.admitted
       const isPersisted = read.persisted === true
       if (meta.immutable && read.status === 'ok' && isPersisted) {
         const entries = new Map()
-        for (const id of foundIds) entries.set(id, { userMessage: classified.userMessages.has(id) })
+        for (const id of foundIds) entries.set(id, { userMessage: classified.userMessages.has(id) || classified.completedClaims.has(id) })
         inspectedSettledSessionRpcIds.set(sid, entries)
         while (inspectedSettledSessionRpcIds.size > MAX_INSPECTED_SESSIONS) {
           inspectedSettledSessionRpcIds.delete(inspectedSettledSessionRpcIds.keys().next().value)
         }
       }
       if (foundIds.has(requestId)) {
-        const userMessage = classified.userMessages.has(requestId)
+        const userMessage = classified.userMessages.has(requestId) || classified.completedClaims.has(requestId)
         const durable = isPersisted && durableOnColdPart(sid, userMessage)
         noteAdmittedRpc(sid, requestId, { durable, userMessage })
         return { admitted: true, sessionId: sid, durable, userMessage }
@@ -884,7 +926,7 @@ export function install(rt) {
           return { admitted: true, sessionId: sid, durable: false }
         }
         const attachedSession = ctx.sessions?.get?.(sid)
-        if (attachedSession !== undefined && collectAdmittedIdsFromEvents(attachedSession.snapshotEvents?.()).has(requestId)) {
+        if (attachedSession !== undefined && collectAdmittedIdsFromEvents(attachedSession.snapshotEvents?.(), undefined, { includeCompletedRoomClaims: isRoomSessionId(sid) }).has(requestId)) {
           noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }
