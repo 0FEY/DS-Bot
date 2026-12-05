@@ -95,7 +95,11 @@ const isSnapshotBusyError = code =>
 // in-memory events mid-copy and invalidate the instantaneous-crash guarantee.
 // Returns `{ copied, skipped }` entry counts. `fsOps` can inject alternate fs
 // primitives so tests script exact fault sequences.
-const copyCrashSnapshotTree = (srcRoot, destRoot, { fsOps = {} } = {}) => {
+const copyCrashSnapshotTree = (srcRoot, destRoot, {
+  fsOps = {},
+  now = Date.now,
+  wait = ms => Atomics.wait(SYNC_WAIT, 0, 0, ms),
+} = {}) => {
   const ops = {
     lstatSync: fsOps.lstatSync ?? lstatSync,
     readdirSync: fsOps.readdirSync ?? readdirSync,
@@ -110,8 +114,8 @@ const copyCrashSnapshotTree = (srcRoot, destRoot, { fsOps = {} } = {}) => {
     // `.dsh-mkdir-*` parent vanishes they all vanish together, and none of them may
     // burn the durable-entry retry window on their way out.
     const transient = inTransient || isTransientStagingName(name)
-    const enoentDeadline = Date.now() + SNAPSHOT_ENOENT_RETRY_MS
-    const busyDeadline = Date.now() + SNAPSHOT_BUSY_RETRY_MS
+    const enoentDeadline = now() + SNAPSHOT_ENOENT_RETRY_MS
+    const busyDeadline = now() + SNAPSHOT_BUSY_RETRY_MS
     for (;;) {
       let children
       try {
@@ -136,7 +140,7 @@ const copyCrashSnapshotTree = (srcRoot, destRoot, { fsOps = {} } = {}) => {
       } catch (error) {
         const code = error?.code
         if (code === 'ENOENT') {
-          if (transient || Date.now() >= enoentDeadline) {
+          if (transient || now() >= enoentDeadline) {
             stats.skipped += 1
             return
           }
@@ -145,11 +149,11 @@ const copyCrashSnapshotTree = (srcRoot, destRoot, { fsOps = {} } = {}) => {
             stats.skipped += 1
             return
           }
-          if (Date.now() >= busyDeadline) throw error
+          if (now() >= busyDeadline) throw error
         } else {
           throw error
         }
-        Atomics.wait(SYNC_WAIT, 0, 0, 5)
+        wait(5)
         continue
       }
       stats.copied += 1
@@ -432,7 +436,12 @@ test('Issue #3202: crash snapshot copy retries and skips deterministic injected 
   }
   const copyWith = (src, dest, faults) => {
     const { fsOps, counts } = makeFaultySnapshotFs(faults)
-    const stats = copyCrashSnapshotTree(src, dest, { fsOps })
+    let fakeNow = 0
+    const stats = copyCrashSnapshotTree(src, dest, {
+      fsOps,
+      now: () => fakeNow,
+      wait: ms => { fakeNow += ms },
+    })
     return { stats, counts }
   }
   const countOf = (counts, op, path) => counts.get(`${op}:${String(path)}`) ?? 0
@@ -592,7 +601,7 @@ const path = require('node:path')
 
 const stop = new Int32Array(workerData.stopBuffer)
 const tolerated = (code) =>
-  code === 'ENOENT' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES'))
+  code === 'ENOENT' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES' || code === 'ENOTEMPTY'))
 const forceUnlink = (p) => {
   try { fs.unlinkSync(p) } catch (error) { if (!tolerated(error?.code)) throw error }
 }
@@ -646,7 +655,7 @@ try {
         try { fs.mkdirSync(staging) } catch (error) { if (!tolerated(error?.code)) throw error }
         try { fs.writeFileSync(path.join(staging, 'payload.bin'), 'partial') } catch (error) { if (!tolerated(error?.code)) throw error }
         forceRm(staging)
-        const wal = path.join(dir, 'team.db-wal')
+        const wal = path.join(dir, 'team-' + tag + '.db-wal')
         try { fs.writeFileSync(wal, Buffer.alloc(128, 7)) } catch (error) { if (!tolerated(error?.code)) throw error }
         forceUnlink(wal)
       } else if (role === 'kill-list-cache') {
@@ -733,7 +742,17 @@ test('Issue #3202: crash snapshot copy survives real worker-thread file churn an
   const workerErrors = []
   const stopWorkers = async () => {
     Atomics.store(stopFlag, 0, 1)
-    const codes = await Promise.all(exits)
+    let timer
+    const allExited = Promise.all(exits)
+    const timedOut = await Promise.race([
+      allExited.then(() => false),
+      new Promise(resolve => { timer = setTimeout(() => resolve(true), 5000) }),
+    ])
+    clearTimeout(timer)
+    if (timedOut) {
+      await Promise.allSettled(workers.map(w => w.terminate()))
+    }
+    const codes = await allExited
     assert.deepEqual(codes, codes.map(() => 0), `churn workers must exit cleanly: ${codes.join(',')}`)
     assert.deepEqual(workerErrors, [], `churn workers must not fail: ${workerErrors.join('; ')}`)
   }
@@ -749,14 +768,29 @@ test('Issue #3202: crash snapshot copy survives real worker-thread file churn an
       exits.push(new Promise(resolve => worker.once('exit', resolve)))
       worker.on('error', error => workerErrors.push(`${role}: ${error?.message ?? error}`))
       worker.on('message', message => { if (message?.type === 'error') workerErrors.push(message.message) })
-      readiness.push(new Promise(resolve => {
+      readiness.push(new Promise((resolve, reject) => {
+        const cleanup = () => {
+          worker.off('message', onMessage)
+          worker.off('error', onError)
+          worker.off('exit', onExit)
+        }
         const onMessage = message => {
           if (message?.type === 'ready') {
-            worker.off('message', onMessage)
+            cleanup()
             resolve()
           }
         }
+        const onError = error => {
+          cleanup()
+          reject(new Error(`churn worker ${role} errored before ready: ${error?.message ?? error}`))
+        }
+        const onExit = code => {
+          cleanup()
+          reject(new Error(`churn worker ${role} exited before ready (code ${code})`))
+        }
         worker.on('message', onMessage)
+        worker.on('error', onError)
+        worker.on('exit', onExit)
       }))
     })
     // Copy passes only count once the churn is actually running in every thread.
