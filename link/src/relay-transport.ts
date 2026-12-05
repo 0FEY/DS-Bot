@@ -22,6 +22,9 @@ export interface RelayTransportOptions {
   deviceId: string
   identityKey: string
   accessToken: string
+  /** Optional cloud account JWT (or async provider) for auth-enabled Relay Servers. */
+  accountToken?: string
+  getAccountToken?: () => string | undefined | Promise<string | undefined>
   targetDeviceId: string
   capabilities?: string[]
   handshakeTimeoutMs?: number
@@ -117,14 +120,29 @@ export class RelayTransport extends BaseTransport implements SecureHandshakeTran
       socket.onmessage = event => { if (!stale()) { this.lastHeard = Date.now(); this.clearProbe(); this.handleSocketMessage(event.data) } }
       socket.onopen = () => {
         if (stale()) return
-        this.sendControl('hello', {
-          role: 'client',
-          deviceId: this.options.deviceId,
-          identityKey: this.options.identityKey,
-          accessToken: this.options.accessToken,
-          protocols: [PROTOCOL_VERSION],
-          capabilities: this.offeredCapabilities(),
-        } satisfies HelloPayload)
+        const sendHello = (accountToken: string | undefined) => {
+          if (stale() || socket.readyState !== 1) return
+          try {
+            this.sendControl('hello', {
+              role: 'client',
+              deviceId: this.options.deviceId,
+              identityKey: this.options.identityKey,
+              accessToken: this.options.accessToken,
+              ...(accountToken ? { accountToken } : {}),
+              protocols: [PROTOCOL_VERSION],
+              capabilities: this.offeredCapabilities(),
+            } satisfies HelloPayload)
+          } catch (error) {
+            this.failConnection(error instanceof Error ? error : new Error('Failed to send hello frame'))
+          }
+        }
+        if (this.options.getAccountToken !== undefined) {
+          void Promise.resolve(this.options.getAccountToken())
+            .then(token => sendHello(token || this.options.accountToken))
+            .catch(() => sendHello(this.options.accountToken))
+        } else {
+          sendHello(this.options.accountToken)
+        }
       }
       socket.onerror = () => { if (!stale()) this.failConnection(Object.assign(new Error(`RelayTransport failed to connect to ${this.url}`), { code: 'SERVER_UNREACHABLE' })) }
       socket.onclose = () => {

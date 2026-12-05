@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -2326,6 +2326,11 @@ test('bot_recall search reads a file again only once it has changed, and still f
   writeFileSync(release, before.replace('signed', 'tagged'))
   assert.equal(realRead(release, 'utf8').length, before.length)
   writeFileSync(main, realRead(main, 'utf8').replace('real phone', 'test phone'))
+  // Same-length in-place writes can keep the cached mtimeNs on a coarse clock;
+  // push both files into the future so the next search must re-read them.
+  const later = new Date(Date.now() + 2000)
+  utimesSync(release, later, later)
+  utimesSync(main, later, later)
   const edited = await search()
   assert.match(edited, /Release check needs the tagged build/)
   assert.match(edited, /Release check runs on a test phone/)
