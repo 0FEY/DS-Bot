@@ -5901,3 +5901,285 @@ test('PR #3128 R14 P1-2: durable supersede before member receipt preserves membe
     assert.equal((await cold.postBot('room-chat', { roomId: s.room.id })).body.value.items.filter(it => it.requestId === s.rid).length, 1)
   }
 })
+
+test('PR #3128 R15 P1: native room turn failing before group_relay hands orphaned roomInbox post to same-host ledger recovery (auto, concurrent retry, and stop guard)', { timeout: 35000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const roomReceivesOf = events => (events ?? []).filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+  const repliesOf = events => (events ?? []).filter(e => e.type === 'assistant/message')
+
+  const setupFailedNativeRelay = async () => {
+    const rid = randomUUID()
+    const marker = `FAIL-RELAY-R15-${randomUUID()}`
+    const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+    const text = `@${writer.name} ${marker}`
+    const book = `group-${room.id}`
+
+    const realAppendFile = fsPromises.appendFile
+    const appendEntered = Promise.withResolvers()
+    const releaseAppend = Promise.withResolvers()
+    let intercepted = false
+    fsPromises.appendFile = async function (path, data, ...rest) {
+      if (
+        !intercepted
+        && typeof path === 'string'
+        && path.startsWith(host.baseDir + sep)
+        && typeof data === 'string'
+        && data.includes(rid)
+        && data.includes('"dispatch":"pending"')
+      ) {
+        intercepted = true
+        appendEntered.resolve()
+        await releaseAppend.promise
+      }
+      return realAppendFile.call(this, path, data, ...rest)
+    }
+    syncBuiltinESMExports()
+
+    const maintenance = Promise.withResolvers()
+    const enteredMaintenance = Promise.withResolvers()
+    const relayStreamReached = Promise.withResolvers()
+    const releaseRelayError = Promise.withResolvers()
+    const offStream = host.root.on('llm/stream', (options, next) => (
+      options.sessionId === sid && (options.messages ?? []).some(m => m.source?.rpcId === rid || textOf(m).includes(marker))
+        ? (async function* () {
+            relayStreamReached.resolve()
+            await releaseRelayError.promise
+            yield { type: 'finish', reason: { kind: 'error', failure: { code: 'MALFORMED_RESPONSE', message: 'simulated room relay failure before group_relay' } } }
+          })()
+        : next()
+    ), { prepend: true })
+    const maintained = agent.runMaintenance(() => {
+      enteredMaintenance.resolve()
+      return maintenance.promise
+    })
+
+    const deliveries = []
+    const origDeliver = host.rt.deliver
+    host.rt.deliver = async function (args) {
+      if (args.roomId === room.id && args.toId === writer.id && args.role === 'room' && args.text.includes(marker)) {
+        deliveries.push({ sid: args.sessionId, seqs: args.ledgerDispatchSeqs })
+      }
+      return origDeliver.call(this, args)
+    }
+    t.after(() => {
+      releaseAppend.resolve()
+      fsPromises.appendFile = realAppendFile
+      syncBuiltinESMExports()
+      offStream()
+      host.rt.deliver = origDeliver
+      maintenance.resolve()
+      releaseRelayError.resolve()
+      host.holdGate.resolve()
+    })
+
+    await Promise.race([enteredMaintenance.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+    round.nudge()
+    await Promise.race([appendEntered.promise, delay(5000).then(() => assert.fail('real appendFile not entered'))])
+    maintenance.resolve()
+    await maintained
+    await Promise.race([relayStreamReached.promise, delay(5000).then(() => assert.fail('relay stream not entered'))])
+    const record = host.rt.ledger.records(book).find(r => r.rpcId === rid && r.dispatch === 'pending')
+    assert.ok(record)
+    assert.equal(host.rt.ledger.isPersisted(book, record), false)
+    assert.equal(host.rt.roomInbox.get(room.id)?.filter(p => p.rpcId === rid).length, 1)
+    assert.equal(await host.root.sessions.flush(agent.session), true)
+
+    const toolCallsBefore = agent.session.snapshotEvents().filter(e => e.type === 'tool/call').length
+    releaseRelayError.resolve()
+    await agent.whenIdle()
+    assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'tool/call').length, toolCallsBefore, 'group_relay must not have been called')
+    assert.equal(host.rt.roomInbox.get(room.id)?.filter(p => p.rpcId === rid).length ?? 0, 0, 'failed native turn must release orphaned roomInbox entry')
+
+    return { host, room, sid, agent, writer, rid, marker, text, book, record, releaseAppend, deliveries }
+  }
+
+  // Branch A: automatic same-host recovery without retry + concurrent same-ID retry does not duplicate.
+  {
+    const s = await setupFailedNativeRelay()
+    s.releaseAppend.resolve()
+    await s.host.rt.ledger.written(s.book)
+    const supersedesOf = h => h.rt.ledger.records(s.book).filter(e => e.event === 'supersede' && e.targetSeq === s.record.seq && h.rt.ledger.isPersisted(s.book, e))
+    await settle(() => supersedesOf(s.host).length === 1, 5000, 'supersede must persist')
+    s.host.holdGate.resolve()
+
+    // Overlap with same-ID retry while automatic recovery is settling: must execute strictly once.
+    const retryPromise = s.host.postBot('send', { sessionId: s.room.id, requestId: s.rid, text: s.text })
+    await settle(() => s.deliveries.length >= 1 && !s.host.rt.roomActive(s.room.id), 6000, 'same-host recovery did not complete after failed native relay')
+    assert.deepEqual((await retryPromise).body, { ok: true, value: true })
+    assert.deepEqual((await s.host.postBot('send', { sessionId: s.room.id, requestId: s.rid, text: s.text })).body, { ok: true, value: true })
+    await delay(400)
+
+    const writerSid = s.host.rt.roomOf(s.room.id).sessions[s.writer.id]
+    const liveWriter = s.host.root.get('agents')?.get(writerSid)
+    if (liveWriter) { await liveWriter.whenIdle(); await s.host.root.sessions.flush(liveWriter.session) }
+    await s.host.rt.ledger.flush()
+
+    assert.equal(s.deliveries.length, 1, 'same-host recovery + overlapping same-ID retries must deliver strictly once')
+    assert.deepEqual(s.deliveries[0].seqs, [s.record.seq])
+    const witness = await createRealDshWebHost(t, { baseDir: s.host.snapshotCrashDisk() })
+    const disk = await witness.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.deepEqual([roomReceivesOf(disk.events).length, repliesOf(disk.events).length], [1, 1])
+    assert.equal(witness.rt.ledger.records(s.book).filter(e => e.event === 'dispatched' && e.targetSeq === s.record.seq && e.botId === s.writer.id && e.proof === 'native').length, 1)
+    assert.equal((await witness.postBot('room-chat', { roomId: s.room.id })).body.value.items.filter(it => it.requestId === s.rid).length, 1)
+  }
+
+  // Branch B: stop-room-work after failed native relay persists cancellation and blocks live + cold revival.
+  {
+    const s = await setupFailedNativeRelay()
+    const stopPromise = s.host.postBot('stop-room-work', { roomId: s.room.id })
+    s.releaseAppend.resolve()
+    await s.host.rt.ledger.written(s.book)
+    assert.deepEqual((await stopPromise).body, { ok: true, value: true })
+    const cancelRec = s.host.rt.ledger.records(s.book).find(e => e.event === 'dispatched' && e.targetSeq === s.record.seq && e.cancelled === true)
+    assert.ok(cancelRec && s.host.rt.ledger.isPersisted(s.book, cancelRec), 'stop after failed relay must persist cancellation')
+    s.host.holdGate.resolve()
+    await settle(() => !s.host.rt.roomActive(s.room.id), 5000)
+    await delay(600)
+    assert.deepEqual((await s.host.postBot('send', { sessionId: s.room.id, requestId: s.rid, text: s.text })).body, { ok: true, value: true })
+    await delay(400)
+    assert.equal(s.deliveries.length, 0, 'same-host auto-recovery and retry must not revive stopped invite')
+
+    const cold = await createRealDshWebHost(t, { baseDir: s.host.snapshotCrashDisk() })
+    let coldCalls = 0
+    const base = cold.rt.deliver
+    cold.rt.deliver = async function (args) {
+      if (args.roomId === s.room.id && args.toId === s.writer.id && args.role === 'room') coldCalls += 1
+      return base.call(this, args)
+    }
+    assert.deepEqual((await cold.postBot('send', { sessionId: s.room.id, requestId: s.rid, text: s.text })).body, { ok: true, value: true })
+    await delay(500)
+    assert.equal(coldCalls, 0, 'cold retry must not revive stopped failed-relay invite')
+    assert.equal((await cold.postBot('room-chat', { roomId: s.room.id })).body.value.items.filter(it => it.requestId === s.rid).length, 1)
+  }
+})
+
+test('PR #3128 R15 P2: native startRound opening save failure recovers once without duplicating user message in member prompt context', { timeout: 25000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const rid = randomUUID()
+  const marker = `START-ROUND-DEDUP-R15-${randomUUID()}`
+  const { host, room, sid, agent, round, writer } = await setupActiveGroupForR6(t)
+  const text = `@${writer.name} ${marker}`
+  const book = `group-${room.id}`
+
+  const realAppendFile = fsPromises.appendFile
+  const appendEntered = Promise.withResolvers()
+  const releaseAppend = Promise.withResolvers()
+  let intercepted = false
+  fsPromises.appendFile = async function (path, data, ...rest) {
+    if (
+      !intercepted
+      && typeof path === 'string'
+      && path.startsWith(host.baseDir + sep)
+      && typeof data === 'string'
+      && data.includes(rid)
+      && data.includes('"dispatch":"pending"')
+    ) {
+      intercepted = true
+      appendEntered.resolve()
+      await releaseAppend.promise
+    }
+    return realAppendFile.call(this, path, data, ...rest)
+  }
+  syncBuiltinESMExports()
+
+  const maintenance = Promise.withResolvers()
+  const enteredMaintenance = Promise.withResolvers()
+  const relayPaused = Promise.withResolvers()
+  const allowRelay = Promise.withResolvers()
+  const offStream = host.root.on('llm/stream', (options, next) => (
+    options.sessionId === sid && (options.messages ?? []).some(m => m.source?.rpcId === rid || textOf(m).includes(marker))
+      ? (async function* () {
+          relayPaused.resolve()
+          await allowRelay.promise
+          yield* next()
+        })()
+      : next()
+  ), { prepend: true })
+  const maintained = agent.runMaintenance(() => {
+    enteredMaintenance.resolve()
+    return maintenance.promise
+  })
+
+  const deliveries = []
+  const origDeliver = host.rt.deliver
+  host.rt.deliver = async function (args) {
+    if (args.roomId === room.id && args.toId === writer.id && args.role === 'room') {
+      deliveries.push({ sid: args.sessionId, seqs: args.ledgerDispatchSeqs })
+    }
+    return origDeliver.call(this, args)
+  }
+  const origSave = host.rt.save
+  let saveFailed = 0
+  t.after(() => {
+    releaseAppend.resolve()
+    fsPromises.appendFile = realAppendFile
+    syncBuiltinESMExports()
+    offStream()
+    host.rt.deliver = origDeliver
+    host.rt.save = origSave
+    maintenance.resolve()
+    allowRelay.resolve()
+    host.holdGate.resolve()
+  })
+
+  await Promise.race([enteredMaintenance.promise, delay(5000).then(() => assert.fail('maintenance not entered'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text })).body, { ok: true, value: true })
+  round.nudge()
+  await Promise.race([appendEntered.promise, delay(5000).then(() => assert.fail('real appendFile not entered'))])
+  maintenance.resolve()
+  await maintained
+  await Promise.race([relayPaused.promise, delay(5000).then(() => assert.fail('relay stream not entered'))])
+  const record = host.rt.ledger.records(book).find(r => r.rpcId === rid && r.dispatch === 'pending')
+  assert.ok(record)
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+
+  releaseAppend.resolve()
+  await host.rt.ledger.written(book)
+  const supersedesOf = h => h.rt.ledger.records(book).filter(e => e.event === 'supersede' && e.targetSeq === record.seq && h.rt.ledger.isPersisted(book, e))
+  await settle(() => supersedesOf(host).length === 1, 5000, 'supersede must persist')
+
+  // Let opener round end so group_relay enters startRound -> runRoundFrom (not joinRound).
+  host.holdGate.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 5000, 'opener round did not settle')
+  await host.rt.save()
+
+  // Inject one-shot EIO on the opening rt.save() of startRound before member slots are armed.
+  host.rt.save = async function (...args) {
+    const startingRound = [...host.rt.roomProgress.values()].find(p => p.roomId === room.id)
+    if (saveFailed === 0 && startingRound?.starting && !host.rt.roomInbox.get(room.id)?.some(p => p.rpcId === rid)) {
+      saveFailed += 1
+      throw Object.assign(new Error('R15 P2 test: opening save EIO once'), { code: 'EIO' })
+    }
+    return origSave.apply(this, args)
+  }
+
+  allowRelay.resolve()
+  await agent.whenIdle()
+  assert.equal(saveFailed, 1)
+
+  await settle(() => deliveries.length === 1 && !host.rt.roomActive(room.id), 6000, 'failed native startRound did not auto recover')
+  const writerSid = host.rt.roomOf(room.id).sessions[writer.id]
+  const liveWriter = host.root.get('agents')?.get(writerSid)
+  assert.ok(liveWriter)
+  await liveWriter.whenIdle()
+  assert.equal(await host.root.sessions.flush(liveWriter.session), true)
+  await host.rt.ledger.flush()
+
+  const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  const disk = await cold.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  const memberInputs = disk.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+  const memberReplies = disk.events.filter(e => e.type === 'assistant/message')
+  assert.deepEqual([memberInputs.length, memberReplies.length], [1, 1])
+  assert.deepEqual(deliveries[0].seqs, [record.seq])
+  const promptMarkerCount = String(textOf(memberInputs[0].data)).split(marker).length - 1
+  assert.equal(promptMarkerCount, 1, 'recovered member prompt must contain the user message strictly once, never duplicated')
+  const logCopies = host.rt.roomOf(room.id).log.filter(line => line.text?.includes(marker) && line.botId === undefined && line.event === undefined)
+  assert.equal(logCopies.length, 1, 'room.log must contain strictly one copy of the user message')
+  assert.equal(logCopies[0].session === true && (logCopies[0].rpcId === rid || typeof logCopies[0].messageId === 'string'), true)
+  assert.equal((await cold.postBot('room-chat', { roomId: room.id })).body.value.items.filter(it => it.requestId === rid).length, 1)
+})

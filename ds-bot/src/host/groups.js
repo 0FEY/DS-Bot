@@ -1246,6 +1246,15 @@ export function install(rt) {
     try {
       await rt.ledger.written?.(book)
       clearUnpersistedRoomSupersede(room.id, record.seq)
+      if (
+        !disposed
+        && !rt.deletingRooms?.has(room.id)
+        && rt.readOnly?.() === undefined
+        && ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))?.status !== 'running'
+        && pendingRoomLedgerDispatches(room).length > 0
+      ) {
+        schedulePendingRoomLedgerRetry(room.id)
+      }
       return true
     } catch (error) {
       noteUnpersistedRoomSupersede(room.id, record.seq)
@@ -5351,6 +5360,16 @@ export function install(rt) {
           })
         } finally {
           untrackInFlightRoomDrain(room.id, drainEntry)
+          if (
+            drainEntry.state === 'session-won'
+            && !disposed
+            && !rt.deletingRooms?.has(room.id)
+            && rt.readOnly?.() === undefined
+            && agent?.status !== 'running'
+            && pendingRoomLedgerDispatches(room).length > 0
+          ) {
+            schedulePendingRoomLedgerRetry(room.id)
+          }
         }
       }
     })
@@ -6153,6 +6172,8 @@ export function install(rt) {
         text,
         ...(post.eventSeq === undefined ? {} : { eventSeq: post.eventSeq }),
         ...(post.eventSession === undefined ? {} : { eventSession: post.eventSession }),
+        ...(typeof post.rpcId === 'string' && post.rpcId.trim() !== '' ? { rpcId: post.rpcId.trim() } : {}),
+        ...(typeof post.messageId === 'string' && post.messageId !== '' ? { messageId: post.messageId } : {}),
         ...(post.images === undefined ? {} : { images: post.images }),
         ...(post.files === undefined ? {} : { files: post.files }),
         ...(post.externalPost === true && post.fullText !== undefined ? { overflow: true } : {}),
@@ -8091,8 +8112,10 @@ export function install(rt) {
         if (Number.isInteger(matched?.seq)) queuedSeqs.add(matched.seq)
       }
     }
-    for (const list of [laterPosts.get(room.id), rt.roomInbox.get(room.id)]) {
-      for (const post of list ?? []) collectQueuedPostSeq(post)
+    for (const post of laterPosts.get(room.id) ?? []) collectQueuedPostSeq(post)
+    const roomAgentRunning = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))?.status === 'running'
+    if (roomAgentRunning) {
+      for (const post of rt.roomInbox.get(room.id) ?? []) collectQueuedPostSeq(post)
     }
     for (const byRoom of inflightDequeuedPosts.values()) {
       for (const post of byRoom.get(room.id) ?? []) collectQueuedPostSeq(post)
@@ -8262,11 +8285,25 @@ export function install(rt) {
       }
     }
     ensureRoomLog(room)
+    const pendingSeqSet = new Set(pending.map(item => item.record.seq))
+    const currentRoomInbox = rt.roomInbox.get(room.id)
+    if (Array.isArray(currentRoomInbox) && currentRoomInbox.length > 0 && liveRoomAgent?.status !== 'running') {
+      const keptInbox = currentRoomInbox.filter((post) => {
+        if (post?.botId !== undefined) return true
+        const matched = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId })
+        return !(matched !== undefined && pendingSeqSet.has(matched.seq))
+      })
+      if (keptInbox.length !== currentRoomInbox.length) {
+        if (keptInbox.length > 0) rt.roomInbox.set(room.id, keptInbox)
+        else rt.roomInbox.delete(room.id)
+      }
+    }
     for (const { record } of pending) {
       const alreadyInLog = room.log.some(line => (
         line.seq === record.seq
         || (typeof record.rpcId === 'string' && record.rpcId !== '' && line.rpcId === record.rpcId)
         || (typeof record.messageId === 'string' && record.messageId !== '' && line.messageId === record.messageId)
+        || (Number.isInteger(record.eventSeq) && line.eventSeq === record.eventSeq && line.eventSession === record.eventSession)
       ))
       if (!alreadyInLog) {
         const line = cutLine(record)
@@ -8368,6 +8405,30 @@ export function install(rt) {
     return undefined
   }
 
+  const handoffOrphanedRoomInboxLedgerPosts = (roomOrId) => {
+    const room = typeof roomOrId === 'string' ? rt.roomOf(roomOrId) : roomOrId
+    if (room === undefined || disposed || rt.deletingRooms?.has(room.id) || rt.readOnly?.() !== undefined) return 0
+    const inbox = rt.roomInbox.get(room.id)
+    if (!Array.isArray(inbox) || inbox.length === 0) return 0
+    let released = 0
+    const kept = []
+    for (const post of inbox) {
+      const matched = post?.botId === undefined
+        ? findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId })
+        : undefined
+      if (matched !== undefined) {
+        released += 1
+        continue
+      }
+      kept.push(post)
+    }
+    if (released === 0) return 0
+    if (kept.length > 0) rt.roomInbox.set(room.id, kept)
+    else rt.roomInbox.delete(room.id)
+    schedulePendingRoomLedgerRetry(room.id)
+    return released
+  }
+
   // Reconcile any missing ledger `supersede`, prune crash-surviving inbox entries whose
   // room ledger handover already landed on disk, and resume any persisted `dispatch: 'pending'`
   // user invites before DSH releases queued input (`agent/created` listeners are awaited serially).
@@ -8422,6 +8483,7 @@ export function install(rt) {
           }
           if (pendingHandovers.size === 0) pendingSessionHandovers.delete(room.id)
         }
+        handoffOrphanedRoomInboxLedgerPosts(room)
       }
       wakeSessionTurnWaiters(sid)
       return
@@ -8521,6 +8583,21 @@ export function install(rt) {
           }
         }
         if (pendingHandovers.size === 0) pendingSessionHandovers.delete(roomId)
+      }
+      if (roomId !== undefined) {
+        const room = rt.roomOf(roomId)
+        if (room !== undefined) {
+          const released = handoffOrphanedRoomInboxLedgerPosts(room)
+          if (
+            released === 0
+            && !disposed
+            && !rt.deletingRooms?.has(room.id)
+            && rt.readOnly?.() === undefined
+            && pendingRoomLedgerDispatches(room).length > 0
+          ) {
+            schedulePendingRoomLedgerRetry(room.id)
+          }
+        }
       }
       wakeSessionTurnWaiters(sid)
     }
