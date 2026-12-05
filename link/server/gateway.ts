@@ -16,6 +16,7 @@ import {
   type SecureHandshakePayload,
 } from '../src/frames.ts'
 import { deviceIdFor } from '../src/keys.ts'
+import type { AccountAuthenticator } from './auth.ts'
 import { DeviceStore, LinkError } from './store.ts'
 
 interface Peer {
@@ -25,6 +26,7 @@ interface Peer {
   capabilities: string[]
   lastPong: number
   nonce?: string
+  accountId?: string
   bucket: number
 }
 
@@ -40,6 +42,7 @@ interface Link {
 export interface GatewayOptions {
   store: DeviceStore
   serverVersion: string
+  accountAuth?: AccountAuthenticator
   maxSockets?: number
   maxLinks?: number
   /** Open sockets from one address. Phones behind carrier NAT share addresses, so keep this generous. */
@@ -202,6 +205,7 @@ export class Gateway {
 
   private accept(ws: WebSocket, address: string): void {
     let peer: Peer | undefined
+    let authenticating = false
     const deadline = setTimeout(() => ws.terminate(), 5_000)
     let windowStart = Date.now()
     let frames = 0
@@ -211,6 +215,13 @@ export class Gateway {
       clearTimeout(deadline)
       if (peer !== undefined && this.peers.get(peer.id) === peer) this.disconnect(peer.id, 'CONNECTION_FAILED')
     })
+    const failSocket = (code: string, message: string, retryable = false, closeCode = 4001) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(createControlFrame('error', { code, message, retryable })))
+      }
+      if (peer !== undefined) this.disconnect(peer.id, code)
+      else { ws.close(closeCode, code); setTimeout(() => ws.terminate(), 1_000).unref() }
+    }
     ws.on('message', (raw: RawData, binary: boolean) => {
       if (ws.readyState !== WebSocket.OPEN) return
       let frame: ControlFrame | undefined
@@ -220,11 +231,42 @@ export class Gateway {
         const size = Buffer.byteLength(text)
         if (Date.now() - windowStart >= 1_000) { windowStart = Date.now(); frames = 0; bytes = 0 }
         if (++frames > MAX_RELAY_FRAMES_PER_SECOND || (bytes += size) > MAX_RELAY_BYTES_PER_SECOND) throw new LinkError('RATE_LIMITED')
-        this.chargeBytes(address, size)
+        this.chargeBytes(peer?.accountId ? `acct:${peer.accountId}` : address, size)
         frame = decodeControlFrame(text, { maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES, maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES })
         if (peer === undefined) {
-          peer = this.hello(ws, frame, address)
-          clearTimeout(deadline)
+          if (authenticating) throw new LinkError('INVALID_MESSAGE')
+          const parsedHello = this.validateHello(frame)
+          const auth = this.options.accountAuth
+          if (auth === undefined || auth.mode === 'off') {
+            peer = this.completeHello(ws, parsedHello, address, undefined)
+            clearTimeout(deadline)
+            return
+          }
+          authenticating = true
+          void auth.verify(parsedHello.accountToken)
+            .then((result) => {
+              authenticating = false
+              if (ws.readyState !== WebSocket.OPEN) return
+              if (!result.ok) {
+                clearTimeout(deadline)
+                failSocket(result.code, result.message, result.code === 'ACCOUNT_AUTH_EXPIRED', 4002)
+                return
+              }
+              try {
+                peer = this.completeHello(ws, parsedHello, address, result.accountId)
+                clearTimeout(deadline)
+              } catch (err) {
+                clearTimeout(deadline)
+                const code = err instanceof LinkError ? err.code : 'INVALID_MESSAGE'
+                failSocket(code, code, false, 4001)
+              }
+            })
+            .catch(() => {
+              authenticating = false
+              if (ws.readyState !== WebSocket.OPEN) return
+              clearTimeout(deadline)
+              failSocket('ACCOUNT_AUTH_INVALID', 'Account verification failed.', true, 4002)
+            })
           return
         }
         if (this.peers.get(peer.id) !== peer) throw new LinkError('AUTH_INVALID')
@@ -239,18 +281,17 @@ export class Gateway {
           else this.send(peer, createControlFrame('error', { code, message: code, connectionId, retryable: false }))
           return
         }
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(createControlFrame('error', { code, message: code, retryable: false })))
-        if (peer !== undefined) this.disconnect(peer.id, code)
-        else { ws.close(4001, code); setTimeout(() => ws.terminate(), 1_000).unref() }
+        failSocket(code, code, false, 4001)
       }
     })
   }
 
-  private hello(ws: WebSocket, frame: ControlFrame, address: string): Peer {
+  private validateHello(frame: ControlFrame): HelloPayload {
     if (frame.type !== 'hello') throw new LinkError('AUTH_REQUIRED')
     const p = frame.payload as Partial<HelloPayload>
     if ((p.role !== 'host' && p.role !== 'client') || typeof p.deviceId !== 'string' || typeof p.identityKey !== 'string'
       || typeof p.accessToken !== 'string' || p.accessToken.length < 32 || p.accessToken.length > 256
+      || (p.accountToken !== undefined && typeof p.accountToken !== 'string')
       || !Array.isArray(p.protocols) || !Array.isArray(p.capabilities)
       || !p.capabilities.every(item => typeof item === 'string')) {
       throw new LinkError('AUTH_INVALID')
@@ -259,14 +300,27 @@ export class Gateway {
     try { derived = deviceIdFor(p.identityKey) } catch {}
     if (derived !== p.deviceId) throw new LinkError('AUTH_INVALID')
     if (!p.protocols.includes(PROTOCOL_VERSION)) throw new LinkError('UNSUPPORTED_VERSION')
-    if (this.options.store.get(p.deviceId) === undefined) this.registerNew(address)
+    return p as HelloPayload
+  }
+
+  private completeHello(ws: WebSocket, p: HelloPayload, address: string, accountId: string | undefined): Peer {
+    if (this.options.store.get(p.deviceId) === undefined) this.registerNew(accountId ? `acct:${accountId}` : address)
     this.options.store.admit(p.deviceId, p.role, p.identityKey, p.accessToken)
     this.disconnect(p.deviceId, 'CONNECTION_REPLACED')
     const bucket = this.nextBucket
     this.nextBucket = (this.nextBucket + 1) % HEARTBEAT_BUCKETS
-    const peer: Peer = { ws, id: p.deviceId, role: p.role, capabilities: p.capabilities, lastPong: Date.now(), bucket }
+    const peer: Peer = {
+      ws,
+      id: p.deviceId,
+      role: p.role,
+      capabilities: p.capabilities,
+      lastPong: Date.now(),
+      bucket,
+      ...(accountId !== undefined ? { accountId } : {}),
+    }
     this.peers.set(peer.id, peer)
     this.buckets[bucket].add(peer)
+    const authInfo = this.options.accountAuth?.info()
     this.send(peer, createControlFrame('hello.ack', {
       protocol: PROTOCOL_VERSION,
       serverVersion: this.options.serverVersion,
@@ -275,6 +329,8 @@ export class Gateway {
       maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
       maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES,
       capabilities: peer.capabilities.includes(RELAY_CAPABILITY) ? [RELAY_CAPABILITY] : [],
+      ...(authInfo ? authInfo : {}),
+      ...(accountId !== undefined ? { accountId } : {}),
     }))
     return peer
   }

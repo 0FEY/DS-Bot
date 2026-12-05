@@ -10,11 +10,15 @@ import { manualDirectory } from './manual-skills.js'
 import { within } from './folders.js'
 import { unquote } from './text.js'
 import { openSessions, retiredTaskSessionIds } from './threads.js'
+import { derivePrivacyLists } from './storage-manifest.js'
+
+const PRIVACY_LISTS = derivePrivacyLists()
+const joinManifestPath = (base, rel) => join(base, ...rel.split('/'))
 
 // Older DSH releases lack @deepseek-ai/dsh-fs-patch; patchPathsOf also scans headers directly.
 const { parsePatch } = await import('@deepseek-ai/dsh-fs-patch').catch(() => ({}))
 
-const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path', read_document: 'path' }
+const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path', read_document: 'path', open_canvas: 'path', open_reader: 'path' }
 const WRITE_TOOLS = ['write', 'edit', 'str_replace_editor']
 const SEARCH_TOOLS = ['glob', 'grep']
 const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send', 'run_code', VAULT_SHELL_TOOL]
@@ -53,7 +57,7 @@ const GREP_VALUE_FLAGS = new Set([
   '--max-columns', '--path-separator', '--sort', '--sortr',
 ])
 const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
-const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
+const API_FILE_NAMES = PRIVACY_LISTS.apiFileNames
 const API_FILE_MAX_LENGTH = Math.max(...API_FILE_NAMES.map(file => file.length))
 const POWERSHELL_SEGMENT_HEAD_RE = /^\s*(?:(?:\(|!|then|else|do)\s+)*(?:(?:env|command|exec|nohup|time|nice|timeout|sudo)\s+(?:-[^\s]+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:[A-Za-z0-9_./\\-]*[\\/])?(?:pwsh|powershell)(?:\.exe)?(?=\s|$)/i
 const POWERSHELL_CMDLET_HEAD_RE = /^\s*(?:get|set|copy|move|remove|new|out|write)-[a-z][a-z0-9]*(?=\s|$)/i
@@ -1585,17 +1589,12 @@ function hasDirectHostModuleAccess(code) {
   return false
 }
 
-const HOST_UNAMBIGUOUS_FILES = [
-  'chat-index.sqlite', 'usage.sqlite', 'coordination.sqlite',
-  '.credentials.yaml', 'api-tokens.json', 'api-token-usage.json',
-  'api-endpoint.json', 'api-config.json', 'api-audit.jsonl', 'api-runs.json', 'api-uploads',
-  'secrets.lock', 'state.lock', 'secret-refs', 'secret-files',
-]
+const HOST_UNAMBIGUOUS_FILES = PRIVACY_LISTS.hostUnambiguousFiles
 const HOST_UNAMBIGUOUS_FILE_SET = new Set(HOST_UNAMBIGUOUS_FILES.map(fold))
-const HOME_GENERIC_FILES = ['secrets.json', 'state.json', '.env', 'mcp.json', 'telemetry.json']
-const DSH_GENERIC_FILES = ['.env', 'credentials']
-const HOST_GENERIC_FILES = [...new Set([...HOME_GENERIC_FILES, ...DSH_GENERIC_FILES])]
-const BARE_KNOWN_HOST_DIRS = new Set(['credentials', 'secret-refs', 'secret-files', 'api-uploads'])
+const HOME_GENERIC_FILES = PRIVACY_LISTS.homeGenericFiles
+const DSH_GENERIC_FILES = PRIVACY_LISTS.dshGenericFiles
+const HOST_GENERIC_FILES = PRIVACY_LISTS.hostGenericFiles
+const BARE_KNOWN_HOST_DIRS = new Set(PRIVACY_LISTS.bareKnownHostDirs)
 
 const isHomeVarKey = key => typeof key === 'string' && /^(?:HOME|USERPROFILE)$/i.test(key)
 
@@ -4701,60 +4700,15 @@ export function install(rt) {
     bot.archivePath,
   ].filter(Boolean).map(dir => spellings(dir, memo))).then(list => list.flat())
 
-  const sharedFiles = memo => Promise.all([
+  const sharedFiles = memo => Promise.all([...new Set([
     rt.statePath,
-    join(rt.home, 'state.json'),
-    join(rt.home, 'state.lock'),
-    join(rt.home, 'chat-index.sqlite'),
-    join(rt.home, 'chat-index.sqlite-wal'),
-    join(rt.home, 'chat-index.sqlite-shm'),
-    join(rt.home, 'chat-index.sqlite-journal'),
-    join(rt.home, 'usage.sqlite'),
-    join(rt.home, 'usage.sqlite-wal'),
-    join(rt.home, 'usage.sqlite-shm'),
-    join(rt.home, 'usage.sqlite-journal'),
-    join(rt.home, 'coordination.sqlite'),
-    join(rt.home, 'coordination.sqlite-wal'),
-    join(rt.home, 'coordination.sqlite-shm'),
-    join(rt.home, 'coordination.sqlite-journal'),
-    join(rt.home, 'inflight.json'),
-    join(rt.home, 'learning', 'state.json'),
-    join(rt.home, 'ocr.json'),
-    join(rt.home, 'secrets.json'),
-    join(rt.home, 'secrets.lock'),
-    join(rt.home, 'api-tokens.json'),
-    // The lastUsedAt sidecar carries token IDs and usage timestamps, so it gets
-    // exactly the same file/search/shell protection as api-tokens.json itself
-    // (its atomic-write *.tmp variants ride the same prefix rules).
-    join(rt.home, 'api-token-usage.json'),
-    join(rt.home, 'mcp.json'),
-    join(rt.home, 'api-config.json'),
-    join(rt.home, 'api-audit.jsonl'),
-    join(rt.home, 'api-runs.json'),
-    join(rt.home, 'api-endpoint.json'),
-    join(rt.home, 'memory', 'journal.jsonl'),
-    join(rt.home, 'memory', 'journal.torn'),
-    join(rt.home, 'memory', 'pending.json'),
-    join(rt.home, 'logs', 'diagnostics.jsonl'),
-    join(rt.home, 'telemetry.json'),
-    join(rt.home, 'plugin-kill-list.json'),
-    join(rt.home, 'ui-plugin-consent.json'),
-  ].filter(Boolean).map(file => spellings(file, memo))).then(list => list.flat())
+    ...PRIVACY_LISTS.sharedBotHomeFiles.map(rel => joinManifestPath(rt.home, rel)),
+  ].filter(Boolean))].map(file => spellings(file, memo))).then(list => list.flat())
 
   // Cross-Bot host directories whose entries may not carry a Bot/Session id in their filename.
-  const sharedDirs = memo => Promise.all([
-    join(rt.home, 'api-uploads'),
-    join(rt.home, 'task-reports'),
-    join(rt.home, 'reports'),
-    join(rt.home, 'transfer-wal'),
-    join(rt.home, 'im'),
-    join(rt.home, 'group-lines'),
-    join(rt.home, 'group-logs'),
-    join(rt.home, 'handoff-results'),
-    join(rt.home, 'segment-notes'),
-    join(rt.home, 'ledger'),
-    join(rt.home, 'logs'),
-  ].filter(Boolean).map(dir => spellings(dir, memo))).then(list => list.flat())
+  const sharedDirs = memo => Promise.all(
+    PRIVACY_LISTS.sharedBotHomeDirs.map(rel => joinManifestPath(rt.home, rel)).map(dir => spellings(dir, memo)),
+  ).then(list => list.flat())
 
   const shellPathVars = () => {
     const home = homedir()
@@ -6019,17 +5973,9 @@ export function install(rt) {
   // Host-owned API credential/audit and telemetry consent files are always off-limits
   // to every Bot, even in teams with no private Bots.
   const apiProtectedSet = async (memo = new Map()) => {
-    const rawFiles = [
-      ...API_FILE_NAMES.filter(file => file !== 'api-uploads').map(file => join(rt.home, file)),
-      join(rt.home, 'mcp.json'),
-      join(rt.home, 'coordination.sqlite'),
-      join(rt.home, 'coordination.sqlite-wal'),
-      join(rt.home, 'coordination.sqlite-shm'),
-      join(rt.home, 'coordination.sqlite-journal'),
-      join(rt.home, 'telemetry.json'),
-    ]
-    const rawFilePrefixes = [join(rt.home, 'api-')]
-    const rawDirs = [join(rt.home, 'api-uploads')]
+    const rawFiles = PRIVACY_LISTS.apiProtectedFiles.map(rel => joinManifestPath(rt.home, rel))
+    const rawFilePrefixes = PRIVACY_LISTS.apiProtectedPrefixes.map(rel => joinManifestPath(rt.home, rel))
+    const rawDirs = PRIVACY_LISTS.apiProtectedDirs.map(rel => joinManifestPath(rt.home, rel))
     const [fileLists, prefixLists, dirLists] = await Promise.all([
       Promise.all(rawFiles.map(file => spellings(file, memo))),
       Promise.all(rawFilePrefixes.map(file => spellings(file, memo))),
@@ -6192,24 +6138,10 @@ export function install(rt) {
     const dshRoots = [rt.dshHome, process.env.DS_BOT_USER_DSH_HOME?.trim()].filter(Boolean)
     const rawFiles = [
       rt.statePath,
-      join(rt.home, 'state.json'),
-      join(rt.home, 'state.lock'),
-      join(rt.home, 'secrets.json'),
-      join(rt.home, 'secrets.lock'),
-      join(rt.home, 'chat-index.sqlite'),
-      join(rt.home, 'chat-index.sqlite-wal'),
-      join(rt.home, 'chat-index.sqlite-shm'),
-      join(rt.home, 'chat-index.sqlite-journal'),
-      join(rt.home, 'usage.sqlite'),
-      join(rt.home, 'usage.sqlite-wal'),
-      join(rt.home, 'usage.sqlite-shm'),
-      join(rt.home, 'usage.sqlite-journal'),
-      join(rt.home, 'plugin-kill-list.json'),
-      join(rt.home, 'ui-plugin-consent.json'),
-      join(rt.home, '.env'),
-      ...dshRoots.flatMap(root => [join(root, '.credentials.yaml'), join(root, '.env')]),
+      ...PRIVACY_LISTS.hostProtectedBotHomeFiles.map(rel => joinManifestPath(rt.home, rel)),
+      ...dshRoots.flatMap(root => PRIVACY_LISTS.hostProtectedDshHomeFiles.map(rel => joinManifestPath(root, rel))),
     ].filter(Boolean)
-    const rawDirs = dshRoots.map(root => join(root, 'credentials'))
+    const rawDirs = dshRoots.flatMap(root => PRIVACY_LISTS.hostProtectedDshHomeDirs.map(rel => joinManifestPath(root, rel)))
     const rawContainers = [rt.home, ...dshRoots].filter(Boolean)
     const [fileLists, dirLists, containerLists] = await Promise.all([
       Promise.all([...new Set(rawFiles)].map(file => spellings(file, memo))),
@@ -6362,8 +6294,8 @@ export function install(rt) {
         }
         // Only apply bare-filename substring fallback when cwd is the exact protected root
         // itself (never an ancestor like `$HOME`), and never for generic `.env` prose strings.
-        const homeFileNames = ['secrets.json', 'secrets.lock', 'state.json', 'state.lock', 'chat-index.sqlite', 'usage.sqlite', 'plugin-kill-list.json', 'ui-plugin-consent.json']
-        const dshFileNames = ['.credentials.yaml', 'credentials']
+        const homeFileNames = PRIVACY_LISTS.hostRunCodeHomeFileNames
+        const dshFileNames = PRIVACY_LISTS.hostRunCodeDshFileNames
         const mentionsHomeFile = flats.some(flat => homeFileNames.some(f => flat.includes(f)))
         const mentionsDshFile = flats.some(flat => dshFileNames.some(f => flat.includes(f)))
         if ((mentionsHomeFile || mentionsDshFile) && effectiveBase !== undefined) {

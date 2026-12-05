@@ -38,7 +38,12 @@ function plainHost(host: string): boolean {
   return name.length <= 253 && name.replace(/\.$/, '').split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))
 }
 
-export function serveWeb(req: IncomingMessage, res: ServerResponse, directory: string): boolean {
+export interface ServeWebOptions {
+  /** Optional validated origin (e.g. https://auth.dsbot.app) allowed in CSP connect-src. */
+  authOrigin?: string
+}
+
+export function serveWeb(req: IncomingMessage, res: ServerResponse, directory: string, options: ServeWebOptions = {}): boolean {
   const pathname = (req.url ?? '').split('?')[0]
   if ((req.method !== 'GET' && req.method !== 'HEAD') || (pathname !== '/web' && !pathname.startsWith('/web/'))) return false
   res.setHeader('X-Content-Type-Options', 'nosniff')
@@ -48,7 +53,8 @@ export function serveWeb(req: IncomingMessage, res: ServerResponse, directory: s
     res.writeHead(400).end()
     return true
   }
-  res.setHeader('Content-Security-Policy', `default-src 'self'; connect-src 'self' ws://${host} wss://${host}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'`)
+  const extraConnect = options.authOrigin && !/[\s;'"]/.test(options.authOrigin) ? ` ${options.authOrigin}` : ''
+  res.setHeader('Content-Security-Policy', `default-src 'self'; connect-src 'self' ws://${host} wss://${host}${extraConnect}; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'`)
   if (pathname === '/web') {
     res.writeHead(308, { location: '/web/' }).end()
     return true
