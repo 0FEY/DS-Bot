@@ -354,10 +354,12 @@ export function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useA
   const wrap = node => h(Suspense, { fallback: null }, node)
 
   const hasSideAppOpens = roster.sideAppOpens !== undefined && roster.sideAppOpens !== null && Object.keys(roster.sideAppOpens).length > 0
+  const sideAppOpensMounted = useRef(false)
+  if (hasSideAppOpens) sideAppOpensMounted.current = true
   return h(Fragment, null,
     h(OverlayBoundary, { key: 'ds-bot:notifications', name: 'notifications', notify: false },
       h(NotificationWatcher, { useSessions, useSessionStatus, useRoster, useWork, useBotCompletions, useRegistry, actions })),
-    hasSideAppOpens ? h(OverlayBoundary, { key: 'ds-bot:side-app-opens', name: 'side-app-opens', notify: false },
+    sideAppOpensMounted.current ? h(OverlayBoundary, { key: 'ds-bot:side-app-opens', name: 'side-app-opens', notify: false },
       wrap(h(LazySideAppOpens, { useRoster, useSessions, actions }))) : null,
     opening ? h(OverlayBoundary, { name: 'opening', reset: opening.id, notify: false },
       createPortal(wrap(h(LazyOpeningCover, { model: opening, column: layout.column, onNewSession: actions?.recoverOpening, onRetry: actions?.retryOpening })), document.body)) : null,

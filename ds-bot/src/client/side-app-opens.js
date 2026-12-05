@@ -23,11 +23,14 @@ export function opensToClaim({ opens, current, hidden, claimed }) {
  */
 export const stillInFront = ({ sessionId, current, hidden }) => hidden !== true && current === sessionId
 
+// Window-scoped claimant identity: stays stable across remounts so an idempotent retry
+// after a dropped claim response is still recognized by the host.
+const WINDOW_CLAIMANT = `w-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`
+
 export function SideAppOpens({ useRoster, useSessions, actions }) {
   const opens = useRoster(state => state.sideAppOpens ?? null)
   const current = useSessions(list => Object.values(list.byId).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null)
   const [visibleTick, setVisibleTick] = useState(0)
-  const claimant = useRef(`w-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`)
   const claimed = useRef(new Set())
   const retryTimers = useRef(new Map())
   const mounted = useRef(true)
@@ -52,26 +55,31 @@ export function SideAppOpens({ useRoster, useSessions, actions }) {
     const attemptClaim = (open, attempt) => {
       // The host marks the open claimed by this window's claimant id so a retry after a
       // dropped response is idempotent while other windows still see consumed: false.
-      void call('side-app-opened', { openId: open.openId, claimant: claimant.current }).then((answer) => {
-        if (!mounted.current) return undefined
-        if (answer?.consumed !== true) return undefined
-        if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== 'undefined' && document.hidden === true })) return undefined
-        return actions.openSideApp(open.sessionId, open.descriptor, { auto: true })
-      }).catch((error) => {
-        if (!mounted.current) return
-        actions.reportError?.(error, 'side-app-open')
-        if (attempt >= 3) return
-        const timer = setTimeout(() => {
-          retryTimers.current.delete(open.openId)
+      void call('side-app-opened', { openId: open.openId, claimant: WINDOW_CLAIMANT }).then(
+        (answer) => {
           if (!mounted.current) return
-          if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== 'undefined' && document.hidden === true })) {
-            claimed.current.delete(open.openId)
-            return
-          }
-          attemptClaim(open, attempt + 1)
-        }, attempt * 1000)
-        retryTimers.current.set(open.openId, timer)
-      })
+          if (answer?.consumed !== true) return
+          if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== 'undefined' && document.hidden === true })) return
+          void Promise.resolve(actions.openSideApp(open.sessionId, open.descriptor, { auto: true })).catch((openError) => {
+            actions.reportError?.(openError, 'side-app-open')
+          })
+        },
+        (claimError) => {
+          if (!mounted.current) return
+          actions.reportError?.(claimError, 'side-app-open')
+          if (attempt >= 3) return
+          const timer = setTimeout(() => {
+            retryTimers.current.delete(open.openId)
+            if (!mounted.current) return
+            if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== 'undefined' && document.hidden === true })) {
+              claimed.current.delete(open.openId)
+              return
+            }
+            attemptClaim(open, attempt + 1)
+          }, attempt * 1000)
+          retryTimers.current.set(open.openId, timer)
+        },
+      )
     }
     for (const open of opensToClaim({ opens, current, hidden, claimed: claimed.current })) {
       claimed.current.add(open.openId)

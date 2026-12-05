@@ -91033,11 +91033,11 @@ function opensToClaim({ opens, current: current2, hidden, claimed }) {
   return descriptor === void 0 ? [] : [{ openId: entry.openId, descriptor, sessionId: current2 }];
 }
 var stillInFront = ({ sessionId, current: current2, hidden }) => hidden !== true && current2 === sessionId;
+var WINDOW_CLAIMANT = `w-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
 function SideAppOpens({ useRoster, useSessions, actions }) {
   const opens = useRoster((state) => state.sideAppOpens ?? null);
   const current2 = useSessions((list) => Object.values(list.byId).find((session) => (session?.retainedBy?.mainView ?? 0) > 0)?.id ?? null);
   const [visibleTick, setVisibleTick] = (0, import_react120.useState)(0);
-  const claimant = (0, import_react120.useRef)(`w-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`);
   const claimed = (0, import_react120.useRef)(/* @__PURE__ */ new Set());
   const retryTimers = (0, import_react120.useRef)(/* @__PURE__ */ new Map());
   const mounted2 = (0, import_react120.useRef)(true);
@@ -91062,26 +91062,31 @@ function SideAppOpens({ useRoster, useSessions, actions }) {
   (0, import_react120.useEffect)(() => {
     const hidden = typeof document !== "undefined" && document.hidden === true;
     const attemptClaim = (open, attempt) => {
-      void call("side-app-opened", { openId: open.openId, claimant: claimant.current }).then((answer) => {
-        if (!mounted2.current) return void 0;
-        if (answer?.consumed !== true) return void 0;
-        if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== "undefined" && document.hidden === true })) return void 0;
-        return actions.openSideApp(open.sessionId, open.descriptor, { auto: true });
-      }).catch((error) => {
-        if (!mounted2.current) return;
-        actions.reportError?.(error, "side-app-open");
-        if (attempt >= 3) return;
-        const timer3 = setTimeout(() => {
-          retryTimers.current.delete(open.openId);
+      void call("side-app-opened", { openId: open.openId, claimant: WINDOW_CLAIMANT }).then(
+        (answer) => {
           if (!mounted2.current) return;
-          if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== "undefined" && document.hidden === true })) {
-            claimed.current.delete(open.openId);
-            return;
-          }
-          attemptClaim(open, attempt + 1);
-        }, attempt * 1e3);
-        retryTimers.current.set(open.openId, timer3);
-      });
+          if (answer?.consumed !== true) return;
+          if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== "undefined" && document.hidden === true })) return;
+          void Promise.resolve(actions.openSideApp(open.sessionId, open.descriptor, { auto: true })).catch((openError) => {
+            actions.reportError?.(openError, "side-app-open");
+          });
+        },
+        (claimError) => {
+          if (!mounted2.current) return;
+          actions.reportError?.(claimError, "side-app-open");
+          if (attempt >= 3) return;
+          const timer3 = setTimeout(() => {
+            retryTimers.current.delete(open.openId);
+            if (!mounted2.current) return;
+            if (!stillInFront({ sessionId: open.sessionId, current: front.current, hidden: typeof document !== "undefined" && document.hidden === true })) {
+              claimed.current.delete(open.openId);
+              return;
+            }
+            attemptClaim(open, attempt + 1);
+          }, attempt * 1e3);
+          retryTimers.current.set(open.openId, timer3);
+        }
+      );
     };
     for (const open of opensToClaim({ opens, current: current2, hidden, claimed: claimed.current })) {
       claimed.current.add(open.openId);
