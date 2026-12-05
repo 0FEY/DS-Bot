@@ -10,6 +10,16 @@ import {
   verifyAccessToken,
   verifyPkceS256,
 } from './crypto.js'
+import {
+  handleOAuth2AuthorizeGet,
+  handleOAuth2AuthorizePost,
+  handleOAuth2IdpCallback,
+  handleOAuth2LoginStart,
+  handleOAuth2Token,
+  handleOAuth2UserInfo,
+  handleOpenIdConfiguration,
+  revokeUserBrowserSessions,
+} from './oauth-provider.js'
 import { getProvider, listConfiguredProviders } from './providers.js'
 
 const MAX_BODY_BYTES = 16 * 1024
@@ -467,6 +477,19 @@ async function handleOAuthCallback(request, env, providerId, nowMs, fetchFn) {
     return jsonResponse({ error: 'invalid_state' }, { status: 400, request, env })
   }
 
+  if (authReq.client_type === 'oauth_idp') {
+    return handleOAuth2IdpCallback(request, env, {
+      authReq,
+      provider,
+      upstreamError,
+      upstreamCode,
+      issuer: resolveIssuer(request, env),
+      nowMs,
+      fetchFn,
+      upsertIdentity,
+    })
+  }
+
   if (authReq.expires_at < nowMs) {
     return redirectResponse(appendRedirectParams(authReq.redirect_uri, {
       error: 'expired_state',
@@ -706,6 +729,7 @@ async function handleLogout(request, env, nowMs) {
     await env.DB.prepare(
       'UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
     ).bind(nowIso, verified.claims.sub).run()
+    await revokeUserBrowserSessions(env.DB, verified.claims.sub, nowIso)
     return jsonResponse({ ok: true }, { status: 200, request, env })
   }
 
@@ -741,6 +765,13 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
       return jsonResponse({ error: 'signing_unavailable' }, { status: 503, request, env })
     }
     return jsonResponse({ keys: signing.publicKeys }, { status: 200, cache: 'public, max-age=300', request, env })
+  }
+
+  if (
+    request.method === 'GET'
+    && (url.pathname === '/.well-known/openid-configuration' || url.pathname === '/.well-known/oauth-authorization-server')
+  ) {
+    return handleOpenIdConfiguration(resolveIssuer(request, env))
   }
 
   if (request.method === 'GET' && (url.pathname === '/v1/providers' || url.pathname === '/v1/config')) {
@@ -786,6 +817,53 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
   if (url.pathname === '/v1/me') {
     if (request.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } })
     return handleMe(request, env, nowMs)
+  }
+
+  if (url.pathname === '/oauth2/authorize') {
+    if (request.method === 'GET') {
+      return enforceWriteQuota('oauth2-authorize') ?? handleOAuth2AuthorizeGet(request, env, {
+        issuer: resolveIssuer(request, env),
+        nowMs,
+        loadUserSummary,
+      })
+    }
+    if (request.method === 'POST') {
+      return enforceWriteQuota('oauth2-authorize') ?? handleOAuth2AuthorizePost(request, env, {
+        issuer: resolveIssuer(request, env),
+        nowMs,
+        loadUserSummary,
+      })
+    }
+    return new Response(null, { status: 405, headers: { allow: 'GET, POST' } })
+  }
+
+  const idpLoginMatch = url.pathname.match(/^\/oauth2\/login\/([a-z0-9_-]+)$/)
+  if (idpLoginMatch) {
+    if (request.method !== 'GET') return new Response(null, { status: 405, headers: { allow: 'GET' } })
+    return enforceWriteQuota('oauth-start') ?? handleOAuth2LoginStart(request, env, idpLoginMatch[1], {
+      issuer: resolveIssuer(request, env),
+      nowMs,
+    })
+  }
+
+  if (url.pathname === '/oauth2/token') {
+    if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } })
+    return enforceWriteQuota('oauth2-token') ?? handleOAuth2Token(request, env, {
+      issuer: resolveIssuer(request, env),
+      nowMs,
+      loadUserSummary,
+    })
+  }
+
+  if (url.pathname === '/oauth2/userinfo') {
+    if (request.method !== 'GET' && request.method !== 'POST') {
+      return new Response(null, { status: 405, headers: { allow: 'GET, POST' } })
+    }
+    return handleOAuth2UserInfo(request, env, {
+      issuer: resolveIssuer(request, env),
+      nowMs,
+      loadUserSummary,
+    })
   }
 
   if (url.pathname === '/v1/logout') {
