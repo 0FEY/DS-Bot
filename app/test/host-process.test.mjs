@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 import * as host from '../src/host-process.mjs'
 
 test('Linux uses the bundled plain Node, not Electron in Node mode', () => {
@@ -441,4 +444,449 @@ test('HostProcess does not invoke onFailure on synchronous spawn errors', async 
   }, 'darwin')
   await assert.rejects(() => injectedSyncThrow.start(), /simulated sync spawn throw/u)
   assert.deepEqual(injectedFailures, [])
+})
+
+const createFakeChild = ({ pid = 42424 } = {}) => {
+  const child = new EventEmitter()
+  child.pid = pid
+  child.exitCode = null
+  child.signalCode = null
+  child.connected = true
+  child.stdin = new PassThrough()
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.sent = []
+  child.kills = []
+  child.disconnectCalls = 0
+  child.send = (message, callback) => {
+    child.sent.push(message)
+    callback?.(null)
+    return true
+  }
+  child.disconnect = () => {
+    child.disconnectCalls += 1
+    child.connected = false
+  }
+  child.kill = (signal) => {
+    child.kills.push(signal ?? 'SIGTERM')
+    return true
+  }
+  return child
+}
+
+test('HostProcess stop resolves promptly without signaling an exited child when a detached grandchild keeps stdio open', { skip: process.platform === 'win32' }, async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-grandchild-'))
+  let grandchildPid
+  t.after(() => {
+    if (Number.isSafeInteger(grandchildPid) && grandchildPid > 0) {
+      try { process.kill(grandchildPid, 'SIGKILL') } catch {}
+    }
+    rmSync(work, { recursive: true, force: true })
+  })
+  const entry = join(work, 'grandchild-host.mjs')
+  writeFileSync(entry, [
+    'import { spawn } from "node:child_process"',
+    'const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { detached: true, stdio: ["ignore", 1, 2] })',
+    'gc.unref()',
+    'process.send({ type: "ready", url: "http://127.0.0.1:0", injections: [{ grandchildPid: gc.pid }] })',
+    'process.on("message", message => { if (message?.type === "shutdown") process.exit(0) })',
+  ].join('\n'))
+
+  const killCalls = []
+  const failures = []
+  const child = new host.HostProcess({
+    entry,
+    cwd: work,
+    env: { ...process.env, DS_BOT_RUNTIME_DIR: work },
+    pnpm: '',
+    onFailure: error => failures.push(error),
+    output: () => {},
+    spawnImpl: (...args) => {
+      const spawned = spawn(...args)
+      const origKill = spawned.kill.bind(spawned)
+      spawned.kill = (signal) => {
+        killCalls.push(signal ?? 'SIGTERM')
+        return origKill(signal)
+      }
+      return spawned
+    },
+  }, 'darwin')
+
+  const { injections } = await child.start()
+  grandchildPid = injections[0].grandchildPid
+  assert.ok(Number.isSafeInteger(grandchildPid) && grandchildPid > 0)
+
+  const startedAt = Date.now()
+  await child.stop()
+  const elapsedMs = Date.now() - startedAt
+
+  assert.ok(elapsedMs < 1_000, `stop() hung for ${elapsedMs}ms when a grandchild kept stdout open`)
+  assert.deepEqual(killCalls, [], 'stop() must never signal an already-exited PID')
+  assert.throws(() => child.send({ type: 'ping' }), /IPC channel is closed/u)
+  assert.deepEqual(failures, [])
+  await child.stop()
+})
+
+test('HostProcess reports an unexpected crash promptly even when a detached grandchild keeps stdio open', { skip: process.platform === 'win32' }, async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-grandchild-crash-'))
+  let grandchildPid
+  t.after(() => {
+    if (Number.isSafeInteger(grandchildPid) && grandchildPid > 0) {
+      try { process.kill(grandchildPid, 'SIGKILL') } catch {}
+    }
+    rmSync(work, { recursive: true, force: true })
+  })
+  const entry = join(work, 'grandchild-crash-host.mjs')
+  writeFileSync(entry, [
+    'import { spawn } from "node:child_process"',
+    'const gc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { detached: true, stdio: ["ignore", 1, 2] })',
+    'gc.unref()',
+    'process.send({ type: "ready", url: "http://127.0.0.1:0", injections: [{ grandchildPid: gc.pid }] })',
+    'setTimeout(() => { process.stderr.write("fatal: crash with grandchild\\n"); process.exit(1) }, 20)',
+  ].join('\n'))
+
+  let failed
+  const onFail = new Promise((resolve) => { failed = resolve })
+  const child = new host.HostProcess({
+    entry,
+    cwd: work,
+    env: { ...process.env, DS_BOT_RUNTIME_DIR: work },
+    pnpm: '',
+    onFailure: error => failed(error),
+    output: () => {},
+  }, 'darwin')
+
+  const { injections } = await child.start()
+  grandchildPid = injections[0].grandchildPid
+
+  const crashedAt = Date.now()
+  const error = await onFail
+  const elapsedMs = Date.now() - crashedAt
+  assert.ok(elapsedMs < 1_000, `crash detection hung for ${elapsedMs}ms while grandchild held stdio`)
+  assert.equal(error.message, 'The DSH Host stopped (exit 1):\nfatal: crash with grandchild')
+
+  const stopAt = Date.now()
+  await child.stop()
+  assert.ok(Date.now() - stopAt < 250)
+})
+
+test('HostProcess stop resolves immediately on async spawn error without hanging 15s', async () => {
+  const failures = []
+  const realMissing = new host.HostProcess({
+    entry: '/unused/entry.mjs',
+    cwd: tmpdir(),
+    env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', DS_BOT_RUNTIME_DIR: tmpdir() },
+    pnpm: '',
+    onFailure: error => failures.push(error),
+    output: () => {},
+    spawnImpl: (_cmd, args, options) => spawn('/nonexistent-ds-bot-binary-for-test', args, options),
+  }, 'darwin')
+
+  await assert.rejects(() => realMissing.start(), { code: 'ENOENT' })
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].code, 'ENOENT')
+
+  const stopStart = Date.now()
+  await realMissing.stop()
+  assert.ok(Date.now() - stopStart < 500, 'stop() after ENOENT must return immediately')
+
+  // Synthetic async spawn error that emits 'error' with NO 'close' event, racing with stop().
+  const fakeChild = createFakeChild({ pid: undefined })
+  const racingFailures = []
+  const racing = new host.HostProcess({
+    entry: '/unused/entry.mjs',
+    cwd: tmpdir(),
+    env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', DS_BOT_RUNTIME_DIR: tmpdir() },
+    pnpm: '',
+    onFailure: error => racingFailures.push(error),
+    output: () => {},
+    spawnImpl: () => fakeChild,
+  }, 'darwin')
+
+  const started = racing.start()
+  const rejection = started.then(() => { throw new Error('expected start() to reject') }, error => error)
+  const stopPromise = racing.stop()
+  const spawnError = Object.assign(new Error('spawn EACCES'), { code: 'EACCES' })
+  queueMicrotask(() => { fakeChild.emit('error', spawnError) })
+
+  const raceStart = Date.now()
+  await stopPromise
+  assert.ok(Date.now() - raceStart < 500, 'racing stop() must settle as soon as error fires')
+  assert.equal((await rejection).code, 'EACCES')
+  assert.deepEqual(racingFailures, [], 'onFailure must not run after stop() was requested')
+  assert.deepEqual(fakeChild.kills, [], 'stop() must not signal an errored child handle')
+  assert.equal(fakeChild.stdout.destroyed, true)
+  assert.equal(fakeChild.stderr.destroyed, true)
+  assert.equal(fakeChild.stdin.destroyed, true)
+})
+
+test('HostProcess on Windows terminates the process tree via taskkill /PID <pid> /T /F with graceful fallback', async (t) => {
+  const baseOptions = (fakeChild, spawnKiller, extra = {}) => ({
+    entry: '/unused/entry.mjs',
+    cwd: tmpdir(),
+    env: { ...process.env, DS_BOT_RUNTIME_DIR: tmpdir() },
+    pnpm: '',
+    onFailure: () => {},
+    output: () => {},
+    spawnImpl: () => fakeChild,
+    spawnKiller,
+    gracefulStopTimeoutMs: 40,
+    forceKillTimeoutMs: 200,
+    taskkillTimeoutMs: 100,
+    postExitCloseMs: 20,
+    postKillCloseMs: 40,
+    ...extra,
+  })
+
+  await t.test('uses taskkill /PID <pid> /T /F with windowsHide on escalation and skips child.kill when it succeeds', async () => {
+    const fakeChild = createFakeChild({ pid: 5150 })
+    const killerCalls = []
+    const proc = new host.HostProcess(baseOptions(fakeChild, (cmd, args, options) => {
+      killerCalls.push({ cmd, args, options })
+      const killer = new EventEmitter()
+      queueMicrotask(() => {
+        fakeChild.exitCode = 1
+        fakeChild.emit('exit', 1, null)
+        fakeChild.emit('close', 1, null)
+        killer.emit('exit', 0, null)
+        killer.emit('close', 0, null)
+      })
+      return killer
+    }), 'win32')
+
+    const up = proc.start()
+    fakeChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+    await up
+
+    await proc.stop()
+    assert.deepEqual(fakeChild.sent, [{ type: 'shutdown' }])
+    assert.deepEqual(killerCalls, [{
+      cmd: 'taskkill',
+      args: ['/PID', '5150', '/T', '/F'],
+      options: { stdio: 'ignore', windowsHide: true },
+    }])
+    assert.deepEqual(fakeChild.kills, [], 'child.kill must not be called when taskkill succeeds')
+  })
+
+  await t.test('falls back to child.kill(SIGKILL) when taskkill emits an error', async () => {
+    const fakeChild = createFakeChild({ pid: 6160 })
+    fakeChild.kill = (signal) => {
+      fakeChild.kills.push(signal ?? 'SIGTERM')
+      fakeChild.signalCode = signal ?? 'SIGTERM'
+      queueMicrotask(() => {
+        fakeChild.emit('exit', null, fakeChild.signalCode)
+        fakeChild.emit('close', null, fakeChild.signalCode)
+      })
+      return true
+    }
+    const proc = new host.HostProcess(baseOptions(fakeChild, () => {
+      const killer = new EventEmitter()
+      queueMicrotask(() => { killer.emit('error', Object.assign(new Error('spawn taskkill ENOENT'), { code: 'ENOENT' })) })
+      return killer
+    }), 'win32')
+
+    const up = proc.start()
+    fakeChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+    await up
+
+    await proc.stop({ now: true })
+    assert.deepEqual(fakeChild.kills, ['SIGKILL'])
+  })
+
+  await t.test('falls back to child.kill(SIGKILL) when taskkill exits non-zero while child is still alive', async () => {
+    const fakeChild = createFakeChild({ pid: 7170 })
+    fakeChild.kill = (signal) => {
+      fakeChild.kills.push(signal ?? 'SIGTERM')
+      fakeChild.signalCode = signal ?? 'SIGTERM'
+      queueMicrotask(() => {
+        fakeChild.emit('exit', null, fakeChild.signalCode)
+        fakeChild.emit('close', null, fakeChild.signalCode)
+      })
+      return true
+    }
+    const proc = new host.HostProcess(baseOptions(fakeChild, () => {
+      const killer = new EventEmitter()
+      queueMicrotask(() => {
+        killer.emit('exit', 1, null)
+        killer.emit('close', 1, null)
+      })
+      return killer
+    }), 'win32')
+
+    const up = proc.start()
+    fakeChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+    await up
+
+    await proc.stop({ now: true })
+    assert.deepEqual(fakeChild.kills, ['SIGKILL'])
+  })
+
+  await t.test('does not fall back to child.kill when taskkill exits non-zero after the child already exited', async () => {
+    const fakeChild = createFakeChild({ pid: 7270 })
+    const proc = new host.HostProcess(baseOptions(fakeChild, () => {
+      const killer = new EventEmitter()
+      queueMicrotask(() => {
+        fakeChild.exitCode = 0
+        fakeChild.emit('exit', 0, null)
+        fakeChild.emit('close', 0, null)
+        killer.emit('exit', 128, null)
+        killer.emit('close', 128, null)
+      })
+      return killer
+    }), 'win32')
+
+    const up = proc.start()
+    fakeChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+    await up
+
+    await proc.stop({ now: true })
+    assert.deepEqual(fakeChild.kills, [])
+  })
+
+  await t.test('kills a hung taskkill after taskkillTimeoutMs and falls back to child.kill(SIGKILL)', async () => {
+    const fakeChild = createFakeChild({ pid: 8180 })
+    const killerKills = []
+    fakeChild.kill = (signal) => {
+      fakeChild.kills.push(signal ?? 'SIGTERM')
+      fakeChild.signalCode = signal ?? 'SIGTERM'
+      queueMicrotask(() => {
+        fakeChild.emit('exit', null, fakeChild.signalCode)
+        fakeChild.emit('close', null, fakeChild.signalCode)
+      })
+      return true
+    }
+    const proc = new host.HostProcess(baseOptions(fakeChild, () => {
+      const killer = new EventEmitter()
+      killer.kill = (signal) => { killerKills.push(signal); return true }
+      return killer
+    }, { taskkillTimeoutMs: 30 }), 'win32')
+
+    const up = proc.start()
+    fakeChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+    await up
+
+    const start = Date.now()
+    await proc.stop({ now: true })
+    assert.ok(Date.now() - start < 500)
+    assert.deepEqual(killerKills, ['SIGKILL'])
+    assert.deepEqual(fakeChild.kills, ['SIGKILL'])
+  })
+
+  await t.test('falls back to child.kill(SIGKILL) when spawning taskkill throws synchronously', async () => {
+    const fakeChild = createFakeChild({ pid: 9190 })
+    fakeChild.kill = (signal) => {
+      fakeChild.kills.push(signal ?? 'SIGTERM')
+      fakeChild.signalCode = signal ?? 'SIGTERM'
+      queueMicrotask(() => {
+        fakeChild.emit('exit', null, fakeChild.signalCode)
+        fakeChild.emit('close', null, fakeChild.signalCode)
+      })
+      return true
+    }
+    const proc = new host.HostProcess(baseOptions(fakeChild, () => {
+      throw new Error('simulated spawnKiller failure')
+    }), 'win32')
+
+    const up = proc.start()
+    fakeChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+    await up
+
+    await proc.stop({ now: true })
+    assert.deepEqual(fakeChild.kills, ['SIGKILL'])
+  })
+})
+
+test('HostProcess concurrent stop() calls are idempotent and now:true escalates an in-flight graceful stop', async () => {
+  const fakeChild = createFakeChild({ pid: 3131 })
+  let resolveShutdown
+  const shutdownSent = new Promise((resolve) => { resolveShutdown = resolve })
+  fakeChild.send = (message, callback) => {
+    fakeChild.sent.push(message)
+    callback?.(null)
+    if (message?.type === 'shutdown') resolveShutdown()
+    return true
+  }
+  const proc = new host.HostProcess({
+    entry: '/unused/entry.mjs',
+    cwd: tmpdir(),
+    env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', DS_BOT_RUNTIME_DIR: tmpdir() },
+    pnpm: '',
+    onFailure: () => {},
+    output: () => {},
+    spawnImpl: () => fakeChild,
+  }, 'darwin')
+
+  const up = proc.start()
+  fakeChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+  await up
+
+  const p1 = proc.stop()
+  const p2 = proc.stop()
+  await shutdownSent
+  assert.deepEqual(fakeChild.sent, [{ type: 'shutdown' }], 'concurrent stop() must send shutdown only once')
+
+  fakeChild.exitCode = 0
+  fakeChild.emit('exit', 0, null)
+  fakeChild.emit('close', 0, null)
+  await Promise.all([p1, p2])
+  assert.deepEqual(fakeChild.kills, [])
+
+  // Now verify stop({ now: true }) aborts a 10s graceful wait immediately instead of blocking 10s.
+  const stuckChild = createFakeChild({ pid: 3232 })
+  stuckChild.kill = (signal) => {
+    stuckChild.kills.push(signal ?? 'SIGTERM')
+    stuckChild.signalCode = signal ?? 'SIGTERM'
+    queueMicrotask(() => {
+      stuckChild.emit('exit', null, stuckChild.signalCode)
+      stuckChild.emit('close', null, stuckChild.signalCode)
+    })
+    return true
+  }
+  const escalating = new host.HostProcess({
+    entry: '/unused/entry.mjs',
+    cwd: tmpdir(),
+    env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', DS_BOT_RUNTIME_DIR: tmpdir() },
+    pnpm: '',
+    onFailure: () => {},
+    output: () => {},
+    spawnImpl: () => stuckChild,
+    gracefulStopTimeoutMs: 10_000,
+    forceKillTimeoutMs: 5_000,
+  }, 'darwin')
+
+  const up2 = escalating.start()
+  stuckChild.emit('message', { type: 'ready', url: 'http://127.0.0.1:0', injections: [] })
+  await up2
+
+  const startedAt = Date.now()
+  const graceful = escalating.stop()
+  const urgent = escalating.stop({ now: true })
+  await Promise.all([graceful, urgent])
+  assert.ok(Date.now() - startedAt < 500, 'stop({ now: true }) must abort the 10s graceful wait immediately')
+  assert.deepEqual(stuckChild.sent, [{ type: 'shutdown' }])
+  assert.deepEqual(stuckChild.kills, ['SIGTERM'])
+})
+
+test('HostProcess stop() leaves no leaked timers or open handles keeping the Node event loop alive', { skip: process.platform === 'win32' }, async (t) => {
+  const work = mkdtempSync(join(tmpdir(), 'ds-bot-host-no-leak-'))
+  t.after(() => { rmSync(work, { recursive: true, force: true }) })
+  const entry = writePathHost(work)
+  const hostModuleUrl = pathToFileURL(join(dirname(dirname(fileURLToPath(import.meta.url))), 'src', 'host-process.mjs')).href
+  const runner = join(work, 'verify-no-leak.mjs')
+  writeFileSync(runner, `
+import { HostProcess } from ${JSON.stringify(hostModuleUrl)}
+const proc = new HostProcess({
+  entry: ${JSON.stringify(entry)},
+  cwd: ${JSON.stringify(work)},
+  env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin', DS_BOT_RUNTIME_DIR: ${JSON.stringify(work)} },
+  pnpm: '',
+  onFailure: () => {},
+  output: () => {},
+}, 'darwin')
+await proc.start()
+await proc.stop()
+`)
+  const startedAt = Date.now()
+  await promisify(execFile)(process.execPath, [runner], { timeout: 3_000 })
+  assert.ok(Date.now() - startedAt < 2_500, 'Node process must exit cleanly with no dangling 10s/5s timers')
 })
