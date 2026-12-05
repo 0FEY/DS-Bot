@@ -156,6 +156,7 @@ test('exposes OIDC Discovery and OAuth Authorization Server metadata', async () 
       assert.deepEqual(doc.grant_types_supported, ['authorization_code'])
       assert.deepEqual(doc.id_token_signing_alg_values_supported, ['EdDSA'])
       assert.deepEqual(doc.code_challenge_methods_supported, ['S256'])
+      assert.equal(doc.authorization_response_iss_parameter_supported, true)
       assert.deepEqual(doc.scopes_supported, ['openid', 'profile', 'email'])
     }
   } finally {
@@ -256,6 +257,7 @@ test('full confidential OAuth 2.0 + OIDC flow with Basic auth, PKCE, id_token, u
     assert.equal(cbTarget.pathname, '/api/v1/auth/oauth/dsbot/callback')
     assert.equal(cbTarget.searchParams.get('provider'), 'dsbot')
     assert.equal(cbTarget.searchParams.get('state'), 'st-partner-1')
+    assert.equal(cbTarget.searchParams.get('iss'), ISSUER)
     const authCode = cbTarget.searchParams.get('code')
     assert.ok(authCode && authCode.startsWith('dsbc_'))
 
@@ -476,7 +478,7 @@ test('public client enforces PKCE S256, rejects plain/missing PKCE, and client_s
     const code = new URL(resumeRes.headers.get('location')).searchParams.get('code')
     assert.ok(code)
 
-    // Public client sending a secret is rejected
+    // Public client sending a secret via POST body is rejected with RFC 6749 §5.2 400 invalid_client
     const withSecret = await handleRequest(new Request(`${ISSUER}/oauth2/token`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -489,7 +491,8 @@ test('public client enforces PKCE S256, rejects plain/missing PKCE, and client_s
         code_verifier: verifier,
       }),
     }), env, { nowMs: now + 3_000 })
-    assert.equal(withSecret.status, 401)
+    assert.equal(withSecret.status, 400)
+    assert.equal((await withSecret.json()).error, 'invalid_client')
 
     // Valid public client exchange (openid-only scope -> userinfo returns ONLY sub)
     const pubTokRes = await handleRequest(new Request(`${ISSUER}/oauth2/token`, {
@@ -944,6 +947,57 @@ test('rotates consent csrf_token on session binding so tx creator cannot forge c
     assert.ok(postBindCsrf)
     assert.notEqual(postBindCsrf, preBindCsrf, 'csrf_token must rotate when binding browser session')
 
+    // Unauthenticated or foreign-session GET on bound tx must return 403 and NEVER leak postBindCsrf
+    const unauthPeek = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?tx=${encodeURIComponent(attackerTx)}`,
+    ), env, { nowMs: now + 2_520 })
+    assert.equal(unauthPeek.status, 403)
+    assert.ok(!(await unauthPeek.text()).includes(postBindCsrf))
+
+    // Other signed-in user also cannot view, rebind, or restart upstream login on victim's bound tx
+    const otherStart = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=csrf-rotate-app&redirect_uri=${encodeURIComponent('https://rotate.example/cb')}`,
+    ), env, { nowMs: now + 2_530 })
+    const { sessionCookie: otherSession } = await completeUpstreamGoogleLogin(env, await otherStart.text(), {
+      nowMs: now + 2_540,
+      profile: { sub: 'g-other-1', name: 'Other', email: 'other@example.com', email_verified: true },
+    })
+
+    const foreignPeek = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?tx=${encodeURIComponent(attackerTx)}`,
+      { headers: { cookie: `__Host-dsb_session=${otherSession}` } },
+    ), env, { nowMs: now + 2_550 })
+    assert.equal(foreignPeek.status, 403)
+    assert.ok(!(await foreignPeek.text()).includes(postBindCsrf))
+
+    const hijackLogin = await handleRequest(new Request(
+      `${ISSUER}/oauth2/login/google?tx=${encodeURIComponent(attackerTx)}`,
+    ), env, { nowMs: now + 2_560 })
+    assert.equal(hijackLogin.status, 403)
+
+    // Cross-origin or cross-site POST to /oauth2/authorize is rejected even with valid csrf_token
+    const crossOriginPost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        origin: 'https://evil.example',
+        cookie: `__Host-dsb_session=${victimSession}`,
+      },
+      body: new URLSearchParams({ tx: attackerTx, csrf_token: postBindCsrf, decision: 'allow' }),
+    }), env, { nowMs: now + 2_570 })
+    assert.equal(crossOriginPost.status, 403)
+
+    const crossSiteFetchPost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'sec-fetch-site': 'cross-site',
+        cookie: `__Host-dsb_session=${victimSession}`,
+      },
+      body: new URLSearchParams({ tx: attackerTx, csrf_token: postBindCsrf, decision: 'allow' }),
+    }), env, { nowMs: now + 2_580 })
+    assert.equal(crossSiteFetchPost.status, 403)
+
     // Forged POST using pre-binding csrf_token is rejected with 403
     const forgedPost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
       method: 'POST',
@@ -955,11 +1009,13 @@ test('rotates consent csrf_token on session binding so tx creator cannot forge c
     }), env, { nowMs: now + 2_600 })
     assert.equal(forgedPost.status, 403)
 
-    // Genuine POST using rotated csrf_token succeeds
+    // Genuine same-origin POST using rotated csrf_token succeeds
     const genuinePost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
       method: 'POST',
       headers: {
         'content-type': 'application/x-www-form-urlencoded',
+        origin: ISSUER,
+        'sec-fetch-site': 'same-origin',
         cookie: `__Host-dsb_session=${victimSession}`,
       },
       body: new URLSearchParams({ tx: attackerTx, csrf_token: postBindCsrf, decision: 'allow' }),
@@ -1188,5 +1244,123 @@ test('validates RFC 6749 response_type/prompt error codes and enforces single-wi
   } finally {
     resetRateLimits()
     baseEnv.DB.close()
+  }
+})
+
+test('supports OIDC prompt=login consent, live userinfo scope narrowing, and pre-migration /v1/logout compatibility', async () => {
+  resetRateLimits()
+  const secret = 'combo-prompt-secret-0123456789'
+  const secretHash = `sha256:${await sha256Hex(secret)}`
+  const now = Date.parse('2026-12-05T16:00:00Z')
+  const nowIso = new Date(now).toISOString()
+  const env = await makeEnv()
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO oauth_clients (
+         client_id, client_secret_hash, name, redirect_uris, allowed_scopes,
+         token_endpoint_auth_method, auto_approve, disabled_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    ).bind(
+      'combo-app',
+      secretHash,
+      'Combo App',
+      JSON.stringify(['https://combo.example/cb']),
+      'openid profile email',
+      'client_secret',
+      1,
+      nowIso,
+      nowIso,
+    ).run()
+
+    // prompt=none login is rejected per OIDC Core 1.0 §3.1.2.1
+    const badCombo = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=combo-app&redirect_uri=${encodeURIComponent('https://combo.example/cb')}&prompt=${encodeURIComponent('none login')}&state=c0`,
+    ), env, { nowMs: now })
+    assert.equal(badCombo.status, 302)
+    assert.equal(new URL(badCombo.headers.get('location')).searchParams.get('error'), 'invalid_request')
+
+    // prompt=login consent forces upstream login AND still shows consent even with auto_approve=1
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=combo-app&redirect_uri=${encodeURIComponent('https://combo.example/cb')}&scope=${encodeURIComponent('openid profile email')}&prompt=${encodeURIComponent('login consent')}&state=c1`,
+    ), env, { nowMs: now + 100 })
+    assert.equal(startRes.status, 200)
+    const { sessionCookie, resumeUrl } = await completeUpstreamGoogleLogin(env, await startRes.text(), {
+      nowMs: now + 200,
+      profile: { sub: 'g-combo-1', name: 'Eve', email: 'eve@example.com', email_verified: true },
+    })
+
+    // Resume must show consent page (NOT silently auto-approve) because "consent" was preserved
+    const consentRes = await handleRequest(new Request(resumeUrl, {
+      headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
+    }), env, { nowMs: now + 1_500 })
+    assert.equal(consentRes.status, 200)
+    const consentHtml = await consentRes.text()
+    assert.ok(consentHtml.includes('Authorize Combo App'))
+
+    const allowRes = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${sessionCookie}`,
+      },
+      body: new URLSearchParams({
+        tx: extractInputValue(consentHtml, 'tx'),
+        csrf_token: extractInputValue(consentHtml, 'csrf_token'),
+        decision: 'allow',
+      }),
+    }), env, { nowMs: now + 1_600 })
+    const code = new URL(allowRes.headers.get('location')).searchParams.get('code')
+    const tokRes = await handleRequest(new Request(`${ISSUER}/oauth2/token`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        authorization: basicHeader('combo-app', secret),
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        redirect_uri: 'https://combo.example/cb',
+      }),
+    }), env, { nowMs: now + 1_800 })
+    const tok = await tokRes.json()
+
+    // Narrow client's allowed_scopes in D1 -> /oauth2/userinfo immediately drops email
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile', 'combo-app').run()
+    const uiRes = await handleRequest(new Request(`${ISSUER}/oauth2/userinfo`, {
+      headers: { authorization: `Bearer ${tok.access_token}` },
+    }), env, { nowMs: now + 2_000 })
+    assert.equal(uiRes.status, 200)
+    const ui = await uiRes.json()
+    assert.equal(ui.name, 'Eve')
+    assert.equal('email' in ui, false)
+
+    // Pre-migration D1 compatibility: /v1/logout { all: true } must succeed even if browser_sessions table is absent
+    await env.DB.prepare('DROP TABLE oauth_transactions').bind().run()
+    await env.DB.prepare('DROP TABLE browser_sessions').bind().run()
+    const privateJwk = JSON.parse(env.AUTH_JWT_PRIVATE_JWK)
+    const nowSec = Math.floor((now + 2_500) / 1000)
+    const firstPartyJwt = await signAccessToken(privateJwk, {
+      iss: ISSUER,
+      sub: ui.sub,
+      aud: 'dsbot-cloud',
+      iat: nowSec,
+      nbf: nowSec,
+      exp: nowSec + 900,
+      jti: 'at_premig',
+    })
+    const logoutRes = await handleRequest(new Request(`${ISSUER}/v1/logout`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${firstPartyJwt}`,
+      },
+      body: JSON.stringify({ all: true }),
+    }), env, { nowMs: now + 2_500 })
+    assert.equal(logoutRes.status, 200)
+  } finally {
+    resetRateLimits()
+    env.DB.close()
   }
 })

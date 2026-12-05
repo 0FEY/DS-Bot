@@ -97,6 +97,46 @@ function buildLoginTxCookie(issuer, nonces) {
   })
 }
 
+function parsePromptParam(rawPrompt) {
+  if (rawPrompt === null || rawPrompt === undefined) return { ok: true, value: null }
+  const trimmed = rawPrompt.trim()
+  if (trimmed === '' || trimmed.length > 64 || CONTROL_CHAR_RE.test(trimmed)) {
+    return { ok: false, value: null }
+  }
+  const tokens = trimmed.split(/\s+/)
+  const unique = []
+  for (const token of tokens) {
+    if (!ALLOWED_PROMPTS.has(token) || unique.includes(token)) {
+      return { ok: false, value: null }
+    }
+    unique.push(token)
+  }
+  // OIDC Core 1.0 §3.1.2.1: "none" must not be combined with other prompt values.
+  if (unique.includes('none') && unique.length > 1) {
+    return { ok: false, value: null }
+  }
+  return { ok: true, value: unique.join(' ') }
+}
+
+function hasPrompt(prompt, flag) {
+  return typeof prompt === 'string' && prompt.split(/\s+/).includes(flag)
+}
+
+function removePromptFlag(prompt, flag) {
+  if (typeof prompt !== 'string' || prompt.trim() === '') return null
+  const remaining = prompt.split(/\s+/).filter(token => token && token !== flag)
+  return remaining.length > 0 ? remaining.join(' ') : null
+}
+
+function isSameOriginPost(request, issuer) {
+  const expectedOrigin = new URL(issuer).origin
+  const origin = request.headers.get('origin')
+  if (origin !== null && origin !== expectedOrigin) return false
+  const fetchSite = request.headers.get('sec-fetch-site')
+  if (fetchSite !== null && fetchSite !== 'same-origin' && fetchSite !== 'none') return false
+  return true
+}
+
 function redirectWithCookies(location, cookies = []) {
   const headers = new Headers({
     ...BASE_SECURITY_HEADERS,
@@ -272,9 +312,15 @@ export function clearSessionCookie(issuer) {
 }
 
 export async function revokeUserBrowserSessions(db, userId, nowIso) {
-  await db.prepare(
-    'UPDATE browser_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
-  ).bind(nowIso, userId).run()
+  try {
+    await db.prepare(
+      'UPDATE browser_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL',
+    ).bind(nowIso, userId).run()
+  } catch (err) {
+    // Allow zero-downtime rollout where the Worker deploys before schema.sql adds browser_sessions.
+    if (/no such table:\s*browser_sessions/i.test(String(err?.message ?? err))) return
+    throw err
+  }
 }
 
 async function loadBrowserSession(request, env, issuer, nowMs) {
@@ -361,6 +407,7 @@ export function handleOpenIdConfiguration(issuer) {
     scopes_supported: [...SUPPORTED_SCOPES],
     token_endpoint_auth_methods_supported: ['client_secret_basic', 'client_secret_post', 'none'],
     code_challenge_methods_supported: ['S256'],
+    authorization_response_iss_parameter_supported: true,
     claims_supported: [
       'sub',
       'iss',
@@ -456,6 +503,7 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
       error,
       error_description: description,
       state: rawState,
+      iss: issuer,
     }))
 
     if (!stateParam.ok || (stateParam.value !== null && rawState === null)) {
@@ -489,10 +537,11 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
       return redirectError('invalid_request', 'Invalid nonce parameter')
     }
 
-    const prompt = promptParam.value
-    if (prompt !== null && !ALLOWED_PROMPTS.has(prompt)) {
+    const parsedPrompt = parsePromptParam(promptParam.value)
+    if (!parsedPrompt.ok) {
       return redirectError('invalid_request', 'Unsupported prompt parameter')
     }
+    const prompt = parsedPrompt.value
 
     const codeChallenge = challengeParam.value
     const codeChallengeMethod = challengeMethodParam.value
@@ -558,12 +607,21 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
   const session = await loadBrowserSession(request, env, issuer, nowMs)
   const user = session ? await loadUserSummary(env.DB, session.user_id) : null
 
-  if (!session || !user || tx.prompt === 'login') {
-    if (tx.prompt === 'none') {
+  // Never disclose or rebind a transaction already bound to another browser session.
+  if (tx.session_id !== null && (!session || session.id !== tx.session_id)) {
+    return htmlResponse(renderErrorPage({
+      message: 'This authorization request belongs to a different browser session. Please return to the application and start again.',
+      code: 'invalid_session',
+    }), { status: 403 })
+  }
+
+  if (!session || !user || hasPrompt(tx.prompt, 'login')) {
+    if (hasPrompt(tx.prompt, 'none')) {
       await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
       return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
         error: 'login_required',
         state: tx.state,
+        iss: issuer,
       }))
     }
     const html = renderProviderChooserPage({
@@ -577,8 +635,10 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     return htmlResponse(html, { status: 200, redirectOrigin })
   }
 
-  if (client.auto_approve && tx.prompt !== 'consent') {
-    const consumed = await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+  if (client.auto_approve && !hasPrompt(tx.prompt, 'consent')) {
+    const consumed = await env.DB.prepare(
+      'DELETE FROM oauth_transactions WHERE id = ? AND (session_id IS NULL OR session_id = ?)',
+    ).bind(tx.id, session.id).run()
     if ((consumed?.meta?.changes ?? 0) !== 1) {
       return htmlResponse(renderErrorPage({
         message: 'This authorization request has already been processed.',
@@ -599,23 +659,31 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       code: rawCode,
       state: tx.state,
+      iss: issuer,
     }))
   }
 
-  if (tx.prompt === 'none') {
+  if (hasPrompt(tx.prompt, 'none')) {
     await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'consent_required',
       state: tx.state,
+      iss: issuer,
     }))
   }
 
   // Bind the pending transaction to this authenticated browser session and rotate csrf_token
   // so a transaction creator cannot reuse a pre-authentication CSRF token against the victim.
   const boundCsrfToken = randomToken(24)
-  await env.DB.prepare(
-    'UPDATE oauth_transactions SET session_id = ?, csrf_token = ? WHERE id = ?',
-  ).bind(session.id, boundCsrfToken, tx.id).run()
+  const bound = await env.DB.prepare(
+    'UPDATE oauth_transactions SET session_id = ?, csrf_token = ? WHERE id = ? AND (session_id IS NULL OR session_id = ?)',
+  ).bind(session.id, boundCsrfToken, tx.id, session.id).run()
+  if ((bound?.meta?.changes ?? 0) !== 1) {
+    return htmlResponse(renderErrorPage({
+      message: 'This authorization request belongs to a different browser session. Please return to the application and start again.',
+      code: 'invalid_session',
+    }), { status: 403 })
+  }
 
   const html = renderConsentPage({
     client,
@@ -653,13 +721,19 @@ export async function handleOAuth2LoginStart(request, env, providerId, { issuer,
   }
 
   const tx = await env.DB.prepare(
-    'SELECT id, client_id, redirect_uri, expires_at FROM oauth_transactions WHERE id = ?',
+    'SELECT id, client_id, redirect_uri, session_id, expires_at FROM oauth_transactions WHERE id = ?',
   ).bind(txParam.value).first()
   if (!tx || tx.expires_at < nowMs) {
     return htmlResponse(renderErrorPage({
       message: 'This authorization request has expired. Please start again from the requesting app.',
       code: 'invalid_request',
     }), { status: 400 })
+  }
+  if (tx.session_id !== null) {
+    return htmlResponse(renderErrorPage({
+      message: 'This authorization request is already bound to a signed-in session.',
+      code: 'invalid_session',
+    }), { status: 403 })
   }
 
   const client = await findOAuthClient(env, tx.client_id)
@@ -762,6 +836,7 @@ export async function handleOAuth2IdpCallback(request, env, {
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: upstreamError === 'access_denied' ? 'access_denied' : 'server_error',
       state: tx.state,
+      iss: issuer,
     }), [updateLoginCookie])
   }
 
@@ -774,6 +849,7 @@ export async function handleOAuth2IdpCallback(request, env, {
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'server_error',
       state: tx.state,
+      iss: issuer,
     }), [updateLoginCookie])
   }
 
@@ -782,18 +858,26 @@ export async function handleOAuth2IdpCallback(request, env, {
   try {
     const userId = await upsertIdentity(env.DB, profile, nowIso)
     session = await createBrowserSession(env.DB, { userId, provider: provider.id, nowMs })
-    await env.DB.prepare(
+    const nextPrompt = removePromptFlag(tx.prompt, 'login')
+    const updated = await env.DB.prepare(
       `UPDATE oauth_transactions
        SET session_id = ?,
            csrf_token = ?,
-           prompt = CASE WHEN prompt = 'login' THEN NULL ELSE prompt END
-       WHERE id = ?`,
-    ).bind(session.id, randomToken(24), tx.id).run()
+           prompt = ?
+       WHERE id = ? AND session_id IS NULL`,
+    ).bind(session.id, randomToken(24), nextPrompt, tx.id).run()
+    if ((updated?.meta?.changes ?? 0) !== 1) {
+      return htmlResponse(renderErrorPage({
+        message: 'This authorization request is no longer available.',
+        code: 'invalid_session',
+      }), { status: 403, extraHeaders: { 'set-cookie': updateLoginCookie } })
+    }
   } catch {
     await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run().catch(() => {})
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'server_error',
       state: tx.state,
+      iss: issuer,
     }), [updateLoginCookie])
   }
 
@@ -810,6 +894,13 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
       message: 'Authentication storage is temporarily unavailable.',
       code: 'storage_unavailable',
     }), { status: 503 })
+  }
+
+  if (!isSameOriginPost(request, issuer)) {
+    return htmlResponse(renderErrorPage({
+      message: 'Cross-origin authorization submissions are not allowed.',
+      code: 'invalid_origin',
+    }), { status: 403 })
   }
 
   const parsed = await readFormBody(request, { allowJson: false })
@@ -880,6 +971,7 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'access_denied',
       state: tx.state,
+      iss: issuer,
     }))
   }
 
@@ -921,6 +1013,7 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'access_denied',
       state: tx.state,
+      iss: issuer,
     }))
   }
 
@@ -938,6 +1031,7 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
   return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
     code: rawCode,
     state: tx.state,
+    iss: issuer,
   }))
 }
 
@@ -977,8 +1071,10 @@ export async function handleOAuth2Token(request, env, { issuer, nowMs, loadUserS
     ? 'client_secret_basic'
     : (bodyClientSecret !== '' ? 'client_secret_post' : 'none')
 
+  // RFC 6749 §5.2 / RFC 9110 §15.5.2: HTTP 401 requires WWW-Authenticate (Basic auth);
+  // non-Basic client authentication failures use HTTP 400 invalid_client.
   const invalidClient = () => oauthJsonResponse({ error: 'invalid_client' }, {
-    status: 401,
+    status: basic.present ? 401 : 400,
     extraHeaders: basic.present ? { 'www-authenticate': 'Basic realm="dsbot-oauth"' } : {},
   })
 
@@ -1042,8 +1138,8 @@ export async function handleOAuth2Token(request, env, { issuer, nowMs, loadUserS
 
   const nowIso = new Date(nowMs).toISOString()
   const consume = await env.DB.prepare(
-    'UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL',
-  ).bind(nowIso, codeHash).run()
+    'UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at >= ?',
+  ).bind(nowIso, codeHash, nowMs).run()
   if ((consume?.meta?.changes ?? 0) !== 1) {
     return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
   }
@@ -1131,6 +1227,8 @@ export async function handleOAuth2UserInfo(request, env, { issuer, nowMs, loadUs
   const user = await loadUserSummary(env.DB, claims.sub)
   if (!user) return unauthorized('User not found')
 
-  const scopes = claims.scope.split(/\s+/).filter(Boolean)
+  const scopes = claims.scope
+    .split(/\s+/)
+    .filter(scope => scope && client.allowed_scopes.includes(scope))
   return oauthJsonResponse(buildOidcClaims(user, scopes), { status: 200 })
 }
