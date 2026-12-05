@@ -2486,7 +2486,12 @@ export function install(rt) {
       }
       const deadAndUnconsumed = (status?.status === 'not_found' && status?.truncated !== true)
         || ((status?.status === 'aborted' || status?.status === 'failed') && status?.consumed === false)
-      if (!deadAndUnconsumed) {
+      // A turn that ended after taking its batch only missed its settlement: input that
+      // arrived after the claimed batch (an answer, a child result) still has to wake the
+      // work. Only that newer input is requeued, so the batch the turn took is not replayed.
+      const endedAfterConsuming = !deadAndUnconsumed
+        && (status?.status === 'completed' || status?.status === 'aborted' || status?.status === 'failed')
+      if (!deadAndUnconsumed && !endedAfterConsuming) {
         const reasonTag = status?.truncated === true && status?.status === 'not_found'
           ? 'delivery_history_truncated'
           : `delivery_${status?.status ?? 'unknown'}`
@@ -2495,7 +2500,7 @@ export function install(rt) {
 
       let rec
       try {
-        rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: false })
+        rec = latestDb.requeueStrandedRunningWork(workId, { reason, afterClaimedOnly: endedAfterConsuming })
       } catch (error) {
         if (isWriteLeaseLossError(error)) return { requeued: false, reason: 'stopped' }
         throw error
