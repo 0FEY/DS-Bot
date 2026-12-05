@@ -628,7 +628,7 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 .bt-settings-head[data-parts]{padding-bottom:4px}
 .bt-settings-head>.bt-icon-btn{animation:bt-back-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-fade .12s ease-out}
 @keyframes bt-back-in{from{translate:6px 0;scale:.8}}
-.bt-settings-scroll{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;box-sizing:border-box;padding:4px 28px 28px;display:flex;flex-direction:column;gap:24px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--bt-ink) 18%,transparent) transparent}
+.bt-settings-scroll{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;overflow-anchor:none;box-sizing:border-box;padding:4px 28px 28px;display:flex;flex-direction:column;gap:24px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--bt-ink) 18%,transparent) transparent}
 @media (prefers-reduced-motion:no-preference){
   .bt-settings-page[data-move=in]>:not(.bt-us){animation:bt-page-in .16s ease-out backwards}
   .bt-settings-page[data-move=out]>:not(.bt-us){animation:bt-page-out .16s ease-out backwards}

@@ -663,7 +663,7 @@ function InstalledSummary({ plugins, count, onClick }) {
     h(ChevronRightIcon))
 }
 
-export function PluginsPage({ roster, actions, Section, Row, initialFilter = null, openEnginePlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp), viewCache }) {
+export function PluginsPage({ roster, actions, Section, Row, initialFilter = null, openEnginePlugins = null, windowPlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp), viewCache }) {
   const [view, setView] = useState(() => viewCache?.current ?? null)
   const [loading, setLoading] = useState(view === null)
   const [error, setError] = useState('')
@@ -1016,6 +1016,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
         className: 'bt-plg-engine-link',
         onClick: openEnginePlugins,
       }, t('Engine plugins'), h(ChevronRightIcon)) : null),
+    !searching && category === 'all' ? windowPlugins : null,
     loading && !view
       ? h(DelayedLoading, null, h('p', { className: 'bt-plg-empty' }, t('Loading…')))
       : [

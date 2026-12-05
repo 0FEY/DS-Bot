@@ -23,6 +23,7 @@ import {
   PersonIcon,
   PlusIcon,
   PuzzleIcon,
+  RefreshIcon,
   SearchIcon,
   SlidersIcon,
   TerminalIcon,
@@ -3266,7 +3267,10 @@ export function WebSearchSettingsPage({ readOnly = false }) {
 
 export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, openToken = 0, surfaceMode = 'bot', extraContent = null, summaryItems = null }) {
   const [open, setOpen] = useState(() => Boolean(openToken || subTarget))
-  const [expandedId, setExpandedId] = useState(() => (subTarget === 'inventory' ? '' : normalizeDetailTarget(subTarget, surfaceMode)))
+  const [expandedIds, setExpandedIds] = useState(() => {
+    const initial = subTarget === 'inventory' ? '' : normalizeDetailTarget(subTarget, surfaceMode)
+    return initial ? new Set([initial]) : new Set()
+  })
   const prevNav = useRef({ openToken, subTarget })
   const activeLang = language()
 
@@ -3277,13 +3281,23 @@ export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, o
         setOpen(true)
         if (subTarget && subTarget !== 'inventory') {
           const target = normalizeDetailTarget(subTarget, surfaceMode)
-          if (target) setExpandedId(target)
+          if (target) {
+            setExpandedIds(prev => (prev.has(target) ? prev : new Set([...prev, target])))
+          }
         }
       }
-    } else if (expandedId && isBannedNamespace(expandedId, surfaceMode)) {
-      setExpandedId('')
+    } else {
+      setExpandedIds((prev) => {
+        let changed = false
+        const next = new Set()
+        for (const id of prev) {
+          if (isBannedNamespace(id, surfaceMode)) changed = true
+          else next.add(id)
+        }
+        return changed ? next : prev
+      })
     }
-  }, [openToken, subTarget, surfaceMode, expandedId])
+  }, [openToken, subTarget, surfaceMode])
 
   const { settingsData, loading, busyKey, error, mutateField, saveNamespaces, openConfigFile } = useEngineSettingsState({ active: open, readOnly })
 
@@ -3309,21 +3323,26 @@ export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, o
       },
       h('span', { className: 'bt-set-copy' },
         h('span', { className: 'bt-set-collapse-title' }, t('Engine diagnostics')),
-        !open ? h('span', { className: 'bt-set-hint' }, collapsedSummary) : null),
+        h('span', { className: 'bt-set-hint' }, collapsedSummary)),
       h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': open || undefined }, h(ChevronDownIcon))),
       open ? h('div', { className: 'dsb-diag-body' },
         h(StatusAlert, { error }),
         loading && !settingsData
           ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
           : configItems.map((item) => {
-            const isExpanded = expandedId === item.id
+            const isExpanded = expandedIds.has(item.id)
             return h('div', { key: item.id, className: 'dsb-diag-item', 'data-diagnostic-item': item.id },
               h('button', {
                 type: 'button',
                 className: 'dsb-plug-row dsb-diag-item-head',
                 'data-builtin-config': item.id,
                 'aria-expanded': isExpanded,
-                onClick: () => setExpandedId(cur => (cur === item.id ? '' : item.id)),
+                onClick: () => setExpandedIds((prev) => {
+                  const next = new Set(prev)
+                  if (next.has(item.id)) next.delete(item.id)
+                  else next.add(item.id)
+                  return next
+                }),
               },
               h(PluginIconBox, { fallback: h(item.icon) }),
               h('div', { className: 'dsb-plug-copy' },
@@ -3360,11 +3379,11 @@ export function EngineDiagnosticsSection({ readOnly = false, subTarget = null, o
         extraContent) : null))
 }
 
-export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump = 0, surfaceMode = 'bot', runtime = pluginRuntime }) {
+export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump = 0, surfaceMode = 'bot', runtime = pluginRuntime, onlyWindowPlugins = false }) {
   const uiPlugins = usePlugins(runtime)
   const [data, setData] = useState(() => pluginsCache)
   const [settingsData, setSettingsData] = useState(() => settingsCache)
-  const [loading, setLoading] = useState(() => !pluginsCache && !settingsCache)
+  const [loading, setLoading] = useState(() => !onlyWindowPlugins && !pluginsCache && !settingsCache)
   const [installOpen, setInstallOpen] = useState(false)
   const [spec, setSpec] = useState('')
   const [showMoreOptional, setShowMoreOptional] = useState(false)
@@ -3417,7 +3436,10 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     }
   }, [])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    if (onlyWindowPlugins) return
+    void load()
+  }, [load, onlyWindowPlugins])
 
   const noteOutcome = (res) => {
     if (res?.application === 'restart-required') setNotice(t('Restart required for this plugin change to take effect.'))
@@ -3688,7 +3710,7 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     uiPlugins.filter(entry => entry.status === 'error' || entry.external === true)
   ), [uiPlugins])
 
-  if (loading && !data && !settingsData) {
+  if (!onlyWindowPlugins && loading && !data && !settingsData && windowPluginRows.length === 0) {
     return h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
   }
 
@@ -3854,9 +3876,11 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
   const hasMoreToggle = primaryOptional.length > 0 && moreOptional.length > 0
 
   const uiPluginStatusLabel = (entry) => {
-    if (entry.killed) return t('Stopped')
-    if (entry.consentRequired) return t('Approval needed')
-    const status = entry.status
+    if (entry && typeof entry === 'object') {
+      if (entry.killed) return t('Stopped')
+      if (entry.consentRequired) return t('Approval needed')
+    }
+    const status = typeof entry === 'string' ? entry : entry?.status
     if (status === 'active') return t('Active')
     if (status === 'error') return t('Failed to load')
     if (status === 'loading') return t('Loading…')
@@ -3879,66 +3903,75 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
     }
   }
 
-  const showWindowPluginsSection = windowPluginRows.length > 0 || Boolean(data?.uiPluginsDir)
+  const showWindowPluginsSection = windowPluginRows.length > 0 || (!onlyWindowPlugins && Boolean(data?.uiPluginsDir))
 
-  return h('div', { className: 'dsb-engine-page', 'data-engine-section': 'plugins' },
-    h(StatusAlert, { error, notice }),
-    showWindowPluginsSection ? h(EngineSection, {
-      title: t('Window plugins'),
-      action: h('div', { className: 'dsb-engine-inline' },
-        data?.uiPluginsDir && !readOnly ? h('button', {
-          type: 'button',
-          className: 'bt-soft bt-soft-sm bt-with-icon',
-          disabled: Boolean(busyKey),
-          onClick: () => { void openUiPluginsFolder() },
-        }, h(FolderIcon), t('Open folder')) : null,
-        h('button', {
-          type: 'button',
-          className: 'bt-soft bt-soft-sm',
-          disabled: Boolean(busyKey),
-          onClick: () => { void reloadWindowPlugins() },
-        }, busyKey === 'ui-plugins:reload' ? t('Loading…') : t('Reload'))),
-    },
-    windowPluginRows.length > 0
-      ? windowPluginRows.map(entry => h('div', { key: entry.id, className: 'dsb-plug-row', 'data-ui-plugin': entry.id, 'data-ui-plugin-status': entry.status },
-        h(PluginIconBox, { fallback: entry.kind === 'theme' ? h(PaletteIcon) : h(PuzzleIcon) }),
-        h('div', { className: 'dsb-plug-copy' },
-          h('div', { className: 'dsb-plug-title-row' },
-            h('span', { className: 'dsb-plug-name' }, entry.name || entry.id),
-            entry.external ? h('span', { className: 'dsb-preset-badge' }, entry.kind === 'theme' ? t('Theme') : t('UI')) : null,
-            entry.source === 'local' ? h('span', { className: 'dsb-plug-ver' }, t('Local')) : null,
-            entry.packageName ? h('span', { className: 'dsb-plug-ver' }, entry.packageName) : null,
-            h('span', { className: 'dsb-ui-plug-status', 'data-status': entry.killed ? 'error' : (entry.consentRequired ? 'warn' : entry.status) }, uiPluginStatusLabel(entry))),
-          entry.error ? h('span', {
-            className: 'dsb-plug-note',
-            'data-tone': entry.consentRequired && !entry.killed ? 'warn' : 'error',
-            ...(entry.consentRequired && !entry.killed ? {} : { role: 'alert' }),
-          }, entry.error) : null),
-        entry.consentRequired && !entry.killed
+  const windowPluginsSection = showWindowPluginsSection ? h(EngineSection, {
+    title: t('Window plugins'),
+    action: h('div', { className: 'dsb-engine-inline' },
+      data?.uiPluginsDir && !readOnly ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm bt-with-icon',
+        disabled: Boolean(busyKey),
+        onClick: () => { void openUiPluginsFolder() },
+      }, h(FolderIcon), t('Open folder')) : null,
+      h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm bt-with-icon',
+        disabled: Boolean(busyKey),
+        onClick: () => { void reloadWindowPlugins() },
+      }, h(RefreshIcon), busyKey === 'ui-plugins:reload' ? t('Loading…') : t('Reload'))),
+  },
+  windowPluginRows.length > 0
+    ? windowPluginRows.map(entry => h('div', { key: entry.id, className: 'dsb-plug-row', 'data-ui-plugin': entry.id, 'data-ui-plugin-status': entry.status },
+      h(PluginIconBox, { fallback: entry.kind === 'theme' ? h(PaletteIcon) : h(PuzzleIcon) }),
+      h('div', { className: 'dsb-plug-copy' },
+        h('div', { className: 'dsb-plug-title-row' },
+          h('span', { className: 'dsb-plug-name' }, entry.name || entry.id),
+          entry.external ? h('span', { className: 'dsb-preset-badge' }, entry.kind === 'theme' ? t('Theme') : t('UI')) : null,
+          entry.source === 'local' ? h('span', { className: 'dsb-plug-ver' }, t('Local')) : null,
+          entry.packageName ? h('span', { className: 'dsb-plug-ver' }, entry.packageName) : null,
+          h('span', { className: 'dsb-ui-plug-status', 'data-status': entry.killed ? 'error' : (entry.consentRequired ? 'warn' : entry.status) }, uiPluginStatusLabel(entry))),
+        entry.error ? h('span', {
+          className: 'dsb-plug-note',
+          'data-tone': entry.consentRequired && !entry.killed ? 'warn' : 'error',
+          ...(entry.consentRequired && !entry.killed ? {} : { role: 'alert' }),
+        }, entry.error) : null),
+      entry.consentRequired && !entry.killed
+        ? h('div', { className: 'bt-set-control' },
+          h('button', {
+            type: 'button',
+            className: 'bt-soft bt-soft-sm',
+            disabled: Boolean(busyKey) || readOnly,
+            onClick: () => { void approveWindowPlugin(entry) },
+          }, busyKey === `ui-plugins:approve:${entry.id}` ? t('Approving…') : t('Approve')))
+        : (entry.status === 'error' && !entry.killed
           ? h('div', { className: 'bt-set-control' },
             h('button', {
               type: 'button',
               className: 'bt-soft bt-soft-sm',
-              disabled: Boolean(busyKey) || readOnly,
-              onClick: () => { void approveWindowPlugin(entry) },
-            }, busyKey === `ui-plugins:approve:${entry.id}` ? t('Approving…') : t('Approve')))
-          : (entry.status === 'error' && !entry.killed
-            ? h('div', { className: 'bt-set-control' },
-              h('button', {
-                type: 'button',
-                className: 'bt-soft bt-soft-sm',
-                onClick: () => {
-                  if (entry.external) {
-                    void reloadExternalUiPlugins(runtime, { onlyId: entry.id }).then((meta) => {
-                      if (mounted.current && meta?.error) setError(hostText(meta.error))
-                    })
-                  } else {
-                    runtime.retry(entry.id)
-                  }
-                },
-              }, t('Retry')))
-            : null)))
-      : h(EngineRow, { label: t('Folder'), hint: data?.uiPluginsDir || undefined })) : null,
+              onClick: () => {
+                if (entry.external) {
+                  void reloadExternalUiPlugins(runtime, { onlyId: entry.id }).then((meta) => {
+                    if (mounted.current && meta?.error) setError(hostText(meta.error))
+                  })
+                } else {
+                  runtime.retry(entry.id)
+                }
+              },
+            }, t('Retry')))
+          : null)))
+    : h(EngineRow, { label: t('Folder'), hint: data?.uiPluginsDir || undefined })) : null
+
+  if (onlyWindowPlugins) {
+    if (!windowPluginsSection) return null
+    return h(Fragment, null,
+      h(StatusAlert, { error, notice }),
+      windowPluginsSection)
+  }
+
+  return h('div', { className: 'dsb-engine-page', 'data-engine-section': 'plugins' },
+    h(StatusAlert, { error, notice }),
+    windowPluginsSection,
     customPlugins.length > 0 ? h(EngineSection, {
       title: t('Custom profile plugins'),
       action: settingsData?.documentPath && settingsData?.writable && !readOnly ? h('button', {
@@ -4003,7 +4036,9 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
       }, t('Cancel'))) : null,
     installedBundles.length > 0
       ? installedBundles.map(bundle => renderBundleRow(bundle, { showExperimentalBadge: true }))
-      : (!installOpen ? h('div', { className: 'dsb-engine-empty' }, t('No engine plugins installed.')) : null)) : null,
+      : (loading && !data
+        ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
+        : (!installOpen ? h('div', { className: 'dsb-engine-empty' }, t('No engine plugins installed.')) : null))) : null,
     visibleOptional.length > 0 ? h(EngineSection, { title: t('Experimental plugins') },
       visibleOptional.map(bundle => renderBundleRow(bundle, { showExperimentalBadge: false })),
       hasMoreToggle ? h('button', {

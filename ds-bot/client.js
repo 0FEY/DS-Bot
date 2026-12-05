@@ -37915,7 +37915,7 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 .bt-settings-head[data-parts]{padding-bottom:4px}
 .bt-settings-head>.bt-icon-btn{animation:bt-back-in ${SPRING_TAP.duration}ms ${SPRING_TAP.easing},bt-fade .12s ease-out}
 @keyframes bt-back-in{from{translate:6px 0;scale:.8}}
-.bt-settings-scroll{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;box-sizing:border-box;padding:4px 28px 28px;display:flex;flex-direction:column;gap:24px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--bt-ink) 18%,transparent) transparent}
+.bt-settings-scroll{flex:1;min-height:0;overflow-x:clip;overflow-y:auto;overflow-anchor:none;box-sizing:border-box;padding:4px 28px 28px;display:flex;flex-direction:column;gap:24px;scrollbar-width:thin;scrollbar-color:color-mix(in srgb,var(--bt-ink) 18%,transparent) transparent}
 @media (prefers-reduced-motion:no-preference){
   .bt-settings-page[data-move=in]>:not(.bt-us){animation:bt-page-in .16s ease-out backwards}
   .bt-settings-page[data-move=out]>:not(.bt-us){animation:bt-page-out .16s ease-out backwards}
@@ -69911,7 +69911,7 @@ function InstalledSummary({ plugins, count, onClick }) {
     (0, import_react75.createElement)(ChevronRightIcon)
   );
 }
-function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFilter = null, openEnginePlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp), viewCache }) {
+function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFilter = null, openEnginePlugins = null, windowPlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp), viewCache }) {
   const [view, setView] = (0, import_react75.useState)(() => viewCache?.current ?? null);
   const [loading, setLoading] = (0, import_react75.useState)(view === null);
   const [error, setError] = (0, import_react75.useState)("");
@@ -70315,6 +70315,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
         onClick: openEnginePlugins
       }, t("Engine plugins"), (0, import_react75.createElement)(ChevronRightIcon)) : null
     ),
+    !searching && category === "all" ? windowPlugins : null,
     loading && !view ? (0, import_react75.createElement)(DelayedLoading, null, (0, import_react75.createElement)("p", { className: "bt-plg-empty" }, t("Loading…"))) : [
       showBrowserSection ? (0, import_react75.createElement)(
         "section",
@@ -77969,6 +77970,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
           initialFilter: id === "browser" ? "browser" : null,
           ownWindow: dsh?.ownWindow,
           openEnginePlugins: hasSection(dsh, "plugins") ? () => actions.openSettings("plugins", "dsh") : null,
+          windowPlugins: hasSection(dsh, "plugins") ? dsh.renderSlot("settings.section", { close, onlyWindowPlugins: true }, { only: "plugins" }) : null,
           engineDiagnostics: hasEngineDiagnostics ? dsh.renderSlot("settings.section", { close, subTarget: diagSubTarget, openToken: diagOpenToken }, { only: "engine-diagnostics" }) : null
         }) : null,
         enginePlugins ? (0, import_react87.createElement)("div", { className: "bt-dsh-section" }, dsh.renderSlot("settings.section", { close, subTarget, jump }, { only: "plugins" })) : null,
