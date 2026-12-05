@@ -2065,7 +2065,11 @@ test('PluginsSettingsPage surfaces custom profile plugins, DSH Web UI-only label
   assert.match(textOf(uiRow), /Ocean Skin/)
   assert.match(textOf(uiRow), /Theme/)
   const openFolderBtn = findAll(tree, n => n.type === 'button' && /Open folder/.test(textOf(n)))[0]
+  const reloadBtn = findAll(tree, n => n.type === 'button' && /Reload/.test(textOf(n)))[0]
   assert.ok(openFolderBtn, 'Open folder button is rendered')
+  assert.ok(reloadBtn, 'Reload button is rendered')
+  assert.equal(reloadBtn.props.className, openFolderBtn.props.className, 'Open folder and Reload share the same section-action button carrier')
+  assert.equal(openFolderBtn.props.className, 'bt-soft bt-soft-sm bt-with-icon')
   openFolderBtn.props.onClick()
   await new Promise(resolve => setTimeout(resolve, 15))
   assert.ok(calls.some(([ep]) => ep === 'engine-plugins-open-ui-dir'))
