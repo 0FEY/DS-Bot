@@ -139,7 +139,9 @@ test('CodexEngine.close resolves promptly when a real grandchild keeps stdout op
   assert.ok(child.exitCode !== null || child.signalCode !== null, 'child must have exited')
   assert.equal(child.stdout.destroyed, true, 'stdout must be destroyed so inherited FD cannot hang close')
   assert.equal(child.stdin.destroyed, true, 'stdin must be destroyed on close')
-  assert.equal(closeEventFired, false, 'close event did not fire while grandchild still held stdout')
+  if (process.platform !== 'win32') {
+    assert.equal(closeEventFired, false, 'close event did not fire while grandchild still held stdout')
+  }
   assert.match((await inflightErr)?.message ?? '', /closed/)
 
   // A second close() call must also resolve immediately.

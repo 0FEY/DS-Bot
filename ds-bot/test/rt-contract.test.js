@@ -63,7 +63,7 @@ test('committed src/host/rt-types.d.ts matches generated HostRuntime ownership m
     true,
     'src/host/rt-types.d.ts is stale; run `node scripts/rt-contract.mjs --write-types` and commit it.',
   )
-  const committed = readFileSync(TYPES_PATH, 'utf8')
+  const committed = readFileSync(TYPES_PATH, 'utf8').replaceAll('\r\n', '\n')
   assert.equal(committed, generateRtTypes(scan, baseline))
   assert.match(committed, /\/\*\* @owner /)
 })
