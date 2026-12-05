@@ -1766,6 +1766,10 @@ export interface HostRuntime {
   eventsIngest?: any
   /** @externalHook desktop Electron host IPC bridge in workspace-panel.js */
   hostIpc?: any
+  /** @externalHook test write-drain sync-point hook in im/index.js */
+  imRemoveDrainProbe?: any
+  /** @externalHook test write-barrier hook in im/index.js */
+  imRuntimeWriteBarrier?: any
   /** @externalHook test/host memory snapshot size hook in parts.js */
   memorySnapshotBytes?: any
   /** @externalHook desktop Electron host opener in engine-settings.js */

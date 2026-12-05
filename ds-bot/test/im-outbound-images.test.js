@@ -498,12 +498,25 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
     llm: { listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
-      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      prompt: async (request) => {
+        prompts.push(request)
+        // Record the admission on the receiving session the way a live DSH Session
+        // exposes it, so the real confirmSessionFlushed can verify durability.
+        const session = agentOf(request.sessionId).session
+        if (session !== undefined && !Array.isArray(session.promptEvents)) {
+          session.promptEvents = []
+          session.snapshotEvents = () => [...session.promptEvents]
+        }
+        session?.promptEvents.push({ type: 'user/message', data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } } })
+        return { ok: true }
+      },
       resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
     },
-    sessions: { flush: async () => {} },
+    sessions: { flush: async () => true },
   })
+  const imDurabilityGet = ctx.get
+  ctx.get = name => (name === 'agents' ? agents : imDurabilityGet(name))
   const rt = createRuntime(ctx, { home })
   t.after(async () => {
     adapters.feishu = realFeishu
@@ -736,23 +749,43 @@ test('QQ coalescing never lets an unclosed code fence swallow a following image 
   adapters.qq = fake
   const ctx = fakeContext()
   const prompts = []
-  Object.assign(ctx, {
-    llm: { listProviders: () => [] },
-    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
-    sessionController: {
-      prompt: async (request) => { prompts.push(request); return { ok: true } },
-      resolveAgent: async sessionId => ({ agent: {
-        id: sessionId,
-        session: { id: sessionId, workspace: { path: workspace }, requestHeader: () => undefined },
+  const agents = new Map()
+  const agentOf = (id) => {
+    if (!agents.has(id)) {
+      agents.set(id, {
+        id,
+        session: { id, workspace: { path: workspace }, requestHeader: () => undefined },
         followup() {},
         cancel() {},
         inbox: { nextStep: [], nextTurn: [], remove: () => false },
         async whenIdle() {},
-      } }),
+      })
+    }
+    return agents.get(id)
+  }
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => {
+        prompts.push(request)
+        // Record the admission on the receiving session the way a live DSH Session
+        // exposes it, so the real confirmSessionFlushed can verify durability.
+        const session = agentOf(request.sessionId).session
+        if (session !== undefined && !Array.isArray(session.promptEvents)) {
+          session.promptEvents = []
+          session.snapshotEvents = () => [...session.promptEvents]
+        }
+        session?.promptEvents.push({ type: 'user/message', data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } } })
+        return { ok: true }
+      },
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
     },
-    sessions: { flush: async () => {} },
+    sessions: { flush: async () => true },
   })
+  const imDurabilityGet = ctx.get
+  ctx.get = name => (name === 'agents' ? agents : imDurabilityGet(name))
   const rt = createRuntime(ctx, { home })
   t.after(async () => {
     adapters.qq = realQq
@@ -1143,12 +1176,25 @@ test('an image-only reply over the QQ upload cap leaves an unavailable notice in
     llm: { listProviders: () => [] },
     workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
     sessionController: {
-      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      prompt: async (request) => {
+        prompts.push(request)
+        // Record the admission on the receiving session the way a live DSH Session
+        // exposes it, so the real confirmSessionFlushed can verify durability.
+        const session = agent.session
+        if (session !== undefined && !Array.isArray(session.promptEvents)) {
+          session.promptEvents = []
+          session.snapshotEvents = () => [...session.promptEvents]
+        }
+        session?.promptEvents.push({ type: 'user/message', data: { content: request.content, source: { kind: 'user', rpcId: request.requestId } } })
+        return { ok: true }
+      },
       resolveAgent: async () => ({ agent }),
       selectModel: async () => {},
     },
-    sessions: { flush: async () => {} },
+    sessions: { flush: async () => true },
   })
+  const imDurabilityGet3 = ctx.get
+  ctx.get = name => (name === 'agents' ? new Map([['a', agent]]) : imDurabilityGet3(name))
   const rt = createRuntime(ctx, { home })
   t.after(async () => {
     adapters.qq = realQq
