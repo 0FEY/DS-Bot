@@ -256,6 +256,10 @@ export interface HostRuntime {
   chatgptSignOut: any
   /** @owner src/host/chatgpt.js */
   chatgptStatus: any
+  /** @owner src/host/models.js */
+  chatModelChoices: any
+  /** @owner src/host/parts.js */
+  chatModelFolder: any
   /** @owner src/host/store.js */
   chatOf: any
   /** @owner src/host/store.js */
@@ -530,6 +534,8 @@ export interface HostRuntime {
   folderAt: any
   /** @owner src/host/folders.js */
   folderEndpoint: any
+  /** @owner src/host/parts.js */
+  followChatModel: any
   /** @owner src/host/parts.js */
   followEngine: any
   /** @owner src/host/parts.js */
@@ -873,6 +879,8 @@ export interface HostRuntime {
   /** @owner src/host/local-agents/index.js */
   localAgentLaunchPreset: any
   /** @owner src/host/local-agents/index.js */
+  localAgentModelCapabilities: any
+  /** @owner src/host/local-agents/index.js */
   localAgentModels: any
   /** @owner src/host/local-agents/index.js */
   localAgentNote: any
@@ -1078,6 +1086,8 @@ export interface HostRuntime {
   pauseWork: any
   /** @owner src/host/im/index.js */
   peekImOrigin: any
+  /** @owner src/host/roster.js */
+  pendingChatModel: any
   /** @owner src/host/permissions.js */
   permissionCatalog: any
   /** @owner src/host/phone.js */

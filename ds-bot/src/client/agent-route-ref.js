@@ -57,5 +57,5 @@ export const routeOf = ref => String(ref ?? '').split('/')[0]
 export function isLocalRoute(ref) {
   const route = routeOf(ref)
   const cli = cliOf(route)
-  return route.startsWith(CUSTOM_PREFIX) || (cli !== undefined && AGENT_BADGES[cli] !== undefined)
+  return route.startsWith(CUSTOM_PREFIX) || (cli !== undefined && Object.hasOwn(AGENT_BADGES, cli))
 }

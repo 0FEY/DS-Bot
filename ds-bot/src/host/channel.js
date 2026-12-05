@@ -723,7 +723,6 @@ export function install(rt) {
   registerChannelRoutes('telemetry', telemetryRoutes(rt))
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
-  READS.add('chat-model-choices')
 
   function composerBot(sessionId) {
     const bot = typeof sessionId === 'string' ? rt.botOf(rt.chatOwners.get(sessionId)) : undefined
@@ -743,6 +742,44 @@ export function install(rt) {
       pendingRef: pending === undefined ? null : bot.model,
     }
   }
+
+  registerChannelRoutes('chat-model', {
+    'chat-model-choices': {
+      readOnly: true,
+      handler: async ({ body }) => {
+        await rt.load()
+        const bot = composerBot(body.sessionId)
+        const choices = await rt.chatModelChoices(bot.id)
+        return { ...composerModelState(bot, body.sessionId), ...choices }
+      },
+    },
+    'chat-model-select': {
+      handler: async ({ body }) => {
+        await rt.load()
+        const bot = composerBot(body.sessionId)
+        const route = typeof body.ref === 'string' ? splitRef(body.ref) : undefined
+        if (!route?.provider || !route.model) throw Object.assign(new Error('Choose a provider/model.'), { code: 'bot/invalid' })
+        if (rt.isLocalAgentRef(body.ref.trim()) && !rt.isLocalAgentInstalled(route.provider.trim())) {
+          throw Object.assign(new Error(`The local agent for ${body.ref.trim()} is not available.`), { code: 'bot/refused' })
+        }
+        const updated = await rt.updateBot(bot.id, { model: body.ref, changeEngine: body.confirm === true }, undefined, undefined, undefined, { chatSessionId: body.sessionId })
+        const ref = updated.model
+        const sessionId = rt.chatOf(bot.id)
+        const name = rt.cachedCatalog().find(choice => choice.ref === ref)?.name ?? ref
+        const label = rt.isLocalAgentRef?.(ref) ? `${rt.engineNameOf(ref)} · ${name}` : name
+        const selection = composerModelState(updated, sessionId)
+        const changed = selection.pendingRef !== null || sessionId !== body.sessionId
+        return {
+          sessionId,
+          ...selection,
+          notice: changed ? `Future messages will use ${label} from the next part.` : `This chat already uses ${label}.`,
+          contextWarning: changed
+            ? 'Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.'
+            : null,
+        }
+      },
+    },
+  })
 
   // A change is all or nothing: one field the host refuses leaves every other field of it
   // unsaved too, so a refused change never shows up later with the next save.
@@ -1035,36 +1072,6 @@ export function install(rt) {
         case 'models':
           await rt.catalog({ fresh: true })
           return ok({ modelsKey: modelsKey() })
-        case 'chat-model-choices': {
-          await rt.load()
-          const bot = composerBot(body.sessionId)
-          const choices = await rt.chatModelChoices(bot.id)
-          return ok({ ...composerModelState(composerBot(body.sessionId), body.sessionId), ...choices })
-        }
-        case 'chat-model-select': {
-          await rt.load()
-          const bot = composerBot(body.sessionId)
-          const route = typeof body.ref === 'string' ? splitRef(body.ref) : undefined
-          if (!route?.provider || !route.model) return fail('Choose a provider/model.', 'bot/invalid')
-          if (rt.isLocalAgentRef(body.ref.trim()) && !rt.isLocalAgentInstalled(route.provider.trim())) {
-            return fail(`The local agent for ${body.ref.trim()} is not available.`, 'bot/refused')
-          }
-          const updated = await rt.updateBot(bot.id, { model: body.ref, changeEngine: body.confirm === true }, undefined, undefined, undefined, { chatSessionId: body.sessionId })
-          const ref = updated.model
-          const sessionId = rt.chatOf(bot.id)
-          const name = rt.cachedCatalog().find(choice => choice.ref === ref)?.name ?? ref
-          const label = rt.isLocalAgentRef?.(ref) ? `${rt.engineNameOf(ref)} · ${name}` : name
-          const selection = composerModelState(updated, sessionId)
-          const changed = selection.pendingRef !== null || sessionId !== body.sessionId
-          return ok({
-            sessionId,
-            ...selection,
-            notice: changed ? `Future messages will use ${label} from the next part.` : `This chat already uses ${label}.`,
-            contextWarning: changed
-              ? 'Earlier messages remain readable. The next part receives a limited handoff; it does not inherit the full working context or a local agent’s internal session.'
-              : null,
-          })
-        }
         // The Agent presets this profile serves, for the Bot settings picker. A broken
         // one stays listed with its reason, and so does one whose composition would
         // replace the Bot's own prompt, so the picker shows it as unusable.

@@ -42240,7 +42240,7 @@ var routeOf = (ref) => String(ref ?? "").split("/")[0];
 function isLocalRoute(ref) {
   const route = routeOf(ref);
   const cli = cliOf(route);
-  return route.startsWith(CUSTOM_PREFIX) || cli !== void 0 && AGENT_BADGES[cli] !== void 0;
+  return route.startsWith(CUSTOM_PREFIX) || cli !== void 0 && Object.hasOwn(AGENT_BADGES, cli);
 }
 
 // src/client/agent-routes.js
