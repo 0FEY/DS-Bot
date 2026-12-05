@@ -303,6 +303,220 @@ test('a chunk Telegram cannot parse goes again as plain text', async () => {
   } finally { await api.close() }
 })
 
+const pointCount = text => Array.from(text).length
+
+// Every opened element in the rendered HTML is closed again by the time the string ends.
+const assertBalanced = (html) => {
+  const stack = []
+  for (const match of html.matchAll(/<\/?(?:pre|code|b|i|a|s)\b[^>]*>/g)) {
+    if (match[0].startsWith('</')) assert.equal(stack.pop(), match[0].slice(2, -1).split(' ')[0], `mismatched close in ${html}`)
+    else stack.push(match[0].slice(1).split(/[ >]/)[0])
+  }
+  assert.deepEqual(stack, [], `unclosed elements in ${html}`)
+}
+
+test('edit rewrites the chunk the message holds, not the head of the reply', async (t) => {
+  // `send` spreads a long reply over several messages and returns the last one's id. An
+  // edit that rebuilt the first chunk wrote the head of the reply into that last message,
+  // over the tail `send` had put there: the reply then read 1 2 3 1 in its bubbles.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  let sentCount = 0
+  api.replies.sendMessage = () => ({ result: { message_id: 100 + ++sentCount } })
+  const text = Array.from({ length: 120 }, (_, index) => `line ${index} ${'z'.repeat(30)}`).join('\n')
+  assert.ok(text.length > 4096, `fixture is ${text.length} characters`)
+  const { messageId } = await handle.send({ key: '5' }, { text })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.ok(sends.length > 1, 'the reply spans several messages')
+  assert.equal(messageId, 100 + sends.length, 'send returns the id of the last message it posted')
+  const heldHtml = sends.at(-1).params.text
+  await handle.edit({ key: '5' }, messageId, { text, sentLength: text.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === messageId)
+  assert.ok(patch, 'editMessageText called on the message send returned')
+  assert.equal(patch.params.text, heldHtml, 'the edit keeps the chunk that message already showed')
+  assert.ok(!patch.params.text.startsWith('line 0 '), 'the head of the reply stays in the first message')
+})
+
+test('edit without a sent length picks the last chunk, not the head', async (t) => {
+  // A caller that cannot say how much of the text is on screen still edits the message
+  // `send` returned: the only chunk that id can hold is the last one.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  let sentCount = 0
+  api.replies.sendMessage = () => ({ result: { message_id: 100 + ++sentCount } })
+  const text = Array.from({ length: 120 }, (_, index) => `line ${index} ${'z'.repeat(30)}`).join('\n')
+  const { messageId } = await handle.send({ key: '5' }, { text })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  const heldHtml = sends.at(-1).params.text
+  for (const sentLength of [undefined, 0, -5, text.length + 500]) {
+    api.calls.splice(0)
+    await handle.edit({ key: '5' }, messageId, { text, sentLength })
+    const patch = api.calls.find(call => call.method === 'editMessageText')
+    assert.ok(patch, `editMessageText called for sentLength ${sentLength}`)
+    assert.equal(patch.params.text, heldHtml, `sentLength ${sentLength} still rewrites the chunk the message holds`)
+  }
+})
+
+test('a settled card near the limit keeps its question instead of coming back as the answer alone', async (t) => {
+  // Cutting the combined `card + "\n— answer"` text again moved every boundary: a card
+  // that nearly filled the message came back as the answer alone, so the question the
+  // user approved disappeared. The trim keeps what fits of the chunk the message holds.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = `Which branch?\n${'z'.repeat(4080)}`
+  await handle.edit({ key: '5' }, 77, { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 77)
+  assert.ok(patch, 'editMessageText called')
+  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
+  assert.ok(patch.params.text.startsWith('Which branch?'), 'the card keeps its question')
+  assert.ok(patch.params.text.includes('zzzz'), 'the card keeps most of its body')
+  assert.ok(patch.params.text.endsWith('\n— Yes'), 'the answer is the last thing in the message')
+})
+
+test('an escaping-heavy card answers inside the limit without breaking an entity', async (t) => {
+  // `<` becomes `&lt;` in the rendered HTML, so a card budget measured on the raw text
+  // overflows once it is rendered. The trim has to stay inside the rendered pair, and it
+  // must never leave half an entity behind: Telegram rejects `&am` as malformed input.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = `Pick one?\n${'<'.repeat(1020)}`
+  await handle.edit({ key: '5' }, 78, { text: `${card}\n— yes yes yes!`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 78)
+  assert.ok(patch, 'editMessageText called')
+  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
+  assert.ok(patch.params.text.startsWith('Pick one?'), 'the question stays')
+  assert.ok(patch.params.text.endsWith('\n— yes yes yes!'), 'the answer still shows')
+  assert.ok(patch.params.text.endsWith('&lt;\n— yes yes yes!'), 'the trim stops on a whole entity')
+  assert.equal(patch.params.text.replace(/&(?:amp|lt|gt|quot);/g, '').includes('&'), false, 'no entity is broken by the trim')
+})
+
+test('a trim through an element closes it instead of falling back to plain text', async (t) => {
+  // A trim through the middle of an `<b>…</b>` pair produces markup Telegram rejects,
+  // and the plain-text retry then loses the formatting of the whole message. The trim
+  // closes whatever elements the cut leaves open.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = `Approve the deploy?\n${'z'.repeat(4055)}\n**confirm now**`
+  await handle.edit({ key: '5' }, 79, { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 79)
+  assert.ok(patch, 'editMessageText called')
+  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
+  assert.equal(patch.params.parse_mode, 'HTML')
+  assert.ok(patch.params.text.startsWith('Approve the deploy?'), 'the question stays')
+  assert.ok(patch.params.text.includes('<b>confirm'), 'the bold the trim lands in is kept')
+  assert.ok(patch.params.text.endsWith('\n— Yes'), 'the answer still shows')
+  assertBalanced(patch.params.text)
+})
+
+test('a fenced card near the limit closes its code block instead of swallowing the answer', async (t) => {
+  // The reserved room for the answer cuts inside the card's trailing code block. A
+  // markdown platform would render the answer as code there; Telegram's trim closes the
+  // `<pre>` instead, so the answer lands outside the block as its own line.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const prose = 'Run it?\n' + 'z'.repeat(3897)
+  const fenced = '\n```sh\n' + 'git status && ' + 'y'.repeat(120) + '\n```'
+  const card = prose + fenced
+  const answer = '\n— ' + 'yes '.repeat(25)
+  await handle.edit({ key: '5' }, 80, { text: `${card}${answer}`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 80)
+  assert.ok(patch, 'editMessageText called')
+  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
+  assert.ok(patch.params.text.startsWith('Run it?'), 'the question stays')
+  assert.ok(patch.params.text.includes('git status'), 'the command the card asks about stays')
+  assert.ok(patch.params.text.includes('— yes yes'), 'the answer shows')
+  assertBalanced(patch.params.text)
+  assert.ok(patch.params.text.indexOf('</pre>') < patch.params.text.indexOf('— yes'), 'the block is closed before the answer')
+})
+
+test('a long answer never sends an edit over the single-message limit', async (t) => {
+  // Telegram rejects an over-limit edit permanently, and `settledEdits` has already
+  // marked the card edited, so the old card with its buttons would stay on screen with
+  // no retry. An answer longer than a message is cut to its end — the newest part.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = 'Which branch?'
+  const answer = `— ${'a'.repeat(5000)}`
+  await handle.edit({ key: '5' }, 81, { text: `${card}\n${answer}`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 81)
+  assert.ok(patch, 'editMessageText called')
+  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
+  assert.ok(patch.params.text.startsWith('Which branch?'), 'the question stays in front of the answer')
+  assert.ok(patch.params.text.endsWith('a'.repeat(40)), 'the end of the answer is what the edit carries')
+})
+
+test('a settled multi-message card edits its last chunk, not the head of the card', async (t) => {
+  // The card itself was too long for one message: `send` posted several and returned the
+  // last one's id. The settle edit must rewrite that message's own chunk — trimmed for
+  // the answer — and never the head of the card.
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  let sentCount = 0
+  api.replies.sendMessage = () => ({ result: { message_id: 100 + ++sentCount } })
+  const card = Array.from({ length: 120 }, (_, index) => `line ${index} ${'z'.repeat(30)}`).join('\n')
+  const { messageId } = await handle.send({ key: '5' }, { text: card })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.ok(sends.length > 1, 'the card spans several messages')
+  await handle.edit({ key: '5' }, messageId, { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === messageId)
+  assert.ok(patch, 'editMessageText called on the message send returned')
+  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
+  assert.ok(patch.params.text.endsWith('\n— Yes'), 'the answer is the last thing in the message')
+  assert.ok(patch.params.text.includes('line 119'), 'the tail of the card is what the edit shows')
+  assert.ok(!patch.params.text.startsWith('line 0 '), 'the head of the card stays in the first message')
+})
+
+test('a settled edit drops the buttons and keeps the inline keyboard shape', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  await handle.edit({ key: '5' }, 82, { text: 'Which branch?\n— Yes' })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 82)
+  assert.ok(patch, 'editMessageText called')
+  assert.deepEqual(patch.params.reply_markup, { inline_keyboard: [] }, 'an edit without buttons clears the keyboard')
+})
+
+test('an edit Telegram cannot parse retries the same chunk as plain text', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  api.replies.editMessageText = (params) => params.parse_mode === 'HTML'
+    ? { error: 400, description: "Bad Request: can't parse entities" }
+    : { result: true }
+  const card = '**Deploy** `run < now`'
+  await handle.edit({ key: '5' }, 83, { text: `${card}\n— Yes`, sentLength: card.length })
+  const edits = api.calls.filter(call => call.method === 'editMessageText')
+  assert.equal(edits.length, 2)
+  assert.equal(edits[0].params.parse_mode, 'HTML')
+  assert.equal(edits[0].params.text, '<b>Deploy</b> <code>run &lt; now</code>\n— Yes', 'the HTML form of the same chunk')
+  assert.equal(edits[1].params.parse_mode, undefined, 'resent without a parse mode')
+  assert.equal(edits[1].params.text, 'Deploy run < now\n— Yes', 'the plain form of the same chunk')
+  assert.equal(edits[1].params.reply_markup.inline_keyboard.length, 0)
+})
+
+test('the trim never splits an astral character', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = `Pick one:\n${'\u{1F600}'.repeat(4085)}`
+  await handle.edit({ key: '5' }, 84, { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 84)
+  assert.ok(patch, 'editMessageText called')
+  assert.ok(pointCount(patch.params.text) <= 4096, `PATCH is ${pointCount(patch.params.text)} characters`)
+  assert.ok(patch.params.text.endsWith('\n— Yes'), 'the answer is the last thing in the message')
+  const kept = patch.params.text.slice(0, -'\n— Yes'.length)
+  assert.ok(!/[\uD800-\uDBFF]$/.test(kept), 'no lone high surrogate before the answer')
+  assert.ok(kept.includes('\u{1F600}'), 'the emoji the card held stay intact')
+})
+
 test('Telegram keeps file link destinations in HTML and in the plain-text retry', async (t) => {
   const api = await fakeApi()
   const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })

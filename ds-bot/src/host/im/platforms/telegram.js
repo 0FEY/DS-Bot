@@ -407,13 +407,14 @@ export default {
     return {
       send,
       sendImage,
-      edit: async (chat, messageId, { text, buttons }) => {
+      edit: async (chat, messageId, { text, buttons, sentLength }) => {
         const markup = { reply_markup: { inline_keyboard: (buttons ?? []).map(button => [{ text: button.label, callback_data: button.data }]) } }
+        const pair = editedPair(text, sentLength)
         try {
-          await call('editMessageText', { chat_id: chat.key, message_id: messageId, text: chunkTelegram(text, TEXT_LIMIT)[0]?.html ?? '', parse_mode: 'HTML', ...markup })
+          await call('editMessageText', { chat_id: chat.key, message_id: messageId, text: pair.html, parse_mode: 'HTML', ...markup })
         } catch (error) {
           if (/can't parse entities|parse entities/i.test(String(error?.message ?? ''))) {
-            await call('editMessageText', { chat_id: chat.key, message_id: messageId, text: chunkTelegram(text, TEXT_LIMIT)[0]?.text ?? '', ...markup })
+            await call('editMessageText', { chat_id: chat.key, message_id: messageId, text: pair.text, ...markup })
             return
           }
           throw error
@@ -426,6 +427,92 @@ export default {
       },
     }
   },
+}
+
+const points = text => Array.from(text).length
+
+// The {html, text} pair an edit has to write. `send` spreads a long reply over several
+// messages and answers with the last one's id, so the edit belongs to that message's
+// own chunk — the first chunk would put the head of the reply back over the tail the
+// message already shows. A settled card arrives as the card plus `\n— <answer>`, with
+// `sentLength` marking how much of it was already sent: cutting the combined text again
+// moves every boundary, and a card already near the limit comes out as the answer alone.
+// The trim keeps what fits of the chunk the message holds and appends what came after,
+// and it stays inside the rendered pair instead of cutting raw markup: a trim through
+// an `<b>…</b>` pair produces markup Telegram rejects, and the plain-text fallback
+// would then lose the formatting of the whole message.
+function editedPair(text, sentLength) {
+  const whole = String(text ?? '')
+  if (sentLength === undefined || sentLength >= whole.length) {
+    return chunkTelegram(whole, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
+  }
+  const sent = whole.slice(0, Math.max(0, sentLength))
+  const tail = whole.slice(Math.max(0, sentLength))
+  const tailPair = chunkTelegram(tail, TEXT_LIMIT).at(-1)
+  if (tailPair === undefined) {
+    // Nothing came after the sent part: the message keeps exactly the chunk it showed.
+    return chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
+  }
+  // The parts join with the line break the leading newline of `tail` meant, so that
+  // break is part of the budget beside both rendered forms.
+  const roomHtml = TEXT_LIMIT - points(tailPair.html) - 1
+  const roomText = TEXT_LIMIT - points(tailPair.text) - 1
+  const head = chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
+  const keptHtml = trimHtml(head.html, roomHtml)
+  const keptText = Array.from(head.text).slice(0, Math.max(0, roomText)).join('')
+  const join = (kept, addition) => kept === '' ? addition : `${kept}\n${addition}`
+  return { html: join(keptHtml, tailPair.html), text: join(keptText, tailPair.text) }
+}
+
+// The longest prefix of the rendered HTML inside `budget` characters, closing whatever
+// elements the cut leaves open. Tags and entities count toward the budget the same way
+// the chunker counts them (whole input characters), a text cut never lands inside an
+// entity, and an element that cannot be opened and closed inside what is left is not
+// started at all.
+function trimHtml(html, budget) {
+  const limit = Math.max(0, Math.trunc(budget))
+  const closingCost = stack => stack.reduce((sum, open) => sum + open.length + 3, 0)
+  const stack = []
+  let out = ''
+  let used = 0
+  let at = 0
+  while (at < html.length) {
+    // Cost is counted in code points, the unit the chunker measures the limit in.
+    // Tags and entities are ASCII, so their code-point count is their length.
+    let cost = 1
+    let name = ''
+    let closing = false
+    let next = at + 1
+    if (html[at] === '<') {
+      const end = html.indexOf('>', at)
+      if (end === -1) break
+      cost = end - at + 1
+      closing = html[at + 1] === '/'
+      name = /^<\/?([a-z]+)/.exec(html.slice(at, end + 1))?.[1] ?? ''
+      next = end + 1
+    } else if (html[at] === '&') {
+      const entity = /^&(?:amp|lt|gt|quot);/.exec(html.slice(at, at + 6))
+      if (entity !== null) {
+        cost = entity[0].length
+        next = at + cost
+      }
+    } else if (html.codePointAt(at) > 0xffff) {
+      // One whole code point: a cut must not land between the halves of a surrogate pair.
+      next = at + 2
+    }
+    // Stopping right after this token must leave room for the elements still open then:
+    // an element that cannot be opened and closed inside the budget is not started at all.
+    let afterCost = closingCost(stack)
+    if (!closing && name !== '') afterCost += name.length + 3
+    if (closing && name !== '' && stack.at(-1) === name) afterCost -= cost
+    if (used + cost + afterCost > limit) break
+    if (!closing && name !== '') stack.push(name)
+    else if (closing && name !== '' && stack.at(-1) === name) stack.pop()
+    out += html.slice(at, next)
+    used += cost
+    at = next
+  }
+  return out + stack.slice().reverse().map(open => `</${open}>`).join('')
 }
 
 const apiBase = env => String(env.config?.api ?? 'https://api.telegram.org').replace(/\/+$/, '')
