@@ -3479,7 +3479,8 @@ test('host R6 P1-1: a failed marker-completion save keeps the swap recoverable i
   s.fake.check = async () => ({ account: { id: 'bot2', name: '@otherbot' } })
   s.fake.accountFor = fields => (fields?.token === 'tok-other' ? { id: 'bot2', name: '@otherbot' } : { id: 'bot1', name: '@fakebot' })
   // Fail exactly the Phase 4 transactional completion save INSIDE real store.js
-  // after stage() and revert() run, before atomic rename, via read-only home dir.
+  // after stage() and revert() run, right before atomic rename via beforeCommit
+  // (cross-platform: works identically on macOS, Linux, and Windows).
   const realSave = s.rt.save
   let failCompletion = true
   let phase4StageRan = false
@@ -3487,6 +3488,7 @@ test('host R6 P1-1: a failed marker-completion save keeps the swap recoverable i
   s.rt.save = async (opts, ...rest) => {
     if (failCompletion && typeof opts?.stage === 'function' && one.account?.id === 'bot2' && one.pendingCursorReset === true) {
       failCompletion = false
+      const baseBeforeCommit = opts.beforeCommit
       const wrappedOpts = {
         ...opts,
         stage: () => {
@@ -3497,19 +3499,18 @@ test('host R6 P1-1: a failed marker-completion save keeps the swap recoverable i
             revert?.()
           }
         },
+        beforeCommit: () => {
+          baseBeforeCommit?.()
+          throw new Error('state file is read-only')
+        },
       }
-      chmodSync(s.home, 0o555)
-      try {
-        return await realSave(wrappedOpts, ...rest)
-      } finally {
-        chmodSync(s.home, 0o755)
-      }
+      return realSave(wrappedOpts, ...rest)
     }
     return realSave(opts, ...rest)
   }
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-other' } }),
-    error => /EACCES|EPERM|permission|read-only/i.test(String(error?.code ?? '') + ' ' + String(error?.message ?? '')),
+    error => String(error?.message ?? '').includes('read-only'),
     'the update reports the incomplete completion loudly',
   )
   assert.equal(phase4StageRan, true, 'Phase 4 real transaction ran stage()')
@@ -4300,7 +4301,8 @@ test('host R10 P1-1: concurrent im-unpair during queued Phase 3 swap is preserve
   const realSave = s.rt.save
 
   // Part A: concurrent im-unpair followed by a REAL Phase 3 transactional failure
-  // (stage + revert execute inside real store.js before EACCES) — rollback must
+  // (stage + revert execute inside real store.js, failing in beforeCommit right
+  // before atomic rename — cross-platform without chmod) — rollback must
   // NEVER restore the unpaired user in memory or on disk.
   let failEnteredResolve
   const failEntered = new Promise(resolve => { failEnteredResolve = resolve })
@@ -4314,6 +4316,7 @@ test('host R10 P1-1: concurrent im-unpair during queued Phase 3 swap is preserve
       failIntercepted = true
       failEnteredResolve()
       await failGate
+      const baseBeforeCommit = opts.beforeCommit
       const wrappedOpts = {
         ...opts,
         stage: () => {
@@ -4324,13 +4327,12 @@ test('host R10 P1-1: concurrent im-unpair during queued Phase 3 swap is preserve
             revert?.()
           }
         },
+        beforeCommit: () => {
+          baseBeforeCommit?.()
+          throw new Error('phase 3 rename blocked')
+        },
       }
-      chmodSync(s.home, 0o555)
-      try {
-        return await realSave(wrappedOpts, ...rest)
-      } finally {
-        chmodSync(s.home, 0o755)
-      }
+      return realSave(wrappedOpts, ...rest)
     }
     return realSave(opts, ...rest)
   }
@@ -4338,7 +4340,7 @@ test('host R10 P1-1: concurrent im-unpair during queued Phase 3 swap is preserve
   await failEntered
   await s.rt.imEndpoint('im-unpair', { id: conn.id, senderId: 'u-drop-fail' })
   releaseFail()
-  await assert.rejects(failedSwap, err => /EACCES|EPERM|permission/i.test(String(err?.code ?? '') + ' ' + String(err?.message ?? '')))
+  await assert.rejects(failedSwap, /phase 3 rename blocked/)
   s.rt.save = realSave
   assert.equal(failStageRan, true)
   assert.equal(failRevertRan, true)
@@ -4375,9 +4377,9 @@ test('host R10 P1-1: concurrent im-unpair during queued Phase 3 swap is preserve
 })
 
 // R10 P1-2: Phase 1 transactional save must run stage + revert inside real
-// store.js and never let an ordinary queued rt.save() overwrite a pre-existing
-// swap gate on disk when Phase 1 fails before rename.
-test('host R10 P1-2: real transactional Phase 1 failure restores pre-existing gate via revert and keeps it on disk', async (t) => {
+// store.js and never let a CONCURRENT queued ordinary rt.save() overwrite a
+// pre-existing swap gate on disk while Phase 1 is failing before rename.
+test('host R10 P1-2: real transactional Phase 1 failure restores pre-existing gate via revert while concurrent save queues', async (t) => {
   const s = await start()
   t.after(s.stop)
   const conn = await add(s)
@@ -4391,10 +4393,11 @@ test('host R10 P1-2: real transactional Phase 1 failure restores pre-existing ga
   let intercepted = false
   let stageRan = false
   let revertRan = false
-  let intentRightAfterRevert
-  s.rt.save = async (opts, ...rest) => {
+  let concurrentSavePromise
+  s.rt.save = (opts, ...rest) => {
     if (!intercepted && typeof opts?.stage === 'function' && one.pendingAccountSwap?.account === 'bot2') {
       intercepted = true
+      const baseBeforeCommit = opts.beforeCommit
       const wrappedOpts = {
         ...opts,
         stage: () => {
@@ -4404,30 +4407,30 @@ test('host R10 P1-2: real transactional Phase 1 failure restores pre-existing ga
           return () => {
             revertRan = true
             revert?.()
-            intentRightAfterRevert = one.pendingAccountSwap ? { ...one.pendingAccountSwap } : undefined
           }
         },
+        beforeCommit: () => {
+          baseBeforeCommit?.()
+          throw new Error('phase 1 rename blocked')
+        },
       }
-      chmodSync(s.home, 0o555)
-      try {
-        return await realSave(wrappedOpts, ...rest)
-      } finally {
-        chmodSync(s.home, 0o755)
-      }
+      const txPromise = realSave(wrappedOpts, ...rest)
+      // Queue an ordinary save WHILE Phase 1's real transaction is still in flight
+      // (before Phase 1 rejects and before any outer catch handler can run).
+      concurrentSavePromise = realSave()
+      return txPromise
     }
     return realSave(opts, ...rest)
   }
   await assert.rejects(
     s.rt.imEndpoint('im-update', { id: conn.id, fields: { token: 'tok-third' } }),
-    err => /EACCES|EPERM|permission/i.test(String(err?.code ?? '') + ' ' + String(err?.message ?? '')),
+    /phase 1 rename blocked/,
   )
+  await concurrentSavePromise
   s.rt.save = realSave
   assert.equal(stageRan, true, 'Phase 1 real transaction ran stage()')
   assert.equal(revertRan, true, 'Phase 1 real transaction ran revert() before write failure')
-  assert.deepEqual(intentRightAfterRevert, preIntent, 'revert() immediately restored bot2 gate before async write')
-  // An ordinary save afterwards must keep bot2 gate on disk.
-  await realSave()
   assert.deepEqual(one.pendingAccountSwap, preIntent, 'memory keeps bot2 gate')
   const finalDisk = JSON.parse(readFileSync(join(s.home, 'state.json'), 'utf8')).im.connections[conn.id]
-  assert.deepEqual(finalDisk.pendingAccountSwap, preIntent, 'disk keeps bot2 gate')
+  assert.deepEqual(finalDisk.pendingAccountSwap, preIntent, 'concurrent queued save never overwrote bot2 gate on disk')
 })
