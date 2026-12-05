@@ -4,10 +4,12 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 
+const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
+
 const { outputFiles } = await build({
   stdin: {
     contents: `
-      export * from './ui/src/approval-dock.js'
+      export * from '../ds-bot/src/client/approval-card.js'
       export { ShortcutsDialog } from './ui/src/shortcuts.js'
       export { ShortcutsPage } from '../ds-bot/src/client/shortcuts-page.js'
       export { createShortcutStore } from '../ds-bot/src/client/shortcuts-model.js'
@@ -26,6 +28,7 @@ const { outputFiles } = await build({
   plugins: [{
     name: 'approval-dock-stubs',
     setup(bundler) {
+      bundler.onResolve({ filter: /^deep-view\/react$/ }, () => ({ path: deepViewReact }))
       bundler.onResolve({ filter: /dsh-primitives\.js$/ }, () => ({ path: 'dsh-primitives.js', namespace: 'ad-stub' }))
       bundler.onLoad({ filter: /.*/, namespace: 'ad-stub' }, () => ({
         contents: `
@@ -84,6 +87,7 @@ function loadHarness() {
     },
     useCallback: fn => fn,
     useId: () => 'approval-id',
+    useSyncExternalStore: (_sub, getSnapshot) => getSnapshot(),
     useEffect(fn, deps) {
       const i = active.i++
       const prev = active.s[i]
@@ -113,6 +117,8 @@ function loadHarness() {
     documentElement: { tagName: 'HTML' },
     activeElement: null,
     querySelector: () => null,
+    addEventListener() {},
+    removeEventListener() {},
   }
   const sandbox = {
     console,
@@ -280,18 +286,21 @@ test('ApprovalDock keeps Allow once primary, scopes shortcuts to card focus with
     assert.match(text, /Allow once/)
     assert.match(text, /Always allow/)
 
-    // Reject (secondary), Allow once (primary), Always allow (secondary, NO keycap!).
+    // ViewCard (`show_view`) renders Allow once, Always allow (with scope description), and Reject as dv-q-opt options.
+    assert.ok(all(tree, n => String(n.props?.className ?? '').includes('dv-q')).length >= 1, 'ApprovalDock renders via canonical ViewCard')
     const buttons = all(tree, n => n.type === 'button')
-    assert.equal(buttons[0].props.className, 'bt-q-btn')
-    assert.equal(buttons[1].props.className, 'bt-q-submit')
-    assert.equal(buttons[2].props.className, 'bt-q-btn')
-    assert.equal(all(buttons[2], n => n.type === 'kbd').length, 0, 'Always allow must not carry a keyboard shortcut keycap')
+    assert.equal(buttons.length, 3)
+    assert.ok(buttons.every(b => String(b.props.className).includes('dv-q-opt')))
+    assert.match(textOf(buttons[0]), /Allow once/)
+    assert.match(textOf(buttons[1]), /Always allow/)
+    assert.match(textOf(buttons[2]), /Reject/)
+    assert.equal(all(buttons[1], n => n.type === 'kbd').length, 0, 'Always allow must not carry a keyboard shortcut keycap')
 
     // Zero global window keydown listeners registered by ApprovalDock.
     assert.equal((winListeners.get('keydown')?.size ?? 0), 0)
 
     // Card itself has tabIndex=0 and handles card-focused Enter/Esc, ignoring Shift+Enter.
-    const cardNode = all(tree, n => String(n.props?.className ?? '').split(/\s+/).includes('dsb-approval'))[0]
+    const cardNode = all(tree, n => n.props?.['data-approval-card'] === '')[0]
     assert.equal(cardNode.props.tabIndex, 0)
     const fakeCardDom = { tagName: 'DIV', contains: node => node === fakeCardDom }
 
@@ -363,16 +372,19 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
     answerable: true,
   }
 
-  // Writable group ApprovalCard shows group scope disclosure and keeps Allow once primary.
+  // Writable group ApprovalCard renders via ViewCard with group scope disclosure.
   const card = mount(MemberApprovalCard, { approval: groupApproval, bot, actions: { answerApproval() {}, reportError() {} }, showBot: true, readOnly: false })
   const cardTree = card.render()
   const cardText = textOf(cardTree)
   assert.match(cardText, /Save design notes outside group workspace/)
   assert.match(cardText, /Always allow this group to edit files in \/tmp\/design/)
+  assert.ok(all(cardTree, n => String(n.props?.className ?? '').includes('dv-q')).length >= 1, 'MemberApprovalCard renders via ViewCard')
   const cardBtns = all(cardTree, n => n.type === 'button')
-  assert.equal(cardBtns[0].props.className, 'bt-q-btn')
-  assert.equal(cardBtns[1].props.className, 'bt-q-submit')
-  assert.equal(cardBtns[2].props.className, 'bt-q-btn')
+  assert.equal(cardBtns.length, 3)
+  assert.ok(cardBtns.every(b => String(b.props.className).includes('dv-q-opt')))
+  assert.match(textOf(cardBtns[0]), /Allow once/)
+  assert.match(textOf(cardBtns[1]), /Always allow/)
+  assert.match(textOf(cardBtns[2]), /Reject/)
   card.unmount()
 
   // Read-only group ApprovalCard hides Always allow and disables buttons.
@@ -382,7 +394,7 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
   assert.equal(all(roTree, n => n.type === 'button').every(b => b.props.disabled === true), true)
   roCard.unmount()
 
-  // Background TaskIslandPanel also discloses scope, keeps Allow once primary, and hides Always allow in readOnly.
+  // Background TaskIslandPanel also renders via ViewCard, discloses scope, and hides Always allow in readOnly.
   const taskApprovals = [{ kind: 'tool', id: 'ap-grp', botId: 'b1', bot, at: 1000, approval: groupApproval }]
   const panel = mount(TaskIslandPanel, {
     bot,
@@ -393,10 +405,11 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
   })
   const panelTree = panel.render()
   assert.match(textOf(panelTree), /Always allow this group to edit files in \/tmp\/design/)
-  const allowBtn = all(panelTree, n => n.type === 'button' && textOf(n).trim() === 'Allow once')[0]
-  const alwaysBtn = all(panelTree, n => n.type === 'button' && textOf(n).trim() === 'Always allow')[0]
-  assert.equal(allowBtn.props.className, 'bt-btask-btn is-primary')
-  assert.equal(alwaysBtn.props.className, 'bt-btask-btn')
+  assert.ok(all(panelTree, n => String(n.props?.className ?? '').includes('dv-q')).length >= 1, 'TaskIslandPanel approval renders via ViewCard')
+  const allowBtn = all(panelTree, n => n.type === 'button' && textOf(n).includes('Allow once'))[0]
+  const alwaysBtn = all(panelTree, n => n.type === 'button' && textOf(n).includes('Always allow'))[0]
+  assert.ok(String(allowBtn.props.className).includes('dv-q-opt'))
+  assert.ok(String(alwaysBtn.props.className).includes('dv-q-opt'))
   panel.unmount()
 
   const roPanel = mount(TaskIslandPanel, {

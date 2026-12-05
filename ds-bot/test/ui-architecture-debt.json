@@ -1,4 +1,51 @@
 {
+  "actionCards": {
+    "app/ui/src/classic-questions.js": {
+      "h(ActionCard)": 3
+    },
+    "ds-bot/src/client/computer.js": {
+      "h(ActionCard)": 2
+    },
+    "ds-bot/src/client/handoff-card.js": {
+      "h(ActionCard)": 1
+    },
+    "ds-bot/src/client/learning-card.js": {
+      "h(ActionCard)": 1
+    },
+    "ds-bot/src/client/questions.js": {
+      "h(ActionCard)": 1
+    },
+    "ds-bot/src/client/secret-card.js": {
+      "h(ActionCard)": 1
+    },
+    "ds-bot/src/client/work-pause-card.js": {
+      "h(ActionCard)": 1
+    }
+  },
+  "appCards": {
+    "app/ui/src/classic-controls.js": {
+      "ClassicGoalDock": 1,
+      "TodoDock": 1
+    },
+    "app/ui/src/classic-plan-view.js": {
+      "ClassicPlanCard": 1
+    },
+    "app/ui/src/classic-questions.js": {
+      "ClassicPlanReviewDock": 1,
+      "ClassicQuestionDock": 1
+    },
+    "app/ui/src/office-tool-view.js": {
+      "OfficeCliCard": 1
+    },
+    "app/ui/src/queue-dock.js": {
+      "DesktopQueueDock": 1
+    },
+    "app/ui/src/tool-card.js": {
+      "AutoReviewDeniedCard": 1,
+      "GenericToolCard": 1,
+      "ToolCallCard": 1
+    }
+  },
   "cards": {
     "ds-bot/src/client/connectors.js": {
       "bt-q-dock": 2
@@ -8,6 +55,29 @@
     },
     "ds-bot/src/client/secret-card.js": {
       "bt-q-dock": 1
+    }
+  },
+  "composerDocks": {
+    "app/ui/src/composer-area.js": {
+      "dock('app-access')": 1,
+      "dock('approval')": 2,
+      "dock('btw')": 1,
+      "dock('classic-goal')": 1,
+      "dock('classic-plan')": 1,
+      "dock('classic-question')": 1,
+      "dock('computer-handoff')": 1,
+      "dock('connector')": 1,
+      "dock('handoff')": 1,
+      "dock('learning')": 1,
+      "dock('mail')": 1,
+      "dock('member')": 1,
+      "dock('model-choice')": 1,
+      "dock('question')": 1,
+      "dock('queue')": 1,
+      "dock('secret')": 1,
+      "dock('todo')": 1,
+      "dock('widget')": 1,
+      "dock('work-pause')": 1
     }
   },
   "curves": {
@@ -138,6 +208,7 @@
       "role:'dialog'": 1
     }
   },
+  "privateCards": {},
   "selects": {
     "app/ui/src/classic-session-ui.js": {
       "h('select')": 2

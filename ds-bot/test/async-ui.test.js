@@ -190,7 +190,7 @@ test('TaskIslandPod, SidebarTaskPill, DetailsTaskList, and TaskIslandPanel rende
   assert.match(panelText, /npm run migrate/)
   assert.equal(findAll(panelTree, n => n.props?.className === 'bt-task-stepper').length, 1)
   assert.equal(findAll(panelTree, n => n.props?.className === 'bt-task-arrow').length, 2)
-  const allowBtn = findAll(panelTree, n => n.type === 'button' && collectText([n]).trim() === 'Allow once')[0]
+  const allowBtn = findAll(panelTree, n => n.type === 'button' && collectText([n]).includes('Allow once'))[0]
   assert.ok(allowBtn)
   allowBtn.props.onClick()
   assert.deepEqual(answered, [['apv-2', 'allow']])

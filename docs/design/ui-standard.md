@@ -8,7 +8,7 @@
 - **标杆界面**：顶部胶囊（灵动岛）与设置页用量视图。新表面的变形与动效手感以这两处为准。
 - **自动化检查**：`npm test` 会同时运行两道架构门禁：
   1. **样式门禁**（`scripts/style-debt.mjs` / `test/style-debt.json`）：校验 `src/client/` 中的颜色变量（`--bt-*`）、圆角档位和弹簧常量，只减不增（清掉后运行 `node scripts/style-debt.mjs --write`）。
-  2. **统一载体门禁**（`scripts/ui-architecture-guard.mjs` / `test/ui-architecture-debt.json`）：跨 `ds-bot/src/client/` 与 `app/ui/src/` 强制要求开关、滑块、下拉、卡片、顶部弹窗与对话框全部复用 `ds-bot/src/client/ui/` 中的唯一交互载体，禁止新造裸控件或平行组件（清掉历史债后运行 `node scripts/ui-architecture-guard.mjs --write`）。
+  2. **统一载体门禁**（`scripts/ui-architecture-guard.mjs` / `test/ui-architecture-debt.json`）：跨 `ds-bot/src/client/` 与 `app/ui/src/` 强制要求对话内请求/审批/确认/表单卡片统一复用 `ViewCard`（`ds-bot/src/client/view-card.js`，即 `show_view`），其余交互族复用 `ds-bot/src/client/ui/` 中的唯一载体；同时冻结 `ActionCard` 历史调用方、禁止私有卡片壳（`.bt-mw-card` / `.dsb-approval*`）、禁止在 `app/ui/src/` 新增业务卡片或新挂 Composer Dock（清掉历史债后运行 `node scripts/ui-architecture-guard.mjs --write`）。
   `npm run lint` 在 `src/client/**/*.js` 强制执行 `react/rules-of-hooks` 规则，防止浮层与设置页出现 Hook 顺序崩溃。
 - **浮层隔离**：全局弹层与设置对话框由可复位的 `OverlayBoundary` 包裹，捕获异常后安全关闭出问题的浮层并弹出 toast，在下次打开或目标切换时复位，避免拖垮主聊天页。
 - **原创与多语言**：只用原创图形与自绘图标；界面源文案写英文，多语言翻译在 `i18n.js` 与 `locales/`（共 8 种语言：英、简中、繁中、日、韩、西、法、德）。
@@ -280,14 +280,15 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 - 避免给大面积整页加模糊，避免在流式渲染路径引入重排选择器（如大范围 `:has()`）。
 - JS 动画启动前必须检查 `reducedMotion()` / `reducedEffects()`。
 
-## 10. 核心组件与唯一交互载体（`ds-bot/src/client/ui/`）
+## 10. 核心组件与唯一交互载体（`ViewCard` + `ds-bot/src/client/ui/`）
 
-所有产品交互表面（插件态与桌面端共用）必须从 `ds-bot/src/client/ui/` 组合，严禁在业务文件中重复实现同类交互外壳：
+所有产品交互表面（插件态与桌面端共用）必须从唯一载体组合，严禁在业务文件或 `app/ui/src/` 中重复实现同类交互外壳；**对话内所有请求、审批、确认、表单卡片一律基于 `ViewCard`（`show_view`）**，如遇 `ViewCard` 尚未支持的控件先讨论扩展 `ViewCard`，禁止另起炉灶：
 
 | 交互族 | 唯一载体模块 | 导出组件 |
 |---|---|---|
+| **交互请求 / 审批 / 确认 / 表单卡** | `view-card.js`（`deep-view/react`） | `ViewCard`、`WidgetView`（`.dv-q` 体系，**唯一允许的新交互卡载体**） |
 | **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
-| **交互卡片 / 完成态 / 工具卡 / Dock** | `ui/card.js` | `ActionCard`、`SettledCard`、`CardShell`、`CardDock`（与 `deep-view.js` `ViewCard` 共用 `.bt-q` 体系） |
+| **完成态 / 工具折叠壳 / Dock 容器** | `ui/card.js` | `SettledCard`、`CardShell`、`CardDock`（`ActionCard` 已冻结为历史迁移债，禁止新增调用方） |
 | **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
 | **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |
 | **锚定菜单与折叠** | `ui/popover.js` | `PopoverMenu`、`useAnchoredMenu`、`useInlineMenu`、`Collapse` |
@@ -331,3 +332,4 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 2026-11-06 | 设置 → 连接器页 | 两列分类卡片网格；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过淡光，打开页面时已连接行不动 |
 | 2026-11-22 | 设置总控台与浮层防线 | 设置改用 Overview 概览 + ⌘K 搜索 + 分类一页滚动锚点 + 外观实时预览（#2028）；全部浮层接入 `OverlayBoundary` 并启用 `react/rules-of-hooks` lint 门禁（#2027） |
 | 2026-11-28 | 统一交互载体与架构门禁 | 在 `ds-bot/src/client/ui/` 沉淀 6 类产品级唯一交互载体（灵动岛、卡片、滑块、对话框、弹出菜单、基础控件），插件与桌面端全面收口并新增 `ui-architecture-guard` CI 门禁 |
+| 2026-12-05 | 交互卡收口至 `ViewCard`（`show_view`） | 明确 `ViewCard`（`view-card.js`）为对话内请求/审批/确认/表单卡唯一载体；工具审批与电脑应用审批全量迁至 `ViewCard` 并移除 `app/ui/src/approval-dock.js` 与 `.bt-mw-card`；CI 门禁冻结 `ActionCard` 调用方、Composer Dock 槽位与 `app/ui/src/` 业务卡片导出 |

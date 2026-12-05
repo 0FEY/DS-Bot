@@ -344,6 +344,8 @@ body{
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
 .bt-q-inline .dv-view{margin:0;width:100%;max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px));order:0}
 .bt-q-inline .dv-q{margin:0;max-width:min(550px,86%);order:0}
+.dv-q.dv-q-raised{padding:0;gap:0;width:calc(var(--bt-chat-w,748px) - 32px);max-width:calc(100% - 32px)}
+.dv-q-opt:not(:has(.dv-key))+.dv-q-opt::before{left:8px}
 .bt-q-inline>.dv-view-bare{gap:12px;--dv-q-edge:color-mix(in srgb,var(--dv-ink) 10%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 8%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 5%,transparent);background:var(--dv-card);box-shadow:var(--bt-btn-shadow),inset 0 0 0 1px var(--dv-q-edge);border-radius:16px;padding:14px 16px;box-sizing:border-box;font-family:var(--bt-font)}
 body[data-ds-dark-theme] .bt-q-inline>.dv-view-bare{--dv-q-edge:color-mix(in srgb,var(--dv-ink) 16%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 12%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 8%,transparent)}
 @media (max-width:640px){.bt-q-inline>.dv-view-bare{padding:12px 14px}}

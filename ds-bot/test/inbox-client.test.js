@@ -44,7 +44,7 @@ const textOf = node => (node === null || node === undefined || typeof node === '
 const hasClass = (node, name) => String(node.props?.className ?? '').split(/\s+/).includes(name)
 const rows = tree => all(tree, node => hasClass(node, 'bt-ib-row'))
 const rowOf = (tree, id) => all(tree, node => hasClass(node, 'bt-ib-row') && node.props['data-item-id'] === id)[0]
-const button = (tree, label) => all(tree, node => node.type === 'button' && textOf(node) === label)[0]
+const button = (tree, label) => all(tree, node => node.type === 'button' && (textOf(node) === label || all(node, child => hasClass(child, 'dv-q-label') && textOf(child) === label).length > 0))[0]
 
 // The page over a real host: the roster is the host's state answer, the actions the
 // client's own, each request going to that host.

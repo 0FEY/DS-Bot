@@ -40,8 +40,24 @@ test('centered modals compose from ui/dialog.js', () => {
   check('dialogs', 'Use Dialog from ds-bot/src/client/ui/dialog.js instead of a new hand-rolled role="dialog".')
 })
 
-test('interactive and settled cards compose from ui/card.js', () => {
-  check('cards', 'Use ActionCard or SettledCard from ds-bot/src/client/ui/card.js instead of a bare bt-q-raised/dock/settled shell.')
+test('interactive and settled cards compose from ViewCard / ui/card.js', () => {
+  check('cards', 'Use ViewCard (ds-bot/src/client/view-card.js) or SettledCard (ui/card.js) instead of a bare bt-q-raised/dock/settled shell.')
+})
+
+test('new interactive request cards compose from ViewCard (ActionCard is frozen legacy debt)', () => {
+  check('actionCards', 'Use ViewCard (ds-bot/src/client/view-card.js, show_view) for interactive request/approval/confirmation/form cards. ActionCard is frozen legacy debt; if ViewCard lacks a primitive, propose extending ViewCard instead.')
+})
+
+test('no private approval or member card shells outside ViewCard', () => {
+  check('privateCards', 'Use ToolApprovalCard / ComputerAppApprovalViewCard (ds-bot/src/client/approval-card.js, built on ViewCard) instead of private bt-mw-card or dsb-approval shells.')
+})
+
+test('composer-area dock slots are frozen (no new ad-hoc composer docks)', () => {
+  check('composerDocks', 'Reuse ViewCard / DynamicIsland or an existing dock slot instead of adding a new dock above the composer in app/ui/src/composer-area.js.')
+})
+
+test('desktop app/ui/src does not add new business Card or Dock components', () => {
+  check('appCards', 'Build shared request cards in ds-bot/src/client/ on top of ViewCard instead of adding new *Card/*Dock components under app/ui/src/.')
 })
 
 test('top notices and banners live inside DynamicIsland', () => {
@@ -67,6 +83,15 @@ test('guard detectors catch disallowed patterns and allow canonical carriers', (
   assert.deepEqual(checks.cards('app/ui/src/foo.js', "h('div', { className: 'bt-q bt-q-raised' })"), ['bt-q-raised'])
   assert.deepEqual(checks.cards('app/ui/src/foo.js', "h('div', { className: inline ? 'bt-q-inline' : 'bt-q-dock' })"), ['bt-q-dock'])
   assert.deepEqual(checks.cards('ds-bot/src/client/ui/card.js', "h('div', { className: 'bt-q bt-q-raised' })"), [])
+  assert.deepEqual(checks.actionCards('ds-bot/src/client/foo.js', 'h(ActionCard, { title: "x" })'), ['h(ActionCard)'])
+  assert.deepEqual(checks.actionCards('ds-bot/src/client/ui/card.js', 'h(ActionCard, {})'), [])
+  assert.deepEqual(checks.privateCards('ds-bot/src/client/foo.js', "h('div', { className: 'bt-mw-card' })"), ['bt-mw-card'])
+  assert.deepEqual(checks.privateCards('app/ui/src/app.css', '.dsb-approval-dock{} .dsb-approval{}'), ['dsb-approval-dock', 'dsb-approval'])
+  assert.deepEqual(checks.composerDocks('app/ui/src/composer-area.js', "dock('foo', node)"), ["dock('foo')"])
+  assert.deepEqual(checks.composerDocks('app/ui/src/other.js', "dock('foo', node)"), [])
+  assert.deepEqual(checks.appCards('app/ui/src/foo.js', 'export function FooCard() {} export const BarDock = () => null'), ['FooCard', 'BarDock'])
+  assert.deepEqual(checks.appCards('app/ui/src/lazy-client/foo-lazy.js', 'export function FooCard() {}'), [])
+  assert.deepEqual(checks.appCards('ds-bot/src/client/foo.js', 'export function FooCard() {}'), [])
   assert.deepEqual(checks.sliders('app/ui/src/foo.js', "el.closest('[role=\"slider\"]')"), [])
   assert.equal(stripComments("const url = 'https://example.com' /* inline */ + 1 // tail\n/* multi\nline */const x = 2"), "const url = 'https://example.com'   + 1 \n\n const x = 2")
   assert.deepEqual(checks.topBanners('app/ui/src/app.css', '.dsb-conn-banner{top:0}'), ['dsb-conn-banner'])

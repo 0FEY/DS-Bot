@@ -1,11 +1,11 @@
-// Desktop-only lazy wrapper for approval-dock.js (and approval-helpers/zh-tw).
+// Desktop-only lazy wrapper for ds-bot/src/client/approval-card.js (ViewCard-based).
 // Only loads when this Bot/session actually has an answerable foreground approval.
 import { createElement as h, Suspense, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
-  () => import('../approval-dock.js'),
-  /\/approval-dock(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  () => import('../../../../ds-bot/src/client/approval-card.js'),
+  /\/approval-card(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
 
 const LazyApprovalDock = createRetryableLazy(loadMod, m => m.ApprovalDock)

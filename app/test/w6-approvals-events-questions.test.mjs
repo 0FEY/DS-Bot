@@ -13,7 +13,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { HeaderPill } from './ds-bot/src/client/header.js'
-      export { ApprovalDock, foregroundApprovalsOf } from './app/ui/src/approval-dock.js'
+      export { ApprovalDock, foregroundApprovalsOf } from './ds-bot/src/client/approval-card.js'
       export { buildSessionRows } from './app/ui/src/session-transcript.js'
       export { SessionTranscript } from './app/ui/src/session-chat.js'
       export { adaptRoomItem } from './app/ui/src/chat-transcript.js'

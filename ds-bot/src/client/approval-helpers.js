@@ -1,7 +1,7 @@
 import { language, t } from './i18n.js'
 import { toTraditional } from './locales/zh-tw.js'
 
-const ESCALATION_PREFIX = /^(?:Allow this operation with danger-full-access permissions:|escalate sandbox to danger-full-access:)\s*/i
+const ESCALATION_PREFIX = /^(?:Allow this operation with danger-full-access permissions:|escalate sandbox to danger-full-access:|允许本次操作使用\s*danger-full-access\s*权限[:：]|允許本次操作使用\s*danger-full-access\s*權限[:：])\s*/i
 
 /**
  * Resolves the localized approval reason from `entry.displayReason` if present,

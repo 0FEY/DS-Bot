@@ -1,7 +1,8 @@
 // Guards DS Bot's canonical UI carrier architecture across `ds-bot/src/client/` and `app/ui/src/`.
-// Every product interaction family must compose from `ds-bot/src/client/ui/`:
+// Every product interaction family must compose from its single canonical carrier:
+//   - Interactive request / approval / confirm / form cards -> `view-card.js` (ViewCard / show_view)
 //   - Top surfaces / notices   -> `ui/island.js`   (DynamicIsland, IslandNotice, IslandPod, IslandPanel, IslandPager)
-//   - Interactive & tool cards -> `ui/card.js`     (ActionCard, SettledCard, CardShell, CardDock)
+//   - Settled / tool / dock    -> `ui/card.js`     (SettledCard, CardShell, CardDock; ActionCard is frozen legacy debt)
 //   - Continuous & stepped     -> `ui/slider.js`   (Slider)
 //   - Centered modals          -> `ui/dialog.js`   (Dialog)
 //   - Anchored popovers/menus  -> `ui/popover.js`  (PopoverMenu, useAnchoredMenu, useInlineMenu, Collapse)
@@ -97,8 +98,12 @@ const SWITCH_RE = /\brole\s*:\s*['"]switch['"]|(?<!\[)\brole=["']switch["']/g
 const SLIDER_RE = /\btype\s*:\s*['"]range['"]|(?<!\[)\btype=["']range["']|\brole\s*:\s*['"]slider['"]|(?<!\[)\brole=["']slider["']/g
 const SELECT_RE = /\b(?:h|createElement)\(\s*['"]select['"]/g
 const DIALOG_RE = /\brole\s*:\s*['"](?:dialog|alertdialog)['"]|(?<!\[)\brole=["'](?:dialog|alertdialog)["']/g
-// Match JS className expressions (string literals, template literals, or ternaries) that build a bare raised/dock/settled card shell outside ui/card.js & deep-view.js.
+// Match JS className expressions (string literals, template literals, or ternaries) that build a bare raised/dock/settled card shell outside ui/card.js & view-card.js.
 const CARD_SHELL_RE = /\bclassName\s*:[^\n;]*\b(bt-q-raised|bt-q-dock|bt-q-settled)\b/g
+const ACTION_CARD_RE = /\b(?:h|createElement)\(\s*ActionCard\b/g
+const PRIVATE_CARD_RE = /\b(?:bt-mw-card|dsb-approval(?:-dock)?)\b/g
+const COMPOSER_DOCK_RE = /\bdock\(\s*['"]([^'"]+)['"]/g
+const APP_CARD_EXPORT_RE = /\bexport\s+(?:(?:async\s+)?function|const)\s+([A-Z][A-Za-z0-9]*(?:Card|Dock))\b/g
 const TOP_BANNER_RE = /\bdsb-conn-banner\b|\bbt-top-banner\b/g
 const CURVE_RE = /\bcubic-bezier\([^)]*\)/g
 
@@ -119,8 +124,21 @@ export const checks = {
   ),
   cards: (file, text) => {
     if (!file.endsWith('.js')) return []
-    if (file === 'ds-bot/src/client/ui/card.js' || file === 'ds-bot/src/client/deep-view.js' || file === 'ds-bot/src/client/widget-cell.js') return []
+    if (file === 'ds-bot/src/client/ui/card.js' || file === 'ds-bot/src/client/view-card.js' || file === 'ds-bot/src/client/widget-cell.js') return []
     return [...text.matchAll(CARD_SHELL_RE)].map(m => m[1])
+  },
+  actionCards: (file, text) => {
+    if (!file.endsWith('.js')) return []
+    if (file === 'ds-bot/src/client/ui/card.js' || file === 'ds-bot/src/client/ui/index.js') return []
+    return [...text.matchAll(ACTION_CARD_RE)].map(() => 'h(ActionCard)')
+  },
+  privateCards: (_file, text) => [...text.matchAll(PRIVATE_CARD_RE)].map(m => m[0]),
+  composerDocks: (file, text) => (
+    file === 'app/ui/src/composer-area.js' ? [...text.matchAll(COMPOSER_DOCK_RE)].map(m => `dock('${m[1]}')`) : []
+  ),
+  appCards: (file, text) => {
+    if (!file.startsWith('app/ui/src/') || !file.endsWith('.js') || file.startsWith('app/ui/src/lazy-client/')) return []
+    return [...text.matchAll(APP_CARD_EXPORT_RE)].map(m => m[1])
   },
   topBanners: (file, text) => (
     file === 'ds-bot/src/client/ui/island.js' ? [] : [...text.matchAll(TOP_BANNER_RE)].map(m => m[0])

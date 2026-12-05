@@ -39,7 +39,7 @@ const stubs = {
 
 const entryCode = `
   export { activeComposerTrigger, applyTriggerText, buildSlashCommands, buildComposerMenuItems, ComposerMenu } from './ui/src/composer-menus.js'
-  export { foregroundApprovalsOf, ApprovalDock } from './ui/src/approval-dock.js'
+  export { foregroundApprovalsOf, ApprovalDock } from '../ds-bot/src/client/approval-card.js'
   export { matchGlobalShortcut, ShortcutsDialog } from './ui/src/shortcuts.js'
   export { extractTurnFacts, buildSessionRows } from './ui/src/session-transcript.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
@@ -437,18 +437,18 @@ test('ApprovalDock shows only foreground DM approvals and dispatches allow/rejec
     // Failed answer surfaces inline alert and unlocks buttons.
     failOnce = true
     const btns = all(tree, n => n.type === 'button')
-    assert.equal(btns[0].props.className, 'bt-q-btn')
-    assert.equal(btns[1].props.className, 'bt-q-submit')
-    btns[1].props.onClick() // Allow once
+    assert.ok(btns.every(b => String(b.props.className).includes('dv-q-opt')))
+    const allowBtn = btns.find(b => textOf(b).includes('Allow once'))
+    allowBtn.props.onClick() // Allow once
     await tick()
     tree = inst.render()
     assert.match(textOf(tree), /Stale approval/)
-    assert.equal(all(tree, n => n.type === 'button')[1].props.disabled, false)
+    assert.equal(all(tree, n => n.type === 'button').find(b => textOf(b).includes('Allow once')).props.disabled, false)
 
     // Synchronous double-click fires answerApproval exactly once.
     const liveBtns = all(tree, n => n.type === 'button')
-    liveBtns[0].props.onClick()
-    liveBtns[1].props.onClick()
+    liveBtns.find(b => textOf(b).includes('Reject')).props.onClick()
+    liveBtns.find(b => textOf(b).includes('Allow once')).props.onClick()
     await tick()
     assert.deepEqual(decisions, [['a-fg', 'reject']])
 

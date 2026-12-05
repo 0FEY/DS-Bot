@@ -65,10 +65,10 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['learning-card.js', resolve(lazyClientDir, 'learning-card-lazy.js')],
   ['goal.js', resolve(lazyClientDir, 'goal-lazy.js')],
   ['member-status.js', resolve(lazyClientDir, 'member-status-lazy.js')],
+  ['approval-card.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
   ['model-menu.js', resolve(lazyClientDir, 'model-menu-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
-  ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
   ['classic-controls.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-questions.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-sidebar.js', resolve(lazyClientDir, 'classic-lazy.js')],
@@ -103,6 +103,7 @@ const EAGER_CSS_SPECS = [
   ['opening.js', ['OPENING_CSS']],
   ['user-message.js', ['USER_MESSAGE_CSS']],
   ['widget-cell.js', ['WIDGET_CSS']],
+  ['approval-card.js', ['APPROVAL_CARD_CSS']],
   ['changes-card.js', ['CHANGES_CSS']],
   ['handoff-card.js', ['HANDOFF_CSS']],
   ['turn-error.js', ['TURN_ERROR_CSS']],

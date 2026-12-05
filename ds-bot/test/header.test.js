@@ -355,8 +355,14 @@ test('a group chat header mounts the approval bar in the top island and answers 
   const opened = renderRoom({ approvalOpen: 'r1' })
   const panels = findAll(opened, node => node.props?.className === 'bt-apv-panel')
   assert.equal(panels.length, 1)
+  const textOf = (node) => {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    return textOf(node.children ?? node.props?.children)
+  }
   const btns = findAll(panels[0], node => node.type === 'button')
-  const byLabel = text => btns.find(btn => (btn.children ?? []).join('') === text)
+  const byLabel = text => btns.find(btn => textOf(btn).includes(text))
   byLabel('Allow once').props.onClick()
   byLabel('This time').props.onClick()
   assert.deepEqual(calls, [
@@ -422,12 +428,14 @@ test('a group chat header mounts the approval bar in the top island and answers 
   assert.deepEqual(calls, [['toggleApproval', 'a']])
 
   calls.length = 0
-  const botOpened = renderBot({ approvalOpen: 'a' })
-  const botPanels = findAll(botOpened, node => node.props?.className === 'bt-apv-panel')
+  const botOpenedAllow = renderBot({ approvalOpen: 'a' })
+  const botPanels = findAll(botOpenedAllow, node => node.props?.className === 'bt-apv-panel')
   assert.equal(botPanels.length, 1)
-  const botBtns = findAll(botPanels[0], node => node.type === 'button')
-  botBtns.find(btn => (btn.children ?? []).join('') === 'Allow once').props.onClick()
-  botBtns.find(btn => (btn.children ?? []).join('') === 'Reject').props.onClick()
+  const allowBtns = findAll(botPanels[0], node => node.type === 'button')
+  allowBtns.find(btn => textOf(btn).includes('Allow once')).props.onClick()
+  const botOpenedReject = renderBot({ approvalOpen: 'a' })
+  const rejectBtns = findAll(findAll(botOpenedReject, node => node.props?.className === 'bt-apv-panel')[0], node => node.type === 'button')
+  rejectBtns.find(btn => textOf(btn).includes('Reject')).props.onClick()
   assert.deepEqual(calls, [
     ['answerApproval', 'ap-task', 'allow'],
     ['answerApproval', 'ap-task', 'reject'],
@@ -442,9 +450,10 @@ test('a group chat header mounts the approval bar in the top island and answers 
   const foregroundOnly = renderBot({ approvalOpen: 'a' })
   const foregroundPanels = findAll(foregroundOnly, node => node.props?.className === 'bt-apv-panel')
   assert.equal(foregroundPanels.length, 1)
-  assert.equal(findAll(foregroundPanels[0], node => node.props?.className === 'bt-mw-card').length, 1, 'the group request stays out of the direct chat')
+  assert.equal(findAll(foregroundPanels[0], node => node.props?.['data-approval-card'] === '').length, 1, 'the group request stays out of the direct chat')
+  assert.ok(findAll(foregroundPanels[0], node => String(node.props?.className ?? '').includes('dv-q')).length >= 1, 'approval card renders via canonical ViewCard')
   const foregroundButtons = findAll(foregroundPanels[0], node => node.type === 'button')
-  assert.ok(foregroundButtons.some(btn => (btn.children ?? []).join('') === 'Allow once'))
+  assert.ok(foregroundButtons.some(btn => textOf(btn).includes('Allow once')))
 
   groupRoster.byId.a.tasks = [{ id: 'k_1', sessionId: 'task-a', title: 'Deploy check', status: 'running' }]
   taskWork.approvals.push({ id: 'ap-task', botId: 'a', taskId: 'k_1', taskTitle: 'Deploy check', tool: 'bash', answerable: true, at: 100 })
@@ -452,9 +461,9 @@ test('a group chat header mounts the approval bar in the top island and answers 
   assert.equal(findAll(withBackground, node => node.props?.className === 'bt-apv-bar').length, 1)
   const withBackgroundPanels = findAll(withBackground, node => node.props?.className === 'bt-apv-panel')
   assert.equal(withBackgroundPanels.length, 1)
-  const labels = findAll(withBackgroundPanels[0], node => node.type === 'button').map(btn => (btn.children ?? []).join(''))
-  assert.ok(labels.includes('Allow once'))
-  assert.ok(labels.includes('Reject'))
+  const labels = findAll(withBackgroundPanels[0], node => node.type === 'button').map(btn => textOf(btn))
+  assert.ok(labels.some(label => label.includes('Allow once')))
+  assert.ok(labels.some(label => label.includes('Reject')))
   const taskCards = findAll(withBackground, node => node.props?.className === 'bt-task-focus-card')
   assert.ok(taskCards.every(card => !JSON.stringify(card).includes('ap-front')), 'the foreground request is not duplicated in the task deck')
 })

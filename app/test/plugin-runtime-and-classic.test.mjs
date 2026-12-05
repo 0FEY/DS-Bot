@@ -43,7 +43,7 @@ const entryCode = `
   export { createRetryableLazy, registerEngineSettingsPlugin, useDshSettingsBridge } from './ui/src/engine-settings-bridge.js'
   export { ClassicSidebar, ClassicHeader, AgentEmptyHero } from './ui/src/classic-sidebar.js'
   export { SidebarFooterActions, SidebarMainPanel, SidebarSlotRows, useSidebarPanel } from './ui/src/sidebar-slots.js'
-  export { foregroundApprovalsOf } from './ui/src/approval-dock.js'
+  export { foregroundApprovalsOf } from '../ds-bot/src/client/approval-card.js'
   export { CLASSIC_BROWSER_OWNER, createTeam } from './ui/src/team.js'
   export { createLocale, LANGUAGE_STORAGE_KEY } from './ui/src/locale.js'
   export { matchProviderId, ProviderLogo } from '../ds-bot/src/client/provider-logos.js'
@@ -104,6 +104,8 @@ class TestComponent {
 const react = {
   Component: TestComponent,
   Fragment: 'fragment',
+  createContext: value => ({ Provider: ({ children }) => children, _v: value }),
+  useContext: ctx => ctx?._v,
   Suspense: ({ children }) => children,
   lazy: (loader) => {
     const LazyStub = props => ({ type: 'lazy-stub', props: { loader, ...props, children: [] } })

@@ -7,7 +7,7 @@ import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightI
 import { SPRING_TAP, spring, useMorph } from './motion.js'
 import { sendsOnEnter } from './enter-key.js'
 import { relativeShort } from './text.js'
-import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
+import { ComputerAppApprovalViewCard, ToolApprovalCard } from './approval-card.js'
 import { hostText, mdLabels, t } from './i18n.js'
 
 // -------------------------------------------------------------------------
@@ -251,25 +251,8 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
   const approvalItem = item.kind === 'approval' ? item.approvalItem : null
   const isApproval = approvalItem !== null
   const readOnly = Boolean(roster?.readOnly)
-  const toolApproval = isApproval && approvalItem.kind === 'tool' ? approvalItem.approval : null
-  const canAlways = Boolean(toolApproval?.alwaysAllow) && !readOnly
-  const approvalReason = toolApproval ? cleanApprovalReason(toolApproval, item.title) : ''
-  const approvalScope = canAlways ? alwaysAllowScopeLabel(toolApproval.alwaysAllow) : ''
   const taskActive = task !== undefined && isActiveTask(task)
   const panelSubject = room?.sessionId ?? room?.id ?? bot?.sessionId ?? bot?.id ?? targetId
-
-  const answerApproval = (choice) => {
-    if (busy || readOnly || !approvalItem) return
-    if (approvalItem.kind === 'tool' && choice === 'always' && !canAlways) return
-    setBusy(true)
-    setError('')
-    const promise = approvalItem.kind === 'computer-app'
-      ? actions.computerAppAnswer(approvalItem.ask.id, choice)
-      : actions.answerApproval(approvalItem.approval.id, choice)
-    void Promise.resolve(promise)
-      .catch(err => setError(hostText(err?.message ?? String(err))))
-      .finally(() => setBusy(false))
-  }
 
   const stopFocusedTask = () => {
     if (busy || !task || !ownerBot) return
@@ -328,19 +311,24 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
             : null),
 
         isApproval && approvalItem.kind === 'computer-app'
-          ? h('div', { className: 'bt-btask-title' }, t('Allow {name} to use {app}?', { name: ownerBot?.name ?? t('a Bot'), app: approvalItem.ask.appName }))
-          : h('div', { className: 'bt-btask-title' }, item.title),
-
-        isApproval && approvalItem.kind === 'tool'
-          ? h(Fragment, null,
-              approvalReason ? h('div', { className: 'bt-btask-reason' }, approvalReason) : null,
-              approvalItem.approval.detail?.code
-                ? h('div', { className: 'bt-btask-cmd' },
-                    approvalItem.approval.tool ? h('span', { className: 'bt-btask-cmd-tool' }, approvalItem.approval.tool) : null,
-                    h('code', { className: 'bt-btask-cmd-code', title: approvalItem.approval.detail.code }, approvalItem.approval.detail.code))
-                : null,
-              approvalScope ? h('div', { className: 'bt-btask-scope' }, approvalScope) : null)
-          : null,
+          ? h(ComputerAppApprovalViewCard, {
+              key: approvalItem.ask.id,
+              ask: approvalItem.ask,
+              bot: ownerBot ?? { name: t('a Bot') },
+              actions,
+              readOnly,
+              reportViaAction: false,
+            })
+          : isApproval
+            ? h(ToolApprovalCard, {
+                key: approvalItem.approval.id,
+                approval: approvalItem.approval,
+                bot: ownerBot,
+                actions,
+                readOnly,
+                reportViaAction: false,
+              })
+            : h('div', { className: 'bt-btask-title' }, item.title),
 
         !isApproval && task
           ? h(Fragment, null,
@@ -378,35 +366,18 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
         error ? h('div', { className: 'bt-btask-err', role: 'alert' }, error) : null,
         sentNote ? h('div', { className: 'bt-btask-ok', role: 'status' }, h(CheckIcon), sentNote) : null)),
 
-    h('div', { className: 'bt-goal-foot bt-btask-foot' },
-      task
-        ? h('button', { type: 'button', className: 'bt-goal-checks', onClick: openTaskReader },
-            t('View details'),
-            h('span', { className: 'bt-task-foot-go', 'aria-hidden': true }, h(ChevronRightIcon)))
-        : h('span'),
-      h('span', { className: 'bt-goal-facts' },
-        isApproval && approvalItem.kind === 'computer-app'
-          ? h(Fragment, null,
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('deny') }, t('Deny')),
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('once') }, t('This time')),
-              h('button', { type: 'button', className: 'bt-btask-btn is-primary', disabled: busy || readOnly, onClick: () => answerApproval('always') }, t('Always')),
-              h('button', {
-                type: 'button',
-                className: 'bt-btask-btn is-danger',
-                disabled: busy || readOnly,
-                title: t('Allow {name} to use all apps without asking', { name: ownerBot?.name ?? t('a Bot') }),
-                onClick: () => answerApproval('full'),
-              }, t('Full access')))
-          : isApproval
-            ? h(Fragment, null,
-                h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('reject') }, t('Reject')),
-                h('button', { type: 'button', className: 'bt-btask-btn is-primary', disabled: busy || readOnly, onClick: () => answerApproval('allow') }, t('Allow once')),
-                canAlways
-                  ? h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('always') }, t('Always allow'))
-                  : null)
-            : taskActive
+    task || (!isApproval && taskActive)
+      ? h('div', { className: 'bt-goal-foot bt-btask-foot' },
+          task
+            ? h('button', { type: 'button', className: 'bt-goal-checks', onClick: openTaskReader },
+                t('View details'),
+                h('span', { className: 'bt-task-foot-go', 'aria-hidden': true }, h(ChevronRightIcon)))
+            : h('span'),
+          h('span', { className: 'bt-goal-facts' },
+            !isApproval && taskActive
               ? h('button', { type: 'button', className: 'bt-btask-btn is-danger', disabled: busy, onClick: stopFocusedTask }, t('Stop'))
-              : null)))
+              : null))
+      : null)
 }
 
 // Right-panel read-only task transcript viewer (reuses BotPanel).

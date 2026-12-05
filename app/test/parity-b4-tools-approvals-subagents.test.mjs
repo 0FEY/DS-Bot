@@ -24,7 +24,7 @@ const { outputFiles } = await build({
         registerBuiltinToolViews,
       } from './ui/src/builtin-tool-views.js'
       export { SUBAGENT_TOOL_NAMES, BackgroundJobPanel } from './ui/src/subagent-job-tool-views.js'
-      export { ApprovalDock, foregroundApprovalsOf } from './ui/src/approval-dock.js'
+      export { ApprovalDock, foregroundApprovalsOf } from '../ds-bot/src/client/approval-card.js'
       export { ComposerArea } from './ui/src/composer-area.js'
       export { SubagentLineageBar } from './ui/src/subagent-viewer.js'
       export { ClassicHeader } from './ui/src/classic-sidebar.js'
@@ -573,13 +573,12 @@ test('Missing DSH built-in tool families, SkillToolView, DiffToolView NKB prepar
   }
 })
 
-test('Classic approvals stay visible while viewing a subagent, unfocused ApprovalCard hides <kbd> via CSS, and continuable subagent unlocks live composer', () => {
+test('Classic approvals stay visible while viewing a subagent, ApprovalDock uses ViewCard without bespoke dsb-approval CSS, and continuable subagent unlocks live composer', () => {
   const h = createHarness()
   const { foregroundApprovalsOf, ComposerArea, SubagentLineageBar } = h.exports
 
-  // 1. CSS hides .dsb-approval-kbd unless focused within approval card.
-  assert.match(appCss, /\.dsb-approval-kbd\{display:none;/)
-  assert.match(appCss, /\.dsb-approval:focus-within \.dsb-approval-kbd/)
+  // 1. app.css no longer carries private .dsb-approval-* card styles (approvals compose from ViewCard).
+  assert.doesNotMatch(appCss, /\.dsb-approval\b/)
 
   // 2. foregroundApprovalsOf matches BOTH parent sessionId and viewed subagentSessionId in Classic mode.
   const approvals = [
