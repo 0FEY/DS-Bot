@@ -2220,3 +2220,83 @@ test('Overview tiles/links and anchor bar goPart dismiss an active walkthrough t
     }
   })
 })
+
+test('SettingsDialog only embeds inline windowPlugins slot on desktop ownWindow, never in DSH Web', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+
+    const actions = {
+      openSettings: () => {},
+      closeSettings: () => {},
+      pluginsList: () => Promise.resolve({ available: true, managerAvailable: true, plugins: [], slots: {} }),
+    }
+
+    const webCalls = []
+    const webDsh = {
+      ownWindow: false,
+      sections: [{ id: 'plugins', label: 'Plugins' }],
+      renderSlot: (name, props, opts) => {
+        webCalls.push({ name, props, opts })
+        return harness.React.createElement('div', { 'data-slot-only': opts?.only }, 'upstream-plugins')
+      },
+    }
+    try {
+      const webTree = harness.render(harness.React.createElement(SettingsDialog, {
+        page: 'plugins', id: null, roster: baseRoster, actions, dsh: webDsh, useUpdate: sel => sel({}),
+      }))
+      assert.equal(
+        webCalls.some(c => c.opts?.only === 'plugins' && c.props?.onlyWindowPlugins === true),
+        false,
+        'DSH Web must not invoke plugins slot with desktop-only onlyWindowPlugins prop',
+      )
+      assert.equal(
+        findAll(webTree, n => n.props?.['data-slot-only'] === 'plugins').length,
+        0,
+        'DSH Web must not embed upstream plugins section inside PluginsPage',
+      )
+    } finally {
+      harness.unmount()
+    }
+
+    const desktopHarness = makeStatefulReact()
+    const desktopMod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(desktopMod, desktopMod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : desktopHarness.React
+    ))
+    const desktopCalls = []
+    const desktopDsh = {
+      ownWindow: true,
+      sections: [{ id: 'plugins', label: 'Plugins' }],
+      renderSlot: (name, props, opts) => {
+        desktopCalls.push({ name, props, opts })
+        if (name === 'settings.section' && opts?.only === 'plugins' && props?.onlyWindowPlugins === true) {
+          return desktopHarness.React.createElement('div', { 'data-window-plugins-slot': '1' }, 'window-plugins')
+        }
+        return null
+      },
+    }
+    try {
+      const desktopTree = desktopHarness.render(desktopHarness.React.createElement(desktopMod.exports.SettingsDialog, {
+        page: 'plugins', id: null, roster: baseRoster, actions, dsh: desktopDsh, useUpdate: sel => sel({}),
+      }))
+      assert.equal(
+        desktopCalls.some(c => c.opts?.only === 'plugins' && c.props?.onlyWindowPlugins === true),
+        true,
+        'Desktop ownWindow renders plugins slot with onlyWindowPlugins: true on PluginsPage',
+      )
+      assert.equal(
+        findAll(desktopTree, n => n.props?.['data-window-plugins-slot'] === '1').length,
+        1,
+        'Desktop PluginsPage embeds windowPlugins slot',
+      )
+    } finally {
+      desktopHarness.unmount()
+    }
+  })
+})
