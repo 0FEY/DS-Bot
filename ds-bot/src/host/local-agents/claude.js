@@ -73,6 +73,21 @@ export class ClaudeEngine {
       && (session.pendingToolUses.size > 0 || session.awaitingToolResult || session.retryingApi === true)
   }
 
+  // While a tool_use waits for its tool_result the CLI never reads stdin: the
+  // loopback MCP response it blocks on is the only way out, so anything written
+  // there in that window is silently lost (#1170: an ask_user answer rides the
+  // same step as the conclusion tool result and always reaches stdin before the
+  // HTTP response unblocks the CLI). Permission and hook waits are excepted:
+  // the control protocol answers them over stdin, so the CLI must keep reading.
+  steerDropsInput(session) {
+    return session?.running === true
+      && !session.dead
+      && !session.retired
+      && (session.pendingToolUses.size > 0 || session.awaitingToolResult)
+      && session.pendingPermissions.size === 0
+      && session.pendingHooks.size === 0
+  }
+
   steer(session, input) {
     return session.steer(input)
   }

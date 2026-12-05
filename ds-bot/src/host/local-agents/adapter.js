@@ -2063,6 +2063,14 @@ export class LocalAgentAdapter extends LlmAdapter {
         live.queue.push({ blocks, ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}) })
         return Promise.resolve()
       }
+      // A CLI blocked on a tool_result never reads stdin, so a steer written in
+      // that window is silently lost (#1170). Queue the input instead; the drain
+      // sends it as the next prompt when the turn closes, inside the same step —
+      // the design's own fallback for a CLI that cannot take the steer.
+      if (live.engine.steerDropsInput?.(live.engineSession) === true) {
+        live.queue.push({ blocks, ...(flushedContext !== undefined && flushedContext.length > 0 ? { flushedContext } : {}) })
+        return Promise.resolve()
+      }
       if (flushedContext !== undefined && flushedContext.length > 0) live.flushedContext = flushedContext
       // Steering lands on a turn that is still running. When the CLI finished the
       // turn behind a card — the usual case for an answer that arrives late — the
