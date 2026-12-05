@@ -39209,9 +39209,9 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-group-msg,.bt-group-name{max-width:100%}
 .bt-q{width:100%;max-width:none;padding:12px 14px;border-radius:16px}
 .bt-q.bt-q-settled{--bt-q-px:14px}
-.bt-q-inline .bt-q,.bt-q-inline .dv-view,.bt-q-inline .dv-q{width:100%;max-width:100%}
-.bt-q .bt-q-opt,.bt-q button,.bt-q-inline .dv-view button,.dv-seg.dv-view-seg button{min-height:44px}
-.bt-q-opt-label,.bt-q-inline .dv-q-label{white-space:normal;overflow-wrap:anywhere}
+.bt-q-inline .bt-q{width:100%;max-width:100%}
+.bt-q .bt-q-opt,.bt-q button,.dv-seg.dv-view-seg button{min-height:44px}
+.bt-q-opt-label,.bt-q .dv-q-label{white-space:normal;overflow-wrap:anywhere}
 .bt-dialog-log{padding-left:12px;padding-right:12px}
 .bt-exchange .bt-dialog-log{padding-left:12px;padding-right:12px}
 }
@@ -46492,6 +46492,7 @@ function ToolApprovalCard({
   headMeta = null,
   onOpenChat = null,
   openChatLabel = "",
+  ariaLabel = null,
   className = ""
 }) {
   const cardRef = (0, import_react27.useRef)(null);
@@ -46522,6 +46523,7 @@ function ToolApprovalCard({
   const scopeText = canAlways ? alwaysAllowScopeLabel(approval.alwaysAllow) : "";
   const reviewNote = approval.review ? approval.review.status === "reviewing" ? t("Reviewing this action…") : approval.review.reason || "" : "";
   const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : approval.tool || approval.taskTitle || "";
+  const shownTitle = title ?? t("Waiting for approval");
   const keys = raised && !readOnly;
   const off = busy || readOnly;
   return (0, import_react27.createElement)(
@@ -46537,7 +46539,8 @@ function ToolApprovalCard({
       tabIndex: raised && !readOnly ? 0 : void 0,
       dotTone: icon3 ? null : "star",
       icon: icon3,
-      title: title ?? t("Waiting for approval"),
+      title: shownTitle,
+      ariaLabel: ariaLabel ?? void 0,
       headMeta,
       badge: tool ? (0, import_react27.createElement)("span", { className: "bt-approval-tool", title: tool }, tool) : null,
       busy,
@@ -46567,7 +46570,7 @@ function ToolApprovalCard({
       ] : onOpenChat ? [{ key: "open", label: openChatLabel || t("Open chat"), variant: "secondary", onClick: onOpenChat }] : null
     },
     code ? (0, import_react27.createElement)("pre", { className: "bt-approval-code" }, (0, import_react27.createElement)("code", null, code)) : null,
-    detailText && detailText !== title ? (0, import_react27.createElement)("p", { className: "bt-approval-text" }, detailText) : null,
+    detailText && (typeof shownTitle !== "string" || detailText.trim() !== shownTitle.trim()) ? (0, import_react27.createElement)("p", { className: "bt-approval-text" }, detailText) : null,
     reason ? (0, import_react27.createElement)("p", { className: "bt-approval-reason" }, reason) : null,
     reviewNote ? (0, import_react27.createElement)("p", { className: "bt-approval-review", role: "status" }, reviewNote) : null,
     scopeText ? (0, import_react27.createElement)("p", { className: "bt-approval-scope" }, scopeText) : null
@@ -47494,6 +47497,7 @@ body{
 body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) * 100%)}
 .bt-q{--dv-q-edge:var(--bt-q-edge);--dv-q-rule:var(--bt-q-rule);--dv-q-rule-2:var(--bt-q-rule-2)}
 .bt-view-card:hover .dv-view-tools,.bt-view-settled:hover .dv-view-tools{opacity:1}
+.bt-view-card>.bt-q-head>.bt-card-icon{width:22px;height:22px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
 /* Option rows in a blueprint read exactly like a question card's rows. */
 .bt-view-card:not(.bt-q-raised)>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
@@ -82102,6 +82106,7 @@ function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = fals
     className: "bt-approval-fill",
     icon: showBot ? (0, import_react96.createElement)(BotMark, { bot, size: 18, state: "alert" }) : null,
     headMeta: showBot ? whoMeta(bot, approval.at) : null,
+    ariaLabel: t("{name} is waiting for your approval", { name: bot.name }),
     onOpenChat: () => actions.openSession(bot.id),
     openChatLabel: t("Open {name}'s chat", { name: bot.name })
   });
@@ -85439,10 +85444,13 @@ function ItemAvatar({ item, bot, room: room2, roster, size = 20 }) {
 function ItemBody({ item, bot, summary, roster, actions, hooks }) {
   const [busy, setBusy] = (0, import_react106.useState)(false);
   const inFlightRef = (0, import_react106.useRef)(null);
-  const run2 = (make) => {
+  const run2 = (make, { rethrow = false } = {}) => {
     if (inFlightRef.current) return inFlightRef.current;
     setBusy(true);
-    const pending = Promise.resolve().then(make).catch((error) => actions.reportError?.(error, "inbox")).finally(() => {
+    const pending = Promise.resolve().then(make).catch((error) => {
+      if (rethrow) throw error;
+      actions.reportError?.(error, "inbox");
+    }).finally(() => {
       inFlightRef.current = null;
       setBusy(false);
     });
@@ -85458,8 +85466,8 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
   );
   const guardedActions = {
     ...actions,
-    answerApproval: (id, choice) => run2(() => actions.answerApproval(id, choice)),
-    computerAppAnswer: (id, choice) => run2(() => actions.computerAppAnswer(id, choice)),
+    answerApproval: (id, choice) => run2(() => actions.answerApproval(id, choice), { rethrow: true }),
+    computerAppAnswer: (id, choice) => run2(() => actions.computerAppAnswer(id, choice), { rethrow: true }),
     ...bot ? {
       openBrowser: (id) => {
         actions.openSession?.(bot.id);
@@ -85893,8 +85901,8 @@ var INBOX_CSS = `
 .bt-ib-link{flex:none;display:inline-flex;align-items:center;gap:2px;height:24px;padding:0 6px;border:0;border-radius:6px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
 .bt-ib-link:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-ib-detail{padding:14px 16px}
-.bt-ib-page .bt-ib-detail .bt-q-inline,.bt-ib-page .bt-ib-detail .bt-q-inline:has(>.dv-view-bare){margin:0;max-width:none;width:100%;order:0}
-.bt-ib-page .bt-ib-detail .bt-q,.bt-ib-page .bt-ib-detail .bt-q-inline .bt-q,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-view,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-q,.bt-ib-page .bt-ib-detail .dv-view,.bt-ib-page .bt-ib-detail .dv-q{margin:0;max-width:none;width:100%;order:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;animation:none}
+.bt-ib-page .bt-ib-detail .bt-q-inline{margin:0;max-width:none;width:100%;order:0}
+.bt-ib-page .bt-ib-detail .bt-q{margin:0;max-width:none;width:100%;order:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;animation:none}
 .bt-ib-page .bt-ib-detail .bt-q-submit,.bt-ib-page .bt-ib-detail .dv-q-submit{animation:none}
 .bt-ib-compact{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .bt-ib-compact-text{min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink)}

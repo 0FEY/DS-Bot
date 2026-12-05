@@ -115,6 +115,7 @@ export function ToolApprovalCard({
   headMeta = null,
   onOpenChat = null,
   openChatLabel = '',
+  ariaLabel = null,
   className = '',
 }) {
   const cardRef = useRef(null)
@@ -149,6 +150,7 @@ export function ToolApprovalCard({
     ? (approval.review.status === 'reviewing' ? t('Reviewing this action…') : (approval.review.reason || ''))
     : ''
   const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : (approval.tool || approval.taskTitle || '')
+  const shownTitle = title ?? t('Waiting for approval')
   const keys = raised && !readOnly
   const off = busy || readOnly
 
@@ -163,7 +165,8 @@ export function ToolApprovalCard({
     tabIndex: raised && !readOnly ? 0 : undefined,
     dotTone: icon ? null : 'star',
     icon,
-    title: title ?? t('Waiting for approval'),
+    title: shownTitle,
+    ariaLabel: ariaLabel ?? undefined,
     headMeta,
     badge: tool ? h('span', { className: 'bt-approval-tool', title: tool }, tool) : null,
     busy,
@@ -183,7 +186,7 @@ export function ToolApprovalCard({
         : null,
   },
   code ? h('pre', { className: 'bt-approval-code' }, h('code', null, code)) : null,
-  detailText && detailText !== title ? h('p', { className: 'bt-approval-text' }, detailText) : null,
+  detailText && (typeof shownTitle !== 'string' || detailText.trim() !== shownTitle.trim()) ? h('p', { className: 'bt-approval-text' }, detailText) : null,
   reason ? h('p', { className: 'bt-approval-reason' }, reason) : null,
   reviewNote ? h('p', { className: 'bt-approval-review', role: 'status' }, reviewNote) : null,
   scopeText ? h('p', { className: 'bt-approval-scope' }, scopeText) : null)

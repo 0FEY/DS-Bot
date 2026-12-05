@@ -175,6 +175,7 @@ export function ApprovalCard({ approval, bot, actions, showBot = false, readOnly
     className: 'bt-approval-fill',
     icon: showBot ? h(BotMark, { bot, size: 18, state: 'alert' }) : null,
     headMeta: showBot ? whoMeta(bot, approval.at) : null,
+    ariaLabel: t('{name} is waiting for your approval', { name: bot.name }),
     onOpenChat: () => actions.openSession(bot.id),
     openChatLabel: t("Open {name}'s chat", { name: bot.name }),
   })
