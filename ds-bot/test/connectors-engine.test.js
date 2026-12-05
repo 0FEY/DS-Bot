@@ -3558,3 +3558,88 @@ test('connector-set offFor on mail persists in mailView, preserves multiple bots
   assert.deepEqual(rt.connectorOffFor('m1'), [])
   assert.deepEqual(rt.connectorOffFor('m2'), ['mail_'])
 })
+
+// Regression for #1095: the github connector's upstream answering HTTP 400 must
+// leave the connector in a visible error state — retryable later — without any
+// rejection escaping unhandled. DSH ends the whole host process on an unhandled
+// rejection, so one escaping promise anywhere on this path is exactly how a
+// connector failure used to kill the host. This test drives the REAL
+// @deepseek-ai/dsh-mcp-client through the connector engine against an upstream
+// that answers 400, then recovers it.
+test('an upstream HTTP 400 leaves a retryable error state and never leaks a rejection', async (t) => {
+  const plugin = await import('@deepseek-ai/dsh-mcp-client')
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => plugin } } })
+  const tools = new Map()
+  ctx.plugin = (mounted, config) => {
+    const disposers = []
+    const fiber = { uid: 1 }
+    const child = {
+      root: ctx, fiber, get() {}, logger: ctx.logger, on() {}, inject() {},
+      effect(fn) { disposers.push(fn()) },
+      tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
+    }
+    const startup = mounted.apply(child, mounted.Config(config))
+    return {
+      await: () => startup,
+      async dispose() { fiber.uid = null; for (const dispose of disposers.reverse()) await dispose() },
+    }
+  }
+  let healthy = false
+  const upstream = createServer(async (req, res) => {
+    if (!healthy) { res.writeHead(400, { 'content-type': 'application/json' }); res.end('{}'); return }
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    let rpc = {}
+    try { rpc = JSON.parse(raw) } catch { /* GET/DELETE probes carry no body */ }
+    if (rpc.method === 'initialize') {
+      res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 's1' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'mock', version: '1' } } }))
+    } else if (rpc.method === 'notifications/initialized') {
+      res.writeHead(202).end()
+    } else if (rpc.method === 'tools/list') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [{ name: 'probe', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] } }))
+    } else if (req.method === 'DELETE') {
+      res.writeHead(200).end()
+    } else {
+      res.writeHead(404).end()
+    }
+  })
+  t.after(async () => {
+    await ctx.dispose()
+    upstream.closeAllConnections()
+    await new Promise(resolve => upstream.close(resolve))
+    rmSync(home, { recursive: true, force: true })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+
+  const rejections = []
+  const onRejection = reason => rejections.push(reason)
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+
+  const rt = createRuntime(ctx, { home, github: false })
+  await rt.load()
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: `http://127.0.0.1:${upstream.address().port}/target` })
+
+  // The mount runs in the background; wait for the failure to settle into status.
+  const deadline = Date.now() + 10000
+  let row
+  while (Date.now() < deadline) {
+    row = rt.connectorsView().connectors?.find(r => r.id === 'target')
+    if (row?.state === 'error') break
+    await delay(25)
+  }
+  assert.equal(row?.state, 'error', 'a 400 upstream surfaces as a visible connector error, not a silent or fatal one')
+  for (let index = 0; index < 6; index += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(rejections, [], 'no rejection may escape unhandled — one kills the whole host process')
+
+  // The connector recovers: fix the upstream, retry, and the tools come up.
+  healthy = true
+  await rt.connectorEndpoint('connector-retry', { id: 'target' })
+  const retryDeadline = Date.now() + 10000
+  while (Date.now() < retryDeadline && !tools.has('mcp__target__probe')) await delay(25)
+  assert.equal(tools.has('mcp__target__probe'), true, 'retry after the upstream recovers mounts the tools again')
+  assert.deepEqual(rejections, [])
+})

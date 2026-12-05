@@ -658,10 +658,16 @@ export function install(rt) {
     if (item.transport === 'stdio') return { transport: 'stdio', serverName: item.name, command: item.command, args: resolveList(item.args, botId, item), env: resolveValues(item.env, botId, item), failOnStartupError: true }
     return { transport: 'streamable-http', serverName: item.name, url: resolveUrl(item.url, botId, item), headers: resolveValues(item.headers, botId, item), failOnStartupError: true }
   }
+  // Disposal can race the host unloading the agent scope this mount registered its
+  // tools into: calling the unregister after the fiber is gone throws INACTIVE_EFFECT.
+  // DSH ends the whole host process on an unhandled rejection, so one throwing
+  // unregister must neither escape nor keep the fiber disposal from running.
   const disposeMount = async mount => {
     if (mount) {
       mount.active = false
-      for (const unregister of mount.registrations) unregister()
+      for (const unregister of mount.registrations) {
+        try { unregister() } catch (error) { rt.warn('ds-bot: dropping a capability registration failed: %s', error?.message ?? error) }
+      }
     }
     if (mount?.fiber) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
   }

@@ -1184,3 +1184,55 @@ test('a saved capability that shadows a built-in name is left out of the built-i
   assert.deepEqual([...skills.get('chief').keys()].sort(), ['bug-fix-goal', 'prove-it-works', 'sharpen-ask', 'verification-skill'])
   assert.equal(mounts.some(record => record.config?.serverName === 'blast-radius'), false)
 })
+
+// Regression for #1095: a capability mount whose tool/skill unregistration throws
+// (the agent scope can already be unloading when a reconcile detaches the entry,
+// and DSH unregister throws INACTIVE_EFFECT then) must not turn disposeMount into
+// a rejecting promise — pruneAgent fires it as `void disposeMount(mount)`, so a
+// rejection escapes as an unhandled rejection, and DSH ends the whole host process
+// on one. The unregistration error is a warning, and the rest of disposal runs.
+test('a throwing unregistration during detach warns and never leaks a rejection', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt, ctx, mounts, skills } = env
+  const agent = testAgent('chief', mounts, skills)
+  rt.resolveAgent = async () => agent
+  await created(env)({ agent })
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', content: 'Instructions' }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'guide', mode: 'catalog' }, 'chief')
+  assert.equal(await rt.usePack('chief', 'guide'), 'guide: ready')
+  const skillsMap = skills.get('chief')
+  assert.equal(skillsMap.has('guide'), true)
+
+  const rejections = []
+  const onRejection = reason => rejections.push(reason)
+  process.on('unhandledRejection', onRejection)
+  t.after(() => process.off('unhandledRejection', onRejection))
+  const warnings = []
+  const originalWarn = rt.warn
+  rt.warn = (...args) => { warnings.push(args.join(' ')); originalWarn(...args) }
+  t.after(() => { rt.warn = originalWarn })
+
+  // Simulate the host scope race: the unregister ds-bot captured now throws, the
+  // way cordis unregister throws INACTIVE_EFFECT once the fiber is being unloaded.
+  const originalDelete = skillsMap.delete
+  skillsMap.delete = () => { throw new Error('INACTIVE_EFFECT: the scope is already unloading') }
+
+  await rt.changeCapabilityAttachment('detach', { name: 'guide' }, 'chief')
+  // Let any floating rejection settle through the microtask and macrotask queues.
+  for (let index = 0; index < 8; index += 1) await new Promise(resolve => setImmediate(resolve))
+
+  assert.deepEqual(rejections, [], 'detach must not leak an unhandled rejection (host process dies on one)')
+  assert.ok(warnings.some(line => /dropping a capability registration failed/.test(line)),
+    'the unregistration failure is downgraded to a warning')
+  skillsMap.delete = originalDelete
+
+  // A healthy unregistration path disposes the mount as before.
+  await rt.changeCapabilityAttachment('attach', { name: 'guide', mode: 'catalog' }, 'chief')
+  assert.equal(await rt.usePack('chief', 'guide'), 'guide: ready')
+  assert.equal(skillsMap.has('guide'), true)
+  await rt.changeCapabilityAttachment('detach', { name: 'guide' }, 'chief')
+  for (let index = 0; index < 4; index += 1) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(skillsMap.has('guide'), false)
+  assert.deepEqual(rejections, [])
+})
