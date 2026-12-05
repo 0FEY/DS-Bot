@@ -2402,6 +2402,16 @@ export function install(rt) {
             else rt.roomInbox.delete(room.id)
           }
         }
+        if (runningRound(room.id) === undefined && !finalizing.has(room.id)) {
+          const currentLater = laterPosts.get(room.id)
+          if (Array.isArray(currentLater) && currentLater.length > 0) {
+            const keptLater = currentLater.filter(p => !(p?.botId === undefined && (p.rpcId === rpcId || (inboxId !== '' && p.messageId === inboxId))))
+            if (keptLater.length !== currentLater.length) {
+              if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
+              else laterPosts.delete(room.id)
+            }
+          }
+        }
         clearFailedRoomLedgerHandover(room.id, identity)
         if (isRoomIdentityCancelled(room, identity)) {
           markRoomLedgerDispatched(room, rec.seq, { all: true, cancelled: true, rpcId, ...(inboxId !== '' ? { messageId: inboxId } : {}) })
@@ -8881,7 +8891,9 @@ export function install(rt) {
         if (Number.isInteger(matched?.seq)) queuedSeqs.add(matched.seq)
       }
     }
-    for (const post of laterPosts.get(room.id) ?? []) collectQueuedPostSeq(post)
+    if (activeRound !== undefined || finalizing.has(room.id)) {
+      for (const post of laterPosts.get(room.id) ?? []) collectQueuedPostSeq(post)
+    }
     const roomAgentRunning = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))?.status === 'running'
     if (roomAgentRunning) {
       for (const post of rt.roomInbox.get(room.id) ?? []) collectQueuedPostSeq(post)
@@ -9231,6 +9243,21 @@ export function install(rt) {
       if (keptInbox.length !== currentRoomInbox.length) {
         if (keptInbox.length > 0) rt.roomInbox.set(room.id, keptInbox)
         else rt.roomInbox.delete(room.id)
+      }
+    }
+    if (running === undefined && !finalizing.has(room.id)) {
+      const currentLater = laterPosts.get(room.id)
+      if (Array.isArray(currentLater) && currentLater.length > 0) {
+        const keptLater = currentLater.filter((post) => {
+          if (post?.botId !== undefined) return true
+          if (Number.isInteger(post?.ledgerDispatchSeq)) return !batchSeqSet.has(post.ledgerDispatchSeq)
+          const matched = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId: post?.messageId, rpcId: post?.rpcId })
+          return !(matched !== undefined && batchSeqSet.has(matched.seq))
+        })
+        if (keptLater.length !== currentLater.length) {
+          if (keptLater.length > 0) laterPosts.set(room.id, keptLater)
+          else laterPosts.delete(room.id)
+        }
       }
     }
     for (const { record } of batch) {
