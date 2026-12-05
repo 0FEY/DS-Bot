@@ -1554,6 +1554,8 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
   const { root: rr, rt: recovered } = restarted
   const deliveries = entry => (rr.agents.get(entry.target)?.session.snapshotEvents() ?? [])
     .filter(e => e.type === 'user/message' && e.data?.content?.some(b => b.text?.includes(entry.text)))
+  const handoffCommitted = entry => (rr.agents.get(entry.target)?.session.snapshotEvents() ?? [])
+    .some(e => e.type === 'user/message' && (e.data?.source ?? e.data?.message?.source)?.handoff === true)
   const optionsSeen = []
   const resolveAgent = recovered.resolveAgent
   recovered.resolveAgent = (sid, options) => {
@@ -1581,9 +1583,10 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
     assert.deepEqual(optionsSeen[0], { activationTimeoutMs: 80, activationCancelTimeoutMs: 160 })
     block = false
     release.resolve()
+    await settle(() => handoffCommitted(blocked), 2500, 'blocked target handoff commits after its activation is released')
     await recheck
     await recovered.heldBack()
-    await settle(() => deliveries(blocked).length === 1, 2500, 'blocked target forwards after its activation is released')
+    await settle(() => deliveries(blocked).length === 1, 1500, 'blocked target forwards after its activation is released')
     assert.equal(deliveries(ready).length, 1)
     assert.equal(deliveries(late).length, 1)
     assert.equal(deliveries(blocked).length, 1)
@@ -1591,6 +1594,70 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
     block = false
     release.resolve()
     await initial
+  }
+})
+
+test('real DSH retarget during an unacknowledged forward does not duplicate the transferred input', { timeout: 15_000 }, async (t) => {
+  const { root, rt, teamDir, seenPrompts } = await createRealDshHost(t, {})
+  await rt.adoptLiveWork()
+  const bot = await rt.createBot({ name: 'Retarget Fixture', role: 'Tester', model: 'pool-test/m1' })
+  const target = rt.chatOf(bot.id)
+  await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+  const { sessionId: source } = await rt.createManagedSession({ cwd: teamDir })
+  const sourceAgent = root.agents.get(source)
+  const text = 'Independent review request to run only once'
+  const transferId = 'handoff-retarget-original'
+  const hasSource = () => sourceAgent.inbox.nextTurn.some(m => m.source?.transferId === transferId)
+  const count = sid => (root.agents.get(sid)?.session.snapshotEvents() ?? []).filter(e => e.type === 'user/message' && e.data?.source?.transferId === transferId).length
+  const modelCalls = () => [...seenPrompts.values()].flat().filter(history => history.some(m => m.role === 'user' && m.text.includes(text))).length
+  sourceAgent.send(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', transferId } }), 'next-turn', false)
+  await root.sessions.flush(sourceAgent.session)
+  rt.state.bots[bot.id].segments = [{ sessionId: source, endedAt: Date.now() - 1000 }]
+  rt.state.switching[source] = { botId: bot.id }
+  await rt.save()
+
+  const flushEntered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.after(() => release.resolve())
+  const originalFlush = root.sessions.flush
+  let held = false
+  let firstFinished = false
+  root.sessions.flush = async function (session, ...args) {
+    const result = await originalFlush.call(this, session, ...args)
+    if (session.id === target && !held) {
+      held = true
+      flushEntered.resolve()
+      await release.promise
+    }
+    return result
+  }
+  const first = rt.heldBack().finally(() => { firstFinished = true })
+  try {
+    await Promise.race([flushEntered.promise, delay(2500).then(() => { throw new Error('target forward flush not reached') })])
+    await settle(() => count(target) === 1 && root.agents.get(target)?.status === 'idle', 2500, 'first target finished the original request')
+    assert.equal(modelCalls(), 1)
+    assert.equal(hasSource(), true, 'source keeps the original until the flush caller is released')
+    assert.equal(firstFinished, false)
+
+    const next = (await rt.recoverNewPart(bot.id, target, { manual: true, clean: true })).sessionId
+    await settle(() => rt.chatOf(bot.id) === next && next !== target && root.agents.get(next)?.status === 'idle', 2500, 'manual new part completed')
+    assert.equal(count(next), 0, 'the manual switch itself does not forward the old input')
+    const beforeRetry = modelCalls()
+    const second = rt.heldBack()
+    await delay(500)
+    assert.equal(count(next), 0, 'retargeted recovery waits for the in-flight forward instead of duplicating it')
+    assert.equal(modelCalls() - beforeRetry, 0, 'retargeted recovery does not start a duplicate model turn')
+
+    release.resolve()
+    await Promise.all([first, second])
+    assert.equal(hasSource(), false, 'the acknowledged first forward retires the source copy')
+    assert.equal(count(target), 1)
+    assert.equal(count(next), 0, 'the retargeted successor never receives the same transferId')
+    assert.equal(modelCalls(), 1, 'the transferred input reaches the model exactly once')
+  } finally {
+    release.resolve()
+    root.sessions.flush = originalFlush
+    await first
   }
 })
 

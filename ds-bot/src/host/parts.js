@@ -35,7 +35,7 @@ import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, split
 import { stripToolCallTags } from '../shared/assistant-text.js'
 import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
-import { isMissingSessionError, ownChatSessions, pushThreadPart, successorOfMovedPart, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
+import { foregroundAddress, isMissingSessionError, ownChatSessions, pushThreadPart, roomMemberAddress, successorOfMovedPart, taskAddress, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
 import { findMalformedToolHistory } from './session-log-repair.js'
 import { checkShownView, normalizeView, readViewReply, viewCardText, viewReply, viewReplyText } from 'deep-view/core'
 
@@ -3389,15 +3389,36 @@ export function install(rt) {
     return unknown ? 'unknown' : 'absent'
   }
 
+  // Recovery ownership belongs to the logical conversation, not to the mutable
+  // successor Session. A foreground chat, one task thread, one room membership, or a
+  // room's own Session keeps one key across every consecutive part switch, so a retry
+  // after A → B cannot run beside a retargeted A → C; unrelated conversations still
+  // recover in parallel.
+  function heldBackKeyOf(sessionId, owner) {
+    if (owner?.botId !== undefined) {
+      const thread = threadOfPart(rt.botOf(owner.botId), sessionId)
+      if (thread?.thread === 'task') return taskAddress(thread.taskId) ?? `task:${thread.taskId}`
+      if (owner.roomId !== undefined) return roomMemberAddress(owner.roomId, owner.botId) ?? `room:${owner.roomId}:${owner.botId}`
+      if (thread?.thread === 'current') return foregroundAddress(owner.botId) ?? `dm:${owner.botId}`
+      if (owner.next !== undefined) {
+        const taskOwner = rt.taskOwners?.get(owner.next)
+        if (taskOwner?.taskId !== undefined) return taskAddress(taskOwner.taskId) ?? `task:${taskOwner.taskId}`
+        if (rt.chatOwners?.has(owner.next)) return foregroundAddress(owner.botId) ?? `dm:${owner.botId}`
+      }
+      return foregroundAddress(owner.botId) ?? `dm:${owner.botId}`
+    }
+    if (owner?.roomId !== undefined) return `room:${owner.roomId}`
+    return `session:${sessionId}`
+  }
+
   function heldBackUnitsFor(key) {
-    // Each successor (and each same-part rollback) is an independent recovery unit:
-    // one cold source activation may consume its own bounded budget, but it must not
-    // hold back input owned by another target Session.
+    // Inside one conversation there is at most one live successor, so its recovery
+    // units are serialized by the caller. Independent conversations use other keys.
     const units = []
     const targets = new Map()
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+      if (heldBackKeyOf(sessionId, owner) !== key) continue
       const target = threadTargetOf(sessionId, owner)
-      if (target !== key) continue
       if (target === sessionId) units.push({ kind: 'same', sessionId })
       else if (!targets.has(target)) targets.set(target, { kind: 'target', target })
     }
@@ -3405,7 +3426,7 @@ export function install(rt) {
     return units
   }
 
-  function runHeldBackTarget(key) {
+  function runHeldBackKey(key) {
     let run = heldBackRuns.get(key)
     if (run !== undefined) {
       run.again = true
@@ -3417,11 +3438,15 @@ export function install(rt) {
       do {
         run.again = false
         const units = heldBackUnitsFor(key)
-        if (units.length > 0) {
-          const settled = await Promise.allSettled(units.map(unit => handOnHeld(unit)))
-          const failed = settled.find(result => result.status === 'rejected')
-          if (failed !== undefined) throw failed.reason
+        let failure
+        for (const unit of units) {
+          try {
+            await handOnHeld(unit)
+          } catch (error) {
+            failure ??= error
+          }
         }
+        if (failure !== undefined) throw failure
       } while (run.again)
     })().finally(() => {
       if (heldBackRuns.get(key) === run) heldBackRuns.delete(key)
@@ -3432,9 +3457,9 @@ export function install(rt) {
   function heldBack() {
     const keys = new Set()
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
-      keys.add(threadTargetOf(sessionId, owner))
+      keys.add(heldBackKeyOf(sessionId, owner))
     }
-    const runs = [...keys].map(key => runHeldBackTarget(key))
+    const runs = [...keys].map(key => runHeldBackKey(key))
     if (runs.length === 0) return Promise.resolve()
     if (runs.length === 1) return runs[0]
     return Promise.allSettled(runs).then((settled) => {
