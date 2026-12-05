@@ -202,7 +202,12 @@ export default {
           || message.reply_to_message?.from?.is_bot === true && selfName !== '' && message.reply_to_message?.from?.username === selfName.slice(1)
           || /^\/\w+@/.test(raw) && raw.toLowerCase().includes(selfName.toLowerCase())
         )
-        const { images, files, notes } = await fileBlocks(message)
+        // The host drops a group message that does not address the Bot, so its
+        // media is never fetched: a download that keeps failing would otherwise
+        // hold the offset and stall every later update behind a message no one reads.
+        const { images, files, notes } = kind === 'group' && !mentioned
+          ? { images: [], files: [], notes: [] }
+          : await fileBlocks(message)
         const body = kind === 'group' ? strip(raw) : raw
         await handlers.onMessage({
           chat: { key: String(chat.id), kind, title: chat.title ?? nameOf(from) },
