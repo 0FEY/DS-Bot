@@ -1424,7 +1424,7 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
 }
 
 export function ProfileUpdateCell({ node }) {
-  const source = node.data.source
+  const source = node?.data?.source
   return source?.kind === 'bot' && source.role === 'update'
     ? h('div', { className: 'bt-event' }, t('Profile updated'))
     : h(CellEmpty)

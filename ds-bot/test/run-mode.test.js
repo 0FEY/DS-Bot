@@ -792,7 +792,8 @@ test('a fresh CLI session gets a long handoff word for word', async (t) => {
   }
   const long = `[Handoff · part 2]\n${'x'.repeat(40_000)}\nthe end`
   const old = Array.from({ length: 20 }, (_, index) => message(`o${index}`, `old ${index} ${'y'.repeat(3000)}`))
-  await send(adapter, 's1', [message('h', long, { kind: 'ds-bot', handoff: true }), ...old, message('m1', 'and now')])
+  const answer = { id: 'answered-old', role: 'assistant', content: [{ type: 'text', text: 'Earlier work completed.' }] }
+  await send(adapter, 's1', [message('h', long, { kind: 'ds-bot', handoff: true }), ...old, answer, message('m1', 'and now')])
   assert.ok(prompts[0].includes(long), 'the handoff is whole')
   assert.match(prompts[0], /User: and now\n\n\[Current input\]\n\nEarlier messages and tool actions are reference only\.[^\n]+$/, 'the latest input is the last message before the replay instructions')
   assert.ok(prompts[0].length < long.length + 30_000, 'the rest keeps its window')

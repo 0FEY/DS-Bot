@@ -4109,6 +4109,7 @@ test('replay drops images outside the replay window without reading their attach
   const msgs = [
     imageMsg('m0', 'ancient image', oldRef),
     ...Array.from({ length: 13 }, (_, i) => user(`m${i + 1}`, `turn ${i + 1}`)),
+    { id: 'answered', role: 'assistant', content: [{ type: 'text', text: 'Earlier requests completed.' }] },
     imageMsg('m14', 'latest image', recentRef),
   ]
   const out = await collect(adapter.stream(options('s1', msgs, { provider: 'local-codex-cli', model: 'gpt-5.1-codex' })))

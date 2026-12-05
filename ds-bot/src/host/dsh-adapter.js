@@ -5,6 +5,7 @@ import { readdir } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, HISTORY_TIMEOUT_MS, MESSAGE_INLINE_MAX, REPLY_KIND, SOURCE_KIND, TEXT_KEPT } from './constants.js'
+import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
 import { isContextOnlySource } from './context-messages.js'
 import { headOf, textOf } from './text.js'
 import { serviceOf } from './services.js'
@@ -942,7 +943,7 @@ export function install(rt) {
         source: {
           kind: SOURCE_KIND,
           form: 'relay',
-          role: 'note',
+          role: note.payload?.role ?? 'note',
           silent: true,
           idempotencyKey: key,
           coordWorkId: noteWorkId,
@@ -1000,14 +1001,17 @@ export function install(rt) {
     let work = workId && coordDb && !coordDb.isClosed() ? coordDb.getWork(workId) : undefined
     if (!workId && coordDb && !coordDb.isClosed()) {
       if (typeof target === 'string' && target !== '') {
-        const byId = coordDb.getWork(target)
-        const byAddr = byId ?? coordDb.getWorkByLogicalAddress(target)
-        const bySess = byAddr ?? coordDb.getWorkBySessionId(target)
-        work = bySess
+        const byAddress = coordDb.getWork(target) ?? coordDb.getWorkByLogicalAddress(target)
+        work = byAddress ?? coordDb.getWorkBySessionId(target)
+        const chatBotId = byAddress === undefined ? rt.chatOwners?.get?.(target) : undefined
+        // A delegation can share the Bot's own session. Only that live chat can
+        // fall back to foreground; explicit work addresses keep their scope.
+        const ownChat = chatBotId !== undefined && rt.chatOf?.(chatBotId) === target
+        if (ownChat && work?.kind !== 'foreground' && TERMINAL_WORK_STATUSES.has(work?.status)) work = undefined
         workId = work?.workId
         if (!workId && !coordDb.readonly) {
           const fgBotId = target.startsWith('fg:') ? target.slice(3)
-            : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : undefined)
+            : (target.startsWith('foreground:') ? target.slice('foreground:'.length) : ownChat ? chatBotId : undefined)
           const fgBot = fgBotId ? rt.botOf?.(fgBotId) : undefined
           if (fgBot !== undefined) {
             try {
@@ -2782,7 +2786,7 @@ export function install(rt) {
             source: {
               kind: SOURCE_KIND,
               form: 'relay',
-              role: 'note',
+              role: note.payload?.role ?? 'note',
               silent: true,
               idempotencyKey: noteKey,
               coordWorkId: work.workId,

@@ -58860,7 +58860,7 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
   });
 }
 function ProfileUpdateCell({ node }) {
-  const source = node.data.source;
+  const source = node?.data?.source;
   return source?.kind === "bot" && source.role === "update" ? (0, import_react53.createElement)("div", { className: "bt-event" }, t("Profile updated")) : (0, import_react53.createElement)(CellEmpty);
 }
 function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {

@@ -840,3 +840,73 @@ test('#3061: a stale delivery-status timeout cannot pause a newer claim', async 
   assert.equal(latest.claimToken, newClaim.claimToken)
   assert.equal(latest.activeDeliveryKey, newDeliveryKey)
 })
+
+
+test('#3204: profile updates survive the SQLite note fallback after a delegated work finishes', async (t) => {
+  const { ctx, rt, agents, delegate, emit } = await createRig(t)
+  const writer = agents.get('dm-b')
+  assert.equal(writer.appendNote, undefined)
+  await delegate({ to: 'Writer', goal: 'Completed work before the profile update' })
+  const task = rt.coordDb.getWorkBySessionId('dm-b')
+  assert.equal(task.kind, 'task')
+  const [, original] = writer.calls[0]
+  await emit('dm-b', 'turn/start', { turn: 1 })
+  await emit('dm-b', 'user/message', { content: original.content, source: original.source })
+  await emit('dm-b', 'assistant/message', { message: { role: 'assistant', content: [{ type: 'text', text: 'Finished.' }] } })
+  await emit('dm-b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settle(() => rt.coordDb.getWork(task.workId).status === 'done')
+  assert.equal(rt.coordDb.getForegroundWork('b'), undefined)
+  assert.equal(rt.coordDb.getWorkBySessionId('dm-b').workId, task.workId)
+
+  const calls = writer.calls.length
+  await rt.updateBot('b', { instructions: 'Review the current document.' })
+  assert.equal(writer.calls.length, calls)
+  assert.deepEqual(rt.coordDb.listInbox(task.workId).filter(item => item.kind === 'note'), [])
+  const fg = rt.coordDb.getForegroundWork('b')
+  assert.ok(fg, 'the update creates or reuses the foreground work')
+  const notes = rt.coordDb.listInbox(fg.workId, { unreadOnly: true })
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].kind, 'note')
+  assert.equal(notes[0].payload.role, 'update')
+
+  ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+  const input = { role: 'user', content: [{ type: 'text', text: 'Open the new document.' }], source: { kind: 'user' } }
+  const step = { agent: writer, step: 1, messages: [input], signal: AbortSignal.timeout(5_000) }
+  const decide = (ctx.listeners.get('agent/pre-step') ?? [])
+    .reduceRight((next, listener) => () => listener(step, next), async () => ({ kind: 'enter', messages: [input] }))
+  const decision = await decide()
+  const profile = decision.messages.find(message => message.source?.coordWorkId === fg.workId)
+  assert.ok(profile)
+  assert.ok(decision.messages.includes(input))
+  assert.ok(decision.messages.indexOf(profile) < decision.messages.indexOf(input))
+  assert.equal(profile.source.role, 'update')
+  assert.equal(profile.source.silent, true)
+  assert.match(textOf(profile.content), /Review the current document/)
+  assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 1)
+  await emit('dm-b', 'user/message', { content: profile.content, source: profile.source })
+  assert.equal(rt.coordDb.listInbox(fg.workId, { unreadOnly: true }).length, 0)
+})
+
+
+test('#3204: unaddressed own-chat notes use foreground without redirecting explicit finished work', async (t) => {
+  const { rt, agents } = await createRig(t)
+  const { work: task } = rt.coordDb.createWork({
+    botId: 'b', kind: 'task', status: 'done', sessionId: 'dm-b',
+  })
+  assert.equal(rt.coordDb.getWorkBySessionId('dm-b').workId, task.workId)
+  assert.equal(rt.coordDb.getWorkBySessionId('dm-c'), undefined)
+  const explicit = await rt.dispatchNote(task.workId, 'About the finished work')
+  assert.equal(explicit.queuedInDb, false)
+  assert.equal(rt.coordDb.getForegroundWork('b'), undefined)
+  for (const botId of ['b', 'c']) {
+    await rt.deliver({ toId: botId, text: 'For the next turn', role: 'note', wake: false })
+    const fg = rt.coordDb.getForegroundWork(botId)
+    assert.ok(fg)
+    const notes = rt.coordDb.listInbox(fg.workId, { unreadOnly: true })
+    assert.equal(notes.length, 1)
+    assert.equal(notes[0].kind, 'note')
+    assert.match(notes[0].payload.renderedText, /For the next turn/)
+    assert.equal(agents.get(rt.chatOf(botId)).calls.length, 0)
+  }
+  assert.equal(rt.coordDb.listInbox(task.workId, { unreadOnly: true }).length, 0)
+})

@@ -1056,24 +1056,69 @@ test('#3204: replay labels unread input and preserves context without treating i
   const note = user('note', 'Read this later', { kind: 'bot', role: 'note' })
   const handoff = user('handoff', 'Part opened with a handoff', { kind: 'bot', role: 'handoff', handoff: true })
   const pending = [user('b', 'First unread request'), user('c', 'Second unread request')]
-  const replay = async (messages, preserve = []) => {
-    const blocks = await buildReplayPack({
-      messages, preserve, isClockSource,
-      ownMemorySource: 'ds-bot-own-memory',
-      groupMemorySource: 'ds-bot-group-memory',
-      memoryUpdateSource: 'ds-bot-memory-update',
-      blocksOfMessage: message => message.content,
-      mergeTextBlocks: values => values,
-      freshMemory: { own: 'Latest memory' },
-      ownHeading: '# Your memory',
-    })
-    return blocks.map(block => block.text).join('\n')
-  }
-  const markers = text => [...text.matchAll(/^User: (.*)\n\[Current input\]$/gm)].map(match => match[1])
-  const active = await replay([old, answer, update, handoff, ...pending, note], [old, ...pending])
-  assert.deepEqual(markers(active), ['First unread request', 'Second unread request'])
+  const active = await replay3204([old, answer, update, handoff, ...pending, note], [old, ...pending])
+  assert.deepEqual(replayMarkers3204(active), ['First unread request', 'Second unread request'])
   assert.match(active, /Latest memory[\s\S]*Already handled[\s\S]*Profile changed[\s\S]*Part opened with a handoff[\s\S]*Read this later/)
-  assert.deepEqual(markers(await replay([old, answer])), [])
-  assert.deepEqual(markers(await replay([old, answer, update, handoff, note])), [])
-  assert.deepEqual(markers(await replay([note, pending[0]])), ['First unread request'])
+  assert.deepEqual(replayMarkers3204(await replay3204([old, answer])), [])
+  assert.deepEqual(replayMarkers3204(await replay3204([old, answer, update, handoff, note])), [])
+  assert.deepEqual(replayMarkers3204(await replay3204([note, pending[0]])), ['First unread request'])
+})
+
+
+async function replay3204(messages, preserve = [], limits) {
+  const blocks = await buildReplayPack({
+    messages, preserve, limits, isClockSource,
+    ownMemorySource: 'ds-bot-own-memory',
+    groupMemorySource: 'ds-bot-group-memory',
+    memoryUpdateSource: 'ds-bot-memory-update',
+    blocksOfMessage: (message, { maxText }) => message.content.map(block =>
+      block.type === 'text' ? { ...block, text: block.text.slice(0, maxText) } : block),
+    mergeTextBlocks: values => values,
+    freshMemory: { own: 'Latest memory' },
+    ownHeading: '# Your memory',
+  })
+  return blocks.map(block => block.text).join('\n')
+}
+
+const replayMarkers3204 = text => [...text.matchAll(/^User: (.*)\n\[Current input\]$/gm)].map(match => match[1])
+
+test('#3204: cold replay preserves every unread input across the history budget without preserve', async () => {
+  const first = 'The entire first unread request must survive'
+  const second = 'The entire second unread request must survive'
+  const messages = [
+    user('completed', 'Discardable answered request'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Completed response' }] },
+    user('first', first),
+    user('second', second),
+    user('note', 'Quiet tail', { kind: 'bot', role: 'note', silent: true }),
+  ]
+  const text = await replay3204(messages, undefined, { messages: 1, totalMax: 2, bytes: 20, lineMax: 8 })
+  assert.deepEqual(replayMarkers3204(text), [first, second])
+  assert.match(text, /Quiet tail/)
+  assert.doesNotMatch(text, /Discardable answered request/)
+})
+
+test('#3204: a mid-turn tool result does not mark the original input answered', async () => {
+  const messages = [
+    user('completed', 'Previous work'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Final answer' }] },
+    user('new', 'Inspect the document'),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'read-1', name: 'read' }] },
+    { role: 'tool', toolCallId: 'read-1', content: [{ type: 'text', text: 'Document contents' }] },
+    user('steer', 'Also check the summary'),
+  ]
+  assert.deepEqual(replayMarkers3204(await replay3204(messages)), ['Inspect the document', 'Also check the summary'])
+  const complete = { role: 'assistant', content: [{ type: 'text', text: 'Document checked' }] }
+  assert.deepEqual(replayMarkers3204(await replay3204([...messages, complete])), [])
+})
+
+test('#3204: a replay with no unread input does not ask for an answer to a current input', async () => {
+  const text = await replay3204([
+    user('done', 'Answered work'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Finished' }] },
+    user('profile', 'A quiet update', { kind: 'bot', role: 'update' }),
+  ])
+  assert.doesNotMatch(text, /Current input/)
+  assert.match(text, /Do not rerun completed work/)
+  assert.match(text, /continue any explicitly pending work/i)
 })

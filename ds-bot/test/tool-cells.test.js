@@ -1504,4 +1504,5 @@ test('#3204: only a profile update gets a visible event in the passive context c
   assert.match(text(render('update')), /Profile updated/)
   assert.doesNotMatch(text(render('update')), /Private instructions/)
   assert.ok(emptied(render('note')))
+  assert.ok(emptied(expand(ProfileUpdateCell({ node: {} }))))
 })

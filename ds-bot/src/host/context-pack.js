@@ -243,9 +243,11 @@ export async function buildReplayPack({
   let memoryUpdates = 0
   let memoryUpdateBytes = 0
   const body = (messages ?? []).filter(message => message.role !== 'system')
-  const unanswered = body.slice(body.findLastIndex(message => message.role === 'assistant') + 1)
+  const lastAnswer = body.findLastIndex((message, index) => message.role === 'assistant'
+    && body[index + 1]?.role !== 'tool'
+    && !message.content?.some(block => block?.type === 'tool-call'))
+  const unanswered = body.slice(lastAnswer + 1)
     .filter(message => message.role === 'user' && !isContextOnlyMessage(message) && message.source?.handoff !== true)
-  const latestInput = unanswered.at(-1)
   const currentInputs = new Set(unanswered)
   const latest = body.at(-1)
   const latestNonClock = [...body].reverse().find(message => !isClockSource(message.source))
@@ -259,7 +261,7 @@ export async function buildReplayPack({
   for (const message of [...body].reverse()) {
     const sourceKind = message.source?.kind
     const isCurrentInput = currentInputs.has(message)
-    const keepWhole = message === latestInput || message === latest || message === latestNonClock || preserveSet.has(message)
+    const keepWhole = isCurrentInput || message === latest || message === latestNonClock || preserveSet.has(message)
     if (!keepWhole && isClockSource(message.source)) continue
     if (sourceKind === ownMemorySource && message !== latestOwnMem) continue
     if (sourceKind === groupMemorySource && message !== latestGroupMem) continue
@@ -312,10 +314,13 @@ export async function buildReplayPack({
   if (injectFreshOwn) headerParts.push(freshMemory.own)
   if (freshMemory?.group !== undefined) headerParts.push(freshMemory.group)
   headerParts.push('The conversation so far (oldest first):')
+  const continuation = unanswered.length > 0
+    ? 'Answer user messages followed by [Current input] and continue any explicitly pending work described by a handoff or a new tool result.'
+    : 'Continue any explicitly pending work described by a handoff or a new tool result.'
   return mergeTextBlocks([
     { type: 'text', text: headerParts.join('\n\n') },
     ...picked.flat(),
-    { type: 'text', text: 'Earlier messages and tool actions are reference only. Do not rerun completed work. Answer user messages followed by [Current input] and continue any explicitly pending work described by a handoff or a new tool result.' },
+    { type: 'text', text: `Earlier messages and tool actions are reference only. Do not rerun completed work. ${continuation}` },
   ])
 }
 
