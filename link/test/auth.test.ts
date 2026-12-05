@@ -60,7 +60,8 @@ test('required mode rejects unauthenticated peers, accepts valid Ed25519 JWT, an
     const { code } = registry.openPairing()
 
     // Unauthenticated HostLink gets ACCOUNT_AUTH_REQUIRED
-    let authErrCode: string | undefined
+    let resolveAuthErr!: (code: string) => void
+    const authErrPromise = new Promise<string>((resolve) => { resolveAuthErr = resolve })
     const unauthHost = new HostLink({
       url: server.url,
       identity: hostId,
@@ -69,13 +70,19 @@ test('required mode rejects unauthenticated peers, accepts valid Ed25519 JWT, an
       authorize: (id, pk, hello) => registry.authorize(id, pk, hello),
       handle: async () => ({ ok: true }),
       retryMs: [50, 200],
-      onAuthError: (c) => { authErrCode = c },
+      onAuthError: (c) => { resolveAuthErr(c) },
     })
-    unauthHost.start()
-    await new Promise(resolve => setTimeout(resolve, 150))
-    assert.equal(authErrCode, 'ACCOUNT_AUTH_REQUIRED')
-    assert.equal(unauthHost.authError, 'ACCOUNT_AUTH_REQUIRED')
-    await unauthHost.stop()
+    try {
+      unauthHost.start()
+      const authErrCode = await Promise.race([
+        authErrPromise,
+        new Promise<string>((_, reject) => setTimeout(() => reject(new Error('timed out waiting for ACCOUNT_AUTH_REQUIRED')), 5_000).unref()),
+      ])
+      assert.equal(authErrCode, 'ACCOUNT_AUTH_REQUIRED')
+      assert.equal(unauthHost.authError, 'ACCOUNT_AUTH_REQUIRED')
+    } finally {
+      await unauthHost.stop()
+    }
 
     // Authenticated HostLink + authenticated phone complete full Noise IK RPC
     const nowSec = Math.floor(Date.now() / 1000)
