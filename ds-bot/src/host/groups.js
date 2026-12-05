@@ -55,7 +55,7 @@ import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasonin
 import { foregroundAddress, roomMemberAddress } from './threads.js'
 import { GROUP_REF, output } from './tools.js'
 import { failureLine } from './turns.js'
-import { REPLY_ELISION, parseReplies, presentedFiles, relayRange } from '../shared/group-replies.js'
+import { REPLY_ELISION, parseReplies, presentedFiles, relayRange, stripRelayPrefix } from '../shared/group-replies.js'
 import { viaIsIm, viaOf } from '../shared/im-platforms.js'
 import { captureMentionRefs, mentionSpans, referenceSpans, speakerOf } from '../shared/mentions.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
@@ -1542,6 +1542,7 @@ export function install(rt) {
         try { await handle?.close?.() } catch {}
       }
     }
+    const hasPersistenceBackend = typeof ctx.get?.('sessionQuery')?.observeSession === 'function'
     if (typeof rt.readSessionEvidence === 'function' && typeof sessionId === 'string' && sessionId !== '') {
       try {
         const evidence = await rt.readSessionEvidence(sessionId, AbortSignal.timeout(2_000), { preferPersisted: true })
@@ -1555,12 +1556,19 @@ export function install(rt) {
           }
           return { persistedSeqs, unpersistedSeqs }
         }
+        if (
+          !hasPersistenceBackend
+          && (evidence?.status === 'unavailable'
+            || (evidence?.status === 'not_found' && evidence?.persisted === false && evidence?.source === 'unknown'))
+        ) {
+          return { persistedSeqs: seqList, unpersistedSeqs: [] }
+        }
         return { persistedSeqs: [], unpersistedSeqs: seqList, ...(evidence?.error !== undefined ? { error: evidence.error } : {}) }
       } catch (error) {
         return { persistedSeqs: [], unpersistedSeqs: seqList, error }
       }
     }
-    return { persistedSeqs: [], unpersistedSeqs: seqList }
+    return { persistedSeqs: seqList, unpersistedSeqs: [] }
   }
   const readMemberSessionReceiptState = async (sessionId, cache) => {
     if (typeof sessionId !== 'string' || sessionId === '') return { status: 'not_found', sessionId }
@@ -2055,28 +2063,43 @@ export function install(rt) {
     }
     return fixed
   }
-  const collectUnhandledNativeRoomTurns = (events, { includeOpenTurn = false } = {}) => {
+  const collectUnhandledNativeRoomTurns = (events, { includeOpenTurn = false, includeAsyncRelayed = false } = {}) => {
     if (!Array.isArray(events) || events.length === 0) return []
     const unhandled = []
     let turnUsers = []
     let turnRelayCallIds = new Set()
     let sawToolRequest = false
     let sawRelaySucceeded = false
+    let sawAsyncRelayResult = false
+    let asyncRelayAnchor
     let sawPlainAssistantText = false
     const resetTurn = () => {
       turnUsers = []
       turnRelayCallIds = new Set()
       sawToolRequest = false
       sawRelaySucceeded = false
+      sawAsyncRelayResult = false
+      asyncRelayAnchor = undefined
       sawPlainAssistantText = false
+    }
+    const pushTurnUsers = (asyncRelayed) => {
+      for (const item of turnUsers) {
+        unhandled.push({
+          ...item,
+          ...(asyncRelayed ? { asyncRelay: true, ...(typeof asyncRelayAnchor === 'string' && asyncRelayAnchor !== '' ? { relayAnchor: asyncRelayAnchor } : {}) } : {}),
+        })
+      }
     }
     for (const ev of events) {
       if (ev === null || typeof ev !== 'object') continue
       if (ev.type === 'user/message' && ev.data?.source?.kind === 'user') {
         const rpcId = typeof ev.data?.source?.rpcId === 'string' ? ev.data.source.rpcId.trim() : ''
         const inboxId = typeof ev.data?.id === 'string' ? ev.data.id.trim() : ''
-        if (rpcId !== '' && !rpcId.startsWith('api:')) {
-          if (sawRelaySucceeded) resetTurn()
+        if (rpcId !== '' && !rpcId.startsWith('api:') && !rpcId.startsWith('im:')) {
+          if (sawRelaySucceeded) {
+            if (includeAsyncRelayed && sawAsyncRelayResult && turnUsers.length > 0) pushTurnUsers(true)
+            resetTurn()
+          }
           turnUsers.push({ ev, rpcId, inboxId })
         }
         continue
@@ -2116,26 +2139,66 @@ export function install(rt) {
           || (Array.isArray(ev.data?.message?.content) && ev.data.message.content.some(block => block?.isError === true))
         if (!isError && typeof callId === 'string' && turnRelayCallIds.has(callId)) {
           sawRelaySucceeded = true
+          try {
+            const parsed = JSON.parse(stripRelayPrefix(textOf(ev.data?.message?.content)))
+            if (Number.isInteger(parsed?.from) && typeof parsed?.anchor === 'string' && parsed.anchor !== '') {
+              sawAsyncRelayResult = true
+              asyncRelayAnchor = parsed.anchor
+            }
+          } catch {}
         }
         continue
       }
       if (ev.type === 'turn/end') {
         const reasonKind = ev.data?.reason?.kind
-        const handled = sawRelaySucceeded || (sawPlainAssistantText && !sawToolRequest && reasonKind !== 'error' && reasonKind !== 'interrupted')
-        if (!handled && turnUsers.length > 0) unhandled.push(...turnUsers)
+        const relayDone = sawRelaySucceeded && !(includeAsyncRelayed && sawAsyncRelayResult)
+        const plainTextDone = sawPlainAssistantText && !sawToolRequest && reasonKind !== 'error' && reasonKind !== 'interrupted'
+        if (!(relayDone || plainTextDone) && turnUsers.length > 0) {
+          pushTurnUsers(sawRelaySucceeded && sawAsyncRelayResult)
+        }
         resetTurn()
       }
     }
-    if (includeOpenTurn && !sawRelaySucceeded && turnUsers.length > 0) {
-      unhandled.push(...turnUsers)
+    if (includeOpenTurn && (!sawRelaySucceeded || (includeAsyncRelayed && sawAsyncRelayResult)) && turnUsers.length > 0) {
+      pushTurnUsers(sawRelaySucceeded && sawAsyncRelayResult)
     }
     return unhandled
   }
+  const isAsyncRelayCoveredByCompletedRound = (records, { rpcId, inboxId, relayAnchor } = {}) => {
+    if (!Array.isArray(records) || records.length === 0) return false
+    const completedRounds = []
+    let sessionSeq
+    for (const rec of records) {
+      if (rec === null || typeof rec !== 'object') continue
+      if (rec.event === 'round' && Number.isInteger(rec.from) && Number.isInteger(rec.to)) {
+        completedRounds.push(rec)
+        continue
+      }
+      if (
+        sessionSeq === undefined
+        && rec.event === undefined
+        && rec.session === true
+        && Number.isInteger(rec.seq)
+        && ((rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === rpcId)
+          || (inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === inboxId))
+      ) {
+        sessionSeq = rec.seq
+      }
+    }
+    if (completedRounds.length === 0) return false
+    return completedRounds.some(roundRec => (
+      (typeof relayAnchor === 'string' && relayAnchor !== '' && roundRec.anchor === relayAnchor)
+      || (Number.isInteger(sessionSeq) && sessionSeq >= roundRec.from && sessionSeq <= roundRec.to)
+    ))
+  }
   // Reconstructs durable `dispatch: 'pending'` ledger handovers from persisted room session
-  // events when a native room turn ended without a succeeding `group_relay` (including pre-relay
-  // errors, `TOOL_NOT_STARTED`, `TOOL_OUTCOME_UNKNOWN`, or an unclosed crashed turn when the room
-  // agent is not running) AND no non-session ledger record exists on disk. Never touches active
-  // turns, `api:` runs, cancelled identities, or messages that already have a non-session ledger row.
+  // events when a native room turn lacks a non-session ledger dispatch row — whether the turn
+  // ended before relay (`TOOL_NOT_STARTED`), mid-relay (`TOOL_OUTCOME_UNKNOWN`), crashed unclosed,
+  // or returned an async `group_relay` result (`asyncRelay: true`) before all target members
+  // persisted receipt on disk (and no live round is active). Subsequent per-member receipt
+  // reconciliation skips members who already persisted `roomMessageIdentities` and dispatches
+  // only missing members. Never touches active turns, `api:`/`im:` runs, legacy non-async
+  // relays, cancelled identities, or messages that already have a non-session ledger row.
   const reconstructOrphanedNativeRoomTurnsFromEvents = async (roomOrId, events, options = {}) => {
     const room = typeof roomOrId === 'string' ? rt.roomOf(roomOrId) : roomOrId
     if (
@@ -2148,7 +2211,10 @@ export function install(rt) {
     ) return 0
     const roomSid = rt.sessionOfRoom(room)
     const liveRoomAgent = ctx.get?.('agents')?.get?.(roomSid)
-    const orphaned = collectUnhandledNativeRoomTurns(events, { includeOpenTurn: liveRoomAgent?.status !== 'running' })
+    const orphaned = collectUnhandledNativeRoomTurns(events, {
+      includeOpenTurn: liveRoomAgent?.status !== 'running',
+      includeAsyncRelayed: !rt.roomActive(room.id),
+    })
     if (orphaned.length === 0) {
       pendingColdRoomReconstructions.delete(room.id)
       return 0
@@ -2169,9 +2235,10 @@ export function install(rt) {
     let created = 0
     let hadFailure = false
     let hadConcurrentInFlight = false
-    for (const { ev, rpcId, inboxId } of orphaned) {
+    for (const { ev, rpcId, inboxId, asyncRelay, relayAnchor } of orphaned) {
       const identity = { inboxId: inboxId || undefined, rpcId }
       if (hasExistingLedgerDispatch(rpcId, inboxId)) continue
+      if (asyncRelay === true && isAsyncRelayCoveredByCompletedRound(rt.ledger?.records?.(book) ?? [], { rpcId, inboxId, relayAnchor })) continue
       if (isRoomIdentityCancelled(room, identity)) continue
       if (findInFlightRoomDrain(room.id, identity) !== undefined) {
         hadConcurrentInFlight = true
@@ -2192,13 +2259,13 @@ export function install(rt) {
       const confirmed = Array.isArray(options.persistedEvents)
         ? eventsHaveRoomNativeUserMessage(options.persistedEvents, identity)
         : await confirmRoomNativeUserMessagePersisted(room, { rpcId, ...(inboxId !== '' ? { messageId: inboxId } : {}) }, options)
+      if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) break
       if (!confirmed) {
         hadFailure = true
         pendingColdRoomReconstructions.add(room.id)
         schedulePendingRoomLedgerRetry(room.id)
         continue
       }
-      if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) break
       if (hasExistingLedgerDispatch(rpcId, inboxId) || isRoomIdentityCancelled(room, identity)) continue
       if (findInFlightRoomDrain(room.id, identity) !== undefined) {
         hadConcurrentInFlight = true
@@ -2268,6 +2335,11 @@ export function install(rt) {
           if (set.size === 0) reconstructingRoomLedger.delete(room.id)
         }
       }
+    }
+    if (disposed || rt.deletingRooms?.has(room.id) || rt.roomOf(room.id) !== room || rt.readOnly?.() !== undefined) {
+      pendingColdRoomReconstructions.delete(room.id)
+      clearPendingRoomLedgerRetry(room.id)
+      return created
     }
     if (hadFailure) {
       pendingColdRoomReconstructions.add(room.id)
@@ -6925,7 +6997,7 @@ export function install(rt) {
       finalizing.add(room.id)
       rt.roomProgress.delete(key)
       round.to = room.seq
-      rt.ledger.append(bookOf(room.id), { event: 'round', from: round.from, to: round.to, passed: round.passed, failed: round.failed, ...(signal.aborted ? { stopped: true } : {}), time: Date.now() })
+      rt.ledger.append(bookOf(room.id), { event: 'round', from: round.from, to: round.to, ...(typeof holder?.anchor === 'string' && holder.anchor !== '' ? { anchor: holder.anchor } : {}), passed: round.passed, failed: round.failed, ...(signal.aborted ? { stopped: true } : {}), time: Date.now() })
     }
     try {
       if (signal.aborted) {
@@ -8433,8 +8505,9 @@ export function install(rt) {
       ? liveRoomSession.snapshotEvents()
       : (Array.isArray(extraRoomEvents) ? extraRoomEvents : undefined)
     if (Array.isArray(sessionEvents) && sessionEvents.length > 0) {
-      const unhandled = collectUnhandledNativeRoomTurns(sessionEvents, { includeOpenTurn: true })
-      for (const { rpcId, inboxId } of unhandled) {
+      const unhandled = collectUnhandledNativeRoomTurns(sessionEvents, { includeOpenTurn: true, includeAsyncRelayed: true })
+      for (const { rpcId, inboxId, asyncRelay, relayAnchor } of unhandled) {
+        if (asyncRelay === true && isAsyncRelayCoveredByCompletedRound(records, { rpcId, inboxId, relayAnchor })) continue
         const hasRow = records.some(rec => (
           rec !== null
           && typeof rec === 'object'
