@@ -8442,3 +8442,220 @@ test('PR #3128 R24 P1: reference-bearing recovery round never admits plain C dur
     assert.equal(copiesOf(textOf(wInputs2[0].data), mutatedMarker), 0, 'Writer input must NOT re-read mutated reference session')
   }
 })
+
+test('PR #3128 R25 P1: inbox drain never pulls plain C into an open reference round, and startRound splits laterPosts at every reference-bearing post during finalizing', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const copiesOf = (text, needle) => String(text).split(needle).length - 1
+  const roomInputs = events => events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room')
+
+  // Case 1 (R24 P1-1): plain C sent while room agent is in maintenance and reference round B is open
+  // must NOT be drained into B's round; Chief must never receive B's reference snapshot.
+  {
+    const host = await createRealDshWebHost(t, { withSessionReferences: true })
+    const roster = (await host.postBot('state', {})).body.value
+    const chief = roster.bots.find(bot => bot.id === roster.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: 'WriterR25A', role: 'Writer' })).body.value
+    const refSource = (await host.postBot('create-bot', { name: 'RefSourceR25A', role: 'Source' })).body.value
+    const refSid = (await host.postBot('state', {})).body.value.bots.find(b => b.id === refSource.id).sessionId
+    const room = (await host.postBot('create-room', { name: 'R25DrainIso', members: [chief.id, writer.id] })).body.value
+    const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+    const book = `group-${room.id}`
+
+    const refB = `r25refb${randomUUID().replaceAll('-', '')}`
+    assert.deepEqual((await host.postBot('send', { sessionId: refSid, requestId: randomUUID(), text: refB })).body, { ok: true, value: true })
+    const { agent: refAgent } = await host.root.sessionController.resolveAgent(refSid)
+    await refAgent.whenIdle()
+    assert.equal(await host.root.sessions.flush(refAgent.session), true)
+
+    const ridB = randomUUID()
+    const ridC = randomUUID()
+    const markerB = `r25b${randomUUID().replaceAll('-', '')}`
+    const markerC = `r25c${randomUUID().replaceAll('-', '')}`
+    const textB = `@${writer.name} ${markerB} ${formatSessionReferenceMention({ sessionId: refSid, label: 'RefB' })}`
+    const textC = `@${chief.name} ${markerC}`
+
+    const realDeliver = host.rt.deliver
+    const atWriterB = Promise.withResolvers()
+    const releaseWriterB = Promise.withResolvers()
+    host.rt.deliver = async function (args) {
+      if (args.roomId === room.id && args.toId === writer.id && args.text.includes(markerB)) {
+        atWriterB.resolve()
+        await releaseWriterB.promise
+      }
+      return realDeliver.call(this, args)
+    }
+
+    const enteredMaint = Promise.withResolvers()
+    const releaseMaint = Promise.withResolvers()
+    t.after(() => {
+      releaseMaint.resolve()
+      releaseWriterB.resolve()
+      host.rt.deliver = realDeliver
+    })
+
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridB, text: textB })).body, { ok: true, value: true })
+    await Promise.race([atWriterB.promise, delay(6000).then(() => assert.fail('B round deliver gate not reached'))])
+    const { agent } = await host.root.sessionController.resolveAgent(sid)
+    await agent.whenIdle()
+
+    const activeB = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+    assert.ok(activeB?.references?.length > 0 && activeB?.userIdentities?.has(`rpc:${ridB}`), 'B reference round must be active')
+
+    // Hold room agent in maintenance, send plain C, and nudge B's active round to exercise `drainRoomInbox`.
+    const maint = agent.runMaintenance(() => {
+      enteredMaint.resolve()
+      return releaseMaint.promise
+    })
+    await Promise.race([enteredMaint.promise, delay(5000).then(() => assert.fail('maint not entered'))])
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridC, text: textC })).body, { ok: true, value: true })
+    activeB.nudge?.()
+    await delay(250)
+
+    assert.ok(!activeB.userIdentities.has(`rpc:${ridC}`), 'inbox drain must NEVER merge plain C into open reference round B')
+    assert.equal(host.rt.ledger.records(book).filter(r => r.dispatch === 'pending' && r.rpcId === ridC).length, 0, 'C must stay out of B round drain')
+
+    releaseMaint.resolve()
+    await maint
+    await agent.whenIdle()
+    releaseWriterB.resolve()
+    await settle(() => !host.rt.roomActive(room.id) && host.rt.roomOf(room.id).sessions[chief.id] !== undefined && host.rt.roomOf(room.id).sessions[writer.id] !== undefined, 7000, 'B and C rounds did not finish')
+
+    for (const bot of [chief, writer]) {
+      const mSid = host.rt.roomOf(room.id).sessions[bot.id]
+      const mAgent = host.root.get('agents')?.get(mSid)
+      if (mAgent) { await mAgent.whenIdle(); assert.equal(await host.root.sessions.flush(mAgent.session), true) }
+    }
+    await host.rt.ledger.flush()
+
+    const rounds = host.rt.ledger.records(book).filter(r => r.event === 'round')
+    const bRound = rounds.find(r => r.userIdentities?.includes(`rpc:${ridB}`))
+    const cRound = rounds.find(r => r.userIdentities?.includes(`rpc:${ridC}`))
+    assert.ok(bRound && cRound && bRound !== cRound, 'B and C must settle in strictly separate rounds')
+
+    const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
+    const wEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[writer.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    const cEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[chief.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    const wInputsB = roomInputs(wEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridB}`) || textOf(ev.data).includes(markerB))
+    const cInputsC = roomInputs(cEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridC}`) || textOf(ev.data).includes(markerC))
+    assert.equal(wInputsB.length, 1, 'Writer must receive B once')
+    assert.equal(textOf(wInputsB[0].data).includes(refB), true, 'Writer B input must include refB')
+    assert.equal(cInputsC.length, 1, 'Chief must receive C once')
+    assert.equal(copiesOf(textOf(cInputsC[0].data), refB), 0, 'Chief C input must NEVER contain B reference snapshot')
+    assert.equal(textOf(cInputsC[0].data).includes('Conversations the user referenced in this round:'), false, 'Chief C input must have no reference block')
+  }
+
+  // Case 2 (R24 P1-2): during `finalizing` of round B, `laterPosts` already holds reference-bearing D;
+  // native `group_relay` for plain C arrives during `finalizing`. `startRound` must split `[D, C]` so
+  // D and C settle in separate rounds and Chief never sees D's reference snapshot.
+  {
+    const host = await createRealDshWebHost(t, { withSessionReferences: true })
+    const roster = (await host.postBot('state', {})).body.value
+    const chief = roster.bots.find(bot => bot.id === roster.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: 'WriterR25B', role: 'Writer' })).body.value
+    const refSource = (await host.postBot('create-bot', { name: 'RefSourceR25B', role: 'Source' })).body.value
+    const refSid = (await host.postBot('state', {})).body.value.bots.find(b => b.id === refSource.id).sessionId
+    const room = (await host.postBot('create-room', { name: 'R25FinalizingIso', members: [chief.id, writer.id] })).body.value
+    const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+    const book = `group-${room.id}`
+
+    const refD = `r25refd${randomUUID().replaceAll('-', '')}`
+    assert.deepEqual((await host.postBot('send', { sessionId: refSid, requestId: randomUUID(), text: refD })).body, { ok: true, value: true })
+    const { agent: refAgent } = await host.root.sessionController.resolveAgent(refSid)
+    await refAgent.whenIdle()
+    assert.equal(await host.root.sessions.flush(refAgent.session), true)
+
+    const ridB = randomUUID()
+    const ridD = randomUUID()
+    const ridC = randomUUID()
+    const markerB = `r25fb${randomUUID().replaceAll('-', '')}`
+    const markerD = `r25fd${randomUUID().replaceAll('-', '')}`
+    const markerC = `r25fc${randomUUID().replaceAll('-', '')}`
+    const textB = `@${writer.name} ${markerB}`
+    const textD = `@${writer.name} ${markerD} ${formatSessionReferenceMention({ sessionId: refSid, label: 'RefD' })}`
+    const textC = `@${chief.name} ${markerC}`
+
+    const realDeliver = host.rt.deliver
+    const realGoalDrive = host.rt.goalDrive
+    const atWriterB = Promise.withResolvers()
+    const releaseWriterB = Promise.withResolvers()
+    const atFinalizingB = Promise.withResolvers()
+    const releaseFinalizingB = Promise.withResolvers()
+    let pausedFinalizing = false
+    host.rt.deliver = async function (args) {
+      if (args.roomId === room.id && args.toId === writer.id && args.text.includes(markerB)) {
+        atWriterB.resolve()
+        await releaseWriterB.promise
+      }
+      return realDeliver.call(this, args)
+    }
+    host.rt.goalDrive = async function (targetRoom, targetRound, ...rest) {
+      if (targetRoom?.id === room.id && !pausedFinalizing && targetRound?.userIdentities?.has(`rpc:${ridB}`)) {
+        pausedFinalizing = true
+        atFinalizingB.resolve()
+        await releaseFinalizingB.promise
+      }
+      return realGoalDrive?.call(this, targetRoom, targetRound, ...rest)
+    }
+    t.after(() => {
+      releaseWriterB.resolve()
+      releaseFinalizingB.resolve()
+      host.rt.deliver = realDeliver
+      host.rt.goalDrive = realGoalDrive
+    })
+
+    // Start plain round B and pause at Writer deliver.
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridB, text: textB })).body, { ok: true, value: true })
+    await Promise.race([atWriterB.promise, delay(6000).then(() => assert.fail('B deliver gate not reached'))])
+    const { agent } = await host.root.sessionController.resolveAgent(sid)
+    await agent.whenIdle()
+
+    // While B is open, send reference-bearing D via native `group_relay` -> `joinRound` bounces D to `laterPosts`.
+    const resultsBeforeD = agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridD, text: textD })).body, { ok: true, value: true })
+    await settle(() => agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length >= resultsBeforeD + 1, 6000, 'D relay result')
+    await agent.whenIdle()
+
+    // Release B so it enters `finalizing` (paused inside `goalDrive`: `roomActive` true, no active `roomProgress`).
+    releaseWriterB.resolve()
+    await Promise.race([atFinalizingB.promise, delay(6000).then(() => assert.fail('B finalizing gate not reached'))])
+    assert.equal(host.rt.roomActive(room.id), true, 'room must be active in finalizing')
+    assert.equal([...host.rt.roomProgress.values()].some(r => r.roomId === room.id), false, 'roomProgress must be empty during finalizing')
+
+    // Send plain C via native `group_relay` during `finalizing` -> queued after D in `laterPosts`.
+    const resultsBeforeC = agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridC, text: textC })).body, { ok: true, value: true })
+    await settle(() => agent.session.snapshotEvents().filter(ev => ev.type === 'tool/result').length >= resultsBeforeC + 1, 6000, 'C relay result during finalizing')
+    await agent.whenIdle()
+
+    // Release `finalizing` -> `startRound` must split `[D, C]` into two strictly separate rounds!
+    releaseFinalizingB.resolve()
+    await settle(() => !host.rt.roomActive(room.id) && host.rt.roomOf(room.id).sessions[chief.id] !== undefined, 7000, 'D and C rounds did not finish')
+
+    for (const bot of [chief, writer]) {
+      const mSid = host.rt.roomOf(room.id).sessions[bot.id]
+      const mAgent = host.root.get('agents')?.get(mSid)
+      if (mAgent) { await mAgent.whenIdle(); assert.equal(await host.root.sessions.flush(mAgent.session), true) }
+    }
+    await host.rt.ledger.flush()
+
+    const rounds = host.rt.ledger.records(book).filter(r => r.event === 'round')
+    const dRound = rounds.find(r => r.userIdentities?.includes(`rpc:${ridD}`))
+    const cRound = rounds.find(r => r.userIdentities?.includes(`rpc:${ridC}`))
+    assert.ok(dRound && cRound && dRound !== cRound, 'D and C must settle in strictly separate rounds after finalizing')
+    assert.ok(!dRound.userIdentities.includes(`rpc:${ridC}`), 'D round must not include C')
+    assert.ok(!cRound.userIdentities.includes(`rpc:${ridD}`), 'C round must not include D')
+
+    const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withSessionReferences: true })
+    const wEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[writer.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    const cEv = await witness.rt.readSessionEvidence(host.rt.roomOf(room.id).sessions[chief.id], AbortSignal.timeout(5000), { preferPersisted: true })
+    const wInputsD = roomInputs(wEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridD}`) || textOf(ev.data).includes(markerD))
+    const cInputsC = roomInputs(cEv.events).filter(ev => ev.data?.source?.roomMessageIdentities?.includes(`rpc:${ridC}`) || textOf(ev.data).includes(markerC))
+    assert.equal(wInputsD.length, 1, 'Writer must receive D once')
+    assert.equal(textOf(wInputsD[0].data).includes(refD), true, 'Writer D input must include refD')
+    assert.equal(cInputsC.length, 1, 'Chief must receive C once')
+    assert.equal(copiesOf(textOf(cInputsC[0].data), refD), 0, 'Chief C input must NEVER contain D reference snapshot')
+    assert.equal(textOf(cInputsC[0].data).includes('Conversations the user referenced in this round:'), false, 'Chief C input must have no reference block')
+  }
+})

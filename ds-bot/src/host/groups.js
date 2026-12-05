@@ -5788,8 +5788,19 @@ export function install(rt) {
     }
   }
 
+  const postHasReferences = post => (post?.references?.length ?? 0) > 0
+  const roundHasReferences = round => (round?.references?.length ?? 0) > 0 || round?.hasReferences === true
+  const canRoundAdmitNewUserLine = round => !round?.kickoff && !roundHasReferences(round)
+  const splitRoundBatch = (queued) => {
+    const list = Array.isArray(queued) ? queued : []
+    if (list.length <= 1 || !list.some(postHasReferences)) return { batch: list, rest: [] }
+    const firstRefAt = list.findIndex(postHasReferences)
+    if (firstRefAt === 0) return { batch: [list[0]], rest: list.slice(1) }
+    return { batch: list.slice(0, firstRefAt), rest: list.slice(firstRefAt) }
+  }
+
   async function drainRoomInbox(room, round, agent, signal) {
-    if (round.kickoff) return
+    if (!canRoundAdmitNewUserLine(round)) return
     pruneCommittedRoomInbox(room, agent)
     const candidates = waitingLines(agent).filter(line => !round.unwritableInboxIds?.has(line.id))
     if (candidates.length === 0) return
@@ -5992,7 +6003,7 @@ export function install(rt) {
     round.nudge = () => { due = true; wake() }
     const onAbort = () => round.nudge?.()
     signal.addEventListener('abort', onAbort, { once: true })
-    const hasDrainableInbox = () => !round.kickoff && waitingLines(agent).some(line => !round.unwritableInboxIds?.has(line.id))
+    const hasDrainableInbox = () => canRoundAdmitNewUserLine(round) && waitingLines(agent).some(line => !round.unwritableInboxIds?.has(line.id))
     try {
       while (!signal.aborted) {
         if (!due) await new Promise((resolve) => { wake = resolve })
@@ -6514,7 +6525,7 @@ export function install(rt) {
         }
         continue
       }
-      const own = round.kickoff || (round.references?.length ?? 0) > 0 || post.kickoff || post.goal !== undefined || post.images !== undefined || (post.references?.length ?? 0) > 0
+      const own = !canRoundAdmitNewUserLine(round) || post.kickoff || post.goal !== undefined || post.images !== undefined || postHasReferences(post)
       if (own) {
         // Back into a scanned queue: leave the in-flight lane before the transfer, so the
         // post is never double-counted (or invisible) while it moves.
@@ -6687,15 +6698,19 @@ export function install(rt) {
   }
 
   function startRound(room, queued, agent, key = randomUUID(), anchor) {
+    const { batch, rest } = splitRoundBatch(queued)
+    if (rest.length > 0) {
+      laterPosts.set(room.id, [...rest, ...(laterPosts.get(room.id) ?? [])])
+    }
     const controller = new AbortController()
     const holder = {
       roomId: room.id,
       slots: [],
       starting: true,
-      hasReferences: (Array.isArray(queued) ? queued : []).some(post => (post?.references?.length ?? 0) > 0),
+      hasReferences: batch.some(postHasReferences),
       abort: controller,
       userIdentities: new Set(
-        (Array.isArray(queued) ? queued : [])
+        batch
           .filter(post => post?.botId === undefined && post?.kickoff !== true)
           .flatMap(post => roomIdentityKeysOf({ inboxId: post?.messageId, rpcId: post?.rpcId })),
       ),
@@ -6704,12 +6719,12 @@ export function install(rt) {
     holder.ready = new Promise((resolve) => { holder.settle = resolve })
     rt.roomProgress.set(key, holder)
     rt.publishFeed?.('live', {})
-    const queuedRecoveredSeqs = (Array.isArray(queued) ? queued : [])
+    const queuedRecoveredSeqs = batch
       .map(post => post?.ledgerDispatchSeq)
       .filter(Number.isInteger)
     let recoveredFinalized = false
     let openingFailed = false
-    const run = runRoundFrom(room, queued, agent, key, controller.signal, holder, () => { recoveredFinalized = true })
+    const run = runRoundFrom(room, batch, agent, key, controller.signal, holder, () => { recoveredFinalized = true })
       .catch((error) => {
         openingFailed = true
         rt.warn('ds-bot: group round in %s failed: %s', room.name, error)
@@ -6745,7 +6760,15 @@ export function install(rt) {
             && rt.roomOf(room.id) === room
             && rt.readOnly?.() === undefined
           ) {
-            if (openingFailed && holder.userIdentities.size > 0) pendingColdRoomReconstructions.add(room.id)
+            const remainingLater = laterPosts.get(room.id) ?? []
+            if (!openingFailed && remainingLater.length > 0 && runningRound(room.id) === undefined && !finalizing.has(room.id)) {
+              laterPosts.delete(room.id)
+              startRound(room, remainingLater, agent)
+              return
+            }
+            if (openingFailed && (holder.userIdentities.size > 0 || remainingLater.some(post => post?.botId === undefined && post?.kickoff !== true))) {
+              pendingColdRoomReconstructions.add(room.id)
+            }
             if (hasPendingRoomLedgerWork(room)) schedulePendingRoomLedgerRetry(room.id)
             else if (!inFlightRecoveredDispatches.has(room.id)) clearPendingRoomLedgerRetry(room.id)
           } else {
@@ -9184,19 +9207,16 @@ export function install(rt) {
     }
     ensureRoomLog(room)
     const running = runningRound(room.id)
-    const runningHasReferences = (running?.references?.length ?? 0) > 0 || running?.hasReferences === true
+    const runningHasReferences = roundHasReferences(running)
     const canJoinRunning = running !== undefined && !running.starting && !running.closed && !running.abort?.signal.aborted
     let batch
     if (canJoinRunning) {
       // Messages carrying session references require their own isolated round — and a running
       // round that already carries session references must never admit unrelated messages, or
       // their speakers would receive the first message's exclusive reference snapshot.
-      batch = (running.kickoff || runningHasReferences) ? [] : pending.filter(item => item.references === undefined)
-    } else if (pending.length > 1 && pending.some(item => item.references !== undefined)) {
-      const firstRefAt = pending.findIndex(item => item.references !== undefined)
-      batch = firstRefAt === 0 ? [pending[0]] : pending.slice(0, firstRefAt)
+      batch = canRoundAdmitNewUserLine(running) ? pending.filter(item => !postHasReferences(item)) : []
     } else {
-      batch = pending
+      batch = splitRoundBatch(pending).batch
     }
     if (batch.length < pending.length) schedulePendingRoomLedgerRetry(room.id)
     if (batch.length === 0) return 0
