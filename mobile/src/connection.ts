@@ -2,6 +2,7 @@ import { Platform } from 'react-native'
 import { phoneName } from './phone-name.ts'
 import { RelayTransport, RpcClient, SecureTransport } from '../../link/src/index.ts'
 import type { PhoneIdentity, SavedComputer } from './store.ts'
+import { canSendCloudTokenToRelay, getCloudAccessToken, invalidateRelayAuthInfo, isAccountAuthError, loadCloudSession, resolveRelayTokenIssuer } from './team/cloud-auth.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
@@ -240,18 +241,37 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
   if (!validServer) {
     throw Object.assign(new Error('Invalid relay server address'), { code: 'SERVER_UNREACHABLE' })
   }
-  const relay = new RelayTransport(computer.server, {
-    deviceId: identity.deviceId,
-    identityKey: identity.publicKey,
-    accessToken: identity.accessToken,
-    targetDeviceId: computer.hostDeviceId,
-  })
-  const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
-    hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
-  })
-  const client = new RpcClient(secure)
-  await client.connect()
-  return client
+  const allowCloudToken = canSendCloudTokenToRelay(computer.server)
+  const connectWith = async (forceRefresh: boolean): Promise<RpcClient> => {
+    const session = allowCloudToken ? await loadCloudSession() : null
+    const expectedIssuer = session
+      ? await resolveRelayTokenIssuer(computer.server, { bypassCache: forceRefresh, sessionIssuer: session.issuer })
+      : null
+    const relay = new RelayTransport(computer.server, {
+      deviceId: identity.deviceId,
+      identityKey: identity.publicKey,
+      accessToken: identity.accessToken,
+      ...(expectedIssuer ? { getAccountToken: () => getCloudAccessToken({ issuer: expectedIssuer, forceRefresh }) } : {}),
+      targetDeviceId: computer.hostDeviceId,
+    })
+    const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
+      hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
+    })
+    const client = new RpcClient(secure)
+    await client.connect()
+    return client
+  }
+  try {
+    return await connectWith(false)
+  } catch (failure) {
+    if (isAccountAuthError(failure)) {
+      invalidateRelayAuthInfo(computer.server)
+    }
+    if ((failure as { code?: unknown })?.code === 'ACCOUNT_AUTH_EXPIRED') {
+      return connectWith(true)
+    }
+    throw failure
+  }
 }
 
 /** Calls one DS Bot endpoint on the computer, the same one its window calls. */

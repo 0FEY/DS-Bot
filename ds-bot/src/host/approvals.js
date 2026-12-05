@@ -6,6 +6,7 @@ import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { ReviewError, copyFor, reviewApproval, reviewContext, reviewError, reviewSessionIds, reverifyInspections, REVIEW_TIMEOUT_MS } from './approval-review.js'
 import { isFileTool, resolveFileTargets } from './native-targets.js'
 import { ESCALATION } from './extra-folders.js'
+import { hostShutdownSignal } from './resume.js'
 
 const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
 const TERMINAL_WORK_STATUSES = new Set(['done', 'failed', 'stopped'])
@@ -95,6 +96,8 @@ function extractDiagnosticOperand(command) {
 export function install(rt) {
   const { ctx } = rt
   const pending = new Map()
+  // Set while the plugin tears down: a shutdown leaves its approval waits open for the next start.
+  let shuttingDown = false
   // Bounded in-process record of privacy approval IDs so post-settlement lookups
   // (e.g. scrubbing legacy IM `a:` cards on settle) stay fail-closed even without coordDb.
   const recentPrivacyIds = new Set()
@@ -418,7 +421,10 @@ export function install(rt) {
         reviewer.abort()
         linked.abort()
         if (request.signal === linked.signal) request.signal = original
-        settleCoordWait(entry.coordWait, entry, outcome, reviewed)
+        // A host shutdown is not an answer: leaving the wait open is what lets the next start
+        // tell the Bot it was waiting for this approval, instead of cancelling it on the way out.
+        // The signal can reach us before the teardown does, so its reason counts as well.
+        if (!shuttingDown && !hostShutdownSignal(request.signal?.reason)) settleCoordWait(entry.coordWait, entry, outcome, reviewed)
         const settledTaskId = entry.taskId ?? rt.taskOwners?.get(owner.sessionId)?.taskId ?? rt.taskOwners?.get(owner.ownerSessionId)?.taskId
         emit('settled', { id, outcome, ...(settledTaskId ? { taskId: settledTaskId } : {}) })
         return true
@@ -730,6 +736,7 @@ export function install(rt) {
     }
   }
   ctx.effect?.(() => () => {
+    shuttingDown = true
     for (const entry of Array.from(pending.values())) entry.cancel?.()
     pending.clear()
     approvalListeners.clear()

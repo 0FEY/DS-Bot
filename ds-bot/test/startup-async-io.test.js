@@ -1403,10 +1403,13 @@ test('Round 2 P1-3: cross-runtime read-only window refuses to freeze uncommitted
   const rtA = createRuntime(ctxA, { home, memoryReview: false })
   await rtA.load()
   assert.equal(rtA.readOnly(), undefined)
+  const lockA = readFileSync(join(home, 'state.lock'), 'utf8')
   writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, host: hostname(), token: 'writer-host-a', since: Date.now() }))
   const rtB = createRuntime(ctxB, { home, memoryReview: false })
   await rtB.load()
   assert.notEqual(rtB.readOnly(), undefined)
+  // Restore Runtime A's lock token so Runtime A holds a valid write lease while Runtime B stays read-only.
+  writeFileSync(join(home, 'state.lock'), lockA)
 
   const journalPath = join(home, 'memory', 'journal.jsonl')
   const memoryPath = join(home, 'memory', 'bots', 'b1', 'MEMORY.md')

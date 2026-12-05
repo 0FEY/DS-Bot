@@ -69,23 +69,6 @@ export interface ChatItem {
   localId?: string
 }
 
-// Row keys that stay the same when older pages load above or new rows arrive below,
-// so the list moves rows instead of rebuilding them. A row is named by its sequence
-// number or time; rows that share one are told apart by their order.
-export function keysOf(items: ChatItem[]): string[] {
-  const seen = new Map<string, number>()
-  return items.map(item => {
-    const base = item.localId !== undefined
-      ? `local-${item.localId}`
-      : item.kind === 'view' && (item.id !== undefined || item.callId !== undefined)
-        ? `view-${item.id ?? item.callId}`
-        : `${item.kind}-${item.seq ?? item.time ?? (item.kind === 'steps' ? `t${item.turn ?? ''}` : '')}`
-    const count = seen.get(base) ?? 0
-    seen.set(base, count + 1)
-    return count === 0 ? base : `${base}#${count}`
-  })
-}
-
 // One displayItems row (parts.js). Bubbles: radius 18, padding 7×12, Bot on the
 // theme's bubble color, the user on user/userInk. `prefs.width` caps the Bot
 // bubble at min(width%, 100% - 40); flat layout draws Bot text full width.

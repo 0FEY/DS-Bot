@@ -66,6 +66,8 @@ export interface HelloPayload {
   deviceId: string
   identityKey: string
   accessToken: string
+  /** Optional cloud account JWT (Ed25519) for auth-enabled Relay Servers. */
+  accountToken?: string
   protocols: number[]
   capabilities: string[]
   clientVersion?: string
@@ -79,6 +81,9 @@ export interface HelloAckPayload {
   maxControlFrameBytes: number
   maxRelayFrameBytes: number
   capabilities?: string[]
+  authMode?: 'off' | 'optional' | 'required'
+  authIssuer?: string
+  accountId?: string
 }
 
 export interface ConnectRequestPayload {

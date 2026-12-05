@@ -1,9 +1,19 @@
-// Canonical Card carrier (`ActionCard`, `SettledCard`, `CardShell`, `CardDock`).
+// ViewCard: DS Bot's ONE card, plus `CardShell` (collapsible tool/status row) and
+// `CardDock` (the stack above the composer).
 //
-// Every interactive request card (ask_user, show_view, secrets, connectors, handoffs,
-// work-pause, learning proposals, tool approvals, classic plan/questions) and every
-// collapsible tool/status card builds on these single shared shells instead of
-// inventing new card containers or composer docks.
+// Every request card renders through ViewCard — a show_view blueprint and every host
+// card (ask_user, approvals, secrets, connectors, handoffs, app access, work-pause,
+// learning proposals, classic plan/questions, the model key card) alike — pending or
+// settled, inline in the transcript or raised in the composer dock:
+//
+//   h(ViewCard, { title, buttons, raised }, body)                // a host card
+//   h(ViewCard, { settled: true, title, badge, ... }, detail)    // its settled form
+//   h(ViewCard, { title, view, onSubmit, onDismiss, raised })    // a show_view blueprint
+//
+// A blueprint draws its body with deep-view inside this same frame; `../view-card.js`
+// plugs that renderer in (and re-exports ViewCard), so a host-only card never loads
+// deep-view. Never build a card container of your own (`.bt-q` markup, a private
+// `*-card` shell, a new composer dock): extend ViewCard. ui-architecture-guard enforces it.
 import { createElement as h, useId } from 'react'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon } from '../icons.js'
 import { t } from '../i18n.js'
@@ -36,9 +46,10 @@ function renderActionButton(item, index) {
   }, ...content)
 }
 
-// The single canonical interactive card used in both inline transcript and composer dock.
-export function ActionCard({
+// The pending frame, inline in the transcript or raised in the composer dock.
+function CardFrame({
   mode = 'inline',
+  raised = false,
   as = 'section',
   icon = null,
   dotTone = null,
@@ -81,7 +92,7 @@ export function ActionCard({
 }) {
   const autoTitleId = useId()
   const titleId = givenTitleId ?? (title ? autoTitleId : undefined)
-  const dock = mode === 'dock'
+  const dock = mode === 'dock' || raised === true
   const cardClasses = ['bt-q', dock ? 'bt-q-raised' : '', className].filter(Boolean).join(' ')
   const hasHead = Boolean(icon || dotTone || title || detail || headMeta || badge || onDismiss)
   const footNode = footer !== null && footer !== undefined
@@ -144,8 +155,8 @@ export function ActionCard({
   }, card)
 }
 
-// The single canonical settled/completed card left in the transcript.
-export function SettledCard({
+// The settled frame left in the transcript: compact, optionally expandable.
+function SettledFrame({
   title = null,
   icon = null,
   badge = null,
@@ -191,10 +202,10 @@ export function SettledCard({
       h('span', { className: 'bt-q-text' }, title ? h('span', { className: 'bt-q-title' }, title) : null),
       statusTrailing,
       h('span', { className: 'bt-q-chevron', 'aria-hidden': true }, h(ChevronDownIcon)))
-    : h('div', { className: 'bt-q-head' },
+    : (icon || title || statusTrailing) ? h('div', { className: 'bt-q-head' },
         icon ? h('span', { className: 'bt-card-icon', 'aria-hidden': true }, icon) : null,
         h('div', { className: 'bt-q-text' }, title ? h('p', { className: 'bt-q-title' }, title) : null),
-        statusTrailing)
+        statusTrailing) : null
 
   const body = h('div', {
     ref: cardRef,
@@ -217,6 +228,20 @@ export function SettledCard({
   }, children) : null)
 
   return inline ? h('div', { className: 'bt-q-inline' }, body) : body
+}
+
+// show_view blueprints draw through the renderer view-card.js registers.
+let blueprintCard = null
+export function setBlueprintCard(component) { blueprintCard = component }
+
+export function ViewCard(props) {
+  if (props.view !== undefined) {
+    if (blueprintCard === null) throw new Error('ViewCard: import view-card.js to draw a show_view blueprint')
+    return h(blueprintCard, props)
+  }
+  const { settled = false, children, ...rest } = props
+  const kids = children === undefined ? [] : Array.isArray(children) ? children : [children]
+  return h(settled ? SettledFrame : CardFrame, rest, ...kids)
 }
 
 // Unified collapsible read-only / tool / status card shell.
@@ -277,7 +302,7 @@ export function CardDock({ className = '', children }) {
 export const CARD_CSS = `
 :where(.bt-card-dock){display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;min-width:0}
 :where(.bt-card-dock:empty){display:none}
-:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center}
+:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:22px}
 :where(.bt-card-dot){flex:none;width:8px;height:8px;margin-top:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
 :where(.bt-card-dot[data-tone=star]){background:var(--bt-star)}
 :where(.bt-card-dot[data-tone=warn]){background:var(--bt-warn)}
@@ -286,6 +311,9 @@ export const CARD_CSS = `
 :where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
 .bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
+.bt-q-submit .bt-card-kbd{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 44%,transparent);font-weight:600;opacity:1}
+.bt-q:not(.bt-q-raised)>.bt-card-error{margin:0}
+.bt-q-raised>.bt-card-error{margin:0 16px 8px 20px}
 .bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}

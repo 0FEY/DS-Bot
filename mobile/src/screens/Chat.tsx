@@ -25,10 +25,11 @@ import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-v
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type DraftAttachment } from './chat/composer.tsx'
 import { abortStagedAttachment, uploadAttachment } from '../team/upload.ts'
+import { createOutboxHistory, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
 import { DocumentView } from './chat/document-view'
-import { Actions, Item, keysOf, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
+import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
-import { isComputerHandoff } from '../../../ds-bot/src/client/mark-states.js'
+import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
 import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
@@ -38,7 +39,7 @@ const POLL_MS = 15_000
 // is the safe area, which the keyboard covers.
 const KEYBOARD_GAP = 6
 
-interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown }
+interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown; read: number }
 interface Row { item: ChatItem; key: string; stamp?: string }
 
 // A refreshed page reuses the item objects that did not change, so the memoized
@@ -84,9 +85,16 @@ const historyHead = (kind: ChatKind, page?: ChatPage) => {
   if (page === undefined) return undefined
   return kind === 'room' ? roomHeadPart(page.cursor) : (page.sessionId ?? null)
 }
-const readChat = (call: (endpoint: string, payload?: unknown) => Promise<unknown>, kind: ChatKind, id: string, cursor?: unknown) => {
+function pageWindow(kind: ChatKind, page: ChatPage) {
+  return outboxWindow(historyHead(kind, page), page.read, page.cursor, kind === 'agent')
+}
+// Stamp reads when they start so cached or late pages cannot retire a confirmed send.
+let lastRead = 0
+const readChat = async (call: (endpoint: string, payload?: unknown) => Promise<unknown>, kind: ChatKind, id: string, cursor?: unknown): Promise<ChatPage> => {
   const [endpoint, field] = CHAT_READS[kind]
-  return call(endpoint, { [field]: id, ...(cursor === undefined ? {} : { cursor }), steps: true }) as Promise<ChatPage>
+  const read = ++lastRead
+  const page = await call(endpoint, { [field]: id, ...(cursor === undefined ? {} : { cursor }), steps: true }) as Omit<ChatPage, 'read'>
+  return { ...page, read }
 }
 // The Session a message to a DSH Agent goes to: its newest, or a new one when all are archived.
 // One pending Session per Agent, so two quick sends to an empty Agent chat share it.
@@ -113,25 +121,28 @@ export function prefetchChat(call: (endpoint: string, payload?: unknown) => Prom
 
 // Messages the phone sent that the chat has not shown back yet, per chat. They live
 // outside the screen so a send keeps going, and stays visible, across chat switches.
-// `agentId` with no `sessionId`: a DSH Agent whose Sessions are all archived.
-interface Outgoing { item: ChatItem; attachments: DraftAttachment[]; sessionId: string; agentId?: string; known?: Set<string> }
 const outbox = new Map<string, Outgoing[]>()
 const outboxListeners = new Set<() => void>()
 const EMPTY: Outgoing[] = []
 const outboxOf = (key: string) => outbox.get(key) ?? EMPTY
 function setOutbox(key: string, update: (list: Outgoing[]) => Outgoing[]) {
-  const next = update(outboxOf(key))
+  const prev = outboxOf(key)
+  const next = update(prev)
+  if (next === prev) return
   if (next.length === 0) outbox.delete(key); else outbox.set(key, next)
   for (const listener of outboxListeners) listener()
 }
 const subscribeOutbox = (listener: () => void) => { outboxListeners.add(listener); return () => { outboxListeners.delete(listener) } }
 
-// The same message as the device sent: trimmed text plus matching image and file counts.
-const sameMessage = (item: ChatItem, sent: ChatItem) =>
-  item.kind === 'user'
-  && (item.text ?? '').trim() === (sent.text ?? '').trim()
-  && (item.imageRefs?.length ?? item.images ?? 0) === (sent.localImages?.length ?? 0)
-  && ((item.fileRefs?.length ?? 0) + (item.files?.length ?? 0)) === (sent.localFiles?.length ?? 0)
+function cleanupSettled(prev: Outgoing[], next: Outgoing[]) {
+  if (next === prev) return
+  const kept = new Set(next.map(o => o.item.localId))
+  for (const entry of prev) {
+    if (!kept.has(entry.item.localId)) {
+      for (const att of entry.attachments) att.item.cleanup?.()
+    }
+  }
+}
 
 // The shared chat body for both shells: an inverted list (newest at the bottom, older
 // pages load as it scrolls up), the pending dock and the composer. `header` is the
@@ -188,6 +199,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   // read now and at most one more after it.
   const reading = useRef(false)
   const again = useRef(false)
+  const checkOutboxHistory = useMemo(createOutboxHistory, [chatKey])
   const refresh = useCallback(async (gen: number): Promise<void> => {
     if (id === '' || generation.current !== gen) return
     if (reading.current) { again.current = true; return }
@@ -223,6 +235,22 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
             : next,
         }))
         setLoadError(null)
+        const pending = outboxOf(chatKey)
+        if (pending.length > 0) {
+          const window = pageWindow(kind, next)
+          const missed = await checkOutboxHistory(pending, window, next.cursor, async cursor => {
+            // A missed background page can be retried on the next regular refresh.
+            const older = await readChat(call, kind, id, cursor).catch(() => undefined)
+            return older && generation.current === gen && older.sessionId === next.sessionId ? older : undefined
+          })
+          if (missed && generation.current === gen) {
+            setOutbox(chatKey, list => {
+              const next = reconcileOutbox(list, missed.items, missed.window, true)
+              cleanupSettled(list, next)
+              return next
+            })
+          }
+        }
       }
     } catch (failure) {
       if (generation.current !== gen) return
@@ -235,7 +263,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       // The latest refresh, not this closure's: the chat may have changed meanwhile.
       if (again.current) { again.current = false; void latest.current(generation.current) }
     }
-  }, [call, id, kind, chatKey])
+  }, [call, id, kind, chatKey, checkOutboxHistory])
   const latest = useRef(refresh)
   latest.current = refresh
 
@@ -424,9 +452,13 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       if (event === 'message' && data?.sessionId === sessionId) {
         const item = data.item
         if (item !== undefined) {
-          setPageState(prev => prev.key !== chatKey || prev.page === null || prev.page.items.some(it => it.seq !== undefined && it.seq === item.seq)
-            ? prev
-            : { ...prev, page: { ...prev.page, items: [...prev.page.items, item] } })
+          // Feed rows have no page read number. While a send is pending, publish
+          // its echo with the refresh so it is ordered against the send baseline.
+          if (item.kind !== 'user' || outboxOf(chatKey).length === 0) {
+            setPageState(prev => prev.key !== chatKey || prev.page === null || prev.page.items.some(it => it.seq !== undefined && it.seq === item.seq)
+              ? prev
+              : { ...prev, page: { ...prev.page, items: [...prev.page.items, item] } })
+          }
           if (focusedRef.current && hostId !== '' && id !== '' && typeof item.time === 'number' && Number.isFinite(item.time) && item.time > 0) {
             void markSeen(hostId, id, item.time)
           }
@@ -435,7 +467,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         if (hasChatPending) refreshTeam?.()
       }
     })
-  }, [onFeed, room, sessionId, refresh, refreshTeam, hasChatPending, id, hostId])
+  }, [onFeed, room, sessionId, refresh, refreshTeam, hasChatPending, id, hostId, chatKey])
   // Bubble caps in px — RN cannot parse CSS min(). Narrow phone screens ignore the
   // desktop's wide-window column slider so bubbles do not waste a third of the screen;
   // group rows reserve 30px (22px avatar + 8px gap) on the left.
@@ -454,7 +486,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const pending = useSyncExternalStore(subscribeOutbox, () => outboxOf(chatKey))
   const deliver = useCallback(async (key: string, entry: Outgoing) => {
     const localId = entry.item.localId!
-    const mark = (local: ChatItem['local'], known?: Set<string>) => setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, item: { ...o.item, local }, known: known ?? o.known } : o))
+    const mark = (local: ChatItem['local']) => setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, item: { ...o.item, local } } : o))
     mark('sending')
     try {
       const images: string[] = []
@@ -496,21 +528,25 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         else files.push(stagedId)
       }
       const target = entry.sessionId !== '' || entry.agentId === undefined ? entry.sessionId : await agentSession(call, entry.agentId)
-      await call('send', {
+      // A poll can show the host's copy before send returns. Keep the first
+      // attempt's baseline across retries, including a lost acknowledgment.
+      if (entry.attempt === undefined) {
+        const before = await readChat(call, kind, id)
+        const attempt = sendBaseline(before.items, pageWindow(kind, before))
+        setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, attempt } : o))
+      }
+      const saved = await call('send', {
         sessionId: target,
         text: entry.item.text ?? '',
         requestId: localId,
         ...(images.length > 0 ? { images } : {}),
         ...(files.length > 0 ? { files } : {}),
       })
-      // What the chat already holds, so only a new row of the same text counts as this one.
-      const kept = pages.get(key)
-      const all = [...(kept?.older ?? []), ...(kept?.page.items ?? [])]
-      const keys = keysOf(all)
-      mark('sending', new Set(all.map((item, index) => keys[index])))
+      if (saved === true) setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, confirmedAfter: lastRead } : o))
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
       if (key === latestKey.current) void latest.current(generation.current)
     } catch (failure) {
+      if (!outboxOf(key).some(o => o.item.localId === localId)) return
       if ((failure as { code?: string })?.code === 'bot/stale') {
         for (const att of entry.attachments) {
           att.stagedId = undefined
@@ -524,7 +560,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       mark('failed')
       if (key === latestKey.current) setLoadError(failure instanceof Error ? failure.message : String(failure))
     }
-  }, [call, callBinary, canChunkUpload])
+  }, [call, callBinary, canChunkUpload, kind, id])
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
   const send = async (text: string, attachments: DraftAttachment[]) => {
@@ -577,24 +613,26 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
 
   // Chronological rows (oldest first) with stable keys and the desktop's time stamps.
   const items = useMemo(() => [...older, ...(page?.items ?? [])], [page, older])
-  // A sent message leaves the outbox once the chat shows a new row with its text.
+  // Render a new echo in the same frame that removes its local bubble.
+  const visiblePending = useMemo(() => {
+    if (pending.length === 0 || page === null) return pending
+    return reconcileOutbox(pending, page.items, pageWindow(kind, page))
+  }, [pending, page, kind])
   useEffect(() => {
-    if (pending.length === 0) return
-    const keys = keysOf(items)
-    const shown = pending.filter(o => o.known !== undefined && items.some((item, index) => !o.known!.has(keys[index]) && sameMessage(item, o.item)))
-    if (shown.length > 0) {
-      for (const entry of shown) {
-        for (const att of entry.attachments) att.item.cleanup?.()
-      }
-      setOutbox(chatKey, list => list.filter(o => !shown.includes(o)))
+    if (visiblePending !== pending) {
+      setOutbox(chatKey, list => {
+        if (list !== pending) return list
+        cleanupSettled(list, visiblePending)
+        return visiblePending
+      })
     }
-  }, [items, pending, chatKey])
+  }, [chatKey, pending, visiblePending])
   const rows = useMemo<Row[]>(() => {
-    const all = [...items, ...pending.map(o => o.item)]
+    const all = [...items, ...visiblePending.map(o => o.item)]
     const keys = keysOf(all)
     // Inverted list: index 0 sits at the bottom, so the newest row comes first.
     return all.map((item, index) => ({ item, key: keys[index], stamp: room !== undefined || item.local !== undefined ? undefined : stampOf(all, index) })).reverse()
-  }, [items, pending, room !== undefined])
+  }, [items, visiblePending, room !== undefined])
   const { inline: inlineViews, dock: dockViews, inlineByKey } = useMemo(
     () => splitChatViews(rows, shownViews),
     [rows, shownViews],

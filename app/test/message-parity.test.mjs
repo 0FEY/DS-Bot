@@ -4,6 +4,10 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import remarkGfm from 'remark-gfm'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
+import { remarkCjkAutolink } from '../ui/src/cjk-autolink.js'
 import { DICTIONARY, installLocale, loadAllLocales, t } from '../../ds-bot/src/client/i18n.js'
 import { installMiniDom } from './mini-dom.mjs'
 
@@ -1426,7 +1430,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     '\\*\\*重要！\\*\\*后续',
     '[x](https://example.com "中文**重要！**后续")',
     '[x](<https://example.com/中文**重要！**后续>)',
-    'visit www.这是**「y」**.com',
+    'visit www.这是.com/普通**词**/末尾',
     '![中文**重要！**后续](https://example.com/a.png)',
     '<div>中文**重要！**后续</div>',
     '行内公式 $中文**+1$ 结束',
@@ -1493,7 +1497,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     '',
     '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
     '',
-    '链接 [x](https://example.com "中文**重点！**后续") 与 [y](<https://example.com/这是**「y」**>) 与 visit www.这是**「y」**.com 与 ![这是**「y」**](https://example.com/pic.png)。',
+    '链接 [x](https://example.com "中文**重点！**后续") 与 [y](<https://example.com/这是**「y」**>) 与 visit www.这是.com/普通**词**/末尾 与 ![这是**「y」**](https://example.com/pic.png)。',
     '',
     '<div>这是**「y」**内容</div>',
     '',
@@ -1532,7 +1536,7 @@ test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, sin
     assert.equal(anchors[0]?.getAttribute('title'), '中文**重点！**后续')
     assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false)
     const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
-    assert.ok(autolink?.getAttribute('href')?.endsWith('.com'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
+    assert.ok(autolink?.getAttribute('href')?.endsWith('/%E6%9C%AB%E5%B0%BE'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
     assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是「y」')
     assert.ok(view.host.textContent.includes('\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符'))
 
@@ -1852,5 +1856,189 @@ test('W6 assistant image blocks and cumulative turn thinking duration work acros
     assert.equal(thinkingRpcCalls.length, 1, 'remounting same paginated turn hits shared LRU cache')
   } finally {
     remountedView.unmount()
+  }
+})
+
+function renderAutolinkSample(text, props) {
+  const view = mountDom(React.createElement(MarkdownText, { text, ...props }))
+  try {
+    return {
+      links: Array.from(view.host.querySelectorAll('a')).map(a => a.getAttribute('href')),
+      code: Array.from(view.host.querySelectorAll('code')).map(code => code.textContent),
+      text: view.host.textContent,
+    }
+  } finally {
+    view.unmount()
+  }
+}
+
+test('desktop GFM bare links stop at CJK punctuation and restore inline code', () => {
+  const url = 'https://github.com/Fei-Craft/DS-Bot/pull/3143'
+  const source = '- **PR Link**：' + url + '（`fix(local-agents): isolate Kimi ACP sessions per process`，`RiomQAQ:fix/3119-kimi-session-per-process` → `Fei-Craft/DS-Bot:dev`，允许维护者编辑）'
+  const code = ['fix(local-agents): isolate Kimi ACP sessions per process', 'RiomQAQ:fix/3119-kimi-session-per-process', 'Fei-Craft/DS-Bot:dev']
+  for (const props of [{}, { onOpenFile() {} }]) {
+    assert.deepEqual(renderAutolinkSample(source, props).links, [url])
+    assert.deepEqual(renderAutolinkSample(source, props).code, code)
+  }
+
+  for (const char of '（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗') {
+    for (const link of ['https://example.com', 'https://example.com/a', 'WWW.example.com/a']) {
+      const href = link.startsWith('WWW') ? 'http://' + link : link
+      for (const [prefix, suffix] of [['', ''], ['', '说明'], ['', '`code`'], ['.', '说明']]) {
+        const input = link + prefix + char + suffix
+        const rendered = renderAutolinkSample(input)
+        assert.deepEqual(rendered.links, [href], input)
+        assert.equal(rendered.text, input.replaceAll('`', ''), input)
+      }
+    }
+  }
+
+  const urlRoot = 'https://example.com'
+  assert.deepEqual(renderAutolinkSample('（见 ' + urlRoot + '/a.）').links, [urlRoot + '/a'])
+  assert.deepEqual(renderAutolinkSample('"' + urlRoot + '/a."文字').links, [urlRoot + '/a'])
+  const direct = renderAutolinkSample(urlRoot + '/a.`code`')
+  assert.deepEqual(direct.links, [urlRoot + '/a'])
+  assert.deepEqual(direct.code, ['code'])
+  assert.deepEqual(renderAutolinkSample('www.example.com（说明）').links, ['http://www.example.com'])
+})
+
+test('desktop GFM fallback handles decoded URL prefixes without swallowing delimiters', () => {
+  // A character reference at the start bypasses the micromark URL construct.
+  for (const [prefix, link] of [['&#104;ttps://example.com', 'https://example.com'], ['&#119;ww.example.com', 'http://www.example.com']]) {
+    for (const char of '（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗`"') {
+      const rendered = renderAutolinkSample('**' + prefix + '/a.' + char + '说明**')
+      assert.deepEqual(rendered.links, [link + '/a'], char)
+      assert.ok(rendered.text.endsWith('/a.' + char + '说明'), char)
+    }
+  }
+  const escapedQuote = renderAutolinkSample('&#104;ttps://example.com/a.&#34;说明，&#119;ww.example.org/次页')
+  assert.deepEqual(escapedQuote.links, ['https://example.com/a', 'http://www.example.org/%E6%AC%A1%E9%A1%B5'])
+  assert.equal(renderAutolinkSample('&#104;ttps://example.com/a\\`说明').links[0], 'https://example.com/a')
+  for (const tail of ['.）', 'Foo_(bar).）', '}）', '~）', '&&（']) {
+    const plain = renderAutolinkSample('https://example.com/a' + tail)
+    const decoded = renderAutolinkSample('&#104;ttps://example.com/a' + tail)
+    assert.deepEqual(decoded, plain, tail)
+  }
+})
+
+test('desktop GFM bare URL boundaries preserve links, code, and other GFM syntax', () => {
+  const url = 'https://example.com'
+  const examples = [
+    'https://zh.wikipedia.org/wiki/中文',
+    url + '/かな/한글?q=测试#章节',
+    url + '/%EF%BC%88x%EF%BC%89',
+    url + '/Foo_(bar)',
+    url + '/a?x=1&y=2#section',
+    url + ':8443/a',
+    url + '/%22%60',
+  ]
+  for (const link of examples) {
+    assert.deepEqual(renderAutolinkSample(link + '。').links, [encodeURI(link).replaceAll('%25', '%')])
+  }
+  const explicit = url + '/詞（消歧義）'
+  const encoded = encodeURI(explicit)
+  assert.deepEqual(renderAutolinkSample('[词](' + explicit + ') <' + explicit + '>').links, [encoded, encoded])
+  const fileLink = mountDom(React.createElement(MarkdownText, {
+    text: '[文档](/Users/Shared/DS%20Bot/url)',
+    onOpenFile() {},
+  }))
+  try {
+    const chip = fileLink.host.querySelector('.dsb-file-ref')
+    assert.equal(chip?.textContent, '文档')
+    assert.equal(chip.getAttribute('title'), '/Users/Shared/DS Bot/url')
+  } finally {
+    fileLink.unmount()
+  }
+  const literal = url + '/a。（示例）'
+  assert.deepEqual(renderAutolinkSample('```text\n' + literal + '\n```').code, [literal + '\n'])
+  // Desktop intentionally links URLs in inline code; its entire literal value still owns the span.
+  assert.deepEqual(renderAutolinkSample('`' + literal + '`').code, [literal])
+  assert.deepEqual(renderAutolinkSample('help@example.com help&#64;example.com').links, ['mailto:help@example.com', 'mailto:help@example.com'])
+  assert.deepEqual(renderAutolinkSample('[bad](javascript:alert%281%29)').links, [''])
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: '~~del~~ ~plain~\n\n| a | b |\n| - | - |\n| c | d |\n\n- [x] checked\n\nref[^1]\n\n[^1]: note',
+  }))
+  try {
+    assert.equal(view.host.querySelector('del')?.textContent, 'del')
+    assert.match(view.host.textContent, /~plain~/)
+    assert.ok(view.host.querySelector('table'))
+    assert.ok(view.host.querySelector('.task-list-item')?.querySelector('input'))
+    assert.ok(view.host.querySelector('[data-footnotes]'))
+  } finally {
+    view.unmount()
+  }
+})
+
+test('desktop fallback scans later bare URLs after an early token end or rejected match', () => {
+  for (const [source, expected] of [
+    ['[见 https://a.com<https://b.com，说明]', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://a.com<https://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['（www.a.com<www.b.com，说明）', ['http://www.a.com', 'http://www.b.com']],
+    ['&#119;ww.a.com<www.b.com，说明', ['http://www.a.com', 'http://www.b.com']],
+    ['&#104;ttps://a.com](&#104;ttps://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://a.com](https://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://_a.com<&#104;ttps://b.com，说明', ['https://b.com']],
+  ]) {
+    const rendered = renderAutolinkSample(source)
+    assert.deepEqual(rendered.links, expected, source)
+    const plain = source.replaceAll('&#104;', 'h').replaceAll('&#119;', 'w')
+    assert.equal(rendered.text, plain, source)
+  }
+})
+
+test('desktop fallback keeps bracket and emphasis syntax from decoding as Markdown again', () => {
+  const url = 'https://example.com/a/*b*/c?x=&copy;&y=*literal*/end'
+  const source = '&#104;ttps://example.com/a/&#42;b&#42;/c?x=&#38;copy;&#38;y=&#42;literal&#42;/end，说明'
+  const view = renderAutolinkSample(source)
+  assert.deepEqual(view.links, [url])
+  assert.equal(view.text, url + '，说明')
+
+  // An invalid first candidate can expose a second URL in decoded bracket text.
+  const second = '[&#104;ttps://_a.com<&#104;ttps://example.com/a&#42;b&#42;&#38;copy;?x=1，说明]'
+  const expected = 'https://example.com/a*b*&copy;?x=1'
+  assert.deepEqual(renderAutolinkSample(second).links, [expected])
+  assert.equal(renderAutolinkSample(second).text, '[https://_a.com<' + expected + '，说明]')
+})
+
+test('desktop GFM finds its syntax and AST extensions with another plugin in between', () => {
+  for (const shape of ['nested', 'flat']) {
+    let originalText
+    let originalAst
+    let originalTransforms
+    let unrelatedSyntax
+    let unrelatedAst
+    function between() {
+      const data = this.data()
+      originalText = data.micromarkExtensions[0].text[104]
+      const gfm = data.fromMarkdownExtensions[0]
+      originalAst = gfm.find(extension => extension.enter?.literalAutolink)
+      originalTransforms = originalAst.transforms
+      unrelatedSyntax = { text: {} }
+      unrelatedAst = { transforms: [tree => tree] }
+      data.micromarkExtensions.push(unrelatedSyntax)
+      data.fromMarkdownExtensions = shape === 'nested' ? [[gfm], unrelatedAst] : [...gfm, unrelatedAst]
+    }
+    const processor = unified().use(remarkParse).use(remarkGfm).use(between).use(remarkCjkAutolink)
+    const [paragraph] = processor.parse('https://a.com（甲） &#119;ww.b.com，乙').children
+    assert.deepEqual(paragraph.children.filter(node => node.type === 'link').map(node => node.url), [
+      'https://a.com', 'http://www.b.com',
+    ])
+    const data = processor.data()
+    assert.equal(data.micromarkExtensions.at(-1), unrelatedSyntax)
+    assert.equal(data.fromMarkdownExtensions.at(-1), unrelatedAst)
+    assert.equal(originalText.find(construct => construct.name === 'protocolAutolink').tokenize.name, 'tokenizeProtocolAutolink')
+    assert.equal(originalAst.transforms, originalTransforms)
+    assert.equal(originalTransforms[0].name, 'transformGfmAutolinkLiterals')
+  }
+})
+
+test('desktop GFM terminates URL tokens and fallback links at full-width punctuation variants', () => {
+  for (const char of '［］｛｝＂＇｀〝〟〘〙〚〛') {
+    for (const prefix of ['https://example.com', '&#104;ttps://example.com']) {
+      const source = prefix + '/a.' + char + '说明'
+      const rendered = renderAutolinkSample(source)
+      assert.deepEqual(rendered.links, ['https://example.com/a'], source)
+      assert.equal(rendered.text, 'https://example.com/a.' + char + '说明', source)
+    }
   }
 })

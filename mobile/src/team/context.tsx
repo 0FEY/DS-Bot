@@ -5,6 +5,7 @@ import { listComputers, onPrefsChange, readPrefs } from '../store.ts'
 import * as SecureStore from '../storage'
 import type { TeamState } from '../connection.ts'
 import { offline, useTeamLink, type TeamLinkHooks } from './link.ts'
+import { onCloudAuthChange } from './cloud-auth.ts'
 import { loadNoticeCursor, saveNoticeCursor } from './notice-cursor-store.ts'
 import { registerHostPushEndpoint, setForegroundLinkOnline, syncBackgroundConnectionSubtitle, syncPushEndpointWithHost, unregisterHostPushEndpoint } from './notification-bridge.ts'
 import { readNotifyPrefsFromRecord } from './notifications.ts'
@@ -25,6 +26,7 @@ export interface TeamCtx {
   online: boolean
   linked?: boolean
   error: string | null
+  authError?: string | null
   call: (endpoint: string, payload?: unknown) => Promise<unknown>
   callBinary?: BinaryCall
   supportsBinary?: boolean
@@ -50,6 +52,7 @@ export function TeamProvider({ computer, identity, children }: { computer: Saved
   }, [])
   const hooks = useMemo<TeamLinkHooks>(() => ({
     keepAliveInBackground: () => Platform.OS === 'web' || keepAliveBg.current,
+    subscribeCloudAuth: onCloudAuthChange,
     onConnected: (hello, rawCall) => {
       setForegroundLinkOnline(computer.hostDeviceId, true)
       void syncBackgroundConnectionSubtitle(true, computer.name)
@@ -82,6 +85,7 @@ export function TeamProvider({ computer, identity, children }: { computer: Saved
     online: link.online,
     linked: link.linked,
     error: link.error,
+    authError: link.authError,
     call: link.call,
     callBinary: link.supportsBinary ? link.callBinary : undefined,
     supportsBinary: link.supportsBinary,
@@ -89,7 +93,7 @@ export function TeamProvider({ computer, identity, children }: { computer: Saved
     computer,
     hello: link.hello,
     onFeed: link.onFeed,
-  }), [link.team, link.online, link.linked, link.error, link.call, link.callBinary, link.supportsBinary, link.refresh, link.hello, link.onFeed, computer])
+  }), [link.team, link.online, link.linked, link.error, link.authError, link.call, link.callBinary, link.supportsBinary, link.refresh, link.hello, link.onFeed, computer])
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }
 

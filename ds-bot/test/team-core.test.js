@@ -136,16 +136,62 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
   assert.deepEqual(hydratedLog, [2, 3])
   assert.equal(JSON.parse(storage.getItem('ds-bot:prefs')).theme, 'ember')
 
-  // diffLiveRosterFields detects boolean, nullable, and JSON live fields including speech & memoryReviews.
+  // diffLiveRosterFields detects boolean, nullable, and JSON live fields including speech, memoryReviews & cloudAuth.
   const diff = diffLiveRosterFields(
-    { readOnly: 'locked', speech: true, memoryReviews: { 'bot-a': { status: 'pending' } } },
-    { readOnly: null, speech: false, memoryReviews: {} },
+    { readOnly: 'locked', speech: true, memoryReviews: { 'bot-a': { status: 'pending' } }, cloudAuth: { signedIn: false, user: null } },
+    { readOnly: null, speech: false, memoryReviews: {}, cloudAuth: { signedIn: true, user: { id: 'u1', displayName: 'Ada' } } },
   )
   assert.deepEqual(diff, {
     readOnly: 'locked',
     speech: true,
     memoryReviews: { 'bot-a': { status: 'pending' } },
+    cloudAuth: { signedIn: false, user: null },
   })
+})
+
+test('team-core pull propagates cloudAuth sign-in and sign-out across unchanged-revision live pulls', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  const responses = [
+    {
+      revision: 1,
+      modelsKey: 'm1',
+      liveKey: 'lk-signed-in',
+      bots: [{ id: 'bot-a', sessionId: 'bot-a', parts: ['bot-a'] }],
+      rooms: [],
+      agents: [],
+      sections: [],
+      cloudAuth: { signedIn: true, user: { id: 'u1', displayName: 'Ada' } },
+    },
+    {
+      revision: 1,
+      unchanged: true,
+      liveKey: 'lk-signed-out',
+      cloudAuth: { signedIn: false, user: null },
+    },
+    {
+      revision: 1,
+      unchanged: true,
+      liveKey: 'lk-signed-in-2',
+      cloudAuth: { signedIn: true, user: { id: 'u2', displayName: 'Grace' } },
+    },
+  ]
+  const { pull } = createTeamPull({
+    call: async () => responses.shift(),
+    store,
+    storage,
+  })
+  assert.equal(await pull(), true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.signedIn, true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.user?.displayName, 'Ada')
+
+  assert.equal(await pull(), true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.signedIn, false)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.user, null)
+
+  assert.equal(await pull(), true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.signedIn, true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.user?.displayName, 'Grace')
 })
 
 test('team-core session store and feed controller deduplicate replays and manage reconnect state', async () => {

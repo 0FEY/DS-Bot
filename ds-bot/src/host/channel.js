@@ -16,6 +16,123 @@ import { listClassicSubagents, readClassicTrace } from './classic-session.js'
 import { errorCode } from './errors.js'
 import { windowError } from './session-follow.js'
 import { createStagedUploads } from './staged-uploads.js'
+import { createChannelRegistry } from './channel-registry.js'
+import { cloudAuthRoutes } from './cloud-auth.js'
+import { diagnosticsRoutes } from './diagnostics.js'
+import { telemetryRoutes } from './telemetry.js'
+import { sideAppRoutes } from './side-app.js'
+
+// Remaining inline `switch (endpoint)` cases in `handle()` below. Kept in exact parity with
+// the AST of `switch (endpoint)` (guarded by `test/channel-registry.test.js`) and ratcheted
+// down as domains migrate to `registerChannelRoutes`.
+export const INLINE_CHANNEL_ROUTES = Object.freeze([
+  'state', 'models', 'presets', 'efforts', 'thinking', 'providers',
+  'chatgpt', 'chatgpt-sign-in', 'chatgpt-cancel', 'chatgpt-sign-out', 'chatgpt-models',
+  'provider-key', 'provider-add', 'provider-models', 'provider-detail', 'provider-save', 'provider-remove',
+  'duplicate-bot', 'set-prefs', 'exchange', 'exchange-text', 'file-text', 'earlier',
+  'session-trace', 'session-subagents', 'session-mentions',
+  'chat', 'run-stats', 'usage', 'room-progress', 'group-search', 'changes-check', 'group-rows', 'group-relay-replies',
+  'create-bot', 'update-bot', 'abandon-work', 'resume-work', 'cancel-work', 'resume-room-pause',
+  'resume', 'new-part', 'recover-session',
+  'background-add', 'background-picture', 'set-chat-background',
+  'avatar-library', 'avatar-import', 'avatar-delete',
+  'delete-bot', 'private-release', 'set-main', 'create-room', 'update-room', 'room-todo',
+  'folders', 'folder-pick', 'folder-list', 'folder-mkdir', 'team-workspace',
+  'add-agent', 'agent-chat', 'agent-session', 'agent-adopt', 'agent-archive', 'agent-rename', 'session-fork', 'remove-agent',
+  'set-flags', 'section-save', 'section-order', 'section-delete', 'delete-room',
+  'approval-answer', 'stop-member-work', 'stop-room-work',
+  'goal-draft', 'goal-control', 'task-note', 'task-cancel',
+  'stop-chat', 'stop-agent', 'stop-subagent', 'dismiss-question', 'dismiss-view',
+  'secret-set', 'secret-allow', 'secret-cancel', 'secret-update', 'secret-delete', 'secret-store', 'secret-unlock', 'secret-encrypt', 'secret-decrypt', 'secret-refresh-external',
+  'connector-connect', 'connector-disconnect', 'connector-retry', 'connector-sign-in-code', 'connector-cancel', 'connector-client', 'connector-set', 'connector-add', 'connector-remove', 'connector-import-scan', 'connector-import', 'connector-request-cancel',
+  'mail-account-add', 'mail-account-remove', 'mail-rule-set', 'mail-send-answer', 'mail-sign-in-code',
+  'phone-set', 'phone-pair', 'phone-pair-cancel', 'phone-remove',
+  'api-set', 'api-token-create', 'api-token-update', 'api-token-revoke', 'api-audit', 'api-audit-clear',
+  'capability-save', 'capability-delete', 'capability-approve', 'bot-capability',
+  'schedules', 'schedule-enable', 'schedule-create', 'schedule-delete', 'schedule-pause',
+  'memory-view', 'memory-ask', 'memory-pin', 'memory-tidy-undo', 'memory-layer', 'memory-move', 'memory-forget', 'memory-history', 'memory-restore',
+  'learning-answer',
+  'hello', 'notices', 'avatar', 'room-chat', 'file-download', 'usage-summary', 'memory-edit', 'memory-add', 'markdown-image', 'image',
+  'answer-question', 'view-reply', 'stage-image', 'stage-file', 'send', 'btw-delete',
+  'side-new', 'side-ask', 'side-cancel', 'side-close',
+  'update-check', 'update-install', 'release-notes-claim', 'dsh-update-install', 'repo-stars',
+  'browser-frame', 'browser-wait', 'browser-result', 'browser-takeover', 'browser-give-back', 'browser-stop',
+  'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
+  'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove', 'local-agent-profile-add', 'local-agent-profile-update', 'local-agent-profile-remove',
+  'bot-move-to-background', 'bot-steer-queue', 'bot-stop-task', 'bot-task-send', 'bot-task-read',
+  'deepseek-services', 'deepseek-services-config', 'deepseek-synthesize',
+  'speech-catalog', 'speech-configure', 'speech-prepare', 'speech-cancel', 'speech-transcribe',
+])
+
+// Prefix-dispatched route families handled by the `default:` fallback of `handle()`.
+// Verified 1-for-1 against every dispatcher's AST in `test/channel-registry.test.js`.
+export const PREFIX_CHANNEL_ROUTES = Object.freeze([
+  Object.freeze({
+    domain: 'computer',
+    prefix: 'computer-',
+    names: Object.freeze([
+      'set-enabled', 'cursor-wait', 'set-level', 'revoke-app', 'provider-retry', 'system-status',
+      'permission', 'open-settings', 'stop', 'takeover', 'handback', 'allow-foreground',
+      'user-active', 'shot', 'app-answer', 'hold-answer',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'workspace',
+    prefix: 'workspace-',
+    names: Object.freeze(['changes', 'unwatch', 'search', 'read', 'open', 'list', 'watch']),
+  }),
+  Object.freeze({
+    domain: 'terminal',
+    prefix: 'terminal-',
+    names: Object.freeze(['shells', 'list', 'open', 'read', 'clear', 'rename', 'input', 'resize', 'close']),
+  }),
+  Object.freeze({
+    domain: 'engine',
+    prefix: 'engine-',
+    names: Object.freeze([
+      'settings-list', 'settings-open-file', 'settings-mutate',
+      'account-state', 'account-signin', 'account-cancel', 'account-signout', 'account-running-tasks',
+      'plugins-list', 'plugins-inventory', 'plugins-open-ui-dir', 'plugins-exempt-version',
+      'plugins-toggle-bundle', 'plugins-toggle-plugin', 'plugins-install', 'plugins-remove',
+      'presets-list', 'presets-read', 'presets-default',
+      'archived-list', 'archived-unarchive',
+      'web-providers', 'credentials-describe', 'credentials-set', 'credentials-unset',
+      'model-catalog', 'classic-sessions', 'inactive-sessions-set', 'inactive-sessions',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'engine-feedback',
+    prefix: 'engine-feedback-',
+    names: Object.freeze(['list', 'put', 'delete']),
+  }),
+  Object.freeze({
+    domain: 'plugins',
+    prefix: 'plugins-',
+    names: Object.freeze([
+      'list', 'catalog-refresh', 'install', 'toggle', 'remove', 'update',
+      'slot-set', 'bot-toggle', 'consent', 'custom-save', 'custom-remove',
+      'source-save', 'source-remove', 'retry', 'versions', 'detail',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'session-follow',
+    prefix: 'session-',
+    names: Object.freeze(['page']),
+  }),
+  Object.freeze({
+    domain: 'session-controls',
+    prefix: 'session-',
+    names: Object.freeze([
+      'controls', 'model', 'permission', 'commands', 'command-run', 'skills', 'files',
+      'question-answer', 'question-dismiss', 'question-hold', 'queue-update', 'feedback',
+    ]),
+  }),
+  Object.freeze({
+    domain: 'jobs',
+    prefix: 'job-',
+    names: Object.freeze(['list', 'read', 'kill']),
+  }),
+])
 
 const STAGED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
 const STAGED_MS = 30 * 60_000
@@ -553,6 +670,7 @@ export function install(rt) {
     connectors: rt.connectorsView(),
     capabilityStatuses: rt.capabilityStatusesView(),
     phone: rt.phoneView(),
+    cloudAuth: rt.cloudAuthView?.() ?? null,
     api: rt.apiView?.() ?? null,
     imStatus: rt.imStatusView?.() ?? {},
     imVia: rt.imViaView?.() ?? {},
@@ -596,6 +714,9 @@ export function install(rt) {
     telemetryPrompt: rt.telemetry?.shouldPromptNotice?.() === true,
     // Release notes state for local windows (excluded from remote/relay payloads).
     releaseNotes: rt.releaseNotesView?.() ?? null,
+    // Side App opens no window has claimed yet. An open appears when a tool call ends,
+    // with no revision bump, so it rides on the live fields.
+    sideAppOpens: rt.sideAppOpensView?.() ?? {},
   })
   // The live fields' sources are spread across the host with no single change
   // counter, so the serialized answer itself is the detector: a poll whose `live`
@@ -613,10 +734,36 @@ export function install(rt) {
   }
   // What a host that only reads the team may still answer.
   // Updates change the dsh profile, not the team, so a reading host may run them too.
-  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'diagnostics', 'diagnostics-log', 'diagnostics-clear', 'telemetry-status', 'telemetry-client-error', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail'])
+  // Explicitly registered domain routes declare `readOnly: true` on their own entries.
+  const READS = new Set(['secret-store', 'secret-unlock', 'secret-refresh-external', 'state', 'models', 'presets', 'efforts', 'providers', 'provider-detail', 'provider-models', 'earlier', 'chat', 'agent-chat', 'bot-task-read', 'run-stats', 'room-progress', 'group-rows', 'group-relay-replies', 'exchange', 'exchange-text', 'file-text', 'usage', 'schedules', 'memory-view', 'memory-history', 'browser-wait', 'browser-result', 'update-check', 'update-install', 'dsh-update-install', 'repo-stars', 'approval-answer', 'thinking', 'avatar-library', 'computer-system-status', 'computer-shot', 'local-agents', 'local-agent-models', 'browser-frame', 'hello', 'notices', 'avatar', 'room-chat', 'usage-summary', 'image', 'markdown-image', 'file-download', 'changes-check', 'deepseek-services', 'deepseek-synthesize', 'speech-catalog', 'api-audit', 'background-picture', 'session-page', 'session-mentions', 'job-list', 'job-read', 'session-controls', 'session-commands', 'session-skills', 'session-files', 'workspace-list', 'workspace-search', 'workspace-read', 'workspace-changes', 'workspace-watch', 'workspace-unwatch', 'workspace-open', 'terminal-shells', 'engine-settings-list', 'engine-account-state', 'engine-account-running-tasks', 'engine-plugins-list', 'engine-plugins-inventory', 'engine-presets-list', 'engine-presets-read', 'engine-archived-list', 'engine-classic-sessions', 'engine-feedback-list', 'engine-web-providers', 'engine-credentials-describe', 'engine-model-catalog', 'plugins-list', 'plugins-catalog-refresh', 'plugins-versions', 'plugins-detail'])
   READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
   READS.add('local-agent-quota')
+
+  const registry = createChannelRegistry({
+    inlineRoutes: INLINE_CHANNEL_ROUTES,
+    prefixRoutes: PREFIX_CHANNEL_ROUTES,
+  })
+  const registerChannelRoutes = (domain, routes) => registry.register(domain, routes)
+
+  // Explicit single-place composition of domain route tables (#3140 Step 2).
+  const unwrapStagedResult = (res) => {
+    if (res?.ok === true) return res.value
+    const err = new Error(res?.error?.message ?? 'Upload failed')
+    err.code = res?.error?.code ?? 'bot/error'
+    if (res?.error?.details !== undefined) err.details = res.error.details
+    throw err
+  }
+  registerChannelRoutes('diagnostics', diagnosticsRoutes(rt))
+  registerChannelRoutes('telemetry', telemetryRoutes(rt))
+  registerChannelRoutes('side-app', sideAppRoutes(rt))
+  registerChannelRoutes('cloud-auth', cloudAuthRoutes(rt))
+  registerChannelRoutes('staged-uploads', {
+    'stage-upload-start': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.start(body, meta)) },
+    'stage-upload-chunk': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.chunk(body, meta)) },
+    'stage-upload-finish': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.finish(body, meta)) },
+    'stage-upload-abort': { handler: async ({ body, meta }) => unwrapStagedResult(await stagedUploads.abort(body, meta)) },
+  })
 
   const modelRequests = { approvalModel: 0, defaultBotModel: 0, memoryReviewModel: 0 }
 
@@ -867,19 +1014,26 @@ export function install(rt) {
         for (const key of Object.keys(modelRequests)) if (body[key] !== undefined) requests[key] = ++modelRequests[key]
       }
       await rt.refresh()
+      const registered = registry.get(endpoint)
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) {
         rt.refreshCoordDb?.()
-        if (!READS.has(endpoint) && endpoint !== 'session-trace' && endpoint !== 'session-subagents') return fail(readOnly, 'bot/read-only')
+        const allowedInReadOnly = registered !== undefined
+          ? registered.readOnly === true
+          : (READS.has(endpoint) || endpoint === 'session-trace' || endpoint === 'session-subagents')
+        if (!allowedInReadOnly) return fail(readOnly, 'bot/read-only')
+      }
+      if (registered !== undefined) {
+        return ok(await registered.handler({ body, signal, remote, meta, readOnly }))
       }
       switch (endpoint) {
         case 'state': {
           if (typeof body.locale === 'string' && /^[a-z]{2,3}(-[\w-]+)?$/i.test(body.locale)) uiLocale = body.locale
           if (readOnly === undefined) await rt.bootstrap()
-          await rt.catalog()
+          await rt.prepareStateCatalog()
           await rt.loadSecrets()
           const answer = liveAnswer()
-          const { api: _, telemetryPrompt: _tp, releaseNotes: _rn, userQuestions: _uq, sessionQueues: _sq, ...remoteLive } = answer.value
+          const { api: _, telemetryPrompt: _tp, releaseNotes: _rn, userQuestions: _uq, sessionQueues: _sq, sideAppOpens: _sao, ...remoteLive } = answer.value
           const liveValue = remote
             ? {
               ...remoteLive,
@@ -1229,9 +1383,9 @@ export function install(rt) {
           return ok(true)
         case 'session-fork':
           await rt.load()
-          return ok(await rt.forkAgentSession(String(body.sessionId ?? ''), {
-            ...(Number.isSafeInteger(body.atSeq) ? { atSeq: body.atSeq } : {}),
-          }))
+          return ok(await rt.forkAgentSession(
+            String(body.sessionId ?? ''), Number.isSafeInteger(body.atSeq) ? { atSeq: body.atSeq } : {},
+          ))
         case 'remove-agent':
           await rt.load()
           await rt.removeAgent(body.agentId)
@@ -1509,14 +1663,6 @@ export function install(rt) {
           stagedFiles.set(id, { name, bytes: decoded.bytes, byteLength: decoded.bytes.length, at: now, ownerId: stagedUploads.resolveOwner(meta) })
           return ok({ id })
         }
-        case 'stage-upload-start':
-          return await stagedUploads.start(body, meta)
-        case 'stage-upload-chunk':
-          return await stagedUploads.chunk(body, meta)
-        case 'stage-upload-finish':
-          return await stagedUploads.finish(body, meta)
-        case 'stage-upload-abort':
-          return await stagedUploads.abort(body, meta)
         case 'send': {
           const text = String(body.text ?? '').trim()
           const ids = Array.isArray(body.images) ? body.images.map(String) : []
@@ -1838,45 +1984,6 @@ export function install(rt) {
           }
           return ok(await speech.transcribe(req, signal ?? new AbortController().signal))
         }
-        case 'diagnostics':
-          await rt.load()
-          return ok(await rt.diagnostics.report(body))
-        case 'diagnostics-log':
-          return ok(await rt.diagnostics.logText())
-        case 'diagnostics-clear':
-          await rt.diagnostics.clear()
-          return ok(true)
-        case 'telemetry-status':
-          if (remote) return fail('Privacy settings can only be viewed on this computer', 'bot/refused')
-          return ok(rt.telemetry.status())
-        case 'telemetry-update': {
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          const readOnly = rt.readOnly()
-          if (readOnly !== undefined) return fail(readOnly, 'bot/read-only')
-          return ok(await rt.telemetry.update(body ?? {}))
-        }
-        case 'telemetry-reset-id': {
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          const readOnly = rt.readOnly()
-          if (readOnly !== undefined) return fail(readOnly, 'bot/read-only')
-          return ok(await rt.telemetry.resetId())
-        }
-        case 'telemetry-clear-log': {
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          const readOnly = rt.readOnly()
-          if (readOnly !== undefined) return fail(readOnly, 'bot/read-only')
-          return ok(await rt.telemetry.clearLog())
-        }
-        case 'telemetry-client-error':
-          if (remote) return fail('Privacy settings can only be changed on this computer', 'bot/refused')
-          await rt.telemetry.noteError({
-            source: 'renderer',
-            errorName: typeof body?.errorName === 'string' ? body.errorName : 'Error',
-            code: typeof body?.errorCode === 'string' ? body.errorCode : undefined,
-            where: typeof body?.where === 'string' ? body.where : undefined,
-            stack: typeof body?.stack === 'string' ? body.stack : undefined,
-          })
-          return ok(true)
         default:
           if (endpoint.startsWith('session-')) {
             const name = endpoint.slice('session-'.length)
@@ -2038,6 +2145,8 @@ export function install(rt) {
   }
 
   rt.channelCall = handle
+  rt.registerChannelRoutes = registerChannelRoutes
+  rt.channelRoutes = () => registry.list()
   rt.phoneServe((endpoint, payload, signal, meta) => handle(endpoint, payload, signal, { remote: true, ownerComposer: true, ...meta }))
 
   const ownerPrompts = new Map()
@@ -2940,7 +3049,7 @@ export function install(rt) {
     // In-flight side questions abort here; their entries stay answering for the
     // next owner.
     return () => {
-      for (const finish of [...activeHandoffWaiters]) finish()
+      for (const finish of Array.from(activeHandoffWaiters)) finish()
       stagedUploads.disposeSync()
       staged.clear()
       stagedFiles.clear()

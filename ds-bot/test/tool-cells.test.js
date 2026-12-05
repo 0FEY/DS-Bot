@@ -1100,13 +1100,13 @@ test('a show_view call the host refused draws nothing; a display-only card draws
   gone(cell('Pick', { type: 'options', id: 'o', options: [{ label: 'A' }] }))
   gone(cell('Meter', { type: 'metric', label: 'Done', value: '3' }, { await_reply: true }))
   const card = cell('  Status  ', { type: 'metric', label: 'Done', value: '3' })
-  const title = find(card, node => node.props?.className === 'dv-view-title')
+  const title = find(card, node => node.props?.className === 'bt-q-title')
   assert.ok(title !== undefined)
   assert.equal(text(title), 'Status')
-  // A view needs no title: it then draws without a heading.
+  // A view needs no title: it then draws without a heading, still in the one card frame.
   const bare = cell('  ', { type: 'text', text: 'hi' })
-  assert.equal(find(bare, node => node.props?.className === 'dv-view-title'), undefined)
-  assert.ok(find(bare, node => typeof node.props?.className === 'string' && node.props.className.includes('dv-view-bare')) !== undefined)
+  assert.equal(find(bare, node => node.props?.className === 'bt-q-title'), undefined)
+  assert.ok(find(bare, node => typeof node.props?.className === 'string' && node.props.className.split(' ').includes('bt-view-card')) !== undefined)
 })
 
 test('a display-only call still draws when the args come through the value accessor', () => {
@@ -1119,7 +1119,7 @@ test('a display-only call still draws when the args come through the value acces
     call: { name: 'show_view', argsRaw: JSON.stringify(data) }, content: text$('The view is on screen.'), subCalls: [],
   }
   const node = show(callNode, { roster: team({ views: {} }) })
-  const title = find(node, item => item.props?.className === 'dv-view-title')
+  const title = find(node, item => item.props?.className === 'bt-q-title')
   assert.ok(title !== undefined, 'the card draws')
   assert.equal(text(title), 'Status')
 })
@@ -1137,16 +1137,18 @@ test('a view works its formulas out, draws a chart, and keeps html in a sandboxe
   const live = cell(calculator)
   assert.equal(text(classed(live, 'dv-widget-metric-value')), '¥60')
   assert.equal(classed(live, 'dv-widget-metric').props['data-tone'], 'bad')
-  assert.ok(classed(live, 'dv-q') !== undefined, 'a view with inputs wears a light frame')
+  assert.ok(classed(live, 'bt-q') !== undefined && classed(live, 'bt-view-card') !== undefined, 'a view with inputs wears the card frame every request card wears')
+  assert.equal(classed(live, 'dv-q'), undefined, 'and no second frame of its own')
+  assert.equal(classed(live, 'bt-view-display'), undefined)
   assert.equal(find(live, item => item.type === 'input' && item.props.type === 'range').props.value, 30)
 
   const chart = cell({ type: 'chart', kind: 'bar', categories: ['A', 'B'], series: [{ values: [3, 5] }], unit: 'ms' })
-  assert.ok(classed(chart, 'dv-view-bare') !== undefined, 'a view that only shows has no frame')
+  assert.ok(classed(chart, 'bt-view-card') !== undefined && classed(chart, 'bt-view-display') !== undefined, 'a view that only shows sits in the same card, in the wider column')
   assert.ok(find(chart, item => item.type === 'svg') !== undefined)
   const figure = find(chart, item => item.type === 'figure')
   assert.equal(figure.props['data-kind'], 'bar')
   // The ⋯ menu sits in the card's head, not on the chart's axes (#476).
-  const head = classed(chart, 'dv-view-head')
+  const head = classed(chart, 'bt-q-head')
   assert.ok(find(head, item => typeof item.props?.className === 'string' && item.props.className.includes('dv-view-more')) !== undefined, 'the card head has the menu button')
   assert.equal(find(figure, item => typeof item.props?.className === 'string' && (item.props.className.includes('bt-chart-more') || item.props.className.includes('bt-chart-tools'))), undefined, 'the chart itself has no menu')
   // A view without a chart has no ⋯ button.

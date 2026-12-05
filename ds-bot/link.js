@@ -284,11 +284,11 @@ function randomId() {
   return globalThis.crypto.randomUUID();
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/cryptoNode.js
+// node_modules/@noble/hashes/esm/cryptoNode.js
 import * as nc from "node:crypto";
 var crypto = nc && typeof nc === "object" && "webcrypto" in nc ? nc.webcrypto : nc && typeof nc === "object" && "randomBytes" in nc ? nc : void 0;
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/utils.js
+// node_modules/@noble/hashes/esm/utils.js
 /*! noble-hashes - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 function isBytes(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
@@ -425,7 +425,7 @@ function randomBytes(bytesLength = 32) {
   throw new Error("crypto.getRandomValues must be defined");
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/_md.js
+// node_modules/@noble/hashes/esm/_md.js
 function setBigUint64(view, byteOffset, value, isLE4) {
   if (typeof view.setBigUint64 === "function")
     return view.setBigUint64(byteOffset, value, isLE4);
@@ -563,7 +563,7 @@ var SHA512_IV = /* @__PURE__ */ Uint32Array.from([
   327033209
 ]);
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/_u64.js
+// node_modules/@noble/hashes/esm/_u64.js
 var U32_MASK64 = /* @__PURE__ */ BigInt(2 ** 32 - 1);
 var _32n = /* @__PURE__ */ BigInt(32);
 function fromBig(n, le = false) {
@@ -598,7 +598,7 @@ var add4H = (low, Ah, Bh, Ch, Dh) => Ah + Bh + Ch + Dh + (low / 2 ** 32 | 0) | 0
 var add5L = (Al, Bl, Cl, Dl, El) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0) + (El >>> 0);
 var add5H = (low, Ah, Bh, Ch, Dh, Eh) => Ah + Bh + Ch + Dh + Eh + (low / 2 ** 32 | 0) | 0;
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/sha2.js
+// node_modules/@noble/hashes/esm/sha2.js
 var SHA256_K = /* @__PURE__ */ Uint32Array.from([
   1116352408,
   1899447441,
@@ -936,7 +936,7 @@ var SHA512 = class extends HashMD {
 var sha256 = /* @__PURE__ */ createHasher(() => new SHA256());
 var sha512 = /* @__PURE__ */ createHasher(() => new SHA512());
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/curves/esm/utils.js
+// node_modules/@noble/curves/esm/utils.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n = /* @__PURE__ */ BigInt(0);
 var _1n = /* @__PURE__ */ BigInt(1);
@@ -1050,7 +1050,7 @@ function memoized(fn) {
   };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/curves/esm/abstract/modular.js
+// node_modules/@noble/curves/esm/abstract/modular.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n2 = BigInt(0);
 var _1n2 = BigInt(1);
@@ -1377,7 +1377,7 @@ function Field(ORDER, bitLenOrOpts, isLE4 = false, opts = {}) {
   return Object.freeze(f);
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/curves/esm/abstract/curve.js
+// node_modules/@noble/curves/esm/abstract/curve.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n3 = BigInt(0);
 var _1n3 = BigInt(1);
@@ -1641,7 +1641,7 @@ function _createCurveFields(type, CURVE, curveOpts = {}, FpFnLE) {
   return { CURVE, Fp: Fp2, Fn: Fn2 };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/curves/esm/abstract/edwards.js
+// node_modules/@noble/curves/esm/abstract/edwards.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n4 = BigInt(0);
 var _1n4 = BigInt(1);
@@ -2193,7 +2193,7 @@ function twistedEdwards(c) {
   return _eddsa_new_output_to_legacy(c, EDDSA);
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/curves/esm/abstract/montgomery.js
+// node_modules/@noble/curves/esm/abstract/montgomery.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n5 = BigInt(0);
 var _1n5 = BigInt(1);
@@ -2314,7 +2314,7 @@ function montgomery(curveDef) {
   };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/curves/esm/ed25519.js
+// node_modules/@noble/curves/esm/ed25519.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n6 = /* @__PURE__ */ BigInt(0);
 var _1n6 = BigInt(1);
@@ -2550,14 +2550,14 @@ _RistrettoPoint.ZERO = /* @__PURE__ */ (() => new _RistrettoPoint(ed25519.Point.
 _RistrettoPoint.Fp = /* @__PURE__ */ (() => Fp)();
 _RistrettoPoint.Fn = /* @__PURE__ */ (() => Fn)();
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/sha256.js
+// node_modules/@noble/hashes/esm/sha256.js
 var sha2562 = sha256;
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/ciphers/esm/cryptoNode.js
+// node_modules/@noble/ciphers/esm/cryptoNode.js
 import * as nc2 from "node:crypto";
 var crypto2 = nc2 && typeof nc2 === "object" && "webcrypto" in nc2 ? nc2.webcrypto : nc2 && typeof nc2 === "object" && "randomBytes" in nc2 ? nc2 : void 0;
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/ciphers/esm/utils.js
+// node_modules/@noble/ciphers/esm/utils.js
 /*! noble-ciphers - MIT License (c) 2023 Paul Miller (paulmillr.com) */
 function isBytes2(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array";
@@ -2714,7 +2714,7 @@ function copyBytes2(bytes) {
   return Uint8Array.from(bytes);
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/ciphers/esm/webcrypto.js
+// node_modules/@noble/ciphers/esm/webcrypto.js
 function randomBytes2(bytesLength = 32) {
   if (crypto2 && typeof crypto2.getRandomValues === "function") {
     return crypto2.getRandomValues(new Uint8Array(bytesLength));
@@ -2772,7 +2772,7 @@ function fromBase64Url(value) {
   return out;
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/constants.js
+// node_modules/@lukeburns/clatterjs/dist/constants.js
 var MAX_KEY_LEN = 32;
 var MAX_TAG_LEN = 16;
 var MAX_MESSAGE_LEN = 65535;
@@ -2782,7 +2782,7 @@ var MAX_TOKENS_PER_HS_MESSAGE = 8;
 var MAX_HS_MESSAGES_PER_ROLE = 8;
 var HYBRID_DUAL_LAYER = new TextEncoder().encode("clatter.hybrid_dual_layer.outer");
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/errors.js
+// node_modules/@lukeburns/clatterjs/dist/errors.js
 var CipherError = class extends Error {
   code;
   constructor(code, message) {
@@ -2818,7 +2818,7 @@ var TransportError = class extends Error {
   }
 };
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/handshakePattern.js
+// node_modules/@lukeburns/clatterjs/dist/handshakePattern.js
 function checkMsgLens(initiator, responder) {
   for (const g of initiator) {
     if (g.length > MAX_TOKENS_PER_HS_MESSAGE) {
@@ -2987,7 +2987,7 @@ var HandshakePattern = class _HandshakePattern {
   }
 };
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/cipherState.js
+// node_modules/@lukeburns/clatterjs/dist/cipherState.js
 var U64_MAX = 0xfffffffffffffffn;
 var CipherState = class {
   C;
@@ -3059,7 +3059,7 @@ var CipherStates = class {
   }
 };
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/symmetricState.js
+// node_modules/@lukeburns/clatterjs/dist/symmetricState.js
 function deriveCipherKey(temp, C) {
   return temp.slice(0, C.keyLen);
 }
@@ -3146,7 +3146,7 @@ function concat(a, b) {
   return o;
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/transportState.js
+// node_modules/@lukeburns/clatterjs/dist/transportState.js
 function mapCipher(e) {
   if (e instanceof TransportError)
     return e;
@@ -3308,7 +3308,7 @@ var TransportState = class {
   }
 };
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/_u64.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/_u64.js
 var U32_MASK642 = /* @__PURE__ */ (() => BigInt(2 ** 32 - 1))();
 var _32n2 = /* @__PURE__ */ BigInt(32);
 function fromBig2(n, le = false) {
@@ -3353,7 +3353,7 @@ var add4H2 = (low, Ah, Bh, Ch, Dh) => Ah + Bh + Ch + Dh + (low / 2 ** 32 | 0) | 
 var add5L2 = (Al, Bl, Cl, Dl, El) => (Al >>> 0) + (Bl >>> 0) + (Cl >>> 0) + (Dl >>> 0) + (El >>> 0);
 var add5H2 = (low, Ah, Bh, Ch, Dh, Eh) => Ah + Bh + Ch + Dh + Eh + (low / 2 ** 32 | 0) | 0;
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/utils.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/utils.js
 function isBytes3(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1;
 }
@@ -3536,7 +3536,7 @@ var oidNist = (suffix) => ({
   oid: Uint8Array.from([6, 9, 96, 134, 72, 1, 101, 3, 4, 2, suffix])
 });
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/_md.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/_md.js
 function Chi2(a, b, c) {
   return a & b ^ ~a & c;
 }
@@ -3667,7 +3667,7 @@ var SHA512_IV2 = /* @__PURE__ */ Uint32Array.from([
   327033209
 ]);
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/sha2.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/sha2.js
 var SHA256_K2 = /* @__PURE__ */ Uint32Array.from([
   1116352408,
   1899447441,
@@ -4064,7 +4064,7 @@ var sha5122 = /* @__PURE__ */ createHasher2(
   /* @__PURE__ */ oidNist(3)
 );
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/utils.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/utils.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 function aarray(item, title, inner = () => {
 }) {
@@ -4184,7 +4184,7 @@ function validateObject2(object, fields = {}, optFields = {}, title = "object") 
   iter(optFields, true);
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/modular.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/modular.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n8 = /* @__PURE__ */ BigInt(0);
 var _1n8 = /* @__PURE__ */ BigInt(1);
@@ -4614,7 +4614,7 @@ function Field2(ORDER, opts = {}) {
   return new _Field(ORDER, opts);
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/curve.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/curve.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n9 = /* @__PURE__ */ BigInt(0);
 var _1n9 = /* @__PURE__ */ BigInt(1);
@@ -5002,7 +5002,7 @@ function createKeygen(randomSecretKey, getPublicKey) {
   };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/edwards.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/edwards.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n10 = /* @__PURE__ */ BigInt(0);
 var _1n10 = /* @__PURE__ */ BigInt(1);
@@ -5297,7 +5297,7 @@ function edwards2(params, extraOpts = {}) {
   return Point;
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/montgomery.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/abstract/montgomery.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n11 = /* @__PURE__ */ BigInt(0);
 var _1n11 = /* @__PURE__ */ BigInt(1);
@@ -5445,7 +5445,7 @@ function montgomery2(curveDef) {
   });
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/ed25519.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/curves/ed25519.js
 /*! noble-curves - MIT License (c) 2022 Paul Miller (paulmillr.com) */
 var _0n12 = /* @__PURE__ */ BigInt(0);
 var _1n12 = /* @__PURE__ */ BigInt(1);
@@ -5532,7 +5532,7 @@ var x255192 = /* @__PURE__ */ (() => {
   });
 })();
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/dhX25519.js
+// node_modules/@lukeburns/clatterjs/dist/dhX25519.js
 var PK = 32;
 var X25519_NAME = "25519";
 function x25519Keygen(rng) {
@@ -5546,12 +5546,12 @@ function dhPubKeyLen() {
   return PK;
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/protocolNames.js
+// node_modules/@lukeburns/clatterjs/dist/protocolNames.js
 function nqProtocolName(patternName, cipher, hash) {
   return `Noise_${patternName}_${X25519_NAME}_${cipher.name}_${hash.name}`;
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/nqHandshake.js
+// node_modules/@lukeburns/clatterjs/dist/nqHandshake.js
 var PK2 = () => dhPubKeyLen();
 var NqHandshake = class {
   pattern;
@@ -5924,7 +5924,7 @@ function raiseInv() {
   throw new HandshakeError("InvalidState");
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/_blake.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/_blake.js
 var BSIGMA = /* @__PURE__ */ Uint8Array.from([
   0,
   1,
@@ -6199,7 +6199,7 @@ function G2s(a, b, c, d, x) {
   return { a, b, c, d };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/blake2.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/blake2.js
 var B2B_IV = /* @__PURE__ */ Uint32Array.from([
   4089235720,
   1779033703,
@@ -6632,7 +6632,7 @@ var _BLAKE2s = class extends _BLAKE2 {
 };
 var blake2s = /* @__PURE__ */ createHasher2((opts) => new _BLAKE2s(opts));
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/hmac.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/hashes/hmac.js
 var _HMAC = class {
   oHash;
   iHash;
@@ -6709,7 +6709,7 @@ var hmac = /* @__PURE__ */ (() => {
   return hmac_;
 })();
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/crypto/hash.js
+// node_modules/@lukeburns/clatterjs/dist/crypto/hash.js
 function makeHash(name, hash, hashLen, blockLen) {
   const doHash = (data) => hash.create().update(data).digest();
   const hmac1 = (key, data) => hmac(hash, key, data);
@@ -6744,7 +6744,7 @@ var sha512H = makeHash("SHA512", sha5122, 64, 128);
 var blake2bH = makeHash("BLAKE2b", blake2b, 64, 128);
 var blake2sH = makeHash("BLAKE2s", blake2s, 32, 64);
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/utils.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/utils.js
 /*! noble-ciphers - MIT License (c) 2023 Paul Miller (paulmillr.com) */
 function isBytes5(a) {
   return a instanceof Uint8Array || ArrayBuffer.isView(a) && a.constructor.name === "Uint8Array" && "BYTES_PER_ELEMENT" in a && a.BYTES_PER_ELEMENT === 1;
@@ -6923,7 +6923,7 @@ function copyBytes5(bytes) {
   return Uint8Array.from(abytes5(bytes));
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/_arx.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/_arx.js
 var encodeStr = (str) => Uint8Array.from(str.split(""), (c) => c.charCodeAt(0));
 var sigma16_32 = /* @__PURE__ */ (() => swap32IfBE2(u323(encodeStr("expand 16-byte k"))))();
 var sigma32_32 = /* @__PURE__ */ (() => swap32IfBE2(u323(encodeStr("expand 32-byte k"))))();
@@ -7053,7 +7053,7 @@ function createCipher(core, opts) {
   };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/_poly1305.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/_poly1305.js
 function u8to16(a, i) {
   return a[i++] & 255 | (a[i++] & 255) << 8;
 }
@@ -7304,7 +7304,7 @@ var Poly1305 = class {
 };
 var poly1305 = /* @__PURE__ */ wrapMacConstructor(32, (key) => new Poly1305(key));
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/chacha.js
+// node_modules/@lukeburns/clatterjs/node_modules/@noble/ciphers/chacha.js
 function chachaCore(s, k, n, out, cnt, rounds = 20) {
   let y00 = s[0], y01 = s[1], y02 = s[2], y03 = s[3], y04 = k[0], y05 = k[1], y06 = k[2], y07 = k[3], y08 = k[4], y09 = k[5], y10 = k[6], y11 = k[7], y12 = cnt, y13 = n[0], y14 = n[1], y15 = n[2];
   let x00 = y00, x01 = y01, x02 = y02, x03 = y03, x04 = y04, x05 = y05, x06 = y06, x07 = y07, x08 = y08, x09 = y09, x10 = y10, x11 = y11, x12 = y12, x13 = y13, x14 = y14, x15 = y15;
@@ -7454,7 +7454,7 @@ var chacha20poly1305 = /* @__PURE__ */ wrapCipher2(
   /* @__PURE__ */ _poly1305_aead(chacha20)
 );
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/crypto/cipher.js
+// node_modules/@lukeburns/clatterjs/dist/crypto/cipher.js
 var U64_MAX2 = 0xfffffffffffffffn;
 function chachaNonce(n) {
   const b = new Uint8Array(12);
@@ -7516,7 +7516,7 @@ var chachaPoly = /* @__PURE__ */ (() => {
   };
 })();
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@lukeburns/clatterjs/dist/noiseNq.js
+// node_modules/@lukeburns/clatterjs/dist/noiseNq.js
 function noiseIk() {
   return new HandshakePattern("IK", [], [
     1
@@ -7865,6 +7865,9 @@ var HostLink = class {
   endAttempt;
   currentStatus = "stopped";
   lastError;
+  lastAuthError;
+  forceRefreshNext = false;
+  immediateReconnect = false;
   statusWaiters = /* @__PURE__ */ new Set();
   constructor(options) {
     if (deviceIdFor(options.identity.publicKey) !== options.identity.deviceId) {
@@ -7878,6 +7881,23 @@ var HostLink = class {
   /** Why the last connect attempt failed, kept for surfaces that show 'offline'. */
   get error() {
     return this.lastError;
+  }
+  /** Set when the Server rejected the cloud account token (e.g. ACCOUNT_AUTH_REQUIRED). */
+  get authError() {
+    return this.lastAuthError;
+  }
+  /** Wakes or restarts the reconnect loop immediately, e.g. right after the user signs in or out. */
+  reconnectNow() {
+    this.lastAuthError = void 0;
+    this.forceRefreshNext = false;
+    if (!this.running) return;
+    this.immediateReconnect = true;
+    if (this.wake !== void 0) {
+      this.wake();
+      return;
+    }
+    this.socket?.close();
+    this.endAttempt?.();
   }
   start() {
     if (this.running) return;
@@ -7943,22 +7963,30 @@ var HostLink = class {
     const [min, max] = this.options.retryMs ?? [1e3, 6e4];
     let delay = min;
     while (this.running) {
+      this.immediateReconnect = false;
       this.setStatus("connecting");
       const reachedServer = await this.connectOnce().catch(() => false);
       this.dropAll();
       if (!this.running) break;
+      if (this.immediateReconnect) {
+        this.immediateReconnect = false;
+        this.lastAuthError = void 0;
+        delay = min;
+        continue;
+      }
       this.setStatus("offline");
       if (reachedServer) delay = min;
+      const waitMs = this.forceRefreshNext ? min : this.lastAuthError === "ACCOUNT_AUTH_REQUIRED" || this.lastAuthError === "ACCOUNT_AUTH_INVALID" ? max : delay;
       await new Promise((resolve) => {
         const done = () => {
           clearTimeout(timer);
           if (this.wake === done) this.wake = void 0;
           resolve();
         };
-        const timer = setTimeout(done, delay * (0.8 + Math.random() * 0.4));
+        const timer = setTimeout(done, waitMs * (0.8 + Math.random() * 0.4));
         this.wake = done;
       });
-      delay = Math.min(delay * 2, max);
+      delay = this.forceRefreshNext || this.immediateReconnect ? min : Math.min(delay * 2, max);
     }
     this.setStatus("stopped");
   }
@@ -7976,14 +8004,30 @@ var HostLink = class {
         if (Date.now() - lastHeard > SERVER_SILENCE_MS) socket.close();
       }, 15e3);
       socket.onopen = () => {
-        this.sendControl("hello", {
-          role: "host",
-          deviceId: this.options.identity.deviceId,
-          identityKey: this.options.identity.publicKey,
-          accessToken: this.options.accessToken,
-          protocols: [PROTOCOL_VERSION],
-          capabilities: [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY]
-        });
+        const forceRefresh = this.forceRefreshNext;
+        this.forceRefreshNext = false;
+        const sendHello = (accountToken) => {
+          if (this.socket !== socket || socket.readyState !== 1) return;
+          try {
+            this.sendControl("hello", {
+              role: "host",
+              deviceId: this.options.identity.deviceId,
+              identityKey: this.options.identity.publicKey,
+              accessToken: this.options.accessToken,
+              ...accountToken ? { accountToken } : {},
+              protocols: [PROTOCOL_VERSION],
+              capabilities: [RELAY_CAPABILITY, RELAY_BINARY_CAPABILITY]
+            });
+          } catch (error) {
+            this.lastError = error instanceof Error ? error.message : String(error);
+            socket.close();
+          }
+        };
+        if (this.options.getAccountToken !== void 0) {
+          void Promise.resolve(this.options.getAccountToken({ forceRefresh })).then((token) => sendHello(token || this.options.accountToken)).catch(() => sendHello(this.options.accountToken));
+        } else {
+          sendHello(this.options.accountToken);
+        }
       };
       socket.onmessage = (event) => {
         lastHeard = Date.now();
@@ -8000,10 +8044,30 @@ var HostLink = class {
             this.acceptHello(frame.payload);
             accepted = true;
             this.lastError = void 0;
+            this.lastAuthError = void 0;
+            this.forceRefreshNext = false;
             this.setStatus("online");
             return;
           }
-          if (!accepted) throw new Error("The Server did not answer hello first.");
+          if (!accepted) {
+            if (frame.type === "error") {
+              const payload = frame.payload;
+              const code = typeof payload.code === "string" ? payload.code : "AUTH_INVALID";
+              const message = typeof payload.message === "string" && payload.message !== "" ? payload.message : code;
+              if (code === "ACCOUNT_AUTH_EXPIRED") {
+                this.forceRefreshNext = true;
+                this.lastAuthError = code;
+                this.lastError = message;
+                this.options.onAuthError?.(code, message);
+              } else if (code === "ACCOUNT_AUTH_REQUIRED" || code === "ACCOUNT_AUTH_INVALID") {
+                this.lastAuthError = code;
+                this.lastError = message;
+                this.options.onAuthError?.(code, message);
+              }
+              throw new Error(message);
+            }
+            throw new Error("The Server did not answer hello first.");
+          }
           this.handleFrame(frame);
         } catch (error) {
           this.lastError = error instanceof Error ? error.message : String(error);
@@ -8294,7 +8358,7 @@ function toUint8Array(raw) {
   return void 0;
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/ciphers/esm/_arx.js
+// node_modules/@noble/ciphers/esm/_arx.js
 var _utf8ToBytes = (str) => Uint8Array.from(str.split("").map((c) => c.charCodeAt(0)));
 var sigma16 = _utf8ToBytes("expand 16-byte k");
 var sigma32 = _utf8ToBytes("expand 32-byte k");
@@ -8402,7 +8466,7 @@ function createCipher2(core, opts) {
   };
 }
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/ciphers/esm/_poly1305.js
+// node_modules/@noble/ciphers/esm/_poly1305.js
 var u8to162 = (a, i) => a[i++] & 255 | (a[i++] & 255) << 8;
 var Poly13052 = class {
   constructor(key) {
@@ -8657,7 +8721,7 @@ function wrapConstructorWithKey(hashCons) {
 }
 var poly13052 = wrapConstructorWithKey((key) => new Poly13052(key));
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/ciphers/esm/chacha.js
+// node_modules/@noble/ciphers/esm/chacha.js
 function chachaCore2(s, k, n, out, cnt, rounds = 20) {
   let y00 = s[0], y01 = s[1], y02 = s[2], y03 = s[3], y04 = k[0], y05 = k[1], y06 = k[2], y07 = k[3], y08 = k[4], y09 = k[5], y10 = k[6], y11 = k[7], y12 = cnt, y13 = n[0], y14 = n[1], y15 = n[2];
   let x00 = y00, x01 = y01, x02 = y02, x03 = y03, x04 = y04, x05 = y05, x06 = y06, x07 = y07, x08 = y08, x09 = y09, x10 = y10, x11 = y11, x12 = y12, x13 = y13, x14 = y14, x15 = y15;
@@ -8885,7 +8949,7 @@ var _poly1305_aead2 = (xorStream) => (key, nonce, AAD) => {
 var chacha20poly13052 = /* @__PURE__ */ wrapCipher({ blockSize: 64, nonceLength: 12, tagLength: 16 }, _poly1305_aead2(chacha202));
 var xchacha20poly1305 = /* @__PURE__ */ wrapCipher({ blockSize: 64, nonceLength: 24, tagLength: 16 }, _poly1305_aead2(xchacha20));
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/hmac.js
+// node_modules/@noble/hashes/esm/hmac.js
 var HMAC = class extends Hash {
   constructor(hash, _key) {
     super();
@@ -8953,7 +9017,7 @@ var HMAC = class extends Hash {
 var hmac2 = (hash, key, message) => new HMAC(hash, key).update(message).digest();
 hmac2.create = (hash, key) => new HMAC(hash, key);
 
-// ../../../DS Bot/DeepSeek-Bot/link/node_modules/@noble/hashes/esm/hkdf.js
+// node_modules/@noble/hashes/esm/hkdf.js
 function extract(hash, ikm, salt) {
   ahash(hash);
   if (salt === void 0)
@@ -9357,14 +9421,27 @@ var RelayTransport = class extends BaseTransport {
       };
       socket.onopen = () => {
         if (stale()) return;
-        this.sendControl("hello", {
-          role: "client",
-          deviceId: this.options.deviceId,
-          identityKey: this.options.identityKey,
-          accessToken: this.options.accessToken,
-          protocols: [PROTOCOL_VERSION],
-          capabilities: this.offeredCapabilities()
-        });
+        const sendHello = (accountToken) => {
+          if (stale() || socket.readyState !== 1) return;
+          try {
+            this.sendControl("hello", {
+              role: "client",
+              deviceId: this.options.deviceId,
+              identityKey: this.options.identityKey,
+              accessToken: this.options.accessToken,
+              ...accountToken ? { accountToken } : {},
+              protocols: [PROTOCOL_VERSION],
+              capabilities: this.offeredCapabilities()
+            });
+          } catch (error) {
+            this.failConnection(error instanceof Error ? error : new Error("Failed to send hello frame"));
+          }
+        };
+        if (this.options.getAccountToken !== void 0) {
+          void Promise.resolve(this.options.getAccountToken()).then((token) => sendHello(token || this.options.accountToken)).catch(() => sendHello(this.options.accountToken));
+        } else {
+          sendHello(this.options.accountToken);
+        }
       };
       socket.onerror = () => {
         if (!stale()) this.failConnection(Object.assign(new Error(`RelayTransport failed to connect to ${this.url}`), { code: "SERVER_UNREACHABLE" }));

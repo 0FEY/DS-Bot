@@ -1178,3 +1178,26 @@ export function install(rt) {
   }
   Object.assign(rt, { warn, noteFailure: note, diagnostics: { report, logText, clear, entries, issueFacts } })
 }
+
+export function diagnosticsRoutes(rt) {
+  return {
+    diagnostics: {
+      readOnly: true,
+      handler: async ({ body }) => {
+        await rt.load()
+        return await rt.diagnostics.report(body)
+      },
+    },
+    'diagnostics-log': {
+      readOnly: true,
+      handler: async () => await rt.diagnostics.logText(),
+    },
+    'diagnostics-clear': {
+      readOnly: true,
+      handler: async () => {
+        await rt.diagnostics.clear()
+        return true
+      },
+    },
+  }
+}

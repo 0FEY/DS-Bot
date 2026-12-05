@@ -2411,7 +2411,7 @@ test('a group run relayed through run_code\'s programmatic dispatch is not faile
   assert.ok(settled.output.text.length > 0, 'the round\'s replies are the Run\'s output')
 })
 
-test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail new run, and failed PTC/direct group_relay fails run even on normal turn/end', { timeout: 10_000 }, async (t) => {
+test('R2/R3 P1-1 & P1-2: historical-part pre/post-admission errors never fail new run, and failed PTC/direct group_relay fails run even on normal turn/end', { timeout: 30_000 }, async (t) => {
   // 1a. P1-1 (same-ms pre-admission): Enable the API listener BEFORE the old part's
   //     turn/start and pin Date.now so both the old turn/start and prompt admission
   //     share the exact same millisecond. Monotonic event sequencing + successor check

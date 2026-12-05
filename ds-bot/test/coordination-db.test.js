@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, test } from 'node:test'
 import {
@@ -770,6 +770,62 @@ test('workspace serial policy for writable tasks vs parallel readonly/isolated t
   db.yieldWork({ workId: wWrite1.workId, claimToken: c1.claimToken, ackThroughSeq: c1.claimedInboxSeq })
   const c5 = db.claimReady({ respectWorkspaceLock: true })
   assert.equal(c5.work.workId, wWrite2.workId)
+})
+
+// #3159: waiting on a folder's write lock used to be silent, which reads as "never dispatched" to
+// whoever delegated. One line per work names the folder and the holder; a second pass says nothing.
+test('a work waiting for a folder write lock says so once, naming the holder', (t) => {
+  const warned = []
+  const { db } = makeDb(t, { onWarn: (...args) => warned.push(args) })
+  const repoDir = resolve('/repo')
+  const holder = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  const waiting = db.createWork({ botId: 'botB', kind: 'task', workspaceDir: repoDir, workspaceMode: 'write' }).work
+  for (const w of [holder, waiting]) db.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'run' })
+
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }).work.workId, holder.workId)
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined, 'the second work waits for the folder')
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined, 'and keeps waiting')
+
+  const lines = warned.filter(args => String(args[0]).includes('waiting for the write lock'))
+  assert.equal(lines.length, 1, 'one line per work, not one per pass')
+  assert.equal(lines[0][1], waiting.workId, 'it names the waiting work')
+  assert.equal(lines[0][2], repoDir, 'and the folder')
+  assert.equal(lines[0][3], 'botA', 'and the Bot holding it')
+
+  // The holder's own work never reports waiting for itself.
+  assert.equal(lines.some(args => args[1] === holder.workId), false)
+})
+
+// #3159: the "already reported" memory belongs to a live wait, not to the work forever. Once the
+// work is claimed it stops being remembered, so waiting again later reports again.
+test('a work that waits twice reports twice, and only once per wait', (t) => {
+  const warned = []
+  const { db } = makeDb(t, { onWarn: (...args) => warned.push(args) })
+  const first = db.createWork({ botId: 'botA', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
+  const second = db.createWork({ botId: 'botB', kind: 'task', workspaceDir: '/repo', workspaceMode: 'write' }).work
+  for (const w of [first, second]) db.receiveMessage({ workId: w.workId, kind: 'request', bodyPreview: 'run' })
+  const waitingLines = () => warned.filter(args => String(args[0]).includes('waiting for the write lock'))
+
+  const c1 = db.claimReady({ respectWorkspaceLock: true })
+  assert.equal(c1.work.workId, first.workId)
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
+  assert.equal(waitingLines().length, 1, 'one line while it waits')
+
+  // The holder yields, so the second work is claimed: its wait is over and forgotten.
+  db.yieldWork({ workId: first.workId, claimToken: c1.claimToken, ackThroughSeq: c1.claimedInboxSeq })
+  const c2 = db.claimReady({ respectWorkspaceLock: true })
+  assert.equal(c2.work.workId, second.workId)
+  db.yieldWork({ workId: second.workId, claimToken: c2.claimToken, ackThroughSeq: c2.claimedInboxSeq })
+
+  // A later job on the same work meets the same folder, held again by the first: a new wait.
+  db.receiveMessage({ workId: first.workId, kind: 'request', bodyPreview: 'run again' })
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }).work.workId, first.workId, 'the first holds the folder again')
+  db.receiveMessage({ workId: second.workId, kind: 'request', bodyPreview: 'run again' })
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
+  assert.equal(db.claimReady({ respectWorkspaceLock: true }), undefined)
+  assert.equal(waitingLines().length, 2, 'the second wait reports again')
+  assert.equal(waitingLines()[1][1], second.workId)
 })
 
 test('readonly mode safely reads WAL snapshot from active writer, blocks all mutations, and install(rt) upgrades on adopt', (t) => {

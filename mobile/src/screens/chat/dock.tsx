@@ -12,7 +12,7 @@ import { Avatar } from '../../ui/marks.tsx'
 import type { Bot } from '../../connection.ts'
 import type { LearningProposal } from './learning.ts'
 import { initialShimmerOpacity, startShimmerLoop } from './shimmer.ts'
-import { agentEditRows, lineDiff } from '../../../../ds-bot/src/client/learning-card-model.js'
+import { agentEditRows, lineDiff } from '../../../../ds-bot/src/shared/learning-card-model.js'
 
 type Call = (endpoint: string, payload?: unknown) => Promise<unknown>
 

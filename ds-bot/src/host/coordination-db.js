@@ -912,6 +912,20 @@ export function openCoordinationDb({
   const hasInboxArchived = db.prepare('PRAGMA table_info(inbox)').all().some(col => col.name === 'archived')
   let closed = false
   let txDepth = 0
+  const MAX_PREPARED_CACHE = 128
+  const preparedCache = new Map()
+  const prepareCached = (sql) => {
+    let cached = preparedCache.get(sql)
+    if (cached === undefined) {
+      cached = db.prepare(sql)
+      if (preparedCache.size >= MAX_PREPARED_CACHE) {
+        const oldest = preparedCache.keys().next().value
+        if (oldest !== undefined) preparedCache.delete(oldest)
+      }
+      preparedCache.set(sql, cached)
+    }
+    return cached
+  }
 
   const ensureOpen = () => {
     if (closed) throw new CoordinationError('coordination/closed', 'Coordination database is closed')
@@ -938,6 +952,9 @@ export function openCoordinationDb({
       )
   `)
 
+  // Works that were already told they are waiting on a folder's write lock: one line each, not
+  // one per scheduler pass.
+  const workspaceWaitNoted = new Set()
   const stmt = {
     getWork: db.prepare('SELECT * FROM works WHERE work_id = ?'),
     getWorkByRef: db.prepare('SELECT * FROM works WHERE work_ref = ?'),
@@ -1046,7 +1063,7 @@ export function openCoordinationDb({
     listReadyAllUnbounded: db.prepare('SELECT * FROM ready ORDER BY priority_rank ASC, enqueued_at ASC, work_id ASC'),
     listReadyBotUnbounded: db.prepare('SELECT * FROM ready WHERE bot_id = ? ORDER BY priority_rank ASC, enqueued_at ASC, work_id ASC'),
     hasWorkspaceWriteConflict: db.prepare(`
-      SELECT work_id FROM works
+      SELECT work_id, bot_id FROM works
       WHERE status = 'running'
         AND kind <> 'foreground'
         AND workspace_mode = 'write'
@@ -2167,6 +2184,7 @@ export function openCoordinationDb({
     respectWorkspaceLock = false,
     excludeWorkIds,
     excludeSessionIds,
+    candidateFilter,
   } = {}) {
     const excluded = excludeWorkIds instanceof Set
       ? excludeWorkIds
@@ -2189,10 +2207,24 @@ export function openCoordinationDb({
           continue
         }
         if (excludedSessions && work.kind !== 'foreground' && work.session_id && excludedSessions.has(work.session_id)) continue
+        if (typeof candidateFilter === 'function' && candidateFilter(mapWork(work)) !== true) continue
         // Foreground chat is never blocked by background writable tasks on the same folder.
         if (respectWorkspaceLock && work.kind !== 'foreground' && work.workspace_mode === 'write' && work.workspace_dir) {
           const conflict = stmt.hasWorkspaceWriteConflict.get(work.workspace_dir, work.work_id)
-          if (conflict) continue
+          if (conflict) {
+            // Waiting on a folder used to be silent, which reads as "never dispatched" to whoever
+            // delegated. One line per work says which folder and who holds it.
+            if (!workspaceWaitNoted.has(work.work_id)) {
+              workspaceWaitNoted.add(work.work_id)
+              onWarn?.(
+                'ds-bot: work %s is waiting for the write lock on %s, held by %s',
+                work.work_id,
+                work.workspace_dir,
+                conflict.bot_id ?? conflict.work_id,
+              )
+            }
+            continue
+          }
         }
 
         const ts = now()
@@ -2200,6 +2232,8 @@ export function openCoordinationDb({
         const maxSeq = stmt.maxInboxSeq.get(work.work_id).max_seq
         const unreadRows = stmt.unreadInbox.all(work.work_id)
 
+        // Claimed: whatever it waited for is settled, so a later wait may report again.
+        workspaceWaitNoted.delete(work.work_id)
         stmt.deleteReady.run(work.work_id)
         // `claimed_from_seq` freezes the contiguous consumed watermark at claim time:
         // it partitions the inbox EXACTLY — every request/revise row with `seq <=` it was
@@ -3147,6 +3181,8 @@ export function openCoordinationDb({
     return transaction(() => {
       const work = stmt.getWork.get(workId)
       if (!work) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
+      // A settled work is not waiting on a folder any more; the set only tracks live waits.
+      workspaceWaitNoted.delete(workId)
 
       const ts = now()
 
@@ -4789,7 +4825,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM works${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY updated_at DESC, work_id ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapWork)
+    return prepareCached(sql).all(...args).map(mapWork)
   }
   function getCall(callId) {
     ensureOpen()
@@ -4806,7 +4842,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM calls${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapCall)
+    return prepareCached(sql).all(...args).map(mapCall)
   }
   function listInbox(workId, { afterSeq = 0, unreadOnly = false, includeNotes = true, noteGeneration, limit = 200 } = {}) {
     ensureOpen()
@@ -4821,7 +4857,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM inbox WHERE ${where.join(' AND ')} ORDER BY seq ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapInbox)
+    return prepareCached(sql).all(...args).map(mapInbox)
   }
   function listWaits({ workId, kind, status, targetId, targetWorkId, limit = 200 } = {}) {
     ensureOpen()
@@ -4835,7 +4871,7 @@ export function openCoordinationDb({
     const bounded = typeof limit === 'number' && Number.isFinite(limit)
     const sql = `SELECT * FROM waits${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at ASC${bounded ? ' LIMIT ?' : ''}`
     if (bounded) args.push(limit)
-    return db.prepare(sql).all(...args).map(mapWait)
+    return prepareCached(sql).all(...args).map(mapWait)
   }
 
   // Finds card waits by identity in SQLite itself. Closed waits can be arbitrarily far back in
@@ -4918,6 +4954,7 @@ export function openCoordinationDb({
   function close() {
     if (closed) return
     closed = true
+    preparedCache.clear()
     db.close()
     workSettledListeners.clear()
   }
@@ -4949,6 +4986,15 @@ export function openCoordinationDb({
     detectWaitCycle,
     peekReady,
     claimReady,
+    // Which work holds the write lock on a folder, if one does: a delegation that lands behind it
+    // can say so instead of only "queued".
+    workspaceWriteHolder: (workspaceDir, workId) => {
+      // Rows store the canonical path, so a caller's own spelling (`/var` vs `/private/var`,
+      // trailing slash, relative segments) has to be normalized before the lookup.
+      const canonical = canonicalizeWorkspaceDir(workspaceDir)
+      if (canonical === null) return undefined
+      return stmt.hasWorkspaceWriteConflict.get(canonical, String(workId ?? ''))
+    },
     claimDirectContinuation,
     beginDeliveryAttempt,
     rotateDeliveryKey,
