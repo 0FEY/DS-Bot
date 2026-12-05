@@ -78,6 +78,13 @@ export function measureSelectPlace(trigger, { variant = 'default', minMenuWidth,
   }
 }
 
+function syncBottomFade(scroller) {
+  if (!scroller || typeof scroller.setAttribute !== 'function') return
+  const more = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 1
+  if (more) scroller.setAttribute('data-fade-bottom', '')
+  else scroller.removeAttribute('data-fade-bottom')
+}
+
 function samePlace(a, b) {
   if (a === b) return true
   if (!a || !b) return false
@@ -350,6 +357,7 @@ export function SelectMenu({
         setPlace(next)
       }
     }
+    syncBottomFade(scroller)
     if (refined) return
     const intent = openIntent.current
     if (intent === null || !box) return
@@ -460,5 +468,5 @@ export function SelectMenu({
       'data-compact': variant === 'compact' ? '' : undefined,
       'data-leaving': leaving ? '' : undefined,
       style: shownPlace,
-    }, h('div', { ref: list, className: 'bt-sel-list', role: 'none' }, menuContent)), portalTarget) : null)
+    }, h('div', { ref: list, className: 'bt-sel-list', role: 'none', onScroll: event => syncBottomFade(event.currentTarget) }, menuContent)), portalTarget) : null)
 }

@@ -1350,6 +1350,7 @@ body[data-ds-dark-theme] .bt-menu.bt-sel-menu{background:color-mix(in srgb,var(-
 .bt-menu.bt-sel-menu[data-compact]{min-width:112px}
 .bt-sel-menu:focus,.bt-sel-menu:focus-visible{outline:none}
 .bt-sel-list{position:relative;display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
+.bt-sel-list[data-fade-bottom]{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 22px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 22px),transparent)}
 .bt-sel-group-box{display:flex;flex-direction:column;gap:2px}
 .bt-sel-group-box+.bt-sel-group-box{margin-top:4px;padding-top:4px;border-top:.5px solid var(--bt-line)}
 .bt-sel-group{flex:none;padding:4px 8px 2px;font-size:11px;line-height:14px;font-weight:500;color:var(--bt-ink-3);user-select:none}

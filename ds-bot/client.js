@@ -38754,6 +38754,7 @@ body[data-ds-dark-theme] .bt-menu.bt-sel-menu{background:color-mix(in srgb,var(-
 .bt-menu.bt-sel-menu[data-compact]{min-width:112px}
 .bt-sel-menu:focus,.bt-sel-menu:focus-visible{outline:none}
 .bt-sel-list{position:relative;display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
+.bt-sel-list[data-fade-bottom]{-webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 22px),transparent);mask-image:linear-gradient(to bottom,#000 calc(100% - 22px),transparent)}
 .bt-sel-group-box{display:flex;flex-direction:column;gap:2px}
 .bt-sel-group-box+.bt-sel-group-box{margin-top:4px;padding-top:4px;border-top:.5px solid var(--bt-line)}
 .bt-sel-group{flex:none;padding:4px 8px 2px;font-size:11px;line-height:14px;font-weight:500;color:var(--bt-ink-3);user-select:none}
@@ -40305,6 +40306,12 @@ function measureSelectPlace(trigger, { variant = "default", minMenuWidth, menuWi
     "--bt-origin": `bottom ${originX}`
   };
 }
+function syncBottomFade(scroller) {
+  if (!scroller || typeof scroller.setAttribute !== "function") return;
+  const more = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 1;
+  if (more) scroller.setAttribute("data-fade-bottom", "");
+  else scroller.removeAttribute("data-fade-bottom");
+}
 function samePlace(a, b2) {
   if (a === b2) return true;
   if (!a || !b2) return false;
@@ -40551,6 +40558,7 @@ function SelectMenu({
         setPlace(next);
       }
     }
+    syncBottomFade(scroller);
     if (refined) return;
     const intent = openIntent.current;
     if (intent === null || !box) return;
@@ -40674,7 +40682,7 @@ function SelectMenu({
       "data-compact": variant === "compact" ? "" : void 0,
       "data-leaving": leaving ? "" : void 0,
       style: shownPlace
-    }, (0, import_react6.createElement)("div", { ref: list, className: "bt-sel-list", role: "none" }, menuContent)), portalTarget) : null
+    }, (0, import_react6.createElement)("div", { ref: list, className: "bt-sel-list", role: "none", onScroll: (event) => syncBottomFade(event.currentTarget) }, menuContent)), portalTarget) : null
   );
 }
 
