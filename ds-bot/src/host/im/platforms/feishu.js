@@ -509,10 +509,14 @@ export default {
         })
         return { messageId: String(sent?.data?.message_id ?? '') }
       },
-      edit: async (chat, messageId, { text, buttons }) => {
+      edit: async (chat, messageId, { text, buttons, sentLength }) => {
+        // `send` spreads a long reply over several messages and returns the last one, so
+        // the edit has to describe that message's own chunk. Slicing the whole reply to
+        // the limit wrote the head of it into the last message, over that message's tail.
+        const last = editedBody(text, sentLength)
         await rest(`/open-apis/im/v1/messages/${messageId}`, {
           method: 'PATCH',
-          body: { msg_type: 'interactive', content: card(toMarkdown(text).slice(0, TEXT_LIMIT), buttons) },
+          body: { msg_type: 'interactive', content: card(toMarkdown(last), buttons) },
         })
       },
       stop: () => {
@@ -660,4 +664,79 @@ async function resource(env, base, token, messageId, key, type, limit = FILE_LIM
     return undefined
   }
   return got.bytes === undefined ? undefined : new Uint8Array(got.bytes.buffer, got.bytes.byteOffset, got.bytes.byteLength)
+}
+
+// The body an edit has to write. `send` spreads a long reply over several messages and
+// answers with the last one, so the edit belongs to that message's own chunk. A settled
+// card arrives as the card plus `\n— <answer>`: cutting the combined text again moves
+// every boundary, and a card already near the limit comes out as the answer alone. Cut
+// the part that was already sent, then append what came after it, giving up the tail of
+// the card only when the answer needs the room.
+function editedBody(text, sentLength) {
+  const whole = String(text ?? '')
+  if (sentLength === undefined || sentLength >= whole.length) return chunkMarkdown(whole, TEXT_LIMIT).at(-1) ?? ''
+  const sent = whole.slice(0, Math.max(0, sentLength))
+  const tail = whole.slice(Math.max(0, sentLength))
+  const room = TEXT_LIMIT - Array.from(tail).length
+  if (room <= 0) return Array.from(tail).slice(-TEXT_LIMIT).join('')
+  const head = chunkMarkdown(sent, TEXT_LIMIT).at(-1) ?? ''
+  let kept = Array.from(head).slice(0, room).join('')
+  // Reserving room for the answer can cut away the closing fence of a card that ends in a
+  // code block. Only that case is repaired: the block has to be closed in `head` and left
+  // open by the trim. A card that was already inside a fence (opened in an earlier chunk),
+  // and a card the trim never touched, are left exactly as they were.
+  const before = openFence(head)
+  const after = openFence(kept)
+  if (before === null && after !== null) kept = keepFence(head, after, room)
+  return kept + tail
+}
+
+// The last fence still open at the end of `text`, with where its line starts, or null
+// when every block is closed. A closing fence repeats the marker and carries no info
+// string; a backtick fence whose info string holds a backtick (```` ```npm test``` ````)
+// is an inline code span and opens nothing (CommonMark §4.5). Lines are matched without
+// their CR so a card written on Windows closes where it looks closed.
+function openFence(text) {
+  let open = null
+  let start = null
+  let offset = 0
+  for (const raw of text.split('\n')) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw.endsWith('\r') ? raw.slice(0, -1) : raw)
+    if (fence) {
+      if (!open) {
+        if (fence[1][0] === '~' || !fence[2].includes('`')) {
+          open = fence[1]
+          start = offset
+        }
+      } else if (fence[1][0] === open[0] && fence[1].length >= open.length && fence[2].trim() === '') {
+        open = null
+        start = null
+      }
+    }
+    offset += raw.length + 1
+  }
+  return start === null ? null : { start, marker: open }
+}
+
+// The trim cut into a block that was closed before it. The block is what the card asks
+// about — an approval card without its command is worthless — so it is carried whole and
+// the prose before it gives way. When the block alone is over budget it is closed again
+// on a whole line, and only a block with no room left at all is dropped.
+function keepFence(head, { start, marker }, room) {
+  const block = Array.from(head.slice(start))
+  if (block.length <= room) {
+    const prefix = Array.from(head.slice(0, start)).slice(0, room - block.length).join('')
+    // A fence has to start its own line, so the prose stops at the last line break.
+    return prefix.slice(0, prefix.lastIndexOf('\n') + 1) + block.join('')
+  }
+  const closing = `\n${marker}`
+  // A long answer can leave less room than the closing marker itself. There is then no
+  // room for the block at all, and a negative end offset for `slice` would drop that
+  // many characters from the tail instead of keeping none.
+  if (room - closing.length > 0) {
+    const body = Array.from(head.slice(start)).slice(0, room - closing.length).join('')
+    const cut = body.lastIndexOf('\n')
+    if (cut > 0) return body.slice(0, cut) + closing
+  }
+  return Array.from(head.slice(0, start).trimEnd()).slice(0, room).join('')
 }
