@@ -576,7 +576,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
         ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', disabled: asking, 'aria-busy': asking || undefined, onClick: ask },
             h('span', { className: 'bt-pv-spin', 'data-on': asking || undefined }, h(RefreshIcon)), asking ? t('Asking…') : fetchLabel)
         : null,
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'aria-expanded': adding, onClick: () => setAdding(value => !value) }, h(PlusIcon), t('Add'))) : null)
+      adding ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', 'aria-expanded': adding, onClick: () => setAdding(true) }, h(PlusIcon), t('Add'))) : null)
 
   const body = picker !== null
     ? h(ModelPicker, { key: 'picker', candidates: picker, rows: view.rows, catalogMode: view.mode === 'catalog' && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker })

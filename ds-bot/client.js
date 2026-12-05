@@ -73158,7 +73158,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
         (0, import_react79.createElement)("span", { className: "bt-pv-spin", "data-on": asking || void 0 }, (0, import_react79.createElement)(RefreshIcon)),
         asking ? t("Asking…") : fetchLabel
       ) : null,
-      (0, import_react79.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "aria-expanded": adding, onClick: () => setAdding((value) => !value) }, (0, import_react79.createElement)(PlusIcon), t("Add"))
+      adding ? null : (0, import_react79.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "aria-expanded": adding, onClick: () => setAdding(true) }, (0, import_react79.createElement)(PlusIcon), t("Add"))
     ) : null
   );
   const body = picker !== null ? (0, import_react79.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker }) : (0, import_react79.createElement)(
