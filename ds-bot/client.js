@@ -37419,6 +37419,90 @@ function jumpToMountedMessage(root, target, currentSession, isCurrent) {
   timer3 = setTimeout(find, 0);
   return cancel;
 }
+var PAGE_GAP_MS = 150;
+function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, paging, { settleMs = 2e3, maxPages = 20, onFinished } = {}) {
+  if (root !== null && typeof root === "object") cancelJumpToMountedMessage(root);
+  const started = Date.now();
+  let timer3 = 0;
+  let cancelled = false;
+  let finished = false;
+  let outcome = null;
+  let pages = 0;
+  let lastPageAt = 0;
+  const cancel = () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearTimeout(timer3);
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
+  };
+  const finish = (result) => {
+    if (finished || cancelled) return;
+    finished = true;
+    outcome = outcome ?? result ?? "unavailable";
+    clearTimeout(timer3);
+    if (root !== null && typeof root === "object" && jumps.get(root) === cancel) jumps.delete(root);
+    if (isCurrent()) onFinished?.(outcome);
+  };
+  const tick = () => {
+    if (cancelled || finished) return;
+    if (!isCurrent()) {
+      finish();
+      return;
+    }
+    if (currentSession() === target.sessionId) {
+      const row = findMessageRow(root, target);
+      if (row) {
+        highlightMessage(row);
+        outcome = "found";
+        finish();
+        return;
+      }
+    }
+    const now3 = Date.now();
+    if (now3 - started < settleMs) {
+      timer3 = setTimeout(tick, 50);
+      return;
+    }
+    if (paging == null) {
+      if (now3 - started >= settleMs) finish("unavailable");
+      else timer3 = setTimeout(tick, 50);
+      return;
+    }
+    if (paging.loading?.() === true) {
+      timer3 = setTimeout(tick, 50);
+      return;
+    }
+    if (paging.ready?.() !== true) {
+      if (pages === 0 && now3 - started >= settleMs) finish("unavailable");
+      else timer3 = setTimeout(tick, 100);
+      return;
+    }
+    if (paging.hasMore?.() !== true) {
+      finish("exhausted");
+      return;
+    }
+    if (pages >= maxPages) {
+      finish("limited");
+      return;
+    }
+    if (now3 - lastPageAt < PAGE_GAP_MS) {
+      timer3 = setTimeout(tick, lastPageAt + PAGE_GAP_MS - now3 + 10);
+      return;
+    }
+    pages += 1;
+    lastPageAt = now3;
+    try {
+      paging.loadOlder();
+    } catch {
+      finish("unavailable");
+      return;
+    }
+    timer3 = setTimeout(tick, 50);
+  };
+  if (root !== null && typeof root === "object") jumps.set(root, cancel);
+  timer3 = setTimeout(tick, 0);
+  return cancel;
+}
 function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
   if (row) return "found";
   if (waiting) return "wait";
@@ -94178,6 +94262,21 @@ ${rules.join("\n")}` : rules.join("\n");
       });
     }
   };
+  const historyPaging = (sessionId) => {
+    try {
+      const session = ctx.sessions.binding(sessionId)?.session;
+      return session === void 0 ? null : {
+        ready: () => session.openState === "open",
+        hasMore: () => session.hasMore === true,
+        loading: () => session.loadingOlder === true,
+        loadOlder: () => {
+          void session.loadOlder();
+        }
+      };
+    } catch {
+      return null;
+    }
+  };
   const actions = {
     ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites }),
     ...createStoreActions({ store, clearPanelYieldOnToggle: true }),
@@ -94222,7 +94321,13 @@ ${rules.join("\n")}` : rules.join("\n");
       const jump = messageJumpTarget(id, message);
       const seq = nav.actions.navSeq();
       cancelMessageJump?.();
-      cancelMessageJump = jump && target === id ? jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq()) : null;
+      cancelMessageJump = jump && target === id ? jumpToMessageThroughHistory(document, jump, mainView, () => seq === nav.actions.navSeq(), historyPaging(target), {
+        onFinished: (outcome) => {
+          if (outcome === "exhausted") actions.notice(t("Message not found in history"));
+          else if (outcome === "limited") actions.notice(t("Message is further back; scroll up to load more"));
+          else if (outcome === "unavailable") actions.notice(t("Could not load earlier messages"));
+        }
+      }) : null;
     },
     // The conversation replacements withdraw for a plain Session; set the surface
     // before the navigation so the Bot skin never flashes.

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { cancelJumpToMountedMessage, findMessageRow, jumpToMountedMessage, messageAnchor, messageJumpTarget } from '../src/client/message-jump.js'
+import { cancelJumpToMountedMessage, findMessageRow, jumpToMountedMessage, jumpToMessageThroughHistory, messageAnchor, messageJumpTarget } from '../src/client/message-jump.js'
 import { stackReplies } from '../src/shared/group-replies.js'
 
 test('a palette response hit prefers the reply when its prompt has the same text', () => {
@@ -153,4 +153,86 @@ test('jumpToMountedMessage cancels a prior jump and its cancel stops later DOM q
   assert.equal(timers.size, 0, 'a cancel during the DOM query does not schedule another poll')
   first()
   second()
+})
+
+test('jumpToMessageThroughHistory pages older history until the row mounts', async () => {
+  const attrs = messageAnchor('room-1', undefined, 'response', 'line:12')
+  const mounted = []
+  const row = { getAttribute: name => attrs[name], scrollIntoView() {}, classList: { add() {}, remove() {} } }
+  const root = { querySelectorAll: selector => (selector === '[data-bt-message-id]' ? [...mounted] : []) }
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  let pages = 0
+  let more = true
+  const outcomes = []
+  const paging = {
+    ready: () => true,
+    hasMore: () => more,
+    loading: () => false,
+    loadOlder: () => {
+      pages += 1
+      if (pages === 3) { mounted.push(row); more = false }
+    },
+  }
+  const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
+    settleMs: 0,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 400))
+  cancel()
+  assert.equal(outcomes[0], 'found')
+  assert.ok(pages >= 1 && pages <= 3, `pages ${pages} between 1 and 3`)
+})
+
+test('jumpToMessageThroughHistory reports exhaustion when history ends without the row', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  const outcomes = []
+  const paging = {
+    ready: () => true,
+    hasMore: () => false,
+    loading: () => false,
+    loadOlder: () => { throw new Error('must not be called when nothing is left') },
+  }
+  const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
+    settleMs: 0,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 300))
+  cancel()
+  assert.deepEqual(outcomes, ['exhausted'])
+})
+
+test('jumpToMessageThroughHistory caps automatic paging and reports limited', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  const outcomes = []
+  let pages = 0
+  const paging = {
+    ready: () => true,
+    hasMore: () => true,
+    loading: () => false,
+    loadOlder: () => { pages += 1 },
+  }
+  const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, paging, {
+    settleMs: 0,
+    maxPages: 3,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 500))
+  cancel()
+  assert.deepEqual(outcomes, ['limited'])
+  assert.equal(pages, 3)
+})
+
+test('jumpToMessageThroughHistory without paging support ends unavailable after the settle window', async () => {
+  const root = { querySelectorAll: () => [] }
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  const outcomes = []
+  const cancel = jumpToMessageThroughHistory(root, target, () => 'room-1', () => true, null, {
+    settleMs: 100,
+    onFinished: outcome => outcomes.push(outcome),
+  })
+  await new Promise(resolve => setTimeout(resolve, 400))
+  cancel()
+  assert.deepEqual(outcomes, ['unavailable'])
 })

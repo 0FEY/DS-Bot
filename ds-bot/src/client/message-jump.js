@@ -111,6 +111,91 @@ export function jumpToMountedMessage(root, target, currentSession, isCurrent) {
   return cancel
 }
 
+const PAGE_GAP_MS = 150
+
+/**
+ * Jump to a message that may sit outside the mounted window: poll the DOM exactly like
+ * `jumpToMountedMessage`, and once `settleMs` passes without a hit, page the session's
+ * older history in until the row mounts, the history runs out, or the page cap is hit.
+ *
+ * `paging` is null when the surface cannot load earlier history (the jump then behaves
+ * like `jumpToMountedMessage`, except the failure is reported instead of silent):
+ * - ready(): the history stream can take a page right now
+ * - loading(): a page is in flight
+ * - hasMore(): older events remain
+ * - loadOlder(): start one page; it must not throw
+ *
+ * `onFinished` fires exactly once with 'found' | 'exhausted' | 'limited' | 'unavailable',
+ * unless the jump is cancelled or superseded first — a cancelled jump never reports.
+ * @returns {() => void} cancel the jump
+ */
+export function jumpToMessageThroughHistory(root, target, currentSession, isCurrent, paging, { settleMs = 2000, maxPages = 20, onFinished } = {}) {
+  if (root !== null && typeof root === 'object') cancelJumpToMountedMessage(root)
+  const started = Date.now()
+  let timer = 0
+  let cancelled = false
+  let finished = false
+  let outcome = null
+  let pages = 0
+  let lastPageAt = 0
+  const cancel = () => {
+    if (cancelled) return
+    cancelled = true
+    clearTimeout(timer)
+    if (root !== null && typeof root === 'object' && jumps.get(root) === cancel) jumps.delete(root)
+  }
+  const finish = (result) => {
+    if (finished || cancelled) return
+    finished = true
+    outcome = outcome ?? result ?? 'unavailable'
+    clearTimeout(timer)
+    if (root !== null && typeof root === 'object' && jumps.get(root) === cancel) jumps.delete(root)
+    if (isCurrent()) onFinished?.(outcome)
+  }
+  const tick = () => {
+    if (cancelled || finished) return
+    if (!isCurrent()) { finish(); return }
+    // Poll the mounted DOM; a hit ends the jump however deep the history had to go.
+    if (currentSession() === target.sessionId) {
+      const row = findMessageRow(root, target)
+      if (row) {
+        highlightMessage(row)
+        outcome = 'found'
+        finish()
+        return
+      }
+    }
+    const now = Date.now()
+    if (now - started < settleMs) { timer = setTimeout(tick, 50); return }
+    // No paging on this surface: the plain poll window applies, then the failure is told.
+    if (paging == null) {
+      if (now - started >= settleMs) finish('unavailable')
+      else timer = setTimeout(tick, 50)
+      return
+    }
+    if (paging.loading?.() === true) { timer = setTimeout(tick, 50); return }
+    if (paging.ready?.() !== true) {
+      // The stream is not open yet, and a cold stream reports hasMore false before it
+      // has loaded anything — readiness must gate every verdict. Without ever starting
+      // a page there is no other end, so an unopenable history resolves as unavailable
+      // rather than polling forever.
+      if (pages === 0 && now - started >= settleMs) finish('unavailable')
+      else timer = setTimeout(tick, 100)
+      return
+    }
+    if (paging.hasMore?.() !== true) { finish('exhausted'); return }
+    if (pages >= maxPages) { finish('limited'); return }
+    if (now - lastPageAt < PAGE_GAP_MS) { timer = setTimeout(tick, lastPageAt + PAGE_GAP_MS - now + 10); return }
+    pages += 1
+    lastPageAt = now
+    try { paging.loadOlder() } catch { finish('unavailable'); return }
+    timer = setTimeout(tick, 50)
+  }
+  if (root !== null && typeof root === 'object') jumps.set(root, cancel)
+  timer = setTimeout(tick, 0)
+  return cancel
+}
+
 export function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
   if (row) return 'found'
   if (waiting) return 'wait'
