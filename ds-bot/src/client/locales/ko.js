@@ -1,6 +1,19 @@
 // Korean (ko) localization for DS Bot client and DSH settings namespaces.
 
 export const KO = {
+  'Starting': '시작 중',
+  'Ended': '종료됨',
+  'View {name}’s group activity': '{name}의 그룹 활동 보기',
+  'Activity for {name}': '{name}의 활동',
+  'Group message': '그룹 메시지',
+  'Assignment': '배정',
+  'Recent error': '최근 오류',
+  'Execution': '실행',
+  'Execution · Step {step}': '실행 · {step}단계',
+  'Showing recent activity only.': '최근 활동만 표시합니다.',
+  'Bot output': 'Bot 출력',
+  'Step {step}': '{step}단계',
+  'No execution steps recorded yet.': '아직 기록된 실행 단계가 없습니다.',
   'Could not load earlier messages': '이전 메시지를 불러올 수 없습니다',
   'Message is further back; scroll up to load more': '더 이전 기록에 있는 메시지입니다. 위로 스크롤해 더 불러오세요',
   'Message not found in history': '기록에서 메시지를 찾을 수 없습니다',

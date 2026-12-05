@@ -49,6 +49,19 @@ var ZH, HOST_ERRORS, HOST_ZH;
 var init_zh = __esm({
   "src/client/locales/zh.js"() {
     ZH = {
+      "Starting": "正在启动",
+      "Ended": "已结束",
+      "View {name}’s group activity": "查看 {name} 的群活动",
+      "Activity for {name}": "{name} 的活动",
+      "Group message": "群消息",
+      "Assignment": "任务",
+      "Recent error": "最近错误",
+      "Execution": "执行过程",
+      "Execution · Step {step}": "执行过程 · 第 {step} 步",
+      "Showing recent activity only.": "仅显示最近的活动。",
+      "Bot output": "Bot 输出",
+      "Step {step}": "第 {step} 步",
+      "No execution steps recorded yet.": "尚未记录执行步骤。",
       "Could not load earlier messages": "无法加载更早的消息",
       "Message is further back; scroll up to load more": "消息在更早的历史中，向上滚动可继续加载",
       "Message not found in history": "历史记录中未找到该消息",
@@ -3840,6 +3853,19 @@ var JA, HOST_ERRORS_JA, DSH_JA;
 var init_ja = __esm({
   "src/client/locales/ja.js"() {
     JA = {
+      "Starting": "開始中",
+      "Ended": "終了",
+      "View {name}’s group activity": "{name} のグループ活動を表示",
+      "Activity for {name}": "{name} の活動",
+      "Group message": "グループメッセージ",
+      "Assignment": "割り当て",
+      "Recent error": "最近のエラー",
+      "Execution": "実行",
+      "Execution · Step {step}": "実行 · ステップ {step}",
+      "Showing recent activity only.": "最近のアクティビティのみ表示しています。",
+      "Bot output": "Bot の出力",
+      "Step {step}": "ステップ {step}",
+      "No execution steps recorded yet.": "実行ステップはまだ記録されていません。",
       "Could not load earlier messages": "以前のメッセージを読み込めませんでした",
       "Message is further back; scroll up to load more": "さらに以前のメッセージです。上にスクロールして読み込んでください",
       "Message not found in history": "履歴にこのメッセージが見つかりませんでした",
@@ -8085,6 +8111,19 @@ var KO, HOST_ERRORS_KO, DSH_KO;
 var init_ko = __esm({
   "src/client/locales/ko.js"() {
     KO = {
+      "Starting": "시작 중",
+      "Ended": "종료됨",
+      "View {name}’s group activity": "{name}의 그룹 활동 보기",
+      "Activity for {name}": "{name}의 활동",
+      "Group message": "그룹 메시지",
+      "Assignment": "배정",
+      "Recent error": "최근 오류",
+      "Execution": "실행",
+      "Execution · Step {step}": "실행 · {step}단계",
+      "Showing recent activity only.": "최근 활동만 표시합니다.",
+      "Bot output": "Bot 출력",
+      "Step {step}": "{step}단계",
+      "No execution steps recorded yet.": "아직 기록된 실행 단계가 없습니다.",
       "Could not load earlier messages": "이전 메시지를 불러올 수 없습니다",
       "Message is further back; scroll up to load more": "더 이전 기록에 있는 메시지입니다. 위로 스크롤해 더 불러오세요",
       "Message not found in history": "기록에서 메시지를 찾을 수 없습니다",
@@ -12375,6 +12414,19 @@ var ES, HOST_ERRORS_ES, DSH_ES;
 var init_es = __esm({
   "src/client/locales/es.js"() {
     ES = {
+      "Starting": "Iniciando",
+      "Ended": "Terminado",
+      "View {name}’s group activity": "Ver la actividad de grupo de {name}",
+      "Activity for {name}": "Actividad de {name}",
+      "Group message": "Mensaje del grupo",
+      "Assignment": "Asignación",
+      "Recent error": "Error reciente",
+      "Execution": "Ejecución",
+      "Execution · Step {step}": "Ejecución · Paso {step}",
+      "Showing recent activity only.": "Solo se muestra la actividad reciente.",
+      "Bot output": "Salida del Bot",
+      "Step {step}": "Paso {step}",
+      "No execution steps recorded yet.": "Aún no hay pasos de ejecución registrados.",
       "Could not load earlier messages": "No se pudieron cargar los mensajes anteriores",
       "Message is further back; scroll up to load more": "El mensaje está más atrás; desplázate hacia arriba para cargar más",
       "Message not found in history": "No se encontró el mensaje en el historial",
@@ -16665,6 +16717,19 @@ var FR, HOST_ERRORS_FR, DSH_FR;
 var init_fr = __esm({
   "src/client/locales/fr.js"() {
     FR = {
+      "Starting": "Démarrage",
+      "Ended": "Terminé",
+      "View {name}’s group activity": "Voir l’activité de groupe de {name}",
+      "Activity for {name}": "Activité de {name}",
+      "Group message": "Message du groupe",
+      "Assignment": "Mission",
+      "Recent error": "Erreur récente",
+      "Execution": "Exécution",
+      "Execution · Step {step}": "Exécution · Étape {step}",
+      "Showing recent activity only.": "Seule l’activité récente est affichée.",
+      "Bot output": "Sortie du Bot",
+      "Step {step}": "Étape {step}",
+      "No execution steps recorded yet.": "Aucune étape d’exécution n’est encore enregistrée.",
       "Could not load earlier messages": "Impossible de charger les messages précédents",
       "Message is further back; scroll up to load more": "Le message est plus ancien ; faites défiler vers le haut pour en charger plus",
       "Message not found in history": "Message introuvable dans l’historique",
@@ -20910,6 +20975,19 @@ var DE, HOST_ERRORS_DE, DSH_DE;
 var init_de = __esm({
   "src/client/locales/de.js"() {
     DE = {
+      "Starting": "Wird gestartet",
+      "Ended": "Beendet",
+      "View {name}’s group activity": "Gruppenaktivität von {name} ansehen",
+      "Activity for {name}": "Aktivität von {name}",
+      "Group message": "Gruppennachricht",
+      "Assignment": "Zuweisung",
+      "Recent error": "Letzter Fehler",
+      "Execution": "Ausführung",
+      "Execution · Step {step}": "Ausführung · Schritt {step}",
+      "Showing recent activity only.": "Es wird nur die neueste Aktivität angezeigt.",
+      "Bot output": "Bot-Ausgabe",
+      "Step {step}": "Schritt {step}",
+      "No execution steps recorded yet.": "Noch keine Ausführungsschritte aufgezeichnet.",
       "Could not load earlier messages": "Frühere Nachrichten konnten nicht geladen werden",
       "Message is further back; scroll up to load more": "Die Nachricht liegt weiter zurück; scrolle nach oben, um mehr zu laden",
       "Message not found in history": "Nachricht im Verlauf nicht gefunden",
@@ -84758,12 +84836,12 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
   return (0, import_react103.createElement)(
     Dialog,
     {
-      label: `View ${bot.name}’s group activity`,
+      label: t("View {name}’s group activity", { name: bot.name }),
       title: (0, import_react103.createElement)(
         "span",
         { className: "bt-group-activity-title" },
         (0, import_react103.createElement)(BotMark, { bot, size: 24 }),
-        `Activity for ${bot.name}`
+        t("Activity for {name}", { name: bot.name })
       ),
       onClose: close,
       focusTrap: true,
@@ -84787,32 +84865,32 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
         "div",
         { className: "bt-group-activity-state" },
         (0, import_react103.createElement)("span", null, room2.name),
-        (0, import_react103.createElement)("strong", { role: "status" }, snapshot ? STATUS[snapshot.status] : t("Loading…")),
+        (0, import_react103.createElement)("strong", { role: "status" }, snapshot ? t(STATUS[snapshot.status] ?? snapshot.status) : t("Loading…")),
         Number.isFinite(started) ? (0, import_react103.createElement)("time", { dateTime: new Date(started).toISOString() }, dayLabel(started)) : null,
         Number.isFinite(finished) && Number.isFinite(started) ? (0, import_react103.createElement)("span", null, elapsedLabel(Math.max(0, finished - started))) : Number.isFinite(started) ? (0, import_react103.createElement)(Elapsed, { at: started, dot: false }) : null
       ),
       error ? (0, import_react103.createElement)("p", { role: "alert" }, error) : null,
-      (0, import_react103.createElement)(ActivitySection, { title: "Group message", text: snapshot?.trigger }),
-      (0, import_react103.createElement)(ActivitySection, { title: "Assignment", text: snapshot?.goal }),
-      (0, import_react103.createElement)(ActivitySection, { title: "Recent error", text: snapshot?.recentError }),
+      (0, import_react103.createElement)(ActivitySection, { title: t("Group message"), text: snapshot?.trigger }),
+      (0, import_react103.createElement)(ActivitySection, { title: t("Assignment"), text: snapshot?.goal }),
+      (0, import_react103.createElement)(ActivitySection, { title: t("Recent error"), text: snapshot?.recentError }),
       approvals.length ? (0, import_react103.createElement)(MemberApprovals, { entry: { state: "ask", approvals }, bot, actions: scopedActions }) : null,
       snapshot ? (0, import_react103.createElement)(
         "section",
         null,
-        (0, import_react103.createElement)("h3", null, Number.isInteger(snapshot.step) ? `Execution · Step ${snapshot.step}` : "Execution"),
-        snapshot.truncated ? (0, import_react103.createElement)("p", null, "Showing recent activity only.") : null,
+        (0, import_react103.createElement)("h3", null, Number.isInteger(snapshot.step) ? t("Execution · Step {step}", { step: snapshot.step }) : t("Execution")),
+        snapshot.truncated ? (0, import_react103.createElement)("p", null, t("Showing recent activity only.")) : null,
         rows2.length ? (0, import_react103.createElement)("ol", { className: "bt-group-activity-log" }, rows2.map((row) => (0, import_react103.createElement)(
           "li",
           { key: row.seq },
           (0, import_react103.createElement)(
             "div",
             { className: "bt-group-activity-row" },
-            (0, import_react103.createElement)("strong", null, row.kind === "tool" ? row.name || "Tool call" : "Bot output"),
-            row.status ? (0, import_react103.createElement)("span", null, TOOL_STATUS[row.status]) : null,
-            Number.isInteger(row.step) ? (0, import_react103.createElement)("span", null, `Step ${row.step}`) : null
+            (0, import_react103.createElement)("strong", null, row.kind === "tool" ? row.name || t("Tool call") : t("Bot output")),
+            row.status ? (0, import_react103.createElement)("span", null, t(TOOL_STATUS[row.status] ?? row.status)) : null,
+            Number.isInteger(row.step) ? (0, import_react103.createElement)("span", null, t("Step {step}", { step: row.step })) : null
           ),
           row.text ? (0, import_react103.createElement)("p", null, row.text) : null
-        ))) : (0, import_react103.createElement)("p", null, "No execution steps recorded yet.")
+        ))) : (0, import_react103.createElement)("p", null, t("No execution steps recorded yet."))
       ) : null
     )
   );

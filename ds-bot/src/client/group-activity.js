@@ -62,8 +62,8 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
   const started = snapshot?.startedAt
   const finished = snapshot?.finishedAt
   return h(Dialog, {
-    label: `View ${bot.name}’s group activity`, title: h('span', { className: 'bt-group-activity-title' },
-      h(BotMark, { bot, size: 24 }), `Activity for ${bot.name}`),
+    label: t('View {name}’s group activity', { name: bot.name }), title: h('span', { className: 'bt-group-activity-title' },
+      h(BotMark, { bot, size: 24 }), t('Activity for {name}', { name: bot.name })),
     onClose: close, focusTrap: true, size: 'lg',
     footer: [
       canAct && snapshot?.canStop ? h(StopMemberWork, { key: 'stop', room, bot, entry: { here: true, state: 'work' }, actions: scopedActions }) : null,
@@ -73,25 +73,25 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
   },
   h('div', { className: 'bt-group-activity-body' },
     h('div', { className: 'bt-group-activity-state' },
-      h('span', null, room.name), h('strong', { role: 'status' }, snapshot ? STATUS[snapshot.status] : t('Loading…')),
+      h('span', null, room.name), h('strong', { role: 'status' }, snapshot ? t(STATUS[snapshot.status] ?? snapshot.status) : t('Loading…')),
       Number.isFinite(started) ? h('time', { dateTime: new Date(started).toISOString() }, dayLabel(started)) : null,
       Number.isFinite(finished) && Number.isFinite(started) ? h('span', null, elapsedLabel(Math.max(0, finished - started)))
         : Number.isFinite(started) ? h(Elapsed, { at: started, dot: false }) : null),
     error ? h('p', { role: 'alert' }, error) : null,
-    h(ActivitySection, { title: 'Group message', text: snapshot?.trigger }),
-    h(ActivitySection, { title: 'Assignment', text: snapshot?.goal }),
-    h(ActivitySection, { title: 'Recent error', text: snapshot?.recentError }),
+    h(ActivitySection, { title: t('Group message'), text: snapshot?.trigger }),
+    h(ActivitySection, { title: t('Assignment'), text: snapshot?.goal }),
+    h(ActivitySection, { title: t('Recent error'), text: snapshot?.recentError }),
     approvals.length ? h(MemberApprovals, { entry: { state: 'ask', approvals }, bot, actions: scopedActions }) : null,
     snapshot ? h('section', null,
-      h('h3', null, Number.isInteger(snapshot.step) ? `Execution · Step ${snapshot.step}` : 'Execution'),
-      snapshot.truncated ? h('p', null, 'Showing recent activity only.') : null,
+      h('h3', null, Number.isInteger(snapshot.step) ? t('Execution · Step {step}', { step: snapshot.step }) : t('Execution')),
+      snapshot.truncated ? h('p', null, t('Showing recent activity only.')) : null,
       rows.length ? h('ol', { className: 'bt-group-activity-log' }, rows.map(row => h('li', { key: row.seq },
         h('div', { className: 'bt-group-activity-row' },
-          h('strong', null, row.kind === 'tool' ? (row.name || 'Tool call') : 'Bot output'),
-          row.status ? h('span', null, TOOL_STATUS[row.status]) : null,
-          Number.isInteger(row.step) ? h('span', null, `Step ${row.step}`) : null),
+          h('strong', null, row.kind === 'tool' ? (row.name || t('Tool call')) : t('Bot output')),
+          row.status ? h('span', null, t(TOOL_STATUS[row.status] ?? row.status)) : null,
+          Number.isInteger(row.step) ? h('span', null, t('Step {step}', { step: row.step })) : null),
         row.text ? h('p', null, row.text) : null)))
-        : h('p', null, 'No execution steps recorded yet.')) : null))
+        : h('p', null, t('No execution steps recorded yet.'))) : null))
 }
 
 export const GROUP_ACTIVITY_CSS = `

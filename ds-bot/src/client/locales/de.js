@@ -1,6 +1,19 @@
 // German (de) localization for DS Bot client and DSH settings namespaces.
 
 export const DE = {
+  'Starting': 'Wird gestartet',
+  'Ended': 'Beendet',
+  'View {name}’s group activity': 'Gruppenaktivität von {name} ansehen',
+  'Activity for {name}': 'Aktivität von {name}',
+  'Group message': 'Gruppennachricht',
+  'Assignment': 'Zuweisung',
+  'Recent error': 'Letzter Fehler',
+  'Execution': 'Ausführung',
+  'Execution · Step {step}': 'Ausführung · Schritt {step}',
+  'Showing recent activity only.': 'Es wird nur die neueste Aktivität angezeigt.',
+  'Bot output': 'Bot-Ausgabe',
+  'Step {step}': 'Schritt {step}',
+  'No execution steps recorded yet.': 'Noch keine Ausführungsschritte aufgezeichnet.',
   'Could not load earlier messages': 'Frühere Nachrichten konnten nicht geladen werden',
   'Message is further back; scroll up to load more': 'Die Nachricht liegt weiter zurück; scrolle nach oben, um mehr zu laden',
   'Message not found in history': 'Nachricht im Verlauf nicht gefunden',
