@@ -458,7 +458,9 @@ function facts(row, detail) {
   const context = model.contextWindow ?? row.info?.contextWindow
   const fallbackContext = context ?? (detail.family === 'pi-ai' ? detail.models?.defaults?.contextWindow : undefined)
   const input = model[key] ?? model.input ?? row.info?.input ?? row.info?.inputModalities ?? (detail.family === 'deepseek' ? undefined : detail.models?.defaults?.input)
-  const reasoning = model.reasoningEfforts && typeof model.reasoningEfforts === 'object'
+  const reasoning = model.reasoningEfforts === false
+    ? false
+    : Boolean((model.reasoningEfforts && typeof model.reasoningEfforts === 'object') || (row.info?.reasoningEfforts && typeof row.info.reasoningEfforts === 'object'))
   return { context, fallbackContext, image: Array.isArray(input) && input.includes('image'), reasoning }
 }
 
@@ -532,6 +534,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     setList(models)
   }
   const defaultEfforts = starterEfforts(detail.models?.reasoningLevels, detail.models?.levelsOnly === true)
+  const installedIds = new Set((detail.models?.installed ?? []).map(model => model.id))
   const addRow = (raw) => {
     const ids = parseModelIds(raw)
     if (ids.length === 0) return false
@@ -543,7 +546,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     }
     setList([
       ...materialize(detail, draft, view.rows),
-      ...added.map(id => ({ id, ...(defaultEfforts ? { reasoningEfforts: { ...defaultEfforts } } : {}) })),
+      ...added.map(id => ({ id, ...(defaultEfforts && !installedIds.has(id) ? { reasoningEfforts: { ...defaultEfforts } } : {}) })),
     ])
     setOpen(ids.length === 1 ? added[0] : null)
     return true
@@ -576,7 +579,7 @@ export function ModelsEditor({ detail, draft, update, disabled, discover, expand
     const current = materialize(detail, draft, view.rows)
     const kept = current.filter(model => selected.has(model.id) || (keepUnlisted && !returned.has(model.id)))
     const have = new Set(kept.map(model => model.id))
-    const added = picker.filter(model => selected.has(model.id) && !have.has(model.id)).map(model => adopt(model, detail.family, defaultEfforts))
+    const added = picker.filter(model => selected.has(model.id) && !have.has(model.id)).map(model => adopt(model, detail.family, installedIds.has(model.id) ? undefined : defaultEfforts))
     setList([...kept, ...added])
     setPicker(null)
   }
@@ -858,20 +861,22 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
             ...inputSwipe.itemProps(kind, index, itemDisabled),
           }, h(Icon), label)
         }))),
-    reasoningLevels.length > 0 ? h(ReasoningEditor, { value: model.reasoningEfforts, levels: reasoningLevels, levelsOnly: detail.models?.levelsOnly === true, disabled, onChange: value => set('reasoningEfforts', value) }) : null,
+    reasoningLevels.length > 0 ? h(ReasoningEditor, { value: model.reasoningEfforts, inherited: info.reasoningEfforts, levels: reasoningLevels, levelsOnly: detail.models?.levelsOnly === true, disabled, onChange: value => set('reasoningEfforts', value) }) : null,
     canDelete ? h('div', { className: 'bt-pv-form-foot' },
       h('button', { type: 'button', className: 'bt-pv-link bt-pv-danger', disabled, onClick: onDelete }, h(TrashIcon), t('Remove model'))) : null)
 }
 
-// A hand-declared model's reasoning levels: which levels it offers, and the value each
-// one sends. Off only turns reasoning off and sends nothing of its own.
-function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
-  const on = value !== undefined && value !== false && value !== null
-  const efforts = on ? recordOf(value) : {}
+// A model's reasoning levels: which levels it offers, and the value each one sends.
+// Off only turns reasoning off and sends nothing of its own. On a catalog model with
+// inherited reasoning, turning the switch off writes `false` rather than omitting it.
+function ReasoningEditor({ value, inherited, levels, levelsOnly, disabled, onChange }) {
+  const inheritedEfforts = inherited && typeof inherited === 'object' ? inherited : undefined
+  const on = value === false ? false : (value !== undefined && value !== null ? true : inheritedEfforts !== undefined)
+  const efforts = on ? recordOf(value && typeof value === 'object' ? value : inheritedEfforts) : {}
   const shown = levelsOnly ? levels.filter(level => level !== 'off') : levels
   const enable = (next) => {
-    if (!next) { onChange(undefined); return }
-    onChange(starterEfforts(levels, levelsOnly))
+    if (!next) { onChange(inheritedEfforts !== undefined ? false : undefined); return }
+    onChange(inheritedEfforts !== undefined && value === false ? undefined : starterEfforts(levels, levelsOnly))
   }
   const levelSwipe = useSwipeSelect({
     keys: shown,

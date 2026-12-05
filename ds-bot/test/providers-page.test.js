@@ -1017,3 +1017,65 @@ test('adding a long delimiter-separated or multi-line pasted list of model ids a
     { id: 'm-gamma', reasoningEfforts: { low: 'low', medium: 'medium', high: 'high' } },
   ])
 })
+
+test('built-in pi-ai catalog providers show Reasoning controls, persist false when disabling inherited reasoning, and support swipe customization', async () => {
+  let savedOverrides = null
+  const anthropicDetail = () => ({
+    id: 'anthropic', name: 'Anthropic', family: 'pi-ai', declared: false, revision: 1, writable: true, removable: false,
+    key: { ref: 'ANTHROPIC_API_KEY', configured: true, writable: true, masked: 'sk-ant-…1234' }, env: [],
+    fields: ['baseURL', 'models', 'modelOverrides', 'retryPolicy'],
+    displayName: { value: '', placeholder: 'Anthropic' },
+    baseURL: { value: '', placeholder: 'https://api.anthropic.com', env: [] },
+    api: { value: '', choices: ['openai-completions', 'openai-responses', 'anthropic-messages'] },
+    models: {
+      user: null,
+      overrides: savedOverrides,
+      inherited: [],
+      installed: [
+        { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', contextWindow: 200000, maxTokens: 64000, input: ['text', 'image'], reasoningEfforts: { off: null, low: 'low', medium: 'medium', high: 'high' } },
+        { id: 'claude-3-haiku', name: 'Claude 3 Haiku', contextWindow: 200000, maxTokens: 4096, input: ['text', 'image'] },
+      ],
+      served: [],
+      defaults: { contextWindow: 128000, maxTokens: 16384, input: ['text'] },
+      reasoningLevels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+      levelsOnly: false,
+      listable: false,
+    },
+    retry: null,
+  })
+  const calls = await open('provider:anthropic', {
+    detail: anthropicDetail(),
+    roster: teamRoster([]),
+    acts: {
+      saveProvider: async (body) => {
+        calls.save.push(structuredClone(body))
+        if (Object.hasOwn(body.patch ?? {}, 'modelOverrides')) savedOverrides = structuredClone(body.patch.modelOverrides)
+        return { ...anthropicDetail(), revision: ++serial }
+      },
+    },
+  })
+
+  // Expand claude-haiku-4-5: inherits reasoning ON with Off/Low/Medium/High active.
+  click(byClass('bt-pv-model-main')[0])
+  const sw = () => all().find(node => node.type === 'button' && node.props.role === 'switch')
+  assert.equal(sw().props['aria-checked'], true)
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Off', 'Low', 'Medium', 'High'])
+
+  // Turning off an inherited-reasoning catalog model writes `reasoningEfforts: false` in modelOverrides.
+  click(sw())
+  assert.equal(sw().props['aria-checked'], false)
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[0].patch.modelOverrides), { 'claude-haiku-4-5': { reasoningEfforts: false } })
+
+  // Turning it back on restores inherited state (clears override) and swiping adds Extra high / Max.
+  click(sw())
+  assert.equal(sw().props['aria-checked'], true)
+  swipe(() => byClass('bt-pv-levels')[0], () => all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button'), ['Extra high', 'Max'])
+  assert.deepEqual(all(byClass('bt-pv-levels')[0]).filter(node => node.type === 'button' && node.props['aria-pressed']).map(textOf), ['Off', 'Low', 'Medium', 'High', 'Extra high', 'Max'])
+  click('Save')
+  await settle()
+  assert.deepEqual(plain(calls.save[1].patch.modelOverrides), {
+    'claude-haiku-4-5': { reasoningEfforts: { off: null, low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } },
+  })
+})

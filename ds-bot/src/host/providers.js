@@ -95,6 +95,18 @@ function normalizeReasoningEfforts(raw) {
   return Object.keys(mapped).some(level => level !== 'off') ? mapped : undefined
 }
 
+function effortsFromModelInfo(info) {
+  const efforts = info?.reasoning?.efforts
+  if (!Array.isArray(efforts) || efforts.length === 0) return undefined
+  const mapped = {}
+  for (const effort of efforts) {
+    const id = typeof effort?.id === 'string' ? effort.id : ''
+    if (!THINKING_LEVELS.has(id)) continue
+    mapped[id] = id === 'off' ? null : id
+  }
+  return normalizeReasoningEfforts(mapped)
+}
+
 function openaiReasoningEfforts(info) {
   const efforts = info?.reasoning?.efforts
   if (!Array.isArray(efforts) || efforts.length === 0) return undefined
@@ -734,7 +746,22 @@ export function install(rt) {
           input: Array.isArray(profile?.defaultInput) && profile.defaultInput.length > 0 ? profile.defaultInput : PI_AI_DEFAULTS.input,
         }
     const retry = fields.includes('retryPolicy') ? retryShapeOf(section, sectionPath(entry, 'retryPolicy')) : undefined
-    const reasoningLevels = family === 'pi-ai' && declared ? reasoningLevelsOf(section) : []
+    const isGemini = api === 'google-generative-ai' || (!declared && entry.provider === 'google')
+    const rawLevels = family === 'pi-ai' ? reasoningLevelsOf(section) : []
+    const reasoningLevels = isGemini
+      ? rawLevels.filter(level => ['minimal', 'low', 'medium', 'high'].includes(level))
+      : rawLevels
+    // Surface each built-in pi-ai model's native reasoning efforts so the editor can
+    // display inherited reasoning state and write `false` when the user turns it off.
+    const nativeReasoning = new Map()
+    if (family === 'pi-ai' && !declared && !isNew && typeof ctx.llm.resolveModelInfo === 'function') {
+      const ids = [...new Set([...installed.slice(0, MAX_MODELS).map(model => model.id), ...catalog.map(model => model.id)])]
+      await Promise.all(ids.map(async (id) => {
+        const info = await ctx.llm.resolveModelInfo(entry.provider, id).catch(() => undefined)
+        const efforts = effortsFromModelInfo(info)
+        if (efforts !== undefined) nativeReasoning.set(id, efforts)
+      }))
+    }
     return {
       id: entry.provider,
       name: entry.displayName,
@@ -766,11 +793,18 @@ export function install(rt) {
           ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
           ...(model.maxTokens ? { maxTokens: model.maxTokens } : {}),
           ...(model.inputModalities ? { input: [...model.inputModalities] } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningEfforts: nativeReasoning.get(model.id) } : {}),
         })),
-        served: catalog.map(model => ({ id: model.id, ref: model.ref, name: model.name, ...(model.input ? { input: model.input } : {}) })),
+        served: catalog.map(model => ({
+          id: model.id,
+          ref: model.ref,
+          name: model.name,
+          ...(model.input ? { input: model.input } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningEfforts: nativeReasoning.get(model.id) } : {}),
+        })),
         defaults,
         reasoningLevels,
-        levelsOnly: api === 'google-generative-ai',
+        levelsOnly: isGemini,
         listable,
       },
       retry: retry === undefined ? null : {
