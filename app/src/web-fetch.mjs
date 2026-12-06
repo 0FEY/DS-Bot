@@ -17,6 +17,7 @@ const MIN_BODY_CHARS = 1_000
 const MAX_BODY_CHARS = 500_000
 const SETTLE_POLL_MS = 350
 const MAX_SETTLE_WAIT_MS = 2_500
+const CLEANUP_TIMEOUT_MS = 5_000
 const STABLE_TEXT_CHARS = 300
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const BLOCKED_STATUSES = new Set([403, 406, 429, 503, 520, 521, 522, 523, 524, 525, 526])
@@ -108,9 +109,12 @@ export function createWebFetchBridge({
   BrowserWindow,
   session,
   lookup = dnsLookup,
+  configureSession,
+  onProxyLogin,
   maxConcurrent = DEFAULT_MAX_CONCURRENT,
   settlePollMs = SETTLE_POLL_MS,
   maxSettleWaitMs = MAX_SETTLE_WAIT_MS,
+  cleanupTimeoutMs = CLEANUP_TIMEOUT_MS,
 }) {
   let closed = false
   let nextSlotId = maxConcurrent
@@ -187,12 +191,23 @@ export function createWebFetchBridge({
       ses = undefined
       if (target) {
         detachSessionListeners(target)
-        const results = await Promise.allSettled([
-          Promise.resolve().then(() => target.clearStorageData?.()),
-          Promise.resolve().then(() => target.clearCache?.()),
-          Promise.resolve().then(() => target.clearAuthCache?.()),
+        // Storage/cache cleanup must never hang the slot: if the session's IPC stalls,
+        // bound it and retire the partition since the wipe is unconfirmed.
+        let cleanupTimer
+        const timeout = new Promise((resolve) => {
+          cleanupTimer = setTimeout(() => resolve('timeout'), Math.max(1, cleanupTimeoutMs))
+          cleanupTimer.unref?.()
+        })
+        const results = await Promise.race([
+          Promise.allSettled([
+            Promise.resolve().then(() => target.clearStorageData?.()),
+            Promise.resolve().then(() => target.clearCache?.()),
+            Promise.resolve().then(() => target.clearAuthCache?.()),
+          ]),
+          timeout,
         ])
-        if (results.some(r => r.status === 'rejected')) {
+        clearTimeout(cleanupTimer)
+        if (!Array.isArray(results) || results.some(r => r.status === 'rejected')) {
           cleanOk = false
         }
       }
@@ -246,6 +261,17 @@ export function createWebFetchBridge({
 
       // Bounded non-persistent partition pool: memory-only, isolated per slot, cleared on release.
       ses = session.fromPartition(partition)
+      // configureSession (proxy application) runs before any window exists, so destroying the
+      // window cannot wake it: race it against the abort signal. If it is still in flight when
+      // aborted, the partition is tainted because a late proxy mutation could hit the recycled
+      // partition — retire it instead of reusing it.
+      let configureSettled = false
+      const configurePromise = Promise.resolve()
+        .then(() => configureSession?.(ses))
+        .then(() => { configureSettled = true }, () => { configureSettled = true })
+      await raceWithSignal(configurePromise, taskAbort.signal).catch(() => {})
+      if (taskAbort.signal.aborted && !configureSettled) cleanOk = false
+      if (task.aborted || settled) return
       ses.setPermissionRequestHandler?.((_wc, _permission, callback) => { callback(false) })
       ses.setPermissionCheckHandler?.(() => false)
 
@@ -386,7 +412,12 @@ export function createWebFetchBridge({
       const wc = win.webContents
       wc.setAudioMuted?.(true)
       wc.setWindowOpenHandler?.(() => ({ action: 'deny' }))
-      wc.on?.('login', (event) => { event.preventDefault?.() })
+      wc.on?.('login', (event, details, authInfo, callback) => {
+        event.preventDefault?.()
+        const creds = authInfo?.isProxy ? onProxyLogin?.(details, authInfo) : null
+        if (creds) callback?.(creds.username, creds.password)
+        else callback?.()
+      })
       wc.on?.('select-client-certificate', (event) => { event.preventDefault?.() })
 
       await new Promise((resolve, reject) => {
@@ -438,7 +469,10 @@ export function createWebFetchBridge({
         const settleDeadline = Date.now() + settleBudget
         let prevLen = -1
         while (!task.aborted && !settled && Date.now() < settleDeadline) {
-          const len = await wc.executeJavaScript(TEXT_LEN_SCRIPT, true).catch(() => -1)
+          // executeJavaScript never settles against a frozen renderer, and destroying the window
+          // cannot wake the await: race it so the slot is released instead of leaking forever.
+          const len = await raceWithSignal(wc.executeJavaScript(TEXT_LEN_SCRIPT, true), taskAbort.signal).catch(() => -1)
+          if (task.aborted || settled) break
           if (len >= STABLE_TEXT_CHARS && len === prevLen) break
           prevLen = len
           const wait = Math.min(settlePollMs, settleDeadline - Date.now())
@@ -457,7 +491,7 @@ export function createWebFetchBridge({
 
       if (task.aborted || settled) return
 
-      const extracted = await wc.executeJavaScript(EXTRACT_SCRIPT, true)
+      const extracted = await raceWithSignal(wc.executeJavaScript(EXTRACT_SCRIPT, true), taskAbort.signal)
       if (task.aborted || settled) return
 
       const finalUrl = String(extracted?.url || wc.getURL?.() || url)

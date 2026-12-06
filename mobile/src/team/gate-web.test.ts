@@ -11,7 +11,7 @@ test('all gated, privileged, and unlisted endpoints are refused in the browser i
     ...GATED,
     'connector-add', 'connector-remove', 'connector-set', 'connector-import', 'connector-cancel',
     'secret-encrypt', 'secret-decrypt', 'secret-unlock', 'secret-store',
-    'provider-models', 'provider-models-save',
+    'provider-models', 'provider-detail',
     'im-add', 'local-agent-add', 'mail-account-add',
     'computer-app-answer', 'computer-stop', 'phone-pair',
     '', 'unknown-endpoint',

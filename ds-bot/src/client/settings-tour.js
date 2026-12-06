@@ -43,9 +43,8 @@ const SECTION_TOURS = {
     { target: 'motion', title: 'Motion', cue: 'Tune interface motion and Bot animation intensity here.' },
   ],
   models: [
-    { target: 'provider-list', title: 'Providers', cue: 'Click any provider row to expand it and enter your API key.' },
-    { target: 'provider-add', title: 'Add a provider', cue: 'Click here to add a custom OpenAI, Anthropic, or Gemini endpoint.' },
-    { target: 'provider-advanced', title: 'Advanced settings', cue: 'Click here to tune context windows, thinking levels, and model order.', optional: true },
+    { target: 'provider-list', title: 'Providers', cue: 'Click a provider to set its API key, endpoint, and models.' },
+    { target: 'provider-add', title: 'Add a provider', cue: 'Click here to add a known provider or a custom OpenAI, Anthropic, or Gemini endpoint.' },
   ],
   'bot-models': [
     { target: 'bm-list', title: 'Select Bots', cue: 'Check the Bots whose model you want to switch together.' },
@@ -90,7 +89,7 @@ const SECTION_TOURS = {
   ],
   phone: [
     { target: 'phone-pair', title: 'Pair a phone', cue: 'Click "Turn on & pair" to show a one-time QR code, then scan it on your phone.' },
-    { target: 'phone-server', title: 'Server', cue: 'Click "Edit" here only if you host your own relay server.' },
+    { target: 'phone-server', title: 'Connection mode', cue: 'Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.' },
   ],
   api: [
     { target: 'api-switch', title: 'Enable local API server', cue: 'Turn on this switch so other local agents can reach your Bots.' },
@@ -117,7 +116,7 @@ const SECTION_TOURS = {
 
 export const hasSectionTour = page => Object.hasOwn(SECTION_TOURS, page)
 
-export function stepsForTour(mode, { hasProviders = true, hasAdvancedModels = false } = {}) {
+export function stepsForTour(mode, { hasProviders = true } = {}) {
   if (mode === 'full') {
     return [
       { page: 'overview', target: 'search', title: 'Search settings', cue: 'Click here to search any setting, Bot, or model.' },
@@ -129,8 +128,7 @@ export function stepsForTour(mode, { hasProviders = true, hasAdvancedModels = fa
       { page: 'appearance', target: 'theme-grid', title: 'Appearance', cue: 'Pick a theme, accent color, and layout here. Replay this guide anytime in About DS Bot.' },
     ]
   }
-  const steps = SECTION_TOURS[mode] ?? []
-  return steps.filter(step => !(step.optional && step.target === 'provider-advanced' && !hasAdvancedModels))
+  return SECTION_TOURS[mode] ?? []
 }
 
 const PAD = 6
@@ -249,10 +247,10 @@ export function placeCard(spot, cardW, cardH) {
   return { left: Math.round(maxLeft), top: Math.round(maxTop) }
 }
 
-export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, hasAdvancedModels, onNavigate, onDismiss }) {
+export function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNavigate, onDismiss }) {
   const steps = useMemo(
-    () => (tour ? stepsForTour(tour.mode, { hasProviders, hasAdvancedModels }) : []),
-    [tour?.mode, hasProviders, hasAdvancedModels],
+    () => (tour ? stepsForTour(tour.mode, { hasProviders }) : []),
+    [tour?.mode, hasProviders],
   )
   const tourKey = tour ? `${tour.mode}:${tour.nonce}` : ''
   const [stepState, setStepState] = useState({ key: tourKey, index: 0 })

@@ -514,12 +514,14 @@ test('images arriving together after expiry share one token refresh', async (t) 
   // Slow token replies make a second refresh overtake the first download
   // deterministically; the fake only accepts its newest token.
   fake.slowTokens(50)
-  const image = (id) => fake.dataFrame('event', message({
-    chat_type: 'p2p', chat_id: 'oc_1', message_id: id, message_type: 'image',
+  // The two images belong to different chats: only then do their downloads run
+  // concurrently, and sharing one refresh is what keeps the count at two.
+  const image = (id, chat) => fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: chat, message_id: id, message_type: 'image',
     content: JSON.stringify({ image_key: `key_${id}` }),
   }), { messageId: id })
-  fake.push(ws, image('om_1'))
-  fake.push(ws, image('om_2'))
+  fake.push(ws, image('om_1', 'oc_1'))
+  fake.push(ws, image('om_2', 'oc_2'))
   await until(() => messages.length === 2)
   assert.equal(fake.tokens.length, 2, 'two expired downloads share the one refresh')
   assert.equal(messages[0].images.length, 1)
@@ -733,4 +735,300 @@ test('post skips an unreadable embedded image without dropping text and supports
   assert.ok(warnings.some(w => /om_post_mix/.test(w)), 'unsupported post image logged a warning')
   assert.equal(mediaNoName.files[0].name, 'video-om_media_noname.mp4')
   assert.deepEqual(Buffer.from(mediaNoName.files[0].data), mp4)
+})
+
+test('edit rewrites the chunk the message holds, not the head of the reply', async (t) => {
+  // `send` spreads a long reply over several messages and returns the last one. Slicing
+  // the whole reply to the limit in `edit` wrote the head of it into that last message,
+  // over the tail `send` had put there.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const text = Array.from({ length: 160 }, (_, index) => `line ${index} ${'z'.repeat(40)}`).join('\n')
+  assert.ok(text.length > 4000, `fixture is ${text.length} characters`)
+  const { messageId } = await handle.send({ key: 'oc_1', kind: 'direct' }, { text })
+  const posts = fake.calls.filter(call => call.path.startsWith('/open-apis/im/v1/messages?'))
+  assert.ok(posts.length > 1, 'the reply spans several messages')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, messageId, { text, sentLength: text.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === `/open-apis/im/v1/messages/${messageId}`)
+  assert.ok(patch, 'message PATCH called')
+  assert.ok(patch.params.content.includes('line 159 '), 'the tail of the reply is what the edit shows')
+  assert.ok(!patch.params.content.includes('line 0 '), 'the head of the reply stays in the first message')
+})
+
+test('edit keeps the card when an answer pushes it past the limit', async (t) => {
+  // Settling a card edits with the card plus `\n— <answer>`. Slicing that combined text
+  // again moved the boundaries: a card that nearly filled the message came back as the
+  // answer alone, so the card the user answered disappeared from the chat.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const card = `Which branch?\n${'z'.repeat(3985)}`
+  assert.equal(card.length, 3999, 'the card nearly fills the message')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_9', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_9')
+  assert.ok(patch, 'message PATCH called')
+  assert.ok(patch.params.content.includes('Which branch?'), 'the card keeps its body')
+  assert.ok(patch.params.content.includes('— Yes'), 'the answer still shows')
+})
+
+test('a fenced near-limit card does not swallow the answer', async (t) => {
+  // The Feishu edit path counts code points, but the same trim removed the closing
+  // fence of a card ending in a code block, so the answer rendered as code.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const fenced = '\n```js\nflag = "**FLAGS**"\n```'
+  const prefix = 'Which branch?\n'
+  const card = prefix + 'z'.repeat(3999 - prefix.length - fenced.length) + fenced
+  assert.equal(Array.from(card).length, 3999, 'the card nearly fills the message')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_10', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_10')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.includes('Which branch?'), 'the question stays')
+  assert.ok(body.endsWith('\n— Yes'), 'the answer stays outside the code block')
+  const kept = body.slice(0, -'\n— Yes'.length)
+  assert.equal((kept.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
+  assert.ok(kept.includes('flag = "**FLAGS**"'), 'the command the card asks about stays whole')
+})
+
+test('an answer that leaves no room for the closing fence stays within the cap', async (t) => {
+  // Same window as Discord: the card's last chunk began with a code block and the answer
+  // left 3 characters. `slice(0, -1)` keeps all but the last character instead of
+  // nothing, so the edit went out far over the 4,000-character cap and was rejected.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const block = '```js\n' + 'y'.repeat(990) + '\n```'
+  const card = `${'x'.repeat(4000)}\n${block}`
+  const answer = `— ${'a'.repeat(3994)}`
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_12', { text: `${card}\n${answer}`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_12')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.endsWith(answer), 'the answer is what the edit carries')
+})
+
+test('a card that holds inline triple backticks keeps its body', async (t) => {
+  // A backtick fence cannot carry a backtick in its info string (CommonMark §4.5), so
+  // ```npm test``` is an inline code span. Read as an opening fence it made the edit cut
+  // everything from it onwards, and a card that was never even trimmed lost its body.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const card = 'Run this?\n```npm test```\n1. Yes\n2. No'
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_11', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_11')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.equal(body, `${card}\n— Yes`, 'the whole card is written back')
+})
+
+test('a CRLF card ending in a code block closes the fence again', async (t) => {
+  // The closing fence was matched with the `\r` still on the line, so a card written on
+  // Windows looked open even when it was closed, and the answer landed inside the block.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const fenced = '\r\n```sh\r\ngit status\r\n```'
+  const prefix = 'Run it?\r\n'
+  const card = prefix + 'z'.repeat(3999 - prefix.length - fenced.length) + fenced
+  assert.equal(Array.from(card).length, 3999, 'the card nearly fills the message')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_12', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_12')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.endsWith('\n— Yes'), 'the answer stays outside the code block')
+  const keptCrlf = body.slice(0, -'\n— Yes'.length)
+  assert.equal((keptCrlf.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
+  assert.ok(keptCrlf.includes('git status'), 'the command the card asks about stays whole')
+})
+
+// A photo followed by a quick text used to overtake: each frame was dispatched
+// concurrently, so the text reached onMessage while the image was still
+// downloading and the chat read the two in reverse. One chat now runs its
+// events in arrival order, while other chats never wait on it.
+test('a slow image download cannot let a later same-chat message overtake it', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: '帮看这张图' }),
+  }), { messageId: 'fm_fast' }))
+  // The text is pure local work: if frames still raced it would arrive now.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(messages.length, 0, 'the text waits behind the image download of its own chat')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+  assert.equal(messages[0].images.length, 1)
+})
+
+test('a blocked download in one chat never holds back another chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_2', message_id: 'om_other', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_other' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_other'))
+  assert.ok(arrived, 'the other chat arrives without waiting for the blocked download')
+  assert.equal(arrived.text, 'hi')
+})
+
+test('a failing message handler does not stall the next message of the chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'om_bad') throw new Error('boom')
+      messages.push(msg)
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_bad', message_type: 'text',
+    content: JSON.stringify({ text: 'first' }),
+  }), { messageId: 'fm_bad' }))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_good', message_type: 'text',
+    content: JSON.stringify({ text: 'second' }),
+  }), { messageId: 'fm_good' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_good'))
+  assert.ok(arrived, 'the message after the failing one still arrives')
+  assert.equal(arrived.text, 'second')
+  assert.ok(warnings.some(warning => /boom/.test(warning)), 'the failure was logged')
+})
+
+// The ACK is protocol, not chat: it answers the frame the moment it arrives.
+// A download stalled inside the per-chat queue must never hold back the ACKs
+// of the frames that arrive behind it, or the server would retry and drop the
+// connection over a slow CDN.
+test('a frame is ACKed at once even while an earlier frame is stuck in its download', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const acked = (frameId) => fake.frames.some(({ frame }) => frame.method === 1
+    && frame.headers.some(h => h.key === 'biz_rt')
+    && frame.headers.some(h => h.key === 'message_id' && h.value === frameId))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_fast' }))
+  // The second frame's chat delivery is stuck behind the download, but its ACK
+  // is already on the wire — neither frame waits in the protocol.
+  assert.equal(await until(() => acked('fm_fast'), 20), true, 'the queued frame was ACKed without waiting for the download')
+  assert.equal(await until(() => acked('fm_slow'), 1), true, 'the downloading frame was ACKed too')
+  assert.equal(messages.length, 0, 'the chat delivery itself still waits behind the download')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+})
+
+// A data frame whose payload parses to null — or does not parse at all — is not
+// an event: reading .event off it inside the socket listener threw uncaught and
+// could tear the process down. The frame is dropped with a warning, and the
+// frames behind it still dispatch.
+test('a null or malformed frame payload is dropped with a warning, not an uncaught throw', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // JSON.stringify(null) is the string 'null': valid JSON, but no event object.
+  fake.push(ws, fake.dataFrame('event', null, { messageId: 'fm_null' }))
+  const malformed = fake.dataFrame('event', { header: { event_type: 'im.message.receive_v1' } }, { messageId: 'fm_bad' })
+  malformed.payload = Buffer.from('{not json')
+  fake.push(ws, malformed)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_alive', message_type: 'text',
+    content: JSON.stringify({ text: 'still here' }),
+  }), { messageId: 'fm_alive' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_alive'))
+  assert.ok(arrived, 'the listener survived the bad frames and still dispatches')
+  assert.equal(arrived.text, 'still here')
+  assert.ok(warnings.length >= 2, 'both bad frames were logged')
+  assert.ok(warnings.some(warning => /not an object/.test(warning)), 'the null payload was diagnosed')
 })

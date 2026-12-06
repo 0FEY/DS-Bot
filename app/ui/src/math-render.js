@@ -3,6 +3,10 @@
 // avoiding currency false positives (`$5 and $10`). KaTeX and its stylesheet load only
 // when a message actually contains math.
 import { createElement as h, memo, useEffect, useMemo, useState } from 'react'
+import { attention } from 'micromark-core-commonmark'
+import { unicodePunctuation } from 'micromark-util-character'
+import { classifyCharacter } from 'micromark-util-classify-character'
+import { codes, constants } from 'micromark-util-symbol'
 
 let katexApi = null
 let katexLoadPromise = null
@@ -318,6 +322,108 @@ function walkMarkdownProse(text, onProseChar) {
   return out.join('')
 }
 
+const CJK_CHARACTER_RE = /\p{Script_Extensions=Han}|\p{Script_Extensions=Hiragana}|\p{Script_Extensions=Katakana}|\p{Script_Extensions=Hangul}|\p{Script_Extensions=Bopomofo}/u
+const OPEN_PUNCT_RE = /[\p{Ps}\p{Pi}"'`]/u
+const CJK_OPEN_PUNCT_RE = /[「『（【《〈〔｛［“‘〝〖〘〚]/
+const CJK_CLOSE_PUNCT_RE = /[」』）】》〉〕｝］”’〟〗〙〛！？。，、：；]/
+
+function isCjkCharacter(code) {
+  return code !== null && code >= 0 && CJK_CHARACTER_RE.test(String.fromCodePoint(code))
+}
+
+function isOpenPunct(code) {
+  return code !== null && code >= 0 && OPEN_PUNCT_RE.test(String.fromCodePoint(code))
+}
+
+function isCjkOpenPunct(code) {
+  return code !== null && code >= 0 && CJK_OPEN_PUNCT_RE.test(String.fromCodePoint(code))
+}
+
+function isCjkClosePunct(code) {
+  return code !== null && code >= 0 && CJK_CLOSE_PUNCT_RE.test(String.fromCodePoint(code))
+}
+
+function tokenizeCjkFriendlyAttention(effects, ok, nok) {
+  const configuredAttentionMarkers = this.parser.constructs.attentionMarkers.null
+  if (configuredAttentionMarkers === undefined) {
+    throw new Error('micromark CommonMark attention markers are unavailable')
+  }
+  const attentionMarkers = configuredAttentionMarkers
+  const previous = this.previous
+  const before = classifyCharacter(previous)
+  let marker = codes.eof
+
+  return start
+
+  function start(code) {
+    if (code !== codes.asterisk) return nok(code)
+    marker = code
+    effects.enter('attentionSequence')
+    return inside(code)
+  }
+
+  function inside(code) {
+    if (code === marker) {
+      effects.consume(code)
+      return inside
+    }
+
+    const token = effects.exit('attentionSequence')
+    const after = classifyCharacter(code)
+    const commonMarkOpen = !after
+      || (after === constants.characterGroupPunctuation && Boolean(before))
+      || attentionMarkers.includes(code)
+    const commonMarkClose = !before
+      || (before === constants.characterGroupPunctuation && Boolean(after))
+      || attentionMarkers.includes(previous)
+    const markerCount = token.end.offset - token.start.offset
+    // Allow `**` / `***` to open only before explicit opening punctuation (`Ps`/`Pi`/`"`/`'`/`` ` ``)
+    // in CJK prose or before CJK opening punctuation, avoiding false positives on `@`/`#`/`/`/`-`
+    // and preventing closing/terminal punctuation (`*一**中文**，后面*`) from acting as an opener.
+    // Keep both open and close anchored on at least one CJK char/punctuation so pure ASCII
+    // CommonMark (`foo**(bar)**baz`, `**foo(bar)**baz`) stays untouched.
+    const cjkStrongOpen = markerCount >= 2 && (
+      (isCjkCharacter(previous) && isOpenPunct(code))
+      || (previous !== null && !before && isCjkOpenPunct(code))
+    )
+    const cjkStrongClose = markerCount >= 2 && (
+      (unicodePunctuation(previous) && isCjkCharacter(code))
+      || (isCjkClosePunct(previous) && code !== null && !after)
+    )
+
+    token._open = commonMarkOpen || cjkStrongOpen
+    token._close = commonMarkClose || cjkStrongClose
+    return ok(code)
+  }
+}
+
+const cjkFriendlyStrongExtension = {
+  text: {
+    [codes.asterisk]: {
+      name: 'cjkFriendlyAttention',
+      resolveAll: attention.resolveAll,
+      tokenize: tokenizeCjkFriendlyAttention,
+    },
+  },
+}
+
+/**
+ * Micromark syntax extension that allows `**` / `***` strong emphasis to both open and
+ * close cleanly across CJK text and punctuation without source-text mutation.
+ */
+export function cjkFriendlyStrong() {
+  return cjkFriendlyStrongExtension
+}
+
+/**
+ * Remark plugin that registers `cjkFriendlyStrong` via `micromarkExtensions`.
+ */
+export function remarkCjkFriendlyStrong() {
+  const data = this.data()
+  const micromarkExtensions = data.micromarkExtensions || (data.micromarkExtensions = [])
+  micromarkExtensions.push(cjkFriendlyStrong())
+}
+
 /**
  * Converts LaTeX `\(...\)` and `\[...\]` math delimiters into `$...$` / `$$...$$`
  * outside fenced code blocks (` ``` ` / `~~~`), CommonMark indented code blocks,
@@ -564,18 +670,22 @@ export function remarkGuardCurrencyMath() {
  * Renders inline or display math with lazy-loaded KaTeX (falls back gracefully to TeX text until loaded).
  */
 export const MathExpression = memo(function MathExpression({ tex, display = false }) {
-  const [, setReady] = useState(() => isKatexLoaded())
-  const loaded = isKatexLoaded()
+  const [ready, setReady] = useState(() => isKatexLoaded())
+  const loaded = ready || isKatexLoaded()
   const html = useMemo(() => (loaded ? renderKatexSync(tex, display) : null), [tex, display, loaded])
 
   useEffect(() => {
-    if (katexApi !== null) return undefined
+    if (loaded) return undefined
+    if (katexApi !== null) {
+      setReady(true)
+      return undefined
+    }
     let alive = true
     void ensureKatex().then((api) => {
       if (alive && api !== null) setReady(true)
     })
     return () => { alive = false }
-  }, [])
+  }, [loaded])
 
   if (html !== null) {
     if (display) {
@@ -598,3 +708,192 @@ export const MathExpression = memo(function MathExpression({ tex, display = fals
     ? h('pre', { className: 'dsb-math-block dsb-math-fallback', 'data-math-display': '', 'data-tex': tex }, h('code', null, tex))
     : h('code', { className: 'dsb-math-inline dsb-math-fallback', 'data-math-inline': '', 'data-tex': tex }, tex)
 })
+
+const BLOCK_COPY_TAGS = new Set(['ADDRESS', 'ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'CAPTION', 'DD', 'DIV', 'DL', 'DT', 'FIGCAPTION', 'FIGURE', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'HR', 'LI', 'MAIN', 'NAV', 'OL', 'P', 'PRE', 'SECTION', 'TABLE', 'UL'])
+const TABLE_SECTION_TAGS = new Set(['TABLE', 'THEAD', 'TBODY', 'TFOOT'])
+const TABLE_ROW_OR_SECTION_TAGS = new Set(['THEAD', 'TBODY', 'TFOOT', 'TR'])
+const COPY_SKIP_TAGS = new Set(['BUTTON', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'])
+
+function isCopyIgnoredElement(el) {
+  if (!el || el.nodeType !== 1) return false
+  if (COPY_SKIP_TAGS.has(el.tagName)) return true
+  if (typeof el.getAttribute === 'function') {
+    if (el.getAttribute('aria-hidden') === 'true') return true
+    if (el.hasAttribute?.('data-copy-ignore')) return true
+    const cls = el.getAttribute('class') ?? ''
+    if (/(?:^|\s)(?:md-code-bar|md-code-actions|md-copy|md-wrap|md-code-lang|bt-tools|bt-tool)(?:\s|$)/.test(cls)) return true
+  }
+  if (el.style?.userSelect === 'none') return true
+  return false
+}
+
+function closestMathElement(node, boundary) {
+  let cur = node
+  while (cur && cur !== boundary) {
+    if (cur.nodeType === 1 && typeof cur.hasAttribute === 'function' && cur.hasAttribute('data-tex')) {
+      return cur
+    }
+    cur = cur.parentNode
+  }
+  if (cur === boundary && cur?.nodeType === 1 && typeof cur.hasAttribute === 'function' && cur.hasAttribute('data-tex')) {
+    return cur
+  }
+  return null
+}
+
+function formatCopiedMath(el) {
+  const tex = el.getAttribute('data-tex') ?? ''
+  return el.hasAttribute('data-math-display') ? `$$${tex}$$` : `$${tex}$`
+}
+
+function hasTrailingNewline(parts) {
+  for (let i = parts.length - 1; i >= 0; i -= 1) {
+    const chunk = parts[i]
+    if (chunk !== '') return chunk.endsWith('\n')
+  }
+  return false
+}
+
+function ensureLineBreak(ctx) {
+  if (ctx.parts.length > 0 && !hasTrailingNewline(ctx.parts)) {
+    ctx.parts.push('\n')
+  }
+  ctx.needBreak = false
+}
+
+function appendText(ctx, text) {
+  if (text === '') return
+  if (ctx.needBreak) {
+    if (ctx.parts.length > 0 && !hasTrailingNewline(ctx.parts) && !text.startsWith('\n')) {
+      ctx.parts.push('\n')
+    }
+    ctx.needBreak = false
+  }
+  ctx.parts.push(text)
+}
+
+function extractTableRowCells(node, state) {
+  const cells = []
+  const children = node.childNodes ?? []
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]
+    if (child.nodeType === 1 && (child.tagName === 'TD' || child.tagName === 'TH')) {
+      cells.push(extractPlainText(child, state).replace(/\n+/g, ' '))
+    }
+  }
+  return cells
+}
+
+function fragmentHasTableChildren(node) {
+  const children = node.childNodes ?? []
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]
+    if (child.nodeType === 1 && TABLE_ROW_OR_SECTION_TAGS.has(child.tagName)) return true
+  }
+  return false
+}
+
+function collectPlainText(node, state, ctx, inTableSection) {
+  if (!node) return
+  if (node.nodeType === 3) {
+    const value = node.nodeValue ?? ''
+    if (value === '') return
+    if (inTableSection && /^[ \t\r\n]+$/.test(value)) return
+    appendText(ctx, value)
+    return
+  }
+  if (node.nodeType !== 1 && node.nodeType !== 11) return
+  if (node.nodeType === 1 && typeof node.hasAttribute === 'function' && node.hasAttribute('data-tex')) {
+    if (state) state.touchedMath = true
+    const formatted = formatCopiedMath(node)
+    if (node.hasAttribute('data-math-display')) {
+      ensureLineBreak(ctx)
+      ctx.parts.push(formatted)
+      ctx.needBreak = true
+    } else {
+      appendText(ctx, formatted)
+    }
+    return
+  }
+  if (node.nodeType === 1 && isCopyIgnoredElement(node)) return
+  if (node.nodeType === 1 && node.tagName === 'BR') {
+    ctx.needBreak = false
+    ctx.parts.push('\n')
+    return
+  }
+  if (node.nodeType === 1 && node.tagName === 'TR') {
+    const cells = extractTableRowCells(node, state)
+    if (cells.length > 0) {
+      ensureLineBreak(ctx)
+      ctx.parts.push(cells.join('\t'))
+      ctx.needBreak = true
+      return
+    }
+  }
+  if (node.nodeType === 11) {
+    const cells = extractTableRowCells(node, state)
+    if (cells.length > 0) {
+      ensureLineBreak(ctx)
+      ctx.parts.push(cells.join('\t'))
+      ctx.needBreak = true
+      return
+    }
+  }
+  const tag = node.nodeType === 1 ? node.tagName : ''
+  const isBlock = tag !== '' && BLOCK_COPY_TAGS.has(tag)
+  const childInTableSection = (tag !== '' && TABLE_SECTION_TAGS.has(tag))
+    || (node.nodeType === 11 && fragmentHasTableChildren(node))
+  const beforeLen = ctx.parts.length
+  if (isBlock) ensureLineBreak(ctx)
+  const children = node.childNodes ?? []
+  for (let i = 0; i < children.length; i += 1) {
+    collectPlainText(children[i], state, ctx, childInTableSection)
+  }
+  if (isBlock && ctx.parts.length > beforeLen) {
+    ctx.needBreak = true
+  }
+}
+
+function extractPlainText(node, state) {
+  const ctx = { parts: [], needBreak: false }
+  collectPlainText(node, state, ctx, false)
+  return ctx.parts.join('')
+}
+
+/**
+ * Serializes the active selection inside `container` with rendered KaTeX nodes restored
+ * to `$...$` (inline) or `$$...$$` (display) TeX delimiters. Returns `null` when the
+ * selection does not intersect any math element so native copy stays untouched.
+ */
+export function serializeMathCopySelection(selection, container) {
+  if (!selection || selection.isCollapsed || !Number.isInteger(selection.rangeCount) || selection.rangeCount <= 0) {
+    return null
+  }
+  const ownerDoc = container?.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
+  if (!ownerDoc) return null
+  const state = { touchedMath: false }
+  const rangeTexts = []
+  for (let r = 0; r < selection.rangeCount; r += 1) {
+    const range = selection.getRangeAt(r)
+    if (!range) continue
+    const commonMath = closestMathElement(range.commonAncestorContainer, container)
+    if (commonMath) {
+      state.touchedMath = true
+      rangeTexts.push(formatCopiedMath(commonMath))
+      continue
+    }
+    const startMath = closestMathElement(range.startContainer, container)
+    const endMath = closestMathElement(range.endContainer, container)
+    let workRange = range
+    if ((startMath || endMath) && typeof range.cloneRange === 'function') {
+      workRange = range.cloneRange()
+      if (startMath && typeof workRange.setStartBefore === 'function') workRange.setStartBefore(startMath)
+      if (endMath && typeof workRange.setEndAfter === 'function') workRange.setEndAfter(endMath)
+    }
+    const fragment = typeof workRange.cloneContents === 'function' ? workRange.cloneContents() : null
+    if (!fragment) continue
+    rangeTexts.push(extractPlainText(fragment, state))
+  }
+  if (!state.touchedMath) return null
+  return rangeTexts.join('\n')
+}

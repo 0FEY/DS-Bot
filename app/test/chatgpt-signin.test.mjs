@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { createChatGPTRelay } from '../src/chatgpt-relay.mjs'
 import { ChatGPTSignInError, createChatGPTSignIn } from '../src/chatgpt-signin.mjs'
 import { createChatGPTStore } from '../src/chatgpt-store.mjs'
 
@@ -74,11 +75,17 @@ async function fixture(t, options = {}) {
       const payload = Buffer.from(JSON.stringify(claims)).toString('base64url')
       const signature = sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString('base64url')
       const idToken = `${header}.${payload}.${behavior.badSignature ? Buffer.alloc(256).toString('base64url') : signature}`
+      // Refreshes omit id_token unless the test opts in, matching the original wire shape.
+      const includeIdToken = refreshing ? behavior.refreshIdToken : true
       return send({ access_token: refreshing ? 'synthetic-access-rotated' : 'synthetic-access', refresh_token: refreshing ? 'synthetic-refresh-rotated' : 'synthetic-refresh',
-        token_type: 'Bearer', expires_in: 3600, scope: behavior.scope ?? scope, ...(!refreshing ? { id_token: idToken } : {}), ...behavior.tokens })
+        token_type: 'Bearer', expires_in: 3600, scope: behavior.scope ?? scope, ...(includeIdToken ? { id_token: idToken } : {}), ...behavior.tokens })
     }
-    if (req.url === '/revoke') { res.writeHead(behavior.revokeStatus ?? 200); res.end(); return }
+    if (req.url === '/revoke') {
+      if (behavior.holdRevoke) await new Promise(resolve => { behavior.releaseRevoke = resolve })
+      res.writeHead(behavior.revokeStatus ?? 200); res.end(); return
+    }
     if (req.url === '/models') {
+      if (behavior.holdModels) await new Promise(resolve => { behavior.releaseModels = resolve })
       if (behavior.modelsStatus) return send({ error: 'server_error' }, behavior.modelsStatus)
       assert.equal(req.headers.authorization, `Bearer ${refreshCount ? 'synthetic-access-rotated' : 'synthetic-access'}`)
       return send({ models: behavior.models ?? [{ slug: 'z-model', display_name: 'Z', visibility: 'list' }, { slug: 'hidden', display_name: 'Hidden', visibility: 'hidden' }, { slug: 'a-model', display_name: 'A', visibility: 'list' }] })
@@ -93,6 +100,11 @@ async function fixture(t, options = {}) {
       requests.push({ url, init })
       assert.equal(init.redirect, 'manual')
       if (behavior.networkError && url.endsWith('/token')) throw new Error('synthetic-refresh must not leak')
+      if (behavior.networkErrorRevoke && url.endsWith('/revoke')) throw new Error('synthetic-refresh must not leak')
+      if (behavior.networkErrorModels && url.endsWith('/models')) {
+        if (behavior.holdModels) await new Promise(resolve => { behavior.releaseModels = resolve })
+        throw new Error('synthetic-refresh must not leak')
+      }
       if (behavior.redirect && url.endsWith(behavior.redirect)) return new Response(null, { status: 302, headers: { location: `${base}/leak` } })
       return fetch(url, init)
     }, ...options.client }
@@ -108,7 +120,7 @@ async function fixture(t, options = {}) {
     await fetch(callbackUrl(authorization, overrides))
   } })
   const stored = async () => JSON.parse(safeStorage.decryptString(await fs.readFile(join(userData, 'chatgpt-signin.enc'))))
-  return { client, login, stored, userData, behavior, forms, requests, clientOptions, callbackUrl,
+  return { client, login, stored, userData, behavior, forms, requests, clientOptions, callbackUrl, base,
     captureAuthorization: value => { authorization = new URL(value); return authorization },
     get authorization() { return authorization }, get refreshCount() { return refreshCount }, advance: ms => { clock += ms } }
 }
@@ -537,6 +549,202 @@ test('macOS without chatgpt-signin.enc never touches safeStorage on init or stat
   assert.equal(await signedIn.getAccessToken(), 'synthetic-access')
   assert.ok(calls.includes('isEncryptionAvailable'))
   assert.ok(calls.includes('decryptString'))
+})
+
+for (const outcome of ['503', '401', 'network-error']) {
+  test(`in-flight listModels settling with ${outcome} after identity lockout leaves needs-sign-in intact`, async t => {
+    const f = await fixture(t, { refreshIdToken: true })
+    await f.login()
+    // A first completed listModels is legitimate and recovers state as before.
+    assert.equal((await f.client.listModels()).length, 2)
+    f.behavior.holdModels = true
+    if (outcome === '503') f.behavior.modelsStatus = 503
+    if (outcome === '401') f.behavior.modelsStatus = 401
+    if (outcome === 'network-error') f.behavior.networkErrorModels = true
+    // Capture the outcome eagerly so the late-settling response is observed in all interleavings.
+    const inFlight = f.client.listModels().then(value => ({ value }), error => ({ error }))
+    while (!f.behavior.releaseModels) await new Promise(resolve => setImmediate(resolve))
+    // The refresh validates a rotated id_token for a different account and locks the
+    // session out with needs-sign-in while tokens remain stored.
+    f.behavior.claims = { sub: 'other-account' }
+    await assert.rejects(f.client.refresh(), typed('needs-sign-in', 'invalid-identity'))
+    assert.equal(f.client.status().state, 'needs-sign-in')
+    f.behavior.releaseModels()
+    const settled = await inFlight
+    typed('temporarily-unavailable')(settled.error)
+    // The stale failure must not overwrite the lockout, and the stored tokens stay locked.
+    assert.equal(f.client.status().state, 'needs-sign-in')
+    await assert.rejects(f.client.getAccessToken(), typed('needs-sign-in', 'sign-in-required'))
+    assert.equal(f.client.status().state, 'needs-sign-in')
+  })
+}
+
+for (const outcome of ['401', '200']) {
+  test(`in-flight listModels settling with ${outcome} after signOut leaves signed-out and the reasoning cache empty`, async t => {
+    const f = await fixture(t, {
+      models: [
+        { slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', visibility: 'list', supported_reasoning_levels: ['low', 'high'] },
+        { slug: 'gpt-4o', display_name: 'GPT-4o', visibility: 'list', supported_reasoning_levels: [] },
+      ],
+    })
+    await f.login()
+    await f.client.listModels()
+    assert.equal(f.client.isReasoningModel('gpt-6.2-sol'), true)
+    f.behavior.holdModels = true
+    // Capture the outcome eagerly so the late-settling response is observed in all interleavings.
+    const inFlight = f.client.listModels().then(value => ({ value }), error => ({ error }))
+    while (!f.behavior.releaseModels) await new Promise(resolve => setImmediate(resolve))
+    if (outcome === '401') f.behavior.modelsStatus = 401
+    await f.client.signOut()
+    assert.equal(f.client.status().state, 'signed-out')
+    assert.equal(f.client.isReasoningModel('gpt-6.2-sol'), undefined)
+    // The in-flight response only settles after the sign-out fully committed, so it is
+    // unambiguously stale and must not touch state or the reasoning cache.
+    f.behavior.releaseModels()
+    const settled = await inFlight
+    if (outcome === '401') typed('temporarily-unavailable')(settled.error)
+    else assert.equal(settled.value.length, 2, 'the caller still receives the stale response data')
+    assert.equal(f.client.status().state, 'signed-out')
+    assert.equal(f.client.isReasoningModel('gpt-6.2-sol'), undefined)
+    assert.equal(f.client.isReasoningModel('gpt-4o'), undefined)
+    await assert.rejects(f.client.getAccessToken(), typed('signed-out', 'sign-in-required'))
+  })
+}
+
+for (const outcome of ['503', '200']) {
+  test(`in-flight listModels settling with ${outcome} mid-sign-in never overwrites signing-in or leaks a token`, async t => {
+    const f = await fixture(t, {
+      models: [{ slug: 'gpt-6.2-sol', display_name: 'GPT-6.2 Sol', visibility: 'list', supported_reasoning_levels: ['low', 'high'] }],
+    })
+    await f.login()
+    await f.client.listModels()
+    assert.equal(f.client.isReasoningModel('gpt-6.2-sol'), true)
+    // Swap the catalog so a stale 200 repopulating the cache is observable.
+    f.behavior.models = [{ slug: 'gpt-new-catalog', display_name: 'New', visibility: 'list', supported_reasoning_levels: ['high'] }]
+    f.behavior.holdModels = true
+    if (outcome === '503') f.behavior.modelsStatus = 503
+    // Capture the outcome eagerly so the late-settling response is observed in all interleavings.
+    const inFlight = f.client.listModels().then(value => ({ value }), error => ({ error }))
+    while (!f.behavior.releaseModels) await new Promise(resolve => setImmediate(resolve))
+    // Re-auth begins and parks in the signing-in state: the loopback callback never
+    // arrives, so the state cannot advance on its own regardless of how far it gets.
+    const controller = new AbortController()
+    const signingIn = f.client.signIn({ signal: controller.signal, openExternal: () => {} })
+    while (f.client.status().state !== 'signing-in') await new Promise(resolve => setImmediate(resolve))
+    // The pre-sign-in response lands while the sign-in is still in progress.
+    f.behavior.releaseModels()
+    const settled = await inFlight
+    if (outcome === '503') typed('temporarily-unavailable')(settled.error)
+    else assert.equal(settled.value.length, 1, 'the caller still receives the stale response data')
+    assert.equal(f.client.status().state, 'signing-in')
+    await assert.rejects(f.client.getAccessToken(), typed('signing-in', 'sign-in-required'))
+    assert.equal(f.client.isReasoningModel('gpt-new-catalog'), undefined, 'stale catalog must not repopulate the reasoning cache')
+    assert.equal(f.client.isReasoningModel('gpt-6.2-sol'), true, 'existing cache entries survive the suppressed update')
+    controller.abort()
+    await assert.rejects(signingIn, typed('connected', 'sign-in-cancelled'))
+    assert.equal(f.client.status().state, 'connected')
+  })
+}
+
+test('concurrent getAccessToken rejects with signed-out, never connected, while revocation is in flight', async t => {
+  const f = await fixture(t)
+  await f.login()
+  f.behavior.holdRevoke = true
+  const signingOut = f.client.signOut()
+  while (!f.behavior.releaseRevoke) await new Promise(resolve => setImmediate(resolve))
+  assert.equal(f.client.status().state, 'connected')
+  const error = await f.client.getAccessToken().then(() => null, reason => reason)
+  assert.ok(error instanceof ChatGPTSignInError)
+  assert.equal(error.state, 'signed-out')
+  assert.equal(error.code, 'sign-in-required')
+  f.behavior.releaseRevoke()
+  assert.equal((await signingOut).state, 'signed-out')
+})
+
+test('relay answers 401 chatgpt_needs-sign-in, never 503 chatgpt_connected, for responses during an in-flight signOut', async t => {
+  const f = await fixture(t)
+  await f.login()
+  const relay = await createChatGPTRelay({ signIn: f.client, responsesUrl: `${f.base}/v1/responses` })
+  t.after(() => relay.close())
+  const { baseURL, secret } = relay.route()
+  const post = () => fetch(`${baseURL}/responses`, { method: 'POST', headers: { authorization: `Bearer ${secret}` }, body: JSON.stringify({ input: [] }) })
+  f.behavior.holdRevoke = true
+  const signingOut = f.client.signOut()
+  while (!f.behavior.releaseRevoke) await new Promise(resolve => setImmediate(resolve))
+  const response = await post()
+  assert.equal(response.status, 401)
+  const body = await response.json()
+  assert.equal(body.error.code, 'chatgpt_needs-sign-in')
+  f.behavior.releaseRevoke()
+  await signingOut
+  // After sign-out completes the state machine stays coherent for later requests.
+  const after = await post()
+  assert.equal(after.status, 401)
+  assert.equal((await after.json()).error.code, 'chatgpt_needs-sign-in')
+})
+
+test('overlapping signOut calls keep rejecting token access with signed-out until both finish', async t => {
+  const f = await fixture(t)
+  await f.login()
+  f.behavior.holdRevoke = true
+  const first = f.client.signOut()
+  while (!f.behavior.releaseRevoke) await new Promise(resolve => setImmediate(resolve))
+  const second = f.client.signOut()
+  const error = await f.client.getAccessToken().then(() => null, reason => reason)
+  assert.ok(error instanceof ChatGPTSignInError)
+  assert.equal(error.state, 'signed-out')
+  f.behavior.releaseRevoke()
+  assert.equal((await first).state, 'signed-out')
+  assert.equal((await second).state, 'signed-out')
+  assert.equal(f.client.status().state, 'signed-out')
+})
+
+test('revocation network failure during signOut emits no temporarily-unavailable notification', async t => {
+  const changes = []
+  const f = await fixture(t, { client: { onChange: status => changes.push(status.state) } })
+  await f.login()
+  f.behavior.networkErrorRevoke = true
+  const result = await f.client.signOut()
+  assert.equal(result.remoteRevocationConfirmed, false)
+  assert.equal(result.state, 'signed-out')
+  assert.equal(f.client.status().state, 'signed-out')
+  assert.equal(changes.includes('temporarily-unavailable'), false)
+  assert.equal(changes.at(-1), 'signed-out')
+})
+
+test('transient first write failure on a clean install does not brick later sign-in', async t => {
+  const f = await fixture(t)
+  const originalRename = fs.rename
+  let failNextRename = true
+  const fsProxy = { ...fs, rename: async (...args) => {
+    if (failNextRename) { failNextRename = false; throw new Error('disk transiently unavailable') }
+    return originalRename(...args)
+  } }
+  const failing = await createChatGPTSignIn({ ...f.clientOptions, fs: fsProxy })
+  await assert.rejects(failing.signIn({ openExternal: () => assert.fail('browser must not open before the host record persists') }),
+    typed('temporarily-unavailable', 'secure-storage-failed'))
+  assert.equal(failing.status().state, 'temporarily-unavailable')
+  // Once the transient write error clears, signing in again must succeed end to end.
+  const result = await failing.signIn({ openExternal: async value => { await fetch(f.callbackUrl(f.captureAuthorization(value))) } })
+  assert.equal(result.state, 'connected')
+  assert.equal(failing.status().state, 'connected')
+  assert.equal(await failing.getAccessToken(), 'synthetic-access')
+})
+
+test('corrupt encrypted storage fails closed for signOut, signIn, refresh and token access in the same process', async t => {
+  const f = await fixture(t)
+  const file = join(f.userData, 'chatgpt-signin.enc')
+  const corrupt = Buffer.from('not an encrypted record')
+  await fs.writeFile(file, corrupt)
+  const client = await createChatGPTSignIn(f.clientOptions)
+  assert.equal(client.status().state, 'temporarily-unavailable')
+  await assert.rejects(client.signOut(), typed('temporarily-unavailable', 'secure-storage-failed'))
+  assert.equal(client.status().state, 'temporarily-unavailable')
+  await assert.rejects(client.signIn({ openExternal: () => assert.fail('must not open browser') }), typed('temporarily-unavailable', 'secure-storage-failed'))
+  await assert.rejects(client.refresh(), typed('temporarily-unavailable', 'secure-storage-failed'))
+  await assert.rejects(client.getAccessToken(), typed('temporarily-unavailable', 'secure-storage-failed'))
+  assert.equal(client.status().state, 'temporarily-unavailable')
+  assert.deepEqual(await fs.readFile(file), corrupt)
 })
 
 test('macOS with existing chatgpt-signin.enc fails closed as temporarily-unavailable when keychain is unavailable without re-probing on status() polling', async t => {

@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -103,7 +104,7 @@ process.stdin.on('data', (chunk) => {
   // Turn 1: normal round-trip with result.
   const t1 = await collect(adapter.stream(options('s1', [user('m1', 'first')])))
   assert.equal(t1.finish?.kind, 'stop')
-  assert.match(t1.text, /reply:[\s\S]*first:resume=none/)
+  assert.match(t1.text, /reply:[\s\S]*User: first\n\n\[Current input\][\s\S]*:resume=none/)
   const firstSession = adapter.engines.get('local-claude-code').sessions.get('s1')
   const savedId = records.s1.cliSessionId
   assert.match(savedId, /^claude-2382-/)
@@ -264,11 +265,15 @@ process.stdin.on('data', (chunk) => {
 
 test('claude: late result within grace window preserves real success and error, and clean exit before stdout drains never double-finishes (#2382)', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-late-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cleanups = []
+  t.after(async () => {
+    for (const fn of cleanups.reverse()) await fn()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  })
   const fixture = join(dir, 'fake-claude-late.mjs')
   writeFileSync(fixture, `
-import { spawn } from 'node:child_process'
-const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+import { writeSync } from 'node:fs'
+const send = (m) => writeSync(1, JSON.stringify(m) + '\\n')
 let buf = ''
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (chunk) => {
@@ -299,15 +304,9 @@ process.stdin.on('data', (chunk) => {
         process.exit(0)
       }, 150)
     } else if (text.includes('exit-before-drain-success') || text.includes('exit-before-drain-error')) {
-      // Spawn a helper that inherits stdout, writes the closing result AFTER this process exits 0, then closes stdout.
-      const payload = text.includes('exit-before-drain-error')
-        ? JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' })
-        : JSON.stringify({ type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } })
-      const helper = spawn(process.execPath, ['-e', 'setTimeout(() => { process.stdout.write(process.argv[1] + String.fromCharCode(10)); process.exit(0) }, 60)', payload], {
-        stdio: ['ignore', 1, 'ignore'],
-      })
-      helper.unref()
-      process.exit(0)
+      process.stdin.once('end', () => send(text.includes('exit-before-drain-error')
+        ? { type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' }
+        : { type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } }))
     }
   }
 })
@@ -315,7 +314,7 @@ process.stdin.on('data', (chunk) => {
 
   // 1. Late success and late error within the grace window are both preserved accurately.
   const adapter = makeClaudeAdapter({ claude: fixture, claudeOpts: { resultGraceMs: 250, resultFallbackMs: 400 } })
-  t.after(() => adapter.dispose())
+  cleanups.push(() => adapter.dispose())
 
   const ok = await collect(adapter.stream(options('s-ok', [user('m1', 'late-success')])))
   assert.equal(ok.finish?.kind, 'stop')
@@ -332,25 +331,33 @@ process.stdin.on('data', (chunk) => {
   const engine = new ClaudeEngine(
     'local-claude-code',
     { name: 'Claude Code', kind: 'claude', command: process.execPath, args: [fixture] },
-    { findExecutable: p => p, resultGraceMs: 250, resultFallbackMs: 400 },
+    { findExecutable: p => p, resultGraceMs: 2_000, resultFallbackMs: 2_500 },
   )
-  t.after(() => engine.close())
+  cleanups.push(() => engine.close())
 
   const drainEvents = async (sessionId, promptText) => {
     const session = await engine.open(sessionId, { cwd: dir, mode: 'default', model: 'claude-sonnet' })
-    const closed = new Promise(resolve => session.child.once('close', resolve))
-    await engine.prompt(session, [{ type: 'text', text: promptText }])
-    await Promise.race([
-      closed,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not close in time')), 5_000)),
-    ])
-    await new Promise(resolve => setImmediate(resolve))
-    const terminal = []
-    while (session.events.length > 0) {
-      const event = session.events.shift()
-      if (event.type === 'done' || event.type === 'error') terminal.push(event)
+    const { child } = session
+    const closed = once(child, 'close', { signal: AbortSignal.timeout(5_000) })
+    const terminalEvents = () => session.events.filter(event => event.type === 'done' || event.type === 'error')
+    let terminalAtExit
+    child.once('exit', () => {
+      terminalAtExit = terminalEvents()
+      child.stdout.resume()
+    })
+    const pauseAfterMessage = () => {
+      if (!session.messageStopped) return
+      child.stdout.off('data', pauseAfterMessage)
+      // Hold the result in the direct child's pipe until exit, without passing stdout to a grandchild.
+      child.stdout.pause()
+      child.stdin.end()
     }
-    return terminal
+    child.stdout.on('data', pauseAfterMessage)
+    await engine.prompt(session, [{ type: 'text', text: promptText }])
+    assert.deepEqual(await closed, [0, null])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(terminalAtExit, [], 'the turn must still be pending when the child exits')
+    return terminalEvents()
   }
 
   const okDrain = await drainEvents('d-ok', 'exit-before-drain-success')
@@ -369,7 +376,7 @@ process.stdin.on('data', (chunk) => {
     { name: 'Claude Code', kind: 'claude', command: process.execPath, args: [fixture] },
     { findExecutable: p => p, resultGraceMs: 50, resultFallbackMs: 80 },
   )
-  t.after(() => shortEngine.close())
+  cleanups.push(() => shortEngine.close())
   const lateSession = await shortEngine.open('d-after', { cwd: dir, mode: 'default', model: 'claude-sonnet' })
   const lateClosed = new Promise(resolve => lateSession.child.once('close', resolve))
   await shortEngine.prompt(lateSession, [{ type: 'text', text: 'after-grace-result' }])

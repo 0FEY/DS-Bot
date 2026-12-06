@@ -4,26 +4,42 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import remarkGfm from 'remark-gfm'
+import remarkParse from 'remark-parse'
+import { unified } from 'unified'
+import { remarkCjkAutolink } from '../ui/src/cjk-autolink.js'
 import { DICTIONARY, installLocale, loadAllLocales, t } from '../../ds-bot/src/client/i18n.js'
 import { installMiniDom } from './mini-dom.mjs'
 
 const entryCode = `
   export {
     MarkdownText,
+    markdownUrlTransform,
     projectUserText,
     FileTypeIcon,
     JsonBlock,
   } from './ui/src/primitives.js'
   export { ensureLanguage, isLanguageLoaded, highlightSync } from './ui/src/code-highlight.js'
-  export { ensureKatex, normalizeMathDelimiters, escapeCurrencyDollars } from './ui/src/math-render.js'
-  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, matchFileMention } from './ui/src/file-references.js'
+  export { ensureKatex, normalizeMathDelimiters, escapeCurrencyDollars, serializeMathCopySelection } from './ui/src/math-render.js'
+  export { fromMarkdown as dshFromMarkdown } from 'mdast-util-from-markdown'
+  export { gfmFromMarkdown as dshGfmFromMarkdown } from 'mdast-util-gfm'
+  export { mathFromMarkdown as dshMathFromMarkdown } from 'mdast-util-math'
+  export { gfm as dshGfm } from 'micromark-extension-gfm'
+  export { math as dshMath } from 'micromark-extension-math'
+  export { cjkFriendlyStrong as dshCjkFriendlyStrong } from '@deepseek-ai/dsh-client-ui-primitives/src/markdown/cjkFriendlyStrong.ts'
+  export { parseFileTarget, parseLocalFileHref, isInlineCodeFilePath, extractUserFileRefs, extractProseFileRefs, matchFileMention } from './ui/src/file-references.js'
   export { UserMessageText, tokenizeUserText, copyableUserText } from './ui/src/user-text.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
+  export { adaptRoomItem } from './ui/src/chat-transcript.js'
+  export { buildSessionRows } from './ui/src/session-transcript.js'
   export { feedbackErrorMessage } from './ui/src/classic-feedback.js'
   export { FilePreview } from './ui/src/file-preview.js'
+  export { resolveMarkdownImagePath } from './ui/src/markdown-image.js'
   export { WorkspacePaneBody, normalizeRevealPath } from './ui/src/right-panel.js'
   export { createTeam } from './ui/src/team.js'
   export { ChatRows } from '../ds-bot/src/client/cells.js'
+  export { BtwCardView } from '../ds-bot/src/client/btw.js'
+  export { SideChatView } from '../ds-bot/src/client/side-chat.js'
   export { hasEscapeLayer } from '../ds-bot/src/client/overlay-hooks.js'
   export { QueueDock } from '../ds-bot/src/client/queue-dock.js'
 `
@@ -124,6 +140,7 @@ runInNewContext(outputFiles[0].text, sandbox)
 
 const {
   MarkdownText,
+  markdownUrlTransform,
   projectUserText,
   FileTypeIcon,
   JsonBlock,
@@ -131,19 +148,32 @@ const {
   ensureKatex,
   normalizeMathDelimiters,
   escapeCurrencyDollars,
+  serializeMathCopySelection,
+  dshFromMarkdown,
+  dshGfmFromMarkdown,
+  dshMathFromMarkdown,
+  dshGfm,
+  dshMath,
+  dshCjkFriendlyStrong,
   parseFileTarget,
   parseLocalFileHref,
   isInlineCodeFilePath,
   extractUserFileRefs,
+  extractProseFileRefs,
   matchFileMention,
   UserMessageText,
   copyableUserText,
   SessionTranscript,
+  adaptRoomItem,
+  buildSessionRows,
   feedbackErrorMessage,
   FilePreview,
+  resolveMarkdownImagePath,
   WorkspacePaneBody,
   normalizeRevealPath,
   ChatRows,
+  BtwCardView,
+  SideChatView,
   hasEscapeLayer,
   QueueDock,
 } = mod.exports
@@ -176,10 +206,39 @@ const reactProps = (el) => {
 const clickEl = el => reactProps(el).onClick?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
 const submitForm = el => reactProps(el).onSubmit?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
 
-test('primitives exports projectUserText, FileTypeIcon, and JsonBlock to prevent Vite warnings', () => {
+test('expanding a desktop group post links an attachment-only mention under the Bot’s current name', async () => {
+  const chief = { id: 'chief', name: 'Chief' }
+  const editor = { id: 'writer', name: 'Editor' }
+  const room = { id: 'room', members: [chief.id, editor.id] }
+  const file = { attachmentId: 'long-post', name: 'Post.txt' }
+  const prefix = 'x'.repeat(2048) + '\n'
+  const text = prefix + '@Writer check this'
+  const row = adaptRoomItem({
+    id: '2', kind: 'bot', botId: chief.id, name: chief.name,
+    text: `[A long message: ${text.length} characters.]\n${prefix.slice(0, 1000)}…`,
+    mentionRefs: [],
+    whole: { file, length: text.length, mentionRefs: [{ start: prefix.length, end: prefix.length + 7, botId: editor.id }] },
+  })
+  const view = mountDom(React.createElement(ChatRows, {
+    items: [row], sessionId: room.id,
+    roster: { bots: [chief, editor], byId: { chief, writer: editor }, roomsById: { room }, prefs: {} },
+    actions: { fileText: async () => ({ text, whole: true }) },
+  }))
+  try {
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]'), null)
+    const show = findBtn(view.host, el => el.textContent.startsWith('Show all'))
+    assert.ok(show)
+    await React.act(async () => { clickEl(show) })
+    assert.equal(view.host.querySelector('[href="https://bots.local/writer"]')?.textContent, 'Editor')
+  } finally {
+    view.unmount()
+  }
+})
+
+test('primitives exports projectUserText, FileTypeIcon, and real JsonBlock to prevent Vite warnings', () => {
   assert.equal(projectUserText, undefined)
   assert.equal(FileTypeIcon, undefined)
-  assert.equal(JsonBlock, undefined)
+  assert.equal(typeof JsonBlock, 'function')
 })
 
 test('UserRow masks credentials in Bot chat and Classic session, supports per-secret reveal, and Copy keeps mask unless revealed', async () => {
@@ -356,6 +415,56 @@ test('folded user messages, URL credentials, group chats, and earlier parts neve
     pluginGroupView.unmount()
   }
 
+  const renamedGroupView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000 }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 2000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 3000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mentionBtn = renamedGroupView.host.querySelector('.bt-umention')
+    assert.equal(mentionBtn?.getAttribute('title'), '@Editor')
+    assert.equal(mentionBtn?.lastChild?.textContent, 'Editor')
+    await React.act(async () => { clickEl(mentionBtn) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    renamedGroupView.unmount()
+  }
+
+  const storedMentionView = mountDom(React.createElement(ChatRows, {
+    items: [{ kind: 'user', text: '@Chief inspect this', time: 1000, mentionRefs: [{ start: 0, end: 6, botId: 'b1' }] }],
+    sessionId: 'r1',
+    roster,
+    actions,
+    renderUserText: ({ text, time, mentionRefs }) => React.createElement(UserMessageText, {
+      text,
+      time,
+      mentionRefs,
+      bots: [
+        { id: 'b1', name: 'Editor', mentionNames: [{ name: 'Chief', until: 1000 }] },
+        { id: 'b2', name: 'Chief', createdAt: 1000 },
+      ],
+      onOpenBot: id => groupBots.push(id),
+    }),
+  }))
+  try {
+    const mention = storedMentionView.host.querySelector('.bt-umention')
+    assert.equal(mention?.getAttribute('title'), '@Editor')
+    await React.act(async () => { clickEl(mention) })
+    assert.deepEqual(plain(groupBots.splice(0)), ['b1'])
+  } finally {
+    storedMentionView.unmount()
+  }
+
   const ownGroupView = mountDom(React.createElement(ChatRows, {
     items: [{ kind: 'user', text: `@Chief inspect @README.md:42 with ${sk}`, time: 1000 }],
     sessionId: 'r1',
@@ -435,6 +544,79 @@ test('file and folder references parse cleanly with no false positives and open 
     ['./folder', null, true],
   ])
 
+  // Full-width CJK punctuation ends an unquoted path; quoted `@"..."` keeps it.
+  for (const extract of [extractUserFileRefs, extractProseFileRefs]) {
+    for (const [text, path] of [
+      ['请先阅读 /tmp/demo-config.md，再核对端口配置。', '/tmp/demo-config.md'],
+      ['请检查 ./config/app.yaml、再核对端口。', './config/app.yaml'],
+      ['请看 /tmp/demo-config.md；然后重启服务。', '/tmp/demo-config.md'],
+      ['请看 /tmp/demo-config.md（最新版）。', '/tmp/demo-config.md'],
+      ['打开 C:\\repo\\notes.md：第二节', 'C:/repo/notes.md'],
+      ['请先阅读 /tmp/demo-config.md， 再核对端口配置。', '/tmp/demo-config.md'],
+    ]) {
+      assert.deepEqual(plain(extract(text).map(r => r.target.path)), [path], text)
+    }
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 @docs/spec.md，然后改。').map(r => r.target.path)), ['docs/spec.md'])
+  assert.deepEqual(plain(extractUserFileRefs('请检查 @"/tmp/my，config.md" 文件。').map(r => r.target.path)), ['/tmp/my，config.md'])
+  // URLs keep dev's token boundaries: CJK punctuation or an apostrophe inside or after one never starts a chip mid-URL.
+  for (const [text, userPaths, prosePaths] of [
+    ['看 https://example.com/a，docs/usage.md 也改', [], []],
+    ['见 https://example.com/x，/tmp/a/b.md', [], []],
+    ["看 https://example.com/team'更新/assets，docs/usage.md", [], []],
+    ['看 https://example.com/路径，测试/x，./a.md', [], []],
+    ['看 "https://example.com/a"，@"/tmp/a.md"', ['/tmp/a.md'], []],
+    ["看 'https://example.com/a'，./a.md", ['./a.md'], ['./a.md']],
+    ['见 `https://example.com/a`，/tmp/a.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看（https://example.com/a）。', [], []],
+    ['看 https://example.com/a docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ["看 https://example.com/team'@file.md，notes", [], []],
+    ['看 //example.com/a，docs/usage.md', [], []],
+    ['看，//example.com/a，docs/usage.md', [], []],
+    ['请看、//example.com/a，docs/usage.md', [], []],
+    // A token holding `//` keeps the old boundaries, like dev.
+    ['/tmp//example.com/a，docs/usage.md', ['/tmp//example.com/a，docs/usage.md'], ['/tmp//example.com/a，docs/usage.md']],
+    ['看 ./项目//config.d/app.yaml，然后重启', ['./项目//config.d/app.yaml，然后重启'], ['./项目//config.d/app.yaml，然后重启']],
+    ['看 api/v1,//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js,//example.com/a，docs/usage.md', ['src/a.js'], ['src/a.js']],
+    ['看//example.com/a，docs/usage.md', [], []],
+    ['看 src/a.js（//example.com/a，docs/usage.md）', ['src/a.js'], ['src/a.js']],
+    ['看 //localhost/a，docs/usage.md', [], []],
+    ['看 //[::1]/a，docs/usage.md', [], []],
+    ['看 ///example.com/a，docs/usage.md', [], []],
+    ['看 ////example.com/a，docs/usage.md', [], []],
+    ['看 ./x(///example.com/a，docs/usage.md)', ['./x(///example.com/a，docs/usage.md)'], ['./x(///example.com/a，docs/usage.md)']],
+    ['看 //例子.test/a，docs/usage.md', [], []],
+    ['看 ./x(//[::1]/a，docs/usage.md)', ['./x(//[::1]/a，docs/usage.md)'], ['./x(//[::1]/a，docs/usage.md)']],
+    ["[x](https://example.com/(team)'@file.md，notes)", [], []],
+    ["看 [x](https://example.com/a\\)'@file.md，notes)", [], []],
+    ["看 https:/example.com/(a)'@file.md，notes", [], []],
+    ["看 www.example.com/a'@file.md，notes", [], []],
+    ['(/tmp/config.md，然后重启)', ['/tmp/config.md'], ['/tmp/config.md']],
+    ['看 (https://example.com/a，docs/usage.md)', [], []],
+    ['/tmp/a.md、「http:(/」，/health，/tmp/a/b.md', ['/tmp/a.md'], ['/tmp/a.md']],
+    ['看 www.example.com/a，docs/usage.md', ['docs/usage.md'], ['docs/usage.md']],
+    ['看 /tmp/a.md;[x](http:例/《]/;a/b/c.js/)', ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)'], ['/tmp/a.md;[x](http:例/《]/;a/b/c.js/)']],
+    ['/tmp/x.md，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/x.md，@"/tmp/a，b.md"', ['/tmp/x.md', '/tmp/a，b.md'], ['/tmp/x.md', '/tmp/a，b.md']],
+    ['/tmp/x.md，然后，@"/tmp/a.md"', ['/tmp/x.md', '/tmp/a.md'], ['/tmp/x.md', '/tmp/a.md']],
+    ['/tmp/c.md、请看@"/tmp/a.md"', ['/tmp/c.md', '/tmp/a.md'], ['/tmp/c.md', '/tmp/a.md']],
+    ['./a，@alice，@"/tmp/a，b.md"', ['./a', '/tmp/a，b.md'], ['./a', '/tmp/a，b.md']],
+    ['./a》@x，@"/tmp/b，c.md"', ['./a', '/tmp/b，c.md'], ['./a', '/tmp/b，c.md']],
+    ['/tmp/a.md，@alice @"/tmp/my dir/c，d.md"', ['/tmp/a.md', '/tmp/my dir/c，d.md'], ['/tmp/a.md']],
+    ['看@"〈@alice\'@"/tmp/a，b.md"', ['/tmp/a，b.md'], ['/tmp/a，b.md']],
+    ["看 //example.com/team'@file.md，notes", [], []],
+    ['看 （https://example.com/a），/tmp/a/b.md', [], []],
+    ['/tmp/a.md，https://example.com/a，docs/usage.md', ['/tmp/a.md'], ['/tmp/a.md']],
+  ]) {
+    assert.deepEqual(plain(extractUserFileRefs(text).map(r => r.target.path)), userPaths, text)
+    assert.deepEqual(plain(extractProseFileRefs(text).map(r => r.target.path)), prosePaths, text)
+  }
+  assert.deepEqual(plain(extractUserFileRefs('看 /tmp/a.md，./b.md').map(r => r.target.path)), ['/tmp/a.md', './b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，/tmp/a/b.md').map(r => r.target.path)), ['/tmp/a/b.md'])
+  assert.deepEqual(plain(extractProseFileRefs('调用 /health，./b.md').map(r => r.target.path)), ['./b.md'])
+  assert.deepEqual(plain(extractUserFileRefs('调用 /health，@"/tmp/my dir/a.md"').map(r => r.target.path)), ['/tmp/my dir/a.md'])
+
   const openedFiles = []
   const revealedFolders = []
   const md = [
@@ -512,11 +694,12 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
   const paths = ['sample.png', '/repo/sample.png', 'file:///repo/sample%20image.png', '../outside.png', 'C:%5Cwork%5Cplot.png', '%5C%5Cserver%5Cshare%5Cplot.png']
   const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
   const requests = []
+  let allowOutside = false
   const previousCall = sandbox.__testCall
   sandbox.__testCall = async (endpoint, body) => {
     if (endpoint !== 'markdown-image') return {}
     requests.push(plain(body))
-    if (body.path === '../outside.png') throw new Error('Image outside workspace')
+    if (body.path === '../outside.png' && !allowOutside) throw new Error('Image outside workspace')
     return { mime: 'image/png', bytes }
   }
   const text = [
@@ -525,6 +708,7 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
     '![Network](//example.com/sample.png)',
     '![Data](data:image/png;base64,AAAA)',
     '![Blocked](javascript:alert(1))',
+    '[![Linked](https://example.com/linked.png)](https://example.com/page)',
   ].join('\n\n')
   const log = {
     header: { cwd: '/repo' },
@@ -540,21 +724,53 @@ test('desktop Bot replies load local Markdown images through the session-scoped 
   }))
   try {
     await flush()
-    assert.deepEqual(requests, paths.map(path => ({ sessionId: 's1', path })))
+    assert.deepEqual(requests, paths.map(path => ({ sessionId: 's1', botId: 'b1', path })))
     const sources = Object.fromEntries(Array.from(view.host.querySelectorAll('img'))
       .map(img => [img.getAttribute('alt'), img.getAttribute('src')]))
     assert.deepEqual(sources, {
       'Local 0': `data:image/png;base64,${bytes}`,
       'Local 1': `data:image/png;base64,${bytes}`,
       'Local 2': `data:image/png;base64,${bytes}`,
-      'Local 3': null,
       'Local 4': `data:image/png;base64,${bytes}`,
       'Local 5': `data:image/png;base64,${bytes}`,
       Remote: 'https://example.com/sample.png',
       Network: '//example.com/sample.png',
       Data: null,
       Blocked: null,
+      Linked: 'https://example.com/linked.png',
     })
+    // Loaded reply images open the shared lightbox on click; images inside links stay plain.
+    const imgByAlt = alt => Array.from(view.host.querySelectorAll('img')).find(img => img.getAttribute('alt') === alt)
+    for (const alt of ['Local 0', 'Remote']) {
+      assert.equal(imgByAlt(alt).parentNode.getAttribute('class'), 'dsb-md-img-btn', `${alt} is wrapped in a zoom button`)
+    }
+    // Failed local image renders a clean retryable fallback instead of a broken <img>.
+    const fallbacks = () => Array.from(view.host.querySelectorAll('.dsb-md-img-fallback'))
+    const fallbackLabelOf = el => el?.querySelector('.dsb-md-img-fallback-main')?.getAttribute('aria-label')
+    const localFail = fallbacks().find(el => fallbackLabelOf(el) === 'Local 3')
+    assert.ok(localFail, 'failed local image renders a clean fallback placeholder')
+    assert.match(localFail.getAttribute('class') ?? '', /\bis-error\b/)
+    assert.equal(imgByAlt('Local 3'), undefined, 'failed local image does not leave a bare broken <img>')
+    const retryBtn = localFail.querySelector('.dsb-md-img-retry')
+    assert.ok(retryBtn, 'failed local image offers a Retry button')
+    assert.equal(retryBtn.parentNode.getAttribute('role'), null, 'Retry button is not nested inside role="img"')
+    allowOutside = true
+    await React.act(async () => { clickEl(retryBtn) })
+    await flush()
+    assert.equal(imgByAlt('Local 3')?.getAttribute('src'), `data:image/png;base64,${bytes}`, 'Retry reloads a recovered local image')
+    assert.equal(imgByAlt('Linked').parentNode.tagName, 'A', 'an image inside a link keeps the link click')
+    // A remote image that fails to load degrades to a clean fallback and is no longer zoomable.
+    await React.act(async () => { imgByAlt('Remote').dispatchEvent(new Event('error')) })
+    assert.equal(imgByAlt('Remote'), undefined, 'a remote image that failed to load leaves no bare broken <img>')
+    const remoteFail = fallbacks().find(el => fallbackLabelOf(el) === 'Remote')
+    assert.ok(remoteFail && /\bis-error\b/.test(remoteFail.getAttribute('class') ?? ''), 'a remote image that failed to load degrades to an error fallback')
+    assert.equal(document.querySelector('.dsb-lightbox'), null)
+    await React.act(async () => { clickEl(imgByAlt('Local 0').parentNode) })
+    const box = document.querySelector('.dsb-lightbox')
+    assert.ok(box, 'clicking a reply image opens the lightbox')
+    assert.equal(box.querySelector('.dsb-lightbox-img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+    await React.act(async () => { clickEl(box.querySelector('.dsb-lightbox-close')) })
+    assert.equal(document.querySelector('.dsb-lightbox'), null, 'the close button dismisses the lightbox')
   } finally {
     view.unmount()
     sandbox.__testCall = previousCall
@@ -574,21 +790,165 @@ test('desktop Bot replies in earlier parts resolve Markdown images in the origin
   const bot = { id: 'b1', name: 'Chief', sessionId, parts: [partSessionId] }
   const roster = { bots: [bot], byId: { b1: bot, [sessionId]: bot }, rooms: [], roomsById: {}, prefs: {} }
   const log = { header: { cwd: '/repo' }, events: [], writing: null }
-  const view = mountDom(React.createElement(SessionTranscript, {
-    log, sessionId, bot, roster,
-    actions: {
-      earlier: async () => ({
-        items: [{ kind: 'bot', text: '![Earlier](sample.png)', time: 1000, sessionId: partSessionId }],
-        partIndex: 0, cursor: null,
-      }),
+  for (const classic of [false, true]) {
+    requests.length = 0
+    const view = mountDom(React.createElement(SessionTranscript, {
+      log, sessionId, bot, roster, classic,
+      actions: {
+        earlier: async () => ({
+          items: [{ kind: 'bot', text: '![Earlier](sample.png)', time: 1000, sessionId: partSessionId }],
+          partIndex: 0, cursor: null,
+        }),
+      },
+    }))
+    try {
+      await flush()
+      assert.deepEqual(requests, [{ sessionId: partSessionId, botId: 'b1', path: 'sample.png' }])
+      assert.equal(view.host.querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA')
+    } finally {
+      view.unmount()
+    }
+  }
+  sandbox.__testCall = previousCall
+})
+
+test('group chat posts, Markdown file previews, and unattached Markdown resolve or cleanly fall back for local images', async () => {
+  const bytes = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII='
+  const requests = []
+  const previousCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'markdown-image') return {}
+    requests.push(plain(body))
+    return { mime: 'image/png', bytes }
+  }
+  const writer = { id: 'b2', name: 'Writer', color: 'blue' }
+  const room = { id: 'room-1', name: 'Design', sessionId: 'room-s2', members: ['b2'] }
+  const roster = { bots: [writer], byId: { b2: writer }, rooms: [room], roomsById: { 'room-1': room }, prefs: {} }
+  const groupView = mountDom(React.createElement(ChatRows, {
+    sessionId: 'room-1',
+    roster,
+    actions: { openSession() {}, openFile() {} },
+    items: [
+      { kind: 'post', id: 1, sessionId: 'room-s1', botId: 'b2', text: '![Old chart](./old.png)', time: 1000 },
+      { kind: 'post', id: 2, botId: 'b2', text: '![Live chart](file:///repo/live.png)', time: 2000 },
+    ],
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [
+      { sessionId: 'room-s1', botId: 'b2', path: './old.png' },
+      { sessionId: 'room-1', botId: 'b2', path: 'file:///repo/live.png' },
+    ])
+    const imgs = Array.from(groupView.host.querySelectorAll('img'))
+    assert.deepEqual(
+      imgs.map(img => [img.getAttribute('alt'), img.getAttribute('src')]),
+      [
+        ['Old chart', `data:image/png;base64,${bytes}`],
+        ['Live chart', `data:image/png;base64,${bytes}`],
+      ],
+    )
+    assert.equal(imgs[0].parentNode.getAttribute('class'), 'dsb-md-img-btn')
+  } finally {
+    groupView.unmount()
+  }
+
+  requests.length = 0
+  const pvView = mountDom(React.createElement(FilePreview, {
+    sessionId: 's1',
+    file: {
+      kind: 'markdown',
+      path: 'docs/guide/readme.md',
+      name: 'readme.md',
+      text: '![Rel](./img/chart.png)\n\n![Up](../shared.png)\n\n![Abs](/repo/root.png)',
     },
   }))
   try {
     await flush()
-    assert.deepEqual(requests, [{ sessionId: partSessionId, path: 'sample.png' }])
-    assert.equal(view.host.querySelector('img')?.getAttribute('src'), 'data:image/png;base64,AAAA')
+    assert.deepEqual(requests, [
+      { sessionId: 's1', path: 'docs/guide/img/chart.png' },
+      { sessionId: 's1', path: 'docs/shared.png' },
+      { sessionId: 's1', path: '/repo/root.png' },
+    ])
+    assert.equal(pvView.host.querySelectorAll('img').length, 3)
   } finally {
-    view.unmount()
+    pvView.unmount()
+  }
+
+  requests.length = 0
+  const detachedView = mountDom(React.createElement(MarkdownText, { text: '![Detached](./orphan.png)' }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [])
+    assert.equal(detachedView.host.querySelector('img'), null, 'detached local image never renders a 404 broken <img>')
+    const detachedFallback = detachedView.host.querySelector('.dsb-md-img-fallback')
+    assert.equal(detachedFallback?.querySelector('.dsb-md-img-fallback-main')?.getAttribute('aria-label'), 'Detached')
+    assert.match(detachedFallback?.getAttribute('class') ?? '', /\bis-error\b/)
+  } finally {
+    detachedView.unmount()
+  }
+
+  // resolveMarkdownImagePath encodes filesystem baseDir segments (keeping `#`/`?`/`%` intact),
+  // preserves URI-encoded target paths without double-decoding, and keeps POSIX/Windows roots.
+  assert.equal(resolveMarkdownImagePath('./img/plot%231.png', 'docs/guide'), 'docs/guide/img/plot%231.png')
+  assert.equal(resolveMarkdownImagePath('./plot%252fmini.png?v=1', 'docs'), 'docs/plot%252fmini.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs#team'), 'docs%23team/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', 'docs?team'), 'docs%3Fteam/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '100%25'), '100%2525/img.png')
+  assert.equal(resolveMarkdownImagePath('./img.png', '/'), '/img.png')
+  assert.equal(resolveMarkdownImagePath('./img/chart.png', '/repo/docs/guide'), '/repo/docs/guide/img/chart.png')
+  assert.equal(resolveMarkdownImagePath('../shared.png', 'C:/C#/docs/guide'), 'C:/C%23/docs/shared.png')
+  assert.equal(resolveMarkdownImagePath('../../../../root.png', 'C:/repo/docs'), 'C:/root.png')
+
+  // Cross-session Markdown preview in WorkspacePaneBody uses entry.sessionId rather than the panel sessionId.
+  requests.length = 0
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint === 'workspace-read') {
+      return { kind: 'markdown', path: 'docs/note.md', name: 'note.md', text: '![Cross](./pic%231.png)', size: 22 }
+    }
+    if (endpoint === 'markdown-image') {
+      requests.push(plain(body))
+      return { mime: 'image/png', bytes }
+    }
+    return {}
+  }
+  const crossView = mountDom(React.createElement(WorkspacePaneBody, {
+    sessionId: 'panel-session',
+    panel: { tabs: ['preview'], tab: 'preview', file: 'docs/note.md', fileSessionId: 'entry-session' },
+    team: { actions: { openFile() {}, revealFolder() {}, closeWorkspaceTab() {} }, chat: { on: () => () => {} } },
+    visible: true,
+  }))
+  try {
+    await flush(30)
+    assert.deepEqual(requests, [{ sessionId: 'entry-session', path: 'docs/pic%231.png' }])
+    assert.equal(crossView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+  } finally {
+    crossView.unmount()
+  }
+
+  // BtwCardView and SideChatView forward their sessionId so local Markdown images resolve.
+  requests.length = 0
+  const btwView = mountDom(React.createElement(BtwCardView, {
+    sessionId: 's-current',
+    card: { id: 'c1', partId: 's-part', status: 'answered', question: 'q', answer: '![Aside](aside.png)' },
+    actions: { deleteBtw: async () => ({ deleted: false }), reportError() {} },
+  }))
+  const sideView = mountDom(React.createElement(SideChatView, {
+    subject: 's-side',
+    chat: { id: 'sc1', entries: [{ id: 'e1', status: 'answered', question: 'q', answer: '![Side](side.png)' }] },
+    roster: { prefs: {} },
+    actions: {},
+  }))
+  try {
+    await flush()
+    assert.deepEqual(requests, [
+      { sessionId: 's-part', path: 'aside.png' },
+      { sessionId: 's-side', path: 'side.png' },
+    ])
+    assert.equal(btwView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+    assert.equal(sideView.host.querySelector('img')?.getAttribute('src'), `data:image/png;base64,${bytes}`)
+  } finally {
+    btwView.unmount()
+    sideView.unmount()
     sandbox.__testCall = previousCall
   }
 })
@@ -913,7 +1273,7 @@ test('WorkspacePaneBody reveals folders in FileTree (including when workspace-re
   }))
   try {
     await flush(30)
-    assert.deepEqual(plain(revealed), [{ path: 'app/ui', sessionId: 'b1' }])
+    assert.deepEqual(plain(revealed), [{ path: '/repo/app/ui', sessionId: 'b1' }])
     assert.deepEqual(plain(closed), ['preview'])
   } finally {
     dirView.unmount()
@@ -1041,5 +1401,644 @@ test('every t() key in app/ui/src exists across all supported locales and previo
     assert.equal(t('Large'), '大文件')
   } finally {
     off()
+  }
+})
+
+test('W6 Markdown details: upstream CJK strong parity, zero non-prose leaks, single-tilde disabled, and math/table copy serialization', async () => {
+  await ensureKatex()
+
+  // 1. Desktop CJK strong handles both closing-side (matching upstream DSH `cjkFriendlyStrong`)
+  //    and opening-side CJK punctuation (`预算先写**「待报价」**，`, `WWST**「认证」**API`),
+  //    while keeping pure ASCII CommonMark, single-tilde disabled, and non-prose contexts leak-free.
+  const collectStrongText = (mdast) => {
+    const out = []
+    const plain = n => (n.value ?? (Array.isArray(n.children) ? n.children.map(plain).join('') : ''))
+    const walk = (n) => {
+      if (!n || typeof n !== 'object') return
+      if (n.type === 'strong') { out.push(plain(n)); return }
+      if (Array.isArray(n.children)) n.children.forEach(walk)
+    }
+    walk(mdast)
+    return out
+  }
+  const paritySamples = [
+    '**“重要”**内容',
+    '前缀 **“重要”**内容',
+    '中文**重要！**后续',
+    '中文**步骤（一）**说明',
+    '前缀 **「含`code`标题」**后续',
+    '\\*\\*重要！\\*\\*后续',
+    '[x](https://example.com "中文**重要！**后续")',
+    '[x](<https://example.com/中文**重要！**后续>)',
+    'visit www.这是.com/普通**词**/末尾',
+    '![中文**重要！**后续](https://example.com/a.png)',
+    '<div>中文**重要！**后续</div>',
+    '行内公式 $中文**+1$ 结束',
+    '用户\u200A窄空格\uE000\uE001私用区⚠️表情与中文**重点！**后续',
+  ]
+  for (const sample of paritySamples) {
+    const upstreamAst = dshFromMarkdown(sample, {
+      extensions: [dshGfm({ singleTilde: false }), dshCjkFriendlyStrong(), dshMath()],
+      mdastExtensions: [dshGfmFromMarkdown(), dshMathFromMarkdown()],
+    })
+    const expectedStrongs = collectStrongText(upstreamAst)
+    const sampleView = mountDom(React.createElement(MarkdownText, {
+      text: sample,
+      labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+    }))
+    try {
+      const actualStrongs = Array.from(sampleView.host.querySelectorAll('strong')).map(el => el.textContent)
+      assert.deepEqual(actualStrongs, expectedStrongs, `desktop must match upstream DSH cjkFriendlyStrong for: ${sample}`)
+    } finally {
+      sampleView.unmount()
+    }
+  }
+
+  // Opening-side and bidirectional CJK punctuation strong cases (beyond upstream close-only),
+  // plus negative matrix for non-opening punctuation (`@`, `#`, `/`, `-`, `%`, `&`) and pure ASCII.
+  const bidirectionalSamples = [
+    { md: '预算先写**「三星 Find 接入与认证：待报价」**，三星自家', strong: ['「三星 Find 接入与认证：待报价」'], em: [], literalStars: false },
+    { md: '主张写**「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」**。', strong: ['「宠物走失时，借助附近参与网络的 Galaxy 设备辅助查找」'], em: [], literalStars: false },
+    { md: '这是**“重要”**内容', strong: ['“重要”'], em: [], literalStars: false },
+    { md: '支持**（可选）**功能与**(括号)**说明', strong: ['（可选）', '(括号)'], em: [], literalStars: false },
+    { md: '中文**"引号"**后面', strong: ['"引号"'], em: [], literalStars: false },
+    { md: '运行**`npm test`**验证与中文**`code`**后续', strong: ['npm test', 'code'], em: [], literalStars: false },
+    { md: '中文**[链接](https://example.com)**后续', strong: ['链接'], em: [], literalStars: false },
+    { md: 'WWST**「认证」**API 和 2026**（草案）**v2', strong: ['「认证」', '（草案）'], em: [], literalStars: false },
+    { md: '**中文**「补充」**更多**', strong: ['中文', '更多'], em: [], literalStars: false },
+    { md: '*一**中文**，后面*', strong: ['中文'], em: ['一中文，后面'], literalStars: false },
+    { md: '中文**@mention**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**#tag**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**/tmp**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**-flag**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**%s**后续', strong: [], em: [], literalStars: true },
+    { md: '中文**&foo**后续', strong: [], em: [], literalStars: true },
+    { md: 'foo**(bar)**baz', strong: [], em: [], literalStars: true },
+    { md: '**foo(bar)**baz', strong: [], em: [], literalStars: true },
+  ]
+  for (const { md: sample, strong: expectedStrongs, em: expectedEms, literalStars } of bidirectionalSamples) {
+    const sampleView = mountDom(React.createElement(MarkdownText, {
+      text: sample,
+      labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+    }))
+    try {
+      const actualStrongs = Array.from(sampleView.host.querySelectorAll('strong')).map(el => el.textContent)
+      const actualEms = Array.from(sampleView.host.querySelectorAll('em')).map(el => el.textContent)
+      assert.deepEqual(actualStrongs, expectedStrongs, `bidirectional CJK strong for: ${sample}`)
+      assert.deepEqual(actualEms, expectedEms, `no accidental <em> for: ${sample}`)
+      assert.equal(sampleView.host.textContent.includes('**'), literalStars, `literal ** expectation for: ${sample}`)
+    } finally {
+      sampleView.unmount()
+    }
+  }
+
+  const md = [
+    '前缀 **“重要”**内容，还有中文**重点！**后续和前缀 **「含`code`标题」**后续，以及预算先写**「待报价」**，还有\\*\\*重要！\\*\\*后续。',
+    '',
+    '耗时约~100ms到~200ms，而~~已删除~~保留删除线。',
+    '',
+    '链接 [x](https://example.com "中文**重点！**后续") 与 [y](<https://example.com/这是**「y」**>) 与 visit www.这是.com/普通**词**/末尾 与 ![这是**「y」**](https://example.com/pic.png)。',
+    '',
+    '<div>这是**「y」**内容</div>',
+    '',
+    '原文保留：\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符。',
+    '',
+    '行内公式 $E = mc^2$ 与块级公式：',
+    '',
+    '$$',
+    'a^2 + b^2 = c^2',
+    '$$',
+    '',
+    '```js',
+    'const x = 1',
+    '```',
+    '',
+    '| A | B |',
+    '| --- | --- |',
+    '| $x$ | $y$ |',
+    '| 1 | 2 |',
+  ].join('\n')
+
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: md,
+    labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+  }))
+  try {
+    await flush()
+    const strongs = Array.from(view.host.querySelectorAll('strong')).map(el => el.textContent)
+    assert.deepEqual(strongs, ['“重要”', '重点！', '「含code标题」', '「待报价」'])
+    assert.ok(view.host.textContent.includes('**重要！**后续'), 'escaped asterisks stay literal')
+    const dels = Array.from(view.host.querySelectorAll('del')).map(el => el.textContent)
+    assert.deepEqual(dels, ['已删除'], 'single ~ never triggers strikethrough while ~~ still works')
+    assert.ok(view.host.textContent.includes('~100ms到~200ms'))
+    // Non-prose link title / angle-bracket href / GFM autolink / image alt / user special chars stay intact.
+    const anchors = Array.from(view.host.querySelectorAll('a'))
+    assert.equal(anchors[0]?.getAttribute('title'), '中文**重点！**后续')
+    assert.equal(/%EE%80|%E2%80%8A/i.test(anchors[1]?.getAttribute('href') ?? ''), false)
+    const autolink = anchors.find(a => (a.getAttribute('href') ?? '').includes('www.'))
+    assert.ok(autolink?.getAttribute('href')?.endsWith('/%E6%9C%AB%E5%B0%BE'), `GFM autolink intact: ${autolink?.getAttribute('href')}`)
+    assert.equal(view.host.querySelector('img')?.getAttribute('alt'), '这是「y」')
+    assert.ok(view.host.textContent.includes('\u200A窄空格、\uE000\uE001私用区、⚠️❤️1️⃣变体选择符'))
+
+    // 2. Copy selection restores `$...$` and `$$...$$` for math nodes, returns null for plain text.
+    const mdRoot = view.host.querySelector('.md_markdown')
+    const inlineMath = mdRoot.querySelector('[data-math-inline]')
+    const blockMath = mdRoot.querySelector('[data-math-display]')
+    assert.ok(inlineMath && blockMath)
+
+    // Selection inside a single inline math node.
+    const insideSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ commonAncestorContainer: inlineMath, startContainer: inlineMath, endContainer: inlineMath }),
+    }
+    assert.equal(serializeMathCopySelection(insideSel, mdRoot), '$E = mc^2$')
+
+    // Selection inside a display math node.
+    const blockSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({ commonAncestorContainer: blockMath, startContainer: blockMath, endContainer: blockMath }),
+    }
+    assert.equal(serializeMathCopySelection(blockSel, mdRoot), '$$a^2 + b^2 = c^2$$')
+
+    // Selection spanning prose + inline math via cloned fragment.
+    const mixedFrag = document.createElement('div')
+    mixedFrag.appendChild(document.createTextNode('Formula: '))
+    const clonedInline = document.createElement('span')
+    clonedInline.setAttribute('data-math-inline', '')
+    clonedInline.setAttribute('data-tex', 'E = mc^2')
+    clonedInline.textContent = 'rendered'
+    mixedFrag.appendChild(clonedInline)
+    mixedFrag.appendChild(document.createTextNode(' end'))
+    const mixedSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => mixedFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(mixedSel, mdRoot), 'Formula: $E = mc^2$ end')
+
+    // Plain-text selection without any math leaves native copy untouched.
+    const plainFrag = document.createElement('div')
+    plainFrag.appendChild(document.createTextNode('Just plain prose'))
+    const plainSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => plainFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(plainSel, mdRoot), null)
+
+    // 3. Real rendered GFM table (`<thead>` + `<tbody>`) keeps newlines between header and body rows.
+    const renderedTable = mdRoot.querySelector('table')
+    assert.ok(renderedTable && renderedTable.querySelector('thead') && renderedTable.querySelector('tbody'))
+    const tableSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => renderedTable,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(tableSel, mdRoot), 'A\tB\n$x$\t$y$\n1\t2')
+
+    // Partial selection inside `<table>` whose `cloneContents()` returns direct `[<thead>, <tbody>]`
+    // in a DocumentFragment (no outer `<table>` wrapper), plus `<tfoot>`.
+    const cloneDom = (node) => {
+      if (node.nodeType === 3) return document.createTextNode(node.nodeValue)
+      const el = document.createElement(node.localName)
+      for (const [k, v] of node._attrs) el.setAttribute(k, v)
+      for (const child of node.childNodes) el.appendChild(cloneDom(child))
+      return el
+    }
+    const partialTableFrag = document.createDocumentFragment()
+    partialTableFrag.appendChild(cloneDom(renderedTable.querySelector('thead')))
+    partialTableFrag.appendChild(cloneDom(renderedTable.querySelector('tbody')))
+    const tfoot = document.createElement('tfoot')
+    const footRow = document.createElement('tr')
+    const ft1 = document.createElement('td'); ft1.textContent = 'Sum'
+    const ft2 = document.createElement('td')
+    const footMath = document.createElement('span')
+    footMath.setAttribute('data-math-inline', '')
+    footMath.setAttribute('data-tex', 'x+y')
+    footMath.textContent = 'x+y'
+    ft2.appendChild(footMath)
+    footRow.appendChild(ft1); footRow.appendChild(ft2)
+    tfoot.appendChild(footRow)
+    partialTableFrag.appendChild(tfoot)
+    const partialTableSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: renderedTable,
+        startContainer: renderedTable,
+        endContainer: renderedTable,
+        cloneContents: () => partialTableFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(partialTableSel, mdRoot), 'A\tB\n$x$\t$y$\n1\t2\nSum\t$x+y$')
+
+    // Selection across a single `<tr>` (DocumentFragment with direct `<td>` children) separates cells with \t.
+    const singleRowFrag = document.createDocumentFragment()
+    const firstBodyRow = renderedTable.querySelector('tbody').querySelectorAll('tr')[0]
+    const bodyCells = firstBodyRow.querySelectorAll('td')
+    singleRowFrag.appendChild(cloneDom(bodyCells[0]))
+    singleRowFrag.appendChild(cloneDom(bodyCells[1]))
+    const singleRowSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: firstBodyRow,
+        startContainer: bodyCells[0],
+        endContainer: bodyCells[1],
+        cloneContents: () => singleRowFrag,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(singleRowSel, mdRoot), '$x$\t$y$')
+
+    // Empty `<thead>` followed by multiple `<tbody>` groups keeps one newline per row and no leading blank line.
+    const multiBodyTable = document.createElement('table')
+    multiBodyTable.appendChild(document.createElement('thead'))
+    const tbody1 = document.createElement('tbody')
+    tbody1.appendChild(cloneDom(firstBodyRow))
+    const tbody2 = document.createElement('tbody')
+    const secondBodyRow = renderedTable.querySelector('tbody').querySelectorAll('tr')[1]
+    tbody2.appendChild(cloneDom(secondBodyRow))
+    multiBodyTable.appendChild(tbody1)
+    multiBodyTable.appendChild(tbody2)
+    const multiBodySel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => multiBodyTable,
+      }),
+    }
+    assert.equal(serializeMathCopySelection(multiBodySel, mdRoot), '$x$\t$y$\n1\t2')
+
+    // Selection across real rendered prose + code block toolbar + GFM table skips chrome and keeps row newlines.
+    const fullSel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      getRangeAt: () => ({
+        commonAncestorContainer: mdRoot,
+        startContainer: mdRoot,
+        endContainer: mdRoot,
+        cloneContents: () => mdRoot,
+      }),
+    }
+    const fullOut = serializeMathCopySelection(fullSel, mdRoot)
+    assert.equal(fullOut.includes('jsCopy'), false, `copy must skip code toolbar chrome, got: ${JSON.stringify(fullOut)}`)
+    assert.equal(fullOut.includes('Copy'), false, `copy must skip buttons, got: ${JSON.stringify(fullOut)}`)
+    assert.ok(fullOut.includes('const x = 1'), 'code content is preserved')
+    assert.ok(fullOut.includes('$E = mc^2$'), 'inline math restored')
+    assert.ok(fullOut.includes('$$a^2 + b^2 = c^2$$'), 'display math restored')
+    assert.ok(fullOut.includes('A\tB\n$x$\t$y$\n1\t2'), `table rows across thead/tbody must keep newlines, got: ${JSON.stringify(fullOut)}`)
+  } finally {
+    view.unmount()
+  }
+})
+
+test('W6 assistant image blocks and cumulative turn thinking duration work across multi-step and paginated turns', async () => {
+  const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7Z0s0AAAAASUVORK5CYII='
+  const imageRpcCalls = []
+  const thinkingRpcCalls = []
+  sandbox.__testCall = async (ep, body) => {
+    if (ep === 'image') {
+      imageRpcCalls.push(body)
+      return { mime: 'image/png', data: tinyPngB64 }
+    }
+    if (ep === 'thinking') {
+      thinkingRpcCalls.push(body)
+      return { ms: 9000 }
+    }
+    if (ep === 'engine-feedback-list') return { available: false, items: [] }
+    return {}
+  }
+
+  // 1. Multi-step turn accumulates reasoningMs across committed steps and feeds priorReasoningMs to live writing.
+  const multiStepLog = {
+    header: { cwd: '/repo' },
+    events: [
+      { seq: 1, time: 1000, type: 'turn/start', data: { turn: 1 } },
+      {
+        seq: 2, time: 3000, type: 'assistant/message',
+        data: {
+          turn: 1, step: 1,
+          message: { content: [{ type: 'reasoning', text: 'Step 1 thought' }] },
+          stream: [{ type: 'reasoning-chunks', time0: 1000, dt: [1000, 1000], texts: ['a', 'b'] }],
+        },
+      },
+      {
+        seq: 3, time: 7000, type: 'assistant/message',
+        data: {
+          turn: 1, step: 2,
+          message: {
+            content: [
+              { type: 'reasoning', text: 'Step 2 thought\n\n**Final** check' },
+              { type: 'text', text: 'Here is the generated image:' },
+              { type: 'image', attachment: { attachmentId: 'att-asst-1', name: 'chart.png' } },
+            ],
+          },
+          stream: [{ type: 'reasoning-chunks', time0: 4000, dt: [1500, 1500], texts: ['c', 'd'] }],
+        },
+      },
+      // Image-only assistant reply (no text block).
+      {
+        seq: 4, time: 8000, type: 'assistant/message',
+        data: {
+          turn: 1, step: 3,
+          message: { content: [{ type: 'image', attachment: { attachmentId: 'att-asst-2', name: 'only.png' } }] },
+        },
+      },
+    ],
+    writing: null,
+  }
+  const rows = buildSessionRows(multiStepLog, { sessionId: 'b1' })
+  const asstRows = rows.filter(r => r.kind === 'assistant')
+  assert.equal(asstRows.length, 3)
+  assert.equal(asstRows[0].turnReasoningMs, 5000, 'turn cumulative reasoning sums step 1 (2000ms) + step 2 (3000ms)')
+  assert.equal(asstRows[1].turnReasoningMs, 5000)
+  assert.equal(asstRows[1].images.length, 1)
+  assert.equal(asstRows[1].images[0].attachment.attachmentId, 'att-asst-1')
+  assert.equal(asstRows[2].texts.length, 0)
+  assert.equal(asstRows[2].images.length, 1, 'image-only assistant message is preserved')
+
+  const roster = { bots: [{ id: 'b1', name: 'Chief', sessions: ['b1'] }], byId: { b1: { id: 'b1', name: 'Chief' } }, rooms: [], roomsById: {}, prefs: { thinking: true } }
+  const actions = { openSession() {}, openFile() {}, revealFolder() {}, notice() {}, toggleReaction() {} }
+  const view = mountDom(React.createElement(SessionTranscript, {
+    log: multiStepLog,
+    sessionId: 'b1',
+    bot: roster.byId.b1,
+    roster,
+    actions,
+    classic: false,
+  }))
+  try {
+    await flush(40)
+    assert.deepEqual(imageRpcCalls.map(c => c.attachmentId), ['att-asst-1', 'att-asst-2'])
+    const asstImgContainers = Array.from(view.host.querySelectorAll('.dsb-asst-images'))
+    const asstImgs = asstImgContainers.flatMap(el => Array.from(el.querySelectorAll('img')))
+    assert.equal(asstImgs.length, 2, 'both assistant images render in Bot mode')
+    const thinkTimes = Array.from(view.host.querySelectorAll('.bt-think-time')).map(el => el.textContent)
+    assert.ok(thinkTimes.some(txt => txt.includes('5s')), `expected cumulative 5s thinking time, got ${thinkTimes.join(', ')}`)
+    const previews = Array.from(view.host.querySelectorAll('.bt-think-preview')).map(el => el.textContent)
+    assert.ok(previews.includes('Final check'), `collapsed thinking preview shows latest paragraph first line, got ${previews.join(', ')}`)
+  } finally {
+    view.unmount()
+  }
+
+  // 2. Paginated multi-step turn missing its start deduplicates and caches `thinking` RPC across rows and remounts.
+  const slicedLog = {
+    header: { cwd: '/repo' },
+    events: [
+      {
+        seq: 20, time: 9000, type: 'assistant/message',
+        data: {
+          turn: 3, step: 2,
+          message: { content: [{ type: 'reasoning', text: 'Middle step' }] },
+          stream: [{ type: 'reasoning-chunks', time0: 8000, dt: [1000], texts: ['x'] }],
+        },
+      },
+      {
+        seq: 21, time: 11000, type: 'assistant/message',
+        data: {
+          turn: 3, step: 3,
+          message: { content: [{ type: 'reasoning', text: 'Later step' }, { type: 'text', text: 'Done' }] },
+          stream: [{ type: 'reasoning-chunks', time0: 10000, dt: [1000], texts: ['y'] }],
+        },
+      },
+    ],
+    writing: null,
+  }
+  const slicedView = mountDom(React.createElement(SessionTranscript, {
+    log: slicedLog,
+    sessionId: 'b1',
+    bot: roster.byId.b1,
+    roster,
+    actions,
+    classic: false,
+  }))
+  try {
+    await flush(40)
+    assert.equal(thinkingRpcCalls.length, 1, 'multiple rows in the same paginated turn share 1 thinking RPC')
+    assert.deepEqual(plain(thinkingRpcCalls[0]), { sessionId: 'b1', turn: 3 })
+    const slicedTimes = Array.from(slicedView.host.querySelectorAll('.bt-think-time')).map(el => el.textContent)
+    assert.ok(slicedTimes.some(txt => txt.includes('9s')), `primary thinking row shows cumulative 9s, got ${slicedTimes.join(', ')}`)
+    assert.equal(slicedTimes.filter(txt => txt.includes('9s')).length, 1, 'cumulative turn total is shown once on primary/final reasoning row, not duplicated on every step')
+  } finally {
+    slicedView.unmount()
+  }
+  // Remounting same session/turn reuses cached thinking duration with zero extra RPCs.
+  const remountedView = mountDom(React.createElement(SessionTranscript, {
+    log: slicedLog,
+    sessionId: 'b1',
+    bot: roster.byId.b1,
+    roster,
+    actions,
+    classic: false,
+  }))
+  try {
+    await flush(40)
+    assert.equal(thinkingRpcCalls.length, 1, 'remounting same paginated turn hits shared LRU cache')
+  } finally {
+    remountedView.unmount()
+  }
+})
+
+function renderAutolinkSample(text, props) {
+  const view = mountDom(React.createElement(MarkdownText, { text, ...props }))
+  try {
+    return {
+      links: Array.from(view.host.querySelectorAll('a')).map(a => a.getAttribute('href')),
+      code: Array.from(view.host.querySelectorAll('code')).map(code => code.textContent),
+      text: view.host.textContent,
+    }
+  } finally {
+    view.unmount()
+  }
+}
+
+test('desktop GFM bare links stop at CJK punctuation and restore inline code', () => {
+  const url = 'https://github.com/Fei-Craft/DS-Bot/pull/3143'
+  const source = '- **PR Link**：' + url + '（`fix(local-agents): isolate Kimi ACP sessions per process`，`RiomQAQ:fix/3119-kimi-session-per-process` → `Fei-Craft/DS-Bot:dev`，允许维护者编辑）'
+  const code = ['fix(local-agents): isolate Kimi ACP sessions per process', 'RiomQAQ:fix/3119-kimi-session-per-process', 'Fei-Craft/DS-Bot:dev']
+  for (const props of [{}, { onOpenFile() {} }]) {
+    assert.deepEqual(renderAutolinkSample(source, props).links, [url])
+    assert.deepEqual(renderAutolinkSample(source, props).code, code)
+  }
+
+  for (const char of '（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗') {
+    for (const link of ['https://example.com', 'https://example.com/a', 'WWW.example.com/a']) {
+      const href = link.startsWith('WWW') ? 'http://' + link : link
+      for (const [prefix, suffix] of [['', ''], ['', '说明'], ['', '`code`'], ['.', '说明']]) {
+        const input = link + prefix + char + suffix
+        const rendered = renderAutolinkSample(input)
+        assert.deepEqual(rendered.links, [href], input)
+        assert.equal(rendered.text, input.replaceAll('`', ''), input)
+      }
+    }
+  }
+
+  const urlRoot = 'https://example.com'
+  assert.deepEqual(renderAutolinkSample('（见 ' + urlRoot + '/a.）').links, [urlRoot + '/a'])
+  assert.deepEqual(renderAutolinkSample('"' + urlRoot + '/a."文字').links, [urlRoot + '/a'])
+  const direct = renderAutolinkSample(urlRoot + '/a.`code`')
+  assert.deepEqual(direct.links, [urlRoot + '/a'])
+  assert.deepEqual(direct.code, ['code'])
+  assert.deepEqual(renderAutolinkSample('www.example.com（说明）').links, ['http://www.example.com'])
+})
+
+test('desktop GFM fallback handles decoded URL prefixes without swallowing delimiters', () => {
+  // A character reference at the start bypasses the micromark URL construct.
+  for (const [prefix, link] of [['&#104;ttps://example.com', 'https://example.com'], ['&#119;ww.example.com', 'http://www.example.com']]) {
+    for (const char of '（）、，。：；！？《》【】「」『』“”‘’〈〉〔〕〖〗`"') {
+      const rendered = renderAutolinkSample('**' + prefix + '/a.' + char + '说明**')
+      assert.deepEqual(rendered.links, [link + '/a'], char)
+      assert.ok(rendered.text.endsWith('/a.' + char + '说明'), char)
+    }
+  }
+  const escapedQuote = renderAutolinkSample('&#104;ttps://example.com/a.&#34;说明，&#119;ww.example.org/次页')
+  assert.deepEqual(escapedQuote.links, ['https://example.com/a', 'http://www.example.org/%E6%AC%A1%E9%A1%B5'])
+  assert.equal(renderAutolinkSample('&#104;ttps://example.com/a\\`说明').links[0], 'https://example.com/a')
+  for (const tail of ['.）', 'Foo_(bar).）', '}）', '~）', '&&（']) {
+    const plain = renderAutolinkSample('https://example.com/a' + tail)
+    const decoded = renderAutolinkSample('&#104;ttps://example.com/a' + tail)
+    assert.deepEqual(decoded, plain, tail)
+  }
+})
+
+test('desktop GFM bare URL boundaries preserve links, code, and other GFM syntax', () => {
+  const url = 'https://example.com'
+  const examples = [
+    'https://zh.wikipedia.org/wiki/中文',
+    url + '/かな/한글?q=测试#章节',
+    url + '/%EF%BC%88x%EF%BC%89',
+    url + '/Foo_(bar)',
+    url + '/a?x=1&y=2#section',
+    url + ':8443/a',
+    url + '/%22%60',
+  ]
+  for (const link of examples) {
+    assert.deepEqual(renderAutolinkSample(link + '。').links, [encodeURI(link).replaceAll('%25', '%')])
+  }
+  const explicit = url + '/詞（消歧義）'
+  const encoded = encodeURI(explicit)
+  assert.deepEqual(renderAutolinkSample('[词](' + explicit + ') <' + explicit + '>').links, [encoded, encoded])
+  const fileLink = mountDom(React.createElement(MarkdownText, {
+    text: '[文档](/Users/Shared/DS%20Bot/url)',
+    onOpenFile() {},
+  }))
+  try {
+    const chip = fileLink.host.querySelector('.dsb-file-ref')
+    assert.equal(chip?.textContent, '文档')
+    assert.equal(chip.getAttribute('title'), '/Users/Shared/DS Bot/url')
+  } finally {
+    fileLink.unmount()
+  }
+  const literal = url + '/a。（示例）'
+  assert.deepEqual(renderAutolinkSample('```text\n' + literal + '\n```').code, [literal + '\n'])
+  // Desktop intentionally links URLs in inline code; its entire literal value still owns the span.
+  assert.deepEqual(renderAutolinkSample('`' + literal + '`').code, [literal])
+  assert.deepEqual(renderAutolinkSample('help@example.com help&#64;example.com').links, ['mailto:help@example.com', 'mailto:help@example.com'])
+  assert.deepEqual(renderAutolinkSample('[bad](javascript:alert%281%29)').links, [''])
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: '~~del~~ ~plain~\n\n| a | b |\n| - | - |\n| c | d |\n\n- [x] checked\n\nref[^1]\n\n[^1]: note',
+  }))
+  try {
+    assert.equal(view.host.querySelector('del')?.textContent, 'del')
+    assert.match(view.host.textContent, /~plain~/)
+    assert.ok(view.host.querySelector('table'))
+    assert.ok(view.host.querySelector('.task-list-item')?.querySelector('input'))
+    assert.ok(view.host.querySelector('[data-footnotes]'))
+  } finally {
+    view.unmount()
+  }
+})
+
+test('desktop fallback scans later bare URLs after an early token end or rejected match', () => {
+  for (const [source, expected] of [
+    ['[见 https://a.com<https://b.com，说明]', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://a.com<https://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['（www.a.com<www.b.com，说明）', ['http://www.a.com', 'http://www.b.com']],
+    ['&#119;ww.a.com<www.b.com，说明', ['http://www.a.com', 'http://www.b.com']],
+    ['&#104;ttps://a.com](&#104;ttps://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://a.com](https://b.com，说明', ['https://a.com', 'https://b.com']],
+    ['&#104;ttps://_a.com<&#104;ttps://b.com，说明', ['https://b.com']],
+  ]) {
+    const rendered = renderAutolinkSample(source)
+    assert.deepEqual(rendered.links, expected, source)
+    const plain = source.replaceAll('&#104;', 'h').replaceAll('&#119;', 'w')
+    assert.equal(rendered.text, plain, source)
+  }
+})
+
+test('desktop fallback keeps bracket and emphasis syntax from decoding as Markdown again', () => {
+  const url = 'https://example.com/a/*b*/c?x=&copy;&y=*literal*/end'
+  const source = '&#104;ttps://example.com/a/&#42;b&#42;/c?x=&#38;copy;&#38;y=&#42;literal&#42;/end，说明'
+  const view = renderAutolinkSample(source)
+  assert.deepEqual(view.links, [url])
+  assert.equal(view.text, url + '，说明')
+
+  // An invalid first candidate can expose a second URL in decoded bracket text.
+  const second = '[&#104;ttps://_a.com<&#104;ttps://example.com/a&#42;b&#42;&#38;copy;?x=1，说明]'
+  const expected = 'https://example.com/a*b*&copy;?x=1'
+  assert.deepEqual(renderAutolinkSample(second).links, [expected])
+  assert.equal(renderAutolinkSample(second).text, '[https://_a.com<' + expected + '，说明]')
+})
+
+test('desktop GFM finds its syntax and AST extensions with another plugin in between', () => {
+  for (const shape of ['nested', 'flat']) {
+    let originalText
+    let originalAst
+    let originalTransforms
+    let unrelatedSyntax
+    let unrelatedAst
+    function between() {
+      const data = this.data()
+      originalText = data.micromarkExtensions[0].text[104]
+      const gfm = data.fromMarkdownExtensions[0]
+      originalAst = gfm.find(extension => extension.enter?.literalAutolink)
+      originalTransforms = originalAst.transforms
+      unrelatedSyntax = { text: {} }
+      unrelatedAst = { transforms: [tree => tree] }
+      data.micromarkExtensions.push(unrelatedSyntax)
+      data.fromMarkdownExtensions = shape === 'nested' ? [[gfm], unrelatedAst] : [...gfm, unrelatedAst]
+    }
+    const processor = unified().use(remarkParse).use(remarkGfm).use(between).use(remarkCjkAutolink)
+    const [paragraph] = processor.parse('https://a.com（甲） &#119;ww.b.com，乙').children
+    assert.deepEqual(paragraph.children.filter(node => node.type === 'link').map(node => node.url), [
+      'https://a.com', 'http://www.b.com',
+    ])
+    const data = processor.data()
+    assert.equal(data.micromarkExtensions.at(-1), unrelatedSyntax)
+    assert.equal(data.fromMarkdownExtensions.at(-1), unrelatedAst)
+    assert.equal(originalText.find(construct => construct.name === 'protocolAutolink').tokenize.name, 'tokenizeProtocolAutolink')
+    assert.equal(originalAst.transforms, originalTransforms)
+    assert.equal(originalTransforms[0].name, 'transformGfmAutolinkLiterals')
+  }
+})
+
+test('desktop GFM terminates URL tokens and fallback links at full-width punctuation variants', () => {
+  for (const char of '［］｛｝＂＇｀〝〟〘〙〚〛') {
+    for (const prefix of ['https://example.com', '&#104;ttps://example.com']) {
+      const source = prefix + '/a.' + char + '说明'
+      const rendered = renderAutolinkSample(source)
+      assert.deepEqual(rendered.links, ['https://example.com/a'], source)
+      assert.equal(rendered.text, 'https://example.com/a.' + char + '说明', source)
+    }
   }
 })

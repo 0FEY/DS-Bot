@@ -12,6 +12,7 @@ const stubs = {
   'cells.js': `
     export const Bubbles = ({ texts }) => ({ type: 'bubbles', props: { texts, children: texts } })
     export const ThinkingRow = ({ text }) => ({ type: 'thinking', props: { text, children: [text] } })
+    export const AgentActivityRow = ({ items }) => ({ type: 'agent-activity', props: { items, children: items ?? [] } })
     export const EarlierParts = () => null
     export const PartLine = () => null
     export const NewDivider = () => ({ type: 'new-divider', props: { className: 'bt-new-sep', children: [] } })
@@ -29,6 +30,7 @@ const stubs = {
   'primitives.js': `
     export const FishLogo = ({ size, className }) => ({ type: 'fish-logo', props: { size, className, children: [] } })
     export const MarkdownText = ({ text }) => ({ type: 'markdown', props: { text, children: [text] } })
+    export const JsonBlock = ({ value }) => ({ type: 'json-block', props: { value, children: [] } })
     export const writeClipboard = async () => true
     export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
     export const fileSizeText = bytes => (Number.isFinite(bytes) ? bytes + ' B' : '')
@@ -41,7 +43,7 @@ const entryCode = `
   export { matchGlobalShortcut, ShortcutsDialog } from './ui/src/shortcuts.js'
   export { extractTurnFacts, buildSessionRows } from './ui/src/session-transcript.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
-  export { Chat } from './ui/src/chat.js'
+  export { Chat, clearFailedSends } from './ui/src/chat.js'
   export { createTeam } from './ui/src/team.js'
   export { applyFrame, emptyLog } from '../ds-bot/src/client/session-log.js'
   export { forgetKeptFiles } from '../ds-bot/src/client/draft-keep.js'
@@ -155,6 +157,8 @@ const sandbox = {
   TextDecoder,
   URL,
   URLSearchParams,
+  Blob,
+  atob,
   TextEncoder,
   btoa: str => Buffer.from(str, 'binary').toString('base64'),
   localStorage: {
@@ -203,6 +207,7 @@ const {
   buildSessionRows,
   SessionTranscript,
   Chat,
+  clearFailedSends,
   createTeam,
   applyFrame,
   emptyLog,
@@ -297,6 +302,9 @@ test('activeComposerTrigger and applyTriggerText parse @ mentions and leading / 
   const midCmd = activeComposerTrigger('/shor', 3)
   assert.deepEqual(plain(midCmd), { kind: 'command', start: 0, end: 5, query: 'sh' })
 
+  const midZhCmd = activeComposerTrigger('/换段', 2)
+  assert.deepEqual(plain(midZhCmd), { kind: 'command', start: 0, end: 3, query: '换' })
+
   // Caret immediately before punctuation preserves the punctuation and following words.
   const beforeComma = activeComposerTrigger('Ask @Wr, please', 7)
   assert.deepEqual(plain(beforeComma), { kind: 'mention', start: 4, end: 7, query: 'Wr' })
@@ -323,6 +331,7 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
     composeGoal: id => ran.push(['goal', id]),
     showDetails: id => ran.push(['details', id]),
     openShortcuts: () => ran.push(['shortcuts']),
+    newPart: async (botId, sid, options) => { ran.push(['newPart', botId, sid, options]); return { sessionId: 'b1-next' } },
   }
 
   // DM mentions exclude self.
@@ -362,11 +371,19 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   assert.match(refs[0].insertText, /^@\[Chat with Writer\]\(dsh-session:/)
   assert.match(refs[1].insertText, /^@\[External Chat\]\(dsh-session:/)
 
-  // Slash commands include /goal in group (with admin) and exclude /goal in DM,
-  // and every command carries a 1-line subtitle so rows keep uniform height.
+  // Slash commands include /new-part in DM current part and exclude /new-part in group;
+  // /goal is included in group (with admin) and excluded in DM, and every command carries a 1-line subtitle.
   const dmCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'b1', actions })
-  assert.deepEqual(plain(dmCmds.map(c => c.code)), ['/scheduled-task', '/details', '/shortcuts'])
+  assert.deepEqual(plain(dmCmds.map(c => c.code)), ['/scheduled-task', '/new-part', '/details', '/shortcuts'])
   assert.equal(dmCmds.every(c => typeof c.subtitle === 'string' && c.subtitle.trim().length > 0), true)
+  const byEnglish = buildComposerMenuItems({ mode: 'command', query: 'new-p', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byEnglish.map(c => c.code)), ['/new-part'])
+  const byChineseAlias = buildComposerMenuItems({ mode: 'command', query: '换段', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byChineseAlias.map(c => c.code)), ['/new-part'])
+  const byChinesePhrase = buildComposerMenuItems({ mode: 'command', query: '新的一段', roster, sessionId: 'b1', actions })
+  assert.deepEqual(plain(byChinesePhrase.map(c => c.code)), ['/new-part'])
+  await dmCmds.find(c => c.code === '/new-part').run()
+
   const roomCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'r1', actions })
   assert.deepEqual(plain(roomCmds.map(c => c.code)), ['/scheduled-task', '/goal', '/details', '/shortcuts'])
   assert.equal(roomCmds.every(c => typeof c.subtitle === 'string' && c.subtitle.trim().length > 0), true)
@@ -383,7 +400,12 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   roomCmds.find(c => c.code === '/goal').run()
   roomCmds.find(c => c.code === '/scheduled-task').run()
   roomCmds.find(c => c.code === '/shortcuts').run()
-  assert.deepEqual(plain(ran), [['goal', 'r1'], ['settings', 'schedules', 'room:r1'], ['shortcuts']])
+  assert.deepEqual(plain(ran), [
+    ['newPart', 'b1', 'b1', { manual: true, clean: true }],
+    ['goal', 'r1'],
+    ['settings', 'schedules', 'room:r1'],
+    ['shortcuts'],
+  ])
 })
 
 test('ApprovalDock shows only foreground DM approvals and dispatches allow/reject with error handling', async () => {
@@ -615,6 +637,72 @@ test('extractTurnFacts, turn-tail BtwTurnTail/LearningTurnTail, deliverables Sav
   }
 })
 
+test('Bot deliverables show Save in the image viewer and keep file cards for failed previews', async () => {
+  const calls = []
+  const formerCall = sandbox.__testCall
+  sandbox.__testCall = async (endpoint, body) => {
+    if (endpoint !== 'file-download') return {}
+    calls.push(plain(body))
+    if (body.index === 2) throw new Error('file missing')
+    const offset = body.offset
+    return {
+      name: 'shot.PNG', mime: 'image/png', bytes: offset === 0 ? 'YWJj' : 'ZGVm',
+      size: 6, nextOffset: offset + 3, done: offset === 3, version: 'one',
+    }
+  }
+  const log = applyFrame(emptyLog(), {
+    type: 'snapshot',
+    header: { id: 'bot-part', cwd: '/repo' },
+    cursor: 2,
+    hasMore: false,
+    records: [
+      { type: 'event', event: { seq: 2, time: 1015, type: 'deliverables/presented', data: {
+        files: [{ path: '' }, { path: '/repo/shot.PNG' }, { path: '/repo/missing.png' }, { path: '/repo/report.pdf' }],
+      } } },
+    ],
+  }).log
+  const bot = { id: 'bot', name: 'Chief', sessionId: 'bot-part', parts: [] }
+  const roster = { bots: [bot], byId: { bot }, rooms: [], roomsById: {}, prefs: {}, exchangeTurns: {} }
+  const inst = mount(SessionTranscript, { log, sessionId: bot.sessionId, bot, roster, useRoster: select => select(roster), actions: {} })
+  let src
+  try {
+    inst.render()
+    await tick()
+    let tree = inst.render()
+    assert.deepEqual(calls.filter(call => call.index === 1), [
+      { sessionId: 'bot-part', seq: 2, index: 1, offset: 0 },
+      { sessionId: 'bot-part', seq: 2, index: 1, offset: 3, version: 'one' },
+    ])
+    assert.deepEqual(calls.filter(call => call.index !== 1), [{ sessionId: 'bot-part', seq: 2, index: 2, offset: 0 }])
+    const [preview] = all(tree, node => node.type === 'img')
+    assert.equal(preview.props.alt, 'shot.PNG')
+    src = preview.props.src
+    assert.equal(await (await fetch(src)).text(), 'abcdef')
+    assert.equal(all(tree, node => node.type === 'button' && textOf(node) === 'Save').length, 3)
+    preview.props.onLoad()
+    tree = inst.render()
+    assert.equal(all(tree, node => node.type === 'button' && textOf(node) === 'Save').length, 2)
+    assert.doesNotMatch(textOf(tree), /shot\.PNG/)
+    assert.match(textOf(tree), /missing\.png/)
+    const [zoom] = all(tree, node => node.type === 'button' && node.props.className?.includes('dsb-delivered-image'))
+    assert.equal(zoom.props.hidden, false)
+    zoom.props.onClick()
+    const [lightbox] = all(inst.render(), node => node.props?.role === 'dialog')
+    assert.equal(lightbox.props['aria-label'], 'shot.PNG')
+    const [save] = all(lightbox, node => node.type === 'a' && textOf(node).trim() === 'Save')
+    assert.equal(save.props.download, 'shot.PNG')
+    assert.equal(save.props.href, src)
+    preview.props.onError()
+    tree = inst.render()
+    assert.equal(all(tree, node => node.type === 'button' && textOf(node) === 'Save').length, 3)
+    assert.match(textOf(tree), /shot\.PNG/)
+  } finally {
+    inst.unmount()
+    sandbox.__testCall = formerCall
+  }
+  await assert.rejects(fetch(src))
+})
+
 test('Composer persists drafts across switches, folds long pastes into PasteCard with Put back, and runs @ / reference menus', async () => {
   storageMap.clear()
   forgetKeptFiles()
@@ -780,6 +868,223 @@ test('Composer persists drafts across switches, folds long pastes into PasteCard
     assert.equal(JSON.parse(storageMap.get(STORAGE.drafts)).b1.text, 'fresh draft', 'late failed send must not clobber newer draft')
   } finally {
     newer.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
+
+async function checkRemountedAcknowledgment({ followUp = false, switchAway = false } = {}) {
+  storageMap.clear()
+  forgetKeptFiles()
+  let acknowledge
+  let sends = 0
+  const roster = { ready: true, prefs: {}, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {} }
+  const team = {
+    actions: {
+      noteSent() {},
+      canReferenceChat: () => false,
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      stageFile: async () => ({ id: 'staged-file' }),
+      send: () => {
+        sends += 1
+        return new Promise(resolve => { acknowledge = resolve })
+      },
+    },
+    hooks: {
+      useRoster: select => select(roster),
+      useUi: select => select({}),
+      useSessionStatus: select => select(new Map()),
+    },
+    chat: { on: () => () => {} },
+  }
+  const original = mount(Chat, { sessionId: 'b1', team })
+  const input = tree => all(tree, n => n.type === 'textarea')[0]
+  const button = tree => all(tree, n => n.props?.className === 'dsb-send')[0]
+  const addFile = (view, name) => {
+    const picker = all(view.render(), n => n.type === 'input' && n.props?.type === 'file')[0]
+    const file = { name, size: 1, type: 'text/plain', arrayBuffer: async () => new Uint8Array([1]).buffer }
+    picker.props.onChange({ target: { files: [file], value: '' } })
+  }
+  input(original.render()).props.onChange({ target: { value: 'send only once', selectionStart: 14 } })
+  if (followUp) {
+    addFile(original, 'sent.txt')
+    await tick()
+  }
+  button(original.render()).props.onClick()
+  await tick()
+  original.unmount()
+
+  const returned = mount(Chat, { sessionId: 'b1', team })
+  try {
+    assert.equal(input(returned.render()).props.value, 'send only once')
+    assert.equal(button(returned.render()).props.disabled, true)
+    if (followUp) {
+      addFile(returned, 'follow-up.txt')
+      await tick()
+      assert.equal(all(returned.render(), n => n.props?.className === 'dsb-attach-chip').length, 2)
+    }
+    if (switchAway) returned.unmount()
+    acknowledge(true)
+    await tick()
+    const afterAck = switchAway ? mount(Chat, { sessionId: 'b1', team }) : returned
+    try {
+      assert.equal(input(afterAck.render()).props.value, '')
+      assert.equal(JSON.parse(storageMap.get(STORAGE.drafts) ?? '{}').b1, undefined)
+      assert.equal(sends, 1)
+      const remaining = all(afterAck.render(), n => n.props?.className === 'dsb-attach-chip')
+      assert.equal(remaining.length, followUp ? 1 : 0)
+      if (followUp) assert.match(JSON.stringify(remaining[0]), /follow-up\.txt/)
+    } finally {
+      if (switchAway) afterAck.unmount()
+    }
+  } finally {
+    if (!switchAway) returned.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+}
+
+test('an acknowledgment clears the same saved draft after the composer remounts', () => checkRemountedAcknowledgment())
+test('an acknowledgment clears remounted text but retains a follow-up file', () => checkRemountedAcknowledgment({ followUp: true }))
+test('an acknowledgment while away clears the saved text but retains a follow-up file', () => checkRemountedAcknowledgment({ followUp: true, switchAway: true }))
+
+function delayedSendTeam() {
+  const ids = []
+  const replies = []
+  const roster = { ready: true, prefs: { enterToSend: true }, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {} }
+  const team = {
+    actions: {
+      noteSent() {},
+      canReferenceChat: () => false,
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      stageFile: async () => ({ id: `staged-${ids.length}` }),
+      send: (_sid, _text, options) => {
+        ids.push(options?.requestId)
+        return new Promise((resolve, reject) => { replies.push({ resolve, reject }) })
+      },
+    },
+    hooks: {
+      useRoster: select => select(roster),
+      useUi: select => select({}),
+      useSessionStatus: select => select(new Map()),
+    },
+    chat: { on: () => () => {} },
+  }
+  return { ids, replies, team }
+}
+
+const composerInput = tree => all(tree, n => n.type === 'textarea')[0]
+const composerSend = tree => all(tree, n => n.props?.className === 'dsb-send')[0]
+const attachChips = tree => all(tree, n => n.props?.className === 'dsb-attach-chip')
+const attachRemove = tree => all(tree, n => n.props?.className === 'dsb-attach-x')
+const addComposerFile = (view, name) => {
+  const picker = all(view.render(), n => n.type === 'input' && n.props?.type === 'file')[0]
+  const file = { name, size: 1, type: 'text/plain', arrayBuffer: async () => new Uint8Array([1]).buffer }
+  picker.props.onChange({ target: { files: [file], value: '' } })
+}
+
+test('a net-zero attachment edit during an in-flight send keeps the retry request ID', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  clearFailedSends()
+  const { ids, replies, team } = delayedSendTeam()
+  const view = mount(Chat, { sessionId: 'b1', team })
+  try {
+    composerInput(view.render()).props.onChange({ target: { value: 'retry me', selectionStart: 8 } })
+    composerSend(view.render()).props.onClick()
+    await tick()
+    addComposerFile(view, 'extra.txt')
+    await tick()
+    attachRemove(view.render())[0].props.onClick()
+    view.render()
+    replies[0].reject(Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable' }))
+    await tick()
+    await tick()
+    composerSend(view.render()).props.onClick()
+    await tick()
+    assert.equal(ids.length, 2)
+    assert.equal(ids[1], ids[0])
+    replies[1].resolve(true)
+    await tick()
+  } finally {
+    view.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
+
+test('a remounted net-zero attachment edit keeps the retry request ID after send failure', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  clearFailedSends()
+  const { ids, replies, team } = delayedSendTeam()
+  const original = mount(Chat, { sessionId: 'b1', team })
+  composerInput(original.render()).props.onChange({ target: { value: 'retry me', selectionStart: 8 } })
+  composerSend(original.render()).props.onClick()
+  await tick()
+  original.unmount()
+
+  const returned = mount(Chat, { sessionId: 'b1', team })
+  try {
+    assert.equal(composerInput(returned.render()).props.value, 'retry me')
+    addComposerFile(returned, 'extra.txt')
+    await tick()
+    attachRemove(returned.render())[0].props.onClick()
+    returned.render()
+    replies[0].reject(Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable' }))
+    await tick()
+    await tick()
+    composerSend(returned.render()).props.onClick()
+    await tick()
+    assert.equal(ids.length, 2)
+    assert.equal(ids[1], ids[0], 'failure after a net-zero remount edit must keep the original request ID')
+    replies[1].resolve(true)
+    await tick()
+  } finally {
+    returned.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
+
+test('editing text after remount strips in-flight attachments by content and failure does not dual-retain them', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  clearFailedSends()
+  const { replies, team } = delayedSendTeam()
+  const original = mount(Chat, { sessionId: 'b1', team })
+  composerInput(original.render()).props.onChange({ target: { value: 'send with file', selectionStart: 14 } })
+  addComposerFile(original, 'sent.txt')
+  await tick()
+  composerSend(original.render()).props.onClick()
+  await tick()
+  original.unmount()
+
+  const returned = mount(Chat, { sessionId: 'b1', team })
+  try {
+    returned.render()
+    await tick()
+    assert.equal(attachChips(returned.render()).length, 1)
+    composerInput(returned.render()).props.onChange({ target: { value: 'follow-up', selectionStart: 9 } })
+    let tree = returned.render()
+    assert.equal(attachChips(tree).length, 0, 'rehydrated in-flight attachment must drop when the user edits the draft')
+    replies[0].reject(new Error('network down'))
+    await tick()
+    await tick()
+    tree = returned.render()
+    assert.equal(composerInput(tree).props.value, 'follow-up')
+    assert.equal(attachChips(tree).length, 0)
+    const failed = all(tree, n => n.props?.['data-failed-sends'] === '')[0]
+    assert.ok(failed, 'FailedSendBar should hold the original send')
+    assert.match(textOf(failed), /send with file/)
+    assert.match(textOf(failed), /1 attachment/)
+    assert.equal(all(tree, n => n.props?.className === 'dsb-attach-chip').length, 0, 'composer must not keep the submitted attachment beside the failed bar')
+  } finally {
+    returned.unmount()
     storageMap.clear()
     forgetKeptFiles()
   }

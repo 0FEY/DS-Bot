@@ -6,7 +6,10 @@
 
 - **等级**：「必须」不能违反；「应该」默认照做，有理由可以例外并在代码注释说明；「可以」是推荐做法。
 - **标杆界面**：顶部胶囊（灵动岛）与设置页用量视图。新表面的变形与动效手感以这两处为准。
-- **自动化检查**：`npm test` 会校验 `src/client/` 中的颜色变量（`--bt-*`）、圆角档位和弹簧常量，历史豁免记录在 `ds-bot/test/style-debt.json`（只减不增；清掉一处后运行 `node scripts/style-debt.mjs --write` 更新）。`npm run lint` 在 `src/client/**/*.js` 强制执行 `react/rules-of-hooks` 规则，防止浮层与设置页出现 Hook 顺序崩溃。
+- **自动化检查**：`npm test` 会同时运行两道架构门禁：
+  1. **样式门禁**（`scripts/style-debt.mjs` / `test/style-debt.json`）：校验 `src/client/` 中的颜色变量（`--bt-*`）、圆角档位和弹簧常量，只减不增（清掉后运行 `node scripts/style-debt.mjs --write`）。
+  2. **统一载体门禁**（`scripts/ui-architecture-guard.mjs` / `test/ui-architecture-debt.json`）：跨 `ds-bot/src/client/` 与 `app/ui/src/` 强制要求开关、滑块、下拉、卡片、顶部弹窗与对话框全部复用 `ds-bot/src/client/ui/` 中的唯一交互载体，禁止新造裸控件或平行组件（清掉历史债后运行 `node scripts/ui-architecture-guard.mjs --write`）。
+  `npm run lint` 在 `src/client/**/*.js` 强制执行 `react/rules-of-hooks` 规则，防止浮层与设置页出现 Hook 顺序崩溃。
 - **浮层隔离**：全局弹层与设置对话框由可复位的 `OverlayBoundary` 包裹，捕获异常后安全关闭出问题的浮层并弹出 toast，在下次打开或目标切换时复位，避免拖垮主聊天页。
 - **原创与多语言**：只用原创图形与自绘图标；界面源文案写英文，多语言翻译在 `i18n.js` 与 `locales/`（共 8 种语言：英、简中、繁中、日、韩、西、法、德）。
 
@@ -145,7 +148,8 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 32 | 紧凑输入框、标签条项 |
 | 36 | 标准按钮、圆形按钮、输入框、侧栏行头像 |
 | 40 | 顶部胶囊、大号主按钮 |
-| 44 | 输入框卡片最小高度、右侧面板标签条 |
+| 44 | 输入框卡片最小高度 |
+| 52 | 顶栏基准轨道（三栏顶部、右侧面板标签条、macOS/Windows 无边框顶带） |
 
 可点击区域必须不小于 `28 × 28`。
 
@@ -257,7 +261,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | `SPRING_LEAD` / `SPRING_TRAIL` | `784 / 48.2` · `289 / 29.2` | `useGlide` 滑块前沿 / 后沿 |
 | `SPRING_GLIDE` | `1000 / 63` | 侧栏行重排 |
 | `SPRING_SLIDE` | `784 / 56` | 临界阻尼零过冲：侧栏收起/展开、窄栏吸附、主栏边距 |
-| `QUICK_EDGES` | `900 / 51` · `400 / 34` | 键盘与指针跟随高亮 |
+| `QUICK_EDGES` | `784 / 56` | 复用 `SPRING_SLIDE`，临界阻尼零过冲：键盘与指针跟随列表高亮 |
 
 ### 9.2 固定时长
 
@@ -276,21 +280,35 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 - 避免给大面积整页加模糊，避免在流式渲染路径引入重排选择器（如大范围 `:has()`）。
 - JS 动画启动前必须检查 `reducedMotion()` / `reducedEffects()`。
 
-## 10. 核心组件规格
+## 10. 核心组件与唯一交互载体（`ds-bot/src/client/ui/`）
+
+所有产品交互表面（插件态与桌面端共用）必须从 `ds-bot/src/client/ui/` 组合，严禁在业务文件中重复实现同类交互外壳：
+
+| 交互族 | 唯一载体模块 | 导出组件 |
+|---|---|---|
+| **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
+| **所有卡片（请求 / 审批 / 确认 / 表单 / 完成态）** | `ui/card.js`（`view-card.js` 接入 show_view 蓝图） | **`ViewCard`**：全产品唯一卡片。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key 都走它；`raised` 进输入框上方 Dock，`settled` 留在对话里。缺能力就扩展 `ViewCard`，不另造卡片 |
+| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都基于 `ViewCard`）：输入框上方 Dock、群灵动岛、成员详情、收件箱、后台任务都画同一张审批卡，不再各写按钮 |
+| **工具折叠行 / Dock 容器** | `ui/card.js` | `CardShell`、`CardDock` |
+| **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
+| **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |
+| **锚定菜单与折叠** | `ui/popover.js` | `PopoverMenu`、`useAnchoredMenu`、`useInlineMenu`、`Collapse` |
+| **设置与表单基础控件** | `ui/controls.js` | `Switch`、`SwitchRow`、`SettingSection`、`SettingCard`、`SettingRow`、`Choice`、`SelectMenu`、`Segmented`、`InlineText`、`StatusAlert`、`EmptyState`、`SearchInput` |
 
 - **按钮**：主按钮 `.bt-send`（高 40 / 小号 28，胶囊，强调色底）、次按钮 `.bt-soft` / `.bt-soft-sm`（高 36 / 28，`--bt-hover` 底）、圆形 `.bt-round`（36 × 36）、图标 `.bt-icon-btn`（28 × 28）、迷你 `.bt-mini`（12px，圆角 6）。危险操作用 `--bt-danger`，放菜单末尾并加分隔线，不可逆操作需二次确认。
 - **输入与选择**：`.bt-input`（高 36，圆角 8）、`.bt-select`（高 34，圆角 8）、`.bt-input-area`（最小高 80）、`Segmented`（2–4 互斥项）、`.bt-switch`（36 × 20 开关）、`.bt-swatch`（22 × 22 色块）。
 - **菜单**：`.bt-menu`（圆角 12，最小宽 200，第 2 档阴影），`Esc` 关闭，支持 `stepMenuFocus` 键盘导航。
 - **设置总控台**（详见 [设置总控台](../plans/2026-11-22-settings-console.md)）：左侧 212px 分组导航 + 顶部搜索触发（`⌘K` / `Ctrl+K` 唤起 `SettingsPalette`）；默认打开 **Overview** 概览页；多子页大类在同一滚动页内以顶部锚点跳转；**Appearance** 带实时预览；页内统一采用「分区标题 `h3` + `.bt-set-card` + `.bt-set-row`」结构。
 - **连接器页**：搜索 + 自定义入口 + 已连接计数，分类胶囊与两列网格卡片；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过一道淡光（打开页面时已连接行不重复播动画）。
-- **右侧面板**：详情（320px）与浏览器（默认 520px，可拖）共用右栏；顶部 44px 标签条配 `useGlide` 滑块，依次放 Bot 详情、任务标签、浏览器页签与侧边对话页签。
-- **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、后台任务进度与待审批/追问展开（支持卡片左右切换）。
+- **右侧面板**：详情（320px）与浏览器（默认 520px，可拖）共用右栏；顶部 52px 标签条与左栏顶行、中栏顶部胶囊共享同一水平中轴线（`y = 26px`），配 `useGlide` 滑块，依次放 Bot 详情、任务标签、浏览器页签与侧边对话页签。
+- **顶部胶囊（灵动岛）**：高 40 胶囊，承载当前会话身份、记忆更新通知、后台任务进度、会话待办清单（`TodoIslandPod`）、经典模式目标状态（`ClassicGoalIslandPod`）与待审批/追问展开（支持卡片左右切换）；严禁在输入框上方新增状态或进度 Dock（由 `ui-architecture-guard` 门禁按零存量拦截）。
 - **侧栏**：支持折叠分组（微缩角色簇与待处理状态透出）、拖拽归组、88px 窄栏吸附与置顶图钉；无单 Bot 会话切换列表。
 - **对话与反馈**：气泡圆角 12（连续堆叠内侧圆角 4）、输入框最小高 44 圆角 22、动作行高 36、长回复阅读胶囊 `.bt-reading` 高 28；报错按位置分流为行内 `.bt-error`、全局 `.bt-toast` 与空状态 `.bt-empty`。
 
 ## 11. 文案与多语言
 
 - **必须**：只写用户需要的信息，不把内部讨论、计划或过程词（「马上」「下个版本」）写进界面。
+- **必须（更新日志弹窗与官网更新日志）**：`ds-bot/src/shared/release-notes.json` 面向普通用户，说人话、一屏读完——最多 7 条（建议 4–6 条），每条一句写清用户看得到的变化（中文 ≤ 48 字、英文 ≤ 130 字符，`intro` 中文 ≤ 32 字 / 英文 ≤ 110 字符），禁止分号堆砌长段落，禁止内部类名/函数名/报错栈/系统 API 等开发黑话（技术细节留在 `CHANGELOG.md`）；由 `build-release-notes.mjs` 自动校验拦截。
 - **必须**：设置项默认不加说明文字；确有必要时只写一句中性功能描述，不比较选项。
 - **必须**：源文案写英文（sentence case，标签和按钮不加句号，按钮动词开头），通过 `t()` 查表；所有新增英文源文案需同步维护 `i18n.js` 与 `locales/` 下的 8 种语言（英、简中、繁中、日、韩、西、法、德）。
 - **统一术语**：`Bot` → `Bot` · `Main Bot` → `主 Bot` · `Group chat` → `群聊` · `Group admin` → `群管理员` · `DSH Agent` → `DSH Agent` · `Memory` → `记忆` · `Connectors` → `连接器` · `Scheduled tasks` → `定时任务` · `Usage` → `用量`。
@@ -314,3 +332,6 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 2026-10-23 | 思考过程与上下文行 | 思考过程默认关闭（可在外观中开启）；Bot 对话隐藏 DSH 上下文杂项行，动作行作为唯一进行中提示（#465） |
 | 2026-11-06 | 设置 → 连接器页 | 两列分类卡片网格；未连接图标置灰，首次连接成功时褪色转彩、图标轻弹并掠过淡光，打开页面时已连接行不动 |
 | 2026-11-22 | 设置总控台与浮层防线 | 设置改用 Overview 概览 + ⌘K 搜索 + 分类一页滚动锚点 + 外观实时预览（#2028）；全部浮层接入 `OverlayBoundary` 并启用 `react/rules-of-hooks` lint 门禁（#2027） |
+| 2026-11-28 | 统一交互载体与架构门禁 | 在 `ds-bot/src/client/ui/` 沉淀 6 类产品级唯一交互载体（灵动岛、卡片、滑块、对话框、弹出菜单、基础控件），插件与桌面端全面收口并新增 `ui-architecture-guard` CI 门禁 |
+| 2026-12-05 | 卡片只剩一个：`ViewCard` | show_view 蓝图改为在与提问、审批、密钥等同一个卡片外框里画内容；`ActionCard` / `SettledCard` / 手写 `.bt-q` 外框 / 私有卡片壳全部收进 `ViewCard`，门禁按「零存量」拦截第二种卡片；工具审批与应用授权在所有入口共用 `approval-card.js` |
+| 2026-12-05 | 待办清单与经典目标收口进灵动岛 | 移除输入框上方的 `TodoDock` / `ClassicGoalDock`，改为灵动岛内 `TodoIslandPod` / `ClassicGoalIslandPod`（复用 `IslandPod` + `IslandPanel`），并在 `ui-architecture-guard` 增设 `composerStatusDocks` 零存量门禁 |

@@ -272,7 +272,7 @@ test('createTeam pauses catch-up polling while hidden, caches sessionHook, prune
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL('../ui/src/team.js', import.meta.url))],
     bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react'],
+    external: ['react', 'react-dom'],
     plugins: [{
       name: 'team-test-stubs',
       setup(bundler) {
@@ -281,7 +281,19 @@ test('createTeam pauses catch-up polling while hidden, caches sessionHook, prune
         bundler.onResolve({ filter: /src\/client\/cells\.js$/ }, () => ({ path: 'cells-stub', namespace: 'team-stub' }))
         bundler.onLoad({ filter: /^cells-stub$/, namespace: 'team-stub' }, () => ({ contents: 'export const workPhrase = () => "working"', loader: 'js' }))
         bundler.onResolve({ filter: /^\.\/api\.js$/ }, () => ({ path: 'feed-stub', namespace: 'team-stub' }))
-        bundler.onLoad({ filter: /^feed-stub$/, namespace: 'team-stub' }, () => ({ contents: 'export const openFeed = (cb) => { globalThis.__feedCb = cb; return () => { globalThis.__feedClosed = true } }', loader: 'js' }))
+        // The Side App modules also import `./api.js` for `call`; the api-stub already
+        // resolved for them loses to this one because onResolve order is registration
+        // order, so the feed stub must carry both names.
+        bundler.onLoad({ filter: /^feed-stub$/, namespace: 'team-stub' }, () => ({
+          contents: [
+            'export function openFeed(cb) {',
+            '  globalThis.__feedCb = cb',
+            '  return () => { globalThis.__feedClosed = true }',
+            '}',
+            'export const call = (...args) => globalThis.__call(...args)',
+          ].join('\n'),
+          loader: 'js',
+        }))
       },
     }],
   })
@@ -356,6 +368,7 @@ test('createTeam pauses catch-up polling while hidden, caches sessionHook, prune
     __feedClosed: false,
     require(name) {
       if (name === 'react') return react
+      if (name === 'react-dom') return { createPortal: node => node }
       throw new Error(`unexpected require ${name}`)
     },
     localStorage,

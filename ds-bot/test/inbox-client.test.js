@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
-import { openHost } from './inbox-team.js'
+import { openHost, team } from './inbox-team.js'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -48,9 +48,9 @@ const button = (tree, label) => all(tree, node => node.type === 'button' && text
 
 // The page over a real host: the roster is the host's state answer, the actions the
 // client's own, each request going to that host.
-async function openPage(t) {
+async function openPage(t, state) {
   const restore = withDom()
-  const host = openHost(t)
+  const host = openHost(t, state)
   await host.rt.load()
   const page = await load()
   const read = async () => {
@@ -120,8 +120,25 @@ test('the page shows the host\'s list in its three groups, directly actionable w
   assert.match(textOf(rowOf(tree, 'blocked:coder')), /RATE_LIMIT 429/)
   assert.ok(button(rowOf(tree, 'question:q-group'), 'Open in chat'))
   // The tabs count what waits; the filter pills list every Bot and group something waits in.
-  assert.deepEqual(all(tree, node => node.type === 'button' && node.props['aria-pressed'] !== undefined && !hasClass(node, 'bt-ib-pill')).map(textOf), ['Waiting for you9', 'New replies'])
+  const tabBar = all(tree, node => hasClass(node, 'bt-ib-seg'))[0]
+  assert.deepEqual(all(tabBar, node => node.type === 'button' && node.props['aria-pressed'] !== undefined).map(textOf), ['Waiting for you9', 'New replies'])
   assert.deepEqual(all(tree, node => hasClass(node, 'bt-ib-pill')).map(textOf), ['All', 'Chief', 'Writer', 'Desk', 'Coder'])
+})
+
+test('the private Inbox renders and counts a secret from a group', async (t) => {
+  const state = team()
+  state.secretRequests.writer.push({
+    id: 'sec-group', roomId: 'desk', sessionId: 'desk-writer',
+    name: 'GROUP_DEMO_TOKEN', purpose: 'Private group request', kind: 'fill', status: 'pending', askedAt: 25,
+  })
+  const { draw, roster } = await openPage(t, state)
+  assert.equal(roster.getSnapshot().inbox.count, 10)
+  const tree = draw()
+  const row = rowOf(tree, 'secret:sec-group')
+  assert.ok(row)
+  assert.match(textOf(row), /GROUP_DEMO_TOKEN.*Private group request/)
+  assert.equal(button(row, 'Open in chat'), undefined)
+  assert.ok(button(rowOf(tree, 'secret:sec-1'), 'Open in chat'))
 })
 
 test('answering an item directly in the list settles it in the host and leaves after the grace period', async (t) => {
@@ -210,6 +227,8 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   const events = []
   let answerCalls = 0
   let resolveAnswer
+  let rejectAnswer
+  const reported = []
   const roster = {
     bots: [{ id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }],
     rooms: [],
@@ -229,8 +248,8 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
     openSession: id => events.push(`openSession:${id}`),
     openBrowser: id => events.push(`openBrowser:${id}`),
     browserTakeover: async id => { events.push(`takeover:${id}`) },
-    answerApproval: () => { answerCalls += 1; return new Promise(resolve => { resolveAnswer = resolve }) },
-    reportError: (err) => { throw err },
+    answerApproval: () => { answerCalls += 1; return new Promise((resolve, reject) => { resolveAnswer = resolve; rejectAnswer = reject }) },
+    reportError: (err) => { reported.push(err) },
   }
   const draw = () => harness.render(harness.React.createElement(InboxPane, {
     paneLeft: 280, roster, actions,
@@ -252,6 +271,18 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   assert.equal(answerCalls, 1)
   tree = draw()
   assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true, 'duplicate click does not clear busy before request resolves')
+  // A failed answer frees the card's buttons and shows the error on it, so the user can retry.
+  rejectAnswer(new Error('host offline'))
+  await sleep(0)
+  await sleep(0)
+  tree = draw()
+  const failedRow = rowOf(tree, 'approval:ap-1')
+  assert.equal(button(failedRow, 'Allow once').props.disabled, false, 'a failed answer frees the buttons')
+  assert.match(textOf(failedRow), /host offline/)
+  assert.equal(reported.length, 0, 'the card shows the failure; no second toast')
+  button(failedRow, 'Allow once').props.onClick()
+  await sleep(0)
+  assert.equal(answerCalls, 2)
   resolveAnswer()
   await sleep(0)
 

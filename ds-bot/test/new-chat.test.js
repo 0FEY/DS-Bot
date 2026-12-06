@@ -131,6 +131,40 @@ test('with Enter sending saved off, a plain Enter is the field\'s own newline', 
   assert.deepEqual(calls.rooms, [])
 })
 
+test('New Chat retries an untouched draft but gives a cleared and retyped draft a new ID', async () => {
+  const { view, calls, tree } = await pane()
+  const stored = new Map()
+  const ids = []
+  let rejectRetry
+  view.props.actions.send = async (_id, value, { request }) => {
+    ids.push(request.requestId)
+    stored.set(request.requestId, value)
+    const unavailable = () => Object.assign(new Error('Not confirmed'), {
+      code: 'bot/unavailable', details: { requestId: request.requestId },
+    })
+    if (ids.length === 1) throw unavailable()
+    if (ids.length === 2) await new Promise((_, reject) => { rejectRetry = () => reject(unavailable()) })
+  }
+  const send = () => all(tree(), child => child.props?.className === 'bt-nc-send')[0].props.onClick()
+  send()
+  await tick()
+  send()
+  await tick()
+  assert.equal(ids.length, 2)
+  assert.ok(ids[0])
+  assert.equal(ids[1], ids[0], 'the untouched retry reuses the ID')
+  textarea(tree()).props.onChange({ target: { value: '' } })
+  textarea(tree()).props.onChange({ target: { value: 'hello team' } })
+  rejectRetry()
+  await tick()
+  send()
+  await tick()
+  assert.equal(ids.length, 3)
+  assert.notEqual(ids[2], ids[0])
+  assert.deepEqual([...stored.values()], ['hello team', 'hello team'])
+  assert.equal(calls.closed, 1)
+})
+
 test('a roster still loading keeps a saved off and a first-time default', async () => {
   // The pre-pull roster stays ready:false but already carries the window's saved prefs.
   const saved = await pane({ ready: false, prefs: { enterToSend: false } })
@@ -157,4 +191,36 @@ test('Shift+Enter and IME confirmation keep their default behavior', async () =>
     assert.equal(event.prevented, false)
     assert.deepEqual(calls.send, [])
   }
+})
+
+test('recipient hover tracks real pointer movement and ignores stationary coordinates', () => {
+  const bots = [
+    { id: 'chief', name: 'Chief', role: 'main' },
+    { id: 'worker', name: 'Worker', role: 'helper' },
+    { id: 'coder', name: 'Coder', role: 'dev' },
+  ]
+  const roster = { ready: true, prefs: {}, bots, byId: Object.fromEntries(bots.map(bot => [bot.id, bot])), roomsById: {}, agents: [] }
+  const actions = { closeOverlay() {}, openSession() {}, setFlags: async () => {}, send: async () => {} }
+  const view = mount({ mode: 'new', roster, actions })
+  const selectedIndex = () => options(view.render()).findIndex(row => row.props['aria-selected'] === true)
+
+  assert.equal(selectedIndex(), 0)
+  // Real pointer move updates the active row immediately.
+  let rows = options(view.render())
+  assert.equal(rows[2].props.onMouseEnter, undefined)
+  rows[2].props.onMouseMove({ clientX: 360, clientY: 160 })
+  assert.equal(selectedIndex(), 2)
+
+  // Moving with the keyboard advances active; a stationary-coordinate mousemove on an
+  // older row (e.g. rows scrolling under a resting cursor) must not hijack selection back.
+  const input = all(view.render(), child => child.type === 'input')[0]
+  input.props.onKeyDown({ key: 'ArrowDown', nativeEvent: { isComposing: false }, preventDefault() {} })
+  assert.equal(selectedIndex(), 3)
+  rows = options(view.render())
+  rows[2].props.onMouseMove({ clientX: 360, clientY: 160 })
+  assert.equal(selectedIndex(), 3)
+
+  // Once the pointer actually moves, tracking resumes.
+  rows[1].props.onMouseMove({ clientX: 360, clientY: 120 })
+  assert.equal(selectedIndex(), 1)
 })

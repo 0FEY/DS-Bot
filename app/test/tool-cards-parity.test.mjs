@@ -31,6 +31,7 @@ const { outputFiles } = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
+  nodePaths: [fileURLToPath(new URL('../node_modules', import.meta.url))],
   external: ['react', 'react-dom'],
   plugins: [{
     name: 'tool-cards-parity-stubs',
@@ -40,6 +41,7 @@ const { outputFiles } = await build({
       bundler.onResolve({ filter: /(dsh-primitives|primitives)\.js$/ }, () => ({ path: 'primitives.js', namespace: 'tcp-stub' }))
       bundler.onLoad({ filter: /.*/, namespace: 'tcp-stub' }, () => ({
         contents: `
+          export const MarkdownText = ({ text }) => text
           export const writeClipboard = async (text) => { globalThis.__copied.push(text); return true }
           export const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
           export const fileSizeText = bytes => (Number.isFinite(bytes) ? (bytes >= 1024 ? (bytes / 1024).toFixed(1) + ' KB' : bytes + ' B') : '')
@@ -114,6 +116,9 @@ function createHarness() {
         active.e.push({ i, fn, deps, prev })
       }
     },
+    createContext: value => ({ _current: value, Provider: ({ children }) => children }),
+    useContext: ctx => ctx._current,
+    useId: () => 'tcp-id',
     useSyncExternalStore: (_sub, getSnap) => getSnap(),
   }
 
@@ -449,9 +454,9 @@ test('read_image renders clickable thumbnail, loads full-res on lightbox enlarge
     assert.equal(lightImg.props.src, 'data:image/png;base64,img-42:full')
     assert.deepEqual(calls, [{ id: 'img-42', preview: true }, { id: 'img-42', preview: false }])
 
-    // Preview header button opens file in right panel.
+    // Preview header button opens file in right panel via openFileAt.
     h.all(tree, n => n.type === 'button' && n.props?.className === 'dsb-tool-action')[0].props.onClick()
-    assert.deepEqual(opened, ['/ws/chart.png'])
+    assert.deepEqual(JSON.parse(JSON.stringify(opened)), [{ path: '/ws/chart.png' }])
     inst.unmount()
   } finally {
     dispose()

@@ -1,13 +1,14 @@
-import { createElement as h, useRef, useState } from 'react'
+import { createElement as h, useEffect, useRef, useState } from 'react'
 import { FishLogo } from './dsh-primitives.js'
 import { PlusIcon, PeopleIcon, ArrowUpIcon } from './icons.js'
 import { AdminStar, BotMark } from './mark.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { CreateBot } from './create-bot.js'
 import { QUICK_EDGES, useFlip, useGlide, useMorph } from './motion.js'
 import { t } from './i18n.js'
 import { sendsOnEnter } from './enter-key.js'
 import { PasteCard, foldPastedText } from './paste-card.js'
+import { sendDraft } from './send-request.js'
 
 export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [query, setQuery] = useState('')
@@ -25,9 +26,23 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [draft, setDraft] = useState(mode === 'create' ? { name: '', fromList: false, sectionId } : null)
   const inputRef = useRef(null)
   const messageRef = useRef(null)
+  const pendingSend = useRef({ current: null })
+  const pendingRoom = useRef(null)
+  const send = async (sessionId, text, draftSend) => {
+    await sendDraft(actions.send, draftSend, sessionId, text)
+    return pendingSend.current === draftSend
+  }
+  const roomFor = async (members, options) => {
+    const key = JSON.stringify([members, options])
+    if (pendingRoom.current?.key === key) return pendingRoom.current.room
+    const room = await actions.createRoom(members, options)
+    pendingRoom.current = { key, room }
+    return room
+  }
   const draftText = () => `${message}${pasted?.text ?? ''}`
   const close = () => actions.closeOverlay()
   useEscape(close)
+  useCloseLayer(close)
   const wanted = query.trim().toLowerCase()
   const matches = roster.bots.filter(bot => !picked.includes(bot.id) && bot.id !== admin && (wanted === '' || bot.name.toLowerCase().includes(wanted) || (bot.role ?? '').toLowerCase().includes(wanted)))
   const choosingAdmin = group && admin === null
@@ -54,10 +69,12 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const openBot = bot => run(async () => {
     if (choosingAdmin) { chooseAdmin(bot); return }
     if (group || picked.length > 0) { pick(bot); return }
+    const draftSend = pendingSend.current
+    const text = draftText().trim()
     if (bot.hidden || (sectionId && bot.sectionId !== sectionId)) {
       await actions.setFlags(bot.id, { ...(bot.hidden ? { hidden: false } : {}), ...(sectionId ? { sectionId } : {}) })
     }
-    if (draftText().trim()) await actions.send(bot.id, draftText().trim())
+    if (text && !await send(bot.id, text, draftSend)) return
     actions.openSession(bot.id)
     close()
   })
@@ -77,26 +94,28 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   // else the admin opens by asking what the group is for.
   const makeGroup = async () => {
     if (admin === null || picked.length === 0) return
+    const draftSend = pendingSend.current
     const text = draftText().trim()
-    const room = await actions.createRoom([admin, ...picked], { admin, ...(sectionId ? { sectionId } : {}), ...(text ? {} : { greet: true }) })
-    if (text) await actions.send(room.id, text)
+    const room = await roomFor([admin, ...picked], { admin, ...(sectionId ? { sectionId } : {}), ...(text ? {} : { greet: true }) })
+    if (text && !await send(room.id, text, draftSend)) return
     actions.openSession(room.id)
     close()
   }
   const createGroup = () => run(makeGroup)
   const sendMessage = () => run(async () => {
+    const draftSend = pendingSend.current
     const text = draftText().trim()
     if (group && admin !== null) { await makeGroup(); return }
     if (text === '' || picked.length === 0) return
     if (picked.length === 1) {
       if (sectionId) await actions.setFlags(picked[0], { sectionId })
-      await actions.send(picked[0], text)
+      if (!await send(picked[0], text, draftSend)) return
       actions.openSession(picked[0])
       close()
       return
     }
-    const room = await actions.createRoom(picked, sectionId ? { sectionId } : {})
-    await actions.send(room.id, text)
+    const room = await roomFor(picked, sectionId ? { sectionId } : {})
+    if (!await send(room.id, text, draftSend)) return
     actions.openSession(room.id)
     close()
   })
@@ -119,6 +138,16 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   useFlip(glide.box, listed, '[data-flip]')
   const drop = useRef(null)
   useMorph(drop, listed)
+  // Ignore hover events that arrive without real pointer movement (scrolling rows under a
+  // resting cursor, opening animation, or keyboard scrollIntoView), and only scroll the
+  // active row into view when moved by the keyboard.
+  const pointerRef = useRef(null)
+  const scrollActiveRef = useRef(false)
+  useEffect(() => {
+    if (!scrollActiveRef.current) return
+    scrollActiveRef.current = false
+    glide.box.current?.querySelector('[aria-selected=true]')?.scrollIntoView?.({ block: 'nearest' })
+  }, [active, listed])
   if (draft) {
     return h('div', { className: 'bt-pane', style: { left: paneLeft } },
       h(CreateBot, {
@@ -135,7 +164,7 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     else if (admin !== null) setAdmin(null)
   }
   return h('div', { className: 'bt-pane', style: { left: paneLeft } },
-    h('div', { className: 'bt-newchat', role: 'dialog', 'aria-label': mode === 'search' ? t('Search') : t('New chat') },
+    h('div', { className: 'bt-newchat', role: 'dialog', 'aria-modal': true, 'aria-label': mode === 'search' ? t('Search') : t('New chat') },
       h('div', { className: 'bt-to-wrap' },
         h('div', { className: 'bt-to' },
           h('span', { className: 'bt-to-label' }, t('To:')),
@@ -152,8 +181,8 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
             onChange: (event) => { setQuery(event.target.value); setCursor(0) },
             onKeyDown: (event) => {
               if (event.nativeEvent.isComposing || event.keyCode === 229) return
-              if (event.key === 'ArrowDown') { event.preventDefault(); setCursor(Math.min(active + 1, options.length - 1)) }
-              else if (event.key === 'ArrowUp') { event.preventDefault(); setCursor(Math.max(active - 1, 0)) }
+              if (event.key === 'ArrowDown') { event.preventDefault(); scrollActiveRef.current = true; setCursor(Math.min(active + 1, options.length - 1)) }
+              else if (event.key === 'ArrowUp') { event.preventDefault(); scrollActiveRef.current = true; setCursor(Math.max(active - 1, 0)) }
               else if (event.key === 'Enter' && options[active]) { event.preventDefault(); options[active].run() }
               else if (event.key === 'Backspace' && query === '') unpick()
             },
@@ -168,7 +197,17 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
         options.length === 0 ? h('div', { className: 'bt-hint' }, mode === 'search' ? t('No Bots match') : t('Type a name to create a Bot'))
           : options.map((option, index) => h('button', {
               key: option.key, type: 'button', role: 'option', className: 'bt-option', 'aria-selected': index === active, 'data-flip': option.key,
-              onMouseEnter: () => setCursor(index), onClick: option.run,
+              onMouseMove: (event) => {
+                const x = event?.clientX
+                const y = event?.clientY
+                if (Number.isFinite(x) && Number.isFinite(y)) {
+                  const last = pointerRef.current
+                  if (last && last.x === x && last.y === y) return
+                  pointerRef.current = { x, y }
+                }
+                if (active !== index) setCursor(index)
+              },
+              onClick: option.run,
             },
             option.bot ? h(BotMark, { bot: option.bot, size: 22 }) : h('span', { className: 'bt-option-icon' }, option.icon),
             h('span', { className: 'bt-option-label' }, option.label),
@@ -179,13 +218,20 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
         pasted === null ? null : h('div', { className: 'bt-paste-dock' }, h(PasteCard, {
           text: pasted.text,
           onPutBack: () => { setMessage(current => `${current}${pasted.text}`); setPasted(null); messageRef.current?.focus() },
-          onRemove: () => setPasted(null),
+          onRemove: () => {
+            if (message.trim() === '') pendingSend.current = { current: null }
+            setPasted(null)
+          },
         })),
         h('div', { className: 'bt-nc-card' },
           h('span', { className: 'bt-nc-plus', 'aria-hidden': true }, h(PlusIcon)),
           h('textarea', {
             ref: messageRef, rows: 1, value: message, placeholder, 'aria-label': placeholder,
-            onChange: event => setMessage(event.target.value),
+            onChange: event => {
+              const next = event.target.value
+              if (`${next}${pasted?.text ?? ''}`.trim() === '') pendingSend.current = { current: null }
+              setMessage(next)
+            },
             onPaste: (event) => {
               if ((event.clipboardData?.files?.length ?? 0) > 0) return
               const kept = foldPastedText(event.clipboardData?.getData('text/plain') ?? '')

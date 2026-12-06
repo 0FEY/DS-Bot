@@ -19,6 +19,24 @@ test('Markdown becomes Telegram HTML', () => {
   assert.equal(toTelegramHtml('done ~~deal~~'), 'done <s>deal</s>')
 })
 
+test('a link whose destination holds balanced parentheses keeps the whole URL', () => {
+  const markdown = 'See [the article](https://en.wikipedia.org/wiki/Foo_(bar)) for details.'
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: 'See <a href="https://en.wikipedia.org/wiki/Foo_(bar)">the article</a> for details.',
+    text: 'See the article (https://en.wikipedia.org/wiki/Foo_(bar)) for details.',
+  }])
+  assert.equal(toPlain(markdown), 'See the article (https://en.wikipedia.org/wiki/Foo_(bar)) for details.')
+})
+
+test('Telegram escapes link destinations once in the quoted HTML attribute', () => {
+  const url = 'https://example.com/?a=1&b=<x>&c="two"&literal=&amp;'
+  const link = '[A & B](' + url + ')'
+  assert.deepEqual(chunkTelegram(link), [{
+    html: '<a href="https://example.com/?a=1&amp;b=&lt;x&gt;&amp;c=&quot;two&quot;&amp;literal=&amp;amp;">A &amp; B</a>',
+    text: 'A & B (' + url + ')',
+  }])
+})
+
 test('Telegram preserves headings and tables inside tilde and backtick code fences', () => {
   for (const [open, shorter, other, close] of [
     ['~~~sh', '~~', '   ```', '~~~'],
@@ -47,6 +65,14 @@ test('a tab after a closing backtick fence leaves later Telegram prose outside c
 test('an unclosed tilde fence keeps the comment literal like dev', () => {
   const markdown = '~~~sh\n# code comment'
   assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
+})
+test('a fence whose info string holds a language and a title stays one code block', () => {
+  const markdown = 'before\n```js title=demo.js\nlet x = a*b*c < 2\n```\nafter'
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: 'before\n<pre><code class="language-js">let x = a*b*c &lt; 2</code></pre>\nafter',
+    text: 'before\nlet x = a*b*c < 2\nafter',
+  }])
+  assert.equal(toPlain(markdown), 'before\nlet x = a*b*c < 2\nafter')
 })
 
 test('Telegram leaves headings and tables inside indented backtick fences literal', () => {
@@ -82,20 +108,23 @@ test('a four-space fence inside a list keeps its headings and table literal', ()
 
 test('a triple-backtick line inside a four-backtick fence does not expose headings or tables', () => {
   const body = '# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
-  const markdown = '````\ncode\n```\n' + body + '\n````'
+  const code = 'code\n```\n' + body
+  const markdown = '````sh title=example.sh\n' + code + '\n`````'
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: '<pre><code class="language-`">code</code></pre>\n' + body + '\n<pre><code class="language-`"></code></pre>',
-    text: 'code\n' + body + '\n',
+    html: '<pre><code class="language-sh">' + code + '</code></pre>',
+    text: code,
   }])
+  assert.equal(toPlain(markdown), code)
 })
 
 test('a standalone triple-backtick span cannot expose a later fence body', () => {
   const body = '# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
   const markdown = '```run```\n\n```\n' + body + '\n```\nAfter'
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: '<pre><code class="language-run```"></code></pre>\n' + body + '\n<pre><code>After</code></pre>',
-    text: body + '\nAfter',
+    html: '<code>run</code>\n<pre><code>' + body + '</code></pre>\nAfter',
+    text: 'run\n' + body + '\nAfter',
   }])
+  assert.equal(toPlain(markdown), 'run\n' + body + '\nAfter')
 })
 
 test('a literal fence with pipes in its info is not a Telegram table row', () => {
@@ -328,14 +357,95 @@ test('Telegram leaves an empty ATX heading as literal text', () => {
 test('an oversized Telegram heading keeps legacy chunks with its inline code intact', () => {
   const markdown = '# Run `**keep**` ' + 'x'.repeat(4096)
   assert.deepEqual(chunkTelegram(markdown), [
-    { html: '# Run <code>**keep**</code> ' + 'x'.repeat(4068), text: '# Run keep ' + 'x'.repeat(4085) },
-    { html: 'x'.repeat(28), text: 'x'.repeat(11) },
+    { html: '# Run <code>**keep**</code> ' + 'x'.repeat(4068), text: '# Run **keep** ' + 'x'.repeat(4081) },
+    { html: 'x'.repeat(28), text: 'x'.repeat(15) },
   ])
+})
+
+test('Markdown emphasis leaves Telegram link destinations intact', () => {
+  const module = 'https://example.invalid/pkg/__init__.py'
+  const pattern = 'https://example.invalid/*cache*/~~old~~/_key_'
+  const body = '**Open** [**Module**](' + module + ') then *compare* [pattern](' + pattern + ') with `read_file`.'
+  assert.deepEqual(chunkTelegram(body), [{
+    html: '<b>Open</b> <a href="' + module + '"><b>Module</b></a> then <i>compare</i> <a href="' + pattern + '">pattern</a> with <code>read_file</code>.',
+    text: 'Open Module (' + module + ') then compare pattern (' + pattern + ') with read_file.',
+  }])
+  assert.equal(toPlain('[' + module + '](' + module + ')'), module)
+})
+
+test('Telegram preserves adjacent link destinations with numeric emphasis markers', () => {
+  const report = 'https://example.invalid/report_2024_final.py'
+  const log = 'https://example.invalid/log__2024__01.txt'
+  const version = 'https://example.invalid/v*2*x'
+  const input = `[Report](${report}) [Log](${log}) [Version](${version})`
+  const text = `Report (${report}) Log (${log}) Version (${version})`
+  assert.deepEqual(chunkTelegram(input), [{
+    html: `<a href="${report}">Report</a> <a href="${log}">Log</a> <a href="${version}">Version</a>`,
+    text,
+  }])
+  assert.equal(toPlain(input), text)
+})
+
+test('Telegram preserves the destination of a link labelled by bracketed code', () => {
+  const destination = 'https://example.invalid/pkg/__init__.py?view=source&branch=dev'
+  const href = 'https://example.invalid/pkg/__init__.py?view=source&amp;branch=dev'
+  const input = '[`arr[0]`](' + destination + ')'
+  const text = `arr[0] (${destination})`
+  assert.deepEqual(chunkTelegram(input), [{ html: `<a href="${href}"><code>arr[0]</code></a>`, text }])
+  assert.deepEqual(chunkTelegram(`# ${input}`), [{ html: `<b><a href="${href}">arr[0]</a></b>`, text }])
+  assert.equal(toPlain(input), text)
+})
+
+test('literal separator text stays intact next to a Markdown link', () => {
+  const destination = 'https://example.invalid/monthly'
+  const label = 'Section\x01Overview'
+  const input = `**${label}** [Report](${destination})`
+  const text = `${label} Report (${destination})`
+  assert.equal(toPlain(input), text)
+  assert.equal(chunkTelegram(input)[0].text, text)
 })
 
 test('Markdown becomes plain text', () => {
   assert.equal(toPlain('**bold** `code` [site](https://a.b)'), 'bold code site (https://a.b)')
   assert.equal(toPlain('```\nlet x = 1\n```'), 'let x = 1')
+})
+
+test('plain text preserves the literal content of inline code spans', () => {
+  const code = '**bold** __name__ *glob* _key_ ~~strike~~ [label](https://example.invalid)'
+  assert.equal(toPlain('**Run `' + code + '` now**'), 'Run ' + code + ' now')
+})
+
+test('IM preserves literal backticks and emphasis markers inside multi-backtick code spans', () => {
+  const cases = [
+    ['``a ` b``', '<code>a ` b</code>', 'a ` b'],
+    ['`` `**bold**` `` and `x`', '<code>`**bold**`</code> and <code>x</code>', '`**bold**` and x'],
+    ['```a `` b```', '<code>a `` b</code>', 'a `` b'],
+    ['````a ``` b````', '<code>a ``` b</code>', 'a ``` b'],
+    ['See ```a `` b``` and [docs](https://example.invalid/wiki/Foo_(bar))',
+      'See <code>a `` b</code> and <a href="https://example.invalid/wiki/Foo_(bar)">docs</a>',
+      'See a `` b and docs (https://example.invalid/wiki/Foo_(bar))'],
+    ['``  a ` b  ``', '<code> a ` b </code>', ' a ` b '],
+    ['``   ``', '<code>   </code>', '   '],
+    ['` a `', '<code> a </code>', ' a '],
+  ]
+  for (const [markdown, html, text] of cases) {
+    assert.deepEqual(chunkTelegram(markdown), [{ html, text }], markdown)
+    assert.equal(toPlain(markdown), text, markdown)
+  }
+})
+
+test('IM leaves unmatched backtick runs literal while rendering later matching spans', () => {
+  const markdown = '``unclosed, then `**code**` and **bold**'
+  const text = '``unclosed, then **code** and bold'
+  assert.deepEqual(chunkTelegram(markdown), [{ html: '``unclosed, then <code>**code**</code> and <b>bold</b>', text }])
+  assert.equal(toPlain(markdown), text)
+})
+
+test('IM does not open a code span at an escaped backtick', () => {
+  const markdown = '\\`literal and `**code**`'
+  const text = '\\`literal and **code**'
+  assert.deepEqual(chunkTelegram(markdown), [{ html: '\\`literal and <code>**code**</code>', text }])
+  assert.equal(toPlain(markdown), text)
 })
 
 test('long Telegram table cells use legacy HTML and plain-text cuts', () => {
@@ -354,13 +464,12 @@ test('Telegram preserves legacy chunks for an oversized table cell with inline c
   const value = 'cat *.log *.txt ' + 'x'.repeat(4200)
   const header = 'Command | Output\n--- | ---'
   const html = 'Run | <code>' + value + '</code>'
-  const text = 'Run | cat .log .txt ' + 'x'.repeat(4200)
+  const text = 'Run | ' + value
   assert.deepEqual(chunkTelegram(header + '\nRun | `' + value + '`'), [
     { html: header, text: header },
     { html: html.slice(0, 4096), text: text.slice(0, 4096) },
     { html: html.slice(4096), text: text.slice(4096) },
   ])
-  assert.equal(toPlain('**Run `cat *.log *.txt` now**'), '*Run cat .log .txt now*')
 })
 
 test('Telegram converts a table only when all of its formatted rows fit together', () => {
@@ -410,8 +519,8 @@ test('an oversized unconverted line preserves the legacy HTML and plain chunk cu
   const markdown = '~~~sh\necho `**keep**` ' + 'x'.repeat(4096) + '\n~~~'
   assert.deepEqual(chunkTelegram(markdown), [
     { html: '~~~sh', text: '~~~sh' },
-    { html: 'echo <code>**keep**</code> ' + 'x'.repeat(4069), text: 'echo keep ' + 'x'.repeat(4086) },
-    { html: 'x'.repeat(27) + '\n~~~', text: 'x'.repeat(10) + '\n~~~' },
+    { html: 'echo <code>**keep**</code> ' + 'x'.repeat(4069), text: 'echo **keep** ' + 'x'.repeat(4082) },
+    { html: 'x'.repeat(27) + '\n~~~', text: 'x'.repeat(14) + '\n~~~' },
   ])
 })
 
@@ -442,6 +551,39 @@ test('chunkMarkdown trims the edges of a message cut into several chunks', () =>
   const chunks = chunkMarkdown(`\n\n${body}\n\n${body}\n\n`, 60)
   assert.deepEqual(chunks, [body, body])
   for (const chunk of chunks) assert.ok(Array.from(chunk).length <= 60)
+})
+
+test('chunkMarkdown keeps the indentation that starts a chunk', () => {
+  // The cut dropped every leading space of the next chunk, so a line of an indented code
+  // block arrived as prose and a nested list item became a top-level one. Only the
+  // separator the cut landed on -- and the blank lines after it -- belong to the boundary.
+  const intro = 'x'.repeat(90)
+  const code = chunkMarkdown(`${intro}\n    const a = 1;\n    const b = 2;`, 100)
+  assert.deepEqual(code, [intro, '    const a = 1;\n    const b = 2;'])
+  const list = chunkMarkdown(`${intro}\n   - nested a\n   - nested b`, 100)
+  assert.deepEqual(list, [intro, '   - nested a\n   - nested b'])
+})
+
+test('chunkMarkdown drops a CRLF blank run at a cut without eating the next indent', () => {
+  // The cut landed on the first CRLF of a long blank run. Only LF runs were stripped, so
+  // the next chunk started with CRLFs alone and the transport posted a blank message.
+  const intro = 'x'.repeat(1990)
+  const chunks = chunkMarkdown(intro + '\r\n'.repeat(1011) + 'next', 2000)
+  assert.equal(chunks.length, 2)
+  assert.deepEqual(chunks, [intro, 'next'])
+  for (const chunk of chunks) assert.ok(chunk.trim().length > 0, 'a chunk must carry content')
+  // An indented line after a CRLF run keeps its four spaces.
+  const nested = chunkMarkdown(intro + '\r\n'.repeat(1011) + '    next', 2000)
+  assert.deepEqual(nested, [intro, '    next'])
+})
+
+test('chunkMarkdown strips a whole space run when a soft wrap lands inside one line', () => {
+  // The cut fell on the run of spaces between two words, not on a line break. Taking a
+  // single space left six of them starting the next chunk, and CommonMark renders four
+  // leading spaces as an indented code block, so the rest of the sentence changed shape.
+  const chunks = chunkMarkdown(`${'a'.repeat(1998)}       ${'b'.repeat(10)}`, 2000)
+  assert.equal(chunks.length, 2)
+  assert.equal(chunks[1], 'b'.repeat(10))
 })
 
 test('chunkMarkdown never cuts an emoji in half', () => {
@@ -500,4 +642,29 @@ test('chunkMarkdown measures the halfway separator in the unit the platform coun
   assert.equal(chunks[0], '\u{1F600}'.repeat(600))
   assert.ok(chunks[1].startsWith(link), 'the link is not cut in half')
   for (const chunk of chunks) assert.ok(chunk.length <= 2000, `chunk of ${chunk.length} units exceeds the limit`)
+})
+
+test('chunkMarkdown never posts a message that holds only blanks', () => {
+  // Blank lines written with a full-width space do not match `[ \t]`, so they stayed at
+  // the start of the next chunk and were cut again as a chunk of their own: a transport
+  // that posts every chunk sends an empty message, and Discord rejects it. A cut that
+  // leaves nothing but spaces behind reached the same place.
+  const intro = 'x'.repeat(1990)
+  const full = chunkMarkdown(`${intro}${'\u3000\n'.repeat(1011)}next`, 2000)
+  assert.deepEqual(full, [`${intro}\u3000`, 'next'])
+  const spaces = chunkMarkdown(`${'x'.repeat(1996)}${' '.repeat(10)}`, 2000)
+  assert.equal(spaces.length, 1)
+  assert.ok(spaces[0].trim().length > 0, 'a chunk must carry content')
+  for (const chunk of [...full, ...spaces]) assert.ok(chunk.trim().length > 0)
+})
+
+test('chunkMarkdown drops a very long blank run line by line', () => {
+  // The strip is a backward walk over whole lines rather than `(?:...)+$`: the expression
+  // had to reconsider every split of the run, and a chunk that is nothing but blanks and
+  // spaces made that quadratic in the length of the run.
+  const body = `${'x'.repeat(2990)}${'\r\n'.repeat(30000)}next`
+  assert.deepEqual(chunkMarkdown(body, 3000), ['x'.repeat(2990), 'next'])
+  const blanks = chunkMarkdown(`${'x'.repeat(2990)}${'\n'.repeat(30000)}${' '.repeat(40)}next`, 3000)
+  // The 40 spaces sit on the same line as the content, so they are that line's indent.
+  assert.deepEqual(blanks, ['x'.repeat(2990), `${' '.repeat(40)}next`])
 })

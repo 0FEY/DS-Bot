@@ -1,9 +1,9 @@
 // Transcript Plan Card for DSH's `exit_plan_mode` tool call, registered into
 // `tool.call.toolview` at BUILTIN priority (100) so user/plugin overrides still win.
-import { createElement as h, useState } from 'react'
+import { createElement as h, useEffect, useRef, useState } from 'react'
 import { MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
 import { PlanModeIcon } from './classic-controls.js'
 import { extractPlanHeading, stripPlanHeading } from './classic-questions.js'
 import { TOOL_VIEW_SLOT, slots as defaultSlots } from './slots.js'
@@ -68,13 +68,25 @@ export function planStatusOf(block) {
   return { tone: 'muted', label: t('Completed') }
 }
 
-export function ClassicPlanCard({ block }) {
+export function ClassicPlanCard({ block, callId, sessionId, actions }) {
   const planMarkdown = readPlanMarkdown(block)
   const title = extractPlanHeading(planMarkdown) || t('Plan')
   const bodyMarkdown = stripPlanHeading(planMarkdown, title)
   const status = planStatusOf(block)
   const pending = status.tone === 'pending'
-  const [open, setOpen] = useState(() => pending || status.tone === 'ok')
+  const shouldAutoOpen = pending || status.tone === 'ok'
+  const [open, setOpen] = useState(() => shouldAutoOpen)
+  const userToggledRef = useRef(false)
+  const prevToneRef = useRef(status.tone)
+  useEffect(() => {
+    if (prevToneRef.current === status.tone) return
+    prevToneRef.current = status.tone
+    if (!userToggledRef.current) setOpen(shouldAutoOpen)
+  }, [status.tone, shouldAutoOpen])
+  const toggleOpen = () => {
+    userToggledRef.current = true
+    setOpen(value => !value)
+  }
   const [copied, setCopied] = useState(false)
   const rawResultText = block?.isError ? readResultText(block) : ''
   const resultText = status.tone === 'warn' || status.tone === 'muted'
@@ -91,6 +103,18 @@ export function ClassicPlanCard({ block }) {
     }
   }
 
+  const canOpenInPanel = Boolean(planMarkdown && typeof actions?.openMarkdownPreview === 'function')
+  const openInPanel = (event) => {
+    event.stopPropagation()
+    if (!canOpenInPanel) return
+    actions.openMarkdownPreview({
+      id: `plan:${callId || block?.callId || title}`,
+      title,
+      content: planMarkdown,
+      sessionId,
+    })
+  }
+
   return h('div', {
     className: 'dsb-plan-card',
     'data-plan-card': '',
@@ -102,12 +126,20 @@ export function ClassicPlanCard({ block }) {
       type: 'button',
       className: 'dsb-plan-card-head',
       'aria-expanded': open,
-      onClick: () => setOpen(value => !value),
+      onClick: toggleOpen,
     },
     h('span', { className: 'dsb-plan-card-ico', 'aria-hidden': true }, h(PlanModeIcon)),
     h('span', { className: 'dsb-plan-card-title' }, title),
     h('span', { className: 'dsb-plan-badge', 'data-tone': status.tone }, status.label)),
     h('div', { className: 'dsb-plan-card-tools' },
+      canOpenInPanel ? h('button', {
+        type: 'button',
+        className: 'dsb-plan-card-tool',
+        'data-plan-open-panel': '',
+        'aria-label': t('Open in panel'),
+        title: t('Open in panel'),
+        onClick: openInPanel,
+      }, h(SidebarIcon)) : null,
       planMarkdown ? h('button', {
         type: 'button',
         className: 'dsb-plan-card-tool',
@@ -121,7 +153,7 @@ export function ClassicPlanCard({ block }) {
         'aria-label': open ? t('Collapse plan') : t('Show full plan'),
         title: open ? t('Collapse plan') : t('Show full plan'),
         'aria-expanded': open,
-        onClick: () => setOpen(value => !value),
+        onClick: toggleOpen,
       }, open ? h(ChevronUpIcon) : h(ChevronDownIcon)))),
   open && bodyMarkdown ? h('div', { className: 'dsb-plan-card-body' },
     h(MarkdownText, { text: bodyMarkdown })) : null,

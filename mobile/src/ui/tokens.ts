@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 import { Platform } from 'react-native'
 import { allThemes } from '../../../ds-bot/src/client/themes.js'
-import { ACCENT_INKS, INKS, luminance } from '../../../ds-bot/src/client/inks.js'
+import { ACCENT_INKS, INKS, luminance } from '../../../ds-bot/src/shared/inks.js'
 
 // The phone palette derives from the same eight theme colors as the desktop team
 // UI (ds-bot/src/client/themes.js), through allThemes() so custom themes follow too.
@@ -59,10 +59,10 @@ export function palette(dark: boolean, themeId?: string, accent?: string): Palet
 
 // A Bot's color, resolved the way names and marks do on the desktop: a named ink has
 // a light and a dark value, a #rrggbb color is used as is.
-export function inkColor(color: string | undefined, dark: boolean): string {
-  if (color !== undefined && inks[color] !== undefined) return inks[color][dark ? 1 : 0]
+export function inkColor(color: string | undefined, dark: boolean, fallback = 'gray'): string {
+  if (color !== undefined && Object.hasOwn(inks, color)) return inks[color][dark ? 1 : 0]
   if (color !== undefined && /^#[0-9a-f]{6}$/i.test(color)) return color
-  return inks.gray[dark ? 1 : 0]
+  return (Object.hasOwn(inks, fallback) ? inks[fallback] : inks.gray)[dark ? 1 : 0]
 }
 
 // The 9.1 springs as Reanimated configs: stiffness = w^2, damping = 2*zeta*w, mass 1.

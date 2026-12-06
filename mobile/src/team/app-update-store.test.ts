@@ -88,6 +88,13 @@ before(async () => {
             export const AUTO_CHECK_INTERVAL_MS = 21600000
             export const checkAndroidUpdate = (args) => globalThis.__updMocks.checkImpl(args)
             export const isNewerVersion = (a, b) => a !== b && a > b
+            export const isEligibleVersion = (a, b, ch = 'stable') => {
+              if (a === b) return false
+              if (ch === 'stable' && a.includes('-')) return false
+              return a > b
+            }
+            export const normalizeUpdateChannel = (v) => (v === 'alpha' || v === 'stable' ? v : null)
+            export const defaultUpdateChannel = (v) => (String(v || '').includes('-') ? 'alpha' : 'stable')
             export const normalizeMirrorBase = (raw) => {
               const trimmed = raw.trim().replace(/\\/+$/, '')
               if (!trimmed) return ''
@@ -233,4 +240,35 @@ test('cold-start check hydrates persisted verified APK snapshot without re-fetch
   await updateStore.checkForAppUpdate({ manual: false })
   assert.deepEqual(mocks.cleanupCalls, [null])
   assert.equal(mocks.prefs.updateCacheVersion, '0.4.0')
+})
+
+test('saveUpdateChannel cancels an in-flight APK download and resets state cleanly', async () => {
+  resetMocks()
+  let rejectDl!: (err: Error) => void
+  mocks.checkImpl = async () => ({
+    status: 'available',
+    release: { ...SAMPLE_RELEASE, version: '0.4.7-alpha.1', tagName: 'v0.4.7-alpha.1' },
+    etag: '"a1"',
+  })
+  mocks.downloadImpl = () => new Promise((_res, rej) => { rejectDl = rej })
+  updateStore.resetAppUpdateStoreForTest({ currentVersion: '0.4.6', channel: 'alpha' })
+
+  await updateStore.checkForAppUpdate({ manual: true })
+  assert.equal(updateStore.getAppUpdateState().phase, 'available')
+
+  const dl = updateStore.downloadAppUpdate()
+  assert.equal(updateStore.getAppUpdateState().phase, 'downloading')
+  await new Promise(resolve => setImmediate(resolve))
+
+  const switched = await updateStore.saveUpdateChannel('stable')
+  assert.deepEqual(switched, { ok: true, value: 'stable' })
+  assert.equal(mocks.cancelCalls, 1)
+  assert.equal(updateStore.getAppUpdateState().channel, 'stable')
+  assert.equal(updateStore.getAppUpdateState().phase, 'idle')
+  assert.equal(updateStore.getAppUpdateState().release, null)
+
+  rejectDl(Object.assign(new Error('Download cancelled'), { code: 'CANCELLED' }))
+  await dl
+  assert.equal(updateStore.getAppUpdateState().phase, 'idle')
+  assert.equal(updateStore.getAppUpdateState().channel, 'stable')
 })

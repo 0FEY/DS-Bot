@@ -2,6 +2,56 @@
 
 [English](known-issues.md) | 中文
 
+## macOS 上 Kiro CLI 需要本地代理时，Bot 的模型列表不完整
+
+如果在终端给 `kiro-cli chat --list-models` 设置代理后才看到预期的模型，可以让 DS Bot 用同一个代理启动 Kiro（[#3032](https://github.com/Fei-Craft/DS-Bot/issues/3032)）。
+
+1. 打开**设置 → 模型 → 本地 Agent → 自定义 Agent → 添加 Agent**。
+2. 填入下表内容，将 `7890` 换成本机 HTTP 代理的端口。参数会保存在 Agent 设置中，请使用不含账号密码的本地代理地址。
+
+   | 字段 | 值 |
+   | --- | --- |
+   | 名称 | Kiro (local proxy) |
+   | 命令 | `/usr/bin/env` |
+   | 参数 | `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=127.0.0.1,localhost,::1 kiro-cli acp` |
+
+   `NO_PROXY` 让 Kiro 直连 DS Bot 的本机团队工具。
+   如果原有的代理例外列表包含其他主机，请保留这些主机，并把上表中的三个回环地址加入同一份列表，用英文逗号分隔。
+   如果环境使用小写变量，在 `kiro-cli` 前也加上 `http_proxy=http://127.0.0.1:7890`、`https_proxy=http://127.0.0.1:7890` 和 `no_proxy=127.0.0.1,localhost,::1`，大小写两套配置都填写实际端口和完整的例外列表。
+
+3. 保存后，在 Bot 设置中选中 **Kiro (local proxy)**。内置的 **Kiro CLI** 使用自己的启动设置。
+4. 从自定义 Agent 的模型列表中选择一个模型，发送消息以验证模型连接。再让 Bot 调用 `list_bots`，确认工具能返回团队成员列表。
+
+## Bot 会话无法打开（`tool/result is outside an open turn` 或回合外孤儿 `tool/result`）
+
+如果报错 `tool/result is outside an open turn` 或 `tool/result does not match an open turn and step`，可能是旧版本在回合结束后裁剪了工具结果（[#2649](https://github.com/Fei-Craft/DS-Bot/issues/2649)），或在轮次之间残留了孤儿 `tool/result` 事件（[#2666](https://github.com/Fei-Craft/DS-Bot/issues/2666)）。DS Bot 会以只读方式隔离该会话，不会修改原日志。按以下步骤诊断并恢复历史：
+
+1. 退出 DS Bot 以及使用同一数据目录的所有 DSH 实例。
+2. 在任何 DSH 安装目录或 npm 项目之外新建一个空文件夹，并在该文件夹中打开终端。使用 Node.js 24 或更新版本运行以下命令，以免 npm 复用本地已安装的 `ds-bot`：
+
+   ```sh
+   # 可选：先运行 fail-all 诊断，一次列出全部违规项
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session --check "/path/to/session.v4.jsonl.zstd"
+
+   # 生成经过校验的修复副本，不修改原文件
+   npm exec --legacy-peer-deps --package=ds-bot \
+     --package=@deepseek-ai/cordis@4.1.0 \
+     --package=@deepseek-ai/dsh-error@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-scope@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session@0.2.2-rc.5 \
+     --package=@deepseek-ai/dsh-session-format-catalog@0.2.2-rc.5 \
+     -- ds-bot repair-session "/path/to/session.v4.jsonl.zstd" "/path/to/repaired.zstd"
+   ```
+
+   该命令仅为离线修复安装指定版本的 DSH 库，不会更改已安装的插件或 DSH。输入报错中给出的日志路径，并指定一个尚不存在的输出文件（或使用 `--in-place "/path/to/session.v4.jsonl.zstd"`，会先在同目录写入带 SHA-256 校验的 `.corrupt-*.bak` 备份后再原子替换）。命令支持移回回合外替换块、修剪孤儿 `tool/result` 簇、从 0 重编 `seq` 并重写全部事件引用，写入前会通过 DSH 严格 v4 校验；无法安全修复的损坏会拒绝写入并输出全部违规清单。
+3. 把原文件（或 `.corrupt-*.bak` 备份）保存到会话存储目录之外。将修复后的副本放回原路径并使用原文件名。如果 `storages/session_projcache/sessions/` 中有该会话的 JSON 缓存文件，也先将其移走，让 DSH 重建缓存，然后重启 DS Bot。
+
 ## 还没发出的消息里，「@名字」显示成文件
 
 **在哪里：** 你自己的消息还在等待时：刚按下发送的一瞬间，或者 Bot 正忙、消息在排队的时候。

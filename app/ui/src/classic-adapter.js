@@ -1,8 +1,10 @@
 // Desktop Classic Agent adapter: encapsulates classic session list metadata,
 // Bot <-> Classic surface position memory, and Classic Agent CRUD / session-control
 // calls behind a dedicated interface that W8 (#2515) can extend cleanly.
-import { pruneDrafts } from '../../../ds-bot/src/client/draft-keep.js'
+import { agentSessionToReuse, singleFlight } from '../../../ds-bot/src/client/agent-new.js'
 import { writeMode } from '../../../ds-bot/src/client/surface.js'
+import { pruneRemovedChatDrafts } from '../../../ds-bot/src/client/team-core/index.js'
+import { activityTime, mergeActivityTime } from '../../../ds-bot/src/shared/conversation-order.js'
 
 /**
  * Create the standalone desktop Classic Agent adapter.
@@ -10,14 +12,16 @@ import { writeMode } from '../../../ds-bot/src/client/surface.js'
  * Interface contract for W8 (#2515):
  * - Query/state helpers: `isAgentSession(id)`, `latestAgentSession(agentId)`,
  *   `noteShown(id, rosterSnap)`, `noteTeamSession(id)`, `onHydrated(rosterSnap)`,
- *   `refreshClassicSessions()`
+ *   `initialLandingSession(rosterSnap, remembered)`, `refreshClassicSessions()`
  * - Actions (`adapter.actions`):
  *   - Surface & opening: `setSurface`, `openAgentSession`, `addAgent`, `openAgent`,
- *     `newAgentSession`, `archiveAgentSession`, `renameAgentSession`, `removeAgent`,
- *     `stopAgent`, `createClassicSession`, `startPresetCreator`, `refreshClassicSessions`
+ *     `newAgentSession`, `archiveAgentSession`, `renameAgentSession`, `forkSession`,
+ *     `setClassicWorkDir`, `removeAgent`, `stopAgent`, `stopSubagent`,
+ *     `createClassicSession`, `startPresetCreator`, `refreshClassicSessions`
  *   - Per-session controls: `sessionControls`, `selectSessionModel`, `setSessionPermission`,
  *     `sessionCommands`, `runSessionCommand`, `sessionSkills`, `sessionFiles`,
- *     `answerUserQuestion`, `dismissUserQuestion`, `updateSessionQueue`, `steerSessionQueue`
+ *     `recordSessionFeedback`, `answerUserQuestion`, `dismissUserQuestion`,
+ *     `holdUserQuestion`, `updateSessionQueue`, `steerSessionQueue`
  */
 export function createClassicAdapter({
   call,
@@ -29,7 +33,7 @@ export function createClassicAdapter({
   hasBrowser,
   browserTabs,
   classicBrowserOwner,
-  pruneStaleWorkspace,
+  switchWorkspaceForSession,
   pruneFailedSends,
   getActions,
 }) {
@@ -40,6 +44,7 @@ export function createClassicAdapter({
   let lastTeamSession = null
   let lastAgentSession = null
   const agentNewInFlight = new Map()
+  const pendingAgentSession = new Map()
   let classicSeq = 0
 
   const isAgentSession = id => Boolean(id && roster.getSnapshot().agentOf?.[id] !== undefined)
@@ -50,8 +55,8 @@ export function createClassicAdapter({
     if (ids.length === 0) return undefined
     const list = sessions.getSnapshot().byId
     return [...ids].sort((a, b) => {
-      const diff = (list[b]?.updatedAt ?? 0) - (list[a]?.updatedAt ?? 0)
-      return diff !== 0 ? diff : ids.indexOf(b) - ids.indexOf(a)
+      const diff = activityTime(list[b]?.updatedAt) - activityTime(list[a]?.updatedAt)
+      return diff || ids.indexOf(b) - ids.indexOf(a)
     })[0]
   }
 
@@ -74,7 +79,7 @@ export function createClassicAdapter({
             id: item.id,
             title: item.title || prev.title || '',
             displayTitle: item.title || prev.displayTitle || '',
-            updatedAt: Math.max(prev.updatedAt ?? 0, item.updatedAt ?? 0),
+            updatedAt: mergeActivityTime(prev.updatedAt, item.updatedAt),
             running: item.running === true,
             blank: item.blank === true,
             ...(item.workspaceId ? { workspaceId: item.workspaceId } : {}),
@@ -98,7 +103,8 @@ export function createClassicAdapter({
     }
   }
 
-  const initialLandingSession = (indexed) => {
+  const initialLandingSession = (indexed, remembered = null) => {
+    if (remembered && indexed.agentOf?.[remembered] !== undefined) return remembered
     const firstAgent = (indexed.agents ?? [])[0]
     return firstAgent ? (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0]) : undefined
   }
@@ -106,7 +112,8 @@ export function createClassicAdapter({
   const openAgentSession = (sessionId) => {
     if (!sessionId) return
     nav.bumpNavSeq()
-    const switched = sessionId !== shown.getSnapshot()
+    const prevShown = shown.getSnapshot()
+    const switched = sessionId !== prevShown
     const fromInbox = ui.getSnapshot().inbox === true
     lastAgentSession = sessionId
     const hasClassicBrowser = Boolean(
@@ -116,7 +123,7 @@ export function createClassicAdapter({
     )
     show(sessionId)
     ui.set((state) => {
-      const rp = switched ? pruneStaleWorkspace(state.rightPanel) : state.rightPanel
+      const rp = switched ? switchWorkspaceForSession(prevShown, sessionId, state.rightPanel, Boolean(state.details)) : state.rightPanel
       const hasWorkspace = rp !== null && rp.tabs.length > 0
       const keepBrowser = Boolean(state.details && state.view === 'browser' && hasClassicBrowser)
       const keepWorkspace = Boolean(state.details && hasWorkspace)
@@ -138,6 +145,7 @@ export function createClassicAdapter({
         menu: null,
         palette: null,
         groupSearch: null,
+        groupActivity: null,
         shortcuts: false,
         inbox: false,
         inboxTarget: fromInbox ? sessionId : null,
@@ -175,6 +183,7 @@ export function createClassicAdapter({
       menu: null,
       palette: null,
       groupSearch: null,
+      groupActivity: null,
       settings: null,
       releaseNotes: null,
       shortcuts: false,
@@ -232,30 +241,46 @@ export function createClassicAdapter({
     if (agent === undefined) return undefined
     const agentPreset = typeof options?.agentPreset === 'string' && options.agentPreset.trim() !== '' ? options.agentPreset.trim() : undefined
     const flightKey = agentPreset ? `${agentId}:${agentPreset}` : agentId
-    const existing = agentNewInFlight.get(flightKey)
-    if (existing) return existing
-    const workPromise = (async () => {
+    return singleFlight(agentNewInFlight, flightKey, async () => {
+      const list = sessions.getSnapshot()
       const latest = latestAgentSession(agentId)
-      const latestRow = latest ? sessions.getSnapshot().byId[latest] : undefined
+      if (!agentPreset) {
+        const pending = pendingAgentSession.get(agentId)
+        const pendingRow = pending !== undefined ? list.byId[pending] : undefined
+        const agentHasPending = pending !== undefined && (agent.sessions ?? []).includes(pending)
+        if (pending !== undefined && ((pendingRow !== undefined && agentHasPending) || pendingRow?.blank === false)) {
+          pendingAgentSession.delete(agentId)
+        }
+        const candidateLatest = pending !== undefined && !agentHasPending && pendingRow?.blank === true ? pending : latest
+        const reuse = agentSessionToReuse(list, candidateLatest, pendingAgentSession.get(agentId))
+        if (reuse !== undefined) {
+          actions.openAgentSession(reuse)
+          return reuse
+        }
+      }
+      const latestRow = latest ? list.byId[latest] : undefined
       const { sessionId } = await after(call('agent-session', {
         agentId,
-        ...(latestRow?.workspaceId ? { workspaceId: latestRow.workspaceId } : {}),
+        ...(typeof options?.workDir === 'string'
+          ? { workDir: options.workDir }
+          : (latestRow?.workspaceId ? { workspaceId: latestRow.workspaceId } : {})),
         ...(agentPreset ? { agentPreset } : {}),
       }))
+      if (!agentPreset && sessions.getSnapshot().byId[sessionId] === undefined) {
+        pendingAgentSession.set(agentId, sessionId)
+      }
       editRow(sessionId, row => ({ ...row, id: sessionId, updatedAt: Date.now(), blank: true }))
       actions.openAgentSession(sessionId)
       void fetchClassicSessions()
       return sessionId
-    })().finally(() => { agentNewInFlight.delete(flightKey) })
-    agentNewInFlight.set(flightKey, workPromise)
-    return workPromise
+    })
   }
 
   const archiveAgentSession = async (agentId, sessionId) => {
     const actions = getActions()
     await after(call('agent-archive', { agentId, sessionId }))
-    questionDrafts?.pruneChats([sessionId])
-    pruneDrafts([sessionId])
+    if (pendingAgentSession.get(agentId) === sessionId) pendingAgentSession.delete(agentId)
+    pruneRemovedChatDrafts([sessionId], questionDrafts)
     pruneFailedSends([sessionId])
     if (lastAgentSession === sessionId) lastAgentSession = null
     if (shown.getSnapshot() === sessionId) {
@@ -276,13 +301,50 @@ export function createClassicAdapter({
     void fetchClassicSessions()
   }
 
+  const forkSession = async (sessionId, options = {}) => {
+    const actions = getActions()
+    if (!sessionId) return undefined
+    const res = await after(call('session-fork', {
+      sessionId,
+      ...(Number.isSafeInteger(options?.atSeq) && options.atSeq >= 0 ? { atSeq: options.atSeq } : {}),
+    }))
+    const forkedId = res?.sessionId
+    if (typeof forkedId === 'string' && forkedId !== '') {
+      editRow(forkedId, row => ({ ...row, id: forkedId, updatedAt: Date.now(), blank: false }))
+      actions.openAgentSession(forkedId)
+      void fetchClassicSessions()
+    }
+    return forkedId
+  }
+
+  const setClassicWorkDir = async (sessionId, path) => {
+    const actions = getActions()
+    const snap = roster.getSnapshot()
+    if (snap.readOnly) return undefined
+    const agentId = (sessionId && snap.agentOf?.[sessionId]) ?? (snap.agents ?? [])[0]?.id
+    if (!agentId) return undefined
+    const prevRow = sessionId ? sessions.getSnapshot().byId?.[sessionId] : undefined
+    const wasBlank = prevRow?.blank === true && !(Array.isArray(prevRow?.projectionValues?.turnOutline) && prevRow.projectionValues.turnOutline.length > 0)
+    const { sessionId: nextId } = await after(call('agent-session', {
+      agentId,
+      workDir: typeof path === 'string' ? path : '',
+    }))
+    editRow(nextId, row => ({ ...row, id: nextId, updatedAt: Date.now(), blank: true }))
+    actions.openAgentSession(nextId)
+    if (wasBlank && sessionId && sessionId !== nextId) {
+      void actions.archiveAgentSession(agentId, sessionId).catch(() => {})
+    }
+    void fetchClassicSessions()
+    return nextId
+  }
+
   const removeAgent = async (agentId) => {
     const actions = getActions()
     const owned = roster.getSnapshot().agentsById?.[agentId]?.sessions ?? []
     const result = await after(call('remove-agent', { agentId }))
+    pendingAgentSession.delete(agentId)
     if (owned.length > 0) {
-      questionDrafts?.pruneChats(owned)
-      pruneDrafts(owned)
+      pruneRemovedChatDrafts(owned, questionDrafts)
       pruneFailedSends(owned)
     }
     if (owned.includes(lastAgentSession)) lastAgentSession = null
@@ -297,6 +359,10 @@ export function createClassicAdapter({
   }
 
   const stopAgent = (agentId, sessionId) => after(call('stop-agent', sessionId ? { agentId, sessionId } : { agentId }))
+  const stopSubagent = (sessionId, parentSessionId) => after(call('stop-subagent', {
+    sessionId,
+    ...(parentSessionId ? { parentSessionId } : {}),
+  }))
 
   const createClassicSession = (options = {}) => {
     const actions = getActions()
@@ -327,6 +393,8 @@ export function createClassicAdapter({
 
   const sessionControlActions = {
     stopAgent,
+    stopSubagent,
+    setClassicWorkDir,
     createClassicSession,
     startPresetCreator,
     refreshClassicSessions,
@@ -349,8 +417,14 @@ export function createClassicAdapter({
     })),
     sessionSkills: sessionId => call('session-skills', { sessionId }),
     sessionFiles: (sessionId, query = '') => call('session-files', { sessionId, query }),
+    recordSessionFeedback: (sessionId, { text, category } = {}) => after(call('session-feedback', {
+      sessionId,
+      ...(typeof text === 'string' && text.trim() !== '' ? { text: text.trim() } : {}),
+      ...(typeof category === 'string' && category !== '' ? { category } : {}),
+    })),
     answerUserQuestion: (sessionId, requestId, answers) => after(call('session-question-answer', { sessionId, requestId, answers })),
     dismissUserQuestion: (sessionId, requestId) => after(call('session-question-dismiss', { sessionId, requestId })),
+    holdUserQuestion: (sessionId, requestId, held = true) => after(call('session-question-hold', { sessionId, requestId, held })),
     updateSessionQueue: (sessionId, itemId, action) => after(call('session-queue-update', { sessionId, itemId, action })),
     steerSessionQueue: (sessionId, itemIds) => after(call('session-queue-update', {
       sessionId,
@@ -365,6 +439,7 @@ export function createClassicAdapter({
     newAgentSession,
     archiveAgentSession,
     renameAgentSession,
+    forkSession,
     removeAgent,
   }
 

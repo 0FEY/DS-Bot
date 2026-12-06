@@ -7,7 +7,7 @@ import { checkKey, install, keyRefFor } from '../src/host/providers.js'
 // A DSH with the official DeepSeek route, an account route, and the pi-ai adapter: its
 // directory offers catalog providers, and its settings take path writes the way DSH's
 // do, under a revision. Routes come and go with the pi-ai section.
-function dsh({ keys = {}, readOnly = [], user = {}, base = {}, catalog = { anthropic: ['claude-a', 'claude-b'], moonshotai: ['kimi-k3'] } } = {}) {
+function dsh({ keys = {}, readOnly = [], user = {}, base = {}, catalog = { anthropic: ['claude-a', 'claude-b'], moonshotai: ['kimi-k3'] }, resolveModelInfo } = {}) {
   const store = { ...keys }
   const writes = []
   const listeners = new Map()
@@ -62,7 +62,8 @@ function dsh({ keys = {}, readOnly = [], user = {}, base = {}, catalog = { anthr
         ...Object.keys(catalog).map(id => ({ provider: id, displayName: id, settingsNs: 'llm-pi-ai', settingsPath: ['providers', id], declared: false })),
         ...routes().filter(id => !(id in catalog)).map(id => ({ provider: id, displayName: piValue().providers[id].displayName ?? id, settingsNs: 'llm-pi-ai', settingsPath: ['providers', id], declared: true })),
       ],
-      discoverModels: async (ns, request) => { discovered.push([ns, request]); return [{ id: 'relay-1', name: 'Relay One', contextWindow: 128000, inputModalities: ['text'] }, { id: 'relay-2' }] },
+      discoverModels: async (ns, request) => { discovered.push([ns, request]); return request?.provider && catalog[request.provider] ? catalog[request.provider].map(id => ({ id, name: id, contextWindow: 200000, inputModalities: ['text', 'image'] })) : [{ id: 'relay-1', name: 'Relay One', contextWindow: 128000, inputModalities: ['text'] }, { id: 'relay-2' }] },
+      ...(resolveModelInfo ? { resolveModelInfo } : {}),
     },
   }
   const rt = { ctx, state: { bots: {} } }
@@ -319,38 +320,47 @@ test('an existing custom provider refreshes through its saved profile without a 
   assert.deepEqual(store, { RELAY_API_KEY: 'sk' })
 })
 
-test('a protocol whose listing pi-ai cannot read offers no refresh entry', async () => {
-  const user = { providers: { gem: { api: 'google-generative-ai', baseURL: 'https://gem.example/v1beta', models: [{ id: 'g' }] } } }
+test('a protocol whose listing pi-ai cannot read offers no refresh entry; Gemini\'s it can', async () => {
+  const user = { providers: {
+    gem: { api: 'google-generative-ai', baseURL: 'https://gem.example/v1beta', models: [{ id: 'g' }] },
+    odd: { api: 'bedrock-converse', baseURL: 'https://odd.example', models: [{ id: 'o' }] },
+  } }
   const { rt } = dsh({ user })
-  assert.equal(row(await rt.providersView(), 'gem').refreshable, false)
+  const view = await rt.providersView()
+  assert.equal(row(view, 'gem').refreshable, true)
+  assert.equal(row(view, 'odd').refreshable, false)
 })
 
-test('refreshing saves only the model list, keeps advanced fields, and leaves the Bot model alone', async () => {
+test('saving a provider writes only the fields it names, keeps advanced fields, and leaves the Bot model alone', async () => {
   const user = { providers: { relay: {
     displayName: 'Relay', api: 'openai-completions', baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY',
     compat: { supportsDeveloperRole: false, supportsStore: false, maxTokensField: 'max_tokens', requiresReasoningContentOnAssistantMessages: true },
     models: [
-      { id: 'relay-1', name: 'Old name', contextWindow: 128000, input: ['text'], compat: { supportsParallelToolCalls: false }, reasoningEfforts: { default: 'high' } },
+      { id: 'relay-1', name: 'Old name', contextWindow: 128000, input: ['text'], compat: { supportsParallelToolCalls: false } },
       { id: 'manual', name: 'Manual', contextWindow: 64000 },
     ],
   } } }
   const { rt, writes } = dsh({ user, keys: { RELAY_API_KEY: 'sk' } })
   rt.state.bots.b1 = { id: 'b1', model: 'relay/relay-1', appliedModel: 'relay/relay-1' }
-  const view = await rt.providersView()
+  const detail = await rt.providerDetail('relay')
+  assert.deepEqual(detail.fields, ['displayName', 'baseURL', 'api', 'models', 'retryPolicy'])
+  assert.deepEqual(detail.models.user.map(model => model.id), ['relay-1', 'manual'])
   writes.length = 0
-  const next = await rt.saveProviderModels({
-    provider: 'relay', revision: view.revision,
-    models: [{ id: 'relay-1', name: 'New name', contextWindow: 256000, inputModalities: ['text', 'image'] }, { id: 'relay-2' }, { id: 'manual' }],
+  const next = await rt.saveProvider({
+    provider: 'relay', revision: detail.revision,
+    patch: { models: [
+      { id: 'relay-1', name: 'New name', contextWindow: 256000, input: ['image', 'text'], compat: { supportsParallelToolCalls: false } },
+      { id: ' relay-2 ' },
+      { id: 'manual', name: 'Manual' },
+    ] },
   })
   assert.deepEqual(writes, [['llm-pi-ai', [{ op: 'set', path: ['providers', 'relay', 'models'], value: [
-    { id: 'relay-1', name: 'New name', contextWindow: 256000, input: ['text', 'image'], compat: { supportsParallelToolCalls: false }, reasoningEfforts: { default: 'high' } },
+    { id: 'relay-1', name: 'New name', contextWindow: 256000, input: ['text', 'image'], compat: { supportsParallelToolCalls: false } },
     { id: 'relay-2' },
-    { id: 'manual', name: 'Manual', contextWindow: 64000 },
+    { id: 'manual', name: 'Manual' },
   ] }]]])
-  const saved = row(next, 'relay')
-  assert.deepEqual(saved.models.map(model => model.id), ['relay-1', 'relay-2', 'manual'])
+  assert.deepEqual(next.models.user.map(model => model.id), ['relay-1', 'relay-2', 'manual'])
   assert.equal(rt.state.bots.b1.model, 'relay/relay-1')
-  // The route itself, its key reference, and its compatibility switches are untouched.
   const profile = rt.ctx.get('settings').describe().find(section => section.ns === 'llm-pi-ai').value.providers.relay
   assert.equal(profile.api, 'openai-completions')
   assert.equal(profile.baseURL, 'https://relay.example/v1')
@@ -358,14 +368,17 @@ test('refreshing saves only the model list, keeps advanced fields, and leaves th
   assert.equal(profile.compat.supportsStore, false)
 })
 
-test('saving models refuses an empty list, a stale preview, and a provider with no editable models', async () => {
-  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }] } } }
+test('saving refuses an empty list on a declared route, a field the route does not own, and a stale page', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }] }, anthropic: {} } }
   const { rt } = dsh({ user })
-  const view = await rt.providersView()
-  await assert.rejects(rt.saveProviderModels({ provider: 'relay', revision: view.revision, models: [] }), /at least one model/)
-  await assert.rejects(rt.saveProviderModels({ provider: 'deepseek-official', models: [{ id: 'm' }] }), /No editable provider|changed here/)
-  await rt.ctx.get('settings').mutate('llm-pi-ai', [], view.revision)
-  await assert.rejects(rt.saveProviderModels({ provider: 'relay', revision: view.revision, models: [{ id: 'a' }] }), /changed in another window/)
+  const detail = await rt.providerDetail('relay')
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { models: [] } }), /at least one model/)
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { models: [{ id: 'a' }, { id: 'a' }] } }), /same id/)
+  await assert.rejects(rt.saveProvider({ provider: 'anthropic', revision: detail.revision, patch: { api: 'openai-completions' } }), /cannot change api/)
+  await assert.rejects(rt.saveProvider({ provider: 'deepseek-account', patch: { models: [{ id: 'm' }] } }), /cannot change models/)
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { baseURL: 'ftp://x' } }), /http or https/)
+  await rt.ctx.get('settings').mutate('llm-pi-ai', [], detail.revision)
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { models: [{ id: 'a' }] } }), /changed in another window/)
 })
 
 test('a discovery failure leaves the saved list untouched', async () => {
@@ -380,35 +393,177 @@ test('a discovery failure leaves the saved list untouched', async () => {
 })
 
 
-test('retained models keep explicit metadata before catalog defaults fill absent fields', async () => {
-  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [
-    { id: 'relay-1', contextWindow: 64000, input: ['text'], name: 'My Model' },
-  ] } } }
+test('an empty list on a catalog route serves its catalog again, and null restores a field', async () => {
+  const user = { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY', baseURL: 'https://proxy.example', models: [{ id: 'claude-a' }] } } }
   const { rt, writes } = dsh({ user })
-  const view = await rt.providersView()
-  await rt.saveProviderModels({ provider: 'relay', revision: view.revision, models: [{ id: 'relay-1' }] })
-  const models = writes.at(-1)[1][0].value
-  assert.equal(models[0].contextWindow, 64000)
-  assert.deepEqual(models[0].input, ['text'])
-  assert.equal(models[0].name, 'My Model')
+  const detail = await rt.providerDetail('anthropic')
+  assert.deepEqual(detail.fields, ['baseURL', 'models', 'modelOverrides', 'retryPolicy'])
+  assert.equal(detail.baseURL.value, 'https://proxy.example')
+  writes.length = 0
+  await rt.saveProvider({ provider: 'anthropic', revision: detail.revision, patch: { models: [], baseURL: null } })
+  assert.deepEqual(writes, [['llm-pi-ai', [
+    { op: 'unset', path: ['providers', 'anthropic', 'models'] },
+    { op: 'unset', path: ['providers', 'anthropic', 'baseURL'] },
+  ]]])
 })
 
-test('saving models normalizes incoming reasoningEfforts and never resurrects stale efforts on invalid or off-only input', async () => {
+test('a key typed on the page names the derived reference, and removing it restores native sign-in', async () => {
+  const user = { providers: { anthropic: {} } }
+  const { rt, writes, store } = dsh({ user })
+  rt.ctx.llm.listConfigurableProviders = ((list) => () => list().map(entry => (entry.provider === 'anthropic' ? { ...entry, nativeAuth: { env: ['ANTHROPIC_API_KEY'], oauth: false } } : entry)))(rt.ctx.llm.listConfigurableProviders)
+  let detail = await rt.providerDetail('anthropic')
+  assert.deepEqual(detail.key, { ref: 'ANTHROPIC_API_KEY', configured: false, writable: true })
+  assert.deepEqual(detail.env, [{ name: 'ANTHROPIC_API_KEY', configured: false }])
+  writes.length = 0
+  detail = await rt.saveProvider({ provider: 'anthropic', revision: detail.revision, key: 'sk-ant' })
+  assert.deepEqual(writes, [['llm-pi-ai', [{ op: 'set', path: ['providers', 'anthropic', 'apiKeyEnv'], value: 'ANTHROPIC_API_KEY' }]], ['set', 'ANTHROPIC_API_KEY']])
+  assert.equal(detail.key.configured, true)
+  writes.length = 0
+  await rt.saveProvider({ provider: 'anthropic', revision: detail.revision, key: null })
+  assert.deepEqual(writes, [['llm-pi-ai', [{ op: 'unset', path: ['providers', 'anthropic', 'apiKeyEnv'] }]], ['unset', 'ANTHROPIC_API_KEY']])
+  assert.deepEqual(store, {})
+})
+
+test('a save the settings refuse leaves the stored key where it was', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY', models: [{ id: 'a' }] } } }
+  const { rt, store } = dsh({ user, keys: { RELAY_API_KEY: 'sk-relay' } })
+  const detail = await rt.providerDetail('relay')
+  rt.ctx.get('settings').mutate = async () => { throw new Error('llm-pi-ai: the schema refused it') }
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { baseURL: 'https://other.example/v1' }, key: null }), /schema refused/)
+  assert.deepEqual(store, { RELAY_API_KEY: 'sk-relay' })
+})
+
+test('a key the environment supplies is used but not removed from the page', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY', models: [{ id: 'a' }] } } }
+  const { rt, writes } = dsh({ user })
+  rt.ctx.get('credentials').describe = async ref => (ref === 'RELAY_API_KEY' ? { configured: true, source: 'env', writable: true } : { configured: false, writable: true })
+  const detail = await rt.providerDetail('relay')
+  assert.equal(detail.key.source, 'env')
+  writes.length = 0
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, key: null }), /set outside DS Bot/)
+  assert.deepEqual(writes, [])
+})
+
+test('model rows keep their other fields but no prototype keys, and DeepSeek text models lose image limits', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }] } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  const row = JSON.parse('{"id":"a","__proto__":{"polluted":true},"compat":{"supportsStore":false}}')
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { models: [row] } })
+  const saved = writes.at(-1)[1][0].value[0]
+  assert.deepEqual(Object.keys(saved), ['id', 'compat'])
+  assert.equal(Object.getPrototypeOf(saved), Object.prototype)
+  const other = dsh()
+  const deepseek = await other.rt.providerDetail('deepseek-official')
+  await other.rt.saveProvider({ provider: 'deepseek-official', revision: deepseek.revision, patch: { models: [{ id: 'deepseek-flash', imagePixelBudget: 4, imageMaxBytes: 9 }] } })
+  assert.deepEqual(other.writes.at(-1), ['llm-deepseek', [{ op: 'set', path: ['models'], value: [{ id: 'deepseek-flash' }] }]])
+})
+
+test('a backoff whose first delay outlasts the longest is refused before DSH sees it', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }] } } }
+  const { rt } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'always', backoff: { initialDelayMs: 5000, maxDelayMs: 1000 } } } }), /cannot be longer/)
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'always', backoff: { maxDelayMs: 2 ** 31 } } } }), /at most 2147483647/)
+})
+
+test('a retry policy and model customizations are written leaf by leaf; fields the page did not restate stay', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }], retryPolicy: { mode: 'normal', maxRetries: 2, backoff: { initialDelayMs: 500, maxDelayMs: 9000 } } } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'normal', maxRetries: 4, backoff: { initialDelayMs: 500, maxDelayMs: 9000 } } } })
+  assert.deepEqual(writes.at(-1)[1], [{ op: 'set', path: ['providers', 'relay', 'retryPolicy', 'maxRetries'], value: 4 }])
+  const again = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: again.revision, patch: { retryPolicy: { mode: 'always', backoff: { initialDelayMs: 500 } } } })
+  assert.deepEqual(writes.at(-1)[1], [
+    { op: 'unset', path: ['providers', 'relay', 'retryPolicy', 'maxRetries'] },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'mode'], value: 'always' },
+    { op: 'unset', path: ['providers', 'relay', 'retryPolicy', 'backoff', 'maxDelayMs'] },
+  ])
+})
+
+test('a switch between the OpenAI protocols keeps compatibility switches set by hand', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', compat: { supportsDeveloperRole: true, supportsStore: false }, models: [{ id: 'a' }] } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { api: 'openai-responses' } })
+  assert.deepEqual(writes.at(-1)[1][1], { op: 'set', path: ['providers', 'relay', 'compat'], value: { supportsDeveloperRole: true } })
+})
+
+test('a Gemini route can list its models; the environment key on an add page says where it comes from', async () => {
+  const user = { providers: { gem: { api: 'google-generative-ai', baseURL: 'https://generativelanguage.googleapis.com/v1beta', models: [{ id: 'g' }] } } }
+  const { rt } = dsh({ user })
+  assert.equal((await rt.providerDetail('gem')).models.listable, true)
+  rt.ctx.get('credentials').describe = async ref => (ref === 'MOONSHOTAI_API_KEY' ? { configured: true, source: 'env', writable: true } : { configured: false, writable: true })
+  const adding = await rt.providerDetail('moonshotai')
+  assert.deepEqual(adding.key, { ref: 'MOONSHOTAI_API_KEY', configured: true, writable: true, source: 'env' })
+})
+
+test('a protocol typed on the page but not saved is asked as a draft, without the stored key', async () => {
+  const user = { providers: { relay: { baseURL: 'https://relay.example/v1', apiKeyEnv: 'RELAY_API_KEY', models: [{ id: 'a' }] } } }
+  const { rt, discovered } = dsh({ user, keys: { RELAY_API_KEY: 'sk-relay' } })
+  await rt.discoverModels({ provider: 'relay', api: 'anthropic-messages' })
+  assert.deepEqual(discovered.at(-1)[1], { baseURL: 'https://relay.example/v1', api: 'anthropic-messages' })
+  await rt.discoverModels({ provider: 'relay', api: 'openai-completions' })
+  assert.equal(discovered.at(-1)[1].provider, 'relay')
+})
+
+test('a protocol change on a declared route takes that protocol\'s compatibility switches', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', compat: { supportsStore: false, maxTokensField: 'max_tokens' }, models: [{ id: 'a' }] } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  writes.length = 0
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { api: 'anthropic-messages' } })
+  assert.deepEqual(writes.at(-1)[1], [
+    { op: 'set', path: ['providers', 'relay', 'api'], value: 'anthropic-messages' },
+    { op: 'unset', path: ['providers', 'relay', 'compat'] },
+  ])
+})
+
+test('a retry policy is checked and written by field; null puts the inherited one back', async () => {
+  const user = { providers: { relay: { api: 'openai-completions', baseURL: 'https://relay.example/v1', models: [{ id: 'a' }], retryPolicy: { mode: 'always' } } } }
+  const { rt, writes } = dsh({ user })
+  const detail = await rt.providerDetail('relay')
+  assert.deepEqual(detail.retry.value, { mode: 'always' })
+  assert.ok(detail.retry.codes.includes('RATE_LIMIT'))
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'normal', retryableCodes: [] } } }), /at least one error/)
+  await assert.rejects(rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'normal', backoff: { jitterRatio: 2 } } } }), /between 0 and 1/)
+  writes.length = 0
+  await rt.saveProvider({ provider: 'relay', revision: detail.revision, patch: { retryPolicy: { mode: 'normal', maxRetries: 2, retryableCodes: ['RATE_LIMIT', 'MY_CODE'], backoff: { initialDelayMs: 1000 } } } })
+  assert.deepEqual(writes.at(-1)[1], [
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'mode'], value: 'normal' },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'maxRetries'], value: 2 },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'retryableCodes'], value: ['RATE_LIMIT', 'MY_CODE'] },
+    { op: 'set', path: ['providers', 'relay', 'retryPolicy', 'backoff'], value: { initialDelayMs: 1000 } },
+  ])
+  const again = await rt.providerDetail('relay')
+  await rt.saveProvider({ provider: 'relay', revision: again.revision, patch: { retryPolicy: null } })
+  assert.deepEqual(writes.at(-1)[1], [{ op: 'unset', path: ['providers', 'relay', 'retryPolicy'] }])
+})
+
+test('a catalog provider is added with the endpoint and models set on its page', async () => {
+  const { rt, writes } = dsh()
+  await rt.addProvider({ provider: 'moonshotai', key: 'sk-moon', config: { baseURL: 'https://moon.example/v1', models: [{ id: 'kimi-k3', contextWindow: 256000 }] } })
+  assert.deepEqual(writes[0], ['llm-pi-ai', [{ op: 'set', path: ['providers', 'moonshotai'], value: { baseURL: 'https://moon.example/v1', models: [{ id: 'kimi-k3', contextWindow: 256000 }], apiKeyEnv: 'MOONSHOTAI_API_KEY' } }]])
+  await assert.rejects(rt.addProvider({ provider: 'anthropic', config: { api: 'openai-completions' } }), /cannot set api/)
+})
+
+test('saving normalizes incoming reasoningEfforts and never resurrects stale efforts on invalid or off-only input', async () => {
   const user = { providers: { relay: { api: 'openai-responses', baseURL: 'https://relay.example/v1', models: [
     { id: 'r1', reasoningEfforts: { low: 'low', high: 'high' } },
     { id: 'r3', reasoningEfforts: { low: 'low', high: 'high' } },
     { id: 'r4', reasoningEfforts: { low: 'low', high: 'high' } },
   ] } } }
   const { rt, writes } = dsh({ user })
-  const view = await rt.providersView()
-  await rt.saveProviderModels({
-    provider: 'relay', revision: view.revision,
-    models: [
+  const detail = await rt.providerDetail('relay')
+  await rt.saveProvider({
+    provider: 'relay', revision: detail.revision,
+    patch: { models: [
       { id: 'r1', reasoningEfforts: false },
       { id: 'r2', reasoningEfforts: { off: 'none', low: 'low', high: 'high', ultra: 'ultra' } },
       { id: 'r3', reasoningEfforts: { off: 'none' } },
       { id: 'r4', reasoningEfforts: { bogus: 'x' } },
-    ],
+    ] },
   })
   const models = writes.at(-1)[1][0].value
   assert.equal(models[0].reasoningEfforts, false)
@@ -416,4 +571,62 @@ test('saving models normalizes incoming reasoningEfforts and never resurrects st
   assert.equal(models[2].reasoningEfforts, undefined)
   assert.equal(models[3].reasoningEfforts, undefined)
   assert.doesNotThrow(() => PiAiConfig({ providers: { relay: { api: 'openai-responses', baseURL: 'https://relay.example/v1', models } } }))
+})
+
+test('built-in pi-ai providers expose reasoningLevels, cache native catalog reasoning across false overrides, and reject >MAX_MODELS on custom create', async () => {
+  let resolveCalls = 0
+  let currentUser = { providers: { anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' }, google: { apiKeyEnv: 'GEMINI_API_KEY' } } }
+  const { rt } = dsh({
+    user: currentUser,
+    catalog: {
+      anthropic: ['claude-haiku-4-5'],
+      google: ['gemini-2.5-pro'],
+    },
+    resolveModelInfo: async (provider, id) => {
+      resolveCalls += 1
+      // Mirror real DSH: an explicit reasoningEfforts: false override suppresses reasoning in resolveModelInfo.
+      const override = currentUser.providers?.[provider]?.modelOverrides?.[id]
+      if (override?.reasoningEfforts === false) return {}
+      if (provider === 'anthropic' && id === 'claude-haiku-4-5') {
+        return { reasoning: { efforts: [{ id: 'off' }, { id: 'minimal' }, { id: 'low' }, { id: 'medium' }, { id: 'high' }] } }
+      }
+      if (provider === 'google' && id === 'gemini-2.5-pro') {
+        return { reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }] } }
+      }
+      return {}
+    },
+  })
+  const anthropic = await rt.providerDetail('anthropic')
+  assert.deepEqual(anthropic.models.reasoningLevels, ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+  assert.equal(anthropic.models.levelsOnly, false)
+  assert.equal(anthropic.models.maxModels, 500)
+  assert.deepEqual(anthropic.models.installed[0].reasoningLevels, ['off', 'minimal', 'low', 'medium', 'high'])
+  assert.equal(resolveCalls, 1)
+
+  // Repeat read reuses the native catalog cache without re-querying resolveModelInfo.
+  await rt.providerDetail('anthropic')
+  assert.equal(resolveCalls, 1)
+
+  // Saving reasoningEfforts: false and reloading still exposes native catalog reasoning levels so turning it back on restores native levels.
+  currentUser.providers.anthropic.modelOverrides = { 'claude-haiku-4-5': { reasoningEfforts: false } }
+  const afterDisable = await rt.saveProvider({
+    provider: 'anthropic',
+    revision: anthropic.revision,
+    patch: { modelOverrides: { 'claude-haiku-4-5': { reasoningEfforts: false } } },
+  })
+  assert.deepEqual(afterDisable.models.overrides, { 'claude-haiku-4-5': { reasoningEfforts: false } })
+  assert.deepEqual(afterDisable.models.installed[0].reasoningLevels, ['off', 'minimal', 'low', 'medium', 'high'])
+  assert.equal(resolveCalls, 1)
+
+  const google = await rt.providerDetail('google')
+  assert.deepEqual(google.models.reasoningLevels, ['minimal', 'low', 'medium', 'high'])
+  assert.equal(google.models.levelsOnly, true)
+  assert.deepEqual(google.models.installed[0].reasoningLevels, ['low', 'medium', 'high'])
+
+  // Creating a custom provider with >500 models refuses explicitly rather than silently truncating.
+  const tooMany = Array.from({ length: 501 }, (_, i) => ({ id: `m-${i}` }))
+  await assert.rejects(
+    rt.addProvider({ custom: true, provider: 'overflow', api: 'openai-completions', baseURL: 'https://overflow.example/v1', key: 'sk-test', models: tooMany }),
+    /At most 500 models can be kept/,
+  )
 })

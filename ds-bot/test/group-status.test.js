@@ -108,6 +108,45 @@ async function openTurn(t, { agentOf, emit, tool }) {
   return read
 }
 
+test('group work status hides vault tool arguments', async (t) => {
+  const host = await start()
+  t.after(host.stop)
+  assert.equal((await host.call('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })).ok, true)
+  host.emit('gb', 'subagent/catalog', { childId: 'helper', label: 'PRIVATE_KEY: private vault purpose' })
+  const helper = JSON.stringify((await host.call('state', {})).value.work)
+  assert.match(helper, /subagent/)
+  assert.doesNotMatch(helper, /private vault purpose|PRIVATE_KEY/)
+  await openTurn(t, host)
+  for (const name of ['request_secret', 'vault_shell', 'bash']) {
+    host.emit('gb', 'tool/call', { callId: name, name, arguments: JSON.stringify({ description: 'private vault purpose', query: 'PRIVATE_KEY' }) })
+    const { value } = await host.call('state', {})
+    const projected = JSON.stringify(value.work)
+    assert.match(projected, new RegExp(name))
+    assert.doesNotMatch(projected, /private vault purpose|PRIVATE_KEY/)
+  }
+})
+
+test('group native shell approval hides vault inputs before the resolver runs', async (t) => {
+  const host = await start()
+  t.after(host.stop)
+  const name = 'PRIVATE_KEY'
+  const purpose = 'private vault purpose'
+  assert.equal((await host.call('secret-set', { name, value: 'synthetic vault value', purpose })).ok, true)
+  await openTurn(t, host)
+  const command = 'echo $DSH_SECRET_' + name
+  host.emit('gb', 'tool/call', { callId: 'vault-approval', name: 'bash', arguments: JSON.stringify({ command, description: purpose }) })
+  const outcome = host.askApproval('gb', { callId: 'vault-approval', toolName: 'bash', reason: purpose, displayReason: { en: command } })
+  const entry = host.rt.approvalsView()[0]
+  try {
+    assert.equal(entry?.tool, 'bash')
+    assert.match(JSON.stringify(entry), /\[secret\]/)
+    assert.doesNotMatch(JSON.stringify(entry), /PRIVATE_KEY|private vault purpose/)
+  } finally {
+    if (entry) host.rt.answerApproval(entry.id, 'reject')
+    await outcome
+  }
+})
+
 test('a group Session\'s approval waits in the team view, frees the round, and the late reply reaches the group', async (t) => {
   const host = await start()
   t.after(host.stop)
@@ -407,6 +446,13 @@ test('a local CLI member streams live work, keeps the round alive, frees it afte
   assert.deepEqual([state.work.bots.b.tool, state.work.bots.b.note], ['cli', 'Run npm test'])
   assert.equal(host.rt.liveOf('gb').toolCount, 2)
 
+  // Thought prose means the CLI is reasoning again: the last tool stops being
+  // the live action even though the turn itself is still open.
+  host.rt.noteLocalAgentEvent('gb', { type: 'thought', text: 'The test failure needs a closer look.' })
+  state = (await host.call('state', {})).value
+  assert.equal(state.activity.b, 'thinking')
+  assert.equal(state.work.bots.b.tool, undefined)
+
   t.mock.timers.tick(1)
   await result.wait()
   assert.deepEqual(result().replies.map(reply => [reply.kind, reply.name]), [['working', 'Writer']])
@@ -424,6 +470,23 @@ test('a local CLI member streams live work, keeps the round alive, frees it afte
   // A turn that actually ran tools is not retried as a promise with no work.
   assert.equal(host.agentOf('gb').calls.length, 1)
   assert.equal(text(host.agentOf('r1').calls[0]), '[Group post from Writer]\nI checked src/schema.js.')
+})
+
+test('a local CLI thought clears its DM tool activity before the turn ends', async (t) => {
+  const host = await start()
+  t.after(host.stop)
+  host.emit('b', 'turn/start', { turn: 1 })
+  host.rt.noteLocalAgentEvent('b', { type: 'activity', text: '▸ Read src/schema.js' })
+  let state = (await host.call('state', {})).value
+  assert.equal(state.activity.b, 'searching')
+  assert.equal(state.work.bots.b.tool, 'read')
+
+  host.rt.noteLocalAgentEvent('b', { type: 'thought', text: 'Now I understand the schema.' })
+  state = (await host.call('state', {})).value
+  assert.equal(state.activity.b, 'thinking')
+  assert.equal(state.work.bots.b.tool, undefined)
+
+  host.emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
 })
 
 test('an unmarked DS Bot MCP call from a local CLI is team work and starts no grace', async (t) => {

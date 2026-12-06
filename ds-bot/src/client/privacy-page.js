@@ -2,15 +2,15 @@
 // Exposes clear controls for DS Bot's optional anonymous telemetry, an inspector for
 // recently sent JSON payloads, and DSH upstream log/feedback controls.
 import { createElement as h, useEffect, useRef, useState } from 'react'
-import { Switch } from './bot-settings.js'
+import { Switch } from './ui/controls.js'
+import { Dialog } from './ui/dialog.js'
 import { ShieldIcon } from './icons.js'
 import { t } from './i18n.js'
 import { SPRING_SHAPE } from './motion.js'
-import { useEscape } from './overlay-hooks.js'
 
 const linkProps = href => ({ className: 'bt-soft bt-soft-sm bt-about-link', href, target: '_blank', rel: 'noopener noreferrer' })
 
-export function PrivacyPage({ actions, run, Section, Row }) {
+export function PrivacyPage({ actions, run, Section, Row, readOnly = false }) {
   const [state, setState] = useState(null)
   const [showLog, setShowLog] = useState(false)
   const [note, setNote] = useState('')
@@ -64,7 +64,7 @@ export function PrivacyPage({ actions, run, Section, Row }) {
       }, h(Switch, {
         label: t('Anonymous usage statistics'),
         on: !disabled && state?.usage === true && state?.noticeAccepted === true,
-        disabled: state === null || disabled,
+        disabled: readOnly || state === null || disabled,
         onChange: usage => save(state?.noticeAccepted === true ? { usage } : { usage, errors: false, noticeAccepted: true }),
       })),
       h(Row, {
@@ -73,32 +73,45 @@ export function PrivacyPage({ actions, run, Section, Row }) {
       }, h(Switch, {
         label: t('Anonymous error reports'),
         on: !disabled && state?.errors === true && state?.noticeAccepted === true,
-        disabled: state === null || disabled,
+        disabled: readOnly || state === null || disabled,
         onChange: errors => save(state?.noticeAccepted === true ? { errors } : { usage: false, errors, noticeAccepted: true }),
       })),
       h(Row, {
         label: t('Anonymous ID'),
         hint: state ? `${state.anonId} · ${t('Rotates monthly on {month}', { month: state.anonMonth })}` : t('Loading…'),
-      }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: state === null, onClick: resetId }, t('Reset'))),
+      }, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || state === null, onClick: resetId }, t('Reset'))),
       h(Row, {
         label: t('Recently sent data'),
         hint: t('Inspect the exact JSON sent from this computer (last 20 entries).'),
       },
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: state === null, 'aria-expanded': showLog, onClick: () => setShowLog(v => !v) }, showLog ? t('Hide') : t('Show')),
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: state === null || recent.length === 0, onClick: clearLog }, t('Clear'))),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || state === null || recent.length === 0, onClick: clearLog }, t('Clear'))),
       showLog ? h('div', { className: 'bt-set-row bt-fb-preview' }, h('pre', { tabIndex: 0, 'aria-label': t('Recently sent data') }, logText)) : null,
       state?.privacyUrl
         ? h(Row, { label: t('Privacy policy') }, h('a', linkProps(state.privacyUrl), t('Open')))
         : null),
     note ? h('div', { key: 'note', className: 'bt-note bt-fb-note', role: 'status' }, note) : null,
     h(Section, { key: 'dsh', title: t('DeepSeek Harness (Engine)') },
+      state?.dshSessionLogWritable === false
+        ? h('div', { className: 'bt-set-row', role: 'status' },
+          h('span', { className: 'bt-set-hint' }, t('Engine settings are read-only in this profile.')))
+        : null,
       h(Row, {
         label: t('Upload Session Log to DeepSeek API'),
         hint: t('Sends incremental session logs to DeepSeek when using the official DeepSeek API. Private Bots are always excluded.'),
-      }, h(Switch, {
+      },
+      state?.dshSessionLogOverridden === true
+        ? h('button', {
+          type: 'button',
+          className: 'bt-mini',
+          disabled: readOnly || state === null || state?.dshSessionLogWritable === false,
+          onClick: () => save({ resetDshSessionLog: true }),
+        }, t('Reset'))
+        : null,
+      h(Switch, {
         label: t('Upload Session Log to DeepSeek API'),
         on: state?.dshSessionLog === true,
-        disabled: state === null,
+        disabled: readOnly || state === null || state?.dshSessionLogWritable === false,
         onChange: dshSessionLog => save({ dshSessionLog }),
       })),
       h(Row, {
@@ -107,7 +120,7 @@ export function PrivacyPage({ actions, run, Section, Row }) {
       }, h(Switch, {
         label: t('Send feedback sessions to DeepSeek'),
         on: state?.dshFeedbackTelemetry === true,
-        disabled: state === null,
+        disabled: readOnly || state === null,
         onChange: dshFeedbackTelemetry => save({ dshFeedbackTelemetry }),
       }))),
   ]
@@ -131,36 +144,41 @@ export function TelemetryNotice({ actions, leaving = false, onDone }) {
       })
   }
 
-  useEscape(() => { if (!leaving) finish(false, false) })
-
-  return h('div', { className: 'bt-priv-layer', 'data-leaving': leaving || undefined },
-    h('div', { className: 'bt-scrim' }),
-    h('div', { className: 'bt-priv-dialog', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'bt-priv-title' },
-      h('div', { className: 'bt-priv-head' },
-        h('span', { className: 'bt-priv-icon', 'aria-hidden': true }, h(ShieldIcon)),
-        h('div', { className: 'bt-priv-head-copy' },
-          h('h2', { id: 'bt-priv-title', className: 'bt-priv-title' }, t('Help improve DS Bot')),
-          h('p', { className: 'bt-priv-sub' }, t('Chats, memories, secrets, file paths, Bot names, private Bots, and IP addresses are never sent.')))),
-      h('div', { className: 'bt-set-card bt-priv-card' },
-        h('div', { className: 'bt-set-row bt-priv-row' },
-          h('div', { className: 'bt-set-copy' },
-            h('span', null, t('Anonymous usage statistics')),
-            h('span', { className: 'bt-set-hint' }, t('Daily active count, versions, OS, and built-in feature toggles. Random ID rotates monthly.'))),
-          h('div', { className: 'bt-set-control' },
-            h(Switch, { label: t('Anonymous usage statistics'), on: usage, disabled: busy, onChange: setUsage }))),
-        h('div', { className: 'bt-set-row bt-priv-row' },
-          h('div', { className: 'bt-set-copy' },
-            h('span', null, t('Anonymous error reports')),
-            h('span', { className: 'bt-set-hint' }, t('Error codes and DS Bot source line frames only — no messages, paths, or chats.'))),
-          h('div', { className: 'bt-set-control' },
-            h(Switch, { label: t('Anonymous error reports'), on: errors, disabled: busy, onChange: setErrors })))),
-      h('p', { className: 'bt-priv-foot-note' },
-        t('Change anytime in Settings → About DS Bot → Privacy.'),
-        ' ',
-        h('a', { className: 'bt-priv-link', href: 'https://dsbot.app/privacy', target: '_blank', rel: 'noopener noreferrer' }, t('Privacy policy'))),
-      h('div', { className: 'bt-priv-actions' },
-        h('button', { type: 'button', className: 'bt-soft', disabled: busy, onClick: () => finish(false, false) }, t('Turn all off')),
-        h('button', { type: 'button', className: 'bt-send bt-priv-confirm', disabled: busy, onClick: () => finish(usage, errors) }, t('Continue')))))
+  return h(Dialog, {
+    open: true,
+    leaving,
+    ariaLabelledBy: 'bt-priv-title',
+    closeOnBackdrop: false,
+    onClose: () => { if (!leaving) finish(false, false) },
+    maskClassName: 'bt-priv-layer',
+    scrimClassName: 'bt-scrim',
+    className: 'bt-priv-dialog',
+  },
+  h('div', { className: 'bt-priv-head' },
+    h('span', { className: 'bt-priv-icon', 'aria-hidden': true }, h(ShieldIcon)),
+    h('div', { className: 'bt-priv-head-copy' },
+      h('h2', { id: 'bt-priv-title', className: 'bt-priv-title' }, t('Help improve DS Bot')),
+      h('p', { className: 'bt-priv-sub' }, t('Chats, memories, secrets, file paths, Bot names, private Bots, and IP addresses are never sent.')))),
+  h('div', { className: 'bt-set-card bt-priv-card' },
+    h('div', { className: 'bt-set-row bt-priv-row' },
+      h('div', { className: 'bt-set-copy' },
+        h('span', null, t('Anonymous usage statistics')),
+        h('span', { className: 'bt-set-hint' }, t('Daily active count, versions, OS, and built-in feature toggles. Random ID rotates monthly.'))),
+      h('div', { className: 'bt-set-control' },
+        h(Switch, { label: t('Anonymous usage statistics'), on: usage, disabled: busy, onChange: setUsage }))),
+    h('div', { className: 'bt-set-row bt-priv-row' },
+      h('div', { className: 'bt-set-copy' },
+        h('span', null, t('Anonymous error reports')),
+        h('span', { className: 'bt-set-hint' }, t('Error codes and DS Bot source line frames only — no messages, paths, or chats.'))),
+      h('div', { className: 'bt-set-control' },
+        h(Switch, { label: t('Anonymous error reports'), on: errors, disabled: busy, onChange: setErrors })))),
+  h('p', { className: 'bt-priv-foot-note' },
+    t('Change anytime in Settings → About DS Bot → Privacy.'),
+    ' ',
+    h('a', { className: 'bt-priv-link', href: 'https://dsbot.app/privacy', target: '_blank', rel: 'noopener noreferrer' }, t('Privacy policy'))),
+  h('div', { className: 'bt-priv-actions' },
+    h('button', { type: 'button', className: 'bt-soft', disabled: busy, onClick: () => finish(false, false) }, t('Turn all off')),
+    h('button', { type: 'button', className: 'bt-send bt-priv-confirm', disabled: busy, onClick: () => finish(usage, errors) }, t('Continue'))))
 }
 
 export const PRIVACY_CSS = `

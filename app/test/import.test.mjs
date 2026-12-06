@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
-import { syncBuiltinESMExports } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -11,8 +11,9 @@ import { setImmediate as nextTurn } from 'node:timers/promises'
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
 import { load } from 'js-yaml'
 import { parse } from 'yaml'
+import { createWinProcessTimeProbe as hostCreateWinProcessTimeProbe, processStartDefault as hostProcessStart, procStatStart as hostProcStatStart, psLstart as hostPsLstart, WIN_NATIVE_UNAVAILABLE as HOST_WIN_NATIVE_UNAVAILABLE } from '../../ds-bot/src/host/home-lock.js'
 import { disk } from '../src/copy-tree.mjs'
-import { copySessions, findTeam, importTeam, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome } from '../src/import.mjs'
+import { copySessions, createWinProcessTimeProbe, findTeam, importTeam, processStartDefault, procStatStart, psLstart, restoreSessions, sessionDirs, sessionIdsOf, teamInUse, teamSizes, userDshHome, WIN_NATIVE_UNAVAILABLE } from '../src/import.mjs'
 
 const write = (path, text) => {
   mkdirSync(dirname(path), { recursive: true })
@@ -874,9 +875,440 @@ describe('finding the team', () => {
     assert.deepEqual(asked, [])
   })
 
+  // #2549: a stalled holder is not a dead one. A stale lock whose recorded process identity
+  // still matches the pid's kernel start time is in use; a mismatch means the pid was reused.
+  test('a stale lock whose process identity still matches is in use, a reused pid is not', () => {
+    const lock = join(from, 'bot', 'state.lock')
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: 'start-of-4242' }))
+    const at = statSync(lock).mtimeMs
+    const stale = at + 120_000
+    const same = { host: 'here', now: stale, isAlive: () => true, processStart: (platform, pid) => pid === 4242 ? 'start-of-4242' : undefined }
+    assert.equal(teamInUse(from, same), true, 'a stalled but alive holder still owns the team')
+    const reused = { ...same, processStart: () => 'start-of-the-reuser' }
+    assert.equal(teamInUse(from, reused), false, 'the pid now belongs to another process')
+    const opaque = { ...same, processStart: () => undefined }
+    assert.equal(teamInUse(from, opaque), true, 'an identity that cannot be read is no evidence of death while the pid is alive')
+    const zombie = { ...same, processStart: () => null }
+    assert.equal(teamInUse(from, zombie), false, 'a confirmed exited zombie must not block import')
+    let checks = 0
+    const exitedMidProbe = { ...same, isAlive: () => ++checks === 1, processStart: () => undefined }
+    assert.equal(teamInUse(from, exitedMidProbe), false, 'a holder exiting during the probe frees the lock on recheck')
+    const opaqueDead = { ...same, isAlive: () => false, processStart: () => undefined }
+    assert.equal(teamInUse(from, opaqueDead), false, 'the lock still frees at once once the pid truly dies')
+    write(lock, JSON.stringify({ pid: 0, host: 'here', pidStart: 'x' }))
+    utimesSync(lock, new Date(at), new Date(at))
+    assert.equal(teamInUse(from, { host: 'here', now: stale }), false, 'a malformed non-positive pid is never in use')
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: 'start-of-4242' }))
+    utimesSync(lock, new Date(at), new Date(at))
+    const dead = { ...same, isAlive: () => false }
+    assert.equal(teamInUse(from, dead), false, 'a dead pid is gone whatever the identity')
+    const elsewhere = { ...same, host: 'other-machine' }
+    assert.equal(teamInUse(from, elsewhere), false, 'a stale lock of another machine stays gone')
+    write(lock, JSON.stringify({ pid: 4242, host: 'here', pidStart: 'start-of-4242' }))
+    assert.equal(teamInUse(from, { ...same, now: statSync(lock).mtimeMs + 59_000 }), true, 'a fresh lock is in use as before')
+  })
+
+  // A process identity must not depend on the machine's timezone: a user crossing timezones,
+  // or a DST jump, would otherwise print a different string for the very same process, and a
+  // live holder would be misread as a reused pid. Only macOS' ps output is timezone-shaped at
+  // all, but the rule is checked on every platform.
+  test('a process identity reads the same whatever timezone the machine is in', (t) => {
+    const saved = process.env.TZ
+    const identity = (zone) => {
+      if (zone === undefined) delete process.env.TZ
+      else process.env.TZ = zone
+      return processStartDefault(process.platform, process.pid)
+    }
+    t.after(() => {
+      if (saved === undefined) delete process.env.TZ
+      else process.env.TZ = saved
+    })
+    const baseline = identity('UTC')
+    assert.equal(typeof baseline, 'string')
+    assert.equal(identity('America/Los_Angeles'), baseline)
+    assert.equal(identity('Asia/Shanghai'), baseline)
+    assert.equal(identity(undefined), baseline)
+  })
+
+  test('procStatStart and psLstart read process identities as the host lock does', () => {
+    const tail = ' S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 19 20'
+    assert.equal(procStatStart(`101 (node)${tail}`, 101), '424242')
+    assert.equal(procStatStart(`101 (DS Bot (v2))${tail}`, 101), '424242')
+    assert.equal(procStatStart(`101 (node)${tail.replace(' S ', ' Z ')}`, 101), null)
+    assert.equal(procStatStart(`101 (node)${tail.replace(' S ', ' X ')}`, 101), null)
+    assert.equal(procStatStart(`101 (node)${tail}`, 102), undefined)
+    assert.equal(psLstart('Ss+  Wed Dec  3 10:20:30 2025    \n'), 'Wed Dec  3 10:20:30 2025')
+    assert.equal(psLstart('Z+   Wed Dec  3 10:20:30 2025    \n'), null)
+    assert.equal(psLstart('\n'), undefined)
+  })
+
+  // A scripted stand-in for child_process.execFileSync: steps are strings it answers as
+  // stdout or Errors it throws, in call order, with every call recorded. The same helper
+  // shape drives the mirrored probe in ds-bot/test/home-lock.test.js.
+  const fakeExecFile = (steps) => {
+    const calls = []
+    const execFile = (file, args, options) => {
+      calls.push({ file, args, options })
+      const step = steps[calls.length - 1]
+      if (step instanceof Error) throw step
+      if (typeof step === 'string') return step
+      throw Object.assign(new Error(`spawnSync ${file} ENOENT`), { code: 'ENOENT' })
+    }
+    return { calls, execFile }
+  }
+
+  // #2706: on a loaded Windows CI runner the first PowerShell cold-starts the CLR and easily
+  // takes longer than a heartbeat-sized timeout, so the probe must carry a real cold-start
+  // budget and trim what startup work it can (-NoLogo, -NoProfile). Because this probe only
+  // ever runs for the import check — never on a hot path — the budget can be generous.
+  test('the Windows probe runs PowerShell without a profile or logo and with a cold-start timeout budget', (t) => {
+    const saved = process.env.SystemRoot
+    process.env.SystemRoot = 'C:\\Windows'
+    t.after(() => {
+      if (saved === undefined) delete process.env.SystemRoot
+      else process.env.SystemRoot = saved
+    })
+    const { calls, execFile } = fakeExecFile(['133820577300000000\n'])
+    assert.equal(processStartDefault('win32', 101, { execFile }), 'win:133820577300000000')
+    assert.equal(calls.length, 1)
+    const [call] = calls
+    assert.equal(call.file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', 'the absolute shell under SystemRoot goes first')
+    assert.deepEqual(call.args.slice(0, 4), ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command'])
+    assert.match(call.args[4], /Get-Process -Id 101/u)
+    assert.equal(call.options.timeout >= 10_000, true, `a cold-starting PowerShell needs a generous budget, got ${call.options.timeout}`)
+    assert.equal(call.options.windowsHide, true)
+    assert.deepEqual(call.options.stdio, ['ignore', 'pipe', 'ignore'])
+  })
+
+  test('the Windows probe maps the shell answer onto the process identity tri-state', (t) => {
+    const saved = process.env.SystemRoot
+    delete process.env.SystemRoot
+    t.after(() => {
+      if (saved === undefined) delete process.env.SystemRoot
+      else process.env.SystemRoot = saved
+    })
+    for (const [stdout, expected, label] of [
+      ['EXITED\n', null, 'an exited process is confirmed dead'],
+      ['DENIED\n', null, 'a foreign elevated service is treated as dead'],
+      ['133820577300000000\n', 'win:133820577300000000', 'a numeric filetime is the identity'],
+      ['  133820577300000000\r\n  ', 'win:133820577300000000', 'surrounding whitespace is trimmed'],
+      ['\n', undefined, 'an empty answer cannot be an identity'],
+      ['   \n', undefined, 'a blank answer cannot be an identity'],
+      ['not-a-filetime\n', undefined, 'a non-numeric answer cannot be an identity'],
+      ['12x3\n', undefined, 'a partially numeric answer cannot be an identity'],
+    ]) {
+      const { calls, execFile } = fakeExecFile([stdout])
+      assert.equal(processStartDefault('win32', 101, { execFile }), expected, label)
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].file, 'powershell.exe', 'without SystemRoot the bare shell is the only candidate')
+    }
+  })
+
+  test('a timed-out or killed Windows probe fails closed and never retries the bare shell', (t) => {
+    const saved = process.env.SystemRoot
+    process.env.SystemRoot = 'C:\\Windows'
+    t.after(() => {
+      if (saved === undefined) delete process.env.SystemRoot
+      else process.env.SystemRoot = saved
+    })
+    for (const [makeError, label] of [
+      [() => Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM' }), 'an ETIMEDOUT timeout'],
+      [() => Object.assign(new Error('killed'), { killed: true, signal: 'SIGTERM' }), 'a probe killed on its timeout without a code'],
+      [() => Object.assign(new Error('exit 1'), { status: 1 }), 'a non-zero exit'],
+    ]) {
+      // The second step must never be consumed: the bare shell is the fallback for a
+      // missing shell only, and retrying a probe that answered badly or timed out would
+      // only double the stall without telling anything new.
+      const { calls, execFile } = fakeExecFile([makeError(), '133820577300000000\n'])
+      assert.equal(processStartDefault('win32', 101, { execFile }), undefined, `${label} fails closed, never confirms death`)
+      assert.equal(calls.length, 1, `${label} must not retry the bare shell`)
+    }
+  })
+
+  test('a missing absolute PowerShell falls back to the bare shell exactly once', (t) => {
+    const saved = process.env.SystemRoot
+    process.env.SystemRoot = 'C:\\Windows'
+    t.after(() => {
+      if (saved === undefined) delete process.env.SystemRoot
+      else process.env.SystemRoot = saved
+    })
+    const enoent = () => Object.assign(new Error('spawnSync ENOENT'), { code: 'ENOENT' })
+    {
+      const { calls, execFile } = fakeExecFile([enoent(), '133820577300000000\n'])
+      assert.equal(processStartDefault('win32', 101, { execFile }), 'win:133820577300000000')
+      assert.deepEqual(calls.map(call => call.file), [
+        'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+        'powershell.exe',
+      ], 'the bare shell answers after the absolute one is missing')
+    }
+    {
+      const { calls, execFile } = fakeExecFile([enoent(), enoent(), '133820577300000000\n'])
+      assert.equal(processStartDefault('win32', 101, { execFile }), undefined, 'a missing bare shell fails closed')
+      assert.equal(calls.length, 2, 'the fallback itself is never retried')
+    }
+    {
+      const { calls, execFile } = fakeExecFile(['133820577300000000\n', enoent()])
+      assert.equal(processStartDefault('win32', 101, { execFile }), 'win:133820577300000000')
+      assert.equal(calls.length, 1, 'a working first probe never pays for the fallback')
+    }
+  })
+
+  test('the Windows probe never spawns a shell for a malformed pid', () => {
+    const { calls, execFile } = fakeExecFile(['133820577300000000\n'])
+    for (const pid of [0, -1, 1.5, NaN, 0x80000000, Number.MAX_SAFE_INTEGER]) {
+      assert.equal(processStartDefault('win32', pid, { execFile }), undefined)
+    }
+    assert.deepEqual(calls, [])
+  })
+
+  test('the native Windows kernel32 probe uses WaitForSingleObject and GetProcessTimes without spawning PowerShell (#2857)', () => {
+    const makeFakeKoffi = ({
+      open = () => ({ h: 1 }),
+      waitResult = 0x102,
+      exitCodeOk = 1,
+      exitCode = 259,
+      lastError = 0,
+      timesOk = 1,
+      creation = 133820577300000000n,
+      // Deliberately populate lpExitTime with non-zero garbage on live processes to prove we never trust it.
+      exit = 0xdeadbeefcafebaben,
+    } = {}) => {
+      const closed = []
+      const opened = []
+      let currentError = lastError
+      const api = {
+        OpenProcess: (access, inherit, pid) => {
+          opened.push({ access, inherit, pid })
+          const res = typeof open === 'function' ? open({ access, inherit, pid, setError: code => { currentError = code } }) : open
+          return res
+        },
+        WaitForSingleObject: (_h, ms) => {
+          assert.equal(ms, 0)
+          return waitResult
+        },
+        GetExitCodeProcess: (_h, lpExitCode) => {
+          if (!exitCodeOk) return 0
+          lpExitCode[0] = exitCode
+          return 1
+        },
+        GetProcessTimes: (_h, lpCreation, lpExit) => {
+          if (!timesOk) return 0
+          lpCreation[0] = Number(creation & 0xffffffffn)
+          lpCreation[1] = Number((creation >> 32n) & 0xffffffffn)
+          lpExit[0] = Number(exit & 0xffffffffn)
+          lpExit[1] = Number((exit >> 32n) & 0xffffffffn)
+          return 1
+        },
+        CloseHandle: (h) => { closed.push(h); return 1 },
+        GetLastError: () => currentError,
+      }
+      const koffi = {
+        load(dll) {
+          assert.equal(dll, 'kernel32.dll')
+          return {
+            func(sig) {
+              const name = /\b(OpenProcess|WaitForSingleObject|GetExitCodeProcess|GetProcessTimes|CloseHandle|GetLastError)\b/u.exec(sig)?.[1]
+              assert.ok(name, `unexpected Win32 signature: ${sig}`)
+              return api[name]
+            },
+          }
+        },
+      }
+      return { koffi, opened, closed }
+    }
+
+    for (const [label, createProbe, startFn, unavailable] of [
+      ['app/import', createWinProcessTimeProbe, processStartDefault, WIN_NATIVE_UNAVAILABLE],
+      ['ds-bot/home-lock', hostCreateWinProcessTimeProbe, hostProcessStart, HOST_WIN_NATIVE_UNAVAILABLE],
+    ]) {
+      // Live process: WAIT_TIMEOUT ignores undefined lpExitTime garbage, returns exact FILETIME, closes handle.
+      const live = makeFakeKoffi({ creation: 133820577300000000n, waitResult: 0x102 })
+      const { calls: psCalls, execFile } = fakeExecFile(['999\n'])
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(live.koffi), execFile }), 'win:133820577300000000', `${label}: live FILETIME`)
+      assert.deepEqual(live.opened, [{ access: 0x00101000, inherit: 0, pid: 4242 }])
+      assert.equal(live.closed.length, 1, `${label}: handle always closed`)
+      assert.equal(psCalls.length, 0, `${label}: PowerShell not spawned when native probe succeeds`)
+
+      // Exited process with lingering handle: WAIT_OBJECT_0 confirms dead (null).
+      const exitedHandle = makeFakeKoffi({ waitResult: 0 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(exitedHandle.koffi), execFile }), null, `${label}: exited handle`)
+      assert.equal(exitedHandle.closed.length, 1)
+
+      // Unexpected WaitForSingleObject failure (WAIT_FAILED): fails closed (undefined).
+      const waitFailed = makeFakeKoffi({ waitResult: 0xffffffff })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(waitFailed.koffi), execFile }), undefined, `${label}: WAIT_FAILED fails closed`)
+      assert.equal(waitFailed.closed.length, 1)
+
+      // SYNCHRONIZE denied (5), fallback to PROCESS_QUERY_LIMITED_INFORMATION (0x1000) + GetExitCodeProcess.
+      const limitedLive = makeFakeKoffi({
+        open: ({ access, setError }) => {
+          if (access === 0x00101000) { setError(5); return null }
+          return { h: 2 }
+        },
+        exitCode: 259,
+      })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(limitedLive.koffi), execFile }), 'win:133820577300000000', `${label}: limited fallback live`)
+      assert.deepEqual(limitedLive.opened.map(entry => entry.access), [0x00101000, 0x1000])
+      assert.equal(limitedLive.closed.length, 1)
+
+      const limitedExited = makeFakeKoffi({
+        open: ({ access, setError }) => {
+          if (access === 0x00101000) { setError(5); return null }
+          return { h: 2 }
+        },
+        exitCode: 0,
+      })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(limitedExited.koffi), execFile }), null, `${label}: limited fallback exited`)
+      assert.equal(limitedExited.closed.length, 1)
+
+      // OpenProcess ERROR_INVALID_PARAMETER (87) -> confirmed exited (null) without retrying.
+      const notFound = makeFakeKoffi({ open: () => null, lastError: 87 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(notFound.koffi), execFile }), null, `${label}: ERROR_INVALID_PARAMETER`)
+      assert.equal(notFound.opened.length, 1)
+
+      // OpenProcess ERROR_ACCESS_DENIED (5) on both rights -> foreign elevated process (null).
+      const denied = makeFakeKoffi({ open: () => null, lastError: 5 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(denied.koffi), execFile }), null, `${label}: ERROR_ACCESS_DENIED`)
+      assert.equal(denied.opened.length, 2)
+
+      // Unknown Win32 error -> fail-closed (undefined) without spawning PowerShell.
+      const unknown = makeFakeKoffi({ open: () => null, lastError: 1450 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(unknown.koffi), execFile }), undefined, `${label}: unknown error fails closed`)
+
+      // GetProcessTimes failure still closes handle and respects access denied vs fail-closed.
+      const timesFailed = makeFakeKoffi({ timesOk: 0, lastError: 1450 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(timesFailed.koffi), execFile }), undefined, `${label}: GetProcessTimes unknown error`)
+      assert.equal(timesFailed.closed.length, 1)
+      const timesDenied = makeFakeKoffi({ timesOk: 0, lastError: 5 })
+      assert.equal(startFn('win32', 4242, { winNative: createProbe(timesDenied.koffi), execFile }), null, `${label}: GetProcessTimes access denied`)
+      assert.equal(timesDenied.closed.length, 1)
+      assert.equal(psCalls.length, 0)
+
+      // When koffi is unavailable, transparently falls back to PowerShell.
+      const fb = fakeExecFile(['133820577300000000\n'])
+      assert.equal(startFn('win32', 4242, { winNative: () => unavailable, execFile: fb.execFile }), 'win:133820577300000000', `${label}: fallback to PowerShell`)
+      assert.equal(fb.calls.length, 1)
+    }
+  })
+
+  test('the real native Windows kernel32 probe matches processStartDefault on Windows (#2857)', { skip: process.platform !== 'win32' }, () => {
+    const koffi = createRequire(import.meta.url)('koffi')
+    const probe = createWinProcessTimeProbe(koffi)
+    const raw = probe(process.pid)
+    assert.match(String(raw), /^\d+$/u)
+    assert.equal(processStartDefault('win32', process.pid), `win:${raw}`)
+    assert.equal(hostProcessStart('win32', process.pid), `win:${raw}`)
+  })
+
+  test('the macOS probe pins UTC, waits a loaded-runner budget and fails closed on timeout', () => {
+    {
+      const { calls, execFile } = fakeExecFile(['Ss+  Wed Dec  3 10:20:30 2025\n'])
+      assert.equal(processStartDefault('darwin', 101, { execFile }), 'Wed Dec  3 10:20:30 2025')
+      assert.equal(calls.length, 1)
+      const [call] = calls
+      assert.equal(call.file, 'ps')
+      assert.deepEqual(call.args, ['-o', 'state=,lstart=', '-p', '101'])
+      assert.equal(call.options.timeout >= 3000, true, `ps on a loaded runner needs more than a heartbeat, got ${call.options.timeout}`)
+      assert.equal(call.options.env.LC_ALL, 'C')
+      assert.equal(call.options.env.TZ, 'UTC0', 'the identity must not depend on the machine timezone')
+    }
+    for (const step of [
+      Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM' }),
+      '\n',
+    ]) {
+      const { calls, execFile } = fakeExecFile([step, 'Ss  Wed Dec  3 10:20:30 2025\n'])
+      assert.equal(processStartDefault('darwin', 101, { execFile }), undefined, 'a timed-out or empty ps fails closed')
+      assert.equal(calls.length, 1, 'ps is never retried')
+    }
+  })
+
+  // app/src/import.mjs and ds-bot/src/host/home-lock.js implement the very same process
+  // identity contract in lockstep: the import must read a running DSH's lock exactly as the
+  // host that wrote it reads it. The same scripted probes must therefore spawn the same
+  // commands with the same options and land on the same tri-state answers in both copies.
+  test('the process identity probes stay in lockstep with the host lock', (t) => {
+    const enoent = () => Object.assign(new Error('spawnSync ENOENT'), { code: 'ENOENT' })
+    const timedOut = () => Object.assign(new Error('ETIMEDOUT'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM' })
+    const scenarios = [
+      { platform: 'win32', systemRoot: 'C:\\Windows', steps: ['133820577300000000\n'] },
+      { platform: 'win32', systemRoot: 'C:\\Windows', steps: ['EXITED\n'] },
+      { platform: 'win32', systemRoot: 'C:\\Windows', steps: ['DENIED\n'] },
+      { platform: 'win32', systemRoot: undefined, steps: ['\n'] },
+      { platform: 'win32', systemRoot: undefined, steps: ['not-a-filetime\n'] },
+      { platform: 'win32', systemRoot: 'C:\\Windows', steps: [timedOut()] },
+      { platform: 'win32', systemRoot: 'C:\\Windows', steps: [enoent(), '133820577300000000\n'] },
+      { platform: 'win32', systemRoot: 'C:\\Windows', steps: [enoent(), enoent()] },
+      { platform: 'darwin', steps: ['Ss+  Wed Dec  3 10:20:30 2025\n'] },
+      { platform: 'darwin', steps: ['Z+   Wed Dec  3 10:20:30 2025\n'] },
+      { platform: 'darwin', steps: [timedOut()] },
+    ]
+    for (const scenario of scenarios) {
+      const saved = process.env.SystemRoot
+      if (scenario.systemRoot === undefined) delete process.env.SystemRoot
+      else process.env.SystemRoot = scenario.systemRoot
+      try {
+        const run = (probe) => {
+          const fresh = scenario.steps.map(step => (step instanceof Error
+            ? Object.assign(new Error(step.message), step)
+            : step))
+          const { calls, execFile } = fakeExecFile(fresh)
+          return { result: probe(scenario.platform, 101, { execFile }), calls }
+        }
+        const app = run(processStartDefault)
+        const host = run(hostProcessStart)
+        const label = `${scenario.platform} with steps ${scenario.steps.map(step => (step instanceof Error ? step.message : JSON.stringify(step))).join(', ')}`
+        assert.deepEqual(app.result, host.result, `the identity result diverged for ${label}`)
+        assert.deepEqual(app.calls, host.calls, `the spawned probe diverged for ${label}`)
+      } finally {
+        if (saved === undefined) delete process.env.SystemRoot
+        else process.env.SystemRoot = saved
+      }
+    }
+    // The pure parsers must not drift either: same answers for the same kernel output.
+    const tail = ' S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 424242 19 20'
+    assert.deepEqual(
+      ['S', 'Z', 'X'].map(state => procStatStart(`101 (node)${tail.replace(' S ', ` ${state} `)}`, 101)),
+      ['S', 'Z', 'X'].map(state => hostProcStatStart(`101 (node)${tail.replace(' S ', ` ${state} `)}`, 101)),
+    )
+    assert.deepEqual(
+      ['Ss+  Wed Dec  3 10:20:30 2025    \n', 'Z+   Wed Dec  3 10:20:30 2025    \n', '\n', '   '].map(output => psLstart(output)),
+      ['Ss+  Wed Dec  3 10:20:30 2025    \n', 'Z+   Wed Dec  3 10:20:30 2025    \n', '\n', '   '].map(output => hostPsLstart(output)),
+    )
+  })
+
   test('reads DSH_HOME as DSH does', () => {
     assert.equal(userDshHome({}), join(homedir(), '.dsh'))
     assert.equal(userDshHome({ DSH_HOME: ' ' }), join(homedir(), '.dsh'))
     assert.equal(userDshHome({ DSH_HOME: '~/dsh-x' }), join(homedir(), 'dsh-x'))
+  })
+
+  test('sessionIdsOf includes room relay rollovers (room.sessionId, room.parts) and task inheritedSegments', () => {
+    const ids = sessionIdsOf({
+      bots: {
+        b1: {
+          id: 'b1',
+          sessionId: 'b1-p2',
+          segments: [{ sessionId: 'b1-p1' }],
+          tasks: [{
+            id: 't1',
+            sessionId: 't1-p2',
+            segments: [{ sessionId: 't1-p1' }],
+            inheritedSegments: [{ sessionId: 'b1-inherited' }],
+          }],
+        },
+      },
+      rooms: {
+        r1: {
+          id: 'r1',
+          sessionId: 'r1-relay-p2',
+          parts: [{ sessionId: 'r1-relay-p1' }],
+          sessions: { b1: 'r1-b1-p2' },
+          segments: { b1: [{ sessionId: 'r1-b1-p1' }] },
+        },
+      },
+    })
+    for (const expected of ['b1', 'b1-p1', 'b1-p2', 't1-p1', 't1-p2', 'b1-inherited', 'r1', 'r1-relay-p1', 'r1-relay-p2', 'r1-b1-p1', 'r1-b1-p2']) {
+      assert.ok(ids.includes(expected), `missing ${expected}`)
+    }
   })
 })

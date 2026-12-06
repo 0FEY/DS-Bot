@@ -62,6 +62,8 @@ export const state = {
   paths: {},
   switches: new Map(),
   safeStorageCalls: [],
+  proxyConfigs: [],
+  resolvedProxy: 'DIRECT',
   dock: { setIcon: () => {} },
 }
 
@@ -126,6 +128,7 @@ export class FakeWindow extends EventEmitter {
   flashFrame() {}
   async loadURL(url) {
     this.url = url
+    this.webContents.mainFrame.url = url
     this.loaded.push(url)
     if (state.rejectLoads || this.rejectLoads) throw new Error(`the page ${url} did not load`)
     // The Host trades the token of the launch URL for a cookie of the browser's session.
@@ -185,6 +188,8 @@ class FakeWebContents extends EventEmitter {
     this.loadURL = async url => { await this.win.loadURL(url) }
     this.reloads = 0
     this.reload = () => { this.reloads += 1 }
+    this.drags = []
+    this.startDrag = (item) => { this.drags.push(item) }
   }
 }
 
@@ -211,13 +216,25 @@ class FakeApp extends EventEmitter {
     this.exit = (code) => { state.exits.push(code); this.emit('exit', code) }
     this.quit = () => {
       state.quits += 1
-      let prevented = false
-      this.emit('before-quit', { preventDefault: () => { prevented = true } })
-      state.quitPrevented = prevented
-      if (prevented) return
-      this.emit('will-quit')
+      const beforeQuitEvent = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true },
+      }
+      this.emit('before-quit', beforeQuitEvent)
+      state.quitPrevented = beforeQuitEvent.defaultPrevented
+      if (beforeQuitEvent.defaultPrevented) return
+      const willQuitEvent = {
+        defaultPrevented: false,
+        preventDefault() { this.defaultPrevented = true },
+      }
+      this.emit('will-quit', willQuitEvent)
+      if (willQuitEvent.defaultPrevented) {
+        state.quitPrevented = true
+        return
+      }
       // The windows go with the app, and their timers with them.
       for (const win of state.windows) if (!win.destroyed) win.destroy()
+      this.emit('quit', { defaultPrevented: false, preventDefault() {} }, 0)
     }
     this.show = () => { state.appShown = (state.appShown ?? 0) + 1 }
     this.hide = () => { state.appHidden = (state.appHidden ?? 0) + 1 }
@@ -263,8 +280,16 @@ export const nativeImage = {
     isEmpty: () => false,
     getSize: () => ({ width: 32, height: 32 }),
     toPNG: () => Buffer.alloc(8),
+    resize() { return this },
     addRepresentation() {},
     setTemplateImage() {},
+  }),
+  createFromBuffer: (buf) => ({
+    empty: !buf || buf.length === 0,
+    isEmpty: () => !buf || buf.length === 0,
+    getSize: () => ({ width: 32, height: 32 }),
+    toPNG: () => Buffer.isBuffer(buf) ? buf : Buffer.alloc(8),
+    resize() { return this },
   }),
 }
 
@@ -295,7 +320,18 @@ export const Notification = class extends EventEmitter {
   close() { this.closed = true; this.emit('close') }
 }
 
-export const clipboard = { writeText: () => {} }
+export class ClipboardItem {
+  constructor(items = {}) {
+    this.items = items
+    this.types = Object.keys(items)
+  }
+  async getType(type) { return this.items[type] }
+}
+
+export const clipboard = {
+  writeText: async () => {},
+  write: async (items) => { state.clipboardItems = items },
+}
 
 export const powerMonitor = new EventEmitter()
 
@@ -308,9 +344,15 @@ const cookieJar = {
   },
 }
 
+const makeSession = () => Object.assign(new EventEmitter(), {
+  cookies: cookieJar,
+  resolveProxy: async (url) => (typeof state.resolvedProxy === 'function' ? state.resolvedProxy(url) : (state.resolvedProxy ?? 'DIRECT')),
+  setProxy: async (config) => { state.proxyConfigs.push(config) },
+})
+
 export const session = {
-  defaultSession: Object.assign(new EventEmitter(), { cookies: cookieJar }),
-  fromPartition: () => Object.assign(new EventEmitter(), { cookies: cookieJar }),
+  defaultSession: makeSession(),
+  fromPartition: () => makeSession(),
 }
 
 export const ipcMain = {

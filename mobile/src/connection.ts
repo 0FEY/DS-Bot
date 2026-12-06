@@ -2,6 +2,7 @@ import { Platform } from 'react-native'
 import { phoneName } from './phone-name.ts'
 import { RelayTransport, RpcClient, SecureTransport } from '../../link/src/index.ts'
 import type { PhoneIdentity, SavedComputer } from './store.ts'
+import { canSendCloudTokenToRelay, getCloudAccessToken, invalidateRelayAuthInfo, isAccountAuthError, loadCloudSession, resolveRelayTokenIssuer } from './team/cloud-auth.ts'
 import type { ConnectorsView } from './team/connectors.ts'
 import type { LearningProposal } from './screens/chat/learning.ts'
 
@@ -200,7 +201,7 @@ export interface TeamState {
   // Per-Bot own-chat tail updates carried on live() for unchanged-revision polls.
   botTails?: Record<string, { lastAt?: number; lastBotAt?: number; latestTurn?: number; preview?: string }>
   exchangeTurns?: Record<string, number[]>
-  prefs?: { theme?: string; accent?: string; layout?: string; width?: number; flatWidth?: number; enterToSend?: boolean; motion?: string; effects?: string }
+  prefs?: { theme?: string; accent?: string; layout?: string; width?: number; flatWidth?: number; enterToSend?: boolean; motion?: string; effects?: string; usageModelColors?: Record<string, string> }
 }
 
 /** A card as the computer keeps it: `view` is the root node of the blueprint. */
@@ -220,6 +221,12 @@ export interface MailRequest {
   status?: string
 }
 
+function openAndroidRelaySocket(url: string): WebSocket {
+  // React Native extends the browser constructor with native request headers.
+  const NativeWebSocket = WebSocket as new (url: string, protocols: undefined, options: { headers: Record<string, string> }) => WebSocket
+  return new NativeWebSocket(url, undefined, { headers: { Origin: '' } })
+}
+
 /** Opens the encrypted link to the computer. The pairing code goes only with the first connection. */
 export async function openLink(computer: SavedComputer, identity: PhoneIdentity, pairingCode?: string): Promise<RpcClient> {
   let validServer = false
@@ -232,18 +239,38 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
   if (!validServer) {
     throw Object.assign(new Error('Invalid relay server address'), { code: 'SERVER_UNREACHABLE' })
   }
-  const relay = new RelayTransport(computer.server, {
-    deviceId: identity.deviceId,
-    identityKey: identity.publicKey,
-    accessToken: identity.accessToken,
-    targetDeviceId: computer.hostDeviceId,
-  })
-  const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
-    hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
-  })
-  const client = new RpcClient(secure)
-  await client.connect()
-  return client
+  const allowCloudToken = canSendCloudTokenToRelay(computer.server)
+  const connectWith = async (forceRefresh: boolean): Promise<RpcClient> => {
+    const session = allowCloudToken ? await loadCloudSession() : null
+    const expectedIssuer = session
+      ? await resolveRelayTokenIssuer(computer.server, { bypassCache: forceRefresh, sessionIssuer: session.issuer })
+      : null
+    const relay = new RelayTransport(computer.server, {
+      deviceId: identity.deviceId,
+      identityKey: identity.publicKey,
+      accessToken: identity.accessToken,
+      ...(Platform.OS === 'android' ? { createSocket: openAndroidRelaySocket } : {}),
+      ...(expectedIssuer ? { getAccountToken: () => getCloudAccessToken({ issuer: expectedIssuer, forceRefresh }) } : {}),
+      targetDeviceId: computer.hostDeviceId,
+    })
+    const secure = new SecureTransport(relay, identity, { deviceId: computer.hostDeviceId, identityKey: computer.hostKey }, {
+      hello: { name: phoneName(Platform.OS, Platform.constants as Parameters<typeof phoneName>[1]), ...(pairingCode === undefined ? {} : { pairingCode }) },
+    })
+    const client = new RpcClient(secure)
+    await client.connect()
+    return client
+  }
+  try {
+    return await connectWith(false)
+  } catch (failure) {
+    if (isAccountAuthError(failure)) {
+      invalidateRelayAuthInfo(computer.server)
+    }
+    if ((failure as { code?: unknown })?.code === 'ACCOUNT_AUTH_EXPIRED') {
+      return connectWith(true)
+    }
+    throw failure
+  }
 }
 
 /** Calls one DS Bot endpoint on the computer, the same one its window calls. */
