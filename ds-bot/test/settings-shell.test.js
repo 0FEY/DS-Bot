@@ -128,6 +128,23 @@ test('the seat declares every child slot DSH\'s own settings shell declares, ali
   assert.deepEqual(Object.keys(ours).filter(name => !(name in dsh) && !NEWER_SLOTS.has(name)), [])
 })
 
+test('the settings trigger row keeps the host anchor third-party sidebar entries look for (#1238)', () => {
+  // A third-party sidebar entry ports itself into DSH's settings trigger row via
+  // `[class*="settingsArea"] [class*="triggerRow"]`. `triggerRow` came from
+  // ui-settings-general, which DS Bot's bundle patch turns off, so the row DS Bot draws
+  // in its place has to keep a class that still contains it or such an entry falls back
+  // to its standard place without saying anything.
+  assert.match(shell.SETTINGS_ROW_CLASS, /(^|\s)[^\s]*triggerRow[^\s]*(\s|$)/)
+  // It stays DS Bot's own row: the class our stylesheet targets is still there and the
+  // marker adds no rule of its own.
+  assert.match(shell.SETTINGS_ROW_CLASS, /(^|\s)bt-settings-row(\s|$)/)
+  assert.doesNotMatch(shell.SETTINGS_SHELL_CSS, /triggerRow/)
+  // The row itself uses that class, so the anchor is on the live DOM and not just declared.
+  const source = readFileSync(`${plugin}/src/client/settings-shell.js`, 'utf8')
+  assert.match(source, /className: SETTINGS_ROW_CLASS/)
+  assert.doesNotMatch(source, /className: 'bt-settings-row'/)
+})
+
 test('the bundle patch turns off the DSH settings shell row that dsh-web-app mounts', () => {
   const rows = JSON.stringify(parse(readFileSync(packageFile('@deepseek-ai/dsh-web-app', 'cordis.patch.yml'), 'utf8')))
   assert.match(rows, /"id":"ui-settings-general","name":"@deepseek-ai\/dsh-client-ui-settings-general"/)

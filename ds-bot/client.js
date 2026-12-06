@@ -81645,6 +81645,7 @@ function createSessionStatusSource(ctx) {
 // src/client/settings-shell.js
 var import_react96 = require("react");
 var import_react_dom16 = require("react-dom");
+var SETTINGS_ROW_CLASS = "bt-settings-row bt-host-triggerRow";
 var SETTINGS_CHILDREN = {
   "settings.launcher": { kind: "single", scope: "root" },
   "settings.trigger": { kind: "single", scope: "root" },
@@ -81884,7 +81885,7 @@ function SettingsShell(props) {
     null,
     (0, import_react96.createElement)(
       "div",
-      { className: "bt-settings-row", "data-rail": wide ? void 0 : "" },
+      { className: SETTINGS_ROW_CLASS, "data-rail": wide ? void 0 : "" },
       renderSlot("settings.launcher", {
         wide,
         settingsOpen: open,
