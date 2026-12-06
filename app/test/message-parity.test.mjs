@@ -203,7 +203,7 @@ const reactProps = (el) => {
   const key = Object.keys(el).find(k => k.startsWith('__reactProps$'))
   return key ? el[key] : {}
 }
-const clickEl = el => reactProps(el).onClick?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
+const clickEl = (el, extra) => reactProps(el).onClick?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el, ...extra })
 const submitForm = el => reactProps(el).onSubmit?.({ preventDefault() {}, stopPropagation() {}, currentTarget: el, target: el })
 
 test('expanding a desktop group post links an attachment-only mention under the Bot’s current name', async () => {
@@ -253,9 +253,29 @@ test('copying a code block releases the copy button focus once the write complet
     assert.ok(button, 'copy button rendered')
     button.focus()
     assert.equal(document.activeElement, button, 'the press focuses the copy button')
-    await React.act(async () => { clickEl(button); await Promise.resolve() })
+    await React.act(async () => { clickEl(button, { detail: 1 }); await Promise.resolve() })
     assert.equal(copied.at(-1), 'first line\nsecond line', 'the copy writes the block text')
     assert.equal(document.activeElement === button, false, 'the copy button releases focus after the write')
+  } finally {
+    view.unmount()
+  }
+})
+
+test('copying a code block by keyboard keeps the copy button focus', async () => {
+  copied.length = 0
+  const view = mountDom(React.createElement(MarkdownText, {
+    text: ['```bash', 'first line', 'second line', '```'].join('\n'),
+    labels: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' } },
+  }))
+  try {
+    await flush()
+    const button = view.host.querySelector('.md-copy')
+    assert.ok(button, 'copy button rendered')
+    button.focus()
+    assert.equal(document.activeElement, button, 'keyboard navigation focuses the copy button')
+    await React.act(async () => { clickEl(button, { detail: 0 }); await Promise.resolve() })
+    assert.equal(copied.at(-1), 'first line\nsecond line', 'the keyboard copy writes the block text')
+    assert.equal(document.activeElement, button, 'the copy button keeps focus after a keyboard activation')
   } finally {
     view.unmount()
   }

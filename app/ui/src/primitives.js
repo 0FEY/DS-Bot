@@ -399,10 +399,11 @@ function CodeBlock({ children, labels, startLine }) {
   }
 
   const copy = (event) => {
-    // The hover-only action hides when the pointer leaves. On Windows Chromium can keep
-    // the button :focus-visible after a mouse activation, so it stayed painted beside the
-    // card even off-hover; release focus as soon as the action starts.
-    event?.currentTarget?.blur?.()
+    // The hover-only action hides when the pointer leaves. Windows Chromium can keep the
+    // button :focus-visible after a mouse activation, so it stayed painted beside the card
+    // even off-hover; release focus for pointer activations (detail > 0). A keyboard click
+    // (detail 0) keeps focus so Tab users do not lose their place.
+    if (event?.detail > 0) event.currentTarget?.blur?.()
     const text = codeText !== '' ? codeText : (block.current?.innerText ?? '')
     void writeClipboard(text).then((ok) => {
       if (!ok) return
