@@ -2584,7 +2584,7 @@ export function install(rt) {
     if (shouldKick) {
       void kickScheduler()
     }
-    return { ...healed, hasReady, kicked: shouldKick }
+    return { ...healed, hasReady, kicked: shouldKick, busyCount: busySessionIds.size }
   }
 
   const MAX_IDLE_RECONCILE_INTERVAL_MS = 60_000
@@ -2597,10 +2597,18 @@ export function install(rt) {
     reconcileTimer = setTimeout(() => {
       reconcileTimer = null
       if (disposed) return
-      if (pumping === null && rt.isAdoptingLiveWork?.() !== true) {
+      if (pumping !== null || rt.isAdoptingLiveWork?.() === true) {
+        if (adaptive) {
+          quietReconcileTicks = 0
+          currentReconcileIntervalMs = baseMs
+        }
+      } else {
         const res = reconcileScheduler({ reason: 'periodic_reconcile' })
         if (adaptive) {
           const quiet = (res?.swept ?? 0) === 0
+            && (res?.cancelledWaits ?? 0) === 0
+            && (res?.archivedCalls ?? 0) === 0
+            && (res?.busyCount ?? 0) === 0
             && res?.hasReady !== true
             && activeWorkClaims.size === 0
             && heldAdoptions.size === 0
@@ -3180,6 +3188,7 @@ export function install(rt) {
     hookCoordDbTimerCleanup(coordDb)
     const sessionId = event?.sessionId
     if (typeof sessionId !== 'string' || sessionId === '') return
+    resetReconcileBackoff()
     ensureReconcileTimer()
 
     if (event.type === 'turn/user-message') {

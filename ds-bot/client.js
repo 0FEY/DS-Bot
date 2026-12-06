@@ -58358,7 +58358,7 @@ var sameMentionBots = (a, b2) => {
     const x = a[i];
     const y = b2[i];
     if (x === y) continue;
-    if (!x || !y || x.id !== y.id || x.name !== y.name || x.sessionId !== y.sessionId) return false;
+    if (!x || !y || x.id !== y.id || x.name !== y.name || x.sessionId !== y.sessionId || x.createdAt !== y.createdAt || x.mentionNames !== y.mentionNames) return false;
   }
   return true;
 };
@@ -61559,8 +61559,8 @@ var SectionBlock = memo(function SectionBlock2({ section, entries: entries2, row
     )
   );
 });
-function useListGlide(listRef, layout, key) {
-  const tops = (0, import_react58.useRef)({ layout, map: /* @__PURE__ */ new Map() });
+function useListGlide(listRef, layout, key, resetKey) {
+  const tops = (0, import_react58.useRef)({ layout, resetKey, map: /* @__PURE__ */ new Map() });
   (0, import_react58.useLayoutEffect)(() => {
     const list = listRef.current;
     if (!list) return void 0;
@@ -61578,15 +61578,15 @@ function useListGlide(listRef, layout, key) {
           }
         }
       }
-      tops.current = { layout, map: next };
+      tops.current = { layout, resetKey, map: next };
     };
-    const still = reducedMotion() || tops.current.layout !== layout || tops.current.map.size === 0;
+    const still = reducedMotion() || tops.current.layout !== layout || tops.current.resetKey !== resetKey || tops.current.map.size === 0;
     if (!still) {
       measure(true);
       return void 0;
     }
     if (reducedMotion()) {
-      tops.current = { layout, map: /* @__PURE__ */ new Map() };
+      tops.current = { layout, resetKey, map: /* @__PURE__ */ new Map() };
       return void 0;
     }
     if (typeof requestAnimationFrame === "function") {
@@ -61595,7 +61595,7 @@ function useListGlide(listRef, layout, key) {
     }
     measure(false);
     return void 0;
-  }, [layout, key]);
+  }, [layout, key, resetKey]);
 }
 function LeftColumn({ columnRef, mode, width, onGrip, leaving, children }) {
   return (0, import_react_dom12.createPortal)((0, import_react58.createElement)(
@@ -61704,33 +61704,41 @@ function TeamSidebar(props) {
     () => `${sections.map((s) => s.id).join(",")}|${order.map((entry) => `${entry.item.id}:${entry.item.sectionId ?? ""}`).join(",")}`,
     [sections, order]
   );
-  useListGlide(listRef, wideContent, glideKey);
+  const foldResetKey = (0, import_react58.useMemo)(
+    () => sections.map((s) => `${s.id}:${s.collapsed ? 1 : 0}`).join(","),
+    [sections]
+  );
+  useListGlide(listRef, wideContent, glideKey, foldResetKey);
   useLandOnMainBot(roster, useSessions, actions);
   useReportReady(roster.ready, roster);
   const [dragId, setDragId] = (0, import_react58.useState)(null);
   const [dropTarget, setDropTarget] = (0, import_react58.useState)(null);
+  const dragIdRef = (0, import_react58.useRef)(null);
+  dragIdRef.current = dragId;
+  const sectionsRef = (0, import_react58.useRef)(sections);
+  sectionsRef.current = sections;
   const onDragStart = (0, import_react58.useCallback)((event, id) => {
     setDragId(id);
     event.dataTransfer?.setData?.("text/plain", id);
     if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
   }, []);
-  const onDragOverSec = (event, secId) => {
-    if (!dragId) return;
+  const onDragOverSec = (0, import_react58.useCallback)((event, secId) => {
+    if (!dragIdRef.current) return;
     event.preventDefault();
-    if (dropTarget !== secId) setDropTarget(secId);
-  };
-  const onDropSec = (event, secId) => {
+    setDropTarget((prev) => prev === secId ? prev : secId);
+  }, []);
+  const onDropSec = (0, import_react58.useCallback)((event, secId) => {
     event.preventDefault();
-    const id = dragId;
+    const id = dragIdRef.current;
     setDragId(null);
     setDropTarget(null);
     if (!id) return;
     void Promise.resolve(actions.setFlags(id, { sectionId: secId })).catch((error) => actions.reportError(error, "section"));
-    if (secId && sections.find((s) => s.id === secId)?.collapsed) {
+    if (secId && sectionsRef.current.find((s) => s.id === secId)?.collapsed) {
       void Promise.resolve(actions.saveSection({ id: secId, collapsed: false })).catch(() => {
       });
     }
-  };
+  }, [actions]);
   const openWidth = drag?.width ?? frameSnap.sidebarWidth;
   const ourWidth = shown === "rail" ? RAIL_WIDTH : openWidth;
   const pushed = mode === "open" ? openWidth : mode === "hidden" ? 0 : RAIL_WIDTH;

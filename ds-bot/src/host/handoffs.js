@@ -248,10 +248,12 @@ export function install(rt) {
   // (resultText() transparently falls back to <home>/handoff-results/<id>.txt on eviction),
   // and bounded fallback map for non-work reply exchange IM origins (never written to state.json).
   const whole = new Map()
+  const unbackedWhole = new Map()
   let wholeChars = 0
   const WHOLE_CACHE_MAX = 32
   const WHOLE_CACHE_MAX_CHARS = 4 * 1024 * 1024
   const setWhole = (id, body) => {
+    unbackedWhole.delete(id)
     if (whole.has(id)) {
       wholeChars -= whole.get(id).length
       whole.delete(id)
@@ -267,6 +269,7 @@ export function install(rt) {
     }
   }
   const deleteWhole = (id) => {
+    unbackedWhole.delete(id)
     const prev = whole.get(id)
     if (prev !== undefined) {
       wholeChars -= prev.length
@@ -345,7 +348,8 @@ export function install(rt) {
     } catch (error) {
       rt.warn?.('ds-bot: result of work %s not kept whole: %s', id, error)
       try { rmSync(temp, { force: true }) } catch {}
-      setWhole(id, body)
+      // Keep disk-failed results in unbackedWhole so LRU eviction of disk-backed entries cannot drop them.
+      unbackedWhole.set(id, body)
       return undefined
     }
   }
@@ -362,7 +366,15 @@ export function install(rt) {
 
   function resultText(result) {
     if (result == null) return { text: '', whole: true }
-    if (result.id !== undefined && whole.has(result.id)) return { text: whole.get(result.id), whole: true }
+    if (result.id !== undefined) {
+      if (unbackedWhole.has(result.id)) return { text: unbackedWhole.get(result.id), whole: true }
+      if (whole.has(result.id)) {
+        const hit = whole.get(result.id)
+        whole.delete(result.id)
+        whole.set(result.id, hit)
+        return { text: hit, whole: true }
+      }
+    }
     const ref = result.file ?? result.resultRef ?? result.bodyRef
     const fromDisk = readResultFile(ref)
     if (fromDisk !== undefined && (result.length === undefined || fromDisk.length === result.length)) {
@@ -2233,6 +2245,7 @@ export function install(rt) {
 
   const offAdopted = rt.onAdopted?.(() => {
     whole.clear()
+    unbackedWhole.clear()
     wholeChars = 0
     heldAnswers.clear()
     deliveredPairMarks.clear()
@@ -2260,6 +2273,7 @@ export function install(rt) {
       offAdopted?.()
       await waitForResultPrunes()
       whole.clear()
+    unbackedWhole.clear()
     wholeChars = 0
       heldAnswers.clear()
       transientImOrigins.clear()

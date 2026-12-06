@@ -20,7 +20,12 @@ const nodeCrypto: NodeCrypto | undefined = (() => {
   try {
     const getBuiltin = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process?.getBuiltinModule
     const mod = typeof getBuiltin === 'function' ? getBuiltin('node:crypto') as NodeCrypto | undefined : undefined
-    if (mod && typeof mod.createCipheriv === 'function' && typeof mod.createHash === 'function') return mod
+    if (
+      mod
+      && typeof mod.createCipheriv === 'function'
+      && typeof mod.createHash === 'function'
+      && (typeof mod.getCiphers !== 'function' || mod.getCiphers().includes('chacha20-poly1305'))
+    ) return mod
   } catch {
     // Browser / React Native / restricted runtime — fall back to pure JS.
   }
@@ -120,19 +125,12 @@ const THREE_BYTE = new Uint8Array([3])
 const activeHash: typeof sha256H = nodeCrypto === undefined
   ? sha256H
   : (() => {
-      const doHash = (data: Uint8Array): Uint8Array => {
-        const d = nodeCrypto.createHash('sha256').update(data).digest()
-        return new Uint8Array(d.buffer, d.byteOffset, d.byteLength)
-      }
-      const hmac1 = (key: Uint8Array, data: Uint8Array): Uint8Array => {
-        const d = nodeCrypto.createHmac('sha256', key).update(data).digest()
-        return new Uint8Array(d.buffer, d.byteOffset, d.byteLength)
-      }
+      const doHash = (data: Uint8Array): Uint8Array => Uint8Array.from(nodeCrypto.createHash('sha256').update(data).digest())
+      const hmac1 = (key: Uint8Array, data: Uint8Array): Uint8Array => Uint8Array.from(nodeCrypto.createHmac('sha256', key).update(data).digest())
       const hmacMany = (key: Uint8Array, parts: Uint8Array[]): Uint8Array => {
         const h = nodeCrypto.createHmac('sha256', key)
         for (const part of parts) h.update(part)
-        const d = h.digest()
-        return new Uint8Array(d.buffer, d.byteOffset, d.byteLength)
+        return Uint8Array.from(h.digest())
       }
       return {
         name: 'SHA256',

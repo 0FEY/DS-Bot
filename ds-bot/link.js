@@ -11166,7 +11166,7 @@ var nodeCrypto = (() => {
   try {
     const getBuiltin = globalThis.process?.getBuiltinModule;
     const mod3 = typeof getBuiltin === "function" ? getBuiltin("node:crypto") : void 0;
-    if (mod3 && typeof mod3.createCipheriv === "function" && typeof mod3.createHash === "function") return mod3;
+    if (mod3 && typeof mod3.createCipheriv === "function" && typeof mod3.createHash === "function" && (typeof mod3.getCiphers !== "function" || mod3.getCiphers().includes("chacha20-poly1305"))) return mod3;
   } catch {
   }
   return void 0;
@@ -11255,19 +11255,12 @@ var ONE_BYTE = new Uint8Array([1]);
 var TWO_BYTE = new Uint8Array([2]);
 var THREE_BYTE = new Uint8Array([3]);
 var activeHash = nodeCrypto === void 0 ? sha256H : /* @__PURE__ */ (() => {
-  const doHash = (data) => {
-    const d = nodeCrypto.createHash("sha256").update(data).digest();
-    return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-  };
-  const hmac1 = (key, data) => {
-    const d = nodeCrypto.createHmac("sha256", key).update(data).digest();
-    return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-  };
+  const doHash = (data) => Uint8Array.from(nodeCrypto.createHash("sha256").update(data).digest());
+  const hmac1 = (key, data) => Uint8Array.from(nodeCrypto.createHmac("sha256", key).update(data).digest());
   const hmacMany = (key, parts) => {
     const h = nodeCrypto.createHmac("sha256", key);
     for (const part of parts) h.update(part);
-    const d = h.digest();
-    return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+    return Uint8Array.from(h.digest());
   };
   return {
     name: "SHA256",

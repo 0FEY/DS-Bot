@@ -890,14 +890,22 @@ export function install(rt) {
   let lastSavedComputerSig
   const computerPolicySig = () => {
     const bots = Object.values(state.bots ?? {})
-    let sig = `${enabled() ? 1 : 0}:${providerStatus.state}:${mountedByUs ? 1 : 0}`
-    for (const bot of bots) sig += `|${bot.id}:${levelOf(bot)}`
+    const rooms = Object.values(state.rooms ?? {})
+    let sig = `${enabled() ? 1 : 0}:${providerStatus.state}:${mountedByUs ? 1 : 0}:${rt.chatOwners?.size ?? 0}:${rt.groupOwners?.size ?? 0}`
+    for (const bot of bots) {
+      const taskSids = Object.values(bot.tasks ?? {}).map(task => task?.sessionId ?? '').join(',')
+      sig += `|b:${bot.id}:${levelOf(bot)}:${bot.sessionId ?? ''}:${bot.parts?.length ?? 0}:${taskSids}`
+    }
+    for (const room of rooms) {
+      const memberSids = Object.entries(room.sessions ?? {}).map(([k, v]) => `${k}=${v}`).join(',')
+      sig += `|r:${room.id}:${room.sessionId ?? ''}:${memberSids}`
+    }
     return sig
   }
   const offSaved = typeof rt.onSaved === 'function'
     ? rt.onSaved(() => {
       if (stopped) return
-      // Only re-scan live agents when computer policy or Bot computer levels actually changed;
+      // Only re-scan live agents when computer policy, Bot levels, or session ownership changed;
       // tools/change and agent/created already handle new tools and newly created agents.
       const sig = computerPolicySig()
       if (sig === lastSavedComputerSig) return

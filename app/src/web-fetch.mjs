@@ -297,13 +297,19 @@ export function createWebFetchBridge({
       }
       ses.on?.('will-download', onDownload)
 
-      const dnsDecisions = new Map()
-      const checkHostDnsBlocked = (hostname) => {
+      // In-flight deduplication for concurrent subresource DNS checks to the same host
+      // (mainFrame always resolves fresh and entries clear immediately on settle so DNS
+      // rebinding windows are never widened).
+      const inflightDns = new Map()
+      const checkHostDnsBlocked = (hostname, isMain) => {
+        if (isMain) return isHostDnsBlocked(hostname, policy, lookup, taskAbort.signal)
         const key = normalizeHost(hostname)
-        let pending = dnsDecisions.get(key)
+        let pending = inflightDns.get(key)
         if (pending === undefined) {
-          pending = isHostDnsBlocked(hostname, policy, lookup, taskAbort.signal)
-          dnsDecisions.set(key, pending)
+          pending = isHostDnsBlocked(hostname, policy, lookup, taskAbort.signal).finally(() => {
+            if (inflightDns.get(key) === pending) inflightDns.delete(key)
+          })
+          inflightDns.set(key, pending)
         }
         return pending
       }
@@ -350,7 +356,7 @@ export function createWebFetchBridge({
             return
           }
           if (isIP(normalizeHost(parsed.hostname)) === 0) {
-            void checkHostDnsBlocked(parsed.hostname).then((blocked) => {
+            void checkHostDnsBlocked(parsed.hostname, isMain).then((blocked) => {
               if (blocked) {
                 if (isMain && !taskAbort.signal.aborted) blockedRedirectHost = parsed.hostname
                 callback({ cancel: true })

@@ -565,8 +565,8 @@ const SectionBlock = memo(function SectionBlock({ section, entries, rowProps, ma
       shouldRenderBody ? entries.map(entry => renderSidebarEntry(entry, rowProps, markedUnread, onDragStart)) : null)))
 })
 
-function useListGlide(listRef, layout, key) {
-  const tops = useRef({ layout, map: new Map() })
+function useListGlide(listRef, layout, key, resetKey) {
+  const tops = useRef({ layout, resetKey, map: new Map() })
   useLayoutEffect(() => {
     const list = listRef.current
     if (!list) return undefined
@@ -585,26 +585,26 @@ function useListGlide(listRef, layout, key) {
           }
         }
       }
-      tops.current = { layout, map: next }
+      tops.current = { layout, resetKey, map: next }
     }
-    const still = reducedMotion() || tops.current.layout !== layout || tops.current.map.size === 0
+    const still = reducedMotion() || tops.current.layout !== layout || tops.current.resetKey !== resetKey || tops.current.map.size === 0
     if (!still) {
       measure(true)
       return undefined
     }
     if (reducedMotion()) {
-      tops.current = { layout, map: new Map() }
+      tops.current = { layout, resetKey, map: new Map() }
       return undefined
     }
-    // Defer initial/layout-switch baseline capture past first paint so boot never
-    // triggers a forced synchronous layout for rows that have no prior position to glide from.
+    // Defer initial/layout-switch/fold baseline capture past paint so section folds
+    // never force sync layout while still keeping baselines fresh for later reorders.
     if (typeof requestAnimationFrame === 'function') {
       const id = requestAnimationFrame(() => measure(false))
       return () => cancelAnimationFrame(id)
     }
     measure(false)
     return undefined
-  }, [layout, key])
+  }, [layout, key, resetKey])
 }
 
 // In the Bot view the left column is ours, drawn on <body> over the shell's
@@ -726,32 +726,40 @@ export function TeamSidebar(props) {
     () => `${sections.map(s => s.id).join(',')}|${order.map(entry => `${entry.item.id}:${entry.item.sectionId ?? ''}`).join(',')}`,
     [sections, order],
   )
-  useListGlide(listRef, wideContent, glideKey)
+  const foldResetKey = useMemo(
+    () => sections.map(s => `${s.id}:${s.collapsed ? 1 : 0}`).join(','),
+    [sections],
+  )
+  useListGlide(listRef, wideContent, glideKey, foldResetKey)
   useLandOnMainBot(roster, useSessions, actions)
   useReportReady(roster.ready, roster)
   const [dragId, setDragId] = useState(null)
   const [dropTarget, setDropTarget] = useState(null)
+  const dragIdRef = useRef(null)
+  dragIdRef.current = dragId
+  const sectionsRef = useRef(sections)
+  sectionsRef.current = sections
   const onDragStart = useCallback((event, id) => {
     setDragId(id)
     event.dataTransfer?.setData?.('text/plain', id)
     if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
   }, [])
-  const onDragOverSec = (event, secId) => {
-    if (!dragId) return
+  const onDragOverSec = useCallback((event, secId) => {
+    if (!dragIdRef.current) return
     event.preventDefault()
-    if (dropTarget !== secId) setDropTarget(secId)
-  }
-  const onDropSec = (event, secId) => {
+    setDropTarget(prev => (prev === secId ? prev : secId))
+  }, [])
+  const onDropSec = useCallback((event, secId) => {
     event.preventDefault()
-    const id = dragId
+    const id = dragIdRef.current
     setDragId(null)
     setDropTarget(null)
     if (!id) return
     void Promise.resolve(actions.setFlags(id, { sectionId: secId })).catch(error => actions.reportError(error, 'section'))
-    if (secId && sections.find(s => s.id === secId)?.collapsed) {
+    if (secId && sectionsRef.current.find(s => s.id === secId)?.collapsed) {
       void Promise.resolve(actions.saveSection({ id: secId, collapsed: false })).catch(() => {})
     }
-  }
+  }, [actions])
 
   // Our column pushes the conversation over by what it takes beyond the shell's
   // collapsed track; a drawer floats over the rail's place, so it pushes as much

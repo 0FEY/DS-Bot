@@ -76,7 +76,7 @@ const sameMentionBots = (a, b) => {
     const x = a[i]
     const y = b[i]
     if (x === y) continue
-    if (!x || !y || x.id !== y.id || x.name !== y.name || x.sessionId !== y.sessionId) return false
+    if (!x || !y || x.id !== y.id || x.name !== y.name || x.sessionId !== y.sessionId || x.createdAt !== y.createdAt || x.mentionNames !== y.mentionNames) return false
   }
   return true
 }

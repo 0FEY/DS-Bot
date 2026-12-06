@@ -250,7 +250,21 @@ export function install(rt) {
   const RECALL_CACHE_MAX = 64
   const MAIN_CACHE_MAX = 128
   const SUMMARY_CACHE_MAX = 128
-  const missingSnapshots = new Set()
+  const MISSING_SNAPSHOT_TTL_MS = 5_000
+  const missingSnapshots = new Map()
+  const isKnownMissingSnapshot = (path) => {
+    if (rt.readOnly() !== undefined) return false
+    const expiresAt = missingSnapshots.get(path)
+    if (expiresAt === undefined) return false
+    if (Date.now() < expiresAt) return true
+    missingSnapshots.delete(path)
+    return false
+  }
+  const markMissingSnapshot = (path) => {
+    if (rt.readOnly() !== undefined) return
+    missingSnapshots.set(path, Date.now() + MISSING_SNAPSHOT_TTL_MS)
+    if (missingSnapshots.size > 512) missingSnapshots.clear()
+  }
   const lruSet = (map, key, value, max) => {
     if (map.has(key)) map.delete(key)
     map.set(key, value)
@@ -1952,8 +1966,9 @@ export function install(rt) {
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
     const path = snapshotPath(sessionId)
-    if (!missingSnapshots.has(path)) {
+    if (!isKnownMissingSnapshot(path)) {
       if (existsSync(path)) {
+        missingSnapshots.delete(path)
         const snap = sectionRead(path)
         if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
           if (snap.failed === undefined) {
@@ -1971,8 +1986,7 @@ export function install(rt) {
           return snap.text
         }
       } else {
-        missingSnapshots.add(path)
-        if (missingSnapshots.size > 512) missingSnapshots.clear()
+        markMissingSnapshot(path)
       }
     }
     return memoryRulesSection(bot)
@@ -2148,6 +2162,7 @@ export function install(rt) {
       try {
         if (ownFullLegacy !== undefined) {
           writeFileAtomicSync(path, ownFullLegacy)
+          missingSnapshots.delete(path)
           const stem = safeId(sessionId)
           if (snapshotOps.has(stem)) {
             void withSnapshotWrite(sessionId, async () => {

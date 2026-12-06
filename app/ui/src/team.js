@@ -1408,7 +1408,7 @@ export function createTeam() {
       timerCadence = 0
     }
     const offConnTimer = sessionStore.connection.subscribe(() => {
-      if (!stopped && !document.hidden && timer !== undefined) startTimer()
+      if (!stopped && (typeof document === 'undefined' || !document.hidden) && timer !== undefined) startTimer()
     })
     const onVisibility = () => {
       if (stopped) return

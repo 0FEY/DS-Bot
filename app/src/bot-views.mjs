@@ -662,8 +662,9 @@ export class BotViews {
   }
 
   #evictable(entry) {
-    const hiddenForEviction = entry.shown !== true || this.#windowHidden || this.#systemPaused
-    return hiddenForEviction && entry.busy === 0 && entry.sessions.size === 0 && entry.downloads.size === 0
+    // Never evict the actively shown tab (even while minimized/locked) so open pages
+    // keep live DOM, scroll, and form state; #applyVisibility throttles & mutes it instead.
+    return entry.shown !== true && entry.busy === 0 && entry.sessions.size === 0 && entry.downloads.size === 0
   }
 
   #evictEntry(entry) {
