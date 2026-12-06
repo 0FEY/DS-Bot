@@ -19,6 +19,7 @@ export const DE = {
   'Message not found in history': 'Nachricht im Verlauf nicht gefunden',
   'Recent Bots': 'Letzte Bots',
   'Open DS Bot': 'DS Bot öffnen',
+  'Reload team view': 'Teamansicht neu laden',
   'Settings…': 'Einstellungen…',
   'Quit DS Bot': 'DS Bot beenden',
   'Session views': 'Sitzungsansichten',

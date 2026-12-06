@@ -188,6 +188,8 @@ class FakeWebContents extends EventEmitter {
     this.loadURL = async url => { await this.win.loadURL(url) }
     this.reloads = 0
     this.reload = () => { this.reloads += 1 }
+    this.osPid = 0
+    this.getOSProcessId = () => this.osPid
     this.crashed = false
     this.isCrashed = () => this.crashed
     this.forcedCrashes = 0

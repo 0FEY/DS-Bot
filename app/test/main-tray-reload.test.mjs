@@ -7,14 +7,17 @@ import { app, paths, state } from './helpers/fake-electron.mjs'
 import { state as hostState } from './helpers/fake-host-process.mjs'
 import { handOff, startApp, teamWindows, trayMenu, waitFor, window } from './helpers/app-harness.mjs'
 import { installHooks } from './helpers/register.mjs'
+import { minidump } from './helpers/minidump.mjs'
 
 await installHooks()
 
 let win
 let contents
 const mainFrameEvent = () => ({ sender: contents, senderFrame: contents.mainFrame })
+// Each load is a new renderer process with its own id, as its crash dump records.
 const loaded = () => {
   contents.crashed = false
+  contents.osPid = contents.osPid > 0 ? contents.osPid + 1 : 1000
   contents.emit('did-finish-load')
   state.ipc.get('ds-bot:ready')(mainFrameEvent())
 }
@@ -26,6 +29,8 @@ const hostUntouched = (before) => {
   assert.equal(hostState.sent.length, before.sent)
   assert.equal(teamWindows().length, 1)
 }
+const asks = () => contents.sent.filter(([channel]) => channel === 'ds-bot:reload-team').map(([, ask]) => ask)
+const answer = (id, verdict) => { state.ipc.get('ds-bot:reload-team-reply')(mainFrameEvent(), { id, verdict }) }
 const hostNow = () => ({ starts: hostState.starts, stops: hostState.stops, sent: hostState.sent.length })
 
 before(async () => {
@@ -54,11 +59,42 @@ test('the tray reloads the team view without restarting the Host', async () => {
   assert.ok(item, 'the tray has a Reload team view entry')
   const before = hostNow()
   const reloads = contents.reloads
+  const asked = asks().length
   item.click()
+  await waitFor(() => asks().length === asked + 1, 'ask the page before reloading it')
+  answer(asks().at(-1).id, 'go')
   await waitFor(() => contents.reloads === reloads + 1, 'reload the team view from the tray', 1500)
   hostUntouched(before)
   assert.equal(contents.forcedCrashes, 0, 'a page that still answers is not stopped')
   await waitFor(() => /reloading the team view from the tray/u.test(log()), 'log the tray reload')
+  loaded()
+})
+
+test('the tray waits while the page confirms dropping unsent attachments, and a cancel keeps it', async () => {
+  const reloads = contents.reloads
+  reloadItem().click()
+  await waitFor(() => asks().length > 0 && contents.reloads === reloads, 'ask the page')
+  const { id } = asks().at(-1)
+  answer(id, 'asking')
+  await new Promise(resolve => setTimeout(resolve, 700))
+  assert.equal(contents.reloads, reloads, 'no reload while the page asks')
+  answer(id, 'cancel')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(contents.reloads, reloads, 'a cancelled reload keeps the page and its attachments')
+  reloadItem().click()
+  await waitFor(() => asks().at(-1).id !== id, 'ask again')
+  answer(asks().at(-1).id, 'asking')
+  answer(asks().at(-1).id, 'go')
+  await waitFor(() => contents.reloads === reloads + 1, 'reload once confirmed', 1500)
+  loaded()
+})
+
+test('a page that does not answer the tray in time is reloaded anyway', async () => {
+  const reloads = contents.reloads
+  const asked = asks().length
+  reloadItem().click()
+  await waitFor(() => asks().length === asked + 1, 'ask the page')
+  await waitFor(() => contents.reloads === reloads + 1, 'reload without an answer', 1500)
   loaded()
 })
 
@@ -130,10 +166,15 @@ test('a hung team view behind the recovery card is stopped before the card reloa
 
 test('a crashed team renderer names its crash dump in the log', async () => {
   const dir = app.getPath('crashDumps')
+  contents.osPid = 4242
+  contents.emit('did-finish-load')
   contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
   mkdirSync(join(dir, 'reports'), { recursive: true })
   const file = join(dir, 'reports', 'renderer-3241.dmp')
-  writeFileSync(file, 'MDMP')
+  writeFileSync(file, minidump(4242))
+  // The GPU process went down a moment later: its dump is not the renderer's.
+  setTimeout(() => { writeFileSync(join(dir, 'reports', 'gpu-3241.dmp'), minidump(9999)) }, 20)
   await waitFor(() => log().includes(`main renderer crash dump ${file}`), 'log the crash dump', 5000)
+  assert.doesNotMatch(log(), /crash dump .*gpu-3241\.dmp/u)
   loaded()
 })

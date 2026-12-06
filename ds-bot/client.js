@@ -67,6 +67,7 @@ var init_zh = __esm({
       "Message not found in history": "历史记录中未找到该消息",
       "Recent Bots": "最近的 Bot",
       "Open DS Bot": "打开 DS Bot",
+      "Reload team view": "重新载入团队界面",
       "Settings…": "设置…",
       "Quit DS Bot": "退出 DS Bot",
       "Session views": "会话视图",
@@ -3959,6 +3960,7 @@ var init_ja = __esm({
       "Message not found in history": "履歴にこのメッセージが見つかりませんでした",
       "Recent Bots": "最近の Bot",
       "Open DS Bot": "DS Bot を開く",
+      "Reload team view": "チーム画面を再読み込み",
       "Settings…": "設定…",
       "Quit DS Bot": "DS Bot を終了",
       "Session views": "セッション表示",
@@ -8303,6 +8305,7 @@ var init_ko = __esm({
       "Message not found in history": "기록에서 메시지를 찾을 수 없습니다",
       "Recent Bots": "최근 Bot",
       "Open DS Bot": "DS Bot 열기",
+      "Reload team view": "팀 화면 다시 불러오기",
       "Settings…": "설정…",
       "Quit DS Bot": "DS Bot 종료",
       "Session views": "세션 보기",
@@ -12692,6 +12695,7 @@ var init_es = __esm({
       "Message not found in history": "No se encontró el mensaje en el historial",
       "Recent Bots": "Bots recientes",
       "Open DS Bot": "Abrir DS Bot",
+      "Reload team view": "Recargar la vista del equipo",
       "Settings…": "Ajustes…",
       "Quit DS Bot": "Salir de DS Bot",
       "Session views": "Vistas de sesión",
@@ -17081,6 +17085,7 @@ var init_fr = __esm({
       "Message not found in history": "Message introuvable dans l’historique",
       "Recent Bots": "Bots récents",
       "Open DS Bot": "Ouvrir DS Bot",
+      "Reload team view": "Recharger la vue d’équipe",
       "Settings…": "Réglages…",
       "Quit DS Bot": "Quitter DS Bot",
       "Session views": "Vues de la session",
@@ -21425,6 +21430,7 @@ var init_de = __esm({
       "Message not found in history": "Nachricht im Verlauf nicht gefunden",
       "Recent Bots": "Letzte Bots",
       "Open DS Bot": "DS Bot öffnen",
+      "Reload team view": "Teamansicht neu laden",
       "Settings…": "Einstellungen…",
       "Quit DS Bot": "DS Bot beenden",
       "Session views": "Sitzungsansichten",
@@ -82625,6 +82631,7 @@ function trayLabels() {
     waiting: t("Waiting for you"),
     unread: t("Unread activity"),
     open: t("Open DS Bot"),
+    reloadTeam: t("Reload team view"),
     settings: t("Settings…"),
     quit: t("Quit DS Bot"),
     stopAll: t("Stop all")
@@ -82769,7 +82776,7 @@ function NotificationWatcher({ useSessions, useSessionStatus, useRoster, useWork
       recencyRank
     });
     const labels2 = trayLabels();
-    const labelsSig = `${labels2.recentBots}\0${labels2.working}\0${labels2.waiting}\0${labels2.unread}\0${labels2.open}\0${labels2.settings}\0${labels2.quit}\0${labels2.stopAll}`;
+    const labelsSig = `${labels2.recentBots}\0${labels2.working}\0${labels2.waiting}\0${labels2.unread}\0${labels2.open}\0${labels2.reloadTeam}\0${labels2.settings}\0${labels2.quit}\0${labels2.stopAll}`;
     const iconKeys = selected.map((entry) => trayIconKey(entry.look, { dark: systemDark }));
     const send = (icons) => {
       const sigParts = [labelsSig];

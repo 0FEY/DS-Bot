@@ -19,6 +19,7 @@ export const FR = {
   'Message not found in history': 'Message introuvable dans l’historique',
   'Recent Bots': 'Bots récents',
   'Open DS Bot': 'Ouvrir DS Bot',
+  'Reload team view': 'Recharger la vue d’équipe',
   'Settings…': 'Réglages…',
   'Quit DS Bot': 'Quitter DS Bot',
   'Session views': 'Vues de la session',

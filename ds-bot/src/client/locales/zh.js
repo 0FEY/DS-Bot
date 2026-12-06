@@ -19,6 +19,7 @@ export const ZH = {
   'Message not found in history': '历史记录中未找到该消息',
   'Recent Bots': '最近的 Bot',
   'Open DS Bot': '打开 DS Bot',
+  'Reload team view': '重新载入团队界面',
   'Settings…': '设置…',
   'Quit DS Bot': '退出 DS Bot',
   'Session views': '会话视图',

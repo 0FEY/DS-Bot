@@ -19,6 +19,7 @@ export const KO = {
   'Message not found in history': '기록에서 메시지를 찾을 수 없습니다',
   'Recent Bots': '최근 Bot',
   'Open DS Bot': 'DS Bot 열기',
+  'Reload team view': '팀 화면 다시 불러오기',
   'Settings…': '설정…',
   'Quit DS Bot': 'DS Bot 종료',
   'Session views': '세션 보기',

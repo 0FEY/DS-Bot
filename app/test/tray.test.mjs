@@ -221,3 +221,9 @@ test('the tray offers to reload the team view right after Open', () => {
   assert.equal(calls.reload, 1)
   assert.equal(calls.open, 0)
 })
+
+test('the reload entry follows the team view\'s language, not only the system\'s', () => {
+  const app = harness({ withReload: true, withBots: true })
+  app.tray.setBots({ bots: [], labels: { reloadTeam: '重新载入团队界面' } })
+  assert.ok(app.menus.at(-1).some(item => item.label === '重新载入团队界面'))
+})

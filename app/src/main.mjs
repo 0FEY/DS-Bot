@@ -75,6 +75,7 @@ const IPC = {
   syncShortcuts: 'ds-bot:sync-shortcuts', shortcut: 'ds-bot:shortcut',
   closeActive: 'ds-bot:close-active', closeActiveReply: 'ds-bot:close-active-reply',
   reloadActive: 'ds-bot:reload-active', reloadActiveReply: 'ds-bot:reload-active-reply',
+  reloadTeam: 'ds-bot:reload-team', reloadTeamReply: 'ds-bot:reload-team-reply',
   openInAppList: 'ds-bot:open-in-app-list', openInAppOpen: 'ds-bot:open-in-app-open',
   startDrag: 'ds-bot:start-drag', copyImage: 'ds-bot:copy-image', saveImage: 'ds-bot:save-image',
   systemLanguage: 'ds-bot:system-language',
@@ -260,6 +261,8 @@ let hostReady = false
 let stopReloadWatch
 // The tray's 「Reload team view」 for the current team window.
 let reloadFromTray
+// The tray's reload waits while the page asks before dropping unsent attachments.
+let trayReloadAsk
 // Where Crashpad keeps the minidumps of crashed processes; set before the app is ready.
 let crashDumps = { dir: undefined, waitFor: async () => undefined }
 // The Host's launch URL: the first window trades it for the Host's cookie.
@@ -1180,6 +1183,16 @@ function handleIpc() {
   ipcMain.on(IPC.closeActiveReply, (event, payload) => {
     if (!fromWindow(event)) return
     settleMenuAction(pendingCloseActions, payload)
+  })
+  ipcMain.on(IPC.reloadTeamReply, (event, payload) => {
+    if (!fromWindow(event)) return
+    const ask = trayReloadAsk
+    if (ask === undefined || payload?.id !== ask.id) return
+    clearTimeout(ask.timer)
+    // The page shows its confirmation; the answer comes with the same id.
+    if (payload.verdict === 'asking') return
+    trayReloadAsk = undefined
+    if (payload.verdict === 'go') ask.go()
   })
   ipcMain.on(IPC.reloadActiveReply, (event, payload) => {
     if (!fromWindow(event)) return
@@ -2198,12 +2211,15 @@ function createWindow() {
     mainReady = false
     mainReadySince = undefined
     clearPendingMenuActions(win)
+    dropTrayReloadAsk()
     if (mainHadRenderer) console.log('DS Bot: main renderer navigation started')
   })
   contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
     if (mainWindow === win && isMainFrame && code !== -3) console.warn(`DS Bot: main renderer load failed (code=${String(code)})`)
   })
   let unresponsive = false
+  // Its crash dump is told from other processes' dumps by this id.
+  let rendererPid = 0
   // The tray stopped a hung renderer: its exit reloads the page without using up the one recovery.
   let stoppedHung = false
   contents.on('unresponsive', () => {
@@ -2232,9 +2248,15 @@ function createWindow() {
       }
     }
     if (startWindow.reloadView()) return
-    mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
-    mainRecoveryTimer.unref?.()
-    reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
+    const reload = () => {
+      if (mainWindow !== win || !canRecover()) return
+      mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
+      mainRecoveryTimer.unref?.()
+      reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
+    }
+    // Staged attachments, images and long pastes live only in the page, which asks before they go.
+    if (mainReady && !contents.isLoading() && askPageToReload(contents, reload)) return
+    reload()
   }
   contents.on('render-process-gone', (_event, details) => {
     if (mainWindow !== win) return
@@ -2246,6 +2268,7 @@ function createWindow() {
     clearTimeout(mainRecoveryTimer)
     clearPendingMenuActions(win)
     stopReloadWatch?.()
+    dropTrayReloadAsk()
     unresponsive = false
     const asked = stoppedHung
     stoppedHung = false
@@ -2254,12 +2277,14 @@ function createWindow() {
     console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'})`)
     if (reason !== 'killed') {
       const goneAt = Date.now()
-      void crashDumps.waitFor(goneAt).then((file) => {
+      void crashDumps.waitFor(goneAt, { pid: rendererPid }).then((file) => {
         if (file !== undefined) console.warn(`DS Bot: main renderer crash dump ${file}`)
         else if (crashDumps.dir !== undefined) console.warn('DS Bot: main renderer left no crash dump')
       })
     }
-    if (!mainHadRenderer || !canRecover()) return
+    rendererPid = 0
+    // A page that hung on its first load never became ready, yet the tray stopped it to reload it.
+    if ((!mainHadRenderer && !asked) || !canRecover()) return
     if (triedRendererRecovery && !stable && !asked) { recoveryFailed('another renderer exit'); return }
     if (!asked) triedRendererRecovery = true
     const navigation = mainNavigation
@@ -2290,6 +2315,7 @@ function createWindow() {
   win.on('focus', sendSystemLanguage)
   contents.on('did-finish-load', () => {
     mainFrameLoaded = true
+    rendererPid = contents.getOSProcessId?.() ?? 0
     sendSystemLanguage()
   })
   if (frameless) {
@@ -2464,6 +2490,28 @@ async function hostCookie() {
     console.error(error)
     return false
   }
+}
+
+function dropTrayReloadAsk() {
+  clearTimeout(trayReloadAsk?.timer)
+  trayReloadAsk = undefined
+}
+
+// The page answers 'go' at once, or 'asking' while it confirms; a page that does not answer in
+// time is reloaded anyway.
+function askPageToReload(contents, go) {
+  dropTrayReloadAsk()
+  const id = (menuActionSeq += 1)
+  const timer = setTimeout(() => {
+    if (trayReloadAsk?.id !== id) return
+    trayReloadAsk = undefined
+    go()
+  }, MENU_ACTION_TIMEOUT_MS)
+  timer.unref?.()
+  trayReloadAsk = { id, timer, go }
+  if (sendToMainFrame(contents, IPC.reloadTeam, { id })) return true
+  dropTrayReloadAsk()
+  return false
 }
 
 function sendToMainFrame(contents, channel, ...args) {

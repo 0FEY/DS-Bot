@@ -82,7 +82,7 @@ function normalizeBots(input) {
   const rawLabels = !Array.isArray(input) && input?.labels && typeof input.labels === 'object' ? input.labels : null
   const labels = {}
   if (rawLabels) {
-    for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'settings', 'quit', 'stopAll']) {
+    for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'reloadTeam', 'settings', 'quit', 'stopAll']) {
       if (typeof rawLabels[key] === 'string' && rawLabels[key].trim() !== '') {
         labels[key] = sanitizeLine(rawLabels[key], 40)
       }
@@ -205,7 +205,7 @@ export function createTray({ Tray, Menu, platform, osRelease, image, tooltip, op
       { label: labelOverrides.open ?? open.label, click: () => { open.run() } },
     ]
     // A blank or frozen team window cannot show its own recovery card; the tray still works.
-    if (reload) appItems.push({ label: reload.label, click: () => { reload.run() } })
+    if (reload) appItems.push({ label: labelOverrides.reloadTeam ?? reload.label, click: () => { reload.run() } })
     if (settings) {
       const settingsItem = {
         label: labelOverrides.settings ?? settings.label,

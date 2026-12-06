@@ -19,6 +19,7 @@ export const JA = {
   'Message not found in history': '履歴にこのメッセージが見つかりませんでした',
   'Recent Bots': '最近の Bot',
   'Open DS Bot': 'DS Bot を開く',
+  'Reload team view': 'チーム画面を再読み込み',
   'Settings…': '設定…',
   'Quit DS Bot': 'DS Bot を終了',
   'Session views': 'セッション表示',

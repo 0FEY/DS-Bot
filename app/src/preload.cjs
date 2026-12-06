@@ -139,6 +139,23 @@ if (startPage !== undefined) {
       ipcRenderer.on('ds-bot:reload-active', handler)
       return () => { ipcRenderer.removeListener('ds-bot:reload-active', handler) }
     },
+    // The tray's reload: `run` gets `go` to call once the page may reload (requestWindowReload).
+    onReloadTeam: (run) => {
+      if (typeof run !== 'function') return () => {}
+      ipcRenderer.removeAllListeners('ds-bot:reload-team')
+      const handler = (_event, payload) => {
+        const id = Number.isSafeInteger(payload?.id) ? payload.id : 0
+        if (id <= 0) return
+        const reply = (verdict) => { ipcRenderer.send('ds-bot:reload-team-reply', { id, verdict }) }
+        let outcome
+        try { outcome = run({ go: () => { reply('go') } }) } catch { outcome = undefined }
+        if (outcome === 'confirming') reply('asking')
+        else if (outcome === 'cancelled' || outcome === 'blocked') reply('cancel')
+        else if (outcome !== 'reloaded') reply('go')
+      }
+      ipcRenderer.on('ds-bot:reload-team', handler)
+      return () => { ipcRenderer.removeListener('ds-bot:reload-team', handler) }
+    },
     // Right-panel local integrations: open in external app, native file drag-out, image copy/save.
     openInApp: {
       list: (target) => ipcRenderer.invoke('ds-bot:open-in-app-list', workspaceTargetOf(target)),
@@ -262,7 +279,7 @@ if (startPage !== undefined) {
     const labels = {}
     const rawLabels = !Array.isArray(value) && value.labels !== null && typeof value.labels === 'object' ? value.labels : null
     if (rawLabels !== null) {
-      for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'settings', 'quit', 'stopAll']) {
+      for (const key of ['recentBots', 'working', 'waiting', 'unread', 'open', 'reloadTeam', 'settings', 'quit', 'stopAll']) {
         if (typeof rawLabels[key] === 'string' && rawLabels[key].trim() !== '') {
           labels[key] = rawLabels[key].trim().slice(0, 40)
         }
