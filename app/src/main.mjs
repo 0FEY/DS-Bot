@@ -2222,8 +2222,14 @@ function createWindow() {
   let rendererPid = 0
   // The tray stopped a hung renderer: its exit reloads the page without using up the one recovery.
   let stoppedHung = false
+  const notePid = () => {
+    const pid = contents.getOSProcessId?.() ?? 0
+    if (pid > 0) rendererPid = pid
+  }
+  for (const event of ['did-start-loading', 'dom-ready', 'did-finish-load']) contents.on(event, notePid)
   contents.on('unresponsive', () => {
     if (mainWindow !== win) return
+    notePid()
     unresponsive = true
     console.warn('DS Bot: main renderer became unresponsive')
   })
@@ -2276,7 +2282,9 @@ function createWindow() {
     const { reason, exitCode } = details ?? {}
     if (reason === 'clean-exit') return
     console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'})`)
-    if (reason !== 'killed') {
+    if (reason !== 'killed' && rendererPid === 0 && crashDumps.dir !== undefined) {
+      console.warn(`DS Bot: main renderer went before its process was known; its crash dump, if any, is in ${crashDumps.dir}`)
+    } else if (reason !== 'killed') {
       const goneAt = Date.now()
       void crashDumps.waitFor(goneAt, { pid: rendererPid }).then((file) => {
         if (file !== undefined) console.warn(`DS Bot: main renderer crash dump ${file}`)
@@ -2316,7 +2324,6 @@ function createWindow() {
   win.on('focus', sendSystemLanguage)
   contents.on('did-finish-load', () => {
     mainFrameLoaded = true
-    rendererPid = contents.getOSProcessId?.() ?? 0
     sendSystemLanguage()
   })
   if (frameless) {

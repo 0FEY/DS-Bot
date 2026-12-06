@@ -97,11 +97,36 @@ test('back-to-back crashes each get their own dump, never the one named before',
   try {
     const dumps = startCrashDumps({ crashReporter: { start: () => {} }, app: { getPath: () => dir }, log: { log: () => {}, warn: () => {} } })
     const first = Date.now()
-    const firstDump = dumpOf(dir, 'first.dmp', 0, first)
-    assert.equal(await dumps.waitFor(first, { timeoutMs: 30, intervalMs: 10 }), firstDump)
+    const firstDump = dumpOf(dir, 'first.dmp', 4242, first)
+    assert.equal(await dumps.waitFor(first, { pid: 4242, timeoutMs: 30, intervalMs: 10 }), firstDump)
     const second = Date.now()
-    assert.equal(await dumps.waitFor(second, { timeoutMs: 30, intervalMs: 10 }), undefined, 'the first crash\'s dump is not named again')
-    const secondDump = dumpOf(dir, 'second.dmp', 0, second + 100)
-    assert.equal(await dumps.waitFor(second, { timeoutMs: 30, intervalMs: 10 }), secondDump)
+    assert.equal(await dumps.waitFor(second, { pid: 4242, timeoutMs: 30, intervalMs: 10 }), undefined, 'the first crash\'s dump is not named again')
+    const secondDump = dumpOf(dir, 'second.dmp', 4243, second + 100)
+    assert.equal(await dumps.waitFor(second, { pid: 4243, timeoutMs: 30, intervalMs: 10 }), secondDump)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('two crashes waiting at once never both claim the same dump', async () => {
+  const dir = folder()
+  try {
+    const dumps = startCrashDumps({ crashReporter: { start: () => {} }, app: { getPath: () => dir }, log: { log: () => {}, warn: () => {} } })
+    const now = Date.now()
+    const only = dumpOf(dir, 'only.dmp', 4242, now)
+    const found = await Promise.all([
+      dumps.waitFor(now, { pid: 4242, timeoutMs: 30, intervalMs: 10 }),
+      dumps.waitFor(now, { pid: 4242, timeoutMs: 30, intervalMs: 10 }),
+    ])
+    assert.deepEqual(found.filter(Boolean), [only])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('a renderer whose process id is not known gets no dump, not another process\'s', async () => {
+  const dir = folder()
+  try {
+    const dumps = startCrashDumps({ crashReporter: { start: () => {} }, app: { getPath: () => dir }, log: { log: () => {}, warn: () => {} } })
+    const now = Date.now()
+    dumpOf(dir, 'gpu.dmp', 9999, now)
+    assert.equal(await dumps.waitFor(now, { pid: 0, timeoutMs: 30, intervalMs: 10 }), undefined)
+    assert.equal(await dumps.waitFor(now, { timeoutMs: 30, intervalMs: 10 }), undefined)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

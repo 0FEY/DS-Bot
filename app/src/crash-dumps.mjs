@@ -19,10 +19,10 @@ export function startCrashDumps({ crashReporter, app, log = console }) {
     log.log(`DS Bot: crash dumps are kept in ${dir}`)
     // A dump named for one crash is never named for the next.
     const claimed = new Set()
+    // Only the process id tells a renderer's dump from the GPU's or another process's.
     const waitFor = async (since, options = {}) => {
-      const found = await waitForDump(dir, since, { ...options, claimed })
-      if (found !== undefined) claimed.add(found)
-      return found
+      if (!(options.pid > 0)) return undefined
+      return waitForDump(dir, since, { ...options, claimed })
     }
     return { dir, waitFor }
   } catch (error) {
@@ -90,6 +90,8 @@ export async function waitForDump(dir, since, { timeoutMs = 10_000, intervalMs =
   const until = Date.now() + timeoutMs
   for (;;) {
     const found = dumpSince(dir, since, { pid, claimed })
+    // Claimed in the turn it is found, so a waiter for another crash cannot take it as well.
+    if (found !== undefined) claimed?.add(found)
     if (found !== undefined || Date.now() >= until) return found
     await new Promise((resolve) => { setTimeout(resolve, intervalMs).unref?.() })
   }
