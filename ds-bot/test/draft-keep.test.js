@@ -3145,3 +3145,319 @@ test('PR #3128 R61 P1-1 & P2-1: fencing epochs block expired lock-holder overwri
     Date.now = realNow
   }
 })
+
+test('PR #3128 R62 P1-1 & P2-1: pause-before-fence same-epoch guard, cross-op ps/del/rep fencing, and 3-competitor X overwrite release', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const draftKeepUrl = new URL('../src/client/draft-keep.js', import.meta.url).href
+
+  const workerCode = `
+    const { workerData, parentPort } = require('node:worker_threads')
+    const { sab, draftKeepUrl, workerId, op, nowMs, seedRev } = workerData
+    const ctrl = new Int32Array(sab, 0, 4)
+    const buf = new Uint8Array(sab, 16)
+    const call = (req) => {
+      const encoded = Buffer.from(JSON.stringify(req), 'utf8')
+      Atomics.store(ctrl, 1, encoded.length)
+      buf.set(encoded, 0)
+      Atomics.store(ctrl, 0, 1)
+      Atomics.notify(ctrl, 0)
+      while (Atomics.load(ctrl, 0) === 1) Atomics.wait(ctrl, 0, 1)
+      const len = Atomics.load(ctrl, 2)
+      const resp = JSON.parse(Buffer.from(buf.subarray(0, len)).toString('utf8'))
+      if (resp.throw) throw new Error(resp.throw)
+      return resp.val
+    }
+    const ls = {
+      getItem: k => call({ op: 'get', k, w: workerId }),
+      setItem: (k, v) => call({ op: 'set', k, v: String(v), w: workerId }),
+      removeItem: k => call({ op: 'del', k, w: workerId }),
+    }
+    Date.now = () => nowMs
+    ;(async () => {
+      const mod = await import(draftKeepUrl + '?r62w=' + workerId + '-' + Math.random())
+      let ok = null
+      if (op === 'ps-A' || op === 'ps-B' || op === 'ps-D') {
+        const reqId = op === 'ps-A' ? 'req-A' : (op === 'ps-B' ? 'req-B' : 'req-D')
+        ok = mod.setDraftPendingSend({
+          chatId: 'bee',
+          part: 'bee-2',
+          text: 'seed',
+          expectedRev: seedRev,
+          pendingSend: { requestId: reqId, phase: 'delivered-unknown' },
+        }, ls)
+      } else if (op === 'clear') {
+        ok = mod.clearDraftIfContentMatches({
+          chatId: 'bee',
+          part: 'bee-2',
+          text: 'seed',
+          expectedRev: seedRev,
+        }, ls)
+      } else if (op === 'rep-B') {
+        ok = mod.replaceDraftIfMatches({
+          chatId: 'bee',
+          part: 'bee-2',
+          expectedText: 'seed',
+          expectedRev: seedRev,
+          nextPart: 'bee-2',
+          nextText: 'B-replaced',
+        }, ls)
+      }
+      parentPort.postMessage({ workerId, ok, risk: mod.hasUnpersistedDraftTexts() })
+    })().catch(err => parentPort.postMessage({ workerId, error: String(err?.stack ?? err) }))
+  `
+
+  const runSchedule = async ({ workerSpecs, onReq }) => {
+    const store = new Map()
+    const rawSeedLs = {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)) },
+      removeItem: k => { store.delete(k) },
+    }
+    const seedMod = await import(`${draftKeepUrl}?r62seed=${Date.now()}-${Math.random()}`)
+    seedMod.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'seed', files: [] }, rawSeedLs)
+    const seedRev = seedMod.readDraftRev('bee', rawSeedLs)
+
+    const workers = new Map()
+    const results = new Map()
+    const paused = new Map()
+    const execReq = (req) => {
+      let val = null
+      if (req.op === 'get') val = store.has(req.k) ? store.get(req.k) : null
+      else if (req.op === 'set') store.set(req.k, req.v)
+      else if (req.op === 'del') store.delete(req.k)
+      return { val }
+    }
+    const reply = (w, resp) => {
+      const { ctrl, buf } = workers.get(w)
+      const encoded = Buffer.from(JSON.stringify(resp), 'utf8')
+      buf.set(encoded, 0)
+      Atomics.store(ctrl, 2, encoded.length)
+      Atomics.store(ctrl, 0, 2)
+      Atomics.notify(ctrl, 0)
+    }
+    const resume = (w) => {
+      const req = paused.get(w)
+      if (!req) return false
+      paused.delete(w)
+      reply(w, execReq(req))
+      return true
+    }
+
+    const donePromises = []
+    for (const spec of workerSpecs) {
+      const sab = new SharedArrayBuffer(65536)
+      const ctrl = new Int32Array(sab, 0, 4)
+      const buf = new Uint8Array(sab, 16)
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: { sab, draftKeepUrl, workerId: spec.id, op: spec.op, nowMs: spec.nowMs, seedRev },
+      })
+      workers.set(spec.id, { worker, ctrl, buf, done: false })
+      donePromises.push(new Promise((resolve, reject) => {
+        worker.on('message', (msg) => {
+          workers.get(spec.id).done = true
+          if (msg.error) reject(new Error(msg.error))
+          else { results.set(spec.id, msg); resolve(msg) }
+        })
+        worker.on('error', reject)
+      }))
+    }
+
+    const activeIds = new Set(workerSpecs.filter(s => s.startImmediate !== false).map(s => s.id))
+    const allDone = Promise.all(donePromises)
+    while (results.size < workerSpecs.length) {
+      let progressed = false
+      for (const [id, entry] of workers) {
+        if (entry.done || !activeIds.has(id) || paused.has(id)) continue
+        if (Atomics.load(entry.ctrl, 0) === 1) {
+          progressed = true
+          const len = Atomics.load(entry.ctrl, 1)
+          const req = JSON.parse(Buffer.from(entry.buf.subarray(0, len)).toString('utf8'))
+          const action = onReq({ req, id, store, paused, activeIds, results, resume })
+          if (action === 'pause') {
+            paused.set(id, req)
+          } else {
+            reply(id, execReq(req))
+          }
+        }
+      }
+      onReq({ req: null, id: null, store, paused, activeIds, results, resume })
+      if (!progressed) await new Promise(r => setTimeout(r, 2))
+    }
+    await allDone
+    return { results, rawSeedLs, seedRev }
+  }
+
+  // 1. R62 P1-1 Variant 1: A pauses BEFORE reading :fe:1 at t=10000; B takes over at t=15001, writes :fe:1, pauses before :ps:f1;
+  // A resumes (reads B's :fe:1!) -> MUST abort at post-fence Y check, NEVER sharing B's epoch or overwriting B!
+  {
+    let step = 0
+    const { results, rawSeedLs } = await runSchedule({
+      workerSpecs: [
+        { id: 'A', op: 'ps-A', nowMs: 10000, startImmediate: true },
+        { id: 'B', op: 'ps-B', nowMs: 15001, startImmediate: false },
+      ],
+      onReq({ req, id, paused, activeIds, results, resume }) {
+        if (req && id === 'A' && step === 0 && req.op === 'get' && req.k.endsWith(':fe:1')) {
+          step = 1
+          activeIds.add('B')
+          return 'pause'
+        }
+        if (req && id === 'B' && step === 1 && req.op === 'set' && req.k.includes(':ps:')) {
+          step = 2
+          resume('A')
+          return 'pause'
+        }
+        if (step === 2 && results.has('A') && paused.has('B')) {
+          step = 3
+          resume('B')
+        }
+      },
+    })
+    assert.equal(results.get('A').ok, false, 'paused holder A must fail post-fence Y check instead of borrowing B epoch')
+    assert.equal(results.get('A').risk, true, 'A must retain reload risk')
+    assert.equal(results.get('B').ok, true, 'B takeover must commit cleanly')
+    assert.equal(results.get('B').risk, false)
+    const cold = await import(`${draftKeepUrl}?r62c1=${Date.now()}`)
+    assert.equal(cold.readDraftPendingSend('bee', rawSeedLs)?.pendingSend?.requestId, 'req-B')
+  }
+
+  // 2. R62 P1-1 Variant 2a: Cross-op resurrection — A pauses before :ps (f=0), B takes over (f=1) & clears draft;
+  // A resumes & writes low-epoch :ps -> B's higher-epoch delete MUST shadow A's :ps (no resurrection!).
+  {
+    let step = 0
+    const { results, rawSeedLs } = await runSchedule({
+      workerSpecs: [
+        { id: 'A', op: 'ps-A', nowMs: 10000, startImmediate: true },
+        { id: 'B', op: 'clear', nowMs: 15001, startImmediate: false },
+      ],
+      onReq({ req, id, paused, activeIds, results, resume }) {
+        if (req && id === 'A' && step === 0 && req.op === 'set' && req.k.includes(':ps:')) {
+          step = 1
+          activeIds.add('B')
+          return 'pause'
+        }
+        if (step === 1 && results.has('B') && paused.has('A')) {
+          step = 2
+          resume('A')
+        }
+      },
+    })
+    assert.equal(results.get('B').ok, true, 'higher-epoch clear B must succeed')
+    assert.equal(results.get('A').ok, false, 'stale low-epoch ps A must fail against higher-epoch delete')
+    assert.equal(results.get('A').risk, true, 'A must retain reload risk')
+    const cold = await import(`${draftKeepUrl}?r62c2a=${Date.now()}`)
+    assert.equal(cold.readDraftText('bee', rawSeedLs), '', 'cleared draft must NEVER resurrect from stale low-epoch ps')
+    assert.equal(cold.readDraftPendingSend('bee', rawSeedLs), null)
+  }
+
+  // 3. R62 P1-1 Variant 2b (reverse): A pauses before :del (f=0), B takes over (f=1) & attaches :ps (req-B);
+  // A resumes & writes low-epoch :del -> B's higher-epoch :ps MUST shadow A's :del!
+  {
+    let step = 0
+    const { results, rawSeedLs } = await runSchedule({
+      workerSpecs: [
+        { id: 'A', op: 'clear', nowMs: 10000, startImmediate: true },
+        { id: 'B', op: 'ps-B', nowMs: 15001, startImmediate: false },
+      ],
+      onReq({ req, id, paused, activeIds, results, resume }) {
+        if (req && id === 'A' && step === 0 && req.op === 'set' && req.k.includes(':del:')) {
+          step = 1
+          activeIds.add('B')
+          return 'pause'
+        }
+        if (step === 1 && results.has('B') && paused.has('A')) {
+          step = 2
+          resume('A')
+        }
+      },
+    })
+    assert.equal(results.get('B').ok, true, 'higher-epoch ps B must succeed')
+    assert.equal(results.get('A').ok, false, 'stale low-epoch clear A must fail against higher-epoch ps')
+    const cold = await import(`${draftKeepUrl}?r62c2b=${Date.now()}`)
+    assert.equal(cold.readDraftText('bee', rawSeedLs), 'seed')
+    assert.equal(cold.readDraftPendingSend('bee', rawSeedLs)?.pendingSend?.requestId, 'req-B')
+  }
+
+  // 4. R62 P1-1 Variant 3: B takes over (f=1) & pauses BEFORE writing :ps:f1; A wakes up, writes :ps:f0 & finishes BEFORE B writes :ps:f1;
+  // A's post-check MUST fail closed (Y !== A && maxFence !== 0) so only B returns true!
+  {
+    let step = 0
+    const { results, rawSeedLs } = await runSchedule({
+      workerSpecs: [
+        { id: 'A', op: 'ps-A', nowMs: 10000, startImmediate: true },
+        { id: 'B', op: 'ps-B', nowMs: 15001, startImmediate: false },
+      ],
+      onReq({ req, id, paused, activeIds, results, resume }) {
+        if (req && id === 'A' && step === 0 && req.op === 'set' && req.k.includes(':ps:')) {
+          step = 1
+          activeIds.add('B')
+          return 'pause'
+        }
+        if (req && id === 'B' && step === 1 && req.op === 'set' && req.k.includes(':ps:')) {
+          step = 2
+          resume('A')
+          return 'pause'
+        }
+        if (step === 2 && results.has('A') && paused.has('B')) {
+          step = 3
+          resume('B')
+        }
+      },
+    })
+    assert.equal(results.get('A').ok, false, 'A must fail closed when lock was stolen even before B writes target')
+    assert.equal(results.get('A').risk, true)
+    assert.equal(results.get('B').ok, true)
+    assert.equal(results.get('B').risk, false)
+    const cold = await import(`${draftKeepUrl}?r62c3=${Date.now()}`)
+    assert.equal(cold.readDraftPendingSend('bee', rawSeedLs)?.pendingSend?.requestId, 'req-B')
+  }
+
+  // 5. R62 P2-1: 3-competitor X overwrite (B reads empty Y & pauses -> A enters CS -> D writes X & aborts -> A releases -> B writes Y & aborts -> C clears immediately at t=10000!).
+  const realNow = Date.now
+  try {
+    let step = 0
+    const { results, rawSeedLs } = await runSchedule({
+      workerSpecs: [
+        { id: 'B', op: 'ps-B', nowMs: 10000, startImmediate: true },
+        { id: 'A', op: 'rep-B', nowMs: 10000, startImmediate: false },
+        { id: 'D', op: 'ps-D', nowMs: 10000, startImmediate: false },
+      ],
+      onReq({ req, id, paused, activeIds, results, resume }) {
+        if (req && id === 'B' && step === 0 && req.op === 'set' && req.k.endsWith(':ly')) {
+          step = 1
+          activeIds.add('A')
+          return 'pause'
+        }
+        if (req && id === 'A' && step === 1 && req.op === 'set' && req.k.includes(':rep:')) {
+          step = 2
+          activeIds.add('D')
+          return 'pause'
+        }
+        if (step === 2 && results.has('D') && paused.has('A')) {
+          step = 3
+          resume('A')
+        }
+        if (step === 3 && results.has('A') && paused.has('B')) {
+          step = 4
+          resume('B')
+        }
+      },
+    })
+    assert.equal(results.get('A').ok, true, 'A commits replacement')
+    assert.equal(results.get('D').ok, false, 'D fast-path aborts while A holds Y')
+    assert.equal(results.get('B').ok, false, 'B late-aborts after seeing X=D')
+    Date.now = () => 10000
+    const modC = await import(`${draftKeepUrl}?r62c5=${Date.now()}`)
+    const revAfterA = modC.readDraftRev('bee', rawSeedLs)
+    assert.equal(modC.clearDraftIfContentMatches({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'B-replaced',
+      expectedRev: revAfterA,
+    }, rawSeedLs), true, 'C must immediately clear A draft at t=10000 without 5s TTL stall after D overwrote X')
+    assert.equal(modC.readDraftText('bee', rawSeedLs), '')
+  } finally {
+    Date.now = realNow
+  }
+})

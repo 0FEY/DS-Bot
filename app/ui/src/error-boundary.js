@@ -124,7 +124,7 @@ export class ChatErrorBoundary extends Component {
     const message = this.state.reloadNotice ?? this.props?.message ?? defaultMessage
 
     if (variant === 'compact') {
-      return h('div', {
+      const compactBar = h('div', {
         className: 'dsb-card-error dsb-card-error-compact',
         role: 'alert',
         'data-boundary': this.props?.name || 'card',
@@ -135,6 +135,9 @@ export class ChatErrorBoundary extends Component {
         needsReload
           ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.reload }, t('Reload window'))
           : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.retry }, t('Retry'))))
+      return this.props?.fallback
+        ? h(Fragment, null, this.props.fallback, compactBar)
+        : compactBar
     }
 
     return h('div', {

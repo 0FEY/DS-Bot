@@ -40,7 +40,7 @@ export function createCompactLazy({
     const fallback = getFallback ? getFallback(props) : null
     return h(
       ChatErrorBoundary,
-      { name, variant: 'compact', onRetry: reset },
+      { name, variant: 'compact', onRetry: reset, ...(fallback ? { fallback } : {}) },
       h(Suspense, { fallback }, h(LazyComponent, props)),
     )
   }

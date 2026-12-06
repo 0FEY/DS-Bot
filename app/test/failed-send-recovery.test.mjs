@@ -4188,6 +4188,125 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
       instB.unmount()
     }
   }
+
+  // (27) PR #3128 R62 P1-2: failed-send quota fallback must verify authoritative single draft snapshot (rev/part/text/quotes),
+  // never retiring A's only in-memory failed send when another window saved only unrelated quotes.
+  {
+    const map = new Map()
+    let denyFailedSendsA = false
+    const lsA = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denyFailedSendsA && String(k).startsWith('ds-bot:failed-sends')) throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const lsB = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    let failSendA = null
+    const fetchA = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        await new Promise((resolve) => { failSendA = resolve })
+        throw new TypeError('Failed to fetch')
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const fetchB = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) })
+    const rA = makeIso(lsA, fetchA)
+    const rB = makeIso(lsB, fetchB)
+    const teamA = makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const teamB = makeTeam()
+    const insertQuoteRefA = { current: null }
+    const insertQuoteRefB = { current: null }
+    const composerProps = (team, insertQuoteRef, onSend, sid = 'b1') => ({
+      activeSessionId: sid,
+      viewedSessionId: sid,
+      botId: sid,
+      isRoom: false,
+      isClassic: false,
+      name: 'Bot',
+      locked: false,
+      waitingForModel: false,
+      readOnly: false,
+      viewingSubagent: false,
+      dmWriting: false,
+      pendingQueue: [],
+      insertQuoteRef,
+      runningRef: { current: false },
+      onSend,
+      actions: team.actions,
+      hooks: team.hooks,
+      feed: team.feed,
+    })
+    const instA = mountIso(rA.exports.ComposerArea, composerProps(teamA, insertQuoteRefA, (text, _items, opts) => teamA.actions.send('b1', text, opts)))
+    const instB = mountIso(rB.exports.ComposerArea, composerProps(teamB, insertQuoteRefB, async () => ({})))
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+
+      // A enters body + quote and sends (RPC hangs), then switches away (unmounts/switches to b2).
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'A unsent body', selectionStart: 13 } })
+      treeA = instA.render()
+      assert.equal(insertQuoteRefA.current('A unsent quote', ''), true)
+      await tick(); treeA = instA.render()
+      all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); treeA = instA.render()
+      assert.equal(typeof failSendA, 'function')
+
+      // Switch A away from b1 so A hits the non-live quota-fallback branch when RPC drops.
+      instA.unmount()
+
+      // B adds and saves ONLY its own unrelated quote on b1 (empty body).
+      assert.equal(insertQuoteRefB.current('Unrelated quote B', ''), true)
+      await tick(); treeB = instB.render()
+      assert.equal(rB.exports.readDraftText('b1', lsB), '')
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.quotes[0]?.quote, 'Unrelated quote B')
+
+      // Deny A's failed-sends storage write, then drop A's RPC.
+      denyFailedSendsA = true
+      failSendA()
+      await tick(); await tick(); await tick()
+
+      // A MUST keep its in-memory failed send and block window reload!
+      assert.equal(rA.exports.hasUnpersistedFailedSends(), true, 'unrelated quote B must NOT retire A in-memory failed send')
+      const failedA = rA.exports.getFailedSends('b1')
+      assert.equal(failedA.length, 1, 'A must retain its failed send entry')
+      assert.ok(failedA[0].text.includes('A unsent body'))
+      assert.equal(failedA[0].quotes[0]?.quote, 'A unsent quote')
+
+      // Even if storage recovers before reload, requestWindowReload flushes failed-sends cleanly OR stays blocked if denied:
+      let reloadedWhileDenied = false
+      const outcomeDenied = rA.exports.requestWindowReload({ reload: () => { reloadedWhileDenied = true } })
+      assert.equal(reloadedWhileDenied, false, 'requestWindowReload must stay blocked while failed-sends write fails')
+      assert.notEqual(outcomeDenied, 'reloaded')
+
+      // Once storage recovers, requestWindowReload flushes A's failed send so a cold renderer recovers A's full body + quote!
+      denyFailedSendsA = false
+      let reloadedAfterRecover = false
+      rA.exports.requestWindowReload({ reload: () => { reloadedAfterRecover = true } })
+      assert.equal(reloadedAfterRecover, true)
+      const cold = makeIso(lsB, fetchB)
+      const recovered = cold.exports.getFailedSends('b1')
+      assert.equal(recovered.length, 1, 'cold renderer must recover A failed send after reload')
+      assert.ok(recovered[0].text.includes('A unsent body'))
+      assert.equal(recovered[0].quotes[0]?.quote, 'A unsent quote')
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
 })
 
 test('PR #3128 R61 P2-2: todo-island-lazy isolates chunk load failure in local compact boundary and Retry resets lazy loader to re-import', async () => {
@@ -4195,24 +4314,25 @@ test('PR #3128 R61 P2-2: todo-island-lazy isolates chunk load failure in local c
   const { fileURLToPath: toPath } = await import('node:url')
   const todoLazyPath = toPath(new URL('../ui/src/lazy-client/todo-island-lazy.js', import.meta.url))
   const todoLazySrc = readFileSync(todoLazyPath, 'utf8')
-  assert.ok(todoLazySrc.includes('ChatErrorBoundary'), 'todo-island-lazy must wrap lazy pod in local ChatErrorBoundary')
-  assert.ok(todoLazySrc.includes("variant: 'compact'"), 'todo-island-lazy must use compact boundary so failure never replaces whole window')
-  assert.ok(todoLazySrc.includes('onRetry: resetTodoIsland'), 'todo-island-lazy must wire Retry button to resetTodoIsland')
+  const compactLazySrc = readFileSync(toPath(new URL('../ui/src/lazy-client/compact-lazy.js', import.meta.url)), 'utf8')
+  assert.ok(compactLazySrc.includes('ChatErrorBoundary'), 'compact-lazy must wrap lazy pod in local ChatErrorBoundary')
+  assert.ok(compactLazySrc.includes("variant: 'compact'"), 'compact-lazy must use compact boundary so failure never replaces whole window')
+  assert.ok(compactLazySrc.includes('onRetry: reset'), 'compact-lazy must wire Retry button to reset')
 
   // Exercise the actual resettable loader & boundary wiring against real React.Component + createRetryableLazy!
   let loadCalls = 0
   let failFirst = true
-  const stubbed = todoLazySrc
-    .replace(/import \{ createChunkLoader, createRetryableLazy \} from '\.\.\/retryable-lazy\.js'/, "import { createRetryableLazy } from '../retryable-lazy.js'")
-    .replace(/const baseLoadMod = createChunkLoader\([\s\S]*?\n\)/, `
-      const baseLoadMod = async (attempt = 0) => {
-        globalThis.__todoLoadCalls += 1
-        if (globalThis.__todoFailFirst && attempt === 0) throw new Error('TodoChunkError')
-        return {
-          TodoIslandPod: ({ todos }) => ({ type: 'todo-pod-ok', props: { count: todos.length }, children: [] }),
-        }
+  const stubbed = todoLazySrc.replace(
+    /load:\s*\(\)\s*=>\s*import\([^)]+\),/,
+    `load: async (ctx) => {
+      const attempt = typeof ctx === 'object' ? (ctx?.attempt ?? 0) : (ctx ?? 0)
+      globalThis.__todoLoadCalls += 1
+      if (globalThis.__todoFailFirst && attempt === 0) throw new Error('TodoChunkError')
+      return {
+        TodoIslandPod: ({ todos }) => ({ type: 'todo-pod-ok', props: { count: todos.length }, children: [] }),
       }
-    `)
+    },`,
+  )
   const bundled = await build({
     stdin: { contents: stubbed, resolveDir: toPath(new URL('../ui/src/lazy-client/', import.meta.url)), loader: 'js' },
     bundle: true,
@@ -4316,6 +4436,120 @@ test('PR #3128 R61 P2-2: todo-island-lazy isolates chunk load failure in local c
   const loaded = await lazyEl2.type._factory()
   assert.equal(typeof loaded.default, 'function')
   assert.equal(loadCalls, 2, 'Retry must re-invoke chunk loader instead of reusing cached rejection')
+})
+
+test('PR #3128 R62 P2-2: delivered-image-lazy preserves original file card (Open externally) alongside compact Retry on chunk load failure', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { fileURLToPath: toPath } = await import('node:url')
+  const deliveredLazySrc = readFileSync(toPath(new URL('../ui/src/lazy-client/delivered-image-lazy.js', import.meta.url)), 'utf8')
+  let loadCalls = 0
+  let failFirst = true
+  const stubbed = deliveredLazySrc.replace(
+    /load:\s*\(\)\s*=>\s*import\([^)]+\),/,
+    `load: async (ctx) => {
+      const attempt = typeof ctx === 'object' ? (ctx?.attempt ?? 0) : (ctx ?? 0)
+      globalThis.__delivLoadCalls += 1
+      if (globalThis.__delivFailFirst && attempt === 0) throw new Error('DeliveredImageChunkError')
+      return {
+        DeliveredImage: ({ name }) => ({ type: 'delivered-img-ok', props: { name }, children: [] }),
+      }
+    },`,
+  )
+  const bundled = await build({
+    stdin: { contents: stubbed, resolveDir: toPath(new URL('../ui/src/lazy-client/', import.meta.url)), loader: 'js' },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    external: ['react', 'react-dom'],
+    plugins: [{
+      name: 'delivered-lazy-stubs',
+      setup(bundler) {
+        bundler.onResolve({ filter: /^@deepseek-ai\/dsh-llm\/assistant-stream$/ }, () => ({ path: assistantStream }))
+        bundler.onResolve({ filter: /^@deepseek-ai\/dsh-util-values$/ }, () => ({ path: utilValues }))
+        bundler.onResolve({ filter: /^deep-view\/react$/ }, () => ({ path: deepViewReact }))
+        bundler.onResolve({ filter: /(src\/client\/(cells|widget-cell|model-menu|dsh-primitives)|ui\/src\/primitives)\.js$|^\.\/(dsh-)?primitives\.js$/ }, (args) => {
+          const name = args.path.split('/').pop()
+          return { path: name === 'dsh-primitives.js' ? 'primitives.js' : name, namespace: 'stub' }
+        })
+        bundler.onResolve({ filter: /^\.\/(cells|widget-cell|model-menu)\.js$/ }, (args) => {
+          if (!args.resolveDir.replace(/\\/g, '/').endsWith('/ds-bot/src/client')) return null
+          return { path: args.path.slice(2), namespace: 'stub' }
+        })
+        bundler.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({ contents: stubs[args.path], loader: 'js' }))
+      },
+    }],
+  })
+  const lazyReact = {
+    ...React,
+    Suspense: Symbol('Suspense'),
+    lazy: factory => ({ _factory: factory }),
+  }
+  const modObj = { exports: {} }
+  const ctx = {
+    module: modObj,
+    exports: modObj.exports,
+    Promise,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console,
+    get __delivLoadCalls() { return loadCalls },
+    set __delivLoadCalls(v) { loadCalls = v },
+    get __delivFailFirst() { return failFirst },
+    set __delivFailFirst(v) { failFirst = v },
+    require: (name) => {
+      if (name === 'react') return lazyReact
+      if (name === 'react-dom') return { createPortal: n => n }
+      throw new Error(`unexpected require: ${name}`)
+    },
+  }
+  ctx.globalThis = ctx
+  runInNewContext(bundled.outputFiles[0].text, ctx)
+  const { DeliveredImage } = modObj.exports
+
+  const callWithHooks = (fn, props, slots = []) => {
+    const prev = current
+    current = { fiber: { index: 0, slots }, effects: [] }
+    try { return fn(props) } finally { current = prev }
+  }
+  const fileCard = React.createElement('div', { className: 'dsb-file-card' },
+    React.createElement('button', { type: 'button', className: 'dsb-open-external' }, 'Open externally'))
+  const slots = []
+  const el = callWithHooks(DeliveredImage, { card: fileCard, actionUrl: '/files/shot.png', name: 'shot.png' }, slots)
+  assert.equal(el.props.name, 'delivered-image')
+  assert.equal(el.props.variant, 'compact')
+  assert.equal(el.props.fallback, fileCard, 'ChatErrorBoundary must receive props.card as fallback')
+
+  // Simulate chunk import failure and render ChatErrorBoundary error state:
+  const lazyEl1 = el.props.children[0].props.children[0]
+  const target1 = lazyEl1.type(lazyEl1.props)
+  await assert.rejects(() => target1.type._factory(), /DeliveredImageChunkError/)
+  assert.equal(loadCalls, 1)
+
+  const boundary = new el.type(el.props)
+  boundary.state = { ...boundary.state, failed: true }
+  boundary.setState = (next) => {
+    const patch = typeof next === 'function' ? next(boundary.state) : next
+    if (patch) boundary.state = { ...boundary.state, ...patch }
+  }
+  const errorRender = boundary.render()
+  // Error fallback MUST preserve the original file card + Open externally button AND offer Retry!
+  assert.equal(all(errorRender, n => n.props?.className === 'dsb-open-external').length, 1, 'original file card Open externally entry must stay available on chunk failure')
+  const retryBtns = all(errorRender, n => n.type === 'button' && n.props?.onClick === boundary.retry)
+  assert.equal(retryBtns.length, 1, 'compact Retry button must still be rendered alongside file card')
+
+  // Clicking Retry resets lazy loader and succeeds on attempt 1!
+  failFirst = false
+  boundary.retry()
+  assert.equal(boundary.state.failed, false)
+  const el2 = callWithHooks(DeliveredImage, { card: fileCard, actionUrl: '/files/shot.png', name: 'shot.png' }, slots)
+  const lazyEl2 = el2.props.children[0].props.children[0]
+  const target2 = lazyEl2.type(lazyEl2.props)
+  const loaded = await target2.type._factory()
+  assert.equal(typeof loaded.default, 'function')
+  assert.equal(loadCalls, 2)
 })
 
 test('PR #3128 R59 P2: speech-lazy caches recovered chunk module across subsequent calls and preserves requestPreparation false contract on load failure', async () => {

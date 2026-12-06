@@ -41,18 +41,20 @@ const fenceSuffix = fence => (fence > 0 ? `:f${fence}` : '')
 const delKey = (chatId, rev, reqId = null, fence = 0) => slotSub(chatId, `${reqId ? `del:${rev}:req:${reqId}` : `del:${rev}`}${fenceSuffix(fence)}`)
 const psKey = (chatId, rev, fence = 0) => slotSub(chatId, `ps:${rev}${fenceSuffix(fence)}`)
 const repKey = (chatId, base, fence = 0) => slotSub(chatId, `rep:${base}${fenceSuffix(fence)}`)
-const fenceKey = chatId => slotSub(chatId, 'fence')
+const fenceEpochKey = (chatId, n) => slotSub(chatId, `fe:${n}`)
 const lockXKey = chatId => slotSub(chatId, 'lx')
 const lockYKey = chatId => slotSub(chatId, 'ly')
 const lockDoneKey = (chatId, owner) => slotSub(chatId, `ld:${owner}`)
 const lockAbortKey = (chatId, owner) => slotSub(chatId, `la:${owner}`)
 const lockRelKey = (chatId, owner) => slotSub(chatId, `lr:${owner}`)
+const lockSeenKey = (chatId, owner) => slotSub(chatId, `ls:${owner}`)
 const COMMIT_LOCK_TTL_MS = 5000
 const safeSetBestEffort = (storage, key, val) => { try { storage.setItem(key, val) } catch { /* best-effort */ } }
 
 const readFenceEpoch = (storage, chatId) => {
-  const n = Number(safeGet(storage, fenceKey(chatId)))
-  return Number.isInteger(n) && n > 0 ? n : 0
+  let n = 0
+  while (safeGet(storage, fenceEpochKey(chatId, n + 1)) !== null) n += 1
+  return n
 }
 
 const parseCommitLock = (raw) => {
@@ -78,10 +80,23 @@ const isLockHeld = (storage, chatId, parsedY, now) => (
   && safeGet(storage, lockDoneKey(chatId, parsedY.owner)) === null
 )
 
+const isLockOwnerDone = (storage, chatId, startOwner) => {
+  const visited = new Set()
+  let cur = startOwner
+  while (typeof cur === 'string' && cur !== '' && !visited.has(cur) && visited.size < 8) {
+    visited.add(cur)
+    if (safeGet(storage, lockDoneKey(chatId, cur)) === '1') return true
+    const next = safeGet(storage, lockSeenKey(chatId, cur))
+    if (typeof next !== 'string' || next === '') return false
+    cur = next
+  }
+  return false
+}
+
 // Lamport fast mutual exclusion (X/Y two-register try-lock) with monotonic owner-scoped
-// done/abort/release flags AND a monotonic fencing epoch incremented on lease-expiry
-// takeover so an expired holder waking up later writes only to a lower fenced key that
-// readers ignore in favor of the higher-epoch takeover commit.
+// done/abort/release/seen flags AND immutable monotonic fencing epoch keys (:fe:1, :fe:2, ...)
+// verified against Y ownership so no two overlapping lock holders can ever share a fence epoch
+// and a fast-path contender overwriting X never stalls a late Y aborter until TTL.
 const acquireCommitLock = (storage, chatId) => {
   if (!storage || typeof storage.setItem !== 'function') return null
   const xk = lockXKey(chatId)
@@ -91,7 +106,18 @@ const acquireCommitLock = (storage, chatId) => {
   const val = JSON.stringify({ owner, ts: now })
   try { storage.setItem(xk, val) } catch { return null }
   const prevY = parseCommitLock(safeGet(storage, yk))
-  if (isLockHeld(storage, chatId, prevY, now)) return null
+  if (isLockHeld(storage, chatId, prevY, now)) {
+    safeSetBestEffort(storage, lockSeenKey(chatId, owner), prevY.owner)
+    if (isLockOwnerDone(storage, chatId, prevY.owner)) {
+      const curY = parseCommitLock(safeGet(storage, yk))
+      if (curY !== null && curY.owner !== prevY.owner
+        && safeGet(storage, lockAbortKey(chatId, curY.owner)) === '1'
+        && safeGet(storage, xk) === val) {
+        safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), '1')
+      }
+    }
+    return null
+  }
   const tookOverExpired = isLockExpired(storage, chatId, prevY, now)
   try { storage.setItem(yk, val) } catch { return null }
   const rawX = safeGet(storage, xk)
@@ -99,7 +125,7 @@ const acquireCommitLock = (storage, chatId) => {
     safeSetBestEffort(storage, lockAbortKey(chatId, owner), '1')
     const winner = parseCommitLock(rawX)
     const winnerDone = winner !== null
-      && safeGet(storage, lockDoneKey(chatId, winner.owner)) === '1'
+      && isLockOwnerDone(storage, chatId, winner.owner)
       && safeGet(storage, xk) === rawX
     if (winnerDone || safeGet(storage, lockRelKey(chatId, owner)) === '1') {
       safeSetBestEffort(storage, lockDoneKey(chatId, owner), '1')
@@ -109,17 +135,24 @@ const acquireCommitLock = (storage, chatId) => {
   let fence = readFenceEpoch(storage, chatId)
   if (tookOverExpired) {
     fence += 1
-    try { storage.setItem(fenceKey(chatId), String(fence)) } catch {
-      safeSetBestEffort(storage, lockDoneKey(chatId, owner), '1')
+    try { storage.setItem(fenceEpochKey(chatId, fence), owner) } catch {
+      releaseCommitLock(storage, { chatId, owner, val, fence: fence - 1 })
       return null
     }
+  }
+  // Verify Y (and the claimed epoch marker on takeover) still belongs to us AFTER reading/writing
+  // fence so a paused holder can never borrow a later takeover's epoch.
+  if (safeGet(storage, yk) !== val || (tookOverExpired && safeGet(storage, fenceEpochKey(chatId, fence)) !== owner)) {
+    releaseCommitLock(storage, { chatId, owner, val, fence })
+    return null
   }
   if (prevY !== null && prevY.owner !== owner) {
     safeDel(storage, lockDoneKey(chatId, prevY.owner))
     safeDel(storage, lockAbortKey(chatId, prevY.owner))
     safeDel(storage, lockRelKey(chatId, prevY.owner))
+    safeDel(storage, lockSeenKey(chatId, prevY.owner))
   }
-  return { chatId, owner, fence }
+  return { chatId, owner, val, fence }
 }
 
 const releaseCommitLock = (storage, lock) => {
@@ -128,9 +161,12 @@ const releaseCommitLock = (storage, lock) => {
   safeSetBestEffort(storage, lockDoneKey(chatId, owner), '1')
   const curY = parseCommitLock(safeGet(storage, lockYKey(chatId)))
   if (curY !== null && curY.owner !== owner) {
-    safeSetBestEffort(storage, lockRelKey(chatId, curY.owner), '1')
-    if (safeGet(storage, lockAbortKey(chatId, curY.owner)) === '1') {
-      safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), '1')
+    const curX = parseCommitLock(safeGet(storage, lockXKey(chatId)))
+    if (curX !== null && isLockOwnerDone(storage, chatId, curX.owner)) {
+      safeSetBestEffort(storage, lockRelKey(chatId, curY.owner), '1')
+      if (safeGet(storage, lockAbortKey(chatId, curY.owner)) === '1') {
+        safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), '1')
+      }
     }
   }
 }
@@ -172,18 +208,20 @@ const parsePendingSendRaw = (raw) => {
 }
 
 const resolveSlotWithChain = (storage, chatId) => {
-  if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence: 0 }
+  const usedKeys = new Set()
+  if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence: 0, usedKeys }
   const maxFence = readFenceEpoch(storage, chatId)
   const base = parseDraftSlot(safeGet(storage, slotKey(chatId)))
   let fromEmpty = false
   let cur = base
   if (cur === null) {
     for (let f = maxFence; f >= 0; f -= 1) {
-      const hit = parseDraftSlot(safeGet(storage, repKey(chatId, 'empty', f)))
-      if (hit !== null) { cur = hit; fromEmpty = true; break }
+      const k = repKey(chatId, 'empty', f)
+      const hit = parseDraftSlot(safeGet(storage, k))
+      if (hit !== null) { cur = hit; fromEmpty = true; usedKeys.add(k); break }
     }
   }
-  if (cur === null) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence }
+  if (cur === null) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence, usedKeys }
   const revs = []
   const reqIds = []
   const seen = new Set()
@@ -195,38 +233,81 @@ const resolveSlotWithChain = (storage, chatId) => {
     let next = null
     if (curDeleted) {
       for (let f = maxFence; f >= 0; f -= 1) {
-        const hit = parseDraftSlot(safeGet(storage, repKey(chatId, `${cur.rev}:del`, f)))
-        if (hit !== null) { next = hit; break }
+        const k = repKey(chatId, `${cur.rev}:del`, f)
+        const hit = parseDraftSlot(safeGet(storage, k))
+        if (hit !== null) { next = hit; usedKeys.add(k); break }
       }
     } else {
-      // Highest fencing epoch wins for pendingSend, tombstones, and replacements so a stale
-      // expired lock holder waking up later can never shadow a higher-epoch takeover commit.
+      // Unified epoch visibility across ps / del / rep: a higher-epoch commit of ANY kind
+      // strictly shadows lower-epoch commits on the same revision (preventing stale low-epoch
+      // pendingSend from resurrecting a higher-epoch delete, and stale low-epoch delete/rep
+      // from shadowing a higher-epoch pendingSend).
+      const baseReqId = normalizePendingSend(curEntry.pendingSend)?.requestId ?? null
       let ps = null
+      let psFence = -1
+      let psHitKey = null
       for (let f = maxFence; f >= 0; f -= 1) {
-        const hit = parsePendingSendRaw(safeGet(storage, psKey(chatId, cur.rev, f)))
-        if (hit !== null) { ps = hit; break }
+        const k = psKey(chatId, cur.rev, f)
+        const hit = parsePendingSendRaw(safeGet(storage, k))
+        if (hit !== null) { ps = hit; psFence = f; psHitKey = k; break }
       }
-      const effectivePending = ps ?? normalizePendingSend(curEntry.pendingSend)
-      const effectiveReqId = effectivePending?.requestId ?? null
-      if (effectiveReqId !== null) reqIds.push([cur.rev, effectiveReqId])
-      if (ps !== null && !pendingSendEqual(normalizePendingSend(curEntry.pendingSend), ps)) {
-        curEntry = { ...curEntry, pendingSend: ps }
-      }
-      for (let f = maxFence; f >= 0; f -= 1) {
-        const delHit = effectiveReqId !== null
-          ? safeGet(storage, delKey(chatId, cur.rev, effectiveReqId, f)) !== null
-          : safeGet(storage, delKey(chatId, cur.rev, null, f)) !== null
-        if (delHit) {
+      const psReqId = ps?.requestId ?? null
+      if (baseReqId !== null) reqIds.push([cur.rev, baseReqId])
+      if (psReqId !== null && psReqId !== baseReqId) reqIds.push([cur.rev, psReqId])
+      const minFloor = psFence >= 0 ? psFence : 0
+      let resolvedByDelOrRep = false
+      for (let f = maxFence; f >= minFloor; f -= 1) {
+        let matchedDelKey = null
+        let usedPsForDel = false
+        if (f > psFence) {
+          if (psReqId !== null) {
+            const kPsDel = delKey(chatId, cur.rev, psReqId, f)
+            if (safeGet(storage, kPsDel) !== null) {
+              matchedDelKey = kPsDel
+              usedPsForDel = true
+            }
+          }
+          if (matchedDelKey === null) {
+            const kBaseDel = delKey(chatId, cur.rev, baseReqId, f)
+            if (safeGet(storage, kBaseDel) !== null) matchedDelKey = kBaseDel
+          }
+        } else {
+          // Same epoch as ps: Lamport mutual exclusion serializes ops within one epoch,
+          // so only a delete scoped to the effective requestId applies here.
+          const effReqId = psReqId ?? baseReqId
+          const kSameDel = delKey(chatId, cur.rev, effReqId, f)
+          if (safeGet(storage, kSameDel) !== null) {
+            matchedDelKey = kSameDel
+            usedPsForDel = psHitKey !== null && psReqId !== null
+          }
+        }
+        if (matchedDelKey !== null) {
+          if (usedPsForDel && psHitKey !== null) usedKeys.add(psHitKey)
+          usedKeys.add(matchedDelKey)
           curDeleted = true
           curEntry = null
+          resolvedByDelOrRep = true
           for (let df = maxFence; df >= f; df -= 1) {
-            const postDel = parseDraftSlot(safeGet(storage, repKey(chatId, `${cur.rev}:del`, df)))
-            if (postDel !== null) { next = postDel; break }
+            const kPostDel = repKey(chatId, `${cur.rev}:del`, df)
+            const postDel = parseDraftSlot(safeGet(storage, kPostDel))
+            if (postDel !== null) { next = postDel; usedKeys.add(kPostDel); break }
           }
           break
         }
-        const liveRep = parseDraftSlot(safeGet(storage, repKey(chatId, cur.rev, f)))
-        if (liveRep !== null) { next = liveRep; break }
+        const kRep = repKey(chatId, cur.rev, f)
+        const liveRep = parseDraftSlot(safeGet(storage, kRep))
+        if (liveRep !== null) {
+          next = liveRep
+          usedKeys.add(kRep)
+          resolvedByDelOrRep = true
+          break
+        }
+      }
+      if (!resolvedByDelOrRep && ps !== null) {
+        if (psHitKey !== null) usedKeys.add(psHitKey)
+        if (!pendingSendEqual(normalizePendingSend(curEntry.pendingSend), ps)) {
+          curEntry = { ...curEntry, pendingSend: ps }
+        }
       }
     }
     if (next === null) {
@@ -236,6 +317,7 @@ const resolveSlotWithChain = (storage, chatId) => {
         reqIds,
         fromEmpty,
         maxFence,
+        usedKeys,
       }
     }
     cur = next
@@ -246,6 +328,7 @@ const resolveSlotWithChain = (storage, chatId) => {
     reqIds,
     fromEmpty,
     maxFence,
+    usedKeys,
   }
 }
 
@@ -652,13 +735,21 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
         }
         const afterChain = resolveSlotWithChain(storage, key)
         const afterDel = afterChain.slot
-        if (!afterDel?.deleted || afterDel.rev !== tombRev) {
-          if (!afterChain.revs.includes(tombRev) && safeGet(storage, targetKey) === targetVal) {
+        const stillMine = afterChain.maxFence === delLock.fence
+        const delMatched = afterDel?.deleted === true && afterDel.rev === tombRev
+        const delSucceeded = (stillMine && delMatched)
+          || (!stillMine && !delMatched && afterChain.usedKeys.has(targetKey))
+        if (!delSucceeded) {
+          if (!afterChain.usedKeys.has(targetKey) && safeGet(storage, targetKey) === targetVal) {
             safeDel(storage, targetKey)
           }
-          skippedDeletes.add(key)
-          if (afterDel && !afterDel.deleted) markUnobservedClearReject(key)
-          else applySlotToTexts(entry, key, afterDel)
+          if (!stillMine && delMatched) {
+            failedDeletes.add(key)
+          } else {
+            skippedDeletes.add(key)
+            if (afterDel && !afterDel.deleted) markUnobservedClearReject(key)
+            else applySlotToTexts(entry, key, afterDel)
+          }
           continue
         }
         committedTombRev = tombRev
@@ -912,6 +1003,23 @@ export function readDraftPendingSend(chatId, storage = globalThis.localStorage) 
     : null
 }
 
+/**
+ * Authoritative read-only disk snapshot of `chatId` (never mutates local observation
+ * state or falls back to stale in-memory cache). Returns `null` when missing, deleted,
+ * or unreadable.
+ */
+export function readDraftSnapshot(chatId, storage = globalThis.localStorage) {
+  const hit = syncStoredDraft(chatId, storage, { observe: false })
+  if (!hit) return null
+  return {
+    part: hit.entry.part,
+    text: hit.entry.text,
+    quotes: normalizeDraftQuotes(hit.entry.quotes),
+    pendingSend: normalizePendingSend(hit.entry.pendingSend),
+    rev: hit.rev,
+  }
+}
+
 const isOtherLocalDraft = (candidate, expected, nextRaw) => (
   hasNonEmptyDraft(candidate)
   && !matchesExpectedDraft(candidate, expected)
@@ -1146,25 +1254,27 @@ export function replaceDraftIfMatches({
       if (slotCommitted) {
         const afterChain = resolveSlotWithChain(storage, chatId)
         const afterCommit = afterChain.slot
-        const onLiveChain = !isScopedPsAttach && afterChain.revs.includes(targetRev)
-        if (!matchesTarget(afterCommit)) {
-          if (!onLiveChain && safeGet(storage, targetKey) === targetVal) {
+        const stillMine = afterChain.maxFence === writeFence
+        const targetMatched = matchesTarget(afterCommit)
+        const committedInLock = (stillMine && targetMatched)
+          || (!stillMine && !targetMatched && afterChain.usedKeys.has(targetKey))
+        if (!committedInLock) {
+          if (!afterChain.usedKeys.has(targetKey) && safeGet(storage, targetKey) === targetVal) {
             safeDel(storage, targetKey)
           }
-          applySlotToTexts(entry, chatId, afterCommit)
+          if (!targetMatched) applySlotToTexts(entry, chatId, afterCommit)
           if (!isDelete && nextEntry) {
-            if (onLiveChain) {
-              entry.pendingRetries.delete(chatId)
-              unpersistedTextDrafts.delete(chatId)
-              return true
-            }
             keepUnsentRetry(nextEntry, current, headBefore)
             return false
           }
-          pendingConditionalClears.delete(chatId)
+          if (isDelete && currentExisted && !stillMine && targetMatched) {
+            queueFailedClear(chatId, current, headBefore, reqId || null, requirePending && !pendingAttachMatches)
+          } else {
+            pendingConditionalClears.delete(chatId)
+          }
           return false
         }
-        commitOutcome = { headBefore, current, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry }
+        commitOutcome = { headBefore, current, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry, targetKey, supersededInLock: !targetMatched }
       } else {
         if (isDelete && currentExisted) {
           if (pendingAttachMatches) {
@@ -1184,14 +1294,14 @@ export function replaceDraftIfMatches({
     if (shouldRetryLoop) continue
     if (commitOutcome === null) return false
 
-    const { headBefore, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry } = commitOutcome
+    const { headBefore, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry, targetKey, supersededInLock } = commitOutcome
     mirrorSlotsToManifest(storage, entry, [chatId])
     const afterMirrorChain = resolveSlotWithChain(storage, chatId)
     const afterMirror = afterMirrorChain.slot
     if (!matchesTarget(afterMirror)) {
       applySlotToTexts(entry, chatId, afterMirror)
       if (!isDelete && nextEntry) {
-        if (!isScopedPsAttach && afterMirrorChain.revs.includes(targetRev)) {
+        if (supersededInLock || afterMirrorChain.usedKeys.has(targetKey) || (!isScopedPsAttach && afterMirrorChain.revs.includes(targetRev))) {
           entry.pendingRetries.delete(chatId)
           unpersistedTextDrafts.delete(chatId)
           return true

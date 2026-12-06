@@ -16,6 +16,7 @@ import {
   readDraftPendingSend,
   readDraftQuotes,
   readDraftRev,
+  readDraftSnapshot,
   readDraftText,
   replaceDraftIfMatches,
   setDraftPendingSend,
@@ -2492,6 +2493,7 @@ export const Composer = memo(function Composer({
     updateSending(current => current + 1)
     if (originDraftId) {
       writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
+      draft.persistedAtSubmit = lastDraftPersisted
       draft.draftRev = readDraftRev(originDraftId)
       draft.localEditId = readDraftLocalEditId(originDraftId)
     }
@@ -2709,13 +2711,16 @@ export const Composer = memo(function Composer({
       const hasSerializableCopy = value.trim() !== '' || rawValue.trim() !== '' || stagedQuotes.length > 0
       const persistedFailed = pushFailedSend(originChatKey, failedEntry)
       if (!persistedFailed && hasSerializableCopy) {
+        const persistedSnapshot = originDraftId && draft.persistedAtSubmit
+          ? readDraftSnapshot(originDraftId)
+          : null
         const durableDraftExists = Boolean(
-          originDraftId
-          && lastDraftPersisted
-          && (
-            readSavedDraftText(originDraftId, { observe: false }) === text
-            || (stagedQuotes.length > 0 && readDraftQuotes(originDraftId, undefined, { observe: false }).length > 0)
-          ),
+          persistedSnapshot
+          && persistedSnapshot.part === originSessionId
+          && persistedSnapshot.text === text
+          && sameDraftQuotesByContent(persistedSnapshot.quotes, stagedQuotes)
+          && persistedSnapshot.rev === (draft.draftRev ?? null)
+          && (!persistedSnapshot.pendingSend || persistedSnapshot.pendingSend.requestId === effectiveRequestId),
         )
         if (durableDraftExists && liveContentUnchanged()) {
           removeFailedSend(failedEntry.id, { revoke: false, keepOwned: true, targetKey: originChatKey })

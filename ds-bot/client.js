@@ -27891,12 +27891,13 @@ var fenceSuffix = (fence) => fence > 0 ? `:f${fence}` : "";
 var delKey = (chatId, rev, reqId = null, fence = 0) => slotSub(chatId, `${reqId ? `del:${rev}:req:${reqId}` : `del:${rev}`}${fenceSuffix(fence)}`);
 var psKey = (chatId, rev, fence = 0) => slotSub(chatId, `ps:${rev}${fenceSuffix(fence)}`);
 var repKey = (chatId, base, fence = 0) => slotSub(chatId, `rep:${base}${fenceSuffix(fence)}`);
-var fenceKey = (chatId) => slotSub(chatId, "fence");
+var fenceEpochKey = (chatId, n) => slotSub(chatId, `fe:${n}`);
 var lockXKey = (chatId) => slotSub(chatId, "lx");
 var lockYKey = (chatId) => slotSub(chatId, "ly");
 var lockDoneKey = (chatId, owner) => slotSub(chatId, `ld:${owner}`);
 var lockAbortKey = (chatId, owner) => slotSub(chatId, `la:${owner}`);
 var lockRelKey = (chatId, owner) => slotSub(chatId, `lr:${owner}`);
+var lockSeenKey = (chatId, owner) => slotSub(chatId, `ls:${owner}`);
 var COMMIT_LOCK_TTL_MS = 5e3;
 var safeSetBestEffort = (storage, key, val) => {
   try {
@@ -27905,8 +27906,9 @@ var safeSetBestEffort = (storage, key, val) => {
   }
 };
 var readFenceEpoch = (storage, chatId) => {
-  const n = Number(safeGet(storage, fenceKey(chatId)));
-  return Number.isInteger(n) && n > 0 ? n : 0;
+  let n = 0;
+  while (safeGet(storage, fenceEpochKey(chatId, n + 1)) !== null) n += 1;
+  return n;
 };
 var parseCommitLock = (raw) => {
   if (typeof raw !== "string" || raw === "") return null;
@@ -27919,6 +27921,18 @@ var parseCommitLock = (raw) => {
 };
 var isLockExpired = (storage, chatId, parsedY, now3) => parsedY !== null && safeGet(storage, lockDoneKey(chatId, parsedY.owner)) === null && (now3 - parsedY.ts >= COMMIT_LOCK_TTL_MS || parsedY.ts > now3 + COMMIT_LOCK_TTL_MS);
 var isLockHeld = (storage, chatId, parsedY, now3) => parsedY !== null && now3 - parsedY.ts < COMMIT_LOCK_TTL_MS && parsedY.ts <= now3 + COMMIT_LOCK_TTL_MS && safeGet(storage, lockDoneKey(chatId, parsedY.owner)) === null;
+var isLockOwnerDone = (storage, chatId, startOwner) => {
+  const visited = /* @__PURE__ */ new Set();
+  let cur = startOwner;
+  while (typeof cur === "string" && cur !== "" && !visited.has(cur) && visited.size < 8) {
+    visited.add(cur);
+    if (safeGet(storage, lockDoneKey(chatId, cur)) === "1") return true;
+    const next = safeGet(storage, lockSeenKey(chatId, cur));
+    if (typeof next !== "string" || next === "") return false;
+    cur = next;
+  }
+  return false;
+};
 var acquireCommitLock = (storage, chatId) => {
   if (!storage || typeof storage.setItem !== "function") return null;
   const xk = lockXKey(chatId);
@@ -27932,7 +27946,16 @@ var acquireCommitLock = (storage, chatId) => {
     return null;
   }
   const prevY = parseCommitLock(safeGet(storage, yk));
-  if (isLockHeld(storage, chatId, prevY, now3)) return null;
+  if (isLockHeld(storage, chatId, prevY, now3)) {
+    safeSetBestEffort(storage, lockSeenKey(chatId, owner), prevY.owner);
+    if (isLockOwnerDone(storage, chatId, prevY.owner)) {
+      const curY = parseCommitLock(safeGet(storage, yk));
+      if (curY !== null && curY.owner !== prevY.owner && safeGet(storage, lockAbortKey(chatId, curY.owner)) === "1" && safeGet(storage, xk) === val) {
+        safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), "1");
+      }
+    }
+    return null;
+  }
   const tookOverExpired = isLockExpired(storage, chatId, prevY, now3);
   try {
     storage.setItem(yk, val);
@@ -27943,7 +27966,7 @@ var acquireCommitLock = (storage, chatId) => {
   if (rawX !== val) {
     safeSetBestEffort(storage, lockAbortKey(chatId, owner), "1");
     const winner = parseCommitLock(rawX);
-    const winnerDone = winner !== null && safeGet(storage, lockDoneKey(chatId, winner.owner)) === "1" && safeGet(storage, xk) === rawX;
+    const winnerDone = winner !== null && isLockOwnerDone(storage, chatId, winner.owner) && safeGet(storage, xk) === rawX;
     if (winnerDone || safeGet(storage, lockRelKey(chatId, owner)) === "1") {
       safeSetBestEffort(storage, lockDoneKey(chatId, owner), "1");
     }
@@ -27953,18 +27976,23 @@ var acquireCommitLock = (storage, chatId) => {
   if (tookOverExpired) {
     fence += 1;
     try {
-      storage.setItem(fenceKey(chatId), String(fence));
+      storage.setItem(fenceEpochKey(chatId, fence), owner);
     } catch {
-      safeSetBestEffort(storage, lockDoneKey(chatId, owner), "1");
+      releaseCommitLock(storage, { chatId, owner, val, fence: fence - 1 });
       return null;
     }
+  }
+  if (safeGet(storage, yk) !== val || tookOverExpired && safeGet(storage, fenceEpochKey(chatId, fence)) !== owner) {
+    releaseCommitLock(storage, { chatId, owner, val, fence });
+    return null;
   }
   if (prevY !== null && prevY.owner !== owner) {
     safeDel(storage, lockDoneKey(chatId, prevY.owner));
     safeDel(storage, lockAbortKey(chatId, prevY.owner));
     safeDel(storage, lockRelKey(chatId, prevY.owner));
+    safeDel(storage, lockSeenKey(chatId, prevY.owner));
   }
-  return { chatId, owner, fence };
+  return { chatId, owner, val, fence };
 };
 var releaseCommitLock = (storage, lock) => {
   if (!lock) return;
@@ -27972,9 +28000,12 @@ var releaseCommitLock = (storage, lock) => {
   safeSetBestEffort(storage, lockDoneKey(chatId, owner), "1");
   const curY = parseCommitLock(safeGet(storage, lockYKey(chatId)));
   if (curY !== null && curY.owner !== owner) {
-    safeSetBestEffort(storage, lockRelKey(chatId, curY.owner), "1");
-    if (safeGet(storage, lockAbortKey(chatId, curY.owner)) === "1") {
-      safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), "1");
+    const curX = parseCommitLock(safeGet(storage, lockXKey(chatId)));
+    if (curX !== null && isLockOwnerDone(storage, chatId, curX.owner)) {
+      safeSetBestEffort(storage, lockRelKey(chatId, curY.owner), "1");
+      if (safeGet(storage, lockAbortKey(chatId, curY.owner)) === "1") {
+        safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), "1");
+      }
     }
   }
 };
@@ -28016,22 +28047,25 @@ var parsePendingSendRaw = (raw) => {
   }
 };
 var resolveSlotWithChain = (storage, chatId) => {
-  if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence: 0 };
+  const usedKeys = /* @__PURE__ */ new Set();
+  if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence: 0, usedKeys };
   const maxFence = readFenceEpoch(storage, chatId);
   const base = parseDraftSlot(safeGet(storage, slotKey(chatId)));
   let fromEmpty = false;
   let cur = base;
   if (cur === null) {
     for (let f = maxFence; f >= 0; f -= 1) {
-      const hit = parseDraftSlot(safeGet(storage, repKey(chatId, "empty", f)));
+      const k = repKey(chatId, "empty", f);
+      const hit = parseDraftSlot(safeGet(storage, k));
       if (hit !== null) {
         cur = hit;
         fromEmpty = true;
+        usedKeys.add(k);
         break;
       }
     }
   }
-  if (cur === null) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence };
+  if (cur === null) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence, usedKeys };
   const revs = [];
   const reqIds = [];
   const seen = /* @__PURE__ */ new Set();
@@ -28043,45 +28077,87 @@ var resolveSlotWithChain = (storage, chatId) => {
     let next = null;
     if (curDeleted) {
       for (let f = maxFence; f >= 0; f -= 1) {
-        const hit = parseDraftSlot(safeGet(storage, repKey(chatId, `${cur.rev}:del`, f)));
+        const k = repKey(chatId, `${cur.rev}:del`, f);
+        const hit = parseDraftSlot(safeGet(storage, k));
         if (hit !== null) {
           next = hit;
+          usedKeys.add(k);
           break;
         }
       }
     } else {
+      const baseReqId = normalizePendingSend(curEntry.pendingSend)?.requestId ?? null;
       let ps = null;
+      let psFence = -1;
+      let psHitKey = null;
       for (let f = maxFence; f >= 0; f -= 1) {
-        const hit = parsePendingSendRaw(safeGet(storage, psKey(chatId, cur.rev, f)));
+        const k = psKey(chatId, cur.rev, f);
+        const hit = parsePendingSendRaw(safeGet(storage, k));
         if (hit !== null) {
           ps = hit;
+          psFence = f;
+          psHitKey = k;
           break;
         }
       }
-      const effectivePending = ps ?? normalizePendingSend(curEntry.pendingSend);
-      const effectiveReqId = effectivePending?.requestId ?? null;
-      if (effectiveReqId !== null) reqIds.push([cur.rev, effectiveReqId]);
-      if (ps !== null && !pendingSendEqual(normalizePendingSend(curEntry.pendingSend), ps)) {
-        curEntry = { ...curEntry, pendingSend: ps };
-      }
-      for (let f = maxFence; f >= 0; f -= 1) {
-        const delHit = effectiveReqId !== null ? safeGet(storage, delKey(chatId, cur.rev, effectiveReqId, f)) !== null : safeGet(storage, delKey(chatId, cur.rev, null, f)) !== null;
-        if (delHit) {
+      const psReqId = ps?.requestId ?? null;
+      if (baseReqId !== null) reqIds.push([cur.rev, baseReqId]);
+      if (psReqId !== null && psReqId !== baseReqId) reqIds.push([cur.rev, psReqId]);
+      const minFloor = psFence >= 0 ? psFence : 0;
+      let resolvedByDelOrRep = false;
+      for (let f = maxFence; f >= minFloor; f -= 1) {
+        let matchedDelKey = null;
+        let usedPsForDel = false;
+        if (f > psFence) {
+          if (psReqId !== null) {
+            const kPsDel = delKey(chatId, cur.rev, psReqId, f);
+            if (safeGet(storage, kPsDel) !== null) {
+              matchedDelKey = kPsDel;
+              usedPsForDel = true;
+            }
+          }
+          if (matchedDelKey === null) {
+            const kBaseDel = delKey(chatId, cur.rev, baseReqId, f);
+            if (safeGet(storage, kBaseDel) !== null) matchedDelKey = kBaseDel;
+          }
+        } else {
+          const effReqId = psReqId ?? baseReqId;
+          const kSameDel = delKey(chatId, cur.rev, effReqId, f);
+          if (safeGet(storage, kSameDel) !== null) {
+            matchedDelKey = kSameDel;
+            usedPsForDel = psHitKey !== null && psReqId !== null;
+          }
+        }
+        if (matchedDelKey !== null) {
+          if (usedPsForDel && psHitKey !== null) usedKeys.add(psHitKey);
+          usedKeys.add(matchedDelKey);
           curDeleted = true;
           curEntry = null;
+          resolvedByDelOrRep = true;
           for (let df = maxFence; df >= f; df -= 1) {
-            const postDel = parseDraftSlot(safeGet(storage, repKey(chatId, `${cur.rev}:del`, df)));
+            const kPostDel = repKey(chatId, `${cur.rev}:del`, df);
+            const postDel = parseDraftSlot(safeGet(storage, kPostDel));
             if (postDel !== null) {
               next = postDel;
+              usedKeys.add(kPostDel);
               break;
             }
           }
           break;
         }
-        const liveRep = parseDraftSlot(safeGet(storage, repKey(chatId, cur.rev, f)));
+        const kRep = repKey(chatId, cur.rev, f);
+        const liveRep = parseDraftSlot(safeGet(storage, kRep));
         if (liveRep !== null) {
           next = liveRep;
+          usedKeys.add(kRep);
+          resolvedByDelOrRep = true;
           break;
+        }
+      }
+      if (!resolvedByDelOrRep && ps !== null) {
+        if (psHitKey !== null) usedKeys.add(psHitKey);
+        if (!pendingSendEqual(normalizePendingSend(curEntry.pendingSend), ps)) {
+          curEntry = { ...curEntry, pendingSend: ps };
         }
       }
     }
@@ -28091,7 +28167,8 @@ var resolveSlotWithChain = (storage, chatId) => {
         revs,
         reqIds,
         fromEmpty,
-        maxFence
+        maxFence,
+        usedKeys
       };
     }
     cur = next;
@@ -28101,7 +28178,8 @@ var resolveSlotWithChain = (storage, chatId) => {
     revs,
     reqIds,
     fromEmpty,
-    maxFence
+    maxFence,
+    usedKeys
   };
 };
 var readDraftSlot = (storage, chatId) => resolveSlotWithChain(storage, chatId).slot;
@@ -28461,13 +28539,20 @@ var writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = false 
         }
         const afterChain = resolveSlotWithChain(storage, key);
         const afterDel = afterChain.slot;
-        if (!afterDel?.deleted || afterDel.rev !== tombRev) {
-          if (!afterChain.revs.includes(tombRev) && safeGet(storage, targetKey) === targetVal) {
+        const stillMine = afterChain.maxFence === delLock.fence;
+        const delMatched = afterDel?.deleted === true && afterDel.rev === tombRev;
+        const delSucceeded = stillMine && delMatched || !stillMine && !delMatched && afterChain.usedKeys.has(targetKey);
+        if (!delSucceeded) {
+          if (!afterChain.usedKeys.has(targetKey) && safeGet(storage, targetKey) === targetVal) {
             safeDel(storage, targetKey);
           }
-          skippedDeletes.add(key);
-          if (afterDel && !afterDel.deleted) markUnobservedClearReject(key);
-          else applySlotToTexts(entry, key, afterDel);
+          if (!stillMine && delMatched) {
+            failedDeletes.add(key);
+          } else {
+            skippedDeletes.add(key);
+            if (afterDel && !afterDel.deleted) markUnobservedClearReject(key);
+            else applySlotToTexts(entry, key, afterDel);
+          }
           continue;
         }
         committedTombRev = tombRev;
@@ -28677,6 +28762,17 @@ function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
   const pendingSend = normalizePendingSend(hit.entry.pendingSend);
   return pendingSend ? { part: hit.entry.part, text: hit.entry.text, quotes: normalizeDraftQuotes(hit.entry.quotes), pendingSend, rev: hit.rev } : null;
 }
+function readDraftSnapshot(chatId, storage = globalThis.localStorage) {
+  const hit = syncStoredDraft(chatId, storage, { observe: false });
+  if (!hit) return null;
+  return {
+    part: hit.entry.part,
+    text: hit.entry.text,
+    quotes: normalizeDraftQuotes(hit.entry.quotes),
+    pendingSend: normalizePendingSend(hit.entry.pendingSend),
+    rev: hit.rev
+  };
+}
 var isOtherLocalDraft = (candidate, expected2, nextRaw) => hasNonEmptyDraft(candidate) && !matchesExpectedDraft(candidate, expected2) && (nextRaw === void 0 || serializeDraftEntry(candidate) !== nextRaw);
 var matchesExpectedDraft = (candidate, { part, expectedText, expQuotes, byContentQuotes }) => textEntry(candidate) && (typeof part !== "string" || part === "" || candidate.part === part) && candidate.text === expectedText && draftQuotesMatch(normalizeDraftQuotes(candidate.quotes), expQuotes, { byContent: byContentQuotes });
 var shouldKeepLocalDraft = (candidate, editId, isPendingSendAttach, opts) => {
@@ -28815,20 +28911,20 @@ function replaceDraftIfMatches({
       const isScopedPsAttach2 = !isDelete && isPendingSendAttach && headBefore2 !== null && currentExisted && cleanNextPending !== null;
       const writeFence = lock?.fence ?? 0;
       let targetRev2;
-      let targetKey;
+      let targetKey2;
       let targetVal;
       if (isDelete) {
         targetRev2 = headBefore2 ?? createDraftRev();
-        targetKey = headBefore2 !== null ? delKey(chatId, headBefore2, currentPending?.requestId ?? null, writeFence) : repKey(chatId, "empty", writeFence);
+        targetKey2 = headBefore2 !== null ? delKey(chatId, headBefore2, currentPending?.requestId ?? null, writeFence) : repKey(chatId, "empty", writeFence);
         targetVal = headBefore2 !== null ? "1" : JSON.stringify({ rev: targetRev2, deleted: true });
       } else if (isScopedPsAttach2) {
         targetRev2 = headBefore2;
-        targetKey = psKey(chatId, headBefore2, writeFence);
+        targetKey2 = psKey(chatId, headBefore2, writeFence);
         targetVal = JSON.stringify(cleanNextPending);
       } else {
         targetRev2 = createDraftRev();
         const repBase = headBefore2 === null ? "empty" : slotBefore?.deleted ? `${headBefore2}:del` : headBefore2;
-        targetKey = repKey(chatId, repBase, writeFence);
+        targetKey2 = repKey(chatId, repBase, writeFence);
         targetVal = JSON.stringify({ rev: targetRev2, entry: nextEntry2 });
       }
       const matchesTarget2 = (slot) => {
@@ -28841,7 +28937,7 @@ function replaceDraftIfMatches({
       let slotCommitted = false;
       if (lock !== null && typeof storage.setItem === "function") {
         try {
-          storage.setItem(targetKey, targetVal);
+          storage.setItem(targetKey2, targetVal);
           slotCommitted = true;
         } catch {
         }
@@ -28861,25 +28957,26 @@ function replaceDraftIfMatches({
       if (slotCommitted) {
         const afterChain = resolveSlotWithChain(storage, chatId);
         const afterCommit = afterChain.slot;
-        const onLiveChain = !isScopedPsAttach2 && afterChain.revs.includes(targetRev2);
-        if (!matchesTarget2(afterCommit)) {
-          if (!onLiveChain && safeGet(storage, targetKey) === targetVal) {
-            safeDel(storage, targetKey);
+        const stillMine = afterChain.maxFence === writeFence;
+        const targetMatched = matchesTarget2(afterCommit);
+        const committedInLock = stillMine && targetMatched || !stillMine && !targetMatched && afterChain.usedKeys.has(targetKey2);
+        if (!committedInLock) {
+          if (!afterChain.usedKeys.has(targetKey2) && safeGet(storage, targetKey2) === targetVal) {
+            safeDel(storage, targetKey2);
           }
-          applySlotToTexts(entry, chatId, afterCommit);
+          if (!targetMatched) applySlotToTexts(entry, chatId, afterCommit);
           if (!isDelete && nextEntry2) {
-            if (onLiveChain) {
-              entry.pendingRetries.delete(chatId);
-              unpersistedTextDrafts.delete(chatId);
-              return true;
-            }
             keepUnsentRetry2(nextEntry2, current2, headBefore2);
             return false;
           }
-          pendingConditionalClears.delete(chatId);
+          if (isDelete && currentExisted && !stillMine && targetMatched) {
+            queueFailedClear(chatId, current2, headBefore2, reqId || null, requirePending && !pendingAttachMatches);
+          } else {
+            pendingConditionalClears.delete(chatId);
+          }
           return false;
         }
-        commitOutcome = { headBefore: headBefore2, current: current2, nextEntry: nextEntry2, targetRev: targetRev2, isScopedPsAttach: isScopedPsAttach2, matchesTarget: matchesTarget2, keepOpts: keepOpts2, keepUnsentRetry: keepUnsentRetry2 };
+        commitOutcome = { headBefore: headBefore2, current: current2, nextEntry: nextEntry2, targetRev: targetRev2, isScopedPsAttach: isScopedPsAttach2, matchesTarget: matchesTarget2, keepOpts: keepOpts2, keepUnsentRetry: keepUnsentRetry2, targetKey: targetKey2, supersededInLock: !targetMatched };
       } else {
         if (isDelete && currentExisted) {
           if (pendingAttachMatches) {
@@ -28897,14 +28994,14 @@ function replaceDraftIfMatches({
     }
     if (shouldRetryLoop) continue;
     if (commitOutcome === null) return false;
-    const { headBefore, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry } = commitOutcome;
+    const { headBefore, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry, targetKey, supersededInLock } = commitOutcome;
     mirrorSlotsToManifest(storage, entry, [chatId]);
     const afterMirrorChain = resolveSlotWithChain(storage, chatId);
     const afterMirror = afterMirrorChain.slot;
     if (!matchesTarget(afterMirror)) {
       applySlotToTexts(entry, chatId, afterMirror);
       if (!isDelete && nextEntry) {
-        if (!isScopedPsAttach && afterMirrorChain.revs.includes(targetRev)) {
+        if (supersededInLock || afterMirrorChain.usedKeys.has(targetKey) || !isScopedPsAttach && afterMirrorChain.revs.includes(targetRev)) {
           entry.pendingRetries.delete(chatId);
           unpersistedTextDrafts.delete(chatId);
           return true;
