@@ -2571,6 +2571,8 @@ export function install(rt) {
     })
   }
 
+  const resumesPartSwitch = job => job.resume === true || (job.overflow === true && job.bare !== true) || job.runtimeLost === true
+
   // A turn stopped for a switch goes on with its own source, so its reply still
   // reaches whoever asked. When unread runtime-lost input will drive the new turn,
   // omit the one-use IM origin token from the silent handoff so only the forwarded
@@ -3142,7 +3144,7 @@ export function install(rt) {
       : room !== undefined ? partsOf(bot.id, room.id) : partsOfThread(bot.id, targetId)
     const targetPart = parts.find(part => part?.sessionId === targetId)
     const oldPart = parts.find(part => part?.sessionId === oldSessionId)
-    const activeTurn = meta.resume === true || meta.overflow === true || meta.runtimeLost === true
+    const activeTurn = resumesPartSwitch(meta)
     const hasRuntimeLostUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
     const resume = !hasRuntimeLostUnread && activeTurn
     const expectedExchangeId = meta.info?.exchangeId
@@ -4420,7 +4422,7 @@ export function install(rt) {
     const foregroundRecovery = job.contentBlocked && bot !== undefined && room === undefined && rt.chatOf(bot.id) === agent.id
     const presetReplacement = presetAtCreation !== undefined ? freshId : undefined
     const hasRuntimeLostUnread = job.runtimeLost === true && !job.bare && unreadRequestsForRuntimeLost(session, agent.id, job).length > 0
-    const resume = job.resume || (job.overflow && !job.bare) || job.runtimeLost
+    const resume = resumesPartSwitch(job)
     const handoffResume = resume && !hasRuntimeLostUnread
     const sanitizedInfo = resume && job.info ? carryOriginSource({}, job.info) : undefined
     // handoffPending travels in the same transaction as the current-part pointer, so a

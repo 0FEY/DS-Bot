@@ -1506,6 +1506,82 @@ test('held recovery recognizes a legacy saved idle handoff without replaying it 
   assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
 })
 
+test('held recovery does not replay a saved non-resuming bare overflow handoff (#3349)', async (t) => {
+  const host = await makeCorruptHandoffChain(t)
+  Object.assign(host.rt.state.switching.s1, {
+    handoffPending: true,
+    handoffMeta: { resume: false, overflow: true, bare: true },
+  })
+  const fresh = host.agentOf('s2')
+  fresh.session.snapshotEvents = () => [{
+    type: 'user/message',
+    data: {
+      content: [{ type: 'text', text: '[Handoff · part 3]\nPreviously saved bare overflow context' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'handoff', handoff: true, exchangeId: 'legacy-generated-exchange' },
+    },
+  }]
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  assert.deepEqual(fresh.calls, [], 'do not replay the saved non-resuming handoff as active input')
+  assert.equal(host.state().switching.b?.handoffPending, true)
+  assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
+})
+
+for (const { label, meta, source, state, replay = false, intervening = false, corruptWithoutExchange = false } of [
+  { label: 'legacy receipt already in the live inbox without metadata', state: 'live' },
+  { label: 'legacy resuming overflow queued in the journal', meta: { resume: true, overflow: true }, source: { resume: true }, state: 'queued' },
+  { label: 'legacy runtime-lost receipt claimed before logging', meta: { resume: true, runtimeLost: true, runtimeLostHasUnread: true }, state: 'claimed' },
+  { label: 'legacy receipt in derived messages', state: 'derived' },
+  { label: 'canceled legacy receipt', state: 'canceled', replay: true },
+  { label: 'same heading tagged for a different source part', source: { handoffFrom: 'b' }, state: 'logged', replay: true },
+  { label: 'same heading without a handoff marker', source: { handoff: false }, state: 'logged', replay: true },
+  { label: 'same heading across an intervening part', state: 'logged', intervening: true, replay: true },
+  { label: 'legacy receipt beside a corrupt part without an exchange ID', state: 'logged', corruptWithoutExchange: true },
+]) {
+  test(`held recovery handles ${label} (#3349)`, async (t) => {
+    const host = await makeCorruptHandoffChain(t)
+    Object.assign(host.rt.state.switching.s1, { handoffPending: true, handoffMeta: meta })
+    if (intervening) host.rt.state.bots.b.segments.push({ sessionId: 'intervening', endedAt: 3 })
+    if (corruptWithoutExchange) delete host.rt.state.switching.b.handoffMeta.info
+    const fresh = host.agentOf('s2')
+    const receipt = createUserMessage({
+      content: [{ type: 'text', text: `[Handoff · part ${intervening ? 4 : 3}]\nPreviously saved context` }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'handoff', handoff: true, ...source },
+    })
+    const events = []
+    const logged = { type: 'user/message', data: { message: receipt } }
+    if (state === 'live') fresh.inbox.append('next-turn', receipt)
+    else if (state === 'derived') fresh.session.deriveMessages = () => [receipt]
+    else {
+      fresh.session.snapshotEvents = () => events
+      if (state === 'logged') events.push(logged)
+      else {
+        events.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 0, inserted: [receipt] } })
+        if (state !== 'queued') {
+          events.push({ type: 'agent/inbox/spliced', data: {
+            target: 'next-turn', start: 0, removedCount: 1, inserted: [],
+            ...(state === 'canceled' ? { outcome: 'canceled' } : {}),
+          } })
+        }
+      }
+    }
+    await host.rt.save()
+    await host.rt.heldBack()
+    if (state === 'claimed') {
+      assert.deepEqual(fresh.calls, [])
+      assert.equal(host.state().switching.s1?.handoffPending, true)
+      assert.deepEqual(host.archived, [])
+      events.push(logged)
+      await host.rt.heldBack()
+    }
+    const handoffs = fresh.calls.filter(([kind, message]) => kind === 'followup' && message.source?.handoff)
+    assert.equal(handoffs.length, replay ? 1 : 0)
+    assert.equal(host.state().switching.b?.handoffPending, true)
+    assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
+  })
+}
+
 test('ensureHandoffDelivered still flushes fresh.session when handoff already exists in memory (inbox or deriveMessages) with no held input', async (t) => {
   // 1) Handoff sits in fresh.inbox after an initial flush failure, with ZERO held user input.
   {
