@@ -362,11 +362,9 @@ function cutEscapedText(text, limit) {
   const chunks = []
   let part = { html: '', text: '' }
   let used = 0
-  for (const { segment } of telegramGraphemes(text)) {
+  const append = segment => {
     const escaped = escapeHtml(segment)
     const width = points(escaped)
-    // A cluster that cannot fit even alone has no valid split.
-    if (width > limit) continue
     if (used > 0 && used + width > limit) {
       chunks.push(part)
       part = { html: '', text: '' }
@@ -375,6 +373,15 @@ function cutEscapedText(text, limit) {
     part.html += escaped
     part.text += segment
     used += width
+  }
+  for (const { segment } of telegramGraphemes(text)) {
+    // Telegram counts text after entity parsing. Only split a grapheme if
+    // even its unescaped contents cannot fit in one message.
+    if (points(segment) > limit) {
+      for (const char of segment) append(char)
+    } else {
+      append(segment)
+    }
   }
   if (part.text !== '') chunks.push(part)
   return chunks

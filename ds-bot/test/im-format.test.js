@@ -618,6 +618,17 @@ test('Telegram treats a grapheme across formatting or escaped code as one unit',
   ])
 })
 
+test('Telegram retains a grapheme wider than the escaped chunk budget', () => {
+  const text = '<' + '\u0301'.repeat(6)
+  assert.deepEqual(chunkTelegram(text, 7), [{ html: '&lt;' + '\u0301'.repeat(6), text }])
+
+  const oversized = 'x' + '\u0301'.repeat(4096)
+  assert.deepEqual(chunkTelegram(oversized), [
+    { html: oversized.slice(0, 4096), text: oversized.slice(0, 4096) },
+    { html: oversized.slice(4096), text: oversized.slice(4096) },
+  ])
+})
+
 test('an oversized line in a tilde fence preserves literal fences and aligned chunks', () => {
   const markdown = '~~~sh\necho `**keep**` ' + 'x'.repeat(4096) + '\n~~~'
   assert.deepEqual(chunkTelegram(markdown), [
