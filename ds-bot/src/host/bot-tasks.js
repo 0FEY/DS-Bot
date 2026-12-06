@@ -389,6 +389,11 @@ export function install(rt) {
     return typeof current === 'string' && current !== '' && current !== sid
   }
 
+  // A completed empty turn on a retired room part can be a `parts.js` handoff takeover
+  // (where the message was forwarded onto the replacement part and must be proven there),
+  // never permanent transcript proof on the superseded part.
+  const canTrustCompletedRoomClaims = (sid) => isRoomSessionId(sid) && !isSupersededPart(sid)
+
   const hasSessionAdmission = (agent, ...ids) => {
     const candidates = new Set(ids.filter(id => id !== undefined))
     if (agent === undefined || candidates.size === 0) return false
@@ -396,7 +401,7 @@ export function install(rt) {
       if (list.some(msg => candidates.has(msg?.id) || candidates.has(msg?.source?.rpcId))) return true
     }
     const admitted = collectAdmittedIdsFromEvents(agent.session?.snapshotEvents?.(), undefined, {
-      includeCompletedRoomClaims: isRoomSessionId(agent.id),
+      includeCompletedRoomClaims: canTrustCompletedRoomClaims(agent.id),
     })
     return [...candidates].some(id => admitted.has(id))
   }
@@ -428,7 +433,7 @@ export function install(rt) {
   // evidence once earned.
   const liveAdmissionKind = (sid, requestId) => {
     if (typeof sid !== 'string' || sid === '' || requestId === undefined) return undefined
-    const includeCompletedRoomClaims = isRoomSessionId(sid)
+    const includeCompletedRoomClaims = canTrustCompletedRoomClaims(sid)
     const inspectEvents = (events) => {
       if (!Array.isArray(events)) return undefined
       const claimed = new Set()
@@ -440,7 +445,7 @@ export function install(rt) {
       ))
       if (userMessage) return 'userMessage'
       if (includeCompletedRoomClaims && classifyAdmittedEvidence(events, { includeCompletedRoomClaims: true }).completedClaims.has(requestId)) {
-        return 'userMessage'
+        return 'inbox'
       }
       // Pending-in-inbox outranks the claim: both are reconstructed from the
       // same splice history, so an id still pending is the durable shape.
@@ -557,8 +562,7 @@ export function install(rt) {
         || ev.data?.source?.rpcId === requestId
       ),
     )
-    const includeCompletedRoomClaims = owner?.roomId !== undefined
-    const hasCompletedRoomClaimIn = events => includeCompletedRoomClaims
+    const hasCompletedRoomClaimIn = events => canTrustCompletedRoomClaims(sessionId)
       && classifyAdmittedEvidence(events, { includeCompletedRoomClaims: true }).completedClaims.has(requestId)
     const hasUserMessageNow = () => hasUserMessageIn(session.snapshotEvents?.() ?? [])
     // Inbox-only evidence acks durable only while the part is still live: if a part
@@ -572,10 +576,11 @@ export function install(rt) {
       for (let pass = 0; pass < 4; pass += 1) {
         if (hasPersistedRoomLedger()) return true
         let before = session.snapshotEvents?.() ?? []
-        let hadUserMessageBeforeFlush = hasUserMessageIn(before) || hasCompletedRoomClaimIn(before)
-        const hadDurableInboxBeforeFlush = !hadUserMessageBeforeFlush
+        let hadUserMessageBeforeFlush = hasUserMessageIn(before)
+        const hadCompletedRoomClaimBeforeFlush = !hadUserMessageBeforeFlush && hasCompletedRoomClaimIn(before)
+        const hadDurableInboxBeforeFlush = !hadUserMessageBeforeFlush && !hadCompletedRoomClaimBeforeFlush
           && collectAdmittedIdsFromEvents(before).has(requestId)
-        if (!hadUserMessageBeforeFlush && !hadDurableInboxBeforeFlush) {
+        if (!hadUserMessageBeforeFlush && !hadCompletedRoomClaimBeforeFlush && !hadDurableInboxBeforeFlush) {
           if (hasPersistedRoomLedger()) return true
           if (agent === undefined || !isClaimedInTurn(agent, requestId)) return false
           if (!(await waitForClaimedAdmission(sessionId, agent, requestId, hasUserMessageNow))) {
@@ -590,6 +595,12 @@ export function install(rt) {
         if (hadUserMessageBeforeFlush) {
           noteSessionRpcDurability(sessionId, requestId, { durable: true, userMessage: true })
           noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: true })
+          return true
+        }
+        if (hadCompletedRoomClaimBeforeFlush) {
+          if (supersededWithInboxOnlyEvidence()) return false
+          noteSessionRpcDurability(sessionId, requestId, { durable: true, userMessage: false })
+          noteLogicalAdmittedRpc(sessionId, requestId, { durable: true, userMessage: false })
           return true
         }
         if (hasPersistedRoomLedger()) return true
@@ -823,7 +834,7 @@ export function install(rt) {
       }
       const session = ctx.sessions?.get?.(sid)
       if (session !== undefined) {
-        if (collectAdmittedIdsFromEvents(session.snapshotEvents?.(), undefined, { includeCompletedRoomClaims: isRoomSessionId(sid) }).has(requestId)) {
+        if (collectAdmittedIdsFromEvents(session.snapshotEvents?.(), undefined, { includeCompletedRoomClaims: canTrustCompletedRoomClaims(sid) }).has(requestId)) {
           noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }
@@ -896,19 +907,19 @@ export function install(rt) {
         if (meta.scoped !== false && readFailure === undefined) readFailure = read.error
         continue
       }
-      const classified = classifyAdmittedEvidence(read.events, { includeCompletedRoomClaims: isRoomSessionId(sid) })
+      const classified = classifyAdmittedEvidence(read.events, { includeCompletedRoomClaims: canTrustCompletedRoomClaims(sid) })
       const foundIds = classified.admitted
       const isPersisted = read.persisted === true
       if (meta.immutable && read.status === 'ok' && isPersisted) {
         const entries = new Map()
-        for (const id of foundIds) entries.set(id, { userMessage: classified.userMessages.has(id) || classified.completedClaims.has(id) })
+        for (const id of foundIds) entries.set(id, { userMessage: classified.userMessages.has(id) })
         inspectedSettledSessionRpcIds.set(sid, entries)
         while (inspectedSettledSessionRpcIds.size > MAX_INSPECTED_SESSIONS) {
           inspectedSettledSessionRpcIds.delete(inspectedSettledSessionRpcIds.keys().next().value)
         }
       }
       if (foundIds.has(requestId)) {
-        const userMessage = classified.userMessages.has(requestId) || classified.completedClaims.has(requestId)
+        const userMessage = classified.userMessages.has(requestId)
         const durable = isPersisted && durableOnColdPart(sid, userMessage)
         noteAdmittedRpc(sid, requestId, { durable, userMessage })
         return { admitted: true, sessionId: sid, durable, userMessage }
@@ -926,7 +937,7 @@ export function install(rt) {
           return { admitted: true, sessionId: sid, durable: false }
         }
         const attachedSession = ctx.sessions?.get?.(sid)
-        if (attachedSession !== undefined && collectAdmittedIdsFromEvents(attachedSession.snapshotEvents?.(), undefined, { includeCompletedRoomClaims: isRoomSessionId(sid) }).has(requestId)) {
+        if (attachedSession !== undefined && collectAdmittedIdsFromEvents(attachedSession.snapshotEvents?.(), undefined, { includeCompletedRoomClaims: canTrustCompletedRoomClaims(sid) }).has(requestId)) {
           noteAdmittedRpc(sid, requestId)
           return { admitted: true, sessionId: sid, durable: false }
         }

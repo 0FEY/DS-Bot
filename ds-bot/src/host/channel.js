@@ -2162,15 +2162,16 @@ export function install(rt) {
     }
     if (typeof session?.snapshotEvents === 'function') {
       const evState = eventsHaveRequestState(session.snapshotEvents(), requestId)
-      const hasUserMessage = evState.hasUserMessage || (isRoomSession(sid) && evState.hasCompletedRoomClaim)
+      const hasUserMessage = evState.hasUserMessage
+      const hasCompletedRoomClaim = isRoomSession(sid) && !isSupersededPart(sid) && evState.hasCompletedRoomClaim
       hasPendingInbox = hasPendingInbox || evState.hasPendingInbox
-      const hasClaimed = agent?.status === 'running' && evState.hasClaimed && !hasUserMessage && !hasPendingInbox
+      const hasClaimed = agent?.status === 'running' && evState.hasClaimed && !hasUserMessage && !hasPendingInbox && !hasCompletedRoomClaim
       return {
         live: true,
         hasUserMessage,
         hasPendingInbox,
         hasClaimed,
-        hasEvidence: hasUserMessage || hasPendingInbox || hasClaimed,
+        hasEvidence: hasUserMessage || hasPendingInbox || hasClaimed || hasCompletedRoomClaim,
       }
     }
     let hasUserMessage = false
@@ -2410,8 +2411,9 @@ export function install(rt) {
         const read = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
         if (read?.status === 'ok' && read.persisted === true) {
           const disk = eventsHaveRequestState(read.events, confirmedRequestId)
-          const hasTranscript = disk.hasUserMessage || (isRoomSession(sid) && disk.hasCompletedRoomClaim)
-          if (hasTranscript || (disk.hasPendingInbox && !isSupersededPart(sid))) {
+          const hasTranscript = disk.hasUserMessage
+          const hasLivePartEvidence = (disk.hasPendingInbox || (isRoomSession(sid) && disk.hasCompletedRoomClaim)) && !isSupersededPart(sid)
+          if (hasTranscript || hasLivePartEvidence) {
             rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: hasTranscript })
             return recordConfirmed(sid, hasTranscript)
           }
@@ -2431,8 +2433,9 @@ export function install(rt) {
           const recheck = await rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
           if (recheck?.status === 'ok' && recheck.persisted === true) {
             const disk = eventsHaveRequestState(recheck.events, confirmedRequestId)
-            const hasTranscript = disk.hasUserMessage || (isRoomSession(sid) && disk.hasCompletedRoomClaim)
-            if (hasTranscript || (disk.hasPendingInbox && !isSupersededPart(sid))) {
+            const hasTranscript = disk.hasUserMessage
+            const hasLivePartEvidence = (disk.hasPendingInbox || (isRoomSession(sid) && disk.hasCompletedRoomClaim)) && !isSupersededPart(sid)
+            if (hasTranscript || hasLivePartEvidence) {
               rt.noteAdmittedRpc?.(sid, confirmedRequestId, { durable: true, userMessage: hasTranscript })
               return recordConfirmed(sid, hasTranscript)
             }

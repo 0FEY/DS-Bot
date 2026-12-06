@@ -11266,3 +11266,354 @@ test('PR #3128 R33 P2: stop-room-work during DSH agent/request prevents cancelle
     assert.equal(roomInputs(wEv.events).filter(e => e.data?.source?.roomMessageIdentities?.includes(`rpc:${freshId}`)).length, 1)
   }
 })
+
+test('PR #3128 R34 P1-1: completed handoff takeover on superseded room part does not confirm replacement pre-step failure', { timeout: 30000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const host = await createRealDshWebHost(t)
+  const roster = (await host.postBot('state', {})).body.value
+  const chief = roster.bots.find(b => b.id === roster.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR34Handoff', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R34HandoffRoom', members: [chief.id, writer.id] })).body.value
+  const liveRoom = host.rt.roomOf(room.id)
+  const oldSid = host.rt.sessionOfRoom(liveRoom)
+  const book = `group-${room.id}`
+  const { agent: oldAgent } = await host.root.sessionController.resolveAgent(oldSid)
+
+  const warmId = randomUUID()
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: warmId, text: `@${chief.name} warm-${warmId}` })).body, { ok: true, value: true })
+  await oldAgent.whenIdle()
+  await settle(() => !host.rt.roomActive(room.id) && host.rt.ledger.records(book).some(r => r.event === 'round' && r.userIdentities?.includes(`rpc:${warmId}`)), 6000)
+
+  const rid = randomUUID()
+  const sendBody = { sessionId: room.id, requestId: rid, text: `@${writer.name} handoff-${rid}` }
+  const maintAt = Promise.withResolvers()
+  const maintGo = Promise.withResolvers()
+  const oldAt = Promise.withResolvers()
+  const oldGo = Promise.withResolvers()
+  const newAt = Promise.withResolvers()
+  const newGo = Promise.withResolvers()
+
+  const offPre = host.root.on('agent/pre-step', async (payload, next) => {
+    if (payload.messages.some(m => m.source?.rpcId === rid)) {
+      if (payload.agent.id === oldSid) {
+        oldAt.resolve()
+        await oldGo.promise
+      } else {
+        newAt.resolve(payload.agent.id)
+        await newGo.promise
+        throw new Error('R34 isolated replacement pre-step failure')
+      }
+    }
+    return next()
+  }, true)
+  t.after(() => { maintGo.resolve(); oldGo.resolve(); newGo.resolve(); offPre() })
+
+  const maintenance = oldAgent.runMaintenance(() => { maintAt.resolve(); return maintGo.promise })
+  await Promise.race([maintAt.promise, delay(5000).then(() => assert.fail('old maintenance did not start'))])
+  assert.deepEqual((await host.postBot('send', sendBody)).body, { ok: true, value: true })
+  maintGo.resolve()
+  await maintenance
+  await Promise.race([oldAt.promise, delay(5000).then(() => assert.fail('old part did not claim'))])
+
+  const nextFolder = join(host.baseDir, 'r34-replacement-folder')
+  mkdirSync(nextFolder, { recursive: true })
+  assert.equal((await host.postBot('update-room', { id: room.id, workDir: nextFolder })).body.ok, true)
+  oldGo.resolve()
+
+  const newSid = await Promise.race([newAt.promise, delay(6000).then(() => assert.fail('replacement part did not claim'))])
+  assert.notEqual(newSid, oldSid)
+  const newAgent = host.root.get('agents').get(newSid)
+  newGo.resolve()
+  await Promise.race([Promise.all([oldAgent.whenIdle(), newAgent.whenIdle()]), delay(6000).then(() => assert.fail('parts did not settle'))])
+  assert.equal(await host.root.sessions.flush(oldAgent.session), true)
+  assert.equal(await host.root.sessions.flush(newAgent.session), true)
+  await host.rt.ledger.flush()
+
+  const oldEvents = oldAgent.session.snapshotEvents()
+  const newEvents = newAgent.session.snapshotEvents()
+  assert.equal(oldEvents.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === rid).length, 0)
+  assert.equal(newEvents.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === rid).length, 0)
+  assert.equal(oldEvents.filter(e => e.type === 'turn/end').at(-1)?.data?.reason?.kind, 'completed')
+  assert.equal(newEvents.filter(e => e.type === 'turn/end').at(-1)?.data?.reason?.kind, 'error')
+
+  const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  await witness.rt.load()
+  const proof = await witness.rt.findAdmittedForSend({ ref: room.id, sessionId: newSid, requestId: rid })
+  assert.equal(proof.admitted, false, 'superseded old part completed takeover must not confirm failed replacement')
+  const retry = await witness.postBot('send', sendBody)
+  assert.equal(retry.body.ok, false, 'same-ID retry must report unavailable rather than false success')
+})
+
+test('PR #3128 R34 P1-2a: durable suffix Q waits behind partially deliverable D while remaining target receipt is unreadable', { timeout: 30000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const host = await createRealDshWebHost(t)
+  const roster = (await host.postBot('state', {})).body.value
+  const chief = roster.bots.find(b => b.id === roster.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR34Fifo', role: 'Writer' })).body.value
+  const third = (await host.postBot('create-bot', { name: 'ThirdR34Fifo', role: 'Reader' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R34DurableSuffix', members: [chief.id, writer.id, third.id] })).body.value
+  const liveRoom = host.rt.roomOf(room.id)
+  const sid = host.rt.sessionOfRoom(liveRoom)
+  const book = `group-${room.id}`
+  const registry = host.root.get('agents')
+  const handles = new Map()
+  for (const method of ['create', 'resume']) {
+    const orig = registry[method]
+    registry[method] = async function (...args) {
+      const out = await orig.apply(this, args)
+      handles.set(out.agent.id, out)
+      return out
+    }
+    t.after(() => { registry[method] = orig })
+  }
+
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: `@${third.name} warm-${randomUUID()}` })).body, { ok: true, value: true })
+  await settle(() => liveRoom.sessions?.[third.id] !== undefined && !host.rt.roomActive(room.id), 6000)
+  const thirdSid = liveRoom.sessions[third.id]
+  const thirdHandle = handles.get(thirdSid)
+  assert.ok(thirdHandle)
+  await thirdHandle.agent.whenIdle()
+  assert.equal(await host.root.sessions.flush(thirdHandle.agent.session), true)
+  await thirdHandle.dispose()
+
+  const { agent } = await host.root.sessionController.resolveAgent(sid)
+  await agent.whenIdle()
+  const ridD = randomUUID()
+  const ridQ = randomUUID()
+  const markerD = `r34head-${randomUUID()}`
+  const markerQ = `r34tail-${randomUUID()}`
+  const order = []
+  const writerAt = Promise.withResolvers()
+  const writerGo = Promise.withResolvers()
+  let thirdBroken = true
+  let coldReads = 0
+  const err = Object.assign(new Error('R34 isolated cold member EIO'), { code: 'EIO' })
+  const origDeliver = host.rt.deliver
+  const origQuery = host.rt.queryDeliveryStatus
+  const origRead = host.rt.readSessionEvidence
+  host.rt.deliver = async function (args) {
+    if (args.roomId === room.id) {
+      if (args.toId === writer.id && args.roomMessageIdentities?.includes(`rpc:${ridD}`)) {
+        order.push('D(Writer)')
+        writerAt.resolve()
+        await writerGo.promise
+      }
+      if (args.toId === third.id && args.roomMessageIdentities?.includes(`rpc:${ridD}`)) order.push('D(Third)')
+      if (args.toId === chief.id && args.roomMessageIdentities?.includes(`rpc:${ridQ}`)) order.push('Q')
+    }
+    return origDeliver.call(this, args)
+  }
+  host.rt.queryDeliveryStatus = async function (target, ...args) {
+    if (target === thirdSid && thirdBroken) { coldReads += 1; throw err }
+    return origQuery.call(this, target, ...args)
+  }
+  host.rt.readSessionEvidence = async function (target, ...args) {
+    if (target === thirdSid && thirdBroken) { coldReads += 1; return { status: 'error', error: err } }
+    return origRead.call(this, target, ...args)
+  }
+  t.after(() => {
+    writerGo.resolve()
+    host.rt.deliver = origDeliver
+    host.rt.queryDeliveryStatus = origQuery
+    host.rt.readSessionEvidence = origRead
+  })
+
+  liveRoom.seq += 1
+  host.rt.ledger.append(book, { who: 'User', text: `@${writer.name} @${third.name} ${markerD}`, seq: liveRoom.seq, dispatch: 'pending', rpcId: ridD, time: Date.now() })
+  liveRoom.seq += 1
+  host.rt.ledger.append(book, { who: 'User', text: `@${chief.name} ${markerQ}`, seq: liveRoom.seq, dispatch: 'pending', rpcId: ridQ, time: Date.now() })
+  await host.rt.ledger.written(book)
+
+  await host.rt.recoverPendingRoomLedgerDispatches(room.id, agent)
+  await Promise.race([writerAt.promise, delay(5000).then(() => assert.fail('D(Writer) did not start'))])
+  assert.ok(coldReads > 0)
+  writerGo.resolve()
+  await settle(() => !host.rt.roomActive(room.id), 6000)
+  assert.deepEqual(order, ['D(Writer)'], 'durable Q must not jump ahead while D(Third) is unreadable')
+
+  thirdBroken = false
+  await settle(() => !host.rt.roomActive(room.id) && order.includes('D(Third)') && order.includes('Q'), 8000, 'D(Third) and Q did not finish after heal')
+  assert.deepEqual(order, ['D(Writer)', 'D(Third)', 'Q'])
+})
+
+test('PR #3128 R34 P1-2b: cold unreadable or non-persisted room session blocks newer durable Q and preserves original FIFO order after heal', { timeout: 35000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  for (const mode of ['io', 'nonpersisted']) {
+    const first = await createRealDshWebHost(t)
+    const roster = (await first.postBot('state', {})).body.value
+    const chief = roster.bots.find(b => b.id === roster.mainBotId)
+    const writer = (await first.postBot('create-bot', { name: 'WriterR34Cold', role: 'Writer' })).body.value
+    const room = (await first.postBot('create-room', { name: `R34Cold-${mode}`, members: [chief.id, writer.id] })).body.value
+    const firstRoom = first.rt.roomOf(room.id)
+    const roomSid = first.rt.sessionOfRoom(firstRoom)
+    const book = `group-${room.id}`
+    const { agent } = await first.root.sessionController.resolveAgent(roomSid)
+    await agent.whenIdle()
+
+    const ridD = randomUUID()
+    const markerD = `r34coldD-${randomUUID()}`
+    const maintAt = Promise.withResolvers()
+    const maintGo = Promise.withResolvers()
+    const relayAt = Promise.withResolvers()
+    const relayGo = Promise.withResolvers()
+    const origAppend = fsPromises.appendFile
+    let failedPendingAppend = false
+    fsPromises.appendFile = async function (path, data, ...rest) {
+      if (!failedPendingAppend && String(path).startsWith(first.baseDir + sep) && String(data).includes(ridD) && String(data).includes('"dispatch":"pending"')) {
+        failedPendingAppend = true
+        throw Object.assign(new Error('R34 original write-ahead EIO'), { code: 'EIO' })
+      }
+      return origAppend.call(this, path, data, ...rest)
+    }
+    syncBuiltinESMExports()
+    const origLoad = first.rt.load
+    first.rt.load = async function (...args) {
+      if (agent.session.snapshotEvents().some(e => e.type === 'tool/call' && e.data?.name === 'group_relay')
+        && agent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.rpcId === ridD)) {
+        relayAt.resolve()
+        await relayGo.promise
+      }
+      return origLoad.apply(this, args)
+    }
+    t.after(() => {
+      maintGo.resolve()
+      relayGo.resolve()
+      fsPromises.appendFile = origAppend
+      syncBuiltinESMExports()
+      first.rt.load = origLoad
+    })
+
+    const maint = agent.runMaintenance(() => { maintAt.resolve(); return maintGo.promise })
+    await Promise.race([maintAt.promise, delay(5000).then(() => assert.fail('maintenance did not start'))])
+    assert.deepEqual((await first.postBot('send', { sessionId: room.id, requestId: ridD, text: `@${writer.name} ${markerD}` })).body, { ok: true, value: true })
+    maintGo.resolve()
+    await maint
+    await Promise.race([relayAt.promise, delay(6000).then(() => assert.fail('native relay did not pause before cut'))])
+    assert.equal(await first.root.sessions.flush(agent.session), true)
+    await first.rt.ledger.flush()
+    const diskCut = first.snapshotCrashDisk()
+    fsPromises.appendFile = origAppend
+    syncBuiltinESMExports()
+    first.rt.load = origLoad
+    relayGo.resolve()
+
+    const cold = await createRealDshWebHost(t, { baseDir: diskCut })
+    await cold.rt.load()
+    const liveRoom = cold.rt.roomOf(room.id)
+    const origRead = cold.rt.readSessionEvidence
+    const origDeliver = cold.rt.deliver
+    let broken = true
+    let reads = 0
+    const order = []
+    const ridQ = randomUUID()
+    const markerQ = `r34coldQ-${randomUUID()}`
+    cold.rt.readSessionEvidence = async function (sid, ...args) {
+      if (sid === roomSid && broken) {
+        reads += 1
+        if (mode === 'io') return { status: 'error', error: Object.assign(new Error('R34 cold EIO'), { code: 'EIO' }) }
+        const r = await origRead.call(this, sid, ...args)
+        return r.status === 'ok' ? { ...r, persisted: false } : r
+      }
+      return origRead.call(this, sid, ...args)
+    }
+    cold.rt.deliver = async function (args) {
+      if (args.roomId === room.id) {
+        if (args.roomMessageIdentities?.includes(`rpc:${ridD}`)) order.push('D')
+        if (args.roomMessageIdentities?.includes(`rpc:${ridQ}`)) order.push('Q')
+      }
+      return origDeliver.call(this, args)
+    }
+    t.after(() => { cold.rt.readSessionEvidence = origRead; cold.rt.deliver = origDeliver })
+
+    liveRoom.seq = (liveRoom.seq ?? 0) + 1
+    cold.rt.ledger.append(book, { who: 'User', text: `@${chief.name} ${markerQ}`, seq: liveRoom.seq, dispatch: 'pending', rpcId: ridQ, time: Date.now() })
+    await cold.rt.ledger.written(book)
+
+    const opened = await cold.rt.recoverPendingRoomLedgerDispatches(room.id)
+    assert.equal(opened, 0, `${mode}: must not open Q while cold room evidence is unreadable/non-persisted`)
+    assert.ok(reads >= 2)
+    assert.deepEqual(order, [], `${mode}: no premature delivery before cold read heals`)
+
+    broken = false
+    await cold.rt.recoverPendingRoomLedgerDispatches(room.id)
+    await settle(() => order.includes('D') && order.includes('Q') && !cold.rt.roomActive(room.id), 8000, `${mode}: both did not deliver after heal`)
+    assert.deepEqual(order, ['D', 'Q'], `${mode}: reconstructed native D must precede newer durable Q`)
+  }
+})
+
+test('PR #3128 R34 P2: stop-room-work while DSH llm.prepareCall awaits aborts before user/message is written', { timeout: 30000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const host = await createRealDshWebHost(t)
+  const roster = (await host.postBot('state', {})).body.value
+  const chief = roster.bots.find(b => b.id === roster.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR34Prepare', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R34PrepareTail', members: [chief.id, writer.id] })).body.value
+  const liveRoom = host.rt.roomOf(room.id)
+  const sid = host.rt.sessionOfRoom(liveRoom)
+  const book = `group-${room.id}`
+  const { agent } = await host.root.sessionController.resolveAgent(sid)
+  await agent.whenIdle()
+
+  const prepAt = Promise.withResolvers()
+  const prepGo = Promise.withResolvers()
+  const maintAt = Promise.withResolvers()
+  const maintGo = Promise.withResolvers()
+  let armed = false
+  const llmProto = Object.getPrototypeOf(host.root.llm)
+  const origPrepare = llmProto.prepareCall
+  assert.equal(typeof origPrepare, 'function')
+  llmProto.prepareCall = async function (...args) {
+    if (armed) {
+      armed = false
+      prepAt.resolve()
+      await prepGo.promise
+    }
+    return origPrepare.apply(this, args)
+  }
+  t.after(() => { prepGo.resolve(); maintGo.resolve(); llmProto.prepareCall = origPrepare })
+
+  const rid = randomUUID()
+  const marker = `r34prep-${randomUUID()}`
+  const freshId = randomUUID()
+  const freshMarker = `r34prep-fresh-${randomUUID()}`
+  const maintenance = agent.runMaintenance(() => { maintAt.resolve(); return maintGo.promise })
+  await Promise.race([maintAt.promise, delay(5000).then(() => assert.fail('maintenance did not start'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: rid, text: `@${writer.name} ${marker}` })).body, { ok: true, value: true })
+  armed = true
+  maintGo.resolve()
+  await maintenance
+  await Promise.race([prepAt.promise, delay(6000).then(() => assert.fail('llm.prepareCall gate not reached'))])
+  assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.rpcId === rid).length, 0)
+
+  assert.deepEqual((await host.postBot('stop-room-work', { roomId: room.id })).body, { ok: true, value: true })
+  assert.equal(host.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === rid && host.rt.ledger.isPersisted(book, r)).length, 1)
+  prepGo.resolve()
+  await Promise.race([agent.whenIdle(), delay(6000).then(() => assert.fail('agent did not settle after stop'))])
+  assert.equal(await host.root.sessions.flush(agent.session), true)
+
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: freshId, text: `@${writer.name} ${freshMarker}` })).body, { ok: true, value: true })
+  await settle(() => !host.rt.roomActive(room.id) && host.rt.ledger.records(book).some(r => r.event === 'round' && r.userIdentities?.includes(`rpc:${freshId}`)), 8000, 'post-stop fresh send did not complete')
+  const writerSid = liveRoom.sessions[writer.id]
+  const wAgent = host.root.get('agents').get(writerSid)
+  if (wAgent) { await wAgent.whenIdle(); assert.equal(await host.root.sessions.flush(wAgent.session), true) }
+
+  const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  await witness.rt.load()
+  const [coldRoom, coldWriter] = await Promise.all([
+    witness.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true }),
+    witness.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true }),
+  ])
+  assert.equal(coldRoom.persisted, true)
+  assert.equal(coldWriter.persisted, true)
+  assert.equal(coldRoom.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === rid).length, 0, 'cancelled message paused in llm.prepareCall must not write room user/message')
+  assert.equal(coldWriter.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room' && textOf(e.data).includes(marker)).length, 0)
+  assert.equal(coldWriter.events.filter(e => e.type === 'user/message' && e.data?.source?.roomMessageIdentities?.includes(`rpc:${freshId}`)).length, 1)
+})
