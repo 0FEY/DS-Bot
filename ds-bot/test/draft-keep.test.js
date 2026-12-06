@@ -1634,7 +1634,7 @@ test('PR #3128 R54 P1-1, P1-3 & P2-2: post-last-read setItem race, quote-id & re
       setItem: (k, v) => {
         if (!raceFired && k === STORAGE.drafts) {
           raceFired = true
-          // B saves a brand-new draft right after A's final verify read and before A's setItem commits!
+          // B saves a brand-new draft while A mirrors the derived manifest after committing A's delete tombstone!
           modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'draft B from B', files: [] }, rawLs)
         }
         rawLs.setItem(k, v)
@@ -1645,9 +1645,10 @@ test('PR #3128 R54 P1-1, P1-3 & P2-2: post-last-read setItem race, quote-id & re
       ? modA.clearDraftIfMatches({ chatId: 'bee', part: 'bee-2', text: 'draft A', requestId: 'req-a' }, racedLsA)
       : modA.clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'draft A', requestId: 'req-a' }, racedLsA)
     assert.equal(raceFired, true)
-    assert.equal(cleared, false, `usePending=${usePending}: raced clear must detect B's write and return false`)
+    assert.equal(cleared, true, `usePending=${usePending}: tombstone committed before B wrote a newer draft`)
     const cold = await loadDraftKeep()
     assert.equal(cold.readDraftText('bee', rawLs), 'draft B from B', `usePending=${usePending}: cold read must preserve B's draft`)
+    assert.equal(JSON.parse(rawLs.getItem(STORAGE.drafts)).bee.text, 'draft B from B', `usePending=${usePending}: manifest mirror must preserve B's draft`)
   }
 
   // 2. R54 P1-1(b): Independent quote with same text but different quote ID (and same plain text rev) must not be cleared by A.
@@ -1780,9 +1781,10 @@ test('PR #3128 R54 P1-1, P1-3 & P2-2: post-last-read setItem race, quote-id & re
       },
       removeItem: k => rawLs.removeItem(k),
     }
-    assert.equal(modA.clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'draft A' }, racedLsA), false)
+    assert.equal(modA.clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'draft A' }, racedLsA), true)
     const cold = await loadDraftKeep()
     assert.equal(cold.readDraftText('bee', rawLs), 'new B-2', 'double-interleave during repair must preserve latest B-2')
+    assert.equal(JSON.parse(rawLs.getItem(STORAGE.drafts)).bee.text, 'new B-2', 'manifest mirror must also preserve latest B-2')
   }
 
   // 7. R55 P1-3: B saves between flushDrafts baseline check and commit -> B stays intact and A retains unpersisted risk.
@@ -2066,25 +2068,32 @@ test('PR #3128 R56 P1-1..P1-3 & P2-1..P2-2: guarded rollback, deleted-slot tombs
     assert.equal(cold.readDraftText('bee', rawLs), 'same', 'uncached baseRev on slotted draft must never delete B same-text newer rev')
   }
 
-  // 6. R55 P2-1: Concurrent B commit right before A's final flushDrafts slot write preserves B's text AND allows B's original revB to confirm & clear.
+  // 6. R56 P1-1(a) + P1-2: Concurrent B commit during A's flushDrafts mirror preserves B's exact revB,
+  // rejects unknown historical rev C, and keeps A's reload risk true without false success.
   {
     const modA = await loadDraftKeep()
     const modB = await loadDraftKeep()
+    const modC = await loadDraftKeep()
     const map = new Map()
     let denyA = false
-    let raceSlot = false
+    let raceMirror = false
     let revB = null
     const rawLs = {
       getItem: k => (map.has(k) ? map.get(k) : null),
       setItem: (k, v) => { map.set(k, String(v)) },
       removeItem: k => { map.delete(k) },
     }
+    // Historical C wrote & cleared 'B pending draft' earlier, retaining old revC.
+    modC.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'B pending draft', files: [] }, rawLs)
+    const oldRevC = modC.readDraftRev('bee', rawLs)
+    modC.keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [] }, rawLs)
+
     const lsA = {
       getItem: k => rawLs.getItem(k),
       setItem: (k, v) => {
         if (denyA) throw new Error('QuotaExceededError')
-        if (raceSlot && k === `${STORAGE.drafts}:slot:bee`) {
-          raceSlot = false
+        if (raceMirror && k === STORAGE.drafts) {
+          raceMirror = false
           modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'B pending draft', files: [] }, rawLs)
           modB.setDraftPendingSend({
             chatId: 'bee',
@@ -2103,21 +2112,30 @@ test('PR #3128 R56 P1-1..P1-3 & P2-1..P2-2: guarded rollback, deleted-slot tombs
     assert.equal(modA.hasUnpersistedDraftTexts(), true)
 
     denyA = false
-    raceSlot = true
+    raceMirror = true
     modA.flushDrafts(lsA)
-    assert.ok(revB, 'B must have committed before A slot write')
-    assert.equal(modA.hasUnpersistedDraftTexts(), true, 'A must retain reload risk after conflict')
+    assert.ok(revB, 'B must have committed during A mirror')
+    assert.equal(modA.hasUnpersistedDraftTexts(), true, 'A must retain reload risk when superseded by B')
     const midCold = await loadDraftKeep()
     assert.equal(midCold.readDraftText('bee', rawLs), 'B pending draft')
+    assert.equal(midCold.readDraftPendingSend('bee', rawLs)?.rev, revB, 'slot must preserve B exact revB without re-signing')
 
-    // B confirms with its ORIGINAL revB -> MUST succeed!
+    // Unknown historical revC MUST be rejected (R56 P1-2)!
+    assert.equal(modC.clearDraftIfContentMatches({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'B pending draft',
+      expectedRev: oldRevC,
+    }, rawLs), false, 'stale unknown revC must NEVER clear B slot')
+
+    // B confirms with its exact revB -> MUST succeed!
     assert.equal(modB.clearDraftIfMatches({
       chatId: 'bee',
       part: 'bee-2',
       text: 'B pending draft',
       requestId: 'req-b-race',
       expectedRev: revB,
-    }, rawLs), true, 'repaired slot must remain clearable with B original revB')
+    }, rawLs), true, 'exact owner revB must clear cleanly')
     const afterCold = await loadDraftKeep()
     assert.equal(afterCold.readDraftText('bee', rawLs), '')
     assert.equal(afterCold.readDraftPendingSend('bee', rawLs), null)
@@ -2151,5 +2169,88 @@ test('PR #3128 R56 P1-1..P1-3 & P2-1..P2-2: guarded rollback, deleted-slot tombs
     assert.equal(modA.hasUnpersistedDraftTexts(), false, 'flushDrafts must retry pendingSend and clear reload risk')
     const cold = await loadDraftKeep()
     assert.equal(cold.readDraftPendingSend('bee', ls)?.pendingSend?.requestId, 'req-p2-2')
+  }
+
+  // 8. R56 P1-1(a) false-success + P1-1(b) stale manifest during tombstone + P1-3 empty baseline + P2-1 unchanged cold manifest clear.
+  {
+    // (a) A's keepDraft superseded by B before manifest write succeeds -> A must return false & keep reload risk!
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const map = new Map()
+    let injected = false
+    const rawLs = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const lsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => {
+        if (!injected && k === STORAGE.drafts) {
+          injected = true
+          modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'B superseded A', files: [] }, rawLs)
+        }
+        rawLs.setItem(k, v)
+      },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    assert.equal(modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'A unsent', files: [] }, lsA), false, 'superseded local write must NOT report success')
+    assert.equal(modA.hasUnpersistedDraftTexts(), true, 'superseded local write must keep reload risk')
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), 'B superseded A')
+
+    // (b) Stale manifest from unrelated chatB landing right during A's tombstone write must NEVER resurrect chatA!
+    const modA2 = await loadDraftKeep()
+    const map2 = new Map()
+    const rawLs2 = {
+      getItem: k => (map2.has(k) ? map2.get(k) : null),
+      setItem: (k, v) => { map2.set(k, String(v)) },
+      removeItem: k => { map2.delete(k) },
+    }
+    modA2.keepDraft({ chatId: 'chatA', part: 'pa', text: 'old A', files: [] }, rawLs2)
+    modA2.setDraftPendingSend({ chatId: 'chatA', part: 'pa', text: 'old A', pendingSend: { requestId: 'req-a', phase: 'delivered-unknown' } }, rawLs2)
+    const revA2 = modA2.readDraftRev('chatA', rawLs2)
+    const staleManifestWithA = JSON.stringify({ ...JSON.parse(map2.get(STORAGE.drafts)), chatB: { part: 'pb', text: 'B fresh' } })
+    let firedStale = false
+    const lsA2 = {
+      getItem: k => rawLs2.getItem(k),
+      setItem: (k, v) => {
+        rawLs2.setItem(k, v)
+        if (!firedStale && k === `${STORAGE.drafts}:slot:chatA`) {
+          firedStale = true
+          // B's stale manifest (still containing old chatA + pendingSend) lands right as A writes its tombstone!
+          rawLs2.setItem(`${STORAGE.drafts}:slot:chatB`, JSON.stringify({ rev: 'rev-b-other', entry: { part: 'pb', text: 'B fresh' } }))
+          rawLs2.setItem(STORAGE.drafts, staleManifestWithA)
+        }
+      },
+      removeItem: k => rawLs2.removeItem(k),
+    }
+    assert.equal(modA2.clearDraftIfMatches({ chatId: 'chatA', part: 'pa', text: 'old A', requestId: 'req-a', expectedRev: revA2 }, lsA2), true)
+    assert.equal(firedStale, true)
+    const cold2 = await loadDraftKeep()
+    assert.equal(cold2.readDraftText('chatA', rawLs2), '', 'stale manifest during tombstone must NEVER resurrect chatA')
+    assert.equal(cold2.readDraftPendingSend('chatA', rawLs2), null)
+    assert.equal(cold2.readDraftText('chatB', rawLs2), 'B fresh')
+
+    // (c) R56 P1-3: Empty debounced baseline (type then clear before flush) must NEVER delete B's independently saved draft!
+    const modA3 = await loadDraftKeep()
+    const modB3 = await loadDraftKeep()
+    const ls3 = memoryStorage()
+    modA3.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'temp', files: [] }, ls3, { deferMs: 30 })
+    modA3.keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [] }, ls3, { deferMs: 30 })
+    modB3.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'B independent draft', files: [] }, ls3)
+    modA3.flushDrafts(ls3)
+    const cold3 = await loadDraftKeep()
+    assert.equal(cold3.readDraftText('bee', ls3), 'B independent draft', 'empty baseline clear must NEVER delete B draft')
+
+    // (d) R56 P2-1: Cold module loading from manifest without prior syncStoredDraft clears unchanged slotted draft cleanly!
+    const modInit4 = await loadDraftKeep()
+    const modA4 = await loadDraftKeep()
+    const ls4 = memoryStorage()
+    modInit4.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'unchanged draft', files: [] }, ls4)
+    modA4.keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [] }, ls4, { deferMs: 30 })
+    modA4.flushDrafts(ls4)
+    const cold4 = await loadDraftKeep()
+    assert.equal(cold4.readDraftText('bee', ls4), '', 'unchanged slotted draft must clear cleanly on cold manifest entry')
   }
 })

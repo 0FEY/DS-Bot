@@ -415,8 +415,9 @@ test('#1812 draft-keep merges cross-tab storage events and fresh snapshots witho
   let setCount = 0
   let manifestSetCount = 0
   let getCount = 0
+  let manifestGetCount = 0
   const trackedStorage = {
-    getItem: (key) => { getCount += 1; return storage.getItem(key) },
+    getItem: (key) => { getCount += 1; if (key === STORAGE.drafts) manifestGetCount += 1; return storage.getItem(key) },
     setItem: (key, value) => {
       setCount += 1
       if (key === STORAGE.drafts) manifestSetCount += 1
@@ -448,7 +449,8 @@ test('#1812 draft-keep merges cross-tab storage events and fresh snapshots witho
     }
     exports.keepDraft({ chatId: 'bot-del', part: 'pd1', text: '', files: [] }, trackedStorage, { deferMs: 300 })
     assert.equal(setCount, 0, 'debounced typing must not write immediately')
-    assert.equal(getCount, 1, 'initial cache load reads storage once')
+    assert.equal(manifestGetCount, 1, 'initial cache load reads drafts manifest once')
+    assert.equal(getCount, 2, 'debounced typing performs zero per-keystroke reads (only initial manifest + one baseline slot lookup for pre-existing bot-del)')
 
     // Tab B writes bot-b to localStorage and dispatches a real storage event while Tab A is dirty!
     const tabBSnapshot = JSON.stringify({

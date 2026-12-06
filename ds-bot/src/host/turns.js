@@ -487,11 +487,27 @@ export function install(rt) {
     return jobTurns === undefined ? [] : (rt.runningJobs?.(id) ?? [])
       .filter(job => jobTurns.get(job.id) === turn).map(job => job.id)
   }
+  const pendingRoomActivityFlushes = new Map()
+  const notePendingRoomActivityFlush = (key, patch) => {
+    const prev = pendingRoomActivityFlushes.get(key) ?? {}
+    pendingRoomActivityFlushes.delete(key)
+    pendingRoomActivityFlushes.set(key, { ...prev, ...patch })
+    if (pendingRoomActivityFlushes.size > STOPPED_KEPT) {
+      pendingRoomActivityFlushes.delete(pendingRoomActivityFlushes.keys().next().value)
+    }
+  }
+  const clearPendingRoomActivityFlush = (key, field) => {
+    const cur = pendingRoomActivityFlushes.get(key)
+    if (!cur) return
+    delete cur[field]
+    if (!cur.jobSession && !cur.subagents && !cur.stateSave) pendingRoomActivityFlushes.delete(key)
+  }
   rt.hasRoomActivityJobs = (id, turn) => roomActivityJobIds(id, turn).length > 0
   rt.canStopRoomActivity = (id, turn) => {
     const liveTurn = live.get(id)?.turn
-    return liveTurn === turn || (liveTurn === undefined
-      && (rt.activeRoomSubagentTurn(id, { turn }) === turn || rt.hasRoomActivityJobs(id, turn)))
+    return liveTurn === turn
+      || pendingRoomActivityFlushes.has(`${id}:${turn}`)
+      || (liveTurn === undefined && (rt.activeRoomSubagentTurn(id, { turn }) === turn || rt.hasRoomActivityJobs(id, turn)))
   }
 
   const subagentsForWork = (sessionId, workId) => {
@@ -962,11 +978,13 @@ export function install(rt) {
   }
 
   rt.stopRoomActivity = async ({ sessionId, turn, roomId, botId }, verify) => {
+    const flushKey = `${sessionId}:${turn}`
     const agent = live.get(sessionId)?.turn === turn
       ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId) : undefined
     verify()
     const parentRunning = live.get(sessionId)?.turn === turn
     if (parentRunning && !agent?.cancel) return false
+    const pendingFlush = pendingRoomActivityFlushes.get(flushKey)
     const children = [...(subagentsByParent.get(sessionId)?.values() ?? [])]
       .filter(child => child.parentTurn === turn)
       .map(child => child.childId)
@@ -977,12 +995,49 @@ export function install(rt) {
       ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: true, sessionId, turn }) === true
       : false
     if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
-    const [stoppedJobs, stoppedChildren] = await Promise.all([
-      jobIds.size > 0 && stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }),
-      children.length > 0 && stopSubagents(sessionId, { childIds: children }),
-    ])
-    if (closedSecrets) await rt.save?.()
-    const stopped = Boolean(parentRunning || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets)
+    const jobTask = jobIds.size > 0
+      ? stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }).then(
+          (res) => { clearPendingRoomActivityFlush(flushKey, 'jobSession'); return res },
+          (err) => {
+            const targetSession = (agent ?? liveAgentInMemory(sessionId))?.session
+            if (targetSession !== undefined) notePendingRoomActivityFlush(flushKey, { jobSession: targetSession })
+            throw err
+          },
+        )
+      : (pendingFlush?.jobSession !== undefined
+          ? ensureSessionInboxFlushed(ctx, pendingFlush.jobSession, {
+              markDirty: false,
+              label: `cleared tool-jobs notices for ${sessionId}`,
+            }).then(() => { clearPendingRoomActivityFlush(flushKey, 'jobSession'); return true })
+          : Promise.resolve(false))
+    const childTask = children.length > 0
+      ? stopSubagents(sessionId, { childIds: children }).then(
+          (res) => { clearPendingRoomActivityFlush(flushKey, 'subagents'); return res },
+          (err) => {
+            notePendingRoomActivityFlush(flushKey, { subagents: true })
+            throw err
+          },
+        )
+      : (pendingFlush?.subagents === true
+          ? stopSubagents(sessionId, { flushOnly: true }).then(() => { clearPendingRoomActivityFlush(flushKey, 'subagents'); return true })
+          : Promise.resolve(false))
+    const [jobRes, childRes] = await Promise.allSettled([jobTask, childTask])
+    let firstError = jobRes.status === 'rejected' ? jobRes.reason : (childRes.status === 'rejected' ? childRes.reason : undefined)
+    let savedSecrets = false
+    if (closedSecrets || pendingFlush?.stateSave === true) {
+      try {
+        await rt.save?.()
+        clearPendingRoomActivityFlush(flushKey, 'stateSave')
+        savedSecrets = true
+      } catch (err) {
+        notePendingRoomActivityFlush(flushKey, { stateSave: true })
+        firstError ??= err
+      }
+    }
+    if (firstError !== undefined) throw firstError
+    const stoppedJobs = jobRes.status === 'fulfilled' && Boolean(jobRes.value)
+    const stoppedChildren = childRes.status === 'fulfilled' && Boolean(childRes.value)
+    const stopped = Boolean(parentRunning || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets || savedSecrets)
     if (!stopped) throw Object.assign(new Error('This group activity is no longer active'), { code: 'bot/stale' })
     return true
   }

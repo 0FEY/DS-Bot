@@ -1,6 +1,6 @@
 // Desktop-only lazy wrapper for text-annotation.js: keeps pure quote formatting helpers
 // synchronous while loading TextSelectionAction only when the user selects message text.
-import { createElement as h, Suspense, useEffect, useRef } from 'react'
+import { createElement as h, Fragment, Suspense, useEffect, useLayoutEffect, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const quoteMarkdown = text => text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n')
@@ -38,6 +38,11 @@ const loadMod = (attempt = 0) => Promise.resolve()
   )
 const LazyTextSelectionAction = createRetryableLazy(loadMod, m => m.TextSelectionAction)
 
+function ReadyProbe({ onReady }) {
+  useLayoutEffect(() => { onReady?.() }, [onReady])
+  return null
+}
+
 export function TextSelectionAction(props) {
   const attemptedRef = useRef(false)
   useEffect(() => () => {
@@ -51,7 +56,12 @@ export function TextSelectionAction(props) {
     LazyTextSelectionAction.reset()
   }
   attemptedRef.current = true
-  return h(Suspense, { fallback: null }, h(LazyTextSelectionAction, props))
+  const { onReady, ...rest } = props
+  return h(
+    Suspense,
+    { fallback: null },
+    h(Fragment, null, h(LazyTextSelectionAction, rest), onReady ? h(ReadyProbe, { onReady }) : null),
+  )
 }
 TextSelectionAction.reset = () => {
   loadFailed = false

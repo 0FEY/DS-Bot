@@ -276,12 +276,22 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
     }
   }, [hasSelection, containerRef, dismiss])
 
+  const repositionRef = useRef(null)
+  const onActionReady = useCallback(() => { repositionRef.current?.() }, [])
+
   useLayoutEffect(() => {
-    if (!selection) { setBox(null); return undefined }
+    if (!selection) { repositionRef.current = null; setBox(null); return undefined }
     const reposition = () => setBox(place(selection.rect))
+    repositionRef.current = reposition
     reposition()
     window.addEventListener('resize', reposition)
-    return () => window.removeEventListener('resize', reposition)
+    const node = hostRef.current
+    const ro = node && typeof ResizeObserver === 'function' ? new ResizeObserver(reposition) : null
+    ro?.observe?.(node)
+    return () => {
+      window.removeEventListener('resize', reposition)
+      ro?.disconnect?.()
+    }
   }, [selection, place])
 
   if (!selection || typeof document === 'undefined' || !document.body) return null
@@ -308,6 +318,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
         t: selectionHostT,
         onCopy: copySelectedText,
         canQuote: Boolean(canQuote && selection.quotable !== false),
+        onReady: onActionReady,
       }))),
     document.body,
   )

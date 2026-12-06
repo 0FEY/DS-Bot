@@ -2838,6 +2838,82 @@ test('pinned Stop leaves requests from a turn that starts during job cleanup alo
   assert.equal(await secondApproval, 'cancelled')
 })
 
+test('PR #3128 R57 P1-5: session-group-activity-stop keeps failed background inbox flush retryable on the original handle without touching another turn', async (t) => {
+  let running = [{ id: 'job-1', owner: 'gb', status: 'running' }]
+  const killed = []
+  let failFlush = true
+  let flushCalls = 0
+  let gbAgent
+  const host = await start(t, undefined, {
+    jobs: {
+      list: owner => running.filter(j => !owner || j.owner === owner),
+      kill: async (id) => { killed.push(id); running = running.filter(j => j.id !== id); return 'killed' },
+    },
+    agents: {
+      list: () => (gbAgent ? [gbAgent] : []),
+      get: id => (id === 'gb' ? gbAgent : undefined),
+    },
+  })
+  gbAgent = host.agentOf('gb')
+  const removedIds = []
+  gbAgent.inbox = {
+    nextStep: [{ id: 'notice-1', source: { kind: 'tool-jobs', jobId: 'job-1' }, content: [{ type: 'text', text: 'job-1 done' }] }],
+    nextTurn: [],
+    remove: (id) => {
+      const idx = gbAgent.inbox.nextStep.findIndex(m => m.id === id)
+      if (idx >= 0) { gbAgent.inbox.nextStep.splice(idx, 1); removedIds.push(id); return true }
+      return false
+    },
+  }
+  gbAgent.session = { id: 'gb' }
+  host.ctx.sessions.flush = async (session) => {
+    if (session?.id !== 'gb') return true
+    flushCalls += 1
+    return !failFlush
+  }
+  const scope = { roomId: 'r1', botId: 'b', sessionId: 'gb', since: 100 }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'call-1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'job-1', toolCall: { callId: 'call-1' } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+      { event: { type: 'turn/end', seq: 2, time: 120, data: { turn: 1, reason: { kind: 'completed' } } } },
+    ],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  assert.equal(value.canStop, true)
+
+  // First stop kills job-1 and removes notice in memory, then flush fails -> bot/refused.
+  const first = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(first.ok, false)
+  assert.equal(first.error.code, 'bot/refused')
+  assert.deepEqual(killed, ['job-1'])
+  assert.deepEqual(removedIds, ['notice-1'])
+  assert.equal(flushCalls, 1)
+
+  // Start a newer turn 2 with its own job-2 to prove retry of turn 1 never touches turn 2!
+  running.push({ id: 'job-2', owner: 'gb', status: 'running' })
+  host.emit('gb', 'turn/start', { turn: 2 })
+  host.emit('gb', 'tool/call', { turn: 2, name: 'bash', callId: 'call-2' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'job-2', toolCall: { callId: 'call-2' } })
+
+  // Storage recovers -> retry original handle MUST flush cleanly without killing turn 2's job-2 or cancelling turn 2!
+  failFlush = false
+  const retry = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(retry.ok, true)
+  assert.equal(retry.value, true)
+  assert.equal(flushCalls, 2)
+  assert.deepEqual(killed, ['job-1'], 'retry must not kill job-2 from turn 2')
+  assert.deepEqual(gbAgent.cancelled, [], 'retry must not cancel turn 2')
+
+  // Third call after flush completed MUST now return bot/stale!
+  const after = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(after.ok, false)
+  assert.equal(after.error.code, 'bot/stale')
+})
+
 // #592: stopping only the round left a member the round moved on from working. The round
 // runs in DS Bot, not in the group's Session, so the Session has nothing to cancel.
 test('one press stops the group\'s round and every member at work there, and nothing elsewhere', async (t) => {

@@ -1201,3 +1201,94 @@ test('PR #3128 R54 P1-4: feedback-lazy renders ErrorToast synchronously without 
     container.remove()
   }
 })
+
+test('PR #3128 R57 P2-2: text-annotation-lazy fires onReady on lazy chunk mount so Chat SelectionActionHost clamps left to measured width without resize', async () => {
+  const React = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { installMiniDom } = await import('./mini-dom.mjs')
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+  const { outputFiles } = await build({
+    stdin: {
+      contents: "export { TextSelectionAction, composeQuotedMessage, quotePreviewText } from './ui/src/lazy-client/text-annotation-lazy.js'",
+      resolveDir: appDir,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    external: ['react', 'react-dom'],
+    plugins: [{
+      name: 'delay-text-annotation',
+      setup(bundler) {
+        bundler.onLoad({ filter: /text-annotation-lazy\.js$/ }, (args) => {
+          const src = readFileSync(args.path, 'utf8')
+          return {
+            contents: src.replace(
+              "() => import('../../../../ds-bot/src/client/text-annotation.js')",
+              '() => globalThis.__TEST_LOAD_TEXT_ANNOTATION__()',
+            ),
+            loader: 'js',
+          }
+        })
+      },
+    }],
+  })
+
+  let resolveChunk
+  globalThis.__TEST_LOAD_TEXT_ANNOTATION__ = () => new Promise((resolve) => { resolveChunk = resolve })
+  const mod = { exports: {} }
+  new Function('require', 'module', 'exports', outputFiles[0].text)(
+    (id) => { if (id === 'react') return React; throw new Error(`unexpected require: ${id}`) },
+    mod,
+    mod.exports,
+  )
+
+  // Verify synchronous quote helpers match contract.
+  assert.equal(mod.exports.composeQuotedMessage([{ quote: 'hi', note: 'n' }], 'body'), '> hi\n\nn\n\nbody')
+  assert.equal(mod.exports.quotePreviewText('hello world', 5), 'hell…')
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  let readyCalls = 0
+  let measuredLeft = null
+  const vw = 360
+  const selRect = { left: 300, width: 40, top: 100, bottom: 120 }
+  const Host = () => {
+    const hostRef = React.useRef(null)
+    const [left, setLeft] = React.useState(null)
+    const place = React.useCallback(() => {
+      const w = hostRef.current?.querySelector?.('.action-bar') ? 252 : 210
+      const next = Math.max(12, Math.min(vw - w - 12, Math.round(selRect.left + selRect.width / 2 - w / 2)))
+      measuredLeft = next
+      setLeft(next)
+    }, [])
+    React.useLayoutEffect(() => { place() }, [place])
+    const onReady = React.useCallback(() => { readyCalls += 1; place() }, [place])
+    return React.createElement('div', { ref: hostRef, 'data-left': String(left) },
+      React.createElement(mod.exports.TextSelectionAction, { onReady }))
+  }
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(Host))
+      await new Promise(r => setTimeout(r, 10))
+    })
+    assert.equal(readyCalls, 0, 'onReady must not fire while lazy chunk is suspended')
+    assert.equal(measuredLeft, 138, 'fallback 210 width clamps to 138 before chunk loads')
+
+    await React.act(async () => {
+      resolveChunk({ TextSelectionAction: () => React.createElement('div', { className: 'action-bar' }, 'Copy Quote') })
+      await new Promise(r => setTimeout(r, 20))
+    })
+    assert.equal(readyCalls, 1, 'onReady must fire immediately when lazy chunk mounts')
+    assert.equal(measuredLeft, 96, 'host must re-clamp left to 96 for actual 252 width without resize')
+  } finally {
+    delete globalThis.__TEST_LOAD_TEXT_ANNOTATION__
+    await React.act(async () => { root.unmount() })
+    container.remove()
+  }
+})
