@@ -456,7 +456,7 @@ test('reloadWindowSafely guards failed-send bar attachments when composer is emp
     stdin: {
       contents: [
         "export { reloadWindowSafely } from './app/ui/src/retryable-lazy.js'",
-        "export { pendingFailedByChat, hasPendingFailedAttachments, clearFailedSends, pruneFailedSends } from './app/ui/src/failed-send-bar.js'",
+        "export { pendingFailedByChat, hasPendingFailedAttachments, hasUnpersistedFailedSends, upsertFailedSend, clearFailedSends, pruneFailedSends } from './app/ui/src/failed-send-bar.js'",
         "export { ReloadConfirmHost } from './ds-bot/src/client/reload-recovery.js'",
         "export { forgetKeptFiles, hasKeptDraftFiles } from './ds-bot/src/client/draft-keep.js'",
       ].join('\n'),
@@ -509,6 +509,8 @@ test('reloadWindowSafely guards failed-send bar attachments when composer is emp
     reloadWindowSafely,
     pendingFailedByChat,
     hasPendingFailedAttachments,
+    hasUnpersistedFailedSends,
+    upsertFailedSend,
     clearFailedSends,
     pruneFailedSends,
     ReloadConfirmHost,
@@ -585,6 +587,36 @@ test('reloadWindowSafely guards failed-send bar attachments when composer is emp
     assert.equal(hasPendingFailedAttachments(), false)
     assert.equal(reloadWindowSafely(), 'reloaded')
     assert.equal(reloaded, 3, 'dismissing/pruning failed sends must allow direct reload again')
+
+    // PR #3128 R51 P2-2: Unpersisted pure-text failed send opens ReloadConfirmHost with
+    // explicit message-loss warning (not attachment-only copy).
+    const origSetItem = fakeStorage.setItem
+    fakeStorage.setItem = () => { throw new Error('QuotaExceededError') }
+    try {
+      const persisted = upsertFailedSend('bot-unpersisted-text', { id: 'fail-unpersisted', text: 'unsaved pure text', items: [], error: 'offline' })
+      assert.equal(persisted, false)
+      assert.equal(hasPendingFailedAttachments(), false)
+      assert.equal(hasUnpersistedFailedSends(), true)
+
+      const container2 = document.createElement('div')
+      document.body.appendChild(container2)
+      const root2 = createRoot(container2)
+      try {
+        await React.act(async () => { root2.render(React.createElement(ReloadConfirmHost)) })
+        await React.act(async () => { outcome = reloadWindowSafely() })
+        assert.equal(outcome, 'confirming')
+        const dialog2 = document.querySelector('[role="alertdialog"]')
+        assert.ok(dialog2)
+        assert.match(dialog2.textContent, /Unsent messages could not be saved and will be lost/)
+        assert.doesNotMatch(dialog2.textContent, /^.*Unsent attachments will be removed\.$/)
+      } finally {
+        await React.act(async () => { root2.unmount() })
+        container2.remove()
+      }
+    } finally {
+      fakeStorage.setItem = origSetItem
+      clearFailedSends()
+    }
   } finally {
     if (mounted) await React.act(async () => { root.unmount() })
     container.remove()

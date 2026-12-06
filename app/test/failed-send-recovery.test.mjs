@@ -2285,3 +2285,486 @@ test('PR #3128 R50 P2-2: 2x bot/unavailable keeps draft for PR #3063 retry AND c
     mod.clearFailedSends()
   }
 })
+
+test('PR #3128 R51 P1-1..P1-5 + P2-1..P2-2: restore draft-write failure, cross-window delta merge & unreadable storage, cross-renderer missing attachments, unconfirmed draft reload identity, cross-window draft protection, and pending delete flush', async () => {
+  const makeIso = (sharedStorage, fetchFn, navState = { onLine: true, platform: 'MacIntel', userAgent: 'Mozilla/5.0' }) => {
+    const windowListeners = new Map()
+    const created = []
+    const revoked = []
+    const sb = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      queueMicrotask,
+      Promise,
+      AbortController,
+      AbortSignal,
+      TextEncoder,
+      TextDecoder,
+      ReadableStream,
+      crypto: globalThis.crypto,
+      navigator: navState,
+      localStorage: sharedStorage,
+      URL: {
+        createObjectURL: (file) => {
+          const url = `blob:r51/${created.length + 1}/${file?.name ?? 'f'}`
+          created.push(url)
+          return url
+        },
+        revokeObjectURL: (url) => { revoked.push(url) },
+      },
+      fetch: fetchFn,
+      window: {
+        addEventListener(type, fn) {
+          if (!windowListeners.has(type)) windowListeners.set(type, new Set())
+          windowListeners.get(type).add(fn)
+        },
+        removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn) },
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      },
+      document: {
+        hidden: false,
+        activeElement: null,
+        body: { tagName: 'BODY' },
+        documentElement: { tagName: 'HTML', dataset: {} },
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+      },
+      require: (name) => {
+        if (name === 'react') return React
+        if (name === 'react-dom') return { createPortal: node => node }
+        throw new Error(`unexpected require: ${name}`)
+      },
+      module: { exports: {} },
+    }
+    sb.exports = sb.module.exports
+    sb.globalThis = sb
+    runInNewContext(outputFiles[0].text, sb)
+    return {
+      sb,
+      exports: sb.module.exports,
+      created,
+      revoked,
+      dispatchStorage(key, newValue = null) {
+        for (const fn of [...(windowListeners.get('storage') ?? [])]) fn({ key, newValue })
+      },
+    }
+  }
+  const mountIso = (ChatComp, initialProps) => {
+    let props = initialProps
+    const fibers = new Map()
+    const render = (nextProps) => {
+      if (nextProps) props = nextProps
+      const effects = []
+      const tree = renderTree(React.createElement(ChatComp, props), fibers, 'root', effects)
+      for (const run of effects) run()
+      return tree
+    }
+    const unmount = () => {
+      for (const fiber of fibers.values()) {
+        for (const s of fiber.slots) s?.stop?.()
+      }
+      fibers.clear()
+    }
+    return { render, unmount }
+  }
+  const snapshotFetch = async (url) => {
+    if (String(url).startsWith('api/bot/session')) {
+      return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+    }
+    throw new TypeError('Failed to fetch')
+  }
+
+  // --- R51 P1-1: Restore when STORAGE.drafts rejects writes keeps durable source in STORAGE.failedSends and does not duplicate on retry ---
+  {
+    const map = new Map()
+    let blockDraftWrites = false
+    const storage = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (blockDraftWrites && k === 'ds-bot:drafts') throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const r1 = makeIso(storage, snapshotFetch, { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const inst1 = mountIso(r1.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => r1.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = inst1.render()
+      await tick()
+      tree = inst1.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'only copy in failed slot', selectionStart: 24 } })
+      tree = inst1.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick()
+      await tick()
+      tree = inst1.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1)
+      assert.ok(map.get('ds-bot:failed-sends')?.includes('only copy in failed slot'))
+
+      // Now make ONLY ds-bot:drafts reject writes; click Restore TWICE.
+      blockDraftWrites = true
+      const restoreBtn = () => all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Restore failed message to input')[0]
+      restoreBtn().props.onClick()
+      await tick()
+      tree = inst1.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1, 'source failed row must stay when ds-bot:drafts write fails')
+      assert.ok(map.get('ds-bot:failed-sends')?.includes('only copy in failed slot'), 'durable failed-send record must NOT be deleted when draft write fails')
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'only copy in failed slot')
+
+      // Second Restore click must NOT duplicate text!
+      restoreBtn().props.onClick()
+      await tick()
+      tree = inst1.render()
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'only copy in failed slot', 'repeated Restore while draft write fails must not duplicate text')
+
+      // Reload into a fresh renderer -> failed-send record is STILL intact!
+      assert.equal(r1.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+    } finally {
+      inst1.unmount()
+    }
+    const r2 = makeIso(storage, snapshotFetch)
+    const inst2 = mountIso(r2.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => r2.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = inst2.render()
+      await tick()
+      tree = inst2.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1, 'fresh renderer must still recover durable failed send after draft-write failure')
+      // Once ds-bot:drafts recovers, Restore persists the draft and retires the source cleanly.
+      blockDraftWrites = false
+      all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Restore failed message to input')[0].props.onClick()
+      await tick()
+      tree = inst2.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 0)
+      assert.equal(map.has('ds-bot:failed-sends'), false)
+      assert.ok(map.get('ds-bot:drafts')?.includes('only copy in failed slot'))
+    } finally {
+      inst2.unmount()
+    }
+  }
+
+  // --- R51 P1-2: Multi-renderer delta merge & unreadable getItem fail-closed ---
+  {
+    const map = new Map()
+    let failBGetItem = false
+    const storageA = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const storageB = {
+      getItem: (k) => {
+        if (failBGetItem && k === 'ds-bot:failed-sends') throw new Error('TransientReadError')
+        return map.has(k) ? map.get(k) : null
+      },
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const rA = makeIso(storageA, snapshotFetch, { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const rB = makeIso(storageB, snapshotFetch, { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const instA = mountIso(rA.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    const instB = mountIso(rB.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rB.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+
+      // A fails msg-A on b1.
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'msg from A', selectionStart: 10 } })
+      treeA = instA.render()
+      all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); treeA = instA.render()
+
+      // B fails msg-B on b1.
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'msg from B', selectionStart: 10 } })
+      treeB = instB.render()
+      all(treeB, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); treeB = instB.render()
+      assert.equal(JSON.parse(map.get('ds-bot:failed-sends')).b1.length, 2)
+
+      // Reload A (which still has only 1 entry cached in memory!) -> MUST NOT overwrite B's entry!
+      assert.equal(rA.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+      assert.equal(JSON.parse(map.get('ds-bot:failed-sends')).b1.length, 2, 'reloading A must never clobber B entry on disk')
+
+      // Reverse: A dismisses msg-A, then stale B adds msg-B2 -> msg-A must NOT resurrect!
+      all(treeA, n => n.type === 'button' && n.props?.['aria-label'] === 'Dismiss failed message')[0].props.onClick()
+      await tick(); treeA = instA.render()
+      assert.equal(JSON.parse(map.get('ds-bot:failed-sends')).b1.length, 1)
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'msg from B2', selectionStart: 11 } })
+      treeB = instB.render()
+      all(treeB, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); treeB = instB.render()
+      const textsOnDisk = JSON.parse(map.get('ds-bot:failed-sends')).b1.map(e => e.text)
+      assert.deepEqual(textsOnDisk, ['msg from B', 'msg from B2'], 'stale B adding a new failure must not resurrect A dismissed entry')
+
+      // Unreadable getItem on B while setItem works: B must NOT treat storage as empty and wipe b1!
+      failBGetItem = true
+      const instB2 = mountIso(rB.exports.Chat, { sessionId: 'b2', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rB.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+      try {
+        let treeB2 = instB2.render(); await tick(); treeB2 = instB2.render()
+        all(treeB2, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'msg on b2 unreadable', selectionStart: 20 } })
+        treeB2 = instB2.render()
+        all(treeB2, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+        await tick(); await tick(); treeB2 = instB2.render()
+        assert.deepEqual(JSON.parse(map.get('ds-bot:failed-sends')).b1.map(e => e.text), ['msg from B', 'msg from B2'], 'unreadable getItem in B must never wipe existing disk entries')
+      } finally {
+        instB2.unmount()
+      }
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
+
+  // --- R51 P1-3: Attachment-bearing failed send cannot be retried as text-only in another renderer ---
+  {
+    const map = new Map()
+    const storage = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const bSentPayloads = []
+    const fetchB = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') bSentPayloads.push(body.payload)
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
+    }
+    const rA = makeIso(storage, snapshotFetch, { onLine: true, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const rB = makeIso(storage, fetchB, { onLine: true, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const instA = mountIso(rA.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    const instB = mountIso(rB.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rB.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'see attached pic', selectionStart: 16 } })
+      const fileInput = all(treeA, n => n.type === 'input' && n.props?.type === 'file')[0]
+      fileInput.props.onChange({ target: { files: [{ name: 'shot.png', type: 'image/png', size: 16, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }], value: '' } })
+      await tick(); await tick(); treeA = instA.render()
+      all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); await tick(); treeA = instA.render()
+
+      const origReqId = JSON.parse(map.get('ds-bot:failed-sends')).b1[0].requestId
+      assert.equal(JSON.parse(map.get('ds-bot:failed-sends')).b1[0].attachmentCount, 1)
+      assert.equal(rA.exports.hasPendingFailedAttachments(), true)
+      assert.equal(rA.exports.heldFailedUrls.size, 1)
+
+      // Renderer B opens same chat: sees missing-attachment row with Retry disabled!
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+      const rowsB = all(treeB, n => n.props?.className === 'dsb-failed-row')
+      assert.equal(rowsB.length, 1)
+      assert.equal(rowsB[0].props['data-missing-attachments'], '1')
+      const retryBtnB = all(rowsB[0], n => n.type === 'button' && n.props?.['aria-label'] === 'Retry send')[0]
+      assert.equal(retryBtnB.props.disabled, true, 'Retry must be disabled when original attachments are unavailable in this window')
+      retryBtnB.props.onClick()
+      await tick()
+      assert.equal(bSentPayloads.length, 0, 'clicking Retry on missing-attachment row must NOT send a 0-attachment RPC')
+
+      // Restoring in B puts text in composer WITHOUT reusing A requestId; sending uses a NEW requestId, and A releases held URL on storage sync!
+      all(rowsB[0], n => n.type === 'button' && n.props?.['aria-label'] === 'Restore failed message to input')[0].props.onClick()
+      await tick(); treeB = instB.render()
+      all(treeB, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick()
+      assert.equal(bSentPayloads.length, 1)
+      assert.notEqual(bSentPayloads[0].requestId, origReqId, 'restored incomplete message must NOT reuse original attachment requestId')
+
+      rA.dispatchStorage('ds-bot:failed-sends', null)
+      assert.equal(rA.exports.heldFailedUrls.size, 0, 'owner window must release held preview URL when shared entry is retired')
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
+
+  // --- R51 P1-4 + P1-5: Unconfirmed draft requestId survives reload (2x bot/unavailable & Restore->Reload) AND cross-window durable receipt never wipes B draft ---
+  {
+    const map = new Map()
+    const storage = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const sentIds = []
+    let failUnavailable = true
+    const fetchUnavail = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        sentIds.push(body.payload.requestId)
+        if (failUnavailable) {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'Not confirmed', details: { requestId: body.payload.requestId } } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+
+    // 1) 2x bot/unavailable -> reload -> durable send-confirmed clears reloaded draft!
+    const r1 = makeIso(storage, fetchUnavail)
+    const inst1 = mountIso(r1.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => r1.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = inst1.render(); await tick(); tree = inst1.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'reload keeps id', selectionStart: 15 } })
+      tree = inst1.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); await tick(); tree = inst1.render()
+      assert.equal(sentIds.length, 2)
+      assert.equal(r1.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+    } finally {
+      inst1.unmount()
+    }
+    const origId1 = sentIds[0]
+
+    // Fresh renderer 2 clicks Send without editing -> MUST reuse origId1!
+    const r2 = makeIso(storage, fetchUnavail)
+    const team2 = makeTeam({ sendImpl: (sid, text, opts = {}) => r2.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst2 = mountIso(r2.exports.Chat, { sessionId: 'b1', team: team2 })
+    try {
+      let tree = inst2.render(); await tick(); tree = inst2.render()
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'reload keeps id')
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); await tick(); tree = inst2.render()
+      assert.equal(sentIds[2], origId1, 'reloaded untouched bot/unavailable draft must reuse original requestId on resend')
+
+      // Durable send-confirmed with origId1 in fresh renderer 2 clears composer & storage!
+      team2.emitFeed('send-confirmed', { sessionId: 'b1', requestId: origId1, durable: true })
+      await tick(); tree = inst2.render()
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '', 'durable send-confirmed after reload must clear untouched unconfirmed draft')
+      assert.equal(JSON.parse(map.get('ds-bot:drafts') ?? '{}').b1, undefined)
+    } finally {
+      inst2.unmount()
+    }
+
+    // 1b) delivered-unknown FailedSendBar -> Restore to input -> reload -> resend keeps original requestId; edit starts new ID!
+    {
+      const restoreIds = []
+      let step = 0
+      const fetchRestoreReload = async (url, init) => {
+        if (String(url).startsWith('api/bot/session')) {
+          return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+        }
+        const body = JSON.parse(init.body)
+        if (body.endpoint === 'send') {
+          restoreIds.push(body.payload.requestId)
+          step += 1
+          if (step === 1) {
+            return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'Not confirmed', details: { requestId: body.payload.requestId } } }) }
+          }
+          if (step === 2) {
+            return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/read-only', message: 'Another DS Bot window is open.' } }) }
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+      }
+      const rR1 = makeIso(storage, fetchRestoreReload)
+      const instR1 = mountIso(rR1.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rR1.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+      try {
+        let tree = instR1.render(); await tick(); tree = instR1.render()
+        all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'restore then reload', selectionStart: 19 } })
+        tree = instR1.render()
+        all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+        await tick(); await tick(); await tick(); tree = instR1.render()
+        assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1)
+        all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Restore failed message to input')[0].props.onClick()
+        await tick(); tree = instR1.render()
+        assert.equal(rR1.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+      } finally {
+        instR1.unmount()
+      }
+      const rR2 = makeIso(storage, fetchRestoreReload)
+      const instR2 = mountIso(rR2.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rR2.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+      try {
+        let tree = instR2.render(); await tick(); tree = instR2.render()
+        assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'restore then reload')
+        all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+        await tick(); await tick(); tree = instR2.render()
+        assert.equal(restoreIds.length, 3)
+        assert.equal(restoreIds[2], restoreIds[0], 'restored delivered-unknown draft must preserve original requestId across reload')
+      } finally {
+        instR2.unmount()
+      }
+    }
+
+    // 2) Cross-window P1-5: A has 2x bot/unavailable; B writes new draft to shared storage; durable receipt in A must NOT wipe B's draft on disk!
+    sentIds.length = 0
+    const rA = makeIso(storage, fetchUnavail)
+    const teamA = makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const instA = mountIso(rA.exports.Chat, { sessionId: 'b1', team: teamA })
+    const rB = makeIso(storage, fetchUnavail)
+    const instB = mountIso(rB.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rB.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'old draft from A', selectionStart: 16 } })
+      treeA = instA.render()
+      all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); await tick(); treeA = instA.render()
+      const reqIdA = sentIds[0]
+
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'brand new draft from B', selectionStart: 22 } })
+      treeB = instB.render()
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'brand new draft from B')
+
+      // Deliver A's durable send-confirmed ONLY to A: A clears A's local view, shared storage keeps B's draft!
+      teamA.emitFeed('send-confirmed', { sessionId: 'b1', requestId: reqIdA, durable: true })
+      await tick(); treeA = instA.render()
+      assert.equal(all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '')
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'brand new draft from B', 'A durable confirmation must NEVER erase B newer draft in shared storage')
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
+
+  // --- R51 P2-1: Transient removeItem failure on Dismiss retries pending delete on reload so entry never resurrects ---
+  {
+    const map = new Map()
+    let failRemove = false
+    const storage = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: (k) => {
+        if (failRemove && k === 'ds-bot:failed-sends') throw new Error('TransientRemoveError')
+        map.delete(k)
+      },
+    }
+    const r1 = makeIso(storage, snapshotFetch, { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const inst1 = mountIso(r1.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => r1.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = inst1.render(); await tick(); tree = inst1.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'dismiss me once', selectionStart: 15 } })
+      tree = inst1.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); tree = inst1.render()
+      assert.equal(JSON.parse(map.get('ds-bot:failed-sends')).b1.length, 1)
+
+      failRemove = true
+      all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Dismiss failed message')[0].props.onClick()
+      await tick(); tree = inst1.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 0)
+      assert.equal(map.has('ds-bot:failed-sends'), true, 'disk still holds old record while removeItem failed')
+
+      // Recover removeItem and trigger reload -> flushFailedSends commits pending delete even though in-memory map is empty!
+      failRemove = false
+      assert.equal(r1.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+      assert.equal(map.has('ds-bot:failed-sends'), false, 'reload flush must commit queued delete once storage recovers')
+    } finally {
+      inst1.unmount()
+    }
+    const r2 = makeIso(storage, snapshotFetch)
+    const inst2 = mountIso(r2.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => r2.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = inst2.render(); await tick(); tree = inst2.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 0, 'dismissed entry must never resurrect after reload')
+    } finally {
+      inst2.unmount()
+    }
+  }
+})

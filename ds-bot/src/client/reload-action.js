@@ -41,21 +41,53 @@ export function registerReloadFlush(flush) {
 }
 
 /**
- * Whether any chat in this window holds unsent in-memory attachments — either
+ * Inspect unsent in-memory reload risks across staged composer attachments and
+ * registered guards, distinguishing unpersisted text drafts from attachments.
+ * @returns {{ hasRisk: boolean, attachments: boolean, unpersistedText: boolean }}
+ */
+export function getUnsentReloadRisk() {
+  let attachments = hasKeptDraftFiles()
+  let unpersistedText = false
+  for (const check of Array.from(reloadGuards)) {
+    try {
+      const result = check()
+      if (result === true || result === 'attachments') {
+        attachments = true
+      } else if (result === 'text') {
+        unpersistedText = true
+      } else if (result === 'both') {
+        attachments = true
+        unpersistedText = true
+      } else if (result && typeof result === 'object') {
+        if (result.attachments) attachments = true
+        if (result.unpersistedText) unpersistedText = true
+      }
+    } catch {
+      // Fail closed: an unreadable guard means unsent state is unknown, so require confirmation.
+      attachments = true
+      unpersistedText = true
+    }
+  }
+  return { hasRisk: attachments || unpersistedText, attachments, unpersistedText }
+}
+
+/**
+ * Whether any chat in this window holds unsent in-memory state — either
  * staged in the composer (`hasKeptDraftFiles`) or reported by a registered guard.
  * @returns {boolean}
  */
 export function hasUnsentReloadRisk() {
-  if (hasKeptDraftFiles()) return true
-  for (const check of Array.from(reloadGuards)) {
-    try {
-      if (check()) return true
-    } catch {
-      // Fail closed: an unreadable guard means unsent state is unknown, so require confirmation.
-      return true
-    }
+  return getUnsentReloadRisk().hasRisk
+}
+
+export function reloadRiskWarning(risk = getUnsentReloadRisk()) {
+  if (risk.attachments && risk.unpersistedText) {
+    return t('Unsent messages and attachments could not be saved and will be removed.')
   }
-  return false
+  if (risk.unpersistedText) {
+    return t('Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.')
+  }
+  return t('Unsent attachments will be removed.')
 }
 
 function performReload(reloadFn) {
@@ -83,18 +115,21 @@ function performReload(reloadFn) {
  * @returns {'reloaded' | 'confirming' | 'cancelled' | 'blocked'}
  */
 export function requestWindowReload({ reload, onBlocked } = {}) {
-  if (!hasUnsentReloadRisk()) {
+  const risk = getUnsentReloadRisk()
+  if (!risk.hasRisk) {
     performReload(reload)
     return 'reloaded'
   }
+  const warning = reloadRiskWarning(risk)
   const activeHost = Array.from(hostListeners).at(-1)
   if (activeHost) {
     activeHost({
       confirm: () => performReload(reload),
+      message: warning,
+      risk,
     })
     return 'confirming'
   }
-  const warning = t('Unsent attachments will be removed.')
   if (typeof globalThis.confirm === 'function') {
     if (globalThis.confirm(warning)) {
       performReload(reload)

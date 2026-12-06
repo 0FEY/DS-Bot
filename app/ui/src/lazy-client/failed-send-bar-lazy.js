@@ -7,6 +7,7 @@ export {
   beginFailedSendRetry,
   clearFailedSends,
   createSendRequestId,
+  deleteFailedSend,
   endFailedSendRetry,
   finishInFlightSend,
   flushFailedSends,
@@ -25,6 +26,7 @@ export {
   reconcileFailedSends,
   recordConfirmedSend,
   registerDraftConfirmReconciler,
+  retireFailedSendsByRequestId,
   retryingFailedIds,
   revokeUrl,
   setFailedSendsForChat,
@@ -32,6 +34,7 @@ export {
   trackFailedUrls,
   trackInFlightSend,
   trackInFlightUrls,
+  upsertFailedSend,
 } from '../../../../ds-bot/src/client/team-core/drafts.js'
 
 let loadFailed = false

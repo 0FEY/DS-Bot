@@ -10,6 +10,7 @@ import {
   beginFailedSendRetry,
   clearFailedSends,
   createSendRequestId,
+  deleteFailedSend,
   endFailedSendRetry,
   finishInFlightSend,
   flushFailedSends,
@@ -28,6 +29,7 @@ import {
   reconcileFailedSends,
   recordConfirmedSend,
   registerDraftConfirmReconciler,
+  retireFailedSendsByRequestId,
   retryingFailedIds,
   revokeUrl,
   setFailedSendsForChat,
@@ -35,11 +37,13 @@ import {
   trackFailedUrls,
   trackInFlightSend,
   trackInFlightUrls,
+  upsertFailedSend,
 } from '../../../ds-bot/src/client/team-core/drafts.js'
 export {
   beginFailedSendRetry,
   clearFailedSends,
   createSendRequestId,
+  deleteFailedSend,
   endFailedSendRetry,
   finishInFlightSend,
   flushFailedSends,
@@ -58,6 +62,7 @@ export {
   reconcileFailedSends,
   recordConfirmedSend,
   registerDraftConfirmReconciler,
+  retireFailedSendsByRequestId,
   retryingFailedIds,
   revokeUrl,
   setFailedSendsForChat,
@@ -65,18 +70,32 @@ export {
   trackFailedUrls,
   trackInFlightSend,
   trackInFlightUrls,
+  upsertFailedSend,
+}
+
+function missingAttachmentCountOf(entry) {
+  if ((entry?.items?.length ?? 0) > 0) return 0
+  return Number.isInteger(entry?.missingAttachments) && entry.missingAttachments > 0 ? entry.missingAttachments : 0
 }
 
 function previewText(entry) {
   const flat = String(entry?.text ?? '').replace(/\s+/g, ' ').trim()
   if (flat !== '') return flat.length > 96 ? `${flat.slice(0, 95)}…` : flat
-  const count = entry?.items?.length ?? 0
+  const count = (entry?.items?.length ?? 0) || missingAttachmentCountOf(entry)
   if (count === 1) return t('1 attachment')
   if (count > 1) return t('{n} attachments', { n: count })
   return t('Message could not be sent')
 }
 
 function statusNoteOf(entry, reconnecting) {
+  const missingAtt = missingAttachmentCountOf(entry)
+  if (missingAtt > 0) {
+    const attNote = t('Attachments are unavailable here — restore to re-attach before sending')
+    if (entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+      return `${t('Delivery unconfirmed — check before retrying')} · ${attNote}`
+    }
+    return attNote
+  }
   if (reconnecting) return t('Reconnecting…')
   if (entry?.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) return t('Delivery unconfirmed — check before retrying')
   return null
@@ -87,7 +106,8 @@ export function FailedSendBar({ items, disabled = false, reconnecting = false, r
   return h('div', { className: 'dsb-failed-list', 'data-failed-sends': '', role: 'region', 'aria-label': t('Failed to send') },
     items.map((entry) => {
       const busy = retryingId === entry.id || isFailedSendRetrying(entry)
-      const attCount = entry.items?.length ?? 0
+      const missingAtt = missingAttachmentCountOf(entry)
+      const attCount = (entry.items?.length ?? 0) || missingAtt
       const hasText = String(entry.text ?? '').trim() !== ''
       const note = statusNoteOf(entry, reconnecting)
       return h('div', {
@@ -95,6 +115,7 @@ export function FailedSendBar({ items, disabled = false, reconnecting = false, r
         className: 'dsb-failed-row',
         role: 'alert',
         'data-phase': entry.phase || undefined,
+        'data-missing-attachments': missingAtt > 0 ? String(missingAtt) : undefined,
         'data-reconnecting': reconnecting || undefined,
       },
       h('span', { className: 'dsb-failed-dot', 'aria-hidden': true }),
@@ -108,10 +129,10 @@ export function FailedSendBar({ items, disabled = false, reconnecting = false, r
         h('button', {
           type: 'button',
           className: 'dsb-failed-btn',
-          disabled: disabled || busy,
+          disabled: disabled || busy || missingAtt > 0,
           'aria-busy': busy || undefined,
           'aria-label': t('Retry send'),
-          onClick: () => onRetry?.(entry),
+          onClick: () => { if (missingAtt === 0) onRetry?.(entry) },
         }, busy ? t('Retrying…') : t('Retry')),
         h('button', {
           type: 'button',

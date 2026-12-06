@@ -70,7 +70,7 @@ export function ReloadConfirmHost() {
   h('div', { className: 'dsb-risk-head' },
     h('span', { className: 'dsb-risk-ico', 'aria-hidden': true }, h(WarningIcon)),
     h('h3', { id: titleId, className: 'dsb-risk-title' }, t('Reload window?'))),
-  h('p', { id: descId, className: 'dsb-risk-body' }, t('Unsent attachments will be removed.')),
+  h('p', { id: descId, className: 'dsb-risk-body' }, shown.message || t('Unsent attachments will be removed.')),
   h('div', { className: 'dsb-risk-foot' },
     h('button', {
       ref: cancelRef,

@@ -19,7 +19,10 @@ const confirmedSendsByChat = new Map()
 const failedSendListeners = new Set()
 const draftConfirmReconcilers = new Set()
 const unpersistedFailedIds = new Set()
+const pendingOpsByChat = new Map()
+const knownDiskIdsByChat = new Map()
 const storageSnapshotCache = new WeakMap()
+let listeningFailedStorage = false
 const MAX_CONFIRMED_PER_CHAT = 256
 
 export function createSendRequestId() {
@@ -53,6 +56,13 @@ function normalizeFailedQuotes(quotes) {
   return out
 }
 
+function attachmentCountOf(entry) {
+  if (Array.isArray(entry?.items) && entry.items.length > 0) return entry.items.length
+  if (Number.isInteger(entry?.attachmentCount) && entry.attachmentCount > 0) return entry.attachmentCount
+  if (Number.isInteger(entry?.missingAttachments) && entry.missingAttachments > 0) return entry.missingAttachments
+  return 0
+}
+
 function serializeFailedEntry(entry) {
   if (!entry || typeof entry !== 'object') return null
   const id = typeof entry.id === 'string' && entry.id !== '' ? entry.id : ''
@@ -64,6 +74,7 @@ function serializeFailedEntry(entry) {
   const phase = entry.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN
     ? DELIVERY_PHASE.DELIVERED_UNKNOWN
     : DELIVERY_PHASE.NOT_DELIVERED
+  const attachmentCount = attachmentCountOf(entry)
   return {
     id,
     ...(requestId !== '' ? { requestId } : {}),
@@ -75,6 +86,7 @@ function serializeFailedEntry(entry) {
     ...(typeof entry.code === 'string' && entry.code !== '' ? { code: entry.code } : {}),
     phase,
     transport: entry.transport === true,
+    ...(attachmentCount > 0 ? { attachmentCount } : {}),
     ...(Number.isFinite(entry.time) ? { time: entry.time } : {}),
   }
 }
@@ -89,9 +101,13 @@ function hydrateFailedEntry(raw) {
         ...(clean.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? { phase: DELIVERY_PHASE.DELIVERED_UNKNOWN } : {}),
       }
     : undefined
+  const missingAttachments = Number.isInteger(clean.attachmentCount) && clean.attachmentCount > 0
+    ? clean.attachmentCount
+    : 0
   return {
     ...clean,
     ...(request ? { request } : {}),
+    ...(missingAttachments > 0 ? { missingAttachments } : {}),
     quotes: clean.quotes ?? [],
     items: [],
   }
@@ -108,113 +124,307 @@ function parseFailedMap(raw) {
 }
 
 function readRawFailedSends(storage) {
-  if (!storage || typeof storage.getItem !== 'function') return null
+  if (!storage || typeof storage.getItem !== 'function') return { ok: false, raw: null }
   try {
-    return storage.getItem(STORAGE.failedSends) ?? null
+    return { ok: true, raw: storage.getItem(STORAGE.failedSends) ?? null }
   } catch {
-    return null
+    return { ok: false, raw: null }
   }
 }
 
-export function hydrateFailedSends(storage = globalThis.localStorage) {
+function releaseRemovedEntryUrls(entry) {
+  for (const item of entry?.items ?? []) {
+    if (!item?.previewUrl) continue
+    heldFailedUrls.delete(item.previewUrl)
+    if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
+  }
+}
+
+function recordPendingOp(chatKey, entryId, op) {
+  if (!chatKey || !entryId) return
+  let ops = pendingOpsByChat.get(chatKey)
+  if (!ops) {
+    ops = new Map()
+    pendingOpsByChat.set(chatKey, ops)
+  }
+  ops.set(entryId, op)
+}
+
+function watchFailedSendsStorage() {
+  if (listeningFailedStorage || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  listeningFailedStorage = true
+  window.addEventListener('storage', (event) => {
+    if (event.key !== null && event.key !== STORAGE.failedSends) return
+    const local = globalThis.localStorage
+    if (!local) return
+    hydrateFailedSends(local, { notify: true })
+  })
+}
+
+function mergeDiskSnapshotIntoMemory(disk, { notify = false } = {}) {
+  const allChats = new Set([
+    ...pendingFailedByChat.keys(),
+    ...knownDiskIdsByChat.keys(),
+    ...Object.keys(disk),
+  ])
+  const changedChats = []
+  for (const chatKey of allChats) {
+    const ops = pendingOpsByChat.get(chatKey)
+    const prevKnown = knownDiskIdsByChat.get(chatKey) ?? new Set()
+    const rawDiskList = Array.isArray(disk[chatKey]) ? disk[chatKey] : []
+    const diskById = new Map()
+    const nextKnown = new Set()
+    for (const rawItem of rawDiskList) {
+      const clean = serializeFailedEntry(rawItem)
+      if (!clean) continue
+      diskById.set(clean.id, clean)
+      nextKnown.add(clean.id)
+    }
+    if (nextKnown.size > 0) knownDiskIdsByChat.set(chatKey, nextKnown)
+    else knownDiskIdsByChat.delete(chatKey)
+
+    const existing = pendingFailedByChat.get(chatKey) ?? []
+    const next = []
+    const keptIds = new Set()
+    let chatChanged = false
+
+    for (const localEntry of existing) {
+      const id = localEntry?.id
+      if (!id) continue
+      const op = ops?.get(id)
+      if (op?.kind === 'delete') {
+        chatChanged = true
+        continue
+      }
+      const diskItem = diskById.get(id)
+      if (diskItem) {
+        keptIds.add(id)
+        if (Array.isArray(localEntry.items) && localEntry.items.length > 0) {
+          // Local owner holds live File blobs; merge updated disk error/phase/requestId metadata.
+          const mergedReqId = nonEmptyId(diskItem.requestId ?? localEntry.requestId)
+          const mergedPhase = diskItem.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN || localEntry.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN
+            ? DELIVERY_PHASE.DELIVERED_UNKNOWN
+            : diskItem.phase
+          const mergedRequest = localEntry.request
+            ? {
+                ...localEntry.request,
+                ...(mergedReqId ? { requestId: mergedReqId } : {}),
+                ...(mergedPhase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? { phase: DELIVERY_PHASE.DELIVERED_UNKNOWN } : {}),
+              }
+            : (mergedReqId ? { requestId: mergedReqId, ...(mergedPhase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? { phase: DELIVERY_PHASE.DELIVERED_UNKNOWN } : {}) } : undefined)
+          const updated = {
+            ...localEntry,
+            ...(mergedReqId ? { requestId: mergedReqId } : {}),
+            ...(mergedRequest ? { request: mergedRequest } : {}),
+            error: diskItem.error ?? localEntry.error,
+            code: diskItem.code,
+            phase: mergedPhase,
+            transport: diskItem.transport,
+          }
+          if (updated.error !== localEntry.error || updated.phase !== localEntry.phase || updated.requestId !== localEntry.requestId) {
+            chatChanged = true
+          }
+          next.push(updated)
+        } else {
+          const hydrated = hydrateFailedEntry(diskItem)
+          if (hydrated) {
+            if (JSON.stringify(serializeFailedEntry(localEntry)) !== JSON.stringify(diskItem)) chatChanged = true
+            next.push(hydrated)
+          }
+        }
+      } else if (prevKnown.has(id) && op?.kind !== 'upsert') {
+        // Previously persisted on disk, now absent from disk and no pending local upsert:
+        // deleted/reconciled by another window/tab. Drop locally and release any held URLs.
+        chatChanged = true
+        unpersistedFailedIds.delete(id)
+        releaseRemovedEntryUrls(localEntry)
+      } else {
+        keptIds.add(id)
+        next.push(localEntry)
+      }
+    }
+
+    for (const [id, diskItem] of diskById.entries()) {
+      if (keptIds.has(id)) continue
+      if (ops?.get(id)?.kind === 'delete') continue
+      const hydrated = hydrateFailedEntry(diskItem)
+      if (hydrated) {
+        keptIds.add(id)
+        next.push(hydrated)
+        chatChanged = true
+      }
+    }
+
+    if (next.length > 0) pendingFailedByChat.set(chatKey, next)
+    else if (pendingFailedByChat.has(chatKey)) pendingFailedByChat.delete(chatKey)
+    if (chatChanged) changedChats.push(chatKey)
+  }
+  if (notify) {
+    for (const chatKey of changedChats) notifyFailedSends(chatKey)
+  }
+}
+
+export function hydrateFailedSends(storage = globalThis.localStorage, { notify = false } = {}) {
   if (!storage || typeof storage !== 'object' || typeof storage.getItem !== 'function') return
-  const raw = readRawFailedSends(storage)
+  if (storage === globalThis.localStorage) watchFailedSendsStorage()
+  const { ok, raw } = readRawFailedSends(storage)
+  if (!ok) return
   const cached = storageSnapshotCache.has(storage) ? storageSnapshotCache.get(storage) : undefined
   if (cached !== undefined && cached === raw) return
   storageSnapshotCache.set(storage, raw)
-  if (raw === null) return
-  const parsed = parseFailedMap(raw)
-  for (const [chatKey, entries] of Object.entries(parsed)) {
-    if (!Array.isArray(entries) || entries.length === 0) continue
-    const existing = pendingFailedByChat.get(chatKey) ?? []
-    const seenIds = new Set(existing.map(item => item?.id).filter(Boolean))
-    const hydrated = []
-    for (const item of entries) {
-      const clean = hydrateFailedEntry(item)
-      if (clean && !seenIds.has(clean.id)) {
-        seenIds.add(clean.id)
-        hydrated.push(clean)
+  const disk = parseFailedMap(raw)
+  mergeDiskSnapshotIntoMemory(disk, { notify })
+}
+
+function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage) {
+  const targetKeys = chatKeys === null
+    ? Array.from(pendingOpsByChat.keys())
+    : Array.from(new Set(Array.isArray(chatKeys) ? chatKeys : [chatKeys])).filter(key => pendingOpsByChat.has(key))
+  if (targetKeys.length === 0) return true
+
+  const markUpsertsUnpersisted = () => {
+    for (const key of targetKeys) {
+      const ops = pendingOpsByChat.get(key)
+      if (!ops) continue
+      for (const [id, op] of ops.entries()) {
+        if (op.kind === 'upsert') unpersistedFailedIds.add(id)
       }
     }
-    if (hydrated.length > 0) {
-      pendingFailedByChat.set(chatKey, [...existing, ...hydrated])
+  }
+
+  if (!storage || typeof storage !== 'object') {
+    markUpsertsUnpersisted()
+    return false
+  }
+  const read = readRawFailedSends(storage)
+  if (!read.ok) {
+    // Never overwrite storage when we cannot read its current state: keep pending ops intact.
+    markUpsertsUnpersisted()
+    return false
+  }
+  const disk = parseFailedMap(read.raw)
+  let diskChanged = false
+  for (const key of targetKeys) {
+    const ops = pendingOpsByChat.get(key)
+    if (!ops || ops.size === 0) continue
+    const beforeList = Array.isArray(disk[key]) ? disk[key].map(serializeFailedEntry).filter(Boolean) : []
+    const nextList = beforeList.slice()
+    for (const [id, op] of ops.entries()) {
+      const at = nextList.findIndex(item => item.id === id)
+      if (op.kind === 'delete') {
+        if (at >= 0) {
+          nextList.splice(at, 1)
+          diskChanged = true
+        }
+      } else if (op.kind === 'upsert' && op.entry) {
+        if (at >= 0) nextList[at] = op.entry
+        else nextList.push(op.entry)
+        diskChanged = true
+      }
+    }
+    if (nextList.length > 0) disk[key] = nextList
+    else if (Object.prototype.hasOwnProperty.call(disk, key)) {
+      delete disk[key]
+      diskChanged = true
     }
   }
+
+  let nextRaw = read.raw
+  if (diskChanged) {
+    try {
+      if (Object.keys(disk).length === 0) {
+        if (typeof storage.removeItem === 'function') {
+          storage.removeItem(STORAGE.failedSends)
+          nextRaw = null
+        } else if (typeof storage.setItem === 'function') {
+          storage.setItem(STORAGE.failedSends, '{}')
+          nextRaw = '{}'
+        } else {
+          markUpsertsUnpersisted()
+          return false
+        }
+      } else {
+        if (typeof storage.setItem !== 'function') {
+          markUpsertsUnpersisted()
+          return false
+        }
+        nextRaw = JSON.stringify(disk)
+        storage.setItem(STORAGE.failedSends, nextRaw)
+      }
+    } catch {
+      markUpsertsUnpersisted()
+      return false
+    }
+  }
+
+  storageSnapshotCache.set(storage, nextRaw)
+  for (const key of targetKeys) {
+    const ops = pendingOpsByChat.get(key)
+    if (ops) {
+      for (const id of ops.keys()) unpersistedFailedIds.delete(id)
+      pendingOpsByChat.delete(key)
+    }
+  }
+  mergeDiskSnapshotIntoMemory(disk, { notify: false })
+  return true
 }
 
 export function persistFailedSends(chatKeys = null, storage = globalThis.localStorage) {
-  const keys = chatKeys === null
-    ? Array.from(pendingFailedByChat.keys())
-    : Array.from(new Set(Array.isArray(chatKeys) ? chatKeys : [chatKeys])).filter(Boolean)
-  if (keys.length === 0) return true
-  const existingRaw = readRawFailedSends(storage)
-  const stored = parseFailedMap(existingRaw)
-  let hasSerializable = false
-  let changed = false
-  for (const key of keys) {
-    const list = pendingFailedByChat.get(key) ?? []
-    const serialized = list.map(serializeFailedEntry).filter(Boolean)
-    if (serialized.length > 0) {
-      hasSerializable = true
-      stored[key] = serialized
-      changed = true
-    } else if (Object.prototype.hasOwnProperty.call(stored, key)) {
-      delete stored[key]
-      changed = true
-    }
+  return commitFailedSendOps(chatKeys, storage)
+}
+
+export function upsertFailedSend(chatKey, entry, { storage = globalThis.localStorage } = {}) {
+  hydrateFailedSends(storage)
+  if (!chatKey || !entry?.id) return true
+  const current = pendingFailedByChat.get(chatKey) ?? []
+  const at = current.findIndex(item => item?.id === entry.id)
+  const next = at >= 0
+    ? current.map((item, idx) => (idx === at ? entry : item))
+    : [...current, entry]
+  pendingFailedByChat.set(chatKey, next)
+  const serialized = serializeFailedEntry(entry)
+  if (!serialized) return true
+  recordPendingOp(chatKey, entry.id, { kind: 'upsert', entry: serialized })
+  return commitFailedSendOps([chatKey], storage)
+}
+
+export function deleteFailedSend(chatKey, entryId, { storage = globalThis.localStorage } = {}) {
+  hydrateFailedSends(storage)
+  if (!chatKey || !entryId) return true
+  const current = pendingFailedByChat.get(chatKey) ?? []
+  const next = current.filter(item => item?.id !== entryId)
+  if (next.length > 0) pendingFailedByChat.set(chatKey, next)
+  else pendingFailedByChat.delete(chatKey)
+  unpersistedFailedIds.delete(entryId)
+  recordPendingOp(chatKey, entryId, { kind: 'delete' })
+  return commitFailedSendOps([chatKey], storage)
+}
+
+export function retireFailedSendsByRequestId(chatKey, requestId, { storage = globalThis.localStorage } = {}) {
+  const reqId = nonEmptyId(requestId)
+  if (!chatKey || reqId === '') return false
+  hydrateFailedSends(storage)
+  const list = pendingFailedByChat.get(chatKey)
+  if (!Array.isArray(list) || list.length === 0) return false
+  const removed = []
+  const next = []
+  for (const entry of list) {
+    if (nonEmptyId(entry?.requestId ?? entry?.request?.requestId) === reqId) removed.push(entry)
+    else next.push(entry)
   }
-  const markUnpersisted = () => {
-    for (const key of keys) {
-      for (const entry of pendingFailedByChat.get(key) ?? []) {
-        if (serializeFailedEntry(entry) !== null) unpersistedFailedIds.add(entry.id)
-      }
+  if (removed.length === 0) return false
+  if (next.length > 0) pendingFailedByChat.set(chatKey, next)
+  else pendingFailedByChat.delete(chatKey)
+  for (const entry of removed) {
+    if (entry?.id) {
+      unpersistedFailedIds.delete(entry.id)
+      recordPendingOp(chatKey, entry.id, { kind: 'delete' })
     }
+    releaseRemovedEntryUrls(entry)
   }
-  const clearUnpersisted = () => {
-    for (const key of keys) {
-      for (const entry of pendingFailedByChat.get(key) ?? []) {
-        if (entry?.id) unpersistedFailedIds.delete(entry.id)
-      }
-    }
-  }
-  if (!changed) {
-    clearUnpersisted()
-    return true
-  }
-  if (!storage || typeof storage !== 'object') {
-    if (hasSerializable) {
-      markUnpersisted()
-      return false
-    }
-    return true
-  }
-  try {
-    if (Object.keys(stored).length === 0) {
-      if (typeof storage.removeItem === 'function') {
-        storage.removeItem(STORAGE.failedSends)
-        storageSnapshotCache.set(storage, null)
-      } else if (typeof storage.setItem === 'function') {
-        storage.setItem(STORAGE.failedSends, '{}')
-        storageSnapshotCache.set(storage, '{}')
-      }
-    } else {
-      if (typeof storage.setItem !== 'function') {
-        markUnpersisted()
-        return false
-      }
-      const nextRaw = JSON.stringify(stored)
-      storage.setItem(STORAGE.failedSends, nextRaw)
-      storageSnapshotCache.set(storage, nextRaw)
-    }
-    clearUnpersisted()
-    return true
-  } catch {
-    if (hasSerializable) {
-      markUnpersisted()
-      return false
-    }
-    return true
-  }
+  commitFailedSendOps([chatKey], storage)
+  notifyFailedSends(chatKey)
+  return true
 }
 
 export function getFailedSends(chatKey, storage = globalThis.localStorage) {
@@ -228,18 +438,32 @@ export function setFailedSendsForChat(chatKey, list, { storage = globalThis.loca
   if (!chatKey) return true
   const prev = pendingFailedByChat.get(chatKey) ?? []
   const next = Array.isArray(list) ? list.slice() : []
-  const keptIds = new Set(next.map(item => item?.id).filter(Boolean))
-  for (const entry of prev) {
-    if (entry?.id && !keptIds.has(entry.id)) unpersistedFailedIds.delete(entry.id)
+  const prevById = new Map(prev.filter(item => item?.id).map(item => [item.id, item]))
+  const nextById = new Map(next.filter(item => item?.id).map(item => [item.id, item]))
+
+  for (const [id] of prevById) {
+    if (!nextById.has(id)) {
+      unpersistedFailedIds.delete(id)
+      recordPendingOp(chatKey, id, { kind: 'delete' })
+    }
+  }
+  for (const [id, entry] of nextById) {
+    const serialized = serializeFailedEntry(entry)
+    if (!serialized) continue
+    const prevEntry = prevById.get(id)
+    const prevSerialized = prevEntry ? serializeFailedEntry(prevEntry) : null
+    if (!prevEntry || JSON.stringify(prevSerialized) !== JSON.stringify(serialized)) {
+      recordPendingOp(chatKey, id, { kind: 'upsert', entry: serialized })
+    }
   }
   if (next.length > 0) pendingFailedByChat.set(chatKey, next)
   else pendingFailedByChat.delete(chatKey)
-  return persistFailedSends([chatKey], storage)
+  return commitFailedSendOps([chatKey], storage)
 }
 
 export function flushFailedSends(storage = globalThis.localStorage) {
-  if (pendingFailedByChat.size === 0) return true
-  return persistFailedSends(null, storage)
+  if (pendingOpsByChat.size === 0) return true
+  return commitFailedSendOps(null, storage)
 }
 
 export function registerDraftConfirmReconciler(reconciler) {
@@ -390,8 +614,11 @@ export function hasUnpersistedFailedSends() {
 }
 
 // Guard full window reloads whenever failed sends hold in-memory attachments or an
-// unpersisted recovery copy, and flush persisted text failed sends right before reload.
-registerReloadGuard(() => hasPendingFailedAttachments() || hasUnpersistedFailedSends())
+// unpersisted recovery copy, and flush ONLY this window's uncommitted delta ops on reload.
+registerReloadGuard(() => ({
+  attachments: hasPendingFailedAttachments(),
+  unpersistedText: hasUnpersistedFailedSends(),
+}))
 registerReloadFlush(() => { flushFailedSends() })
 
 export function revokeUrl(url) {
@@ -459,14 +686,13 @@ export function reconcileFailedSends(chatKey, freshUsers) {
   if (next.length > 0) pendingFailedByChat.set(chatKey, next)
   else pendingFailedByChat.delete(chatKey)
   for (const entry of removed) {
-    if (entry?.id) unpersistedFailedIds.delete(entry.id)
-    for (const item of entry.items ?? []) {
-      if (!item?.previewUrl) continue
-      heldFailedUrls.delete(item.previewUrl)
-      if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
+    if (entry?.id) {
+      unpersistedFailedIds.delete(entry.id)
+      recordPendingOp(chatKey, entry.id, { kind: 'delete' })
     }
+    releaseRemovedEntryUrls(entry)
   }
-  persistFailedSends([chatKey])
+  commitFailedSendOps([chatKey])
   notifyFailedSends(chatKey)
   return true
 }
@@ -478,23 +704,25 @@ export function pruneFailedSends(chatIds) {
     inFlightSendsByChat.delete(chatId)
     confirmedSendsByChat.delete(chatId)
     const list = pendingFailedByChat.get(chatId)
-    if (!list) continue
+    const knownIds = knownDiskIdsByChat.get(chatId)
+    if (!list && (!knownIds || knownIds.size === 0)) continue
     pendingFailedByChat.delete(chatId)
     removedKeys.push(chatId)
-    for (const entry of list) {
-      if (entry?.id) unpersistedFailedIds.delete(entry.id)
-      retryingFailedIds.delete(entry.id)
-      const reqId = nonEmptyId(entry.requestId)
-      if (reqId !== '') retryingRequestIds.delete(reqId)
-      for (const item of entry.items ?? []) {
-        if (!item?.previewUrl) continue
-        heldFailedUrls.delete(item.previewUrl)
-        if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
+    const deletedIds = new Set(knownIds ?? [])
+    for (const entry of list ?? []) {
+      if (entry?.id) {
+        unpersistedFailedIds.delete(entry.id)
+        retryingFailedIds.delete(entry.id)
+        deletedIds.add(entry.id)
       }
+      const reqId = nonEmptyId(entry?.requestId)
+      if (reqId !== '') retryingRequestIds.delete(reqId)
+      releaseRemovedEntryUrls(entry)
     }
+    for (const id of deletedIds) recordPendingOp(chatId, id, { kind: 'delete' })
     notifyFailedSends(chatId)
   }
-  if (removedKeys.length > 0) persistFailedSends(removedKeys)
+  if (removedKeys.length > 0) commitFailedSendOps(removedKeys)
 }
 
 export function clearFailedSends() {
@@ -509,6 +737,8 @@ export function clearFailedSends() {
     }
   }
   pendingFailedByChat.clear()
+  pendingOpsByChat.clear()
+  knownDiskIdsByChat.clear()
   unpersistedFailedIds.clear()
   heldFailedUrls.clear()
   inFlightUrls.clear()

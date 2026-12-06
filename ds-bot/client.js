@@ -27883,6 +27883,26 @@ var draftQuotesEqual = (a, b2) => {
   }
   return true;
 };
+var draftQuotesContentEqual = (a, b2) => {
+  if (a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].quote !== b2[i].quote || a[i].note !== b2[i].note) return false;
+  }
+  return true;
+};
+var normalizePendingSend = (value) => {
+  if (!value || typeof value !== "object") return null;
+  const requestId = typeof value.requestId === "string" ? value.requestId.trim() : "";
+  if (requestId === "") return null;
+  const phase = value.phase === "delivered-unknown" ? "delivered-unknown" : "not-delivered";
+  const mode = typeof value.mode === "string" && value.mode !== "" ? value.mode : void 0;
+  return { requestId, phase, ...mode ? { mode } : {} };
+};
+var pendingSendEqual = (a, b2) => {
+  if (a === null && b2 === null) return true;
+  if (a === null || b2 === null) return false;
+  return a.requestId === b2.requestId && a.phase === b2.phase && a.mode === b2.mode;
+};
 function flushDrafts(storage = globalThis.localStorage) {
   if (!storage || typeof storage !== "object") return;
   const entry = storageCache.get(storage);
@@ -27902,6 +27922,59 @@ function readDraftQuotes(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== "string" || chatId === "") return [];
   const entry = entryFor(storage, { sync: true }).texts[chatId];
   return textEntry(entry) ? normalizeDraftQuotes(entry.quotes) : [];
+}
+function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== "string" || chatId === "") return null;
+  const entry = entryFor(storage, { sync: true }).texts[chatId];
+  if (!textEntry(entry)) return null;
+  const pendingSend = normalizePendingSend(entry.pendingSend);
+  if (!pendingSend) return null;
+  return {
+    part: entry.part,
+    text: entry.text,
+    quotes: normalizeDraftQuotes(entry.quotes),
+    pendingSend
+  };
+}
+function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, storage = globalThis.localStorage) {
+  if (typeof chatId !== "string" || chatId === "") return false;
+  const cleanPending = normalizePendingSend(pendingSend);
+  if (!cleanPending) return false;
+  const nextQuotes = normalizeDraftQuotes(quotes);
+  if (text === "" && nextQuotes.length === 0) return false;
+  const entry = entryFor(storage, { sync: true });
+  const before = entry.texts[chatId];
+  if (textEntry(before)) {
+    const beforeQuotes = normalizeDraftQuotes(before.quotes);
+    if (before.text !== text || !draftQuotesContentEqual(beforeQuotes, nextQuotes)) return false;
+  }
+  entry.texts[chatId] = {
+    part,
+    text,
+    ...nextQuotes.length > 0 ? { quotes: nextQuotes } : {},
+    pendingSend: cleanPending
+  };
+  entry.dirtyKeys.add(chatId);
+  return writeEntry(storage, entry);
+}
+function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId }, storage = globalThis.localStorage) {
+  if (typeof chatId !== "string" || chatId === "") return false;
+  const reqId = typeof requestId === "string" ? requestId.trim() : "";
+  if (reqId === "") return false;
+  const entry = entryFor(storage, { sync: true });
+  const current2 = entry.texts[chatId];
+  if (!textEntry(current2)) return false;
+  const currentPending = normalizePendingSend(current2.pendingSend);
+  if (!currentPending || currentPending.requestId !== reqId) return false;
+  if (typeof part === "string" && part !== "" && current2.part !== part) return false;
+  if (current2.text !== text) return false;
+  const currentQuotes = normalizeDraftQuotes(current2.quotes);
+  const expectedQuotes = normalizeDraftQuotes(quotes);
+  if (!draftQuotesContentEqual(currentQuotes, expectedQuotes)) return false;
+  delete entry.texts[chatId];
+  entry.dirtyKeys.add(chatId);
+  writeEntry(storage, entry);
+  return true;
 }
 function chatOfSession(roster, sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return void 0;
@@ -27946,21 +28019,29 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
     writeEntry(storage, entry);
   }
 }
-function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
+function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
   keepDraftFiles({ chatId, part, files });
   const entry = entryFor(storage);
   const texts2 = entry.texts;
   const before = texts2[chatId];
   const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
+  const prevPending = textEntry(before) ? normalizePendingSend(before.pendingSend) : null;
   const nextQuotes = quotes === void 0 ? prevQuotes : normalizeDraftQuotes(quotes);
+  const sameContent = textEntry(before) && before.text === text && draftQuotesEqual(prevQuotes, nextQuotes);
+  const nextPending = pendingSend !== void 0 ? normalizePendingSend(pendingSend) : sameContent ? prevPending : null;
   let changed = false;
   if (text === "" && nextQuotes.length === 0) {
     if (before !== void 0) {
       delete texts2[chatId];
       changed = true;
     }
-  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes)) {
-    texts2[chatId] = nextQuotes.length > 0 ? { part, text, quotes: nextQuotes } : { part, text };
+  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes) || !pendingSendEqual(prevPending, nextPending)) {
+    texts2[chatId] = {
+      part,
+      text,
+      ...nextQuotes.length > 0 ? { quotes: nextQuotes } : {},
+      ...nextPending ? { pendingSend: nextPending } : {}
+    };
     changed = true;
   }
   if (!changed) {
@@ -33676,16 +33757,41 @@ function registerReloadFlush(flush) {
     reloadFlushers.delete(flush);
   };
 }
-function hasUnsentReloadRisk() {
-  if (hasKeptDraftFiles()) return true;
+function getUnsentReloadRisk() {
+  let attachments = hasKeptDraftFiles();
+  let unpersistedText = false;
   for (const check of Array.from(reloadGuards)) {
     try {
-      if (check()) return true;
+      const result = check();
+      if (result === true || result === "attachments") {
+        attachments = true;
+      } else if (result === "text") {
+        unpersistedText = true;
+      } else if (result === "both") {
+        attachments = true;
+        unpersistedText = true;
+      } else if (result && typeof result === "object") {
+        if (result.attachments) attachments = true;
+        if (result.unpersistedText) unpersistedText = true;
+      }
     } catch {
-      return true;
+      attachments = true;
+      unpersistedText = true;
     }
   }
-  return false;
+  return { hasRisk: attachments || unpersistedText, attachments, unpersistedText };
+}
+function hasUnsentReloadRisk() {
+  return getUnsentReloadRisk().hasRisk;
+}
+function reloadRiskWarning(risk = getUnsentReloadRisk()) {
+  if (risk.attachments && risk.unpersistedText) {
+    return t("Unsent messages and attachments could not be saved and will be removed.");
+  }
+  if (risk.unpersistedText) {
+    return t("Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.");
+  }
+  return t("Unsent attachments will be removed.");
 }
 function performReload(reloadFn) {
   try {
@@ -33702,18 +33808,21 @@ function performReload(reloadFn) {
   else globalThis.location?.reload?.();
 }
 function requestWindowReload({ reload, onBlocked } = {}) {
-  if (!hasUnsentReloadRisk()) {
+  const risk = getUnsentReloadRisk();
+  if (!risk.hasRisk) {
     performReload(reload);
     return "reloaded";
   }
+  const warning = reloadRiskWarning(risk);
   const activeHost = Array.from(hostListeners).at(-1);
   if (activeHost) {
     activeHost({
-      confirm: () => performReload(reload)
+      confirm: () => performReload(reload),
+      message: warning,
+      risk
     });
     return "confirming";
   }
-  const warning = t("Unsent attachments will be removed.");
   if (typeof globalThis.confirm === "function") {
     if (globalThis.confirm(warning)) {
       performReload(reload);
@@ -33736,7 +33845,10 @@ var confirmedSendsByChat = /* @__PURE__ */ new Map();
 var failedSendListeners = /* @__PURE__ */ new Set();
 var draftConfirmReconcilers = /* @__PURE__ */ new Set();
 var unpersistedFailedIds = /* @__PURE__ */ new Set();
+var pendingOpsByChat = /* @__PURE__ */ new Map();
+var knownDiskIdsByChat = /* @__PURE__ */ new Map();
 var storageSnapshotCache = /* @__PURE__ */ new WeakMap();
+var listeningFailedStorage = false;
 var MAX_CONFIRMED_PER_CHAT = 256;
 function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
@@ -33765,6 +33877,12 @@ function normalizeFailedQuotes(quotes) {
   }
   return out;
 }
+function attachmentCountOf(entry) {
+  if (Array.isArray(entry?.items) && entry.items.length > 0) return entry.items.length;
+  if (Number.isInteger(entry?.attachmentCount) && entry.attachmentCount > 0) return entry.attachmentCount;
+  if (Number.isInteger(entry?.missingAttachments) && entry.missingAttachments > 0) return entry.missingAttachments;
+  return 0;
+}
 function serializeFailedEntry(entry) {
   if (!entry || typeof entry !== "object") return null;
   const id = typeof entry.id === "string" && entry.id !== "" ? entry.id : "";
@@ -33774,6 +33892,7 @@ function serializeFailedEntry(entry) {
   if (id === "" || text.trim() === "" && rawText.trim() === "" && quotes.length === 0) return null;
   const requestId = nonEmptyId(entry.requestId ?? entry.request?.requestId);
   const phase = entry.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? DELIVERY_PHASE.DELIVERED_UNKNOWN : DELIVERY_PHASE.NOT_DELIVERED;
+  const attachmentCount = attachmentCountOf(entry);
   return {
     id,
     ...requestId !== "" ? { requestId } : {},
@@ -33785,6 +33904,7 @@ function serializeFailedEntry(entry) {
     ...typeof entry.code === "string" && entry.code !== "" ? { code: entry.code } : {},
     phase,
     transport: entry.transport === true,
+    ...attachmentCount > 0 ? { attachmentCount } : {},
     ...Number.isFinite(entry.time) ? { time: entry.time } : {}
   };
 }
@@ -33796,9 +33916,11 @@ function hydrateFailedEntry(raw) {
     requestId,
     ...clean.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? { phase: DELIVERY_PHASE.DELIVERED_UNKNOWN } : {}
   } : void 0;
+  const missingAttachments = Number.isInteger(clean.attachmentCount) && clean.attachmentCount > 0 ? clean.attachmentCount : 0;
   return {
     ...clean,
     ...request2 ? { request: request2 } : {},
+    ...missingAttachments > 0 ? { missingAttachments } : {},
     quotes: clean.quotes ?? [],
     items: []
   };
@@ -33813,109 +33935,277 @@ function parseFailedMap(raw) {
   }
 }
 function readRawFailedSends(storage) {
-  if (!storage || typeof storage.getItem !== "function") return null;
+  if (!storage || typeof storage.getItem !== "function") return { ok: false, raw: null };
   try {
-    return storage.getItem(STORAGE.failedSends) ?? null;
+    return { ok: true, raw: storage.getItem(STORAGE.failedSends) ?? null };
   } catch {
-    return null;
+    return { ok: false, raw: null };
   }
 }
-function hydrateFailedSends(storage = globalThis.localStorage) {
+function releaseRemovedEntryUrls(entry) {
+  for (const item of entry?.items ?? []) {
+    if (!item?.previewUrl) continue;
+    heldFailedUrls.delete(item.previewUrl);
+    if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl);
+  }
+}
+function recordPendingOp(chatKey, entryId, op) {
+  if (!chatKey || !entryId) return;
+  let ops = pendingOpsByChat.get(chatKey);
+  if (!ops) {
+    ops = /* @__PURE__ */ new Map();
+    pendingOpsByChat.set(chatKey, ops);
+  }
+  ops.set(entryId, op);
+}
+function watchFailedSendsStorage() {
+  if (listeningFailedStorage || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  listeningFailedStorage = true;
+  window.addEventListener("storage", (event) => {
+    if (event.key !== null && event.key !== STORAGE.failedSends) return;
+    const local = globalThis.localStorage;
+    if (!local) return;
+    hydrateFailedSends(local, { notify: true });
+  });
+}
+function mergeDiskSnapshotIntoMemory(disk, { notify: notify2 = false } = {}) {
+  const allChats = /* @__PURE__ */ new Set([
+    ...pendingFailedByChat.keys(),
+    ...knownDiskIdsByChat.keys(),
+    ...Object.keys(disk)
+  ]);
+  const changedChats = [];
+  for (const chatKey of allChats) {
+    const ops = pendingOpsByChat.get(chatKey);
+    const prevKnown = knownDiskIdsByChat.get(chatKey) ?? /* @__PURE__ */ new Set();
+    const rawDiskList = Array.isArray(disk[chatKey]) ? disk[chatKey] : [];
+    const diskById = /* @__PURE__ */ new Map();
+    const nextKnown = /* @__PURE__ */ new Set();
+    for (const rawItem of rawDiskList) {
+      const clean = serializeFailedEntry(rawItem);
+      if (!clean) continue;
+      diskById.set(clean.id, clean);
+      nextKnown.add(clean.id);
+    }
+    if (nextKnown.size > 0) knownDiskIdsByChat.set(chatKey, nextKnown);
+    else knownDiskIdsByChat.delete(chatKey);
+    const existing = pendingFailedByChat.get(chatKey) ?? [];
+    const next = [];
+    const keptIds = /* @__PURE__ */ new Set();
+    let chatChanged = false;
+    for (const localEntry of existing) {
+      const id = localEntry?.id;
+      if (!id) continue;
+      const op = ops?.get(id);
+      if (op?.kind === "delete") {
+        chatChanged = true;
+        continue;
+      }
+      const diskItem = diskById.get(id);
+      if (diskItem) {
+        keptIds.add(id);
+        if (Array.isArray(localEntry.items) && localEntry.items.length > 0) {
+          const mergedReqId = nonEmptyId(diskItem.requestId ?? localEntry.requestId);
+          const mergedPhase = diskItem.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN || localEntry.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? DELIVERY_PHASE.DELIVERED_UNKNOWN : diskItem.phase;
+          const mergedRequest = localEntry.request ? {
+            ...localEntry.request,
+            ...mergedReqId ? { requestId: mergedReqId } : {},
+            ...mergedPhase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? { phase: DELIVERY_PHASE.DELIVERED_UNKNOWN } : {}
+          } : mergedReqId ? { requestId: mergedReqId, ...mergedPhase === DELIVERY_PHASE.DELIVERED_UNKNOWN ? { phase: DELIVERY_PHASE.DELIVERED_UNKNOWN } : {} } : void 0;
+          const updated = {
+            ...localEntry,
+            ...mergedReqId ? { requestId: mergedReqId } : {},
+            ...mergedRequest ? { request: mergedRequest } : {},
+            error: diskItem.error ?? localEntry.error,
+            code: diskItem.code,
+            phase: mergedPhase,
+            transport: diskItem.transport
+          };
+          if (updated.error !== localEntry.error || updated.phase !== localEntry.phase || updated.requestId !== localEntry.requestId) {
+            chatChanged = true;
+          }
+          next.push(updated);
+        } else {
+          const hydrated = hydrateFailedEntry(diskItem);
+          if (hydrated) {
+            if (JSON.stringify(serializeFailedEntry(localEntry)) !== JSON.stringify(diskItem)) chatChanged = true;
+            next.push(hydrated);
+          }
+        }
+      } else if (prevKnown.has(id) && op?.kind !== "upsert") {
+        chatChanged = true;
+        unpersistedFailedIds.delete(id);
+        releaseRemovedEntryUrls(localEntry);
+      } else {
+        keptIds.add(id);
+        next.push(localEntry);
+      }
+    }
+    for (const [id, diskItem] of diskById.entries()) {
+      if (keptIds.has(id)) continue;
+      if (ops?.get(id)?.kind === "delete") continue;
+      const hydrated = hydrateFailedEntry(diskItem);
+      if (hydrated) {
+        keptIds.add(id);
+        next.push(hydrated);
+        chatChanged = true;
+      }
+    }
+    if (next.length > 0) pendingFailedByChat.set(chatKey, next);
+    else if (pendingFailedByChat.has(chatKey)) pendingFailedByChat.delete(chatKey);
+    if (chatChanged) changedChats.push(chatKey);
+  }
+  if (notify2) {
+    for (const chatKey of changedChats) notifyFailedSends(chatKey);
+  }
+}
+function hydrateFailedSends(storage = globalThis.localStorage, { notify: notify2 = false } = {}) {
   if (!storage || typeof storage !== "object" || typeof storage.getItem !== "function") return;
-  const raw = readRawFailedSends(storage);
+  if (storage === globalThis.localStorage) watchFailedSendsStorage();
+  const { ok, raw } = readRawFailedSends(storage);
+  if (!ok) return;
   const cached = storageSnapshotCache.has(storage) ? storageSnapshotCache.get(storage) : void 0;
   if (cached !== void 0 && cached === raw) return;
   storageSnapshotCache.set(storage, raw);
-  if (raw === null) return;
-  const parsed = parseFailedMap(raw);
-  for (const [chatKey, entries2] of Object.entries(parsed)) {
-    if (!Array.isArray(entries2) || entries2.length === 0) continue;
-    const existing = pendingFailedByChat.get(chatKey) ?? [];
-    const seenIds = new Set(existing.map((item) => item?.id).filter(Boolean));
-    const hydrated = [];
-    for (const item of entries2) {
-      const clean = hydrateFailedEntry(item);
-      if (clean && !seenIds.has(clean.id)) {
-        seenIds.add(clean.id);
-        hydrated.push(clean);
+  const disk = parseFailedMap(raw);
+  mergeDiskSnapshotIntoMemory(disk, { notify: notify2 });
+}
+function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage) {
+  const targetKeys = chatKeys === null ? Array.from(pendingOpsByChat.keys()) : Array.from(new Set(Array.isArray(chatKeys) ? chatKeys : [chatKeys])).filter((key) => pendingOpsByChat.has(key));
+  if (targetKeys.length === 0) return true;
+  const markUpsertsUnpersisted = () => {
+    for (const key of targetKeys) {
+      const ops = pendingOpsByChat.get(key);
+      if (!ops) continue;
+      for (const [id, op] of ops.entries()) {
+        if (op.kind === "upsert") unpersistedFailedIds.add(id);
       }
     }
-    if (hydrated.length > 0) {
-      pendingFailedByChat.set(chatKey, [...existing, ...hydrated]);
+  };
+  if (!storage || typeof storage !== "object") {
+    markUpsertsUnpersisted();
+    return false;
+  }
+  const read = readRawFailedSends(storage);
+  if (!read.ok) {
+    markUpsertsUnpersisted();
+    return false;
+  }
+  const disk = parseFailedMap(read.raw);
+  let diskChanged = false;
+  for (const key of targetKeys) {
+    const ops = pendingOpsByChat.get(key);
+    if (!ops || ops.size === 0) continue;
+    const beforeList = Array.isArray(disk[key]) ? disk[key].map(serializeFailedEntry).filter(Boolean) : [];
+    const nextList = beforeList.slice();
+    for (const [id, op] of ops.entries()) {
+      const at2 = nextList.findIndex((item) => item.id === id);
+      if (op.kind === "delete") {
+        if (at2 >= 0) {
+          nextList.splice(at2, 1);
+          diskChanged = true;
+        }
+      } else if (op.kind === "upsert" && op.entry) {
+        if (at2 >= 0) nextList[at2] = op.entry;
+        else nextList.push(op.entry);
+        diskChanged = true;
+      }
+    }
+    if (nextList.length > 0) disk[key] = nextList;
+    else if (Object.prototype.hasOwnProperty.call(disk, key)) {
+      delete disk[key];
+      diskChanged = true;
     }
   }
+  let nextRaw = read.raw;
+  if (diskChanged) {
+    try {
+      if (Object.keys(disk).length === 0) {
+        if (typeof storage.removeItem === "function") {
+          storage.removeItem(STORAGE.failedSends);
+          nextRaw = null;
+        } else if (typeof storage.setItem === "function") {
+          storage.setItem(STORAGE.failedSends, "{}");
+          nextRaw = "{}";
+        } else {
+          markUpsertsUnpersisted();
+          return false;
+        }
+      } else {
+        if (typeof storage.setItem !== "function") {
+          markUpsertsUnpersisted();
+          return false;
+        }
+        nextRaw = JSON.stringify(disk);
+        storage.setItem(STORAGE.failedSends, nextRaw);
+      }
+    } catch {
+      markUpsertsUnpersisted();
+      return false;
+    }
+  }
+  storageSnapshotCache.set(storage, nextRaw);
+  for (const key of targetKeys) {
+    const ops = pendingOpsByChat.get(key);
+    if (ops) {
+      for (const id of ops.keys()) unpersistedFailedIds.delete(id);
+      pendingOpsByChat.delete(key);
+    }
+  }
+  mergeDiskSnapshotIntoMemory(disk, { notify: false });
+  return true;
 }
 function persistFailedSends(chatKeys = null, storage = globalThis.localStorage) {
-  const keys = chatKeys === null ? Array.from(pendingFailedByChat.keys()) : Array.from(new Set(Array.isArray(chatKeys) ? chatKeys : [chatKeys])).filter(Boolean);
-  if (keys.length === 0) return true;
-  const existingRaw = readRawFailedSends(storage);
-  const stored = parseFailedMap(existingRaw);
-  let hasSerializable = false;
-  let changed = false;
-  for (const key of keys) {
-    const list = pendingFailedByChat.get(key) ?? [];
-    const serialized = list.map(serializeFailedEntry).filter(Boolean);
-    if (serialized.length > 0) {
-      hasSerializable = true;
-      stored[key] = serialized;
-      changed = true;
-    } else if (Object.prototype.hasOwnProperty.call(stored, key)) {
-      delete stored[key];
-      changed = true;
-    }
+  return commitFailedSendOps(chatKeys, storage);
+}
+function upsertFailedSend(chatKey, entry, { storage = globalThis.localStorage } = {}) {
+  hydrateFailedSends(storage);
+  if (!chatKey || !entry?.id) return true;
+  const current2 = pendingFailedByChat.get(chatKey) ?? [];
+  const at2 = current2.findIndex((item) => item?.id === entry.id);
+  const next = at2 >= 0 ? current2.map((item, idx) => idx === at2 ? entry : item) : [...current2, entry];
+  pendingFailedByChat.set(chatKey, next);
+  const serialized = serializeFailedEntry(entry);
+  if (!serialized) return true;
+  recordPendingOp(chatKey, entry.id, { kind: "upsert", entry: serialized });
+  return commitFailedSendOps([chatKey], storage);
+}
+function deleteFailedSend(chatKey, entryId, { storage = globalThis.localStorage } = {}) {
+  hydrateFailedSends(storage);
+  if (!chatKey || !entryId) return true;
+  const current2 = pendingFailedByChat.get(chatKey) ?? [];
+  const next = current2.filter((item) => item?.id !== entryId);
+  if (next.length > 0) pendingFailedByChat.set(chatKey, next);
+  else pendingFailedByChat.delete(chatKey);
+  unpersistedFailedIds.delete(entryId);
+  recordPendingOp(chatKey, entryId, { kind: "delete" });
+  return commitFailedSendOps([chatKey], storage);
+}
+function retireFailedSendsByRequestId(chatKey, requestId, { storage = globalThis.localStorage } = {}) {
+  const reqId = nonEmptyId(requestId);
+  if (!chatKey || reqId === "") return false;
+  hydrateFailedSends(storage);
+  const list = pendingFailedByChat.get(chatKey);
+  if (!Array.isArray(list) || list.length === 0) return false;
+  const removed = [];
+  const next = [];
+  for (const entry of list) {
+    if (nonEmptyId(entry?.requestId ?? entry?.request?.requestId) === reqId) removed.push(entry);
+    else next.push(entry);
   }
-  const markUnpersisted = () => {
-    for (const key of keys) {
-      for (const entry of pendingFailedByChat.get(key) ?? []) {
-        if (serializeFailedEntry(entry) !== null) unpersistedFailedIds.add(entry.id);
-      }
+  if (removed.length === 0) return false;
+  if (next.length > 0) pendingFailedByChat.set(chatKey, next);
+  else pendingFailedByChat.delete(chatKey);
+  for (const entry of removed) {
+    if (entry?.id) {
+      unpersistedFailedIds.delete(entry.id);
+      recordPendingOp(chatKey, entry.id, { kind: "delete" });
     }
-  };
-  const clearUnpersisted = () => {
-    for (const key of keys) {
-      for (const entry of pendingFailedByChat.get(key) ?? []) {
-        if (entry?.id) unpersistedFailedIds.delete(entry.id);
-      }
-    }
-  };
-  if (!changed) {
-    clearUnpersisted();
-    return true;
+    releaseRemovedEntryUrls(entry);
   }
-  if (!storage || typeof storage !== "object") {
-    if (hasSerializable) {
-      markUnpersisted();
-      return false;
-    }
-    return true;
-  }
-  try {
-    if (Object.keys(stored).length === 0) {
-      if (typeof storage.removeItem === "function") {
-        storage.removeItem(STORAGE.failedSends);
-        storageSnapshotCache.set(storage, null);
-      } else if (typeof storage.setItem === "function") {
-        storage.setItem(STORAGE.failedSends, "{}");
-        storageSnapshotCache.set(storage, "{}");
-      }
-    } else {
-      if (typeof storage.setItem !== "function") {
-        markUnpersisted();
-        return false;
-      }
-      const nextRaw = JSON.stringify(stored);
-      storage.setItem(STORAGE.failedSends, nextRaw);
-      storageSnapshotCache.set(storage, nextRaw);
-    }
-    clearUnpersisted();
-    return true;
-  } catch {
-    if (hasSerializable) {
-      markUnpersisted();
-      return false;
-    }
-    return true;
-  }
+  commitFailedSendOps([chatKey], storage);
+  notifyFailedSends(chatKey);
+  return true;
 }
 function getFailedSends(chatKey, storage = globalThis.localStorage) {
   hydrateFailedSends(storage);
@@ -33927,17 +34217,30 @@ function setFailedSendsForChat(chatKey, list, { storage = globalThis.localStorag
   if (!chatKey) return true;
   const prev = pendingFailedByChat.get(chatKey) ?? [];
   const next = Array.isArray(list) ? list.slice() : [];
-  const keptIds = new Set(next.map((item) => item?.id).filter(Boolean));
-  for (const entry of prev) {
-    if (entry?.id && !keptIds.has(entry.id)) unpersistedFailedIds.delete(entry.id);
+  const prevById = new Map(prev.filter((item) => item?.id).map((item) => [item.id, item]));
+  const nextById = new Map(next.filter((item) => item?.id).map((item) => [item.id, item]));
+  for (const [id] of prevById) {
+    if (!nextById.has(id)) {
+      unpersistedFailedIds.delete(id);
+      recordPendingOp(chatKey, id, { kind: "delete" });
+    }
+  }
+  for (const [id, entry] of nextById) {
+    const serialized = serializeFailedEntry(entry);
+    if (!serialized) continue;
+    const prevEntry = prevById.get(id);
+    const prevSerialized = prevEntry ? serializeFailedEntry(prevEntry) : null;
+    if (!prevEntry || JSON.stringify(prevSerialized) !== JSON.stringify(serialized)) {
+      recordPendingOp(chatKey, id, { kind: "upsert", entry: serialized });
+    }
   }
   if (next.length > 0) pendingFailedByChat.set(chatKey, next);
   else pendingFailedByChat.delete(chatKey);
-  return persistFailedSends([chatKey], storage);
+  return commitFailedSendOps([chatKey], storage);
 }
 function flushFailedSends(storage = globalThis.localStorage) {
-  if (pendingFailedByChat.size === 0) return true;
-  return persistFailedSends(null, storage);
+  if (pendingOpsByChat.size === 0) return true;
+  return commitFailedSendOps(null, storage);
 }
 function registerDraftConfirmReconciler(reconciler) {
   if (typeof reconciler !== "function") return () => {
@@ -34071,7 +34374,10 @@ function hasUnpersistedFailedSends() {
   }
   return false;
 }
-registerReloadGuard(() => hasPendingFailedAttachments() || hasUnpersistedFailedSends());
+registerReloadGuard(() => ({
+  attachments: hasPendingFailedAttachments(),
+  unpersistedText: hasUnpersistedFailedSends()
+}));
 registerReloadFlush(() => {
   flushFailedSends();
 });
@@ -34122,14 +34428,13 @@ function reconcileFailedSends(chatKey, freshUsers) {
   if (next.length > 0) pendingFailedByChat.set(chatKey, next);
   else pendingFailedByChat.delete(chatKey);
   for (const entry of removed) {
-    if (entry?.id) unpersistedFailedIds.delete(entry.id);
-    for (const item of entry.items ?? []) {
-      if (!item?.previewUrl) continue;
-      heldFailedUrls.delete(item.previewUrl);
-      if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl);
+    if (entry?.id) {
+      unpersistedFailedIds.delete(entry.id);
+      recordPendingOp(chatKey, entry.id, { kind: "delete" });
     }
+    releaseRemovedEntryUrls(entry);
   }
-  persistFailedSends([chatKey]);
+  commitFailedSendOps([chatKey]);
   notifyFailedSends(chatKey);
   return true;
 }
@@ -34140,23 +34445,25 @@ function pruneFailedSends(chatIds) {
     inFlightSendsByChat.delete(chatId);
     confirmedSendsByChat.delete(chatId);
     const list = pendingFailedByChat.get(chatId);
-    if (!list) continue;
+    const knownIds = knownDiskIdsByChat.get(chatId);
+    if (!list && (!knownIds || knownIds.size === 0)) continue;
     pendingFailedByChat.delete(chatId);
     removedKeys.push(chatId);
-    for (const entry of list) {
-      if (entry?.id) unpersistedFailedIds.delete(entry.id);
-      retryingFailedIds.delete(entry.id);
-      const reqId = nonEmptyId(entry.requestId);
-      if (reqId !== "") retryingRequestIds.delete(reqId);
-      for (const item of entry.items ?? []) {
-        if (!item?.previewUrl) continue;
-        heldFailedUrls.delete(item.previewUrl);
-        if (!inFlightUrls.has(item.previewUrl)) revokeUrl(item.previewUrl);
+    const deletedIds = new Set(knownIds ?? []);
+    for (const entry of list ?? []) {
+      if (entry?.id) {
+        unpersistedFailedIds.delete(entry.id);
+        retryingFailedIds.delete(entry.id);
+        deletedIds.add(entry.id);
       }
+      const reqId = nonEmptyId(entry?.requestId);
+      if (reqId !== "") retryingRequestIds.delete(reqId);
+      releaseRemovedEntryUrls(entry);
     }
+    for (const id of deletedIds) recordPendingOp(chatId, id, { kind: "delete" });
     notifyFailedSends(chatId);
   }
-  if (removedKeys.length > 0) persistFailedSends(removedKeys);
+  if (removedKeys.length > 0) commitFailedSendOps(removedKeys);
 }
 function clearFailedSends() {
   for (const list of pendingFailedByChat.values()) {
@@ -34170,6 +34477,8 @@ function clearFailedSends() {
     }
   }
   pendingFailedByChat.clear();
+  pendingOpsByChat.clear();
+  knownDiskIdsByChat.clear();
   unpersistedFailedIds.clear();
   heldFailedUrls.clear();
   inFlightUrls.clear();

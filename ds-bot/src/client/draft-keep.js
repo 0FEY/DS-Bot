@@ -137,6 +137,29 @@ const draftQuotesEqual = (a, b) => {
   return true
 }
 
+const draftQuotesContentEqual = (a, b) => {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].quote !== b[i].quote || a[i].note !== b[i].note) return false
+  }
+  return true
+}
+
+const normalizePendingSend = (value) => {
+  if (!value || typeof value !== 'object') return null
+  const requestId = typeof value.requestId === 'string' ? value.requestId.trim() : ''
+  if (requestId === '') return null
+  const phase = value.phase === 'delivered-unknown' ? 'delivered-unknown' : 'not-delivered'
+  const mode = typeof value.mode === 'string' && value.mode !== '' ? value.mode : undefined
+  return { requestId, phase, ...(mode ? { mode } : {}) }
+}
+
+const pendingSendEqual = (a, b) => {
+  if (a === null && b === null) return true
+  if (a === null || b === null) return false
+  return a.requestId === b.requestId && a.phase === b.phase && a.mode === b.mode
+}
+
 /**
  * Flush any debounced draft writes to browser storage synchronously.
  * @param {Storage} [storage]
@@ -176,6 +199,84 @@ export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== 'string' || chatId === '') return []
   const entry = entryFor(storage, { sync: true }).texts[chatId]
   return textEntry(entry) ? normalizeDraftQuotes(entry.quotes) : []
+}
+
+/**
+ * Read any persisted unconfirmed send identity (`requestId`, `phase`, `mode`) attached
+ * to the saved draft for `chatId` in browser storage.
+ * @param {string} chatId
+ * @param {Storage} [storage]
+ * @returns {{ part: string, text: string, quotes: { id?: string, quote: string, note: string }[], pendingSend: { requestId: string, phase: string, mode?: string } } | null}
+ */
+export function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return null
+  const entry = entryFor(storage, { sync: true }).texts[chatId]
+  if (!textEntry(entry)) return null
+  const pendingSend = normalizePendingSend(entry.pendingSend)
+  if (!pendingSend) return null
+  return {
+    part: entry.part,
+    text: entry.text,
+    quotes: normalizeDraftQuotes(entry.quotes),
+    pendingSend,
+  }
+}
+
+/**
+ * Conditionally attach an unconfirmed send identity to the persisted draft for `chatId`.
+ * Never overwrites a newer draft written by another window/tab whose text or quotes differ.
+ * @param {{ chatId: string, part: string, text: string, quotes?: readonly { id?: string, quote: string, note?: string }[], pendingSend: { requestId: string, phase?: string, mode?: string } }} draft
+ * @param {Storage} [storage]
+ * @returns {boolean}
+ */
+export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return false
+  const cleanPending = normalizePendingSend(pendingSend)
+  if (!cleanPending) return false
+  const nextQuotes = normalizeDraftQuotes(quotes)
+  if (text === '' && nextQuotes.length === 0) return false
+  const entry = entryFor(storage, { sync: true })
+  const before = entry.texts[chatId]
+  if (textEntry(before)) {
+    const beforeQuotes = normalizeDraftQuotes(before.quotes)
+    if (before.text !== text || !draftQuotesContentEqual(beforeQuotes, nextQuotes)) return false
+  }
+  entry.texts[chatId] = {
+    part,
+    text,
+    ...(nextQuotes.length > 0 ? { quotes: nextQuotes } : {}),
+    pendingSend: cleanPending,
+  }
+  entry.dirtyKeys.add(chatId)
+  return writeEntry(storage, entry)
+}
+
+/**
+ * Conditionally clear the persisted draft for `chatId` ONLY if the live storage slot still
+ * matches the exact unconfirmed draft identity (`requestId`) and content (`text`, `quotes`).
+ * Prevents a stale confirmation in one window from erasing a newer draft written by another.
+ * @param {{ chatId: string, part?: string, text: string, quotes?: readonly { id?: string, quote: string, note?: string }[], requestId: string }} expected
+ * @param {Storage} [storage]
+ * @returns {boolean}
+ */
+export function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId }, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return false
+  const reqId = typeof requestId === 'string' ? requestId.trim() : ''
+  if (reqId === '') return false
+  const entry = entryFor(storage, { sync: true })
+  const current = entry.texts[chatId]
+  if (!textEntry(current)) return false
+  const currentPending = normalizePendingSend(current.pendingSend)
+  if (!currentPending || currentPending.requestId !== reqId) return false
+  if (typeof part === 'string' && part !== '' && current.part !== part) return false
+  if (current.text !== text) return false
+  const currentQuotes = normalizeDraftQuotes(current.quotes)
+  const expectedQuotes = normalizeDraftQuotes(quotes)
+  if (!draftQuotesContentEqual(currentQuotes, expectedQuotes)) return false
+  delete entry.texts[chatId]
+  entry.dirtyKeys.add(chatId)
+  writeEntry(storage, entry)
+  return true
 }
 
 /**
@@ -254,23 +355,33 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
  * @param {Storage} [storage]
  * @param {{ deferMs?: number }} [options]
  */
-export function keepDraft({ chatId, part, text, files, quotes }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
+export function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
   keepDraftFiles({ chatId, part, files })
   const entry = entryFor(storage)
   const texts = entry.texts
   const before = texts[chatId]
   const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : []
+  const prevPending = textEntry(before) ? normalizePendingSend(before.pendingSend) : null
   // Callers that do not manage structured quote chips (e.g. plugin composer in another tab)
   // omit `quotes`; preserve any existing quotes rather than silently clearing them.
   const nextQuotes = quotes === undefined ? prevQuotes : normalizeDraftQuotes(quotes)
+  const sameContent = textEntry(before) && before.text === text && draftQuotesEqual(prevQuotes, nextQuotes)
+  const nextPending = pendingSend !== undefined
+    ? normalizePendingSend(pendingSend)
+    : (sameContent ? prevPending : null)
   let changed = false
   if (text === '' && nextQuotes.length === 0) {
     if (before !== undefined) {
       delete texts[chatId]
       changed = true
     }
-  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes)) {
-    texts[chatId] = nextQuotes.length > 0 ? { part, text, quotes: nextQuotes } : { part, text }
+  } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes) || !pendingSendEqual(prevPending, nextPending)) {
+    texts[chatId] = {
+      part,
+      text,
+      ...(nextQuotes.length > 0 ? { quotes: nextQuotes } : {}),
+      ...(nextPending ? { pendingSend: nextPending } : {}),
+    }
     changed = true
   }
   if (!changed) {
