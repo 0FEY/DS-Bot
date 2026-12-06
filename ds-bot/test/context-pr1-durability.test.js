@@ -1368,7 +1368,10 @@ for (const corrupt of [true, false]) {
     const fresh = host.agentOf('s1')
     fresh.session.snapshotEvents = () => [{
       type: 'user/message',
-      data: { source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, exchangeId: loggedExchange } },
+      data: {
+        content: [{ type: 'text', text: '[Handoff · part 2]\nSaved context' }],
+        source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, exchangeId: loggedExchange },
+      },
     }]
     let oldOpens = 0
     const resolve = host.ctx.sessionController.resolveAgent
@@ -1527,18 +1530,58 @@ for (const corrupt of [true, false]) {
   })
 }
 
+for (const immediate of [true, false]) {
+  test(`held recovery rejects a forwarded legacy package ${immediate ? 'on the immediate successor' : 'as a predecessor link'} (#3349)`, async (t) => {
+    const host = await makeCorruptHandoffChain(t)
+    const { rt } = host
+    const bot = rt.state.bots.b
+    bot.sessionId = 's1'
+    bot.segments = [{ sessionId: 'prior', endedAt: 1 }, { sessionId: 'b', endedAt: 2 }]
+    rt.chatOwners.delete('b')
+    rt.pastOwners.set('b', { botId: 'b' })
+    delete rt.state.switching.s1
+
+    const legacyPackage = (number) => createUserMessage({
+      content: [{ type: 'text', text: `[Handoff · part ${number}]\nResume the same request` }],
+      source: { kind: SOURCE_KIND, role: 'handoff', form: 'relay', handoff: true, resume: true, exchangeId: 'ex-corrupt' },
+    })
+    const received = host.agentOf('s1')
+    await host.preStep('b', [legacyPackage(2)])
+    assert.equal(received.calls.length, 1, 'the retiring-part pre-step hook forwards the package')
+    const forwarded = received.calls[0][1]
+    assert.equal(forwarded.source.handoffFrom, undefined)
+    assert.match(forwarded.content[0].text, /^\[Handoff · part 2\]/)
+    received.inbox.remove(forwarded.id)
+    received.session.snapshotEvents = () => [{ type: 'user/message', data: { message: forwarded } }]
+
+    if (!immediate) {
+      bot.sessionId = 's2'
+      bot.segments.push({ sessionId: 's1', endedAt: 3 })
+      host.agentOf('s2').session.snapshotEvents = () => [{ type: 'user/message', data: { message: legacyPackage(4) } }]
+    }
+    await rt.save()
+    await rt.heldBack()
+
+    assert.equal(host.state().switching.b?.handoffPending, true, 'part 2 still has no receipt for its own handoff')
+    assert.equal(host.archived.some(([id]) => id === 'b'), false)
+  })
+}
+
 for (const middleReceipt of ['logged', 'inherited', 'wrong exchange']) {
   test(`held recovery checks the ${middleReceipt} legacy link before settling a corrupt source (#3349)`, async (t) => {
     const host = await makeCorruptHandoffChain(t)
     const middle = host.agentOf('s1').session
     const fresh = host.agentOf('s2')
-    const receipt = (exchangeId) => ({
+    const receipt = (number, exchangeId) => ({
       type: 'user/message',
-      data: { source: { kind: SOURCE_KIND, handoff: true, resume: true, exchangeId } },
+      data: {
+        content: [{ type: 'text', text: `[Handoff · part ${number}]\nSaved context` }],
+        source: { kind: SOURCE_KIND, handoff: true, resume: true, exchangeId },
+      },
     })
     middle.inheritedEventCount = middleReceipt === 'inherited' ? 1 : 0
-    middle.snapshotEvents = (from = 0) => [receipt(middleReceipt === 'wrong exchange' ? 'other' : 'ex-corrupt')].slice(from)
-    fresh.session.snapshotEvents = () => [receipt('ex-corrupt')]
+    middle.snapshotEvents = (from = 0) => [receipt(2, middleReceipt === 'wrong exchange' ? 'other' : 'ex-corrupt')].slice(from)
+    fresh.session.snapshotEvents = () => [receipt(3, 'ex-corrupt')]
     await host.rt.save()
     await host.rt.heldBack()
 
