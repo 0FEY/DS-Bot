@@ -1599,3 +1599,40 @@ test('TeamSidebar hideTitleToggle removes duplicate toggle in narrow drawers, an
     globalThis.cancelAnimationFrame = origCancelRaf
   }
 })
+
+test('a Bot tool call waiting for approval draws the approval card inline at the call, and tells the dock', async () => {
+  const code = await loadClientBundle("export { ToolCell } from './src/client/cells.js'")
+  const fake = makeFakeReact()
+  const mod = { exports: {} }
+  const primitives = { MarkdownText: () => null, FishLogo: () => null, writeClipboard: async () => true, UserMessageContent: () => null }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (id === '@deepseek-ai/dsh-client-ui-primitives' ? primitives : fake.React))
+  const { ToolCell } = mod.exports
+
+  const roster = { byId: { b1: { id: 'b1', name: 'Lead', sessionId: 'b1' } }, roomsById: {}, bots: [], rooms: [], exchangeTurns: {} }
+  const approval = { id: 'ap-1', callId: 'c-bash', sessionId: 'b1', botId: 'b1', tool: 'bash', detail: { code: 'echo ok' }, answerable: true }
+  const noted = []
+  const render = approvals => {
+    fake.clear()
+    return ToolCell({
+      sessionId: 'b1',
+      node: { data: { root: { turn: 1, kind: 'tool-call', name: 'bash', callId: 'c-bash', arguments: { command: 'echo ok' } } } },
+      useRoster: sel => sel(roster),
+      useUi: sel => sel({ reactions: {} }),
+      useWork: sel => sel({ bots: {}, rooms: {}, approvals }),
+      actions: { noteLive: () => {}, noteCards: (sessionId, ids, delta) => noted.push([sessionId, ids, delta]) },
+    })
+  }
+  const tree = render([approval])
+  const card = findAll(tree, n => typeof n.type === 'function' && n.props?.approval?.id === 'ap-1')[0]
+  assert.ok(card, 'the bash call draws its approval card in the chat')
+  assert.notEqual(card.props.raised, true, 'inline, not raised above the composer')
+  assert.equal(findAll(tree, n => n.props?.className === 'bt-q-inline').length, 1)
+  fake.flushEffects()
+  assert.deepEqual(noted.at(-1), ['b1', ['c-bash'], 1], 'the dock learns the transcript draws this approval')
+
+  // Group and task approvals, or another Session's call id, stay out of this chat.
+  for (const other of [{ ...approval, roomId: 'r1' }, { ...approval, taskId: 'k1' }, { ...approval, sessionId: 'b2' }]) {
+    const none = render([other])
+    assert.equal(findAll(none, n => typeof n.type === 'function' && n.props?.approval).length, 0)
+  }
+})

@@ -456,3 +456,51 @@ test('foregroundApprovalsOf and ApprovalDock surface and answer Classic Agent su
     inst.unmount()
   }
 })
+
+test('a tool approval draws inline under its call and the composer dock drops it while drawn', () => {
+  const { exports: { InlineApproval, ApprovalDock, inlineApprovalOf }, mount, all, textOf } = loadHarness()
+  const approval = { id: 'ap-inline', callId: 'call-7', botId: 'b1', sessionId: 's1', tool: 'bash', detail: { code: 'echo ok' }, answerable: true }
+  const work = { approvals: [approval] }
+
+  // The transcript picks the approval by call id within its Session only.
+  assert.equal(inlineApprovalOf(work.approvals, 's1', 'call-7')?.id, 'ap-inline')
+  assert.equal(inlineApprovalOf(work.approvals, 's2', 'call-7'), undefined, 'a call id from another Session never matches')
+  assert.equal(inlineApprovalOf([{ ...approval, roomId: 'r1' }], 's1', 'call-7'), undefined, 'group approvals stay in the island')
+  assert.equal(inlineApprovalOf([{ ...approval, taskId: 'k1' }], 's1', 'call-7'), undefined, 'task approvals stay in the task deck')
+
+  let cards = {}
+  const calls = []
+  const actions = {
+    answerApproval: (id, choice) => { calls.push([id, choice]); return new Promise(() => {}) },
+    noteCards: (sessionId, ids, delta) => {
+      const own = { ...cards[sessionId] }
+      for (const id of ids) own[id] = (own[id] ?? 0) + delta
+      cards = { ...cards, [sessionId]: own }
+    },
+  }
+  const useWork = pick => pick(work)
+  const useCards = pick => pick(cards)
+
+  // Before the transcript draws it, the dock shows the approval.
+  const dock = mount(ApprovalDock, { botId: 'b1', sessionId: 's1', useWork, useCards, actions })
+  assert.equal(all(dock.render(), n => String(n.props?.className ?? '').split(' ').includes('bt-approval')).length, 1)
+
+  // Drawn inline: an ordinary inline card (not raised) with the same buttons.
+  const inline = mount(InlineApproval, { approval, sessionId: 's1', actions })
+  const tree = inline.render()
+  const card = all(tree, n => String(n.props?.className ?? '').split(' ').includes('bt-approval'))[0]
+  assert.ok(card, 'inline approval card')
+  assert.equal(String(card.props.className).includes('bt-q-raised'), false, 'inline, not above the composer')
+  assert.equal(all(tree, n => n.props?.className === 'bt-q-inline').length, 1)
+  assert.match(textOf(tree), /echo ok/)
+  assert.equal(cards.s1['call-7'], 1, 'the transcript tells the dock it draws this call')
+  assert.equal(dock.render(), null, 'the dock drops an approval the transcript draws')
+  all(tree, n => n.type === 'button' && textOf(n).includes('Allow once'))[0].props.onClick()
+  assert.deepEqual(calls, [['ap-inline', 'allow']])
+
+  // Leaving the transcript hands it back to the dock.
+  inline.unmount()
+  assert.equal(cards.s1['call-7'], 0)
+  assert.equal(all(dock.render(), n => String(n.props?.className ?? '').split(' ').includes('bt-approval')).length, 1)
+  dock.unmount()
+})

@@ -10,6 +10,7 @@ import { elapsedLabel } from '../../../ds-bot/src/client/text.js'
 import { clipAnsiSpans, hasAnsiSequence, parseAnsiSpans, renderAnsiSpans } from './ansi.js'
 import { CardErrorBoundary } from './error-boundary.js'
 import { SlotOutlet, TOOL_VIEW_SLOT, slots as defaultSlots } from './slots.js'
+import { InlineToolApproval } from './lazy-client/approval-dock-lazy.js'
 
 const SUMMARY_KEYS = ['description', 'file_path', 'path', 'command', 'cmd', 'query', 'pattern', 'url', 'to', 'bot', 'group', 'name', 'title']
 const SUMMARY_MAX = 96
@@ -298,14 +299,21 @@ function ToolCallBranch({
       props: ownerProps,
       fallback: renderFallback,
     })
+  // A call waiting for the user's approval draws the approval card right under it.
+  // Bot chats draw it through ds-bot's ToolCell, so only Agent-mode calls do it here.
+  const approval = callId && !botId && hooks?.useWork
+    ? h(CardErrorBoundary, { name: 'tool-approval', resetKey: callId, actions },
+      h(InlineToolApproval, { sessionId, callId, useWork: hooks.useWork, actions, readOnly: Boolean(readOnly) }))
+    : null
   const anchor = {
     className: subCalls.length > 0 ? 'dsb-tool-tree' : 'dsb-tool-wrap',
     'data-bt-anchor-key': callId ? `call:${callId}` : undefined,
     'data-bt-call-id': callId || undefined,
   }
-  if (subCalls.length === 0) return h('div', anchor, card)
+  if (subCalls.length === 0) return h('div', anchor, card, approval)
   return h('div', anchor,
     card,
+    approval,
     h('div', { className: 'dsb-tool-children' },
       subCalls.map((child, index) => h(ToolCallBranch, {
         key: child?.callId ? `call:${child.callId}` : `sub:${index}`,

@@ -49,6 +49,7 @@
 // Session should only see the former; retries add "重试", merges add "合并了上一份笔记").
 // A Bot's checkpoint is a short summary marked "checkpoint 提示词". The context steward
 // answers "compact" while the latest user message contains 阶段未完, else "switch".
+// 要提权 in a Bot's own chat runs a shell command that asks for full access.
 // Secret cards: 要密钥 [NAME] calls request_secret (default DEMO_TOKEN); once a key is
 // saved or allowed the Bot echoes it in its shell and quotes what the output showed it.
 // MOCK_WATCH=<value> adds "watchHit" to each log entry: whether that value is anywhere
@@ -489,6 +490,11 @@ function decide(body) {
   const secretAsk = /^要密钥(?:[ \t]+([A-Za-z][\w]*))?/m.exec(userText)
   if (secretAsk && tools.has('request_secret')) {
     return [text('这件事要用一个密钥，我先看看有没有。'), tool('request_secret', { name: secretAsk[1] ?? 'DEMO_TOKEN', purpose: '测试' })]
+  }
+  // 要提权: a Bot's own chat runs a shell command that asks for full access.
+  const ownShell = ['pwsh', 'bash'].find(name => tools.has(name))
+  if (/^要提权/m.test(userText) && ownShell) {
+    return [text('这一步要写工作区外的文件，我申请一次提权。'), tool(ownShell, { command: 'echo ok', description: '在工作区外写一个测试文件', justification: ESCALATION, sandbox_permissions: 'danger-full-access' })]
   }
   // Group management in a Bot's own chat, in a fixed command form the tests use.
   let order

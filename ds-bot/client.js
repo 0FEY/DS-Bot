@@ -25515,43 +25515,7 @@ var init_de = __esm({
   }
 });
 
-// src/client/index.js
-var index_exports = {};
-__export(index_exports, {
-  apply: () => apply,
-  inject: () => inject
-});
-module.exports = __toCommonJS(index_exports);
-
 // src/client/i18n.js
-var NAMESPACE = "ds-bot";
-var LANGUAGES = [
-  { id: "zh-TW", label: "繁體中文", fallback: "zh" },
-  { id: "ja", label: "日本語", fallback: "en" },
-  { id: "ko", label: "한국어", fallback: "en" },
-  { id: "es", label: "Español", fallback: "en" },
-  { id: "fr", label: "Français", fallback: "en" },
-  { id: "de", label: "Deutsch", fallback: "en" }
-];
-var DICTIONARY = {};
-var HOST_ERROR_TABLE = {};
-var DSH_LOCALE_PACKS = {};
-var SUPPORTED_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja", "ko", "es", "fr", "de"]);
-var DATE_LOCALES = {
-  zh: "zh-CN",
-  "zh-TW": "zh-TW",
-  ja: "ja-JP",
-  ko: "ko-KR",
-  es: "es-ES",
-  fr: "fr-FR",
-  de: "de-DE",
-  en: "en-US"
-};
-var DEFAULT_LOCALE_RETRIES = 2;
-var DEFAULT_LOCALE_RETRY_DELAY_MS = 150;
-var lastFailedChunkUrls = /* @__PURE__ */ new Map();
-var localeAttempts = /* @__PURE__ */ new Map();
-var localeTestHooks = null;
 function bustLocaleUrl(url, attempt) {
   if (typeof url !== "string" || !url) return url;
   try {
@@ -25594,48 +25558,6 @@ function importLocaleChunk(chunkKey, defaultImport, attempt) {
     throw err;
   });
 }
-var LOCALE_LOADERS = {
-  zh: async (attempt = 0) => {
-    const { ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 } = await importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt);
-    return { dict: ZH2, hostErrors: HOST_ERRORS2 };
-  },
-  "zh-TW": async (attempt = 0) => {
-    const [{ ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 }, { convertDict: convertDict2, convertHostErrors: convertHostErrors2, toTraditional: toTraditional2 }] = await Promise.all([
-      importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt),
-      importLocaleChunk("zh-tw", () => Promise.resolve().then(() => (init_zh_tw(), zh_tw_exports)), attempt)
-    ]);
-    return {
-      dict: convertDict2(ZH2),
-      hostErrors: convertHostErrors2(HOST_ERRORS2),
-      convertDict: convertDict2,
-      toTraditional: toTraditional2
-    };
-  },
-  ja: async (attempt = 0) => {
-    const { DSH_JA: DSH_JA2, HOST_ERRORS_JA: HOST_ERRORS_JA2, JA: JA2 } = await importLocaleChunk("ja", () => Promise.resolve().then(() => (init_ja(), ja_exports)), attempt);
-    return { dict: JA2, hostErrors: HOST_ERRORS_JA2, dsh: DSH_JA2 };
-  },
-  ko: async (attempt = 0) => {
-    const { DSH_KO: DSH_KO2, HOST_ERRORS_KO: HOST_ERRORS_KO2, KO: KO2 } = await importLocaleChunk("ko", () => Promise.resolve().then(() => (init_ko(), ko_exports)), attempt);
-    return { dict: KO2, hostErrors: HOST_ERRORS_KO2, dsh: DSH_KO2 };
-  },
-  es: async (attempt = 0) => {
-    const { DSH_ES: DSH_ES2, HOST_ERRORS_ES: HOST_ERRORS_ES2, ES: ES2 } = await importLocaleChunk("es", () => Promise.resolve().then(() => (init_es(), es_exports)), attempt);
-    return { dict: ES2, hostErrors: HOST_ERRORS_ES2, dsh: DSH_ES2 };
-  },
-  fr: async (attempt = 0) => {
-    const { DSH_FR: DSH_FR2, HOST_ERRORS_FR: HOST_ERRORS_FR2, FR: FR2 } = await importLocaleChunk("fr", () => Promise.resolve().then(() => (init_fr(), fr_exports)), attempt);
-    return { dict: FR2, hostErrors: HOST_ERRORS_FR2, dsh: DSH_FR2 };
-  },
-  de: async (attempt = 0) => {
-    const { DSH_DE: DSH_DE2, HOST_ERRORS_DE: HOST_ERRORS_DE2, DE: DE2 } = await importLocaleChunk("de", () => Promise.resolve().then(() => (init_de(), de_exports)), attempt);
-    return { dict: DE2, hostErrors: HOST_ERRORS_DE2, dsh: DSH_DE2 };
-  }
-};
-var loadedPacks = /* @__PURE__ */ new Map();
-var pendingLoads = /* @__PURE__ */ new Map();
-var activeSyncHooks = /* @__PURE__ */ new Set();
-var zhTwTools = null;
 function setLocaleTestHooks(hooks) {
   localeTestHooks = hooks ?? null;
   for (const lang of hooks?.resetLangs ?? []) {
@@ -25706,9 +25628,6 @@ function ensureLocale(tag, options = {}) {
 function loadAllLocales() {
   return Promise.all(Object.keys(LOCALE_LOADERS).map((lang) => ensureLocale(lang)));
 }
-var fill = (text, params) => params ? text.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : text;
-var service = null;
-var bound = null;
 function installLocale(locale, options = {}) {
   if (!locale || typeof locale.register !== "function" || typeof locale.bind !== "function") return () => {
   };
@@ -25868,8 +25787,6 @@ function localeKey() {
   const rev = service?.getSnapshot?.()?.revision ?? 0;
   return `${active}:${rev}:${loadedPacks.size}`;
 }
-var dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
-var labels = null;
 function mdLabels() {
   const [copyLabel, copiedLabel, footnotes] = [t("Copy"), t("Copied"), t("Footnotes")];
   if (labels?.code.copyLabel !== copyLabel || labels.code.copiedLabel !== copiedLabel || labels.footnotes !== footnotes) {
@@ -25877,8 +25794,1278 @@ function mdLabels() {
   }
   return labels;
 }
+var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, dateLocale, labels;
+var init_i18n = __esm({
+  "src/client/i18n.js"() {
+    NAMESPACE = "ds-bot";
+    LANGUAGES = [
+      { id: "zh-TW", label: "繁體中文", fallback: "zh" },
+      { id: "ja", label: "日本語", fallback: "en" },
+      { id: "ko", label: "한국어", fallback: "en" },
+      { id: "es", label: "Español", fallback: "en" },
+      { id: "fr", label: "Français", fallback: "en" },
+      { id: "de", label: "Deutsch", fallback: "en" }
+    ];
+    DICTIONARY = {};
+    HOST_ERROR_TABLE = {};
+    DSH_LOCALE_PACKS = {};
+    SUPPORTED_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja", "ko", "es", "fr", "de"]);
+    DATE_LOCALES = {
+      zh: "zh-CN",
+      "zh-TW": "zh-TW",
+      ja: "ja-JP",
+      ko: "ko-KR",
+      es: "es-ES",
+      fr: "fr-FR",
+      de: "de-DE",
+      en: "en-US"
+    };
+    DEFAULT_LOCALE_RETRIES = 2;
+    DEFAULT_LOCALE_RETRY_DELAY_MS = 150;
+    lastFailedChunkUrls = /* @__PURE__ */ new Map();
+    localeAttempts = /* @__PURE__ */ new Map();
+    localeTestHooks = null;
+    LOCALE_LOADERS = {
+      zh: async (attempt = 0) => {
+        const { ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 } = await importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt);
+        return { dict: ZH2, hostErrors: HOST_ERRORS2 };
+      },
+      "zh-TW": async (attempt = 0) => {
+        const [{ ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 }, { convertDict: convertDict2, convertHostErrors: convertHostErrors2, toTraditional: toTraditional2 }] = await Promise.all([
+          importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt),
+          importLocaleChunk("zh-tw", () => Promise.resolve().then(() => (init_zh_tw(), zh_tw_exports)), attempt)
+        ]);
+        return {
+          dict: convertDict2(ZH2),
+          hostErrors: convertHostErrors2(HOST_ERRORS2),
+          convertDict: convertDict2,
+          toTraditional: toTraditional2
+        };
+      },
+      ja: async (attempt = 0) => {
+        const { DSH_JA: DSH_JA2, HOST_ERRORS_JA: HOST_ERRORS_JA2, JA: JA2 } = await importLocaleChunk("ja", () => Promise.resolve().then(() => (init_ja(), ja_exports)), attempt);
+        return { dict: JA2, hostErrors: HOST_ERRORS_JA2, dsh: DSH_JA2 };
+      },
+      ko: async (attempt = 0) => {
+        const { DSH_KO: DSH_KO2, HOST_ERRORS_KO: HOST_ERRORS_KO2, KO: KO2 } = await importLocaleChunk("ko", () => Promise.resolve().then(() => (init_ko(), ko_exports)), attempt);
+        return { dict: KO2, hostErrors: HOST_ERRORS_KO2, dsh: DSH_KO2 };
+      },
+      es: async (attempt = 0) => {
+        const { DSH_ES: DSH_ES2, HOST_ERRORS_ES: HOST_ERRORS_ES2, ES: ES2 } = await importLocaleChunk("es", () => Promise.resolve().then(() => (init_es(), es_exports)), attempt);
+        return { dict: ES2, hostErrors: HOST_ERRORS_ES2, dsh: DSH_ES2 };
+      },
+      fr: async (attempt = 0) => {
+        const { DSH_FR: DSH_FR2, HOST_ERRORS_FR: HOST_ERRORS_FR2, FR: FR2 } = await importLocaleChunk("fr", () => Promise.resolve().then(() => (init_fr(), fr_exports)), attempt);
+        return { dict: FR2, hostErrors: HOST_ERRORS_FR2, dsh: DSH_FR2 };
+      },
+      de: async (attempt = 0) => {
+        const { DSH_DE: DSH_DE2, HOST_ERRORS_DE: HOST_ERRORS_DE2, DE: DE2 } = await importLocaleChunk("de", () => Promise.resolve().then(() => (init_de(), de_exports)), attempt);
+        return { dict: DE2, hostErrors: HOST_ERRORS_DE2, dsh: DSH_DE2 };
+      }
+    };
+    loadedPacks = /* @__PURE__ */ new Map();
+    pendingLoads = /* @__PURE__ */ new Map();
+    activeSyncHooks = /* @__PURE__ */ new Set();
+    zhTwTools = null;
+    fill = (text, params) => params ? text.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : text;
+    service = null;
+    bound = null;
+    dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
+    labels = null;
+  }
+});
+
+// src/client/icons.js
+function PlusIcon() {
+  return (0, import_react3.createElement)("svg", { width: 18, height: 18, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M10 3.5v13M3.5 10h13", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
+}
+function SearchIcon() {
+  return (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("circle", { cx: 8.5, cy: 8.5, r: 5.5, stroke: "currentColor", strokeWidth: 1.6, fill: "none" }), (0, import_react3.createElement)("path", { d: "M13 13l4 4", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
+}
+function SidebarIcon() {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, "aria-hidden": true },
+    (0, import_react3.createElement)("rect", { x: 3, y: 4, width: 14, height: 12, rx: 2.5 }),
+    (0, import_react3.createElement)("path", { d: "M8 4v12" })
+  );
+}
+function PeopleIcon() {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", "aria-hidden": true },
+    (0, import_react3.createElement)("circle", { cx: 7.5, cy: 7, r: 3 }),
+    (0, import_react3.createElement)("path", { d: "M2 16.5c.6-2.8 2.8-4.5 5.5-4.5s4.9 1.7 5.5 4.5" }),
+    (0, import_react3.createElement)("path", { d: "M13 4.3a3 3 0 0 1 0 5.4M15 12.4c1.6.6 2.6 2 3 4.1" })
+  );
+}
+function ArrowUpIcon() {
+  return (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M10 16V4M5 9l5-5 5 5", stroke: "currentColor", strokeWidth: 1.8, fill: "none", strokeLinecap: "round", strokeLinejoin: "round" }));
+}
+function StopIcon() {
+  return (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true }, (0, import_react3.createElement)("rect", { x: 5, y: 5, width: 10, height: 10, rx: 2 }));
+}
+function MicIcon({ size = 16 }) {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: size, height: size, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", "aria-hidden": true },
+    (0, import_react3.createElement)("rect", { x: 7, y: 2.5, width: 6, height: 10, rx: 3, fill: "currentColor", stroke: "none" }),
+    (0, import_react3.createElement)("path", { d: "M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5" })
+  );
+}
+function WaveIcon({ size = 16 }) {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: size, height: size, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
+    [[3, 7.5, 5], [6.5, 4.5, 11], [10, 2.5, 15], [13.5, 5.5, 9], [17, 8, 4]].map(([x, y, height]) => (0, import_react3.createElement)("rect", { key: x, x: x - 1, y, width: 2, height, rx: 1 }))
+  );
+}
+function ShareIcon() {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    (0, import_react3.createElement)("path", { d: "M10 12.5V3M6.5 6.5L10 3l3.5 3.5M4 11v4.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V11" })
+  );
+}
+function CloseIcon() {
+  return (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M5 5l10 10M15 5L5 15", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
+}
+function CloudDownloadIcon({ done = false }) {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+    (0, import_react3.createElement)("path", { d: CLOUD }),
+    done ? (0, import_react3.createElement)("path", { d: "M7.75 13.25l1.75 1.75 3-3.25" }) : (0, import_react3.createElement)("g", { className: "bt-cloud-arrow" }, (0, import_react3.createElement)("path", { d: "M10 9.75v7" }), (0, import_react3.createElement)("path", { d: "M7.75 14.5L10 16.75l2.25-2.25" }))
+  );
+}
+function GripIcon() {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 15, height: 15, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
+    [[7.5, 5], [12.5, 5], [7.5, 10], [12.5, 10], [7.5, 15], [12.5, 15]].map(([cx, cy]) => (0, import_react3.createElement)("circle", { key: `${cx}-${cy}`, cx, cy, r: 1.25 }))
+  );
+}
+function PinMarkIcon() {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 12, height: 12, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
+    (0, import_react3.createElement)(
+      "g",
+      { transform: "rotate(45 10 10)" },
+      (0, import_react3.createElement)("path", { d: "M8 2.5h4a.9.9 0 0 1 0 1.8h-.4v4.1c0 1.4 1.1 2.6 2.6 3.1l.7.3v1.5H5.1v-1.5l.7-.3c1.5-.5 2.6-1.7 2.6-3.1V4.3H8a.9.9 0 0 1 0-1.8z" }),
+      (0, import_react3.createElement)("path", { d: "M9.35 13.3h1.3v3.6L10 18l-.65-1.1z" })
+    )
+  );
+}
+function QuoteIcon({ size = 14 } = {}) {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: size, height: size, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
+    (0, import_react3.createElement)("path", { d: "M8.4 6.2c-2.2 1-3.5 2.7-3.6 5h1.8A1.9 1.9 0 0 1 8.5 13v1.1A1.9 1.9 0 0 1 6.6 16H5.4a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2zm7.2 0c-2.2 1-3.5 2.7-3.6 5h1.8a1.9 1.9 0 0 1 1.9 1.9v1.1a1.9 1.9 0 0 1-1.9 1.9h-1.2a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2z" })
+  );
+}
+function OverviewIcon() {
+  return (0, import_react3.createElement)(
+    "svg",
+    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, "aria-hidden": true },
+    (0, import_react3.createElement)("rect", { x: 3, y: 3, width: 6, height: 6, rx: 1.8 }),
+    (0, import_react3.createElement)("rect", { x: 11, y: 3, width: 6, height: 6, rx: 1.8 }),
+    (0, import_react3.createElement)("rect", { x: 3, y: 11, width: 6, height: 6, rx: 1.8 }),
+    (0, import_react3.createElement)("rect", { x: 11, y: 11, width: 6, height: 6, rx: 1.8 })
+  );
+}
+var import_react3, ChevronLeftIcon, ChevronRightIcon, ChevronDownIcon, ChevronUpIcon, lineIcon, CLOUD, SmileIcon, ReplyIcon, DotsIcon, CheckIcon, GlobeIcon, RefreshIcon, MoveIcon, ArrowDownIcon, DownloadIcon, GaugeIcon, PhoneIcon, PlugIcon, CalendarIcon, ConnectorIcon, SwitchIcon, SignOutIcon, SignInIcon, PaperclipIcon, TextIcon, ClockIcon, GearIcon, PinIcon, UnreadIcon, PencilIcon, DiffIcon, FileIcon, ImageIcon, ListCheckIcon, CodeIcon, InfoIcon, ShieldIcon, StarLineIcon, CopyIcon, EyeIcon, HideIcon, ThumbUpIcon, ThumbDownIcon, PauseIcon, ResumeIcon, TrashIcon, DuplicateIcon, PersonIcon, ArchiveIcon, StackIcon, SpinnerIcon, SlidersIcon, MemoryIcon, TerminalIcon, FolderIcon, MonitorIcon, SideIcon, GoalIcon, ChatsIcon, ApiIcon, ImIcon, QueueIcon, LayersIcon, BlocksIcon, SendIcon, CompassIcon, PaletteIcon, KeyboardIcon, PuzzleIcon, ResetIcon, LockIcon, WarnIcon, SETTINGS_ICONS;
+var init_icons = __esm({
+  "src/client/icons.js"() {
+    import_react3 = require("react");
+    ChevronLeftIcon = () => (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M12.5 4.5L7 10l5.5 5.5" }));
+    ChevronRightIcon = () => (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M7.5 4.5L13 10l-5.5 5.5" }));
+    ChevronDownIcon = () => (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M5 7.5L10 12.5L15 7.5" }));
+    ChevronUpIcon = () => (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M5 12.5L10 7.5l5 5" }));
+    lineIcon = (paths) => function LineIcon() {
+      return (0, import_react3.createElement)(
+        "svg",
+        { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+        paths.map((d, index) => (0, import_react3.createElement)("path", { key: index, d }))
+      );
+    };
+    CLOUD = "M6.5 15.25H5.75a3.25 3.25 0 0 1-.55-6.45 4.75 4.75 0 0 1 9.2-1.1 3.75 3.75 0 0 1 .1 7.55H13.5";
+    SmileIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M7.3 11.6a3.4 3.4 0 0 0 5.4 0", "M7.75 8.25h.01M12.25 8.25h.01"]);
+    ReplyIcon = lineIcon(["M8 5L4 9l4 4", "M4 9h7.5a4.5 4.5 0 0 1 4.5 4.5V15"]);
+    DotsIcon = lineIcon(["M5 10h.01M10 10h.01M15 10h.01"]);
+    CheckIcon = lineIcon(["M4.5 10.5l3.5 3.5 7.5-8"]);
+    GlobeIcon = lineIcon(["M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M3 10h14", "M10 3c2 2.2 2.9 4.5 2.9 7S12 14.8 10 17c-2-2.2-2.9-4.5-2.9-7S8 5.2 10 3z"]);
+    RefreshIcon = lineIcon(["M15.5 8.5A5.75 5.75 0 0 0 5 6.6", "M4.5 3.75v3.5H8", "M4.5 11.5A5.75 5.75 0 0 0 15 13.4", "M15.5 16.25v-3.5H12"]);
+    MoveIcon = lineIcon(["M3.5 10h9.5", "M9.5 6l4 4-4 4", "M16.5 4.5v11"]);
+    ArrowDownIcon = lineIcon(["M10 4v12", "M5 11l5 5 5-5"]);
+    DownloadIcon = lineIcon(["M10 3.5v9", "M6.5 9.5L10 13l3.5-3.5", "M4 16h12"]);
+    GaugeIcon = lineIcon(["M3.5 13.5a6.5 6.5 0 1 1 13 0", "M10 13.5l3-4", "M10 13.5h.01"]);
+    PhoneIcon = lineIcon(["M7 2.5h6A1.5 1.5 0 0 1 14.5 4v12a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 16V4A1.5 1.5 0 0 1 7 2.5z", "M9 15h2"]);
+    PlugIcon = lineIcon(["M7 3v4M13 3v4", "M5 7h10v2.5a5 5 0 0 1-10 0z", "M10 14.5V17"]);
+    CalendarIcon = lineIcon(["M5.5 5h9A1.5 1.5 0 0 1 16 6.5v8a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 14.5v-8A1.5 1.5 0 0 1 5.5 5z", "M4 8.75h12", "M7.25 3.5v3M12.75 3.5v3"]);
+    ConnectorIcon = lineIcon(["M7 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z", "M18 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z", "M7 10h6"]);
+    SwitchIcon = lineIcon(["M4 7h9.5M10.5 3.5L14 7l-3.5 3.5", "M16 13H6.5M9.5 9.5L6 13l3.5 3.5"]);
+    SignOutIcon = lineIcon(["M8.5 17H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h2.5", "M10 10h6.5", "M13.5 7l3 3-3 3"]);
+    SignInIcon = lineIcon(["M11.5 3H14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2.5", "M3.5 10H10", "M7 7l3 3-3 3"]);
+    PaperclipIcon = lineIcon(["M15.5 9.5l-5.6 5.6a3.4 3.4 0 0 1-4.8-4.8l6.1-6.1a2.25 2.25 0 0 1 3.2 3.2l-6 6a1.1 1.1 0 0 1-1.6-1.6l5.5-5.5"]);
+    TextIcon = lineIcon(["M4 5h12", "M4 8.5h12", "M4 12h9", "M4 15.5h6"]);
+    ClockIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M10 6.5V10l2.5 1.5"]);
+    GearIcon = lineIcon(["M10 7.4a2.6 2.6 0 1 1 0 5.2 2.6 2.6 0 0 1 0-5.2z", "M7.85 4.4l.29-1.87a7.7 7.7 0 0 1 3.72 0l.29 1.87a6 6 0 0 1 1.63.94l1.76-.69a7.7 7.7 0 0 1 1.86 3.23l-1.47 1.18a6 6 0 0 1 0 1.88l1.47 1.18a7.7 7.7 0 0 1-1.86 3.23l-1.76-.69a6 6 0 0 1-1.63.94l-.29 1.87a7.7 7.7 0 0 1-3.72 0l-.29-1.87a6 6 0 0 1-1.63-.94l-1.76.69a7.7 7.7 0 0 1-1.86-3.23l1.47-1.18a6 6 0 0 1 0-1.88L2.6 7.88a7.7 7.7 0 0 1 1.86-3.23l1.76.69a6 6 0 0 1 1.63-.94z"]);
+    PinIcon = lineIcon(["M12.5 3l4.5 4.5-3 1.5-2.5 2.5.5 3.5-1.5 1.5L7 13 3.5 16.5", "M7 13l-3.5-3.5L5 8l3.5.5L11 6l1.5-3"]);
+    UnreadIcon = lineIcon(["M10 3.5a4.5 4.5 0 0 0-4.5 4.5v3L4 13.5h12L14.5 11V8", "M8.3 16a1.8 1.8 0 0 0 3.4 0", "M15.5 3.2a1.6 1.6 0 1 1 0 3.2 1.6 1.6 0 0 1 0-3.2z"]);
+    PencilIcon = lineIcon(["M9 4H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-3", "M14.3 3.7a1.6 1.6 0 0 1 2.3 2.3L10.5 12l-3 .8.8-3z"]);
+    DiffIcon = lineIcon(["M5.5 3.5h5l4 4v9h-9z", "M10.5 3.5V8h4", "M7.5 11h5", "M7.5 13.5h3"]);
+    FileIcon = lineIcon(["M5.5 3.5h5.5l3.5 3.5v9.5h-9z", "M11 3.5V7h3.5"]);
+    ImageIcon = lineIcon(["M3.5 4.5h13A1.5 1.5 0 0 1 18 6v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 14V6a1.5 1.5 0 0 1 1.5-1.5z", "M6.5 8.2a1.1 1.1 0 1 0 0 .01", "M3 14l4.2-4.2 3.2 3.2 2.4-2.2 4.2 3.2"]);
+    ListCheckIcon = lineIcon(["M4 6l1.5 1.5L8 5", "M10.5 6.25h5.5", "M4 10.5l1.5 1.5L8 9.5", "M10.5 10.75h5.5", "M4.5 15h1.5", "M10.5 15h5.5"]);
+    CodeIcon = lineIcon(["M7 6.5L3.5 10 7 13.5", "M13 6.5L16.5 10 13 13.5", "M11.2 4.5l-2.4 11"]);
+    InfoIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M10 9.25v4", "M10 6.6h.01"]);
+    ShieldIcon = lineIcon(["M10 2.75l6 2.5v4.5c0 3.7-2.55 6.45-6 7.5-3.45-1.05-6-3.8-6-7.5v-4.5z", "M7.5 10.25l1.75 1.75 3.25-3.5"]);
+    StarLineIcon = lineIcon(["M10 3l2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 13.8 5.8 16l.8-4.7L3.2 8l4.7-.7z"]);
+    CopyIcon = lineIcon(["M8.5 7h6A1.5 1.5 0 0 1 16 8.5v6a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 7 14.5v-6A1.5 1.5 0 0 1 8.5 7z", "M4 12.5V5.5A1.5 1.5 0 0 1 5.5 4H13"]);
+    EyeIcon = lineIcon(["M2.5 10s2.8-4.75 7.5-4.75S17.5 10 17.5 10s-2.8 4.75-7.5 4.75S2.5 10 2.5 10z", "M10 8a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"]);
+    HideIcon = lineIcon(["M3 3l14 14", "M8.6 5.2A7.6 7.6 0 0 1 10 5c4.5 0 7 5 7 5a12.6 12.6 0 0 1-2 2.6M12.2 14.5A6.8 6.8 0 0 1 10 15c-4.5 0-7-5-7-5a12.4 12.4 0 0 1 3-3.4", "M8.5 8.5a2 2 0 0 0 3 3"]);
+    ThumbUpIcon = lineIcon(["M6.5 9.25v7.25H4a1 1 0 0 1-1-1v-5.25a1 1 0 0 1 1-1z", "M6.5 9.25l2.8-5.5a1.5 1.5 0 0 1 2.7 1.1l-.65 3.15h4.1a1.5 1.5 0 0 1 1.46 1.84l-1.12 4.75a1.5 1.5 0 0 1-1.46 1.16H6.5"]);
+    ThumbDownIcon = lineIcon(["M6.5 10.75V3.5H4a1 1 0 0 0-1 1v5.25a1 1 0 0 0 1 1z", "M6.5 10.75l2.8 5.5a1.5 1.5 0 0 0 2.7-1.1l-.65-3.15h4.1a1.5 1.5 0 0 0 1.46-1.84l-1.12-4.75a1.5 1.5 0 0 0-1.46-1.16H6.5"]);
+    PauseIcon = lineIcon(["M7.5 5v10", "M12.5 5v10"]);
+    ResumeIcon = lineIcon(["M7 4.8v10.4a.5.5 0 0 0 .77.42l8-5.2a.5.5 0 0 0 0-.84l-8-5.2A.5.5 0 0 0 7 4.8z"]);
+    TrashIcon = lineIcon(["M3.5 5.5h13", "M8 5.5V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5", "M5 5.5l.7 10A1.5 1.5 0 0 0 7.2 17h5.6a1.5 1.5 0 0 0 1.5-1.5l.7-10", "M8.5 9v4.5M11.5 9v4.5"]);
+    DuplicateIcon = lineIcon(["M7 7h8.5v9.5H7z", "M4.5 13V3.5H13", "M11.25 9.5v4.5M9 11.75h4.5"]);
+    PersonIcon = lineIcon(["M10 3.5a3 3 0 1 1 0 6 3 3 0 0 1 0-6z", "M4 16.5c.7-3 3.1-4.8 6-4.8s5.3 1.8 6 4.8"]);
+    ArchiveIcon = lineIcon(["M3.5 4.5h13v3h-13z", "M4.5 7.5v8h11v-8", "M8.5 10.5h3"]);
+    StackIcon = lineIcon(["M10 3.5l6.5 3.25L10 10 3.5 6.75z", "M3.5 10L10 13.25 16.5 10", "M3.5 13.25L10 16.5l6.5-3.25"]);
+    SpinnerIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1-6.5 6.5"]);
+    SlidersIcon = lineIcon(["M4 6.5h5M12.5 6.5H16M4 13.5h4M11.5 13.5H16", "M10.5 4.5v4M9.5 11.5v4"]);
+    MemoryIcon = lineIcon(["M5.5 3.5h8A1.5 1.5 0 0 1 15 5v10a1.5 1.5 0 0 1-1.5 1.5h-8z", "M5.5 3.5v13", "M8.5 7.5h3.5M8.5 10.5h2.5", "M12 3.5v4l1-.8 1 .8"]);
+    TerminalIcon = lineIcon(["M4.5 4h11A1.5 1.5 0 0 1 17 5.5v9a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-9A1.5 1.5 0 0 1 4.5 4z", "M6.5 8l2.5 2.5L6.5 13", "M11 13h3.5"]);
+    FolderIcon = lineIcon(["M3 6A1.5 1.5 0 0 1 4.5 4.5h3.2l1.8 2h6A1.5 1.5 0 0 1 17 8v6.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5z"]);
+    MonitorIcon = lineIcon(["M3.5 4.5h13A1.5 1.5 0 0 1 18 6v7a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 13V6a1.5 1.5 0 0 1 1.5-1.5z", "M8 17.5h4", "M10 14.5v3"]);
+    SideIcon = lineIcon(["M4.5 4h11A1.5 1.5 0 0 1 17 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9L5.5 16v-3h-1A1.5 1.5 0 0 1 3 11.5v-6A1.5 1.5 0 0 1 4.5 4z", "M6.5 7h7", "M6.5 10h4.5"]);
+    GoalIcon = lineIcon(["M15.1 8.8A6.5 6.5 0 1 1 11.2 4.9", "M9 8a3 3 0 1 0 0 6 3 3 0 1 0 0-6", "M9 11l7.5-7.5", "M14.6 2.8v2.6h2.6"]);
+    ChatsIcon = lineIcon(["M3.5 5.5A1.5 1.5 0 0 1 5 4h7a1.5 1.5 0 0 1 1.5 1.5V10A1.5 1.5 0 0 1 12 11.5H8L5 14v-2.5A1.5 1.5 0 0 1 3.5 10z", "M13.5 7.5H15A1.5 1.5 0 0 1 16.5 9v4.5A1.5 1.5 0 0 1 15 15v2l-2.5-2h-3A1.5 1.5 0 0 1 8 13.5V13"]);
+    ApiIcon = lineIcon(["M7 6.5L3.5 10 7 13.5", "M13 6.5L16.5 10 13 13.5", "M11 4.5L9 15.5"]);
+    ImIcon = lineIcon(["M6.5 3.5h7A1.5 1.5 0 0 1 15 5v10a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 5 15V5a1.5 1.5 0 0 1 1.5-1.5z", "M8 15.8h4", "M8 6.5h4A1 1 0 0 1 13 7.5v2a1 1 0 0 1-1 1h-2.5L8 12v-5.5A1 1 0 0 1 8 6.5z"]);
+    QueueIcon = lineIcon(["M4 6h12", "M4 10h12", "M4 14h8", "M14 12.5l2 1.5-2 1.5"]);
+    LayersIcon = lineIcon(["M10 3.5L3 7.25 10 11l7-3.75z", "M3 10.5L10 14.25l7-3.75", "M3 13.75L10 17.5l7-3.75"]);
+    BlocksIcon = lineIcon(["M3.5 3.5h5v5h-5z", "M3.5 11.5h5v5h-5z", "M11.5 11.5h5v5h-5z", "M14 3.5l2.5 2.5L14 8.5 11.5 6z"]);
+    SendIcon = lineIcon(["M16.8 3.5L9.5 10.8", "M16.8 3.5l-4.6 13-2.7-5.7-5.7-2.7z"]);
+    CompassIcon = lineIcon(["M10 3.25a6.75 6.75 0 1 1 0 13.5 6.75 6.75 0 0 1 0-13.5z", "M12.9 7.1l-1.7 4.1-4.1 1.7 1.7-4.1z"]);
+    PaletteIcon = lineIcon(["M10 3.25a6.75 6.75 0 1 0 0 13.5h1.2a1.7 1.7 0 0 0 1.2-2.9 1.7 1.7 0 0 1 1.2-2.9h1.2a2.2 2.2 0 0 0 2.1-2.5A6.75 6.75 0 0 0 10 3.25z", "M7.1 8.6h.01M9.5 6.6h.01M12.7 7.6h.01"]);
+    KeyboardIcon = lineIcon(["M3 6.5A1.5 1.5 0 0 1 4.5 5h11A1.5 1.5 0 0 1 17 6.5v7A1.5 1.5 0 0 1 15.5 15h-11A1.5 1.5 0 0 1 3 13.5z", "M5.5 8.25h1M8.5 8.25h1M11.5 8.25h1M14 8.25h.5", "M5.5 10.75h1M13.5 10.75h1M7.75 12.25h4.5"]);
+    PuzzleIcon = lineIcon(["M8 3.5a1.5 1.5 0 0 1 3 0v1.25h3.5a1 1 0 0 1 1 1v3.5h1.25a1.5 1.5 0 0 1 0 3H15.5v3.25a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1H8z"]);
+    ResetIcon = lineIcon(["M4 8.2A6.2 6.2 0 1 1 5.4 14.3", "M3.6 4.4v3.9h3.9"]);
+    LockIcon = lineIcon(["M6.5 9V7a3.5 3.5 0 0 1 7 0v2", "M4.5 9h11a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z"]);
+    WarnIcon = lineIcon(["M10 3.5l7 12.5H3z", "M10 8.5v3.5", "M10 14.2h.01"]);
+    SETTINGS_ICONS = { guide: CompassIcon, general: GearIcon, appearance: PaletteIcon, bots: PeopleIcon, groups: ChatsIcon, im: SendIcon, usage: GaugeIcon };
+  }
+});
+
+// src/client/ui/card.js
+function renderActionButton(item, index) {
+  if (!item) return null;
+  if (typeof item !== "object" || !("label" in item)) return item;
+  const cls = [ACTION_CLASS[item.variant ?? "secondary"] ?? "bt-q-btn", item.className].filter(Boolean).join(" ");
+  const content = !item.icon && !item.kbd ? [item.label] : [
+    item.icon ? item.icon : null,
+    (0, import_react4.createElement)("span", null, item.label),
+    item.kbd ? (0, import_react4.createElement)("kbd", { className: "bt-card-kbd", "aria-hidden": true }, item.kbd) : null
+  ];
+  return (0, import_react4.createElement)("button", {
+    key: item.key ?? index,
+    type: item.type ?? "button",
+    className: cls,
+    disabled: item.disabled,
+    title: item.title,
+    "aria-label": item.ariaLabel,
+    onClick: item.onClick
+  }, ...content);
+}
+function CardFrame({
+  mode = "inline",
+  raised = false,
+  as = "section",
+  icon: icon3 = null,
+  dotTone = null,
+  title = null,
+  titleId: givenTitleId = null,
+  detail = null,
+  headMeta = null,
+  badge = null,
+  header = null,
+  onDismiss = null,
+  dismissLabel = "",
+  dismissTitle = "",
+  dismissDisabled = false,
+  error = "",
+  buttons = null,
+  footer = null,
+  hidden = false,
+  busy = false,
+  className = "",
+  wrapperClassName = "",
+  headClassName = "",
+  footClassName = "",
+  role = "group",
+  ariaLabel = void 0,
+  ariaDescribedBy = void 0,
+  tabIndex = void 0,
+  cardRef = null,
+  dataAttrs = null,
+  onSubmit = void 0,
+  onFocus = void 0,
+  onBlur = void 0,
+  onFocusCapture = void 0,
+  onPointerDownCapture = void 0,
+  onKeyDown = void 0,
+  onKeyUpCapture = void 0,
+  onCompositionStartCapture = void 0,
+  onCompositionEndCapture = void 0,
+  wrap: wrap2 = true,
+  children = null
+}) {
+  const autoTitleId = (0, import_react4.useId)();
+  const titleId = givenTitleId ?? (title ? autoTitleId : void 0);
+  const dock = mode === "dock" || raised === true;
+  const cardClasses = ["bt-q", dock ? "bt-q-raised" : "", className].filter(Boolean).join(" ");
+  const hasHead = Boolean(icon3 || dotTone || title || detail || headMeta || badge || onDismiss);
+  const footNode = footer !== null && footer !== void 0 ? footer : Array.isArray(buttons) && buttons.some(Boolean) ? (0, import_react4.createElement)(
+    "div",
+    { className: footClassName ? `bt-q-foot ${footClassName}` : "bt-q-foot" },
+    buttons.map(renderActionButton)
+  ) : null;
+  const card = (0, import_react4.createElement)(
+    as,
+    {
+      ref: cardRef,
+      className: cardClasses,
+      role: as === "form" ? void 0 : role,
+      "aria-label": ariaLabel,
+      "aria-labelledby": ariaLabel ? void 0 : titleId,
+      "aria-describedby": ariaDescribedBy,
+      "aria-busy": busy || void 0,
+      tabIndex,
+      onSubmit,
+      onFocus,
+      onBlur,
+      onFocusCapture: wrap2 ? void 0 : onFocusCapture,
+      onPointerDownCapture: wrap2 ? void 0 : onPointerDownCapture,
+      onKeyDown,
+      onKeyUpCapture,
+      onCompositionStartCapture,
+      onCompositionEndCapture,
+      style: !wrap2 && hidden ? { display: "none" } : void 0,
+      ...dataAttrs
+    },
+    header !== null ? header : hasHead ? (0, import_react4.createElement)(
+      "div",
+      { className: headClassName ? `bt-q-head ${headClassName}` : "bt-q-head" },
+      dotTone ? (0, import_react4.createElement)("span", { className: "bt-card-dot", "data-tone": dotTone, "aria-hidden": true }) : null,
+      icon3 ? (0, import_react4.createElement)("span", { className: "bt-card-icon", "aria-hidden": true }, icon3) : null,
+      (0, import_react4.createElement)(
+        "div",
+        { className: "bt-q-text" },
+        title ? (0, import_react4.createElement)("p", { className: "bt-q-title", id: titleId }, title) : null,
+        detail ? (0, import_react4.createElement)("div", { className: "bt-q-detail" }, detail) : null,
+        headMeta
+      ),
+      badge,
+      onDismiss ? (0, import_react4.createElement)("button", {
+        type: "button",
+        className: "bt-q-x",
+        "aria-label": dismissLabel || t("Dismiss"),
+        title: dismissTitle || dismissLabel || t("Dismiss"),
+        disabled: dismissDisabled,
+        onClick: onDismiss
+      }, (0, import_react4.createElement)(CloseIcon)) : null
+    ) : null,
+    children,
+    error ? (0, import_react4.createElement)("div", { className: "bt-card-error", role: "alert" }, error) : null,
+    footNode
+  );
+  if (!wrap2) return card;
+  const wrapClasses = [dock ? "bt-q-dock" : "bt-q-inline", wrapperClassName].filter(Boolean).join(" ");
+  return (0, import_react4.createElement)("div", {
+    className: wrapClasses,
+    style: hidden ? { display: "none" } : void 0,
+    onFocusCapture,
+    onPointerDownCapture
+  }, card);
+}
+function SettledFrame({
+  title = null,
+  icon: icon3 = null,
+  badge = null,
+  checked = false,
+  checkedLabel = "",
+  dismissed = false,
+  answered = false,
+  inline = true,
+  expandable = false,
+  open = false,
+  onToggle = null,
+  onCardClick = null,
+  cardRef = null,
+  bodyRef = null,
+  showBody = false,
+  leaving = false,
+  foldTop = 44,
+  className = "",
+  ariaLabel = void 0,
+  dataAttrs = null,
+  summary = null,
+  children = null
+}) {
+  const cardClasses = [
+    "bt-q",
+    "bt-q-settled",
+    answered ? "bt-q-answered" : "",
+    dismissed ? "bt-q-dismissed" : "",
+    className
+  ].filter(Boolean).join(" ");
+  const statusTrailing = badge ?? (checked ? (0, import_react4.createElement)("span", { className: "bt-q-check", title: checkedLabel || t("Done") }, (0, import_react4.createElement)(CheckIcon)) : null);
+  const head = expandable ? (0, import_react4.createElement)(
+    "button",
+    {
+      type: "button",
+      className: "bt-q-head bt-q-fold",
+      "aria-expanded": open,
+      title: open ? t("Show less") : t("Show more"),
+      onClick: onToggle
+    },
+    icon3 ? (0, import_react4.createElement)("span", { className: "bt-card-icon", "aria-hidden": true }, icon3) : null,
+    (0, import_react4.createElement)("span", { className: "bt-q-text" }, title ? (0, import_react4.createElement)("span", { className: "bt-q-title" }, title) : null),
+    statusTrailing,
+    (0, import_react4.createElement)("span", { className: "bt-q-chevron", "aria-hidden": true }, (0, import_react4.createElement)(ChevronDownIcon))
+  ) : icon3 || title || statusTrailing ? (0, import_react4.createElement)(
+    "div",
+    { className: "bt-q-head" },
+    icon3 ? (0, import_react4.createElement)("span", { className: "bt-card-icon", "aria-hidden": true }, icon3) : null,
+    (0, import_react4.createElement)("div", { className: "bt-q-text" }, title ? (0, import_react4.createElement)("p", { className: "bt-q-title" }, title) : null),
+    statusTrailing
+  ) : null;
+  const body = (0, import_react4.createElement)(
+    "div",
+    {
+      ref: cardRef,
+      className: cardClasses,
+      role: "group",
+      "aria-label": ariaLabel ?? (typeof title === "string" ? title : void 0),
+      "data-open": open ? "" : void 0,
+      "data-folding": leaving ? "" : void 0,
+      "data-expandable": expandable ? "" : void 0,
+      onClick: expandable && !open ? onCardClick : void 0,
+      ...dataAttrs
+    },
+    head,
+    !open ? summary : null,
+    showBody ? (0, import_react4.createElement)("div", {
+      ref: bodyRef,
+      className: "bt-q-expand",
+      "data-leaving": leaving ? "" : void 0,
+      style: leaving ? { "--bt-fold-top": `${foldTop}px` } : void 0
+    }, children) : null
+  );
+  return inline ? (0, import_react4.createElement)("div", { className: "bt-q-inline" }, body) : body;
+}
+function setBlueprintCard(component) {
+  blueprintCard = component;
+}
+function ViewCard(props) {
+  if (props.view !== void 0) {
+    if (blueprintCard === null) throw new Error("ViewCard: import view-card.js to draw a show_view blueprint");
+    return (0, import_react4.createElement)(blueprintCard, props);
+  }
+  const { settled = false, children, ...rest } = props;
+  const kids = children === void 0 ? [] : Array.isArray(children) ? children : [children];
+  return (0, import_react4.createElement)(settled ? SettledFrame : CardFrame, rest, ...kids);
+}
+function CardShell({
+  icon: icon3 = null,
+  label,
+  summary = null,
+  summaryTitle = void 0,
+  badges = null,
+  headerAction = null,
+  phase = void 0,
+  isError = false,
+  duration = null,
+  expanded = false,
+  onToggle = null,
+  hasBody = false,
+  className = "",
+  children = null
+}) {
+  const running = phase === "preparing" || phase === "start";
+  const headButton = (0, import_react4.createElement)(
+    "button",
+    {
+      type: "button",
+      className: "dsb-tool-head",
+      disabled: !hasBody,
+      "aria-expanded": hasBody ? expanded : void 0,
+      onClick: hasBody ? onToggle : void 0
+    },
+    (0, import_react4.createElement)("span", { className: "dsb-tool-dot", "aria-hidden": true }),
+    icon3 ? (0, import_react4.createElement)("span", { className: "dsb-tool-icon", "aria-hidden": true }, typeof icon3 === "function" ? (0, import_react4.createElement)(icon3) : icon3) : null,
+    (0, import_react4.createElement)("span", { className: "dsb-tool-name" }, label),
+    summary ? (0, import_react4.createElement)("span", { className: "dsb-tool-summary", title: summaryTitle ?? (typeof summary === "string" ? summary : void 0) }, summary) : null,
+    (0, import_react4.createElement)(
+      "span",
+      { className: "dsb-tool-meta" },
+      badges,
+      running ? (0, import_react4.createElement)("span", { className: "dsb-tool-state" }, t("Running")) : isError && (!badges || Array.isArray(badges) && badges.length === 0) ? (0, import_react4.createElement)("span", { className: "dsb-tool-state" }, t("Error")) : duration ? (0, import_react4.createElement)("span", { className: "dsb-tool-time" }, duration) : null,
+      hasBody ? (0, import_react4.createElement)("span", { className: "dsb-tool-chev", "aria-hidden": true }, (0, import_react4.createElement)(ChevronRightIcon)) : null
+    )
+  );
+  return (0, import_react4.createElement)(
+    "div",
+    {
+      className: className ? `dsb-tool ${className}` : "dsb-tool",
+      "data-phase": phase,
+      "data-error": isError || void 0,
+      "data-open": expanded || void 0
+    },
+    headerAction ? (0, import_react4.createElement)(
+      "div",
+      { className: "dsb-tool-head-row" },
+      headButton,
+      (0, import_react4.createElement)("div", { className: "dsb-tool-head-action" }, headerAction)
+    ) : headButton,
+    expanded && hasBody ? (0, import_react4.createElement)("div", { className: "dsb-tool-body" }, children) : null
+  );
+}
+function CardDock({ className = "", children }) {
+  return (0, import_react4.createElement)("div", { className: className ? `bt-card-dock ${className}` : "bt-card-dock" }, children);
+}
+var import_react4, ACTION_CLASS, blueprintCard, CARD_CSS;
+var init_card = __esm({
+  "src/client/ui/card.js"() {
+    import_react4 = require("react");
+    init_icons();
+    init_i18n();
+    ACTION_CLASS = {
+      primary: "bt-q-submit",
+      secondary: "bt-q-btn",
+      danger: "bt-q-btn bt-card-btn-danger"
+    };
+    blueprintCard = null;
+    CARD_CSS = `
+:where(.bt-card-dock){display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;min-width:0}
+:where(.bt-card-dock:empty){display:none}
+:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:22px}
+:where(.bt-card-dot){flex:none;width:8px;height:8px;margin-top:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
+:where(.bt-card-dot[data-tone=star]){background:var(--bt-star)}
+:where(.bt-card-dot[data-tone=warn]){background:var(--bt-warn)}
+:where(.bt-card-dot[data-tone=danger]){background:var(--bt-danger)}
+:where(.bt-card-dot[data-tone=green]){background:var(--bt-green)}
+:where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
+:where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
+.bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
+.bt-q-submit .bt-card-kbd{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 44%,transparent);font-weight:600;opacity:1}
+.bt-q:not(.bt-q-raised)>.bt-card-error{margin:0}
+.bt-q-raised>.bt-card-error{margin:0 16px 8px 20px}
+.bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
+:where(.bt-q-foot){flex-wrap:wrap}
+:where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}
+@media (prefers-reduced-motion:reduce){:where(.bt-q-foot>button){transition:none}}
+`;
+  }
+});
+
+// src/client/popup-ownership.js
+function messagePopupRoot(anchor) {
+  const history = anchor.closest("[data-bt-history]");
+  return history?.querySelector("[data-bt-history-popups]") ?? anchor.ownerDocument.body;
+}
+function registerPopupOwner(owner, popup) {
+  owners.set(popup, owner);
+  return () => {
+    owners.delete(popup);
+  };
+}
+function ownedPopups(roots) {
+  const allowed2 = [...roots];
+  for (let index = 0; index < allowed2.length; index += 1) {
+    for (const [popup, owner] of owners) {
+      const element = popup.current;
+      if (element?.isConnected && !element.hasAttribute("data-leaving") && allowed2[index].contains(owner.current) && !allowed2.some((root) => root.contains(element))) allowed2.push(element);
+    }
+  }
+  return allowed2.slice(roots.length);
+}
+var owners;
+var init_popup_ownership = __esm({
+  "src/client/popup-ownership.js"() {
+    owners = /* @__PURE__ */ new Map();
+  }
+});
+
+// src/client/overlay-hooks.js
+function acquireInert(element) {
+  if (!element || typeof element !== "object") return;
+  const existing = inertLocks.get(element);
+  if (existing) {
+    existing.count += 1;
+    element.inert = true;
+    return;
+  }
+  inertLocks.set(element, { count: 1, initial: Boolean(element.inert) });
+  element.inert = true;
+}
+function releaseInert(element) {
+  if (!element || typeof element !== "object") return;
+  const existing = inertLocks.get(element);
+  if (!existing) return;
+  existing.count -= 1;
+  if (existing.count <= 0) {
+    inertLocks.delete(element);
+    element.inert = existing.initial;
+  }
+}
+function useInert(ref, active) {
+  useSafeLayoutEffect(() => {
+    const element = ref.current;
+    if (!active || !element) return void 0;
+    acquireInert(element);
+    return () => releaseInert(element);
+  }, [ref, active]);
+}
+function isElementFocusable(element, doc, requireRects) {
+  if (!element || typeof element.focus !== "function") return false;
+  if (element.tabIndex < 0) return false;
+  if (typeof element.matches === "function" && element.matches(":disabled")) return false;
+  if (element.disabled === true || element.hidden === true) return false;
+  if (typeof element.closest === "function" && (element.closest("[inert]") || element.closest("[hidden]"))) return false;
+  const style = doc?.defaultView?.getComputedStyle?.(element);
+  if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+  if (requireRects && typeof element.getClientRects === "function" && element.getClientRects().length === 0) return false;
+  return true;
+}
+function collectFocusableControls(roots, doc) {
+  const seen = /* @__PURE__ */ new Set();
+  const controls = [];
+  for (const root of roots) {
+    if (!root || typeof root.querySelectorAll !== "function") continue;
+    const requireRects = typeof root.getClientRects === "function" && root.getClientRects().length > 0;
+    const candidates = [root, ...root.querySelectorAll(FOCUSABLE_SELECTOR)];
+    for (const element of candidates) {
+      if (seen.has(element)) continue;
+      if (!isElementFocusable(element, doc, requireRects)) continue;
+      seen.add(element);
+      controls.push(element);
+    }
+  }
+  return controls;
+}
+function activeModalsIn(doc) {
+  if (!doc || typeof doc.querySelectorAll !== "function") return [];
+  return [...doc.querySelectorAll('[aria-modal="true"], [role="alertdialog"]')].filter((modal) => !(typeof modal.closest === "function" && modal.closest("[data-leaving]")));
+}
+function hasHigherModalThan(container, doc) {
+  const modals = activeModalsIn(doc);
+  if (modals.length === 0) return false;
+  let selfIdx = -1;
+  for (let i = 0; i < modals.length; i += 1) {
+    const modal = modals[i];
+    if (modal === container || typeof container.contains === "function" && container.contains(modal)) {
+      selfIdx = i;
+    }
+  }
+  if (selfIdx < 0) return modals.length > 0;
+  for (let i = selfIdx + 1; i < modals.length; i += 1) {
+    const modal = modals[i];
+    if (modal === container || typeof container.contains === "function" && container.contains(modal)) continue;
+    return true;
+  }
+  return false;
+}
+function useModalFocusTrap(containerRef, active = true, { initialFocusRef, isolateRootRef } = {}) {
+  useSafeLayoutEffect(() => {
+    if (!active) return void 0;
+    const container = containerRef?.current ?? null;
+    const doc = container?.ownerDocument ?? (typeof document === "undefined" ? null : document);
+    if (!doc) return void 0;
+    const returnFocus = doc.activeElement;
+    const restorePreviousFocus = () => {
+      const activeEl = doc.activeElement;
+      const insideClosing = Boolean(container && typeof container.contains === "function" && container.contains(activeEl));
+      const shouldRestore = !activeEl || activeEl === doc.body || activeEl === doc.documentElement || insideClosing;
+      if (!shouldRestore || !returnFocus || returnFocus.isConnected === false || typeof returnFocus.focus !== "function") return;
+      if (returnFocus.closest?.("[inert]")) return;
+      const remainingModals = activeModalsIn(doc).filter((m) => m !== container && !(container && typeof container.contains === "function" && container.contains(m)));
+      if (remainingModals.length === 0 || remainingModals.some((m) => typeof m.contains === "function" && m.contains(returnFocus))) {
+        returnFocus.focus({ preventScroll: true });
+      }
+    };
+    if (!container || !doc.body || typeof doc.addEventListener !== "function") {
+      initialFocusRef?.current?.focus?.({ preventScroll: true });
+      return restorePreviousFocus;
+    }
+    const held = /* @__PURE__ */ new Set();
+    let allowedRoots = [container];
+    let disposed = false;
+    const releaseAll = () => {
+      for (const el of held) releaseInert(el);
+      held.clear();
+    };
+    const isolateBody = (roots) => {
+      const nextHeld = /* @__PURE__ */ new Set();
+      const walk2 = (element) => {
+        if (!element || roots.includes(element)) return;
+        if (roots.some((root) => typeof element.contains === "function" && element.contains(root))) {
+          for (const child of element.children ?? []) walk2(child);
+        } else {
+          nextHeld.add(element);
+        }
+      };
+      walk2(doc.body);
+      for (const el of nextHeld) {
+        if (!held.has(el)) {
+          acquireInert(el);
+          held.add(el);
+        }
+      }
+      for (const el of held) {
+        if (!nextHeld.has(el)) {
+          releaseInert(el);
+          held.delete(el);
+        }
+      }
+    };
+    const focusInside = () => {
+      const preferred = initialFocusRef?.current;
+      if (preferred && container.contains(preferred) && !preferred.closest?.("[inert]")) {
+        preferred.focus?.({ preventScroll: true });
+        return;
+      }
+      const controls = collectFocusableControls(allowedRoots, doc);
+      (controls[0] ?? container).focus?.({ preventScroll: true });
+    };
+    const isAllowed = (element) => Boolean(element) && allowedRoots.some((root) => root.contains(element));
+    const sync2 = () => {
+      if (disposed) return;
+      if (hasHigherModalThan(container, doc)) {
+        releaseAll();
+        allowedRoots = [container];
+        return;
+      }
+      const popups = ownedPopups([container]);
+      allowedRoots = [container, ...popups];
+      const isolationRoot = isolateRootRef?.current;
+      const isolationRoots = isolationRoot && typeof isolationRoot.contains === "function" && isolationRoot.contains(container) ? [isolationRoot, ...popups] : allowedRoots;
+      isolateBody(isolationRoots);
+      if (!isAllowed(doc.activeElement)) focusInside();
+    };
+    const onFocusIn = () => {
+      queueMicrotask(() => {
+        if (!disposed) sync2();
+      });
+    };
+    const onKeyDown = (event) => {
+      if (event.key !== "Tab") return;
+      if (hasHigherModalThan(container, doc)) return;
+      sync2();
+      const controls = collectFocusableControls(allowedRoots, doc);
+      event.preventDefault();
+      event.stopPropagation();
+      if (controls.length === 0) {
+        container.focus?.({ preventScroll: true });
+        return;
+      }
+      const current2 = controls.indexOf(doc.activeElement);
+      const nextIndex = current2 < 0 ? event.shiftKey ? controls.length - 1 : 0 : (current2 + (event.shiftKey ? -1 : 1) + controls.length) % controls.length;
+      controls[nextIndex]?.focus?.({ preventScroll: true });
+    };
+    sync2();
+    let observer2 = null;
+    if (typeof MutationObserver === "function") {
+      observer2 = new MutationObserver(sync2);
+      observer2.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-leaving", "aria-modal", "role"] });
+    }
+    const win = doc.defaultView && doc.defaultView !== doc && typeof doc.defaultView.addEventListener === "function" ? doc.defaultView : null;
+    const onWinKeyDown = (event) => {
+      if (event.target === win) onKeyDown(event);
+    };
+    doc.addEventListener("focusin", onFocusIn, true);
+    doc.addEventListener("keydown", onKeyDown, true);
+    win?.addEventListener("keydown", onWinKeyDown, true);
+    return () => {
+      disposed = true;
+      observer2?.disconnect();
+      doc.removeEventListener("focusin", onFocusIn, true);
+      doc.removeEventListener("keydown", onKeyDown, true);
+      win?.removeEventListener("keydown", onWinKeyDown, true);
+      releaseAll();
+      restorePreviousFocus();
+    };
+  }, [active, containerRef, initialFocusRef, isolateRootRef]);
+}
+function hasEscapeLayer() {
+  return escapeLayers.length > 0;
+}
+function settingsOwnsKeyboard(dialog, doc = typeof document === "undefined" ? null : document) {
+  if (dialog && dialog.isConnected === false) return false;
+  if (!doc || typeof doc.querySelectorAll !== "function") return true;
+  for (const modal of doc.querySelectorAll('[aria-modal="true"], [role="alertdialog"]')) {
+    if (modal === dialog) continue;
+    if (dialog && typeof dialog.contains === "function" && dialog.contains(modal)) continue;
+    if (typeof modal.closest === "function" && modal.closest("[data-leaving]")) continue;
+    return false;
+  }
+  return true;
+}
+function topEscapePriority() {
+  const top = topEscapeLayer();
+  return top === null ? -Infinity : top.priority;
+}
+function useEscape(onClose, active = true, { priority = 0 } = {}) {
+  const ref = (0, import_react5.useRef)(onClose);
+  ref.current = onClose;
+  (0, import_react5.useEffect)(() => {
+    if (!active) return void 0;
+    const layer = { ref, priority };
+    if (escapeLayers.length === 0) attachEscapeListeners();
+    escapeLayers.push(layer);
+    return () => {
+      const index = escapeLayers.indexOf(layer);
+      if (index !== -1) escapeLayers.splice(index, 1);
+      if (escapeLayers.length === 0) detachEscapeListeners();
+    };
+  }, [active, priority]);
+}
+function hasCloseLayer() {
+  return closeLayers.length > 0;
+}
+function closeTopCloseLayer() {
+  let top = null;
+  for (const layer of closeLayers) {
+    if (top === null || layer.priority >= top.priority) top = layer;
+  }
+  if (!top) return false;
+  top.ref.current?.();
+  return true;
+}
+function useCloseLayer(onClose, active = true, { priority = 0 } = {}) {
+  const ref = (0, import_react5.useRef)(onClose);
+  ref.current = onClose;
+  (0, import_react5.useEffect)(() => {
+    if (!active) return void 0;
+    const layer = { ref, priority };
+    closeLayers.push(layer);
+    return () => {
+      const index = closeLayers.indexOf(layer);
+      if (index !== -1) closeLayers.splice(index, 1);
+    };
+  }, [active, priority]);
+}
+var import_react5, useSafeLayoutEffect, inertLocks, FOCUSABLE_SELECTOR, ESCAPE_PRIORITY, CAPTURE_ESCAPE_MIN_PRIORITY, escapeLayers, topEscapeLayer, isEscapeEvent, onCaptureEscapeKey, onBubbleEscapeKey, listening, captureTarget, attachEscapeListeners, detachEscapeListeners, closeLayers;
+var init_overlay_hooks = __esm({
+  "src/client/overlay-hooks.js"() {
+    import_react5 = require("react");
+    init_popup_ownership();
+    useSafeLayoutEffect = typeof window !== "undefined" && typeof document !== "undefined" && typeof import_react5.useLayoutEffect === "function" ? import_react5.useLayoutEffect : import_react5.useEffect;
+    inertLocks = /* @__PURE__ */ new WeakMap();
+    FOCUSABLE_SELECTOR = "button,input,select,textarea,a[href],[tabindex],[contenteditable],summary,audio[controls],video[controls]";
+    ESCAPE_PRIORITY = {
+      PANEL: -1,
+      DRAWER: 0,
+      DIALOG: 0,
+      ISLAND: 2,
+      TOUR: 5,
+      PALETTE: 10,
+      INLINE_ACTION: 12,
+      MENU: 15,
+      SHORTCUTS: 20,
+      MODAL_CHILD: 30,
+      SELECT_MENU: 35,
+      LIGHTBOX: 40,
+      RECORDING: 100
+    };
+    CAPTURE_ESCAPE_MIN_PRIORITY = ESCAPE_PRIORITY.INLINE_ACTION;
+    escapeLayers = [];
+    topEscapeLayer = () => {
+      let top = null;
+      for (const layer of escapeLayers) {
+        if (top === null || layer.priority >= top.priority) top = layer;
+      }
+      return top;
+    };
+    isEscapeEvent = (event) => !event.defaultPrevented && event.key === "Escape" && !event.isComposing && event.keyCode !== 229;
+    onCaptureEscapeKey = (event) => {
+      if (!isEscapeEvent(event)) return;
+      const top = topEscapeLayer();
+      if (!top || top.priority < CAPTURE_ESCAPE_MIN_PRIORITY) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      top.ref.current();
+    };
+    onBubbleEscapeKey = (event) => {
+      if (!isEscapeEvent(event)) return;
+      const top = topEscapeLayer();
+      if (!top) return;
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      top.ref.current();
+    };
+    listening = false;
+    captureTarget = null;
+    attachEscapeListeners = () => {
+      if (listening) return;
+      listening = true;
+      captureTarget = typeof document !== "undefined" && typeof document.addEventListener === "function" ? document : null;
+      if (captureTarget) captureTarget.addEventListener("keydown", onCaptureEscapeKey, true);
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("keydown", onBubbleEscapeKey, false);
+      }
+    };
+    detachEscapeListeners = () => {
+      if (!listening) return;
+      listening = false;
+      if (captureTarget) captureTarget.removeEventListener("keydown", onCaptureEscapeKey, true);
+      captureTarget = null;
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("keydown", onBubbleEscapeKey, false);
+      }
+    };
+    closeLayers = [];
+  }
+});
+
+// src/client/approval-helpers.js
+function resolveApprovalReason(entry, lang = language()) {
+  const map = entry?.displayReason;
+  if (map && typeof map === "object" && !Array.isArray(map)) {
+    const raw = String(lang ?? "en").toLowerCase();
+    const base = raw.split("-")[0];
+    if (typeof map[lang] === "string" && map[lang].trim() !== "") return map[lang];
+    if (typeof map[raw] === "string" && map[raw].trim() !== "") return map[raw];
+    if ((raw === "zh-tw" || raw === "zh-hk" || raw === "zh-hant") && typeof map.zh === "string" && map.zh.trim() !== "") {
+      return toTraditional(map.zh);
+    }
+    if (typeof map[base] === "string" && map[base].trim() !== "") return map[base];
+    if (typeof map.en === "string" && map.en.trim() !== "") return map.en;
+  }
+  return typeof entry?.reason === "string" && entry.reason.trim() !== "" ? entry.reason : "";
+}
+function cleanApprovalReason(entry, duplicateText = "", lang = language()) {
+  const raw = resolveApprovalReason(entry, lang);
+  const clean = raw.replace(ESCALATION_PREFIX, "").trim();
+  if (!clean) return "";
+  return clean === String(duplicateText ?? "").trim() ? "" : clean;
+}
+function alwaysAllowScopeLabel(alwaysAllow) {
+  if (!alwaysAllow || typeof alwaysAllow !== "object") return "";
+  if (alwaysAllow.kind === "extra-dir" && Array.isArray(alwaysAllow.dirs) && alwaysAllow.dirs.length > 0) {
+    const first = alwaysAllow.dirs[0];
+    if (alwaysAllow.scope === "group") {
+      return alwaysAllow.dirs.length === 1 ? t("Always allow this group to edit files in {dir}", { dir: first }) : t("Always allow this group to edit files in {dir} (+{count})", { dir: first, count: alwaysAllow.dirs.length - 1 });
+    }
+    return alwaysAllow.dirs.length === 1 ? t("Always allow file edits in {dir}", { dir: first }) : t("Always allow file edits in {dir} (+{count})", { dir: first, count: alwaysAllow.dirs.length - 1 });
+  }
+  return "";
+}
+var ESCALATION_PREFIX;
+var init_approval_helpers = __esm({
+  "src/client/approval-helpers.js"() {
+    init_i18n();
+    init_zh_tw();
+    ESCALATION_PREFIX = /^(?:Allow this operation with danger-full-access permissions:|escalate sandbox to danger-full-access:)\s*/i;
+  }
+});
+
+// src/client/enter-key.js
+function submitModeForKey({ running, enterToSend, runningEnter = "queue", plainEnter, modEnter }) {
+  if (!plainEnter && !modEnter) return null;
+  if (!running) {
+    return (enterToSend ? plainEnter || modEnter : modEnter) ? "queue" : null;
+  }
+  const preferred = runningEnter === "steer" ? "steer" : "queue";
+  const opposite = preferred === "steer" ? "queue" : "steer";
+  if (enterToSend) {
+    if (plainEnter) return preferred;
+    if (modEnter) return opposite;
+    return null;
+  }
+  return modEnter ? preferred : null;
+}
+function insertComposerNewline(event, inputActions) {
+  if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || isImeComposing(event) || event.getModifierState?.("AltGraph")) return false;
+  const target = event.target;
+  if (typeof target?.tagName === "string" && target.tagName.toUpperCase() === "TEXTAREA") return false;
+  if (typeof target?.closest !== "function" || !target.closest("[data-bt-composer] [data-bt-composer-input]")) return false;
+  if (target.closest("[data-bt-composing]")) return false;
+  if (target.ownerDocument?.querySelector('[role="listbox"]')) return false;
+  if (typeof inputActions?.captureInsertion !== "function" || typeof inputActions?.insertText !== "function") return false;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  inputActions.insertText("\n", inputActions.captureInsertion());
+  return true;
+}
+var sendsOnEnter, runningEnterMode, isImeComposing;
+var init_enter_key = __esm({
+  "src/client/enter-key.js"() {
+    sendsOnEnter = (prefs) => prefs?.enterToSend !== false;
+    runningEnterMode = (prefs) => prefs?.runningEnter === "steer" ? "steer" : "queue";
+    isImeComposing = (event) => Boolean(
+      event?.isComposing || event?.nativeEvent?.isComposing || event?.keyCode === 229 || event?.nativeEvent?.keyCode === 229
+    );
+  }
+});
+
+// src/client/approval-card.js
+var approval_card_exports = {};
+__export(approval_card_exports, {
+  APPROVAL_CARD_CSS: () => APPROVAL_CARD_CSS,
+  AppAccessCard: () => AppAccessCard,
+  ToolApprovalCard: () => ToolApprovalCard,
+  matchApprovalShortcut: () => matchApprovalShortcut
+});
+function isEditableElement(node) {
+  if (!node || typeof node !== "object") return false;
+  if (node.isContentEditable === true) return true;
+  const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (typeof node.closest === "function") {
+    return Boolean(node.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
+  }
+  return false;
+}
+function isInteractiveElement(node) {
+  if (!node || typeof node !== "object") return false;
+  const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
+  if (tag === "BUTTON" || tag === "SUMMARY") return true;
+  if (tag === "A" && typeof node.getAttribute === "function" && node.getAttribute("href") !== null) return true;
+  if (typeof node.closest === "function") {
+    return Boolean(node.closest('button, a[href], summary, [role="button"], [role="menuitem"], [role="option"]'));
+  }
+  return false;
+}
+function hasOpenModalInDom(doc) {
+  if (!doc || typeof doc.querySelector !== "function") return false;
+  return Boolean(doc.querySelector('[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'));
+}
+function matchApprovalShortcut(event, {
+  cardEl = null,
+  doc = typeof document !== "undefined" ? document : null,
+  escapeLayerOpen = hasEscapeLayer(),
+  composing = false,
+  compositionEnded = false
+} = {}) {
+  if (!event || event.defaultPrevented || event.repeat) return null;
+  if (composing || compositionEnded || isImeComposing(event) || event.keyCode === 229) return null;
+  if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return null;
+  if (escapeLayerOpen || hasOpenModalInDom(doc)) return null;
+  const container = cardEl ?? event.currentTarget ?? null;
+  const active = doc?.activeElement ?? null;
+  if (!container || typeof container.contains !== "function" || !active || !container.contains(active)) return null;
+  if (isEditableElement(event.target) || isEditableElement(active)) return null;
+  if (event.key === "Escape") return "reject";
+  if (event.key === "Enter") {
+    if (isInteractiveElement(event.target) || isInteractiveElement(active)) return null;
+    return "allow";
+  }
+  return null;
+}
+function useAnswer(send, readOnly) {
+  const [busy, setBusy] = (0, import_react13.useState)(false);
+  const [error, setError] = (0, import_react13.useState)("");
+  const busyRef = (0, import_react13.useRef)(false);
+  const mountedRef = (0, import_react13.useRef)(true);
+  (0, import_react13.useEffect)(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const answer = (0, import_react13.useCallback)(async (choice) => {
+    if (busyRef.current || readOnly || typeof send !== "function") return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await send(choice);
+    } catch (failure) {
+      busyRef.current = false;
+      if (mountedRef.current) {
+        setError(hostText(failure?.message ?? String(failure)));
+        setBusy(false);
+      }
+    }
+  }, [send, readOnly]);
+  return { busy, error, answer };
+}
+function ToolApprovalCard({
+  approval,
+  actions,
+  readOnly = false,
+  raised = false,
+  shortcuts = false,
+  title = null,
+  icon: icon3 = null,
+  headMeta = null,
+  onOpenChat = null,
+  openChatLabel = "",
+  ariaLabel = null,
+  className = ""
+}) {
+  const cardRef = (0, import_react13.useRef)(null);
+  const composingRef = (0, import_react13.useRef)(false);
+  const compositionEndedRef = (0, import_react13.useRef)(false);
+  const canAlways = Boolean(approval.alwaysAllow) && !readOnly;
+  const answerable = approval.answerable !== false;
+  const send = (0, import_react13.useCallback)((choice) => {
+    if (choice === "always" && !canAlways) return void 0;
+    return actions?.answerApproval?.(approval.id, choice);
+  }, [actions, approval.id, canAlways]);
+  const { busy, error, answer } = useAnswer(send, readOnly);
+  const onKeyDown = (0, import_react13.useCallback)((event) => {
+    if (!(raised || shortcuts) || busy || readOnly || !answerable) return;
+    const choice = matchApprovalShortcut(event, {
+      cardEl: cardRef.current ?? event.currentTarget,
+      composing: composingRef.current,
+      compositionEnded: compositionEndedRef.current
+    });
+    if (!choice) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void answer(choice);
+  }, [raised, shortcuts, busy, readOnly, answerable, answer]);
+  const code = textOf(approval.detail?.code);
+  const detailText = textOf(approval.detail?.text);
+  const reason = cleanApprovalReason(approval, detailText);
+  const scopeText = canAlways ? alwaysAllowScopeLabel(approval.alwaysAllow) : "";
+  const reviewNote = approval.review ? approval.review.status === "reviewing" ? t("Reviewing this action…") : approval.review.reason || "" : "";
+  const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : approval.tool || approval.taskTitle || "";
+  const shownTitle = title ?? t("Waiting for approval");
+  const keys = (raised || shortcuts) && !readOnly;
+  const off = busy || readOnly;
+  return (0, import_react13.createElement)(
+    ViewCard,
+    {
+      raised,
+      as: "div",
+      wrap: false,
+      cardRef,
+      className: ["bt-approval", className].filter(Boolean).join(" "),
+      dataAttrs: { "data-approval-card": "" },
+      role: keys ? "region" : "group",
+      tabIndex: keys ? 0 : void 0,
+      icon: icon3,
+      title: shownTitle,
+      ariaLabel: ariaLabel ?? void 0,
+      headMeta,
+      badge: tool ? (0, import_react13.createElement)("span", { className: "bt-approval-tool", title: tool }, tool) : null,
+      busy,
+      error,
+      onKeyDown,
+      onKeyUpCapture: () => {
+        compositionEndedRef.current = false;
+      },
+      onCompositionStartCapture: () => {
+        composingRef.current = true;
+        compositionEndedRef.current = false;
+      },
+      onCompositionEndCapture: () => {
+        composingRef.current = false;
+        compositionEndedRef.current = true;
+      },
+      buttons: answerable ? [
+        { key: "reject", label: t("Reject"), variant: "secondary", kbd: keys ? "Esc" : void 0, disabled: off, onClick: () => {
+          void answer("reject");
+        } },
+        { key: "allow", label: t("Allow once"), variant: "primary", kbd: keys ? "↵" : void 0, disabled: off, onClick: () => {
+          void answer("allow");
+        } },
+        canAlways ? { key: "always", label: t("Always allow"), variant: "secondary", disabled: off, onClick: () => {
+          void answer("always");
+        } } : null
+      ] : onOpenChat ? [{ key: "open", label: openChatLabel || t("Open chat"), variant: "secondary", onClick: onOpenChat }] : null
+    },
+    code ? (0, import_react13.createElement)("pre", { className: "bt-approval-code" }, (0, import_react13.createElement)("code", null, code)) : null,
+    detailText && (typeof shownTitle !== "string" || detailText.trim() !== shownTitle.trim()) ? (0, import_react13.createElement)("p", { className: "bt-approval-text" }, detailText) : null,
+    reason ? (0, import_react13.createElement)("p", { className: "bt-approval-reason" }, reason) : null,
+    reviewNote ? (0, import_react13.createElement)("p", { className: "bt-approval-review", role: "status" }, reviewNote) : null,
+    scopeText ? (0, import_react13.createElement)("p", { className: "bt-approval-scope" }, scopeText) : null
+  );
+}
+function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = null, icon: icon3 = null, headMeta = null, className = "", ...frame3 }) {
+  const name = botName ?? ask.botName ?? t("a Bot");
+  const send = (0, import_react13.useCallback)((choice) => onAnswer ? onAnswer(choice) : actions?.computerAppAnswer?.(ask.id, choice), [onAnswer, actions, ask.id]);
+  const { busy, error, answer } = useAnswer(send, readOnly);
+  const off = busy || readOnly;
+  return (0, import_react13.createElement)(ViewCard, {
+    ...frame3,
+    className: ["bt-approval", className].filter(Boolean).join(" "),
+    icon: icon3,
+    headMeta,
+    busy,
+    error,
+    title: t("Allow {name} to use {app}?", { name, app: ask.appName }),
+    buttons: [
+      { key: "deny", label: t("Deny"), variant: "secondary", disabled: off, onClick: () => {
+        void answer("deny");
+      } },
+      { key: "once", label: t("This time"), variant: "secondary", disabled: off, onClick: () => {
+        void answer("once");
+      } },
+      { key: "always", label: t("Always"), variant: "primary", disabled: off, onClick: () => {
+        void answer("always");
+      } },
+      {
+        key: "full",
+        label: t("Full access"),
+        variant: "danger",
+        disabled: off,
+        title: t("Allow {name} to use all apps without asking", { name }),
+        onClick: () => {
+          void answer("full");
+        }
+      }
+    ]
+  });
+}
+var import_react13, textOf, APPROVAL_CARD_CSS;
+var init_approval_card = __esm({
+  "src/client/approval-card.js"() {
+    import_react13 = require("react");
+    init_approval_helpers();
+    init_enter_key();
+    init_i18n();
+    init_overlay_hooks();
+    init_card();
+    textOf = (value) => typeof value === "string" && value.trim() !== "" ? value : "";
+    APPROVAL_CARD_CSS = `
+.bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
+/* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
+.bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
+.dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
+.bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-approval-tool{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-family:var(--bt-mono);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
+.bt-approval-code{margin:0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main));font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.bt-approval-text,.bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-approval-review{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-3);overflow-wrap:anywhere}
+.bt-approval-scope{margin:0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-q.bt-approval:not(.bt-q-raised){gap:8px}
+.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:4px}
+.bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
+.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-text,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
+.bt-approval .bt-card-kbd{display:none}
+.bt-approval:focus-within .bt-card-kbd{display:inline-flex}
+.bt-approval .bt-q-btn:disabled,.bt-approval .bt-q-submit:disabled{opacity:.5;cursor:default}
+`;
+  }
+});
+
+// src/client/index.js
+var index_exports = {};
+__export(index_exports, {
+  apply: () => apply,
+  inject: () => inject
+});
+module.exports = __toCommonJS(index_exports);
 
 // src/client/diagnostics.js
+init_i18n();
 var MAX = 30;
 var REPEAT_MS = 5 * 60 * 1e3;
 var entries = [];
@@ -26091,6 +27278,7 @@ ${REST_NOTE}`);
 }
 
 // src/client/api.js
+init_i18n();
 var ROUTE = "api/bot";
 var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/browser-off"]);
 var call = async (endpoint, payload, signal) => {
@@ -27023,6 +28211,7 @@ var stripToolCallTags = (text) => {
 };
 
 // src/client/text.js
+init_i18n();
 var MENTION_ORIGIN = "https://bots.local/";
 function linkMentions(text, bots, selfId, time, refs) {
   if (!text || !text.includes("@")) return text;
@@ -29023,6 +30212,7 @@ function createAvatarRefCache(call2) {
 }
 
 // src/client/team-core/pull.js
+init_i18n();
 var LIVE_ROSTER_FIELDS = [
   { key: "readOnly", mode: "nullable", fallback: null },
   { key: "secretStore", mode: "json", fallback: {} },
@@ -32538,6 +33728,7 @@ function useRosterPick(useRoster, fields) {
 
 // src/client/mark.js
 var import_react = require("react");
+init_i18n();
 var latestTurnOf = (list, part) => {
   const outline2 = turnOutlineOf(list, part);
   return Array.isArray(outline2) && outline2.length > 0 ? outline2.at(-1).turn : void 0;
@@ -33566,6 +34757,7 @@ function createFeedController({
 }
 
 // src/client/reload-action.js
+init_i18n();
 var hostListeners = /* @__PURE__ */ new Set();
 var reloadGuards = /* @__PURE__ */ new Set();
 function registerReloadConfirmHost(listener) {
@@ -34805,6 +35997,7 @@ function dropSession(tabKey, sessionId) {
 }
 
 // src/client/team-core/actions.js
+init_i18n();
 function sectionFoldWrites() {
   const saved = /* @__PURE__ */ new Map();
   return {
@@ -40153,842 +41346,12 @@ var RETURN_TOKENS = `
 body{--bt-return-fill:rgba(127,127,127,.08);--bt-return-fill-hover:rgba(127,127,127,.14)}
 `;
 
-// src/client/icons.js
-var import_react3 = require("react");
-function PlusIcon() {
-  return (0, import_react3.createElement)("svg", { width: 18, height: 18, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M10 3.5v13M3.5 10h13", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
-}
-function SearchIcon() {
-  return (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("circle", { cx: 8.5, cy: 8.5, r: 5.5, stroke: "currentColor", strokeWidth: 1.6, fill: "none" }), (0, import_react3.createElement)("path", { d: "M13 13l4 4", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
-}
-function SidebarIcon() {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, "aria-hidden": true },
-    (0, import_react3.createElement)("rect", { x: 3, y: 4, width: 14, height: 12, rx: 2.5 }),
-    (0, import_react3.createElement)("path", { d: "M8 4v12" })
-  );
-}
-function PeopleIcon() {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", "aria-hidden": true },
-    (0, import_react3.createElement)("circle", { cx: 7.5, cy: 7, r: 3 }),
-    (0, import_react3.createElement)("path", { d: "M2 16.5c.6-2.8 2.8-4.5 5.5-4.5s4.9 1.7 5.5 4.5" }),
-    (0, import_react3.createElement)("path", { d: "M13 4.3a3 3 0 0 1 0 5.4M15 12.4c1.6.6 2.6 2 3 4.1" })
-  );
-}
-function ArrowUpIcon() {
-  return (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M10 16V4M5 9l5-5 5 5", stroke: "currentColor", strokeWidth: 1.8, fill: "none", strokeLinecap: "round", strokeLinejoin: "round" }));
-}
-function StopIcon() {
-  return (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true }, (0, import_react3.createElement)("rect", { x: 5, y: 5, width: 10, height: 10, rx: 2 }));
-}
-function MicIcon({ size = 16 }) {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: size, height: size, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", "aria-hidden": true },
-    (0, import_react3.createElement)("rect", { x: 7, y: 2.5, width: 6, height: 10, rx: 3, fill: "currentColor", stroke: "none" }),
-    (0, import_react3.createElement)("path", { d: "M4.5 9.5a5.5 5.5 0 0 0 11 0M10 15v2.5" })
-  );
-}
-function WaveIcon({ size = 16 }) {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: size, height: size, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
-    [[3, 7.5, 5], [6.5, 4.5, 11], [10, 2.5, 15], [13.5, 5.5, 9], [17, 8, 4]].map(([x, y, height]) => (0, import_react3.createElement)("rect", { key: x, x: x - 1, y, width: 2, height, rx: 1 }))
-  );
-}
-function ShareIcon() {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-    (0, import_react3.createElement)("path", { d: "M10 12.5V3M6.5 6.5L10 3l3.5 3.5M4 11v4.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V11" })
-  );
-}
-function CloseIcon() {
-  return (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M5 5l10 10M15 5L5 15", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
-}
-var ChevronLeftIcon = () => (0, import_react3.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M12.5 4.5L7 10l5.5 5.5" }));
-var ChevronRightIcon = () => (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M7.5 4.5L13 10l-5.5 5.5" }));
-var ChevronDownIcon = () => (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M5 7.5L10 12.5L15 7.5" }));
-var ChevronUpIcon = () => (0, import_react3.createElement)("svg", { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M5 12.5L10 7.5l5 5" }));
-var lineIcon = (paths) => function LineIcon() {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-    paths.map((d, index) => (0, import_react3.createElement)("path", { key: index, d }))
-  );
-};
-var CLOUD = "M6.5 15.25H5.75a3.25 3.25 0 0 1-.55-6.45 4.75 4.75 0 0 1 9.2-1.1 3.75 3.75 0 0 1 .1 7.55H13.5";
-function CloudDownloadIcon({ done = false }) {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-    (0, import_react3.createElement)("path", { d: CLOUD }),
-    done ? (0, import_react3.createElement)("path", { d: "M7.75 13.25l1.75 1.75 3-3.25" }) : (0, import_react3.createElement)("g", { className: "bt-cloud-arrow" }, (0, import_react3.createElement)("path", { d: "M10 9.75v7" }), (0, import_react3.createElement)("path", { d: "M7.75 14.5L10 16.75l2.25-2.25" }))
-  );
-}
-var SmileIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M7.3 11.6a3.4 3.4 0 0 0 5.4 0", "M7.75 8.25h.01M12.25 8.25h.01"]);
-var ReplyIcon = lineIcon(["M8 5L4 9l4 4", "M4 9h7.5a4.5 4.5 0 0 1 4.5 4.5V15"]);
-var DotsIcon = lineIcon(["M5 10h.01M10 10h.01M15 10h.01"]);
-var CheckIcon = lineIcon(["M4.5 10.5l3.5 3.5 7.5-8"]);
-var GlobeIcon = lineIcon(["M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14z", "M3 10h14", "M10 3c2 2.2 2.9 4.5 2.9 7S12 14.8 10 17c-2-2.2-2.9-4.5-2.9-7S8 5.2 10 3z"]);
-function GripIcon() {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 15, height: 15, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
-    [[7.5, 5], [12.5, 5], [7.5, 10], [12.5, 10], [7.5, 15], [12.5, 15]].map(([cx, cy]) => (0, import_react3.createElement)("circle", { key: `${cx}-${cy}`, cx, cy, r: 1.25 }))
-  );
-}
-var RefreshIcon = lineIcon(["M15.5 8.5A5.75 5.75 0 0 0 5 6.6", "M4.5 3.75v3.5H8", "M4.5 11.5A5.75 5.75 0 0 0 15 13.4", "M15.5 16.25v-3.5H12"]);
-var MoveIcon = lineIcon(["M3.5 10h9.5", "M9.5 6l4 4-4 4", "M16.5 4.5v11"]);
-var ArrowDownIcon = lineIcon(["M10 4v12", "M5 11l5 5 5-5"]);
-var DownloadIcon = lineIcon(["M10 3.5v9", "M6.5 9.5L10 13l3.5-3.5", "M4 16h12"]);
-var GaugeIcon = lineIcon(["M3.5 13.5a6.5 6.5 0 1 1 13 0", "M10 13.5l3-4", "M10 13.5h.01"]);
-var PhoneIcon = lineIcon(["M7 2.5h6A1.5 1.5 0 0 1 14.5 4v12a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 16V4A1.5 1.5 0 0 1 7 2.5z", "M9 15h2"]);
-var PlugIcon = lineIcon(["M7 3v4M13 3v4", "M5 7h10v2.5a5 5 0 0 1-10 0z", "M10 14.5V17"]);
-var CalendarIcon = lineIcon(["M5.5 5h9A1.5 1.5 0 0 1 16 6.5v8a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 4 14.5v-8A1.5 1.5 0 0 1 5.5 5z", "M4 8.75h12", "M7.25 3.5v3M12.75 3.5v3"]);
-var ConnectorIcon = lineIcon(["M7 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z", "M18 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0z", "M7 10h6"]);
-var SwitchIcon = lineIcon(["M4 7h9.5M10.5 3.5L14 7l-3.5 3.5", "M16 13H6.5M9.5 9.5L6 13l3.5 3.5"]);
-var SignOutIcon = lineIcon(["M8.5 17H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h2.5", "M10 10h6.5", "M13.5 7l3 3-3 3"]);
-var SignInIcon = lineIcon(["M11.5 3H14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-2.5", "M3.5 10H10", "M7 7l3 3-3 3"]);
-var PaperclipIcon = lineIcon(["M15.5 9.5l-5.6 5.6a3.4 3.4 0 0 1-4.8-4.8l6.1-6.1a2.25 2.25 0 0 1 3.2 3.2l-6 6a1.1 1.1 0 0 1-1.6-1.6l5.5-5.5"]);
-var TextIcon = lineIcon(["M4 5h12", "M4 8.5h12", "M4 12h9", "M4 15.5h6"]);
-var ClockIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M10 6.5V10l2.5 1.5"]);
-var GearIcon = lineIcon(["M10 7.4a2.6 2.6 0 1 1 0 5.2 2.6 2.6 0 0 1 0-5.2z", "M7.85 4.4l.29-1.87a7.7 7.7 0 0 1 3.72 0l.29 1.87a6 6 0 0 1 1.63.94l1.76-.69a7.7 7.7 0 0 1 1.86 3.23l-1.47 1.18a6 6 0 0 1 0 1.88l1.47 1.18a7.7 7.7 0 0 1-1.86 3.23l-1.76-.69a6 6 0 0 1-1.63.94l-.29 1.87a7.7 7.7 0 0 1-3.72 0l-.29-1.87a6 6 0 0 1-1.63-.94l-1.76.69a7.7 7.7 0 0 1-1.86-3.23l1.47-1.18a6 6 0 0 1 0-1.88L2.6 7.88a7.7 7.7 0 0 1 1.86-3.23l1.76.69a6 6 0 0 1 1.63-.94z"]);
-var PinIcon = lineIcon(["M12.5 3l4.5 4.5-3 1.5-2.5 2.5.5 3.5-1.5 1.5L7 13 3.5 16.5", "M7 13l-3.5-3.5L5 8l3.5.5L11 6l1.5-3"]);
-function PinMarkIcon() {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 12, height: 12, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
-    (0, import_react3.createElement)(
-      "g",
-      { transform: "rotate(45 10 10)" },
-      (0, import_react3.createElement)("path", { d: "M8 2.5h4a.9.9 0 0 1 0 1.8h-.4v4.1c0 1.4 1.1 2.6 2.6 3.1l.7.3v1.5H5.1v-1.5l.7-.3c1.5-.5 2.6-1.7 2.6-3.1V4.3H8a.9.9 0 0 1 0-1.8z" }),
-      (0, import_react3.createElement)("path", { d: "M9.35 13.3h1.3v3.6L10 18l-.65-1.1z" })
-    )
-  );
-}
-var UnreadIcon = lineIcon(["M10 3.5a4.5 4.5 0 0 0-4.5 4.5v3L4 13.5h12L14.5 11V8", "M8.3 16a1.8 1.8 0 0 0 3.4 0", "M15.5 3.2a1.6 1.6 0 1 1 0 3.2 1.6 1.6 0 0 1 0-3.2z"]);
-var PencilIcon = lineIcon(["M9 4H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-3", "M14.3 3.7a1.6 1.6 0 0 1 2.3 2.3L10.5 12l-3 .8.8-3z"]);
-var DiffIcon = lineIcon(["M5.5 3.5h5l4 4v9h-9z", "M10.5 3.5V8h4", "M7.5 11h5", "M7.5 13.5h3"]);
-var FileIcon = lineIcon(["M5.5 3.5h5.5l3.5 3.5v9.5h-9z", "M11 3.5V7h3.5"]);
-var ImageIcon = lineIcon(["M3.5 4.5h13A1.5 1.5 0 0 1 18 6v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 14V6a1.5 1.5 0 0 1 1.5-1.5z", "M6.5 8.2a1.1 1.1 0 1 0 0 .01", "M3 14l4.2-4.2 3.2 3.2 2.4-2.2 4.2 3.2"]);
-var ListCheckIcon = lineIcon(["M4 6l1.5 1.5L8 5", "M10.5 6.25h5.5", "M4 10.5l1.5 1.5L8 9.5", "M10.5 10.75h5.5", "M4.5 15h1.5", "M10.5 15h5.5"]);
-var CodeIcon = lineIcon(["M7 6.5L3.5 10 7 13.5", "M13 6.5L16.5 10 13 13.5", "M11.2 4.5l-2.4 11"]);
-var InfoIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M10 9.25v4", "M10 6.6h.01"]);
-var ShieldIcon = lineIcon(["M10 2.75l6 2.5v4.5c0 3.7-2.55 6.45-6 7.5-3.45-1.05-6-3.8-6-7.5v-4.5z", "M7.5 10.25l1.75 1.75 3.25-3.5"]);
-var StarLineIcon = lineIcon(["M10 3l2.1 4.3 4.7.7-3.4 3.3.8 4.7L10 13.8 5.8 16l.8-4.7L3.2 8l4.7-.7z"]);
-var CopyIcon = lineIcon(["M8.5 7h6A1.5 1.5 0 0 1 16 8.5v6a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 7 14.5v-6A1.5 1.5 0 0 1 8.5 7z", "M4 12.5V5.5A1.5 1.5 0 0 1 5.5 4H13"]);
-function QuoteIcon({ size = 14 } = {}) {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: size, height: size, viewBox: "0 0 20 20", fill: "currentColor", "aria-hidden": true },
-    (0, import_react3.createElement)("path", { d: "M8.4 6.2c-2.2 1-3.5 2.7-3.6 5h1.8A1.9 1.9 0 0 1 8.5 13v1.1A1.9 1.9 0 0 1 6.6 16H5.4a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2zm7.2 0c-2.2 1-3.5 2.7-3.6 5h1.8a1.9 1.9 0 0 1 1.9 1.9v1.1a1.9 1.9 0 0 1-1.9 1.9h-1.2a2.4 2.4 0 0 1-2.4-2.4v-.8c0-3.7 1.8-6.4 4.8-7.8l.6 1.2z" })
-  );
-}
-var EyeIcon = lineIcon(["M2.5 10s2.8-4.75 7.5-4.75S17.5 10 17.5 10s-2.8 4.75-7.5 4.75S2.5 10 2.5 10z", "M10 8a2 2 0 1 0 0 4 2 2 0 0 0 0-4z"]);
-var HideIcon = lineIcon(["M3 3l14 14", "M8.6 5.2A7.6 7.6 0 0 1 10 5c4.5 0 7 5 7 5a12.6 12.6 0 0 1-2 2.6M12.2 14.5A6.8 6.8 0 0 1 10 15c-4.5 0-7-5-7-5a12.4 12.4 0 0 1 3-3.4", "M8.5 8.5a2 2 0 0 0 3 3"]);
-var ThumbUpIcon = lineIcon(["M6.5 9.25v7.25H4a1 1 0 0 1-1-1v-5.25a1 1 0 0 1 1-1z", "M6.5 9.25l2.8-5.5a1.5 1.5 0 0 1 2.7 1.1l-.65 3.15h4.1a1.5 1.5 0 0 1 1.46 1.84l-1.12 4.75a1.5 1.5 0 0 1-1.46 1.16H6.5"]);
-var ThumbDownIcon = lineIcon(["M6.5 10.75V3.5H4a1 1 0 0 0-1 1v5.25a1 1 0 0 0 1 1z", "M6.5 10.75l2.8 5.5a1.5 1.5 0 0 0 2.7-1.1l-.65-3.15h4.1a1.5 1.5 0 0 0 1.46-1.84l-1.12-4.75a1.5 1.5 0 0 0-1.46-1.16H6.5"]);
-var PauseIcon = lineIcon(["M7.5 5v10", "M12.5 5v10"]);
-var ResumeIcon = lineIcon(["M7 4.8v10.4a.5.5 0 0 0 .77.42l8-5.2a.5.5 0 0 0 0-.84l-8-5.2A.5.5 0 0 0 7 4.8z"]);
-var TrashIcon = lineIcon(["M3.5 5.5h13", "M8 5.5V4a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5", "M5 5.5l.7 10A1.5 1.5 0 0 0 7.2 17h5.6a1.5 1.5 0 0 0 1.5-1.5l.7-10", "M8.5 9v4.5M11.5 9v4.5"]);
-var DuplicateIcon = lineIcon(["M7 7h8.5v9.5H7z", "M4.5 13V3.5H13", "M11.25 9.5v4.5M9 11.75h4.5"]);
-var PersonIcon = lineIcon(["M10 3.5a3 3 0 1 1 0 6 3 3 0 0 1 0-6z", "M4 16.5c.7-3 3.1-4.8 6-4.8s5.3 1.8 6 4.8"]);
-var ArchiveIcon = lineIcon(["M3.5 4.5h13v3h-13z", "M4.5 7.5v8h11v-8", "M8.5 10.5h3"]);
-var StackIcon = lineIcon(["M10 3.5l6.5 3.25L10 10 3.5 6.75z", "M3.5 10L10 13.25 16.5 10", "M3.5 13.25L10 16.5l6.5-3.25"]);
-var SpinnerIcon = lineIcon(["M10 3.5a6.5 6.5 0 1 1-6.5 6.5"]);
-var SlidersIcon = lineIcon(["M4 6.5h5M12.5 6.5H16M4 13.5h4M11.5 13.5H16", "M10.5 4.5v4M9.5 11.5v4"]);
-var MemoryIcon = lineIcon(["M5.5 3.5h8A1.5 1.5 0 0 1 15 5v10a1.5 1.5 0 0 1-1.5 1.5h-8z", "M5.5 3.5v13", "M8.5 7.5h3.5M8.5 10.5h2.5", "M12 3.5v4l1-.8 1 .8"]);
-var TerminalIcon = lineIcon(["M4.5 4h11A1.5 1.5 0 0 1 17 5.5v9a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-9A1.5 1.5 0 0 1 4.5 4z", "M6.5 8l2.5 2.5L6.5 13", "M11 13h3.5"]);
-var FolderIcon = lineIcon(["M3 6A1.5 1.5 0 0 1 4.5 4.5h3.2l1.8 2h6A1.5 1.5 0 0 1 17 8v6.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5z"]);
-var MonitorIcon = lineIcon(["M3.5 4.5h13A1.5 1.5 0 0 1 18 6v7a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 13V6a1.5 1.5 0 0 1 1.5-1.5z", "M8 17.5h4", "M10 14.5v3"]);
-var SideIcon = lineIcon(["M4.5 4h11A1.5 1.5 0 0 1 17 5.5v6a1.5 1.5 0 0 1-1.5 1.5H9L5.5 16v-3h-1A1.5 1.5 0 0 1 3 11.5v-6A1.5 1.5 0 0 1 4.5 4z", "M6.5 7h7", "M6.5 10h4.5"]);
-var GoalIcon = lineIcon(["M15.1 8.8A6.5 6.5 0 1 1 11.2 4.9", "M9 8a3 3 0 1 0 0 6 3 3 0 1 0 0-6", "M9 11l7.5-7.5", "M14.6 2.8v2.6h2.6"]);
-var ChatsIcon = lineIcon(["M3.5 5.5A1.5 1.5 0 0 1 5 4h7a1.5 1.5 0 0 1 1.5 1.5V10A1.5 1.5 0 0 1 12 11.5H8L5 14v-2.5A1.5 1.5 0 0 1 3.5 10z", "M13.5 7.5H15A1.5 1.5 0 0 1 16.5 9v4.5A1.5 1.5 0 0 1 15 15v2l-2.5-2h-3A1.5 1.5 0 0 1 8 13.5V13"]);
-var ApiIcon = lineIcon(["M7 6.5L3.5 10 7 13.5", "M13 6.5L16.5 10 13 13.5", "M11 4.5L9 15.5"]);
-var ImIcon = lineIcon(["M6.5 3.5h7A1.5 1.5 0 0 1 15 5v10a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 5 15V5a1.5 1.5 0 0 1 1.5-1.5z", "M8 15.8h4", "M8 6.5h4A1 1 0 0 1 13 7.5v2a1 1 0 0 1-1 1h-2.5L8 12v-5.5A1 1 0 0 1 8 6.5z"]);
-var QueueIcon = lineIcon(["M4 6h12", "M4 10h12", "M4 14h8", "M14 12.5l2 1.5-2 1.5"]);
-var LayersIcon = lineIcon(["M10 3.5L3 7.25 10 11l7-3.75z", "M3 10.5L10 14.25l7-3.75", "M3 13.75L10 17.5l7-3.75"]);
-var BlocksIcon = lineIcon(["M3.5 3.5h5v5h-5z", "M3.5 11.5h5v5h-5z", "M11.5 11.5h5v5h-5z", "M14 3.5l2.5 2.5L14 8.5 11.5 6z"]);
-var SendIcon = lineIcon(["M16.8 3.5L9.5 10.8", "M16.8 3.5l-4.6 13-2.7-5.7-5.7-2.7z"]);
-var CompassIcon = lineIcon(["M10 3.25a6.75 6.75 0 1 1 0 13.5 6.75 6.75 0 0 1 0-13.5z", "M12.9 7.1l-1.7 4.1-4.1 1.7 1.7-4.1z"]);
-var PaletteIcon = lineIcon(["M10 3.25a6.75 6.75 0 1 0 0 13.5h1.2a1.7 1.7 0 0 0 1.2-2.9 1.7 1.7 0 0 1 1.2-2.9h1.2a2.2 2.2 0 0 0 2.1-2.5A6.75 6.75 0 0 0 10 3.25z", "M7.1 8.6h.01M9.5 6.6h.01M12.7 7.6h.01"]);
-var KeyboardIcon = lineIcon(["M3 6.5A1.5 1.5 0 0 1 4.5 5h11A1.5 1.5 0 0 1 17 6.5v7A1.5 1.5 0 0 1 15.5 15h-11A1.5 1.5 0 0 1 3 13.5z", "M5.5 8.25h1M8.5 8.25h1M11.5 8.25h1M14 8.25h.5", "M5.5 10.75h1M13.5 10.75h1M7.75 12.25h4.5"]);
-var PuzzleIcon = lineIcon(["M8 3.5a1.5 1.5 0 0 1 3 0v1.25h3.5a1 1 0 0 1 1 1v3.5h1.25a1.5 1.5 0 0 1 0 3H15.5v3.25a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1H8z"]);
-var ResetIcon = lineIcon(["M4 8.2A6.2 6.2 0 1 1 5.4 14.3", "M3.6 4.4v3.9h3.9"]);
-var LockIcon = lineIcon(["M6.5 9V7a3.5 3.5 0 0 1 7 0v2", "M4.5 9h11a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2z"]);
-var WarnIcon = lineIcon(["M10 3.5l7 12.5H3z", "M10 8.5v3.5", "M10 14.2h.01"]);
-var SETTINGS_ICONS = { guide: CompassIcon, general: GearIcon, appearance: PaletteIcon, bots: PeopleIcon, groups: ChatsIcon, im: SendIcon, usage: GaugeIcon };
-function OverviewIcon() {
-  return (0, import_react3.createElement)(
-    "svg",
-    { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, "aria-hidden": true },
-    (0, import_react3.createElement)("rect", { x: 3, y: 3, width: 6, height: 6, rx: 1.8 }),
-    (0, import_react3.createElement)("rect", { x: 11, y: 3, width: 6, height: 6, rx: 1.8 }),
-    (0, import_react3.createElement)("rect", { x: 3, y: 11, width: 6, height: 6, rx: 1.8 }),
-    (0, import_react3.createElement)("rect", { x: 11, y: 11, width: 6, height: 6, rx: 1.8 })
-  );
-}
-
-// src/client/ui/card.js
-var import_react4 = require("react");
-var ACTION_CLASS = {
-  primary: "bt-q-submit",
-  secondary: "bt-q-btn",
-  danger: "bt-q-btn bt-card-btn-danger"
-};
-function renderActionButton(item, index) {
-  if (!item) return null;
-  if (typeof item !== "object" || !("label" in item)) return item;
-  const cls = [ACTION_CLASS[item.variant ?? "secondary"] ?? "bt-q-btn", item.className].filter(Boolean).join(" ");
-  const content = !item.icon && !item.kbd ? [item.label] : [
-    item.icon ? item.icon : null,
-    (0, import_react4.createElement)("span", null, item.label),
-    item.kbd ? (0, import_react4.createElement)("kbd", { className: "bt-card-kbd", "aria-hidden": true }, item.kbd) : null
-  ];
-  return (0, import_react4.createElement)("button", {
-    key: item.key ?? index,
-    type: item.type ?? "button",
-    className: cls,
-    disabled: item.disabled,
-    title: item.title,
-    "aria-label": item.ariaLabel,
-    onClick: item.onClick
-  }, ...content);
-}
-function CardFrame({
-  mode = "inline",
-  raised = false,
-  as = "section",
-  icon: icon3 = null,
-  dotTone = null,
-  title = null,
-  titleId: givenTitleId = null,
-  detail = null,
-  headMeta = null,
-  badge = null,
-  header = null,
-  onDismiss = null,
-  dismissLabel = "",
-  dismissTitle = "",
-  dismissDisabled = false,
-  error = "",
-  buttons = null,
-  footer = null,
-  hidden = false,
-  busy = false,
-  className = "",
-  wrapperClassName = "",
-  headClassName = "",
-  footClassName = "",
-  role = "group",
-  ariaLabel = void 0,
-  ariaDescribedBy = void 0,
-  tabIndex = void 0,
-  cardRef = null,
-  dataAttrs = null,
-  onSubmit = void 0,
-  onFocus = void 0,
-  onBlur = void 0,
-  onFocusCapture = void 0,
-  onPointerDownCapture = void 0,
-  onKeyDown = void 0,
-  onKeyUpCapture = void 0,
-  onCompositionStartCapture = void 0,
-  onCompositionEndCapture = void 0,
-  wrap: wrap2 = true,
-  children = null
-}) {
-  const autoTitleId = (0, import_react4.useId)();
-  const titleId = givenTitleId ?? (title ? autoTitleId : void 0);
-  const dock = mode === "dock" || raised === true;
-  const cardClasses = ["bt-q", dock ? "bt-q-raised" : "", className].filter(Boolean).join(" ");
-  const hasHead = Boolean(icon3 || dotTone || title || detail || headMeta || badge || onDismiss);
-  const footNode = footer !== null && footer !== void 0 ? footer : Array.isArray(buttons) && buttons.some(Boolean) ? (0, import_react4.createElement)(
-    "div",
-    { className: footClassName ? `bt-q-foot ${footClassName}` : "bt-q-foot" },
-    buttons.map(renderActionButton)
-  ) : null;
-  const card = (0, import_react4.createElement)(
-    as,
-    {
-      ref: cardRef,
-      className: cardClasses,
-      role: as === "form" ? void 0 : role,
-      "aria-label": ariaLabel,
-      "aria-labelledby": ariaLabel ? void 0 : titleId,
-      "aria-describedby": ariaDescribedBy,
-      "aria-busy": busy || void 0,
-      tabIndex,
-      onSubmit,
-      onFocus,
-      onBlur,
-      onFocusCapture: wrap2 ? void 0 : onFocusCapture,
-      onPointerDownCapture: wrap2 ? void 0 : onPointerDownCapture,
-      onKeyDown,
-      onKeyUpCapture,
-      onCompositionStartCapture,
-      onCompositionEndCapture,
-      style: !wrap2 && hidden ? { display: "none" } : void 0,
-      ...dataAttrs
-    },
-    header !== null ? header : hasHead ? (0, import_react4.createElement)(
-      "div",
-      { className: headClassName ? `bt-q-head ${headClassName}` : "bt-q-head" },
-      dotTone ? (0, import_react4.createElement)("span", { className: "bt-card-dot", "data-tone": dotTone, "aria-hidden": true }) : null,
-      icon3 ? (0, import_react4.createElement)("span", { className: "bt-card-icon", "aria-hidden": true }, icon3) : null,
-      (0, import_react4.createElement)(
-        "div",
-        { className: "bt-q-text" },
-        title ? (0, import_react4.createElement)("p", { className: "bt-q-title", id: titleId }, title) : null,
-        detail ? (0, import_react4.createElement)("div", { className: "bt-q-detail" }, detail) : null,
-        headMeta
-      ),
-      badge,
-      onDismiss ? (0, import_react4.createElement)("button", {
-        type: "button",
-        className: "bt-q-x",
-        "aria-label": dismissLabel || t("Dismiss"),
-        title: dismissTitle || dismissLabel || t("Dismiss"),
-        disabled: dismissDisabled,
-        onClick: onDismiss
-      }, (0, import_react4.createElement)(CloseIcon)) : null
-    ) : null,
-    children,
-    error ? (0, import_react4.createElement)("div", { className: "bt-card-error", role: "alert" }, error) : null,
-    footNode
-  );
-  if (!wrap2) return card;
-  const wrapClasses = [dock ? "bt-q-dock" : "bt-q-inline", wrapperClassName].filter(Boolean).join(" ");
-  return (0, import_react4.createElement)("div", {
-    className: wrapClasses,
-    style: hidden ? { display: "none" } : void 0,
-    onFocusCapture,
-    onPointerDownCapture
-  }, card);
-}
-function SettledFrame({
-  title = null,
-  icon: icon3 = null,
-  badge = null,
-  checked = false,
-  checkedLabel = "",
-  dismissed = false,
-  answered = false,
-  inline = true,
-  expandable = false,
-  open = false,
-  onToggle = null,
-  onCardClick = null,
-  cardRef = null,
-  bodyRef = null,
-  showBody = false,
-  leaving = false,
-  foldTop = 44,
-  className = "",
-  ariaLabel = void 0,
-  dataAttrs = null,
-  summary = null,
-  children = null
-}) {
-  const cardClasses = [
-    "bt-q",
-    "bt-q-settled",
-    answered ? "bt-q-answered" : "",
-    dismissed ? "bt-q-dismissed" : "",
-    className
-  ].filter(Boolean).join(" ");
-  const statusTrailing = badge ?? (checked ? (0, import_react4.createElement)("span", { className: "bt-q-check", title: checkedLabel || t("Done") }, (0, import_react4.createElement)(CheckIcon)) : null);
-  const head = expandable ? (0, import_react4.createElement)(
-    "button",
-    {
-      type: "button",
-      className: "bt-q-head bt-q-fold",
-      "aria-expanded": open,
-      title: open ? t("Show less") : t("Show more"),
-      onClick: onToggle
-    },
-    icon3 ? (0, import_react4.createElement)("span", { className: "bt-card-icon", "aria-hidden": true }, icon3) : null,
-    (0, import_react4.createElement)("span", { className: "bt-q-text" }, title ? (0, import_react4.createElement)("span", { className: "bt-q-title" }, title) : null),
-    statusTrailing,
-    (0, import_react4.createElement)("span", { className: "bt-q-chevron", "aria-hidden": true }, (0, import_react4.createElement)(ChevronDownIcon))
-  ) : icon3 || title || statusTrailing ? (0, import_react4.createElement)(
-    "div",
-    { className: "bt-q-head" },
-    icon3 ? (0, import_react4.createElement)("span", { className: "bt-card-icon", "aria-hidden": true }, icon3) : null,
-    (0, import_react4.createElement)("div", { className: "bt-q-text" }, title ? (0, import_react4.createElement)("p", { className: "bt-q-title" }, title) : null),
-    statusTrailing
-  ) : null;
-  const body = (0, import_react4.createElement)(
-    "div",
-    {
-      ref: cardRef,
-      className: cardClasses,
-      role: "group",
-      "aria-label": ariaLabel ?? (typeof title === "string" ? title : void 0),
-      "data-open": open ? "" : void 0,
-      "data-folding": leaving ? "" : void 0,
-      "data-expandable": expandable ? "" : void 0,
-      onClick: expandable && !open ? onCardClick : void 0,
-      ...dataAttrs
-    },
-    head,
-    !open ? summary : null,
-    showBody ? (0, import_react4.createElement)("div", {
-      ref: bodyRef,
-      className: "bt-q-expand",
-      "data-leaving": leaving ? "" : void 0,
-      style: leaving ? { "--bt-fold-top": `${foldTop}px` } : void 0
-    }, children) : null
-  );
-  return inline ? (0, import_react4.createElement)("div", { className: "bt-q-inline" }, body) : body;
-}
-var blueprintCard = null;
-function setBlueprintCard(component) {
-  blueprintCard = component;
-}
-function ViewCard(props) {
-  if (props.view !== void 0) {
-    if (blueprintCard === null) throw new Error("ViewCard: import view-card.js to draw a show_view blueprint");
-    return (0, import_react4.createElement)(blueprintCard, props);
-  }
-  const { settled = false, children, ...rest } = props;
-  const kids = children === void 0 ? [] : Array.isArray(children) ? children : [children];
-  return (0, import_react4.createElement)(settled ? SettledFrame : CardFrame, rest, ...kids);
-}
-function CardShell({
-  icon: icon3 = null,
-  label,
-  summary = null,
-  summaryTitle = void 0,
-  badges = null,
-  headerAction = null,
-  phase = void 0,
-  isError = false,
-  duration = null,
-  expanded = false,
-  onToggle = null,
-  hasBody = false,
-  className = "",
-  children = null
-}) {
-  const running = phase === "preparing" || phase === "start";
-  const headButton = (0, import_react4.createElement)(
-    "button",
-    {
-      type: "button",
-      className: "dsb-tool-head",
-      disabled: !hasBody,
-      "aria-expanded": hasBody ? expanded : void 0,
-      onClick: hasBody ? onToggle : void 0
-    },
-    (0, import_react4.createElement)("span", { className: "dsb-tool-dot", "aria-hidden": true }),
-    icon3 ? (0, import_react4.createElement)("span", { className: "dsb-tool-icon", "aria-hidden": true }, typeof icon3 === "function" ? (0, import_react4.createElement)(icon3) : icon3) : null,
-    (0, import_react4.createElement)("span", { className: "dsb-tool-name" }, label),
-    summary ? (0, import_react4.createElement)("span", { className: "dsb-tool-summary", title: summaryTitle ?? (typeof summary === "string" ? summary : void 0) }, summary) : null,
-    (0, import_react4.createElement)(
-      "span",
-      { className: "dsb-tool-meta" },
-      badges,
-      running ? (0, import_react4.createElement)("span", { className: "dsb-tool-state" }, t("Running")) : isError && (!badges || Array.isArray(badges) && badges.length === 0) ? (0, import_react4.createElement)("span", { className: "dsb-tool-state" }, t("Error")) : duration ? (0, import_react4.createElement)("span", { className: "dsb-tool-time" }, duration) : null,
-      hasBody ? (0, import_react4.createElement)("span", { className: "dsb-tool-chev", "aria-hidden": true }, (0, import_react4.createElement)(ChevronRightIcon)) : null
-    )
-  );
-  return (0, import_react4.createElement)(
-    "div",
-    {
-      className: className ? `dsb-tool ${className}` : "dsb-tool",
-      "data-phase": phase,
-      "data-error": isError || void 0,
-      "data-open": expanded || void 0
-    },
-    headerAction ? (0, import_react4.createElement)(
-      "div",
-      { className: "dsb-tool-head-row" },
-      headButton,
-      (0, import_react4.createElement)("div", { className: "dsb-tool-head-action" }, headerAction)
-    ) : headButton,
-    expanded && hasBody ? (0, import_react4.createElement)("div", { className: "dsb-tool-body" }, children) : null
-  );
-}
-function CardDock({ className = "", children }) {
-  return (0, import_react4.createElement)("div", { className: className ? `bt-card-dock ${className}` : "bt-card-dock" }, children);
-}
-var CARD_CSS = `
-:where(.bt-card-dock){display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;min-width:0}
-:where(.bt-card-dock:empty){display:none}
-:where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:22px}
-:where(.bt-card-dot){flex:none;width:8px;height:8px;margin-top:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
-:where(.bt-card-dot[data-tone=star]){background:var(--bt-star)}
-:where(.bt-card-dot[data-tone=warn]){background:var(--bt-warn)}
-:where(.bt-card-dot[data-tone=danger]){background:var(--bt-danger)}
-:where(.bt-card-dot[data-tone=green]){background:var(--bt-green)}
-:where(.bt-card-error){margin:8px 16px 0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger);font-size:12px;line-height:16px;overflow-wrap:anywhere}
-:where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
-.bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
-.bt-q-submit .bt-card-kbd{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 44%,transparent);font-weight:600;opacity:1}
-.bt-q:not(.bt-q-raised)>.bt-card-error{margin:0}
-.bt-q-raised>.bt-card-error{margin:0 16px 8px 20px}
-.bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
-:where(.bt-q-foot){flex-wrap:wrap}
-:where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}
-@media (prefers-reduced-motion:reduce){:where(.bt-q-foot>button){transition:none}}
-`;
-
-// src/client/popup-ownership.js
-var owners = /* @__PURE__ */ new Map();
-function messagePopupRoot(anchor) {
-  const history = anchor.closest("[data-bt-history]");
-  return history?.querySelector("[data-bt-history-popups]") ?? anchor.ownerDocument.body;
-}
-function registerPopupOwner(owner, popup) {
-  owners.set(popup, owner);
-  return () => {
-    owners.delete(popup);
-  };
-}
-function ownedPopups(roots) {
-  const allowed2 = [...roots];
-  for (let index = 0; index < allowed2.length; index += 1) {
-    for (const [popup, owner] of owners) {
-      const element = popup.current;
-      if (element?.isConnected && !element.hasAttribute("data-leaving") && allowed2[index].contains(owner.current) && !allowed2.some((root) => root.contains(element))) allowed2.push(element);
-    }
-  }
-  return allowed2.slice(roots.length);
-}
-
-// src/client/overlay-hooks.js
-var import_react5 = require("react");
-var useSafeLayoutEffect = typeof window !== "undefined" && typeof document !== "undefined" && typeof import_react5.useLayoutEffect === "function" ? import_react5.useLayoutEffect : import_react5.useEffect;
-var inertLocks = /* @__PURE__ */ new WeakMap();
-function acquireInert(element) {
-  if (!element || typeof element !== "object") return;
-  const existing = inertLocks.get(element);
-  if (existing) {
-    existing.count += 1;
-    element.inert = true;
-    return;
-  }
-  inertLocks.set(element, { count: 1, initial: Boolean(element.inert) });
-  element.inert = true;
-}
-function releaseInert(element) {
-  if (!element || typeof element !== "object") return;
-  const existing = inertLocks.get(element);
-  if (!existing) return;
-  existing.count -= 1;
-  if (existing.count <= 0) {
-    inertLocks.delete(element);
-    element.inert = existing.initial;
-  }
-}
-function useInert(ref, active) {
-  useSafeLayoutEffect(() => {
-    const element = ref.current;
-    if (!active || !element) return void 0;
-    acquireInert(element);
-    return () => releaseInert(element);
-  }, [ref, active]);
-}
-var FOCUSABLE_SELECTOR = "button,input,select,textarea,a[href],[tabindex],[contenteditable],summary,audio[controls],video[controls]";
-function isElementFocusable(element, doc, requireRects) {
-  if (!element || typeof element.focus !== "function") return false;
-  if (element.tabIndex < 0) return false;
-  if (typeof element.matches === "function" && element.matches(":disabled")) return false;
-  if (element.disabled === true || element.hidden === true) return false;
-  if (typeof element.closest === "function" && (element.closest("[inert]") || element.closest("[hidden]"))) return false;
-  const style = doc?.defaultView?.getComputedStyle?.(element);
-  if (style && (style.display === "none" || style.visibility === "hidden")) return false;
-  if (requireRects && typeof element.getClientRects === "function" && element.getClientRects().length === 0) return false;
-  return true;
-}
-function collectFocusableControls(roots, doc) {
-  const seen = /* @__PURE__ */ new Set();
-  const controls = [];
-  for (const root of roots) {
-    if (!root || typeof root.querySelectorAll !== "function") continue;
-    const requireRects = typeof root.getClientRects === "function" && root.getClientRects().length > 0;
-    const candidates = [root, ...root.querySelectorAll(FOCUSABLE_SELECTOR)];
-    for (const element of candidates) {
-      if (seen.has(element)) continue;
-      if (!isElementFocusable(element, doc, requireRects)) continue;
-      seen.add(element);
-      controls.push(element);
-    }
-  }
-  return controls;
-}
-function activeModalsIn(doc) {
-  if (!doc || typeof doc.querySelectorAll !== "function") return [];
-  return [...doc.querySelectorAll('[aria-modal="true"], [role="alertdialog"]')].filter((modal) => !(typeof modal.closest === "function" && modal.closest("[data-leaving]")));
-}
-function hasHigherModalThan(container, doc) {
-  const modals = activeModalsIn(doc);
-  if (modals.length === 0) return false;
-  let selfIdx = -1;
-  for (let i = 0; i < modals.length; i += 1) {
-    const modal = modals[i];
-    if (modal === container || typeof container.contains === "function" && container.contains(modal)) {
-      selfIdx = i;
-    }
-  }
-  if (selfIdx < 0) return modals.length > 0;
-  for (let i = selfIdx + 1; i < modals.length; i += 1) {
-    const modal = modals[i];
-    if (modal === container || typeof container.contains === "function" && container.contains(modal)) continue;
-    return true;
-  }
-  return false;
-}
-function useModalFocusTrap(containerRef, active = true, { initialFocusRef, isolateRootRef } = {}) {
-  useSafeLayoutEffect(() => {
-    if (!active) return void 0;
-    const container = containerRef?.current ?? null;
-    const doc = container?.ownerDocument ?? (typeof document === "undefined" ? null : document);
-    if (!doc) return void 0;
-    const returnFocus = doc.activeElement;
-    const restorePreviousFocus = () => {
-      const activeEl = doc.activeElement;
-      const insideClosing = Boolean(container && typeof container.contains === "function" && container.contains(activeEl));
-      const shouldRestore = !activeEl || activeEl === doc.body || activeEl === doc.documentElement || insideClosing;
-      if (!shouldRestore || !returnFocus || returnFocus.isConnected === false || typeof returnFocus.focus !== "function") return;
-      if (returnFocus.closest?.("[inert]")) return;
-      const remainingModals = activeModalsIn(doc).filter((m) => m !== container && !(container && typeof container.contains === "function" && container.contains(m)));
-      if (remainingModals.length === 0 || remainingModals.some((m) => typeof m.contains === "function" && m.contains(returnFocus))) {
-        returnFocus.focus({ preventScroll: true });
-      }
-    };
-    if (!container || !doc.body || typeof doc.addEventListener !== "function") {
-      initialFocusRef?.current?.focus?.({ preventScroll: true });
-      return restorePreviousFocus;
-    }
-    const held = /* @__PURE__ */ new Set();
-    let allowedRoots = [container];
-    let disposed = false;
-    const releaseAll = () => {
-      for (const el of held) releaseInert(el);
-      held.clear();
-    };
-    const isolateBody = (roots) => {
-      const nextHeld = /* @__PURE__ */ new Set();
-      const walk2 = (element) => {
-        if (!element || roots.includes(element)) return;
-        if (roots.some((root) => typeof element.contains === "function" && element.contains(root))) {
-          for (const child of element.children ?? []) walk2(child);
-        } else {
-          nextHeld.add(element);
-        }
-      };
-      walk2(doc.body);
-      for (const el of nextHeld) {
-        if (!held.has(el)) {
-          acquireInert(el);
-          held.add(el);
-        }
-      }
-      for (const el of held) {
-        if (!nextHeld.has(el)) {
-          releaseInert(el);
-          held.delete(el);
-        }
-      }
-    };
-    const focusInside = () => {
-      const preferred = initialFocusRef?.current;
-      if (preferred && container.contains(preferred) && !preferred.closest?.("[inert]")) {
-        preferred.focus?.({ preventScroll: true });
-        return;
-      }
-      const controls = collectFocusableControls(allowedRoots, doc);
-      (controls[0] ?? container).focus?.({ preventScroll: true });
-    };
-    const isAllowed = (element) => Boolean(element) && allowedRoots.some((root) => root.contains(element));
-    const sync2 = () => {
-      if (disposed) return;
-      if (hasHigherModalThan(container, doc)) {
-        releaseAll();
-        allowedRoots = [container];
-        return;
-      }
-      const popups = ownedPopups([container]);
-      allowedRoots = [container, ...popups];
-      const isolationRoot = isolateRootRef?.current;
-      const isolationRoots = isolationRoot && typeof isolationRoot.contains === "function" && isolationRoot.contains(container) ? [isolationRoot, ...popups] : allowedRoots;
-      isolateBody(isolationRoots);
-      if (!isAllowed(doc.activeElement)) focusInside();
-    };
-    const onFocusIn = () => {
-      queueMicrotask(() => {
-        if (!disposed) sync2();
-      });
-    };
-    const onKeyDown = (event) => {
-      if (event.key !== "Tab") return;
-      if (hasHigherModalThan(container, doc)) return;
-      sync2();
-      const controls = collectFocusableControls(allowedRoots, doc);
-      event.preventDefault();
-      event.stopPropagation();
-      if (controls.length === 0) {
-        container.focus?.({ preventScroll: true });
-        return;
-      }
-      const current2 = controls.indexOf(doc.activeElement);
-      const nextIndex = current2 < 0 ? event.shiftKey ? controls.length - 1 : 0 : (current2 + (event.shiftKey ? -1 : 1) + controls.length) % controls.length;
-      controls[nextIndex]?.focus?.({ preventScroll: true });
-    };
-    sync2();
-    let observer2 = null;
-    if (typeof MutationObserver === "function") {
-      observer2 = new MutationObserver(sync2);
-      observer2.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-leaving", "aria-modal", "role"] });
-    }
-    const win = doc.defaultView && doc.defaultView !== doc && typeof doc.defaultView.addEventListener === "function" ? doc.defaultView : null;
-    const onWinKeyDown = (event) => {
-      if (event.target === win) onKeyDown(event);
-    };
-    doc.addEventListener("focusin", onFocusIn, true);
-    doc.addEventListener("keydown", onKeyDown, true);
-    win?.addEventListener("keydown", onWinKeyDown, true);
-    return () => {
-      disposed = true;
-      observer2?.disconnect();
-      doc.removeEventListener("focusin", onFocusIn, true);
-      doc.removeEventListener("keydown", onKeyDown, true);
-      win?.removeEventListener("keydown", onWinKeyDown, true);
-      releaseAll();
-      restorePreviousFocus();
-    };
-  }, [active, containerRef, initialFocusRef, isolateRootRef]);
-}
-var ESCAPE_PRIORITY = {
-  PANEL: -1,
-  DRAWER: 0,
-  DIALOG: 0,
-  ISLAND: 2,
-  TOUR: 5,
-  PALETTE: 10,
-  INLINE_ACTION: 12,
-  MENU: 15,
-  SHORTCUTS: 20,
-  MODAL_CHILD: 30,
-  SELECT_MENU: 35,
-  LIGHTBOX: 40,
-  RECORDING: 100
-};
-var CAPTURE_ESCAPE_MIN_PRIORITY = ESCAPE_PRIORITY.INLINE_ACTION;
-var escapeLayers = [];
-function hasEscapeLayer() {
-  return escapeLayers.length > 0;
-}
-function settingsOwnsKeyboard(dialog, doc = typeof document === "undefined" ? null : document) {
-  if (dialog && dialog.isConnected === false) return false;
-  if (!doc || typeof doc.querySelectorAll !== "function") return true;
-  for (const modal of doc.querySelectorAll('[aria-modal="true"], [role="alertdialog"]')) {
-    if (modal === dialog) continue;
-    if (dialog && typeof dialog.contains === "function" && dialog.contains(modal)) continue;
-    if (typeof modal.closest === "function" && modal.closest("[data-leaving]")) continue;
-    return false;
-  }
-  return true;
-}
-var topEscapeLayer = () => {
-  let top = null;
-  for (const layer of escapeLayers) {
-    if (top === null || layer.priority >= top.priority) top = layer;
-  }
-  return top;
-};
-function topEscapePriority() {
-  const top = topEscapeLayer();
-  return top === null ? -Infinity : top.priority;
-}
-var isEscapeEvent = (event) => !event.defaultPrevented && event.key === "Escape" && !event.isComposing && event.keyCode !== 229;
-var onCaptureEscapeKey = (event) => {
-  if (!isEscapeEvent(event)) return;
-  const top = topEscapeLayer();
-  if (!top || top.priority < CAPTURE_ESCAPE_MIN_PRIORITY) return;
-  event.preventDefault?.();
-  event.stopPropagation?.();
-  top.ref.current();
-};
-var onBubbleEscapeKey = (event) => {
-  if (!isEscapeEvent(event)) return;
-  const top = topEscapeLayer();
-  if (!top) return;
-  event.preventDefault?.();
-  event.stopPropagation?.();
-  top.ref.current();
-};
-var listening = false;
-var captureTarget = null;
-var attachEscapeListeners = () => {
-  if (listening) return;
-  listening = true;
-  captureTarget = typeof document !== "undefined" && typeof document.addEventListener === "function" ? document : null;
-  if (captureTarget) captureTarget.addEventListener("keydown", onCaptureEscapeKey, true);
-  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
-    window.addEventListener("keydown", onBubbleEscapeKey, false);
-  }
-};
-var detachEscapeListeners = () => {
-  if (!listening) return;
-  listening = false;
-  if (captureTarget) captureTarget.removeEventListener("keydown", onCaptureEscapeKey, true);
-  captureTarget = null;
-  if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-    window.removeEventListener("keydown", onBubbleEscapeKey, false);
-  }
-};
-function useEscape(onClose, active = true, { priority = 0 } = {}) {
-  const ref = (0, import_react5.useRef)(onClose);
-  ref.current = onClose;
-  (0, import_react5.useEffect)(() => {
-    if (!active) return void 0;
-    const layer = { ref, priority };
-    if (escapeLayers.length === 0) attachEscapeListeners();
-    escapeLayers.push(layer);
-    return () => {
-      const index = escapeLayers.indexOf(layer);
-      if (index !== -1) escapeLayers.splice(index, 1);
-      if (escapeLayers.length === 0) detachEscapeListeners();
-    };
-  }, [active, priority]);
-}
-var closeLayers = [];
-function hasCloseLayer() {
-  return closeLayers.length > 0;
-}
-function closeTopCloseLayer() {
-  let top = null;
-  for (const layer of closeLayers) {
-    if (top === null || layer.priority >= top.priority) top = layer;
-  }
-  if (!top) return false;
-  top.ref.current?.();
-  return true;
-}
-function useCloseLayer(onClose, active = true, { priority = 0 } = {}) {
-  const ref = (0, import_react5.useRef)(onClose);
-  ref.current = onClose;
-  (0, import_react5.useEffect)(() => {
-    if (!active) return void 0;
-    const layer = { ref, priority };
-    closeLayers.push(layer);
-    return () => {
-      const index = closeLayers.indexOf(layer);
-      if (index !== -1) closeLayers.splice(index, 1);
-    };
-  }, [active, priority]);
-}
-
 // src/client/select-menu.js
 var import_react6 = require("react");
 var import_react_dom = require("react-dom");
+init_icons();
+init_popup_ownership();
+init_overlay_hooks();
 var MENU_EXIT_MS = 120;
 var TYPEAHEAD_RESET_MS = 500;
 var VIEW_MARGIN = 8;
@@ -41424,6 +41787,8 @@ function SelectMenu({
 
 // src/client/ui/controls.js
 var import_react7 = require("react");
+init_icons();
+init_i18n();
 function Switch({ on, label, disabled = false, className = "", onChange }) {
   return (0, import_react7.createElement)("button", {
     type: "button",
@@ -41620,6 +41985,9 @@ var CONTROLS_CSS = `
 // src/client/ui/dialog.js
 var import_react8 = require("react");
 var import_react_dom2 = require("react-dom");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 function Dialog({
   open = true,
   leaving = false,
@@ -41755,6 +42123,9 @@ var DIALOG_CSS = `
 
 // src/client/ui/island.js
 var import_react9 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 function IslandNotice({ shown, icon: icon3 = null, label, className = "" }) {
   const inner = (0, import_react9.useRef)(null);
   const [width, setWidth] = (0, import_react9.useState)(0);
@@ -42020,6 +42391,8 @@ var ISLAND_CSS = `
 
 // src/client/ui/slider.js
 var import_react10 = require("react");
+init_icons();
+init_i18n();
 function clamp3(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -42265,6 +42638,8 @@ var SLIDER_CSS = `
 // src/client/ui/popover.js
 var import_react11 = require("react");
 var import_react_dom3 = require("react-dom");
+init_overlay_hooks();
+init_popup_ownership();
 var MENU_EXIT_MS2 = 120;
 function useAnchoredMenu(minWidth = 240, align = "right", onDismiss) {
   const [anchor, setAnchor] = (0, import_react11.useState)(null);
@@ -42392,6 +42767,8 @@ function PopoverMenu({
 }
 
 // src/client/ui/index.js
+init_card();
+init_card();
 var UI_CSS = ISLAND_CSS + CARD_CSS + SLIDER_CSS + DIALOG_CSS + CONTROLS_CSS;
 
 // src/client/styles-dsh.js
@@ -42630,6 +43007,7 @@ var chatRoom = {
 };
 
 // src/client/adapter-dsh.js
+init_overlay_hooks();
 var MIRROR_ATTRS = [
   ["data-chat-flow-key", "data-bt-flow-key"],
   ["data-chat-flow-kind", "data-bt-flow-kind"],
@@ -43272,7 +43650,9 @@ function redactSecretsForLog(text) {
 }
 
 // src/client/changes-card.js
-var import_react13 = require("react");
+var import_react14 = require("react");
+init_icons();
+init_i18n();
 var NAMES = 3;
 function ChangesCard({ changes, actions }) {
   if (changes === null || typeof changes !== "object") return null;
@@ -43283,10 +43663,10 @@ function ChangesCard({ changes, actions }) {
   const deleted = Number.isInteger(changes.deleted) ? changes.deleted : 0;
   const shown = files.slice(0, NAMES);
   const rest = total - shown.length;
-  return (0, import_react13.createElement)(
+  return (0, import_react14.createElement)(
     "div",
     { className: "bt-changes-card" },
-    (0, import_react13.createElement)(
+    (0, import_react14.createElement)(
       "button",
       {
         type: "button",
@@ -43295,19 +43675,19 @@ function ChangesCard({ changes, actions }) {
         title: t("Review these changes"),
         onClick: () => actions.openChanges?.(changes)
       },
-      (0, import_react13.createElement)(
+      (0, import_react14.createElement)(
         "span",
         { className: "bt-changes-head" },
-        (0, import_react13.createElement)("span", { className: "bt-changes-ico", "aria-hidden": true }, (0, import_react13.createElement)(DiffIcon)),
-        (0, import_react13.createElement)("span", { className: "bt-changes-label" }, t(total === 1 ? "{count} file changed" : "{count} files changed", { count: total })),
-        added > 0 ? (0, import_react13.createElement)("span", { className: "bt-changes-add" }, `+${added}`) : null,
-        deleted > 0 ? (0, import_react13.createElement)("span", { className: "bt-changes-del" }, `−${deleted}`) : null
+        (0, import_react14.createElement)("span", { className: "bt-changes-ico", "aria-hidden": true }, (0, import_react14.createElement)(DiffIcon)),
+        (0, import_react14.createElement)("span", { className: "bt-changes-label" }, t(total === 1 ? "{count} file changed" : "{count} files changed", { count: total })),
+        added > 0 ? (0, import_react14.createElement)("span", { className: "bt-changes-add" }, `+${added}`) : null,
+        deleted > 0 ? (0, import_react14.createElement)("span", { className: "bt-changes-del" }, `−${deleted}`) : null
       )
     ),
-    (0, import_react13.createElement)(
+    (0, import_react14.createElement)(
       "div",
       { className: "bt-changes-files" },
-      shown.map((file, index) => (0, import_react13.createElement)("button", {
+      shown.map((file, index) => (0, import_react14.createElement)("button", {
         key: `${file.index ?? index}:${file.path}`,
         type: "button",
         className: "bt-changes-file bt-changes-file-btn",
@@ -43319,7 +43699,7 @@ function ChangesCard({ changes, actions }) {
           initialPath: file.rawPath ?? file.path
         })
       }, file.path)),
-      rest > 0 ? (0, import_react13.createElement)("button", {
+      rest > 0 ? (0, import_react14.createElement)("button", {
         type: "button",
         className: "bt-changes-file bt-changes-more bt-changes-file-btn",
         onClick: () => actions.openChanges?.(changes)
@@ -43349,19 +43729,20 @@ var CHANGES_CSS = `
 `;
 
 // src/client/side-app-icons.js
-var import_react14 = require("react");
+var import_react15 = require("react");
 var lineIcon2 = (paths) => function SideAppIcon() {
-  return (0, import_react14.createElement)(
+  return (0, import_react15.createElement)(
     "svg",
     { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-    paths.map((d, index) => (0, import_react14.createElement)("path", { key: index, d }))
+    paths.map((d, index) => (0, import_react15.createElement)("path", { key: index, d }))
   );
 };
 var CanvasIcon = lineIcon2(["M4 6.5V5a1 1 0 0 1 1-1h1.5", "M13.5 4H15a1 1 0 0 1 1 1v1.5", "M16 13.5V15a1 1 0 0 1-1 1h-1.5", "M6.5 16H5a1 1 0 0 1-1-1v-1.5", "M7.5 12.5l2-2.5 1.5 1.5 1.5-2.5"]);
 var ReaderIcon = lineIcon2(["M10 6.2C8.6 5 6.6 4.6 4 4.8v9.4c2.6-.2 4.6.2 6 1.4", "M10 6.2c1.4-1.2 3.4-1.6 6-1.4v9.4c-2.6-.2-4.6.2-6 1.4z", "M10 6.2v9.4"]);
 
 // src/client/side-app-card.js
-var import_react15 = require("react");
+var import_react16 = require("react");
+init_i18n();
 var APPS = { open_canvas: { app: "canvas", Icon: CanvasIcon, name: "Canvas app" }, open_reader: { app: "reader", Icon: ReaderIcon, name: "Reader app" } };
 var isOpenTool = (tool) => Object.hasOwn(APPS, tool);
 function SideAppCard({ tool, done, isError, content, arg, sessionId, actions }) {
@@ -43374,22 +43755,24 @@ function SideAppCard({ tool, done, isError, content, arg, sessionId, actions }) 
     if (!descriptor) return;
     void Promise.resolve(actions.openSideApp(sessionId, descriptor, { reopen: true })).catch((error) => actions.reportError?.(error, "side-app-open"));
   };
-  return (0, import_react15.createElement)(
+  return (0, import_react16.createElement)(
     "div",
     { className: "bt-sapp-card", "data-failed": failed || void 0, "data-app": meta.app },
-    (0, import_react15.createElement)("span", { className: "bt-sapp-card-ico", "aria-hidden": true }, (0, import_react15.createElement)(meta.Icon)),
-    (0, import_react15.createElement)(
+    (0, import_react16.createElement)("span", { className: "bt-sapp-card-ico", "aria-hidden": true }, (0, import_react16.createElement)(meta.Icon)),
+    (0, import_react16.createElement)(
       "span",
       { className: "bt-sapp-card-text" },
-      (0, import_react15.createElement)("span", { className: "bt-sapp-card-name" }, path2.split("/").pop() || t(meta.name)),
-      (0, import_react15.createElement)("span", { className: "bt-sapp-card-sub" }, failed ? t("Couldn't open {path}", { path: path2 }) : done ? path2 : t("Opening {path}…", { path: path2 }))
+      (0, import_react16.createElement)("span", { className: "bt-sapp-card-name" }, path2.split("/").pop() || t(meta.name)),
+      (0, import_react16.createElement)("span", { className: "bt-sapp-card-sub" }, failed ? t("Couldn't open {path}", { path: path2 }) : done ? path2 : t("Opening {path}…", { path: path2 }))
     ),
-    descriptor ? (0, import_react15.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: reopen }, t("Open")) : null
+    descriptor ? (0, import_react16.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: reopen }, t("Open")) : null
   );
 }
 
 // src/client/goal.js
-var import_react16 = require("react");
+var import_react17 = require("react");
+init_icons();
+init_i18n();
 var REPORTED = /* @__PURE__ */ new Set(["reported", "done"]);
 var RUNNING = /* @__PURE__ */ new Set(["active", "paused"]);
 var FACES_MAX = 4;
@@ -43460,45 +43843,45 @@ function goalEventText(reply) {
   }
 }
 function GoalBar({ view, open, room: room2, actions }) {
-  return (0, import_react16.createElement)(
+  return (0, import_react17.createElement)(
     "button",
     { type: "button", className: "bt-goal-bar", "aria-expanded": open, onClick: () => actions.toggleGoal(room2.id) },
-    view.status === "complete" ? (0, import_react16.createElement)("span", { className: "bt-goal-check", "aria-hidden": true }, (0, import_react16.createElement)(CheckIcon)) : (0, import_react16.createElement)("span", { className: "bt-goal-dot", "aria-hidden": true }),
-    (0, import_react16.createElement)("span", { className: "bt-goal-label" }, view.barLabel),
-    view.segments.length > 0 ? (0, import_react16.createElement)(
+    view.status === "complete" ? (0, import_react17.createElement)("span", { className: "bt-goal-check", "aria-hidden": true }, (0, import_react17.createElement)(CheckIcon)) : (0, import_react17.createElement)("span", { className: "bt-goal-dot", "aria-hidden": true }),
+    (0, import_react17.createElement)("span", { className: "bt-goal-label" }, view.barLabel),
+    view.segments.length > 0 ? (0, import_react17.createElement)(
       "span",
       { className: "bt-goal-segs", "aria-hidden": true },
-      view.segments.map((seg, i) => (0, import_react16.createElement)("i", { key: i, "data-seg": seg }))
+      view.segments.map((seg, i) => (0, import_react17.createElement)("i", { key: i, "data-seg": seg }))
     ) : null,
-    view.faces.length > 0 ? (0, import_react16.createElement)(
+    view.faces.length > 0 ? (0, import_react17.createElement)(
       "span",
       { className: "bt-goal-faces", "aria-hidden": true },
-      view.faces.slice(0, FACES_MAX).map((face) => (0, import_react16.createElement)(
+      view.faces.slice(0, FACES_MAX).map((face) => (0, import_react17.createElement)(
         "span",
         { key: face.bot.id, className: "bt-goal-face" },
-        (0, import_react16.createElement)(BotMark, { bot: face.bot, size: 18, state: face.working ? "working" : "idle" })
+        (0, import_react17.createElement)(BotMark, { bot: face.bot, size: 18, state: face.working ? "working" : "idle" })
       )),
-      view.faces.length > FACES_MAX ? (0, import_react16.createElement)("span", { className: "bt-goal-more" }, `+${view.faces.length - FACES_MAX}`) : null
+      view.faces.length > FACES_MAX ? (0, import_react17.createElement)("span", { className: "bt-goal-more" }, `+${view.faces.length - FACES_MAX}`) : null
     ) : null,
-    (0, import_react16.createElement)("span", { className: "bt-goal-chev", "aria-hidden": true }, (0, import_react16.createElement)(ChevronDownIcon))
+    (0, import_react17.createElement)("span", { className: "bt-goal-chev", "aria-hidden": true }, (0, import_react17.createElement)(ChevronDownIcon))
   );
 }
 function TaskRow({ task, working }) {
   const live = working.has(task.bot?.id) || task.status === "working";
   const returned = REPORTED.has(task.status);
-  return (0, import_react16.createElement)(
+  return (0, import_react17.createElement)(
     "div",
     { className: "bt-goal-task", "data-task": task.status === "pending" ? "pending" : void 0 },
-    (0, import_react16.createElement)(
+    (0, import_react17.createElement)(
       "span",
       { className: "bt-goal-tav" },
-      task.bot ? (0, import_react16.createElement)(BotAvatar, { bot: task.bot, size: 20, state: live ? "working" : "idle" }) : null,
-      returned ? (0, import_react16.createElement)("span", { className: "bt-goal-tdone", "aria-hidden": true }, (0, import_react16.createElement)(CheckIcon)) : null
+      task.bot ? (0, import_react17.createElement)(BotAvatar, { bot: task.bot, size: 20, state: live ? "working" : "idle" }) : null,
+      returned ? (0, import_react17.createElement)("span", { className: "bt-goal-tdone", "aria-hidden": true }, (0, import_react17.createElement)(CheckIcon)) : null
     ),
-    (0, import_react16.createElement)(
+    (0, import_react17.createElement)(
       "span",
       { className: "bt-goal-ttext" },
-      (0, import_react16.createElement)("span", { className: "bt-goal-tname", style: task.bot ? { color: inkText(colorOf(task.bot)) } : void 0 }, task.bot?.name ?? t("a Bot")),
+      (0, import_react17.createElement)("span", { className: "bt-goal-tname", style: task.bot ? { color: inkText(colorOf(task.bot)) } : void 0 }, task.bot?.name ?? t("a Bot")),
       " ",
       task.task
     )
@@ -43507,17 +43890,17 @@ function TaskRow({ task, working }) {
 var STOP_ARM_MS = 3e3;
 function GoalPanel({ goal, view, room: room2, roster, actions, working }) {
   const at2 = RUNNING.has(view.status) && goal.current < view.stages.length ? goal.current : -1;
-  const [selected, setSelected] = (0, import_react16.useState)(at2);
-  const [checks, setChecks] = (0, import_react16.useState)(false);
-  const [armed, setArmed] = (0, import_react16.useState)(false);
-  (0, import_react16.useEffect)(() => setSelected(RUNNING.has(view.status) && goal.current < view.stages.length ? goal.current : -1), [view.status, goal.current]);
-  (0, import_react16.useEffect)(() => {
+  const [selected, setSelected] = (0, import_react17.useState)(at2);
+  const [checks, setChecks] = (0, import_react17.useState)(false);
+  const [armed, setArmed] = (0, import_react17.useState)(false);
+  (0, import_react17.useEffect)(() => setSelected(RUNNING.has(view.status) && goal.current < view.stages.length ? goal.current : -1), [view.status, goal.current]);
+  (0, import_react17.useEffect)(() => {
     if (!armed) return void 0;
     const timer3 = setTimeout(() => setArmed(false), STOP_ARM_MS);
     return () => clearTimeout(timer3);
   }, [armed]);
-  const stepper = (0, import_react16.useRef)(null);
-  (0, import_react16.useEffect)(() => {
+  const stepper = (0, import_react17.useRef)(null);
+  (0, import_react17.useEffect)(() => {
     const box = stepper.current;
     if (box === null || typeof ResizeObserver !== "function") return void 0;
     const min = view.stages.length >= 10 ? 17 : 14;
@@ -43529,25 +43912,25 @@ function GoalPanel({ goal, view, room: room2, roster, actions, working }) {
   }, [view.stages.length]);
   const control = (action) => void Promise.resolve(actions.goalControl(room2.id, goal.id, action)).catch((error) => actions.reportError(error, "goal"));
   const stage = selected >= 0 ? view.stages[selected] : void 0;
-  const sec = (key, label, ...body) => (0, import_react16.createElement)(
+  const sec = (key, label, ...body) => (0, import_react17.createElement)(
     "div",
     { key, className: "bt-goal-sec" },
-    (0, import_react16.createElement)("div", { className: "bt-goal-sub" }, label),
-    ...body.map((line, i) => (0, import_react16.createElement)("div", { key: i, className: "bt-goal-text" }, line))
+    (0, import_react17.createElement)("div", { className: "bt-goal-sub" }, label),
+    ...body.map((line, i) => (0, import_react17.createElement)("div", { key: i, className: "bt-goal-text" }, line))
   );
   const hasChecks = goal.objective !== void 0 || goal.acceptance !== void 0 || goal.constraints?.length > 0;
   const admin = roster.byId?.[room2.admin]?.name ?? t("a Bot");
   const stopWork = () => void Promise.resolve(actions.stopRoomWork(room2.id)).catch((error) => actions.reportError(error, "stop"));
-  return (0, import_react16.createElement)(
+  return (0, import_react17.createElement)(
     "div",
     { className: "bt-goal-panel", role: "region", "aria-label": view.title },
-    (0, import_react16.createElement)(
+    (0, import_react17.createElement)(
       "div",
       { className: "bt-goal-body" },
-      view.status === "drafting" ? null : (0, import_react16.createElement)(
+      view.status === "drafting" ? null : (0, import_react17.createElement)(
         "div",
         { ref: stepper, className: "bt-goal-steps", role: "group", "aria-label": t("Stages") },
-        view.stages.map((stageView, i) => (0, import_react16.createElement)("button", {
+        view.stages.map((stageView, i) => (0, import_react17.createElement)("button", {
           key: stageView.n,
           type: "button",
           className: "bt-goal-step",
@@ -43557,74 +43940,74 @@ function GoalPanel({ goal, view, room: room2, roster, actions, working }) {
           "aria-label": t("Stage {n}: {title}", { n: stageView.n, title: stageView.title }),
           "aria-current": i === at2 ? "step" : void 0,
           onClick: () => setSelected(i)
-        }, (0, import_react16.createElement)("span", { className: "bt-goal-node" }, stageView.status === "passed" ? (0, import_react16.createElement)(CheckIcon) : stageView.n)))
+        }, (0, import_react17.createElement)("span", { className: "bt-goal-node" }, stageView.status === "passed" ? (0, import_react17.createElement)(CheckIcon) : stageView.n)))
       ),
-      (0, import_react16.createElement)(
+      (0, import_react17.createElement)(
         "div",
         { key: `s${selected}`, className: "bt-goal-bstage" },
-        view.status === "drafting" ? goal.brief ? (0, import_react16.createElement)("div", { className: "bt-goal-btext" }, goal.brief) : null : stage === void 0 ? (0, import_react16.createElement)(
-          import_react16.Fragment,
+        view.status === "drafting" ? goal.brief ? (0, import_react17.createElement)("div", { className: "bt-goal-btext" }, goal.brief) : null : stage === void 0 ? (0, import_react17.createElement)(
+          import_react17.Fragment,
           null,
-          goal.summary ? (0, import_react16.createElement)("div", { className: "bt-goal-btext" }, goal.summary) : null,
-          goal.evidence ? (0, import_react16.createElement)("div", { className: "bt-goal-evi" }, goal.evidence) : null,
-          view.status === "stopped" && goal.reason ? (0, import_react16.createElement)("div", { className: "bt-goal-evi" }, goal.reason) : null
-        ) : (0, import_react16.createElement)(
-          import_react16.Fragment,
+          goal.summary ? (0, import_react17.createElement)("div", { className: "bt-goal-btext" }, goal.summary) : null,
+          goal.evidence ? (0, import_react17.createElement)("div", { className: "bt-goal-evi" }, goal.evidence) : null,
+          view.status === "stopped" && goal.reason ? (0, import_react17.createElement)("div", { className: "bt-goal-evi" }, goal.reason) : null
+        ) : (0, import_react17.createElement)(
+          import_react17.Fragment,
           null,
-          (0, import_react16.createElement)(
+          (0, import_react17.createElement)(
             "div",
             { className: "bt-goal-bline" },
-            (0, import_react16.createElement)("span", { className: "bt-goal-btitle" }, stage.title),
-            selected !== at2 && at2 >= 0 ? (0, import_react16.createElement)("button", { type: "button", className: "bt-goal-back", onClick: () => setSelected(at2) }, t("Back to current stage")) : null
+            (0, import_react17.createElement)("span", { className: "bt-goal-btitle" }, stage.title),
+            selected !== at2 && at2 >= 0 ? (0, import_react17.createElement)("button", { type: "button", className: "bt-goal-back", onClick: () => setSelected(at2) }, t("Back to current stage")) : null
           ),
-          stage.acceptance ? (0, import_react16.createElement)("div", { className: "bt-goal-line" }, t("Done when: {text}", { text: stage.acceptance })) : null,
-          selected === at2 && stage.reworks > 0 && stage.feedback ? (0, import_react16.createElement)("div", { className: "bt-goal-rw" }, stage.reworks > 1 ? t("Sent back {n} times by {admin}. Last time: {feedback}", { n: stage.reworks, admin, feedback: stage.feedback }) : t("Sent back by {admin}: {feedback}", { admin, feedback: stage.feedback })) : null,
-          stage.evidence !== void 0 && stage.status === "passed" ? (0, import_react16.createElement)("div", { className: "bt-goal-evi" }, t("Evidence: {text}", { text: stage.evidence })) : null,
-          stage.tasks.length > 0 ? (0, import_react16.createElement)("div", { className: "bt-goal-tasks" }, stage.tasks.map((task, i) => (0, import_react16.createElement)(TaskRow, { key: i, task, working }))) : null
+          stage.acceptance ? (0, import_react17.createElement)("div", { className: "bt-goal-line" }, t("Done when: {text}", { text: stage.acceptance })) : null,
+          selected === at2 && stage.reworks > 0 && stage.feedback ? (0, import_react17.createElement)("div", { className: "bt-goal-rw" }, stage.reworks > 1 ? t("Sent back {n} times by {admin}. Last time: {feedback}", { n: stage.reworks, admin, feedback: stage.feedback }) : t("Sent back by {admin}: {feedback}", { admin, feedback: stage.feedback })) : null,
+          stage.evidence !== void 0 && stage.status === "passed" ? (0, import_react17.createElement)("div", { className: "bt-goal-evi" }, t("Evidence: {text}", { text: stage.evidence })) : null,
+          stage.tasks.length > 0 ? (0, import_react17.createElement)("div", { className: "bt-goal-tasks" }, stage.tasks.map((task, i) => (0, import_react17.createElement)(TaskRow, { key: i, task, working }))) : null
         )
       ),
-      checks && hasChecks ? (0, import_react16.createElement)(
+      checks && hasChecks ? (0, import_react17.createElement)(
         "div",
         { className: "bt-goal-ckbody" },
         goal.objective ? sec("objective", t("Objective"), goal.objective) : null,
         goal.acceptance ? sec("acceptance", t("Done when"), goal.acceptance) : null,
-        goal.constraints?.length > 0 ? sec("rules", t("Rules"), (0, import_react16.createElement)(
+        goal.constraints?.length > 0 ? sec("rules", t("Rules"), (0, import_react17.createElement)(
           "ul",
           { className: "bt-goal-rules" },
-          goal.constraints.map((rule, i) => (0, import_react16.createElement)("li", { key: i }, rule))
+          goal.constraints.map((rule, i) => (0, import_react17.createElement)("li", { key: i }, rule))
         )) : null
       ) : null
     ),
-    (0, import_react16.createElement)(
+    (0, import_react17.createElement)(
       "div",
       { className: "bt-goal-foot" },
-      hasChecks ? (0, import_react16.createElement)("button", {
+      hasChecks ? (0, import_react17.createElement)("button", {
         type: "button",
         className: "bt-goal-checks",
         "aria-expanded": checks,
         onClick: () => setChecks(!checks)
-      }, (0, import_react16.createElement)("span", { className: "bt-goal-mchev", "aria-hidden": true }, (0, import_react16.createElement)(ChevronDownIcon)), t("Goal and checks")) : (0, import_react16.createElement)("span"),
-      (0, import_react16.createElement)(
+      }, (0, import_react17.createElement)("span", { className: "bt-goal-mchev", "aria-hidden": true }, (0, import_react17.createElement)(ChevronDownIcon)), t("Goal and checks")) : (0, import_react17.createElement)("span"),
+      (0, import_react17.createElement)(
         "span",
         { className: "bt-goal-facts" },
-        view.status === "paused" && working.size > 0 ? (0, import_react16.createElement)("button", { type: "button", className: "bt-goal-back", onClick: stopWork }, t("Stop current work too")) : null,
-        view.status === "active" ? (0, import_react16.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("pause") }, t("Pause")) : null,
-        view.status === "paused" ? (0, import_react16.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("resume") }, t("Resume")) : null,
-        view.status === "active" || view.status === "paused" ? (0, import_react16.createElement)("button", {
+        view.status === "paused" && working.size > 0 ? (0, import_react17.createElement)("button", { type: "button", className: "bt-goal-back", onClick: stopWork }, t("Stop current work too")) : null,
+        view.status === "active" ? (0, import_react17.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("pause") }, t("Pause")) : null,
+        view.status === "paused" ? (0, import_react17.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("resume") }, t("Resume")) : null,
+        view.status === "active" || view.status === "paused" ? (0, import_react17.createElement)("button", {
           type: "button",
           className: "bt-soft bt-soft-sm bt-goal-danger",
           "data-armed": armed || void 0,
           onClick: () => armed ? control("stop") : setArmed(true)
         }, armed ? t("Stop the goal?") : t("Stop")) : null,
-        view.status === "complete" || view.status === "stopped" ? (0, import_react16.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("clear") }, t("Clear")) : null,
-        view.status === "drafting" ? (0, import_react16.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("clear") }, t("Cancel")) : null
+        view.status === "complete" || view.status === "stopped" ? (0, import_react17.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("clear") }, t("Clear")) : null,
+        view.status === "drafting" ? (0, import_react17.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => control("clear") }, t("Cancel")) : null
       )
     )
   );
 }
 function GoalCompose({ room: room2, roster, actions }) {
-  const [text, setText] = (0, import_react16.useState)("");
-  const [sending, setSending] = (0, import_react16.useState)(false);
+  const [text, setText] = (0, import_react17.useState)("");
+  const [sending, setSending] = (0, import_react17.useState)(false);
   const admin = roster.byId?.[room2.admin]?.name ?? t("a Bot");
   const close = () => {
     actions.closeGoalCompose();
@@ -43645,11 +44028,11 @@ function GoalCompose({ room: room2, roster, actions }) {
       }
     );
   };
-  return (0, import_react16.createElement)(
+  return (0, import_react17.createElement)(
     "div",
     { className: "bt-goal-compose" },
-    (0, import_react16.createElement)("label", { className: "bt-goal-clabel", htmlFor: "bt-goal-brief" }, t("What should this group achieve?")),
-    (0, import_react16.createElement)("textarea", {
+    (0, import_react17.createElement)("label", { className: "bt-goal-clabel", htmlFor: "bt-goal-brief" }, t("What should this group achieve?")),
+    (0, import_react17.createElement)("textarea", {
       id: "bt-goal-brief",
       className: "bt-input bt-input-area bt-goal-input",
       rows: 2,
@@ -43673,24 +44056,24 @@ function GoalCompose({ room: room2, roster, actions }) {
       // eslint-disable-next-line jsx-a11y/no-autofocus
       autoFocus: true
     }),
-    (0, import_react16.createElement)("div", { className: "bt-goal-chint" }, t("{admin} asks what is still open, then writes the goal with its checks and stages.", { admin })),
-    (0, import_react16.createElement)(
+    (0, import_react17.createElement)("div", { className: "bt-goal-chint" }, t("{admin} asks what is still open, then writes the goal with its checks and stages.", { admin })),
+    (0, import_react17.createElement)(
       "div",
       { className: "bt-goal-cbtns" },
-      (0, import_react16.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: close }, t("Cancel")),
-      (0, import_react16.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: text.trim() === "" || sending, onClick: submit }, t("Start"))
+      (0, import_react17.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: close }, t("Cancel")),
+      (0, import_react17.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: text.trim() === "" || sending, onClick: submit }, t("Start"))
     )
   );
 }
 function GoalIslandPod({ room: room2, goal, view, open, composing, roomWork, roster, actions }) {
   const working = new Set((roomWork ?? []).map((entry) => entry.botId));
-  if (composing) return (0, import_react16.createElement)(GoalCompose, { room: room2, roster, actions });
+  if (composing) return (0, import_react17.createElement)(GoalCompose, { room: room2, roster, actions });
   if (view === null) return null;
-  return (0, import_react16.createElement)(
-    import_react16.Fragment,
+  return (0, import_react17.createElement)(
+    import_react17.Fragment,
     null,
-    (0, import_react16.createElement)(GoalBar, { view, open, room: room2, actions }),
-    open ? (0, import_react16.createElement)(GoalPanel, { goal, view, room: room2, roster, actions, working }) : null
+    (0, import_react17.createElement)(GoalBar, { view, open, room: room2, actions }),
+    open ? (0, import_react17.createElement)(GoalPanel, { goal, view, room: room2, roster, actions, working }) : null
   );
 }
 function GoalIsland({ room: room2, goal, view, open, composing, approvalPod = null, approvalOpen = false, approvalsCount = 0, taskPod = null, taskOpen = false, taskCount = 0, taskHoverReveal = false, taskBadge = null, extraPods = [], extraOpen = false, onCloseExtra = null, roomWork, roster, actions, pill }) {
@@ -43704,7 +44087,7 @@ function GoalIsland({ room: room2, goal, view, open, composing, approvalPod = nu
     ...extraPods,
     hasApprovals ? { id: "approvals", node: approvalPod, open: apvExpanded } : null,
     hasTasks ? { id: "tasks", node: taskPod, open: taskExpanded } : null,
-    hasGoalRow ? { id: "goal", node: (0, import_react16.createElement)(GoalIslandPod, { room: room2, goal, view, open: goalExpanded, composing, roomWork, roster, actions }), open: goalExpanded || composing } : null
+    hasGoalRow ? { id: "goal", node: (0, import_react17.createElement)(GoalIslandPod, { room: room2, goal, view, open: goalExpanded, composing, roomWork, roster, actions }), open: goalExpanded || composing } : null
   ].filter(Boolean);
   const extraKey = extraPods.map((p) => `${p.id}:${p.open ? "1" : "0"}`).join(",");
   const morphKey = apvExpanded ? `apv:${approvalsCount}` : taskExpanded ? `task:${taskCount}` : extraOpen ? `extra:${extraKey}` : goalExpanded ? "goal" : composing ? "compose" : `closed:${extraKey}`;
@@ -43715,7 +44098,7 @@ function GoalIsland({ room: room2, goal, view, open, composing, approvalPod = nu
     if (taskOpen) actions.closeTaskDeck?.();
     onCloseExtra?.();
   };
-  return (0, import_react16.createElement)(DynamicIsland, {
+  return (0, import_react17.createElement)(DynamicIsland, {
     pill,
     pods,
     compactBadge: taskBadge,
@@ -43872,7 +44255,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-island::before{disp
 `;
 
 // src/client/cell-empty.js
-var import_react17 = require("react");
+var import_react18 = require("react");
 var emptied = (slot, gone) => {
   let marks2 = 0;
   for (const node of slot.childNodes) {
@@ -43883,8 +44266,8 @@ var emptied = (slot, gone) => {
   return marks2 > 0;
 };
 function CellEmpty({ className }) {
-  const ref = (0, import_react17.useRef)(null);
-  (0, import_react17.useLayoutEffect)(() => {
+  const ref = (0, import_react18.useRef)(null);
+  (0, import_react18.useLayoutEffect)(() => {
     const marker = ref.current;
     syncHostAncestors(marker);
     const slot = marker?.closest("[data-bt-slot]");
@@ -43898,19 +44281,19 @@ function CellEmpty({ className }) {
       sync2(marker);
     };
   }, []);
-  return (0, import_react17.createElement)("span", { ref, className, hidden: true, "data-bt-empty": true });
+  return (0, import_react18.createElement)("span", { ref, className, hidden: true, "data-bt-empty": true });
 }
 
 // node_modules/deep-view/src/react/ui.js
-var import_react18 = require("react");
-var FallbackMarkdown = ({ text }) => (0, import_react18.createElement)("span", null, String(text ?? ""));
-var ViewUi = (0, import_react18.createContext)({ t: (key) => key, Markdown: FallbackMarkdown });
-var useViewUi = () => (0, import_react18.useContext)(ViewUi);
+var import_react19 = require("react");
+var FallbackMarkdown = ({ text }) => (0, import_react19.createElement)("span", null, String(text ?? ""));
+var ViewUi = (0, import_react19.createContext)({ t: (key) => key, Markdown: FallbackMarkdown });
+var useViewUi = () => (0, import_react19.useContext)(ViewUi);
 var lineIcon3 = (paths) => function LineIcon() {
-  return (0, import_react18.createElement)(
+  return (0, import_react19.createElement)(
     "svg",
     { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-    paths.map((d, index) => (0, import_react18.createElement)("path", { key: index, d }))
+    paths.map((d, index) => (0, import_react19.createElement)("path", { key: index, d }))
   );
 };
 var DotsIcon2 = lineIcon3(["M5 10h.01M10 10h.01M15 10h.01"]);
@@ -43919,10 +44302,10 @@ var DownloadIcon2 = lineIcon3(["M10 3.5v9", "M6.5 9.5L10 13l3.5-3.5", "M4 16h12"
 var CopyIcon2 = lineIcon3(["M8.5 7h6A1.5 1.5 0 0 1 16 8.5v6a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 7 14.5v-6A1.5 1.5 0 0 1 8.5 7z", "M4 12.5V5.5A1.5 1.5 0 0 1 5.5 4H13"]);
 var InfoIcon2 = lineIcon3(["M10 3.5a6.5 6.5 0 1 1 0 13 6.5 6.5 0 0 1 0-13z", "M10 9.25v4", "M10 6.6h.01"]);
 function CloseIcon2() {
-  return (0, import_react18.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react18.createElement)("path", { d: "M5 5l10 10M15 5L5 15", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
+  return (0, import_react19.createElement)("svg", { width: 16, height: 16, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react19.createElement)("path", { d: "M5 5l10 10M15 5L5 15", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
 }
 function Segmented2({ label, value, className, children }) {
-  return (0, import_react18.createElement)("div", { className: className ? `dv-seg ${className}` : "dv-seg", role: "group", "aria-label": label, "data-active": value }, children);
+  return (0, import_react19.createElement)("div", { className: className ? `dv-seg ${className}` : "dv-seg", role: "group", "aria-label": label, "data-active": value }, children);
 }
 var keyLetter = (index) => String.fromCharCode(65 + index);
 var isTypingTarget = (node) => node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement || node instanceof HTMLElement && node.isContentEditable;
@@ -43939,10 +44322,10 @@ var keyCards = /* @__PURE__ */ (() => {
   };
 })();
 function useOptionKeys(count, onPick, ownRef) {
-  const pick2 = (0, import_react18.useRef)(onPick);
+  const pick2 = (0, import_react19.useRef)(onPick);
   pick2.current = onPick;
-  const listening2 = (0, import_react18.useSyncExternalStore)(keyCards.subscribe, keyCards.getSnapshot);
-  (0, import_react18.useEffect)(() => {
+  const listening2 = (0, import_react19.useSyncExternalStore)(keyCards.subscribe, keyCards.getSnapshot);
+  (0, import_react19.useEffect)(() => {
     if (count === 0) return void 0;
     keyCards.set((value) => value + 1);
     const onKey = (event) => {
@@ -44882,7 +45265,7 @@ function validateForm(node, values) {
 }
 
 // node_modules/deep-view/src/react/chart.js
-var import_react19 = require("react");
+var import_react20 = require("react");
 var PALETTE = ["var(--dv-accent)", "var(--dv-ink-tangerine)", "var(--dv-ink-green)", "var(--dv-ink-violet)", "var(--dv-ink-sky)", "var(--dv-ink-rose)", "var(--dv-ink-yellow)", "var(--dv-ink-cyan)", "var(--dv-ink-magenta)"];
 var colorAt = (index) => PALETTE[index % PALETTE.length];
 var TICK = 10;
@@ -44961,13 +45344,13 @@ function columns({ categories, series, unit, kind }, width, active, shown) {
   const band = plot.w / categories.length;
   const parts = [];
   for (const tick of ticks) {
-    parts.push((0, import_react19.createElement)("line", { key: `g${tick}`, className: "dv-chart-grid", x1: plot.x, x2: plot.x + plot.w, y1: y(tick), y2: y(tick) }));
-    parts.push((0, import_react19.createElement)("text", { key: `t${tick}`, className: "dv-chart-tick", x: plot.x - 8, y: y(tick) + 3, textAnchor: "end" }, withUnit(tick, unit)));
+    parts.push((0, import_react20.createElement)("line", { key: `g${tick}`, className: "dv-chart-grid", x1: plot.x, x2: plot.x + plot.w, y1: y(tick), y2: y(tick) }));
+    parts.push((0, import_react20.createElement)("text", { key: `t${tick}`, className: "dv-chart-tick", x: plot.x - 8, y: y(tick) + 3, textAnchor: "end" }, withUnit(tick, unit)));
   }
   const points = [];
   categories.forEach((label, at2) => {
     const cx = plot.x + band * at2 + band / 2;
-    parts.push((0, import_react19.createElement)("text", { key: `c${at2}`, className: "dv-chart-label", x: cx, y: height - 7, textAnchor: "middle" }, fit2(label, band - 4, LABEL)));
+    parts.push((0, import_react20.createElement)("text", { key: `c${at2}`, className: "dv-chart-label", x: cx, y: height - 7, textAnchor: "middle" }, fit2(label, band - 4, LABEL)));
     points.push({ x: cx, y: y(Math.max(...visible.map((item) => item.values[at2]), lo)) });
   });
   if (kind === "bar") {
@@ -44984,7 +45367,7 @@ function columns({ categories, series, unit, kind }, width, active, shown) {
         const r = Math.min(4, barW / 2, tall);
         const up = value >= 0;
         const d = up ? `M${x},${top2 + tall}V${top2 + r}q0,-${r} ${r},-${r}h${barW - 2 * r}q${r},0 ${r},${r}V${top2 + tall}z` : `M${x},${top2}V${top2 + tall - r}q0,${r} ${r},${r}h${barW - 2 * r}q${r},0 ${r},-${r}V${top2}z`;
-        parts.push((0, import_react19.createElement)("path", { key: `b${at2}-${row}`, className: "dv-chart-mark", "data-dim": active !== null && active !== at2 ? "" : void 0, d, style: { fill: item.color } }));
+        parts.push((0, import_react20.createElement)("path", { key: `b${at2}-${row}`, className: "dv-chart-mark", "data-dim": active !== null && active !== at2 ? "" : void 0, d, style: { fill: item.color } }));
       });
     });
   } else {
@@ -44993,14 +45376,14 @@ function columns({ categories, series, unit, kind }, width, active, shown) {
       const line = item.values.map((value, at2) => `${at2 === 0 ? "M" : "L"}${xs[at2]},${y(value)}`).join("");
       if (kind === "area") {
         const base = y(Math.max(lo, Math.min(0, hi)));
-        parts.push((0, import_react19.createElement)("path", { key: `a${row}`, className: "dv-chart-area", d: `${line}L${xs.at(-1)},${base}L${xs[0]},${base}z`, style: { fill: item.color } }));
+        parts.push((0, import_react20.createElement)("path", { key: `a${row}`, className: "dv-chart-area", d: `${line}L${xs.at(-1)},${base}L${xs[0]},${base}z`, style: { fill: item.color } }));
       }
-      parts.push((0, import_react19.createElement)("path", { key: `l${row}`, className: "dv-chart-line", d: line, style: { stroke: item.color } }));
+      parts.push((0, import_react20.createElement)("path", { key: `l${row}`, className: "dv-chart-line", d: line, style: { stroke: item.color } }));
       item.values.forEach((value, at2) => {
-        parts.push((0, import_react19.createElement)("circle", { key: `p${row}-${at2}`, className: "dv-chart-dot", cx: xs[at2], cy: y(value), r: active === at2 ? 4 : 2.5, style: { fill: item.color } }));
+        parts.push((0, import_react20.createElement)("circle", { key: `p${row}-${at2}`, className: "dv-chart-dot", cx: xs[at2], cy: y(value), r: active === at2 ? 4 : 2.5, style: { fill: item.color } }));
       });
     });
-    if (active !== null) parts.unshift((0, import_react19.createElement)("line", { key: "guide", className: "dv-chart-guide", x1: xs[active], x2: xs[active], y1: plot.y, y2: plot.y + plot.h }));
+    if (active !== null) parts.unshift((0, import_react20.createElement)("line", { key: "guide", className: "dv-chart-guide", x1: xs[active], x2: xs[active], y1: plot.y, y2: plot.y + plot.h }));
   }
   const hits = categories.map((_, at2) => ({ x: plot.x + band * at2, y: plot.y, w: band, h: plot.h }));
   return { parts, height, points, hits };
@@ -45020,21 +45403,21 @@ function rows({ categories, series, unit }, width, active, shown) {
   const x = (value) => plot.x + (value - lo) / (hi - lo) * plot.w;
   const parts = [];
   for (const tick of ticks) {
-    parts.push((0, import_react19.createElement)("line", { key: `g${tick}`, className: "dv-chart-grid", x1: x(tick), x2: x(tick), y1: plot.y, y2: plot.y + plot.h }));
-    parts.push((0, import_react19.createElement)("text", { key: `t${tick}`, className: "dv-chart-tick", x: x(tick), y: height - 6, textAnchor: "middle" }, withUnit(tick, unit)));
+    parts.push((0, import_react20.createElement)("line", { key: `g${tick}`, className: "dv-chart-grid", x1: x(tick), x2: x(tick), y1: plot.y, y2: plot.y + plot.h }));
+    parts.push((0, import_react20.createElement)("text", { key: `t${tick}`, className: "dv-chart-tick", x: x(tick), y: height - 6, textAnchor: "middle" }, withUnit(tick, unit)));
   }
   const points = [];
   const zero = x(Math.max(lo, Math.min(0, hi)));
   categories.forEach((label, at2) => {
     const rowY = plot.y + rowH * at2 + 5;
-    parts.push((0, import_react19.createElement)("text", { key: `c${at2}`, className: "dv-chart-label", x: labelW - 10, y: rowY + (rowH - 10) / 2 + 4, textAnchor: "end" }, fit2(label, labelW - 12, LABEL)));
+    parts.push((0, import_react20.createElement)("text", { key: `c${at2}`, className: "dv-chart-label", x: labelW - 10, y: rowY + (rowH - 10) / 2 + 4, textAnchor: "end" }, fit2(label, labelW - 12, LABEL)));
     visible.forEach((item, row) => {
       const value = item.values[at2];
       const by = rowY + row * (barH + 2);
       const left = Math.min(x(value), zero);
       const long = Math.max(1, Math.abs(x(value) - zero));
-      parts.push((0, import_react19.createElement)("rect", { key: `b${at2}-${row}`, className: "dv-chart-mark", "data-dim": active !== null && active !== at2 ? "" : void 0, x: left, y: by, width: long, height: barH, rx: Math.min(4, long / 2), style: { fill: item.color } }));
-      parts.push((0, import_react19.createElement)("text", { key: `v${at2}-${row}`, className: "dv-chart-value", x: left + long + 6, y: by + barH - 3 }, withUnit(value, unit)));
+      parts.push((0, import_react20.createElement)("rect", { key: `b${at2}-${row}`, className: "dv-chart-mark", "data-dim": active !== null && active !== at2 ? "" : void 0, x: left, y: by, width: long, height: barH, rx: Math.min(4, long / 2), style: { fill: item.color } }));
+      parts.push((0, import_react20.createElement)("text", { key: `v${at2}-${row}`, className: "dv-chart-value", x: left + long + 6, y: by + barH - 3 }, withUnit(value, unit)));
     });
     points.push({ x: Math.max(...visible.map((item) => x(item.values[at2])), zero), y: rowY });
   });
@@ -45062,15 +45445,15 @@ function donut({ categories, series }, width, active, hover) {
       const full2 = sweep >= Math.PI * 2 - 1e-6;
       const p = (radius, theta) => `${cx + Math.cos(theta) * radius},${cy + Math.sin(theta) * radius}`;
       const d = full2 ? `M${p(r, angle)}A${r},${r} 0 1 1 ${p(r, angle + Math.PI)}A${r},${r} 0 1 1 ${p(r, angle)}M${p(inner, angle)}A${inner},${inner} 0 1 0 ${p(inner, angle + Math.PI)}A${inner},${inner} 0 1 0 ${p(inner, angle)}z` : `M${p(r, angle)}A${r},${r} 0 ${large} 1 ${p(r, end)}L${p(inner, end)}A${inner},${inner} 0 ${large} 0 ${p(inner, angle)}z`;
-      parts.push((0, import_react19.createElement)("path", { key: `s${at2}`, className: "dv-chart-mark", "data-dim": active !== null && active !== at2 ? "" : void 0, d, fillRule: "evenodd", style: { fill: colorAt(at2) }, onPointerEnter: () => hover(at2) }));
+      parts.push((0, import_react20.createElement)("path", { key: `s${at2}`, className: "dv-chart-mark", "data-dim": active !== null && active !== at2 ? "" : void 0, d, fillRule: "evenodd", style: { fill: colorAt(at2) }, onPointerEnter: () => hover(at2) }));
     }
     angle = end;
   });
   return { parts, height: size, size, points, total, values, categories };
 }
 function useWidth(box, initial) {
-  const [width, setWidth] = (0, import_react19.useState)(initial);
-  (0, import_react19.useLayoutEffect)(() => {
+  const [width, setWidth] = (0, import_react20.useState)(initial);
+  (0, import_react20.useLayoutEffect)(() => {
     const node = box.current;
     if (!node || typeof ResizeObserver !== "function") return void 0;
     const measure = () => {
@@ -45124,28 +45507,28 @@ function saveImage(svg3, name) {
   image.onerror = () => URL.revokeObjectURL(url);
   image.src = url;
 }
-var TableIcon = () => (0, import_react19.createElement)(
+var TableIcon = () => (0, import_react20.createElement)(
   "svg",
   { width: 16, height: 16, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-  (0, import_react19.createElement)("path", { d: "M4.5 4h11A1.5 1.5 0 0 1 17 5.5v9a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-9A1.5 1.5 0 0 1 4.5 4z" }),
-  (0, import_react19.createElement)("path", { d: "M3 8.5h14M8 8.5V16" })
+  (0, import_react20.createElement)("path", { d: "M4.5 4h11A1.5 1.5 0 0 1 17 5.5v9a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 14.5v-9A1.5 1.5 0 0 1 4.5 4z" }),
+  (0, import_react20.createElement)("path", { d: "M3 8.5h14M8 8.5V16" })
 );
 function ChartTable({ data }) {
   const ui = useViewUi();
   const { categories, series, unit } = data;
   const heads = series.map((item, index) => item.name || (series.length === 1 ? unit || ui.t("Value") : `${ui.t("Series")} ${index + 1}`));
-  return (0, import_react19.createElement)(
+  return (0, import_react20.createElement)(
     "div",
     { className: "dv-widget-table" },
-    (0, import_react19.createElement)(
+    (0, import_react20.createElement)(
       "table",
       null,
-      (0, import_react19.createElement)("thead", null, (0, import_react19.createElement)("tr", null, (0, import_react19.createElement)("th", { scope: "col" }), heads.map((head, index) => (0, import_react19.createElement)("th", { key: index, scope: "col", className: "dv-num" }, head)))),
-      (0, import_react19.createElement)("tbody", null, categories.map((label, at2) => (0, import_react19.createElement)(
+      (0, import_react20.createElement)("thead", null, (0, import_react20.createElement)("tr", null, (0, import_react20.createElement)("th", { scope: "col" }), heads.map((head, index) => (0, import_react20.createElement)("th", { key: index, scope: "col", className: "dv-num" }, head)))),
+      (0, import_react20.createElement)("tbody", null, categories.map((label, at2) => (0, import_react20.createElement)(
         "tr",
         { key: at2 },
-        (0, import_react19.createElement)("th", { scope: "row" }, label),
-        series.map((item, index) => (0, import_react19.createElement)("td", { key: index, className: "dv-num" }, withUnit(item.values[at2], series.length === 1 && !item.name ? "" : unit)))
+        (0, import_react20.createElement)("th", { scope: "row" }, label),
+        series.map((item, index) => (0, import_react20.createElement)("td", { key: index, className: "dv-num" }, withUnit(item.values[at2], series.length === 1 && !item.name ? "" : unit)))
       )))
     )
   );
@@ -45154,16 +45537,16 @@ function WidgetChart({ node, lookup, registerChart, refreshCharts }) {
   const ui = useViewUi();
   const data = chartData(node, lookup);
   const { kind, categories, series, unit } = data;
-  const box = (0, import_react19.useRef)(null);
-  const svg3 = (0, import_react19.useRef)(null);
+  const box = (0, import_react20.useRef)(null);
+  const svg3 = (0, import_react20.useRef)(null);
   const width = useWidth(box, 520);
-  const [active, setActive] = (0, import_react19.useState)(null);
-  const [hidden, setHidden] = (0, import_react19.useState)([]);
-  const [asTable, setAsTable] = (0, import_react19.useState)(false);
-  const [copied, setCopied] = (0, import_react19.useState)(false);
-  const labelId = (0, import_react19.useId)();
-  const menuKey = (0, import_react19.useId)();
-  const table = (0, import_react19.useRef)(asTable);
+  const [active, setActive] = (0, import_react20.useState)(null);
+  const [hidden, setHidden] = (0, import_react20.useState)([]);
+  const [asTable, setAsTable] = (0, import_react20.useState)(false);
+  const [copied, setCopied] = (0, import_react20.useState)(false);
+  const labelId = (0, import_react20.useId)();
+  const menuKey = (0, import_react20.useId)();
+  const table = (0, import_react20.useRef)(asTable);
   table.current = asTable;
   const shown = series.map((_, index) => !hidden.includes(index));
   const toggle = (index) => {
@@ -45199,11 +45582,11 @@ function WidgetChart({ node, lookup, registerChart, refreshCharts }) {
     setAsTable(table.current);
   };
   const menuLabel = typeof node.caption === "string" && node.caption !== "" ? node.caption : null;
-  const action = (0, import_react19.useRef)(null);
+  const action = (0, import_react20.useRef)(null);
   action.current = { label: menuLabel, copy: copy2, save: () => {
     if (svg3.current) saveImage(svg3.current, "chart.png");
   }, toggleTable };
-  (0, import_react19.useEffect)(() => registerChart?.(menuKey, {
+  (0, import_react20.useEffect)(() => registerChart?.(menuKey, {
     get label() {
       return action.current.label;
     },
@@ -45214,8 +45597,8 @@ function WidgetChart({ node, lookup, registerChart, refreshCharts }) {
     copy: () => action.current.copy(),
     save: () => action.current.save()
   }), [registerChart, menuKey]);
-  (0, import_react19.useEffect)(() => refreshCharts?.(), [refreshCharts, asTable, menuLabel]);
-  const legend = isDonut ? (0, import_react19.createElement)("div", { className: "dv-chart-legend dv-chart-legend-list" }, categories.map((name, at2) => (0, import_react19.createElement)(
+  (0, import_react20.useEffect)(() => refreshCharts?.(), [refreshCharts, asTable, menuLabel]);
+  const legend = isDonut ? (0, import_react20.createElement)("div", { className: "dv-chart-legend dv-chart-legend-list" }, categories.map((name, at2) => (0, import_react20.createElement)(
     "div",
     {
       key: at2,
@@ -45224,20 +45607,20 @@ function WidgetChart({ node, lookup, registerChart, refreshCharts }) {
       onPointerEnter: () => setActive(at2),
       onPointerLeave: () => setActive(null)
     },
-    (0, import_react19.createElement)("i", { style: { background: colorAt(at2) } }),
-    (0, import_react19.createElement)("span", { className: "dv-chart-key-name" }, name),
-    (0, import_react19.createElement)("span", { className: "dv-chart-key-value" }, share(at2))
-  ))) : series.length > 1 ? (0, import_react19.createElement)("div", { className: "dv-chart-legend" }, series.map((item, index) => (0, import_react19.createElement)("button", {
+    (0, import_react20.createElement)("i", { style: { background: colorAt(at2) } }),
+    (0, import_react20.createElement)("span", { className: "dv-chart-key-name" }, name),
+    (0, import_react20.createElement)("span", { className: "dv-chart-key-value" }, share(at2))
+  ))) : series.length > 1 ? (0, import_react20.createElement)("div", { className: "dv-chart-legend" }, series.map((item, index) => (0, import_react20.createElement)("button", {
     key: index,
     type: "button",
     className: "dv-chart-key",
     "aria-pressed": shown[index],
     onClick: () => toggle(index)
-  }, (0, import_react19.createElement)("i", { style: { background: item.color } }), item.name || `${ui.t("Series")} ${index + 1}`))) : null;
-  const plot = (0, import_react19.createElement)(
+  }, (0, import_react20.createElement)("i", { style: { background: item.color } }), item.name || `${ui.t("Series")} ${index + 1}`))) : null;
+  const plot = (0, import_react20.createElement)(
     "div",
     { className: "dv-chart-plot", style: isDonut ? { width: svgWidth } : void 0 },
-    (0, import_react19.createElement)(
+    (0, import_react20.createElement)(
       "svg",
       {
         ref: svg3,
@@ -45253,30 +45636,30 @@ function WidgetChart({ node, lookup, registerChart, refreshCharts }) {
         onPointerLeave: () => setActive(null)
       },
       drawn.parts,
-      isDonut ? active === null ? (0, import_react19.createElement)("text", { className: "dv-chart-center", x: svgWidth / 2, y: drawn.height / 2 + 5, textAnchor: "middle" }, unit === "%" ? "" : withUnit(drawn.total, unit)) : (0, import_react19.createElement)(
-        import_react19.Fragment,
+      isDonut ? active === null ? (0, import_react20.createElement)("text", { className: "dv-chart-center", x: svgWidth / 2, y: drawn.height / 2 + 5, textAnchor: "middle" }, unit === "%" ? "" : withUnit(drawn.total, unit)) : (0, import_react20.createElement)(
+        import_react20.Fragment,
         null,
-        (0, import_react19.createElement)("text", { className: "dv-chart-center-name", x: svgWidth / 2, y: drawn.height / 2 - 4, textAnchor: "middle" }, fit2(categories[active], drawn.size * 0.56, LABEL)),
-        (0, import_react19.createElement)("text", { className: "dv-chart-center", x: svgWidth / 2, y: drawn.height / 2 + 14, textAnchor: "middle" }, share(active))
-      ) : drawn.hits.map((hit, at2) => (0, import_react19.createElement)("rect", { key: `h${at2}`, className: "dv-chart-hit", x: hit.x, y: hit.y, width: hit.w, height: hit.h, onPointerEnter: () => setActive(at2) }))
+        (0, import_react20.createElement)("text", { className: "dv-chart-center-name", x: svgWidth / 2, y: drawn.height / 2 - 4, textAnchor: "middle" }, fit2(categories[active], drawn.size * 0.56, LABEL)),
+        (0, import_react20.createElement)("text", { className: "dv-chart-center", x: svgWidth / 2, y: drawn.height / 2 + 14, textAnchor: "middle" }, share(active))
+      ) : drawn.hits.map((hit, at2) => (0, import_react20.createElement)("rect", { key: `h${at2}`, className: "dv-chart-hit", x: hit.x, y: hit.y, width: hit.w, height: hit.h, onPointerEnter: () => setActive(at2) }))
     ),
-    point && !asTable && !isDonut ? (0, import_react19.createElement)(
+    point && !asTable && !isDonut ? (0, import_react20.createElement)(
       "div",
       { className: "dv-chart-tip", role: "status", style: { left: point.x, top: point.y } },
-      (0, import_react19.createElement)("b", null, categories[active]),
-      tipRows.map((row, index) => (0, import_react19.createElement)("span", { key: index }, (0, import_react19.createElement)("i", { style: { background: row.color } }), row.name ? `${row.name}  ` : "", row.value))
+      (0, import_react20.createElement)("b", null, categories[active]),
+      tipRows.map((row, index) => (0, import_react20.createElement)("span", { key: index }, (0, import_react20.createElement)("i", { style: { background: row.color } }), row.name ? `${row.name}  ` : "", row.value))
     ) : null
   );
-  const body = asTable ? (0, import_react19.createElement)(ChartTable, { data }) : isDonut ? (0, import_react19.createElement)("div", { className: legendBeside ? "dv-chart-donut dv-chart-donut-beside" : "dv-chart-donut", onPointerLeave: () => setActive(null) }, plot, legend) : (0, import_react19.createElement)(import_react19.Fragment, null, legend, plot);
-  return (0, import_react19.createElement)(
+  const body = asTable ? (0, import_react20.createElement)(ChartTable, { data }) : isDonut ? (0, import_react20.createElement)("div", { className: legendBeside ? "dv-chart-donut dv-chart-donut-beside" : "dv-chart-donut", onPointerLeave: () => setActive(null) }, plot, legend) : (0, import_react20.createElement)(import_react20.Fragment, null, legend, plot);
+  return (0, import_react20.createElement)(
     "figure",
     { ref: box, className: "dv-chart", "data-kind": kind },
-    (0, import_react19.createElement)("span", { id: labelId, hidden: true }, label),
+    (0, import_react20.createElement)("span", { id: labelId, hidden: true }, label),
     body,
     // The SVG stays mounted under the table, so the image can still be saved from it.
-    asTable ? (0, import_react19.createElement)("div", { hidden: true }, plot) : null,
-    copied ? (0, import_react19.createElement)("span", { className: "dv-chart-copied", role: "status" }, ui.t("Copied")) : null,
-    typeof node.caption === "string" && node.caption !== "" ? (0, import_react19.createElement)("figcaption", { className: "dv-view-caption" }, node.caption) : null
+    asTable ? (0, import_react20.createElement)("div", { hidden: true }, plot) : null,
+    copied ? (0, import_react20.createElement)("span", { className: "dv-chart-copied", role: "status" }, ui.t("Copied")) : null,
+    typeof node.caption === "string" && node.caption !== "" ? (0, import_react20.createElement)("figcaption", { className: "dv-view-caption" }, node.caption) : null
   );
 }
 var CHART_CSS = `
@@ -45321,7 +45704,7 @@ var CHART_CSS = `
 `;
 
 // node_modules/deep-view/src/react/frame.js
-var import_react20 = require("react");
+var import_react21 = require("react");
 var THEME_VARS = [
   ["--view-ink", "--bt-ink", "--dv-ink"],
   ["--view-ink-2", "--bt-ink-2", "--dv-ink-2"],
@@ -45362,12 +45745,12 @@ function frameDocument(html, vars = {}) {
 }
 function HtmlFrame({ node }) {
   const ui = useViewUi();
-  const frame3 = (0, import_react20.useRef)(null);
-  const loads = (0, import_react20.useRef)(0);
-  const [height, setHeight] = (0, import_react20.useState)(Number.isFinite(node.height) ? node.height : 120);
-  const [stopped, setStopped] = (0, import_react20.useState)(false);
-  const doc = (0, import_react20.useMemo)(() => frameDocument(String(node.html ?? ""), themeVars2()), [node.html]);
-  (0, import_react20.useEffect)(() => {
+  const frame3 = (0, import_react21.useRef)(null);
+  const loads = (0, import_react21.useRef)(0);
+  const [height, setHeight] = (0, import_react21.useState)(Number.isFinite(node.height) ? node.height : 120);
+  const [stopped, setStopped] = (0, import_react21.useState)(false);
+  const doc = (0, import_react21.useMemo)(() => frameDocument(String(node.html ?? ""), themeVars2()), [node.html]);
+  (0, import_react21.useEffect)(() => {
     const onMessage = (event) => {
       if (event.source !== frame3.current?.contentWindow || event.data?.type !== HEIGHT) return;
       const next = Number(event.data.height);
@@ -45382,8 +45765,8 @@ function HtmlFrame({ node }) {
       observer2?.disconnect();
     };
   }, []);
-  if (stopped) return (0, import_react20.createElement)("p", { className: "dv-view-frame-stopped" }, ui.t("This view tried to open a page and was stopped."));
-  return (0, import_react20.createElement)("iframe", {
+  if (stopped) return (0, import_react21.createElement)("p", { className: "dv-view-frame-stopped" }, ui.t("This view tried to open a page and was stopped."));
+  return (0, import_react21.createElement)("iframe", {
     ref: frame3,
     className: "dv-view-frame",
     title: String(node.summary ?? ""),
@@ -45403,7 +45786,7 @@ var HTML_CSS = `
 `;
 
 // node_modules/deep-view/src/react/card.js
-var import_react21 = require("react");
+var import_react22 = require("react");
 var mdLabels2 = (ui) => ({ code: { copyLabel: ui.t("Copy"), copiedLabel: ui.t("Copied") }, footnotes: ui.t("Footnotes") });
 var TONES2 = ["good", "warn", "bad"];
 var CALLOUT_TONES2 = ["info", "good", "warn", "bad"];
@@ -45425,7 +45808,7 @@ var hasControls = (node) => {
 var answerValues = (answer, node) => answer?.action === node.id ? answer.values : void 0;
 function OptionsInput({ node, onSubmit, keys, busy = false }) {
   const ui = useViewUi();
-  const [picked, setPicked] = (0, import_react21.useState)([]);
+  const [picked, setPicked] = (0, import_react22.useState)([]);
   const options = optionsOf(node);
   const multi = node.multi === true;
   const choose = (label) => {
@@ -45439,14 +45822,14 @@ function OptionsInput({ node, onSubmit, keys, busy = false }) {
   const submit = () => {
     if (!busy && picked.length > 0) onSubmit?.(node.id, { selected: picked });
   };
-  const ownRef = (0, import_react21.useRef)(null);
+  const ownRef = (0, import_react22.useRef)(null);
   const hints = useOptionKeys(busy || !keys ? 0 : options.length, (index) => choose(options[index].label), ownRef);
-  return (0, import_react21.createElement)(
-    import_react21.Fragment,
+  return (0, import_react22.createElement)(
+    import_react22.Fragment,
     null,
-    (0, import_react21.createElement)("div", { className: "dv-q-list", role: "group" }, options.map((option, index) => {
+    (0, import_react22.createElement)("div", { className: "dv-q-list", role: "group" }, options.map((option, index) => {
       const selected = multi && picked.includes(option.label);
-      return (0, import_react21.createElement)(
+      return (0, import_react22.createElement)(
         "button",
         {
           key: option.label,
@@ -45457,20 +45840,20 @@ function OptionsInput({ node, onSubmit, keys, busy = false }) {
           "aria-keyshortcuts": hints ? keyLetter(index).toLowerCase() : void 0,
           onClick: () => choose(option.label)
         },
-        hints ? (0, import_react21.createElement)("span", { className: "dv-key", "aria-hidden": true }, keyLetter(index)) : null,
-        (0, import_react21.createElement)(
+        hints ? (0, import_react22.createElement)("span", { className: "dv-key", "aria-hidden": true }, keyLetter(index)) : null,
+        (0, import_react22.createElement)(
           "span",
           { className: "dv-q-body" },
-          (0, import_react21.createElement)("span", { className: "dv-q-label" }, option.label),
-          option.description ? (0, import_react21.createElement)("span", { className: "dv-q-desc" }, option.description) : null
+          (0, import_react22.createElement)("span", { className: "dv-q-label" }, option.label),
+          option.description ? (0, import_react22.createElement)("span", { className: "dv-q-desc" }, option.description) : null
         ),
-        selected ? (0, import_react21.createElement)("span", { className: "dv-q-check", title: ui.t("Selected") }, (0, import_react21.createElement)(CheckIcon2)) : null
+        selected ? (0, import_react22.createElement)("span", { className: "dv-q-check", title: ui.t("Selected") }, (0, import_react22.createElement)(CheckIcon2)) : null
       );
     })),
-    multi ? (0, import_react21.createElement)(
+    multi ? (0, import_react22.createElement)(
       "div",
       { className: "dv-q-foot" },
-      (0, import_react21.createElement)("button", { type: "button", className: "dv-q-submit", disabled: busy || picked.length === 0, onClick: submit }, ui.t("Submit"))
+      (0, import_react22.createElement)("button", { type: "button", className: "dv-q-submit", disabled: busy || picked.length === 0, onClick: submit }, ui.t("Submit"))
     ) : null
   );
 }
@@ -45478,57 +45861,57 @@ function SettledOptions({ node, answer }) {
   const ui = useViewUi();
   const selected = answerValues(answer, node)?.selected;
   const chosen = Array.isArray(selected) ? selected : [];
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-q-list", role: "group", "aria-label": ui.t("Your answer") },
-    optionsOf(node).map((option) => (0, import_react21.createElement)(
+    optionsOf(node).map((option) => (0, import_react22.createElement)(
       "div",
       { key: option.label, className: "dv-q-opt" },
-      (0, import_react21.createElement)(
+      (0, import_react22.createElement)(
         "span",
         { className: "dv-q-body" },
-        (0, import_react21.createElement)("span", { className: "dv-q-label" }, option.label),
-        option.description ? (0, import_react21.createElement)("span", { className: "dv-q-desc" }, option.description) : null
+        (0, import_react22.createElement)("span", { className: "dv-q-label" }, option.label),
+        option.description ? (0, import_react22.createElement)("span", { className: "dv-q-desc" }, option.description) : null
       ),
-      chosen.includes(option.label) ? (0, import_react21.createElement)("span", { className: "dv-q-check", title: ui.t("Selected") }, (0, import_react21.createElement)(CheckIcon2)) : null
+      chosen.includes(option.label) ? (0, import_react22.createElement)("span", { className: "dv-q-check", title: ui.t("Selected") }, (0, import_react22.createElement)(CheckIcon2)) : null
     ))
   );
 }
 function ConfirmInput({ node, onSubmit, busy = false, footStart = null }) {
   const ui = useViewUi();
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-q-foot" },
-    footStart ? (0, import_react21.createElement)("div", { className: "dv-q-foot-start" }, footStart) : null,
-    (0, import_react21.createElement)("button", { type: "button", className: "dv-q-btn", disabled: busy, onClick: () => onSubmit?.(node.id, { confirmed: false }) }, node.cancelLabel ?? ui.t("Cancel")),
-    (0, import_react21.createElement)("button", { type: "button", className: "dv-q-submit", disabled: busy, onClick: () => onSubmit?.(node.id, { confirmed: true }) }, node.confirmLabel ?? ui.t("Confirm"))
+    footStart ? (0, import_react22.createElement)("div", { className: "dv-q-foot-start" }, footStart) : null,
+    (0, import_react22.createElement)("button", { type: "button", className: "dv-q-btn", disabled: busy, onClick: () => onSubmit?.(node.id, { confirmed: false }) }, node.cancelLabel ?? ui.t("Cancel")),
+    (0, import_react22.createElement)("button", { type: "button", className: "dv-q-submit", disabled: busy, onClick: () => onSubmit?.(node.id, { confirmed: true }) }, node.confirmLabel ?? ui.t("Confirm"))
   );
 }
 function SettledConfirm({ node, answer }) {
   const ui = useViewUi();
   const confirmed = answerValues(answer, node)?.confirmed;
   if (confirmed !== true && confirmed !== false) {
-    return (0, import_react21.createElement)(
+    return (0, import_react22.createElement)(
       "div",
       { className: "dv-q-foot" },
-      (0, import_react21.createElement)("button", { type: "button", className: "dv-q-btn", disabled: true }, node.cancelLabel ?? ui.t("Cancel")),
-      (0, import_react21.createElement)("button", { type: "button", className: "dv-q-submit", disabled: true }, node.confirmLabel ?? ui.t("Confirm"))
+      (0, import_react22.createElement)("button", { type: "button", className: "dv-q-btn", disabled: true }, node.cancelLabel ?? ui.t("Cancel")),
+      (0, import_react22.createElement)("button", { type: "button", className: "dv-q-submit", disabled: true }, node.confirmLabel ?? ui.t("Confirm"))
     );
   }
   const label = confirmed ? node.confirmLabel ?? ui.t("Confirm") : node.cancelLabel ?? ui.t("Cancel");
-  return (0, import_react21.createElement)("span", { className: "dv-q-badge" }, label);
+  return (0, import_react22.createElement)("span", { className: "dv-q-badge" }, label);
 }
 function FormInput({ node, onSubmit, busy = false, footStart = null }) {
   const ui = useViewUi();
   const fields = fieldsOf(node);
-  const [draft, setDraft] = (0, import_react21.useState)(() => Object.fromEntries(fields.map((field) => [field.id, field.value ?? ""])));
+  const [draft, setDraft] = (0, import_react22.useState)(() => Object.fromEntries(fields.map((field) => [field.id, field.value ?? ""])));
   const submit = () => {
     if (!busy) onSubmit?.(node.id, { fields: Object.fromEntries(fields.map((field) => [field.id, field.readOnly === true ? field.value ?? "" : draft[field.id] ?? ""])) });
   };
   const cancel = () => {
     if (!busy) onSubmit?.(node.id, { canceled: true });
   };
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "form",
     {
       className: "dv-widget-form",
@@ -45544,7 +45927,7 @@ function FormInput({ node, onSubmit, busy = false, footStart = null }) {
       const readOnly = field.readOnly === true;
       const heading = !multiline && !hasLabel;
       const labelText = hasLabel ? field.label : field.placeholder ?? field.id;
-      return (0, import_react21.createElement)(
+      return (0, import_react22.createElement)(
         "label",
         {
           key: field.id,
@@ -45554,11 +45937,11 @@ function FormInput({ node, onSubmit, busy = false, footStart = null }) {
           "data-multiline": multiline ? "" : void 0,
           "data-readonly": readOnly ? "" : void 0
         },
-        hasLabel ? (0, import_react21.createElement)("span", { className: "dv-widget-field-label" }, field.label) : null,
-        (0, import_react21.createElement)(
+        hasLabel ? (0, import_react22.createElement)("span", { className: "dv-widget-field-label" }, field.label) : null,
+        (0, import_react22.createElement)(
           "span",
           { className: "dv-q-field" },
-          multiline ? (0, import_react21.createElement)("textarea", {
+          multiline ? (0, import_react22.createElement)("textarea", {
             className: "dv-q-input dv-q-textarea",
             rows: Math.min(10, Math.max(3, (val.match(/\n/g)?.length ?? 0) + 1)),
             value: val,
@@ -45575,7 +45958,7 @@ function FormInput({ node, onSubmit, busy = false, footStart = null }) {
               event.preventDefault();
               submit();
             }
-          }) : (0, import_react21.createElement)("input", {
+          }) : (0, import_react22.createElement)("input", {
             className: "dv-q-input",
             type: "text",
             value: val,
@@ -45596,12 +45979,12 @@ function FormInput({ node, onSubmit, busy = false, footStart = null }) {
         )
       );
     }),
-    (0, import_react21.createElement)(
+    (0, import_react22.createElement)(
       "div",
       { className: "dv-q-foot" },
-      footStart ? (0, import_react21.createElement)("div", { className: "dv-q-foot-start" }, footStart) : null,
-      node.cancelLabel ? (0, import_react21.createElement)("button", { type: "button", className: "dv-q-btn", disabled: busy, onClick: cancel }, node.cancelLabel) : null,
-      (0, import_react21.createElement)("button", { type: "submit", className: "dv-q-submit", disabled: busy }, node.submitLabel ?? ui.t("Submit"))
+      footStart ? (0, import_react22.createElement)("div", { className: "dv-q-foot-start" }, footStart) : null,
+      node.cancelLabel ? (0, import_react22.createElement)("button", { type: "button", className: "dv-q-btn", disabled: busy, onClick: cancel }, node.cancelLabel) : null,
+      (0, import_react22.createElement)("button", { type: "submit", className: "dv-q-submit", disabled: busy }, node.submitLabel ?? ui.t("Submit"))
     )
   );
 }
@@ -45612,7 +45995,7 @@ function SettledForm({ node, answer }) {
   const values = fields !== null && typeof fields === "object" ? fields : {};
   const canceled = ans?.canceled === true;
   const badge = canceled ? node.cancelLabel ?? ui.t("Cancel") : node.cancelLabel !== void 0 && ans !== void 0 ? node.submitLabel ?? ui.t("Submit") : null;
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-widget-form" },
     fieldsOf(node).map((field) => {
@@ -45621,7 +46004,7 @@ function SettledForm({ node, answer }) {
       const multiline = field.multiline === true;
       const heading = !multiline && !hasLabel;
       const labelText = hasLabel ? field.label : field.placeholder ?? field.id;
-      return (0, import_react21.createElement)(
+      return (0, import_react22.createElement)(
         "label",
         {
           key: field.id,
@@ -45631,24 +46014,24 @@ function SettledForm({ node, answer }) {
           "data-multiline": multiline ? "" : void 0,
           "data-readonly": field.readOnly === true ? "" : void 0
         },
-        hasLabel ? (0, import_react21.createElement)("span", { className: "dv-widget-field-label" }, field.label) : null,
-        (0, import_react21.createElement)(
+        hasLabel ? (0, import_react22.createElement)("span", { className: "dv-widget-field-label" }, field.label) : null,
+        (0, import_react22.createElement)(
           "span",
           { className: "dv-q-field" },
-          multiline ? (0, import_react21.createElement)("textarea", { className: "dv-q-input dv-q-textarea", rows: Math.min(10, Math.max(2, (val.match(/\n/g)?.length ?? 0) + 1)), value: val, disabled: true, readOnly: true, "aria-label": labelText }) : (0, import_react21.createElement)("input", { className: "dv-q-input", type: "text", value: val, disabled: true, readOnly: true, "aria-label": labelText })
+          multiline ? (0, import_react22.createElement)("textarea", { className: "dv-q-input dv-q-textarea", rows: Math.min(10, Math.max(2, (val.match(/\n/g)?.length ?? 0) + 1)), value: val, disabled: true, readOnly: true, "aria-label": labelText }) : (0, import_react22.createElement)("input", { className: "dv-q-input", type: "text", value: val, disabled: true, readOnly: true, "aria-label": labelText })
         )
       );
     }),
-    badge ? (0, import_react21.createElement)("div", { className: "dv-q-foot" }, (0, import_react21.createElement)("span", { className: "dv-q-badge" }, badge)) : null
+    badge ? (0, import_react22.createElement)("div", { className: "dv-q-foot" }, (0, import_react22.createElement)("span", { className: "dv-q-badge" }, badge)) : null
   );
 }
 function SubmitInput({ node, ctx }) {
   const ui = useViewUi();
   if (ctx.settled) return null;
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-q-foot" },
-    (0, import_react21.createElement)("button", { type: "button", className: "dv-q-submit", disabled: ctx.busy, onClick: () => ctx.onSubmit?.(node.id, {}) }, node.label || ui.t("Send"))
+    (0, import_react22.createElement)("button", { type: "button", className: "dv-q-submit", disabled: ctx.busy, onClick: () => ctx.onSubmit?.(node.id, {}) }, node.label || ui.t("Send"))
   );
 }
 function WidgetTable({ node, lookup }) {
@@ -45658,17 +46041,17 @@ function WidgetTable({ node, lookup }) {
     const cells = rows2.map((row) => row[index]).filter((cell) => cell !== void 0 && cell !== "");
     return cells.length > 0 && cells.every((cell) => typeof cell === "number" || typeof cell === "string" && NUMERIC_CELL.test(cell.trim()));
   });
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-widget-table" },
-    (0, import_react21.createElement)(
+    (0, import_react22.createElement)(
       "table",
       null,
-      (0, import_react21.createElement)("thead", null, (0, import_react21.createElement)("tr", null, columns2.map((column, index) => (0, import_react21.createElement)("th", { key: column.key ?? index, scope: "col", className: numeric2[index] ? "dv-num" : void 0 }, column.label)))),
-      (0, import_react21.createElement)("tbody", null, rows2.map((row, rowIndex) => (0, import_react21.createElement)(
+      (0, import_react22.createElement)("thead", null, (0, import_react22.createElement)("tr", null, columns2.map((column, index) => (0, import_react22.createElement)("th", { key: column.key ?? index, scope: "col", className: numeric2[index] ? "dv-num" : void 0 }, column.label)))),
+      (0, import_react22.createElement)("tbody", null, rows2.map((row, rowIndex) => (0, import_react22.createElement)(
         "tr",
         { key: rowIndex },
-        columns2.map((column, columnIndex) => (0, import_react21.createElement)("td", { key: column.key ?? columnIndex, className: numeric2[columnIndex] ? "dv-num" : void 0 }, cellText2(row[columnIndex])))
+        columns2.map((column, columnIndex) => (0, import_react22.createElement)("td", { key: column.key ?? columnIndex, className: numeric2[columnIndex] ? "dv-num" : void 0 }, cellText2(row[columnIndex])))
       )))
     )
   );
@@ -45684,11 +46067,11 @@ function WidgetProgress({ node, lookup }) {
   percent3 = Math.max(0, Math.min(100, Number.isFinite(percent3) ? percent3 : 0));
   const tone = resolve(node.tone, lookup);
   const right = node.valueLabel !== void 0 ? asText(resolve(node.valueLabel, lookup, "")) : `${Math.round(percent3)}%`;
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-widget-progress", "data-tone": TONES2.includes(tone) ? tone : void 0 },
-    (0, import_react21.createElement)("span", { className: "dv-widget-progress-label" }, (0, import_react21.createElement)("span", { className: "dv-widget-progress-name" }, node.label), (0, import_react21.createElement)("span", null, right)),
-    (0, import_react21.createElement)("div", {
+    (0, import_react22.createElement)("span", { className: "dv-widget-progress-label" }, (0, import_react22.createElement)("span", { className: "dv-widget-progress-name" }, node.label), (0, import_react22.createElement)("span", null, right)),
+    (0, import_react22.createElement)("div", {
       className: "dv-widget-progress-track",
       role: "progressbar",
       "aria-valuenow": Math.round(percent3),
@@ -45696,65 +46079,65 @@ function WidgetProgress({ node, lookup }) {
       "aria-valuemax": 100,
       "aria-label": node.label ?? ui.t("Progress"),
       "aria-valuetext": right
-    }, (0, import_react21.createElement)("div", { className: "dv-widget-progress-fill", style: { width: `${percent3}%` } }))
+    }, (0, import_react22.createElement)("div", { className: "dv-widget-progress-fill", style: { width: `${percent3}%` } }))
   );
 }
 function WidgetMetric({ node, lookup }) {
   const tone = resolve(node.tone, lookup);
   const caption = node.caption === void 0 ? "" : asText(resolve(node.caption, lookup, ""));
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-widget-metric", "data-tone": TONES2.includes(tone) ? tone : void 0 },
-    (0, import_react21.createElement)("span", { className: "dv-widget-metric-label" }, node.label),
-    (0, import_react21.createElement)("span", { className: "dv-widget-metric-value" }, asText(resolve(node.value, lookup, "—"))),
-    caption !== "" ? (0, import_react21.createElement)("span", { className: "dv-view-caption" }, caption) : null
+    (0, import_react22.createElement)("span", { className: "dv-widget-metric-label" }, node.label),
+    (0, import_react22.createElement)("span", { className: "dv-widget-metric-value" }, asText(resolve(node.value, lookup, "—"))),
+    caption !== "" ? (0, import_react22.createElement)("span", { className: "dv-view-caption" }, caption) : null
   );
 }
 function WidgetCallout({ node, lookup }) {
   const ui = useViewUi();
   const tone = resolve(node.tone, lookup);
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-view-callout", "data-tone": CALLOUT_TONES2.includes(tone) ? tone : "info" },
-    (0, import_react21.createElement)("span", { className: "dv-view-callout-icon", "aria-hidden": true }, (0, import_react21.createElement)(InfoIcon2)),
-    (0, import_react21.createElement)("div", { className: "dv-view-callout-text" }, (0, import_react21.createElement)(ui.Markdown, { text: asText(resolve(node.text, lookup, "")), labels: mdLabels2(ui), variant: "compact" }))
+    (0, import_react22.createElement)("span", { className: "dv-view-callout-icon", "aria-hidden": true }, (0, import_react22.createElement)(InfoIcon2)),
+    (0, import_react22.createElement)("div", { className: "dv-view-callout-text" }, (0, import_react22.createElement)(ui.Markdown, { text: asText(resolve(node.text, lookup, "")), labels: mdLabels2(ui), variant: "compact" }))
   );
 }
-var LinkIcon = () => (0, import_react21.createElement)(
+var LinkIcon = () => (0, import_react22.createElement)(
   "svg",
   { width: 12, height: 12, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
-  (0, import_react21.createElement)("path", { d: "M8.5 11.5l3-3" }),
-  (0, import_react21.createElement)("path", { d: "M7 9.5L5.5 11a2.5 2.5 0 0 0 3.5 3.5L10.5 13" }),
-  (0, import_react21.createElement)("path", { d: "M13 10.5l1.5-1.5A2.5 2.5 0 0 0 11 5.5L9.5 7" })
+  (0, import_react22.createElement)("path", { d: "M8.5 11.5l3-3" }),
+  (0, import_react22.createElement)("path", { d: "M7 9.5L5.5 11a2.5 2.5 0 0 0 3.5 3.5L10.5 13" }),
+  (0, import_react22.createElement)("path", { d: "M13 10.5l1.5-1.5A2.5 2.5 0 0 0 11 5.5L9.5 7" })
 );
 function WidgetSources({ node }) {
   const ui = useViewUi();
   const items = (Array.isArray(node.items) ? node.items : []).filter((item) => typeof item?.url === "string" && /^https?:\/\//i.test(item.url));
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-view-sources", role: "list", "aria-label": ui.t("Sources") },
-    items.map((item, index) => (0, import_react21.createElement)("a", { key: index, role: "listitem", className: "dv-view-source", href: item.url, target: "_blank", rel: "noopener noreferrer", title: item.url }, (0, import_react21.createElement)(LinkIcon), item.label))
+    items.map((item, index) => (0, import_react22.createElement)("a", { key: index, role: "listitem", className: "dv-view-source", href: item.url, target: "_blank", rel: "noopener noreferrer", title: item.url }, (0, import_react22.createElement)(LinkIcon), item.label))
   );
 }
 function InputHead({ id, label, value }) {
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-view-input-head" },
-    (0, import_react21.createElement)("label", { htmlFor: id, className: "dv-view-input-label" }, label),
-    value !== void 0 ? (0, import_react21.createElement)("output", { htmlFor: id, className: "dv-view-input-value" }, value) : null
+    (0, import_react22.createElement)("label", { htmlFor: id, className: "dv-view-input-label" }, label),
+    value !== void 0 ? (0, import_react22.createElement)("output", { htmlFor: id, className: "dv-view-input-value" }, value) : null
   );
 }
 var withUnit2 = (value, unit) => `${asText(value)}${unit ? ` ${unit}` : ""}`;
 var grouped2 = (value) => typeof value === "number" && Number.isFinite(value) ? value.toLocaleString("en-US", { maximumFractionDigits: 6 }) : asText(value);
 function SliderInput({ node, ctx }) {
-  const id = (0, import_react21.useId)();
+  const id = (0, import_react22.useId)();
   const value = Number(ctx.values[node.id]);
   const percent3 = node.max > node.min ? (value - node.min) / (node.max - node.min) * 100 : 0;
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-view-input" },
-    (0, import_react21.createElement)(InputHead, { id, label: node.label, value: withUnit2(grouped2(value), node.unit) }),
-    (0, import_react21.createElement)("input", {
+    (0, import_react22.createElement)(InputHead, { id, label: node.label, value: withUnit2(grouped2(value), node.unit) }),
+    (0, import_react22.createElement)("input", {
       id,
       type: "range",
       className: "dv-view-range",
@@ -45769,8 +46152,8 @@ function SliderInput({ node, ctx }) {
   );
 }
 function NumberInput({ node, ctx }) {
-  const id = (0, import_react21.useId)();
-  const [draft, setDraft] = (0, import_react21.useState)(null);
+  const id = (0, import_react22.useId)();
+  const [draft, setDraft] = (0, import_react22.useState)(null);
   const value = ctx.values[node.id];
   const accept = (raw) => {
     setDraft(raw);
@@ -45779,14 +46162,14 @@ function NumberInput({ node, ctx }) {
     if (node.min !== void 0 && next < node.min || node.max !== void 0 && next > node.max) return;
     ctx.setInput(node.id, next);
   };
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-view-input" },
-    (0, import_react21.createElement)(InputHead, { id, label: node.label }),
-    (0, import_react21.createElement)(
+    (0, import_react22.createElement)(InputHead, { id, label: node.label }),
+    (0, import_react22.createElement)(
       "span",
       { className: "dv-q-field dv-view-number" },
-      (0, import_react21.createElement)("input", {
+      (0, import_react22.createElement)("input", {
         id,
         className: "dv-q-input",
         type: "number",
@@ -45799,30 +46182,30 @@ function NumberInput({ node, ctx }) {
         onChange: (event) => accept(event.target.value),
         onBlur: () => setDraft(null)
       }),
-      node.unit ? (0, import_react21.createElement)("span", { className: "dv-view-unit" }, node.unit) : null
+      node.unit ? (0, import_react22.createElement)("span", { className: "dv-view-unit" }, node.unit) : null
     )
   );
 }
 function ChoiceInput({ node, ctx }) {
-  const labelId = (0, import_react21.useId)();
+  const labelId = (0, import_react22.useId)();
   const options = optionsOf(node);
   const current2 = ctx.values[node.id];
   const side2 = options.length <= 4 && options.every((option) => [...option.label].length <= 14);
   const pick2 = (option) => () => {
     if (!ctx.locked) ctx.setInput(node.id, choiceValue(option));
   };
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-view-input" },
-    (0, import_react21.createElement)("span", { className: "dv-view-input-label", id: labelId }, node.label),
-    side2 ? (0, import_react21.createElement)(
+    (0, import_react22.createElement)("span", { className: "dv-view-input-label", id: labelId }, node.label),
+    side2 ? (0, import_react22.createElement)(
       Segmented2,
       { label: node.label, value: options.findIndex((option) => choiceValue(option) === current2), className: "dv-view-seg" },
-      options.map((option) => (0, import_react21.createElement)("button", { key: option.label, type: "button", "aria-pressed": choiceValue(option) === current2, disabled: ctx.locked, onClick: pick2(option) }, option.label))
-    ) : (0, import_react21.createElement)(
+      options.map((option) => (0, import_react22.createElement)("button", { key: option.label, type: "button", "aria-pressed": choiceValue(option) === current2, disabled: ctx.locked, onClick: pick2(option) }, option.label))
+    ) : (0, import_react22.createElement)(
       "div",
       { className: "dv-view-radios", role: "radiogroup", "aria-labelledby": labelId },
-      options.map((option) => (0, import_react21.createElement)("button", {
+      options.map((option) => (0, import_react22.createElement)("button", {
         key: option.label,
         type: "button",
         role: "radio",
@@ -45830,20 +46213,20 @@ function ChoiceInput({ node, ctx }) {
         "aria-checked": choiceValue(option) === current2,
         disabled: ctx.locked,
         onClick: pick2(option)
-      }, (0, import_react21.createElement)("span", { className: "dv-view-radio-dot", "aria-hidden": true }), option.label))
+      }, (0, import_react22.createElement)("span", { className: "dv-view-radio-dot", "aria-hidden": true }), option.label))
     )
   );
 }
 function ToggleInput({ node, ctx }) {
   const on = ctx.values[node.id] === true;
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-view-toggle" },
-    (0, import_react21.createElement)("span", { className: "dv-view-input-label" }, node.label),
-    (0, import_react21.createElement)(
+    (0, import_react22.createElement)("span", { className: "dv-view-input-label" }, node.label),
+    (0, import_react22.createElement)(
       "button",
       { type: "button", role: "switch", className: "dv-switch", "aria-checked": on, "aria-label": node.label, disabled: ctx.locked, onClick: () => ctx.setInput(node.id, !on) },
-      (0, import_react21.createElement)("span", { className: "dv-switch-knob", "aria-hidden": true })
+      (0, import_react22.createElement)("span", { className: "dv-switch-knob", "aria-hidden": true })
     )
   );
 }
@@ -45855,53 +46238,53 @@ function WidgetNode({ node, ctx }) {
     case "stack":
     case "row": {
       const children = Array.isArray(node.children) ? node.children : [];
-      return (0, import_react21.createElement)(
+      return (0, import_react22.createElement)(
         "div",
         { className: node.type === "row" ? "dv-view-row" : "dv-widget-stack" },
-        children.map((child, index) => (0, import_react21.createElement)(WidgetNode, { key: child?.id ?? index, node: child, ctx }))
+        children.map((child, index) => (0, import_react22.createElement)(WidgetNode, { key: child?.id ?? index, node: child, ctx }))
       );
     }
     case "text": {
-      const text = (0, import_react21.createElement)(ui.Markdown, { text: asText(resolve(node.text, lookup, "")), labels: mdLabels2(ui), variant: "compact" });
-      return node.tone === "muted" ? (0, import_react21.createElement)("div", { className: "dv-view-muted" }, text) : text;
+      const text = (0, import_react22.createElement)(ui.Markdown, { text: asText(resolve(node.text, lookup, "")), labels: mdLabels2(ui), variant: "compact" });
+      return node.tone === "muted" ? (0, import_react22.createElement)("div", { className: "dv-view-muted" }, text) : text;
     }
     case "metric":
-      return (0, import_react21.createElement)(WidgetMetric, { node, lookup });
+      return (0, import_react22.createElement)(WidgetMetric, { node, lookup });
     case "table":
-      return (0, import_react21.createElement)(WidgetTable, { node, lookup });
+      return (0, import_react22.createElement)(WidgetTable, { node, lookup });
     case "chart":
-      return (0, import_react21.createElement)(WidgetChart, { node, lookup, registerChart: ctx.registerChart, refreshCharts: ctx.refreshCharts });
+      return (0, import_react22.createElement)(WidgetChart, { node, lookup, registerChart: ctx.registerChart, refreshCharts: ctx.refreshCharts });
     case "progress":
-      return (0, import_react21.createElement)(WidgetProgress, { node, lookup });
+      return (0, import_react22.createElement)(WidgetProgress, { node, lookup });
     case "callout":
-      return (0, import_react21.createElement)(WidgetCallout, { node, lookup });
+      return (0, import_react22.createElement)(WidgetCallout, { node, lookup });
     case "sources":
-      return (0, import_react21.createElement)(WidgetSources, { node });
+      return (0, import_react22.createElement)(WidgetSources, { node });
     case "html":
-      return (0, import_react21.createElement)(HtmlFrame, { node });
+      return (0, import_react22.createElement)(HtmlFrame, { node });
     case "slider":
-      return (0, import_react21.createElement)(SliderInput, { node, ctx });
+      return (0, import_react22.createElement)(SliderInput, { node, ctx });
     case "number":
-      return (0, import_react21.createElement)(NumberInput, { node, ctx });
+      return (0, import_react22.createElement)(NumberInput, { node, ctx });
     case "choice":
-      return (0, import_react21.createElement)(ChoiceInput, { node, ctx });
+      return (0, import_react22.createElement)(ChoiceInput, { node, ctx });
     case "toggle":
-      return (0, import_react21.createElement)(ToggleInput, { node, ctx });
+      return (0, import_react22.createElement)(ToggleInput, { node, ctx });
     case "submit":
-      return (0, import_react21.createElement)(SubmitInput, { node, ctx });
+      return (0, import_react22.createElement)(SubmitInput, { node, ctx });
     case "options":
-      return ctx.settled ? (0, import_react21.createElement)(SettledOptions, { node, answer: ctx.answer }) : (0, import_react21.createElement)(OptionsInput, { node, onSubmit: ctx.onSubmit, keys: ctx.keys, busy: ctx.busy });
+      return ctx.settled ? (0, import_react22.createElement)(SettledOptions, { node, answer: ctx.answer }) : (0, import_react22.createElement)(OptionsInput, { node, onSubmit: ctx.onSubmit, keys: ctx.keys, busy: ctx.busy });
     case "confirm":
-      return ctx.settled ? (0, import_react21.createElement)(SettledConfirm, { node, answer: ctx.answer }) : (0, import_react21.createElement)(ConfirmInput, { node, onSubmit: ctx.onSubmit, busy: ctx.busy, footStart: ctx.footStart });
+      return ctx.settled ? (0, import_react22.createElement)(SettledConfirm, { node, answer: ctx.answer }) : (0, import_react22.createElement)(ConfirmInput, { node, onSubmit: ctx.onSubmit, busy: ctx.busy, footStart: ctx.footStart });
     case "form":
-      return ctx.settled ? (0, import_react21.createElement)(SettledForm, { node, answer: ctx.answer }) : (0, import_react21.createElement)(FormInput, { node, onSubmit: ctx.onSubmit, busy: ctx.busy, footStart: ctx.footStart });
+      return ctx.settled ? (0, import_react22.createElement)(SettledForm, { node, answer: ctx.answer }) : (0, import_react22.createElement)(FormInput, { node, onSubmit: ctx.onSubmit, busy: ctx.busy, footStart: ctx.footStart });
     default:
       return null;
   }
 }
 function WidgetView({ view, onSubmit, settled = false, answer = null, busy = false, footStart = null, registerChart, refreshCharts }) {
   const inputs = viewInputs(view);
-  const [values, setValues] = (0, import_react21.useState)(() => Object.fromEntries(inputs.map((node) => [node.id, inputDefault(node)])));
+  const [values, setValues] = (0, import_react22.useState)(() => Object.fromEntries(inputs.map((node) => [node.id, inputDefault(node)])));
   const sent = answer?.values?.inputs;
   const current2 = settled && sent !== null && typeof sent === "object" ? { ...values, ...sent } : values;
   const submit = (action, extra) => onSubmit?.(action, inputs.length > 0 ? { ...extra, inputs: current2 } : extra);
@@ -45919,12 +46302,12 @@ function WidgetView({ view, onSubmit, settled = false, answer = null, busy = fal
     registerChart,
     refreshCharts
   };
-  return (0, import_react21.createElement)(WidgetNode, { node: view, ctx });
+  return (0, import_react22.createElement)(WidgetNode, { node: view, ctx });
 }
 function useChartHandles() {
-  const [, bump] = (0, import_react21.useState)(0);
-  const charts = (0, import_react21.useRef)(/* @__PURE__ */ new Map());
-  const fns = (0, import_react21.useRef)(null);
+  const [, bump] = (0, import_react22.useState)(0);
+  const charts = (0, import_react22.useRef)(/* @__PURE__ */ new Map());
+  const fns = (0, import_react22.useRef)(null);
   if (fns.current === null) {
     const refresh = () => bump((value) => value + 1);
     fns.current = {
@@ -45943,29 +46326,29 @@ function useChartHandles() {
 }
 function ViewMenuList({ charts, pick: pick2 }) {
   const ui = useViewUi();
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { className: "dv-menu dv-view-menu", role: "menu" },
-    charts.map((chart, index) => (0, import_react21.createElement)(
-      import_react21.Fragment,
+    charts.map((chart, index) => (0, import_react22.createElement)(
+      import_react22.Fragment,
       { key: index },
-      charts.length > 1 ? (0, import_react21.createElement)(
-        import_react21.Fragment,
+      charts.length > 1 ? (0, import_react22.createElement)(
+        import_react22.Fragment,
         null,
-        index > 0 ? (0, import_react21.createElement)("div", { className: "dv-menu-sep", role: "separator" }) : null,
-        (0, import_react21.createElement)("div", { className: "dv-view-menu-label" }, chart.label ?? ui.t("Chart {n}", { n: index + 1 }))
+        index > 0 ? (0, import_react22.createElement)("div", { className: "dv-menu-sep", role: "separator" }) : null,
+        (0, import_react22.createElement)("div", { className: "dv-view-menu-label" }, chart.label ?? ui.t("Chart {n}", { n: index + 1 }))
       ) : null,
-      (0, import_react21.createElement)("button", { type: "button", role: "menuitem", onClick: pick2(chart.toggleTable) }, (0, import_react21.createElement)(TableIcon), chart.asTable ? ui.t("View as chart") : ui.t("View as table")),
-      (0, import_react21.createElement)("button", { type: "button", role: "menuitem", onClick: pick2(chart.copy) }, (0, import_react21.createElement)(CopyIcon2), ui.t("Copy data")),
-      (0, import_react21.createElement)("button", { type: "button", role: "menuitem", onClick: pick2(chart.save) }, (0, import_react21.createElement)(DownloadIcon2), ui.t("Download image"))
+      (0, import_react22.createElement)("button", { type: "button", role: "menuitem", onClick: pick2(chart.toggleTable) }, (0, import_react22.createElement)(TableIcon), chart.asTable ? ui.t("View as chart") : ui.t("View as table")),
+      (0, import_react22.createElement)("button", { type: "button", role: "menuitem", onClick: pick2(chart.copy) }, (0, import_react22.createElement)(CopyIcon2), ui.t("Copy data")),
+      (0, import_react22.createElement)("button", { type: "button", role: "menuitem", onClick: pick2(chart.save) }, (0, import_react22.createElement)(DownloadIcon2), ui.t("Download image"))
     ))
   );
 }
 function ViewMenu({ charts }) {
   const ui = useViewUi();
-  const [open, setOpen] = (0, import_react21.useState)(false);
-  const root = (0, import_react21.useRef)(null);
-  (0, import_react21.useEffect)(() => {
+  const [open, setOpen] = (0, import_react22.useState)(false);
+  const root = (0, import_react22.useRef)(null);
+  (0, import_react22.useEffect)(() => {
     if (!open) return void 0;
     const away = (event) => {
       if (!root.current?.contains(event.target)) setOpen(false);
@@ -45984,28 +46367,28 @@ function ViewMenu({ charts }) {
     setOpen(false);
     run2();
   };
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     { ref: root, className: "dv-view-tools", "data-open": open ? "" : void 0 },
-    (0, import_react21.createElement)("button", { type: "button", className: "dv-view-more", "aria-label": ui.t("Chart options"), "aria-haspopup": "menu", "aria-expanded": open, onClick: () => setOpen((value) => !value) }, (0, import_react21.createElement)(DotsIcon2)),
-    open ? (0, import_react21.createElement)(ViewMenuList, { charts, pick: pick2 }) : null
+    (0, import_react22.createElement)("button", { type: "button", className: "dv-view-more", "aria-label": ui.t("Chart options"), "aria-haspopup": "menu", "aria-expanded": open, onClick: () => setOpen((value) => !value) }, (0, import_react22.createElement)(DotsIcon2)),
+    open ? (0, import_react22.createElement)(ViewMenuList, { charts, pick: pick2 }) : null
   );
 }
 function WidgetCard({ title, icon: icon3, footStart, view, onSubmit, onDismiss, busy = false, raised = false, settled = false, answer = null }) {
   const ui = useViewUi();
-  const titleId = (0, import_react21.useId)();
+  const titleId = (0, import_react22.useId)();
   const { charts, registerChart, refreshCharts } = useChartHandles();
   const framed = raised || hasControls(view);
   const className = ["dv-view", framed ? "dv-q" : "dv-view-bare", settled ? "dv-q-settled" : "", raised ? "dv-q-raised" : ""].filter(Boolean).join(" ");
-  const head = title || icon3 || onDismiss || countType(view, "chart") > 0 ? (0, import_react21.createElement)(
+  const head = title || icon3 || onDismiss || countType(view, "chart") > 0 ? (0, import_react22.createElement)(
     "div",
     { className: "dv-view-head" },
-    icon3 ? (0, import_react21.createElement)("span", { className: "dv-view-icon", "aria-hidden": true }, icon3) : null,
-    title ? (0, import_react21.createElement)("p", { className: "dv-view-title", id: titleId }, title) : (0, import_react21.createElement)("span", { className: "dv-view-title" }),
-    countType(view, "chart") > 0 ? (0, import_react21.createElement)(ViewMenu, { charts }) : null,
-    onDismiss ? (0, import_react21.createElement)("button", { type: "button", className: "dv-q-x", "aria-label": ui.t("Dismiss view"), title: ui.t("Dismiss"), onClick: onDismiss, disabled: busy }, (0, import_react21.createElement)(CloseIcon2)) : null
+    icon3 ? (0, import_react22.createElement)("span", { className: "dv-view-icon", "aria-hidden": true }, icon3) : null,
+    title ? (0, import_react22.createElement)("p", { className: "dv-view-title", id: titleId }, title) : (0, import_react22.createElement)("span", { className: "dv-view-title" }),
+    countType(view, "chart") > 0 ? (0, import_react22.createElement)(ViewMenu, { charts }) : null,
+    onDismiss ? (0, import_react22.createElement)("button", { type: "button", className: "dv-q-x", "aria-label": ui.t("Dismiss view"), title: ui.t("Dismiss"), onClick: onDismiss, disabled: busy }, (0, import_react22.createElement)(CloseIcon2)) : null
   ) : null;
-  return (0, import_react21.createElement)(
+  return (0, import_react22.createElement)(
     "div",
     {
       className,
@@ -46015,7 +46398,7 @@ function WidgetCard({ title, icon: icon3, footStart, view, onSubmit, onDismiss, 
       "aria-busy": busy || void 0
     },
     head,
-    (0, import_react21.createElement)("div", { className: "dv-view-body" }, (0, import_react21.createElement)(WidgetView, { view, onSubmit, settled, answer, busy, footStart: settled ? null : footStart, registerChart, refreshCharts }))
+    (0, import_react22.createElement)("div", { className: "dv-view-body" }, (0, import_react22.createElement)(WidgetView, { view, onSubmit, settled, answer, busy, footStart: settled ? null : footStart, registerChart, refreshCharts }))
   );
 }
 function AnsweredView({ node }) {
@@ -46034,7 +46417,7 @@ function AnsweredView({ node }) {
   if (view === null || typeof view !== "object" || view.view === void 0) return null;
   const answers = Array.isArray(payload.answers) ? payload.answers : [];
   const answer = answers.find((entry) => entry?.id === view.id) ?? answers[0] ?? null;
-  return (0, import_react21.createElement)("div", { className: "dv-q-inline" }, (0, import_react21.createElement)(WidgetCard, { title: view.title ?? "", view: view.view, settled: true, answer }));
+  return (0, import_react22.createElement)("div", { className: "dv-q-inline" }, (0, import_react22.createElement)(WidgetCard, { title: view.title ?? "", view: view.view, settled: true, answer }));
 }
 var WIDGET_CSS = `
 .dv-view{min-width:0}
@@ -46331,46 +46714,12 @@ var viaOf = (source) => {
 };
 var viaIsIm = (via) => typeof via === "string" && imPlatform(via) !== void 0;
 
-// src/client/enter-key.js
-var sendsOnEnter = (prefs) => prefs?.enterToSend !== false;
-var runningEnterMode = (prefs) => prefs?.runningEnter === "steer" ? "steer" : "queue";
-function submitModeForKey({ running, enterToSend, runningEnter = "queue", plainEnter, modEnter }) {
-  if (!plainEnter && !modEnter) return null;
-  if (!running) {
-    return (enterToSend ? plainEnter || modEnter : modEnter) ? "queue" : null;
-  }
-  const preferred = runningEnter === "steer" ? "steer" : "queue";
-  const opposite = preferred === "steer" ? "queue" : "steer";
-  if (enterToSend) {
-    if (plainEnter) return preferred;
-    if (modEnter) return opposite;
-    return null;
-  }
-  return modEnter ? preferred : null;
-}
-var isImeComposing = (event) => Boolean(
-  event?.isComposing || event?.nativeEvent?.isComposing || event?.keyCode === 229 || event?.nativeEvent?.keyCode === 229
-);
-function insertComposerNewline(event, inputActions) {
-  if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || isImeComposing(event) || event.getModifierState?.("AltGraph")) return false;
-  const target = event.target;
-  if (typeof target?.tagName === "string" && target.tagName.toUpperCase() === "TEXTAREA") return false;
-  if (typeof target?.closest !== "function" || !target.closest("[data-bt-composer] [data-bt-composer-input]")) return false;
-  if (target.closest("[data-bt-composing]")) return false;
-  if (target.ownerDocument?.querySelector('[role="listbox"]')) return false;
-  if (typeof inputActions?.captureInsertion !== "function" || typeof inputActions?.insertText !== "function") return false;
-  event.preventDefault();
-  event.stopImmediatePropagation();
-  inputActions.insertText("\n", inputActions.captureInsertion());
-  return true;
-}
-
 // src/client/card-hold.js
-var import_react22 = require("react");
+var import_react23 = require("react");
 function useDockHold(sessionId, kind, requestId, actions, inline) {
-  const release = (0, import_react22.useRef)(null);
+  const release = (0, import_react23.useRef)(null);
   const note = actions.noteHeldCard;
-  (0, import_react22.useLayoutEffect)(() => () => {
+  (0, import_react23.useLayoutEffect)(() => () => {
     const stop = release.current;
     release.current = null;
     stop?.();
@@ -46383,10 +46732,13 @@ function useDockHold(sessionId, kind, requestId, actions, inline) {
 }
 
 // src/client/view-card.js
-var import_react23 = require("react");
+var import_react24 = require("react");
+init_icons();
+init_i18n();
+init_card();
 var viewT = (key, params) => key === "Send" ? t("Send to Bot") : t(key, params);
 var VIEW_UI = { t: viewT, Markdown: import_dsh_client_ui_primitives.MarkdownText };
-var withUi = (Component3) => (props) => (0, import_react23.createElement)(ViewUi.Provider, { value: VIEW_UI }, (0, import_react23.createElement)(Component3, props));
+var withUi = (Component3) => (props) => (0, import_react24.createElement)(ViewUi.Provider, { value: VIEW_UI }, (0, import_react24.createElement)(Component3, props));
 var WidgetView2 = withUi(WidgetView);
 var ViewMenuList2 = withUi(ViewMenuList);
 var ANSWER_TYPES2 = /* @__PURE__ */ new Set(["options", "confirm", "form", "submit", "slider", "choice", "toggle", "number"]);
@@ -46394,9 +46746,9 @@ var someNode = (node, test) => node !== null && typeof node === "object" && (tes
 var viewHasControls = (view) => someNode(view, (node) => ANSWER_TYPES2.has(node.type));
 var viewHasCharts = (view) => someNode(view, (node) => node.type === "chart");
 function useChartHandles2() {
-  const [, bump] = (0, import_react23.useState)(0);
-  const charts = (0, import_react23.useRef)(/* @__PURE__ */ new Map());
-  const fns = (0, import_react23.useRef)(null);
+  const [, bump] = (0, import_react24.useState)(0);
+  const charts = (0, import_react24.useRef)(/* @__PURE__ */ new Map());
+  const fns = (0, import_react24.useRef)(null);
   if (fns.current === null) {
     const refresh = () => bump((value) => value + 1);
     fns.current = {
@@ -46414,9 +46766,9 @@ function useChartHandles2() {
   return { charts: [...charts.current.values()], ...fns.current };
 }
 function ChartMenu({ charts }) {
-  const [open, setOpen] = (0, import_react23.useState)(false);
-  const root = (0, import_react23.useRef)(null);
-  (0, import_react23.useEffect)(() => {
+  const [open, setOpen] = (0, import_react24.useState)(false);
+  const root = (0, import_react24.useRef)(null);
+  (0, import_react24.useEffect)(() => {
     if (!open) return void 0;
     const away = (event) => {
       if (!root.current?.contains(event.target)) setOpen(false);
@@ -46435,37 +46787,37 @@ function ChartMenu({ charts }) {
     setOpen(false);
     run2();
   };
-  return (0, import_react23.createElement)(
+  return (0, import_react24.createElement)(
     "div",
     { ref: root, className: "dv-view-tools", "data-open": open ? "" : void 0 },
-    (0, import_react23.createElement)("button", { type: "button", className: "dv-view-more", "aria-label": t("Chart options"), "aria-haspopup": "menu", "aria-expanded": open, onClick: () => setOpen((value) => !value) }, (0, import_react23.createElement)(DotsIcon)),
-    open ? (0, import_react23.createElement)(ViewMenuList2, { charts, pick: pick2 }) : null
+    (0, import_react24.createElement)("button", { type: "button", className: "dv-view-more", "aria-label": t("Chart options"), "aria-haspopup": "menu", "aria-expanded": open, onClick: () => setOpen((value) => !value) }, (0, import_react24.createElement)(DotsIcon)),
+    open ? (0, import_react24.createElement)(ViewMenuList2, { charts, pick: pick2 }) : null
   );
 }
 function ViewBody({ view, onSubmit, settled = false, answer = null, busy = false, footStart = null, registerChart, refreshCharts }) {
-  return (0, import_react23.createElement)(
+  return (0, import_react24.createElement)(
     "div",
     { className: "dv-view-body" },
-    (0, import_react23.createElement)(WidgetView2, { view, onSubmit, settled, answer, busy, footStart: settled ? null : footStart, registerChart, refreshCharts })
+    (0, import_react24.createElement)(WidgetView2, { view, onSubmit, settled, answer, busy, footStart: settled ? null : footStart, registerChart, refreshCharts })
   );
 }
 function SettledViewBody({ view, answer = null }) {
   const { charts, registerChart, refreshCharts } = useChartHandles2();
-  const body = (0, import_react23.createElement)(ViewBody, { view, settled: true, answer, registerChart, refreshCharts });
+  const body = (0, import_react24.createElement)(ViewBody, { view, settled: true, answer, registerChart, refreshCharts });
   if (!viewHasCharts(view)) return body;
-  return (0, import_react23.createElement)(import_react23.Fragment, null, (0, import_react23.createElement)("div", { className: "bt-view-expand-tools" }, (0, import_react23.createElement)(ChartMenu, { charts })), body);
+  return (0, import_react24.createElement)(import_react24.Fragment, null, (0, import_react24.createElement)("div", { className: "bt-view-expand-tools" }, (0, import_react24.createElement)(ChartMenu, { charts })), body);
 }
 function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismiss, busy = false, raised = false, settled = false, answer = null, className = "" }) {
   const { charts, registerChart, refreshCharts } = useChartHandles2();
   const display = !viewHasControls(view);
   const classes = ["bt-view-card", display ? "bt-view-display" : "", className].filter(Boolean).join(" ");
-  const body = (0, import_react23.createElement)(ViewBody, { view, onSubmit, settled, answer, busy, footStart, registerChart, refreshCharts });
-  const menu = viewHasCharts(view) ? (0, import_react23.createElement)(ChartMenu, { charts }) : null;
+  const body = (0, import_react24.createElement)(ViewBody, { view, onSubmit, settled, answer, busy, footStart, registerChart, refreshCharts });
+  const menu = viewHasCharts(view) ? (0, import_react24.createElement)(ChartMenu, { charts }) : null;
   const ariaLabel = title ? void 0 : t("View");
   if (settled) {
-    return (0, import_react23.createElement)(ViewCard, { settled: true, inline: false, className: classes, title: title || null, icon: icon3, badge: menu, answered: true, ariaLabel, summary: body });
+    return (0, import_react24.createElement)(ViewCard, { settled: true, inline: false, className: classes, title: title || null, icon: icon3, badge: menu, answered: true, ariaLabel, summary: body });
   }
-  return (0, import_react23.createElement)(ViewCard, {
+  return (0, import_react24.createElement)(ViewCard, {
     wrap: false,
     raised,
     className: classes,
@@ -46483,9 +46835,10 @@ function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismis
 setBlueprintCard(BlueprintCard);
 
 // src/client/error-boundary.js
-var import_react25 = require("react");
-var HAS_COMPONENT = typeof import_react25.Component === "function";
-var BaseComponent = HAS_COMPONENT ? import_react25.Component : class {
+var import_react26 = require("react");
+init_i18n();
+var HAS_COMPONENT = typeof import_react26.Component === "function";
+var BaseComponent = HAS_COMPONENT ? import_react26.Component : class {
 };
 var SafeViewCardHost = class extends BaseComponent {
   constructor(props) {
@@ -46527,24 +46880,24 @@ function renderCardErrorFallback({
     ]
   };
   const wrapClass = [raised ? "bt-q-dock" : "bt-q-inline", "bt-card-error", className].filter(Boolean).join(" ");
-  const card = (0, import_react25.createElement)(ViewCard, {
+  const card = (0, import_react26.createElement)(ViewCard, {
     title: title || t("View"),
     view,
     raised,
     onSubmit: action ? () => action() : void 0
   });
-  const minimalFallback = () => (0, import_react25.createElement)(
+  const minimalFallback = () => (0, import_react26.createElement)(
     "div",
     { className: "bt-card-error-min" },
-    (0, import_react25.createElement)("span", null, text),
-    action ? (0, import_react25.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: action }, label) : null
+    (0, import_react26.createElement)("span", null, text),
+    action ? (0, import_react26.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: action }, label) : null
   );
-  return (0, import_react25.createElement)("div", {
+  return (0, import_react26.createElement)("div", {
     ...key !== void 0 ? { key } : {},
     className: wrapClass,
     role: "alert",
     "data-boundary": name
-  }, HAS_COMPONENT ? (0, import_react25.createElement)(SafeViewCardHost, { fallback: minimalFallback }, card) : card);
+  }, HAS_COMPONENT ? (0, import_react26.createElement)(SafeViewCardHost, { fallback: minimalFallback }, card) : card);
 }
 function reportCardError(name, error, actions, componentStack = "") {
   console.error(`ds-bot: card '${name}' failed`, error, componentStack);
@@ -46598,7 +46951,7 @@ var CellErrorBoundary = class extends BaseComponent {
   };
   render() {
     if (!this.state?.failed) {
-      return (this.state?.retryCount ?? 0) > 0 ? (0, import_react25.createElement)(import_react25.Fragment, { key: this.state.retryCount }, this.props.children) : this.props.children;
+      return (this.state?.retryCount ?? 0) > 0 ? (0, import_react26.createElement)(import_react26.Fragment, { key: this.state.retryCount }, this.props.children) : this.props.children;
     }
     return renderCardErrorFallback({
       name: this.props?.name || "card",
@@ -46620,7 +46973,7 @@ function safeRenderCard(render, { key, name = "card", title, resetKey, raised = 
 function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, actions } = {}) {
   if (node === null || node === void 0) return node;
   if (!HAS_COMPONENT) return node;
-  return (0, import_react25.createElement)(CellErrorBoundary, {
+  return (0, import_react26.createElement)(CellErrorBoundary, {
     ...key !== void 0 ? { key } : {},
     name,
     title,
@@ -46631,13 +46984,17 @@ function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, ac
 }
 
 // src/client/questions.js
-var import_react26 = require("react");
+var import_react27 = require("react");
+init_icons();
+init_enter_key();
+init_i18n();
+init_card();
 var optionsOf2 = (question) => (question?.options ?? []).map((option) => typeof option === "string" ? { label: option } : option);
 function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, initialOwn = "", busy = false, ownAnswer = false, raised = false, enterToSend = true }) {
-  const [own, setOwn] = (0, import_react26.useState)(initialOwn);
-  const [picked, setPicked] = (0, import_react26.useState)([]);
-  const ownRef = (0, import_react26.useRef)(null);
-  const titleId = (0, import_react26.useId)();
+  const [own, setOwn] = (0, import_react27.useState)(initialOwn);
+  const [picked, setPicked] = (0, import_react27.useState)([]);
+  const ownRef = (0, import_react27.useRef)(null);
+  const titleId = (0, import_react27.useId)();
   const options = optionsOf2(question);
   const withheld = question.imWithheld;
   const platform = withheld && imPlatform(withheld.platform)?.name;
@@ -46660,7 +47017,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
   };
   const hints = useOptionKeys(busy ? 0 : options.length, (index) => choose(options[index].label), ownRef);
   const ownLetter = options.length > 0 ? keyLetter(options.length) : void 0;
-  const field = ownAnswer ? (0, import_react26.createElement)("textarea", {
+  const field = ownAnswer ? (0, import_react27.createElement)("textarea", {
     ref: ownRef,
     rows: 1,
     value: own,
@@ -46687,7 +47044,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
   }) : null;
   const rows2 = options.map((option, optionIndex) => {
     const selected = multi && picked.includes(option.label);
-    return (0, import_react26.createElement)(
+    return (0, import_react27.createElement)(
       "button",
       {
         key: option.label,
@@ -46698,40 +47055,40 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
         "aria-keyshortcuts": hints ? keyLetter(optionIndex).toLowerCase() : void 0,
         onClick: () => choose(option.label)
       },
-      hints ? (0, import_react26.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(optionIndex)) : null,
-      (0, import_react26.createElement)(
+      hints ? (0, import_react27.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(optionIndex)) : null,
+      (0, import_react27.createElement)(
         "span",
         { className: "bt-q-body" },
-        (0, import_react26.createElement)("span", { className: "bt-q-label" }, option.label),
-        option.description ? (0, import_react26.createElement)("span", { className: "bt-q-desc" }, option.description) : null
+        (0, import_react27.createElement)("span", { className: "bt-q-label" }, option.label),
+        option.description ? (0, import_react27.createElement)("span", { className: "bt-q-desc" }, option.description) : null
       ),
-      selected && (!raised || !hints) ? (0, import_react26.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react26.createElement)(CheckIcon)) : null
+      selected && (!raised || !hints) ? (0, import_react27.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react27.createElement)(CheckIcon)) : null
     );
   });
   if (raised && field) {
-    rows2.push((0, import_react26.createElement)(
+    rows2.push((0, import_react27.createElement)(
       "label",
       { key: "own", className: "bt-q-opt bt-q-ownrow", "data-filled": custom !== "" ? "" : void 0 },
-      hints && ownLetter ? (0, import_react26.createElement)("span", { className: "bt-key", "aria-hidden": true }, ownLetter) : null,
-      (0, import_react26.createElement)("span", { className: "bt-q-body" }, field)
+      hints && ownLetter ? (0, import_react27.createElement)("span", { className: "bt-key", "aria-hidden": true }, ownLetter) : null,
+      (0, import_react27.createElement)("span", { className: "bt-q-body" }, field)
     ));
   }
   let foot = null;
   if (raised && multi) {
-    foot = (0, import_react26.createElement)(
+    foot = (0, import_react27.createElement)(
       "div",
       { className: "bt-q-foot" },
-      (0, import_react26.createElement)("button", { type: "button", className: "bt-q-btn", onClick: onDismiss, disabled: busy }, t("Skip")),
-      (0, import_react26.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: !canSubmit || busy }, t("Submit"))
+      (0, import_react27.createElement)("button", { type: "button", className: "bt-q-btn", onClick: onDismiss, disabled: busy }, t("Skip")),
+      (0, import_react27.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: !canSubmit || busy }, t("Submit"))
     );
   } else if ((raised || multi) && canSubmit) {
-    foot = (0, import_react26.createElement)("div", { className: "bt-q-foot" }, (0, import_react26.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: busy }, t("Submit")));
+    foot = (0, import_react27.createElement)("div", { className: "bt-q-foot" }, (0, import_react27.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: busy }, t("Submit")));
   }
   const headMeta = [
-    withheld ? (0, import_react26.createElement)("div", { key: "im", className: "bt-q-detail" }, t("This question wasn't sent to {platform}; answer it here.", { platform: platform ? t(platform) : "IM" })) : null,
-    raised && multi ? (0, import_react26.createElement)("div", { key: "multi", className: "bt-q-detail" }, t("Choose all that apply")) : null
+    withheld ? (0, import_react27.createElement)("div", { key: "im", className: "bt-q-detail" }, t("This question wasn't sent to {platform}; answer it here.", { platform: platform ? t(platform) : "IM" })) : null,
+    raised && multi ? (0, import_react27.createElement)("div", { key: "multi", className: "bt-q-detail" }, t("Choose all that apply")) : null
   ].filter(Boolean);
-  return (0, import_react26.createElement)(
+  return (0, import_react27.createElement)(
     ViewCard,
     {
       mode: raised ? "dock" : "inline",
@@ -46754,12 +47111,12 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
         submit();
       }
     },
-    rows2.length > 0 ? (0, import_react26.createElement)("div", { className: "bt-q-list", role: "group" }, rows2) : null,
-    field && !raised ? (0, import_react26.createElement)(
+    rows2.length > 0 ? (0, import_react27.createElement)("div", { className: "bt-q-list", role: "group" }, rows2) : null,
+    field && !raised ? (0, import_react27.createElement)(
       "div",
       { className: "bt-q-custom" },
-      (0, import_react26.createElement)("label", { className: "bt-q-field" }, field),
-      !multi && canSubmit ? (0, import_react26.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: busy }, t("Submit")) : null
+      (0, import_react27.createElement)("label", { className: "bt-q-field" }, field),
+      !multi && canSubmit ? (0, import_react27.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: busy }, t("Submit")) : null
     ) : null
   );
 }
@@ -46787,7 +47144,7 @@ function takeJustAnswered(kind, id) {
   return entry.height;
 }
 function useAnswerMorph(cardRef, kind, id) {
-  (0, import_react26.useLayoutEffect)(() => {
+  (0, import_react27.useLayoutEffect)(() => {
     const from = takeJustAnswered(kind, id);
     const node = cardRef.current;
     if (from === void 0 || !node || reducedEffects() || typeof node.animate !== "function") return void 0;
@@ -46808,14 +47165,14 @@ function useAnswerMorph(cardRef, kind, id) {
   }, []);
 }
 function useFoldCard(cardRef, bodyRef, hasDetail) {
-  const [open, setOpen] = (0, import_react26.useState)(false);
-  const [leaving, setLeaving] = (0, import_react26.useState)(false);
-  const foldTopRef = (0, import_react26.useRef)(44);
+  const [open, setOpen] = (0, import_react27.useState)(false);
+  const [leaving, setLeaving] = (0, import_react27.useState)(false);
+  const foldTopRef = (0, import_react27.useRef)(44);
   useMorph(cardRef, open, { curve: SPRING_SLIDE });
-  (0, import_react26.useLayoutEffect)(() => {
+  (0, import_react27.useLayoutEffect)(() => {
     if (open && bodyRef.current) foldTopRef.current = bodyRef.current.offsetTop;
   }, [open, hasDetail]);
-  (0, import_react26.useEffect)(() => {
+  (0, import_react27.useEffect)(() => {
     if (open || !leaving) return void 0;
     if (reducedMotion() || typeof setTimeout !== "function") {
       setLeaving(false);
@@ -46859,12 +47216,12 @@ function SettledQuestion({ question, answer, closed }) {
     ...custom !== "" ? [{ label: custom, at: options.length }] : []
   ] : [];
   const hasDetail = detail !== "" || (answered ? options.some((option) => typeof option?.description === "string" && option.description.trim() !== "" || !selected.includes(option.label)) : options.length > 0);
-  const cardRef = (0, import_react26.useRef)(null);
-  const bodyRef = (0, import_react26.useRef)(null);
+  const cardRef = (0, import_react27.useRef)(null);
+  const bodyRef = (0, import_react27.useRef)(null);
   useAnswerMorph(cardRef, "question", question?.id);
   const fold = useFoldCard(cardRef, bodyRef, hasDetail);
-  const badge = answered ? null : (0, import_react26.createElement)("span", { className: "bt-q-badge" }, closedLabel(closed));
-  return (0, import_react26.createElement)(
+  const badge = answered ? null : (0, import_react27.createElement)("span", { className: "bt-q-badge" }, closedLabel(closed));
+  return (0, import_react27.createElement)(
     ViewCard,
     {
       settled: true,
@@ -46883,20 +47240,20 @@ function SettledQuestion({ question, answer, closed }) {
       showBody: fold.showBody,
       leaving: fold.leaving,
       foldTop: fold.foldTop,
-      summary: chosen.length > 0 ? (0, import_react26.createElement)("div", { className: "bt-q-list bt-q-summary", role: "group", "aria-label": t("Your answer") }, chosen.map(({ label, at: at2 }, index) => (0, import_react26.createElement)(
+      summary: chosen.length > 0 ? (0, import_react27.createElement)("div", { className: "bt-q-list bt-q-summary", role: "group", "aria-label": t("Your answer") }, chosen.map(({ label, at: at2 }, index) => (0, import_react27.createElement)(
         "div",
         { key: `${label}-${index}`, className: "bt-q-opt", title: t("Selected") },
-        at2 >= 0 ? (0, import_react26.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(at2)) : null,
-        (0, import_react26.createElement)("span", { className: "bt-q-body" }, (0, import_react26.createElement)("span", { className: "bt-q-label" }, label))
+        at2 >= 0 ? (0, import_react27.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(at2)) : null,
+        (0, import_react27.createElement)("span", { className: "bt-q-body" }, (0, import_react27.createElement)("span", { className: "bt-q-label" }, label))
       ))) : null
     },
-    detail !== "" ? (0, import_react26.createElement)("div", { className: "bt-q-detail" }, detail) : null,
-    options.length > 0 || answered && custom !== "" ? (0, import_react26.createElement)(
+    detail !== "" ? (0, import_react27.createElement)("div", { className: "bt-q-detail" }, detail) : null,
+    options.length > 0 || answered && custom !== "" ? (0, import_react27.createElement)(
       "div",
       { className: "bt-q-list bt-q-full-list", role: "group", "aria-label": answered ? t("Your answer") : void 0 },
       options.map((option, optionIndex) => {
         const picked = answered && selected.includes(option.label);
-        return (0, import_react26.createElement)(
+        return (0, import_react27.createElement)(
           "div",
           {
             key: `${option.label}-${optionIndex}`,
@@ -46904,17 +47261,17 @@ function SettledQuestion({ question, answer, closed }) {
             "data-chosen": picked ? "" : void 0,
             title: picked ? t("Selected") : void 0
           },
-          (0, import_react26.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(optionIndex)),
-          (0, import_react26.createElement)(
+          (0, import_react27.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(optionIndex)),
+          (0, import_react27.createElement)(
             "span",
             { className: "bt-q-body" },
-            (0, import_react26.createElement)("span", { className: "bt-q-label" }, option.label),
-            option.description ? (0, import_react26.createElement)("span", { className: "bt-q-desc" }, option.description) : null
+            (0, import_react27.createElement)("span", { className: "bt-q-label" }, option.label),
+            option.description ? (0, import_react27.createElement)("span", { className: "bt-q-desc" }, option.description) : null
           ),
-          picked ? (0, import_react26.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react26.createElement)(CheckIcon)) : null
+          picked ? (0, import_react27.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react27.createElement)(CheckIcon)) : null
         );
       }),
-      answered && custom !== "" ? (0, import_react26.createElement)(
+      answered && custom !== "" ? (0, import_react27.createElement)(
         "div",
         {
           key: "own",
@@ -46922,9 +47279,9 @@ function SettledQuestion({ question, answer, closed }) {
           "data-chosen": "",
           title: t("Selected")
         },
-        (0, import_react26.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(options.length)),
-        (0, import_react26.createElement)("span", { className: "bt-q-body" }, (0, import_react26.createElement)("span", { className: "bt-q-label" }, custom)),
-        (0, import_react26.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react26.createElement)(CheckIcon))
+        (0, import_react27.createElement)("span", { className: "bt-key", "aria-hidden": true }, keyLetter(options.length)),
+        (0, import_react27.createElement)("span", { className: "bt-q-body" }, (0, import_react27.createElement)("span", { className: "bt-q-label" }, custom)),
+        (0, import_react27.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react27.createElement)(CheckIcon))
       ) : null
     ) : null
   );
@@ -46934,10 +47291,10 @@ function QuestionCard({ sessionId, matched, actions }) {
   const requestId = blockingQuestionId(pending);
   const effectiveSessionId = sessionId ?? pending.sessionId;
   const questions = pending.questions ?? [];
-  const [index, setIndex] = (0, import_react26.useState)(0);
-  const [answers, setAnswers] = (0, import_react26.useState)([]);
-  const [busy, setBusy] = (0, import_react26.useState)(false);
-  const busyRef = (0, import_react26.useRef)(false);
+  const [index, setIndex] = (0, import_react27.useState)(0);
+  const [answers, setAnswers] = (0, import_react27.useState)([]);
+  const [busy, setBusy] = (0, import_react27.useState)(false);
+  const busyRef = (0, import_react27.useRef)(false);
   const isStillOpen = typeof pending.getSnapshot === "function" ? () => pending.getSnapshot()?.closed === false : void 0;
   const question = questions[index];
   if (question === void 0) return null;
@@ -46974,16 +47331,16 @@ function QuestionCard({ sessionId, matched, actions }) {
     runSettle("answered", () => pending.answer({ answers: next }));
   };
   const onDismiss = () => runSettle("dismissed", () => pending.dismiss());
-  return (0, import_react26.createElement)(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true, raised: true });
+  return (0, import_react27.createElement)(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true, raised: true });
 }
 function PendingQuestion({ sessionId, question, actions, inline, enterToSend = true, bare: bare2 = false }) {
-  const [answered, setAnswered] = (0, import_react26.useState)(null);
-  const [busy, setBusy] = (0, import_react26.useState)(false);
-  const busyRef = (0, import_react26.useRef)(false);
-  const boxRef = (0, import_react26.useRef)(null);
+  const [answered, setAnswered] = (0, import_react27.useState)(null);
+  const [busy, setBusy] = (0, import_react27.useState)(false);
+  const busyRef = (0, import_react27.useRef)(false);
+  const boxRef = (0, import_react27.useRef)(null);
   const hold = useDockHold(sessionId, "question", question.id, actions, inline);
   const initialOwn = actions?.readQuestionDraft?.("ask_user", question.id) ?? "";
-  if (answered === question.id) return (0, import_react26.createElement)(CellEmpty);
+  if (answered === question.id) return (0, import_react27.createElement)(CellEmpty);
   const run2 = (make, { settle = false, outcome, onFail } = {}) => {
     if (busyRef.current) return;
     hold();
@@ -47017,10 +47374,10 @@ function PendingQuestion({ sessionId, question, actions, inline, enterToSend = t
     });
   };
   const onDismiss = () => run2(() => actions.dismissQuestion(sessionId), { outcome: "dismissed" });
-  return (0, import_react26.createElement)(
+  return (0, import_react27.createElement)(
     "div",
     { ref: boxRef, className: bare2 ? "bt-q-hold" : inline ? "bt-q-inline" : "bt-q-dock" },
-    (0, import_react26.createElement)(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, raised: !inline, enterToSend })
+    (0, import_react27.createElement)(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, raised: !inline, enterToSend })
   );
 }
 function AskUserCell({ sessionId, callId, arg, argValue, roster, actions, heldCards }) {
@@ -47028,20 +47385,20 @@ function AskUserCell({ sessionId, callId, arg, argValue, roster, actions, heldCa
   const isPending = Boolean(question) && (question.callSessionId ?? sessionId) === sessionId && question.callId === callId;
   const held = isPending && heldCards?.[heldCardKey("question", question.id)] > 0;
   const closed = !isPending && callId !== void 0 ? roster.closedCards?.[sessionId]?.[callId] : void 0;
-  const cellRef = (0, import_react26.useRef)(null);
+  const cellRef = (0, import_react27.useRef)(null);
   const phase = held ? "held" : isPending ? `pending:${question.id}` : closed !== void 0 ? `closed:${closed}` : "gone";
   useMorph(cellRef, phase);
-  if (held) return (0, import_react26.createElement)(CellEmpty);
+  if (held) return (0, import_react27.createElement)(CellEmpty);
   if (isPending) {
-    return (0, import_react26.createElement)(
+    return (0, import_react27.createElement)(
       "div",
       { ref: cellRef, className: "bt-q-inline" },
-      (0, import_react26.createElement)(PendingQuestion, { key: JSON.stringify([sessionId, question.id]), sessionId, question, actions, inline: true, enterToSend: sendsOnEnter(roster.prefs), bare: true })
+      (0, import_react27.createElement)(PendingQuestion, { key: JSON.stringify([sessionId, question.id]), sessionId, question, actions, inline: true, enterToSend: sendsOnEnter(roster.prefs), bare: true })
     );
   }
-  if (closed === void 0) return (0, import_react26.createElement)(CellEmpty, { className: "bt-q-gone" });
+  if (closed === void 0) return (0, import_react27.createElement)(CellEmpty, { className: "bt-q-gone" });
   const asked = { question: arg("question") ?? "", detail: arg("detail"), options: argValue("options") ?? [], multiSelect: argValue("multiSelect") === true };
-  return (0, import_react26.createElement)("div", { ref: cellRef, className: "bt-q-inline" }, (0, import_react26.createElement)(SettledQuestion, { question: asked, closed }));
+  return (0, import_react27.createElement)("div", { ref: cellRef, className: "bt-q-inline" }, (0, import_react27.createElement)(SettledQuestion, { question: asked, closed }));
 }
 function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const question = useRoster((value) => value.questions?.[sessionId]);
@@ -47051,9 +47408,9 @@ function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions })
   const inPart = (question?.callSessionId ?? sessionId) === sessionId;
   const handedOff = inPart && Boolean(question?.callId) && drawn && !held;
   const visible = question !== void 0 && !handedOff;
-  const [exiting, setExiting] = (0, import_react26.useState)(null);
-  const prevRef = (0, import_react26.useRef)({ sessionId, question: void 0, handedOff: false });
-  (0, import_react26.useEffect)(() => {
+  const [exiting, setExiting] = (0, import_react27.useState)(null);
+  const prevRef = (0, import_react27.useRef)({ sessionId, question: void 0, handedOff: false });
+  (0, import_react27.useEffect)(() => {
     const prev = prevRef.current;
     prevRef.current = { sessionId, question, handedOff };
     if (visible) {
@@ -47071,10 +47428,10 @@ function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions })
   if (!visible) {
     if (question === void 0 && exiting) {
       return wrapCellBoundary(
-        (0, import_react26.createElement)(
+        (0, import_react27.createElement)(
           "div",
           { className: "bt-q-dock", "data-leaving": "" },
-          (0, import_react26.createElement)(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend })
+          (0, import_react27.createElement)(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend })
         ),
         { name: "ask_user", resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions }
       );
@@ -47083,7 +47440,7 @@ function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions })
   }
   const key = JSON.stringify([sessionId, question.id]);
   return wrapCellBoundary(
-    (0, import_react26.createElement)(PendingQuestion, { key, sessionId, question, actions, inline: false, enterToSend }),
+    (0, import_react27.createElement)(PendingQuestion, { key, sessionId, question, actions, inline: false, enterToSend }),
     { name: "ask_user", resetKey: key, raised: true, actions }
   );
 }
@@ -47098,10 +47455,10 @@ function AnsweredCell({ node }) {
   const asked = Array.isArray(sent?.questions) ? sent.questions.filter((item) => typeof item?.id === "string" && typeof item.question === "string") : [];
   const questions = (Array.isArray(data.questions) ? data.questions : []).map((question) => ({ ...asked.find((item) => item.id === question.id), ...question }));
   if (questions.length === 0) {
-    return data.text ? (0, import_react26.createElement)("div", { className: "bt-urow" }, (0, import_react26.createElement)("div", { className: "bt-ububble" }, data.text)) : (0, import_react26.createElement)(CellEmpty);
+    return data.text ? (0, import_react27.createElement)("div", { className: "bt-urow" }, (0, import_react27.createElement)("div", { className: "bt-ububble" }, data.text)) : (0, import_react27.createElement)(CellEmpty);
   }
   const answers = Array.isArray(data.answers) ? data.answers : [];
-  return (0, import_react26.createElement)("div", { className: "bt-q-inline" }, questions.map((question) => (0, import_react26.createElement)(SettledQuestion, {
+  return (0, import_react27.createElement)("div", { className: "bt-q-inline" }, questions.map((question) => (0, import_react27.createElement)(SettledQuestion, {
     key: question.id,
     question,
     answer: answers.find((answer) => answer.id === question.id) ?? { selected: [] }
@@ -47109,7 +47466,10 @@ function AnsweredCell({ node }) {
 }
 
 // src/client/handoff-card.js
-var import_react28 = require("react");
+var import_react29 = require("react");
+init_icons();
+init_i18n();
+init_card();
 var titleOf = (reason) => {
   switch (reason) {
     case "login":
@@ -47135,9 +47495,9 @@ function useSiteHost(hooks, botId) {
   return hostOf(url);
 }
 function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
-  const [closed, setClosed] = (0, import_react28.useState)(false);
-  const busyRef = (0, import_react28.useRef)(false);
-  const titleId = (0, import_react28.useId)();
+  const [closed, setClosed] = (0, import_react29.useState)(false);
+  const busyRef = (0, import_react29.useRef)(false);
+  const titleId = (0, import_react29.useId)();
   const keep = useDockHold(sessionId, "handoff", hold.callId, actions, inline);
   const host = useSiteHost(hooks, bot.id);
   const taken = hold.by === "user";
@@ -47158,7 +47518,7 @@ function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
     await actions.browserTakeover(bot.id);
     actions.openBrowser?.(bot.id);
   }, false);
-  return (0, import_react28.createElement)(ViewCard, {
+  return (0, import_react29.createElement)(ViewCard, {
     mode: inline ? "inline" : "dock",
     className: "bt-handoff",
     titleId,
@@ -47168,11 +47528,11 @@ function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
     title: titleOf(hold.reason),
     detail: hold.note || null,
     headMeta: [
-      host ? (0, import_react28.createElement)("div", { key: "site", className: "bt-handoff-site" }, (0, import_react28.createElement)(GlobeIcon), (0, import_react28.createElement)("span", null, host)) : null,
-      taken ? (0, import_react28.createElement)(
+      host ? (0, import_react29.createElement)("div", { key: "site", className: "bt-handoff-site" }, (0, import_react29.createElement)(GlobeIcon), (0, import_react29.createElement)("span", null, host)) : null,
+      taken ? (0, import_react29.createElement)(
         "div",
         { key: "state", className: "bt-handoff-state", role: "status" },
-        (0, import_react28.createElement)("span", { className: "bt-handoff-dot", "aria-hidden": true }),
+        (0, import_react29.createElement)("span", { className: "bt-handoff-dot", "aria-hidden": true }),
         t("You control this browser")
       ) : null
     ],
@@ -47186,9 +47546,9 @@ function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
 function HandoffCall({ sessionId, callId, roster, actions, heldCards, hooks }) {
   const bot = roster.byId[sessionId];
   const hold = hooks.useBrowserHolds?.((map) => bot ? map[bot.id] : void 0);
-  if (!bot || hold?.callId !== callId || !actions.browserGiveBack) return (0, import_react28.createElement)(CellEmpty, { className: "bt-q-gone" });
-  if (heldCards?.[heldCardKey("handoff", callId)] > 0) return (0, import_react28.createElement)(CellEmpty);
-  return (0, import_react28.createElement)(PendingHandoff, { key: callId, sessionId, bot, hold, hooks, actions, inline: true });
+  if (!bot || hold?.callId !== callId || !actions.browserGiveBack) return (0, import_react29.createElement)(CellEmpty, { className: "bt-q-gone" });
+  if (heldCards?.[heldCardKey("handoff", callId)] > 0) return (0, import_react29.createElement)(CellEmpty);
+  return (0, import_react29.createElement)(PendingHandoff, { key: callId, sessionId, bot, hold, hooks, actions, inline: true });
 }
 function HandoffDock({ sessionId, useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions }) {
   const bot = useRoster((value) => value.byId[sessionId]);
@@ -47196,7 +47556,7 @@ function HandoffDock({ sessionId, useRoster, useCards, useHeldCards, useBrowserH
   const drawn = useCards?.((state) => state[sessionId]?.[hold?.callId] > 0) === true;
   const held = useHeldCards?.((state) => state[sessionId]?.[heldCardKey("handoff", hold?.callId)] > 0) === true;
   if (!bot || hold?.callId === void 0 || !actions.browserGiveBack || drawn && !held) return null;
-  return (0, import_react28.createElement)(PendingHandoff, {
+  return (0, import_react29.createElement)(PendingHandoff, {
     key: JSON.stringify([sessionId, hold.callId]),
     sessionId,
     bot,
@@ -47210,11 +47570,11 @@ function SettledHandoff({ handoff }) {
   const skipped = handoff.outcome === "skipped";
   const returned = handoff.outcome === "returned";
   const title = titleOf(handoff.reason);
-  return (0, import_react28.createElement)(ViewCard, {
+  return (0, import_react29.createElement)(ViewCard, {
     settled: true,
     title,
     dismissed: skipped,
-    badge: skipped || returned ? (0, import_react28.createElement)("span", { className: "bt-q-badge" }, t(skipped ? "Skipped" : "Returned")) : null,
+    badge: skipped || returned ? (0, import_react29.createElement)("span", { className: "bt-q-badge" }, t(skipped ? "Skipped" : "Returned")) : null,
     checked: !skipped && !returned,
     checkedLabel: t("Done")
   });
@@ -47230,275 +47590,11 @@ var HANDOFF_CSS = `
 .bt-handoff .bt-q-foot{flex-wrap:wrap}
 `;
 
-// src/client/approval-helpers.js
-init_zh_tw();
-var ESCALATION_PREFIX = /^(?:Allow this operation with danger-full-access permissions:|escalate sandbox to danger-full-access:)\s*/i;
-function resolveApprovalReason(entry, lang = language()) {
-  const map = entry?.displayReason;
-  if (map && typeof map === "object" && !Array.isArray(map)) {
-    const raw = String(lang ?? "en").toLowerCase();
-    const base = raw.split("-")[0];
-    if (typeof map[lang] === "string" && map[lang].trim() !== "") return map[lang];
-    if (typeof map[raw] === "string" && map[raw].trim() !== "") return map[raw];
-    if ((raw === "zh-tw" || raw === "zh-hk" || raw === "zh-hant") && typeof map.zh === "string" && map.zh.trim() !== "") {
-      return toTraditional(map.zh);
-    }
-    if (typeof map[base] === "string" && map[base].trim() !== "") return map[base];
-    if (typeof map.en === "string" && map.en.trim() !== "") return map.en;
-  }
-  return typeof entry?.reason === "string" && entry.reason.trim() !== "" ? entry.reason : "";
-}
-function cleanApprovalReason(entry, duplicateText = "", lang = language()) {
-  const raw = resolveApprovalReason(entry, lang);
-  const clean = raw.replace(ESCALATION_PREFIX, "").trim();
-  if (!clean) return "";
-  return clean === String(duplicateText ?? "").trim() ? "" : clean;
-}
-function alwaysAllowScopeLabel(alwaysAllow) {
-  if (!alwaysAllow || typeof alwaysAllow !== "object") return "";
-  if (alwaysAllow.kind === "extra-dir" && Array.isArray(alwaysAllow.dirs) && alwaysAllow.dirs.length > 0) {
-    const first = alwaysAllow.dirs[0];
-    if (alwaysAllow.scope === "group") {
-      return alwaysAllow.dirs.length === 1 ? t("Always allow this group to edit files in {dir}", { dir: first }) : t("Always allow this group to edit files in {dir} (+{count})", { dir: first, count: alwaysAllow.dirs.length - 1 });
-    }
-    return alwaysAllow.dirs.length === 1 ? t("Always allow file edits in {dir}", { dir: first }) : t("Always allow file edits in {dir} (+{count})", { dir: first, count: alwaysAllow.dirs.length - 1 });
-  }
-  return "";
-}
-
-// src/client/approval-card.js
-var import_react29 = require("react");
-function isEditableElement(node) {
-  if (!node || typeof node !== "object") return false;
-  if (node.isContentEditable === true) return true;
-  const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  if (typeof node.closest === "function") {
-    return Boolean(node.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""]'));
-  }
-  return false;
-}
-function isInteractiveElement(node) {
-  if (!node || typeof node !== "object") return false;
-  const tag = typeof node.tagName === "string" ? node.tagName.toUpperCase() : "";
-  if (tag === "BUTTON" || tag === "SUMMARY") return true;
-  if (tag === "A" && typeof node.getAttribute === "function" && node.getAttribute("href") !== null) return true;
-  if (typeof node.closest === "function") {
-    return Boolean(node.closest('button, a[href], summary, [role="button"], [role="menuitem"], [role="option"]'));
-  }
-  return false;
-}
-function hasOpenModalInDom(doc) {
-  if (!doc || typeof doc.querySelector !== "function") return false;
-  return Boolean(doc.querySelector('[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'));
-}
-function matchApprovalShortcut(event, {
-  cardEl = null,
-  doc = typeof document !== "undefined" ? document : null,
-  escapeLayerOpen = hasEscapeLayer(),
-  composing = false,
-  compositionEnded = false
-} = {}) {
-  if (!event || event.defaultPrevented || event.repeat) return null;
-  if (composing || compositionEnded || isImeComposing(event) || event.keyCode === 229) return null;
-  if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return null;
-  if (escapeLayerOpen || hasOpenModalInDom(doc)) return null;
-  const container = cardEl ?? event.currentTarget ?? null;
-  const active = doc?.activeElement ?? null;
-  if (!container || typeof container.contains !== "function" || !active || !container.contains(active)) return null;
-  if (isEditableElement(event.target) || isEditableElement(active)) return null;
-  if (event.key === "Escape") return "reject";
-  if (event.key === "Enter") {
-    if (isInteractiveElement(event.target) || isInteractiveElement(active)) return null;
-    return "allow";
-  }
-  return null;
-}
-function useAnswer(send, readOnly) {
-  const [busy, setBusy] = (0, import_react29.useState)(false);
-  const [error, setError] = (0, import_react29.useState)("");
-  const busyRef = (0, import_react29.useRef)(false);
-  const mountedRef = (0, import_react29.useRef)(true);
-  (0, import_react29.useEffect)(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-  const answer = (0, import_react29.useCallback)(async (choice) => {
-    if (busyRef.current || readOnly || typeof send !== "function") return;
-    busyRef.current = true;
-    setBusy(true);
-    setError("");
-    try {
-      await send(choice);
-    } catch (failure) {
-      busyRef.current = false;
-      if (mountedRef.current) {
-        setError(hostText(failure?.message ?? String(failure)));
-        setBusy(false);
-      }
-    }
-  }, [send, readOnly]);
-  return { busy, error, answer };
-}
-var textOf = (value) => typeof value === "string" && value.trim() !== "" ? value : "";
-function ToolApprovalCard({
-  approval,
-  actions,
-  readOnly = false,
-  raised = false,
-  title = null,
-  icon: icon3 = null,
-  headMeta = null,
-  onOpenChat = null,
-  openChatLabel = "",
-  ariaLabel = null,
-  className = ""
-}) {
-  const cardRef = (0, import_react29.useRef)(null);
-  const composingRef = (0, import_react29.useRef)(false);
-  const compositionEndedRef = (0, import_react29.useRef)(false);
-  const canAlways = Boolean(approval.alwaysAllow) && !readOnly;
-  const answerable = approval.answerable !== false;
-  const send = (0, import_react29.useCallback)((choice) => {
-    if (choice === "always" && !canAlways) return void 0;
-    return actions?.answerApproval?.(approval.id, choice);
-  }, [actions, approval.id, canAlways]);
-  const { busy, error, answer } = useAnswer(send, readOnly);
-  const onKeyDown = (0, import_react29.useCallback)((event) => {
-    if (!raised || busy || readOnly || !answerable) return;
-    const choice = matchApprovalShortcut(event, {
-      cardEl: cardRef.current ?? event.currentTarget,
-      composing: composingRef.current,
-      compositionEnded: compositionEndedRef.current
-    });
-    if (!choice) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void answer(choice);
-  }, [raised, busy, readOnly, answerable, answer]);
-  const code = textOf(approval.detail?.code);
-  const detailText = textOf(approval.detail?.text);
-  const reason = cleanApprovalReason(approval, detailText);
-  const scopeText = canAlways ? alwaysAllowScopeLabel(approval.alwaysAllow) : "";
-  const reviewNote = approval.review ? approval.review.status === "reviewing" ? t("Reviewing this action…") : approval.review.reason || "" : "";
-  const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : approval.tool || approval.taskTitle || "";
-  const shownTitle = title ?? t("Waiting for approval");
-  const keys = raised && !readOnly;
-  const off = busy || readOnly;
-  return (0, import_react29.createElement)(
-    ViewCard,
-    {
-      raised,
-      as: "div",
-      wrap: false,
-      cardRef,
-      className: ["bt-approval", className].filter(Boolean).join(" "),
-      dataAttrs: { "data-approval-card": "" },
-      role: raised ? "region" : "group",
-      tabIndex: raised && !readOnly ? 0 : void 0,
-      dotTone: icon3 ? null : "star",
-      icon: icon3,
-      title: shownTitle,
-      ariaLabel: ariaLabel ?? void 0,
-      headMeta,
-      badge: tool ? (0, import_react29.createElement)("span", { className: "bt-approval-tool", title: tool }, tool) : null,
-      busy,
-      error,
-      onKeyDown,
-      onKeyUpCapture: () => {
-        compositionEndedRef.current = false;
-      },
-      onCompositionStartCapture: () => {
-        composingRef.current = true;
-        compositionEndedRef.current = false;
-      },
-      onCompositionEndCapture: () => {
-        composingRef.current = false;
-        compositionEndedRef.current = true;
-      },
-      buttons: answerable ? [
-        { key: "reject", label: t("Reject"), variant: "secondary", kbd: keys ? "Esc" : void 0, disabled: off, onClick: () => {
-          void answer("reject");
-        } },
-        { key: "allow", label: t("Allow once"), variant: "primary", kbd: keys ? "↵" : void 0, disabled: off, onClick: () => {
-          void answer("allow");
-        } },
-        canAlways ? { key: "always", label: t("Always allow"), variant: "secondary", disabled: off, onClick: () => {
-          void answer("always");
-        } } : null
-      ] : onOpenChat ? [{ key: "open", label: openChatLabel || t("Open chat"), variant: "secondary", onClick: onOpenChat }] : null
-    },
-    code ? (0, import_react29.createElement)("pre", { className: "bt-approval-code" }, (0, import_react29.createElement)("code", null, code)) : null,
-    detailText && (typeof shownTitle !== "string" || detailText.trim() !== shownTitle.trim()) ? (0, import_react29.createElement)("p", { className: "bt-approval-text" }, detailText) : null,
-    reason ? (0, import_react29.createElement)("p", { className: "bt-approval-reason" }, reason) : null,
-    reviewNote ? (0, import_react29.createElement)("p", { className: "bt-approval-review", role: "status" }, reviewNote) : null,
-    scopeText ? (0, import_react29.createElement)("p", { className: "bt-approval-scope" }, scopeText) : null
-  );
-}
-function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = null, icon: icon3 = null, headMeta = null, className = "", ...frame3 }) {
-  const name = botName ?? ask.botName ?? t("a Bot");
-  const send = (0, import_react29.useCallback)((choice) => onAnswer ? onAnswer(choice) : actions?.computerAppAnswer?.(ask.id, choice), [onAnswer, actions, ask.id]);
-  const { busy, error, answer } = useAnswer(send, readOnly);
-  const off = busy || readOnly;
-  return (0, import_react29.createElement)(ViewCard, {
-    ...frame3,
-    className: ["bt-approval", className].filter(Boolean).join(" "),
-    icon: icon3,
-    dotTone: icon3 ? null : "star",
-    headMeta,
-    busy,
-    error,
-    title: t("Allow {name} to use {app}?", { name, app: ask.appName }),
-    buttons: [
-      { key: "deny", label: t("Deny"), variant: "secondary", disabled: off, onClick: () => {
-        void answer("deny");
-      } },
-      { key: "once", label: t("This time"), variant: "secondary", disabled: off, onClick: () => {
-        void answer("once");
-      } },
-      { key: "always", label: t("Always"), variant: "primary", disabled: off, onClick: () => {
-        void answer("always");
-      } },
-      {
-        key: "full",
-        label: t("Full access"),
-        variant: "danger",
-        disabled: off,
-        title: t("Allow {name} to use all apps without asking", { name }),
-        onClick: () => {
-          void answer("full");
-        }
-      }
-    ]
-  });
-}
-var APPROVAL_CARD_CSS = `
-.bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
-/* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
-.bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
-.bt-q.bt-approval-flat .bt-card-dot{display:none}
-.dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
-.bt-q.bt-approval.bt-q-raised{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-star) 35%,var(--bt-line)),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
-.bt-q.bt-approval.bt-q-raised:focus-within{box-shadow:inset 0 0 0 1.5px var(--bt-accent),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
-.bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-approval-tool{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-family:var(--bt-mono);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
-.bt-approval-code{margin:0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main));font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
-.bt-approval-text,.bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-approval-review{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-3);overflow-wrap:anywhere}
-.bt-approval-scope{margin:0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised){gap:8px}
-.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:4px}
-.bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
-.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-text,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
-.bt-approval .bt-card-kbd{display:none}
-.bt-approval:focus-within .bt-card-kbd{display:inline-flex}
-.bt-approval .bt-q-btn:disabled,.bt-approval .bt-q-submit:disabled{opacity:.5;cursor:default}
-`;
-
 // src/client/computer.js
 var import_react30 = require("react");
+init_card();
+init_approval_card();
+init_i18n();
 var LEVELS = [
   ["off", "Off"],
   ["view", "View only"],
@@ -48046,6 +48142,7 @@ Answer: ${actionSummary(answer, view.view)}`;
 
 // src/client/widget-cell.js
 var import_react31 = require("react");
+init_i18n();
 var Card = ViewCard;
 function walkView(node, visit) {
   if (node === null || typeof node !== "object") return;
@@ -48403,6 +48500,9 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 
 // src/client/secret-card.js
 var import_react33 = require("react");
+init_icons();
+init_i18n();
+init_card();
 var MIN_VALUE = 4;
 var MAX_OP_REF_LENGTH = 512;
 var MIN_MULTI_HEIGHT = 20;
@@ -49290,6 +49390,9 @@ var SECRET_CSS = `
 // src/client/model-menu.js
 var import_react34 = require("react");
 var import_react_dom4 = require("react-dom");
+init_icons();
+init_i18n();
+init_card();
 var MAX_EFFORT_CACHE = 200;
 function groupModels(models2) {
   const groups = /* @__PURE__ */ new Map();
@@ -50051,6 +50154,7 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 `;
 
 // src/client/agent-preset.js
+init_i18n();
 var PRESET_COPY = /* @__PURE__ */ new Map([
   ["standard", {
     key: "Standard",
@@ -50254,6 +50358,8 @@ function createReader(ask) {
 // src/client/agent-preset-menu.js
 var import_react35 = require("react");
 var import_react_dom5 = require("react-dom");
+init_icons();
+init_i18n();
 function useAgentPresets(actions) {
   const [state, setState] = (0, import_react35.useState)({ presets: null, dsBotDefault: null, error: "" });
   const ask = actions?.presets;
@@ -50383,6 +50489,7 @@ var AGENT_PRESET_CSS = `
 `;
 
 // src/client/bot-draft.js
+init_i18n();
 function freshBotName(roster, base = "New Bot") {
   const taken = new Set(roster.bots.map((bot) => bot.name.toLowerCase()));
   if (!taken.has(base.toLowerCase())) return base;
@@ -50429,6 +50536,8 @@ function runModeNotes({ bot, roster, target, agent }) {
 
 // src/client/agent-cards.js
 var import_react36 = require("react");
+init_icons();
+init_i18n();
 function useLocalAgents(wanted) {
   const [view, setView] = (0, import_react36.useState)(null);
   const [scanning, setScanning] = (0, import_react36.useState)(false);
@@ -50624,6 +50733,8 @@ var AGENT_CARDS_CSS = `
 // src/client/folder-menu.js
 var import_react37 = require("react");
 var import_react_dom6 = require("react-dom");
+init_icons();
+init_i18n();
 var MAX_EXTRA_DIRS = 8;
 var MAX_REMEMBERED = 24;
 var folderName = (path2) => String(path2).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || String(path2);
@@ -51466,6 +51577,8 @@ var FOLDER_CSS = `
 
 // src/client/schedules.js
 var import_react38 = require("react");
+init_icons();
+init_i18n();
 var POLL_MS = 3e4;
 var PENDING_POLL_MS = 1e3;
 var shared = null;
@@ -52048,6 +52161,8 @@ var SCHEDULE_CSS = `
 
 // src/client/capability-settings.js
 var import_react39 = require("react");
+init_icons();
+init_i18n();
 var blank = () => ({ name: "", kind: "mcp", description: "", transport: "stdio", command: "", argsText: "", envText: "{}", url: "", headersText: "{}", content: "", items: [] });
 var parseMap = (text, label) => {
   let value;
@@ -52347,6 +52462,8 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card2, dis
 
 // src/client/avatar-library.js
 var import_react40 = require("react");
+init_icons();
+init_i18n();
 var CHUNK = 20;
 var PAGE = 24;
 async function avatarImage(file) {
@@ -52523,6 +52640,9 @@ var AVATAR_LIBRARY_CSS = `
 
 // src/client/memory-panel.js
 var import_react41 = require("react");
+init_overlay_hooks();
+init_icons();
+init_i18n();
 var POLL_MS2 = 1500;
 var MENU_EXIT_MS3 = 120;
 var MOVE_MENU_GAP = 12;
@@ -53313,6 +53433,10 @@ function parseVscodeTheme(text, fallbackLabel = "VS Code theme") {
 // src/client/appearance-page.js
 var import_react42 = require("react");
 var import_react_dom7 = require("react-dom");
+init_icons();
+init_popup_ownership();
+init_overlay_hooks();
+init_i18n();
 var capitalize = (word) => word[0].toUpperCase() + word.slice(1);
 var BASIC_LABELS = { accent: "Accent", bg: "Background color", text: "Text color" };
 var MORE_LABELS = { sidebar: "Sidebar", bubble: "Bubble", card: "Card", user: "Your bubble", userText: "Your bubble text" };
@@ -54350,6 +54474,7 @@ button[data-armed]{color:var(--bt-warn)}
 
 // src/client/approval-settings.js
 var import_react43 = require("react");
+init_i18n();
 var LABELS = { allow: "Approved once", reject: "Rejected", manual: "Manual review", cancelled: "Cancelled" };
 var reviewsFor = (entries2, id, group) => (entries2 ?? []).filter((entry) => group ? entry.roomId === id : entry.botId === id && !entry.roomId).slice(-20).reverse();
 function ApprovalSettings({ target, group = false, roster, Card: Card2 }) {
@@ -54375,6 +54500,7 @@ function ApprovalSettings({ target, group = false, roster, Card: Card2 }) {
 
 // src/client/bot-connectors.js
 var import_react44 = require("react");
+init_i18n();
 var isLocalAgentBot = (bot) => typeof bot?.engine === "string" && bot.engine !== "" && bot.engine !== "dsh" || isLocalRoute(bot?.model ?? bot?.appliedModel);
 function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled = false }) {
   const data = roster?.connectors;
@@ -54416,6 +54542,9 @@ function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled 
 
 // src/client/bot-settings.js
 var import_react45 = require("react");
+init_icons();
+init_i18n();
+init_overlay_hooks();
 var capitalize2 = (word) => word[0].toUpperCase() + word.slice(1);
 function Row({ label, hint, stack = false, children }) {
   return (0, import_react45.createElement)(SettingRow, { label, hint, stack, asLabel: true }, children);
@@ -55044,6 +55173,9 @@ var MARKS = {
 
 // src/client/connectors.js
 var import_react47 = require("react");
+init_i18n();
+init_icons();
+init_overlay_hooks();
 var TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
 function ConnectorMark({ connector }) {
   const Mark = MARKS[connector.id];
@@ -55946,6 +56078,8 @@ function isConsecutiveRecoverableCode(code, status) {
 
 // src/client/turn-error.js
 var import_react48 = require("react");
+init_icons();
+init_i18n();
 var OFFICIAL = "deepseek-official";
 var ACCOUNT = "deepseek-account";
 var TOP_UP_URL = "https://platform.deepseek.com/top_up";
@@ -56544,6 +56678,7 @@ function metaToolTextName(text) {
 
 // src/client/fold.js
 var import_react49 = require("react");
+init_i18n();
 var FOLD_AT = { chars: 1500, lines: 25 };
 var FOLD_HUGE = { chars: 2e4, lines: Infinity };
 var ALWAYS = { chars: -1, lines: 0 };
@@ -56714,6 +56849,8 @@ function useSessionMentions(sessionId, seq) {
 // src/client/reading.js
 var import_react51 = require("react");
 var import_react_dom8 = require("react-dom");
+init_icons();
+init_i18n();
 var GAP = 8;
 var PILL = 28;
 var MAX_WIDTH = 360;
@@ -57334,6 +57471,8 @@ function withBtwRows(items, cards) {
 
 // src/client/btw.js
 var import_react52 = require("react");
+init_i18n();
+init_icons();
 var EMPTY_TURN_FACTS2 = { turns: void 0, openTurn: void 0 };
 var EMPTY_CARDS = [];
 function failureText2(card) {
@@ -57483,6 +57622,10 @@ async function* fileChunks(call2, target) {
 // src/client/user-message.js
 var import_react53 = require("react");
 var import_react_dom9 = require("react-dom");
+init_icons();
+init_i18n();
+init_overlay_hooks();
+init_popup_ownership();
 var EMPTY_REVEALED_SECRETS = /* @__PURE__ */ new Set();
 var projects = typeof import_dsh_client_ui_primitives.projectUserText === "function";
 var canDrawUserMessages = (drawsUserContent = false) => projects || drawsUserContent;
@@ -58027,6 +58170,10 @@ body:not([data-bt-layout=flat]) .bt-group-msg>.bt-pfiles{margin-left:30px}
 // src/client/cells.js
 var import_react54 = require("react");
 var import_react_dom10 = require("react-dom");
+init_icons();
+init_i18n();
+init_overlay_hooks();
+init_popup_ownership();
 var useNullUi = () => null;
 var EMPTY_PICKED = [];
 var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs"];
@@ -60252,8 +60399,21 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
   const running = !safeRoot || safeRoot.kind === "tool-result" ? void 0 : calls.findLast((call2) => call2.kind !== "tool-result");
   const note = running ? toolActivity(toolName(running), toolArgs(running).text, findBot, roster?.byId?.[sessionId]) : null;
   useLiveNote(actions, sessionId, `tool:${safeRoot?.callId ?? node?.key ?? ""}`, note);
-  useShownCards(actions, sessionId, drawn.filter((call2) => (CARDS.has(toolName(call2)) || isComputerCall(toolName(call2))) && call2.callId).map((call2) => call2.callId));
-  if (drawn.length === 0) return (0, import_react54.createElement)(CellEmpty);
+  const pendingKey = calls.filter((call2) => call2.kind !== "tool-result" && call2.callId).map((call2) => call2.callId).join("\n");
+  const approval = useWork?.((work) => approvalForCalls(work?.approvals, sessionId, pendingKey)) ?? null;
+  useShownCards(actions, sessionId, [
+    ...drawn.filter((call2) => (CARDS.has(toolName(call2)) || isComputerCall(toolName(call2))) && call2.callId).map((call2) => call2.callId),
+    ...approval ? [approval.callId] : []
+  ]);
+  const approvalCard = approval ? safeRenderCard(
+    () => (0, import_react54.createElement)(
+      "div",
+      { className: "bt-q-inline" },
+      (0, import_react54.createElement)(InlineToolApprovalCard, { approval, actions, readOnly: Boolean(roster?.readOnly), shortcuts: true })
+    ),
+    { key: `approval:${approval.id}`, name: "approval", resetKey: `${sessionId ?? ""}:${approval.id}`, actions }
+  ) : null;
+  if (drawn.length === 0) return approvalCard ?? (0, import_react54.createElement)(CellEmpty);
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } };
   return (0, import_react54.createElement)(import_react54.Fragment, null, drawn.map((call2, index) => {
     const key = call2.callId ?? index;
@@ -60262,12 +60422,34 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
       () => (0, import_react54.createElement)(import_react54.Fragment, { key }, renderCall(call2, env)),
       { key, name, resetKey: `${sessionId ?? ""}:${key}:${call2.kind ?? call2.phase ?? ""}`, actions }
     );
-  }));
+  }), approvalCard);
+}
+var approvalCardModule = null;
+function InlineToolApprovalCard(props) {
+  const [mod, setMod] = (0, import_react54.useState)(approvalCardModule);
+  (0, import_react54.useEffect)(() => {
+    if (mod) return void 0;
+    let live = true;
+    Promise.resolve().then(() => (init_approval_card(), approval_card_exports)).then((loaded) => {
+      approvalCardModule = loaded;
+      if (live) setMod(loaded);
+    }).catch((error) => props.actions?.reportError?.(error, "approval"));
+    return () => {
+      live = false;
+    };
+  }, [mod]);
+  return mod ? (0, import_react54.createElement)(mod.ToolApprovalCard, props) : null;
+}
+function approvalForCalls(approvals, sessionId, callKey) {
+  if (!Array.isArray(approvals) || !sessionId || !callKey) return null;
+  const ids = new Set(callKey.split("\n"));
+  return approvals.find((entry) => entry && typeof entry.callId === "string" && ids.has(entry.callId) && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId) && !entry.taskId && !entry.roomId && entry.answerable !== false) ?? null;
 }
 
 // src/client/activity-row.js
 var import_react55 = require("react");
 var import_react_dom11 = require("react-dom");
+init_i18n();
 var PHRASE_HOLD_MS = 800;
 var STREAM_PAUSE_MS = 3e3;
 var drawPhrase = (pool) => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))]);
@@ -60538,6 +60720,7 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
 
 // src/client/inbox-summary.js
 var import_react56 = require("react");
+init_i18n();
 var NONE3 = Object.freeze([]);
 var inboxItems = (roster) => Array.isArray(roster?.inbox?.items) ? roster.inbox.items : NONE3;
 var secretRequestOf = (roster, item) => (roster.secretRequests?.[item.botId] ?? NONE3).find((request2) => request2.id === item.ref);
@@ -60595,6 +60778,7 @@ function InboxEntry({ roster, open, rail, actions }) {
 
 // src/client/bot-status.js
 var import_react57 = require("react");
+init_i18n();
 var MINUTE = 6e4;
 var listeners3 = /* @__PURE__ */ new Set();
 var now2 = Date.now();
@@ -60659,6 +60843,9 @@ function statusFacts(bot, work, roster, { running = false } = {}) {
 // src/client/sidebar.js
 var import_react58 = require("react");
 var import_react_dom12 = require("react-dom");
+init_icons();
+init_i18n();
+init_overlay_hooks();
 var MAX_COLLAPSE_RETRIES = 3;
 function useMarkedUnread(id, active, marked2, actions) {
   (0, import_react58.useEffect)(() => {
@@ -62522,6 +62709,8 @@ function summarizeModelChange(results) {
 
 // src/client/bot-models-page.js
 var import_react59 = require("react");
+init_icons();
+init_i18n();
 var modelLine = (bot, roster) => {
   const shown = modelOf(bot, roster);
   if (shown === void 0) return t("No model picked yet");
@@ -62696,6 +62885,8 @@ var BOT_MODELS_CSS = `
 
 // src/client/feedback.js
 var import_react60 = require("react");
+init_i18n();
+init_icons();
 var FeedbackIcon = () => (0, import_react60.createElement)(
   "svg",
   { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -62905,6 +63096,11 @@ var FEEDBACK_CSS = `
 
 // src/client/settings-tour.js
 var import_react61 = require("react");
+init_icons();
+init_overlay_hooks();
+init_enter_key();
+init_i18n();
+init_popup_ownership();
 var TOUR_SEEN_KEY = "ds-bot:settings-tour-v1";
 function canAutoStartTour() {
   if (typeof window === "undefined") return false;
@@ -63382,6 +63578,8 @@ function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNavigate, 
 // src/client/settings-preferences.js
 var import_react62 = require("react");
 var import_react_dom13 = require("react-dom");
+init_icons();
+init_i18n();
 var PREFERENCE_ITEMS = /* @__PURE__ */ new Set(["language", "transcript-view", "link-opening", "composer-enter", "performance-usage", "permission"]);
 var CHAT_CHOICES = {
   transcriptView: ["compact", "standard", "detailed", "verbose"],
@@ -63669,6 +63867,7 @@ function settingsPreferences(ctx) {
 }
 
 // src/client/shortcuts-model.js
+init_enter_key();
 var STORAGE_KEY = "ds-bot.shortcuts.v1";
 function isMacPlatform() {
   if (typeof navigator === "undefined") return false;
@@ -64319,6 +64518,8 @@ function visibleClassicSessions(roster, sessionsById = {}) {
 
 // src/client/about.js
 var import_react63 = require("react");
+init_i18n();
+init_icons();
 var CHEER_MS = 1800;
 var starCount = (count) => new Intl.NumberFormat(dateLocale(), { notation: "compact", maximumFractionDigits: 1 }).format(count);
 function botHint(update) {
@@ -64507,6 +64708,7 @@ var ABOUT_CSS = `
 
 // src/client/api-page.js
 var import_react64 = require("react");
+init_i18n();
 var OFF = {
   enabled: false,
   host: "127.0.0.1",
@@ -65296,6 +65498,9 @@ function BrowserMark({ source, size = 24 }) {
 
 // src/client/cookie-import-ui.js
 var import_react66 = require("react");
+init_icons();
+init_i18n();
+init_overlay_hooks();
 var icon = (paths) => function CookieImportIcon() {
   return (0, import_react66.createElement)(
     "svg",
@@ -66226,6 +66431,7 @@ function ImportCard({ flow, page = { url: "" }, busy, canApply = true, imports, 
 }
 
 // src/client/browser-plugin-mode.js
+init_i18n();
 var KNOWN_BROWSER_LABELS = {
   "builtin:readonly": () => t("Read-only Browser"),
   "builtin:refs": () => t("Playwright (Refs)"),
@@ -66269,6 +66475,8 @@ function browserPaneMode(browserSlot, hold = null) {
 
 // src/client/browser-settings.js
 var import_react67 = require("react");
+init_icons();
+init_i18n();
 var ACTIONS = [["post", "Post"], ["upload", "Upload"], ["download", "Download"], ["delete", "Delete"]];
 var DURATIONS = [["hour", "1 hour"], ["today", "Today"], ["week", "7 days"], ["permanent", "Permanent"]];
 var expired = (grant) => Number.isFinite(grant.until) && grant.until <= Date.now();
@@ -66590,6 +66798,7 @@ function BrowserPage({ roster, actions, run: run2, Section: Section2, Row: Row4 
 
 // src/client/cloud-account.js
 var import_react68 = require("react");
+init_i18n();
 var PROVIDER_LABELS = {
   google: "Google",
   github: "GitHub",
@@ -66829,6 +67038,8 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
 
 // src/client/connectors-page.js
 var import_react69 = require("react");
+init_icons();
+init_i18n();
 var CATEGORIES = [["dev", "Developer"], ["docs", "Docs & files"], ["work", "Work"], ["design", "Design"], ["data", "Data"], ["commerce", "Commerce"], ["search", "Search"]];
 var FEATURED = ["github", "mail", "notion", "linear", "figma", "slack"];
 var PREVIEW = 6;
@@ -67153,6 +67364,9 @@ var CONNECTORS_PAGE_CSS = `
 
 // src/client/create-bot.js
 var import_react70 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 var pick = (list) => list[Math.floor(Math.random() * list.length)];
 var randomLook = (avoid = {}) => {
   const shapes = DEFAULT_SHAPES.filter((shape) => shape !== avoid.shape);
@@ -67373,6 +67587,8 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
 // src/client/permission-picker.js
 var import_react71 = require("react");
 var import_react_dom14 = require("react-dom");
+init_icons();
+init_i18n();
 var LABELS2 = {
   "read-only": "Read only",
   "workspace-write": "Workspace",
@@ -67556,6 +67772,8 @@ var PERMISSION_CSS = `
 
 // src/client/group-settings.js
 var import_react72 = require("react");
+init_icons();
+init_i18n();
 var ROOM_MODES = [
   ["admin", "Admin leads", "The admin answers plain messages."],
   ["everyone", "Everyone", "Every member answers in turn, admin first."]
@@ -69537,6 +69755,8 @@ var stringToBytes = qrcode.stringToBytes;
 // src/client/im-page.js
 var import_react73 = require("react");
 var import_react_dom15 = require("react-dom");
+init_icons();
+init_i18n();
 var BRAND = { telegram: "telegram", weixin: "wechat", qq: "qq", discord: "discord", slack: "slack" };
 var MONO = { feishu: "飞", dingtalk: "钉", wecom: "企" };
 var GUIDES = {
@@ -70142,6 +70362,7 @@ var IM_CSS = `
 
 // src/client/kept-private.js
 var import_react74 = require("react");
+init_i18n();
 function KeptPrivateSection({ roster, actions, run: run2, Section: Section2, Row: Row4 }) {
   const readOnly = Boolean(roster?.readOnly);
   const kept = roster.privateArchives ?? [];
@@ -70174,6 +70395,8 @@ function KeptPrivateSection({ roster, actions, run: run2, Section: Section2, Row
 
 // src/client/local-agents-page.js
 var import_react75 = require("react");
+init_icons();
+init_i18n();
 function AgentForm({ initial, submit, close }) {
   const [name, setName] = (0, import_react75.useState)(initial?.name ?? "");
   const [command, setCommand] = (0, import_react75.useState)(initial?.command ?? "");
@@ -70641,6 +70864,7 @@ function browserPairingUrl(server, browserUri) {
 
 // src/client/phone-page.js
 var import_react76 = require("react");
+init_i18n();
 var OFF2 = { server: "", on: false, status: "off", phones: [], pairing: null };
 var OFFICIAL_RELAY = "wss://relay.dsbot.app/v1/link";
 var QUIET2 = 4;
@@ -71075,6 +71299,8 @@ function DelayedLoading({ children }) {
 
 // src/client/plugins-page.js
 var import_react79 = require("react");
+init_icons();
+init_i18n();
 var PREVIEW_COUNT = 6;
 var CATEGORIES2 = [
   ["all", "All"],
@@ -72327,6 +72553,8 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
 
 // src/client/privacy-page.js
 var import_react80 = require("react");
+init_icons();
+init_i18n();
 var linkProps2 = (href) => ({ className: "bt-soft bt-soft-sm bt-about-link", href, target: "_blank", rel: "noopener noreferrer" });
 function PrivacyPage({ actions, run: run2, Section: Section2, Row: Row4, readOnly = false }) {
   const [state, setState] = (0, import_react80.useState)(null);
@@ -74085,6 +74313,7 @@ body[data-ds-dark-theme] .bt-pv-invert-dark{filter:invert(1)}
 
 // src/client/chatgpt-settings.js
 var import_react82 = require("react");
+init_i18n();
 var STATE_TEXT = {
   unsupported: "ChatGPT sign-in requires the DS Bot desktop app and OS-backed secure storage.",
   "signed-out": "Sign in to use your ChatGPT plan",
@@ -74224,6 +74453,8 @@ function ChatGPTControls({ status, pending = null, error = "", notice = "", mode
 
 // src/client/model-editor.js
 var import_react83 = require("react");
+init_icons();
+init_i18n();
 var SCALE = { k: 1e3, m: 1e6 };
 var CAPACITY = /^(\d+(?:\.\d+)?)\s*([kKmM])?$/;
 function parseCapacity(text) {
@@ -75510,6 +75741,8 @@ var MODEL_EDITOR_CSS = `
 
 // src/client/retry-editor.js
 var import_react84 = require("react");
+init_icons();
+init_i18n();
 var CODE_NAMES = {
   EMPTY_RESPONSE: "Empty response",
   MALFORMED_RESPONSE: "Malformed response",
@@ -75718,6 +75951,8 @@ var RETRY_EDITOR_CSS = `
 
 // src/client/providers-page.js
 var import_react85 = require("react");
+init_icons();
+init_i18n();
 var PROTOCOL_NAMES = {
   "openai-completions": "OpenAI Chat Completions",
   "openai-responses": "OpenAI Responses",
@@ -76597,6 +76832,7 @@ ${RETRY_EDITOR_CSS}
 
 // src/client/services-settings.js
 var import_react86 = require("react");
+init_i18n();
 var SERVICES_CSS = `
 .bt-svc{display:grid;gap:20px}
 .bt-svc-state{display:flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
@@ -77034,6 +77270,8 @@ function percent2(part, whole2) {
 
 // src/client/settings-overview.js
 var import_react87 = require("react");
+init_icons();
+init_i18n();
 var TEAM_SLOTS = 6;
 function useProviders(actions) {
   const [view, setView] = (0, import_react87.useState)(null);
@@ -77317,6 +77555,10 @@ function OverviewPage({ roster, actions, run: run2, icons, hasProviders, needsMo
 
 // src/client/settings-palette.js
 var import_react88 = require("react");
+init_icons();
+init_enter_key();
+init_overlay_hooks();
+init_i18n();
 var SEARCH_ENTRIES = [
   { id: "overview", label: "Overview", group: "Overview", page: "overview", icon: "overview", keywords: "home status summary 概览 首页 状态" },
   { id: "account", label: "Account", group: "Account", page: "account", icon: "account", keywords: "account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值" },
@@ -77617,6 +77859,10 @@ var isMac = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(na
 
 // src/client/shortcuts-page.js
 var import_react89 = require("react");
+init_i18n();
+init_icons();
+init_enter_key();
+init_overlay_hooks();
 function useShortcutOverrides(store = shortcutsStore) {
   const [overrides, setOverrides] = (0, import_react89.useState)(() => store.getSnapshot());
   (0, import_react89.useEffect)(() => {
@@ -77949,6 +78195,10 @@ var SHORTCUTS_PAGE_CSS = `
 
 // src/client/usage-page.js
 var import_react90 = require("react");
+init_icons();
+init_i18n();
+init_popup_ownership();
+init_overlay_hooks();
 var HEAT_WEEKS = 53;
 var TOP_SERIES = 7;
 var RING_R = 42;
@@ -79140,6 +79390,11 @@ button.bt-us-row:hover{background:var(--bt-hover)}
 
 // src/client/settings.js
 var import_react91 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
+init_enter_key();
+init_enter_key();
 var isMac2 = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? "");
 var NAV_GROUPS = [
   { id: "overview", label: "Overview", icon: "overview", pages: [["overview", "Overview"]], section: "top" },
@@ -81277,6 +81532,8 @@ function selectReleaseNotes(entry, locale = "en") {
 
 // src/client/release-notes-dialog.js
 var import_react92 = require("react");
+init_i18n();
+init_icons();
 init_zh_tw();
 var DEFAULT_RELEASES_URL = "https://github.com/Fei-Craft/DS-Bot/releases";
 function localizeBlock(entry, loc) {
@@ -81395,6 +81652,7 @@ function ReleaseNotesDialog({
 
 // src/client/overlay-boundary.js
 var import_react93 = require("react");
+init_i18n();
 var OverlayBoundary = class extends import_react93.Component {
   state = { failed: false, wasActive: this.props.active !== false, reset: this.props.reset };
   static getDerivedStateFromError() {
@@ -81442,6 +81700,7 @@ var OverlayBoundary = class extends import_react93.Component {
 };
 
 // src/client/notify.js
+init_i18n();
 var NOTIFY_KEY = "ds-bot:notify";
 function notifyKind({ before, after, viewing, focused, enabled, muted, group }) {
   if (before === void 0 || enabled !== true || muted === true) return void 0;
@@ -81517,6 +81776,7 @@ function notificationRows({ statuses, roster }) {
 }
 
 // src/client/tray-status.js
+init_i18n();
 var STATE_PRIORITY = { waiting: 3, working: 2, unread: 1, idle: 0 };
 var ICON_CACHE_MAX = 64;
 var ICON_PNG_MAX = 16384;
@@ -81784,6 +82044,7 @@ function trayLabels() {
 
 // src/client/notification-watcher.js
 var import_react94 = require("react");
+init_i18n();
 var EMPTY_OBJ = Object.freeze({});
 var useEmptyObj = () => EMPTY_OBJ;
 var useEmptyStr = () => "";
@@ -81956,6 +82217,7 @@ function toggleMuted(id) {
 
 // src/client/notifications.js
 var import_react95 = require("react");
+init_i18n();
 var bridge2 = () => typeof window === "undefined" ? void 0 : window.dsBotApp;
 function NotificationsRow() {
   const prefs = useNotifyPrefs();
@@ -82188,6 +82450,8 @@ function createSessionStatusSource(ctx) {
 // src/client/settings-shell.js
 var import_react96 = require("react");
 var import_react_dom16 = require("react-dom");
+init_icons();
+init_i18n();
 var SETTINGS_CHILDREN = {
   "settings.launcher": { kind: "single", scope: "root" },
   "settings.trigger": { kind: "single", scope: "root" },
@@ -83145,6 +83409,10 @@ function proposalCards({ proposals = [], settled = [], failures = {} }) {
 
 // src/client/learning-card.js
 var import_react97 = require("react");
+init_i18n();
+init_icons();
+init_overlay_hooks();
+init_card();
 var failedAnswers = /* @__PURE__ */ new Map();
 var MAX_FAILED_ANSWERS = 128;
 var recordFailedAnswer = (proposal, failure) => {
@@ -83487,6 +83755,7 @@ var LEARNING_CSS = `
 
 // src/client/task-board.js
 var import_react98 = require("react");
+init_i18n();
 var OPEN = ["active", "review", "blocked"];
 var URGENCY = ["blocked", "review", "active"];
 var taskUrgency = (status) => URGENCY.includes(status) ? URGENCY.indexOf(status) : URGENCY.length;
@@ -83647,6 +83916,9 @@ var TASK_CSS = `
 
 // src/client/member-status.js
 var import_react99 = require("react");
+init_icons();
+init_approval_card();
+init_i18n();
 var NO_WORK2 = { bots: {}, rooms: {}, approvals: [] };
 var NO_COMPUTER = { asks: {} };
 var FACES_MAX2 = 3;
@@ -83968,6 +84240,8 @@ var MEMBER_CSS = `
 
 // src/client/todo-island.js
 var import_react100 = require("react");
+init_icons();
+init_i18n();
 function normalizeTodoItems(todos) {
   if (!Array.isArray(todos)) return [];
   const items = [];
@@ -84029,6 +84303,8 @@ function TodoIslandPod({ todos, open = false, onToggle }) {
 // src/client/header.js
 var import_react101 = require("react");
 var import_react_dom17 = require("react-dom");
+init_icons();
+init_i18n();
 var GoArrow = () => (0, import_react101.createElement)("svg", { width: 14, height: 14, viewBox: "-12 -12 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react101.createElement)("path", { d: "M-7 0H7M2 -5L7 0L2 5" }));
 var MEMORY_NOTICE_MS = 3200;
 var noNews = (select) => select({});
@@ -84743,6 +85019,9 @@ function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
 // src/client/composer.js
 var import_react102 = require("react");
 var import_react_dom18 = require("react-dom");
+init_icons();
+init_i18n();
+init_enter_key();
 var speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition;
 var keepComposerFocus = (event) => event.preventDefault();
 var WORD_EDGE = /[\p{L}\p{N}]/u;
@@ -85582,6 +85861,7 @@ function DraftKeeper({
 }
 
 // src/client/at-menu.js
+init_i18n();
 var BOTS_SOURCE = "ds-bot";
 var CHATS_SOURCE = "ds-bot-chats";
 var ROOM_ALL = ["all", "everyone", "所有人", "全体"];
@@ -85670,6 +85950,7 @@ function atSources({ roster, sessions: sessions2, launched, iconFor }) {
 }
 
 // src/client/side-model.js
+init_i18n();
 var SIDE_SOURCE = "ds-bot-side";
 var SIDE_TOKEN = "/side ";
 var GROUP_REFUSAL = "Side chat is only available in a Bot's private chat.";
@@ -85803,6 +86084,9 @@ function drawerMenuKeys({ bot, room: room2, canBrowse, canTerminal, canFiles }) 
 
 // src/client/side-chat.js
 var import_react103 = require("react");
+init_i18n();
+init_icons();
+init_enter_key();
 function SideEntry({ chatId, sessionId, entry, actions }) {
   const [cancelling, setCancelling] = (0, import_react103.useState)(false);
   const question = typeof entry.question === "string" ? entry.question : "";
@@ -86142,6 +86426,8 @@ var SIDE_APP_CSS = `
 
 // src/client/work-pause-card.js
 var import_react104 = require("react");
+init_i18n();
+init_card();
 var EMPTY2 = [];
 function titleFor(work, fromName, toName) {
   if (work.kind === "ask_back") {
@@ -86314,6 +86600,7 @@ function presentedFileTarget(actionUrl) {
 
 // src/client/file-save.js
 var import_react105 = require("react");
+init_i18n();
 function SaveFileAction({ actionUrl, available = true, pending = false }) {
   const [busy, setBusy] = (0, import_react105.useState)(false);
   const [error, setError] = (0, import_react105.useState)(null);
@@ -86359,6 +86646,9 @@ function fileMentionSource(ctx, sessionId) {
 
 // src/client/palette.js
 var import_react106 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 var PALETTE_EXIT_MS = 160;
 function CommandPalette({ start, token, roster, actions, useSessions }) {
   const [query, setQuery] = (0, import_react106.useState)(start ?? "");
@@ -86621,6 +86911,9 @@ ${shown}`, { axis: "y", ...QUICK_EDGES });
 
 // src/client/group-search.js
 var import_react107 = require("react");
+init_i18n();
+init_icons();
+init_overlay_hooks();
 var EXIT_MS = 160;
 var MIN_QUERY = 2;
 var DEBOUNCE_MS = 220;
@@ -86842,6 +87135,8 @@ function GroupSearch({ room: room2, roster, token, actions }) {
 
 // src/client/paste-card.js
 var import_react108 = require("react");
+init_icons();
+init_i18n();
 var PASTE_LIMIT = 1500;
 var foldPastedText = (text) => typeof text === "string" && text.length > PASTE_LIMIT ? text : null;
 var pastedName = (text) => `Pasted text (${text.length} characters).txt`;
@@ -86904,6 +87199,10 @@ var PASTE_CSS = `
 
 // src/client/new-chat.js
 var import_react109 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
+init_enter_key();
 function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [query, setQuery] = (0, import_react109.useState)("");
   const [picked, setPicked] = (0, import_react109.useState)([]);
@@ -87282,6 +87581,10 @@ function inboxSummary(item, t2, nameOf2 = () => void 0) {
 
 // src/client/inbox.js
 var import_react110 = require("react");
+init_overlay_hooks();
+init_icons();
+init_enter_key();
+init_i18n();
 var NONE4 = [];
 var useNothing = () => void 0;
 var noop = () => {
@@ -87826,6 +88129,8 @@ var INBOX_CSS = `
 
 // src/client/exchange.js
 var import_react112 = require("react");
+init_overlay_hooks();
+init_i18n();
 var SHEET_EXIT_MS = 220;
 var EMPTY3 = [];
 var useNullWork = () => EMPTY3;
@@ -88133,6 +88438,9 @@ var createSpeechPlayer = (synthesize) => {
 
 // src/client/voice.js
 var import_react113 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 var plainSpeech = (text) => stripHeader(text).replace(/```[\s\S]*?```/g, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>|~-]+/g, " ").replace(/\s+/g, " ").trim();
 var VOICE_LABELS = {
   listening: "Listening",
@@ -88568,6 +88876,9 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
 
 // src/client/context-menu.js
 var import_react114 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 var SECTION_COLORS = ["blue", "orange", "green", "violet", "rose"];
 function sectionMoveItems(entry, roster, actions) {
   const sections = roster.sections ?? [];
@@ -89028,6 +89339,7 @@ function createFlight(env) {
 
 // src/client/group-delegations.js
 var import_react115 = require("react");
+init_i18n();
 var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["done", "failed", "stopped"]);
 var HELD_STATUSES = /* @__PURE__ */ new Set(["paused", "needs_verification"]);
 var RECENT_VISIBLE = 5;
@@ -89151,6 +89463,9 @@ var DELEGATIONS_CSS = `
 
 // src/client/details-drawer.js
 var import_react116 = require("react");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 var TAB_LABELS = { details: "Details", tasks: "Tasks", browser: "Browser", computer: "Computer" };
 var hostOf2 = (url) => {
   try {
@@ -90060,6 +90375,8 @@ function changeRuns(rows2) {
 
 // src/client/side-file-views.js
 var import_react118 = require("react");
+init_icons();
+init_i18n();
 var MODE_LABELS = {
   canvas: { preview: "Render", source: "Source", diff: "Changes" },
   reader: { preview: "Read", source: "Source", diff: "Changes" }
@@ -90209,6 +90526,8 @@ function useDiffCount(file, host) {
 
 // src/client/canvas-app.js
 var import_react119 = require("react");
+init_icons();
+init_i18n();
 var CANVAS_SANDBOX = "allow-scripts";
 var DEVICES = [["fit", "Fit", null], ["phone", "Phone", 390], ["tablet", "Tablet", 768]];
 var SWAP_MS = 400;
@@ -90343,6 +90662,7 @@ function CanvasView({ tab, mode, onMode, visible }) {
 }
 
 // src/client/side-app-article.js
+init_i18n();
 var REPORT_QUOTE_MAX = 2e3;
 function lineRangeOf(source, quote) {
   const needle = String(quote ?? "").trim();
@@ -90535,6 +90855,9 @@ function siblingPath(displayPath, href) {
 // src/client/reader-app.js
 var import_react120 = require("react");
 var import_react_dom19 = require("react-dom");
+init_icons();
+init_overlay_hooks();
+init_i18n();
 var WIDE_OUTLINE = 640;
 var READ_LINE = 24;
 function articleOutline(root) {
@@ -90878,6 +91201,9 @@ function rectsOverlap(a, b2) {
 // src/client/browser-pane.js
 var import_react121 = require("react");
 var import_react_dom20 = require("react-dom");
+init_icons();
+init_i18n();
+init_overlay_hooks();
 attachSideAppView("canvas", {
   icon: CanvasIcon,
   label: ({ tab }) => t("Canvas: {path}", { path: tab.displayPath }),
@@ -92423,6 +92749,8 @@ function openingModel({ pending, current: current2, roster }) {
 
 // src/client/opening.js
 var import_react122 = require("react");
+init_icons();
+init_i18n();
 var OPENING_WAIT_MS = 5e3;
 function openingPastWait(pending, target) {
   if (!pending || pending.target !== target || pending.slow === true) return pending ?? null;
@@ -92598,6 +92926,7 @@ function SideAppOpens({ useRoster, useSessions, actions }) {
 // src/client/overlays.js
 var import_react124 = require("react");
 var import_react_dom21 = require("react-dom");
+init_overlay_hooks();
 var DIALOG_EXIT_MS2 = 160;
 var MENU_EXIT_MS4 = 120;
 var useDefaultFrame = () => ({ viewport: typeof window === "undefined" ? 0 : window.innerWidth, sidebarWidth: FALLBACK_SIDEBAR_WIDTH, collapsedWidth: 0 });
@@ -92866,6 +93195,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
 }
 
 // src/client/plugin-shortcuts.js
+init_i18n();
 function buildPluginShortcutCommands({ roster, ui, surface, actions, mainView, sessionsById }) {
   const activeBotTarget = () => {
     const snap = roster.getSnapshot();
@@ -92961,6 +93291,7 @@ function registerPluginShortcuts(shortcuts, { onError, ...deps }) {
 }
 
 // src/client/locales/all.js
+init_i18n();
 init_zh();
 init_zh_tw();
 init_ja();
@@ -92982,6 +93313,8 @@ registerLocalePack("fr", { dict: FR, hostErrors: HOST_ERRORS_FR, dsh: DSH_FR });
 registerLocalePack("de", { dict: DE, hostErrors: HOST_ERRORS_DE, dsh: DSH_DE });
 
 // src/client/command-actions.js
+init_icons();
+init_i18n();
 var SCHEDULED_TASK = "scheduled-task";
 var NEW_PART = "new-part";
 function commandEntries({ roster, actions }) {
@@ -93218,6 +93551,10 @@ function installBotMentionRule(userText, roster) {
 
 // src/client/queue-dock.js
 var import_react125 = require("react");
+init_enter_key();
+init_i18n();
+init_icons();
+init_overlay_hooks();
 var OWN_QUEUE_KINDS = /* @__PURE__ */ new Set(["user", "schedule", "user-question-reply"]);
 var EMPTY_QUEUE = [];
 var QUEUE_TEXT_FACTS = { collapseWhitespace: true, trimWhitespace: true };
@@ -93665,6 +94002,7 @@ function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
 var DSH_PASTE_CSS = `[data-composer-card] [data-bt-paste]{display:none!important}`;
 
 // src/client/approval-notices.js
+init_i18n();
 function noticeApprovals({ work, roster, shownSession, chatCovered = () => false, openSession, since = Date.now() }) {
   if (typeof window !== "undefined" && typeof window.dsBotApp?.notify === "function") return () => {
   };
@@ -93812,6 +94150,8 @@ function singleFlight(map, key, run2) {
 
 // src/client/text-annotation.js
 var import_react127 = require("react");
+init_i18n();
+init_icons();
 var quoteMarkdown = (text) => text.replace(/\r\n?/gu, "\n").split("\n").map((line) => `> ${line}`).join("\n");
 var annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join("\n\n");
 var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
@@ -94335,6 +94675,8 @@ function watchBotCompletions({ roster, sessions: sessions2, statuses, unread, ui
 
 // src/client/index.js
 var import_react128 = require("react");
+init_i18n();
+init_approval_card();
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || String(globalThis.navigator?.platform ?? "").startsWith("Win");
 function apply(ctx) {

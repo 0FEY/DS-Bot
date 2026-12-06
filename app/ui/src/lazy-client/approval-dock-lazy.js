@@ -9,6 +9,7 @@ const loadMod = createChunkLoader(
 )
 
 const LazyApprovalDock = createRetryableLazy(loadMod, m => m.ApprovalDock)
+const LazyInlineApproval = createRetryableLazy(loadMod, m => m.InlineApproval)
 
 const NO_WORK = () => false
 
@@ -42,4 +43,21 @@ export function ApprovalDock(props) {
   if (hasApproval) everActiveRef.current = true
   if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyApprovalDock, props))
+}
+
+// The approval a tool call is waiting on, drawn under that call in the transcript.
+// The match runs here, eagerly and cheaply; the card loads only when there is one.
+export function InlineToolApproval({ sessionId, callId, useWork, actions, readOnly = false }) {
+  const approval = (useWork ?? NO_WORK)(work => {
+    const approvals = work?.approvals
+    if (!Array.isArray(approvals) || !sessionId || !callId) return undefined
+    return approvals.find(entry => entry
+      && entry.callId === callId
+      && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
+      && !entry.taskId
+      && !entry.roomId
+      && entry.answerable !== false)
+  })
+  if (!approval || typeof approval !== 'object') return null
+  return h(Suspense, { fallback: null }, h(LazyInlineApproval, { approval, sessionId, actions, readOnly }))
 }

@@ -180,6 +180,7 @@ test('browser write approval stays strictly one-time while exposing localized di
 
   const open = env.rt.approvalsView()
   assert.equal(open.length, 1)
+  assert.equal(open[0].callId, 'c-browser-1', 'the card names its tool call, so the transcript draws it under that call')
   assert.equal(open[0].alwaysAllow, undefined)
   assert.equal(open[0].displayReason.zh, '允许 Helper 在 github.com 上下载文件“Release asset”吗？')
 

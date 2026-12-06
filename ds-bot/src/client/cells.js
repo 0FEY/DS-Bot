@@ -2351,8 +2351,23 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   const note = running ? toolActivity(toolName(running), toolArgs(running).text, findBot, roster?.byId?.[sessionId]) : null
   // A running tool shows only as the activity row's phrase.
   useLiveNote(actions, sessionId, `tool:${safeRoot?.callId ?? node?.key ?? ''}`, note)
-  useShownCards(actions, sessionId, drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId))
-  if (drawn.length === 0) return h(CellEmpty)
+  // A call waiting for the user's approval draws the approval card here, in the
+  // chat at that call, like every other request card; the dock keeps only what
+  // the transcript does not draw.
+  const pendingKey = calls.filter(call => call.kind !== 'tool-result' && call.callId).map(call => call.callId).join('\n')
+  const approval = useWork?.(work => approvalForCalls(work?.approvals, sessionId, pendingKey)) ?? null
+  useShownCards(actions, sessionId, [
+    ...drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId),
+    ...(approval ? [approval.callId] : []),
+  ])
+  const approvalCard = approval
+    ? safeRenderCard(
+        () => h('div', { className: 'bt-q-inline' },
+          h(InlineToolApprovalCard, { approval, actions, readOnly: Boolean(roster?.readOnly), shortcuts: true })),
+        { key: `approval:${approval.id}`, name: 'approval', resetKey: `${sessionId ?? ''}:${approval.id}`, actions },
+      )
+    : null
+  if (drawn.length === 0) return approvalCard ?? h(CellEmpty)
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
   return h(Fragment, null, drawn.map((call, index) => {
     const key = call.callId ?? index
@@ -2361,5 +2376,34 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
       () => h(Fragment, { key }, renderCall(call, env)),
       { key, name, resetKey: `${sessionId ?? ''}:${key}:${call.kind ?? call.phase ?? ''}`, actions },
     )
-  }))
+  }), approvalCard)
+}
+
+// The approval card (and its zh-Hant helper) loads only when a call waits on one,
+// keeping it out of the first paint.
+let approvalCardModule = null
+function InlineToolApprovalCard(props) {
+  const [mod, setMod] = useState(approvalCardModule)
+  useEffect(() => {
+    if (mod) return undefined
+    let live = true
+    import('./approval-card.js')
+      .then((loaded) => { approvalCardModule = loaded; if (live) setMod(loaded) })
+      .catch(error => props.actions?.reportError?.(error, 'approval'))
+    return () => { live = false }
+  }, [mod])
+  return mod ? h(mod.ToolApprovalCard, props) : null
+}
+
+// The foreground approval one of these calls waits on: same Session, not a group
+// or background-task approval (those live in the island and the task deck).
+function approvalForCalls(approvals, sessionId, callKey) {
+  if (!Array.isArray(approvals) || !sessionId || !callKey) return null
+  const ids = new Set(callKey.split('\n'))
+  return approvals.find(entry => entry
+    && typeof entry.callId === 'string' && ids.has(entry.callId)
+    && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
+    && !entry.taskId
+    && !entry.roomId
+    && entry.answerable !== false) ?? null
 }
