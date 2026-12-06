@@ -61,13 +61,13 @@ const watchStorage = () => {
 }
 
 const entryFor = (storage, { sync = false } = {}) => {
-  if (!storage || typeof storage !== 'object') return { texts: {}, raw: null, dirtyKeys: new Set(), failedKeys: new Set(), timer: 0 }
+  if (!storage || typeof storage !== 'object') return { texts: {}, raw: null, dirtyKeys: new Set(), failedKeys: new Set(), pendingRetries: new Map(), timer: 0 }
   if (storage === globalThis.localStorage) watchStorage()
   let entry = storageCache.get(storage)
   if (entry === undefined) {
     let raw = null
     try { raw = storage.getItem(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
-    entry = { texts: parseTexts(raw), raw, dirtyKeys: new Set(), failedKeys: new Set(), timer: 0 }
+    entry = { texts: parseTexts(raw), raw, dirtyKeys: new Set(), failedKeys: new Set(), pendingRetries: new Map(), timer: 0 }
     storageCache.set(storage, entry)
     return entry
   }
@@ -82,12 +82,19 @@ const entryFor = (storage, { sync = false } = {}) => {
   return entry
 }
 
+const hasNonEmptyDraft = value => textEntry(value) && (value.text !== '' || normalizeDraftQuotes(value.quotes).length > 0)
+
 const writeEntry = (storage, entry) => {
   if (entry.timer && typeof clearTimeout === 'function') {
     clearTimeout(entry.timer)
     entry.timer = 0
   }
   if (entry.dirtyKeys.size === 0) return true
+  const dirtySnapshot = Array.from(entry.dirtyKeys)
+  const pendingTexts = new Map()
+  for (const key of dirtySnapshot) {
+    if (hasNonEmptyDraft(entry.texts[key])) pendingTexts.set(key, entry.texts[key])
+  }
   if (storage && typeof storage.getItem === 'function') {
     try {
       const latestRaw = storage.getItem(STORAGE.drafts) ?? null
@@ -105,8 +112,21 @@ const writeEntry = (storage, entry) => {
   if (wrote) {
     entry.raw = raw
     entry.failedKeys.clear()
+    for (const key of dirtySnapshot) {
+      entry.pendingRetries.delete(key)
+      unpersistedTextDrafts.delete(key)
+    }
   } else {
-    for (const key of entry.dirtyKeys) entry.failedKeys.add(key)
+    for (const key of dirtySnapshot) {
+      entry.failedKeys.add(key)
+      if (pendingTexts.has(key)) {
+        entry.pendingRetries.set(key, pendingTexts.get(key))
+        unpersistedTextDrafts.add(key)
+      } else {
+        entry.pendingRetries.delete(key)
+        unpersistedTextDrafts.delete(key)
+      }
+    }
     let actualRaw = null
     try { actualRaw = storage?.getItem?.(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
     entry.raw = actualRaw
@@ -185,11 +205,26 @@ export function flushDrafts(storage = globalThis.localStorage) {
       clearTimeout(entry.timer)
       entry.timer = 0
     }
+    for (const [key, value] of entry.pendingRetries.entries()) {
+      if (!entry.dirtyKeys.has(key)) {
+        entry.texts[key] = value
+        entry.dirtyKeys.add(key)
+      }
+    }
     if (entry.dirtyKeys.size > 0) writeEntry(storage, entry)
   }
   if (pendingConditionalClears.size > 0) {
     for (const [chatId, spec] of Array.from(pendingConditionalClears.entries())) {
-      clearDraftIfMatches({ chatId, ...spec }, storage)
+      replaceDraftIfMatches({
+        chatId,
+        part: spec.part,
+        expectedText: spec.text,
+        expectedQuotes: spec.quotes,
+        expectedRequestId: spec.requestId,
+        requirePending: spec.requirePending,
+        nextText: '',
+        nextQuotes: [],
+      }, storage)
     }
   }
 }
@@ -257,30 +292,131 @@ export function readDraftPendingSend(chatId, storage = globalThis.localStorage) 
  * @param {Storage} [storage]
  * @returns {boolean}
  */
-export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, storage = globalThis.localStorage) {
+export function replaceDraftIfMatches({
+  chatId,
+  part,
+  expectedText,
+  expectedQuotes = [],
+  expectedRequestId = null,
+  requirePending = false,
+  allowAbsent = false,
+  nextPart,
+  nextText = '',
+  nextQuotes = [],
+  nextPendingSend = null,
+}, storage = globalThis.localStorage) {
   if (typeof chatId !== 'string' || chatId === '') return false
+  const reqId = typeof expectedRequestId === 'string' ? expectedRequestId.trim() : ''
+  if (requirePending && reqId === '') return false
+  if (!storage || typeof storage.getItem !== 'function') return false
+  const expQuotes = normalizeDraftQuotes(expectedQuotes)
+  const cleanNextQuotes = normalizeDraftQuotes(nextQuotes)
+  const cleanNextPending = normalizePendingSend(nextPendingSend)
+  const isDelete = nextText === '' && cleanNextQuotes.length === 0
+  const entry = entryFor(storage)
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    let rawBefore = null
+    try { rawBefore = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
+    const freshTexts = parseTexts(rawBefore)
+    const current = freshTexts[chatId]
+    if (!textEntry(current)) {
+      if (!allowAbsent) {
+        pendingConditionalClears.delete(chatId)
+        entry.dirtyKeys.delete(chatId)
+        entry.failedKeys.delete(chatId)
+        entry.pendingRetries.delete(chatId)
+        if (Object.prototype.hasOwnProperty.call(entry.texts, chatId)) delete entry.texts[chatId]
+        unpersistedTextDrafts.delete(chatId)
+        return !requirePending && isDelete
+      }
+    } else {
+      const currentPending = normalizePendingSend(current.pendingSend)
+      const pendingMatches = currentPending !== null && reqId !== '' && currentPending.requestId === reqId
+      if (requirePending ? !pendingMatches : (currentPending !== null && reqId !== '' && !pendingMatches)) {
+        pendingConditionalClears.delete(chatId)
+        return false
+      }
+      if ((typeof part === 'string' && part !== '' && current.part !== part)
+        || current.text !== expectedText
+        || !draftQuotesContentEqual(normalizeDraftQuotes(current.quotes), expQuotes)) {
+        pendingConditionalClears.delete(chatId)
+        return false
+      }
+    }
+
+    const resolvedPart = typeof nextPart === 'string' && nextPart !== ''
+      ? nextPart
+      : (textEntry(current) ? current.part : part)
+    if (isDelete) {
+      delete freshTexts[chatId]
+    } else {
+      freshTexts[chatId] = {
+        part: resolvedPart,
+        text: nextText,
+        ...(cleanNextQuotes.length > 0 ? { quotes: cleanNextQuotes } : {}),
+        ...(cleanNextPending ? { pendingSend: cleanNextPending } : {}),
+      }
+    }
+    const nextRaw = JSON.stringify(freshTexts)
+
+    let verifyRaw = null
+    try { verifyRaw = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
+    if (verifyRaw !== rawBefore) continue
+
+    let wrote = false
+    try {
+      if (typeof storage.setItem === 'function') {
+        storage.setItem(STORAGE.drafts, nextRaw)
+        wrote = true
+      }
+    } catch { /* storage unavailable or quota exceeded */ }
+    if (wrote) {
+      entry.dirtyKeys.delete(chatId)
+      entry.failedKeys.delete(chatId)
+      entry.pendingRetries.delete(chatId)
+      if (entry.dirtyKeys.size === 0) {
+        entry.raw = nextRaw
+        entry.texts = freshTexts
+      } else {
+        mergeIncoming(entry, nextRaw)
+      }
+      pendingConditionalClears.delete(chatId)
+      unpersistedTextDrafts.delete(chatId)
+      return true
+    }
+    if (isDelete && textEntry(current)) {
+      pendingConditionalClears.set(chatId, {
+        part: current.part,
+        text: current.text,
+        quotes: normalizeDraftQuotes(current.quotes),
+        requestId: reqId || null,
+        requirePending,
+      })
+    } else if (!isDelete) {
+      unpersistedTextDrafts.add(chatId)
+    }
+    return false
+  }
+  return false
+}
+
+export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, storage = globalThis.localStorage) {
   const cleanPending = normalizePendingSend(pendingSend)
   if (!cleanPending) return false
   const nextQuotes = normalizeDraftQuotes(quotes)
   if (text === '' && nextQuotes.length === 0) return false
-  const entry = entryFor(storage, { sync: true })
-  const before = entry.texts[chatId]
-  if (textEntry(before)) {
-    const beforeQuotes = normalizeDraftQuotes(before.quotes)
-    if (before.text !== text || !draftQuotesContentEqual(beforeQuotes, nextQuotes)) return false
-  }
-  pendingConditionalClears.delete(chatId)
-  entry.texts[chatId] = {
+  return replaceDraftIfMatches({
+    chatId,
     part,
-    text,
-    ...(nextQuotes.length > 0 ? { quotes: nextQuotes } : {}),
-    pendingSend: cleanPending,
-  }
-  entry.dirtyKeys.add(chatId)
-  const wrote = writeEntry(storage, entry)
-  if (wrote) unpersistedTextDrafts.delete(chatId)
-  else unpersistedTextDrafts.add(chatId)
-  return wrote
+    expectedText: text,
+    expectedQuotes: nextQuotes,
+    allowAbsent: true,
+    nextPart: part,
+    nextText: text,
+    nextQuotes,
+    nextPendingSend: cleanPending,
+  }, storage)
 }
 
 const syncUnpersisted = (chatId, ok) => {
@@ -288,47 +424,30 @@ const syncUnpersisted = (chatId, ok) => {
   else unpersistedTextDrafts.add(chatId)
 }
 
-function clearDraftConditional({ chatId, part, text, quotes = [], requestId = null, requirePending = true }, storage = globalThis.localStorage) {
-  if (typeof chatId !== 'string' || chatId === '') return false
-  const reqId = typeof requestId === 'string' ? requestId.trim() : ''
-  if (requirePending && reqId === '') return false
-  const entry = entryFor(storage, { sync: true })
-  const current = entry.texts[chatId]
-  if (!textEntry(current)) {
-    pendingConditionalClears.delete(chatId)
-    unpersistedTextDrafts.delete(chatId)
-    return !requirePending
-  }
-  const currentPending = normalizePendingSend(current.pendingSend)
-  const pendingMatches = currentPending !== null && reqId !== '' && currentPending.requestId === reqId
-  if (requirePending ? !pendingMatches : (currentPending !== null && reqId !== '' && !pendingMatches)) {
-    if (requirePending) pendingConditionalClears.delete(chatId)
-    return false
-  }
-  const expectedQuotes = normalizeDraftQuotes(quotes)
-  if ((requirePending && typeof part === 'string' && part !== '' && current.part !== part)
-    || current.text !== text
-    || !draftQuotesContentEqual(normalizeDraftQuotes(current.quotes), expectedQuotes)) {
-    if (requirePending) pendingConditionalClears.delete(chatId)
-    return false
-  }
-  delete entry.texts[chatId]
-  entry.dirtyKeys.add(chatId)
-  if (writeEntry(storage, entry)) {
-    pendingConditionalClears.delete(chatId)
-    unpersistedTextDrafts.delete(chatId)
-    return true
-  }
-  if (pendingMatches) pendingConditionalClears.set(chatId, { part: current.part, text, quotes: expectedQuotes, requestId: reqId })
-  return false
+export function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId = null }, storage = globalThis.localStorage) {
+  return replaceDraftIfMatches({
+    chatId,
+    part,
+    expectedText: text,
+    expectedQuotes: quotes,
+    expectedRequestId: requestId,
+    requirePending: true,
+    nextText: '',
+    nextQuotes: [],
+  }, storage)
 }
 
-export function clearDraftIfMatches(expected, storage = globalThis.localStorage) {
-  return clearDraftConditional({ ...expected, requirePending: true }, storage)
-}
-
-export function clearDraftIfContentMatches(expected, storage = globalThis.localStorage) {
-  return clearDraftConditional({ ...expected, requirePending: false }, storage)
+export function clearDraftIfContentMatches({ chatId, part, text, quotes = [], requestId = null }, storage = globalThis.localStorage) {
+  return replaceDraftIfMatches({
+    chatId,
+    part,
+    expectedText: text,
+    expectedQuotes: quotes,
+    expectedRequestId: requestId,
+    requirePending: false,
+    nextText: '',
+    nextQuotes: [],
+  }, storage)
 }
 
 /**
@@ -397,12 +516,14 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
   }
   if (changed) {
     pendingConditionalClears.delete(chatId)
+    entry.pendingRetries.delete(chatId)
     entry.dirtyKeys.add(chatId)
     const wrote = writeEntry(storage, entry)
     if (text === '' && existingQuotes.length === 0) unpersistedTextDrafts.delete(chatId)
     else if (wrote) unpersistedTextDrafts.delete(chatId)
     else unpersistedTextDrafts.add(chatId)
   } else if (text === '' && existingQuotes.length === 0) {
+    entry.pendingRetries.delete(chatId)
     unpersistedTextDrafts.delete(chatId)
   }
 }
@@ -443,6 +564,7 @@ export function keepDraft({ chatId, part, text, files, quotes, pendingSend }, st
     changed = true
   }
   const isEmpty = text === '' && nextQuotes.length === 0
+  if (isEmpty) entry.pendingRetries.delete(chatId)
   if (!changed) {
     const ok = deferMs <= 0 && entry.dirtyKeys.size > 0
       ? writeEntry(storage, entry)
@@ -451,12 +573,13 @@ export function keepDraft({ chatId, part, text, files, quotes, pendingSend }, st
     return ok
   }
   pendingConditionalClears.delete(chatId)
+  entry.pendingRetries.delete(chatId)
   entry.dirtyKeys.add(chatId)
   if (deferMs > 0 && typeof setTimeout === 'function' && typeof clearTimeout === 'function') {
     if (entry.timer) clearTimeout(entry.timer)
     entry.timer = setTimeout(() => {
       entry.timer = 0
-      if (entry.dirtyKeys.size > 0) syncUnpersisted(chatId, isEmpty || writeEntry(storage, entry))
+      if (entry.dirtyKeys.size > 0) writeEntry(storage, entry)
     }, deferMs)
     return true
   }
@@ -477,6 +600,7 @@ export function dropPartDraft({ chatId, part }, storage = globalThis.localStorag
   unpersistedTextDrafts.delete(chatId)
   pendingConditionalClears.delete(chatId)
   const entry = entryFor(storage, { sync: true })
+  entry.pendingRetries.delete(chatId)
   if (entry.texts[chatId]?.part !== part) return
   delete entry.texts[chatId]
   entry.dirtyKeys.add(chatId)
@@ -841,6 +965,7 @@ export function pruneDrafts(gone, storage = globalThis.localStorage) {
     for (const key of sentTexts.keys()) if (key.startsWith(prefix)) sentTexts.delete(key)
   }
   const entry = entryFor(storage, { sync: true })
+  for (const chatId of gone) entry.pendingRetries.delete(chatId)
   const texts = entry.texts
   const listed = gone.filter(chatId => texts[chatId] !== undefined)
   if (listed.length === 0) return

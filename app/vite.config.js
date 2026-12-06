@@ -63,6 +63,7 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['view-card.js', resolve(lazyClientDir, 'view-card-lazy.js')],
   ['widget-cell.js', resolve(lazyClientDir, 'widget-cell-lazy.js')],
   ['connectors.js', resolve(lazyClientDir, 'connectors-lazy.js')],
+  ['feedback.js', resolve(lazyClientDir, 'feedback-lazy.js')],
   ['secret-card.js', resolve(lazyClientDir, 'secret-card-lazy.js')],
   ['computer.js', resolve(lazyClientDir, 'computer-lazy.js')],
   ['questions.js', resolve(lazyClientDir, 'questions-lazy.js')],

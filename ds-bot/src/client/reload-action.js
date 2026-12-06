@@ -90,7 +90,7 @@ export function reloadRiskWarning(risk = getUnsentReloadRisk()) {
   return t('Unsent attachments will be removed.')
 }
 
-function performReload(reloadFn) {
+function flushPendingStores() {
   try {
     flushDrafts()
   } catch {
@@ -103,21 +103,27 @@ function performReload(reloadFn) {
       // Storage may be unavailable in restricted contexts.
     }
   }
+}
+
+function performReload(reloadFn) {
+  flushPendingStores()
   if (typeof reloadFn === 'function') reloadFn()
   else globalThis.location?.reload?.()
 }
 
 /**
  * Flush persisted text drafts and reload the window. When any chat holds unsent
- * in-memory attachments, open the confirmation dialog first so attachments are
- * never silently discarded.
+ * in-memory attachments or unpersisted text drafts (including debounced writes that
+ * fail during flush), open the confirmation dialog first so nothing is silently lost.
  * @param {{ reload?: () => void, onBlocked?: (reason: string) => void }} [options]
  * @returns {'reloaded' | 'confirming' | 'cancelled' | 'blocked'}
  */
 export function requestWindowReload({ reload, onBlocked } = {}) {
+  flushPendingStores()
   const risk = getUnsentReloadRisk()
   if (!risk.hasRisk) {
-    performReload(reload)
+    if (typeof reload === 'function') reload()
+    else globalThis.location?.reload?.()
     return 'reloaded'
   }
   const warning = reloadRiskWarning(risk)

@@ -15,6 +15,7 @@ import {
   readDraftPendingSend,
   readDraftQuotes,
   readDraftText,
+  replaceDraftIfMatches,
   setDraftPendingSend,
   takeDraft,
 } from '../../../ds-bot/src/client/draft-keep.js'
@@ -171,6 +172,66 @@ function withoutSentParts(current, sent, matches) {
     return false
   })
 }
+const applyConditionalDraftUpdate = ({
+  chatId,
+  chatKey,
+  part,
+  prevText,
+  prevQuotes,
+  nextPart,
+  nextText,
+  nextQuotes,
+  nextFiles,
+  requestId = null,
+  fallbackDraft = null,
+  syncQuotes,
+}) => {
+  keepDraftFiles({ chatId, part: nextPart, files: nextFiles })
+  let updated = replaceDraftIfMatches({
+    chatId,
+    part,
+    expectedText: prevText,
+    expectedQuotes: prevQuotes,
+    expectedRequestId: requestId,
+    nextPart,
+    nextText,
+    nextQuotes,
+  })
+  if (!updated && nextText === '' && nextQuotes.length === 0 && fallbackDraft) {
+    const fallbackQuotes = fallbackDraft.quotes ?? []
+    if (fallbackDraft.part !== part || fallbackDraft.rawText !== prevText || !sameDraftQuotesByContent(fallbackQuotes, prevQuotes)) {
+      updated = replaceDraftIfMatches({
+        chatId,
+        part: fallbackDraft.part,
+        expectedText: fallbackDraft.rawText,
+        expectedQuotes: fallbackQuotes,
+        expectedRequestId: requestId,
+        nextPart: fallbackDraft.part,
+        nextText: '',
+        nextQuotes: [],
+      })
+    }
+  }
+  if (updated) {
+    lastDraftPersisted = true
+    if (nextText === '' && nextQuotes.length === 0) {
+      draftRevisions.delete(chatId)
+      draftQuotesByChat.delete(chatKey)
+    } else {
+      lruSet(
+        draftRevisions,
+        chatId,
+        { chatId, part: nextPart, text: nextText, quotes: nextQuotes, files: nextFiles, revision: nextDraftRevision() },
+        MAX_DRAFT_REVISIONS,
+      )
+      syncQuotes(chatKey, nextQuotes, { forceMemory: false })
+    }
+  } else if (nextText !== '' || nextQuotes.length > 0) {
+    syncQuotes(chatKey, nextQuotes, { forceMemory: true })
+  }
+  return updated
+}
+
 let lastDraftPersisted = true
 const writeDraft = (entry) => {
   if (entry.text.trim() === '' && !entry.quotes?.length && entry.files.length === 0) {
@@ -2415,26 +2476,24 @@ export const Composer = memo(function Composer({
       } else if (originDraftId) {
         const saved = lruGet(draftRevisions, originDraftId)
         if (saved?.files) {
-          const currentText = readSavedDraftText(originDraftId)
-          const nextText = !draft.textEdited && saved.text === text && currentText === text ? '' : currentText
-          const nextQuotes = withoutSentParts(readSavedDraftQuotes(originDraftId, originChatKey), draft.quotes, sameDraftQuote)
+          const prevQuotes = saved.quotes ?? []
+          const nextText = !draft.textEdited && saved.text === text ? '' : saved.text
+          const nextQuotes = withoutSentParts(prevQuotes, draft.quotes, sameDraftQuote)
           const nextFiles = withoutSentParts(saved.files, files, sameDraftFile)
-          if (nextText === '' && nextQuotes.length === 0) {
-            keepDraftFiles({ chatId: originDraftId, part: saved.part, files: nextFiles })
-            const cleared = clearDraftIfContentMatches({
-              chatId: originDraftId,
-              text: draft.rawText,
-              quotes: draft.quotes ?? [],
-              requestId: draft.request?.requestId ?? null,
-            })
-            if (cleared) {
-              draftRevisions.delete(originDraftId)
-              draftQuotesByChat.delete(originChatKey)
-            }
-          } else {
-            writeDraft({ chatId: originDraftId, part: saved.part, text: nextText, quotes: nextQuotes, files: nextFiles })
-            syncSavedQuotes(originChatKey, nextQuotes, { forceMemory: !lastDraftPersisted })
-          }
+          applyConditionalDraftUpdate({
+            chatId: originDraftId,
+            chatKey: originChatKey,
+            part: saved.part,
+            prevText: saved.text,
+            prevQuotes,
+            nextPart: saved.part,
+            nextText,
+            nextQuotes,
+            nextFiles,
+            requestId: draft.request?.requestId ?? null,
+            fallbackDraft: draft,
+            syncQuotes: syncSavedQuotes,
+          })
         }
       }
     }
@@ -2523,8 +2582,17 @@ export const Composer = memo(function Composer({
           if (nextDraftId && savedContentUnchanged()) {
             writeDraft({ chatId: nextDraftId, part: sessionIdRef.current, text, quotes: stagedQuotes, files })
             if (nextDraftId !== originDraftId) {
-              writeDraft({ chatId: originDraftId, part: originSessionId, text: '', quotes: [], files: [] })
-              syncSavedQuotes(originChatKey, [])
+              keepDraftFiles({ chatId: originDraftId, part: originSessionId, files: [] })
+              if (clearDraftIfContentMatches({
+                chatId: originDraftId,
+                part: originSessionId,
+                text,
+                quotes: stagedQuotes,
+                requestId: effectiveRequestId,
+              })) {
+                draftRevisions.delete(originDraftId)
+                draftQuotesByChat.delete(originChatKey)
+              }
             }
           }
           persistPendingDraftIdentity(nextDraftId, sessionIdRef.current)
@@ -2610,12 +2678,24 @@ export const Composer = memo(function Composer({
       else if (originDraftId) {
         const saved = lruGet(draftRevisions, originDraftId)
         if (saved) {
-          const currentText = readSavedDraftText(originDraftId)
-          const nextText = !draft.textEdited && saved.text === text && currentText === text ? '' : currentText
-          const nextQuotes = withoutSentParts(readSavedDraftQuotes(originDraftId, originChatKey), draft.quotes, sameDraftQuote)
+          const prevQuotes = saved.quotes ?? []
+          const nextText = !draft.textEdited && saved.text === text ? '' : saved.text
+          const nextQuotes = withoutSentParts(prevQuotes, draft.quotes, sameDraftQuote)
           const nextFiles = withoutSentParts(saved.files ?? [], files, sameDraftFile)
-          writeDraft({ chatId: originDraftId, part: saved.part, text: nextText, quotes: nextQuotes, files: nextFiles })
-          syncSavedQuotes(originChatKey, nextQuotes, { forceMemory: !lastDraftPersisted })
+          applyConditionalDraftUpdate({
+            chatId: originDraftId,
+            chatKey: originChatKey,
+            part: saved.part,
+            prevText: saved.text,
+            prevQuotes,
+            nextPart: saved.part,
+            nextText,
+            nextQuotes,
+            nextFiles,
+            requestId: effectiveRequestId,
+            fallbackDraft: draft,
+            syncQuotes: syncSavedQuotes,
+          })
         }
       }
     } finally {
@@ -2627,29 +2707,46 @@ export const Composer = memo(function Composer({
   }
 
   const removeSentDraftParts = (submitted, { clearText = false } = {}) => {
+    const prevPart = sessionIdRef.current
+    const prevText = textRef.current
+    const prevQuotes = quotesRef.current ?? []
     const current = attachmentsRef.current ?? []
     const next = withoutSentParts(current, submitted.items, sameDraftFile)
+    const attachmentsChanged = next.length !== current.length
     attachmentsRef.current = next
-    setAttachments(next)
-    const nextQuotes = withoutSentParts(quotesRef.current ?? [], submitted.quotes ?? [], sameDraftQuote)
+    if (attachmentsChanged) setAttachments(next)
+    const nextQuotes = withoutSentParts(prevQuotes, submitted.quotes ?? [], sameDraftQuote)
+    const quotesChanged = nextQuotes.length !== prevQuotes.length
     quotesRef.current = nextQuotes
-    setQuotes(nextQuotes)
-    if (clearText && !submitted.textEdited && textRef.current === submitted.rawText) {
+    if (quotesChanged) setQuotes(nextQuotes)
+    let textChanged = false
+    if (clearText && !submitted.textEdited && textRef.current === submitted.rawText && textRef.current !== '') {
       textRef.current = ''
       setText('')
       setCaret(0)
+      textChanged = true
     }
+    const stateChanged = textChanged || quotesChanged || attachmentsChanged
     const scopeId = draftScopeIdRef.current
+    if (stateChanged && scopeId && hydratedChatRef.current === scopeId) skipNextSaveRef.current = true
     if (scopeId) {
-      writeDraft({
+      applyConditionalDraftUpdate({
         chatId: scopeId,
-        part: sessionIdRef.current,
-        text: textRef.current,
-        quotes: nextQuotes,
-        files: draftFilesOf(next),
+        chatKey: chatKeyRef.current,
+        part: prevPart,
+        prevText,
+        prevQuotes,
+        nextPart: prevPart,
+        nextText: textRef.current,
+        nextQuotes,
+        nextFiles: draftFilesOf(next),
+        requestId: submitted.request?.requestId ?? null,
+        fallbackDraft: submitted,
+        syncQuotes: syncSavedQuotes,
       })
+    } else {
+      syncSavedQuotes(chatKeyRef.current, nextQuotes, { forceMemory: true })
     }
-    syncSavedQuotes(chatKeyRef.current, nextQuotes, { forceMemory: !scopeId || !lastDraftPersisted })
   }
   const stripSentRef = useRef(removeSentDraftParts)
   stripSentRef.current = removeSentDraftParts
@@ -2659,6 +2756,9 @@ export const Composer = memo(function Composer({
       scopeId: () => draftScopeIdRef.current,
       acknowledge(draft, { skipStorageWrite = false, byContentQuotes = false } = {}) {
         const sameView = draft.view === draftViewRef.current
+        const prevPart = sessionIdRef.current
+        const prevText = textRef.current
+        const prevQuotes = quotesRef.current ?? []
         const current = attachmentsRef.current
         const next = withoutSentParts(current, draft.items, sameView ? (a, b) => a.id === b.id && a.file === b.file : sameDraftFile)
         const attachmentsChanged = next.length !== current.length
@@ -2677,7 +2777,6 @@ export const Composer = memo(function Composer({
           setCaret(0)
           textChanged = true
         }
-        const prevQuotes = quotesRef.current ?? []
         const nextQuotes = withoutSentParts(prevQuotes, draft.quotes, byContentQuotes ? sameDraftQuoteContent : sameDraftQuote)
         const quotesChanged = nextQuotes.length !== prevQuotes.length
         quotesRef.current = nextQuotes
@@ -2686,29 +2785,28 @@ export const Composer = memo(function Composer({
         if (attachmentsChanged) setAttachments(next)
         const stateChanged = textChanged || quotesChanged || attachmentsChanged
         const scopeId = draftScopeIdRef.current
+        if (stateChanged && scopeId && hydratedChatRef.current === scopeId) skipNextSaveRef.current = true
         if (skipStorageWrite) {
-          if (stateChanged) skipNextSaveRef.current = true
-          if (scopeId) keepDraftFiles({ chatId: scopeId, part: sessionIdRef.current, files: draftFilesOf(next) })
-        } else if (scopeId && textRef.current === '' && nextQuotes.length === 0) {
-          // Conditionally clear shared storage ONLY when disk still holds the submitted draft
-          // (never erasing a newer draft saved by another window on late RPC completion).
-          if (stateChanged) skipNextSaveRef.current = true
-          keepDraftFiles({ chatId: scopeId, part: sessionIdRef.current, files: draftFilesOf(next) })
-          const cleared = clearDraftIfContentMatches({
+          if (scopeId) keepDraftFiles({ chatId: scopeId, part: prevPart, files: draftFilesOf(next) })
+        } else if (scopeId) {
+          // Conditionally clear or update shared storage ONLY when disk still holds this
+          // window's pre-acknowledge draft (never overwriting another window's newer draft).
+          applyConditionalDraftUpdate({
             chatId: scopeId,
-            text: draft.rawText,
-            quotes: draft.quotes ?? [],
+            chatKey,
+            part: prevPart,
+            prevText,
+            prevQuotes,
+            nextPart: prevPart,
+            nextText: textRef.current,
+            nextQuotes,
+            nextFiles: draftFilesOf(next),
             requestId: draft.request?.requestId ?? null,
+            fallbackDraft: draft,
+            syncQuotes: syncSavedQuotes,
           })
-          if (cleared) {
-            draftRevisions.delete(scopeId)
-            draftQuotesByChat.delete(chatKey)
-          }
         } else {
-          if (scopeId) {
-            writeDraft({ chatId: scopeId, part: sessionIdRef.current, text: textRef.current, quotes: nextQuotes, files: draftFilesOf(next) })
-          }
-          syncSavedQuotes(chatKey, nextQuotes, { forceMemory: !scopeId || !lastDraftPersisted })
+          syncSavedQuotes(chatKey, nextQuotes, { forceMemory: true })
         }
       },
       strip: (submitted, options) => stripSentRef.current(submitted, options),

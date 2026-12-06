@@ -26,7 +26,8 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { Chat, clearFailedSends, pruneFailedSends } from './ui/src/chat.js'
-      export { pendingFailedByChat, heldFailedUrls, hasPendingFailedAttachments, hasUnpersistedFailedSends } from './ui/src/failed-send-bar.js'
+      export { ComposerArea } from './ui/src/composer-area.js'
+      export { pendingFailedByChat, heldFailedUrls, hasPendingFailedAttachments, hasUnpersistedFailedSends, upsertFailedSend, deleteFailedSend, getFailedSends } from './ui/src/failed-send-bar.js'
       export { uploadAttachment } from './ui/src/upload.js'
       export { call } from '../ds-bot/src/client/api.js'
       export { forgetKeptFiles } from '../ds-bot/src/client/draft-keep.js'
@@ -3266,5 +3267,151 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
     } finally {
       inst.unmount()
     }
+  }
+
+  // --- R53 P1-1a: RPC success with residual unsent quote in A must NEVER overwrite B's newer draft (mounted & unmounted) ---
+  for (const unmountA of [false, true]) {
+    const map = new Map()
+    const storage = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    let resolveSendA = null
+    const fetchA = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        return new Promise((resolve) => {
+          resolveSendA = () => resolve({ ok: true, status: 200, json: async () => ({ ok: true, value: { id: 'm-a' } }) })
+        })
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const rA = makeIso(storage, fetchA)
+    const rB = makeIso(storage, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    const teamA = makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const teamB = makeTeam()
+    const insertQuoteRefA = { current: null }
+    const insertQuoteRefB = { current: null }
+    const composerProps = (team, insertQuoteRef, onSend) => ({
+      activeSessionId: 'b1',
+      viewedSessionId: 'b1',
+      botId: 'b1',
+      isRoom: false,
+      isClassic: false,
+      name: 'Bot',
+      locked: false,
+      waitingForModel: false,
+      readOnly: false,
+      viewingSubagent: false,
+      dmWriting: false,
+      pendingQueue: [],
+      insertQuoteRef,
+      runningRef: { current: false },
+      onSend,
+      actions: team.actions,
+      hooks: team.hooks,
+      feed: team.feed,
+    })
+    const instA = mountIso(rA.exports.ComposerArea, composerProps(teamA, insertQuoteRefA, (text, _items, opts) => teamA.actions.send('b1', text, opts)))
+    const instB = mountIso(rB.exports.ComposerArea, composerProps(teamB, insertQuoteRefB, async () => ({})))
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+
+      // A types 'msg A' and sends (RPC stays pending).
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'msg A', selectionStart: 5 } })
+      treeA = instA.render()
+      all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); treeA = instA.render()
+      assert.equal(typeof resolveSendA, 'function')
+
+      // While RPC is pending, A adds a follow-up quote (NOT part of the sent RPC).
+      assert.equal(insertQuoteRefA.current('Follow-up quote from A', 'note A'), true)
+      await tick(); treeA = instA.render()
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.quotes[0].quote, 'Follow-up quote from A')
+
+      if (unmountA) instA.unmount()
+
+      // B writes a newer draft + quote into the shared storage slot.
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'msg B', selectionStart: 5 } })
+      treeB = instB.render()
+      assert.equal(insertQuoteRefB.current('Quote from B', 'note B'), true)
+      await tick(); treeB = instB.render()
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'msg B')
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.quotes[0].quote, 'Quote from B')
+
+      // A's RPC resolves success -> B's text AND quote MUST remain 100% intact on disk!
+      resolveSendA()
+      await tick(); await tick()
+      if (!unmountA) treeA = instA.render()
+      const diskAfter = JSON.parse(map.get('ds-bot:drafts')).b1
+      assert.equal(diskAfter.text, 'msg B', `unmountA=${unmountA}: A residual acknowledge must not overwrite B text`)
+      assert.equal(diskAfter.quotes.length, 1, `unmountA=${unmountA}: A residual acknowledge must not overwrite B quotes`)
+      assert.equal(diskAfter.quotes[0].quote, 'Quote from B')
+    } finally {
+      if (!unmountA) instA.unmount()
+      instB.unmount()
+    }
+  }
+
+  // --- R53 P2-1: 2P-Set tombstones prevent concurrent Dismiss resurrection (both raced update & unrelated stale-manifest create) ---
+  {
+    const map = new Map()
+    const makeFullStorage = (hooks = {}) => ({
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: (k) => {
+        hooks.onGet?.(k)
+        return map.has(k) ? map.get(k) : null
+      },
+      setItem: (k, v) => {
+        hooks.onSet?.(k, v)
+        map.set(k, String(v))
+      },
+      removeItem: (k) => {
+        hooks.onRemove?.(k)
+        map.delete(k)
+      },
+    })
+
+    // (i) B dismisses id1 AFTER A's update existence check passed, right before A writes rec:id1.
+    let raceInjected = false
+    const rawStorage = makeFullStorage()
+    const rA = makeIso(makeFullStorage({
+      onSet: (k) => {
+        if (!raceInjected && k === 'ds-bot:failed-sends:rec:fail-race-1') {
+          raceInjected = true
+          rB.exports.deleteFailedSend('b1', 'fail-race-1', { storage: rawStorage })
+        }
+      },
+    }), async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    const rB = makeIso(rawStorage, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    rA.exports.upsertFailedSend('b1', { id: 'fail-race-1', requestId: 'req-r1', text: 'first', rawText: 'first', phase: 'not-delivered', transport: true, error: 'err1', time: 1 }, { storage: rawStorage, create: true })
+    rA.exports.upsertFailedSend('b1', { id: 'fail-race-1', requestId: 'req-r1', text: 'first', rawText: 'first', phase: 'not-delivered', transport: true, error: 'err2', time: 2 }, { create: false })
+    assert.equal(raceInjected, true)
+    const cold1 = makeIso(rawStorage, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    assert.deepEqual(Array.from(cold1.exports.getFailedSends('b1', rawStorage)), [], 'concurrent Dismiss during update must never resurrect dismissed row')
+
+    // (ii) B dismisses id2 while A commits an unrelated new record id3 with a stale manifest snapshot.
+    map.clear()
+    let createRaceInjected = false
+    const rA2 = makeIso(makeFullStorage({
+      onSet: (k) => {
+        if (!createRaceInjected && k === 'ds-bot:failed-sends:rec:fail-new-3') {
+          createRaceInjected = true
+          rB2.exports.deleteFailedSend('b1', 'fail-old-2', { storage: rawStorage })
+        }
+      },
+    }), async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    const rB2 = makeIso(rawStorage, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    rB2.exports.upsertFailedSend('b1', { id: 'fail-old-2', requestId: 'req-r2', text: 'old', rawText: 'old', phase: 'not-delivered', transport: true, error: 'err', time: 1 }, { storage: rawStorage, create: true })
+    rA2.exports.upsertFailedSend('b1', { id: 'fail-new-3', requestId: 'req-r3', text: 'new', rawText: 'new', phase: 'not-delivered', transport: true, error: 'err', time: 2 }, { create: true })
+    assert.equal(createRaceInjected, true)
+    const cold2 = makeIso(rawStorage, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    assert.deepEqual(Array.from(cold2.exports.getFailedSends('b1', rawStorage), x => x.id), ['fail-new-3'], 'stale manifest from unrelated create must never resurrect row dismissed by B')
   }
 })

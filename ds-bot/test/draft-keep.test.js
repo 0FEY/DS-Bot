@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import {
-  captureAdmissionBaseline, chatOfSession, dropPartDraft, dropSentDraft,
-  forgetKeptFiles, hasLivePartDraft, isSentAdmitted, keepDraft, keepSentDraft,
-  markSentAdmitted, maxUserSeqOf, peekSentDraft, pruneDrafts, readDraftQuotes, readDraftText, takeDraft, takeSentDraft,
+  captureAdmissionBaseline, chatOfSession, clearDraftIfContentMatches, clearDraftIfMatches, dropPartDraft, dropSentDraft,
+  flushDrafts, forgetKeptFiles, hasLivePartDraft, hasUnpersistedDraftTexts, isSentAdmitted, keepDraft, keepSentDraft,
+  markSentAdmitted, maxUserSeqOf, peekSentDraft, pruneDrafts, readDraftQuotes, readDraftText, replaceDraftIfMatches, setDraftPendingSend, takeDraft, takeSentDraft,
 } from '../src/client/draft-keep.js'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
@@ -1491,4 +1491,102 @@ test('preserving another tab\'s live text draft still keeps this page\'s private
       )
     }
   }
+})
+
+test('PR #3128 R53 P1-1b & P2-2: conditional draft clear/replace aborts on interleaved write, respects part, and retries ordinary RPC clear after storage recovery', () => {
+  // 1. Interleaved B write between initial read and pre-write verify aborts conditional clear without clobbering B.
+  for (const usePending of [false, true]) {
+    const backing = new Map()
+    const seed = usePending
+      ? { bee: { part: 'bee-2', text: 'draft A', pendingSend: { requestId: 'req-a', phase: 'delivered-unknown' } } }
+      : { bee: { part: 'bee-2', text: 'draft A' } }
+    backing.set(STORAGE.drafts, JSON.stringify(seed))
+    let gets = 0
+    const racedStorage = {
+      getItem: (key) => {
+        if (key === STORAGE.drafts) {
+          gets += 1
+          if (gets === 2) {
+            backing.set(STORAGE.drafts, JSON.stringify({ bee: { part: 'bee-2', text: 'draft B from other tab' } }))
+          }
+        }
+        return backing.has(key) ? backing.get(key) : null
+      },
+      setItem: (key, value) => { backing.set(key, String(value)) },
+      removeItem: (key) => { backing.delete(key) },
+    }
+    const ok = usePending
+      ? clearDraftIfMatches({ chatId: 'bee', part: 'bee-2', text: 'draft A', requestId: 'req-a' }, racedStorage)
+      : clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'draft A', requestId: 'req-a' }, racedStorage)
+    assert.equal(ok, false, `usePending=${usePending}: must abort when B wrote before setItem`)
+    assert.deepEqual(JSON.parse(backing.get(STORAGE.drafts)), { bee: { part: 'bee-2', text: 'draft B from other tab' } })
+  }
+
+  // 2. clearDraftIfContentMatches enforces `part` so another part with identical text is never erased.
+  const partLs = memoryStorage()
+  keepDraft({ chatId: 'bee', part: 'bee-3', text: 'same text', files: [] }, partLs)
+  assert.equal(clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'same text' }, partLs), false)
+  assert.equal(readDraftText('bee', partLs), 'same text')
+  assert.equal(clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-3', text: 'same text' }, partLs), true)
+  assert.equal(readDraftText('bee', partLs), '')
+
+  // 3. Ordinary RPC success (no pendingSend) whose clear write fails queues conditional clear and clears on flushDrafts once storage recovers.
+  const retryBacking = new Map()
+  let denyWrites = false
+  const retryLs = {
+    getItem: key => (retryBacking.has(key) ? retryBacking.get(key) : null),
+    setItem: (key, value) => {
+      if (denyWrites) throw new Error('QuotaExceededError')
+      retryBacking.set(key, String(value))
+    },
+    removeItem: key => { retryBacking.delete(key) },
+  }
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: 'sent once', files: [] }, retryLs)
+  denyWrites = true
+  assert.equal(clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'sent once', requestId: 'req-plain' }, retryLs), false)
+  assert.equal(JSON.parse(retryBacking.get(STORAGE.drafts)).bee.text, 'sent once')
+  denyWrites = false
+  flushDrafts(retryLs)
+  assert.equal(JSON.parse(retryBacking.get(STORAGE.drafts)).bee, undefined, 'queued ordinary conditional clear must finish on flushDrafts')
+
+  // 4. If another window saved a newer draft before storage recovered, flushDrafts must NOT delete it.
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: 'sent twice', files: [] }, retryLs)
+  denyWrites = true
+  assert.equal(clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'sent twice', requestId: 'req-plain-2' }, retryLs), false)
+  denyWrites = false
+  retryBacking.set(STORAGE.drafts, JSON.stringify({ bee: { part: 'bee-2', text: 'newer draft from B' } }))
+  flushDrafts(retryLs)
+  assert.equal(JSON.parse(retryBacking.get(STORAGE.drafts)).bee.text, 'newer draft from B')
+
+  // 5. replaceDraftIfMatches updates non-empty residual when matching and aborts when another window overwrote disk.
+  const repLs = memoryStorage()
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: 'msg A', files: [], quotes: [{ quote: 'Q1', note: '' }] }, repLs)
+  assert.equal(replaceDraftIfMatches({
+    chatId: 'bee',
+    part: 'bee-2',
+    expectedText: 'msg A',
+    expectedQuotes: [{ quote: 'Q1', note: '' }],
+    nextPart: 'bee-2',
+    nextText: '',
+    nextQuotes: [{ quote: 'Q1', note: '' }],
+  }, repLs), true)
+  assert.deepEqual(JSON.parse(repLs.getItem(STORAGE.drafts)).bee, { part: 'bee-2', text: '', quotes: [{ quote: 'Q1', note: '' }] })
+  assert.equal(setDraftPendingSend({
+    chatId: 'bee',
+    part: 'bee-2',
+    text: 'wrong',
+    quotes: [],
+    pendingSend: { requestId: 'r-x', phase: 'delivered-unknown' },
+  }, repLs), false)
+})
+
+test('PR #3128 R53 P2-3: debounced clear writes to storage when timer fires', async () => {
+  const ls = memoryStorage()
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: 'to clear', files: [] }, ls)
+  assert.equal(JSON.parse(ls.getItem(STORAGE.drafts)).bee.text, 'to clear')
+
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [], quotes: [] }, ls, { deferMs: 25 })
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(JSON.parse(ls.getItem(STORAGE.drafts)).bee, undefined, 'debounced clear must persist deletion to disk')
+  assert.equal(hasUnpersistedDraftTexts(), false)
 })

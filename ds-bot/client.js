@@ -27825,7 +27825,7 @@ var watchStorage = () => {
   });
 };
 var entryFor = (storage, { sync: sync2 = false } = {}) => {
-  if (!storage || typeof storage !== "object") return { texts: {}, raw: null, dirtyKeys: /* @__PURE__ */ new Set(), failedKeys: /* @__PURE__ */ new Set(), timer: 0 };
+  if (!storage || typeof storage !== "object") return { texts: {}, raw: null, dirtyKeys: /* @__PURE__ */ new Set(), failedKeys: /* @__PURE__ */ new Set(), pendingRetries: /* @__PURE__ */ new Map(), timer: 0 };
   if (storage === globalThis.localStorage) watchStorage();
   let entry = storageCache.get(storage);
   if (entry === void 0) {
@@ -27834,7 +27834,7 @@ var entryFor = (storage, { sync: sync2 = false } = {}) => {
       raw = storage.getItem(STORAGE.drafts) ?? null;
     } catch {
     }
-    entry = { texts: parseTexts(raw), raw, dirtyKeys: /* @__PURE__ */ new Set(), failedKeys: /* @__PURE__ */ new Set(), timer: 0 };
+    entry = { texts: parseTexts(raw), raw, dirtyKeys: /* @__PURE__ */ new Set(), failedKeys: /* @__PURE__ */ new Set(), pendingRetries: /* @__PURE__ */ new Map(), timer: 0 };
     storageCache.set(storage, entry);
     return entry;
   }
@@ -27851,12 +27851,18 @@ var entryFor = (storage, { sync: sync2 = false } = {}) => {
   }
   return entry;
 };
+var hasNonEmptyDraft = (value) => textEntry(value) && (value.text !== "" || normalizeDraftQuotes(value.quotes).length > 0);
 var writeEntry = (storage, entry) => {
   if (entry.timer && typeof clearTimeout === "function") {
     clearTimeout(entry.timer);
     entry.timer = 0;
   }
   if (entry.dirtyKeys.size === 0) return true;
+  const dirtySnapshot = Array.from(entry.dirtyKeys);
+  const pendingTexts = /* @__PURE__ */ new Map();
+  for (const key of dirtySnapshot) {
+    if (hasNonEmptyDraft(entry.texts[key])) pendingTexts.set(key, entry.texts[key]);
+  }
   if (storage && typeof storage.getItem === "function") {
     try {
       const latestRaw = storage.getItem(STORAGE.drafts) ?? null;
@@ -27876,8 +27882,21 @@ var writeEntry = (storage, entry) => {
   if (wrote) {
     entry.raw = raw;
     entry.failedKeys.clear();
+    for (const key of dirtySnapshot) {
+      entry.pendingRetries.delete(key);
+      unpersistedTextDrafts.delete(key);
+    }
   } else {
-    for (const key of entry.dirtyKeys) entry.failedKeys.add(key);
+    for (const key of dirtySnapshot) {
+      entry.failedKeys.add(key);
+      if (pendingTexts.has(key)) {
+        entry.pendingRetries.set(key, pendingTexts.get(key));
+        unpersistedTextDrafts.add(key);
+      } else {
+        entry.pendingRetries.delete(key);
+        unpersistedTextDrafts.delete(key);
+      }
+    }
     let actualRaw = null;
     try {
       actualRaw = storage?.getItem?.(STORAGE.drafts) ?? null;
@@ -27943,11 +27962,26 @@ function flushDrafts(storage = globalThis.localStorage) {
       clearTimeout(entry.timer);
       entry.timer = 0;
     }
+    for (const [key, value] of entry.pendingRetries.entries()) {
+      if (!entry.dirtyKeys.has(key)) {
+        entry.texts[key] = value;
+        entry.dirtyKeys.add(key);
+      }
+    }
     if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
   }
   if (pendingConditionalClears.size > 0) {
     for (const [chatId, spec] of Array.from(pendingConditionalClears.entries())) {
-      clearDraftIfMatches({ chatId, ...spec }, storage);
+      replaceDraftIfMatches({
+        chatId,
+        part: spec.part,
+        expectedText: spec.text,
+        expectedQuotes: spec.quotes,
+        expectedRequestId: spec.requestId,
+        requirePending: spec.requirePending,
+        nextText: "",
+        nextQuotes: []
+      }, storage);
     }
   }
 }
@@ -27977,72 +28011,159 @@ function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
     pendingSend
   };
 }
-function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, storage = globalThis.localStorage) {
+function replaceDraftIfMatches({
+  chatId,
+  part,
+  expectedText,
+  expectedQuotes = [],
+  expectedRequestId = null,
+  requirePending = false,
+  allowAbsent = false,
+  nextPart,
+  nextText: nextText2 = "",
+  nextQuotes = [],
+  nextPendingSend = null
+}, storage = globalThis.localStorage) {
   if (typeof chatId !== "string" || chatId === "") return false;
+  const reqId = typeof expectedRequestId === "string" ? expectedRequestId.trim() : "";
+  if (requirePending && reqId === "") return false;
+  if (!storage || typeof storage.getItem !== "function") return false;
+  const expQuotes = normalizeDraftQuotes(expectedQuotes);
+  const cleanNextQuotes = normalizeDraftQuotes(nextQuotes);
+  const cleanNextPending = normalizePendingSend(nextPendingSend);
+  const isDelete = nextText2 === "" && cleanNextQuotes.length === 0;
+  const entry = entryFor(storage);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    let rawBefore = null;
+    try {
+      rawBefore = storage.getItem(STORAGE.drafts) ?? null;
+    } catch {
+      return false;
+    }
+    const freshTexts = parseTexts(rawBefore);
+    const current2 = freshTexts[chatId];
+    if (!textEntry(current2)) {
+      if (!allowAbsent) {
+        pendingConditionalClears.delete(chatId);
+        entry.dirtyKeys.delete(chatId);
+        entry.failedKeys.delete(chatId);
+        entry.pendingRetries.delete(chatId);
+        if (Object.prototype.hasOwnProperty.call(entry.texts, chatId)) delete entry.texts[chatId];
+        unpersistedTextDrafts.delete(chatId);
+        return !requirePending && isDelete;
+      }
+    } else {
+      const currentPending = normalizePendingSend(current2.pendingSend);
+      const pendingMatches = currentPending !== null && reqId !== "" && currentPending.requestId === reqId;
+      if (requirePending ? !pendingMatches : currentPending !== null && reqId !== "" && !pendingMatches) {
+        pendingConditionalClears.delete(chatId);
+        return false;
+      }
+      if (typeof part === "string" && part !== "" && current2.part !== part || current2.text !== expectedText || !draftQuotesContentEqual(normalizeDraftQuotes(current2.quotes), expQuotes)) {
+        pendingConditionalClears.delete(chatId);
+        return false;
+      }
+    }
+    const resolvedPart = typeof nextPart === "string" && nextPart !== "" ? nextPart : textEntry(current2) ? current2.part : part;
+    if (isDelete) {
+      delete freshTexts[chatId];
+    } else {
+      freshTexts[chatId] = {
+        part: resolvedPart,
+        text: nextText2,
+        ...cleanNextQuotes.length > 0 ? { quotes: cleanNextQuotes } : {},
+        ...cleanNextPending ? { pendingSend: cleanNextPending } : {}
+      };
+    }
+    const nextRaw = JSON.stringify(freshTexts);
+    let verifyRaw = null;
+    try {
+      verifyRaw = storage.getItem(STORAGE.drafts) ?? null;
+    } catch {
+      return false;
+    }
+    if (verifyRaw !== rawBefore) continue;
+    let wrote = false;
+    try {
+      if (typeof storage.setItem === "function") {
+        storage.setItem(STORAGE.drafts, nextRaw);
+        wrote = true;
+      }
+    } catch {
+    }
+    if (wrote) {
+      entry.dirtyKeys.delete(chatId);
+      entry.failedKeys.delete(chatId);
+      entry.pendingRetries.delete(chatId);
+      if (entry.dirtyKeys.size === 0) {
+        entry.raw = nextRaw;
+        entry.texts = freshTexts;
+      } else {
+        mergeIncoming(entry, nextRaw);
+      }
+      pendingConditionalClears.delete(chatId);
+      unpersistedTextDrafts.delete(chatId);
+      return true;
+    }
+    if (isDelete && textEntry(current2)) {
+      pendingConditionalClears.set(chatId, {
+        part: current2.part,
+        text: current2.text,
+        quotes: normalizeDraftQuotes(current2.quotes),
+        requestId: reqId || null,
+        requirePending
+      });
+    } else if (!isDelete) {
+      unpersistedTextDrafts.add(chatId);
+    }
+    return false;
+  }
+  return false;
+}
+function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, storage = globalThis.localStorage) {
   const cleanPending = normalizePendingSend(pendingSend);
   if (!cleanPending) return false;
   const nextQuotes = normalizeDraftQuotes(quotes);
   if (text === "" && nextQuotes.length === 0) return false;
-  const entry = entryFor(storage, { sync: true });
-  const before = entry.texts[chatId];
-  if (textEntry(before)) {
-    const beforeQuotes = normalizeDraftQuotes(before.quotes);
-    if (before.text !== text || !draftQuotesContentEqual(beforeQuotes, nextQuotes)) return false;
-  }
-  pendingConditionalClears.delete(chatId);
-  entry.texts[chatId] = {
+  return replaceDraftIfMatches({
+    chatId,
     part,
-    text,
-    ...nextQuotes.length > 0 ? { quotes: nextQuotes } : {},
-    pendingSend: cleanPending
-  };
-  entry.dirtyKeys.add(chatId);
-  const wrote = writeEntry(storage, entry);
-  if (wrote) unpersistedTextDrafts.delete(chatId);
-  else unpersistedTextDrafts.add(chatId);
-  return wrote;
+    expectedText: text,
+    expectedQuotes: nextQuotes,
+    allowAbsent: true,
+    nextPart: part,
+    nextText: text,
+    nextQuotes,
+    nextPendingSend: cleanPending
+  }, storage);
 }
 var syncUnpersisted = (chatId, ok) => {
   if (ok) unpersistedTextDrafts.delete(chatId);
   else unpersistedTextDrafts.add(chatId);
 };
-function clearDraftConditional({ chatId, part, text, quotes = [], requestId = null, requirePending = true }, storage = globalThis.localStorage) {
-  if (typeof chatId !== "string" || chatId === "") return false;
-  const reqId = typeof requestId === "string" ? requestId.trim() : "";
-  if (requirePending && reqId === "") return false;
-  const entry = entryFor(storage, { sync: true });
-  const current2 = entry.texts[chatId];
-  if (!textEntry(current2)) {
-    pendingConditionalClears.delete(chatId);
-    unpersistedTextDrafts.delete(chatId);
-    return !requirePending;
-  }
-  const currentPending = normalizePendingSend(current2.pendingSend);
-  const pendingMatches = currentPending !== null && reqId !== "" && currentPending.requestId === reqId;
-  if (requirePending ? !pendingMatches : currentPending !== null && reqId !== "" && !pendingMatches) {
-    if (requirePending) pendingConditionalClears.delete(chatId);
-    return false;
-  }
-  const expectedQuotes = normalizeDraftQuotes(quotes);
-  if (requirePending && typeof part === "string" && part !== "" && current2.part !== part || current2.text !== text || !draftQuotesContentEqual(normalizeDraftQuotes(current2.quotes), expectedQuotes)) {
-    if (requirePending) pendingConditionalClears.delete(chatId);
-    return false;
-  }
-  delete entry.texts[chatId];
-  entry.dirtyKeys.add(chatId);
-  if (writeEntry(storage, entry)) {
-    pendingConditionalClears.delete(chatId);
-    unpersistedTextDrafts.delete(chatId);
-    return true;
-  }
-  if (pendingMatches) pendingConditionalClears.set(chatId, { part: current2.part, text, quotes: expectedQuotes, requestId: reqId });
-  return false;
+function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId = null }, storage = globalThis.localStorage) {
+  return replaceDraftIfMatches({
+    chatId,
+    part,
+    expectedText: text,
+    expectedQuotes: quotes,
+    expectedRequestId: requestId,
+    requirePending: true,
+    nextText: "",
+    nextQuotes: []
+  }, storage);
 }
-function clearDraftIfMatches(expected2, storage = globalThis.localStorage) {
-  return clearDraftConditional({ ...expected2, requirePending: true }, storage);
-}
-function clearDraftIfContentMatches(expected2, storage = globalThis.localStorage) {
-  return clearDraftConditional({ ...expected2, requirePending: false }, storage);
+function clearDraftIfContentMatches({ chatId, part, text, quotes = [], requestId = null }, storage = globalThis.localStorage) {
+  return replaceDraftIfMatches({
+    chatId,
+    part,
+    expectedText: text,
+    expectedQuotes: quotes,
+    expectedRequestId: requestId,
+    requirePending: false,
+    nextText: "",
+    nextQuotes: []
+  }, storage);
 }
 function chatOfSession(roster, sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return void 0;
@@ -28084,12 +28205,14 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
   }
   if (changed) {
     pendingConditionalClears.delete(chatId);
+    entry.pendingRetries.delete(chatId);
     entry.dirtyKeys.add(chatId);
     const wrote = writeEntry(storage, entry);
     if (text === "" && existingQuotes.length === 0) unpersistedTextDrafts.delete(chatId);
     else if (wrote) unpersistedTextDrafts.delete(chatId);
     else unpersistedTextDrafts.add(chatId);
   } else if (text === "" && existingQuotes.length === 0) {
+    entry.pendingRetries.delete(chatId);
     unpersistedTextDrafts.delete(chatId);
   }
 }
@@ -28119,18 +28242,20 @@ function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage =
     changed = true;
   }
   const isEmpty = text === "" && nextQuotes.length === 0;
+  if (isEmpty) entry.pendingRetries.delete(chatId);
   if (!changed) {
     const ok = deferMs <= 0 && entry.dirtyKeys.size > 0 ? writeEntry(storage, entry) : !entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === "function");
     syncUnpersisted(chatId, isEmpty || ok);
     return ok;
   }
   pendingConditionalClears.delete(chatId);
+  entry.pendingRetries.delete(chatId);
   entry.dirtyKeys.add(chatId);
   if (deferMs > 0 && typeof setTimeout === "function" && typeof clearTimeout === "function") {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       entry.timer = 0;
-      if (entry.dirtyKeys.size > 0) syncUnpersisted(chatId, isEmpty || writeEntry(storage, entry));
+      if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
     }, deferMs);
     return true;
   }
@@ -28143,6 +28268,7 @@ function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
   unpersistedTextDrafts.delete(chatId);
   pendingConditionalClears.delete(chatId);
   const entry = entryFor(storage, { sync: true });
+  entry.pendingRetries.delete(chatId);
   if (entry.texts[chatId]?.part !== part) return;
   delete entry.texts[chatId];
   entry.dirtyKeys.add(chatId);
@@ -28397,6 +28523,7 @@ function pruneDrafts(gone, storage = globalThis.localStorage) {
     for (const key of sentTexts.keys()) if (key.startsWith(prefix)) sentTexts.delete(key);
   }
   const entry = entryFor(storage, { sync: true });
+  for (const chatId of gone) entry.pendingRetries.delete(chatId);
   const texts2 = entry.texts;
   const listed = gone.filter((chatId) => texts2[chatId] !== void 0);
   if (listed.length === 0) return;
@@ -33878,7 +34005,7 @@ function reloadRiskWarning(risk = getUnsentReloadRisk()) {
   }
   return t("Unsent attachments will be removed.");
 }
-function performReload(reloadFn) {
+function flushPendingStores() {
   try {
     flushDrafts();
   } catch {
@@ -33889,13 +34016,18 @@ function performReload(reloadFn) {
     } catch {
     }
   }
+}
+function performReload(reloadFn) {
+  flushPendingStores();
   if (typeof reloadFn === "function") reloadFn();
   else globalThis.location?.reload?.();
 }
 function requestWindowReload({ reload, onBlocked } = {}) {
+  flushPendingStores();
   const risk = getUnsentReloadRisk();
   if (!risk.hasRisk) {
-    performReload(reload);
+    if (typeof reload === "function") reload();
+    else globalThis.location?.reload?.();
     return "reloaded";
   }
   const warning = reloadRiskWarning(risk);
@@ -33936,6 +34068,7 @@ var storageSnapshotCache = /* @__PURE__ */ new WeakMap();
 var listeningFailedStorage = false;
 var MAX_CONFIRMED_PER_CHAT = 256;
 var FAILED_REC_PREFIX = `${STORAGE.failedSends}:rec:`;
+var FAILED_DEL_PREFIX = `${STORAGE.failedSends}:del:`;
 var FAILED_LAST_KEY = `${STORAGE.failedSends}:__last`;
 function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
@@ -34045,15 +34178,39 @@ function readPerRecordEntry(storage, id) {
     return { ok: false, record: null };
   }
 }
+function isRecordDeleted(storage, id) {
+  if (!storage || typeof storage.getItem !== "function" || !id) return false;
+  try {
+    return storage.getItem(`${FAILED_DEL_PREFIX}${id}`) !== null;
+  } catch {
+    return false;
+  }
+}
 function readAllDiskRecords(storage) {
   const base = readRawFailedSends(storage);
   if (!base.ok) return { ok: false, raw: null, disk: {} };
   const parsed = parseFailedMap(base.raw);
   const disk = {};
   const byChatId = /* @__PURE__ */ new Map();
+  const tombstones = /* @__PURE__ */ new Set();
+  const recordKeys = [];
+  if (typeof storage.length === "number" && typeof storage.key === "function") {
+    for (let i = 0; i < storage.length; i += 1) {
+      let k = null;
+      try {
+        k = storage.key(i);
+      } catch {
+        continue;
+      }
+      if (typeof k !== "string") continue;
+      if (k.startsWith(FAILED_DEL_PREFIX)) tombstones.add(k.slice(FAILED_DEL_PREFIX.length));
+      else if (k.startsWith(FAILED_REC_PREFIX)) recordKeys.push(k.slice(FAILED_REC_PREFIX.length));
+    }
+  }
   const addEntry = (chatKey, rawItem) => {
     const clean = serializeFailedEntry(rawItem);
     if (!clean || !chatKey) return;
+    if (tombstones.has(clean.id) || isRecordDeleted(storage, clean.id)) return;
     let map = byChatId.get(chatKey);
     if (!map) {
       map = /* @__PURE__ */ new Map();
@@ -34065,23 +34222,14 @@ function readAllDiskRecords(storage) {
     if (!Array.isArray(list)) continue;
     for (const item of list) addEntry(chatKey, item);
   }
-  if (typeof storage.length === "number" && typeof storage.key === "function") {
-    for (let i = 0; i < storage.length; i += 1) {
-      let k = null;
-      try {
-        k = storage.key(i);
-      } catch {
-        continue;
-      }
-      if (typeof k !== "string" || !k.startsWith(FAILED_REC_PREFIX)) continue;
-      const id = k.slice(FAILED_REC_PREFIX.length);
-      const rec = readPerRecordEntry(storage, id);
-      if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry);
-    }
+  for (const id of recordKeys) {
+    if (tombstones.has(id)) continue;
+    const rec = readPerRecordEntry(storage, id);
+    if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry);
   }
   try {
     const lastId = storage.getItem(FAILED_LAST_KEY);
-    if (typeof lastId === "string" && lastId !== "") {
+    if (typeof lastId === "string" && lastId !== "" && !tombstones.has(lastId)) {
       const rec = readPerRecordEntry(storage, lastId);
       if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry);
     }
@@ -34112,7 +34260,7 @@ function watchFailedSendsStorage() {
   if (listeningFailedStorage || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
   listeningFailedStorage = true;
   window.addEventListener("storage", (event) => {
-    if (event.key !== null && event.key !== STORAGE.failedSends) return;
+    if (event.key !== null && event.key !== STORAGE.failedSends && !event.key.startsWith(FAILED_REC_PREFIX) && !event.key.startsWith(FAILED_DEL_PREFIX)) return;
     const local = globalThis.localStorage;
     if (!local) return;
     hydrateFailedSends(local, { notify: true });
@@ -34264,6 +34412,10 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
             diskChanged = true;
           }
         } else if (op.entry && (op.kind === "create" || op.kind === "update")) {
+          if (isRecordDeleted(storage, id)) {
+            droppedStaleUpdates.push({ chatKey: key, id });
+            continue;
+          }
           if (op.kind === "update") {
             const perRec = readPerRecordEntry(storage, id);
             if (at2 < 0 && !(perRec.ok && perRec.record !== null)) {
@@ -34274,7 +34426,7 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
             createdRecIds.push(id);
           }
           writtenIds.add(id);
-          recordWrites.push({ chatKey: key, id, entry: op.entry });
+          recordWrites.push({ chatKey: key, id, kind: op.kind, entry: op.entry });
           if (at2 >= 0) nextList[at2] = op.entry;
           else nextList.push(op.entry);
           diskChanged = true;
@@ -34296,10 +34448,38 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
       }
     };
     try {
-      for (const id of recordDeletes) storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`);
+      for (const id of recordDeletes) {
+        let tombstoned = false;
+        try {
+          if (typeof storage.setItem === "function") {
+            storage.setItem(`${FAILED_DEL_PREFIX}${id}`, "1");
+            tombstoned = true;
+          }
+        } catch {
+        }
+        storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`);
+        if (!tombstoned) {
+          try {
+            storage.setItem?.(`${FAILED_DEL_PREFIX}${id}`, "1");
+          } catch {
+          }
+        }
+      }
       if (recordWrites.length > 0 && typeof storage.setItem !== "function") return failCommit();
       for (const rec of recordWrites) {
+        if (isRecordDeleted(storage, rec.id)) {
+          droppedStaleUpdates.push({ chatKey: rec.chatKey, id: rec.id });
+          continue;
+        }
         storage.setItem(`${FAILED_REC_PREFIX}${rec.id}`, JSON.stringify({ chatKey: rec.chatKey, entry: rec.entry }));
+        if (rec.kind === "update" && isRecordDeleted(storage, rec.id)) {
+          try {
+            storage.removeItem?.(`${FAILED_REC_PREFIX}${rec.id}`);
+          } catch {
+          }
+          droppedStaleUpdates.push({ chatKey: rec.chatKey, id: rec.id });
+          continue;
+        }
         try {
           storage.setItem(FAILED_LAST_KEY, rec.id);
         } catch {
@@ -34307,6 +34487,17 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
       }
     } catch {
       return failCommit(rollbackCreatedRecs);
+    }
+    for (const chatKey of Object.keys(disk)) {
+      const kept = disk[chatKey].filter((item) => !isRecordDeleted(storage, item.id));
+      if (kept.length !== disk[chatKey].length) diskChanged = true;
+      if (kept.length > 0) disk[chatKey] = kept;
+      else delete disk[chatKey];
+    }
+    if (!diskChanged && recordDeletes.length > 0 && snap.raw !== null) {
+      if (Object.keys(disk).length === 0 ? snap.raw !== "{}" : JSON.stringify(disk) !== snap.raw) {
+        diskChanged = true;
+      }
     }
     let nextRaw = snap.raw;
     if (diskChanged) {
@@ -34329,7 +34520,7 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
       }
       try {
         const lastAfter = storage.getItem(FAILED_LAST_KEY);
-        if (typeof lastAfter === "string" && lastAfter !== "" && !writtenIds.has(lastAfter) && !deletedIds.has(lastAfter)) {
+        if (typeof lastAfter === "string" && lastAfter !== "" && !writtenIds.has(lastAfter) && !deletedIds.has(lastAfter) && !isRecordDeleted(storage, lastAfter)) {
           const rec = readPerRecordEntry(storage, lastAfter);
           if (rec.ok && rec.record && !(disk[rec.record.chatKey] ?? []).some((item) => item.id === rec.record.entry.id)) {
             disk[rec.record.chatKey] = [...disk[rec.record.chatKey] ?? [], rec.record.entry];
@@ -34704,12 +34895,15 @@ function clearFailedSends() {
       if (typeof storage.removeItem === "function") {
         storage.removeItem(STORAGE.failedSends);
         storage.removeItem(FAILED_LAST_KEY);
-        for (const id of knownIds) storage.removeItem(`${FAILED_REC_PREFIX}${id}`);
+        for (const id of knownIds) {
+          storage.removeItem(`${FAILED_REC_PREFIX}${id}`);
+          storage.removeItem(`${FAILED_DEL_PREFIX}${id}`);
+        }
         if (typeof storage.length === "number" && typeof storage.key === "function") {
           const toDelete = [];
           for (let i = 0; i < storage.length; i += 1) {
             const k = storage.key(i);
-            if (typeof k === "string" && k.startsWith(FAILED_REC_PREFIX)) toDelete.push(k);
+            if (typeof k === "string" && (k.startsWith(FAILED_REC_PREFIX) || k.startsWith(FAILED_DEL_PREFIX))) toDelete.push(k);
           }
           for (const k of toDelete) storage.removeItem(k);
         }

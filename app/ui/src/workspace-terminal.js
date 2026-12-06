@@ -15,7 +15,7 @@ import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-h
 import { matchShortcutEvent } from '../../../ds-bot/src/client/shortcuts-model.js'
 import { parseAnsiSpans } from './ansi.js'
 import { writeClipboard } from './primitives.js'
-import { getLiveShortcutContext } from './shortcuts.js'
+import { getLiveShortcutContext } from './shortcut-context.js'
 
 export { parseAnsiSpans }
 

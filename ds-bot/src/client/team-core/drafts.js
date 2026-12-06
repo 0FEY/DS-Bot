@@ -25,6 +25,7 @@ const storageSnapshotCache = new WeakMap()
 let listeningFailedStorage = false
 const MAX_CONFIRMED_PER_CHAT = 256
 const FAILED_REC_PREFIX = `${STORAGE.failedSends}:rec:`
+const FAILED_DEL_PREFIX = `${STORAGE.failedSends}:del:`
 const FAILED_LAST_KEY = `${STORAGE.failedSends}:__last`
 
 export function createSendRequestId() {
@@ -151,15 +152,36 @@ function readPerRecordEntry(storage, id) {
   }
 }
 
+function isRecordDeleted(storage, id) {
+  if (!storage || typeof storage.getItem !== 'function' || !id) return false
+  try {
+    return storage.getItem(`${FAILED_DEL_PREFIX}${id}`) !== null
+  } catch {
+    return false
+  }
+}
+
 function readAllDiskRecords(storage) {
   const base = readRawFailedSends(storage)
   if (!base.ok) return { ok: false, raw: null, disk: {} }
   const parsed = parseFailedMap(base.raw)
   const disk = {}
   const byChatId = new Map()
+  const tombstones = new Set()
+  const recordKeys = []
+  if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+    for (let i = 0; i < storage.length; i += 1) {
+      let k = null
+      try { k = storage.key(i) } catch { continue }
+      if (typeof k !== 'string') continue
+      if (k.startsWith(FAILED_DEL_PREFIX)) tombstones.add(k.slice(FAILED_DEL_PREFIX.length))
+      else if (k.startsWith(FAILED_REC_PREFIX)) recordKeys.push(k.slice(FAILED_REC_PREFIX.length))
+    }
+  }
   const addEntry = (chatKey, rawItem) => {
     const clean = serializeFailedEntry(rawItem)
     if (!clean || !chatKey) return
+    if (tombstones.has(clean.id) || isRecordDeleted(storage, clean.id)) return
     let map = byChatId.get(chatKey)
     if (!map) {
       map = new Map()
@@ -171,22 +193,14 @@ function readAllDiskRecords(storage) {
     if (!Array.isArray(list)) continue
     for (const item of list) addEntry(chatKey, item)
   }
-  // Scan atomic per-record keys when supported (real browser localStorage), plus the
-  // lightweight last-write breadcrumb so even 3-method mock storages recover records
-  // written concurrently during another window's read-modify-write.
-  if (typeof storage.length === 'number' && typeof storage.key === 'function') {
-    for (let i = 0; i < storage.length; i += 1) {
-      let k = null
-      try { k = storage.key(i) } catch { continue }
-      if (typeof k !== 'string' || !k.startsWith(FAILED_REC_PREFIX)) continue
-      const id = k.slice(FAILED_REC_PREFIX.length)
-      const rec = readPerRecordEntry(storage, id)
-      if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry)
-    }
+  for (const id of recordKeys) {
+    if (tombstones.has(id)) continue
+    const rec = readPerRecordEntry(storage, id)
+    if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry)
   }
   try {
     const lastId = storage.getItem(FAILED_LAST_KEY)
-    if (typeof lastId === 'string' && lastId !== '') {
+    if (typeof lastId === 'string' && lastId !== '' && !tombstones.has(lastId)) {
       const rec = readPerRecordEntry(storage, lastId)
       if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry)
     }
@@ -220,7 +234,10 @@ function watchFailedSendsStorage() {
   if (listeningFailedStorage || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
   listeningFailedStorage = true
   window.addEventListener('storage', (event) => {
-    if (event.key !== null && event.key !== STORAGE.failedSends) return
+    if (event.key !== null
+      && event.key !== STORAGE.failedSends
+      && !event.key.startsWith(FAILED_REC_PREFIX)
+      && !event.key.startsWith(FAILED_DEL_PREFIX)) return
     const local = globalThis.localStorage
     if (!local) return
     hydrateFailedSends(local, { notify: true })
@@ -392,6 +409,10 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
           recordDeletes.push(id)
           if (at >= 0) { nextList.splice(at, 1); diskChanged = true }
         } else if (op.entry && (op.kind === 'create' || op.kind === 'update')) {
+          if (isRecordDeleted(storage, id)) {
+            droppedStaleUpdates.push({ chatKey: key, id })
+            continue
+          }
           if (op.kind === 'update') {
             const perRec = readPerRecordEntry(storage, id)
             if (at < 0 && !(perRec.ok && perRec.record !== null)) {
@@ -402,7 +423,7 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
             createdRecIds.push(id)
           }
           writtenIds.add(id)
-          recordWrites.push({ chatKey: key, id, entry: op.entry })
+          recordWrites.push({ chatKey: key, id, kind: op.kind, entry: op.entry })
           if (at >= 0) nextList[at] = op.entry
           else nextList.push(op.entry)
           diskChanged = true
@@ -419,14 +440,47 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
       }
     }
     try {
-      for (const id of recordDeletes) storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`)
+      for (const id of recordDeletes) {
+        let tombstoned = false
+        try {
+          if (typeof storage.setItem === 'function') {
+            storage.setItem(`${FAILED_DEL_PREFIX}${id}`, '1')
+            tombstoned = true
+          }
+        } catch { /* quota full; free record first then retry tombstone */ }
+        storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`)
+        if (!tombstoned) {
+          try { storage.setItem?.(`${FAILED_DEL_PREFIX}${id}`, '1') } catch { /* best-effort */ }
+        }
+      }
       if (recordWrites.length > 0 && typeof storage.setItem !== 'function') return failCommit()
       for (const rec of recordWrites) {
+        if (isRecordDeleted(storage, rec.id)) {
+          droppedStaleUpdates.push({ chatKey: rec.chatKey, id: rec.id })
+          continue
+        }
         storage.setItem(`${FAILED_REC_PREFIX}${rec.id}`, JSON.stringify({ chatKey: rec.chatKey, entry: rec.entry }))
+        if (rec.kind === 'update' && isRecordDeleted(storage, rec.id)) {
+          try { storage.removeItem?.(`${FAILED_REC_PREFIX}${rec.id}`) } catch { /* best-effort */ }
+          droppedStaleUpdates.push({ chatKey: rec.chatKey, id: rec.id })
+          continue
+        }
         try { storage.setItem(FAILED_LAST_KEY, rec.id) } catch { /* breadcrumb optional */ }
       }
     } catch {
       return failCommit(rollbackCreatedRecs)
+    }
+
+    for (const chatKey of Object.keys(disk)) {
+      const kept = disk[chatKey].filter(item => !isRecordDeleted(storage, item.id))
+      if (kept.length !== disk[chatKey].length) diskChanged = true
+      if (kept.length > 0) disk[chatKey] = kept
+      else delete disk[chatKey]
+    }
+    if (!diskChanged && recordDeletes.length > 0 && snap.raw !== null) {
+      if (Object.keys(disk).length === 0 ? snap.raw !== '{}' : JSON.stringify(disk) !== snap.raw) {
+        diskChanged = true
+      }
     }
 
     let nextRaw = snap.raw
@@ -447,7 +501,7 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
 
       try {
         const lastAfter = storage.getItem(FAILED_LAST_KEY)
-        if (typeof lastAfter === 'string' && lastAfter !== '' && !writtenIds.has(lastAfter) && !deletedIds.has(lastAfter)) {
+        if (typeof lastAfter === 'string' && lastAfter !== '' && !writtenIds.has(lastAfter) && !deletedIds.has(lastAfter) && !isRecordDeleted(storage, lastAfter)) {
           const rec = readPerRecordEntry(storage, lastAfter)
           if (rec.ok && rec.record && !(disk[rec.record.chatKey] ?? []).some(item => item.id === rec.record.entry.id)) {
             disk[rec.record.chatKey] = [...(disk[rec.record.chatKey] ?? []), rec.record.entry]
@@ -873,12 +927,15 @@ export function clearFailedSends() {
       if (typeof storage.removeItem === 'function') {
         storage.removeItem(STORAGE.failedSends)
         storage.removeItem(FAILED_LAST_KEY)
-        for (const id of knownIds) storage.removeItem(`${FAILED_REC_PREFIX}${id}`)
+        for (const id of knownIds) {
+          storage.removeItem(`${FAILED_REC_PREFIX}${id}`)
+          storage.removeItem(`${FAILED_DEL_PREFIX}${id}`)
+        }
         if (typeof storage.length === 'number' && typeof storage.key === 'function') {
           const toDelete = []
           for (let i = 0; i < storage.length; i += 1) {
             const k = storage.key(i)
-            if (typeof k === 'string' && k.startsWith(FAILED_REC_PREFIX)) toDelete.push(k)
+            if (typeof k === 'string' && (k.startsWith(FAILED_REC_PREFIX) || k.startsWith(FAILED_DEL_PREFIX))) toDelete.push(k)
           }
           for (const k of toDelete) storage.removeItem(k)
         }
