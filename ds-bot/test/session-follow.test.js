@@ -147,6 +147,23 @@ test('group activity masks a vault value split across assistant text blocks', as
   assert.equal(value.rows.at(-1)?.text, 'Public text: [secret].')
 })
 
+test('group activity separates progress blocks in one assistant event', async (t) => {
+  const records = [
+    { event: { type: 'turn/start', seq: 1, time: 101, data: { turn: 1 } } },
+    { event: { type: 'assistant/message', seq: 2, time: 102, data: { turn: 1, message: { content: [
+      { type: 'text', text: 'I found the build logs.' },
+      { type: 'text', text: 'Reading the log headers.' },
+    ] } } } },
+  ]
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({ records }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.equal(value.rows.at(-1)?.text, 'I found the build logs.\nReading the log headers.')
+})
+
 test('group activity pins the clicked turn when a newer turn is already in the window', async (t) => {
   const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
   const { call, stop } = start({

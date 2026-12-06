@@ -31,6 +31,20 @@ const ACTIVITY_ROWS = 24
 const ACTIVITY_HANDLES = 1000
 const preview = value => typeof value === 'string' ? value.trim().slice(0, 1200) : ''
 
+function assistantPreview(content, redact) {
+  if (typeof content === 'string') return preview(redact(stripReasoning(content)))
+  if (!Array.isArray(content)) return ''
+  const blocks = content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text)
+  const separated = stripReasoning(blocks.join('\n'))
+  if (blocks.length > 1) {
+    // A block boundary can also fall inside a reasoning tag or a vault value.
+    const joined = stripReasoning(blocks.join(''))
+    const masked = redact(joined)
+    if (masked !== joined || joined.replace(/\s/g, '') !== separated.replace(/\s/g, '')) return preview(masked)
+  }
+  return preview(redact(separated))
+}
+
 function activityTrace(events, turn, redact) {
   const rows = []
   const calls = new Map()
@@ -60,11 +74,7 @@ function activityTrace(events, turn, redact) {
       row.status = message.isError || data.isError || data.ok === false || error != null ? 'failed' : 'done'
       if (row.status === 'failed') recentError = 'A tool call failed.'
     } else if (type === 'assistant/message') {
-      const content = data.message?.content
-      const raw = Array.isArray(content)
-        ? content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('')
-        : typeof content === 'string' ? content : ''
-      const text = preview(redact(stripReasoning(raw)))
+      const text = assistantPreview(data.message?.content, redact)
       if (text) rows.push({ seq, kind: 'output', text, step: data.step ?? step })
     }
   }
