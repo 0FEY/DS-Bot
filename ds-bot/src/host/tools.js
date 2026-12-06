@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
-import { carryPrefixReusableCompaction } from './cache-prefix.js'
+import { carryPrefixReusableCompaction, createSystemPromptPinner } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -3262,6 +3262,18 @@ export function install(rt) {
     }
   }
 
+  const systemPromptPinner = createSystemPromptPinner({
+    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
+  })
+  ctx.on('agent/disposed', ({ agent }) => {
+    const id = agent?.session?.id ?? agent?.id
+    if (typeof id === 'string') systemPromptPinner.forget(id)
+  })
+  rt.onSessionReleased?.((id) => {
+    if (typeof id === 'string') systemPromptPinner.forget(id)
+  })
+  ctx.effect(() => () => systemPromptPinner.clear(), 'ds-bot: system prompt prefix pinner')
+
   ctx.on('system-prompt/assemble', async function scopeTeamTools(_assembly, context, next) {
     const agent = context?.agent
     if (agent === undefined) return next()
@@ -3305,7 +3317,9 @@ export function install(rt) {
         }
       }
     }
-    return filterAssembled(agent, id, assembled)
+    const filtered = filterAssembled(agent, id, assembled)
+    if (!rt.isBotSession(id) || rt.contextRuntime?.isLocal?.(agent?.session ?? id) === true) return filtered
+    return systemPromptPinner.stabilize(agent, id, filtered)
   })
 
   const plainSchemas = new WeakMap()

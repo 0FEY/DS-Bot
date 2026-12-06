@@ -182,3 +182,186 @@ for (const limited of [false, true]) {
     assert.deepEqual(await response.json(), { error: 'connector upstream failed' })
   })
 }
+
+test('gateway ignores straggler 404s from already-replaced sessions, bounds hung re-init, and clears state on DELETE', async (t) => {
+  let initCount = 0
+  let holdSlow404
+  let hangNextInit = false
+  const heldResponses = []
+  const upstream = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      if (req.method === 'DELETE') {
+        res.writeHead(200).end()
+        return
+      }
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      const sid = req.headers['mcp-session-id']
+      if (rpc.method === 'initialize') {
+        initCount += 1
+        if (hangNextInit) {
+          heldResponses.push(res)
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `u-${initCount}` })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }))
+        return
+      }
+      if (rpc.method === 'notifications/initialized') {
+        res.writeHead(202).end()
+        return
+      }
+      if (rpc.params?.name === 'slow-expired' && sid === 'u-1') {
+        holdSlow404 = () => {
+          res.writeHead(404, { 'content-type': 'application/json' })
+          res.end('{"error":"expired"}')
+        }
+        return
+      }
+      if (sid === 'u-1') {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end('{"error":"expired"}')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { upstreamSession: sid } }))
+    })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    for (const r of heldResponses) r.destroy()
+    upstream.closeAllConnections?.()
+    upstream.close()
+  })
+
+  let recoveryTriggers = 0
+  const gw = createGateway({
+    credential: () => ({ url: `http://127.0.0.1:${upstream.address().port}/mcp`, headers: {} }),
+    readOnly: () => false,
+    onUnauthorized: async () => false,
+    sessionRecovery: () => isCurrent => { if (isCurrent()) recoveryTriggers += 1 },
+    reinitTimeoutMs: 120,
+  })
+  await gw.listen()
+  t.after(() => gw.close())
+  const baseHeaders = { ...gw.headers(), 'content-type': 'application/json' }
+
+  // 1. Initial handshake -> u-1.
+  const initRes = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  })
+  assert.equal(initRes.status, 200)
+  const clientSid = initRes.headers.get('mcp-session-id')
+  assert.equal(clientSid, 'u-1')
+  const callHeaders = { ...baseHeaders, 'mcp-session-id': clientSid }
+
+  // 2. Start a slow call on u-1 while a fast call gets 404 and the next call re-inits to u-2.
+  const slowReq = fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: callHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'slow-expired' } }),
+  })
+  while (holdSlow404 === undefined) await new Promise(r => setTimeout(r, 10))
+  const fast404 = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: callHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'fast' } }),
+  })
+  assert.equal(fast404.status, 404)
+  await fast404.text()
+  const recovered = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: callHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'ok' } }),
+  })
+  assert.equal(recovered.status, 200)
+  assert.equal((await recovered.json()).result.upstreamSession, 'u-2')
+  assert.equal(initCount, 2)
+
+  // Release the straggler 404 from u-1: it MUST NOT re-arm needsReinit on healthy u-2!
+  holdSlow404()
+  assert.equal((await slowReq).status, 404)
+  const afterStraggler = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: callHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'ok' } }),
+  })
+  assert.equal(afterStraggler.status, 200)
+  assert.equal((await afterStraggler.json()).result.upstreamSession, 'u-2')
+  assert.equal(initCount, 2, 'straggler 404 from u-1 must not trigger another re-initialize')
+
+  // 3. Client DELETE clears gateway session state (subsequent call forwards raw header without re-init).
+  const del = await fetch(gw.urlFor('svc'), { method: 'DELETE', headers: callHeaders })
+  assert.equal(del.status, 200)
+  await del.text()
+  const postDel = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: callHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'after-delete' } }),
+  })
+  assert.equal(postDel.status, 404, 'after DELETE, gateway must not resurrect the deleted session')
+  await postDel.text()
+  assert.equal(initCount, 2)
+
+  // 4. Re-establish a fresh session, then hang re-init: timeout must trigger sessionRecovery instead of deadlocking.
+  const init2 = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'initialize', params: {} }),
+  })
+  assert.equal(init2.status, 200)
+  const sid2 = init2.headers.get('mcp-session-id')
+  // Force u-3 to 404 by sending through a temporary fresh gateway? No, let's test directly via hangNextInit on a fresh init!
+  assert.equal(sid2, 'u-3')
+  assert.equal(recoveryTriggers, 0)
+
+  // Trigger a 404 on a dedicated hung-init gateway to prove reinitTimeoutMs unblocks and fires sessionRecovery.
+  hangNextInit = true
+  let firstCall = true
+  const hungServer = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      if (rpc.method === 'initialize') {
+        if (firstCall) {
+          firstCall = false
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'h-1' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }))
+          return
+        }
+        heldResponses.push(res) // Hang re-init forever!
+        return
+      }
+      res.writeHead(404).end('expired')
+    })
+  })
+  await new Promise(resolve => hungServer.listen(0, '127.0.0.1', resolve))
+  t.after(() => { hungServer.closeAllConnections?.(); hungServer.close() })
+  let hungRecoveries = 0
+  const hungGw = createGateway({
+    credential: () => ({ url: `http://127.0.0.1:${hungServer.address().port}/mcp`, headers: {} }),
+    readOnly: () => false,
+    onUnauthorized: async () => false,
+    sessionRecovery: () => isCurrent => { if (isCurrent()) hungRecoveries += 1 },
+    reinitTimeoutMs: 120,
+  })
+  await hungGw.listen()
+  t.after(() => hungGw.close())
+  const hHeaders = { ...hungGw.headers(), 'content-type': 'application/json' }
+  const hi = await fetch(hungGw.urlFor('hung'), {
+    method: 'POST', headers: hHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+  })
+  const hSid = hi.headers.get('mcp-session-id')
+  const h404 = await fetch(hungGw.urlFor('hung'), {
+    method: 'POST', headers: { ...hHeaders, 'mcp-session-id': hSid },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'a' } }),
+  })
+  assert.equal(h404.status, 404)
+  await h404.text()
+  const hNext = await fetch(hungGw.urlFor('hung'), {
+    method: 'POST', headers: { ...hHeaders, 'mcp-session-id': hSid },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'b' } }),
+    signal: AbortSignal.timeout(2000),
+  })
+  assert.equal(hNext.status, 404)
+  await hNext.text()
+  assert.equal(hungRecoveries, 1, 'timed-out re-init must unblock and trigger sessionRecovery fallback')
+})
