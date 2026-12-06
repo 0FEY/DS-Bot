@@ -2217,7 +2217,10 @@ export const Composer = memo(function Composer({
         ? DELIVERY_PHASE.DELIVERED_UNKNOWN
         : failurePhase
       if (phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
-      const keepInFailedBar = !aborted && isTransport
+      const keepInFailedBar = !aborted && (
+        isTransport
+        || (phase === DELIVERY_PHASE.DELIVERED_UNKNOWN && errCode !== 'bot/unavailable')
+      )
       const live = liveDraftsByChat.get(originChatKey)
       if (!keepInFailedBar) {
         if (liveContentUnchanged()) {

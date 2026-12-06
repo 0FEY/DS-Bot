@@ -15573,3 +15573,151 @@ test('PR #3128 R48 P1-2: repeated stop-chat when only a subagent is running wait
     await childAgent.whenIdle()
   }
 })
+
+test('PR #3128 R49 P1: old stop-chat waiting on old subagent flush never deletes a post-stop new subagent settlement notice in parent inbox', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const host = await createRealDshWebHost(t, { withJobs: true })
+  const st = (await host.postBot('state', {})).body.value
+  const chief = st.bots.find(b => b.id === st.mainBotId)
+  const dmSid = host.rt.chatOf(chief.id)
+  const { agent: dmAgent } = await host.root.sessionController.resolveAgent(dmSid)
+  await dmAgent.whenIdle()
+
+  // 1. Start old subagent under idle DM with a persisted tool-jobs notice.
+  const oldChildSid = `session-r49old-${randomUUID()}`
+  const oldChildHandle = await host.root.agents.create({
+    sessionId: oldChildSid,
+    meta: { cwd: host.baseDir, parentSession: dmSid, origin: 'subagent' },
+    agentOptions: { provider: 'durability-test', model: 'm1' },
+  })
+  const oldChild = oldChildHandle.agent
+
+  const oldChildEntered = Promise.withResolvers()
+  const releaseOldChild = Promise.withResolvers()
+  const newParentEntered = Promise.withResolvers()
+  const releaseNewParent = Promise.withResolvers()
+  let holdOldOnce = true
+  let holdNewParentOnce = true
+  const offStream = host.root.on('llm/stream', (options, next) => {
+    const origSid = host.rt.originalSessionId?.(options) ?? options.sessionId
+    if (holdOldOnce && origSid === oldChildSid) {
+      holdOldOnce = false
+      return (async function* () {
+        oldChildEntered.resolve()
+        await releaseOldChild.promise
+        yield { type: 'text-delta', text: 'old-child-done' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    }
+    if (holdNewParentOnce && origSid === dmSid) {
+      holdNewParentOnce = false
+      return (async function* () {
+        newParentEntered.resolve()
+        await releaseNewParent.promise
+        yield { type: 'text-delta', text: 'new-parent-done' }
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      })()
+    }
+    return next()
+  }, { prepend: true })
+  t.after(() => {
+    releaseOldChild.resolve()
+    releaseNewParent.resolve()
+    offStream()
+  })
+
+  oldChild.send(createUserMessage({ content: [{ type: 'text', text: 'old-subagent-work' }], source: { kind: 'user' } }), 'next-turn', true)
+  await Promise.race([oldChildEntered.promise, delay(8000).then(() => assert.fail('old child turn did not start'))])
+  await host.rt.adoptLiveTurnMaps()
+  assert.equal(host.rt.hasSubagents(dmSid), true)
+
+  const jobs = host.root.get('jobs')
+  const oldJobMarker = `r49oldjob-${randomUUID()}`
+  const oldJobDone = Promise.withResolvers()
+  jobs.start({
+    owner: oldChildSid,
+    kind: 'bash',
+    label: oldJobMarker,
+    run: () => ({ done: oldJobDone.promise, cancel: () => oldJobDone.resolve({ status: 'killed' }) }),
+  })
+  oldJobDone.resolve({ status: 'completed', summary: `Finished ${oldJobMarker}` })
+  await settle(() => (
+    [...(oldChild.inbox.nextStep ?? []), ...(oldChild.inbox.nextTurn ?? [])].some(m => m?.source?.kind === 'tool-jobs' && textOf(m).includes(oldJobMarker))
+  ), 5000, 'old child tool-jobs notice not enqueued')
+  assert.equal(await host.root.sessions.flush(oldChild.session), true)
+
+  // 2. Hang oldChild's JSONL append when stop-chat flushes oldChild's cleared inbox.
+  const realOpen = fsPromises.open
+  const atOldAppend = Promise.withResolvers()
+  const releaseOldAppend = Promise.withResolvers()
+  let oldAppendHits = 0
+  fsPromises.open = async function (path, flags, ...rest) {
+    if (flags === 'a' && typeof path === 'string' && path.startsWith(host.baseDir + sep) && path.includes(oldChildSid) && path.includes('.jsonl')) {
+      oldAppendHits += 1
+      if (oldAppendHits === 1) {
+        atOldAppend.resolve()
+        await releaseOldAppend.promise
+      }
+    }
+    return realOpen.call(this, path, flags, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseOldAppend.resolve()
+    fsPromises.open = realOpen
+    syncBuiltinESMExports()
+  })
+
+  const stopPromise = host.postBot('stop-chat', { botId: chief.id })
+  await Promise.race([atOldAppend.promise, delay(6000).then(() => assert.fail('stop-chat did not reach old child JSONL append'))])
+
+  // 3. While old stop-chat is STILL blocked on oldChild's JSONL flush:
+  //    start a brand-new post-stop DM turn AND deliver a brand-new post-stop subagent's
+  //    `subagent-settled` notice into dmAgent.inbox, then persist dmAgent.session.
+  const newParentMarker = `r49newparent-${randomUUID()}`
+  assert.deepEqual((await host.postBot('send', { sessionId: dmSid, requestId: randomUUID(), text: newParentMarker })).body, { ok: true, value: true })
+  await Promise.race([newParentEntered.promise, delay(6000).then(() => assert.fail('new parent turn did not start'))])
+
+  const newChildSid = `session-r49new-${randomUUID()}`
+  const newNoticeMarker = `r49newnotice-${randomUUID()}`
+  dmAgent.inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: `Subagent result: ${newNoticeMarker}` }],
+    source: { kind: 'subagent-settled', senderSessionId: newChildSid },
+  }))
+  assert.equal(await host.root.sessions.flush(dmAgent.session), true)
+
+  // 4. Release oldChild's JSONL append and let old stop-chat finish!
+  releaseOldAppend.resolve()
+  assert.equal((await stopPromise).body.ok, true)
+
+  // Old stop-chat MUST NOT have deleted newChild's `subagent-settled` notice from dmAgent.inbox!
+  assert.equal(
+    [...(dmAgent.inbox.nextStep ?? []), ...(dmAgent.inbox.nextTurn ?? [])].some(m => m?.source?.kind === 'subagent-settled' && m?.source?.senderSessionId === newChildSid && textOf(m).includes(newNoticeMarker)),
+    true,
+    'old stop-chat must preserve post-stop new subagent settlement notice in live parent inbox',
+  )
+
+  // 5. Immediately snapshot crash disk -> cold restart -> wake parent -> newNoticeMarker lands ONCE in parent user/message!
+  const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withJobs: true })
+  const { agent: coldDm } = await cold.root.sessionController.resolveAgent(dmSid)
+  assert.equal(
+    [...(coldDm.inbox.nextStep ?? []), ...(coldDm.inbox.nextTurn ?? [])].some(m => m?.source?.kind === 'subagent-settled' && m?.source?.senderSessionId === newChildSid && textOf(m).includes(newNoticeMarker)),
+    true,
+    'post-stop new subagent settlement notice must survive immediate cold restart in parent inbox',
+  )
+  const wakeMarker = `r49parentwake-${randomUUID()}`
+  assert.deepEqual((await cold.postBot('send', { sessionId: dmSid, requestId: randomUUID(), text: wakeMarker })).body, { ok: true, value: true })
+  await settle(() => (
+    coldDm.status === 'idle'
+    && coldDm.session.snapshotEvents().some(e => e.type === 'user/message' && textOf(e.data).includes(wakeMarker))
+  ), 10000, 'cold parent wake did not settle')
+  const coldNewNoticeHits = coldDm.session.snapshotEvents()
+    .filter(e => e.type === 'user/message' && e.data?.source?.kind === 'subagent-settled' && textOf(e.data).includes(newNoticeMarker))
+  assert.equal(coldNewNoticeHits.length, 1, 'post-stop new subagent settlement notice must enter parent user/message once after cold wake')
+
+  releaseOldChild.resolve()
+  releaseNewParent.resolve()
+  await Promise.all([oldChild.whenIdle(), dmAgent.whenIdle()])
+})

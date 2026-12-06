@@ -749,6 +749,22 @@ export function install(rt) {
       stoppedSubagentParents.add(sessionId)
     }
     const stoppedSet = new Set(childIds)
+    // Freeze parent's already-queued pre-stop `subagent-settled` notice IDs synchronously
+    // BEFORE any await so a slow child flush never deletes a brand-new post-stop subagent's
+    // settlement notice that lands in `parent.inbox` afterwards.
+    const preStopParentNoticeIds = new Set()
+    if (!scoped) {
+      const parentBefore = liveAgentInMemory(sessionId)
+      for (const message of [...(parentBefore?.inbox?.nextStep ?? []), ...(parentBefore?.inbox?.nextTurn ?? [])]) {
+        const senderId = message?.source?.senderSessionId
+        if (
+          typeof message?.id === 'string'
+          && (message?.source?.kind === 'subagent-settled' || (typeof senderId === 'string' && (stoppedSet.has(senderId) || stoppedSubagents.has(senderId))))
+        ) {
+          preStopParentNoticeIds.add(message.id)
+        }
+      }
+    }
     const childTargets = childIds.map((childId) => {
       const parentId = subagentParent.get(childId) ?? subagentJobParents.get(childId) ?? sessionId
       subagentsByParent.delete(childId)
@@ -832,7 +848,8 @@ export function install(rt) {
             }
           }
         }
-        // 3. Clean parent's settled-subagent inbox notices and flush parent's inbox barrier
+        // 3. Clean ONLY pre-stop / captured-subagent settled notices from parent's inbox
+        //    (never deleting a post-stop new subagent's notice) and flush parent's inbox barrier
         //    even when `parentRemoved === 0` so an earlier failed parent flush still retries.
         const parent = liveAgentInMemory(sessionId)
           ?? (serviceOf(ctx, 'agents') === undefined ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined) : undefined)
@@ -841,7 +858,10 @@ export function install(rt) {
           const senderId = message?.source?.senderSessionId
           const shouldRemove = scoped
             ? (typeof senderId === 'string' && stoppedSet.has(senderId))
-            : (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(senderId))
+            : (
+                (typeof message?.id === 'string' && preStopParentNoticeIds.has(message.id))
+                || (typeof senderId === 'string' && (stoppedSet.has(senderId) || stoppedSubagents.has(senderId)))
+              )
           if (shouldRemove && parent.inbox.remove(message.id) !== false) parentRemoved += 1
         }
         if (parent?.session !== undefined) {

@@ -1798,3 +1798,100 @@ test('PR #3128 R48 P2: auto-retry failing offline after initial bot/unavailable 
     mod.clearFailedSends()
   }
 })
+
+test('PR #3128 R49 P2: auto-retry receiving explicit host refusal (bot/read-only) after initial bot/unavailable lands in FailedSendBar as delivered-unknown and clears on durable confirmation without swallowing a new draft', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  let mode = 'unavailable-then-readonly'
+  const sentIds = []
+  sandbox.fetch = async (url, init) => {
+    if (String(url).startsWith('api/bot/session')) {
+      return {
+        ok: true,
+        status: 200,
+        body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]),
+      }
+    }
+    const body = JSON.parse(init.body)
+    if (body.endpoint === 'send') {
+      const reqId = body.payload.requestId
+      sentIds.push(reqId)
+      if (mode === 'unavailable-then-readonly' && sentIds.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: false,
+            error: {
+              code: 'bot/unavailable',
+              message: 'The message could not be confirmed saved to disk. Retry with the same requestId.',
+              details: { requestId: reqId },
+            },
+          }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: false,
+          error: {
+            code: 'bot/read-only',
+            message: 'Another DS Bot window is open.',
+          },
+        }),
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const team = makeTeam()
+  const inst = mountChat({ sessionId: 'b1', team })
+  try {
+    let tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    // Case 1: Initial bot/unavailable (delivered-unknown) -> auto-retry gets explicit bot/read-only refusal.
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'first unknown then readonly', selectionStart: 27 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    await tick()
+    tree = inst.render()
+
+    assert.equal(sentIds.length, 2, 'must auto-retry once with same requestId')
+    assert.equal(sentIds[1], sentIds[0])
+    const failedRows = all(tree, n => n.props?.className === 'dsb-failed-row')
+    assert.equal(failedRows.length, 1, 'initial delivered-unknown followed by bot/read-only must land in FailedSendBar')
+    assert.equal(failedRows[0].props['data-phase'], 'delivered-unknown')
+    assert.match(textOf(failedRows[0]), /Another DS Bot window is open/)
+    assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '', 'sent draft must move out of composer into FailedSendBar')
+
+    // User types a brand-new draft in the composer; matching durable send-confirmed clears ONLY the old failed row!
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'brand new draft', selectionStart: 15 } })
+    tree = inst.render()
+    team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], text: 'first unknown then readonly', durable: true })
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0, 'matching durable send-confirmed must clear FailedSendBar')
+    assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'brand new draft', 'clearing old FailedSendBar must NEVER swallow new composer draft')
+
+    // Case 2: Single-shot bot/read-only that NEVER entered delivered-unknown stays in composer without FailedSendBar.
+    mode = 'readonly-only'
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0, 'pure pre-delivery bot/read-only refusal must stay in composer without FailedSendBar')
+    assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'brand new draft')
+  } finally {
+    navigatorState.onLine = true
+    inst.unmount()
+    mod.clearFailedSends()
+  }
+})
