@@ -246,9 +246,12 @@ export async function buildReplayPack({
   const lastAnswer = body.findLastIndex((message, index) => message.role === 'assistant'
     && body[index + 1]?.role !== 'tool'
     && !message.content?.some(block => block?.type === 'tool-call'))
-  const unanswered = body.slice(lastAnswer + 1)
+  const currentTurn = body.slice(lastAnswer + 1)
+  const unanswered = currentTurn
     .filter(message => message.role === 'user' && !isContextOnlyMessage(message) && message.source?.handoff !== true)
   const currentInputs = new Set(unanswered)
+  const currentInstructions = new Set(currentTurn
+    .filter(message => message.role === 'user' && (message.source?.form === 'instructions' || message.source?.kind === 'agent-instructions')))
   const latest = body.at(-1)
   const latestNonClock = [...body].reverse().find(message => !isClockSource(message.source))
   const injectFreshOwn = freshMemory?.own !== undefined && !system.includes(ownHeading)
@@ -261,7 +264,7 @@ export async function buildReplayPack({
   for (const message of [...body].reverse()) {
     const sourceKind = message.source?.kind
     const isCurrentInput = currentInputs.has(message)
-    const keepWhole = isCurrentInput || message === latest || message === latestNonClock || preserveSet.has(message)
+    const keepWhole = isCurrentInput || currentInstructions.has(message) || message === latest || message === latestNonClock || preserveSet.has(message)
     if (!keepWhole && isClockSource(message.source)) continue
     if (sourceKind === ownMemorySource && message !== latestOwnMem) continue
     if (sourceKind === groupMemorySource && message !== latestGroupMem) continue

@@ -1127,3 +1127,16 @@ test('#3204: a replay with no unread input does not ask for an answer to a curre
   assert.match(text, /Do not rerun completed work/)
   assert.match(text, /continue any explicitly pending work/i)
 })
+
+test('#3337: replay keeps current-turn workspace instructions whole alongside a skill invocation without marking them current input', async () => {
+  const longInstructions = `AGENTS_HEADER_${'x'.repeat(2_500)}_AGENTS_TAIL`
+  const longSkill = `SKILL_HEADER_${'y'.repeat(2_500)}_SKILL_TAIL`
+  const text = await replay3204([
+    user('prompt', 'Run the skill'),
+    user('ws', longInstructions, { kind: 'agent-instructions', form: 'instructions' }),
+    user('skill', longSkill, { kind: 'skill-invocation', form: 'instructions' }),
+  ], undefined, { lineMax: 64, bytes: 128 })
+  assert.deepEqual(replayMarkers3204(text), ['Run the skill'])
+  assert.ok(text.includes(longInstructions), 'workspace instructions must not be truncated at lineMax')
+  assert.ok(text.includes(longSkill), 'skill invocation instructions must not be truncated at lineMax')
+})
