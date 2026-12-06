@@ -2211,6 +2211,7 @@ export function install(rt) {
       && record.session !== true
       && record.event === undefined
       && Number.isInteger(record.seq)
+      && (typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, record) === true)
       && superseded?.has(record.seq) !== true
       && ((typeof record.rpcId === 'string' && record.rpcId.trim() !== '')
         || (typeof record.messageId === 'string' && record.messageId.trim() !== ''))
@@ -2443,7 +2444,7 @@ export function install(rt) {
       includeAsyncRelayed,
     })
     const book = bookOf(room.id)
-    const hasExistingLedgerDispatch = (rpcId, inboxId) => {
+    const hasExistingLedgerDispatch = (rpcId, inboxId, { persistedOnly = false } = {}) => {
       if (typeof rt.ledger?.hasBook === 'function' && !rt.ledger.hasBook(book)) return false
       const records = rt.ledger?.records?.(book) ?? []
       return records.some(rec => (
@@ -2451,6 +2452,7 @@ export function install(rt) {
         && typeof rec === 'object'
         && rec.event === undefined
         && rec.session !== true
+        && (!persistedOnly || typeof rt.ledger?.isPersisted !== 'function' || rt.ledger.isPersisted(book, rec) === true)
         && ((rpcId !== '' && typeof rec.rpcId === 'string' && rec.rpcId.trim() === rpcId)
           || (inboxId !== '' && typeof rec.messageId === 'string' && rec.messageId.trim() === inboxId))
       ))
@@ -2468,7 +2470,7 @@ export function install(rt) {
         .filter(item => item.asyncRelay === true)
       for (const { ev, rpcId, inboxId, relayAnchor } of asyncCandidates) {
         const identity = { inboxId: inboxId || undefined, rpcId }
-        if (hasExistingLedgerDispatch(rpcId, inboxId)) continue
+        if (hasExistingLedgerDispatch(rpcId, inboxId, { persistedOnly: true })) continue
         if (isAsyncRelayCoveredByCompletedRound(records, { rpcId, inboxId, relayAnchor })) continue
         if (isRoomIdentityCancelled(room, identity)) continue
         const ownedByRunning = running !== undefined && (
@@ -2494,16 +2496,15 @@ export function install(rt) {
     const refsByIdentity = collectRoomSessionReferences(events)
     for (const { ev, rpcId, inboxId, asyncRelay, relayAnchor } of orphaned) {
       const identity = { inboxId: inboxId || undefined, rpcId }
-      if (hasExistingLedgerDispatch(rpcId, inboxId)) continue
+      if (hasExistingLedgerDispatch(rpcId, inboxId, { persistedOnly: true })) continue
       if (asyncRelay === true && isAsyncRelayCoveredByCompletedRound(rt.ledger?.records?.(book) ?? [], { rpcId, inboxId, relayAnchor })) continue
       if (isRoomIdentityCancelled(room, identity)) continue
-      if (findInFlightRoomDrain(room.id, identity) !== undefined) {
-        hadConcurrentInFlight = true
-        noteBlockedOrigin(ev)
-        continue
-      }
       const keys = roomIdentityKeysOf(identity)
-      if (reconstructingRoomLedger.get(room.id) !== undefined && keys.some(k => reconstructingRoomLedger.get(room.id).has(k))) {
+      if (
+        findInFlightRoomDrain(room.id, identity) !== undefined
+        || (reconstructingRoomLedger.get(room.id) !== undefined && keys.some(k => reconstructingRoomLedger.get(room.id).has(k)))
+        || hasExistingLedgerDispatch(rpcId, inboxId)
+      ) {
         hadConcurrentInFlight = true
         noteBlockedOrigin(ev)
         continue
@@ -2527,8 +2528,11 @@ export function install(rt) {
         schedulePendingRoomLedgerRetry(room.id)
         break
       }
-      if (hasExistingLedgerDispatch(rpcId, inboxId) || isRoomIdentityCancelled(room, identity)) continue
-      if (findInFlightRoomDrain(room.id, identity) !== undefined) {
+      if (hasExistingLedgerDispatch(rpcId, inboxId, { persistedOnly: true }) || isRoomIdentityCancelled(room, identity)) continue
+      if (
+        findInFlightRoomDrain(room.id, identity) !== undefined
+        || hasExistingLedgerDispatch(rpcId, inboxId)
+      ) {
         hadConcurrentInFlight = true
         noteBlockedOrigin(ev)
         break
@@ -9175,6 +9179,18 @@ export function install(rt) {
     return cancelled
   }
 
+  const wakePendingRoomAgentInbox = (roomOrId, roomAgent) => {
+    if (roomAgent === undefined || disposed || rt.readOnly?.() !== undefined) return
+    if (roomOrId !== undefined) pruneCommittedRoomInbox(roomOrId, roomAgent)
+    const nextTurn = roomAgent.inbox?.nextTurn ?? []
+    const nextStep = roomAgent.inbox?.nextStep ?? []
+    const target = nextTurn.length > 0 ? 'next-turn' : (nextStep.length > 0 ? 'next-step' : undefined)
+    const tail = target === 'next-turn' ? nextTurn.at(-1) : (target === 'next-step' ? nextStep.at(-1) : undefined)
+    if (tail !== undefined && typeof roomAgent.send === 'function' && roomAgent.inbox?.remove?.(tail.id) === true) {
+      roomAgent.send(tail, target, true)
+    }
+  }
+
   async function stopRoomWork(roomId) {
     await rt.load()
     const room = rt.roomOf(roomId)
@@ -9285,10 +9301,11 @@ export function install(rt) {
       }
       // If DSH already claimed one or more user messages for the live turn (e.g. paused in
       // `agent/pre-step`, `agent/request`, or `llm.prepareCall`) and at least one of them now has
-      // a durably persisted cancel tombstone, abort the live turn while keeping `inbox` intact so
-      // no durably cancelled message can enter `user/message` or `llm/stream`. Any sibling claimed
-      // message whose cancel write failed is first restored in order back into `inbox` and flushed
-      // before aborting, so a partial cancel failure never loses confirmed user input.
+      // a durably persisted cancel tombstone, abort the live turn SYNCHRONOUSLY before any async
+      // flush so no durably cancelled message can cross into `user/message` or `llm/stream` while
+      // awaiting disk I/O. Any sibling claimed message whose cancel write failed is prepended back
+      // into its original inbox lane synchronously right before the abort, then flushed; only after
+      // flush settles do we wake (or arm rewake for) the restored inbox.
       if (
         postStopRoomAgent.status === 'running'
         && typeof postStopRoomAgent.session?.snapshotEvents === 'function'
@@ -9297,8 +9314,13 @@ export function install(rt) {
         const persistedCancelled = activeClaimed.filter(entry => isRoomIdentityCancelPersisted(room, entry))
         const uncancelled = activeClaimed.filter(entry => !isRoomIdentityCancelPersisted(room, entry))
         if (persistedCancelled.length > 0) {
-          let canAbort = uncancelled.length === 0
-          if (!canAbort && typeof postStopRoomAgent.inbox?.prepend === 'function') {
+          if (uncancelled.length === 0) {
+            if (typeof postStopRoomAgent.id === 'string' && postStopRoomAgent.id !== '') {
+              rewakeAfterStrippedPreStep.set(postStopRoomAgent.id, true)
+            }
+            postStopRoomAgent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
+          } else if (typeof postStopRoomAgent.inbox?.prepend === 'function') {
+            let restored = false
             try {
               const existingPendingIds = new Set([
                 ...(postStopRoomAgent.inbox.nextStep ?? []).map(m => m?.id),
@@ -9321,25 +9343,32 @@ export function install(rt) {
                 }
                 if (userAvailable) restoredUsers += 1
               }
-              if (restoredUsers === expectedUsers && expectedUsers === uncancelled.length) {
-                if (postStopRoomAgent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
-                  const flushed = await ctx.sessions.flush(postStopRoomAgent.session)
-                  canAbort = flushed !== false
-                } else {
-                  canAbort = true
-                }
-              }
+              restored = restoredUsers === expectedUsers && expectedUsers === uncancelled.length
             } catch (error) {
               rt.warn?.('ds-bot: restoring uncancelled room input before stop abort failed: %s', error?.message ?? error)
               failures.push(error)
-              canAbort = false
             }
-          }
-          if (canAbort) {
-            if (typeof postStopRoomAgent.id === 'string' && postStopRoomAgent.id !== '') {
-              rewakeAfterStrippedPreStep.set(postStopRoomAgent.id, true)
+            if (restored) {
+              // Abort the old turn synchronously BEFORE awaiting flush so the old turn can never
+              // resume during flush and admit the durably cancelled sibling into `user/message`.
+              postStopRoomAgent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
+              if (postStopRoomAgent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
+                try {
+                  const flushed = await ctx.sessions.flush(postStopRoomAgent.session)
+                  if (flushed === false) {
+                    failures.push(new Error(`restoring uncancelled room input in ${room.name} did not flush to disk`))
+                  }
+                } catch (error) {
+                  rt.warn?.('ds-bot: flushing restored room input after stop abort failed: %s', error?.message ?? error)
+                  failures.push(error)
+                }
+              }
+              if (postStopRoomAgent.status === 'idle') {
+                wakePendingRoomAgentInbox(room, postStopRoomAgent)
+              } else if (typeof postStopRoomAgent.id === 'string' && postStopRoomAgent.id !== '') {
+                rewakeAfterStrippedPreStep.set(postStopRoomAgent.id, true)
+              }
             }
-            postStopRoomAgent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
           }
         }
       }
@@ -10488,16 +10517,7 @@ export function install(rt) {
     }
     if (status !== 'idle') return
     if (!rewakeAfterStrippedPreStep.delete(sid)) return
-    if (disposed || rt.readOnly?.() !== undefined) return
-    const roomId = roomIdForAgent(agent)
-    if (roomId !== undefined) pruneCommittedRoomInbox(roomId, agent)
-    const nextTurn = agent.inbox?.nextTurn ?? []
-    const nextStep = agent.inbox?.nextStep ?? []
-    const target = nextTurn.length > 0 ? 'next-turn' : (nextStep.length > 0 ? 'next-step' : undefined)
-    const tail = target === 'next-turn' ? nextTurn.at(-1) : (target === 'next-step' ? nextStep.at(-1) : undefined)
-    if (tail !== undefined && typeof agent.send === 'function' && agent.inbox?.remove?.(tail.id) === true) {
-      agent.send(tail, target, true)
-    }
+    wakePendingRoomAgentInbox(roomIdForAgent(agent), agent)
   })
 
   // Commit Point B: mutual-exclusion gate on DSH's `agent/pre-step` boundary for group room
