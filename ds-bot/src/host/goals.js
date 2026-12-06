@@ -773,14 +773,16 @@ export function install(rt) {
   // waking the admin through the stop-notice round.
   const goalUserStopped = (roomId, { expectedRevision } = {}) => {
     const goal = rt.roomOf(roomId)?.goal
-    if (goal?.status !== 'active') return
-    if (Number.isInteger(expectedRevision) && goal.revision !== expectedRevision) return
-    if (goal.idle === true) return
+    if (goal?.status !== 'active') return undefined
+    if (Number.isInteger(expectedRevision) && goal.revision !== expectedRevision) return undefined
+    if (goal.idle === true) return undefined
     goal.idle = true
     goal.revision += 1
     goal.updatedAt = Date.now()
-    void rt.save().catch(() => {})
+    const saved = rt.save()
+    void saved.catch(() => {})
     void rt.settleRoomReports?.(roomId).catch(() => {})
+    return saved
   }
 
   // A user post in the room — its own message or a goal draft — brings the goal

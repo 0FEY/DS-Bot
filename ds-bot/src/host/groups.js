@@ -9048,7 +9048,7 @@ export function install(rt) {
     const target = scope ?? snapshotMemberStopScope(room, botId)
     // Direct member stop parks any active goal synchronously at stop entry (matching
     // `stopRoomWork`), so partial failures still park it while post-stop messages wake it.
-    if (wake) rt.goalUserStopped?.(room.id)
+    const goalParkSave = wake ? rt.goalUserStopped?.(room.id) : undefined
     const sessionId = target.sessionId ?? rt.own(room?.sessions, botId)
     const {
       entryRoomRoundSeq,
@@ -9101,7 +9101,10 @@ export function install(rt) {
       return rt.cancelStoppedGroupSecretRequests?.(room.id, botId, { includeDirect: true }) === true
     }
     if (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
-      if (!closePrivateRequests()) return false
+      if (!closePrivateRequests()) {
+        if (goalParkSave !== undefined) await goalParkSave.catch(() => {})
+        return false
+      }
       await rt.save()
       return true
     }
@@ -9203,6 +9206,7 @@ export function install(rt) {
         await rt.save()
       }
     }
+    if (goalParkSave !== undefined) await goalParkSave.catch(() => {})
     return true
   }
   rt.stopMemberWork = stopMemberWork
@@ -9244,36 +9248,61 @@ export function install(rt) {
         }
       }
     }
+    let roomAgent
     try {
-      const roomAgent = await rt.resolveAgent(rt.sessionOfRoom(room))
-      if (typeof roomAgent?.inbox?.remove === 'function') {
-        for (const lane of [roomAgent.inbox.nextStep, roomAgent.inbox.nextTurn]) {
-          for (const message of Array.from(lane ?? [])) {
-            const src = message?.source
-            if (isFreshPostStopBotPost(src)) continue
-            const cancelable = src?.kind === SOURCE_KIND
-              && ((src.role === 'post' && src.stopped !== true) || (src.role === 'goal' && src.goal !== 'draft'))
-            if (!cancelable) continue
-            rememberStoppedRelay(src.exchangeId)
-            rememberStoppedRelay(src.reportId)
-            roomAgent.inbox.remove(message.id)
-          }
-        }
-        pruneCommittedRoomInbox(room, roomAgent)
-      }
+      roomAgent = await rt.resolveAgent(rt.sessionOfRoom(room))
     } catch {}
+    let roomInboxChanged = false
+    if (typeof roomAgent?.inbox?.remove === 'function') {
+      for (const lane of [roomAgent.inbox.nextStep, roomAgent.inbox.nextTurn]) {
+        for (const message of Array.from(lane ?? [])) {
+          const src = message?.source
+          if (isFreshPostStopBotPost(src)) continue
+          const cancelable = src?.kind === SOURCE_KIND
+            && ((src.role === 'post' && src.stopped !== true) || (src.role === 'goal' && src.goal !== 'draft'))
+          if (!cancelable) continue
+          rememberStoppedRelay(src.exchangeId)
+          rememberStoppedRelay(src.reportId)
+          if (roomAgent.inbox.remove(message.id) !== false) roomInboxChanged = true
+        }
+      }
+      if (pruneCommittedRoomInbox(room, roomAgent) > 0) roomInboxChanged = true
+    }
+    const flushErrors = []
+    if (roomInboxChanged && roomAgent?.session !== undefined && typeof ctx.sessions?.flush === 'function') {
+      try {
+        const flushed = await ctx.sessions.flush(roomAgent.session)
+        if (flushed === false) {
+          flushErrors.push(new Error(`flushing cancelled room relays in ${room.name} failed`))
+        }
+      } catch (error) {
+        flushErrors.push(error)
+      }
+    }
     const liveAgents = ctx.get?.('agents')
     if (typeof liveAgents?.get === 'function') {
       for (const botId of room.members ?? []) {
         for (const sid of memberSessionIdsForRoom(room, botId)) {
           const liveMember = liveAgents.get(sid)
           if (liveMember === undefined) continue
-          if (pruneCancelledMemberRoomInbox(room.id, botId, liveMember) > 0) {
-            try { await ctx.sessions?.flush?.(liveMember.session) } catch {}
+          if (
+            pruneCancelledMemberRoomInbox(room.id, botId, liveMember) > 0
+            && liveMember.session !== undefined
+            && typeof ctx.sessions?.flush === 'function'
+          ) {
+            try {
+              const flushed = await ctx.sessions.flush(liveMember.session)
+              if (flushed === false) {
+                flushErrors.push(new Error(`flushing cancelled member inbox in ${room.name} failed`))
+              }
+            } catch (error) {
+              flushErrors.push(error)
+            }
           }
         }
       }
     }
+    if (flushErrors.length > 0) throw flushErrors[0]
   }
 
   async function stopOtherRoomWork(roomId, keepBotId) {
@@ -9302,7 +9331,11 @@ export function install(rt) {
         rt.warn('ds-bot: stopping work in %s failed: %s', room.name, result.reason)
       }
     }
-    await cancelRoomQueues(room)
+    try {
+      await cancelRoomQueues(room)
+    } catch (error) {
+      rt.warn('ds-bot: flushing cancelled room queues in %s failed: %s', room.name, error)
+    }
     if (cancelledLedger) {
       try { await rt.ledger.written?.(bookOf(room.id)) } catch {}
     }
@@ -9774,7 +9807,7 @@ export function install(rt) {
       }
     }
     stopRoomReports(room.id)
-    rt.goalUserStopped?.(room.id)
+    const goalParkSave = rt.goalUserStopped?.(room.id)
     // Establish the old-turn admission barrier BEFORE entering any async cleanup/retry stage
     // using the agent snapshot from stop entry (never a brand-new post-stop agent created while
     // cold session evidence was being read).
@@ -9913,7 +9946,7 @@ export function install(rt) {
       const currentRound = runningRound(room.id)
       if (currentRound === undefined || currentRound === entryRound) resetRoomChainProgress(room)
     }
-    await cancelRoomQueues(room, { bumpGen: false, stopGenLimit: stopEntryGen })
+    await attempt(() => cancelRoomQueues(room, { bumpGen: false, stopGenLimit: stopEntryGen }))
     clearPendingRoomLedgerRetry(room.id)
     const pass2ExcludeKeys = failedColdCancelKeys.size > 0
       ? new Set([...stopGuard.postStopKeys, ...failedColdCancelKeys])
@@ -9945,7 +9978,10 @@ export function install(rt) {
     if (postStopRoomAgent !== undefined) {
       const pruned = pruneCommittedRoomInbox(room, postStopRoomAgent)
       if (pruned > 0 && postStopRoomAgent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
-        await attempt(async () => ctx.sessions.flush(postStopRoomAgent.session))
+        await attempt(async () => {
+          const flushed = await ctx.sessions.flush(postStopRoomAgent.session)
+          if (flushed === false) throw new Error(`flushing pruned room inbox in ${room.name} failed`)
+        })
       }
       // Reconcile ONLY the active-turn unlanded claims belonging to this stop's frozen scope:
       // durably cancelled messages stay excluded, uncancelled siblings are restored once in
@@ -10049,6 +10085,7 @@ export function install(rt) {
         }
       }
     }
+    if (goalParkSave !== undefined) await attempt(() => goalParkSave)
     void settleRoomReports(room.id).catch(error => rt.warn('ds-bot: settling reports in %s failed: %s', room.name, error))
     if (failures.length > 0) throw failures[0]
     return round || stopped || cancelledDispatches > 0
