@@ -3719,7 +3719,7 @@ test('the loopback bridge carries the DSH schedule tools alongside the team tool
   const rt = {
     ctx,
     state: { bots: {}, localAgents: { custom: [{ id: 'x', name: 'X', command: process.execPath, args: [] }], sessions: {} } },
-    teamTools: [{ name: 'message_bot' }, { name: 'bot_remember' }],
+    teamTools: [{ name: 'message_bot' }, { name: 'bot_remember' }, { name: 'group_schedule_create' }],
     warn() {},
     save: async () => {},
   }
@@ -3727,7 +3727,7 @@ test('the loopback bridge carries the DSH schedule tools alongside the team tool
   t.after(() => ctx.dispose())
   const adapter = ctx.adapters?.[0]?.adapter
   assert.ok(adapter !== undefined, 'the local-agent adapter registered')
-  const given = ['message_bot', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', 'bash', 'read_file', 'delegate_work']
+  const given = ['message_bot', 'group_schedule_create', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', 'bash', 'read_file', 'delegate_work']
     .map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }))
   const bridged = adapter.deps.toolsFor({ tools: given }).map(tool => tool.name)
   // DSH's schedule tools cross: without them the CLI only has its native scheduler.
@@ -3735,6 +3735,9 @@ test('the loopback bridge carries the DSH schedule tools alongside the team tool
     assert.ok(bridged.includes(name), `${name} bridged`)
   }
   assert.ok(bridged.includes('message_bot'), 'team tools cross')
+  assert.ok(bridged.includes('group_schedule_create'), 'the scoped group schedule tool crosses as a team tool')
+  assert.ok(!adapter.deps.toolsFor({ tools: given.filter(tool => tool.name !== 'group_schedule_create') })
+    .some(tool => tool.name === 'group_schedule_create'), 'a CLI outside the group does not get the tool')
   // The harness's own tools and unlisted Bot-side tools stay out.
   for (const name of ['bash', 'read_file', 'delegate_work']) {
     assert.ok(!bridged.includes(name), `${name} stays out`)
@@ -4832,7 +4835,7 @@ test('failed CLI resume preserves a >2000-char request followed by a clock messa
   // doubled injection or a hash over the pre-refresh system both fail.
   assert.equal(freshPrompt.split('## Working inside DS Bot').length - 1, 1, 'bridge rules appear exactly once after the memory refresh')
   assert.equal(freshPrompt.split('schedule_create / schedule_list / schedule_view / schedule_edit').length - 1, 1, 'the schedule bridge line is not duplicated after the memory refresh')
-  const refreshedInstructions = `You are Kai.\n\n${currentSnap}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
+  const refreshedInstructions = `You are Kai.\n\n${currentSnap}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit, or group_schedule_create to post to the current group. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
   assert.equal(records.s1.promptHash, createHash('sha256').update(refreshedInstructions).digest('hex'), 'promptHash covers the refreshed instructions exactly once')
 
   // On Codex fallback thread/start (after thread/resume fails), startup developerInstructions
@@ -4904,7 +4907,7 @@ test('bridge rules reach ACP prompts exactly once with a matching promptHash, an
   // The recorded hash describes exactly what the prompt carried: the team's words
   // plus one copy of the rules — recomputed here byte for byte, so a doubled
   // injection or a hash over different content both fail.
-  const expectedInstructions = `${sysText}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
+  const expectedInstructions = `${sysText}\n## Working inside DS Bot\n- The tools of the user's team reach you through the MCP server named "dsbot". If they are not listed up front, discover and activate them with your tool-search facilities (such as search_tool/use_tool) before assuming they are missing.\n- Scheduled tasks, reminders and recurring automation for the user are created ONLY with the dsbot tools schedule_create / schedule_list / schedule_view / schedule_edit, or group_schedule_create to post to the current group. Never use your own built-in scheduler, cron, reminder, tasks or automation tools for them: those run outside the user's team, and the user can neither see nor manage what they create.`
   assert.equal(records.s1.promptHash, createHash('sha256').update(expectedInstructions).digest('hex'), 'promptHash covers the instructions exactly once')
 
   // Codex and Claude native channels stay verbatim after the same instructions.

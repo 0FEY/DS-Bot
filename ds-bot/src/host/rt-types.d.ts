@@ -216,6 +216,8 @@ export interface HostRuntime {
   cancelWorkByUser: any
   /** @owner src/host/bot-tasks.js */
   canMoveForeground: any
+  /** @owner src/host/schedules.js */
+  canScheduleInGroup: any
   /** @owner src/host/turns.js */
   canStopRoomActivity: any
   /** @owner src/host/secrets.js */
@@ -438,6 +440,8 @@ export interface HostRuntime {
   desiredModel: any
   /** @owner src/host/diagnostics.js */
   diagnostics: any
+  /** @owner src/host/schedules.js */
+  discardGroupSchedule: any
   /** @owner src/host/providers.js */
   discoverModels: any
   /** @owner src/host/dsh-adapter.js */
