@@ -89,13 +89,13 @@ async function start({ services = {} } = {}) {
         workspaces.set(workspace.id, workspace)
         return workspace
       },
-      archiveSession: async (sessionId, options) => {
+      archiveSession: async (sessionId) => {
         pastOwnersSeen.push([sessionId, rtRef?.pastOwners?.has?.(sessionId) === true, rtRef?.pastOwners?.get?.(sessionId) ?? null])
-        archived.push([sessionId, options])
+        archived.push(sessionId)
       },
     },
     sessionController: {
-      create: async (options) => ({ sessionId: `s${workspaces.size + agents.size}` }),
+      create: async () => ({ sessionId: `s${workspaces.size + agents.size}` }),
       resolveAgent: async (sessionId) => ({ agent: agentOf(sessionId) }),
       selectModel: async () => {},
       page: async () => ({ records: [], hasMore: false }),
@@ -103,12 +103,6 @@ async function start({ services = {} } = {}) {
     sessionTitle: { rename: async () => {} },
     sessions: { flush: async () => {} },
   })
-  const register = ctx.connection.fetch.register
-  let route
-  ctx.connection.fetch.register = (options) => {
-    route = options
-    return register(options)
-  }
   const rt = createRuntime(ctx, { home })
   rtRef = rt
   const tool = (name, args, sessionId) => rt.teamTools.find(d => d.name === name).execute(args, { agent: agentOf(sessionId), name, callId: 'c1' })
@@ -145,7 +139,7 @@ async function runFolderSwitch(host) {
   const answer = await host.tool('update_bot', { work_dir: host.project }, 'b')
   assert.equal(answer.includes('From your next step on'), true)
   assert.deepEqual(await host.preStep('b', [said('m1', 'keep working', 'e1')], 2), { kind: 'reject' })
-  await until(() => host.archived.some(([id]) => id === 'b'))
+  await until(() => host.archived.includes('b'))
   const freshId = host.state().bots.b.sessionId
   assert.notEqual(freshId, 'b')
   return freshId
