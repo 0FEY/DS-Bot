@@ -4,7 +4,7 @@
 // of Session ids, it boots the first-run check's profile instead and reports which of them it cannot read.
 // Follows DeepSeek Harness apps/desktop-host/src/index.ts (MIT); see NOTICE.
 import './install-socket-tos-guard.mjs'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { join, resolve, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { inspect } from 'node:util'
@@ -23,6 +23,13 @@ const send = (message) => new Promise((resolve, reject) => {
   if (!process.connected || process.send === undefined) { resolve(); return }
   process.send(message, (error) => { if (error === null) resolve(); else reject(error) })
 })
+
+// Tracks the errors thrown by the lifecycle's own IPC report writes — as opposed to engine
+// or business-logic errors that merely share a code with one, such as an EPIPE thrown by
+// the engine's own I/O. serve() reads the set to decide whether a run rejection is the
+// channel closing underneath the report. A WeakSet because the errors are not ours to
+// mutate, and identity is exactly the question being asked.
+const ipcWriteErrors = new WeakSet()
 
 // Boots the engine and returns the application promise and what the profile does once it is up.
 // Kept apart from the lifecycle in serve() so both halves run under the test's own seam.
@@ -92,26 +99,38 @@ const IPC_CLOSE_CODES = new Set(['EPIPE', 'ERR_IPC_CHANNEL_CLOSED', 'ERR_IPC_DIS
  *
  * The exit code is the Host's only report of how it ended — the shell reads a nonzero exit
  * as failure even when the fatal message raced its own stop. DSH's createProcessShutdown
- * coalesces every shutdown call to the FIRST code it sees, so a `shutdown(0)` already in
- * flight when the fatal error arrives cannot be re-coded — the controller would complete(0),
- * or worse forceExit(0) with process.exit(0) when disposal throws or outlives its timeout,
- * which no assignment to process.exitCode can undo. The design therefore keeps shutdown(0)
- * from ever being FIRST when a boot or finish failure is in play, and arms the failure
- * synchronously so nothing can slip underneath it:
+ * coalesces every shutdown call to the FIRST code it sees: once `shutdown(0)` has started,
+ * a fatal error cannot re-code it — complete(0) rewrites process.exitCode, and disposal
+ * that throws or outlives its timeout force-exits the process with `process.exit(0)`,
+ * which no later assignment can undo. The design therefore accepts two boundaries and
+ * covers everything else:
  *
  * - a graceful stop (the shell's `shutdown` message or a disconnect) asks for exit 0
- * - fatal() marks `failed` and `process.exitCode = 1` synchronously, before its first await,
- *   so a concurrent stop always observes the failure and no window exists where stop(0)
- *   locks the exit code while fatal() is still waiting on its report
- * - stop() awaits the boot-and-finish run before it touches the engine's controller. Every
- *   run-sourced fatal error is armed in the run's rejection handler, which runs one
- *   microtask before the awaiting stop continues, so the controller's first call is
- *   shutdown(1) for any boot or finish failure — even one surfacing while the shell's
- *   shutdown request waits
- * - a fatal error arriving from outside the run while a graceful disposal is already in
- *   flight cannot re-code the coalesced controller; it still arms the exit code synchronously
- *   and assigns it once more after the shutdown promise settles, so complete(0) is never
- *   the last word the event loop reads
+ * - fatal() marks `failed` and `process.exitCode = 1` synchronously when it is called,
+ *   and the coalescing promise is assigned before any of its work can re-enter fatal()
+ * - stop() never waits on an in-flight finish(): a finish() that hangs on slow I/O or a
+ *   stalled report would otherwise keep the engine's controller — and its timeout — from
+ *   ever starting, stranding the process forever. Instead stop() yields a small, fixed
+ *   number of microtasks, which is all a boot or finish failure that has ALREADY been
+ *   raised needs to propagate through run's rejection handler and arm `failed`; the
+ *   controller's first call is then coded 1 for every failure that exists when the stop
+ *   begins, while a genuinely pending finish() costs the stop nothing
+ * - a failure surfacing AFTER the controller's first call is the engine boundary above:
+ *   shutdown(0) stays coalesced and complete(0) stands, but fatal() still arms the exit
+ *   code synchronously, reports the fatal error, suppresses shutdown-complete, and
+ *   re-assigns exit 1 once the shutdown promise settles — the last word the event loop
+ *   reads. Only the timeout path is unrecoverable: a graceful disposal that hangs past
+ *   the controller's 5s budget force-exits with the latched 0 even if a fatal error
+ *   landed meanwhile. interrupt() could force-exit 1 sooner, but only by skipping the
+ *   disposal the engine needs; the Host keeps the graceful disposal and accepts the DSH
+ *   boundary
+ * - an IPC write error rejecting finish()'s report is the channel closing underneath
+ *   the write, not a Host failure — and ONLY the report write: the boot wraps the
+ *   sendMessage it hands to finish() so the tag can never stick to an engine EPIPE that
+ *   merely shares the code. Because Node delivers the channel error a turn before the
+ *   'disconnect' event, a written-but-dying channel can still look connected when the
+ *   rejection surfaces, so the decision yields a few event-loop turns for the close to
+ *   become observable before it reads as fatal
  * - `shutdown-complete` belongs to a graceful stop alone; it is suppressed the moment the
  *   Host has failed, whether the failure landed before or during the stop
  * - a Host without IPC (or with it already closed) still disposes its engine on a fatal
@@ -126,25 +145,45 @@ const IPC_CLOSE_CODES = new Set(['EPIPE', 'ERR_IPC_CHANNEL_CLOSED', 'ERR_IPC_DIS
  *   the lifecycle handles: stop never rejects, fatal never throws
  */
 export function serve(boot, { proc = process, sendMessage = send } = {}) {
+  // The boot reports through the lifecycle's own channel, wrapped so a rejection of the
+  // ready/checked report lands in the ipcWriteErrors set: only an error thrown by that
+  // write itself can then read as the channel closing. An EPIPE the engine's own logic
+  // throws — inside boot() or anywhere else in finish() — stays untracked and fatal.
+  const report = async (message) => {
+    try {
+      await sendMessage(message)
+    } catch (error) {
+      if (IPC_CLOSE_CODES.has(error?.code) && (typeof error === 'object' && error !== null)) ipcWriteErrors.add(error)
+      throw error
+    }
+  }
   // The boot starts once here; the run and a stop share its one promise. The boot reports
   // through the lifecycle's own channel so a test's sendMessage seam reaches finish() too.
-  const booted = Promise.resolve().then(() => boot(sendMessage))
+  const booted = Promise.resolve().then(() => boot(report))
   // `failed` is the one-way latch every stop observes, armed synchronously in fatal();
   // `fatalPromise` coalesces re-entrant calls to the one fatal shutdown in flight.
   let failed = false
   let fatalPromise
   let stopping
+  // Flipped by the run's handlers the moment they run, so stop() can tell a failure that
+  // has already propagated to the run (the handler has armed `failed`) from one that is
+  // still propagating through the promise machinery.
+  let runObserved = false
   const stop = (code = 0, { notify = true } = {}) => stopping ??= (async () => {
     try {
       // A boot that failed has nothing to shut down; the shell already has the failure.
       const { application } = await booted
       const running = await application.catch(() => undefined)
-      // The run must settle before the controller is invoked: its rejection handler arms
-      // `failed` one microtask before this continuation can observe the settled run, so the
-      // FIRST shutdown call DSH's coalescing controller ever sees is already coded 1 for a
-      // boot or finish failure. The settled run never rejects here — its handler swallows
-      // the rejection — and a healthy finished run costs one microtask.
-      await run.catch(() => undefined)
+      // Never await the run itself: a finish() still in flight — hung on slow I/O or a
+      // stalled report — must not keep the engine's controller (and its force-exit
+      // timeout) from ever starting. What the controller DOES need is every failure that
+      // already exists when the stop begins: that failure has already been raised inside
+      // finish(), and propagating it from finish()'s promise through run to the rejection
+      // handler that arms `failed` takes a fixed few microtasks, independent of what the
+      // rest of the engine is doing. This loop yields with that margin; runObserved ends
+      // it the moment the handler has actually run, and a genuinely pending finish()
+      // simply falls through to the shutdown without delaying it.
+      for (let i = 0; i < 3 && !runObserved; i += 1) await Promise.resolve()
       await running?.shutdown.shutdown(failed ? 1 : code)
     } catch {}
     // `failed` is read at this point, not before the awaits: a fatal error landing mid-stop
@@ -171,10 +210,13 @@ export function serve(boot, { proc = process, sendMessage = send } = {}) {
     void fatal(error).catch(() => undefined)
   })
 
-  const fatal = (error) => fatalPromise ??= (async () => {
-    // Everything up to the first await runs synchronously in the caller's frame: the latch
-    // and the exit code are armed before any concurrent stop or re-entrant fatal call can
-    // interleave, and the coalescing promise above already exists for the next caller.
+  const fatal = (error) => {
+    // The guard reads fatalPromise BEFORE it is assigned below: assigning the coalescing
+    // promise first keeps a sendMessage seam that synchronously re-enters fatal() — a
+    // throwing channel can call back into the lifecycle — from starting a second fatal
+    // shutdown before the first one's promise exists. The latch and the exit code arm in
+    // the caller's frame, before any concurrent stop can interleave.
+    if (fatalPromise !== undefined) return fatalPromise
     failed = true
     console.error(error)
     // The exit code stands even if nothing below finishes: a send without an answer keeps
@@ -182,31 +224,54 @@ export function serve(boot, { proc = process, sendMessage = send } = {}) {
     proc.exitCode = 1
     const message = error instanceof Error ? error.message : String(error)
     const diagnostic = inspect(error, { depth: 4, maxArrayLength: 50 }).slice(0, MAX_FATAL_DIAGNOSTIC_CHARS)
-    try {
-      await sendMessage({ type: 'fatal', message, diagnostic })
-    } catch {}
-    await stop(1, { notify: false })
-    // An out-of-band fatal error can still land while a graceful disposal is in flight;
-    // that controller is coalesced to code 0 and its complete() rewrote the exit code after
-    // the assignment above. The fatal error is the real end of this Host, so exit 1 has the
-    // last word the event loop can read. (Nothing can re-arm a process.exit(0) fired from
-    // the controller's timeout path — the ordering in stop() keeps shutdown(0) from ever
-    // being first for boot and finish failures, which is where fatal errors come from.)
-    proc.exitCode = 1
-    if (proc.connected) proc.disconnect()
-  })()
+    fatalPromise = Promise.resolve().then(async () => {
+      try {
+        await sendMessage({ type: 'fatal', message, diagnostic })
+      } catch {}
+      await stop(1, { notify: false })
+      // An out-of-band fatal error can still land while a graceful disposal is in flight;
+      // that controller is coalesced to code 0 and its complete() rewrote the exit code
+      // after the assignment above. The fatal error is the real end of this Host, so
+      // exit 1 has the last word the event loop can read. What it cannot undo is a
+      // process.exit(0) fired from the controller's timeout path during those same
+      // moments — see the module comment on the DSH boundary.
+      proc.exitCode = 1
+      if (proc.connected) proc.disconnect()
+    })
+    return fatalPromise
+  }
 
   const run = booted.then(({ finish }) => finish())
-  run.catch((error) => {
-    // finish() reporting ready/checked on a channel that broke mid-write rejects with an
-    // IPC error. When a graceful stop is already underway — or the channel is verifiably
-    // gone, meaning the disconnect stop is on its way — that rejection is the parent
-    // leaving, not a Host failure: turning it into fatal() would rewrite an orderly exit 0
-    // to 1. Only an intact channel makes the failure real — the shell is still there but
-    // will never see its ready.
-    if (!failed && IPC_CLOSE_CODES.has(error?.code) && (stopping !== undefined || proc.connected !== true)) return
-    void fatal(error).catch(() => undefined)
-  }).catch(() => undefined)
+  run.then(() => { runObserved = true }, (error) => {
+    runObserved = true
+    const benignIpc = async () => {
+      // finish() reporting ready/checked on a channel that broke mid-write rejects with a
+      // tagged IPC error. When a graceful stop is already underway — or the channel is
+      // verifiably gone, meaning the disconnect stop is on its way — that rejection is
+      // the parent leaving, not a Host failure: turning it into fatal() would rewrite an
+      // orderly exit 0 to 1. Node delivers the write error a turn before it emits
+      // 'disconnect' and flips `connected`, so a channel that is already closing can
+      // still look connected here; give the close a few event-loop turns to become
+      // observable. Only a verifiably intact channel makes the failure real — the shell
+      // is still there but will never see its ready.
+      for (let i = 0; i < 5; i += 1) {
+        if (stopping !== undefined || proc.connected !== true) return true
+        await new Promise((resolve) => { setImmediate(resolve) })
+      }
+      return stopping !== undefined || proc.connected !== true
+    }
+    const decide = async () => {
+      if (IPC_CLOSE_CODES.has(error?.code) && ipcWriteErrors.has(error) && !failed && await benignIpc()) {
+        // The channel is closing: the write failed because the parent is leaving. If the
+        // disconnect event somehow never arrives, the graceful stop still runs — a Host
+        // whose channel is gone has no one left to report to and must not linger.
+        if (stopping === undefined) void stop()
+        return
+      }
+      void fatal(error).catch(() => undefined)
+    }
+    void decide().catch(() => undefined)
+  })
   return { stop, fatal }
 }
 
@@ -235,13 +300,26 @@ const realpathOr = (file, fallback) => {
 // lexically while Electron's patched realpath resolves them, and `import.meta.url` never
 // matched `argv[1]` spelled through the link. The archive file itself is real though: split
 // at the `.asar` boundary, resolve the outer file with the filesystem's own truth, and
-// rejoin the inner part unchanged.
+// rejoin the inner part unchanged. The boundary is the filesystem's, not the spelling's:
+// a directory merely NAMED *.asar is not an archive, so the scan walks every candidate
+// prefix and splits only at one that is a real file — a `foo.asar/` directory wrapping a
+// deeper real `app.asar` must not shadow it. Where no archive file exists on disk at all,
+// the whole path falls back to the platform's lexical resolution, so relative spellings
+// still canonicalize to the same absolute path.
 export const canonical = (file, platform = process.platform) => {
-  const asar = /^(.+?\.asar)(?=[/\\]|$)(.*)$/isu.exec(file)
-  const spelling = asar !== null
-    ? join(realpathOr(asar[1], asar[1]), asar[2])
-    : realpathOr(file, resolveLexically(file, platform))
-  return foldDriveCase(spelling)
+  let spelling
+  const joiner = platform === 'win32' ? win32.join : join
+  for (const match of file.matchAll(/\.asar(?=[/\\]|$)/gisu)) {
+    const candidate = file.slice(0, match.index + match[0].length)
+    let isFile = false
+    try {
+      isFile = statSync(candidate).isFile()
+    } catch {}
+    if (!isFile) continue
+    spelling = joiner(realpathOr(candidate, candidate), file.slice(candidate.length))
+    break
+  }
+  return foldDriveCase(spelling ?? realpathOr(file, resolveLexically(file, platform)))
 }
 
 if (process.argv[1] !== undefined && canonical(process.argv[1]) === canonical(fileURLToPath(import.meta.url))) {

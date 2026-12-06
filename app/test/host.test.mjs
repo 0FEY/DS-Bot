@@ -475,9 +475,15 @@ describe('the process error listener and the benign IPC teardown', () => {
     assert.deepEqual(leakedRejections, [])
   })
 
-  test('a non-IPC finish failure during a graceful shutdown is still fatal', async () => {
-    // Suppression is scoped to the channel closing: a genuine engine failure surfacing in
-    // finish() — while the shell's shutdown is in flight — is coded 1 into the controller.
+  test('a non-IPC finish failure surfacing after the graceful stop still exits 1', async () => {
+    // Suppression is scoped to the channel closing: a genuine engine failure is never
+    // benign. The failure here surfaces only after the graceful stop has already invoked
+    // the controller — stop() must not hang on an in-flight finish(), so shutdown(0) is
+    // legitimately first — and the out-of-band fatal path is what the exit code then
+    // depends on: the fatal report still goes out, the exit code is re-armed after the
+    // coalesced controller's complete(0), and the process ends 1. (This is the DSH
+    // boundary documented on serve(): only a disposal outliving the controller's timeout
+    // could still force-exit 0.)
     let rejectFinish
     const finishGate = new Promise((resolve, reject) => { rejectFinish = reject })
     const shutdownCodes = []
@@ -492,29 +498,79 @@ describe('the process error listener and the benign IPC teardown', () => {
     proc.emit('message', { type: 'shutdown' })
     await tick()
     rejectFinish(new Error('the engine lost its database'))
-    await waitFor(() => proc.disconnects >= 1, 'finish the stop')
+    await waitFor(() => proc.disconnects >= 1 && sent.some(message => message?.type === 'fatal'), 'finish the stop')
     await tick()
-    assert.equal(proc.exitCode, 1)
-    assert.deepEqual(shutdownCodes, [1], 'the controller\'s first call is coded 1')
-    assert.deepEqual(sent.map(message => message?.type), ['fatal'], 'no shutdown-complete follows the fatal report')
+    assert.equal(proc.exitCode, 1, 'the fatal error owns the exit code in the end')
+    assert.deepEqual(shutdownCodes, [0],
+      'the controller was already invoked by the graceful stop; the failure is re-armed out of band')
+    const types = sent.map(message => message?.type)
+    assert.deepEqual(types, ['shutdown-complete', 'fatal'],
+      'the stop that predated the failure reports orderly; the failure is still reported after it')
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('an EPIPE finish failure that is not the report write is fatal even on a closed channel', async () => {
+    // The engine's own I/O can throw EPIPE too; it merely shares the code with the
+    // channel-closing write. Only the report write is tagged, so this rejection must take
+    // the fatal path even though the channel is verifiably gone — the shell reads the
+    // nonzero exit, which is the truth: the Host did fail.
+    const finishError = Object.assign(new Error('the engine lost its own pipe'), { code: 'EPIPE' })
+    const { proc, sent, disposal } = makeHost({ connected: false, finishError })
+    await waitFor(() => disposal.finished === 1, 'finish the fatal stop')
+    await tick()
+    assert.equal(proc.exitCode, 1, 'an untagged EPIPE is a fatal error, never the parent leaving')
+    assert.deepEqual(sent.map(message => message?.type), ['fatal'])
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('a fatal report send re-entering fatal() synchronously coalesces to one report and one promise', async () => {
+    // The seam can call back into the lifecycle from inside the fatal send itself. The
+    // coalescing promise must already exist at that point — assigned before the body runs
+    // — so the re-entrant call joins the one fatal shutdown instead of starting a second.
+    let inner
+    let host
+    const sender = async (message) => {
+      host.sent.push(message)
+      if (message?.type === 'fatal') inner ??= host.lifecycle.fatal(new Error('reentrant'))
+    }
+    host = makeHost({ sendMessage: sender })
+    await tick()
+    const outer = host.lifecycle.fatal(new Error('original'))
+    await waitFor(() => host.sent.some(message => message?.type === 'fatal'), 'send the fatal report')
+    assert.equal(inner, outer, 'the re-entrant call is handed the same coalescing promise')
+    await outer
+    await tick()
+    assert.equal(host.sent.filter(message => message?.type === 'fatal').length, 1,
+      'the fatal report goes out exactly once')
+    assert.equal(host.disposal.started, 1, 'the engine is disposed exactly once')
+    assert.equal(host.proc.exitCode, 1)
     assert.deepEqual(leakedRejections, [])
   })
 })
 
 describe('the entrypoint canonicalization', () => {
-  // The tests build a real symlinked directory holding a real (empty) asar file, so the
-  // filesystem itself answers which spelling is canonical. Windows may refuse symlinks
-  // without the developer privilege; both spellings fall back to the real directory then,
-  // which keeps every assertion true.
+  // The tests build a real symlinked directory holding a real (empty) asar FILE — the
+  // archive is a file in production, and the boundary scan must not accept a directory
+  // merely named *.asar — so the filesystem itself answers which spelling is canonical.
+  // Windows may refuse symlinks without the developer privilege; both spellings fall back
+  // to the real directory then, which keeps every assertion true.
   const paths = {}
   before(() => {
     const base = join(root, 'entrypoint')
     const real = join(base, 'real')
-    mkdirSync(join(real, 'app.asar'), { recursive: true })
-    // The asar is an archive FILE in production; a directory here keeps the inner path
-    // resolvable for the non-asar control case while the split logic only ever sees the
-    // prefix ending at `.asar`.
+    mkdirSync(real, { recursive: true })
+    writeFileSync(join(real, 'app.asar'), '')
     writeFileSync(join(real, 'entry.mjs'), '// entry')
+    // A directory named *.asar is not an archive: `foo.asar` below is a real directory
+    // that happens to wrap a deeper real archive file, and `actual.asar` is the symlink
+    // target that inner archive points at.
+    mkdirSync(join(real, 'foo.asar'), { recursive: true })
+    writeFileSync(join(real, 'actual.asar'), '')
+    let innerLinkWorks = false
+    try {
+      symlinkSync(join(real, 'actual.asar'), join(real, 'foo.asar', 'app.asar'), 'file')
+      innerLinkWorks = true
+    } catch {}
     const linked = join(base, 'linked')
     let linkWorks = false
     try {
@@ -524,6 +580,7 @@ describe('the entrypoint canonicalization', () => {
     paths.real = real
     paths.linked = linkWorks ? linked : real
     paths.linkWorks = linkWorks
+    paths.innerLinkWorks = innerLinkWorks
     paths.realCanonical = realpathSync.native(real)
   })
 
@@ -553,9 +610,29 @@ describe('the entrypoint canonicalization', () => {
     }
   })
 
-  test('an asar path whose archive does not exist falls back consistently', () => {
+  test('an asar path whose archive does not exist falls back to the resolved whole path', () => {
+    // No .asar FILE exists anywhere on this path, so there is no archive boundary to
+    // split at: the whole spelling resolves lexically, and a relative spelling of the
+    // same missing path must canonicalize to the same absolute path — the entrypoint
+    // guard compares import.meta.url (always absolute) with argv[1] (however spelled).
     const missing = join(paths.realCanonical, 'missing.asar', 'src', 'host.mjs')
     assert.equal(canonical(missing), canonical(missing), 'unresolvable paths still compare equal to themselves')
+    const cwd = process.cwd()
+    const relative = join('.', 'missing.asar', 'src', 'host.mjs')
+    assert.equal(canonical(relative), canonical(join(cwd, 'missing.asar', 'src', 'host.mjs')),
+      'a relative spelling of a missing archive resolves to the same absolute path')
+  })
+
+  test('a directory named *.asar does not shadow the real archive file inside it', () => {
+    // The scan walks the boundary candidates: `foo.asar` is a directory, so the split
+    // must happen at the real archive file inside it. The inner archive is a symlink
+    // here, which makes the boundary observable: realpath at the correct boundary
+    // resolves it to `actual.asar`, while a blind split at the directory's name would
+    // keep the `app.asar` spelling in the path.
+    if (!paths.innerLinkWorks) return
+    const input = join(paths.real, 'foo.asar', 'app.asar', 'src', 'host.mjs')
+    assert.equal(canonical(input), join(paths.realCanonical, 'actual.asar', 'src', 'host.mjs'),
+      'the split happens at the real archive file, resolved with the filesystem\'s own truth')
   })
 
   test('the canonical form of a real file is its realpath, with the drive letter folded', () => {
@@ -584,6 +661,19 @@ describe('the entrypoint canonicalization', () => {
       assert.equal(upper, lower, 'the comparison never depends on how the shell spelled the launch')
       assert.equal(upper.startsWith('c:'), true, 'both sides fold to lowercase')
     }
+  })
+
+  test('windows spellings compare equal across separators and drive casing', () => {
+    // `C:/App/app.asar/src/host.mjs` and `c:\App\app.asar\src\host.mjs` are the same
+    // file; on non-Windows hosts these paths exist nowhere, so the exercise is the
+    // lexical win32 resolution — which must still normalize both to one spelling,
+    // including the separators the win32 joiner emits when an archive boundary is found.
+    const forward = canonical('C:/App/app.asar/src/host.mjs', 'win32')
+    const backward = canonical('c:\\App\\app.asar\\src\\host.mjs', 'win32')
+    assert.equal(forward, backward, 'separator style and drive casing never decide the comparison')
+    assert.equal(forward, 'c:\\App\\app.asar\\src\\host.mjs', 'the win32 resolution normalizes both to backslashes')
+    const mixed = canonical('C:/App\\app.asar/src\\host.mjs', 'win32')
+    assert.equal(mixed, forward, 'mixed separators in one spelling fold the same way')
   })
 })
 
@@ -649,7 +739,11 @@ const shutdown = createProcessShutdown(async () => {
 // so finish() reports through the same channel a test can break. 'race' is a boot-phase
 // fatal the parent triggers with fail-now; HOST_FIXTURE_GATE_FINISH holds finish() open
 // until finish-now so the parent can land its shutdown first; HOST_FIXTURE_READY_DELAY_MS
-// delays the report past a parent's disconnect.
+// delays the report past a parent's disconnect. 'hung' never settles — the stopped Host
+// must exit anyway. 'sync-spin' burns CPU inside finish(), the way engine work between the
+// boot and the ready report can block the event loop while the parent disconnects.
+// 'nonipc-epipe' throws an EPIPE of the engine's own — a failure that only shares its code
+// with the channel closing — after the parent has already disconnected.
 const boot = async (report) => ({
   application: Promise.resolve({ shutdown }),
   finish: async () => {
@@ -658,10 +752,34 @@ const boot = async (report) => ({
       await failing
       return
     }
+    if (mode === 'hung') {
+      await new Promise(() => {})
+      return
+    }
+    if (mode === 'nonipc-epipe') {
+      await new Promise(resolve => { setTimeout(resolve, Number(process.env.HOST_FIXTURE_FAIL_DELAY_MS || '150')) })
+      throw Object.assign(new Error('the engine lost its own pipe'), { code: 'EPIPE' })
+    }
     if (process.env.HOST_FIXTURE_GATE_FINISH === '1') await finishGate
+    const spinMs = Number(process.env.HOST_FIXTURE_SYNC_SPIN_MS || '0')
+    if (mode === 'sync-spin' || spinMs > 0) {
+      const until = Date.now() + (spinMs || 500)
+      while (Date.now() < until) {}
+    }
     const delay = Number(process.env.HOST_FIXTURE_READY_DELAY_MS || '0')
     if (delay > 0) await new Promise(resolve => { setTimeout(resolve, delay) })
-    await report({ type: 'ready', url: 'http://127.0.0.1:1/', injections: [] })
+    // Observability for the disconnect-during-synchronous-work test: the write must be
+    // attempted while 'connected' still reads true and then genuinely fail on the dying
+    // channel — a short-circuit on an already-observed close would prove nothing about
+    // the lifecycle's ordering. (String concatenation only: this source lives inside a
+    // template literal.)
+    process.stderr.write('report-attempt connected=' + String(process.connected) + '\\n')
+    try {
+      await report({ type: 'ready', url: 'http://127.0.0.1:1/', injections: [] })
+    } catch (error) {
+      process.stderr.write('report-failed code=' + String(error && error.code) + '\\n')
+      throw error
+    }
   },
 })
 serve(boot, { sendMessage })
@@ -773,33 +891,90 @@ describe('the Host lifecycle in real forked children', () => {
     assert.equal(stderr.includes('UNHANDLED'), false)
   })
 
-  test('a graceful shutdown landing before finish() completes still exits 0', async (t) => {
-    // The shell can ask for shutdown while the engine is still finishing its boot report;
-    // stop() settles the run first, then disposes — exit 0 with the report still delivered.
+  test('a hung finish() does not block a shutdown message from exiting the process', async (t) => {
+    // The regression from the review: finish() never settles — a stalled report write,
+    // slow I/O, anything — and the stop used to await it before touching the engine's
+    // controller, so no shutdown call ever started and no force-exit timeout ever ran.
+    // The stop must invoke the controller without the run: disposal finishes, the process
+    // drains and exits 0 promptly — the 20s fixture timeout failing is exactly what the
+    // old behavior did here.
+    const startedAt = Date.now()
     const { code, messages, report, stderr } = await runFixture(t, {
-      mode: 'graceful',
-      env: { HOST_FIXTURE_GATE_FINISH: '1' },
+      mode: 'hung',
       act: async (child) => {
         await new Promise(resolve => { setTimeout(resolve, 50) })
         child.send({ type: 'shutdown' })
-        await new Promise(resolve => { setTimeout(resolve, 80) })
-        child.send({ type: 'finish-now' })
       },
     })
-    assert.equal(code, 0, `a shutdown during finish() must exit 0 (stderr: ${stderr.slice(-500)})`)
-    assert.equal(messages.some(message => message?.type === 'ready'), true, 'the finish report is still delivered')
+    assert.equal(code, 0, `a hung finish() must not strand the shutdown (stderr: ${stderr.slice(-500)})`)
+    assert.ok(Date.now() - startedAt < 15_000, 'the exit is prompt, not the fixture timeout')
     assert.equal(messages.some(message => message?.type === 'shutdown-complete'), true)
     assert.equal(messages.some(message => message?.type === 'fatal'), false)
     assert.equal(report.unhandled, 0)
   })
 
+  test('a hung finish() does not block a parent disconnect from exiting the process', async (t) => {
+    const { code, report, stderr } = await runFixture(t, {
+      mode: 'hung',
+      act: async (child) => {
+        await new Promise(resolve => { setTimeout(resolve, 50) })
+        child.disconnect()
+      },
+    })
+    assert.equal(code, 0, `a hung finish() must not strand the disconnect stop (stderr: ${stderr.slice(-500)})`)
+    assert.equal(report.unhandled, 0)
+  })
+
+  test('a parent disconnect during synchronous work in finish() exits 0', async (t) => {
+    // The exact ordering the review pinned down: engine work between the boot and the
+    // ready report can block the event loop, so the parent's disconnect is delivered
+    // while the child cannot observe it. When the loop turns again, finish() writes its
+    // report onto the dying channel while `connected` still reads true, the write fails
+    // with EPIPE a turn BEFORE 'disconnect' is emitted — and the rejection is still the
+    // parent leaving, not a failure: exit 0, no fatal report.
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'sync-spin',
+      act: async (child) => {
+        await new Promise(resolve => { setTimeout(resolve, 50) })
+        child.disconnect()
+      },
+    })
+    assert.equal(code, 0, `the disconnect underneath the ready write must exit 0 (stderr: ${stderr.slice(-500)})`)
+    assert.match(stderr, /report-attempt connected=true/u,
+      'the report write was attempted while `connected` still read true — the ordering the review pinned down')
+    assert.match(stderr, /report-failed code=(EPIPE|ERR_IPC_CHANNEL_CLOSED|ERR_IPC_DISCONNECTED)/u,
+      'the write genuinely failed on the dying channel rather than short-circuiting on an observed close')
+    assert.equal(messages.some(message => message?.type === 'fatal'), false,
+      'a report write broken by the closing channel is never a fatal error')
+    assert.equal(report.unhandled, 0)
+  })
+
+  test('an engine EPIPE after the parent disconnected is fatal and exits 1', async (t) => {
+    // The channel is verifiably gone, yet this EPIPE is the engine's own failure — it is
+    // not the report write — so it must not be swept up as the parent leaving. The shell
+    // reads the nonzero exit, which is the truth: the Host failed.
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'nonipc-epipe',
+      act: async (child) => {
+        await new Promise(resolve => { setTimeout(resolve, 50) })
+        child.disconnect()
+      },
+    })
+    assert.equal(code, 1, `an engine EPIPE must exit 1 even with the channel closed (stderr: ${stderr.slice(-500)})`)
+    assert.equal(report.unhandled, 0)
+    assert.equal(messages.some(message => message?.type === 'fatal'), false,
+      'the report write short-circuits on the dead channel; the exit code is the report')
+  })
+
   test('a ready report broken with EPIPE during a graceful shutdown exits 0 instead of fatal', async (t) => {
     // The review's benign race end to end: the write of the ready report fails the way a
     // closing channel fails it, with the shell's shutdown already underway — the rejection
-    // must not turn the orderly stop into exit 1.
+    // must not turn the orderly stop into exit 1. The disposal is stretched so the stop is
+    // still in flight when the gated finish() writes its broken report: the stop no longer
+    // waits for finish(), so without the stretch the child would already have disconnected.
     const { code, messages, report, stderr } = await runFixture(t, {
       mode: 'ready-epipe',
-      env: { HOST_FIXTURE_GATE_FINISH: '1' },
+      env: { HOST_FIXTURE_GATE_FINISH: '1', HOST_FIXTURE_DISPOSE_MS: '300' },
       act: async (child) => {
         child.send({ type: 'shutdown' })
         await new Promise(resolve => { setTimeout(resolve, 40) })
