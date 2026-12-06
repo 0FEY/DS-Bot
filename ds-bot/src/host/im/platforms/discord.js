@@ -161,12 +161,20 @@ export default {
       // cannot strand the connection in `ready`.
       const nextGen = ++generation
       clearTimeout(heartbeatTimer)
+      clearTimeout(reconnectTimer)
       socket = undefined
       try { target.close(4000, reason) } catch { /* already gone */ }
       handlers.onStatus({ state: 'connecting' })
       scheduleReconnect(nextGen)
     }
+    // Bounded wait for a CLOSING/CLOSED socket to deliver its real `'close'` event
+    // (which carries fatal codes like 4004) before the watchdog forces a drop.
+    const CLOSING_GRACE_MS = 5_000
     const send = (gen, target, packet) => {
+      if (stopped || generation !== gen || socket !== target) return false
+      // A CLOSING socket may still be finishing its TCP close handshake to deliver
+      // a fatal close code (e.g. 4004). Do not detach immediately; let the
+      // heartbeat watchdog hold the socket through one bounded grace window.
       if (target?.readyState !== 1) return false
       // A write can throw on a half-dead transport. Letting it escape beat()
       // crashed the process as an uncaught exception inside a timer, so drop the
@@ -180,14 +188,29 @@ export default {
       }
     }
     const heartbeat = (gen, target) => send(gen, target, { op: 1, d: sequence ?? null })
-    const scheduleHeartbeat = (interval, gen, next) => {
+    const scheduleHeartbeat = (interval, gen, next, { initialClosing = false } = {}) => {
       clearTimeout(heartbeatTimer)
       heartbeatAcked = true
+      let closingGraceUsed = initialClosing
       const beat = () => {
         // A timer armed by a replaced or stopped connection must not touch the
         // new generation's socket: it read the shared `socket` and closed the
         // live one for a heartbeat the dead one missed.
         if (stopped || generation !== gen || socket !== next) return
+        // Give a CLOSING/CLOSED socket one bounded grace window to deliver its
+        // real `'close'` event (including fatal codes like 4004) even if the
+        // prior heartbeat was still unacknowledged, then force-drop if stuck.
+        if (next.readyState !== 1) {
+          if (!closingGraceUsed) {
+            closingGraceUsed = true
+            heartbeatTimer = setTimeout(beat, Math.min(interval, CLOSING_GRACE_MS))
+            heartbeatTimer.unref?.()
+            return
+          }
+          dropSocket(gen, next, 'Heartbeat lost')
+          return
+        }
+        closingGraceUsed = false
         if (!heartbeatAcked) {
           dropSocket(gen, next, 'Heartbeat lost')
           return
@@ -197,7 +220,8 @@ export default {
         heartbeatTimer = setTimeout(beat, interval)
         heartbeatTimer.unref?.()
       }
-      heartbeatTimer = setTimeout(beat, interval * Math.random())
+      const firstDelay = initialClosing ? Math.min(interval, CLOSING_GRACE_MS) : interval * Math.random()
+      heartbeatTimer = setTimeout(beat, firstDelay)
       heartbeatTimer.unref?.()
     }
 
@@ -294,6 +318,7 @@ export default {
       if (stopped) return
       const gen = ++generation
       clearTimeout(heartbeatTimer)
+      clearTimeout(reconnectTimer)
       const previous = socket
       socket = undefined
       try { previous?.close(1000, 'replaced') } catch { /* already gone */ }
@@ -317,15 +342,17 @@ export default {
         return
       }
       next.addEventListener('message', (event) => {
-        if (stopped || generation !== gen) return
+        if (stopped || generation !== gen || socket !== next) return
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (Number.isSafeInteger(packet.s)) sequence = packet.s
         if (packet.op === 10) {
-          scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next)
-          send(gen, next, resume && sessionId
+          const sent = send(gen, next, resume && sessionId
             ? { op: 6, d: { token, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token, intents: INTENTS, properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
+          if (!stopped && generation === gen && socket === next) {
+            scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next, { initialClosing: !sent })
+          }
           return
         }
         if (packet.op === 11) { heartbeatAcked = true; return }
@@ -365,8 +392,13 @@ export default {
       next.addEventListener('close', (event) => {
         // The identity checks come first: a close event on a replaced socket must
         // not clear the live generation's heartbeat timer or double its reconnect.
+        // Detach the socket and advance generation before branching so a fatal
+        // close cannot be resurrected by a late message on the closed socket.
         if (stopped || generation !== gen || socket !== next) return
+        const nextGen = ++generation
         clearTimeout(heartbeatTimer)
+        clearTimeout(reconnectTimer)
+        socket = undefined
         const code = event?.code
         if (FATAL_CLOSE_CODES.has(code)) {
           sessionId = undefined
@@ -376,7 +408,7 @@ export default {
           return
         }
         handlers.onStatus({ state: 'connecting' })
-        scheduleReconnect(gen)
+        scheduleReconnect(nextGen)
       })
       next.addEventListener('error', () => {})
     }
