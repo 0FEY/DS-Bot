@@ -801,6 +801,36 @@ test('memory.js WAL recovery enforces pending.json + memoryDir durability barrie
   assert.equal(existsSync(topicTarget), true)
 })
 
+test('memory.js publish() syncs both memory/ and its parent directory even when .seen created memory/ first', { skip: process.platform === 'win32' ? 'syncDir is a no-op on Windows' : false }, async (t) => {
+  const cleanup = createCleanup(t)
+  const home = cleanup.dir('ds-bot-flush-publish-parent-')
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home })
+  cleanup.dispose(() => ctx.dispose())
+  await rt.load()
+
+  const tool = (name, args, sessionId) => rt.teamTools.find(d => d.name === name).execute(args, { agent: { id: sessionId } })
+  // Pre-create memory/ (as freshMemoryView/.seen does) without syncing home.
+  const memoryDir = join(home, 'memory')
+  mkdirSync(memoryDir, { recursive: true })
+  const pendingTarget = join(memoryDir, PENDING_FILE)
+  const topicTarget = join(memoryDir, 'bots', 'b2', 'parentsync.md')
+
+  const spy = await spyFs(cleanup, home)
+  const reply = await tool('bot_remember', { text: 'Sync parent dir on normal publish', topic: 'parentsync' }, 'b2')
+  assert.match(reply, /Saved/i)
+
+  const pendingRenameIdx = spy.events.findIndex(e => (e.op === 'rename' || e.op === 'renameSync') && e.dst === pendingTarget)
+  const topicRenameIdx = spy.events.findIndex(e => (e.op === 'rename' || e.op === 'renameSync') && e.dst === topicTarget)
+  const memSyncIdx = findIndexAfter(spy.events, pendingRenameIdx, e => e.op === 'sync:done' && e.path === memoryDir)
+  const parentSyncIdx = findIndexAfter(spy.events, pendingRenameIdx, e => e.op === 'sync:done' && e.path === home)
+  assert.ok(pendingRenameIdx >= 0 && topicRenameIdx > pendingRenameIdx)
+  assert.ok(memSyncIdx > pendingRenameIdx && memSyncIdx < topicRenameIdx, 'publish() must sync memory/ before applySteps()')
+  assert.ok(parentSyncIdx > pendingRenameIdx && parentSyncIdx < topicRenameIdx, 'publish() must sync dirname(memory/) before applySteps() even when memory/ already existed')
+  assert.equal(existsSync(pendingTarget), false)
+})
+
 test('memory.js WAL replay syncs all ancestor directories under memoryRoot even when mkdir returns undefined', { skip: process.platform === 'win32' ? 'syncDir is a no-op on Windows' : false }, async (t) => {
   const cleanup = createCleanup(t)
   const home = cleanup.dir('ds-bot-flush-ancestors-')

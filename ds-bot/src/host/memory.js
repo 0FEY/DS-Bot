@@ -1150,13 +1150,15 @@ export function install(rt) {
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)
     const pendingFile = pendingPath(root)
-    const pendingDir = dirname(pendingFile)
+    const pendingDir = resolve(dirname(pendingFile))
+    const pendingParent = dirname(pendingDir)
     const pendingCreated = await writeText(pendingFile, text, signal === undefined ? undefined : () => {
       signal.throwIfAborted()
       if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
     }, lease)
     const pendingDirs = new Set()
     collectMemoryDirs(pendingDirs, pendingDir)
+    if (pendingParent !== pendingDir) pendingDirs.add(pendingParent)
     collectCreatedDirs(pendingDirs, pendingCreated, pendingDir)
     try {
       for (const dir of pendingDirs) {
