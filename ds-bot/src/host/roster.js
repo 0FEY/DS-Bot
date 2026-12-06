@@ -674,13 +674,12 @@ export function install(rt) {
       const sessionPresetId = presetId !== undefined && !inherited && rt.isLocalAgentRef?.(modelRef) !== true
         ? await checkedPreset(presetId)
         : presetId
-      const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: sessionPresetId })
-      // Write the Bot record and queue its save before the next await, not after it:
-      // a write captures the state when it runs, so once this save is queued the
-      // record survives even a host crash on the way to it. Until now the record was
-      // only written after the folder recheck below — a crash inside that window
-      // lost the record while the Session was already on disk, the orphan of #1095.
+      ;(await prepareFolderRecheck())()
+      // The record enters the state only after the folder recheck: every privacy
+      // census during the build must not count a Bot that does not exist yet, and a
+      // creation that fails on the way cleans up instead of half-registering.
+      const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       state.bots[id] = {
         id,
         name: cleanName,
@@ -701,8 +700,6 @@ export function install(rt) {
         packs: [],
       }
       if (main) state.mainBotIds.push(id)
-      await rt.save()
-      ;(await prepareFolderRecheck())()
       const creator = createdBy === 'api:external' ? { name: 'The external API' } : rt.botOf(createdBy)
       const original = rt.botOf(copyOf)
       const language = rt.uiLanguage?.()
