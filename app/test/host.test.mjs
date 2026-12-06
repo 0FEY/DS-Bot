@@ -694,12 +694,14 @@ describe('the entrypoint canonicalization', () => {
     assert.equal(throughLink, direct)
   })
 
+  const foldDrive = (p) => p.replace(/^[A-Za-z]:/u, (drive) => drive.toLowerCase())
+
   test('a plain file entrypoint still resolves through the symlinked parent', () => {
     const throughLink = canonical(join(paths.linked, 'entry.mjs'))
     const direct = canonical(join(paths.realCanonical, 'entry.mjs'))
     assert.equal(throughLink, direct)
     if (paths.linkWorks) {
-      assert.equal(throughLink, realpathSync.native(join(paths.real, 'entry.mjs')))
+      assert.equal(throughLink, foldDrive(realpathSync.native(join(paths.real, 'entry.mjs'))))
     }
   })
 
@@ -724,7 +726,7 @@ describe('the entrypoint canonicalization', () => {
     // keep the `app.asar` spelling in the path.
     if (!paths.innerLinkWorks) return
     const input = join(paths.real, 'foo.asar', 'app.asar', 'src', 'host.mjs')
-    assert.equal(canonical(input), join(paths.realCanonical, 'actual.asar', 'src', 'host.mjs'),
+    assert.equal(canonical(input), foldDrive(join(paths.realCanonical, 'actual.asar', 'src', 'host.mjs')),
       'the split happens at the real archive file, resolved with the filesystem\'s own truth')
   })
 
@@ -734,7 +736,7 @@ describe('the entrypoint canonicalization', () => {
     // an already-real path. Either way canonical() must land on the real realpath — this
     // exercises the real filesystem behavior the entrypoint guard relies on.
     const file = join(paths.real, 'entry.mjs')
-    const real = realpathSync.native(file).replace(/^[A-Za-z]:/u, (drive) => drive.toLowerCase())
+    const real = foldDrive(realpathSync.native(file))
     assert.equal(canonical(file), real)
   })
 
