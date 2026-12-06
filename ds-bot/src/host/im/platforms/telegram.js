@@ -1,6 +1,6 @@
 // Telegram Bot API adapter: getUpdates long polling in, sendMessage out. Parts of the
 // protocol mapping follow dsh-im (MIT, © 2026 xmanrui — see NOTICE).
-import { chunkTelegram, toPlain } from '../format.js'
+import { chunkTelegram, hasVisibleTelegramText, toPlain } from '../format.js'
 import { discardBody, FILE_LIMIT, IMAGE_LIMIT, readCappedBytes } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
@@ -439,12 +439,18 @@ const points = text => Array.from(text).length
 const escapeHtmlChar = ch => (ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch)
 const escapedPoints = ch => (ch === '&' ? 5 : ch === '<' || ch === '>' ? 4 : 1)
 
+function trimTelegramEnd(text) {
+  const chars = Array.from(text)
+  while (chars.length > 0 && !hasVisibleTelegramText(chars.at(-1))) chars.pop()
+  return chars.join('')
+}
+
 // Longest trailing suffix of plain text whose plain and HTML-escaped forms both fit in `limit`
 // code points. Used when the appended tail itself exceeds a single Telegram message so we never
 // emit broken tags/entities or drop the answer on plain-text fallback.
 function plainTailPair(tail, limit) {
   const plain = toPlain(tail)
-  if (plain.trim() === '') return null
+  if (!hasVisibleTelegramText(plain)) return null
   const sliceTail = (source) => {
     const chars = Array.from(source)
     const kept = []
@@ -463,8 +469,8 @@ function plainTailPair(tail, limit) {
     return { html: kept.map(escapeHtmlChar).join(''), text }
   }
   const suffix = sliceTail(plain)
-  if (suffix.text.trim() !== '') return suffix
-  return sliceTail(plain.trimEnd())
+  if (hasVisibleTelegramText(suffix.text)) return suffix
+  return sliceTail(trimTelegramEnd(plain))
 }
 
 // The {html, text} pair an edit has to write. `send` spreads a long reply over several
@@ -489,7 +495,7 @@ function editedPair(text, sentLength) {
     // Nothing came after the sent part: the message keeps exactly the chunk it showed.
     return chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   }
-  if (tailChunks.length > 1 || points(tail.slice(tail.trimEnd().length)) >= TEXT_LIMIT) {
+  if (tailChunks.length > 1 || points(tail.slice(trimTelegramEnd(tail).length)) >= TEXT_LIMIT) {
     // The appended tail alone exceeds one message, including padding the chunker
     // may have dropped. Keep its full visible suffix, matching Discord and Feishu.
     return plainTailPair(tail, TEXT_LIMIT) ?? chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }

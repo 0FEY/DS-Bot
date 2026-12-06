@@ -323,6 +323,27 @@ test('send reaches the next paragraph when an oversized bold line ends in spaces
   ])
 })
 
+test('send reaches the next paragraph when an oversized bold line ends in zero-width spaces', async (t) => {
+  const api = await fakeApi()
+  api.replies.sendMessage = params => {
+    const visible = params.parse_mode === 'HTML' ? params.text.replace(/<\/?b>/g, '') : params.text
+    return visible.replaceAll('\u200B', '').trim() === ''
+      ? { error: 400, description: 'Bad Request: Text must be non-empty' }
+      : { result: { message_id: 7 } }
+  }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const padding = '\u200B'.repeat(7)
+  const text = '**' + 'x'.repeat(8178) + padding + '**\n\nnext'
+  await handle.send({ key: '5' }, { text })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.deepEqual(sends.map(call => call.params.text), [
+    '<b>' + 'x'.repeat(4089) + '</b>',
+    '<b>' + 'x'.repeat(4089) + '</b>',
+    padding + 'next',
+  ])
+})
+
 test('send retries every chunk of an oversized formatted line with matching plain text', async (t) => {
   const api = await fakeApi()
   api.replies.sendMessage = params => params.parse_mode === 'HTML'
@@ -538,6 +559,11 @@ test('over-limit formatted or escaped answers emit valid HTML and non-empty plai
   const paddedPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 87)
   assert.ok(paddedPatch, 'editMessageText called for whitespace-padded answer')
   assert.equal(paddedPatch.params.text, '— Saved', 'recovers non-blank answer instead of sending 4096 spaces')
+
+  const invisibleAnswer = `— Saved${'\u200B'.repeat(4096)}`
+  await handle.edit({ key: '5' }, 88, { text: `${card}\n${invisibleAnswer}`, sentLength: card.length })
+  const invisiblePatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 88)
+  assert.equal(invisiblePatch?.params.text, '— Saved', 'recovers non-blank answer instead of sending only zero-width spaces')
 })
 
 test('trimming a formatted card down to tag-only budget strips empty tags without a stray leading newline', async (t) => {

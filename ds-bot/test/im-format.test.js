@@ -557,6 +557,11 @@ test('Telegram merges only the whitespace that fits beside visible chunks', () =
     { html: first, text: first },
     { html: ' '.repeat(16) + 'next', text: ' '.repeat(16) + 'next' },
   ])
+  assert.deepEqual(chunkTelegram('**' + 'x'.repeat(26) + '   **\n\nnext', 20), [
+    { html: '<b>' + 'x'.repeat(13) + '</b>', text: 'x'.repeat(13) },
+    { html: '<b>' + 'x'.repeat(13) + '</b>', text: 'x'.repeat(13) },
+    { html: '   next', text: '   next' },
+  ])
   assert.deepEqual(chunkTelegram('~~' + ' '.repeat(12) + 'end~~', 5), [
     { html: '  end', text: '  end' },
   ])
@@ -564,6 +569,15 @@ test('Telegram merges only the whitespace that fits beside visible chunks', () =
   assert.deepEqual(chunkTelegram('[ ](https://x)'), [
     { html: '  (https://x)', text: '  (https://x)' },
   ])
+})
+
+test('Telegram drops invisible-only chunks without changing joined emoji in visible text', () => {
+  const invisible = ' \u200B\u200C\u200D\u2060\uFEFF\u2800\uFFFC\u{E0020}'
+  for (const markdown of [invisible, '**' + invisible + '**', '```\n' + invisible + '\n```']) {
+    assert.deepEqual(chunkTelegram(markdown), [])
+  }
+  const emoji = '👩\u200D💻'
+  assert.deepEqual(chunkTelegram(emoji), [{ html: emoji, text: emoji }])
 })
 
 test('Telegram does not send leading whitespace as a separate chunk before a limit-sized link', () => {

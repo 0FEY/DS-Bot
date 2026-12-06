@@ -242,6 +242,10 @@ const points = text => Array.from(text).length
 const HTML_ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"' }
 const unescapeHtml = text => text.replace(/&(?:amp|lt|gt|quot);/g, entity => HTML_ENTITIES[entity])
 
+// TDLib treats format controls, Braille blank, object replacement and supplementary
+// tags as empty even where JS trim() would leave them.
+export const hasVisibleTelegramText = text => /[^\p{White_Space}\p{Cc}\p{Cf}\u2800\uFFFC\u{E0000}-\u{E007F}]/u.test(text)
+
 function cutInlineHtml(html, text, limit) {
   const chunks = []
   const tags = []
@@ -288,7 +292,7 @@ function cutInlineHtml(html, text, limit) {
       const content = !link.formatted && link.label === link.url ? link.url : `${link.label} (${link.url})`
       const markup = html.slice(link.start, match.index + token.length)
       const wrapperWidth = tags.reduce((width, name) => width + name.length * 2 + 5, 0)
-      if (link.label.trim() === '' || points(markup) + wrapperWidth > limit || points(content) > limit) {
+      if (!hasVisibleTelegramText(link.label) || points(markup) + wrapperWidth > limit || points(content) > limit) {
         for (const char of content) if (!append(escapeHtml(char), char)) return undefined
       } else if (!append(markup, content)) return undefined
       link = undefined
@@ -333,29 +337,30 @@ function cutEscapedText(text, limit) {
 function withoutBlankTelegramChunks(chunks, limit) {
   const visible = []
   let whitespace = { html: '', text: '' }
-  const within = (space, content) => codeUnitIndex(space, Math.max(0, Math.floor(limit) - points(content)))
+  const room = content => Math.max(0, Math.floor(limit) - points(content))
   const add = ({ html, text }) => {
     const body = unescapeHtml(html.replace(/<[^>]*>/g, ''))
-    if (body.trim() === '') {
-      if (text.trim() !== '') {
+    if (!hasVisibleTelegramText(body)) {
+      if (hasVisibleTelegramText(text)) {
         for (const part of cutEscapedText(text, limit)) add(part)
         return
       }
       // A blank chunk isn't a valid Telegram message, but its whitespace can
       // still fit next to the visible text in either neighboring message.
+      const previous = visible.at(-1)
+      const sharedRoom = previous === undefined ? 0 : Math.min(room(previous.html), room(previous.text))
       for (const field of ['html', 'text']) {
         const blank = field === 'html' ? body : text
-        const previous = visible.at(-1)
-        const cut = previous === undefined ? 0 : within(blank, previous[field])
+        const cut = codeUnitIndex(blank, sharedRoom)
         if (cut > 0) previous[field] += blank.slice(0, cut)
         whitespace[field] += blank.slice(cut)
       }
       return
     }
-    if (text.trim() === '') text = body
+    if (!hasVisibleTelegramText(text)) text = body
     visible.push({
-      html: whitespace.html.slice(0, within(whitespace.html, html)) + html,
-      text: whitespace.text.slice(0, within(whitespace.text, text)) + text,
+      html: whitespace.html.slice(0, codeUnitIndex(whitespace.html, room(html))) + html,
+      text: whitespace.text.slice(0, codeUnitIndex(whitespace.text, room(text))) + text,
     })
     whitespace = { html: '', text: '' }
   }
