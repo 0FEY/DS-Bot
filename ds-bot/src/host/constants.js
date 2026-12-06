@@ -81,7 +81,7 @@ export const AGENT_SESSION_TITLE_MAX = 80
 // served to one session can be shorter.
 export const TEAM_TOOLS = [
   'list_bots', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'list_bot_models',
-  'create_group', 'update_group', 'delete_group', 'group_todo', 'post_to_group', 'ask_user', 'show_view', 'prepare_ds_bot_issue',
+  'create_group', 'update_group', 'delete_group', 'group_todo', 'post_to_group', 'group_schedule_create', 'ask_user', 'show_view', 'prepare_ds_bot_issue',
   'request_secret', 'list_secrets', VAULT_SHELL_TOOL, 'group_relay', 'read_own_chat',
   'read_group_chat', 'bot_remember', 'bot_forget', 'bot_recall', 'read_browser', 'read_document',
   'list_capabilities', 'save_capability', 'delete_capability',
@@ -163,7 +163,7 @@ export const TASK_FORK_MAX_EVENTS = 600
 // Tools that only operate on group chats: hidden from non-Main Bots in zero groups,
 // and from Main Bots when the team has no groups yet (create_group stays available).
 export const GROUP_ONLY_TOOLS = [
-  'read_group_chat', 'post_to_group', 'group_todo', 'group_goal', 'group_task', 'update_group',
+  'read_group_chat', 'post_to_group', 'group_todo', 'group_goal', 'group_task', 'update_group', 'group_schedule_create',
 ]
 
 // Catalog feature-pack tools: hidden when a Bot has no catalog packs attached and no
