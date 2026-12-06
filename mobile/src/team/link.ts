@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AppState } from 'react-native'
+import { AppState, Platform } from 'react-native'
 import type { RpcClient } from '../../../link/src/index.ts'
 import { callBot, callBotState, openLink, type TeamState } from '../connection.ts'
 import { isAccountAuthError } from './cloud-auth-core.ts'
+import { probeDocumentStaging } from './document-staging.ts'
 import { ensureUnlock } from './gate'
 import { createNoticeCursor, type NoticeCursorAnswer } from './notices.ts'
 import { OPTIMISTIC, optimistic, withWrites, type Write } from './optimistic.ts'
@@ -343,6 +344,14 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         failStreak = 0
         activeBoot = helloResult.boot
         setHello(helloResult)
+        if (Platform.OS === 'android' && !helloResult.capabilities.includes('stage-file')) {
+          const connectedClient = client
+          void probeDocumentStaging((endpoint, payload) => callBot(connectedClient, endpoint, payload)).then(supported => {
+            if (supported && !stopped && clientRef.current === connectedClient) {
+              setHello({ ...helloResult, capabilities: [...helloResult.capabilities, 'stage-file'] })
+            }
+          })
+        }
         setOnline(true)
         setError(null)
         setAuthError(null)

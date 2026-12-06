@@ -35,7 +35,10 @@ before(async () => {
         return {
           format: 'module',
           shortCircuit: true,
-          source: `export const AppState = { addEventListener: (_ev, fn) => { globalThis.__syncTestHooks.setAppStateListener(fn); return { remove() {} } } }`,
+          source: `
+            export const AppState = { addEventListener: (_ev, fn) => { globalThis.__syncTestHooks.setAppStateListener(fn); return { remove() {} } } }
+            export const Platform = { get OS() { return globalThis.__syncTestHooks.platform } }
+          `,
         }
       }
       if (url === 'mock:../connection.ts') {
@@ -72,6 +75,7 @@ after(() => {
 })
 
 function mountUseTeamLink(options: {
+  platform?: string
   onStateCall: (payload: { since?: number; live?: string }) => Promise<TeamState>
   onCallBotState?: (endpoint: string, payload: unknown, state: unknown) => Promise<{ value: unknown; state?: TeamState }>
   onHelloCall?: () => Promise<{ api: number | null; capabilities: string[]; boot: string; seq: number }>
@@ -97,6 +101,7 @@ function mountUseTeamLink(options: {
   let opens = 0
 
   ;(globalThis as any).__syncTestHooks = {
+    platform: options.platform ?? 'ios',
     setAppStateListener(fn: (status: string) => void) { appStateListener = fn },
     useState(init: unknown) {
       const idx = cursor++
@@ -187,6 +192,27 @@ test('useTeamLink forwards hello and replay events to chat feed listeners in ord
   link.emit('stream', { phase: 'start', sessionId: 's1', attemptId: 'a1' })
   link.emit('stream', { text: 'Replay', sessionId: 's1', attemptId: 'a1' })
   assert.deepEqual(events, ['hello', 'stream', 'stream'])
+})
+
+test('Android discovers file staging on a legacy host without blocking the handshake', async (t) => {
+  let refuseProbe!: (failure: Error) => void
+  const link = mountUseTeamLink({
+    platform: 'android',
+    onStateCall: async () => ({ revision: 1, bots: [], rooms: [] }) as TeamState,
+    onRawCallBot: async (endpoint, payload) => {
+      assert.equal(endpoint, 'stage-file')
+      assert.deepEqual(payload, {})
+      return new Promise((_resolve, reject) => { refuseProbe = reject })
+    },
+  })
+  t.after(link.cleanup)
+  link.render()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(link.render().online, true)
+  assert.deepEqual(link.render().hello?.capabilities, [])
+  refuseProbe(Object.assign(new Error('Missing filename'), { code: 'bot/invalid' }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(link.render().hello?.capabilities, ['stage-file'])
 })
 
 test('useTeamLink continues polling after a transient state error and reconciles settled pending items', async (t) => {

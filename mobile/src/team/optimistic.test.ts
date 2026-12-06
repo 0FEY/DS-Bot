@@ -130,7 +130,7 @@ test('switching to a computer with a lower revision clears the old team and acce
         }
       }
       if (url === 'mock:react-native') {
-        return { format: 'module', shortCircuit: true, source: `export const AppState = { addEventListener: () => ({ remove() {} }) }` }
+        return { format: 'module', shortCircuit: true, source: `export const AppState = { addEventListener: () => ({ remove() {} }) }; export const Platform = { OS: 'ios' }` }
       }
       if (url === 'mock:../connection.ts') {
         return {
