@@ -4,7 +4,7 @@ import { useIsFocused, useNavigation } from '@react-navigation/native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import * as Haptics from 'expo-haptics'
 import { downloadFile } from '../team/file-download'
-import { PreviewError, fileTarget, previewFormat, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
+import { PreviewError, attachmentOpenMode, fileTarget, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
 import { shareFile } from '../team/share-file'
 import type { Agent, Approval, Bot, Question, Room } from '../connection.ts'
 import { createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
@@ -376,15 +376,9 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     }, (failure: { code?: string; message?: string }) => setFileError(failure?.message ?? t('This file cannot be read here')))
   }, [call])
   const openFile = useCallback((file: FileRef) => {
-    if (Platform.OS !== 'android') {
-      if (file.attachmentId === undefined) saveFile(file)
-      else readLongMessage(file)
-      return
-    }
-    if (previewFormat(file.name) === undefined) {
-      saveFile(file)
-      return
-    }
+    const mode = attachmentOpenMode(file, Platform.OS === 'android')
+    if (mode === 'save') { saveFile(file); return }
+    if (mode === 'text') { readLongMessage(file); return }
     previewRequest.current?.abort()
     const request = new AbortController()
     previewRequest.current = request
