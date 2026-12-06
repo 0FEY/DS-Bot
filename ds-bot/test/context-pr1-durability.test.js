@@ -33,6 +33,7 @@ async function bootRealDshBot(t, {
   defaultMaxTokens = 4_000,
   checkRatio = 0.4,
   withPruner = true,
+  withPersistence = false,
   prunerConfig,
   onTurn,
   onSteward,
@@ -43,6 +44,11 @@ async function bootRealDshBot(t, {
 } = {}) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-pr1-ctx-')))
   const root = new Context()
+  if (withPersistence) {
+    const sessionsDir = join(home, 'sessions')
+    mkdirSync(sessionsDir, { recursive: true })
+    await root.plugin(JsonlPersistence, { root: sessionsDir, compression: 'none' })
+  }
   await mountAgentLoopTestDependencies(root)
   await root.plugin(TokenMeter)
   if (withPruner) await root.plugin(ToolResultPruner, prunerConfig ?? {})
@@ -198,13 +204,13 @@ async function bootRealDshBot(t, {
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   })
 
-  const runTurn = async (text, targetAgent = agent) => {
+  const runTurn = async (text, targetAgent = agent, source = { kind: 'user' }) => {
     const done = new Promise((resolve) => {
       const off = root.on('agent/status', ({ agent: a, status }) => {
         if (a.id === targetAgent.id && status === 'idle') { off(); resolve() }
       })
     })
-    targetAgent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+    targetAgent.followup(createUserMessage({ content: [{ type: 'text', text }], source }))
     await done
   }
 
@@ -1307,6 +1313,42 @@ test('recovery clears acknowledged originals after forward flush even when targe
   }
 })
 
+test('real DSH held recovery does not replay a logged legacy handoff across consecutive parts (#3349)', async (t) => {
+  const { root, rt, calls, runTurn, archived } = await bootRealDshBot(t, {
+    onTurn: async () => ({ text: 'received' }),
+    withPersistence: true,
+  })
+  const exchangeId = 'legacy-exchange'
+  const { agent: middle } = await root.sessionController.create({})
+  const { agent: fresh } = await root.sessionController.create({})
+  for (const [part, number] of [[middle, 2], [fresh, 3]]) {
+    await runTurn(`[Handoff · part ${number}]\nResume the same request`, part, {
+      kind: SOURCE_KIND, role: 'handoff', form: 'relay', handoff: true, resume: true, exchangeId,
+    })
+    assert.equal(await root.sessions.flush(part.session), true)
+  }
+  const receipts = () => fresh.session.snapshotEvents().filter(ev => ev.type === 'user/message'
+    && ev.data.source?.handoff === true && ev.data.source.exchangeId === exchangeId).length
+  const turns = () => calls.filter(call => call.kind === 'turn').length
+  assert.deepEqual([turns(), receipts()], [2, 1])
+
+  const bot = rt.state.bots.m1
+  bot.sessionId = fresh.id
+  bot.segments = [{ sessionId: 'm1', endedAt: 1 }, { sessionId: middle.id, endedAt: 2 }]
+  rt.chatOwners.set(middle.id, bot.id)
+  rt.chatOwners.set(fresh.id, bot.id)
+  rt.state.switching = {
+    m1: { botId: bot.id, handoffPending: true, handoffMeta: { resume: true, info: { exchangeId } } },
+  }
+  await rt.save()
+  await rt.heldBack()
+  await fresh.whenIdle()
+
+  assert.deepEqual([turns(), receipts()], [2, 1], 'do not restart the model turn or log another handoff')
+  assert.deepEqual(rt.state.switching, {})
+  assert.deepEqual(archived, ['m1'])
+})
+
 for (const corrupt of [true, false]) {
   test(`held recovery confirms a saved handoff ${corrupt ? 'from a corrupt source part' : 'without an injected agents service'} (#3349)`, async (t) => {
     const flushed = []
@@ -1482,6 +1524,28 @@ for (const corrupt of [true, false]) {
     assert.deepEqual(host.agentOf('s2').calls, [], 'do not replay the original handoff on the final part')
     assert.equal(host.state().switching.b, undefined)
     assert.ok(host.archived.some(([id]) => id === 'b'))
+  })
+}
+
+for (const middleReceipt of ['logged', 'inherited', 'wrong exchange']) {
+  test(`held recovery checks the ${middleReceipt} legacy link before settling a corrupt source (#3349)`, async (t) => {
+    const host = await makeCorruptHandoffChain(t)
+    const middle = host.agentOf('s1').session
+    const fresh = host.agentOf('s2')
+    const receipt = (exchangeId) => ({
+      type: 'user/message',
+      data: { source: { kind: SOURCE_KIND, handoff: true, resume: true, exchangeId } },
+    })
+    middle.inheritedEventCount = middleReceipt === 'inherited' ? 1 : 0
+    middle.snapshotEvents = (from = 0) => [receipt(middleReceipt === 'wrong exchange' ? 'other' : 'ex-corrupt')].slice(from)
+    fresh.session.snapshotEvents = () => [receipt('ex-corrupt')]
+    await host.rt.save()
+    await host.rt.heldBack()
+
+    const linked = middleReceipt === 'logged'
+    assert.equal(host.state().switching.b?.handoffPending, linked ? undefined : true)
+    assert.equal(host.archived.some(([id]) => id === 'b'), linked)
+    assert.deepEqual(fresh.calls, [])
   })
 }
 

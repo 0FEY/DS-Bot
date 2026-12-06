@@ -3156,13 +3156,14 @@ export function install(rt) {
       ? `[Handoff · part ${targetPart.number}]\n`
       : undefined
     const receiptSources = new Set([oldSessionId])
+    let legacySuccessor = immediateSuccessor
     const matchesExistingHandoff = (m) => {
       if (m?.source?.handoff !== true) return false
       if (m.source.handoffFrom !== undefined) {
         return receiptSources.has(m.source.handoffFrom)
           && (expectedExchangeId === undefined || m.source.exchangeId === expectedExchangeId)
       }
-      if (expectedExchangeId !== undefined) return immediateSuccessor && m.source.exchangeId === expectedExchangeId
+      if (expectedExchangeId !== undefined) return legacySuccessor && m.source.exchangeId === expectedExchangeId
       return legacyHeading !== undefined
         && (m.source.resume === true) === resume
         && textOf(m.content).startsWith(legacyHeading)
@@ -3172,19 +3173,24 @@ export function install(rt) {
       && oldPart !== undefined && targetPart !== undefined) {
       const intervening = parts.filter(part => part.number > oldPart.number && part.number < targetPart.number)
       const candidates = new Set(intervening.map(part => part.sessionId))
-      if (candidates.size > 0 && inspectHandoffState(fresh, (m) => m?.source?.handoff === true
-        && m.source.exchangeId === expectedExchangeId && candidates.has(m.source.handoffFrom)).state !== 'missing') {
+      const loggedReceipt = (session, matchesFrom) => session?.snapshotEvents?.(session.inheritedEventCount ?? 0)?.some((ev) => {
+        if (ev?.type !== 'user/message') return false
+        const source = ev.data?.source ?? ev.data?.message?.source
+        return source?.handoff === true && source.exchangeId === expectedExchangeId && matchesFrom(source.handoffFrom)
+      }) === true
+      const loggedLegacyTarget = candidates.size > 0 && loggedReceipt(fresh.session, from => from === undefined)
+      if (candidates.size > 0 && (loggedLegacyTarget || inspectHandoffState(fresh, (m) => m?.source?.handoff === true
+        && m.source.exchangeId === expectedExchangeId && candidates.has(m.source.handoffFrom)).state !== 'missing')) {
         // An intervening part must have logged a receipt from the proven chain;
-        // sharing an exchange or a place in the same thread does not prove continuity.
+        // an untagged receipt can only link its immediate predecessor.
+        let previousLinked = true
         for (const { sessionId } of intervening) {
-          const linkedFrom = session => session?.snapshotEvents?.(session.inheritedEventCount ?? 0)?.some((ev) => {
-            if (ev?.type !== 'user/message') return false
-            const source = ev.data?.source ?? ev.data?.message?.source
-            return source?.handoff === true && source.exchangeId === expectedExchangeId && receiptSources.has(source.handoffFrom)
-          })
+          const linkedFrom = session => loggedReceipt(session, from => from === undefined ? previousLinked : receiptSources.has(from))
           const stored = await rt.inspectSession(sessionId, linkedFrom).catch(() => undefined)
-          if (stored?.value ?? linkedFrom((await rt.resolveLiveAgent(sessionId))?.session)) receiptSources.add(sessionId)
+          previousLinked = stored?.value ?? linkedFrom((await rt.resolveLiveAgent(sessionId))?.session)
+          if (previousLinked) receiptSources.add(sessionId)
         }
+        legacySuccessor = loggedLegacyTarget && previousLinked
         existing = inspectHandoffState(fresh, matchesExistingHandoff)
       }
     }
