@@ -275,24 +275,6 @@ test('a CLI whose sign-in check answered null still reads as signed out, not unk
   assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 1, 'shows Sign in when signed out')
 })
 
-test('a profile whose CLI has no sign-in check shows Sign-in unknown (#2648)', () => {
-  const view = {
-    available: true,
-    detected: [],
-    custom: [],
-    profiles: [{
-      id: 'work', baseRoute: 'local-minimax-code', route: 'local-minimax-code@work', name: 'work',
-      displayName: 'MiniMax Code (work)', available: true, version: '1.0.0', signIn: 'mcode', signedIn: null, signInCheckable: false,
-    }],
-  }
-  slots.length = 0
-  slots.push(view)
-  active = () => expand(module.exports.LocalAgentsPage({ run: () => {}, Row }))
-  rerender()
-  assert.match(text(concrete), /Sign-in unknown/)
-  assert.equal(collect(n => n.type === 'button' && text(n) === 'Sign in').length, 1, 'keeps the Sign in action')
-})
-
 test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager, or file fallbacks (#2479, #2684)', async (t) => {
   const { signedIn } = ENGINES['local-antigravity']
   const agy = '/bench/bin/agy'

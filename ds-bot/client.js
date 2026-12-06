@@ -70310,7 +70310,7 @@ function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlur
   const { copy: copy2, message } = useCopySignIn(profile.signIn);
   const version2 = shortVersion(profile.version);
   const canSignIn = profile.available !== false && Boolean(profile.signIn) && profile.signedIn !== true;
-  const status = profile.available === false ? t("Not installed") : profile.signedIn === true ? t("Signed in") : profile.signedIn === false ? t("Not signed in") : profile.signInCheckable === false ? t("Sign-in unknown") : null;
+  const status = profile.available === false ? t("Not installed") : profile.signedIn === true ? t("Signed in") : profile.signedIn === false ? t("Not signed in") : null;
   return (0, import_react75.createElement)(
     "div",
     { className: "bt-set-row bt-la-row" },

@@ -637,9 +637,6 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       version: baseFound?.version ?? null,
       signIn: signInFor(spec, baseFound?.path),
       signedIn: baseFound ? (pState?.signedIn ?? null) : null,
-      // Same distinction as `detected()`: a profile of a CLI without a sign-in check
-      // is unknown, not "not signed in" (#2648).
-      signInCheckable: baseFound !== undefined && signedInFor(spec, baseFound?.path) !== undefined,
     }
   }
   const profilesView = () => store().profiles
