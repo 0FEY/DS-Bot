@@ -744,7 +744,7 @@ export function TeamSidebar(props) {
     const state = slideRef.current
     if (state?.springs?.isRunning()) return
     const panel = document.querySelector('.bt-leftcol')
-    const column = chatRoom.columns()[0]
+    const column = document.querySelector('[data-bt-center]')
     if (!panel || !column) return
     const current = Number.parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current)
@@ -941,7 +941,7 @@ export function TeamSidebar(props) {
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : 0
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(run) : null
     const panel = document.querySelector('.bt-leftcol')
-    const column = chatRoom.columns()[0]
+    const column = document.querySelector('[data-bt-center]')
     if (observer && panel) observer.observe(panel)
     if (observer && column) observer.observe(column)
     window.addEventListener?.('resize', run)

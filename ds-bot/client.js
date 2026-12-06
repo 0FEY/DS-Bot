@@ -61305,7 +61305,7 @@ function TeamSidebar(props) {
     const state = slideRef.current;
     if (state?.springs?.isRunning()) return;
     const panel = document.querySelector(".bt-leftcol");
-    const column = chatRoom.columns()[0];
+    const column = document.querySelector("[data-bt-center]");
     if (!panel || !column) return;
     const current2 = Number.parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0;
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current2);
@@ -61481,7 +61481,7 @@ function TeamSidebar(props) {
     const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run2) : 0;
     const observer2 = typeof ResizeObserver === "function" ? new ResizeObserver(run2) : null;
     const panel = document.querySelector(".bt-leftcol");
-    const column = chatRoom.columns()[0];
+    const column = document.querySelector("[data-bt-center]");
     if (observer2 && panel) observer2.observe(panel);
     if (observer2 && column) observer2.observe(column);
     window.addEventListener?.("resize", run2);
