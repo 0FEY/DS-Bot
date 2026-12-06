@@ -780,7 +780,7 @@ export default {
             })
           } catch (error) {
             if (error && typeof error === 'object') {
-              if (error.timeout === true || error.afterHeaders === true) error.unknown = true
+              if (error.timeout === true || error.afterHeaders === true || error.overLimit === true) error.unknown = true
               if (parts.length > 0 && error.parts === undefined) error.parts = parts
             }
             throw error
@@ -897,7 +897,7 @@ export default {
             },
           })
         } catch (error) {
-          if (error?.timeout === true || error?.afterHeaders === true) error.unknown = true
+          if (error?.timeout === true || error?.afterHeaders === true || error?.overLimit === true) error.unknown = true
           throw error
         }
         const sendCode = answer?.ret ?? answer?.errcode
@@ -1133,7 +1133,10 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
         try {
           text = await readCappedText(response, CONTROL_BODY_LIMIT, deadlineSignal)
         } catch (error) {
-          if (error?.overLimit === true) throw error
+          if (error?.overLimit === true) {
+            error.afterHeaders = true
+            throw error
+          }
           const timedOut = isAbortOrTimeout(error, deadlineSignal, signal)
           const cause = error?.cause?.code ?? error?.cause?.message
           throw Object.assign(

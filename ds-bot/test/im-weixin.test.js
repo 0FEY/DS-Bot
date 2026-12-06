@@ -1156,3 +1156,61 @@ test('broken HTTP 200 acknowledgement on sendmessage marks unknown:true and pres
   assert.equal(caught.parts.length, 1, 'earlier acknowledged chunk must be preserved in error.parts')
   assert.ok(caught.parts[0].ids.includes('srv-chunk-1'))
 })
+
+test('oversized HTTP 200 acknowledgement on sendmessage marks unknown:true to prevent duplicate retries', async (t) => {
+  const server = createServer((req, res) => {
+    const url = req.url ?? '/'
+    req.resume()
+    req.on('end', () => {
+      if (url.includes('notifystart')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0 }))
+        return
+      }
+      if (url.includes('getupdates')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'b1' }))
+        return
+      }
+      if (url.includes('sendmessage')) {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': String(5 * 1024 * 1024),
+        })
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => {
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  const conn = await weixin.connect(
+    { ...FIELDS, baseUrl: base },
+    {
+      fetch: globalThis.fetch,
+      config: { api: base, fetchTimeoutMs: 2_000 },
+      runtime: { get: () => ({ contextTokens: { 'u1@im.wechat': 'ctx-1' } }), set: () => {} },
+      log: { warn: () => {} },
+    },
+    { onMessage: async () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => conn.stop())
+
+  let caught
+  try {
+    await conn.send({ key: 'u1@im.wechat', kind: 'dm' }, { text: 'hello' })
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, 'expected oversized ack to reject')
+  assert.equal(caught.overLimit, true)
+  assert.equal(caught.afterHeaders, true)
+  assert.equal(caught.unknown, true, 'oversized HTTP 200 sendmessage ack must be marked unknown to prevent duplicate send retries')
+})
