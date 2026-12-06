@@ -13341,3 +13341,274 @@ test('PR #3128 R40 P1-2: stop second scan preserves waiting members of a brand-n
     assert.equal(landed.length, 1, `witness ${bot.name} must have persisted C strictly once`)
   }
 })
+
+test('PR #3128 R41 P1-1: cold room stop awaiting readSessionEvidence blocks unpaused pre-stop A across queue and steer claims while preserving post-stop C', { timeout: 90000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  for (const mode of ['queue', 'steer']) {
+    const seed = await createRealDshWebHost(t)
+    const st = (await seed.postBot('state', {})).body.value
+    const chief = st.bots.find(b => b.id === st.mainBotId)
+    const writer = (await seed.postBot('create-bot', { name: `WriterR41Cold${mode}`, role: 'Writer' })).body.value
+    const room = (await seed.postBot('create-room', { name: `R41Cold${mode}`, members: [chief.id, writer.id], admin: chief.id })).body.value
+    const sid = seed.rt.sessionOfRoom(seed.rt.roomOf(room.id))
+    const book = `group-${room.id}`
+
+    const { agent: seedAgent } = await seed.root.sessionController.resolveAgent(sid)
+    const seedMaintAt = Promise.withResolvers()
+    const seedMaintGo = Promise.withResolvers()
+    const seedMaint = seedAgent.runMaintenance(() => { seedMaintAt.resolve(); return seedMaintGo.promise })
+    await Promise.race([seedMaintAt.promise, delay(5000).then(() => assert.fail(`${mode}: seed maintenance not started`))])
+    const ridA = randomUUID()
+    const markerA = `r41colda-${mode}-${randomUUID()}`
+    assert.deepEqual((await seed.postBot('send', { sessionId: room.id, requestId: ridA, mode: 'queue', text: `@${writer.name} ${markerA}` })).body, { ok: true, value: true })
+    assert.equal(await seed.root.sessions.flush(seedAgent.session), true)
+    assert.equal(seed.rt.ledger.records(book).filter(r => r.rpcId === ridA).length, 0, `${mode}: A must have no ledger row on seed disk`)
+    const snapDisk = seed.snapshotCrashDisk()
+    seedMaintGo.resolve()
+    await seedMaint
+    await seedAgent.whenIdle()
+
+    const cold = await createRealDshWebHost(t, { baseDir: snapDisk })
+    await cold.rt.load()
+    assert.equal(cold.root.get('agents').get(sid), undefined, `${mode}: room agent must start cold`)
+
+    const deliveredTexts = []
+    const origDeliver = cold.rt.deliver
+    cold.rt.deliver = function (args) {
+      if (args.roomId === room.id && args.role === 'room') deliveredTexts.push(String(args.text ?? ''))
+      return origDeliver.call(this, args)
+    }
+    const atEvidence = Promise.withResolvers()
+    const resumeEvidence = Promise.withResolvers()
+    const origReadEvidence = cold.rt.readSessionEvidence
+    let heldEvidence = false
+    let readSawC = false
+    const ridC = randomUUID()
+    const markerC = `r41coldc-${mode}-${randomUUID()}`
+    cold.rt.readSessionEvidence = async function (requested, ...args) {
+      if (requested === sid && !heldEvidence) {
+        heldEvidence = true
+        atEvidence.resolve()
+        await resumeEvidence.promise
+        const res = await origReadEvidence.call(this, requested, ...args)
+        readSawC = Array.isArray(res?.events) && res.events.some(e => JSON.stringify(e).includes(ridC))
+        return res
+      }
+      return origReadEvidence.call(this, requested, ...args)
+    }
+    t.after(() => {
+      resumeEvidence.resolve()
+      cold.rt.deliver = origDeliver
+      cold.rt.readSessionEvidence = origReadEvidence
+    })
+
+    const stopPromise = cold.postBot('stop-room-work', { roomId: room.id })
+    await Promise.race([atEvidence.promise, delay(6000).then(() => assert.fail(`${mode}: stop did not reach readSessionEvidence`))])
+
+    // Open room agent and send C via native sessionController.prompt WITHOUT pausing A in agent/pre-step.
+    const { agent } = await cold.root.sessionController.resolveAgent(sid)
+    const promptRes = await cold.root.sessionController.prompt(
+      { requestId: ridC, sessionId: sid, mode, content: [{ type: 'text', text: `@${writer.name} ${markerC}` }] },
+      AbortSignal.timeout(5000),
+    )
+    assert.equal(promptRes.accepted, true, `${mode}: native C must be accepted`)
+    assert.equal(await cold.root.sessions.flush(agent.session), true, `${mode}: C must flush to disk before cold evidence read`)
+
+    // Give DSH a brief window to attempt claiming/running unpaused A while stop is still paused on cold read.
+    await delay(120)
+    assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length, 0, `${mode}: A must be gated before user/message while cold evidence read is in flight`)
+
+    resumeEvidence.resolve()
+    const stopRes = await Promise.race([stopPromise, delay(8000).then(() => assert.fail(`${mode}: stop did not return`))])
+    assert.deepEqual(stopRes.body, { ok: true, value: true }, `${mode}: stop must report true because pre-stop cold A was cancelled`)
+    assert.equal(readSawC, true, `${mode}: cold evidence read must have observed flushed C on disk`)
+
+    await settle(() => (
+      agent.status === 'idle'
+      && !cold.rt.roomActive(room.id)
+      && agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridC).length === 1
+    ), 10000, `${mode}: post-stop C did not finish`)
+
+    const roomEvents = agent.session.snapshotEvents()
+    assert.equal(roomEvents.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length, 0, `${mode}: pre-stop A must land 0 user/message`)
+    assert.equal(roomEvents.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridC).length, 1, `${mode}: post-stop C must land 1 user/message`)
+    assert.equal(deliveredTexts.filter(txt => txt.includes(markerA)).length, 0, `${mode}: pre-stop A must have 0 member deliveries`)
+    assert.equal(deliveredTexts.filter(txt => txt.includes(markerC)).length, 1, `${mode}: post-stop C must have 1 member delivery`)
+
+    const cancelsA = cold.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridA)
+    const cancelsC = cold.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridC)
+    assert.equal(cancelsA.length, 1, `${mode}: pre-stop A must have 1 cancel record`)
+    assert.equal(cold.rt.ledger.isPersisted(book, cancelsA[0]), true, `${mode}: A cancel record must be persisted`)
+    assert.equal(cancelsC.length, 0, `${mode}: post-stop C must have 0 cancel records`)
+
+    assert.equal(await cold.root.sessions.flush(agent.session), true)
+    await cold.rt.ledger.flush()
+    const witness = await createRealDshWebHost(t, { baseDir: cold.snapshotCrashDisk() })
+    await witness.rt.load()
+    const wEv = await witness.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+    assert.equal(wEv.status, 'ok')
+    assert.equal(wEv.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length, 0, `${mode}: witness A must have 0 user/message`)
+    assert.equal(wEv.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridC).length, 1, `${mode}: witness C must have 1 user/message`)
+    assert.equal(witness.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridA).length, 1)
+    assert.equal(witness.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridC).length, 0)
+  }
+})
+
+test('PR #3128 R41 P1-2: old round stop resuming member resolveAgent after old turn exits never cancels brand-new post-stop round member turn', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const markerA = `r41olda-${randomUUID()}`
+  const markerC = `r41newc-${randomUUID()}`
+  const atOldChiefStream = Promise.withResolvers()
+  const releaseOldChiefStream = Promise.withResolvers()
+  const atNewChiefStream = Promise.withResolvers()
+  const releaseNewChiefStream = Promise.withResolvers()
+  const atStopMemberResolve = Promise.withResolvers()
+  const releaseStopMemberResolve = Promise.withResolvers()
+  let sid
+  let chiefSid
+  let chiefId
+  let roomId
+  let hostRef
+  let freshSignal
+  let sawOldChief = false
+  let sawNewChief = false
+
+  const host = await createRealDshWebHost(t, {
+    onStream: async (opts) => {
+      const actualSid = hostRef?.rt.originalSessionId?.(opts) ?? opts.sessionId
+      const currentChiefSid = hostRef?.rt.roomOf(roomId)?.sessions?.[chiefId]
+      if (actualSid === sid || typeof currentChiefSid !== 'string' || actualSid !== currentChiefSid) return
+      const joined = opts.messages.map(textOf).join('\n')
+      if (!sawOldChief && joined.includes(markerA)) {
+        sawOldChief = true
+        chiefSid = actualSid
+        atOldChiefStream.resolve()
+        await releaseOldChiefStream.promise
+      } else if (!sawNewChief && actualSid === chiefSid && joined.includes(markerC)) {
+        sawNewChief = true
+        freshSignal = opts.signal
+        atNewChiefStream.resolve()
+        await releaseNewChiefStream.promise
+      }
+    },
+  })
+
+  const st = (await host.postBot('state', {})).body.value
+  const chief = st.bots.find(b => b.id === st.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR41Member', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R41OldMemberStop', members: [chief.id, writer.id], admin: chief.id })).body.value
+  hostRef = host
+  roomId = room.id
+  chiefId = chief.id
+  sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  const book = `group-${room.id}`
+  assert.equal((await host.postBot('update-room', { id: room.id, mode: 'everyone' })).body.ok, true)
+
+  const directedC = []
+  const origDeliver = host.rt.deliver
+  host.rt.deliver = function (args) {
+    if (args.roomId === room.id && args.role === 'room' && String(args.text ?? '').includes(markerC)) {
+      directedC.push(args.toId)
+    }
+    return origDeliver.call(this, args)
+  }
+  const origResolveAgent = host.rt.resolveAgent
+  let heldChiefResolve = false
+  let armChiefResolve = false
+  host.rt.resolveAgent = async function (requested, ...args) {
+    if (armChiefResolve && chiefSid !== undefined && requested === chiefSid && !heldChiefResolve) {
+      heldChiefResolve = true
+      atStopMemberResolve.resolve()
+      await releaseStopMemberResolve.promise
+    }
+    return origResolveAgent.call(this, requested, ...args)
+  }
+  t.after(() => {
+    releaseOldChiefStream.resolve()
+    releaseNewChiefStream.resolve()
+    releaseStopMemberResolve.resolve()
+    host.rt.deliver = origDeliver
+    host.rt.resolveAgent = origResolveAgent
+  })
+
+  // 1. Open old round A; Chief is streaming, Writer is waiting.
+  const ridA = randomUUID()
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridA, text: markerA })).body, { ok: true, value: true })
+  await Promise.race([atOldChiefStream.promise, delay(8000).then(() => assert.fail('old Chief stream did not start'))])
+  const oldRound = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+  assert.ok(oldRound !== undefined, 'old round must be active')
+  assert.equal(oldRound.slots.find(s => s.id === chief.id)?.status, 'speaking')
+  assert.equal(oldRound.slots.find(s => s.id === writer.id)?.status, 'waiting')
+
+  // 2. Start stop-room-work and pause ONLY stopMemberWork's resolveAgent(chiefSid).
+  armChiefResolve = true
+  const stopPromise = host.postBot('stop-room-work', { roomId: room.id })
+  await Promise.race([atStopMemberResolve.promise, delay(6000).then(() => assert.fail('stop did not reach stopMemberWork resolveAgent(chiefSid)'))])
+  assert.equal(oldRound.abort.signal.aborted, true, 'old round must already be aborted synchronously')
+
+  // 3. Let old Chief turn and old round exit completely, then send fresh C to start a brand-new round.
+  releaseOldChiefStream.resolve()
+  const chiefAgent = host.root.get('agents').get(chiefSid)
+  await settle(() => chiefAgent.status === 'idle' && !host.rt.roomActive(room.id), 8000, 'old Chief turn and old round did not exit')
+
+  const ridC = randomUUID()
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridC, text: markerC })).body, { ok: true, value: true })
+  await Promise.race([atNewChiefStream.promise, delay(8000).then(() => assert.fail('new Chief stream for C did not start'))])
+  const newRound = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+  assert.ok(newRound !== undefined && newRound !== oldRound, 'new round must be a distinct round instance')
+  assert.equal(newRound.abort.signal.aborted, false, 'new round must not be aborted')
+  assert.equal(newRound.slots.find(s => s.id === chief.id)?.status, 'speaking')
+  assert.equal(newRound.slots.find(s => s.id === writer.id)?.status, 'waiting')
+
+  // 4. Release old stop's resolveAgent(chiefSid) while Chief is streaming C in the brand-new round.
+  assert.equal(freshSignal?.aborted, false, 'new Chief stream signal must be live before old stop resumes')
+  releaseStopMemberResolve.resolve()
+  assert.deepEqual((await Promise.race([stopPromise, delay(8000).then(() => assert.fail('old stop did not finish'))])).body, { ok: true, value: true })
+  assert.equal(freshSignal?.aborted, false, 'old stop must NOT abort new Chief stream signal')
+  assert.equal(newRound.abort.signal.aborted, false, 'new round must stay un-aborted after old stop finishes')
+  assert.equal(chiefAgent.status, 'running', 'new Chief turn must stay running after old stop finishes')
+
+  // 5. Release new Chief stream and wait for the entire new round (Chief + Writer) to complete.
+  releaseNewChiefStream.resolve()
+  const { agent: roomAgent } = await host.root.sessionController.resolveAgent(sid)
+  await settle(() => roomAgent.status === 'idle' && !host.rt.roomActive(room.id) && chiefAgent.status === 'idle', 10000, 'new round did not finish')
+
+  assert.deepEqual(directedC, [chief.id, writer.id], 'both Chief and Writer must receive C once in order')
+  assert.equal(host.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridC).length, 0, 'C must have 0 cancel records')
+
+  const writerSid = host.rt.roomOf(room.id).sessions[writer.id]
+  const writerAgent = host.root.get('agents').get(writerSid)
+  assert.ok(writerAgent !== undefined, 'Writer agent must have run')
+  await writerAgent.whenIdle()
+  assert.equal(await host.root.sessions.flush(chiefAgent.session), true)
+  assert.equal(await host.root.sessions.flush(writerAgent.session), true)
+  assert.equal(await host.root.sessions.flush(roomAgent.session), true)
+  await host.rt.ledger.flush()
+
+  // Verify Chief's C turn completed normally (not aborted) and produced a real reply on both live and cold witness.
+  const verifyMemberTurnCompleted = (events, label) => {
+    const idxUser = events.findIndex(e => e.type === 'user/message' && textOf(e.data).includes(markerC))
+    assert.ok(idxUser >= 0, `${label}: must have user/message for C`)
+    const after = events.slice(idxUser + 1)
+    const turnEnd = after.find(e => e.type === 'turn/end')
+    assert.ok(turnEnd !== undefined, `${label}: must have turn/end after C`)
+    assert.notEqual(turnEnd.data?.reason?.kind, 'aborted', `${label}: C turn must NOT be aborted (${JSON.stringify(turnEnd.data?.reason)})`)
+    const assistantAfter = after.slice(0, after.indexOf(turnEnd)).some(e => e.type === 'assistant/message')
+    assert.equal(assistantAfter, true, `${label}: must have produced an assistant reply for C`)
+  }
+  verifyMemberTurnCompleted(chiefAgent.session.snapshotEvents(), 'live Chief')
+  verifyMemberTurnCompleted(writerAgent.session.snapshotEvents(), 'live Writer')
+
+  const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  await witness.rt.load()
+  const cEv = await witness.rt.readSessionEvidence(chiefSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  const wEv = await witness.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(cEv.status, 'ok')
+  assert.equal(wEv.status, 'ok')
+  verifyMemberTurnCompleted(cEv.events, 'cold witness Chief')
+  verifyMemberTurnCompleted(wEv.events, 'cold witness Writer')
+})
