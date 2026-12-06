@@ -1,16 +1,18 @@
 // The Host lifecycle in app/src/host.mjs: the exit code is the Host's only report of how it
 // ended, and DSH's createProcessShutdown coalesces every shutdown call to the first code it
 // sees. These tests pin down, in-process and in real forked children, that a post-boot fatal
-// error exits 1, a graceful stop exits 0, and a closed channel never leaks a rejection.
+// error exits 1 — even when the shell's shutdown arrived first — a graceful stop exits 0, a
+// broken IPC channel is never mistaken for a failure, and the entrypoint guard matches its
+// own file through symlinks, asar images, and drive-letter casing.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { serve } from '../src/host.mjs'
+import { canonical, serve } from '../src/host.mjs'
 
 // An exact behavioral port of @deepseek-ai/dsh/src/process-shutdown.ts: the package does not
 // export it (and Node strips no types under node_modules), so the unit tests drive the same
@@ -155,26 +157,126 @@ describe('serve lifecycle with the shutdown controller semantics of DSH', () => 
     await lifecycle.fatal(new Error('repeated')).catch(() => undefined)
   })
 
-  test('a graceful shutdown during boot ends 0, and a fatal error re-arms exit 1 over the coalesced complete(0)', async () => {
+  test('a finish failure racing the shell\'s shutdown keeps shutdown(0) from ever being first', async () => {
     let releaseDispose
     const disposeGate = new Promise((resolve) => { releaseDispose = resolve })
     const { proc, sent, calls, disposal } = makeHost({
-      finishError: new Error('fatal while the graceful stop disposes'),
+      finishError: new Error('fatal while the shell\'s shutdown is in flight'),
       dispose: () => disposeGate,
     })
-    // The shell's shutdown arrives first, before the boot failure surfaces.
+    // The shell's shutdown arrives first, before the finish failure surfaces. The controller
+    // is still untouched: stop() settles the run before it may invoke the engine's shutdown,
+    // and the run's rejection handler arms the failure one microtask earlier — so the FIRST
+    // call DSH's coalescing controller ever sees is already coded 1.
     proc.emit('message', { type: 'shutdown' })
     await waitFor(() => disposal.started === 1, 'start disposal')
     await waitFor(() => sent.some(message => message?.type === 'fatal'), 'report the fatal error')
     releaseDispose()
     await waitFor(() => proc.disconnects >= 1 && proc.exitCode === 1, 'finish the fatal stop')
     await tick()
-    assert.deepEqual(calls.filter(([kind]) => kind === 'complete'), [['complete', 0]],
-      'the first shutdown call coalesces the controller to code 0, as the real createProcessShutdown does')
-    assert.equal(proc.exitCode, 1, 'the fatal error re-arms exit 1 after the coalesced complete(0)')
+    assert.deepEqual(calls.filter(([kind]) => kind === 'complete'), [['complete', 1]],
+      'the controller never sees a leading shutdown(0): the failure is armed before it is invoked')
+    assert.equal(proc.exitCode, 1, 'the fatal error owns the exit code end to end')
     const types = sent.map(message => message?.type)
-    assert.deepEqual(types, ['fatal', 'shutdown-complete'],
-      'fatal reaches the shell first; the graceful stop owns its own shutdown-complete')
+    assert.deepEqual(types, ['fatal'],
+      'shutdown-complete after a fatal report would read as an orderly end; it is suppressed')
+  })
+
+  test('an out-of-band fatal error during graceful disposal suppresses shutdown-complete and keeps exit 1', async () => {
+    let releaseDispose
+    const disposeGate = new Promise((resolve) => { releaseDispose = resolve })
+    const { proc, sent, calls, disposal, lifecycle } = makeHost({ dispose: () => disposeGate })
+    await tick()
+    // The healthy run is finished, so the shell's shutdown invokes the controller at once;
+    // the fatal error arrives from outside the run while disposal is still in flight. That
+    // controller is irreversibly coalesced to code 0 — complete(0) cannot be unwritten — but
+    // the failure still silences the orderly-end report and re-arms the exit code after the
+    // shutdown promise settles.
+    proc.emit('message', { type: 'shutdown' })
+    await waitFor(() => disposal.started === 1, 'start disposal')
+    // fatal() joins the in-flight stop, which is itself waiting on the gated disposal —
+    // awaiting it before opening the gate would deadlock, so the gate opens first.
+    const fatalCall = lifecycle.fatal(new Error('out-of-band fatal during disposal'))
+    await waitFor(() => sent.some(message => message?.type === 'fatal'), 'report the fatal error')
+    releaseDispose()
+    await fatalCall
+    await waitFor(() => proc.disconnects >= 1, 'finish the stop')
+    await tick()
+    assert.deepEqual(calls.filter(([kind]) => kind === 'complete'), [['complete', 0]],
+      'the in-flight controller stays coalesced to 0, as the real createProcessShutdown does')
+    assert.equal(proc.exitCode, 1, 'the re-armed exit code, not complete(0), is the last word the event loop reads')
+    const types = sent.map(message => message?.type)
+    assert.deepEqual(types, ['fatal'], 'no shutdown-complete may follow a fatal report')
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('a fatal error arriving while stop still awaits the boot is coded into the controller\'s first call', async () => {
+    // The shell's shutdown lands while the boot is in flight; the fatal error arrives from
+    // outside the run before the boot completes. Because stop() cannot touch the controller
+    // until the boot settles, the failure is already armed and the first shutdown call is 1 —
+    // even the timeout path of the real createProcessShutdown would then force-exit 1.
+    let releaseApplication
+    const applicationGate = new Promise((resolve) => { releaseApplication = resolve })
+    const proc = fakeProc()
+    const sent = []
+    const shutdownCodes = []
+    const boot = async () => ({
+      application: applicationGate,
+      finish: async () => {},
+    })
+    const lifecycle = serve(boot, { proc, sendMessage: async (message) => { sent.push(message) } })
+    await tick()
+    proc.emit('message', { type: 'shutdown' })
+    await tick()
+    void lifecycle.fatal(new Error('fatal while the boot is still in flight'))
+    releaseApplication({ shutdown: { shutdown: async (code) => { shutdownCodes.push(code) } } })
+    await waitFor(() => proc.disconnects >= 1, 'finish the stop')
+    await tick()
+    assert.deepEqual(shutdownCodes, [1], 'the controller\'s first call is coded 1, never 0')
+    assert.equal(proc.exitCode, 1)
+    assert.deepEqual(sent.map(message => message?.type), ['fatal'], 'no shutdown-complete after the fatal report')
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('re-entrant fatal() calls coalesce to one report and one shutdown', async () => {
+    const { proc, sent, disposal, lifecycle } = makeHost()
+    await tick()
+    const [first, second] = [lifecycle.fatal(new Error('first')), lifecycle.fatal(new Error('second'))]
+    assert.equal(first, second, 'the coalescing promise is handed to every re-entrant caller')
+    await first
+    await tick()
+    assert.deepEqual(sent.map(message => message?.type), ['fatal'], 'the fatal report goes out exactly once')
+    assert.equal(disposal.started, 1, 'the engine is disposed exactly once')
+    assert.equal(proc.exitCode, 1)
+  })
+
+  test('re-entrant fatal() during the fatal send is already armed and coalesced', async () => {
+    // The window the reviewer pinned down: fatal() awaits its report while the shell's
+    // disconnect lands. The failure was armed synchronously — before that await — so the
+    // joining stop can neither emit shutdown-complete nor let exit 0 stand.
+    let releaseFatalSend
+    const fatalSendGate = new Promise((resolve) => { releaseFatalSend = resolve })
+    const sendMessage = async (message) => {
+      if (message?.type === 'fatal') await fatalSendGate
+    }
+    const { proc, sent, calls, lifecycle } = makeHost({ sendMessage })
+    await tick()
+    const fatalCall = lifecycle.fatal(new Error('fatal reporting while the shell disconnects'))
+    await tick()
+    assert.equal(proc.exitCode, 1, 'the exit code is armed synchronously, before fatal() first awaits')
+    proc.disconnect()
+    await tick()
+    releaseFatalSend()
+    // fatal() awaits the joined stop, so its settling already proves the stop ran to
+    // completion — shutdown, the silenced report, and the disconnect included.
+    await fatalCall
+    await tick()
+    assert.equal(proc.exitCode, 1)
+    assert.deepEqual(calls.filter(([kind]) => kind === 'complete'), [['complete', 1]],
+      'the disconnect\'s stop joins the fatal shutdown; the controller never sees a leading 0')
+    assert.deepEqual(sent.filter(message => message?.type === 'shutdown-complete'), [],
+      'the disconnect stop observes the armed failure and stays silent')
+    assert.deepEqual(leakedRejections, [])
   })
 
   test('a fatal error before any shutdown message wins the exit code and sends no shutdown-complete after it', async () => {
@@ -266,6 +368,225 @@ describe('serve lifecycle with the shutdown controller semantics of DSH', () => 
   })
 })
 
+describe('the process error listener and the benign IPC teardown', () => {
+  const ipcErrors = ['EPIPE', 'ERR_IPC_CHANNEL_CLOSED', 'ERR_IPC_DISCONNECTED']
+  for (const code of ipcErrors) {
+    test(`a process 'error' event with ${code} is the channel closing, not a crash`, async () => {
+      const { proc, sent } = makeHost()
+      await tick()
+      // Without serve()'s listener this emit would throw: EventEmitter treats 'error'
+      // without listeners as an uncaught exception, which is how a concurrently closed IPC
+      // pipe used to kill the Host.
+      proc.emit('error', Object.assign(new Error('write after end'), { code }))
+      await tick(20)
+      assert.equal(sent.some(message => message?.type === 'fatal'), false, 'a closing channel is never a fatal error')
+      assert.equal(proc.exitCode, undefined, 'the healthy Host keeps running')
+      proc.emit('message', { type: 'shutdown' })
+      await waitFor(() => proc.disconnects >= 1, 'finish the graceful stop')
+      assert.equal(proc.exitCode, 0, 'the Host still ends gracefully')
+      assert.deepEqual(leakedRejections, [])
+    })
+  }
+
+  test('an unexpected process error takes the fatal path instead of crashing past the shell', async () => {
+    const { proc, sent, disposal } = makeHost()
+    await tick()
+    proc.emit('error', Object.assign(new Error('something else entirely'), { code: 'EBADF' }))
+    await waitFor(() => disposal.finished === 1, 'finish the fatal stop')
+    await tick()
+    assert.equal(proc.exitCode, 1, 'a genuine process fault is a fatal error')
+    assert.deepEqual(sent.map(message => message?.type), ['fatal'], 'the shell learns the cause')
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  // A finish() whose ready report hangs on the write: breaking the write is the test's,
+  // everything around it — ordering, suppression, the exit code through the real controller
+  // semantics — is the real serve().
+  const brokenReadyHost = () => {
+    let breakWrite
+    const write = new Promise((resolve, reject) => { breakWrite = reject })
+    const proc = fakeProc()
+    const sent = []
+    const calls = []
+    const shutdown = createProcessShutdown(
+      async () => {},
+      (code) => { calls.push(['exit', code]) },
+      (code) => { proc.exitCode = code; calls.push(['complete', code]) },
+    )
+    const boot = async (sendMessage) => ({
+      application: Promise.resolve({ shutdown }),
+      // finish() reports through the lifecycle's sendMessage, exactly as the real bootHost
+      // does; the write hangs until the test breaks it the way a closing channel would.
+      finish: async () => {
+        await sendMessage({ type: 'ready', url: 'http://127.0.0.1:1/', injections: [] })
+      },
+    })
+    const sender = async (message) => {
+      sent.push(message)
+      if (message?.type === 'ready') await write
+    }
+    const lifecycle = serve(boot, { proc, sendMessage: sender })
+    return { proc, sent, calls, breakWrite, lifecycle }
+  }
+
+  test('an IPC-broken ready report during a graceful shutdown is the parent leaving, not a failure', async () => {
+    // The exact race from the review: the shell asked for shutdown while finish() was still
+    // flushing its ready report, and the closing channel rejects that write. The rejection
+    // reaches the run handler with the stop already underway — exit 0, no fatal.
+    const { proc, sent, breakWrite } = brokenReadyHost()
+    await waitFor(() => sent.some(message => message?.type === 'ready'), 'start the ready report')
+    proc.emit('message', { type: 'shutdown' })
+    await tick()
+    breakWrite(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+    await waitFor(() => proc.disconnects >= 1, 'finish the graceful stop')
+    await tick(20)
+    assert.equal(proc.exitCode, 0, 'a shutdown the shell asked for is not rewritten to a failure')
+    assert.equal(sent.some(message => message?.type === 'fatal'), false, 'the broken pipe is not fatal')
+    assert.deepEqual(sent.filter(message => message?.type === 'shutdown-complete').length, 1)
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('a ready report rejected on a verifiably closed channel is the disconnect, not a failure', async () => {
+    // The write failure can surface before the 'disconnect' event is delivered; the channel
+    // is already verifiably gone then, so the rejection is still the parent leaving.
+    const { proc, sent, breakWrite, lifecycle } = brokenReadyHost()
+    await waitFor(() => sent.some(message => message?.type === 'ready'), 'start the ready report')
+    // The channel dies without its event yet: connected flips first, as it does when the
+    // pipe itself breaks underneath an in-flight write.
+    proc.connected = false
+    breakWrite(Object.assign(new Error('channel closed'), { code: 'ERR_IPC_CHANNEL_CLOSED' }))
+    await tick(20)
+    assert.equal(sent.some(message => message?.type === 'fatal'), false, 'the dead channel is not fatal')
+    proc.disconnect()
+    await lifecycle.stop()
+    assert.equal(proc.exitCode, 0)
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('an IPC-broken ready report on an intact channel is a real fatal error', async () => {
+    // The flip side pins the suppression down: with no stop underway and the channel still
+    // open, the shell is alive but will never see its ready — that is a genuine failure.
+    const { proc, sent, breakWrite, lifecycle } = brokenReadyHost()
+    await waitFor(() => sent.some(message => message?.type === 'ready'), 'start the ready report')
+    breakWrite(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }))
+    await waitFor(() => sent.some(message => message?.type === 'fatal'), 'report the fatal error')
+    await lifecycle.stop()
+    assert.equal(proc.exitCode, 1, 'a live shell that can never receive ready must read failure')
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('a non-IPC finish failure during a graceful shutdown is still fatal', async () => {
+    // Suppression is scoped to the channel closing: a genuine engine failure surfacing in
+    // finish() — while the shell's shutdown is in flight — is coded 1 into the controller.
+    let rejectFinish
+    const finishGate = new Promise((resolve, reject) => { rejectFinish = reject })
+    const shutdownCodes = []
+    const proc = fakeProc()
+    const sent = []
+    const boot = async () => ({
+      application: Promise.resolve({ shutdown: { shutdown: async (code) => { shutdownCodes.push(code) } } }),
+      finish: async () => { await finishGate },
+    })
+    serve(boot, { proc, sendMessage: async (message) => { sent.push(message) } })
+    await tick()
+    proc.emit('message', { type: 'shutdown' })
+    await tick()
+    rejectFinish(new Error('the engine lost its database'))
+    await waitFor(() => proc.disconnects >= 1, 'finish the stop')
+    await tick()
+    assert.equal(proc.exitCode, 1)
+    assert.deepEqual(shutdownCodes, [1], 'the controller\'s first call is coded 1')
+    assert.deepEqual(sent.map(message => message?.type), ['fatal'], 'no shutdown-complete follows the fatal report')
+    assert.deepEqual(leakedRejections, [])
+  })
+})
+
+describe('the entrypoint canonicalization', () => {
+  // The tests build a real symlinked directory holding a real (empty) asar file, so the
+  // filesystem itself answers which spelling is canonical. Windows may refuse symlinks
+  // without the developer privilege; both spellings fall back to the real directory then,
+  // which keeps every assertion true.
+  const paths = {}
+  before(() => {
+    const base = join(root, 'entrypoint')
+    const real = join(base, 'real')
+    mkdirSync(join(real, 'app.asar'), { recursive: true })
+    // The asar is an archive FILE in production; a directory here keeps the inner path
+    // resolvable for the non-asar control case while the split logic only ever sees the
+    // prefix ending at `.asar`.
+    writeFileSync(join(real, 'entry.mjs'), '// entry')
+    const linked = join(base, 'linked')
+    let linkWorks = false
+    try {
+      symlinkSync(real, linked, 'dir')
+      linkWorks = true
+    } catch {}
+    paths.real = real
+    paths.linked = linkWorks ? linked : real
+    paths.linkWorks = linkWorks
+    paths.realCanonical = realpathSync.native(real)
+  })
+
+  test('an entrypoint inside an asar matches through a symlinked parent directory', () => {
+    const throughLink = canonical(join(paths.linked, 'app.asar', 'src', 'host.mjs'))
+    const direct = canonical(join(paths.realCanonical, 'app.asar', 'src', 'host.mjs'))
+    assert.equal(throughLink, direct,
+      'the argv[1] spelling through the symlink and the import.meta.url spelling must compare equal')
+    if (paths.linkWorks) {
+      assert.equal(throughLink.includes(`${sep}linked${sep}`), false,
+        'the outer archive resolves with the filesystem\'s own truth, not lexically')
+    }
+  })
+
+  test('the asar archive itself canonicalizes through the symlinked parent', () => {
+    const throughLink = canonical(join(paths.linked, 'app.asar'))
+    const direct = canonical(join(paths.realCanonical, 'app.asar'))
+    assert.equal(throughLink, direct)
+  })
+
+  test('a plain file entrypoint still resolves through the symlinked parent', () => {
+    const throughLink = canonical(join(paths.linked, 'entry.mjs'))
+    const direct = canonical(join(paths.realCanonical, 'entry.mjs'))
+    assert.equal(throughLink, direct)
+    if (paths.linkWorks) {
+      assert.equal(throughLink, realpathSync.native(join(paths.real, 'entry.mjs')))
+    }
+  })
+
+  test('an asar path whose archive does not exist falls back consistently', () => {
+    const missing = join(paths.realCanonical, 'missing.asar', 'src', 'host.mjs')
+    assert.equal(canonical(missing), canonical(missing), 'unresolvable paths still compare equal to themselves')
+  })
+
+  test('the canonical form of a real file is its realpath, with the drive letter folded', () => {
+    // macOS spells the temp dir through the /var -> /private/var symlink, so the lexical
+    // input and the filesystem's truth genuinely differ here; Linux and Windows hand back
+    // an already-real path. Either way canonical() must land on the real realpath — this
+    // exercises the real filesystem behavior the entrypoint guard relies on.
+    const file = join(paths.real, 'entry.mjs')
+    const real = realpathSync.native(file).replace(/^[A-Za-z]:/u, (drive) => drive.toLowerCase())
+    assert.equal(canonical(file), real)
+  })
+
+  test('windows drive-letter casing folds to one spelling on both sides', () => {
+    if (process.platform === 'win32') {
+      const realEntry = realpathSync.native(join(paths.real, 'entry.mjs'))
+      const upper = realEntry[0].toUpperCase() + realEntry.slice(1)
+      const lower = realEntry[0].toLowerCase() + realEntry.slice(1)
+      assert.equal(canonical(upper), canonical(lower), 'c:\\ and C:\\ are the same file')
+      const asar = join(paths.realCanonical, 'app.asar', 'src', 'host.mjs')
+      assert.equal(canonical(asar[0].toUpperCase() + asar.slice(1)), canonical(asar[0].toLowerCase() + asar.slice(1)),
+        'the drive fold applies to asar spellings too')
+    } else {
+      // The fold is exercised on every platform through the win32 resolution path.
+      const upper = canonical('C:\\App\\app.asar\\src\\host.mjs', 'win32')
+      const lower = canonical('c:\\App\\app.asar\\src\\host.mjs', 'win32')
+      assert.equal(upper, lower, 'the comparison never depends on how the shell spelled the launch')
+      assert.equal(upper.startsWith('c:'), true, 'both sides fold to lowercase')
+    }
+  })
+})
+
 // The same lifecycle in real forked children: actual process exit codes, actual IPC channels,
 // and the real wiring of process.exitCode that no in-process double can prove.
 const appDir = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -293,8 +614,9 @@ const realSend = (message) => new Promise((resolve, reject) => {
   if (!process.connected || process.send === undefined) { resolve(); return }
   process.send(message, (error) => { if (error === null) resolve(); else reject(error) })
 })
-// The channel can close concurrently with a write; sendMessage here fails the
-// shutdown-complete report exactly the way process.send then does.
+// The channel can close concurrently with a write; sendMessage here fails exactly the way
+// process.send then does — 'epipe' breaks the shutdown-complete report, 'ready-epipe' the
+// ready report, each through the same seam the real bootHost reports with.
 const sendMessage = mode === 'epipe'
   ? async (message) => {
       if (message?.type === 'shutdown-complete') {
@@ -302,22 +624,44 @@ const sendMessage = mode === 'epipe'
       }
       return realSend(message)
     }
-  : realSend
+  : mode === 'ready-epipe'
+    ? async (message) => {
+        if (message?.type === 'ready') {
+          throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })
+        }
+        return realSend(message)
+      }
+    : realSend
 
 let fail
 const failing = new Promise((resolve, reject) => { fail = reject })
+let finishNow
+const finishGate = new Promise((resolve) => { finishNow = resolve })
 process.on('message', (message) => {
   if (message?.type === 'fail-now') fail(new Error('simulated post-boot fatal'))
+  if (message?.type === 'finish-now') finishNow()
 })
 
 const shutdown = createProcessShutdown(async () => {
   await new Promise(resolve => { setTimeout(resolve, Number(process.env.HOST_FIXTURE_DISPOSE_MS || '30')) })
 })
-const boot = async () => ({
+// The boot receives the lifecycle's own sendMessage — exactly what the real bootHost gets —
+// so finish() reports through the same channel a test can break. 'race' is a boot-phase
+// fatal the parent triggers with fail-now; HOST_FIXTURE_GATE_FINISH holds finish() open
+// until finish-now so the parent can land its shutdown first; HOST_FIXTURE_READY_DELAY_MS
+// delays the report past a parent's disconnect.
+const boot = async (report) => ({
   application: Promise.resolve({ shutdown }),
   finish: async () => {
     if (mode === 'fatal') throw new Error('simulated post-boot fatal')
-    await failing
+    if (mode === 'race') {
+      await failing
+      return
+    }
+    if (process.env.HOST_FIXTURE_GATE_FINISH === '1') await finishGate
+    const delay = Number(process.env.HOST_FIXTURE_READY_DELAY_MS || '0')
+    if (delay > 0) await new Promise(resolve => { setTimeout(resolve, delay) })
+    await report({ type: 'ready', url: 'http://127.0.0.1:1/', injections: [] })
   },
 })
 serve(boot, { sendMessage })
@@ -427,6 +771,70 @@ describe('the Host lifecycle in real forked children', () => {
     assert.equal(code, 0, `a failed shutdown-complete send must not change the graceful end (stderr: ${stderr.slice(-500)})`)
     assert.equal(report.unhandled, 0, `the child reported ${String(report.unhandled)} unhandled rejections; stderr: ${stderr.slice(-500)}`)
     assert.equal(stderr.includes('UNHANDLED'), false)
+  })
+
+  test('a graceful shutdown landing before finish() completes still exits 0', async (t) => {
+    // The shell can ask for shutdown while the engine is still finishing its boot report;
+    // stop() settles the run first, then disposes — exit 0 with the report still delivered.
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'graceful',
+      env: { HOST_FIXTURE_GATE_FINISH: '1' },
+      act: async (child) => {
+        await new Promise(resolve => { setTimeout(resolve, 50) })
+        child.send({ type: 'shutdown' })
+        await new Promise(resolve => { setTimeout(resolve, 80) })
+        child.send({ type: 'finish-now' })
+      },
+    })
+    assert.equal(code, 0, `a shutdown during finish() must exit 0 (stderr: ${stderr.slice(-500)})`)
+    assert.equal(messages.some(message => message?.type === 'ready'), true, 'the finish report is still delivered')
+    assert.equal(messages.some(message => message?.type === 'shutdown-complete'), true)
+    assert.equal(messages.some(message => message?.type === 'fatal'), false)
+    assert.equal(report.unhandled, 0)
+  })
+
+  test('a ready report broken with EPIPE during a graceful shutdown exits 0 instead of fatal', async (t) => {
+    // The review's benign race end to end: the write of the ready report fails the way a
+    // closing channel fails it, with the shell's shutdown already underway — the rejection
+    // must not turn the orderly stop into exit 1.
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'ready-epipe',
+      env: { HOST_FIXTURE_GATE_FINISH: '1' },
+      act: async (child) => {
+        child.send({ type: 'shutdown' })
+        await new Promise(resolve => { setTimeout(resolve, 40) })
+        child.send({ type: 'finish-now' })
+      },
+    })
+    assert.equal(code, 0, `the broken ready write must not rewrite the graceful stop to 1 (stderr: ${stderr.slice(-500)})`)
+    assert.equal(messages.some(message => message?.type === 'fatal'), false, 'no fatal report for the parent leaving')
+    assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
+  })
+
+  test('a ready report broken with EPIPE on an intact channel is a real fatal error', async (t) => {
+    // The same write failure without any stop underway: the shell is alive but can never
+    // receive its ready — the Host must report fatal and exit 1.
+    const { code, messages, report, stderr } = await runFixture(t, { mode: 'ready-epipe' })
+    assert.equal(code, 1, `an undeliverable ready on a live channel must exit 1 (stderr: ${stderr.slice(-500)})`)
+    assert.equal(messages.some(message => message?.type === 'fatal'), true, 'the shell learns the cause')
+    assert.equal(messages.some(message => message?.type === 'shutdown-complete'), false)
+    assert.equal(report.unhandled, 0)
+  })
+
+  test('a parent disconnect while the ready report is still pending exits 0', async (t) => {
+    // finish() only writes its report after the channel is already gone; the write short-
+    // circuits on the dead channel, the run completes, and the disconnect's stop ends 0.
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'graceful',
+      env: { HOST_FIXTURE_READY_DELAY_MS: '200' },
+      act: async (child) => {
+        await new Promise(resolve => { setTimeout(resolve, 50) })
+        child.disconnect()
+      },
+    })
+    assert.equal(code, 0, `a disconnect ahead of the ready report must exit 0 (stderr: ${stderr.slice(-500)})`)
+    assert.equal(messages.some(message => message?.type === 'fatal'), false)
+    assert.equal(report.unhandled, 0)
   })
 })
 
