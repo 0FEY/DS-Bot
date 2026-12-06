@@ -85,7 +85,8 @@ function hostSchedule() {
     async catalog() {
       return [...tasks.values()].map(task => ({ ...task.record, target: task.target, status: task.status, ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }) }))
     },
-    async edit(request) {
+    async edit(request, _actorSessionId, signal) {
+      signal?.throwIfAborted()
       edits.push(request)
       const task = tasks.get(request.id)
       if (task === undefined) return { id: request.id, code: 'schedule_not_found' }
@@ -343,7 +344,7 @@ test('group_schedule_create leaves no task when the execution wrapper cannot con
   assert.equal(schedule.tasks.size, 1)
 })
 
-for (const outcome of ['unchanged', 'delete fails', 'delivered', 'due without receipt', 'lock before create']) {
+for (const outcome of ['unchanged', 'delete fails', 'delivered', 'due without receipt', 'due while rollback waits', 'lock before create']) {
   test(`group schedule creation handles a mid-call vault lock: ${outcome}`, async (t) => {
     const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessions: { w1: 'launch-writer' } } } }
     const schedule = hostSchedule()
@@ -367,11 +368,14 @@ for (const outcome of ['unchanged', 'delete fails', 'delivered', 'due without re
       assert.equal((await reader.call('state', {})).ok, true)
       assert.equal(reader.rt.groupVaultUnavailable(), true)
     }
-    const load = reader.rt.load
-    if (outcome === 'lock before create') reader.rt.load = async () => {
-      reader.rt.load = load
-      await load()
-      await lockVault()
+    let vaultLockedBeforeCreate = false
+    if (outcome === 'lock before create') {
+      const { sessionOfRoom, groupVaultUnavailable } = reader.rt
+      reader.rt.sessionOfRoom = (room) => {
+        vaultLockedBeforeCreate = true
+        return sessionOfRoom(room)
+      }
+      reader.rt.groupVaultUnavailable = () => vaultLockedBeforeCreate || groupVaultUnavailable()
     }
     const create = schedule.create
     let creates = 0
@@ -390,6 +394,20 @@ for (const outcome of ['unchanged', 'delete fails', 'delivered', 'due without re
       return task
     }
     if (outcome === 'delete fails') schedule.edit = async () => { throw new Error('private delete error') }
+    if (outcome === 'due while rollback waits') {
+      const edit = schedule.edit
+      schedule.edit = async (...args) => {
+        const firstRunAt = Date.parse(schedule.tasks.get('schedule-1').record.scheduledAt)
+        assert.ok(Date.now() < firstRunAt)
+        await Promise.resolve()
+        const now = t.mock.method(Date, 'now', () => firstRunAt)
+        try {
+          return await edit(...args)
+        } finally {
+          now.mock.restore()
+        }
+      }
+    }
     const tool = reader.rt.teamTools.find(def => def.name === 'group_schedule_create')
     const args = { title: 'Private topic', prompt: 'Share private instructions', rrule: 'DTSTART:20300101T090000Z\nRRULE:FREQ=DAILY' }
     const exec = { agent: { id: 'launch-writer' }, name: tool.name, arguments: args }
@@ -398,8 +416,8 @@ for (const outcome of ['unchanged', 'delete fails', 'delivered', 'due without re
     }))().catch(error => ({ isError: true, error: { message: error.message } }))
     assert.equal(result.isError, true)
     assert.equal(creates, outcome === 'lock before create' ? 0 : 1, 'a locked vault must be detected before the write')
-    if (['delete fails', 'delivered', 'due without receipt'].includes(outcome)) {
-      assert.equal(schedule.tasks.size, 1)
+    if (['delete fails', 'delivered', 'due without receipt', 'due while rollback waits'].includes(outcome)) {
+      assert.equal(schedule.tasks.size, 1, 'rollback must keep the task when delivery may have happened')
       if (outcome === 'delivered') assert.deepEqual(schedule.tasks.get('schedule-1').lastDelivery, { scheduledAt: '2030-01-01T01:00:00.000Z' })
       assert.match(result.error.message, /schedule-1.*was created and may already have run.*Do not retry.*Settings → Scheduled tasks/)
     } else {

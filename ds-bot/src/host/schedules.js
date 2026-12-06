@@ -313,11 +313,17 @@ export function install(rt) {
     if (created === undefined) return
     createdGroupSchedules.delete(exec)
     const { schedule, id, scheduledAt, updatedAt } = created
-    const beforeFirstRun = Date.parse(scheduledAt) - Date.now()
+    const firstRunAt = Date.parse(scheduledAt)
     // An admitted delivery may not have a recorded receipt if persistence failed.
-    if (beforeFirstRun > 0 && typeof updatedAt === 'string') {
+    if (Date.now() < firstRunAt && typeof updatedAt === 'string') {
       try {
-        const signal = AbortSignal.timeout(Math.min(beforeFirstRun, 2_147_483_647))
+        const controller = new AbortController()
+        const { signal } = controller
+        // DSH checks cancellation inside its schedule transaction, which can outwait a timer.
+        signal.throwIfAborted = () => {
+          if (Date.now() >= firstRunAt) controller.abort()
+          AbortSignal.prototype.throwIfAborted.call(signal)
+        }
         const result = await schedule.edit({ id, action: 'delete', expectedUpdatedAt: updatedAt }, undefined, signal)
         if (result?.deleted === true) return
       } catch { /* The delete could not be confirmed. */ }
@@ -356,7 +362,6 @@ export function install(rt) {
       await rt.load()
       const { formatScheduleLocalTime } = await scheduleFormatters()
       await rt.loadSecrets?.()
-      if (rt.groupVaultUnavailable?.()) throw new Error(GROUP_SCHEDULE_LOCKED)
       const readOnly = rt.readOnly()
       if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
       const agent = exec.agent
@@ -370,10 +375,12 @@ export function install(rt) {
       if (title.length > MAX_TITLE) throw invalid(`Keep the name under ${MAX_TITLE} characters`)
       if (prompt === '') throw invalid('Say what the Bot should do')
       const schedule = service
+      const target = { kind: 'session', sessionId: rt.sessionOfRoom(room) }
+      if (rt.groupVaultUnavailable?.()) throw new Error(GROUP_SCHEDULE_LOCKED)
       const task = await schedule.create({
         title, prompt,
         timing: { kind: 'rrule', rrule: args.rrule },
-        target: { kind: 'session', sessionId: rt.sessionOfRoom(room) },
+        target,
       }, undefined, exec.signal)
       createdGroupSchedules.set(exec, { schedule, id: task.id, scheduledAt: task.scheduledAt, updatedAt: task.updatedAt })
       return {
