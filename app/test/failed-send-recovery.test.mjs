@@ -4224,10 +4224,17 @@ test('PR #3128 R61 P2-2: todo-island-lazy isolates chunk load failure in local c
     plugins: [{
       name: 'todo-lazy-stubs',
       setup(bundler) {
-        bundler.onResolve({ filter: /(src\/client\/dsh-primitives|ui\/src\/primitives)\.js$|^\.\/(dsh-)?primitives\.js$/ }, () => ({
-          path: 'primitives.js',
-          namespace: 'stub',
-        }))
+        bundler.onResolve({ filter: /^@deepseek-ai\/dsh-llm\/assistant-stream$/ }, () => ({ path: assistantStream }))
+        bundler.onResolve({ filter: /^@deepseek-ai\/dsh-util-values$/ }, () => ({ path: utilValues }))
+        bundler.onResolve({ filter: /^deep-view\/react$/ }, () => ({ path: deepViewReact }))
+        bundler.onResolve({ filter: /(src\/client\/(cells|widget-cell|model-menu|dsh-primitives)|ui\/src\/primitives)\.js$|^\.\/(dsh-)?primitives\.js$/ }, (args) => {
+          const name = args.path.split('/').pop()
+          return { path: name === 'dsh-primitives.js' ? 'primitives.js' : name, namespace: 'stub' }
+        })
+        bundler.onResolve({ filter: /^\.\/(cells|widget-cell|model-menu)\.js$/ }, (args) => {
+          if (!args.resolveDir.replace(/\\/g, '/').endsWith('/ds-bot/src/client')) return null
+          return { path: args.path.slice(2), namespace: 'stub' }
+        })
         bundler.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({ contents: stubs[args.path], loader: 'js' }))
       },
     }],
