@@ -514,10 +514,6 @@ export class DirectHostLink {
   }
 
   private handleConnectRequest(peer: ClientPeer, payload: Partial<ConnectRequestPayload>): void {
-    if (peer.connectTimer !== undefined) {
-      clearTimeout(peer.connectTimer)
-      peer.connectTimer = undefined
-    }
     if (payload.hostDeviceId !== this.options.identity.deviceId) {
       this.sendControl(peer.ws, 'error', { code: 'HOST_OFFLINE', message: 'The computer is offline.', retryable: true })
       return
@@ -538,6 +534,10 @@ export class DirectHostLink {
     if (!this.options.admits(clientDeviceId, clientIdentityKey)) {
       this.sendControl(peer.ws, 'connect.rejected', { connectionId, code: 'NOT_PAIRED', message: 'NOT_PAIRED' })
       return
+    }
+    if (peer.connectTimer !== undefined) {
+      clearTimeout(peer.connectTimer)
+      peer.connectTimer = undefined
     }
     const { identity } = this.options
     const tunnel: DirectTunnel = {

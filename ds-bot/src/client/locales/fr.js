@@ -3356,6 +3356,8 @@ export const FR = {
   "Not configured": "Non configuré",
   "Not checked": "Non vérifié",
   "Tailscale is not running": "Tailscale n'est pas en cours d'exécution",
+  "Tailscale is not installed": "Tailscale n'est pas installé",
+  "Tailscale is installed but not signed in": "Tailscale est installé mais non connecté",
   "Could not reach the Server": "Impossible de joindre le serveur",
   "Testing…": "Test en cours…",
   "Test": "Tester",

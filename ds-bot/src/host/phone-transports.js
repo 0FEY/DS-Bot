@@ -3,7 +3,8 @@
 //   - SSH availability probe + managed reverse tunnel (`ssh -N -R`) & manual command builder
 //   - Custom Relay Server connectivity & auth-mode latency probe
 import { execFile as nodeExecFile, spawn as nodeSpawn } from 'node:child_process'
-import { networkInterfaces as nodeNetworkInterfaces } from 'node:os'
+import { homedir as nodeHomedir, networkInterfaces as nodeNetworkInterfaces } from 'node:os'
+import { join as joinPath } from 'node:path'
 import { promisify } from 'node:util'
 import { LINK_PATH } from '../../link.js'
 
@@ -96,14 +97,17 @@ export function validateIdentityFile(raw) {
   return value
 }
 
-export function tailscaleCandidates(platform = process.platform) {
+export function tailscaleCandidates(platform = process.platform, homeDir = nodeHomedir()) {
   if (platform === 'darwin') {
-    return [
+    const list = [
       'tailscale',
       '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
-      '/opt/homebrew/bin/tailscale',
-      '/usr/local/bin/tailscale',
     ]
+    if (typeof homeDir === 'string' && homeDir.trim() !== '') {
+      list.push(joinPath(homeDir, 'Applications', 'Tailscale.app', 'Contents', 'MacOS', 'Tailscale'))
+    }
+    list.push('/opt/homebrew/bin/tailscale', '/usr/local/bin/tailscale')
+    return list
   }
   if (platform === 'win32') {
     return [

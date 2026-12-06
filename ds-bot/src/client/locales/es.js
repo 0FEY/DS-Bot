@@ -3389,6 +3389,8 @@ export const ES = {
   "Not configured": "Sin configurar",
   "Not checked": "Sin comprobar",
   "Tailscale is not running": "Tailscale no se está ejecutando",
+  "Tailscale is not installed": "Tailscale no está instalado",
+  "Tailscale is installed but not signed in": "Tailscale está instalado pero no ha iniciado sesión",
   "Could not reach the Server": "No se pudo conectar con el servidor",
   "Testing…": "Probando…",
   "Test": "Probar",

@@ -3356,6 +3356,8 @@ export const JA = {
   "Not configured": "未設定",
   "Not checked": "未確認",
   "Tailscale is not running": "Tailscale が起動していません",
+  "Tailscale is not installed": "Tailscale がインストールされていません",
+  "Tailscale is installed but not signed in": "Tailscale はインストール済みですが未ログインです",
   "Could not reach the Server": "サーバーに接続できませんでした",
   "Testing…": "テスト中…",
   "Test": "テスト",

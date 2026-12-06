@@ -239,4 +239,32 @@ test('DirectHostLink closes idle post-hello peers that never send connect.reques
   })
   assert.equal(closed.code, 4001)
   assert.equal(closed.reason, 'CONNECT_TIMEOUT')
+
+  // An invalid connect.request (wrong hostDeviceId) must NOT disarm connectTimer either.
+  const wsInvalid = new NodeWs(link.url!)
+  t.after(() => { try { wsInvalid.terminate() } catch {} })
+  await new Promise<void>((resolve, reject) => {
+    wsInvalid.once('open', () => resolve())
+    wsInvalid.once('error', reject)
+  })
+  wsInvalid.send(encodeControlFrame(createControlFrame('hello', {
+    role: 'client',
+    deviceId: stranger.deviceId,
+    identityKey: stranger.publicKey,
+    accessToken: 'invalid-req',
+    protocols: [1],
+    capabilities: ['transport.relay'],
+  })))
+  wsInvalid.send(encodeControlFrame(createControlFrame('connect.request', {
+    hostDeviceId: 'wrong-host-id',
+  })))
+  const invalidClosed = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('invalid connect.request disarmed connectTimer')), 2_000)
+    wsInvalid.once('close', (code, reason) => {
+      clearTimeout(timer)
+      resolve({ code, reason: reason.toString('utf8') })
+    })
+  })
+  assert.equal(invalidClosed.code, 4001)
+  assert.equal(invalidClosed.reason, 'CONNECT_TIMEOUT')
 })

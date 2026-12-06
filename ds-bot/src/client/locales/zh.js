@@ -3722,6 +3722,8 @@ const HOST_ZH = {
   'Not configured': '未配置',
   'Not checked': '未检测',
   'Tailscale is not running': 'Tailscale 未运行',
+  'Tailscale is not installed': '未安装 Tailscale',
+  'Tailscale is installed but not signed in': '已安装 Tailscale，但尚未登录',
   'Could not reach the Server': '无法连接到服务器',
   'Testing…': '测试中…',
   'Test': '测试',

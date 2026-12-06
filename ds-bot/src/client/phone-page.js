@@ -1,7 +1,7 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import qrcode from 'qrcode-generator'
 import { Segmented, Switch } from './ui/controls.js'
-import { dateLocale, t } from './i18n.js'
+import { dateLocale, hostText, t } from './i18n.js'
 import { browserPairingUrl } from './phone-browser.js'
 
 const OFFICIAL_RELAY = 'wss://relay.dsbot.app/v1/link'
@@ -50,7 +50,7 @@ function effectiveMode(phone) {
 }
 
 function statusText(phone, mode) {
-  if (phone.error) return phone.error
+  if (phone.error) return hostText(phone.error)
   if (!phone.on) return t('Off')
   if (phone.status === 'online') {
     return (phone.phones ?? []).some(entry => entry.connected) ? t('Phone online') : t('Ready')
@@ -92,7 +92,14 @@ function tailscaleHint(probe, probing) {
   if (probing) return t('Checking…')
   const info = probe?.tailscale
   if (!info) return t('Not checked')
-  if (!info.running) return info.error || t('Tailscale is not running')
+  if (!info.running) {
+    if (info.installed === false || info.backendState === 'NotInstalled') return t('Tailscale is not installed')
+    if (info.backendState === 'NeedsLogin') return t('Tailscale is installed but not signed in')
+    if (info.backendState === 'Stopped' && (!info.error || info.error === 'Tailscale is not running' || info.error === 'Tailscale is Stopped')) {
+      return t('Tailscale is not running')
+    }
+    return info.error ? hostText(info.error) : t('Tailscale is not running')
+  }
   const parts = []
   if (info.nodeName) parts.push(info.nodeName)
   if (info.ip) parts.push(info.ip)
@@ -393,7 +400,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
         'aria-live': 'polite',
       }, h('span', { className: 'bt-set-hint' }, testResult.ok
         ? t('Reachable ({ms} ms)', { ms: testResult.latencyMs })
-        : (testResult.error || t('Could not reach the Server')))) : null,
+        : (testResult.error ? hostText(testResult.error) : t('Could not reach the Server')))) : null,
 
       // Tailscale mesh details
       mode === 'tailscale' ? [
@@ -637,7 +644,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
           }, copiedKey === 'ssh-cmd' ? t('Copied') : t('Copy'))),
       ] : null),
 
-    error ? h('div', { className: 'bt-connector-error bt-phone-error', role: 'alert' }, error) : null,
+    error ? h('div', { className: 'bt-connector-error bt-phone-error', role: 'alert' }, hostText(error)) : null,
 
     h(Section, { title: t('Pair a phone'), tour: 'phone-pair' }, phone.pairing
       ? h('div', { className: 'bt-phone-pair' },

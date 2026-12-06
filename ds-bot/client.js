@@ -3773,6 +3773,8 @@ var init_zh = __esm({
       "Not configured": "未配置",
       "Not checked": "未检测",
       "Tailscale is not running": "Tailscale 未运行",
+      "Tailscale is not installed": "未安装 Tailscale",
+      "Tailscale is installed but not signed in": "已安装 Tailscale，但尚未登录",
       "Could not reach the Server": "无法连接到服务器",
       "Testing…": "测试中…",
       "Test": "测试",
@@ -7279,6 +7281,8 @@ var init_ja = __esm({
       "Not configured": "未設定",
       "Not checked": "未確認",
       "Tailscale is not running": "Tailscale が起動していません",
+      "Tailscale is not installed": "Tailscale がインストールされていません",
+      "Tailscale is installed but not signed in": "Tailscale はインストール済みですが未ログインです",
       "Could not reach the Server": "サーバーに接続できませんでした",
       "Testing…": "テスト中…",
       "Test": "テスト",
@@ -11652,6 +11656,8 @@ var init_ko = __esm({
       "Not configured": "설정되지 않음",
       "Not checked": "확인되지 않음",
       "Tailscale is not running": "Tailscale이 실행 중이 아닙니다",
+      "Tailscale is not installed": "Tailscale이 설치되어 있지 않습니다",
+      "Tailscale is installed but not signed in": "Tailscale이 설치되었지만 로그인되지 않았습니다",
       "Could not reach the Server": "서버에 연결할 수 없습니다",
       "Testing…": "테스트 중…",
       "Test": "테스트",
@@ -16026,6 +16032,8 @@ var init_es = __esm({
       "Not configured": "Sin configurar",
       "Not checked": "Sin comprobar",
       "Tailscale is not running": "Tailscale no se está ejecutando",
+      "Tailscale is not installed": "Tailscale no está instalado",
+      "Tailscale is installed but not signed in": "Tailscale está instalado pero no ha iniciado sesión",
       "Could not reach the Server": "No se pudo conectar con el servidor",
       "Testing…": "Probando…",
       "Test": "Probar",
@@ -20356,6 +20364,8 @@ var init_fr = __esm({
       "Not configured": "Non configuré",
       "Not checked": "Non vérifié",
       "Tailscale is not running": "Tailscale n'est pas en cours d'exécution",
+      "Tailscale is not installed": "Tailscale n'est pas installé",
+      "Tailscale is installed but not signed in": "Tailscale est installé mais non connecté",
       "Could not reach the Server": "Impossible de joindre le serveur",
       "Testing…": "Test en cours…",
       "Test": "Tester",
@@ -24729,6 +24739,8 @@ var init_de = __esm({
       "Not configured": "Nicht konfiguriert",
       "Not checked": "Nicht geprüft",
       "Tailscale is not running": "Tailscale läuft nicht",
+      "Tailscale is not installed": "Tailscale ist nicht installiert",
+      "Tailscale is installed but not signed in": "Tailscale ist installiert, aber nicht angemeldet",
       "Could not reach the Server": "Server nicht erreichbar",
       "Testing…": "Wird getestet…",
       "Test": "Testen",
@@ -70804,7 +70816,7 @@ function effectiveMode(phone) {
   return phone.server && phone.server !== OFFICIAL_RELAY ? "custom-relay" : "official";
 }
 function statusText3(phone, mode) {
-  if (phone.error) return phone.error;
+  if (phone.error) return hostText(phone.error);
   if (!phone.on) return t("Off");
   if (phone.status === "online") {
     return (phone.phones ?? []).some((entry) => entry.connected) ? t("Phone online") : t("Ready");
@@ -70849,7 +70861,14 @@ function tailscaleHint(probe, probing) {
   if (probing) return t("Checking…");
   const info = probe?.tailscale;
   if (!info) return t("Not checked");
-  if (!info.running) return info.error || t("Tailscale is not running");
+  if (!info.running) {
+    if (info.installed === false || info.backendState === "NotInstalled") return t("Tailscale is not installed");
+    if (info.backendState === "NeedsLogin") return t("Tailscale is installed but not signed in");
+    if (info.backendState === "Stopped" && (!info.error || info.error === "Tailscale is not running" || info.error === "Tailscale is Stopped")) {
+      return t("Tailscale is not running");
+    }
+    return info.error ? hostText(info.error) : t("Tailscale is not running");
+  }
   const parts = [];
   if (info.nodeName) parts.push(info.nodeName);
   if (info.ip) parts.push(info.ip);
@@ -71150,7 +71169,7 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
         className: `bt-set-row bt-phone-test ${testResult.ok ? "bt-phone-ok" : "bt-phone-warn"}`,
         role: "status",
         "aria-live": "polite"
-      }, (0, import_react76.createElement)("span", { className: "bt-set-hint" }, testResult.ok ? t("Reachable ({ms} ms)", { ms: testResult.latencyMs }) : testResult.error || t("Could not reach the Server"))) : null,
+      }, (0, import_react76.createElement)("span", { className: "bt-set-hint" }, testResult.ok ? t("Reachable ({ms} ms)", { ms: testResult.latencyMs }) : testResult.error ? hostText(testResult.error) : t("Could not reach the Server"))) : null,
       // Tailscale mesh details
       mode === "tailscale" ? [
         (0, import_react76.createElement)(
@@ -71485,7 +71504,7 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
         )
       ] : null
     ),
-    error ? (0, import_react76.createElement)("div", { className: "bt-connector-error bt-phone-error", role: "alert" }, error) : null,
+    error ? (0, import_react76.createElement)("div", { className: "bt-connector-error bt-phone-error", role: "alert" }, hostText(error)) : null,
     (0, import_react76.createElement)(
       Section2,
       { title: t("Pair a phone"), tour: "phone-pair" },

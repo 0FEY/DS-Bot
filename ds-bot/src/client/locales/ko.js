@@ -3389,6 +3389,8 @@ export const KO = {
   "Not configured": "설정되지 않음",
   "Not checked": "확인되지 않음",
   "Tailscale is not running": "Tailscale이 실행 중이 아닙니다",
+  "Tailscale is not installed": "Tailscale이 설치되어 있지 않습니다",
+  "Tailscale is installed but not signed in": "Tailscale이 설치되었지만 로그인되지 않았습니다",
   "Could not reach the Server": "서버에 연결할 수 없습니다",
   "Testing…": "테스트 중…",
   "Test": "테스트",
