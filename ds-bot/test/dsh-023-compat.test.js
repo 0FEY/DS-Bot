@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  admittedToolMap,
   isModernToolRegistry,
   lookupExecutableTool,
   resolveExecutionDefinition,
@@ -349,15 +348,21 @@ test('prompt and office skills name both document_* and office_* tools', async (
   assert.match(loaded.content, /`office_render`/)
 })
 
-test('lookupExecutableTool, vault_shell, and code-mode programToolSet support DSH 0.2.3 registries without tools.executable', async (t) => {
+test('lookupExecutableTool honors toolStep on DSH 0.2.3, vault_shell works on 0.2.3, and code-mode fails closed without 0.2.2 toolSet API', async (t) => {
   const agent = { id: 'g-b1', session: { id: 'g-b1' } }
   const nativeName = process.platform === 'win32' ? 'pwsh' : 'bash'
   const shellDef = { name: nativeName, from: 'live-shell' }
+  const replacedShellDef = { name: nativeName, from: 'replaced-after-step' }
   const readDef = { name: 'read', from: 'live-read' }
   const shadowedDef = { name: 'grep', from: 'shadowed-grep' }
   const nonProgramDef = { name: 'custom_non_program', from: 'custom' }
+  const makeToolStep = (defs) => {
+    const map = new Map(defs.map(d => [d.name, d]))
+    return { declares: def => map.get(def.name) === def }
+  }
 
-  // 1. Unit checks for lookupExecutableTool across 0.2.2, 0.2.3 direct, 0.2.3 nested PTC, and throwing registries.
+  // 1. Unit checks for lookupExecutableTool across 0.2.2, 0.2.3 direct (with & without toolStep),
+  // 0.2.3 nested PTC (with & without private registered()), and throwing registries.
   const v022 = {
     definitions: () => [shellDef, readDef, shadowedDef],
     executable: (name) => (name === nativeName ? shellDef : name === 'read' ? readDef : undefined),
@@ -370,28 +375,46 @@ test('lookupExecutableTool, vault_shell, and code-mode programToolSet support DS
     get: (name) => (name === nativeName ? shellDef : name === 'read' ? readDef : name === 'custom_non_program' ? nonProgramDef : undefined),
     registered: (name) => (name === 'grep' ? shadowedDef : undefined),
   }
+  // Direct call outside a model step (toolStep omitted) resolves live selected root.
   assert.equal(lookupExecutableTool(v023Direct, nativeName, { agent, callId: 'c1', rootCallId: 'c1' }), shellDef)
   assert.equal(lookupExecutableTool(v023Direct, 'grep', { agent, callId: 'c2', rootCallId: 'c2' }), undefined)
-  assert.equal(lookupExecutableTool(v023Direct, 'grep', { agent, callId: 'c3', rootCallId: 'rc1', parent: { callId: 'rc1' } }), shadowedDef)
+  // Direct call inside a model step honors exec.toolStep.declares(live): admitted passes; added/replaced after capture fails closed.
+  const stepWithShell = makeToolStep([shellDef, readDef])
+  const stepWithoutShell = makeToolStep([readDef])
+  const stepWithOldShell = makeToolStep([replacedShellDef])
+  assert.equal(lookupExecutableTool(v023Direct, nativeName, { agent, callId: 'c1s', rootCallId: 'c1s', toolStep: stepWithShell }), shellDef)
+  assert.equal(lookupExecutableTool(v023Direct, nativeName, { agent, callId: 'c2s', rootCallId: 'c2s', toolStep: stepWithoutShell }), undefined)
+  assert.equal(lookupExecutableTool(v023Direct, nativeName, { agent, callId: 'c3s', rootCallId: 'c3s', toolStep: stepWithOldShell }), undefined)
+  // Nested PTC call checks private registered() when present and fails closed when absent.
+  assert.equal(lookupExecutableTool(v023Direct, 'grep', { agent, callId: 'c3', rootCallId: 'rc1', parent: Symbol('ptc') }), shadowedDef)
+  const v023NoRegistered = { getAll: () => [{ name: 'run_code' }], get: () => undefined }
+  assert.equal(lookupExecutableTool(v023NoRegistered, nativeName, { agent, callId: 'c4', rootCallId: 'rc1', parent: Symbol('ptc') }), undefined)
   assert.equal(lookupExecutableTool({ get: () => { throw new Error('UNAVAILABLE') } }, nativeName, { agent }), undefined)
 
-  // 2. Unit checks for admittedToolMap across 0.2.2, 0.2.3 (getAll + get), and getAll-only mocks.
-  const map022 = admittedToolMap(v022, agent)
-  assert.deepEqual([...map022.keys()], [nativeName, 'read'])
-  const map023 = admittedToolMap(v023Direct, agent)
-  assert.deepEqual([...map023.keys()], [nativeName, 'read', 'custom_non_program'])
-  const mapGetAllOnly = admittedToolMap({ getAll: () => [shellDef] }, agent)
-  assert.deepEqual([...mapGetAllOnly.keys()], [nativeName])
+  // 2. CodeModeExecutor.prototype.programToolSet when input.toolSet is omitted:
+  // - DSH 0.2.2 (`definitions` + `executable`) filters admitted program tools normally.
+  const fakeCodeMode022 = { ctx: { tools: v022 }, filterTools: undefined }
+  const set022 = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode022, { agent }, { hybrid: true })
+  assert.deepEqual([...set022.view(agent).keys()], [nativeName, 'read'])
+  assert.equal(set022.view({ id: 'other' }).size, 0)
+  // - DSH 0.2.3 (no `definitions`/`executable`, PTC/composable root): fails closed (empty Map, no TypeError)
+  //   instead of approximating program bindings from `tools.getAll()`.
+  const ptcRoot023 = {
+    getAll: () => [{ name: 'run_code' }],
+    get: (name) => (name === 'run_code' ? { name: 'run_code' } : undefined),
+  }
+  const fakeCodeMode023 = { ctx: { tools: ptcRoot023 }, filterTools: undefined }
+  const set023 = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode023, { agent }, { hybrid: true })
+  assert.equal(set023.view(agent).size, 0)
+  // - Explicit input.toolSet still works regardless of registry shape.
+  const explicitSet = CodeModeExecutor.prototype.programToolSet.call(
+    fakeCodeMode023,
+    { agent, toolSet: { view: () => new Map([[nativeName, shellDef], ['custom_non_program', nonProgramDef]]) } },
+    { hybrid: true },
+  )
+  assert.deepEqual([...explicitSet.view(agent).keys()], [nativeName])
 
-  // 3. End-to-end CodeModeExecutor.prototype.programToolSet when input.toolSet is omitted on 0.2.3.
-  const fakeCodeMode = { ctx: { tools: v023Direct }, filterTools: undefined }
-  const hybridSet = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode, { agent }, { hybrid: true })
-  assert.deepEqual([...hybridSet.view(agent).keys()], [nativeName, 'read'])
-  const allSet = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode, { agent }, { hybrid: false })
-  assert.deepEqual([...allSet.view(agent).keys()], [nativeName, 'read', 'custom_non_program'])
-  assert.equal(hybridSet.view({ id: 'other' }).size, 0)
-
-  // 4. End-to-end vault_shell execution on a 0.2.3 registry (no tools.executable).
+  // 3. End-to-end vault_shell execution on a 0.2.3 registry (no tools.executable), verifying toolStep enforcement.
   const home = mkdtempSync(join(tmpdir(), 'dsb-023-vault-shell-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   let shellAvailable = true
@@ -439,16 +462,25 @@ test('lookupExecutableTool, vault_shell, and code-mode programToolSet support DS
   const signal = new AbortController().signal
   const okOut = await vaultShell.execute(
     { command: 'echo hi', description: 'Check 0.2.3 vault shell' },
-    { agent, callId: 'c-ok', rootCallId: 'c-ok', signal },
+    { agent, callId: 'c-ok', rootCallId: 'c-ok', toolStep: stepWithShell, signal },
   )
   assert.match(okOut, /ok-023/)
   assert.equal(executedSpec.command, 'echo hi')
+
+  // Live shell added after step capture (not in exec.toolStep) must be rejected in the same step.
+  await assert.rejects(
+    () => vaultShell.execute(
+      { command: 'echo late', description: 'Check step snapshot rejection' },
+      { agent, callId: 'c-late', rootCallId: 'c-late', toolStep: stepWithoutShell, signal },
+    ),
+    /The shell is unavailable in this session\./,
+  )
 
   shellAvailable = false
   await assert.rejects(
     () => vaultShell.execute(
       { command: 'echo hi', description: 'Check masked 0.2.3 vault shell' },
-      { agent, callId: 'c-no', rootCallId: 'c-no', signal },
+      { agent, callId: 'c-no', rootCallId: 'c-no', toolStep: stepWithShell, signal },
     ),
     /The shell is unavailable in this session\./,
   )
