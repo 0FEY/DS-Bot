@@ -603,6 +603,10 @@ test('an oversized line is hard cut and stays under the limit', () => {
   const chunks = chunkTelegram('y'.repeat(9000), 4096)
   assert.equal(chunks.length, 3)
   for (const chunk of chunks) assert.ok(chunk.html.length <= 4096)
+  assert.deepEqual(chunkTelegram('alpha beta!', 6), [
+    { html: 'alpha ', text: 'alpha ' },
+    { html: 'beta!', text: 'beta!' },
+  ])
 })
 
 test('Telegram treats a grapheme across formatting or escaped code as one unit', () => {

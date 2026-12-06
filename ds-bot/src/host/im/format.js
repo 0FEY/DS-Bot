@@ -266,6 +266,14 @@ export const hasVisibleTelegramText = text =>
   /[^\p{White_Space}\p{Cc}\p{Cf}\u030A\u0333\u033F\u2800\uFFFC\u{E0000}-\u{E007F}]/u.test(text) || PREPENDED_MARK.test(text)
 
 function cutInlineHtml(html, text, limit) {
+  if (html === text && !/[^\x20-\x7E]/u.test(text) && Number.isInteger(limit) && limit > 0) {
+    const chunks = []
+    for (let start = 0; start < text.length; start += limit) {
+      const part = text.slice(start, start + limit)
+      chunks.push({ html: part, text: part })
+    }
+    return chunks
+  }
   const tokens = []
   const tags = []
   let pending = ''
