@@ -1194,7 +1194,7 @@ test('a saved capability that shadows a built-in name is left out of the built-i
 test('a throwing unregistration during detach warns and never leaks a rejection', async t => {
   const env = await setup()
   t.after(() => env.dispose())
-  const { rt, ctx, mounts, skills } = env
+  const { rt, mounts, skills } = env
   const agent = testAgent('chief', mounts, skills)
   rt.resolveAgent = async () => agent
   await created(env)({ agent })
