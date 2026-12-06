@@ -634,10 +634,9 @@ export function install(rt) {
   ])
   const offProjections = serviceOf(ctx, 'sessionProjections')?.onEventChanged?.((session, changes) => {
     if (!session?.id || !isOwnedSession(session.id) || !changes || typeof changes !== 'object') return
-    if ('userQuestions' in changes) observedColdQuestions.delete(session.id)
-    for (const key of Object.keys(changes)) {
-      if (PROJECTION_KEYS.has(key)) { notify(); break }
-    }
+    const keys = Array.isArray(changes) ? changes.map(entry => entry?.key) : Object.keys(changes)
+    if (keys.includes('userQuestions')) observedColdQuestions.delete(session.id)
+    if (keys.some(key => PROJECTION_KEYS.has(key))) notify()
   })
 
   function continuedQuestionsFromValues(sessionId, values, inboxOverride) {
@@ -905,19 +904,30 @@ export function install(rt) {
     })() : null
     const goal = isOwnedClassic(sessionId) ? normalizeGoalView(liveGoal, projValues?.goal) : null
     let contextPressure = normalizeContextPressure(projValues?.contextPressure)
-    if (liveAgent?.session !== undefined) {
-      const measured = rt.contextRuntime?.measure?.(liveAgent.session)
-      if (measured?.isLocal === true) {
-        const resolved = await rt.contextRuntime.resolveWindow?.(liveAgent.session).catch(() => undefined)
+    const contextSession = liveAgent?.session
+    const contextTarget = contextSession ?? sessionId
+    // The cold projection describes the route that produced this occupancy, even when the next model differs.
+    const contextSelection = contextSession === undefined
+      ? projValues?.modelSelection?.lastUsed ?? projValues?.modelSelection?.next
+      : undefined
+    const { provider, model } = contextSelection ?? {}
+    const contextOptions = typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
+      ? { route: { provider, model } }
+      : undefined
+    const measured = rt.contextRuntime?.measure?.(contextTarget, contextOptions)
+    if (measured?.isLocal === true) {
+      // CLI usage in the DSH log is cumulative across tool steps. Only show a fresh occupancy report.
+      const used = measured.workingTokens
+      if (measured.stale === true || !Number.isSafeInteger(used) || used < 0) {
+        contextPressure = null
+      } else {
+        const resolved = await rt.contextRuntime.resolveWindow?.(contextTarget, contextOptions).catch(() => undefined)
         const size = (resolved?.source !== 'default' && Number.isSafeInteger(resolved?.window) && resolved.window > 0
           ? resolved.window
           : undefined)
           ?? (Number.isSafeInteger(measured.reportedWindow) && measured.reportedWindow > 0 ? measured.reportedWindow : undefined)
           ?? contextPressure?.contextWindow
-        const used = measured.stale === true ? undefined : (Number.isSafeInteger(measured.workingTokens) && measured.workingTokens >= 0 ? measured.workingTokens : undefined)
-        contextPressure = used !== undefined && size !== undefined
-          ? { pressureTokens: used, projectedTokens: used, contextWindow: size }
-          : null
+        contextPressure = size !== undefined ? { pressureTokens: used, projectedTokens: used, contextWindow: size } : null
       }
     }
     const contextBreakdown = normalizeContextBreakdown(projValues?.contextBreakdown)
