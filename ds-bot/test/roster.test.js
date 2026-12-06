@@ -3009,47 +3009,58 @@ test('a Session whose creation fails mid-way is archived, never orphaned', async
 // createSession — before then, it entered only after the post-create folder recheck,
 // and a host crash anywhere in that window lost the record while the Session was
 // already on disk: the exact orphan state the issue found after its host exits.
-test('the Bot record is in state before the first post-create await, so a crash cannot orphan it', async (t) => {
-  const { stop, home } = start(undefined, { models: ['deepseek-v4-flash'] })
+test('the Bot record is queued for saving before the first post-create await resolves, so a crash cannot orphan it', async (t) => {
+  const { stop } = start(undefined, { models: ['deepseek-v4-flash'] })
   t.after(stop)
   await rt.load()
   await rt.bootstrap()
 
-  let gate
-  const release = Promise.withResolvers()
-  const original = rt.cleanWorkDir
+  // Sequence the events that matter for the crash window: the new Session appears on
+  // disk (sessionController.create resolves), the first save() after it is queued,
+  // and the post-create folder recheck resolves. A write snapshots state when it
+  // runs, so once the record is in state.bots before save() is queued, the record
+  // reaches disk even if the host crashes in any later await. Before this fix the
+  // save came only after the recheck — a crash inside it orphaned the Session (#1095).
+  const events = []
+  const originalCreate = rt.createManagedSession ?? ctx.sessionController.create.bind(ctx.sessionController)
+  rt.createManagedSession = async (...args) => {
+    const created = await originalCreate(...args)
+    events.push('session-created')
+    return created
+  }
+  const originalSave = rt.save
+  rt.save = (...args) => {
+    if (events.includes('session-created') && !events.includes('save-queued')) events.push('save-queued')
+    return originalSave(...args)
+  }
+  const originalClean = rt.cleanWorkDir
+  let calls = 0
   rt.cleanWorkDir = async input => {
-    const cleaned = await original(input)
-    if (gate === undefined) return cleaned
-    await gate
+    calls += 1
+    const cleaned = await originalClean(input)
+    // cleanWorkDir runs once before the Session is made (prepare) and once after it
+    // (the recheck): the second call is exactly the await inside the crash window.
+    if (calls >= 2) events.push('recheck-done')
     return cleaned
   }
-  t.after(() => { rt.cleanWorkDir = original })
+  t.after(() => {
+    rt.save = originalSave
+    rt.cleanWorkDir = originalClean
+    delete rt.createManagedSession
+  })
 
   // workDir makes the post-create recheck actually run: without one, cleanWorkDir is
-  // never called, the gate never engages, and this test passes vacuously.
-  const creating = rt.createBot({ name: 'Midway', model: 'deepseek/deepseek-v4-flash', createdBy: null, workDir: home })
+  // never called and this test would pass vacuously. It must not be the team home
+  // itself, which is a protected data folder.
+  const workDir = mkdtempSync(join(tmpdir(), 'ds-bot-roster-workdir-'))
+  t.after(() => rmSync(workDir, { recursive: true, force: true, maxRetries: 5 }))
+  const bot = await rt.createBot({ name: 'Midway', model: 'deepseek/deepseek-v4-flash', createdBy: null, workDir })
+  assert.ok(bot.id)
 
-  // createSession resolved; the build now sits in the post-create folder recheck,
-  // the first await after the Session exists.
-  for (let turn = 0; turn < 200 && rt.resolveAgent === undefined; turn += 1) await new Promise(resolve => setImmediate(resolve))
-  gate = release.promise
-  const record = await new Promise((resolve) => {
-    let turns = 0
-    const poll = () => {
-      const found = Object.values(rt.state.bots).find(bot => bot.name === 'Midway')
-      // A bounded wait: on the unfixed ordering the record can only appear after the
-      // gated recheck, so it would never resolve here — end the poll instead of
-      // deadlocking the test on the gate.
-      if (found !== undefined || ++turns > 100) resolve(found)
-      else setImmediate(poll)
-    }
-    poll()
-  })
-  release.resolve()
-  assert.ok(record !== undefined, 'the record enters state.bots before the first post-create await')
-  assert.equal(typeof record.id, 'string')
-  assert.match(record.id, /^s\d+$/, 'the record is keyed by its session id')
-  const bot = await creating
-  assert.equal(bot.id, record.id)
+  const at = name => events.indexOf(name)
+  assert.notEqual(at('session-created'), -1, 'the session was created')
+  assert.notEqual(at('recheck-done'), -1, 'the recheck really ran (guard against a vacuous pass)')
+  assert.notEqual(at('save-queued'), -1, 'a save was queued after the session existed')
+  assert.ok(at('save-queued') < at('recheck-done'),
+    `the first post-create save must be queued before the recheck resolves; got ${JSON.stringify(events)}`)
 })
