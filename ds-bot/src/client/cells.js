@@ -67,6 +67,20 @@ const sameLegacyEntry = (a, b) => {
 const sameLegacyList = (a, b) => a === b || (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => sameLegacyEntry(item, b[i])))
 const countBubbleTexts = texts => texts.map(stripToolCallTags).filter(text => text.trim() !== '').length
 
+// Compare only the bot identity fields `linkMentions` reads so an unrelated bot's status,
+// tail, task, or unread update never invalidates every Bubble in an open transcript.
+const sameMentionBots = (a, b) => {
+  if (a === b) return true
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]
+    const y = b[i]
+    if (x === y) continue
+    if (!x || !y || x.id !== y.id || x.name !== y.name || x.sessionId !== y.sessionId) return false
+  }
+  return true
+}
+
 const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
   && a.selfId === b.selfId
   && a.actions === b.actions
@@ -89,7 +103,7 @@ const sameBubbles = (a, b) => sameStringList(a.texts, b.texts)
   && sameStringList(a.mentionTimesByText, b.mentionTimesByText)
   && a.mentionRefsByText === b.mentionRefsByText
   && a.textInteractionSource === b.textInteractionSource
-  && a.roster?.bots === b.roster?.bots
+  && sameMentionBots(a.roster?.bots, b.roster?.bots)
   && a.roster?.byId?.[a.selfId]?.name === b.roster?.byId?.[b.selfId]?.name
 
 // `lead` (a sender avatar in group chats) sits beside the last bubble, in the same
@@ -187,7 +201,7 @@ const sameBubble = (a, b) => a.text === b.text
   && a.lead === b.lead
   && a.whole === b.whole
   && a.textInteractionSource === b.textInteractionSource
-  && a.roster?.bots === b.roster?.bots
+  && sameMentionBots(a.roster?.bots, b.roster?.bots)
   && a.roster?.byId?.[a.selfId]?.name === b.roster?.byId?.[b.selfId]?.name
 
 // `lang` is compared in `sameBubble` to invalidate memoization on language switches;

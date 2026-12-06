@@ -1608,7 +1608,7 @@ export function install(rt) {
 
   const clearReconcileTimer = () => {
     if (reconcileTimer !== null) {
-      clearInterval(reconcileTimer)
+      clearTimeout(reconcileTimer)
       reconcileTimer = null
     }
   }
@@ -2587,20 +2587,55 @@ export function install(rt) {
     return { ...healed, hasReady, kicked: shouldKick }
   }
 
+  const MAX_IDLE_RECONCILE_INTERVAL_MS = 60_000
+  let quietReconcileTicks = 0
+  let currentReconcileIntervalMs = SCHEDULER_RECONCILE_INTERVAL_MS
+  const scheduleReconcileTick = (baseMs, adaptive) => {
+    if (disposed || rt.readOnly?.() !== undefined) return
+    clearReconcileTimer()
+    const delayMs = adaptive ? currentReconcileIntervalMs : baseMs
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = null
+      if (disposed) return
+      if (pumping === null && rt.isAdoptingLiveWork?.() !== true) {
+        const res = reconcileScheduler({ reason: 'periodic_reconcile' })
+        if (adaptive) {
+          const quiet = (res?.swept ?? 0) === 0
+            && res?.hasReady !== true
+            && activeWorkClaims.size === 0
+            && heldAdoptions.size === 0
+            && adoptionRecoveryClaims.size === 0
+          if (quiet) {
+            quietReconcileTicks += 1
+            if (quietReconcileTicks >= 3) {
+              currentReconcileIntervalMs = Math.min(MAX_IDLE_RECONCILE_INTERVAL_MS, currentReconcileIntervalMs * 2)
+            }
+          } else {
+            quietReconcileTicks = 0
+            currentReconcileIntervalMs = baseMs
+          }
+        }
+      }
+      scheduleReconcileTick(baseMs, adaptive)
+    }, delayMs)
+    reconcileTimer.unref?.()
+  }
+  const resetReconcileBackoff = () => {
+    quietReconcileTicks = 0
+    if (rt.schedulerReconcileIntervalMs === undefined && currentReconcileIntervalMs > SCHEDULER_RECONCILE_INTERVAL_MS) {
+      currentReconcileIntervalMs = SCHEDULER_RECONCILE_INTERVAL_MS
+      if (reconcileTimer !== null) scheduleReconcileTick(SCHEDULER_RECONCILE_INTERVAL_MS, true)
+    }
+  }
   const ensureReconcileTimer = () => {
     if (disposed || reconcileTimer !== null || rt.readOnly?.() !== undefined) return
     const configured = rt.schedulerReconcileIntervalMs
     if (configured === 0) return
-    const intervalMs = Math.max(50, Number(configured) || SCHEDULER_RECONCILE_INTERVAL_MS)
-    reconcileTimer = setInterval(() => {
-      if (disposed) {
-        clearReconcileTimer()
-        return
-      }
-      if (pumping !== null || rt.isAdoptingLiveWork?.() === true) return
-      reconcileScheduler({ reason: 'periodic_reconcile' })
-    }, intervalMs)
-    reconcileTimer.unref?.()
+    const adaptive = configured === undefined
+    const baseMs = Math.max(50, Number(configured) || SCHEDULER_RECONCILE_INTERVAL_MS)
+    currentReconcileIntervalMs = baseMs
+    quietReconcileTicks = 0
+    scheduleReconcileTick(baseMs, adaptive)
   }
 
   const markBatchPairExchangesDelivered = (work, unreadMessages, sessionId) => {
@@ -3025,6 +3060,7 @@ export function install(rt) {
     }
     if (isStopped(coordDb)) return Promise.resolve()
     restoreTransientRetries()
+    resetReconcileBackoff()
     ensureReconcileTimer()
 
     if (typeof workId === 'string' && workId !== '') pendingWorkIds.add(workId)

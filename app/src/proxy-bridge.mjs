@@ -395,7 +395,7 @@ export async function createProxyBridge({
     && isLoopbackHost(candidate.host)
     && Number(candidate.port) === bridgePort
 
-  const SYSTEM_PROXY_TTL_MS = 5_000
+  const SYSTEM_PROXY_TTL_MS = 30_000
   const SYSTEM_PROXY_LOOKUP_TIMEOUT_MS = 10_000
   const MAX_SYSTEM_PROXY_CACHE = 256
   const systemProxyCache = new Map()

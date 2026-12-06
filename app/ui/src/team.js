@@ -45,6 +45,7 @@ import { slots } from './slots.js'
 
 // Memory news and connector states change without a notice on the feed.
 const CATCH_UP_MS = 15_000
+const CONNECTED_CATCH_UP_MS = 120_000
 const RECONNECT_NOTICE_MS = 2_000
 const SHOWN_SESSION_KEY = 'ds-bot:desktop-session'
 export const CLASSIC_BROWSER_OWNER = 'classic'
@@ -1390,15 +1391,25 @@ export function createTeam() {
       reconnectNoticeMs: RECONNECT_NOTICE_MS,
     })
     restartFeed = () => feed.restart()
+    let timerCadence = 0
     const startTimer = () => {
-      if (timer !== undefined || stopped) return
-      timer = setInterval(read, CATCH_UP_MS)
+      if (stopped) return
+      const connected = sessionStore.connection.getSnapshot().status === 'connected'
+      const cadence = connected ? CONNECTED_CATCH_UP_MS : CATCH_UP_MS
+      if (timer !== undefined && timerCadence === cadence) return
+      if (timer !== undefined) clearInterval(timer)
+      timerCadence = cadence
+      timer = setInterval(read, cadence)
     }
     const stopTimer = () => {
       if (timer === undefined) return
       clearInterval(timer)
       timer = undefined
+      timerCadence = 0
     }
+    const offConnTimer = sessionStore.connection.subscribe(() => {
+      if (!stopped && !document.hidden && timer !== undefined) startTimer()
+    })
     const onVisibility = () => {
       if (stopped) return
       if (document.hidden) stopTimer()
@@ -1501,6 +1512,7 @@ export function createTeam() {
       stopTakeoverNotice()
       stopApprovalNotices()
       stopBrowsers()
+      offConnTimer()
       for (const cleanup of cleanups) cleanup()
       stopTimer()
       if (typeof document?.removeEventListener === 'function') document.removeEventListener('visibilitychange', onVisibility)

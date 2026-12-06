@@ -1075,12 +1075,26 @@ export function App({ initialTeam } = {}) {
     setSessionControlsState({ sessionId: activeControlSessionId, value: null })
     if (!activeControlSessionId) return undefined
     fetchSessionControlsRef.current()
-    const offFeed = team.chat?.on?.((event, data) => {
-      if (event === 'live' || event === 'revision' || (event === 'hello' && data?.resumed !== true)) {
+    let debounceTimer = 0
+    const scheduleRefresh = () => {
+      if (debounceTimer) return
+      debounceTimer = setTimeout(() => {
+        debounceTimer = 0
         fetchSessionControlsRef.current()
+      }, 250)
+    }
+    const offFeed = team.chat?.on?.((event, data) => {
+      if (event === 'hello' && data?.resumed !== true) {
+        if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = 0 }
+        fetchSessionControlsRef.current()
+      } else if (event === 'live' || event === 'revision') {
+        scheduleRefresh()
       }
     })
-    return () => { offFeed?.() }
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer)
+      offFeed?.()
+    }
   }, [activeControlSessionId, team.chat])
   return h('div', {
     className: 'dsb-frame',

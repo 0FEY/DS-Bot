@@ -3934,7 +3934,27 @@ export function openCoordinationDb({
   // the repair for every starved waiter it finds instead of trusting that earlier repairs
   // always committed. One transaction covers the whole sweep, so the database is either
   // fully healed or untouched.
+  let hasIdleSweepCandidateStmt
+  function hasRuntimeReconcileCandidates() {
+    if (hasIdleSweepCandidateStmt === undefined) {
+      // Uses indexed status/read_at lookups outside any write transaction; if none of
+      // these 4 predicates match, sweepStarvedWaitingWorks({ includeStrandedIdleChildren: false })
+      // is provably a no-op and avoids acquiring SQLite's BEGIN IMMEDIATE write lock while idle.
+      hasIdleSweepCandidateStmt = db.prepare(`
+        SELECT 1 WHERE
+          EXISTS (SELECT 1 FROM waits WHERE status = 'open')
+          OR EXISTS (SELECT 1 FROM calls WHERE status = 'open')
+          OR EXISTS (SELECT 1 FROM works WHERE status IN ('queued', 'waiting'))
+          OR EXISTS (SELECT 1 FROM inbox WHERE read_at IS NULL AND kind <> 'note')
+      `)
+    }
+    return hasIdleSweepCandidateStmt.get() !== undefined
+  }
+
   function sweepStarvedWaitingWorks({ reason = 'startup_invariant_sweep', includeStrandedIdleChildren = true, busySessionIds } = {}) {
+    if (!includeStrandedIdleChildren && !hasRuntimeReconcileCandidates()) {
+      return { swept: 0, cancelledWaits: 0, archivedCalls: 0, results: [] }
+    }
     const busySessions = busySessionIds instanceof Set
       ? busySessionIds
       : (Array.isArray(busySessionIds) && busySessionIds.length > 0 ? new Set(busySessionIds) : undefined)

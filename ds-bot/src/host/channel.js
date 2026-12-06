@@ -284,7 +284,18 @@ export function install(rt) {
   const fail = (message, code = 'bot/error', details = {}) => ({ ok: false, error: { code, message, details } })
   // Models come from DSH, not state.json, so a provider added on the Models pages of Settings
   // changes the view without a new revision.
-  const modelsKey = () => `${rt.cachedCatalog().map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${rt.cachedDefault() ?? ''}`
+  let cachedModelsKeyCatalog
+  let cachedModelsKeyDefault
+  let cachedModelsKeyStr = ''
+  const modelsKey = () => {
+    const catalog = rt.cachedCatalog()
+    const def = rt.cachedDefault() ?? ''
+    if (catalog === cachedModelsKeyCatalog && def === cachedModelsKeyDefault) return cachedModelsKeyStr
+    cachedModelsKeyCatalog = catalog
+    cachedModelsKeyDefault = def
+    cachedModelsKeyStr = `${catalog.map(entry => `${entry.ref}${entry.needsKey ? '!' : ''}${entry.reasoning ? `:${JSON.stringify(entry.reasoning)}` : ''}`).join(',')}|${def}`
+    return cachedModelsKeyStr
+  }
   const publicCards = (cards, decorate) => Object.fromEntries(Object.entries(cards ?? {}).map(([sessionId, raw]) => {
     const { imOrigin: _imOrigin, ...card } = raw
     const extra = decorate?.(sessionId, raw)
@@ -636,66 +647,74 @@ export function install(rt) {
   // running; `work`: per Bot, the turn it runs and its tool; per group, the members whose
   // turn there runs; the approvals waiting; per Bot, who it waits for to hand back work;
   // and per Session, when its running turn began.
-  const live = () => readOnlyLiveOverlay({
-    secretStore: rt.secretStoreStatus(),
-    secrets: rt.secretsView(),
-    activity: rt.activityView(),
-    work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), delegations: rt.roomDelegationsView?.() ?? {}, activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals: rt.approvalsView(), waiting: rt.waitingView?.() ?? {}, paused: rt.pausedWorksView?.() ?? [], turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
-    memoryNews: rt.memoryNews(),
-    memoryReviews: rt.memoryReviews(),
-    learning: rt.learningView(),
-    learningSettled: rt.learningSettledView(),
-    connectors: rt.connectorsView(),
-    capabilityStatuses: rt.capabilityStatusesView(),
-    phone: rt.phoneView(),
-    cloudAuth: rt.cloudAuthView?.() ?? null,
-    api: rt.apiView?.() ?? null,
-    imStatus: rt.imStatusView?.() ?? {},
-    imVia: rt.imViaView?.() ?? {},
-    apiVia: rt.apiViaView?.() ?? {},
-    // Why this host cannot write the team, or null. It changes without a save — the
-    // other dsh can quit while this window stays open and this host takes the lock
-    // over — so a window learns that it may write again without a reload.
-    readOnly: rt.readOnly() ?? null,
-    // Computer use live state: per-Bot control, leases, pending app cards and holds.
-    // Named apart from the state view's `computer`: the live answer merges into the
-    // same object and would wipe its `enabled` and `provider` fields.
-    computerLive: rt.computerLive?.() ?? {},
-    // Browser holds (handoffs and takeovers) change without bumping state.revision,
-    // so they ride on live() to reconcile unchanged-revision polls.
-    browserHolds: rt.browserChannel?.holdSnapshot?.() ?? {},
-    // Everything across the team that waits on the user (inbox.js): one list for the
-    // sidebar, the inbox page, the phone and notifications.
-    inbox: rt.inboxView?.() ?? null,
-    // Plugin runtime summary (active slots, restart status, installed count) updates
-    // asynchronously as slots reconcile, so it rides on live().
-    plugins: rt.pluginsSummary?.() ?? null,
-    // Whether DSH's speech-to-text controller (Voice Input plugin) is active on this host.
-    speech: Boolean(ctx.get?.('speechController')),
-    // Pending DSH user-questions & plan-review requests (Classic sessions & own-window fallback).
-    userQuestions: rt.userQuestionsView?.() ?? [],
-    // User-authored queued messages per active Session (`next-turn` inbox).
-    sessionQueues: rt.sessionQueuesView?.() ?? {},
-    // Per-Bot own-chat tail metadata (lastAt, lastBotAt, latestTurn, preview) changes on
-    // normal turns and stopped retries without bumping state.revision, so it rides on live()
-    // for unchanged-revision mobile polls. Empty sessions stay omitted so cold fillTail
-    // resolving `{ lastAt: 0, preview: '' }` never churns liveKey.
-    botTails: Object.fromEntries(Object.values(state.bots).flatMap((bot) => {
-      const entry = botTailOf(bot.id)
-      const hasData = (entry.lastAt ?? 0) > 0
-        || (entry.preview ?? '') !== ''
-        || entry.lastBotAt !== undefined
-        || entry.latestTurn !== undefined
-      return hasData ? [[bot.id, entry]] : []
-    })),
-    // True once until the user confirms or declines the telemetry privacy notice.
-    telemetryPrompt: rt.telemetry?.shouldPromptNotice?.() === true,
-    // Release notes state for local windows (excluded from remote/relay payloads).
-    releaseNotes: rt.releaseNotesView?.() ?? null,
-    // Side App opens no window has claimed yet. An open appears when a tool call ends,
-    // with no revision bump, so it rides on the live fields.
-    sideAppOpens: rt.sideAppOpensView?.() ?? {},
-  })
+  const live = () => {
+    const approvals = rt.approvalsView()
+    const paused = rt.pausedWorksView?.() ?? []
+    const learning = rt.learningView()
+    const computerLive = rt.computerLive?.() ?? {}
+    const browserHolds = rt.browserChannel?.holdSnapshot?.() ?? {}
+    return readOnlyLiveOverlay({
+      secretStore: rt.secretStoreStatus(),
+      secrets: rt.secretsView(),
+      activity: rt.activityView(),
+      work: { bots: rt.workView(), agents: rt.agentWorkView?.() ?? {}, rooms: rt.roomWorkView(), delegations: rt.roomDelegationsView?.() ?? {}, activeRooms: Object.values(state.rooms ?? {}).filter(room => rt.roomActive?.(room.id) === true).map(room => room.id), approvals, waiting: rt.waitingView?.() ?? {}, paused, turns: rt.turnsView?.() ?? {}, steered: rt.steeredView?.() ?? {}, canBackground: rt.canBackgroundView?.() ?? {} },
+      memoryNews: rt.memoryNews(),
+      memoryReviews: rt.memoryReviews(),
+      learning,
+      learningSettled: rt.learningSettledView(),
+      connectors: rt.connectorsView(),
+      capabilityStatuses: rt.capabilityStatusesView(),
+      phone: rt.phoneView(),
+      cloudAuth: rt.cloudAuthView?.() ?? null,
+      api: rt.apiView?.() ?? null,
+      imStatus: rt.imStatusView?.() ?? {},
+      imVia: rt.imViaView?.() ?? {},
+      apiVia: rt.apiViaView?.() ?? {},
+      // Why this host cannot write the team, or null. It changes without a save — the
+      // other dsh can quit while this window stays open and this host takes the lock
+      // over — so a window learns that it may write again without a reload.
+      readOnly: rt.readOnly() ?? null,
+      // Computer use live state: per-Bot control, leases, pending app cards and holds.
+      // Named apart from the state view's `computer`: the live answer merges into the
+      // same object and would wipe its `enabled` and `provider` fields.
+      computerLive,
+      // Browser holds (handoffs and takeovers) change without bumping state.revision,
+      // so they ride on live() to reconcile unchanged-revision polls.
+      browserHolds,
+      // Everything across the team that waits on the user (inbox.js): one list for the
+      // sidebar, the inbox page, the phone and notifications. Share precomputed subviews
+      // so live() never evaluates approvals/paused/learning/computer/browserHolds twice.
+      inbox: rt.inboxView?.({ approvals, computerLive, browserHolds, paused, learning }) ?? null,
+      // Plugin runtime summary (active slots, restart status, installed count) updates
+      // asynchronously as slots reconcile, so it rides on live().
+      plugins: rt.pluginsSummary?.() ?? null,
+      // Whether DSH's speech-to-text controller (Voice Input plugin) is active on this host.
+      speech: Boolean(ctx.get?.('speechController')),
+      // Pending DSH user-questions & plan-review requests (Classic sessions & own-window fallback).
+      userQuestions: rt.userQuestionsView?.() ?? [],
+      // User-authored queued messages per active Session (`next-turn` inbox).
+      sessionQueues: rt.sessionQueuesView?.() ?? {},
+      // Per-Bot own-chat tail metadata (lastAt, lastBotAt, latestTurn, preview) changes on
+      // normal turns and stopped retries without bumping state.revision, so it rides on live()
+      // for unchanged-revision mobile polls. Empty sessions stay omitted so cold fillTail
+      // resolving `{ lastAt: 0, preview: '' }` never churns liveKey.
+      botTails: Object.fromEntries(Object.values(state.bots).flatMap((bot) => {
+        const entry = botTailOf(bot.id)
+        const hasData = (entry.lastAt ?? 0) > 0
+          || (entry.preview ?? '') !== ''
+          || entry.lastBotAt !== undefined
+          || entry.latestTurn !== undefined
+        return hasData ? [[bot.id, entry]] : []
+      })),
+      // True once until the user confirms or declines the telemetry privacy notice.
+      telemetryPrompt: rt.telemetry?.shouldPromptNotice?.() === true,
+      // Release notes state for local windows (excluded from remote/relay payloads).
+      releaseNotes: rt.releaseNotesView?.() ?? null,
+      // Side App opens no window has claimed yet. An open appears when a tool call ends,
+      // with no revision bump, so it rides on the live fields.
+      sideAppOpens: rt.sideAppOpensView?.() ?? {},
+    })
+  }
   // The live fields' sources are spread across the host with no single change
   // counter, so the serialized answer itself is the detector: a poll whose `live`
   // still names it gets only the key back, not the fields again. The key carries

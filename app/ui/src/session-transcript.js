@@ -472,7 +472,7 @@ function committedRowsOf(events, roster, sessionId, classic = false) {
   if (cached !== undefined) return cached
   const entry = buildCommittedRows(events, roster, sessionId, classic)
   byVersion.set(version, entry)
-  if (byVersion.size > 8) {
+  if (byVersion.size > 6) {
     const oldest = byVersion.keys().next().value
     if (oldest !== undefined) byVersion.delete(oldest)
   }

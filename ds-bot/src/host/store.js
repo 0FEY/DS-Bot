@@ -1302,7 +1302,8 @@ export function install(rt) {
           const owned = ownsLock()
           // An outside edit under this host's lock goes through the adopt step
           // instead of being written over; a removed file is just written again.
-          const changed = owned && stamp() !== '' && stamp() !== seen
+          const currentStamp = owned ? stamp() : ''
+          const changed = owned && currentStamp !== '' && currentStamp !== seen
           if (changed) void adoptAfterReclaim().catch(() => {})
           // A different epoch means an adopt replaced the state this snapshot was
           // taken from — another host's writes, or an outside edit it adopted.

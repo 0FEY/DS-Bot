@@ -114,6 +114,7 @@ export class BotBrowserGuests {
     await storage.clearStorageData()
     await storage.clearCache()
     this.#downloadHandlers.delete(partition)
+    this.#configured.delete(partition)
   }
 
   /** Install the attachment checks before the window's page can create a webview. */

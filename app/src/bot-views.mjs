@@ -9,8 +9,8 @@ import { allowedNavigation } from './bot-browser.mjs'
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const PLAYWRIGHT_ARTIFACT_PREFIX = 'playwright-artifacts-'
-const MAX_LIVE_VIEWS = 6
-const IDLE_EVICT_MS = 15 * 60_000
+const MAX_LIVE_VIEWS = 4
+const IDLE_EVICT_MS = 5 * 60_000
 const MAX_TABS_PER_BOT = 12
 const PERSIST_DEBOUNCE_MS = 400
 const rectOf = (rect, zoom = 1) => ({
@@ -554,7 +554,7 @@ export class BotViews {
 
   hasFocusedView() {
     for (const entry of this.#views.values()) {
-      if (entry.visible && !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused?.()) {
+      if (entry.visibleNow && !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused?.()) {
         return true
       }
     }
@@ -653,6 +653,7 @@ export class BotViews {
     entry.visibleNow = visibleNow
     entry.view.setVisible(visibleNow)
     contents.setAudioMuted?.(!visibleNow)
+    contents.setBackgroundThrottling?.(!visibleNow)
     if (wasVisible && !visibleNow && wasFocused) this.#returnFocusToWindow()
   }
 
@@ -661,7 +662,8 @@ export class BotViews {
   }
 
   #evictable(entry) {
-    return entry.shown !== true && entry.busy === 0 && entry.sessions.size === 0 && entry.downloads.size === 0
+    const hiddenForEviction = entry.shown !== true || this.#windowHidden || this.#systemPaused
+    return hiddenForEviction && entry.busy === 0 && entry.sessions.size === 0 && entry.downloads.size === 0
   }
 
   #evictEntry(entry) {
@@ -744,16 +746,23 @@ export class BotViews {
 
   #publish(entry) {
     if (this.#views.get(entry.tabId) !== entry || entry.view.webContents.isDestroyed()) return
-    this.#remember(entry)
-    this.#persist()
+    if (this.#remember(entry)) this.#persist()
     this.#onChange({ type: 'changed', ...this.#state(entry) })
   }
 
   #remember(entry) {
     const previous = this.#saved[entry.botId] ?? { tabs: [], active: null }
+    const url = this.#urlOf(entry)
+    const title = this.#titleOf(entry)
+    const nextActive = this.#active.get(entry.botId) ?? previous.active ?? entry.tabId
+    const existing = previous.tabs.find(tab => tab.tabId === entry.tabId)
+    if (existing && existing.url === url && existing.title === title && previous.active === nextActive && previous.tabs.at(-1) === existing) {
+      return false
+    }
     const tabs = previous.tabs.filter(tab => tab.tabId !== entry.tabId)
-    tabs.push({ tabId: entry.tabId, url: this.#urlOf(entry), title: this.#titleOf(entry) })
-    this.#saved[entry.botId] = { tabs, active: this.#active.get(entry.botId) ?? previous.active ?? entry.tabId }
+    tabs.push({ tabId: entry.tabId, url, title })
+    this.#saved[entry.botId] = { tabs, active: nextActive }
+    return true
   }
 
   #dropSaved(botId, tabId) {
@@ -878,19 +887,30 @@ export class BotViews {
   }
 
   #framePayload(entry, method, payload) {
-    const value = structuredClone(payload)
-    if (method === 'Page.getFrameTree' && value.frameTree?.frame && !value.frameTree.frame.parentId) {
-      entry.mainFrameId = value.frameTree.frame.id
+    if (!payload || typeof payload !== 'object') return payload
+    if (method === 'Page.getFrameTree' && payload.frameTree?.frame && !payload.frameTree.frame.parentId) {
+      entry.mainFrameId = payload.frameTree.frame.id
     }
-    if (method === 'Page.frameNavigated' && value.frame && !value.frame.parentId) entry.mainFrameId = value.frame.id
-    if (method === 'Page.frameAttached' && !value.parentFrameId) entry.mainFrameId = value.frameId
+    if (method === 'Page.frameNavigated' && payload.frame && !payload.frame.parentId) entry.mainFrameId = payload.frame.id
+    if (method === 'Page.frameAttached' && !payload.parentFrameId) entry.mainFrameId = payload.frameId
+    // Fast path: 99% of CDP payloads (screenshots, DOM/AX trees, network bodies) carry
+    // no frame references matching mainFrameId; skip expensive multi-MB structuredClone.
+    const mainId = entry.mainFrameId
+    if (mainId === undefined || mainId === entry.tabId) return payload
+    const hasFrameTree = method === 'Page.getFrameTree' && Boolean(payload.frameTree?.frame)
+    const hasFrameObj = Boolean(payload.frame)
+    const hasDirectMatch = payload.frameId === mainId
+      || payload.parentFrameId === mainId
+      || payload.context?.auxData?.frameId === mainId
+    if (!hasFrameTree && !hasFrameObj && !hasDirectMatch) return payload
+    const value = structuredClone(payload)
     const mapFrame = frame => {
       if (!frame) return
       if (frame.id !== undefined) frame.id = this.#frameId(entry, frame.id)
       if (frame.parentId !== undefined) frame.parentId = this.#frameId(entry, frame.parentId)
       for (const child of frame.childFrames ?? []) mapFrame(child)
     }
-    if (method === 'Page.getFrameTree') mapFrame(value.frameTree?.frame)
+    if (hasFrameTree) mapFrame(value.frameTree?.frame)
     if (value.frameId !== undefined) value.frameId = this.#frameId(entry, value.frameId)
     if (value.parentFrameId !== undefined) value.parentFrameId = this.#frameId(entry, value.parentFrameId)
     if (value.frame) mapFrame(value.frame)

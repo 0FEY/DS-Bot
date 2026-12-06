@@ -244,9 +244,35 @@ export function install(rt) {
   const hasExistingCoordDb = () => existingCoordDb() !== null
   const writableCoordDb = () => hasCoordDb() && rt.coordDb.readonly !== true && writes()
 
-  // In-memory cache of full result bodies written during this process lifetime,
+  // Bounded LRU in-memory cache of full result bodies written during this process lifetime
+  // (resultText() transparently falls back to <home>/handoff-results/<id>.txt on eviction),
   // and bounded fallback map for non-work reply exchange IM origins (never written to state.json).
   const whole = new Map()
+  let wholeChars = 0
+  const WHOLE_CACHE_MAX = 32
+  const WHOLE_CACHE_MAX_CHARS = 4 * 1024 * 1024
+  const setWhole = (id, body) => {
+    if (whole.has(id)) {
+      wholeChars -= whole.get(id).length
+      whole.delete(id)
+    }
+    if (body.length > WHOLE_CACHE_MAX_CHARS) return
+    whole.set(id, body)
+    wholeChars += body.length
+    while (whole.size > WHOLE_CACHE_MAX || wholeChars > WHOLE_CACHE_MAX_CHARS) {
+      const oldest = whole.keys().next().value
+      if (oldest === undefined) break
+      wholeChars -= whole.get(oldest).length
+      whole.delete(oldest)
+    }
+  }
+  const deleteWhole = (id) => {
+    const prev = whole.get(id)
+    if (prev !== undefined) {
+      wholeChars -= prev.length
+      whole.delete(id)
+    }
+  }
   const transientImOrigins = new Map()
   const TRANSIENT_IM_MAX = 200
   // Bounded process-local cache of abandoned work metadata so late subagent/reply checks stay O(1).
@@ -306,7 +332,6 @@ export function install(rt) {
   function keepResult(id, text) {
     const body = String(text ?? '')
     if (body.length <= TEXT_KEPT || !writes()) return undefined
-    whole.set(id, body)
     const name = resultName(id)
     const path = resultPath(name)
     const temp = `${path}.${process.pid}.tmp`
@@ -314,11 +339,13 @@ export function install(rt) {
       mkdirSync(resultsDir, { recursive: true })
       writeFileSync(temp, body, 'utf8')
       replaceFileSync(temp, path)
+      setWhole(id, body)
       if (!startupSweepDone) uncommittedStartupResults.add(name)
       return name
     } catch (error) {
       rt.warn?.('ds-bot: result of work %s not kept whole: %s', id, error)
       try { rmSync(temp, { force: true }) } catch {}
+      setWhole(id, body)
       return undefined
     }
   }
@@ -1360,7 +1387,7 @@ export function install(rt) {
         },
       },
     })
-    whole.delete(work.workId)
+    deleteWhole(work.workId)
     if (res.wokenParents?.length > 0 || res.wokenAskers?.length > 0) {
       void rt.kickScheduler?.().catch(() => {})
     }
@@ -1506,7 +1533,7 @@ export function install(rt) {
     const work = findDbWork(id)
     if (work === undefined || TERMINAL_STATUSES.has(work.status)) return
     rt.coordDb.stopWork(work.workId, { reason: 'dropped', cascadeChildren: false, notifyParents: false })
-    whole.delete(work.workId)
+    deleteWhole(work.workId)
   }
 
   // Gives up waiting on one child work/call: settles it as stopped with an explicit result
@@ -2206,6 +2233,7 @@ export function install(rt) {
 
   const offAdopted = rt.onAdopted?.(() => {
     whole.clear()
+    wholeChars = 0
     heldAnswers.clear()
     deliveredPairMarks.clear()
     resetWorkRefSeq()
@@ -2232,6 +2260,7 @@ export function install(rt) {
       offAdopted?.()
       await waitForResultPrunes()
       whole.clear()
+    wholeChars = 0
       heldAnswers.clear()
       transientImOrigins.clear()
       abandonedCache.clear()

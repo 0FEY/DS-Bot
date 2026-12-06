@@ -297,9 +297,26 @@ export function createWebFetchBridge({
       }
       ses.on?.('will-download', onDownload)
 
+      const dnsDecisions = new Map()
+      const checkHostDnsBlocked = (hostname) => {
+        const key = normalizeHost(hostname)
+        let pending = dnsDecisions.get(key)
+        if (pending === undefined) {
+          pending = isHostDnsBlocked(hostname, policy, lookup, taskAbort.signal)
+          dnsDecisions.set(key, pending)
+        }
+        return pending
+      }
+
       ses.webRequest?.onBeforeRequest?.((details, callback) => {
         const reqUrl = String(details?.url ?? '')
-        const isMain = details?.resourceType === 'mainFrame'
+        const resourceType = details?.resourceType
+        const isMain = resourceType === 'mainFrame'
+        // Skip downloading/decoding binary media, images, and fonts during text/HTML extraction.
+        if (!isMain && (resourceType === 'image' || resourceType === 'media' || resourceType === 'font')) {
+          callback({ cancel: true })
+          return
+        }
         if (reqUrl === 'about:blank') {
           callback({ cancel: false })
           return
@@ -333,7 +350,7 @@ export function createWebFetchBridge({
             return
           }
           if (isIP(normalizeHost(parsed.hostname)) === 0) {
-            void isHostDnsBlocked(parsed.hostname, policy, lookup, taskAbort.signal).then((blocked) => {
+            void checkHostDnsBlocked(parsed.hostname).then((blocked) => {
               if (blocked) {
                 if (isMain && !taskAbort.signal.aborted) blockedRedirectHost = parsed.hostname
                 callback({ cancel: true })

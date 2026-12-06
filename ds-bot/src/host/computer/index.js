@@ -887,8 +887,23 @@ export function install(rt) {
     // The loop admits each step's tools before prompt assembly.
     for (const agent of runningAgents) applyLiveComputer(agent)
   })
+  let lastSavedComputerSig
+  const computerPolicySig = () => {
+    const bots = Object.values(state.bots ?? {})
+    let sig = `${enabled() ? 1 : 0}:${providerStatus.state}:${mountedByUs ? 1 : 0}`
+    for (const bot of bots) sig += `|${bot.id}:${levelOf(bot)}`
+    return sig
+  }
   const offSaved = typeof rt.onSaved === 'function'
-    ? rt.onSaved(() => { if (!stopped) refreshComputer() })
+    ? rt.onSaved(() => {
+      if (stopped) return
+      // Only re-scan live agents when computer policy or Bot computer levels actually changed;
+      // tools/change and agent/created already handle new tools and newly created agents.
+      const sig = computerPolicySig()
+      if (sig === lastSavedComputerSig) return
+      lastSavedComputerSig = sig
+      refreshComputer()
+    })
     : undefined
   rt.closeComputerWaiters = () => {
     for (const waiter of [...cursorWaiters]) {

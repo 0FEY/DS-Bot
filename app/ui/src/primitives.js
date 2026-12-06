@@ -101,9 +101,11 @@ const pluginKeyByRef = new Map([
 ])
 const urlTransformKeyByRef = new WeakMap()
 let nextUrlTransformId = 0
-const MAX_HAST_CACHE = 256
+const MAX_HAST_CACHE = 1024
+const MAX_HAST_CACHE_CHARS = 4_000_000
 const MAX_CACHED_MD_LEN = 12_000
 const hastCache = new Map()
+let hastCacheChars = 0
 
 function getMarkdownProcessor(remarkPlugins) {
   let proc = processorByPlugins.get(remarkPlugins)
@@ -155,18 +157,22 @@ function renderMarkdownHast(source, { remarkPlugins, components, urlTransform, c
   const cacheKey = useCache ? `${pKey}\0${getUrlTransformKey(urlTransform)}\0${text}` : ''
   let tree
   if (useCache && hastCache.has(cacheKey)) {
-    tree = hastCache.get(cacheKey)
+    const hit = hastCache.get(cacheKey)
+    tree = hit.tree
     hastCache.delete(cacheKey)
-    hastCache.set(cacheKey, tree)
+    hastCache.set(cacheKey, hit)
   } else {
     const proc = getMarkdownProcessor(remarkPlugins)
     const file = new VFile(text)
     tree = sanitizeHast(proc.runSync(proc.parse(file), file), urlTransform)
     if (useCache) {
-      hastCache.set(cacheKey, tree)
-      if (hastCache.size > MAX_HAST_CACHE) {
+      hastCache.set(cacheKey, { tree, chars: text.length })
+      hastCacheChars += text.length
+      while (hastCache.size > MAX_HAST_CACHE || hastCacheChars > MAX_HAST_CACHE_CHARS) {
         const oldest = hastCache.keys().next().value
-        if (oldest !== undefined) hastCache.delete(oldest)
+        if (oldest === undefined) break
+        hastCacheChars -= hastCache.get(oldest).chars
+        hastCache.delete(oldest)
       }
     }
   }
@@ -603,7 +609,7 @@ const STREAM_SPLIT_MIN = 512
 const DESKTOP_SPLIT_OPTIONS = { allowDuplicateHeadings: true }
 
 // The class keeps the `_markdown` stem that the Bot views' styles give DSH's Markdown.
-export function MarkdownText({ text, labels, variant, streaming = false, onOpenFile, onRevealFolder, fileMentions, sessionId, botId, imageBaseDir }) {
+export const MarkdownText = memo(function MarkdownText({ text, labels, variant, streaming = false, onOpenFile, onRevealFolder, fileMentions, sessionId, botId, imageBaseDir }) {
   const linkFiles = typeof onOpenFile === 'function' || typeof onRevealFolder === 'function'
   const outerImageCtx = normalizeMarkdownImageContext(useContext(MarkdownImageSession))
   const resolvedSessionId = outerImageCtx?.sessionId ?? (typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId.trim() : null)
@@ -741,7 +747,7 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
   return needsProvider
     ? h(MarkdownImageSession.Provider, { value: imageCtx }, content)
     : content
-}
+})
 
 // Settings icons, drawn by DS Bot (ds-bot/src/client/icons.js). DSH's take a `size`.
 const sized = Icon => function SizedIcon({ size, className }) {

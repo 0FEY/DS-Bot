@@ -32105,6 +32105,10 @@ function installMotionRest({ doc = document, win = window, restMs = REST_MS, now
         continue;
       }
       if (record.type === "childList") {
+        const target = record.target;
+        if (target?.nodeType === 1 && typeof target.closest === "function" && target.closest("[data-bt-flow],[data-bt-scroll]") !== null) {
+          continue;
+        }
         for (const node of record.addedNodes ?? []) if (isCoverNode(node)) return true;
         for (const node of record.removedNodes ?? []) if (isCoverNode(node)) return true;
       }
@@ -33236,6 +33240,7 @@ function createSessionStore({
     }
     return active;
   };
+  const MAX_CLOSING_REPLIES_PER_SESSION = 64;
   const recordClosingReply = (sessionId, turn, text, seq = null) => {
     if (!sessionId || !Number.isInteger(turn) || turn < 0 || typeof text !== "string" || text === "") return;
     let map = closingRepliesBySession.get(sessionId);
@@ -33245,11 +33250,18 @@ function createSessionStore({
     }
     const prev = map.get(turn);
     if (prev && seq !== null && prev.seq === seq) {
+      map.delete(turn);
       map.set(turn, { text: `${prev.text}
 
 ${text}`, seq });
     } else {
+      if (map.has(turn)) map.delete(turn);
       map.set(turn, { text, seq });
+    }
+    while (map.size > MAX_CLOSING_REPLIES_PER_SESSION) {
+      const oldest = map.keys().next().value;
+      if (oldest === void 0) break;
+      map.delete(oldest);
     }
     notifyTurnWatchers(sessionId);
   };
@@ -58339,7 +58351,18 @@ var sameLegacyEntry = (a, b2) => {
 };
 var sameLegacyList = (a, b2) => a === b2 || Array.isArray(a) && Array.isArray(b2) && a.length === b2.length && a.every((item, i) => sameLegacyEntry(item, b2[i]));
 var countBubbleTexts = (texts2) => texts2.map(stripToolCallTags).filter((text) => text.trim() !== "").length;
-var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchorSessionId === b2.anchorSessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.mentionTime === b2.mentionTime && sameStringList(a.mentionTimesByText, b2.mentionTimesByText) && a.mentionRefsByText === b2.mentionRefsByText && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var sameMentionBots = (a, b2) => {
+  if (a === b2) return true;
+  if (!Array.isArray(a) || !Array.isArray(b2) || a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b2[i];
+    if (x === y) continue;
+    if (!x || !y || x.id !== y.id || x.name !== y.name || x.sessionId !== y.sessionId) return false;
+  }
+  return true;
+};
+var sameBubbles = (a, b2) => sameStringList(a.texts, b2.texts) && a.selfId === b2.selfId && a.actions === b2.actions && a.streaming === b2.streaming && a.lang === b2.lang && a.sessionId === b2.sessionId && a.anchorSessionId === b2.anchorSessionId && a.anchor === b2.anchor && a.turn === b2.turn && a.messageId === b2.messageId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.useUi === b2.useUi && a.lead === b2.lead && a.mentions === b2.mentions && a.fold === b2.fold && a.whole === b2.whole && a.time === b2.time && a.mentionTime === b2.mentionTime && sameStringList(a.mentionTimesByText, b2.mentionTimesByText) && a.mentionRefsByText === b2.mentionRefsByText && a.textInteractionSource === b2.textInteractionSource && sameMentionBots(a.roster?.bots, b2.roster?.bots) && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
 var Bubbles = memo(function Bubbles2({ texts: texts2, roster, selfId, actions, streaming, sessionId, anchorSessionId, anchor = true, turn, messageId, msgKey, legacyMsgKeys, useUi, lead, mentions, lang, fold = FOLD_AT, whole: whole2, time, mentionTime = time, mentionTimesByText, mentionRefsByText, textInteractionSource }) {
   const onClick = (event) => {
     const target = mentionTarget(event);
@@ -58420,7 +58443,7 @@ var foldArea = (body, code, codeHead, actions) => code === void 0 ? body : (0, i
   (0, import_react54.createElement)("pre", { className: "bt-fold-pre" }, (0, import_react54.createElement)("code", null, codeHead)),
   (0, import_react54.createElement)(FoldCodeCopy, { code, actions })
 );
-var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.imageSessionId === b2.imageSessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.mentionTime === b2.mentionTime && a.mentionRefs === b2.mentionRefs && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && a.roster?.bots === b2.roster?.bots && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
+var sameBubble = (a, b2) => a.text === b2.text && a.index === b2.index && a.first === b2.first && a.last === b2.last && a.selfId === b2.selfId && a.lang === b2.lang && a.actions === b2.actions && a.sessionId === b2.sessionId && a.imageSessionId === b2.imageSessionId && a.msgKey === b2.msgKey && sameLegacyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.mentions === b2.mentions && a.mentionTime === b2.mentionTime && a.mentionRefs === b2.mentionRefs && a.fold === b2.fold && sameStringList(a.picked, b2.picked) && a.live === b2.live && a.lead === b2.lead && a.whole === b2.whole && a.textInteractionSource === b2.textInteractionSource && sameMentionBots(a.roster?.bots, b2.roster?.bots) && a.roster?.byId?.[a.selfId]?.name === b2.roster?.byId?.[b2.selfId]?.name;
 var Bubble = memo(function Bubble2({ text, index, first = true, last = true, roster, selfId, actions, sessionId, imageSessionId, msgKey, legacyMsgKeys, mentions, fold, picked, live, lead, whole: whole2, mentionTime, mentionRefs, textInteractionSource }) {
   const { shown, folded, control, code, codeHead, shownMentionRefs } = useFold(text, { limit: fold, whole: whole2, live, mentionRefs });
   const key = msgKey ? `${msgKey}:${index}` : void 0;
@@ -61301,9 +61324,24 @@ function pileFaces(bots, roster, parsedStatuses) {
     return face(bot, 3);
   }).sort((a, b2) => a.rank - b2.rank).slice(0, 3);
 }
-function SectionBlock({ section, entries: entries2, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {
+var EMPTY_SECTION_ENTRIES = Object.freeze([]);
+var SectionBlock = memo(function SectionBlock2({ section, entries: entries2, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps;
   const input = (0, import_react58.useRef)(null);
+  const canLazyUnmount = typeof document !== "undefined" && typeof requestAnimationFrame === "function" && globalThis.IS_REACT_ACT_ENVIRONMENT !== true;
+  const [bodyMounted, setBodyMounted] = (0, import_react58.useState)(!section.collapsed || !canLazyUnmount);
+  (0, import_react58.useEffect)(() => {
+    if (!canLazyUnmount) return void 0;
+    if (!section.collapsed) {
+      setBodyMounted(true);
+      return void 0;
+    }
+    if (!bodyMounted) return void 0;
+    const delay = reducedMotion() ? 0 : SPRING_SHAPE.duration + 40;
+    const id = setTimeout(() => setBodyMounted(false), delay);
+    return () => clearTimeout(id);
+  }, [canLazyUnmount, section.collapsed, bodyMounted]);
+  const shouldRenderBody = !canLazyUnmount || !section.collapsed || bodyMounted;
   (0, import_react58.useLayoutEffect)(() => {
     if (!renaming) return;
     input.current?.focus();
@@ -61506,16 +61544,21 @@ function SectionBlock({ section, entries: entries2, rowProps, markedUnread, rena
       {
         className: "bt-sec-body",
         inert: section.collapsed ? true : void 0,
-        "aria-hidden": section.collapsed ? true : void 0
+        "aria-hidden": section.collapsed ? true : void 0,
+        onTransitionEnd: (event) => {
+          if (section.collapsed && event.target === event.currentTarget && event.propertyName === "grid-template-rows") {
+            setBodyMounted(false);
+          }
+        }
       },
       (0, import_react58.createElement)(
         "div",
         { className: "bt-sec-body-in" },
-        entries2.map((entry) => renderSidebarEntry(entry, rowProps, markedUnread, onDragStart))
+        shouldRenderBody ? entries2.map((entry) => renderSidebarEntry(entry, rowProps, markedUnread, onDragStart)) : null
       )
     )
   );
-}
+});
 function useListGlide(listRef, layout, key) {
   const tops = (0, import_react58.useRef)({ layout, map: /* @__PURE__ */ new Map() });
   (0, import_react58.useLayoutEffect)(() => {
@@ -61642,9 +61685,23 @@ function TeamSidebar(props) {
     () => order.filter((entry) => !entry.item.sectionId || !sectionSet.has(entry.item.sectionId)),
     [order, sectionSet]
   );
+  const entriesBySection = (0, import_react58.useMemo)(() => {
+    const map = /* @__PURE__ */ new Map();
+    for (const entry of order) {
+      const secId = entry.item.sectionId;
+      if (!secId || !sectionSet.has(secId)) continue;
+      let list = map.get(secId);
+      if (!list) {
+        list = [];
+        map.set(secId, list);
+      }
+      list.push(entry);
+    }
+    return map;
+  }, [order, sectionSet]);
   const main = roster.byId[roster.mainBotId];
   const glideKey = (0, import_react58.useMemo)(
-    () => `${sections.map((s) => `${s.id}:${s.collapsed ? 1 : 0}`).join(",")}|${order.map((entry) => `${entry.item.id}:${entry.item.sectionId ?? ""}`).join(",")}`,
+    () => `${sections.map((s) => s.id).join(",")}|${order.map((entry) => `${entry.item.id}:${entry.item.sectionId ?? ""}`).join(",")}`,
     [sections, order]
   );
   useListGlide(listRef, wideContent, glideKey);
@@ -62059,7 +62116,11 @@ function TeamSidebar(props) {
       }
     };
   }, [actions]);
-  const rowProps = { roster, actions: rowActions, useSessions, useUi, useBotCompletions: props.useBotCompletions ?? useFalse2, useSessionStatus: props.useSessionStatus, useSessionRetainInfo: props.useSessionRetainInfo, useActivity: props.useActivity, useWork: props.useWork, wide: wideContent };
+  const useBotCompletions = props.useBotCompletions ?? useFalse2;
+  const rowProps = (0, import_react58.useMemo)(
+    () => ({ roster, actions: rowActions, useSessions, useUi, useBotCompletions, useSessionStatus: props.useSessionStatus, useSessionRetainInfo: props.useSessionRetainInfo, useActivity: props.useActivity, useWork: props.useWork, wide: wideContent }),
+    [roster, rowActions, useSessions, useUi, useBotCompletions, props.useSessionStatus, props.useSessionRetainInfo, props.useActivity, props.useWork, wideContent]
+  );
   const typeToSearch = (event) => {
     if (event.defaultPrevented || event.key.length !== 1 || event.key === " " || event.metaKey || event.ctrlKey || event.altKey || event.nativeEvent.isComposing) return;
     if (event.target instanceof Element && event.target.closest("input,textarea,[contenteditable]")) return;
@@ -62139,7 +62200,7 @@ function TeamSidebar(props) {
       sections.map((section) => (0, import_react58.createElement)(SectionBlock, {
         key: section.id,
         section,
-        entries: order.filter((entry) => entry.item.sectionId === section.id),
+        entries: entriesBySection.get(section.id) ?? EMPTY_SECTION_ENTRIES,
         rowProps,
         markedUnread,
         renaming: renameSection === section.id,

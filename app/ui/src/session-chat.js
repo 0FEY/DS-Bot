@@ -39,7 +39,7 @@ import { resolveSubagentCatalog } from './subagent-job-tool-views.js'
 import { getAppLocale } from './locale.js'
 import { MarkdownImageSession } from './markdown-image.js'
 import { buildSessionRowParts, extractTurnFacts, groupClassicTurnRows } from './session-transcript.js'
-import { CHAT_NODE_SLOT, SlotOutlet, slots as defaultSlots } from './slots.js'
+import { CHAT_NODE_SLOT, SlotErrorBoundary, SlotOutlet, slots as defaultSlots, useSlotEntries } from './slots.js'
 import { UserMessageText, copyableUserText } from './user-text.js'
 
 const NO_LOCALE = () => {}
@@ -65,14 +65,44 @@ import { GenericToolCard, ToolCallCard } from './tool-card.js'
 export { computeImageCacheBudgetBytes, createImageCache, decodeBase64ToBytes }
 
 const PAGE_SIZE = 40
-const MAX_SESSION_LOG_CACHE = 8
+const MAX_SESSION_LOG_CACHE = 6
 const MAX_CACHED_SESSION_EVENTS = 250
+const MAX_SESSION_LOG_CACHE_BYTES = 16 * 1024 * 1024
+const SESSION_CHANGES_CACHE_MAX = 128
 const SEPARATOR_GAP_MS = 30 * 60 * 1000
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
 const NO_OBJECT_HOOK = selector => selector(EMPTY_OBJ)
 const NO_WORK_HOOK = selector => selector(EMPTY_WORK)
 const NO_HELD_CARDS_HOOK = () => undefined
+
+const sessionChangesCache = new Map()
+const sessionChangesInflight = new Map()
+
+function estimateValueBytes(value, depth = 0) {
+  if (value === null || value === undefined) return 8
+  const type = typeof value
+  if (type === 'string') return value.length * 2 + 16
+  if (type === 'number' || type === 'boolean') return 8
+  if (depth >= 4 || type !== 'object') return 32
+  let total = 32
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) total += estimateValueBytes(value[i], depth + 1)
+    return total
+  }
+  for (const key in value) {
+    if (Object.hasOwn(value, key)) total += key.length * 2 + estimateValueBytes(value[key], depth + 1)
+  }
+  return total
+}
+
+function estimateSessionLogBytes(log) {
+  const events = log?.events
+  if (!Array.isArray(events)) return 1024
+  let total = 1024
+  for (let i = 0; i < events.length; i += 1) total += estimateValueBytes(events[i], 0)
+  return total
+}
 
 // Scoped per `feed` instance so different sessions/tests never share cached logs,
 // while switching Bots or visiting Settings and returning paints instantaneously.
@@ -109,11 +139,20 @@ function writeCachedSessionLog(cache, key, entry) {
     cache.delete(key)
     return
   }
+  const bytes = estimateSessionLogBytes(entry.log)
+  if (bytes > MAX_SESSION_LOG_CACHE_BYTES) {
+    cache.delete(key)
+    return
+  }
   if (cache.has(key)) cache.delete(key)
-  cache.set(key, entry)
-  if (cache.size > MAX_SESSION_LOG_CACHE) {
+  cache.set(key, { ...entry, _bytes: bytes })
+  let totalBytes = 0
+  for (const item of cache.values()) totalBytes += item._bytes ?? 0
+  while (cache.size > MAX_SESSION_LOG_CACHE || (cache.size > 1 && totalBytes > MAX_SESSION_LOG_CACHE_BYTES)) {
     const oldest = cache.keys().next().value
-    if (oldest !== undefined) cache.delete(oldest)
+    if (oldest === undefined) break
+    totalBytes -= cache.get(oldest)?._bytes ?? 0
+    cache.delete(oldest)
   }
 }
 
@@ -1252,9 +1291,12 @@ const AssistantRow = memo(function AssistantRow({
   const settledThinkingMs = showCumulativeTurnMs ? (fetchedTurnMs ?? row.turnReasoningMs ?? row.reasoningMs) : row.reasoningMs
   const imageNodes = hasImages ? h(AssistantImages, { images: row.images, sessionId, parent, mode, ancestors }) : null
   const activityViewKey = `act:${sessionId}:${row.turn ?? row.seq ?? row.attemptId ?? 'live'}`
+  const classicMdLabels = useMemo(
+    () => ({ code: { copyLabel: t('Copy'), copiedLabel: t('Copied') } }),
+    [lang],
+  )
   if (classic) {
     const combinedText = row.texts.join('\n\n')
-    const mdLabels = { code: { copyLabel: t('Copy'), copiedLabel: t('Copied') } }
     const hasTime = Number.isFinite(row.time)
     const showFeedback = isTurnFinalAssistant && !row.streaming && feedbackAvailable && typeof row.messageId === 'string' && row.messageId !== ''
     return h(Fragment, null,
@@ -1281,7 +1323,7 @@ const AssistantRow = memo(function AssistantRow({
         row.texts.map((text, index) => h(MarkdownText, {
           key: index,
           text: normalizeFileLinks(text),
-          labels: mdLabels,
+          labels: classicMdLabels,
           streaming: row.streaming && index === row.texts.length - 1,
           onOpenFile,
           onRevealFolder,
@@ -1578,35 +1620,67 @@ function turnFactsSignature(facts) {
   return parts.join('|')
 }
 
+function readCachedSessionChanges(key) {
+  if (!sessionChangesCache.has(key)) return undefined
+  const value = sessionChangesCache.get(key)
+  sessionChangesCache.delete(key)
+  sessionChangesCache.set(key, value)
+  return value
+}
+
+function writeCachedSessionChanges(key, value) {
+  if (sessionChangesCache.has(key)) sessionChangesCache.delete(key)
+  sessionChangesCache.set(key, value)
+  if (sessionChangesCache.size > SESSION_CHANGES_CACHE_MAX) {
+    const oldest = sessionChangesCache.keys().next().value
+    if (oldest !== undefined) sessionChangesCache.delete(oldest)
+  }
+}
+
 const SessionChangesRow = memo(function SessionChangesRow({ row, sessionId, actions }) {
-  const [changes, setChanges] = useState(null)
+  const cacheKey = sessionId && Number.isInteger(row.seq) ? `${sessionId}:${row.seq}` : ''
+  const [changes, setChanges] = useState(() => (cacheKey ? (readCachedSessionChanges(cacheKey) ?? null) : null))
   useEffect(() => {
-    if (!sessionId || !Number.isInteger(row.seq)) return undefined
+    if (!cacheKey) return undefined
+    const cached = readCachedSessionChanges(cacheKey)
+    if (cached !== undefined) {
+      setChanges(cached)
+      return undefined
+    }
     let alive = true
-    void call('workspace-changes', { sessionId, seq: row.seq })
-      .then((res) => {
-        if (!alive || !Array.isArray(res?.files) || res.files.length === 0) return
-        setChanges({
-          sessionId,
-          seq: row.seq,
-          turn: res.turn,
-          total: res.total,
-          added: res.added,
-          deleted: res.deleted,
-          files: res.files.map((file, idx) => ({
-            index: Number.isInteger(file.index) ? file.index : idx,
-            path: file.display ?? file.path,
-            rawPath: file.path,
-            added: file.added,
-            deleted: file.deleted,
-            ...(file.binary === true ? { binary: true } : {}),
-            ...(file.oversized === true ? { oversized: true } : {}),
-          })),
+    let pending = sessionChangesInflight.get(cacheKey)
+    if (!pending) {
+      pending = Promise.resolve(call('workspace-changes', { sessionId, seq: row.seq }))
+        .then((res) => {
+          if (!Array.isArray(res?.files) || res.files.length === 0) return null
+          return {
+            sessionId,
+            seq: row.seq,
+            turn: res.turn,
+            total: res.total,
+            added: res.added,
+            deleted: res.deleted,
+            files: res.files.map((file, idx) => ({
+              index: Number.isInteger(file.index) ? file.index : idx,
+              path: file.display ?? file.path,
+              rawPath: file.path,
+              added: file.added,
+              deleted: file.deleted,
+              ...(file.binary === true ? { binary: true } : {}),
+              ...(file.oversized === true ? { oversized: true } : {}),
+            })),
+          }
         })
-      })
-      .catch(() => { /* stale or disposed session summary stays hidden */ })
+        .catch(() => null)
+        .finally(() => { sessionChangesInflight.delete(cacheKey) })
+      sessionChangesInflight.set(cacheKey, pending)
+    }
+    void pending.then((next) => {
+      if (next !== null) writeCachedSessionChanges(cacheKey, next)
+      if (alive && next !== null) setChanges(next)
+    })
     return () => { alive = false }
-  }, [sessionId, row.seq])
+  }, [cacheKey, sessionId, row.seq])
   return changes ? h(ChangesCard, { changes, actions }) : null
 })
 
@@ -1665,7 +1739,7 @@ function wrapEarlierBotReply(reply, sessionId, key) {
 function renderTranscriptRows({
   rows, initialSpeakers = EMPTY_SPEAKERS, initialPrevTime = undefined, canLoadEarlierParts, firstUnreadKey = null, finalAssistantKeyByTurn = null,
   sessionId, bot, roster, mentionBots, actions, toolActions, classic, useUi, useRoster, useTurnClock, useWork, useHeldCards,
-  useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, thinkingAt, registry, lang,
+  useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, thinkingAt, registry, hasChatNodeSlot = true, lang,
   resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,
   resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
   selfId, cwd, showThinking, flat,
@@ -1768,15 +1842,21 @@ function renderTranscriptRows({
       }
     }
 
-    const node = h(SlotOutlet, {
-      key: row.key,
-      registry,
-      name: CHAT_NODE_SLOT,
-      slotKey: row.kind,
-      resetKey: row.key,
-      props: { row, sessionId, bot, roster, actions, useUi },
-      fallback: renderDefault,
-    })
+    const node = hasChatNodeSlot
+      ? h(SlotOutlet, {
+        key: row.key,
+        registry,
+        name: CHAT_NODE_SLOT,
+        slotKey: row.kind,
+        resetKey: row.key,
+        props: { row, sessionId, bot, roster, actions, useUi },
+        fallback: renderDefault,
+      })
+      : h(SlotErrorBoundary, {
+        key: row.key,
+        slotName: `${CHAT_NODE_SLOT}:${row.kind}`,
+        resetKey: row.key,
+      }, renderDefault())
 
     const showNew = firstUnreadKey !== null && row.key === firstUnreadKey
     if (!pause && !showNew) return [node]
@@ -1857,34 +1937,200 @@ function splitClassicTrailingOpenTurn(committed, live) {
 const TAIL_MOUNT_SIZE = 16
 const TAIL_HYDRATE_BATCH = 16
 const TAIL_MOUNT_THRESHOLD = 24
+const VIRTUAL_THRESHOLD = 48
+const VIRTUAL_OVERSCAN_PX = 1600
+const VIRTUAL_MIN_ROWS = 20
+
+function estimateCommittedRowHeight(row, { classic, showThinking }) {
+  if (!row) return 0
+  if ((row.kind === 'compaction' || row.kind === 'context') && !classic) return 0
+  if (row.kind === 'tool' && !classic && !hasBotToolInTree(row.block)) {
+    return row.block?.kind === 'tool-result' ? 0 : 8
+  }
+  switch (row.kind) {
+    case 'user': {
+      const len = typeof row.text === 'string' ? row.text.length : 0
+      return 74 + Math.min(260, Math.ceil(len * 0.22))
+    }
+    case 'assistant': {
+      const texts = Array.isArray(row.texts) ? row.texts : []
+      const hasImages = Array.isArray(row.images) && row.images.length > 0
+      const hasThink = showThinking && ((row.activity?.length ?? 0) > 0 || Boolean(row.reasoning))
+      if (texts.length === 0 && !hasImages && !hasThink) return 0
+      let chars = 0
+      for (const part of texts) chars += typeof part === 'string' ? part.length : 0
+      return 64 + Math.min(520, Math.ceil(chars * 0.26)) + (hasImages ? 180 : 0) + (hasThink ? 40 : 0)
+    }
+    case 'tool': return 64
+    case 'changes': return 78
+    case 'deliverables': return 72
+    case 'event': return 40
+    case 'part-start': return 44
+    case 'turn-tail': return 28
+    default: return 54
+  }
+}
+
+function findOffsetIndex(offsets, target) {
+  let lo = 0
+  let hi = offsets.length - 1
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (offsets[mid] < target) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
+function sameMentionBotList(a, b) {
+  if (a === b) return true
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]
+    const y = b[i]
+    if (x === y) continue
+    if (!x || !y || x.id !== y.id || x.name !== y.name || x.sessionId !== y.sessionId
+      || x.avatar?.shape !== y.avatar?.shape || x.avatar?.color !== y.avatar?.color || x.avatar?.image !== y.avatar?.image) {
+      return false
+    }
+  }
+  return true
+}
 
 export function SessionTranscript({
   log, sessionId, parent, mode, ancestors, bot, roster, actions, classic = false, feed, readOnly = false, onOpenSubagent,
   useUi, useRoster, useWork, useTurnClock, useHeldCards,
   useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
-  thinkingAt, hasMore = false, quietSeq = -1, reloadEpoch = 0, forceFullMount = false, onDeferState, onTailHydrated, registry = defaultSlots,
+  thinkingAt, hasMore = false, quietSeq = -1, reloadEpoch = 0, forceFullMount = false,
+  scrollerRef, following = true,
+  onDeferState, onTailHydrated, registry = defaultSlots,
 }) {
   // The memoized rows read `t()` at render time, so the language travels as a prop:
   // a switch re-renders them in the new language, and a stream chunk never changes it.
   const lang = useUiLanguage()
+  const hasChatNodeSlot = useSlotEntries(registry, CHAT_NODE_SLOT).length > 0
   const rowParts = useMemo(() => buildSessionRowParts(log, { roster, sessionId, classic }), [log, roster, sessionId, classic])
-  // Idle-chunked tail-first mount for long transcripts: paint the visible tail immediately
-  // on frame 0 and hydrate earlier offscreen rows in small idle batches (or immediately on
-  // scroll-up / message-jump) so boot and rapid chat switching never block on offscreen Markdown.
-  const [tailWindow, setTailWindow] = useState({ sessionId: null, count: TAIL_MOUNT_SIZE })
   const totalCommitted = rowParts.committed.length
+
+  // True bidirectional windowed virtualization for long Bot transcripts (#3002):
+  // keeps only rows near the viewport (plus generous overscan) mounted in the DOM and
+  // React tree, eliminating linear DOM/layout/React growth in 300-5,000 message chats.
+  const [viewportMetrics, setViewportMetrics] = useState({ scrollTop: 0, height: 0 })
+  const canVirtualize = !classic
+    && !forceFullMount
+    && totalCommitted > VIRTUAL_THRESHOLD
+    && Boolean(scrollerRef)
+    && typeof requestAnimationFrame === 'function'
+    && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
+
+  useEffect(() => {
+    if (!canVirtualize) return undefined
+    const scroller = scrollerRef?.current
+    if (!scroller) return undefined
+    let rafId = 0
+    const sync = () => {
+      rafId = 0
+      const nextHeight = scroller.clientHeight || 0
+      const nextTop = scroller.scrollTop || 0
+      setViewportMetrics((prev) => (
+        Math.abs(prev.scrollTop - nextTop) < 80 && Math.abs(prev.height - nextHeight) < 16
+          ? prev
+          : { scrollTop: nextTop, height: nextHeight }
+      ))
+    }
+    const schedule = () => {
+      if (rafId !== 0) return
+      rafId = requestAnimationFrame(sync)
+    }
+    sync()
+    scroller.addEventListener('scroll', schedule, { passive: true })
+    let ro = null
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(schedule)
+      ro.observe(scroller)
+    }
+    return () => {
+      scroller.removeEventListener('scroll', schedule)
+      ro?.disconnect()
+      if (rafId !== 0) cancelAnimationFrame(rafId)
+    }
+  }, [canVirtualize, scrollerRef, sessionId])
+
+  const virtualActive = canVirtualize && viewportMetrics.height > 0
+  const showThinkForVirtual = thinkingShown(roster?.prefs)
+  const virtualLayout = useMemo(() => {
+    if (!virtualActive) return null
+    const rows = rowParts.committed
+    const n = rows.length
+    const offsets = new Float64Array(n + 1)
+    let acc = 0
+    for (let i = 0; i < n; i += 1) {
+      offsets[i] = acc
+      acc += estimateCommittedRowHeight(rows[i], { classic, showThinking: showThinkForVirtual })
+    }
+    offsets[n] = acc
+    const vh = viewportMetrics.height
+    let start = 0
+    let end = n
+    if (following) {
+      const targetTop = Math.max(0, acc - vh - VIRTUAL_OVERSCAN_PX)
+      start = Math.max(0, Math.min(n - VIRTUAL_MIN_ROWS, findOffsetIndex(offsets, targetTop)))
+      end = n
+    } else {
+      const top = Math.max(0, viewportMetrics.scrollTop - VIRTUAL_OVERSCAN_PX)
+      const bottom = viewportMetrics.scrollTop + vh + VIRTUAL_OVERSCAN_PX
+      start = Math.max(0, findOffsetIndex(offsets, top) - 1)
+      end = Math.min(n, Math.max(start + VIRTUAL_MIN_ROWS, findOffsetIndex(offsets, bottom) + 1))
+    }
+    return {
+      start,
+      end,
+      topPx: offsets[start],
+      bottomPx: Math.max(0, acc - offsets[end]),
+      totalPx: acc,
+    }
+  }, [virtualActive, rowParts.committed, classic, showThinkForVirtual, viewportMetrics.height, viewportMetrics.scrollTop, following])
+
+  // Idle-chunked tail-first mount fallback for short/classic/non-virtualized transcripts.
+  const [tailWindow, setTailWindow] = useState({ sessionId: null, count: TAIL_MOUNT_SIZE })
   const rawMountedCount = tailWindow.sessionId === sessionId ? tailWindow.count : TAIL_MOUNT_SIZE
-  const hydrated = forceFullMount || rawMountedCount === Infinity || (totalCommitted > 0 && totalCommitted <= TAIL_MOUNT_THRESHOLD)
+  const hydrated = virtualActive || forceFullMount || rawMountedCount === Infinity || (totalCommitted > 0 && totalCommitted <= TAIL_MOUNT_THRESHOLD)
   const mountedCount = hydrated ? Infinity : rawMountedCount
-  const deferHead = !hydrated
+  const deferHead = !virtualActive
+    && !hydrated
     && totalCommitted > TAIL_MOUNT_THRESHOLD
     && mountedCount < totalCommitted
     && typeof requestAnimationFrame === 'function'
     && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
-  if (typeof onDeferState === 'function') onDeferState(deferHead, mountedCount)
+  if (typeof onDeferState === 'function') onDeferState(deferHead, virtualActive ? (virtualLayout.end - virtualLayout.start) : mountedCount)
+  const prevVirtualRef = useRef({ sessionId: null, start: 0, end: 0, total: 0, scrollHeight: 0 })
   useLayoutEffect(() => {
+    if (virtualActive && !following) {
+      const scroller = scrollerRef?.current
+      const prev = prevVirtualRef.current
+      if (scroller && prev.sessionId === sessionId && prev.total === totalCommitted && prev.start !== virtualLayout.start && prev.end === virtualLayout.end && prev.scrollHeight > 0) {
+        const delta = scroller.scrollHeight - prev.scrollHeight
+        if (Math.abs(delta) > 1) scroller.scrollTop += delta
+      }
+      prevVirtualRef.current = {
+        sessionId,
+        start: virtualLayout.start,
+        end: virtualLayout.end,
+        total: totalCommitted,
+        scrollHeight: scroller?.scrollHeight ?? 0,
+      }
+    } else if (virtualActive) {
+      const scroller = scrollerRef?.current
+      prevVirtualRef.current = {
+        sessionId,
+        start: virtualLayout.start,
+        end: virtualLayout.end,
+        total: totalCommitted,
+        scrollHeight: scroller?.scrollHeight ?? 0,
+      }
+    }
     if (typeof onTailHydrated === 'function') onTailHydrated()
-  }, [mountedCount, deferHead, onTailHydrated])
+  }, [mountedCount, deferHead, onTailHydrated, virtualActive, following, scrollerRef, sessionId, totalCommitted, virtualLayout?.start, virtualLayout?.end])
   useEffect(() => {
     if (hydrated && rawMountedCount !== Infinity) {
       setTailWindow({ sessionId, count: Infinity })
@@ -1922,8 +2168,13 @@ export function SessionTranscript({
     }
   }, [deferHead, hydrated, rawMountedCount, sessionId, mountedCount, totalCommitted])
   const { visibleCommitted, sliceSpeakers, slicePrevTime } = useMemo(() => {
-    if (!deferHead) return { visibleCommitted: rowParts.committed, sliceSpeakers: EMPTY_SPEAKERS, slicePrevTime: undefined }
-    const start = Math.max(0, rowParts.committed.length - mountedCount)
+    const start = virtualActive
+      ? virtualLayout.start
+      : (deferHead ? Math.max(0, rowParts.committed.length - mountedCount) : 0)
+    const end = virtualActive ? virtualLayout.end : rowParts.committed.length
+    if (start === 0 && end === rowParts.committed.length) {
+      return { visibleCommitted: rowParts.committed, sliceSpeakers: EMPTY_SPEAKERS, slicePrevTime: undefined }
+    }
     const speakers = new Set()
     let prevTime
     const showThink = thinkingShown(roster?.prefs)
@@ -1949,11 +2200,11 @@ export function SessionTranscript({
       if (!silentTool && Number.isFinite(row.time)) prevTime = row.time
     }
     return {
-      visibleCommitted: rowParts.committed.slice(start),
+      visibleCommitted: rowParts.committed.slice(start, end),
       sliceSpeakers: speakers,
       slicePrevTime: prevTime,
     }
-  }, [deferHead, rowParts.committed, mountedCount, roster?.prefs, classic])
+  }, [virtualActive, virtualLayout?.start, virtualLayout?.end, deferHead, rowParts.committed, mountedCount, roster?.prefs, classic])
   const subagentProjection = log?.projections?.values?.subagentCatalog
   const subagentCatalog = useMemo(
     () => resolveSubagentCatalog({
@@ -2104,10 +2355,13 @@ export function SessionTranscript({
     }
   }, [submitFeedback])
 
-  const earlierMentionBots = useMemo(
-    () => (Array.isArray(roster?.bots) ? mentionableBots(roster, sessionId) : []),
-    [roster, sessionId],
-  )
+  const stableMentionBotsRef = useRef([])
+  const earlierMentionBots = useMemo(() => {
+    const next = Array.isArray(roster?.bots) ? mentionableBots(roster, sessionId) : []
+    if (sameMentionBotList(stableMentionBotsRef.current, next)) return stableMentionBotsRef.current
+    stableMentionBotsRef.current = next
+    return next
+  }, [roster, sessionId])
   const renderEarlierUserText = useCallback(({ text, fullText, time, mentionRefs, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
     fullText,
@@ -2139,7 +2393,7 @@ export function SessionTranscript({
   // `bot.parts` holds only earlier segments (host/channel.js), not current `bot.sessionId`.
   // Wait until the opening snapshot lands (`log.header !== null`) before mounting EarlierParts
   // so we never issue wasted RPCs while loading or duplicate a snapshot's `part-start`.
-  const showTopEarlierParts = !deferHead && log?.header !== null && !hasMore && !hasPartStart && canLoadEarlierParts && (bot?.parts?.length ?? 0) > 0
+  const showTopEarlierParts = !deferHead && (!virtualActive || virtualLayout.start === 0) && log?.header !== null && !hasMore && !hasPartStart && canLoadEarlierParts && (bot?.parts?.length ?? 0) > 0
   const committedSpeakers = useMemo(() => {
     const speakers = new Set()
     for (const row of rowParts.committed) {
@@ -2226,7 +2480,7 @@ export function SessionTranscript({
 
   const rowProps = {
     canLoadEarlierParts, firstUnreadKey, finalAssistantKeyByTurn, sessionId, bot, roster, mentionBots: earlierMentionBots, actions, toolActions, classic, useUi, useRoster, useTurnClock, useWork, useHeldCards,
-    useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, thinkingAt, registry, lang,
+    useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, thinkingAt, registry, hasChatNodeSlot, lang,
     resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,
     resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
     selfId, cwd, showThinking, flat,
@@ -2269,7 +2523,7 @@ export function SessionTranscript({
     })), [
     committedTargetRows, sliceSpeakers, slicePrevTime, canLoadEarlierParts, firstUnreadKey, finalAssistantKeyByTurn, sessionId, bot, roster, earlierMentionBots, actions, toolActions, classic,
     useUi, useRoster, useTurnClock, useWork, useHeldCards,
-    useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, registry, lang,
+    useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, registry, hasChatNodeSlot, lang,
     resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,
     resolvedUseBrowserHolds, resolvedUseBrowserTabs, resolvedUseBrowserPages, resolvedUseComputer,
     selfId, cwd, showThinking, flat,
@@ -2288,7 +2542,23 @@ export function SessionTranscript({
     : (rowParts.live.length === 0
       ? []
       : renderTranscriptRows({ ...rowProps, rows: rowParts.live, initialSpeakers: committedSpeakers }))
-  const projected = [...committedElements, ...liveElements]
+  const topSpacer = virtualActive && virtualLayout.start > 0 && virtualLayout.topPx > 0
+    ? [h('div', {
+      key: '__vtop',
+      className: 'dsb-vspacer',
+      'aria-hidden': true,
+      style: { height: `${Math.round(virtualLayout.topPx)}px`, flexShrink: 0, overflowAnchor: 'none' },
+    })]
+    : []
+  const bottomSpacer = virtualActive && virtualLayout.end < totalCommitted && virtualLayout.bottomPx > 0
+    ? [h('div', {
+      key: '__vbot',
+      className: 'dsb-vspacer',
+      'aria-hidden': true,
+      style: { height: `${Math.round(virtualLayout.bottomPx)}px`, flexShrink: 0, overflowAnchor: 'none' },
+    })]
+    : []
+  const projected = [...topSpacer, ...committedElements, ...bottomSpacer, ...liveElements]
 
   const feedbackDialog = feedbackEnabled ? h(ClassicFeedbackDialog, {
     key: 'classic-feedback-dialog',

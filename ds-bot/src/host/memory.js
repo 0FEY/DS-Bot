@@ -247,6 +247,18 @@ export function install(rt) {
   // parsed and tokenized until it changes. The file is looked at before it is read: a
   // write in between is read again on the next call instead of being kept under the old
   // revision. The entries are shared between calls; callers must not change them.
+  const RECALL_CACHE_MAX = 64
+  const MAIN_CACHE_MAX = 128
+  const SUMMARY_CACHE_MAX = 128
+  const missingSnapshots = new Set()
+  const lruSet = (map, key, value, max) => {
+    if (map.has(key)) map.delete(key)
+    map.set(key, value)
+    if (map.size > max) {
+      const oldest = map.keys().next().value
+      if (oldest !== undefined) map.delete(oldest)
+    }
+  }
   const recallCache = new Map()
   const mainCache = new Map()
   const revisionOf = (path) => {
@@ -309,7 +321,7 @@ export function install(rt) {
       return EMPTY_ENTRIES
     }
     const entries = [...topics.values()].flatMap(parsed => parsed.entries)
-    recallCache.set(dir, { topics, entries })
+    lruSet(recallCache, dir, { topics, entries }, RECALL_CACHE_MAX)
     return entries
   }
   const recallEntriesAsync = async (scope, providedNames) => {
@@ -338,7 +350,7 @@ export function install(rt) {
       return EMPTY_ENTRIES
     }
     const entries = [...topics.values()].flatMap(parsed => parsed.entries)
-    recallCache.set(dir, { topics, entries })
+    lruSet(recallCache, dir, { topics, entries }, RECALL_CACHE_MAX)
     return entries
   }
   // Every entry of a scope, MEMORY.md first, read in loadScope's order so an unreadable
@@ -348,7 +360,7 @@ export function install(rt) {
     const names = topicNames(scope)
     const main = parsedFile(dir, undefined, mainCache.get(dir))
     if (main === undefined) mainCache.delete(dir)
-    else mainCache.set(dir, main)
+    else lruSet(mainCache, dir, main, MAIN_CACHE_MAX)
     return [...(main?.entries ?? []), ...recallEntries(scope, names)]
   }
   const searchEntriesAsync = async (scope) => {
@@ -356,7 +368,7 @@ export function install(rt) {
     const names = await topicNamesAsync(scope)
     const main = await parsedFileAsync(dir, undefined, mainCache.get(dir))
     if (main === undefined) mainCache.delete(dir)
-    else mainCache.set(dir, main)
+    else lruSet(mainCache, dir, main, MAIN_CACHE_MAX)
     const topics = await recallEntriesAsync(scope, names)
     return [...(main?.entries ?? []), ...topics]
   }
@@ -396,6 +408,7 @@ export function install(rt) {
       await writeFile(temp, text, 'utf8')
       fence()
       await replaceFile(temp, path, fence, { sync: useLease })
+      missingSnapshots.delete(path)
     } catch (error) {
       await unlink(temp).catch(() => {})
       throw error
@@ -1939,21 +1952,27 @@ export function install(rt) {
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
     const path = snapshotPath(sessionId)
-    if (existsSync(path)) {
-      const snap = sectionRead(path)
-      if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
-        if (snap.failed === undefined) {
-          frozen.set(sessionId, snap.text)
-          const stem = safeId(sessionId)
-          if (snapshotOps.has(stem) && canWriteNow()) {
-            void withSnapshotWrite(sessionId, async () => {
-              if (canWriteNow() && frozen.get(sessionId) === snap.text) {
-                await writeText(path, snap.text).catch(() => {})
-              }
-            })
+    if (!missingSnapshots.has(path)) {
+      if (existsSync(path)) {
+        const snap = sectionRead(path)
+        if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
+          if (snap.failed === undefined) {
+            frozen.set(sessionId, snap.text)
+            const stem = safeId(sessionId)
+            if (snapshotOps.has(stem) && canWriteNow()) {
+              void withSnapshotWrite(sessionId, async () => {
+                if (canWriteNow() && frozen.get(sessionId) === snap.text) {
+                  missingSnapshots.delete(path)
+                  await writeText(path, snap.text).catch(() => {})
+                }
+              })
+            }
           }
+          return snap.text
         }
-        return snap.text
+      } else {
+        missingSnapshots.add(path)
+        if (missingSnapshots.size > 512) missingSnapshots.clear()
       }
     }
     return memoryRulesSection(bot)
@@ -2264,7 +2283,7 @@ export function install(rt) {
     const dir = dirOf(scope)
     const main = await parsedFileAsync(dir, undefined, mainCache.get(dir))
     if (main === undefined) mainCache.delete(dir)
-    else mainCache.set(dir, main)
+    else lruSet(mainCache, dir, main, MAIN_CACHE_MAX)
     return main?.entries ?? []
   }
   async function omittedMainEntriesAsync(scope, bot, snapText) {
@@ -3038,7 +3057,7 @@ export function install(rt) {
     try {
       const value = JSON.parse(await readFile(summaryPath(id), 'utf8'))
       if (typeof value?.hash === 'string' && typeof value.text === 'string') {
-        summaries.set(id, value)
+        lruSet(summaries, id, value, SUMMARY_CACHE_MAX)
         return value
       }
     } catch { /* none yet */ }
