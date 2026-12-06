@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -70,6 +70,18 @@ test('plugin CLI without the format catalog points to strict offline repair', (t
   if (process.platform !== 'win32') {
     assert.match(report.guidance, /--package=@deepseek-ai\/dsh-session-format-catalog@\S+ -- ds-bot repair-session --check /)
     assert.ok(report.guidance.includes(`'${join(cwd, input).replaceAll("'", "'\\''")}'`))
+
+    mkdirSync(join(cwd, 'sessions', 'nested'), { recursive: true })
+    symlinkSync('sessions/nested', join(cwd, 'linked'), 'dir')
+    const relative = 'linked/../session.v4.jsonl.zstd'
+    const absolute = `${cwd}/${relative}`
+    writeFileSync(join(cwd, 'sessions', 'session.v4.jsonl.zstd'), 'intended session')
+    assert.equal(readFileSync(absolute, 'utf8'), 'intended session')
+    for (const path of [relative, absolute]) {
+      const repair = runPlugin('--in-place', path, '--json')
+      assert.equal(repair.status, 1, repair.stderr)
+      assert.ok(JSON.parse(repair.stdout).guidance.endsWith(`--in-place --json '${absolute}'`))
+    }
   }
 
   rmSync(join(plugin, 'bin', 'repair-session.mjs'))
