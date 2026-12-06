@@ -73,6 +73,9 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
   let accessIssuer = null
   let accessExpiresAt = 0
   let refreshInFlight = null
+  // Bumped whenever the session is replaced (signed in or out): a refresh already on
+  // the wire carries the old session, and its answer must not overwrite the new one.
+  let sessionGen = 0
   let pending = null
   let lastError = null
   let sessionExpired = false
@@ -169,6 +172,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
   const refreshAccessToken = async () => {
     if (refreshInFlight !== null) return refreshInFlight
     refreshInFlight = (async () => {
+      const gen = sessionGen
       const refreshToken = await readRefreshToken()
       if (!refreshToken) return undefined
       const base = issuer()
@@ -178,6 +182,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
         body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: refreshToken }),
       })
       const json = await res.json().catch(() => null)
+      if (gen !== sessionGen) return undefined
       if (!res.ok) {
         if (res.status === 400 || res.status === 401) {
           accessToken = null
@@ -203,6 +208,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
       sessionExpired = false
       lastError = null
       await writeRefreshToken(json.refresh_token)
+      if (gen !== sessionGen) return undefined
       if (json.user && typeof json.user === 'object') {
         read()
         data.issuer = base
@@ -329,6 +335,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
           }
           sessionTouched = true
           accessToken = json.access_token
+          sessionGen += 1
           accessIssuer = base
           const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
           accessExpiresAt = Date.now() + ttlSec * 1000
@@ -391,6 +398,7 @@ export function install(rt, { env = process.env, fetchFn } = {}) {
   }
 
   const signOut = async () => {
+    sessionGen += 1
     closePending()
     const refreshToken = await readRefreshToken().catch(() => undefined)
     const base = issuer()
