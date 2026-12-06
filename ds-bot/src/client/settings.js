@@ -1010,7 +1010,8 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   useLayoutEffect(() => {
     const moved = landed.current !== pageKey
     landed.current = pageKey
-    transition.land(moved ? moveRef.current.move ?? 'swap' : null, dialogRef.current?.querySelector('.bt-settings-main'))
+    // Only the page in view can hold the change: Usage stays mounted, hidden, when another is open.
+    transition.land(moved ? moveRef.current.move ?? 'swap' : null, dialogRef.current?.querySelector('.bt-settings-main>.bt-settings-page, .bt-settings-usage:not([data-off])'))
   }, [page, id, pageKey, transition])
   useEffect(() => () => transition.cancel(), [transition])
   // Usage stays mounted from its first visit until Settings closes: coming back to it

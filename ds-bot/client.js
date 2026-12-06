@@ -81148,7 +81148,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
   (0, import_react91.useLayoutEffect)(() => {
     const moved = landed.current !== pageKey;
     landed.current = pageKey;
-    transition.land(moved ? moveRef.current.move ?? "swap" : null, dialogRef.current?.querySelector(".bt-settings-main"));
+    transition.land(moved ? moveRef.current.move ?? "swap" : null, dialogRef.current?.querySelector(".bt-settings-main>.bt-settings-page, .bt-settings-usage:not([data-off])"));
   }, [page, id, pageKey, transition]);
   (0, import_react91.useEffect)(() => () => transition.cancel(), [transition]);
   const [usageOpened, setUsageOpened] = (0, import_react91.useState)(shown === "usage");
