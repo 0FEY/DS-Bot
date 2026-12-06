@@ -34,6 +34,8 @@ const MOBILE_ZH: Record<string, string> = {
   'Poke': '戳一戳',
   'Pet': '摸一摸',
   'Add photos': '添加照片', 'Not sent. Tap to retry': '未发出，点按重试', 'Latest messages': '最新消息', 'Forget {name}?': '忘记 {name}？', 'Clear diagnostics?': '清空诊断记录？',
+  'Add attachments': '添加附件', 'Photos': '照片', 'Files': '文件',
+  'This file is too large to send (max 3 MB)': '文件太大，无法发送（最大 3 MB）',
   'Pick at least two Bots. The admin leads the group.': '至少选两个 Bot，管理员带领这个群。', 'Reconnecting…': '正在重新连接…',
   'A photo did not arrive. Send it again.': '有张照片没传到，请重新发送。', 'This is not a photo DS Bot can send': '这不是 DS Bot 能发送的照片',
   'The computer did not accept this phone. Show a new QR code on the computer and scan it again.': '电脑没有接受这台手机。在电脑上出示新的二维码，再扫一次。',

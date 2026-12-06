@@ -24,6 +24,7 @@ import { ActionRow, Dock, ViewJumpStrip } from './chat/dock.tsx'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type Photo } from './chat/composer.tsx'
+import { stageDocuments, type DocumentAttachment } from './chat/documents.ts'
 import { createOutboxHistory, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
 import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
@@ -462,7 +463,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const botMax = chatWidth === 0 ? 0 : Math.round(Math.min(botSpan * (narrow ? 0.93 : width / 100), botSpan - (narrow ? 8 : 40)))
   const userMax = Math.round(chatWidth * (narrow ? 0.86 : width / 100))
 
-  // Sending: the message shows at once and the composer clears; photos travel one
+  // Sending: the message shows at once and the composer clears; attachments travel one
   // by one, then the message names them. It stays until the chat shows it back.
   const pending = useSyncExternalStore(subscribeOutbox, () => outboxOf(chatKey))
   const deliver = useCallback(async (key: string, entry: Outgoing) => {
@@ -472,6 +473,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     try {
       const images: string[] = []
       for (const photo of entry.photos) images.push(((await call('stage-image', { mediaType: photo.mediaType, data: photo.data })) as { id: string }).id)
+      const files = await stageDocuments(call, entry.documents ?? [])
       const target = entry.sessionId !== '' || entry.agentId === undefined ? entry.sessionId : await agentSession(call, entry.agentId)
       // A poll can show the host's copy before send returns. Keep the first
       // attempt's baseline across retries, including a lost acknowledgment.
@@ -480,7 +482,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
         const attempt = sendBaseline(before.items, pageWindow(kind, before))
         setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, attempt } : o))
       }
-      const saved = await call('send', { sessionId: target, text: entry.item.text ?? '', requestId: localId, ...(images.length > 0 ? { images } : {}) })
+      const saved = await call('send', { sessionId: target, text: entry.item.text ?? '', requestId: localId, ...(images.length > 0 ? { images } : {}), ...(files.length > 0 ? { files } : {}) })
       if (saved === true) setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, confirmedAfter: lastRead } : o))
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
       if (key === latestKey.current) void latest.current(generation.current)
@@ -492,9 +494,16 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   }, [call, kind, id])
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
-  const send = async (text: string, photos: Photo[]) => {
+  const send = async (text: string, photos: Photo[], documents: DocumentAttachment[]) => {
     const localId = `${Date.now()}-${Math.random().toString(36).slice(2)}`
-    const entry: Outgoing = { item: { kind: 'user', text, local: 'sending', localId, time: Date.now(), ...(photos.length > 0 ? { localImages: photos.map(photo => photo.uri) } : {}) }, photos, sessionId, ...(agent !== undefined ? { agentId: agent.id } : {}) }
+    const entry: Outgoing = {
+      item: {
+        kind: 'user', text, local: 'sending', localId, time: Date.now(),
+        ...(photos.length > 0 ? { localImages: photos.map(photo => photo.uri) } : {}),
+        ...(documents.length > 0 ? { fileRefs: documents.map(({ name, bytes }) => ({ name, bytes })) } : {}),
+      },
+      photos, documents, sessionId, ...(agent !== undefined ? { agentId: agent.id } : {}),
+    }
     setOutbox(chatKey, list => [...list, entry])
     // Once the new row is laid out, bring the latest messages into view.
     setTimeout(() => list.current?.scrollToOffset({ offset: 0, animated: true }), 60)

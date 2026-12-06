@@ -1,18 +1,22 @@
+import * as DocumentPicker from 'expo-document-picker'
+import { File } from 'expo-file-system'
 import * as Haptics from 'expo-haptics'
 import * as ImagePicker from 'expo-image-picker'
 import { manipulateAsync, SaveFormat } from 'expo-image-manipulator'
 import { useState } from 'react'
-import { ActivityIndicator, Image, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { ActivityIndicator, Alert, Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { noteInput } from '../../ui/avatar/host.ts'
 import { t } from '../../ui/i18n.ts'
 import { ArrowUpIcon, CloseIcon, PlusIcon, StopIcon } from '../../ui/icons.tsx'
 import { radius, shadow, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import { enterHandler, submitProps } from './composer.enter'
+import { prepareDocument, type DocumentAttachment } from './documents.ts'
 import { draftTextOf, keepDraftText } from './draft-text.ts'
 
 // A photo ready to send: shown from `uri`, sent as base64 JPEG.
 export interface Photo { uri: string; mediaType: string; data: string }
+type Attachment = Photo | DocumentAttachment
 
 // Photos are made smaller on the phone before they go: the long side at most
 // 2048 px as JPEG, which keeps one photo well under what the link carries in a
@@ -27,15 +31,14 @@ async function prepare(asset: ImagePicker.ImagePickerAsset): Promise<Photo> {
 
 // The composer card: min height 44, radius 22 (18 when multi-line), level-1
 // shadow; send is a 36px accent circle. While the Bot runs and the draft is
-// empty a stop button shows instead of send. "+" adds photos when the
-// computer takes them.
+// empty a stop button shows instead of send.
 export function Composer({ chatKey, name, running, canStop, canAttach, sends, onSend, onStop, p }: {
   chatKey: string; name: string; running: boolean; canStop: boolean; canAttach: boolean
   sends: boolean
-  onSend: (text: string, photos: Photo[]) => Promise<void>; onStop: () => void; p: Palette
+  onSend: (text: string, photos: Photo[], documents: DocumentAttachment[]) => Promise<void>; onStop: () => void; p: Palette
 }) {
   const [text, setText] = useState(() => draftTextOf(chatKey))
-  const [photos, setPhotos] = useState<Photo[]>([])
+  const [attachments, setAttachments] = useState<Attachment[]>([])
   const [preparing, setPreparing] = useState(false)
   const [pickError, setPickError] = useState<string | null>(null)
   // Float above the home indicator (iOS) or the gesture bar (Android, drawn edge to
@@ -44,7 +47,7 @@ export function Composer({ chatKey, name, running, canStop, canAttach, sends, on
   const insets = useSafeAreaInsets()
   const bottom = Math.max(insets.bottom, 10)
   const draft = text.trim()
-  const ready = (draft !== '' || photos.length > 0) && !preparing
+  const ready = (draft !== '' || attachments.length > 0) && !preparing
   const changeText = (value: string) => {
     keepDraftText(chatKey, value)
     setText(value)
@@ -53,33 +56,62 @@ export function Composer({ chatKey, name, running, canStop, canAttach, sends, on
   const send = () => {
     if (!ready) return
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
-    const sending = photos
-    changeText(''); setPhotos([])
-    void onSend(draft, sending)
+    const photos = attachments.filter(attachment => 'uri' in attachment)
+    const documents = attachments.filter(attachment => 'name' in attachment)
+    changeText(''); setAttachments([])
+    void onSend(draft, photos, documents)
   }
-  const pick = async () => {
+  const pick = async (read: () => Promise<Attachment[]>) => {
     setPickError(null)
-    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsMultipleSelection: true, selectionLimit: 0, quality: 1, orderedSelection: true })
-    if (result.canceled || result.assets.length === 0) return
     setPreparing(true)
     try {
-      const ready = await Promise.all(result.assets.map(prepare))
-      setPhotos(prev => [...prev, ...ready.filter(photo => photo.data !== '')])
+      const picked = await read()
+      if (picked.length > 0) setAttachments(prev => [...prev, ...picked])
     } catch (failure) {
-      setPickError(failure instanceof Error ? failure.message : String(failure))
+      setPickError(t(failure instanceof Error ? failure.message : String(failure)))
     } finally { setPreparing(false) }
   }
-  const multi = text.includes('\n') || text.length > 80 || photos.length > 0
+  const pickPhotos = () => void pick(async () => {
+    const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsMultipleSelection: true, selectionLimit: 0, quality: 1, orderedSelection: true })
+    if (result.canceled) return []
+    return (await Promise.all(result.assets.map(prepare))).filter(photo => photo.data !== '')
+  })
+  const pickDocuments = () => void pick(async () => {
+    const result = await DocumentPicker.getDocumentAsync({ type: '*/*', multiple: true, copyToCacheDirectory: true })
+    if (result.canceled) return []
+    return await Promise.all(result.assets.map(async asset => {
+      const file = new File(asset.uri)
+      try {
+        return await prepareDocument(asset.name, file)
+      } finally {
+        try { file.delete() } catch {}
+      }
+    }))
+  })
+  const canPickDocuments = Platform.OS === 'android'
+  const openPicker = () => {
+    if (!canPickDocuments) { pickPhotos(); return }
+    Alert.alert(t('Add attachments'), undefined, [
+      { text: t('Cancel'), style: 'cancel' },
+      { text: t('Photos'), onPress: pickPhotos },
+      { text: t('Files'), onPress: pickDocuments },
+    ], { cancelable: true })
+  }
+  const multi = text.includes('\n') || text.length > 80 || attachments.length > 0
   return (
     <View style={{ marginBottom: bottom }}>
       {pickError !== null ? <Text style={[typeScale.small, { color: p.danger, textAlign: 'center', marginBottom: 4 }]}>{pickError}</Text> : null}
       <View style={[styles.card, { backgroundColor: p.card, borderRadius: multi ? radius.composerLong : radius.composer, borderColor: p.line2 }]}>
-        {photos.length > 0 || preparing ? (
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={styles.photos} keyboardShouldPersistTaps="handled">
-            {photos.map(photo => (
-              <View key={photo.uri}>
-                <Image source={{ uri: photo.uri }} style={[styles.photo, { backgroundColor: p.hover }]} />
-                <Pressable accessibilityRole="button" accessibilityLabel={t('Remove')} hitSlop={8} onPress={() => setPhotos(prev => prev.filter(entry => entry !== photo))}
+        {attachments.length > 0 || preparing ? (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={styles.attachments} keyboardShouldPersistTaps="handled">
+            {attachments.map((attachment, index) => (
+              <View key={'uri' in attachment ? attachment.uri : `${index}:${attachment.name}`}>
+                {'uri' in attachment
+                  ? <Image source={{ uri: attachment.uri }} style={[styles.photo, { backgroundColor: p.hover }]} />
+                  : <View style={[styles.document, { backgroundColor: p.hover }]}>
+                      <Text style={[typeScale.small, { color: p.ink }]} numberOfLines={2}>{attachment.name}</Text>
+                    </View>}
+                <Pressable accessibilityRole="button" accessibilityLabel={t('Remove')} hitSlop={8} onPress={() => setAttachments(prev => prev.filter(entry => entry !== attachment))}
                   style={[styles.unpick, { backgroundColor: p.ink }]}>
                   <CloseIcon size={10} color={p.main} />
                 </Pressable>
@@ -90,7 +122,7 @@ export function Composer({ chatKey, name, running, canStop, canAttach, sends, on
         ) : null}
         <View style={styles.line}>
           {canAttach ? (
-            <Pressable accessibilityRole="button" accessibilityLabel={t('Add photos')} onPress={() => void pick()} hitSlop={6} style={styles.attach}>
+            <Pressable accessibilityRole="button" accessibilityLabel={t(canPickDocuments ? 'Add attachments' : 'Add photos')} disabled={preparing} onPress={openPicker} hitSlop={6} style={styles.attach}>
               <PlusIcon size={20} color={p.ink2} />
             </Pressable>
           ) : null}
@@ -115,8 +147,9 @@ export function Composer({ chatKey, name, running, canStop, canAttach, sends, on
 const styles = StyleSheet.create({
   card: { marginHorizontal: 12, paddingHorizontal: 7.5, paddingVertical: 7.5, borderWidth: 0.5, ...shadow(1) },
   line: { flexDirection: 'row', alignItems: 'flex-end' },
-  photos: { gap: 8, paddingHorizontal: 6, paddingTop: 6, paddingBottom: 8 },
+  attachments: { gap: 8, paddingHorizontal: 6, paddingTop: 6, paddingBottom: 8 },
   photo: { width: 64, height: 64, borderRadius: 12 },
+  document: { width: 140, height: 64, borderRadius: 12, paddingHorizontal: 10, justifyContent: 'center' },
   unpick: { position: 'absolute', top: -5, right: -5, width: 20, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center' },
   attach: { width: 36, height: 36, alignItems: 'center', justifyContent: 'center' },
   input: { flex: 1, fontSize: 16, lineHeight: 22, paddingTop: 7, paddingBottom: 7, paddingRight: 6, maxHeight: 130 },

@@ -1,5 +1,6 @@
 import type { ChatItem } from './items.tsx'
 import type { Photo } from './composer.tsx'
+import type { DocumentAttachment } from './documents.ts'
 import { roomHeadPart } from '../../team/chat-cache.ts'
 
 // Row keys that stay the same when older pages load above or new rows arrive below,
@@ -67,6 +68,7 @@ export function sendBaseline(items: ChatItem[], window: OutboxWindow) {
 export interface Outgoing {
   item: ChatItem
   photos: Photo[]
+  documents?: DocumentAttachment[]
   sessionId: string
   agentId?: string
   attempt?: ReturnType<typeof sendBaseline>
@@ -76,8 +78,12 @@ export interface Outgoing {
 // History omits the send requestId. After a lost acknowledgment an identical
 // unmarked message from another device can also look like the phone's echo.
 function sameMessage(item: ChatItem, sent: ChatItem): boolean {
+  const files = item.fileRefs ?? []
+  const sentFiles = sent.fileRefs ?? []
   return (item.text ?? '').trim() === (sent.text ?? '').trim()
     && (item.imageRefs?.length ?? item.images ?? 0) === (sent.localImages?.length ?? 0)
+    && files.length === sentFiles.length
+    && files.every((file, index) => file.name === sentFiles[index]?.name)
 }
 
 export function reconcileOutbox(pending: Outgoing[], items: ChatItem[], window: OutboxWindow, archived = false): Outgoing[] {

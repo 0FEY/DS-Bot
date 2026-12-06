@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { prepareDocument, stageDocuments } from './documents.ts'
+
+test('documents keep their filename and original bytes for staging', async () => {
+  const pdf = await prepareDocument('Quarterly report.pdf', { size: 4, base64: async () => 'JVBERg==' })
+  const workbook = await prepareDocument('Budget.xlsx', { size: 4, base64: async () => 'UEsDBA==' })
+  const calls: unknown[] = []
+  const ids = await stageDocuments(async (endpoint, payload) => {
+    calls.push({ endpoint, payload })
+    return { id: `file-${calls.length}` }
+  }, [pdf, workbook])
+  assert.deepEqual(calls, [
+    { endpoint: 'stage-file', payload: { name: 'Quarterly report.pdf', data: 'JVBERg==' } },
+    { endpoint: 'stage-file', payload: { name: 'Budget.xlsx', data: 'UEsDBA==' } },
+  ])
+  assert.deepEqual(ids, ['file-1', 'file-2'])
+})
+
+test('oversized documents are rejected before reading them into memory', async () => {
+  await assert.rejects(
+    prepareDocument('large.docx', { size: 3_000_001, base64: async () => assert.fail('read oversized file') }),
+    /too large to send/,
+  )
+})
