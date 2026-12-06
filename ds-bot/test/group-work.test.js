@@ -2414,7 +2414,7 @@ test('stopping only a finished turn’s background work keeps the Bot’s direct
   }
   t.after(() => { rt.cancelStoppedGroupSecretRequests = origSecrets })
   assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
-  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: false }]])
+  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: false, sessionId: 'gb', turn: 1 }]])
 })
 
 test('group activity clicked while the member is switching parts waits for and pins the resumed turn', async (t) => {
@@ -2636,8 +2636,45 @@ test('stopping pinned activity cancels that turn’s approvals and group secret 
   }
   t.after(() => { rt.cancelStoppedGroupSecretRequests = origSecrets })
   assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
-  assert.deepEqual(cancelled, [['gb', undefined]])
-  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: true }]])
+  assert.deepEqual(cancelled, [['gb', 1]])
+  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: true, sessionId: 'gb', turn: 1 }]])
+})
+
+test('pinned Stop preserves an earlier turn’s child approval and direct secret request', async (t) => {
+  const interrupted = []
+  const host = await start(t, undefined, {
+    subagents: { interrupt: async id => { interrupted.push(id) } },
+  })
+  const approval = agent => host.ctx.listeners.get('approval/request')[0](
+    { agent, toolName: 'bash', reason: 'Test approval' }, () => 'rejected')
+  const child = id => ({ id, session: { id, header: { parentSession: 'gb', origin: 'subagent' } } })
+  const startChild = id => host.emit('gb', 'subagent/catalog', { childId: id, mode: 'continuable' })
+  t.after(() => rt.cancelApprovals('gb'))
+  host.emit('gb', 'turn/start', { turn: 1 })
+  startChild('older-child')
+  const olderApproval = approval(child('older-child'))
+  await settle(() => rt.hasPendingApproval('older-child'))
+  await host.tool('request_secret', { name: 'OLDER_KEY', purpose: 'Earlier work' }, 'gb')
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.emit('gb', 'turn/start', { turn: 2 })
+  startChild('selected-child')
+  const childApproval = approval(child('selected-child'))
+  const parentApproval = approval(host.agentOf('gb'))
+  await settle(() => rt.hasPendingApproval('selected-child') && rt.groupTurnApprovalIds('gb', 2).length === 1)
+  await host.tool('request_secret', { name: 'SELECTED_KEY', purpose: 'Selected work' }, 'gb')
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 2, data: { turn: 2 } } }] })
+  const scope = { roomId: 'r1', botId: 'b' }
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(interrupted, ['selected-child'])
+  assert.equal(await parentApproval, 'cancelled')
+  assert.equal(await childApproval, 'cancelled')
+  assert.equal(rt.hasPendingApproval('older-child'), true)
+  assert.deepEqual(rt.state.secretRequests.b.map(({ name, status }) => [name, status]), [
+    ['OLDER_KEY', 'pending'], ['SELECTED_KEY', 'canceled'],
+  ])
+  rt.cancelApprovals('gb')
+  assert.equal(await olderApproval, 'cancelled')
 })
 
 test('pinned Stop leaves requests from a turn that starts during job cleanup alone', async (t) => {
@@ -2654,10 +2691,9 @@ test('pinned Stop leaves requests from a turn that starts during job cleanup alo
   const scope = { roomId: 'r1', botId: 'b' }
   const approval = () => host.ctx.listeners.get('approval/request')[0](
     { agent: host.agentOf('gb'), toolName: 'bash', reason: 'Test approval' }, () => 'rejected')
-  const directRequest = id => ({ id, roomId: 'r1', sessionId: 'gb', status: 'pending' })
-  const firstSecret = directRequest('first')
-  rt.state.secretRequests = { b: [firstSecret] }
   host.emit('gb', 'turn/start', { turn: 1 })
+  await host.tool('request_secret', { name: 'FIRST_KEY', purpose: 'Selected work' }, 'gb')
+  const [firstSecret] = rt.state.secretRequests.b
   host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'call-1' })
   host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'job-1', toolCall: { callId: 'call-1' } })
   const firstApproval = approval()
@@ -2668,8 +2704,8 @@ test('pinned Stop leaves requests from a turn that starts during job cleanup alo
   await killing.promise
   host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
   host.emit('gb', 'turn/start', { turn: 2 })
-  const secondSecret = directRequest('second')
-  rt.state.secretRequests.b.push(secondSecret)
+  await host.tool('request_secret', { name: 'SECOND_KEY', purpose: 'Successor work' }, 'gb')
+  const secondSecret = rt.state.secretRequests.b.at(-1)
   const secondApproval = approval()
   await settle(() => rt.groupTurnApprovalIds('gb', 2).length === 1)
   release.resolve()

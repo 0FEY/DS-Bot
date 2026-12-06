@@ -717,15 +717,13 @@ export function install(rt) {
     const parentRunning = live.get(sessionId)?.turn === turn
     if (parentRunning && !agent?.cancel) return false
     const children = [...(subagentsByParent.get(sessionId)?.values() ?? [])]
-      .filter(child => child.parentTurn === turn || (child.parentTurn === undefined && parentRunning))
+      .filter(child => child.parentTurn === turn)
       .map(child => child.childId)
     const jobIds = new Set(roomActivityJobIds(sessionId, turn))
     if (jobIds.size > 0 || children.length > 0) noteStoppedRoomBackground(sessionId, turn)
-    const cancelledApprovals = parentRunning
-      ? (rt.cancelApprovals?.(sessionId), true)
-      : rt.cancelApprovals?.(sessionId, turn) === true
+    const cancelledApprovals = rt.cancelApprovals?.(sessionId, turn) === true
     const closedSecrets = roomId && botId
-      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: parentRunning }) === true
+      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: parentRunning, sessionId, turn }) === true
       : false
     if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
     const [stoppedJobs, stoppedChildren] = await Promise.all([

@@ -1526,6 +1526,7 @@ export function install(rt) {
     const onAbort = () => { entry.resolve('deny', { cancelled: true }) }
     const entry = {
       id, botId, sessionId, appName: app.name, app: revokeApp, revokeEpochs: openRevokeEpochs, globalOffEpoch: openGlobalOffEpoch, offEpoch: openOffEpoch, takeoverEpoch: openTakeoverEpoch, at: Date.now(),
+      activityTurn: rt.live?.get(sessionId)?.turn,
       ...(roomId !== undefined ? { roomId } : {}),
       ...(app.icon !== undefined ? { icon: app.icon } : {}),
       ...(callId !== undefined ? { callId } : {}),
@@ -3043,10 +3044,9 @@ export function install(rt) {
   const baseCancel = rt.cancelApprovals
   rt.cancelApprovals = (sessionId, turn) => {
     const cancelled = baseCancel?.(sessionId, turn) === true
-    if (Number.isInteger(turn)) return cancelled
     let denied = false
     for (const ask of [...pendingAsks.values()]) {
-      if (ask.sessionId === sessionId) {
+      if (ask.sessionId === sessionId && (!Number.isInteger(turn) || ask.activityTurn === turn)) {
         ask.resolve('deny', { cancelled: true })
         denied = true
       }

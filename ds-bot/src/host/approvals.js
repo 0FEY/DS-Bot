@@ -733,7 +733,7 @@ export function install(rt) {
     let cancelled = false
     for (const entry of pending.values()) {
       if (!entry.lineageSessionIds.includes(sessionId)) continue
-      if (Number.isInteger(turn) && entry.activityTurn !== undefined && entry.activityTurn !== turn) continue
+      if (Number.isInteger(turn) && (entry.sessionId !== sessionId || entry.activityTurn !== turn)) continue
       entry.cancel()
       cancelled = true
     }
