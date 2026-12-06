@@ -583,13 +583,13 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
     }
     try {
       try {
-        await dispatchSend(request.restageAttachments === true)
+        await dispatchSend(false)
       } catch (firstError) {
         if (deliveryPhaseOf(firstError) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
           request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
         }
         if (updateSendRequest(request, firstError) || (firstError?.code === 'bot/stale' && staged?.hadPreStaged)) {
-          await dispatchSend(request.restageAttachments === true || firstError.code === 'bot/stale')
+          await dispatchSend(firstError.code === 'bot/stale')
         } else {
           throw firstError
         }

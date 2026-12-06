@@ -408,7 +408,7 @@ test('team tools retry without a step, without registering successful tools twic
     return register(tool)
   }
   await until(() => scopedNames(host, 'a').includes('list_bots'), 5000)
-  const mainExpected = TEAM_TOOLS.filter(name => !['read_browser', 'read_document', 'group_relay', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name))
+  const mainExpected = TEAM_TOOLS.filter(name => !['read_browser', 'read_document', 'group_relay', 'group_schedule_create', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name))
   for (const name of mainExpected) assert.equal(scopedNames(host, 'a').filter(n => n === name).length, 1)
 })
 
@@ -481,7 +481,7 @@ test('a Bot Session gets its eligible team tools in its own scope', async (t) =>
   t.after(host.stop)
   await host.call('state', {})
   await host.agentCreated('a')
-  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name)).sort()
+  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', 'group_schedule_create', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name)).sort()
   assert.deepEqual(scopedNames(host, 'a').sort(), expected)
 })
 
@@ -769,7 +769,7 @@ test("a Bot's own Session the creation path missed gets the whole scope at the a
   await host.call('state', {})
   const agent = host.agentOf('a')
   const assembled = await assemble(host, agent, { tools: [{ name: 'read' }], sections: [] })
-  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name)).sort()
+  const expected = [...TEAM_TOOLS].filter(name => !['read_browser', 'read_document', 'group_relay', 'group_schedule_create', VAULT_SHELL_TOOL, ...CATALOG_PACK_TOOLS].includes(name)).sort()
   assert.deepEqual(scopedNames(host, 'a').sort(), expected)
   assert.deepEqual(assembled.tools.map(tool => tool.name).sort(), ['read', ...expected].sort())
   // The hidden DSH tools are masked and filtered as on the creation path: none
@@ -1074,7 +1074,7 @@ test('a POST-only Codex Main Bot can update its first group without refreshing t
   host.emit('a', 'turn/start', { turn: 2 })
   await call('update_group', { group: 'Launch', notice: 'Notice V2' })
   assert.equal(Object.values(rt.state.rooms)[0].notice, 'Notice V2')
-  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) assert.ok(catalog.includes(name), name)
+  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) assert.equal(catalog.includes(name), name !== 'group_schedule_create', name)
   host.emit('a', 'turn/end', { turn: 2 })
 })
 
@@ -1088,7 +1088,7 @@ test('role and context tool pruning adapts across groupless/group, Main/Worker, 
       c: { id: 'c', name: 'Scout', role: 'Scout', sessionId: 'c', createdAt: 3 },
     },
   }
-  const host = start(team)
+  const host = start(team, { schedule: { edit() {} } })
   t.after(host.stop)
   await host.call('state', {})
   for (const id of ['a', 'b', 'c']) await host.agentCreated(id)
@@ -1104,7 +1104,7 @@ test('role and context tool pruning adapts across groupless/group, Main/Worker, 
   }
 
   // 2) Worker (non-Main) in 0 groups keeps update_bot (self-edit/workDir) and capability tools,
-  // while pruning team-admin tools, all 6 group-only tools, group_relay, and catalog pack tools.
+  // while pruning team-admin tools, group-only tools, group_relay, and catalog pack tools.
   const workerZero = scopedNames(host, 'b')
   for (const keep of ['update_bot', 'save_capability', 'delete_capability', 'list_bot_models', 'delegate_work']) {
     assert.equal(workerZero.includes(keep), true, `Worker must keep ${keep}`)
@@ -1125,18 +1125,19 @@ test('role and context tool pruning adapts across groupless/group, Main/Worker, 
   await rt.save()
   await host.agentCreated('group-b')
   assert.equal(scopedNames(host, 'group-b').includes('prepare_ds_bot_issue'), false, 'Group session must prune prepare_ds_bot_issue')
+  assert.equal(scopedNames(host, 'group-b').includes('group_schedule_create'), true, 'A group member session can schedule posts')
   assert.match(await host.tool('prepare_ds_bot_issue', { title: 't', what: 'w', steps: 's' }, 'group-b'), /own chat/)
   for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) {
-    assert.equal(scopedNames(host, 'a').includes(name), true, `Main Bot must unlock ${name} once a group exists`)
+    assert.equal(scopedNames(host, 'a').includes(name), name !== 'group_schedule_create', `Main Bot own-chat scope: ${name}`)
   }
   for (const name of GROUP_ONLY_TOOLS) {
-    assert.equal(scopedNames(host, 'b').includes(name), true, `Worker must unlock ${name} upon joining a group`)
+    assert.equal(scopedNames(host, 'b').includes(name), name !== 'group_schedule_create', `Worker own-chat scope: ${name}`)
   }
   for (const name of BUILTIN_PACKS['team-admin'].tools) {
     assert.equal(scopedNames(host, 'b').includes(name), false, `Worker must still hide ${name} after joining a group`)
   }
 
-  // 4) Removing Worker from its last group prunes all 6 group-only tools again.
+  // 4) Removing Worker from its last group prunes the group-only tools again.
   assert.equal((await host.call('update-room', { id: roomId, remove: ['b'] })).ok, true)
   for (const name of GROUP_ONLY_TOOLS) {
     assert.equal(scopedNames(host, 'b').includes(name), false, `Worker leaving last group must prune ${name}`)

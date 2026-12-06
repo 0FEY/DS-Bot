@@ -293,12 +293,12 @@ test('a chunk Telegram cannot parse goes again as plain text', async () => {
       return { result: { message_id: 7 } }
     }
     const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
-    await handle.send({ key: '5' }, { text: '**Run** `**value** < limit`' })
+    await handle.send({ key: '5' }, { text: '**Run** `**value** < limit` and ``a ` b``' })
     const sends = api.calls.filter(call => call.method === 'sendMessage')
     assert.equal(sends.length, 2)
-    assert.equal(sends[0].params.text, '<b>Run</b> <code>**value** &lt; limit</code>')
+    assert.equal(sends[0].params.text, '<b>Run</b> <code>**value** &lt; limit</code> and <code>a ` b</code>')
     assert.equal(sends[1].params.parse_mode, undefined, 'resent without a parse mode')
-    assert.equal(sends[1].params.text, 'Run **value** < limit')
+    assert.equal(sends[1].params.text, 'Run **value** < limit and a ` b')
     handle.stop()
   } finally { await api.close() }
 })
