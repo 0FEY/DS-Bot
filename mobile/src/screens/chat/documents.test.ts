@@ -24,6 +24,13 @@ test('oversized documents are rejected before reading them into memory', async (
   )
 })
 
+test('truncating long picker filenames preserves the extension', async () => {
+  const file = { size: 0, base64: async () => '' }
+  const stem = 'x'.repeat(270)
+  assert.equal((await prepareDocument(`folder/${stem}.xlsx`, file)).name, `${stem.slice(0, 250)}.xlsx`)
+  assert.equal((await prepareDocument(stem, file)).name, stem.slice(0, 255))
+})
+
 test('staging accepts 20 documents and rejects a larger batch before uploading any', async () => {
   const document = { name: 'Notes.txt', data: '', bytes: 0 }
   let staged = 0
