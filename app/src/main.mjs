@@ -2255,7 +2255,8 @@ function createWindow() {
       reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
     }
     // Staged attachments, images and long pastes live only in the page, which asks before they go.
-    if (mainReady && !contents.isLoading() && askPageToReload(contents, reload)) return
+    // A preview's iframe still loading leaves the page able to ask.
+    if (mainReady && !contents.isLoadingMainFrame() && askPageToReload(contents, reload)) return
     reload()
   }
   contents.on('render-process-gone', (_event, details) => {

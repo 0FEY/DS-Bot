@@ -176,6 +176,7 @@ class FakeWebContents extends EventEmitter {
     this.isDestroyed = () => this.win.destroyed
     this.getURL = () => this.win.url
     this.isLoading = () => false
+    this.isLoadingMainFrame = () => false
     this.getTitle = () => 'DS Bot'
     this.sent = []
     this.send = (...args) => {

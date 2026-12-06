@@ -89,6 +89,23 @@ test('the tray waits while the page confirms dropping unsent attachments, and a 
   loaded()
 })
 
+test('a preview still loading in the page does not skip asking about unsent attachments', async () => {
+  const reloads = contents.reloads
+  const asked = asks().length
+  const isLoading = contents.isLoading
+  contents.isLoading = () => true
+  try {
+    reloadItem().click()
+  } finally {
+    contents.isLoading = isLoading
+  }
+  await waitFor(() => asks().length === asked + 1, 'ask the page while only a subframe loads')
+  assert.equal(contents.reloads, reloads, 'no reload before the page answers')
+  answer(asks().at(-1).id, 'go')
+  await waitFor(() => contents.reloads === reloads + 1, 'reload once the page agrees', 1500)
+  loaded()
+})
+
 test('a page that does not answer the tray in time is reloaded anyway', async () => {
   const reloads = contents.reloads
   const asked = asks().length
