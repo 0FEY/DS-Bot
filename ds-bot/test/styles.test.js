@@ -524,9 +524,11 @@ test('lively alert question badge stays inside sidebar tile, row, and rail highl
   const { module } = bench([])
   const css = module.exports.SHELL_CSS
   const { window } = new JSDOM(`<!doctype html><html><head></head><body data-bt-motion="lively">
-    <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-badge bt-badge-alert" id="tile-q">?</span></span></div>
-    <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-badge bt-badge-alert" id="row-q">?</span></span></div>
-    <div class="bt-side bt-rail"><div class="bt-row"><span class="bt-mark" style="--bt-size:44px"><span class="bt-badge bt-badge-alert" id="rail-q">?</span></span></div></div>
+    <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="tile-whale-q">?</span></span></div>
+    <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="tile-q">?</span></span></div>
+    <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="row-q">?</span></span></div>
+    <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="row-whale-q">?</span></span></div>
+    <div class="bt-side bt-rail"><div class="bt-row"><span class="bt-mark" style="--bt-size:44px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="rail-q">?</span></span></div></div>
   </body></html>`)
   const style = window.document.createElement('style')
   style.textContent = css
@@ -534,13 +536,13 @@ test('lively alert question badge stays inside sidebar tile, row, and rail highl
 
   const hopMatch = /@keyframes bt-q-ride\{[^\n]*20%\{transform:translateY\(var\(--bt-q-hop,(-?\d+(?:\.\d+)?)px\)\)\}/.exec(css)
   assert.ok(hopMatch, 'bt-q-ride defines a bounded pixel hop rather than an unbounded --bt-size fraction')
-  const hopPx = Number(hopMatch[1])
-  assert.ok(hopPx < 0 && hopPx >= -4, `bt-q-ride hop (${hopPx}px) stays a subtle upward bounce`)
+  const baseHop = Number(hopMatch[1])
+  assert.ok(baseHop < 0 && baseHop >= -4, `bt-q-ride base hop (${baseHop}px) stays a subtle upward bounce`)
 
   const ringPx = 1.5
-  const topPxOf = (id, fallback) => {
+  const propPxOf = (id, prop, fallback) => {
     const cs = window.getComputedStyle(window.document.getElementById(id))
-    const raw = cs.getPropertyValue('--bt-q-top').trim()
+    const raw = cs.getPropertyValue(prop).trim()
     return raw ? Number.parseFloat(raw) : fallback
   }
   const baseTopMatch = /body\[data-bt-motion=lively\] \.bt-badge-alert\{[^}]*top:var\(--bt-q-top,(-?\d+(?:\.\d+)?)px\)/.exec(css)
@@ -559,13 +561,24 @@ test('lively alert question badge stays inside sidebar tile, row, and rail highl
   assert.equal(railClearance, 6)
   assert.equal(rowClearance, 9)
 
+  // Whale head crown sits right of center (tail on left), while centered shapes keep 50%.
+  assert.equal(window.getComputedStyle(window.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(window.getComputedStyle(window.document.getElementById('row-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(window.getComputedStyle(window.document.getElementById('rail-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(window.getComputedStyle(window.document.getElementById('tile-q')).getPropertyValue('--bt-q-x').trim(), '')
+  assert.equal(window.getComputedStyle(window.document.getElementById('row-q')).getPropertyValue('--bt-q-x').trim(), '')
+
   const cases = [
+    ['tile-whale-q', tileClearance],
     ['tile-q', tileClearance],
     ['rail-q', railClearance],
     ['row-q', rowClearance],
+    ['row-whale-q', rowClearance],
   ]
   for (const [id, clearance] of cases) {
-    const restTop = topPxOf(id, baseTop)
+    const restTop = propPxOf(id, '--bt-q-top', baseTop)
+    const hopPx = propPxOf(id, '--bt-q-hop', baseHop)
+    assert.ok(hopPx < 0 && hopPx >= -4, `${id}: hop (${hopPx}px) stays bounded`)
     const restClearance = clearance + restTop - ringPx
     const peakClearance = clearance + restTop + hopPx - ringPx
     assert.ok(restClearance >= 4, `${id}: rest badge clears highlight top edge by ${restClearance.toFixed(1)}px`)
