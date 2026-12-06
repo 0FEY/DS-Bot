@@ -3064,8 +3064,9 @@ export function install(rt) {
         if (ev?.type === 'turn/end') {
           claimed.length = 0
         } else if (ev?.type === 'user/message') {
-          const src = ev.data?.source ?? ev.data?.message?.source
-          if (match({ source: src })) logged = true
+          const source = ev.data?.source ?? ev.data?.message?.source
+          const content = ev.data?.content ?? ev.data?.message?.content
+          if (match({ source, content })) logged = true
         } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
           const inbox = pending[ev.data.target]
           if (inbox !== undefined) {
@@ -3132,20 +3133,6 @@ export function install(rt) {
     await rt.ensureCapabilities(targetId, activationOptions)
     const fresh = await rt.resolveAgent(targetId, activationOptions)
     const meta = metaOverride ?? owner.handoffMeta ?? {}
-    const expectedExchangeId = meta.info?.exchangeId
-    const matchesExistingHandoff = (m) => {
-      if (m?.source?.handoff !== true) return false
-      return expectedExchangeId === undefined
-        ? m.source.handoffFrom === oldSessionId
-        : m.source.exchangeId === expectedExchangeId
-    }
-    const sourceCorrupt = entries.some(entry => entry.sourceCorrupt === true)
-    const existing = inspectHandoffState(fresh, matchesExistingHandoff)
-    if (existing.state === 'claimed') return false
-    if (existing.state !== 'missing') {
-      return confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt })
-    }
-    if (sourceCorrupt) return false
     const bot = owner.botId === undefined ? undefined : rt.botOf(owner.botId)
     const room = rt.roomOf(owner.roomId)
     const taskEntry = rt.taskBySession?.(targetId)?.task ?? rt.taskBySession?.(oldSessionId)?.task
@@ -3154,12 +3141,36 @@ export function install(rt) {
     const parts = bot === undefined ? partsOf(undefined, room?.id)
       : room !== undefined ? partsOf(bot.id, room.id) : partsOfThread(bot.id, targetId)
     const targetPart = parts.find(part => part?.sessionId === targetId)
+    const oldPart = parts.find(part => part?.sessionId === oldSessionId)
+    const activeTurn = meta.resume === true || meta.overflow === true || meta.runtimeLost === true
+    const hasRuntimeLostUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
+    const resume = !hasRuntimeLostUnread && activeTurn
+    const expectedExchangeId = meta.info?.exchangeId
+    const sourceCorrupt = entries.some(entry => entry.sourceCorrupt === true)
+    // Before handoffFrom, the package heading identified the immediate successor.
+    const legacyHeading = !sourceCorrupt && targetPart !== undefined && oldPart?.number === targetPart.number - 1
+      && entries.some(entry => entry.sessionId === oldSessionId && entry.agent !== undefined)
+      ? `[Handoff · part ${targetPart.number}]\n`
+      : undefined
+    const matchesExistingHandoff = (m) => {
+      if (m?.source?.handoff !== true) return false
+      if (expectedExchangeId !== undefined) return m.source.exchangeId === expectedExchangeId
+      if (m.source.handoffFrom !== undefined) return m.source.handoffFrom === oldSessionId
+      return legacyHeading !== undefined
+        && (m.source.resume === true) === resume
+        && textOf(m.content).startsWith(legacyHeading)
+    }
+    const existing = inspectHandoffState(fresh, matchesExistingHandoff)
+    if (existing.state === 'claimed') return false
+    if (existing.state !== 'missing') {
+      return confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt })
+    }
+    if (sourceCorrupt) return false
     const number = targetPart?.number ?? Math.max(2, parts.length)
-    let segment = parts.find(part => part?.sessionId === oldSessionId) ?? { sessionId: oldSessionId, fallback: 'failed' }
+    let segment = oldPart ?? { sessionId: oldSessionId, fallback: 'failed' }
     const oldPartNumber = segment.number ?? Math.max(1, number - 1)
     const lines = await contextLines(fresh.session).catch(() => undefined)
     const budget = Math.min(RECENT_TOKENS, Math.floor((lines?.check ?? 4 * RECENT_TOKENS) / 4))
-    const activeTurn = meta.resume === true || meta.overflow === true || meta.runtimeLost === true
     let carried = meta.bare
       ? { recent: [], earlier: [], tools: [], unlisted: 0, complete: true }
       : await handoffLines(oldSessionId, { budget, group: effectiveRoom !== undefined, number: oldPartNumber, activeTurn })
@@ -3174,8 +3185,6 @@ export function install(rt) {
     }
     const folder = meta.folder ? fresh.session?.header?.cwd : undefined
     const engine = meta.engine && bot !== undefined ? rt.engineNameOf?.(bot.model ?? bot.appliedModel) : undefined
-    const hasRuntimeLostUnread = meta.runtimeLost === true && meta.runtimeLostHasUnread === true
-    const resume = !hasRuntimeLostUnread && (meta.resume === true || meta.overflow === true || meta.runtimeLost === true)
     const recoveredHeld = []
     const recoveredUnread = []
     let sourceSession

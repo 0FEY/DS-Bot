@@ -1448,7 +1448,10 @@ test('held recovery carries readable idle context despite an unrelated handoff r
   const fresh = host.agentOf('s2')
   fresh.session.snapshotEvents = () => [{
     type: 'user/message',
-    data: { source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, exchangeId: 'ex-unrelated' } },
+    data: {
+      content: [{ type: 'text', text: '[Handoff · part 2]\nContext from an earlier part' }],
+      source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, exchangeId: 'ex-unrelated' },
+    },
   }]
   host.ctx.sessionController.page = async ({ address }) => ({
     records: address.sessionId === 's1' ? [{
@@ -1481,6 +1484,25 @@ test('held recovery carries readable idle context despite an unrelated handoff r
   await host.rt.heldBack()
   assert.equal(handoffs().length, 1, 'retry flushes the same handoff without duplicating it')
   assert.equal(host.state().switching.b?.handoffPending, true)
+  assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
+})
+
+test('held recovery recognizes a legacy saved idle handoff without replaying it (#3349)', async (t) => {
+  const host = await makeCorruptHandoffChain(t)
+  Object.assign(host.rt.state.switching.s1, { handoffPending: true, handoffMeta: { resume: false } })
+  const fresh = host.agentOf('s2')
+  fresh.session.snapshotEvents = () => [{
+    type: 'user/message',
+    data: {
+      content: [{ type: 'text', text: '[Handoff · part 3]\nPreviously saved idle context' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'handoff', handoff: true },
+    },
+  }]
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  assert.deepEqual(fresh.calls, [], 'do not replay the legacy idle handoff')
+  assert.equal(host.state().switching.b?.handoffPending, true, 'the legacy handoff is not a receipt for the corrupt part')
   assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
 })
 
