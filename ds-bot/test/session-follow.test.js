@@ -85,7 +85,11 @@ test('group activity is scoped to the selected member and pins only the requeste
     event(3, 'user/message', 1, { content: [{ type: 'text', text: 'internal group prompt' }] }),
     event(4, 'tool/call', 1, { callId: 'x', name: 'read', arguments: '{}', step: 1 }),
     event(5, 'tool/result', 1, { message: { toolCallId: 'x', isError: true, content: [{ type: 'text', text: 'Read failed' }] } }),
-    event(6, 'assistant/message', 1, { message: { content: [{ type: 'reasoning', text: 'hidden reasoning' }, { type: 'text', text: 'Trying again' }] } }),
+    event(6, 'assistant/message', 1, { message: { content: [
+      { type: 'reasoning', text: 'hidden reasoning' },
+      { type: 'text', text: '<thi' },
+      { type: 'text', text: 'nk>inline private reasoning</think>\nTrying again' },
+    ] } }),
     event(7, 'turn/end', 1, { reason: { kind: 'aborted' } }),
     event(8, 'turn/start', 2),
     event(9, 'assistant/message', 2, { message: { content: [{ type: 'text', text: 'New work' }] } }),
@@ -120,7 +124,7 @@ test('group activity is scoped to the selected member and pins only the requeste
     { seq: 4, kind: 'tool', name: 'read', step: 1, status: 'failed' },
     { seq: 6, kind: 'output', step: 1, text: 'Trying again' },
   ])
-  assert.doesNotMatch(JSON.stringify(result), /internal group prompt|hidden reasoning|New work|group-member/)
+  assert.doesNotMatch(JSON.stringify(result), /internal group prompt|hidden reasoning|inline private reasoning|New work|group-member/)
   assert.equal((await activity({ roomId: 'other', handle: initial.value.handle })).error.code, 'bot/not-found')
   assert.equal((await activity()).value.rows.at(-1).text, 'New work')
 })

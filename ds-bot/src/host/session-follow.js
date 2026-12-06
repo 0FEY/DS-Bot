@@ -19,6 +19,7 @@ import { redactDeep, streamVaultText } from './secrets.js'
 import { CLASSIC_STATS_KEYS, classicStatsValue, requireClassicSession } from './classic-session.js'
 import { HANDOFF_ACK, ROUTE, VAULT_SHELL_TOOL } from './constants.js'
 import { serviceOf } from './services.js'
+import { stripReasoning } from './text.js'
 
 export const SESSION_ROUTE = `${ROUTE}/session`
 const KEEPALIVE_MS = 20_000
@@ -29,8 +30,6 @@ const SESSION_ID = /^[\w-]{1,128}$/
 const ACTIVITY_ROWS = 24
 const ACTIVITY_HANDLES = 1000
 const preview = value => typeof value === 'string' ? value.trim().slice(0, 1200) : ''
-const messagePreview = content => preview(typeof content === 'string' ? content : Array.isArray(content)
-  ? content.filter(block => block?.type === 'text').map(block => preview(block.text)).join('\n') : '')
 
 function activityTrace(events, turn) {
   const rows = []
@@ -61,7 +60,11 @@ function activityTrace(events, turn) {
       row.status = message.isError || data.isError || data.ok === false || error != null ? 'failed' : 'done'
       if (row.status === 'failed') recentError = 'A tool call failed.'
     } else if (type === 'assistant/message') {
-      const text = messagePreview(data.message?.content)
+      const content = data.message?.content
+      const raw = Array.isArray(content)
+        ? content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('')
+        : typeof content === 'string' ? content : ''
+      const text = preview(stripReasoning(raw))
       if (text) rows.push({ seq, kind: 'output', text, step: data.step ?? step })
     }
   }
