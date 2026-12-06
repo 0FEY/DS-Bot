@@ -532,6 +532,8 @@ export interface HostRuntime {
   findRooms: any
   /** @owner src/host/groups.js */
   finishLateRoomExchange: any
+  /** @owner src/host/tools.js */
+  flushPendingToolMasks: any
   /** @owner src/host/folders.js */
   folderAt: any
   /** @owner src/host/folders.js */

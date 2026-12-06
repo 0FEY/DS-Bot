@@ -895,3 +895,114 @@ test('#3000 unscope prompt context cleanup does not consume self-tool budget for
   assert.equal(b1Names.has('notion_pages'), false, 'Bot B with notion_ off must mask global tool registered during Bot A shadowShells cleanup')
   assert.ok(notifications.includes(undefined), 're-entrant global tool must trigger broadcast notifyLocalAgentToolsChanged()')
 })
+
+test('#3000 flushPendingToolMasks closes the microtask window at the sync return and in a pre-queued Promise continuation', async (t) => {
+  const host = createFakeHost(2)
+  t.after(host.stop)
+  await host.rt.load()
+
+  host.rt.connectorOffFor = botId => (botId === 'b0' ? ['mcp__notion__'] : [])
+  host.rt.hideBotUnusedTools(host.agentOf('b0'))
+  host.rt.hideBotUnusedTools(host.agentOf('b1'))
+  await Promise.resolve()
+
+  const denied = name => host.restricted.some(entry => entry.sessionId === 'b0' && entry.deny.includes(name))
+  let notifyCalls = 0
+  host.rt.notifyLocalAgentToolsChanged = () => { notifyCalls += 1 }
+
+  let continuationDenied = null
+  const pending = Promise.resolve().then(() => {
+    host.rt.flushPendingToolMasks()
+    continuationDenied = denied('mcp__notion__burst')
+  })
+
+  notifyCalls = 0
+  host.ctx.tools.register({ name: 'mcp__notion__burst' })
+  assert.equal(denied('mcp__notion__burst'), false, 'raw restrict list still shows the unmasked window at the sync return')
+  assert.equal(notifyCalls, 0, 'notifications wait for a barrier or the microtask')
+
+  host.rt.flushPendingToolMasks()
+  assert.equal(denied('mcp__notion__burst'), true, 'flushPendingToolMasks at the sync return closes the window')
+  assert.equal(notifyCalls, 1, 'one local CLI notification for the flushed burst')
+
+  await pending
+  assert.equal(continuationDenied, true, 'pre-queued Promise continuation that hits the barrier sees the mask')
+  await Promise.resolve()
+  assert.equal(notifyCalls, 1, 'the cancelled microtask does not notify again')
+})
+
+test('#3000 assemble, pre-step, llm/stream, and agent/created flush pending masks before reading tools', async (t) => {
+  const host = createFakeHost(2)
+  t.after(host.stop)
+  await host.rt.load()
+
+  host.rt.connectorOffFor = botId => (botId === 'b0' ? ['mcp__notion__'] : [])
+  const a0 = host.agentOf('b0')
+  const a1 = host.agentOf('b1')
+  host.rt.hideBotUnusedTools(a0)
+  host.rt.hideBotUnusedTools(a1)
+  await Promise.resolve()
+
+  const denied = name => host.restricted.some(entry => entry.sessionId === 'b0' && entry.deny.includes(name))
+  const assemble = host.ctx.listeners.get('system-prompt/assemble').find(fn => fn.name === 'scopeTeamTools')
+  const preStep = host.ctx.listeners.get('agent/pre-step').find(fn => fn.name === 'flushToolMasks')
+  const stream = host.ctx.listeners.get('llm/stream').find(fn => fn.name === 'plainConnectorSchemas')
+  const created = host.ctx.listeners.get('agent/created').find(fn => String(fn).includes('hideBotUnusedTools(agent)'))
+  assert.equal(typeof assemble, 'function')
+  assert.equal(typeof preStep, 'function')
+  assert.equal(typeof stream, 'function')
+  assert.equal(typeof created, 'function')
+
+  host.ctx.tools.register({ name: 'mcp__notion__assemble' })
+  assert.equal(denied('mcp__notion__assemble'), false)
+  await assemble({}, { agent: a1 }, async () => ({ tools: [] }))
+  assert.equal(denied('mcp__notion__assemble'), true, 'assemble flushes other Bots before next()')
+
+  host.ctx.tools.register({ name: 'mcp__notion__prestep' })
+  assert.equal(denied('mcp__notion__prestep'), false)
+  await preStep({ agent: a1 }, async () => ({ kind: 'enter' }))
+  assert.equal(denied('mcp__notion__prestep'), true, 'agent/pre-step flushes before next()')
+
+  host.ctx.tools.register({ name: 'mcp__notion__stream' })
+  assert.equal(denied('mcp__notion__stream'), false)
+  stream({ tools: [{ name: 'list_bots', parameters: { type: 'object' } }] }, () => 'next')
+  assert.equal(denied('mcp__notion__stream'), true, 'llm/stream flushes before rewriting schemas')
+
+  host.ctx.tools.register({ name: 'mcp__notion__created' })
+  assert.equal(denied('mcp__notion__created'), false)
+  await created({ agent: a1 })
+  assert.equal(denied('mcp__notion__created'), true, 'agent/created flushes before hideBotUnusedTools')
+})
+
+test('#3000 external tools/change during reapply loops until clean and notifies once', async (t) => {
+  const host = createFakeHost(2)
+  t.after(host.stop)
+  await host.rt.load()
+
+  host.rt.connectorOffFor = botId => (botId === 'b0' ? ['mcp__notion__'] : [])
+  host.rt.hideBotUnusedTools(host.agentOf('b0'))
+  host.rt.hideBotUnusedTools(host.agentOf('b1'))
+  await Promise.resolve()
+
+  let notifyCalls = 0
+  host.rt.notifyLocalAgentToolsChanged = () => { notifyCalls += 1 }
+
+  let injected = false
+  host.rt.refreshShellShadows = (agent) => {
+    if (injected || agent.session?.id !== 'b1') return
+    injected = true
+    host.ctx.tools.register({ name: 'mcp__notion__mid_pass' })
+  }
+
+  notifyCalls = 0
+  host.rt.reapplyToolMasks()
+  assert.equal(injected, true, 'Bot b1 refresh injects a global tool after Bot b0 was already visited')
+  assert.equal(
+    host.restricted.some(entry => entry.sessionId === 'b0' && entry.deny.includes('mcp__notion__mid_pass')),
+    true,
+    'already-visited Bot b0 is remasked in the same pass',
+  )
+  assert.equal(notifyCalls, 1, 'one local CLI notification for the whole round')
+  await Promise.resolve()
+  assert.equal(notifyCalls, 1, 'no follow-up microtask notification')
+})

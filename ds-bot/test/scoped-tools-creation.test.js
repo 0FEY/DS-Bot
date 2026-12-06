@@ -1556,7 +1556,8 @@ test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot
   const notion = name => name.startsWith('mcp__notion__')
 
   // Scoping Bot b's tools registers each team tool in its own scope: one
-  // tools/change apiece, and Bot a's connector mask takes its scope once.
+  // tools/change apiece. Those events are self-originated, so Bot a is not
+  // remasked.
   readsBy.clear()
   changes = 0
   localCliNotifications = 0
@@ -1564,12 +1565,18 @@ test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot
   await created({ agent: agentB })
   await new Promise(resolve => setImmediate(resolve))
   assert.ok(changes > 10, `scoping a Bot emits a burst of tools/change (${changes})`)
-  assert.equal(readsBy.get('a') ?? 0, 1, 'Bot a is re-masked once for the whole burst, not once per tools/change')
+  assert.equal(readsBy.get('a') ?? 0, 0, 'self-originated scoping must not remask other Bots')
 
   // An MCP server mounting tools one at a time on the root.
   readsBy.clear()
   changes = 0
   localCliNotifications = 0
+  const burstName = name => /^mcp__notion__t\d+$/.test(name)
+  let continuationMasked = null
+  const pending = Promise.resolve().then(() => {
+    rt.flushPendingToolMasks()
+    continuationMasked = root.tools.schemas(agentA).some(schema => burstName(schema.name)) === false
+  })
   for (let i = 0; i < 20; i++) {
     lifts.push(root.tools.register({
       name: `mcp__notion__t${i}`,
@@ -1580,10 +1587,20 @@ test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot
     }))
   }
   assert.equal(readsBy.get('a') ?? 0, 0, 'no mask pass runs inside the synchronous burst')
-  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(
+    root.tools.schemas(agentA).filter(schema => burstName(schema.name)).length,
+    20,
+    'raw schemas still show the unmasked window at the sync return',
+  )
+  rt.flushPendingToolMasks()
   assert.ok(changes >= 20)
-  assert.equal(readsBy.get('a'), 1, 'one mask pass for the burst')
-  assert.ok(localCliNotifications <= 2, `local agents hear about the burst once, plus the mask's own change (${localCliNotifications})`)
+  assert.equal(readsBy.get('a'), 1, 'one mask pass for the burst, flushed at the sync-return barrier')
+  assert.equal(localCliNotifications, 1, `local agents hear about the burst once (${localCliNotifications})`)
   assert.equal(root.tools.schemas(agentA).some(schema => notion(schema.name)), false, 'every new tool of the off connector is masked for Bot a')
   assert.equal(root.tools.schemas(agentB).filter(schema => notion(schema.name)).length, 20, 'Bot b keeps every new tool')
+  await pending
+  assert.equal(continuationMasked, true, 'pre-queued Promise continuation that hits the barrier sees masked tools')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(readsBy.get('a'), 1, 'queued microtask does not run a second pass')
+  assert.equal(localCliNotifications, 1)
 })

@@ -2304,7 +2304,12 @@ export function install(rt) {
     }
   }
 
-  const flushScheduledReapply = () => {
+  // Drop the scheduled flag before the pass so tools/change during it can re-arm
+  // a follow-up. An external change while `reapplying` sets `reapplyQueued`
+  // instead, and that pass loops until clean rather than waiting for this
+  // microtask. Read/assemble entry points call this synchronously so callers
+  // never observe the unmasked window between the burst and the microtask.
+  const flushPendingToolMasks = () => {
     if (!reapplyScheduled) return
     reapplyScheduled = false
     if (isContextDisposing()) {
@@ -2318,7 +2323,7 @@ export function install(rt) {
     externalToolsChanged = true
     if (reapplyScheduled) return
     reapplyScheduled = true
-    queueMicrotask(flushScheduledReapply)
+    queueMicrotask(flushPendingToolMasks)
   }
 
   const createServedReader = (agent) => {
@@ -3176,6 +3181,15 @@ export function install(rt) {
       }
       return
     }
+    // External change: self-originated register/restrict already consumed a
+    // credit above. If a mask pass is in flight, mark dirty and let that pass
+    // loop until clean so already-visited Bots still see the new tool. Otherwise
+    // coalesce into one microtask; flushPendingToolMasks closes the window.
+    if (reapplying) {
+      externalToolsChanged = true
+      reapplyQueued = true
+      return
+    }
     scheduleReapplyToolMasks()
   })
   ctx.tools.guard((exec) => {
@@ -3206,14 +3220,21 @@ export function install(rt) {
   })
   ctx.on('agent/created', async ({ agent, signal }) => {
     try {
+      flushPendingToolMasks()
       signal?.throwIfAborted?.()
       await rt.load()
       signal?.throwIfAborted?.()
+      flushPendingToolMasks()
       hideBotUnusedTools(agent)
       scoped.get(agent?.session?.id)?.unlisted?.clear()
     } catch (error) {
       rt.warn('ds-bot: hiding %s on agent/created failed: %s', HIDDEN_TOOLS.join(', '), error)
     }
+  })
+
+  ctx.on('agent/pre-step', async function flushToolMasks(_payload, next) {
+    flushPendingToolMasks()
+    return next()
   })
 
   const filterAssembled = (agent, id, assembled) => {
@@ -3249,11 +3270,13 @@ export function install(rt) {
   }
 
   ctx.on('system-prompt/assemble', async function scopeTeamTools(_assembly, context, next) {
+    flushPendingToolMasks()
     const agent = context?.agent
     if (agent === undefined) return next()
     const id = agent.session?.id ?? agent.id
     try {
       await rt.load()
+      flushPendingToolMasks()
       hideBotUnusedTools(agent)
     } catch (error) {
       rt.warn('ds-bot: scoping the tools of %s failed: %s', id, error)
@@ -3297,6 +3320,7 @@ export function install(rt) {
   const plainSchemas = new WeakMap()
   const resolvedSchemas = new WeakMap()
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
+    flushPendingToolMasks()
     if (rt.isCacheAffinityRewritten?.(options) || !Array.isArray(options.tools)) return next()
     let changed = false
     const tools = options.tools.map((tool) => {
@@ -3547,6 +3571,7 @@ export function install(rt) {
     addTeamTool,
     removeTeamTool,
     reapplyToolMasks,
+    flushPendingToolMasks,
     resumePausedWork,
     cancelWorkByUser,
   })
