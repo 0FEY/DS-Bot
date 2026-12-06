@@ -593,6 +593,84 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.equal(env.rt.coordDb.peekReady({ botId: 'worker' }).some(r => r.workId === work.id), true)
   })
 
+  it('reconcileScheduler requeues a stranded running work with an unread answer when its Session is cold', async () => {
+    // The worker's Session is not in the agent registry, so recovery cannot see a live
+    // agent and asks the delivery status instead. Its turn already completed; the answer
+    // that arrived after it must still wake the work.
+    const agentsMap = new Map([['sess-main', makeFakeAgent('sess-main')]])
+    const env = makeHostStub('reconcile-cold-session', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+    let statusQueries = 0
+    env.ctx.sessionController.deliveryStatus = async () => {
+      statusQueries += 1
+      return { status: 'completed', consumed: true, toolCalls: 1, interruptedTools: [] }
+    }
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-2947-cold',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Cold session',
+      initialMessage: { text: 'Cold session', payload: { role: 'request', text: 'Cold session' } },
+    })
+    const workId = delegated.childWork.workId
+    const claim = env.rt.coordDb.claimReady({ workId })
+    env.rt.coordDb.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-worker' })
+    env.rt.askBackWork(workId, 'Question?')
+    env.rt.answerWork(workId, 'Answer!')
+    assert.equal(env.rt.coordDb.getWork(workId).status, 'running')
+
+    env.rt.reconcileScheduler({ reason: 'test_cold', kick: false })
+    await waitUntil(() => statusQueries > 0 && env.rt.coordDb.getWork(workId).status === 'queued', 2_000)
+    assert.equal(env.rt.coordDb.peekReady({ botId: 'worker' }).some(r => r.workId === workId), true)
+  })
+
+  it('reconcileScheduler leaves a cold Session\'s still-queued delivery alone even after an answer arrives', async () => {
+    const agentsMap = new Map([['sess-main', makeFakeAgent('sess-main')]])
+    const env = makeHostStub('reconcile-cold-queued', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+    let statusQueries = 0
+    env.ctx.sessionController.deliveryStatus = async () => {
+      statusQueries += 1
+      return { status: 'queued', consumed: false, toolCalls: 0, interruptedTools: [] }
+    }
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-2947-cold-queued',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Cold parked',
+      initialMessage: { text: 'Cold parked', payload: { role: 'request', text: 'Cold parked' } },
+    })
+    const workId = delegated.childWork.workId
+    const claim = env.rt.coordDb.claimReady({ workId })
+    env.rt.coordDb.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-worker' })
+    env.rt.askBackWork(workId, 'Question?')
+    env.rt.answerWork(workId, 'Answer!')
+
+    env.rt.reconcileScheduler({ reason: 'test_cold_queued', kick: false })
+    await waitUntil(() => statusQueries > 0, 2_000)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(env.rt.coordDb.getWork(workId).status, 'running')
+    assert.ok(env.rt.coordDb.getWork(workId).activeDeliveryKey)
+  })
+
   it('answer_work reports dispatch failure honestly instead of returning ok, and statusOf surfaces queued works instead of idle', async () => {
     const mainAgent = makeFakeAgent('sess-main')
     const workerAgent = makeFakeAgent('sess-worker')

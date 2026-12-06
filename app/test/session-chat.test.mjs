@@ -2598,3 +2598,24 @@ test('useSessionFollow flushes buffered stream frames via fallback timer while h
     sandbox.document.removeEventListener = prevDocRemove
   }
 })
+
+test('#3204: a profile update note keeps its event row in the desktop transcript', () => {
+  const snapshot = {
+    type: 'snapshot',
+    header: { id: 's1', cwd: '/repo' },
+    cursor: 2,
+    hasMore: false,
+    records: ['update', 'note'].map((role, index) => ({
+      type: 'event',
+      event: {
+        type: 'user/message', seq: index + 1, time: 1000 + index,
+        data: { source: { kind: 'bot', role, silent: true }, content: [{ type: 'text', text: 'Hidden model context' }] },
+      },
+    })),
+  }
+  const { log } = applyFrame(emptyLog(), snapshot)
+  const rows = buildSessionRows(log, { roster: {}, sessionId: 's1' })
+  assert.equal(rows.filter(row => row.eventKind === 'update').length, 1)
+  assert.equal(rows.some(row => row.seq === 2), false)
+  assert.doesNotMatch(JSON.stringify(rows), /Hidden model context/)
+})
