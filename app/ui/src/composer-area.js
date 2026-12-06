@@ -42,12 +42,14 @@ import {
   createSendRequestId,
   endFailedSendRetry,
   finishInFlightSend,
+  getFailedSends,
   heldFailedUrls,
   inFlightUrls,
   notifyFailedSends,
-  pendingFailedByChat,
   pruneFailedSends,
+  registerDraftConfirmReconciler,
   revokeUrl,
+  setFailedSendsForChat,
   subscribeFailedSends,
   trackFailedUrls,
   trackInFlightSend,
@@ -450,6 +452,34 @@ export function clearDraftQuotes() {
   draftQuotesByChat.clear()
 }
 
+registerDraftConfirmReconciler((chatKey, confirmedIds) => {
+  const pendingDraft = draftSends.get(chatKey)
+  if (!pendingDraft) return false
+  const reqId = typeof pendingDraft.request?.requestId === 'string' ? pendingDraft.request.requestId.trim() : ''
+  if (reqId === '' || !confirmedIds.has(reqId)) return false
+  if (pendingDraft.request?.phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) return false
+  draftSends.delete(chatKey)
+  const live = liveDraftsByChat.get(chatKey)
+  if (live) {
+    if (live.matches?.(pendingDraft) === true) {
+      live.acknowledge(pendingDraft)
+      live.noteError?.(null)
+      return true
+    }
+    return false
+  }
+  const scopeId = pendingDraft.draftScopeId
+  if (!scopeId) return false
+  const saved = lruGet(draftRevisions, scopeId)
+  if (!saved) return false
+  const currentText = readSavedDraftText(scopeId)
+  const currentQuotes = readSavedDraftQuotes(scopeId, chatKey)
+  if (!sameSubmittedComposer(currentText, saved.files ?? [], currentQuotes, pendingDraft)) return false
+  writeDraft({ chatId: scopeId, part: saved.part, text: '', quotes: [], files: [] })
+  draftQuotesByChat.delete(chatKey)
+  return true
+})
+
 function ComposerQuotes({ items, onUpdateNote, onRemove }) {
   const [expandedId, setExpandedId] = useState(null)
   const [editingId, setEditingId] = useState(null)
@@ -753,7 +783,7 @@ export const Composer = memo(function Composer({
   const [quotes, setQuotes] = useState(() => readSavedDraftQuotes(draftScopeId, chatKey))
   const [attachments, setAttachments] = useState([])
   const [zoomedAttachment, setZoomedAttachment] = useState(null)
-  const [failedSends, setFailedSends] = useState(() => (pendingFailedByChat.get(chatKey) ?? []).slice())
+  const [failedSends, setFailedSends] = useState(() => getFailedSends(chatKey))
   const [, updateSending] = useState(0)
   const [localControls, setLocalControls] = useState(null)
   const hasExternalControls = typeof onExternalControlsChange === 'function'
@@ -941,7 +971,7 @@ export const Composer = memo(function Composer({
   const rescued = useRescuedDrafts?.(state => readRescuedForChat(state, chatId, sessionId)) ?? ''
 
   useEffect(() => {
-    setFailedSends((pendingFailedByChat.get(chatKey) ?? []).slice())
+    setFailedSends(getFailedSends(chatKey))
     if (!draftScopeId || !hasLocalDraftStorage()) {
       const savedQuotes = readSavedDraftQuotes(draftScopeId, chatKey)
       quotesRef.current = savedQuotes
@@ -957,7 +987,7 @@ export const Composer = memo(function Composer({
   useEffect(() => subscribeFailedSends((changedKey) => {
     if (!mountedRef.current) return
     if (changedKey === null || changedKey === chatKeyRef.current) {
-      setFailedSends((pendingFailedByChat.get(chatKeyRef.current) ?? []).slice())
+      setFailedSends(getFailedSends(chatKeyRef.current))
     }
   }), [])
 
@@ -1504,19 +1534,19 @@ export const Composer = memo(function Composer({
 
   const pushFailedSend = useCallback((targetKey, entry) => {
     trackFailedUrls(entry.items, true)
-    const next = [...(pendingFailedByChat.get(targetKey) ?? []), entry]
-    pendingFailedByChat.set(targetKey, next)
+    const next = [...getFailedSends(targetKey), entry]
+    const persisted = setFailedSendsForChat(targetKey, next)
     if (mountedRef.current && chatKeyRef.current === targetKey) setFailedSends(next)
     else liveDraftsByChat.get(targetKey)?.syncFailed?.()
     notifyFailedSends(targetKey)
+    return persisted
   }, [])
 
-  const removeFailedSend = useCallback((entryId, { revoke = false, targetKey = chatKeyRef.current } = {}) => {
-    const current = pendingFailedByChat.get(targetKey) ?? []
+  const removeFailedSend = useCallback((entryId, { revoke = false, keepOwned = false, targetKey = chatKeyRef.current } = {}) => {
+    const current = getFailedSends(targetKey)
     const removed = current.find(item => item.id === entryId)
     const next = current.filter(item => item.id !== entryId)
-    if (next.length > 0) pendingFailedByChat.set(targetKey, next)
-    else pendingFailedByChat.delete(targetKey)
+    setFailedSendsForChat(targetKey, next)
     if (removed) {
       trackFailedUrls(removed.items, false)
       for (const item of removed.items ?? []) {
@@ -1524,7 +1554,7 @@ export const Composer = memo(function Composer({
         if (revoke) {
           ownedUrlsRef.current.delete(item.previewUrl)
           revokeUrl(item.previewUrl)
-        } else {
+        } else if (!keepOwned) {
           ownedUrlsRef.current.delete(item.previewUrl)
         }
       }
@@ -1589,7 +1619,7 @@ export const Composer = memo(function Composer({
         ? DELIVERY_PHASE.DELIVERED_UNKNOWN
         : failurePhase
       if (phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) retryRequest.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
-      const currentList = pendingFailedByChat.get(targetKey) ?? []
+      const currentList = getFailedSends(targetKey)
       if (!currentList.some(item => item.id === entry.id)) return
       const next = currentList.map(item => (
         item.id === entry.id
@@ -1606,7 +1636,7 @@ export const Composer = memo(function Composer({
           }
           : item
       ))
-      pendingFailedByChat.set(targetKey, next)
+      setFailedSendsForChat(targetKey, next)
       if (mountedRef.current && chatKeyRef.current === targetKey) setFailedSends(next.slice())
       notifyFailedSends(targetKey)
     } finally {
@@ -1646,8 +1676,9 @@ export const Composer = memo(function Composer({
     textRef.current = nextText
     setText(nextText)
     setCaret(nextText.length)
+    let restoredQuotes = []
     if (hasStructuredQuotes) {
-      const restoredQuotes = hydrateDraftQuotes(entry.quotes)
+      restoredQuotes = hydrateDraftQuotes(entry.quotes)
       if (restoredQuotes.length > 0) {
         const nextQuotes = [...(quotesRef.current ?? []), ...restoredQuotes]
         quotesRef.current = nextQuotes
@@ -1655,8 +1686,9 @@ export const Composer = memo(function Composer({
         setQuotes(nextQuotes)
       }
     }
+    let rekeyed = []
     if (incomingItems.length > 0) {
-      const rekeyed = incomingItems.map((item) => {
+      rekeyed = incomingItems.map((item) => {
         if (item?.previewUrl) {
           heldFailedUrls.delete(item.previewUrl)
           ownedUrlsRef.current.add(item.previewUrl)
@@ -1681,18 +1713,35 @@ export const Composer = memo(function Composer({
       }
     }
     const targetKey = chatKeyRef.current
+    const scopeId = draftScopeIdRef.current
+    if (scopeId) {
+      const nextFiles = draftFilesOf(rekeyed.length > 0 ? [...currentItems, ...rekeyed] : currentItems)
+      skipNextSaveRef.current = true
+      writeDraft({
+        chatId: scopeId,
+        part: sessionIdRef.current,
+        text: nextText,
+        quotes: quotesRef.current ?? [],
+        files: nextFiles,
+      })
+    }
     if (entry.request) {
+      const restoredFiles = draftFilesOf(rekeyed)
       lruSet(draftSends, targetKey, {
         chatKey: targetKey,
+        draftScopeId: scopeId,
         text: entry.text,
-        files: incomingItems,
+        rawText: hasStructuredQuotes ? (entry.rawText ?? '') : (entry.text ?? ''),
+        textEdited: false,
+        quotes: restoredQuotes,
+        items: rekeyed,
+        files: restoredFiles,
         request: entry.request,
         mode: entry.mode,
       }, MAX_DRAFT_REVISIONS)
     }
-    const nextList = (pendingFailedByChat.get(targetKey) ?? []).filter(item => item.id !== entry.id)
-    if (nextList.length > 0) pendingFailedByChat.set(targetKey, nextList)
-    else pendingFailedByChat.delete(targetKey)
+    const nextList = getFailedSends(targetKey).filter(item => item.id !== entry.id)
+    setFailedSendsForChat(targetKey, nextList)
     setFailedSends(nextList)
     notifyFailedSends(targetKey)
     setError(null)
@@ -2130,7 +2179,7 @@ export const Composer = memo(function Composer({
       : { requestId: newSendRequestId() }
     const requestId = request.requestId
     const mode = request === previous?.request ? previous.mode : options?.mode
-    const draft = { chatKey: originChatKey, view: draftViewRef.current, text: value, rawText: text, textEdited: false, files, request, mode, items, quotes: stagedQuotes }
+    const draft = { chatKey: originChatKey, draftScopeId: originDraftId, view: draftViewRef.current, text: value, rawText: text, textEdited: false, files, request, mode, items, quotes: stagedQuotes }
     if (previous) draftSends.delete(originChatKey)
     activeSends.add(draft)
     updateSending(current => current + 1)
@@ -2277,6 +2326,50 @@ export const Composer = memo(function Composer({
           ? { ...item, status: 'error', progress: 0, stagedId: null, uploadError: errMsg }
           : item
       ))
+      // Persist the failed-send recovery entry BEFORE clearing the submitted composer draft
+      // so there is never a window where neither storage slot holds the user's message.
+      const failedEntry = {
+        id: `fail-${++failedSendSeq}-${createSendRequestId().slice(0, 8)}`,
+        request,
+        requestId: effectiveRequestId,
+        text: value,
+        rawText: rawValue,
+        quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
+        items: failedItems,
+        ...(mode ? { mode } : {}),
+        error: errMsg,
+        ...(errCode ? { code: errCode } : {}),
+        phase,
+        transport: isTransport,
+        time: sentAt,
+      }
+      const hasSerializableCopy = value.trim() !== '' || rawValue.trim() !== '' || stagedQuotes.length > 0
+      const persistedFailed = pushFailedSend(originChatKey, failedEntry)
+      if (!persistedFailed && hasSerializableCopy) {
+        const durableDraftExists = Boolean(
+          originDraftId
+          && lastDraftPersisted
+          && (readSavedDraftText(originDraftId) === text || (stagedQuotes.length > 0 && readDraftQuotes(originDraftId).length > 0)),
+        )
+        if (durableDraftExists && liveContentUnchanged()) {
+          removeFailedSend(failedEntry.id, { revoke: false, keepOwned: true, targetKey: originChatKey })
+          lruSet(draftSends, originChatKey, draft, MAX_DRAFT_REVISIONS)
+          if (isLive()) setError(errMsg)
+          else live?.noteError?.(errMsg)
+          return
+        }
+        if (durableDraftExists && !isLive() && savedContentUnchanged()) {
+          removeFailedSend(failedEntry.id, { revoke: false, targetKey: originChatKey })
+          lruSet(draftSends, originChatKey, draft, MAX_DRAFT_REVISIONS)
+          for (const item of items) {
+            if (item.previewUrl) {
+              ownedUrlsRef.current.delete(item.previewUrl)
+              if (!heldFailedUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
+            }
+          }
+          return
+        }
+      }
       if (isLive()) removeSentDraftParts(draft, { clearText: true })
       else if (live) live.strip(draft, { clearText: true })
       else if (originDraftId) {
@@ -2290,21 +2383,6 @@ export const Composer = memo(function Composer({
           syncSavedQuotes(originChatKey, nextQuotes, { forceMemory: !lastDraftPersisted })
         }
       }
-      pushFailedSend(originChatKey, {
-        id: `fail-${++failedSendSeq}`,
-        request,
-        requestId: effectiveRequestId,
-        text: value,
-        rawText: rawValue,
-        quotes: stagedQuotes.map(item => ({ quote: item.quote, note: item.note ?? '' })),
-        items: failedItems,
-        ...(mode ? { mode } : {}),
-        error: errMsg,
-        ...(errCode ? { code: errCode } : {}),
-        phase,
-        transport: isTransport,
-        time: sentAt,
-      })
     } finally {
       activeSends.delete(draft)
       trackInFlightUrls(items, false)
@@ -2378,7 +2456,7 @@ export const Composer = memo(function Composer({
         submitted,
       ),
       noteError: message => setError(message),
-      syncFailed: () => setFailedSends(pendingFailedByChat.get(chatKey) ?? []),
+      syncFailed: () => setFailedSends(getFailedSends(chatKey)),
       refresh: () => updateSending(current => current + 1),
     }
     liveDraftsByChat.set(chatKey, live)

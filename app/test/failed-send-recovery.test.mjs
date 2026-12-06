@@ -26,10 +26,12 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { Chat, clearFailedSends, pruneFailedSends } from './ui/src/chat.js'
-      export { pendingFailedByChat, heldFailedUrls } from './ui/src/failed-send-bar.js'
+      export { pendingFailedByChat, heldFailedUrls, hasPendingFailedAttachments, hasUnpersistedFailedSends } from './ui/src/failed-send-bar.js'
       export { uploadAttachment } from './ui/src/upload.js'
       export { call } from '../ds-bot/src/client/api.js'
       export { forgetKeptFiles } from '../ds-bot/src/client/draft-keep.js'
+      export { requestWindowReload, hasUnsentReloadRisk } from '../ds-bot/src/client/reload-action.js'
+      export { STORAGE } from '../ds-bot/src/client/storage.js'
     `,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'js',
@@ -1891,6 +1893,394 @@ test('PR #3128 R49 P2: auto-retry receiving explicit host refusal (bot/read-only
     assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'brand new draft')
   } finally {
     navigatorState.onLine = true
+    inst.unmount()
+    mod.clearFailedSends()
+  }
+})
+
+test('PR #3128 R50 P1: pure-text FailedSendBar entries survive requestWindowReload into an isolated renderer and fail closed when storage writes throw', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  const makeIsolatedRenderer = (sharedStorage, fetchFn, navState) => {
+    const sb = {
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      queueMicrotask,
+      Promise,
+      AbortController,
+      AbortSignal,
+      TextEncoder,
+      TextDecoder,
+      ReadableStream,
+      crypto: globalThis.crypto,
+      navigator: navState,
+      localStorage: sharedStorage,
+      URL: {
+        createObjectURL: () => `blob:iso-${Math.random().toString(36).slice(2)}`,
+        revokeObjectURL: () => {},
+      },
+      fetch: fetchFn,
+      window: {
+        addEventListener() {},
+        removeEventListener() {},
+        matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      },
+      document: {
+        hidden: false,
+        activeElement: null,
+        body: { tagName: 'BODY' },
+        documentElement: { tagName: 'HTML', dataset: {} },
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: () => null,
+      },
+      require: (name) => {
+        if (name === 'react') return React
+        if (name === 'react-dom') return { createPortal: node => node }
+        throw new Error(`unexpected require: ${name}`)
+      },
+      module: { exports: {} },
+    }
+    sb.exports = sb.module.exports
+    sb.globalThis = sb
+    runInNewContext(outputFiles[0].text, sb)
+    return { sb, exports: sb.module.exports }
+  }
+
+  const mountFrom = (ChatComp, initialProps) => {
+    let props = initialProps
+    const fibers = new Map()
+    const render = (nextProps) => {
+      if (nextProps) props = nextProps
+      const effects = []
+      const tree = renderTree(React.createElement(ChatComp, props), fibers, 'root', effects)
+      for (const run of effects) run()
+      return tree
+    }
+    const unmount = () => {
+      for (const fiber of fibers.values()) {
+        for (const s of fiber.slots) s?.stop?.()
+      }
+      fibers.clear()
+    }
+    return { render, unmount }
+  }
+
+  // --- Sub-case A: Offline pre-send pure text -> requestWindowReload -> fresh renderer recovers & retries ---
+  {
+    const sharedMap = new Map()
+    const sharedStorage = {
+      getItem: k => (sharedMap.has(k) ? sharedMap.get(k) : null),
+      setItem: (k, v) => { sharedMap.set(k, String(v)) },
+      removeItem: k => { sharedMap.delete(k) },
+    }
+    const nav1 = { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' }
+    const sentPayloads = []
+    const fetch1 = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      if (!nav1.onLine) throw new TypeError('Failed to fetch')
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') sentPayloads.push(body.payload)
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
+    }
+    const r1 = makeIsolatedRenderer(sharedStorage, fetch1, nav1)
+    const team1 = makeTeam({ sendImpl: (sid, text, opts = {}) => r1.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst1 = mountFrom(r1.exports.Chat, { sessionId: 'b1', team: team1 })
+    try {
+      let tree = inst1.render()
+      await tick()
+      tree = inst1.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'offline pure text draft', selectionStart: 23 } })
+      tree = inst1.render()
+      assert.ok(sharedMap.get(r1.exports.STORAGE.drafts)?.includes('offline pure text draft'))
+
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick()
+      await tick()
+      tree = inst1.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1)
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row')[0].props['data-phase'], 'not-delivered')
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '')
+      assert.ok(sharedMap.get(r1.exports.STORAGE.failedSends)?.includes('offline pure text draft'), 'failed send must be persisted before clearing composer draft')
+
+      let reloaded = 0
+      assert.equal(r1.exports.requestWindowReload({ reload: () => { reloaded += 1 } }), 'reloaded')
+      assert.equal(reloaded, 1)
+    } finally {
+      inst1.unmount()
+    }
+
+    // Boot a brand-new isolated renderer with ZERO shared memory, ONLY sharedStorage!
+    const nav2 = { onLine: true, platform: 'MacIntel', userAgent: 'Mozilla/5.0' }
+    const retried = []
+    const fetch2 = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        retried.push(body.payload)
+        return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const r2 = makeIsolatedRenderer(sharedStorage, fetch2, nav2)
+    const team2 = makeTeam({ sendImpl: (sid, text, opts = {}) => r2.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst2 = mountFrom(r2.exports.Chat, { sessionId: 'b1', team: team2 })
+    try {
+      let tree = inst2.render()
+      await tick()
+      tree = inst2.render()
+      const rows = all(tree, n => n.props?.className === 'dsb-failed-row')
+      assert.equal(rows.length, 1, 'fresh renderer must hydrate pure-text offline FailedSendBar entry after reload')
+      assert.equal(rows[0].props['data-phase'], 'not-delivered')
+      assert.match(textOf(rows[0]), /offline pure text draft/)
+
+      const retryBtn = all(rows[0], n => n.type === 'button' && n.props?.['aria-label'] === 'Retry send')[0]
+      retryBtn.props.onClick()
+      await tick()
+      await tick()
+      tree = inst2.render()
+      assert.equal(retried.length, 1)
+      assert.equal(retried[0].text, 'offline pure text draft')
+      assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0)
+      assert.equal(sharedMap.has(r2.exports.STORAGE.failedSends), false, 'successful retry must remove persisted recovery record')
+    } finally {
+      inst2.unmount()
+    }
+  }
+
+  // --- Sub-case B: bot/unavailable -> bot/read-only -> requestWindowReload -> fresh renderer reconciles on durable receipt ---
+  {
+    const sharedMap = new Map()
+    const sharedStorage = {
+      getItem: k => (sharedMap.has(k) ? sharedMap.get(k) : null),
+      setItem: (k, v) => { sharedMap.set(k, String(v)) },
+      removeItem: k => { sharedMap.delete(k) },
+    }
+    const sentIds = []
+    const fetch1 = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        sentIds.push(body.payload.requestId)
+        if (sentIds.length === 1) {
+          return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'Not confirmed', details: { requestId: body.payload.requestId } } }) }
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/read-only', message: 'Another DS Bot window is open.' } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const r1 = makeIsolatedRenderer(sharedStorage, fetch1, { onLine: true, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const inst1 = mountFrom(r1.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => r1.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = inst1.render()
+      await tick()
+      tree = inst1.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'unknown then readonly survives reload', selectionStart: 37 } })
+      tree = inst1.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick()
+      await tick()
+      await tick()
+      tree = inst1.render()
+      assert.equal(all(tree, n => n.props?.className === 'dsb-failed-row').length, 1)
+      assert.equal(r1.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+    } finally {
+      inst1.unmount()
+    }
+
+    const r2 = makeIsolatedRenderer(sharedStorage, fetch1, { onLine: true, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const team2 = makeTeam({ sendImpl: (sid, text, opts = {}) => r2.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst2 = mountFrom(r2.exports.Chat, { sessionId: 'b1', team: team2 })
+    try {
+      let tree = inst2.render()
+      await tick()
+      tree = inst2.render()
+      const rows = all(tree, n => n.props?.className === 'dsb-failed-row')
+      assert.equal(rows.length, 1, 'fresh renderer must hydrate delivered-unknown entry after reload')
+      assert.equal(rows[0].props['data-phase'], 'delivered-unknown')
+      assert.match(textOf(rows[0]), /unknown then readonly survives reload/)
+
+      // Typing a new draft + receiving matching durable confirmation clears ONLY the persisted failed entry.
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'after reload draft', selectionStart: 18 } })
+      tree = inst2.render()
+      team2.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], durable: true })
+      await tick()
+      tree = inst2.render()
+      assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0)
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'after reload draft')
+      assert.equal(sharedMap.has(r2.exports.STORAGE.failedSends), false)
+    } finally {
+      inst2.unmount()
+    }
+  }
+
+  // --- Sub-case C: Storage failure fail-closed (preserves existing durable draft OR blocks silent reload) ---
+  {
+    // C1: STORAGE.failedSends setItem throws while STORAGE.drafts holds the durable copy -> do NOT clear durable draft!
+    const sharedMap = new Map()
+    const partialStorage = {
+      getItem: k => (sharedMap.has(k) ? sharedMap.get(k) : null),
+      setItem: (k, v) => {
+        if (k === 'ds-bot:failed-sends') throw new Error('QuotaExceededError')
+        sharedMap.set(k, String(v))
+      },
+      removeItem: k => { sharedMap.delete(k) },
+    }
+    const fetchNoop = async (url) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      throw new TypeError('Failed to fetch')
+    }
+    const rC1 = makeIsolatedRenderer(partialStorage, fetchNoop, { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const instC1 = mountFrom(rC1.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rC1.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = instC1.render()
+      await tick()
+      tree = instC1.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'keep durable draft copy', selectionStart: 23 } })
+      tree = instC1.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick()
+      await tick()
+      tree = instC1.render()
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'keep durable draft copy', 'when failed-send slot cannot persist, untouched composer draft must not be cleared')
+      assert.ok(sharedMap.get(rC1.exports.STORAGE.drafts)?.includes('keep durable draft copy'), 'persisted draft copy must remain intact on disk')
+    } finally {
+      instC1.unmount()
+    }
+
+    // C2: ALL storage writes fail (no durable disk copy anywhere) -> unpersisted guard blocks silent reload!
+    const brokenStorage = {
+      getItem: () => null,
+      setItem: () => { throw new Error('SecurityError') },
+      removeItem: () => { throw new Error('SecurityError') },
+    }
+    const rC2 = makeIsolatedRenderer(brokenStorage, fetchNoop, { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const instC2 = mountFrom(rC2.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rC2.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = instC2.render()
+      await tick()
+      tree = instC2.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'memory only draft', selectionStart: 17 } })
+      tree = instC2.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick()
+      await tick()
+      tree = instC2.render()
+      assert.equal(rC2.exports.hasUnpersistedFailedSends(), true)
+      assert.equal(rC2.exports.hasUnsentReloadRisk(), true)
+      let reloaded = 0
+      let blockedReason = null
+      const outcome = rC2.exports.requestWindowReload({
+        reload: () => { reloaded += 1 },
+        onBlocked: (reason) => { blockedReason = reason },
+      })
+      assert.equal(outcome, 'blocked', 'unpersisted failed send must block silent reload')
+      assert.equal(reloaded, 0)
+      assert.ok(blockedReason)
+    } finally {
+      instC2.unmount()
+    }
+  }
+})
+
+test('PR #3128 R50 P2-2: 2x bot/unavailable keeps draft for PR #3063 retry AND clears untouched composer draft on matching durable send-confirmed without swallowing edits', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  const sentIds = []
+  sandbox.fetch = async (url, init) => {
+    if (String(url).startsWith('api/bot/session')) {
+      return {
+        ok: true,
+        status: 200,
+        body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]),
+      }
+    }
+    const body = JSON.parse(init.body)
+    if (body.endpoint === 'send') {
+      const reqId = body.payload.requestId
+      sentIds.push(reqId)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: false,
+          error: {
+            code: 'bot/unavailable',
+            message: 'The message could not be confirmed saved to disk. Retry with the same requestId.',
+            details: { requestId: reqId },
+          },
+        }),
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const team = makeTeam()
+  const inst = mountChat({ sessionId: 'b1', team })
+  try {
+    let tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    // 1) 2x bot/unavailable keeps untouched draft in composer (matching PR #3063).
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'unconfirmed twice', selectionStart: 17 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(sentIds.length, 2)
+    assert.equal(sentIds[1], sentIds[0])
+    assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'unconfirmed twice')
+
+    // Unrelated durable receipt must NOT clear the draft.
+    team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: 'unrelated-req', durable: true })
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'unconfirmed twice')
+
+    // Matching durable send-confirmed MUST clear the untouched stale draft & persisted storage!
+    team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], durable: true })
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '', 'matching durable send-confirmed must clear stale bot/unavailable draft')
+    assert.equal(JSON.parse(storageMap.get(mod.STORAGE.drafts) ?? '{}').b1, undefined, 'cleared draft must also clear persisted storage')
+
+    // 2) If user edits the composer before durable send-confirmed arrives, new draft must NOT be swallowed!
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'second unconfirmed', selectionStart: 18 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    const secondReqId = sentIds[2]
+    assert.equal(sentIds[3], secondReqId)
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'brand new user edit', selectionStart: 19 } })
+    tree = inst.render()
+    team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: secondReqId, durable: true })
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'brand new user edit', 'durable confirmation for earlier draft must never swallow newer edits')
+  } finally {
     inst.unmount()
     mod.clearFailedSends()
   }

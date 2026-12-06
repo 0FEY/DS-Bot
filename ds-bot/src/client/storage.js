@@ -16,6 +16,7 @@ export const STORAGE = {
   browsers: 'ds-bot.browser.v2',
   drafts: 'ds-bot:drafts',
   rescuedDrafts: 'ds-bot:rescued-drafts',
+  failedSends: 'ds-bot:failed-sends',
 }
 
 // Newest legacy name first: when both exist, the more recent value wins.

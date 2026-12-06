@@ -749,21 +749,30 @@ export function install(rt) {
       stoppedSubagentParents.add(sessionId)
     }
     const stoppedSet = new Set(childIds)
-    // Freeze parent's already-queued pre-stop `subagent-settled` notice IDs synchronously
-    // BEFORE any await so a slow child flush never deletes a brand-new post-stop subagent's
-    // settlement notice that lands in `parent.inbox` afterwards.
+    // Remove and freeze parent's already-queued pre-stop `subagent-settled` / stopped-child
+    // notices synchronously BEFORE any await so:
+    // 1. A post-stop DM turn started while child I/O is blocked can never claim pre-stop
+    //    notices out of `parent.inbox` into the new parent turn.
+    // 2. Step 3 never deletes a brand-new post-stop subagent's settlement notice that lands
+    //    in `parent.inbox` afterwards.
     const preStopParentNoticeIds = new Set()
-    if (!scoped) {
-      const parentBefore = liveAgentInMemory(sessionId)
-      for (const message of [...(parentBefore?.inbox?.nextStep ?? []), ...(parentBefore?.inbox?.nextTurn ?? [])]) {
+    const parentBefore = liveAgentInMemory(sessionId)
+    let parentRemovedBefore = 0
+    if (parentBefore !== undefined) {
+      for (const message of [...(parentBefore.inbox?.nextStep ?? []), ...(parentBefore.inbox?.nextTurn ?? [])]) {
         const senderId = message?.source?.senderSessionId
-        if (
-          typeof message?.id === 'string'
-          && (message?.source?.kind === 'subagent-settled' || (typeof senderId === 'string' && (stoppedSet.has(senderId) || stoppedSubagents.has(senderId))))
-        ) {
+        const shouldRemove = scoped
+          ? (typeof senderId === 'string' && stoppedSet.has(senderId))
+          : (
+              message?.source?.kind === 'subagent-settled'
+              || (typeof senderId === 'string' && (stoppedSet.has(senderId) || stoppedSubagents.has(senderId)))
+            )
+        if (shouldRemove && typeof message?.id === 'string') {
           preStopParentNoticeIds.add(message.id)
+          if (parentBefore.inbox.remove(message.id) !== false) parentRemovedBefore += 1
         }
       }
+      if (parentRemovedBefore > 0) markSessionInboxDirty(parentBefore.session)
     }
     const childTargets = childIds.map((childId) => {
       const parentId = subagentParent.get(childId) ?? subagentJobParents.get(childId) ?? sessionId
@@ -868,6 +877,16 @@ export function install(rt) {
           try {
             await ensureSessionInboxFlushed(ctx, parent.session, {
               markDirty: parentRemoved > 0,
+              label: `cleared subagent notices for ${sessionId}`,
+            })
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+        if (parentRemovedBefore > 0 && parentBefore?.session !== undefined && parentBefore.session !== parent?.session) {
+          try {
+            await ensureSessionInboxFlushed(ctx, parentBefore.session, {
+              markDirty: false,
               label: `cleared subagent notices for ${sessionId}`,
             })
           } catch (error) {

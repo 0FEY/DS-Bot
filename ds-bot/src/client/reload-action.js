@@ -7,6 +7,7 @@ import { t } from './i18n.js'
 
 const hostListeners = new Set()
 const reloadGuards = new Set()
+const reloadFlushers = new Set()
 
 export function registerReloadConfirmHost(listener) {
   if (typeof listener !== 'function') return () => {}
@@ -25,6 +26,18 @@ export function registerReloadGuard(check) {
   if (typeof check !== 'function') return () => {}
   reloadGuards.add(check)
   return () => { reloadGuards.delete(check) }
+}
+
+/**
+ * Register a synchronous flusher called right before reloading the window so
+ * persisted recovery stores flush alongside composer drafts.
+ * @param {() => void} flush
+ * @returns {() => void}
+ */
+export function registerReloadFlush(flush) {
+  if (typeof flush !== 'function') return () => {}
+  reloadFlushers.add(flush)
+  return () => { reloadFlushers.delete(flush) }
 }
 
 /**
@@ -50,6 +63,13 @@ function performReload(reloadFn) {
     flushDrafts()
   } catch {
     // Storage may be unavailable in restricted contexts.
+  }
+  for (const flush of Array.from(reloadFlushers)) {
+    try {
+      flush()
+    } catch {
+      // Storage may be unavailable in restricted contexts.
+    }
   }
   if (typeof reloadFn === 'function') reloadFn()
   else globalThis.location?.reload?.()
