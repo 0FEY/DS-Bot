@@ -60,6 +60,19 @@ DS Bot 的本地使用保持零登录，团队、聊天和记忆留在用户自�
   - **Web 远控（`/web/`）**：PKCE 状态和未完成配对片段暂存 `sessionStorage`，跳转 `auth.dsbot.app` 登录，回跳后立即通过 `history.replaceState` 清除 URL 中的 `code` 与 `state` 再换取令牌并继续连接。
   - **原生手机 App**：拉起系统浏览器走 PKCE，回跳 `dsbot://auth/callback` 完成换码。
 
+### 5. 标准 OAuth 2.0 / OIDC Identity Provider（对外「使用 DS Bot 登录」）
+
+为允许外部生态服务通过标准 OAuth 2.0 / OIDC 接入 DS Bot 云账号（复用同一套 `users.id` 身份与 Google / GitHub / 知乎上游登录，无需重复配置上游回调），`cloud-auth/` 额外暴露以下标准端点：
+
+- `GET /.well-known/openid-configuration`（及 `/.well-known/oauth-authorization-server`）：发布标准发现文档与现有 `/.well-known/jwks.json` 公钥地址。
+- `GET /oauth2/authorize` 与 `POST /oauth2/authorize`：
+  - 先严格校验 `client_id` 与精确匹配的 `redirect_uri`（失败只返回 400 错误页，绝不重定向防开放跳转）；
+  - 未登录或 `prompt=login` 时展示零 JS 的提供方选择页，通过 `/oauth2/login/:provider` 复用现有 `/oauth/:provider/callback`，并以 `__Host-dsb_oauth_tx` Cookie 绑定 `auth_requests` 防御 Login CSRF；
+  - 登录成功后签发 7 天 `HttpOnly; Secure; SameSite=Lax` 的 `__Host-dsb_session` 会话 Cookie，展示明确列出目标域名与权限范围的授权确认页（受绑定会话的 `csrf_token`、`X-Frame-Options: DENY` 与 CSP 保护；`/v1/logout` 的 `all: true` 同步吊销浏览器会话）。
+- `POST /oauth2/token`：支持 `authorization_code` 授权码换票，支持 `client_secret_basic`、`client_secret_post` 与公开客户端 `none`（公开客户端强制 PKCE `S256`；机密客户端可选 PKCE）；授权码一次性原子消费。
+- `GET /oauth2/userinfo` 与 `POST /oauth2/userinfo`：仅接受 `typ: "at+jwt"`、`aud: "<issuer>/oauth2/userinfo"` 且 `token_use: "oauth_access"` 的 OAuth 令牌，与 DS Bot 自用 `dsbot-cloud` 令牌严格隔离；返回不可变 `sub` 及按 `scope` 过滤的 `name`、`picture`、`email`、`email_verified`（不按未验证邮箱合并，无邮箱账号省略 `email` 字段）。
+- 客户端管理同时支持 `OAUTH_CLIENTS_JSON` 环境变量/密钥与 D1 `oauth_clients` 表（D1 记录优先，`disabled_at` 可立即吊销）。
+
 ## 不做什么
 
 - 不强制纯本地使用 DS Bot 的用户登录，不把团队数据、聊天记录或记忆同步上云。
