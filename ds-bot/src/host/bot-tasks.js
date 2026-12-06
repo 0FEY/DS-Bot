@@ -262,23 +262,27 @@ export function install(rt) {
     if (!Array.isArray(events)) return { admitted, userMessages, completedClaims, abortedStoppedClaims }
     const pending = { 'next-turn': [], 'next-step': [] }
     const turnClaimed = []
-    const dropTurnClaimed = (id) => {
-      for (let i = turnClaimed.length - 1; i >= 0; i -= 1) {
-        if (turnClaimed[i].inboxId === id || turnClaimed[i].rpcId === id) turnClaimed.splice(i, 1)
+    const recoverableAborted = []
+    const dropFrom = (list, id) => {
+      if (id === undefined) return
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i].inboxId === id || list[i].rpcId === id) list.splice(i, 1)
       }
     }
     for (const ev of events) {
       if (ev?.type === 'turn/end') {
         if (includeCompletedRoomClaims && ev.data?.reason?.kind === 'completed') {
           for (const { inboxId, rpcId } of turnClaimed) {
-            if (inboxId !== undefined) { admitted.add(inboxId); completedClaims.add(inboxId) }
-            if (rpcId !== undefined) { admitted.add(rpcId); completedClaims.add(rpcId) }
+            if (inboxId !== undefined) { admitted.add(inboxId); completedClaims.add(inboxId); dropFrom(recoverableAborted, inboxId) }
+            if (rpcId !== undefined) { admitted.add(rpcId); completedClaims.add(rpcId); dropFrom(recoverableAborted, rpcId) }
           }
         } else if (includeCompletedRoomClaims && isStoppedAbortTurnEnd(ev)) {
           for (const { inboxId, rpcId } of turnClaimed) {
             if (typeof isRoomClaimCancelled === 'function' && isRoomClaimCancelled({ inboxId, rpcId }) === true) continue
-            if (inboxId !== undefined) { admitted.add(inboxId); abortedStoppedClaims.add(inboxId) }
-            if (rpcId !== undefined) { admitted.add(rpcId); abortedStoppedClaims.add(rpcId) }
+            if ((inboxId !== undefined && userMessages.has(inboxId)) || (rpcId !== undefined && userMessages.has(rpcId))) continue
+            dropFrom(recoverableAborted, inboxId)
+            dropFrom(recoverableAborted, rpcId)
+            recoverableAborted.push({ inboxId, rpcId })
           }
         }
         turnClaimed.length = 0
@@ -289,8 +293,8 @@ export function install(rt) {
           if (id !== undefined) {
             admitted.add(id)
             userMessages.add(id)
-            abortedStoppedClaims.delete(id)
-            dropTurnClaimed(id)
+            dropFrom(recoverableAborted, id)
+            dropFrom(turnClaimed, id)
           }
         }
       } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
@@ -304,8 +308,10 @@ export function install(rt) {
             const removed = inbox.splice(start, removedCount, ...inserted)
             for (const msg of inserted) {
               if (msg?.source?.kind !== 'user') continue
-              if (msg?.id !== undefined) abortedStoppedClaims.delete(msg.id)
-              if (msg?.source?.rpcId !== undefined) abortedStoppedClaims.delete(msg.source.rpcId)
+              // Re-inserting into inbox consumes any earlier `ds-bot/stopped` abort evidence;
+              // durability from this point on depends strictly on what happens to the restored item.
+              dropFrom(recoverableAborted, msg?.id)
+              dropFrom(recoverableAborted, msg?.source?.rpcId)
             }
             if (includeCompletedRoomClaims && inserted.length === 0 && ev.data.outcome !== 'canceled') {
               for (const msg of removed) {
@@ -321,9 +327,14 @@ export function install(rt) {
     }
     for (const list of [pending['next-turn'], pending['next-step']]) {
       for (const msg of list) {
-        if (msg?.id !== undefined) { admitted.add(msg.id); abortedStoppedClaims.delete(msg.id) }
-        if (msg?.source?.rpcId !== undefined) { admitted.add(msg.source.rpcId); abortedStoppedClaims.delete(msg.source.rpcId) }
+        if (msg?.id !== undefined) { admitted.add(msg.id); dropFrom(recoverableAborted, msg.id) }
+        if (msg?.source?.rpcId !== undefined) { admitted.add(msg.source.rpcId); dropFrom(recoverableAborted, msg.source.rpcId) }
       }
+    }
+    for (const { inboxId, rpcId } of recoverableAborted) {
+      if ((inboxId !== undefined && userMessages.has(inboxId)) || (rpcId !== undefined && userMessages.has(rpcId))) continue
+      if (inboxId !== undefined) { admitted.add(inboxId); abortedStoppedClaims.add(inboxId) }
+      if (rpcId !== undefined) { admitted.add(rpcId); abortedStoppedClaims.add(rpcId) }
     }
     return { admitted, userMessages, completedClaims, abortedStoppedClaims }
   }
@@ -334,32 +345,35 @@ export function install(rt) {
     if (!Array.isArray(events)) return found
     const pending = { 'next-turn': [], 'next-step': [] }
     const turnClaimed = []
-    const dropTurnClaimed = (id) => {
-      for (let i = turnClaimed.length - 1; i >= 0; i -= 1) {
-        if (turnClaimed[i].inboxId === id || turnClaimed[i].rpcId === id) turnClaimed.splice(i, 1)
+    const recoverableAborted = []
+    const dropFrom = (list, id) => {
+      if (id === undefined) return
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i].inboxId === id || list[i].rpcId === id) list.splice(i, 1)
       }
     }
     for (const ev of events) {
       if (ev?.type === 'turn/end') {
         if (includeCompletedRoomClaims && ev.data?.reason?.kind === 'completed') {
           for (const { inboxId, rpcId } of turnClaimed) {
-            if (inboxId !== undefined) found.add(inboxId)
-            if (rpcId !== undefined) found.add(rpcId)
+            if (inboxId !== undefined) { found.add(inboxId); dropFrom(recoverableAborted, inboxId) }
+            if (rpcId !== undefined) { found.add(rpcId); dropFrom(recoverableAborted, rpcId) }
           }
         } else if (includeCompletedRoomClaims && isStoppedAbortTurnEnd(ev)) {
           for (const { inboxId, rpcId } of turnClaimed) {
             if (typeof isRoomClaimCancelled === 'function' && isRoomClaimCancelled({ inboxId, rpcId }) === true) continue
-            if (inboxId !== undefined) found.add(inboxId)
-            if (rpcId !== undefined) found.add(rpcId)
+            dropFrom(recoverableAborted, inboxId)
+            dropFrom(recoverableAborted, rpcId)
+            recoverableAborted.push({ inboxId, rpcId })
           }
         }
         turnClaimed.length = 0
         claimed.clear()
       }
       if (ev?.type === 'user/message') {
-        if (ev.data?.id !== undefined) { found.add(ev.data.id); dropTurnClaimed(ev.data.id) }
-        if (ev.data?.message?.id !== undefined) { found.add(ev.data.message.id); dropTurnClaimed(ev.data.message.id) }
-        if (ev.data?.source?.rpcId !== undefined) { found.add(ev.data.source.rpcId); dropTurnClaimed(ev.data.source.rpcId) }
+        if (ev.data?.id !== undefined) { found.add(ev.data.id); dropFrom(turnClaimed, ev.data.id); dropFrom(recoverableAborted, ev.data.id) }
+        if (ev.data?.message?.id !== undefined) { found.add(ev.data.message.id); dropFrom(turnClaimed, ev.data.message.id); dropFrom(recoverableAborted, ev.data.message.id) }
+        if (ev.data?.source?.rpcId !== undefined) { found.add(ev.data.source.rpcId); dropFrom(turnClaimed, ev.data.source.rpcId); dropFrom(recoverableAborted, ev.data.source.rpcId) }
       } else if (ev?.type === 'agent/inbox/spliced' && ev.data) {
         const inbox = pending[ev.data.target]
         if (inbox !== undefined) {
@@ -369,6 +383,11 @@ export function install(rt) {
           if (Number.isSafeInteger(start) && start >= 0 && start <= inbox.length
             && Number.isSafeInteger(removedCount) && removedCount >= 0 && start + removedCount <= inbox.length) {
             const removed = inbox.splice(start, removedCount, ...inserted)
+            for (const msg of inserted) {
+              if (msg?.source?.kind !== 'user') continue
+              dropFrom(recoverableAborted, msg?.id)
+              dropFrom(recoverableAborted, msg?.source?.rpcId)
+            }
             if (inserted.length === 0 && ev.data.outcome !== 'canceled') {
               for (const msg of removed) {
                 claimed.add(msg?.id)
@@ -386,9 +405,13 @@ export function install(rt) {
     }
     for (const list of [pending['next-turn'], pending['next-step']]) {
       for (const msg of list) {
-        if (msg?.id !== undefined) found.add(msg.id)
-        if (msg?.source?.rpcId !== undefined) found.add(msg.source.rpcId)
+        if (msg?.id !== undefined) { found.add(msg.id); dropFrom(recoverableAborted, msg.id) }
+        if (msg?.source?.rpcId !== undefined) { found.add(msg.source.rpcId); dropFrom(recoverableAborted, msg.source.rpcId) }
       }
+    }
+    for (const { inboxId, rpcId } of recoverableAborted) {
+      if (inboxId !== undefined) found.add(inboxId)
+      if (rpcId !== undefined) found.add(rpcId)
     }
     return found
   }
