@@ -3258,6 +3258,14 @@ export function install(rt) {
     let current = []
     let currentPrimaryEx
     for (const entry of pendingHandoffs) {
+      if (entry.sourceCorrupt === true) {
+        // A corrupt part can only be settled by a receipt for its own exchange.
+        if (current.length > 0) batches.push(current)
+        batches.push([entry])
+        current = []
+        currentPrimaryEx = undefined
+        continue
+      }
       const ex = entry.owner.handoffMeta?.info?.exchangeId
       if (ex !== undefined && currentPrimaryEx !== undefined && ex !== currentPrimaryEx) {
         batches.push(current)

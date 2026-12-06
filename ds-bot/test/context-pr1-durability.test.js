@@ -1383,6 +1383,49 @@ for (const corrupt of [true, false]) {
   })
 }
 
+async function makeCorruptHandoffChain(t) {
+  const host = makeSwitchFixture()
+  t.after(host.stop)
+  await host.rt.load()
+  const bot = host.rt.state.bots.b
+  bot.sessionId = 's2'
+  bot.segments = [{ sessionId: 'b', endedAt: 1 }, { sessionId: 's1', endedAt: 2 }]
+  host.rt.chatOwners.set('s1', 'b')
+  host.rt.chatOwners.set('s2', 'b')
+  host.rt.state.switching = {
+    b: { botId: 'b', handoffPending: true, handoffMeta: { resume: true, info: { exchangeId: 'ex-corrupt' } } },
+    s1: { botId: 'b' },
+  }
+  const resolve = host.ctx.sessionController.resolveAgent
+  host.ctx.sessionController.resolveAgent = async (id) => {
+    if (id === 'b') throw Object.assign(new Error('source cannot be read'), { name: 'SessionFormatError' })
+    return resolve(id)
+  }
+  const flush = host.ctx.sessions.flush
+  host.ctx.sessions.flush = async (session) => {
+    await flush(session)
+    return true
+  }
+  return host
+}
+
+test('held recovery does not use an unrelated receipt for a corrupt part in a chain (#3349)', async (t) => {
+  const host = await makeCorruptHandoffChain(t)
+  Object.assign(host.rt.state.switching.s1, {
+    handoffPending: true,
+    handoffMeta: { resume: true, info: { kind: 'user' } },
+  })
+  host.agentOf('s2').session.snapshotEvents = () => [{
+    type: 'user/message',
+    data: { source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, exchangeId: 'ex-unrelated' } },
+  }]
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  assert.equal(host.state().switching.b?.handoffPending, true, 'keep the corrupt part pending without its own receipt')
+  assert.equal(host.archived.some(([id]) => id === 'b'), false)
+})
+
 test('ensureHandoffDelivered still flushes fresh.session when handoff already exists in memory (inbox or deriveMessages) with no held input', async (t) => {
   // 1) Handoff sits in fresh.inbox after an initial flush failure, with ZERO held user input.
   {
