@@ -231,15 +231,19 @@ describe('release milestone gate', () => {
 
     // UI composer-slot allowlist expansion and debt increases are blocked without ui-slot-approved.
     const baseAllowlist = {
-      allowed: { desktopComposerRoot: ['component:CardDock', 'component:Composer'] },
+      allowed: { desktopComposerRoot: { 'component:CardDock': 2, 'component:Composer': 1 } },
       forbiddenLegacy: { desktopComposerRoot: { 'dock:todo:component:TodoDock': 1 } },
     }
     const expandedAllowlist = {
-      allowed: { desktopComposerRoot: ['component:CardDock', 'component:Composer', 'dock:progress:component:ProgressBar'] },
+      allowed: { desktopComposerRoot: { 'component:CardDock': 2, 'component:Composer': 1, 'dock:progress:component:ProgressBar': 1 } },
       forbiddenLegacy: { desktopComposerRoot: { 'dock:todo:component:TodoDock': 1 } },
     }
+    const raisedCountAllowlist = {
+      allowed: { desktopComposerRoot: { 'component:CardDock': 3, 'component:Composer': 1 } },
+      forbiddenLegacy: {},
+    }
     const shrunkAllowlist = {
-      allowed: { desktopComposerRoot: ['component:CardDock', 'component:Composer'] },
+      allowed: { desktopComposerRoot: { 'component:CardDock': 2, 'component:Composer': 1 } },
       forbiddenLegacy: {},
     }
 
@@ -259,6 +263,38 @@ describe('release milestone gate', () => {
     assert.equal(blockedExpand.ok, false)
     assert.equal(blockedExpand.blockedByUiGuard, true)
     assert.match(blockedExpand.summary, /ProgressBar/)
+
+    const blockedCountRaise = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: [],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+        allowlistTouched: true,
+        baseAllowlist,
+        headAllowlist: raisedCountAllowlist,
+      },
+    })
+    assert.equal(blockedCountRaise.ok, false)
+    assert.match(blockedCountRaise.summary, /2->3/)
+
+    // Missing base allowlist with non-empty head fails closed without ui-slot-approved.
+    const missingBaseBlocked = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: [],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+        allowlistTouched: true,
+        baseAllowlist: null,
+        headAllowlist: expandedAllowlist,
+      },
+    })
+    assert.equal(missingBaseBlocked.ok, false)
 
     // Shrinking forbiddenLegacy passes without extra labels.
     const shrunkOk = evaluatePrMergeGuard({
@@ -327,19 +363,37 @@ describe('release milestone gate', () => {
     })
     assert.equal(loweredDebtOk.ok, true)
 
-    // Editing composer-slot-guard alongside composer-area.js requires ui-slot-approved.
-    const guardTamperBlocked = evaluatePrMergeGuard({
+    // Standalone modification or rename of ANY enforcement file (including app mirror or workflow) requires ui-slot-approved.
+    for (const fileEntry of [
+      'ds-bot/scripts/composer-slot-guard.mjs',
+      'app/test/composer-slot-guard.test.mjs',
+      { filename: 'app/test/renamed-guard.mjs', previous_filename: 'app/test/composer-slot-guard.test.mjs' },
+      '.github/workflows/pr-merge-guard.yml',
+      'scripts/check-release-milestone.mjs',
+    ]) {
+      const blockedEnforcement = evaluatePrMergeGuard({
+        baseRef: 'dev',
+        labels: [],
+        prMilestoneTitle: 'v0.4.2',
+        currentVersion: '0.4.1',
+        milestones: openMilestones,
+        uiGuard: { changedFiles: [fileEntry] },
+      })
+      assert.equal(blockedEnforcement.ok, false)
+      assert.equal(blockedEnforcement.reasons[0].code, 'ui-guard-enforcement-modified')
+    }
+
+    // Truncated GitHub PR file list (>3000 files) fails closed even with ui-slot-approved.
+    const truncatedBlocked = evaluatePrMergeGuard({
       baseRef: 'dev',
-      labels: [],
+      labels: ['ui-slot-approved'],
       prMilestoneTitle: 'v0.4.2',
       currentVersion: '0.4.1',
       milestones: openMilestones,
-      uiGuard: {
-        changedFiles: ['ds-bot/scripts/composer-slot-guard.mjs', 'app/ui/src/composer-area.js'],
-      },
+      uiGuard: { changedFiles: ['README.md'], truncatedFileList: true },
     })
-    assert.equal(guardTamperBlocked.ok, false)
-    assert.equal(guardTamperBlocked.reasons[0].code, 'ui-guard-modified-with-composer')
+    assert.equal(truncatedBlocked.ok, false)
+    assert.equal(truncatedBlocked.reasons[0].code, 'ui-guard-file-list-truncated')
   })
 
   it('verifies HTTP pagination, same-origin guard, dev-fixed issue detection, fork restricted-token fallback, and CLI exit codes', async (t) => {
@@ -495,11 +549,17 @@ describe('release milestone gate', () => {
         res.end(JSON.stringify({
           number: 123,
           state: 'open',
+          changed_files: 1,
           base: { ref: 'dev' },
           head: { sha: 'deadbeef'.repeat(5) },
           labels: [{ name: 'agent/antigravity' }],
           milestone: { title: 'v0.4.3' },
         }))
+        return
+      }
+      if (url.pathname === '/repos/acme/ds-bot/pulls/123/files') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify([{ filename: 'README.md', status: 'modified' }]))
         return
       }
       res.writeHead(404)

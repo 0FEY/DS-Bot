@@ -20,14 +20,12 @@ export const PRODUCT_OK_LABEL = 'needs-product-ok'
 export const UI_SLOT_APPROVED_LABEL = 'ui-slot-approved'
 export const COMPOSER_SLOT_ALLOWLIST_FILE = 'ds-bot/test/composer-slot-allowlist.json'
 export const UI_ARCH_DEBT_FILE = 'ds-bot/test/ui-architecture-debt.json'
-export const COMPOSER_SLOT_GUARD_FILES = Object.freeze([
+export const UI_GUARD_ENFORCEMENT_FILES = Object.freeze([
   'ds-bot/scripts/composer-slot-guard.mjs',
   'ds-bot/test/composer-slot-guard.test.js',
-])
-export const COMPOSER_MOUNT_FILES = Object.freeze([
-  'app/ui/src/composer-area.js',
-  'app/ui/src/chat.js',
-  'ds-bot/src/client/index.js',
+  'app/test/composer-slot-guard.test.mjs',
+  'scripts/check-release-milestone.mjs',
+  '.github/workflows/pr-merge-guard.yml',
 ])
 export const RELEASE_BLOCKER_LABEL = 'release-blocker'
 export const P0_LABEL = 'p0'
@@ -666,53 +664,103 @@ export function resolveActiveDevMilestone(currentVersion, milestones = []) {
   return candidates[0] ?? null
 }
 
+function normalizeAllowedCounts(entry) {
+  if (Array.isArray(entry)) {
+    const map = {}
+    for (const slot of entry) map[String(slot)] = 1
+    return map
+  }
+  if (entry && typeof entry === 'object') return entry
+  return {}
+}
+
+/**
+ * Extract normalized touched paths from PR file records, capturing both `filename`
+ * and `previous_filename` so renames of protected guard files cannot hide.
+ */
+export function collectPrTouchedPaths(prFiles = []) {
+  const paths = new Set()
+  for (const entry of prFiles ?? []) {
+    if (typeof entry === 'string') {
+      if (entry) paths.add(entry.replaceAll('\\', '/'))
+      continue
+    }
+    if (entry?.filename) paths.add(String(entry.filename).replaceAll('\\', '/'))
+    if (entry?.previous_filename) paths.add(String(entry.previous_filename).replaceAll('\\', '/'))
+  }
+  return [...paths]
+}
+
 /**
  * Evaluate whether a PR expands the closed composer-slot allowlist, increases UI architecture debt,
- * or edits the composer-slot guard itself alongside composer mount files.
+ * or modifies/deletes/renames any UI-guard enforcement file.
  *
- * Shrinking allowlists / lowering debt is always allowed. Any expansion requires an explicit
- * maintainer `ui-slot-approved` label so neither an agent nor a large sweep PR can silently
- * add a new composer dock or weaken the guard.
+ * Shrinking allowlists / lowering debt is always allowed. Any expansion, read error, truncated
+ * PR file list (>3000 files), or modification to enforcement files fails closed unless the PR
+ * explicitly carries the maintainer `ui-slot-approved` label (and read/truncation errors fail
+ * closed regardless of label).
  */
 export function evaluateUiGuardChanges({
   changedFiles = [],
+  truncatedFileList = false,
   baseAllowlist = null,
+  baseAllowlistError = false,
   headAllowlist = null,
   allowlistTouched = false,
   baseDebt = null,
+  baseDebtError = false,
   headDebt = null,
   debtTouched = false,
   labels = [],
 } = {}) {
   const normalizedLabels = labels.map(l => (typeof l === 'string' ? l : String(l?.name ?? ''))).filter(Boolean)
   const hasUiSlotApproved = normalizedLabels.some(name => name.toLowerCase() === UI_SLOT_APPROVED_LABEL)
-  const files = new Set((changedFiles ?? []).map(f => String(f ?? '').replaceAll('\\', '/')))
+  const files = new Set(collectPrTouchedPaths(changedFiles))
   const reasons = []
   const expandedSlots = []
   const increasedDebt = []
 
-  if (allowlistTouched && baseAllowlist !== null) {
-    if (!headAllowlist || typeof headAllowlist !== 'object') {
+  if (truncatedFileList) {
+    reasons.push({
+      code: 'ui-guard-file-list-truncated',
+      message: 'PR file list was truncated by the GitHub API (>= 3000 files); split the PR so UI guard paths can be verified completely.',
+    })
+  }
+
+  if (allowlistTouched) {
+    if (baseAllowlistError) {
+      reasons.push({
+        code: 'ui-guard-read-error',
+        message: `Failed to read base ${COMPOSER_SLOT_ALLOWLIST_FILE}; refusing fail-open merge.`,
+      })
+    } else if (!headAllowlist || typeof headAllowlist !== 'object') {
       reasons.push({
         code: 'ui-slot-allowlist-expansion',
         message: `${COMPOSER_SLOT_ALLOWLIST_FILE} was deleted or is invalid JSON; restore a valid allowlist or get maintainer "${UI_SLOT_APPROVED_LABEL}" sign-off.`,
       })
     } else {
-      const baseAllowed = baseAllowlist.allowed ?? {}
+      const baseAllowed = baseAllowlist?.allowed ?? {}
       const headAllowed = headAllowlist.allowed ?? {}
-      for (const [surface, headSlots] of Object.entries(headAllowed)) {
-        const baseSet = new Set(Array.isArray(baseAllowed[surface]) ? baseAllowed[surface] : [])
-        for (const slot of Array.isArray(headSlots) ? headSlots : []) {
-          if (!baseSet.has(slot)) expandedSlots.push(`${surface}:${slot}`)
+      for (const [surface, headEntry] of Object.entries(headAllowed)) {
+        const baseMap = normalizeAllowedCounts(baseAllowed[surface])
+        const headMap = normalizeAllowedCounts(headEntry)
+        for (const [slot, count] of Object.entries(headMap)) {
+          const prev = Number(baseMap[slot] ?? 0)
+          const next = Number(count ?? 0)
+          if (!Number.isFinite(next) || next > prev) {
+            expandedSlots.push(`${surface}:${slot} (${prev}->${next})`)
+          }
         }
       }
-      const baseLegacy = baseAllowlist.forbiddenLegacy ?? {}
+      const baseLegacy = baseAllowlist?.forbiddenLegacy ?? {}
       const headLegacy = headAllowlist.forbiddenLegacy ?? {}
       for (const [surface, headMap] of Object.entries(headLegacy)) {
         const baseMap = baseLegacy[surface] ?? {}
         for (const [slot, count] of Object.entries(headMap ?? {})) {
-          if (Number(count) > Number(baseMap[slot] ?? 0)) {
-            expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (${baseMap[slot] ?? 0}->${count})`)
+          const prev = Number(baseMap[slot] ?? 0)
+          const next = Number(count ?? 0)
+          if (!Number.isFinite(next) || next > prev) {
+            expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (${prev}->${next})`)
           }
         }
       }
@@ -725,21 +773,28 @@ export function evaluateUiGuardChanges({
     }
   }
 
-  if (debtTouched && baseDebt !== null) {
-    if (!headDebt || typeof headDebt !== 'object') {
+  if (debtTouched) {
+    if (baseDebtError) {
+      reasons.push({
+        code: 'ui-guard-read-error',
+        message: `Failed to read base ${UI_ARCH_DEBT_FILE}; refusing fail-open merge.`,
+      })
+    } else if (!headDebt || typeof headDebt !== 'object') {
       reasons.push({
         code: 'ui-debt-increase',
         message: `${UI_ARCH_DEBT_FILE} was deleted or is invalid JSON; restore a valid debt baseline or get maintainer "${UI_SLOT_APPROVED_LABEL}" sign-off.`,
       })
     } else {
       for (const [kind, headFiles] of Object.entries(headDebt)) {
-        const baseFiles = baseDebt[kind] ?? {}
+        const baseFiles = baseDebt?.[kind] ?? {}
         for (const [file, headValues] of Object.entries(headFiles ?? {})) {
           const baseValues = baseFiles[file] ?? {}
           for (const [value, count] of Object.entries(headValues ?? {})) {
             const prev = Number(baseValues[value] ?? 0)
             const next = Number(count ?? 0)
-            if (next > prev) increasedDebt.push(`${kind}:${file}:${value} (${prev}->${next})`)
+            if (!Number.isFinite(next) || next > prev) {
+              increasedDebt.push(`${kind}:${file}:${value} (${prev}->${next})`)
+            }
           }
         }
       }
@@ -752,12 +807,11 @@ export function evaluateUiGuardChanges({
     }
   }
 
-  const touchedGuardScript = COMPOSER_SLOT_GUARD_FILES.some(f => files.has(f))
-  const touchedMountFile = COMPOSER_MOUNT_FILES.some(f => files.has(f))
-  if (touchedGuardScript && touchedMountFile && !hasUiSlotApproved) {
+  const touchedEnforcement = UI_GUARD_ENFORCEMENT_FILES.filter(f => files.has(f))
+  if (touchedEnforcement.length > 0 && !hasUiSlotApproved) {
     reasons.push({
-      code: 'ui-guard-modified-with-composer',
-      message: `PR edits composer-slot-guard alongside composer mount files; split guard changes or obtain maintainer "${UI_SLOT_APPROVED_LABEL}" label.`,
+      code: 'ui-guard-enforcement-modified',
+      message: `PR modifies UI guard enforcement files (${touchedEnforcement.join(', ')}) and requires explicit maintainer "${UI_SLOT_APPROVED_LABEL}" label.`,
     })
   }
 
@@ -766,6 +820,7 @@ export function evaluateUiGuardChanges({
     hasUiSlotApproved,
     expandedSlots,
     increasedDebt,
+    touchedEnforcement,
     reasons,
   }
 }
@@ -1109,6 +1164,21 @@ export async function runReleaseMilestoneCheck({
   }
 }
 
+async function fetchRepoJsonContent({ base, repoSlug, filePath, ref, token, allowedOrigin, fetchImpl }) {
+  try {
+    const encodedPath = filePath.split('/').map(encodeURIComponent).join('/')
+    const { data } = await fetchJson(
+      `${base}/repos/${repoSlug}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+      { token, allowedOrigin, fetchImpl },
+    )
+    if (!data || Array.isArray(data) || !data.content) return { value: null, error: false }
+    return { value: JSON.parse(Buffer.from(data.content, 'base64').toString('utf8')), error: false }
+  } catch (err) {
+    if (err instanceof GitHubApiError && err.status === 404) return { value: null, error: false }
+    return { value: null, error: true }
+  }
+}
+
 export async function runPrMergeGuard({
   prNumber,
   currentVersion,
@@ -1121,10 +1191,48 @@ export async function runPrMergeGuard({
   const base = apiBase.replace(/\/+$/u, '')
   const allowedOrigin = new URL(base).origin
   try {
-    const [{ data: pr }, milestones] = await Promise.all([
+    const [{ data: pr }, milestones, prFiles] = await Promise.all([
       fetchJson(`${base}/repos/${repo}/pulls/${String(prNumber)}`, { token, allowedOrigin, fetchImpl }),
       paginateGitHub(`${base}/repos/${repo}/milestones?state=open&per_page=100`, { token, fetchImpl }),
+      paginateGitHub(`${base}/repos/${repo}/pulls/${String(prNumber)}/files?per_page=100`, { token, fetchImpl }),
     ])
+    const changedFiles = collectPrTouchedPaths(prFiles)
+    const truncatedFileList = Number.isInteger(pr?.changed_files) && prFiles.length < pr.changed_files
+    const allowlistTouched = changedFiles.includes(COMPOSER_SLOT_ALLOWLIST_FILE)
+    const debtTouched = changedFiles.includes(UI_ARCH_DEBT_FILE)
+    const enforcementTouched = UI_GUARD_ENFORCEMENT_FILES.some(f => changedFiles.includes(f))
+
+    let uiGuard = null
+    if (truncatedFileList || allowlistTouched || debtTouched || enforcementTouched) {
+      const baseRef = String(pr?.base?.sha || pr?.base?.ref || 'dev')
+      const headRepoSlug = pr?.head?.repo?.full_name || repo
+      const headRef = String(pr?.head?.sha || '')
+      const baseAllow = allowlistTouched
+        ? await fetchRepoJsonContent({ base, repoSlug: repo, filePath: COMPOSER_SLOT_ALLOWLIST_FILE, ref: baseRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      const headAllow = allowlistTouched && headRef
+        ? await fetchRepoJsonContent({ base, repoSlug: headRepoSlug, filePath: COMPOSER_SLOT_ALLOWLIST_FILE, ref: headRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      const baseD = debtTouched
+        ? await fetchRepoJsonContent({ base, repoSlug: repo, filePath: UI_ARCH_DEBT_FILE, ref: baseRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      const headD = debtTouched && headRef
+        ? await fetchRepoJsonContent({ base, repoSlug: headRepoSlug, filePath: UI_ARCH_DEBT_FILE, ref: headRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      uiGuard = {
+        changedFiles,
+        truncatedFileList,
+        allowlistTouched,
+        baseAllowlist: baseAllow.value,
+        baseAllowlistError: baseAllow.error,
+        headAllowlist: headAllow.error ? null : headAllow.value,
+        debtTouched,
+        baseDebt: baseD.value,
+        baseDebtError: baseD.error,
+        headDebt: headD.error ? null : headD.value,
+      }
+    }
+
     return {
       ...evaluatePrMergeGuard({
         baseRef: String(pr?.base?.ref || ''),
@@ -1132,6 +1240,7 @@ export async function runPrMergeGuard({
         prMilestoneTitle: pr?.milestone?.title ?? null,
         currentVersion,
         milestones,
+        uiGuard,
       }),
       headSha: String(pr?.head?.sha || ''),
       baseRef: String(pr?.base?.ref || ''),

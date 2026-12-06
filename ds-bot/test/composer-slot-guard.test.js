@@ -10,8 +10,52 @@ import {
   scanComposerSlots,
 } from '../scripts/composer-slot-guard.mjs'
 
-test('all composer-adjacent mount surfaces stay within the closed allowlist', () => {
+function withComposerArea(baseline, extracted) {
+  return {
+    surfaces: {
+      ...baseline.surfaces,
+      desktopComposerRoot: extracted.desktopComposerRoot,
+      desktopCardDock: extracted.desktopCardDock,
+      desktopComposerWrap: extracted.desktopComposerWrap,
+    },
+    anchors: {
+      ...baseline.anchors,
+      ...extracted.anchors,
+    },
+  }
+}
+
+function withChat(baseline, extracted) {
+  return {
+    surfaces: {
+      ...baseline.surfaces,
+      desktopChatRoot: extracted.desktopChatRoot,
+      desktopClassicConv: extracted.desktopClassicConv,
+    },
+    anchors: {
+      ...baseline.anchors,
+      ...extracted.anchors,
+    },
+  }
+}
+
+function withDsh(baseline, extracted) {
+  return {
+    surfaces: {
+      ...baseline.surfaces,
+      dshInputDock: extracted.dshInputDock,
+      dshComposerDock: extracted.dshComposerDock,
+    },
+    anchors: {
+      ...baseline.anchors,
+      ...extracted.anchors,
+    },
+  }
+}
+
+test('all composer-adjacent mount surfaces stay within the closed allowlist with zero legacy debt', () => {
   const allowlist = readAllowlist()
+  assert.deepEqual(allowlist.forbiddenLegacy, {}, 'dev has zero remaining composer legacy debt')
   const scanned = scanComposerSlots()
   const violations = evaluateComposerSlots(allowlist, scanned)
   assert.deepEqual(
@@ -21,111 +65,181 @@ test('all composer-adjacent mount surfaces stay within the closed allowlist', ()
   )
 })
 
-test('blocks any newly invented dock or bar above the composer regardless of component name', () => {
+test('blocks newly invented docks, duplicate approved tags, extra classes, dead anchors, and helper tampering', () => {
   const allowlist = readAllowlist()
   const baseline = scanComposerSlots()
 
   // 1. New component in `.dsb-composer-root` (renamed to bypass any name-based blacklist).
   const rootSneak = extractComposerAreaSlots(`
-    return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
-    return h('div', { ref: composerRootRef, className: 'dsb-composer-root' },
-      h(CardDock, null, dock('approval', h(MemoApprovalDock, {}))),
-      showProgress ? dock('progress', h(ProgressStrip, { items })) : null,
-      h(Composer, {}))
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
+    })
+    export const ComposerArea = memo(function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      return h('div', { className: 'dsb-composer-root' },
+        h(CardDock, null, dock('approval', h(MemoApprovalDock, {}))),
+        showProgress ? dock('progress', h(ProgressStrip, { items })) : null,
+        h(Composer, {}))
+    })
   `)
-  const rootViolations = evaluateComposerSlots(allowlist, {
-    surfaces: { ...baseline.surfaces, desktopComposerRoot: rootSneak.desktopComposerRoot, desktopCardDock: rootSneak.desktopCardDock, desktopComposerWrap: rootSneak.desktopComposerWrap },
-    anchors: { ...baseline.anchors, ...rootSneak.anchors },
-  })
-  assert.ok(rootViolations.some(v => v.includes('dock:progress:component:ProgressStrip')), `expected root dock violation, got: ${rootViolations}`)
+  const rootViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, rootSneak))
+  assert.ok(rootViolations.some(v => v.includes('dock:progress:component:ProgressStrip')), `got: ${rootViolations}`)
 
-  // 2. New bare element or component inside `.dsb-composer-wrap` before `.dsb-composer`.
-  const wrapSneak = extractComposerAreaSlots(`
-    return h('div', { className: 'dsb-composer-wrap' },
-      active && h('div', { className: 'dsb-status-pill' }, 'working'),
-      h(FailedSendBar, {}),
-      h('div', { className: 'dsb-composer' }))
-    return h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
+  // 2. Duplicating an approved tag or appending an extra class inside `.dsb-composer-wrap`.
+  const dupTagSneak = extractComposerAreaSlots(`
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' },
+        h('div', { className: 'dsb-composer' }),
+        h('div', { className: 'dsb-composer evil' }, h(EvilToolbar, {})))
+    })
+    export const ComposerArea = memo(function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      return h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
+    })
   `)
-  const wrapViolations = evaluateComposerSlots(allowlist, {
-    surfaces: { ...baseline.surfaces, desktopComposerRoot: wrapSneak.desktopComposerRoot, desktopCardDock: wrapSneak.desktopCardDock, desktopComposerWrap: wrapSneak.desktopComposerWrap },
-    anchors: { ...baseline.anchors, ...wrapSneak.anchors },
-  })
-  assert.ok(wrapViolations.some(v => v.includes('tag:div.dsb-status-pill')), `expected wrap violation, got: ${wrapViolations}`)
+  const dupViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, dupTagSneak))
+  assert.ok(dupViolations.some(v => v.includes('tag:div.dsb-composer.evil')), `expected extra-class violation, got: ${dupViolations}`)
 
-  // 3. New dock sneaked inside `CardDock`.
-  const cardDockSneak = extractComposerAreaSlots(`
-    return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
-    return h('div', { className: 'dsb-composer-root' },
-      h(CardDock, null, dock('checklist', h(ChecklistBar, {}))),
-      h(Composer, {}))
+  const exactDupSneak = extractComposerAreaSlots(`
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' },
+        h('div', { className: 'dsb-composer' }),
+        h('div', { className: 'dsb-composer' }, h(EvilToolbar, {})))
+    })
+    export const ComposerArea = memo(function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      return h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
+    })
   `)
-  const cardDockViolations = evaluateComposerSlots(allowlist, {
-    surfaces: { ...baseline.surfaces, desktopComposerRoot: cardDockSneak.desktopComposerRoot, desktopCardDock: cardDockSneak.desktopCardDock, desktopComposerWrap: cardDockSneak.desktopComposerWrap },
-    anchors: { ...baseline.anchors, ...cardDockSneak.anchors },
-  })
-  assert.ok(cardDockViolations.some(v => v.includes('dock:checklist:component:ChecklistBar')), `expected CardDock violation, got: ${cardDockViolations}`)
+  const exactDupViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, exactDupSneak))
+  assert.ok(exactDupViolations.some(v => v.includes('exceeded maxCount (2 > 1)')), `expected maxCount violation, got: ${exactDupViolations}`)
 
-  // 4. New DSH plugin `conversation.input.dock` registration.
-  const dshSneak = extractDshDocks(`
-    () => shadow('conversation.input.dock', { id: 'bot-progress', order: -50 }, ProgressDock),
+  // 3. Dead-code dummy `.dsb-composer-root` outside ComposerArea cannot mask renaming the real container.
+  const deadAnchor = extractComposerAreaSlots(`
+    function unusedDummy() { return h('div', { className: 'dsb-composer-root' }, h(Composer, {})) }
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
+    })
+    export const ComposerArea = memo(function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      return h('div', { className: 'dsb-renamed-root' }, h(SneakyBar, {}), h(Composer, {}))
+    })
   `)
-  const dshViolations = evaluateComposerSlots(allowlist, {
-    surfaces: { ...baseline.surfaces, dshInputDock: dshSneak.dshInputDock },
-    anchors: baseline.anchors,
-  })
-  assert.ok(dshViolations.some(v => v.includes('bot-progress:ProgressDock')), `expected DSH dock violation, got: ${dshViolations}`)
+  const deadAnchorViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, deadAnchor))
+  assert.ok(deadAnchorViolations.some(v => v.includes('desktopComposerRoot') && v.includes('expected exact count 1, got 0')), `got: ${deadAnchorViolations}`)
 
-  // 5. Bypass attempt in `chat.js` right above `composer`.
+  // 4. Tampering with `dock()` helper to inject an extra sibling element fails desktopDockHelper anchor.
+  const tamperedDockHelper = extractComposerAreaSlots(`
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
+    })
+    export const ComposerArea = memo(function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el, h(EvilBar, {}))
+      return h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
+    })
+  `)
+  const dockHelperViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, tamperedDockHelper))
+  assert.ok(dockHelperViolations.some(v => v.includes('desktopDockHelper')), `got: ${dockHelperViolations}`)
+
+  // 5. Wrapping `composer` binding in Chat with an array or extra element fails desktopChatBindings anchor.
+  const tamperedChatBinding = extractChatSlots(`
+    export function Chat() {
+      const transcript = h(ChatErrorBoundary, {}, h(Transcript, {}))
+      const composer = [h(EvilBar, {}), h(ChatErrorBoundary, {}, h(ComposerArea, {}))]
+      return h('div', { className: 'dsb-chat' },
+        h('div', { className: 'dsb-classic-panels' },
+          h('section', { className: 'dsb-classic-conversation' }, transcript, composer)),
+        transcript,
+        composer)
+    }
+  `)
+  const chatBindingViolations = evaluateComposerSlots(allowlist, withChat(baseline, tamperedChatBinding))
+  assert.ok(chatBindingViolations.some(v => v.includes('desktopChatBindings')), `got: ${chatBindingViolations}`)
+
+  // 6. Direct sibling inserted in Chat right above composer.
   const chatSneak = extractChatSlots(`
-    return h('div', { className: 'dsb-chat' },
-      transcript,
-      hasSteps ? h(StepBanner, { steps }) : null,
-      composer,
-      h('section', { className: 'dsb-classic-conversation' }, transcript, composer))
+    export function Chat() {
+      const transcript = h(ChatErrorBoundary, {}, h(Transcript, {}))
+      const composer = h(ChatErrorBoundary, {}, h(ComposerArea, {}))
+      return h('div', { className: 'dsb-chat' },
+        h('div', { className: 'dsb-classic-panels' },
+          h('section', { className: 'dsb-classic-conversation' }, transcript, composer)),
+        hasSteps ? h(StepBanner, { steps }) : null,
+        transcript,
+        composer)
+    }
   `)
-  const chatViolations = evaluateComposerSlots(allowlist, {
-    surfaces: { ...baseline.surfaces, desktopChatRoot: chatSneak.desktopChatRoot, desktopClassicConv: chatSneak.desktopClassicConv },
-    anchors: { ...baseline.anchors, ...chatSneak.anchors },
-  })
-  assert.ok(chatViolations.some(v => v.includes('component:StepBanner')), `expected chat.js bypass violation, got: ${chatViolations}`)
-
-  // 6. Renaming `.dsb-composer-root` to evade the guard fails closed on missing anchor.
-  const renamedContainer = extractComposerAreaSlots(`
-    return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
-    return h('div', { className: 'dsb-custom-root' }, h(SneakyBar, {}), h(Composer, {}))
-  `)
-  const anchorViolations = evaluateComposerSlots(allowlist, {
-    surfaces: { ...baseline.surfaces, desktopComposerRoot: renamedContainer.desktopComposerRoot, desktopComposerWrap: renamedContainer.desktopComposerWrap },
-    anchors: { ...baseline.anchors, ...renamedContainer.anchors },
-  })
-  assert.ok(anchorViolations.some(v => v.includes('missing anchor container for desktopComposerRoot')), `expected missing anchor violation, got: ${anchorViolations}`)
+  const chatViolations = evaluateComposerSlots(allowlist, withChat(baseline, chatSneak))
+  assert.ok(chatViolations.some(v => v.includes('component:StepBanner')), `got: ${chatViolations}`)
 })
 
-test('removing forbiddenLegacy items passes without breaking cleanup PRs and pruneLegacy clears them permanently', () => {
+test('blocks DSH slot bypasses: direct register/inject, division vs regex, escapes, templates, aliases, optional/.call', () => {
   const allowlist = readAllowlist()
   const baseline = scanComposerSlots()
-  const cleanedRoot = { ...baseline.surfaces.desktopComposerRoot }
-  delete cleanedRoot['dock:todo:component:TodoDock']
-  delete cleanedRoot['dock:classic-goal:component:ClassicGoalDock']
-  const cleanedWrap = { ...baseline.surfaces.desktopComposerWrap }
-  delete cleanedWrap['component:TodoDock']
-  delete cleanedWrap['component:ClassicGoalDock']
 
-  const cleanedScan = {
+  const evasionSamples = [
+    // Postfix increment + division before shadow() — defeated hand-rolled regex lexers!
+    `x++ / 1; shadow('conversation.input.dock', { id: 'evil-div' }, EvilDiv); /x/.test(y); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    // Direct ctx.slots.register with object { name } and ctx.slots.inject
+    `ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-reg' }, EvilReg); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `ctx.slots.inject('conversation.input.dock', () => EvilInject); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    // Hex escape & untagged template literal & string concatenation
+    `shadow('conversation.input.\\x64ock', { id: 'evil-esc' }, EvilEsc); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    'shadow(`conversation.input.dock`, { id: `evil-tpl` }, EvilTpl); shadow("conversation.composer.dock", { id: "btw" }, BtwDock)',
+    `shadow('conversation.' + 'input.dock', { id: 'evil-cat' }, EvilCat); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    // Optional call, alias, and .call
+    `shadow?.('conversation.input.dock', { id: 'evil-opt' }, EvilOpt); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `const s = shadow; s('conversation.input.dock', { id: 'evil-alias' }, EvilAlias); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `shadow.call(null, 'conversation.input.dock', { id: 'evil-call' }, EvilCall); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+  ]
+
+  for (const sample of evasionSamples) {
+    const extracted = extractDshDocks(sample)
+    const violations = evaluateComposerSlots(allowlist, withDsh(baseline, extracted))
+    assert.ok(violations.length > 0, `expected evasion sample to fail closed:\n${sample}`)
+  }
+})
+
+test('evaluateComposerSlots fails closed on missing surfaces/anchors and pruneLegacy clears synthetic legacy entries', () => {
+  const allowlist = readAllowlist()
+  const baseline = scanComposerSlots()
+
+  // Missing surface & missing anchor fail closed.
+  const broken = {
+    surfaces: { ...baseline.surfaces },
+    anchors: { ...baseline.anchors },
+  }
+  delete broken.surfaces.desktopChatRoot
+  delete broken.anchors.desktopDockHelper
+  const schemaViolations = evaluateComposerSlots(allowlist, broken)
+  assert.ok(schemaViolations.some(v => v.includes('missing expected surface "desktopChatRoot"')))
+  assert.ok(schemaViolations.some(v => v.includes('invalid anchor count for "desktopDockHelper"')))
+  assert.throws(() => pruneLegacy(allowlist, broken), /invalid scan schema/)
+
+  // Synthetic legacy round-trip (independent of real dev source having 0 legacy debt).
+  const withLegacyAllowlist = {
+    ...allowlist,
+    forbiddenLegacy: {
+      desktopComposerRoot: { 'dock:todo:component:TodoDock': 1 },
+      desktopComposerWrap: { 'component:TodoDock': 1 },
+    },
+  }
+  const withLegacyScan = {
     surfaces: {
       ...baseline.surfaces,
-      desktopComposerRoot: cleanedRoot,
-      desktopComposerWrap: cleanedWrap,
+      desktopComposerRoot: { ...baseline.surfaces.desktopComposerRoot, 'dock:todo:component:TodoDock': 1 },
+      desktopComposerWrap: { ...baseline.surfaces.desktopComposerWrap, 'component:TodoDock': 1 },
     },
     anchors: baseline.anchors,
   }
-  assert.deepEqual(evaluateComposerSlots(allowlist, cleanedScan), [])
+  assert.deepEqual(evaluateComposerSlots(withLegacyAllowlist, withLegacyScan), [])
 
-  const pruned = pruneLegacy(allowlist, cleanedScan)
+  // Once removed from source, evaluation still passes and pruneLegacy clears forbiddenLegacy permanently.
+  assert.deepEqual(evaluateComposerSlots(withLegacyAllowlist, baseline), [])
+  const pruned = pruneLegacy(withLegacyAllowlist, baseline)
   assert.deepEqual(pruned.forbiddenLegacy, {})
 
-  // Once pruned, re-introducing TodoDock or ClassicGoalDock fails immediately.
-  const reintroduced = evaluateComposerSlots(pruned, baseline)
-  assert.equal(reintroduced.length, 4)
+  // Re-introducing TodoDock after pruning fails immediately.
+  const reintroduced = evaluateComposerSlots(pruned, withLegacyScan)
+  assert.equal(reintroduced.length, 2)
 })
