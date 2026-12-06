@@ -59,12 +59,19 @@ const scheduleFormatters = () => {
 
 const textOfContent = content => (Array.isArray(content) ? content.map(block => block?.text ?? '').join('\n') : String(content ?? ''))
 
+// DSH marks one administrative `[SCHEDULE CHANGE]` notice (dsh-schedule's notify()) with
+// the same source.kind 'schedule' as a genuine reminder delivery. The first line still
+// separates them without ambiguity: every delivery frames its content as JSON field lines
+// under `[SCHEDULE REMINDER]` / `[SCHEDULE REMINDER BATCH]`, so a prompt that even starts
+// with or mentions `[SCHEDULE CHANGE]` can never move it to the first line.
+const isScheduleChangeNotice = (message) => message?.source?.kind === 'schedule'
+  && textOfContent(message.content).startsWith(SCHEDULE_CHANGE_PREFIX)
+
 // A `[SCHEDULE CHANGE]` notice's task id, or undefined for any other message
 // (including genuine `[SCHEDULE REMINDER]` deliveries, which must never be coalesced).
 const scheduleChangeTaskId = (message) => {
-  if (message?.source?.kind !== 'schedule') return undefined
+  if (!isScheduleChangeNotice(message)) return undefined
   const text = textOfContent(message.content)
-  if (!text.startsWith(SCHEDULE_CHANGE_PREFIX)) return undefined
   const match = /^schedule_id_json: (.*)$/m.exec(text)
   if (match === null) return undefined
   try {
@@ -454,9 +461,17 @@ export function install(rt) {
 
   async function projectScheduledStep(sessionId, decision) {
     if (!decision?.messages?.some(message => message.source?.kind === 'schedule')) return decision
-    if (rt.groupVaultMask(sessionId) === undefined) return decision
+    // A group chat's own Session is only the relay: it never reads its messages, but every
+    // admitted one commits as `user/message` and is forwarded to the group as a post from
+    // the user. A `[SCHEDULE CHANGE]` notice declares itself "not a delivery of the task",
+    // so it is dropped from admission here — before it can be logged, queued as a fake user
+    // post or invite the members ahead of the task's time. Genuine reminders always enter.
+    // Bots' own chats keep the notice: their agent does read it as informational context.
+    const relay = rt.roomOf(sessionId) !== undefined
+    const messages = relay ? decision.messages.filter(message => !isScheduleChangeNotice(message)) : decision.messages
+    if (rt.groupVaultMask(sessionId) === undefined) return messages === decision.messages ? decision : { ...decision, messages }
     await rt.loadSecrets()
-    return { ...decision, messages: decision.messages.map(message => message.source?.kind === 'schedule'
+    return { ...decision, messages: messages.map(message => message.source?.kind === 'schedule'
       ? { ...message, content: projectScheduleContent(sessionId, message.content) }
       : message) }
   }
