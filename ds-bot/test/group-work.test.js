@@ -2417,7 +2417,7 @@ test('stopping only a finished turn’s background work keeps the Bot’s direct
   assert.deepEqual(secrets, [['r1', 'b', { includeDirect: false }]])
 })
 
-test('group activity clicked while the member is switching parts waits for the new turn', async (t) => {
+test('group activity clicked while the member is switching parts waits for and pins the resumed turn', async (t) => {
   const host = await start(t)
   const scope = { roomId: 'r1', botId: 'b' }
   host.emit('gb', 'turn/start', { turn: 1 })
@@ -2434,6 +2434,11 @@ test('group activity clicked while the member is switching parts waits for the n
   const { value } = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
   assert.equal(value.status, 'starting')
   assert.equal(value.handle, undefined)
+  rt.switchJobs = () => []
+  host.emit('gb', 'turn/start', { turn: 2 })
+  const resumed = (await host.call('session-page', { groupActivity: { ...scope, since: 200 } })).value
+  assert.equal(resumed.status, 'running')
+  assert.equal(typeof resumed.handle, 'string')
 })
 
 test('a pinned activity cannot stop or approve the member’s next turn', async (t) => {

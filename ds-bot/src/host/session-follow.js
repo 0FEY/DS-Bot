@@ -408,9 +408,25 @@ export function install(rt) {
   const backgroundOnTurn = (sessionId, turn) => (
     rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn || rt.hasRoomActivityJobs?.(sessionId, turn)
   )
+  // Clicks made during a part switch carry the switch time; the turn the Bot resumes with starts after it.
+  const switchClicks = new Set()
   const clickedActivityTurn = ({ pinnedTurn, since, live, records, sessionId }) => {
     if (Number.isSafeInteger(pinnedTurn)) return pinnedTurn
     const lastStart = records.findLast(event => event.type === 'turn/start')
+    const owner = rt.groupOwners.get(sessionId)
+    const switchKey = `${owner?.roomId}\0${owner?.botId}\0${since}`
+    if (Number.isFinite(since) && [...(rt.switchJobs?.() ?? [])].some(job => job.roomId === owner?.roomId && job.botId === owner?.botId && job.since === since)) {
+      switchClicks.delete(switchKey)
+      switchClicks.add(switchKey)
+      if (switchClicks.size > ACTIVITY_HANDLES) switchClicks.delete(switchClicks.values().next().value)
+      return undefined
+    }
+    if (switchClicks.has(switchKey)) {
+      const resumed = live?.turn !== undefined && live.since >= since ? live.turn
+        : startEventTurn(records.find(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time >= since))
+      if (resumed !== undefined) switchClicks.delete(switchKey)
+      return resumed
+    }
     const liveIsNew = Number.isFinite(since) && live?.turn !== undefined && Number.isFinite(live.since) && live.since > since
     const exactSub = rt.activeRoomSubagentTurn?.(sessionId, { since })
     const laterSub = rt.activeRoomSubagentTurn?.(sessionId, { since, afterSince: true })
@@ -427,8 +443,6 @@ export function install(rt) {
     if (Number.isSafeInteger(jobTurn)) return jobTurn
     if (live?.turn !== undefined && !liveIsNew) return live.turn
     if (!Number.isFinite(since)) return startEventTurn(lastStart)
-    const owner = rt.groupOwners.get(sessionId)
-    if ([...(rt.switchJobs?.() ?? [])].some(job => job.roomId === owner?.roomId && job.botId === owner?.botId && job.since === since)) return undefined
     // Work that ended before the first poll still belongs to the turn that was running at `since`.
     return startEventTurn(records.findLast(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time <= since))
   }
