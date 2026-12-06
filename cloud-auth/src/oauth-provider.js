@@ -375,6 +375,17 @@ async function issueOAuthCode(db, {
   return rawCode
 }
 
+// Re-validates a stored scope string against the client's CURRENT configuration.
+// Scopes are snapshotted into oauth_transactions / oauth_codes at authorization time,
+// so every issuance/exchange step must re-check them against the live client config to
+// prevent TOCTOU drift (admin narrowing allowed_scopes between authorize and consume).
+function isScopeSubsetAllowed(scopeString, client) {
+  if (typeof scopeString !== 'string' || scopeString.trim() === '') return false
+  const tokens = scopeString.split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return false
+  return tokens.every(token => SUPPORTED_SCOPES.includes(token) && client.allowed_scopes.includes(token))
+}
+
 function buildOidcClaims(user, scopes) {
   const claims = { sub: user.id }
   if (scopes.includes('profile')) {
@@ -461,6 +472,16 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
         message: 'The requesting application is no longer authorized.',
         code: 'invalid_client',
       }), { status: 400 })
+    }
+    // The client config may have narrowed since this transaction was created: never show
+    // consent for (or auto-approve) scopes that can no longer be granted (RFC 6749 §4.1.2.1).
+    if (!isScopeSubsetAllowed(row.scope, client)) {
+      await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(row.id).run()
+      return redirectWithCookies(appendRedirectParams(row.redirect_uri, {
+        error: 'invalid_scope',
+        state: row.state,
+        iss: issuer,
+      }))
     }
     tx = row
   } else {
@@ -1017,6 +1038,18 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
     }))
   }
 
+  // Fail closed at the exact moment of grant issuance: if the admin narrowed this client's
+  // allowed_scopes while consent was pending, the granted scopes no longer match what the
+  // user approved. The transaction is already consumed; the client must restart authorization
+  // and will be re-validated against current config (RFC 6749 §4.1.2.1).
+  if (!isScopeSubsetAllowed(tx.scope, client)) {
+    return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
+      error: 'invalid_scope',
+      state: tx.state,
+      iss: issuer,
+    }))
+  }
+
   const rawCode = await issueOAuthCode(env.DB, {
     clientId: client.client_id,
     userId: user.id,
@@ -1141,6 +1174,19 @@ export async function handleOAuth2Token(request, env, { issuer, nowMs, loadUserS
     'UPDATE oauth_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL AND expires_at >= ?',
   ).bind(nowIso, codeHash, nowMs).run()
   if ((consume?.meta?.changes ?? 0) !== 1) {
+    return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
+  }
+
+  // The grant is now consumed and can never be replayed. Before minting any token, re-validate
+  // the authorization-time snapshot against the client's CURRENT configuration: an admin may
+  // have narrowed allowed_scopes or removed this redirect_uri between authorize and exchange.
+  // Minting row.scope unchecked would leak revoked claims (e.g. email) into the ID Token and
+  // access token even though /oauth2/userinfo already filters them live. Per RFC 6749 §5.2 the
+  // grant is invalid for this client's current configuration, so reject with invalid_grant.
+  if (!client.redirect_uris.includes(row.redirect_uri)) {
+    return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
+  }
+  if (!isScopeSubsetAllowed(row.scope, client)) {
     return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
   }
 

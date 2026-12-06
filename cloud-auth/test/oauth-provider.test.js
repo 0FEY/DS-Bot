@@ -1364,3 +1364,322 @@ test('supports OIDC prompt=login consent, live userinfo scope narrowing, and pre
     env.DB.close()
   }
 })
+
+test('token exchange fails closed when admin narrows scopes, swaps redirect_uris, or disables client after code issuance', async () => {
+  resetRateLimits()
+  const testCredential = `toctou-token-fixture-${'0'.repeat(10)}`
+  const secretHash = `sha256:${await sha256Hex(testCredential)}`
+  const now = Date.parse('2026-12-05T17:00:00Z')
+  const nowIso = new Date(now).toISOString()
+  const redirectUri = 'https://toctou.example/cb'
+  const env = await makeEnv()
+
+  const insertClient = async () => env.DB.prepare(
+    `INSERT INTO oauth_clients (
+       client_id, client_secret_hash, name, redirect_uris, allowed_scopes,
+       token_endpoint_auth_method, auto_approve, disabled_at, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+  ).bind(
+    'toctou-app',
+    secretHash,
+    'TOCTOU App',
+    JSON.stringify([redirectUri]),
+    'openid profile email',
+    'client_secret',
+    1,
+    nowIso,
+    nowIso,
+  ).run()
+
+  const authorizeForCode = async (sessionCookie, scope, atMs) => {
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=toctou-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent(scope)}`,
+      { headers: { cookie: `__Host-dsb_session=${sessionCookie}` } },
+    ), env, { nowMs: atMs })
+    assert.equal(startRes.status, 302)
+    const target = new URL(startRes.headers.get('location'))
+    assert.equal(target.searchParams.get('error'), null)
+    const code = target.searchParams.get('code')
+    assert.ok(code && code.startsWith('dsbc_'))
+    return code
+  }
+
+  const exchangeCode = (code, atMs) => handleRequest(new Request(`${ISSUER}/oauth2/token`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      authorization: basicHeader('toctou-app', testCredential),
+    },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+    }),
+  }), env, { nowMs: atMs })
+
+  try {
+    await insertClient()
+
+    // Sign in once; auto_approve=1 client issues codes directly from /oauth2/authorize
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=toctou-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile email')}`,
+    ), env, { nowMs: now })
+    assert.equal(startRes.status, 200)
+    const { sessionCookie, resumeUrl } = await completeUpstreamGoogleLogin(env, await startRes.text(), {
+      nowMs: now + 100,
+      profile: { sub: 'g-toctou-1', name: 'Toctou', email: 'toctou@example.com', email_verified: true },
+    })
+    const firstCodeRes = await handleRequest(new Request(resumeUrl, {
+      headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
+    }), env, { nowMs: now + 500 })
+    assert.equal(firstCodeRes.status, 302)
+    const revokedCode = new URL(firstCodeRes.headers.get('location')).searchParams.get('code')
+    assert.ok(revokedCode, 'expected authorization code granting openid profile email')
+
+    // 1. Admin narrows allowed_scopes (drops email) AFTER the code was issued.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile', 'toctou-app').run()
+
+    //    Token exchange must fail closed and must NEVER mint the revoked email claim.
+    const narrowed = await exchangeCode(revokedCode, now + 1_000)
+    assert.equal(narrowed.status, 400)
+    const narrowedBody = await narrowed.json()
+    assert.equal(narrowedBody.error, 'invalid_grant')
+    assert.equal('access_token' in narrowedBody, false)
+    assert.equal('id_token' in narrowedBody, false)
+
+    //    The grant is consumed atomically: replaying the same code can never mint tokens either.
+    const replay = await exchangeCode(revokedCode, now + 1_100)
+    assert.equal(replay.status, 400)
+    const replayBody = await replay.json()
+    assert.equal(replayBody.error, 'invalid_grant')
+    assert.equal('access_token' in replayBody, false)
+    assert.equal('id_token' in replayBody, false)
+
+    //    Fresh authorization for the narrowed scopes still succeeds end to end.
+    const goodCode = await authorizeForCode(sessionCookie, 'openid profile', now + 1_500)
+    const goodTok = await exchangeCode(goodCode, now + 2_000)
+    assert.equal(goodTok.status, 200)
+    const goodTokBody = await goodTok.json()
+    assert.equal(goodTokBody.scope, 'openid profile')
+    assert.ok(goodTokBody.access_token)
+    assert.ok(goodTokBody.id_token)
+    const jwks = await (await handleRequest(new Request(`${ISSUER}/.well-known/jwks.json`), env)).json()
+    const goodId = await verifyAccessToken(goodTokBody.id_token, jwks.keys, {
+      issuer: ISSUER,
+      audience: 'toctou-app',
+      expectedTyp: 'JWT',
+      nowSec: Math.floor((now + 2_100) / 1000),
+    })
+    assert.equal(goodId.ok, true)
+    assert.equal('email' in goodId.claims, false)
+    const goodUi = await handleRequest(new Request(`${ISSUER}/oauth2/userinfo`, {
+      headers: { authorization: `Bearer ${goodTokBody.access_token}` },
+    }), env, { nowMs: now + 2_200 })
+    assert.equal(goodUi.status, 200)
+    assert.equal((await goodUi.json()).name, 'Toctou')
+
+    // 2. Admin swaps registered redirect_uris so the original URI no longer matches.
+    //    Exchanging a code bound to the stale redirect_uri must fail closed (RFC 6749 §4.1.3
+    //    validates against the registered redirection URI, which is read at exchange time).
+    const uriCode = await authorizeForCode(sessionCookie, 'openid profile', now + 2_500)
+    await env.DB.prepare('UPDATE oauth_clients SET redirect_uris = ? WHERE client_id = ?')
+      .bind(JSON.stringify(['https://toctou.example/other-cb']), 'toctou-app').run()
+    const uriRejected = await exchangeCode(uriCode, now + 3_000)
+    assert.equal(uriRejected.status, 400)
+    const uriRejectedBody = await uriRejected.json()
+    assert.equal(uriRejectedBody.error, 'invalid_grant')
+    assert.equal('access_token' in uriRejectedBody, false)
+    assert.equal('id_token' in uriRejectedBody, false)
+
+    // 3. Admin disables the client entirely after issuance -> invalid_client at exchange time.
+    await env.DB.prepare('UPDATE oauth_clients SET redirect_uris = ? WHERE client_id = ?')
+      .bind(JSON.stringify([redirectUri]), 'toctou-app').run()
+    const disabledCode = await authorizeForCode(sessionCookie, 'openid profile', now + 3_500)
+    await env.DB.prepare('UPDATE oauth_clients SET disabled_at = ? WHERE client_id = ?')
+      .bind(new Date(now + 4_000).toISOString(), 'toctou-app').run()
+    const disabledExchange = await exchangeCode(disabledCode, now + 4_100)
+    assert.equal(disabledExchange.status, 401)
+    assert.equal((await disabledExchange.json()).error, 'invalid_client')
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})
+
+test('consent approval fails closed with invalid_scope when admin narrows scopes while consent is pending', async () => {
+  resetRateLimits()
+  const testCredential = `toctou-consent-fixture-${'0'.repeat(10)}`
+  const secretHash = `sha256:${await sha256Hex(testCredential)}`
+  const now = Date.parse('2026-12-05T18:00:00Z')
+  const nowIso = new Date(now).toISOString()
+  const redirectUri = 'https://consent-drift.example/cb'
+  const env = await makeEnv()
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO oauth_clients (
+         client_id, client_secret_hash, name, redirect_uris, allowed_scopes,
+         token_endpoint_auth_method, auto_approve, disabled_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    ).bind(
+      'consent-drift-app',
+      secretHash,
+      'Consent Drift App',
+      JSON.stringify([redirectUri]),
+      'openid profile email',
+      'client_secret',
+      0,
+      nowIso,
+      nowIso,
+    ).run()
+
+    // Sign in and land on the consent page asking for openid profile email
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=consent-drift-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile email')}&state=drift-1`,
+    ), env, { nowMs: now })
+    assert.equal(startRes.status, 200)
+    const { sessionCookie, resumeUrl } = await completeUpstreamGoogleLogin(env, await startRes.text(), {
+      nowMs: now + 100,
+      profile: { sub: 'g-drift-1', name: 'Drift', email: 'drift@example.com', email_verified: true },
+    })
+    const consentRes = await handleRequest(new Request(resumeUrl, {
+      headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
+    }), env, { nowMs: now + 500 })
+    assert.equal(consentRes.status, 200)
+    const consentHtml = await consentRes.text()
+    const txId = extractInputValue(consentHtml, 'tx')
+    const csrfToken = extractInputValue(consentHtml, 'csrf_token')
+    assert.ok(txId && csrfToken)
+
+    // Admin drops the email scope while the user is still reading the consent page.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile', 'consent-drift-app').run()
+
+    // Approving the stale consent must NOT issue a code: redirect error=invalid_scope instead.
+    const allowRes = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${sessionCookie}`,
+      },
+      body: new URLSearchParams({ tx: txId, csrf_token: csrfToken, decision: 'allow' }),
+    }), env, { nowMs: now + 1_000 })
+    assert.equal(allowRes.status, 302)
+    const errTarget = new URL(allowRes.headers.get('location'))
+    assert.equal(errTarget.origin, 'https://consent-drift.example')
+    assert.equal(errTarget.searchParams.get('error'), 'invalid_scope')
+    assert.equal(errTarget.searchParams.get('state'), 'drift-1')
+    assert.equal(errTarget.searchParams.get('code'), null)
+    const leftoverCodes = await env.DB.prepare('SELECT code_hash FROM oauth_codes').bind().all()
+    assert.equal(leftoverCodes.results.length, 0, 'no authorization code may be issued for revoked scopes')
+
+    // Control: restore scopes and restart authorization -> the normal consent path still works.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile email', 'consent-drift-app').run()
+    const restartRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=consent-drift-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile email')}`,
+      { headers: { cookie: `__Host-dsb_session=${sessionCookie}` } },
+    ), env, { nowMs: now + 1_500 })
+    assert.equal(restartRes.status, 200)
+    const restartHtml = await restartRes.text()
+    const allow2 = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${sessionCookie}`,
+      },
+      body: new URLSearchParams({
+        tx: extractInputValue(restartHtml, 'tx'),
+        csrf_token: extractInputValue(restartHtml, 'csrf_token'),
+        decision: 'allow',
+      }),
+    }), env, { nowMs: now + 2_000 })
+    assert.equal(allow2.status, 302)
+    const okCode = new URL(allow2.headers.get('location')).searchParams.get('code')
+    assert.ok(okCode, 'expected consent approval to issue a code once scopes are allowed again')
+    const tokRes = await handleRequest(new Request(`${ISSUER}/oauth2/token`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        authorization: basicHeader('consent-drift-app', testCredential),
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: okCode,
+        redirect_uri: redirectUri,
+      }),
+    }), env, { nowMs: now + 2_500 })
+    assert.equal(tokRes.status, 200)
+    assert.equal((await tokRes.json()).scope, 'openid profile email')
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})
+
+test('resumed authorization fails closed with invalid_scope when scopes were narrowed before login completed', async () => {
+  resetRateLimits()
+  const testCredential = `toctou-resume-fixture-${'0'.repeat(10)}`
+  const secretHash = `sha256:${await sha256Hex(testCredential)}`
+  const now = Date.parse('2026-12-05T19:00:00Z')
+  const nowIso = new Date(now).toISOString()
+  const redirectUri = 'https://resume-drift.example/cb'
+  const env = await makeEnv()
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO oauth_clients (
+         client_id, client_secret_hash, name, redirect_uris, allowed_scopes,
+         token_endpoint_auth_method, auto_approve, disabled_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    ).bind(
+      'resume-drift-app',
+      secretHash,
+      'Resume Drift App',
+      JSON.stringify([redirectUri]),
+      'openid profile email',
+      'client_secret',
+      1,
+      nowIso,
+      nowIso,
+    ).run()
+
+    // Start authorization for openid profile email, then narrow scopes BEFORE login completes.
+    const startRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=resume-drift-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile email')}&state=resume-1`,
+    ), env, { nowMs: now })
+    assert.equal(startRes.status, 200)
+    const chooserHtml = await startRes.text()
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile', 'resume-drift-app').run()
+
+    // Complete upstream login; resuming the transaction must fail closed instead of
+    // auto-approving (or showing consent for) scopes that can no longer be granted.
+    const { sessionCookie, resumeUrl } = await completeUpstreamGoogleLogin(env, chooserHtml, {
+      nowMs: now + 100,
+      profile: { sub: 'g-resume-1', name: 'Resume', email: 'resume@example.com', email_verified: true },
+    })
+    const resumeRes = await handleRequest(new Request(resumeUrl, {
+      headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
+    }), env, { nowMs: now + 500 })
+    assert.equal(resumeRes.status, 302)
+    const errTarget = new URL(resumeRes.headers.get('location'))
+    assert.equal(errTarget.origin, 'https://resume-drift.example')
+    assert.equal(errTarget.searchParams.get('error'), 'invalid_scope')
+    assert.equal(errTarget.searchParams.get('state'), 'resume-1')
+    assert.equal(errTarget.searchParams.get('code'), null)
+
+    // The transaction is invalidated: resuming it again returns an error page, never a code.
+    const replayResume = await handleRequest(new Request(resumeUrl, {
+      headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
+    }), env, { nowMs: now + 600 })
+    assert.equal(replayResume.status, 400)
+    assert.equal(replayResume.headers.get('location'), null)
+    const leftoverCodes = await env.DB.prepare('SELECT code_hash FROM oauth_codes').bind().all()
+    assert.equal(leftoverCodes.results.length, 0)
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})
