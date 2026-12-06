@@ -221,6 +221,12 @@ export interface MailRequest {
   status?: string
 }
 
+function openAndroidRelaySocket(url: string): WebSocket {
+  // React Native extends the browser constructor with native request headers.
+  const NativeWebSocket = WebSocket as new (url: string, protocols: undefined, options: { headers: Record<string, string> }) => WebSocket
+  return new NativeWebSocket(url, undefined, { headers: { Origin: '' } })
+}
+
 /** Opens the encrypted link to the computer. The pairing code goes only with the first connection. */
 export async function openLink(computer: SavedComputer, identity: PhoneIdentity, pairingCode?: string): Promise<RpcClient> {
   let validServer = false
@@ -243,6 +249,7 @@ export async function openLink(computer: SavedComputer, identity: PhoneIdentity,
       deviceId: identity.deviceId,
       identityKey: identity.publicKey,
       accessToken: identity.accessToken,
+      ...(Platform.OS === 'android' ? { createSocket: openAndroidRelaySocket } : {}),
       ...(expectedIssuer ? { getAccountToken: () => getCloudAccessToken({ issuer: expectedIssuer, forceRefresh }) } : {}),
       targetDeviceId: computer.hostDeviceId,
     })
