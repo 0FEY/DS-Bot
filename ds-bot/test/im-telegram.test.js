@@ -593,9 +593,9 @@ test('over-limit formatted or escaped answers emit valid HTML and non-empty plai
   await handle.edit({ key: '5' }, 83, { text: `${card}\n${ltAnswer}`, sentLength: card.length })
   const ltPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 83)
   assert.ok(ltPatch, 'editMessageText called for entity-heavy answer')
-  assert.ok(pointCount(ltPatch.params.text) <= 4096)
+  assert.ok(pointCount(ltPatch.params.text.replaceAll('&lt;', '<')) <= 4096)
   assert.ok(!/(^|[^&])(?:amp|lt|gt|quot);/.test(ltPatch.params.text), 'must not split HTML entities at the cut boundary')
-  assert.equal(ltPatch.params.text.match(/&lt;/g)?.length, 1024, 'fills full 4096-char HTML budget with intact &lt; entities')
+  assert.equal(ltPatch.params.text.match(/&lt;/g)?.length, 1200, 'keeps the whole answer with intact &lt; entities')
 
   // Case 3: over-limit astral emoji answer counts code points (1 per emoji, not 2 UTF-16 units).
   const emojiAnswer = `— ${'😀'.repeat(4097)}`
@@ -615,6 +615,22 @@ test('over-limit formatted or escaped answers emit valid HTML and non-empty plai
   await handle.edit({ key: '5' }, 88, { text: `${card}\n${invisibleAnswer}`, sentLength: card.length })
   const invisiblePatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 88)
   assert.equal(invisiblePatch?.params.text, '— Saved', 'recovers non-blank answer instead of sending only zero-width spaces')
+})
+
+test('an edit budgets escaped entities by decoded code points', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = 'Which branch?'
+  const emoji = '👩\u200D'.repeat(2044) + '💻'
+  for (const [id, suffix] of [[1, ' &ok'], [2, ' xok']]) {
+    const answer = '— Saved ' + emoji + suffix
+    await handle.edit({ key: '5' }, id, { text: card + '\n' + answer, sentLength: card.length })
+    const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === id)
+    const expected = Array.from(answer).slice(-4096).join('')
+    assert.equal(pointCount(patch.params.text.replaceAll('&amp;', '&')), 4096)
+    assert.equal(patch.params.text, expected.replaceAll('&', '&amp;'))
+  }
 })
 
 test('edit preserves an England flag when removing over-limit padding', async (t) => {

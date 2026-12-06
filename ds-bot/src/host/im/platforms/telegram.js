@@ -451,37 +451,24 @@ function plainTailPair(tail, limit) {
   const plain = toPlain(tail)
   if (!hasVisibleTelegramText(plain)) return null
   const sliceTail = source => {
-    const segments = Array.from(telegramGraphemes(source), ({ segment }) => segment)
-    const html = []
-    const text = []
-    let htmlLen = 0
-    const prepend = segment => {
-      const escaped = Array.from(segment, escapeHtmlChar).join('')
-      const escLen = points(escaped)
-      // One indivisible segment can use Telegram's post-entity budget.
-      if (htmlLen !== 0 && htmlLen + escLen > limit) return false
-      html.push(escaped)
-      text.push(segment)
-      htmlLen += escLen
-      return true
-    }
-    for (let i = segments.length - 1; i >= 0; i -= 1) {
-      const segment = segments[i]
-      if (points(segment) > limit) {
-        const chars = Array.from(segment)
-        for (let j = chars.length - 1; j >= 0; j -= 1) {
-          if (!prepend(chars[j])) break
-        }
+    const segments = Array.from(telegramGraphemes(source))
+    let start = source.length
+    let remaining = limit
+    for (let i = segments.length - 1; i >= 0 && remaining > 0; i -= 1) {
+      const { index, segment } = segments[i]
+      const chars = Array.from(segment)
+      if (chars.length > remaining) {
+        if (chars.length > limit) start -= chars.slice(-remaining).join('').length
         break
       }
-      if (!prepend(segment)) break
+      start = index
+      remaining -= chars.length
     }
-    return { html: html.reverse().join(''), text: text.reverse().join('') }
+    return source.slice(start)
   }
   const suffix = sliceTail(plain)
-  if (hasVisibleTelegramText(suffix.text)) return suffix
-  const trimmed = sliceTail(trimTelegramEnd(plain))
-  return hasVisibleTelegramText(trimmed.text) ? trimmed : null
+  const text = hasVisibleTelegramText(suffix) ? suffix : sliceTail(trimTelegramEnd(plain))
+  return hasVisibleTelegramText(text) ? { html: Array.from(text, escapeHtmlChar).join(''), text } : null
 }
 
 // The {html, text} pair an edit has to write. `send` spreads a long reply over several
