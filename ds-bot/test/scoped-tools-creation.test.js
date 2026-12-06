@@ -1677,8 +1677,8 @@ test('a prompt assembled during nested tools/change excludes the second Bot’s 
 
 test('an attached MCP capability sharing a disabled custom connector prefix does not abort a Bot turn', async (t) => {
   const root = new Context()
-  await mountAgentLoopTestDependencies(root)
   const name = 'mcp__shared__search'
+  await mountAgentLoopTestDependencies(root, { systemPrompt: { toolOrder: [name, '<unlisted-tools>'] } })
   const loader = { import: async () => ({
     name: 'test-mcp-client',
     inject: ['tools'],
@@ -1704,6 +1704,7 @@ test('an attached MCP capability sharing a disabled custom connector prefix does
   })
   await host.call('state', {})
   host.ctx.tools.schemas = scope => root.tools.schemas(scope)
+  host.ctx.tools.definitions = (scope, toolSet) => root.tools.definitions(scope, toolSet)
   let offered
   class Adapter extends LlmAdapter {
     async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
@@ -1723,7 +1724,9 @@ test('an attached MCP capability sharing a disabled custom connector prefix does
   await host.call('connector-set', { id: 'shared', offFor: ['b'] })
   assert.deepEqual(rt.connectorOffFor('b'), ['mcp__shared__'])
 
-  const assemble = () => root.systemPrompt.assemble({ agent, scope: agent })
+  assert.ok(root.tools.definitions(agent).some(tool => tool.name === name), 'the capability stays registered while disabled')
+  const context = { agent, scope: agent }
+  const assemble = () => root.systemPrompt.assemble(context)
   assert.equal((await assemble()).tools.some(tool => tool.name === name), false)
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Hello' }] }))
   await agent.whenIdle()

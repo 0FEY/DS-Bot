@@ -2764,7 +2764,6 @@ export function install(rt) {
       const botId = rt.selfOf(agent.session?.id)
       const rawPrefixes = rt.connectorOffFor?.(botId) ?? []
       const prefixes = rawPrefixes.length === 0 ? rawPrefixes : rawPrefixes.filter(Boolean)
-      rt.scopeCapabilityTools?.(agent, prefixes)
 
       // 1. Sync Agent-scoped team tools matching off connector prefixes (e.g. mail_*).
       if ((prefixes.length > 0 || (held.connectorHiddenScoped?.size ?? 0) > 0)
@@ -3343,30 +3342,32 @@ export function install(rt) {
   })
 
   const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
-  // The presentation waterfall runs after DSH snapshots the tool registry.
-  systemPrompt?.variable?.('ds_bot_connector_scope', ({ agent, scope }) => {
-    const target = scope?.session?.id !== undefined ? scope : agent
-    const id = target?.session?.id ?? target?.id
-    if (!rt.isBotSession(id) || scope !== target || isAgentInactive(target)) return
+  const assemblyToolSets = new WeakMap()
+  // DSH reads the assembly's tool set after prompt variables and before the
+  // presentation waterfall. Keep registered names intact for toolOrder.
+  systemPrompt?.variable?.('ds_bot_connector_scope', (context) => {
+    const { agent, scope } = context
+    const previous = assemblyToolSets.get(context)
+    const toolSet = previous?.filtered === context.toolSet ? previous?.original : context.toolSet
+    if (previous !== undefined) {
+      context.toolSet = toolSet
+      assemblyToolSets.delete(context)
+    }
+    const id = scope?.session?.id ?? agent?.session?.id ?? agent?.id
+    if (scope === undefined || !rt.isBotSession(id)) return
     const prefixes = connectorPrefixesFor(rt.selfOf(id))
     if (!prefixes.some(Boolean)) return
-    const names = toolNamesOf(ctx, scope)
-    if (names === undefined || ![...names].some(name => matchesConnectorPrefix(name, prefixes))) return
-    const held = scoped.get(id)
-    try {
-      if (held?.agent === target) {
-        withToolMutation(id, () => {
-          // A disposal can synchronously assemble another prompt before the rest
-          // of the scoped registrations are hidden.
-          rt.scopeCapabilityTools?.(target, prefixes)
-          maskConnectorTools(target, held)
-        }, { notify: false })
-      } else {
-        hideBotUnusedTools(target)
-      }
-    } catch (error) {
-      rt.warn('ds-bot: scoping connector tools before assembly for %s failed: %s', id, error)
+    if (typeof ctx.tools.definitions !== 'function') return
+    const filtered = {
+      dispose() {},
+      view(viewScope) {
+        if (viewScope !== scope) return new Map()
+        const tools = ctx.tools.definitions(scope, toolSet)
+        return new Map(tools.filter(tool => !matchesConnectorPrefix(tool.name, prefixes)).map(tool => [tool.name, tool]))
+      },
     }
+    context.toolSet = filtered
+    assemblyToolSets.set(context, { original: toolSet, filtered })
   })
 
   const filterAssembled = (agent, id, assembled) => {
