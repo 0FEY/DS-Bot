@@ -561,6 +561,16 @@ export function install(rt) {
       }
     }
     const cleared = clearQueuedToolJobNotices(sessionId, scopedJobIds)
+    if (cleared > 0) {
+      const liveAgent = liveAgentInMemory(sessionId)
+      const sessions = serviceOf(ctx, 'sessions')
+      if (liveAgent?.session !== undefined && typeof sessions?.flush === 'function') {
+        const flushed = await sessions.flush(liveAgent.session)
+        if (flushed === false) {
+          throw new Error(`flushing cleared tool-jobs notices for ${sessionId} failed`)
+        }
+      }
+    }
     if (scopedJobIds === undefined && (active.length > 0 || cleared > 0)) suppressToolJobs(sessionId)
     return killedAny || active.length > 0 || cleared > 0
   }

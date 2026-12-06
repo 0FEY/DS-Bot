@@ -563,19 +563,27 @@ export function install(rt) {
 
   // A goal message into the room's own Session, which relays it as a new round:
   // the user's draft request, a resume after the user continues, or an idle nudge.
-  async function queueGoalRelay(room, goal, text, senderName = 'You', origin) {
+  async function queueGoalRelay(room, goal, text, senderName = 'You', origin, { stopGen: capturedStopGen, goalId: capturedGoalId } = {}) {
     const exchangeId = randomUUID()
-    const stopGen = rt.roomStopGenOf?.(room.id) ?? 0
+    const stopGen = Number.isInteger(capturedStopGen) ? capturedStopGen : (rt.roomStopGenOf?.(room.id) ?? 0)
+    const goalId = capturedGoalId ?? room.goal?.id
+    const isStaleGoalRelay = () => (
+      goal !== 'draft'
+      && ((rt.roomStopGenOf?.(room.id) ?? 0) > stopGen
+        || room.goal?.id !== goalId
+        || room.goal?.status !== 'active')
+    )
+    if (isStaleGoalRelay()) return
     if (goal !== 'draft') rt.noteRoomRelayQueued?.(room.id, exchangeId)
     try {
       const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
-      if (goal !== 'draft' && (rt.roomStopGenOf?.(room.id) ?? 0) > stopGen) {
+      if (isStaleGoalRelay()) {
         rt.roomRelayTaken?.(room.id, exchangeId)
         return
       }
       agent.followup(createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: SOURCE_KIND, form: 'relay', role: 'goal', goal, goalId: room.goal?.id, exchangeId, stopGen, senderName, roomId: room.id, ...(origin?.via === undefined ? {} : { via: origin.via }) },
+        source: { kind: SOURCE_KIND, form: 'relay', role: 'goal', goal, goalId, exchangeId, stopGen, senderName, roomId: room.id, ...(origin?.via === undefined ? {} : { via: origin.via }) },
       }))
       await ctx.sessions.flush(agent.session)
     } catch (error) {
@@ -635,11 +643,13 @@ export function install(rt) {
     if (room.goal !== undefined && (room.goal.status === 'active' || room.goal.status === 'paused')) {
       return { error: 'This group already has a goal. Stop it first.' }
     }
+    const entryStopGen = rt.roomStopGenOf?.(room.id) ?? 0
     const result = draftGoal(room, { brief: input, by: 'user' })
     if (result.error !== undefined) return { error: result.error }
+    const goalId = result.goal?.id ?? room.goal?.id
     announce(room, result.reply)
     await rt.save()
-    await queueGoalRelay(room, 'draft', `[Goal request]\n${input}`, 'You', origin)
+    await queueGoalRelay(room, 'draft', `[Goal request]\n${input}`, 'You', origin, { stopGen: entryStopGen, goalId })
     return {}
   }
 
@@ -664,11 +674,13 @@ export function install(rt) {
       if (goal.status !== 'paused') return { error: wrongState(room, goal, 'resume', 'paused') }
       const admin = room.members.map(rt.botOf).filter(Boolean).find(bot => rt.isAdminOf(room, bot.id))
       if (admin === undefined) return { error: 'This group has no admin. Set one in the group settings first.' }
+      const entryStopGen = rt.roomStopGenOf?.(room.id) ?? 0
+      const goalId = goal.id
       const result = resumeGoal(room, 'user')
       rt.clearRoomIdleStreak?.(room.id)
       announce(room, result.reply)
       await rt.save()
-      await queueGoalRelay(room, 'resume', '[Goal resumed]', 'You', origin)
+      await queueGoalRelay(room, 'resume', '[Goal resumed]', 'You', origin, { stopGen: entryStopGen, goalId })
       return {}
     }
     if (action === 'stop') {
@@ -727,12 +739,14 @@ export function install(rt) {
       notifyMainGoalOutcome(room, goal, { by: 'system', parked: true })
       return
     }
+    const entryStopGen = rt.roomStopGenOf?.(room.id) ?? 0
+    const goalId = goal.id
     goal.nudges += 1
     goal.revision += 1
     goal.updatedAt = Date.now()
     await rt.save()
     try {
-      await queueGoalRelay(room, 'nudge', '[Goal check]', 'DS Bot')
+      await queueGoalRelay(room, 'nudge', '[Goal check]', 'DS Bot', undefined, { stopGen: entryStopGen, goalId })
     } catch (error) {
       rt.warn('ds-bot: goal check relay in %s failed: %s', room.name, error)
       goal.idle = true

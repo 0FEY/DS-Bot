@@ -14305,13 +14305,33 @@ test('PR #3128 R43 P2-1: old stop resuming after newer round clears queued real 
     && inboxNotices().some(m => textOf(m).includes(jobCId))
   ), 6000, 'both real tool-jobs notices did not queue in Chief inbox')
 
-  // 5. Release old stop: MUST remove jobA notice and preserve jobC notice.
+  // 5. Release old stop: MUST remove jobA notice, flush removal to disk before returning, and preserve jobC notice.
   releaseStopMemberResolve.resolve()
   assert.deepEqual((await Promise.race([stopPromise, delay(8000).then(() => assert.fail('old stop did not finish'))])).body, { ok: true, value: true })
   assert.equal(inboxNotices().some(m => textOf(m).includes(jobAId)), false, 'old stop must remove queued tool-jobs notice for pre-stop job A')
   assert.equal(inboxNotices().some(m => textOf(m).includes(jobCId)), true, 'old stop must preserve queued tool-jobs notice for post-stop job C')
 
-  // 6. Release maintenance and verify cold witness sees ONLY jobC's notice in transcript (0 for jobA, 1 for jobC).
+  // 5b. Immediately snapshot crash disk BEFORE releasing maintenance or calling any extra flush:
+  // restarting from this exact cut point and waking Chief with a fresh Web message must NOT revive jobA.
+  const immediateCutDisk = host.snapshotCrashDisk()
+  const immediateCold = await createRealDshWebHost(t, { baseDir: immediateCutDisk })
+  await immediateCold.rt.load()
+  const { agent: coldChiefAgent } = await immediateCold.root.sessionController.resolveAgent(chiefSid)
+  const coldInboxNotices = [...(coldChiefAgent.inbox.nextStep ?? []), ...(coldChiefAgent.inbox.nextTurn ?? [])].filter(m => m?.source?.kind === 'tool-jobs')
+  assert.equal(coldInboxNotices.some(m => textOf(m).includes(jobAId)), false, 'immediate cold snapshot must NOT restore removed pre-stop job A notice')
+  assert.equal(coldInboxNotices.some(m => textOf(m).includes(jobCId)), true, 'immediate cold snapshot must preserve post-stop job C notice')
+  const wakeMarker = `r44wake-${randomUUID()}`
+  assert.deepEqual((await immediateCold.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: `@${chief.name} ${wakeMarker}` })).body, { ok: true, value: true })
+  await settle(() => (
+    coldChiefAgent.status === 'idle'
+    && !immediateCold.rt.roomActive(room.id)
+    && coldChiefAgent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.kind === 'tool-jobs' && textOf(e.data).includes(jobCId))
+  ), 10000, 'immediate cold host did not process preserved job C notice')
+  const coldCutEvents = coldChiefAgent.session.snapshotEvents()
+  assert.equal(coldCutEvents.filter(e => e.type === 'user/message' && e.data?.source?.kind === 'tool-jobs' && textOf(e.data).includes(jobAId)).length, 0, 'immediate cold cut must have 0 user/message for pre-stop job A notice')
+  assert.equal(coldCutEvents.filter(e => e.type === 'user/message' && e.data?.source?.kind === 'tool-jobs' && textOf(e.data).includes(jobCId)).length, 1, 'immediate cold cut must have 1 user/message for post-stop job C notice')
+
+  // 6. Release maintenance on live host and verify cold witness sees ONLY jobC's notice in transcript (0 for jobA, 1 for jobC).
   releaseChiefMaint.resolve()
   await chiefMaint
   await settle(() => (
@@ -14328,4 +14348,126 @@ test('PR #3128 R43 P2-1: old stop resuming after newer round clears queued real 
   const noticesC = cEv.events.filter(e => e.type === 'user/message' && e.data?.source?.kind === 'tool-jobs' && textOf(e.data).includes(jobCId))
   assert.equal(noticesA.length, 0, 'cold witness must have 0 user/message for pre-stop job A notice')
   assert.equal(noticesC.length, 1, 'cold witness must have 1 user/message for post-stop job C notice')
+})
+
+test('PR #3128 R44 P1: pre-stop goal-control resume paused across rt.save() never borrows post-stop stopGen or wakes admin after stop succeeds', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const atResumeSave = Promise.withResolvers()
+  const releaseResumeSave = Promise.withResolvers()
+  const atCleanup = Promise.withResolvers()
+  const releaseCleanup = Promise.withResolvers()
+  const atMaint = Promise.withResolvers()
+  const releaseMaint = Promise.withResolvers()
+  const host = await createRealDshWebHost(t)
+
+  const st = (await host.postBot('state', {})).body.value
+  const chief = st.bots.find(b => b.id === st.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR44Resume', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R44ResumeStop', members: [chief.id, writer.id], admin: chief.id })).body.value
+  const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  const liveRoom = host.rt.roomOf(room.id)
+
+  const goalTool = host.rt.teamTools.find(entry => entry.name === 'group_goal')
+  assert.ok(goalTool !== undefined)
+  assert.match(String(await goalTool.execute(
+    {
+      action: 'start',
+      group: room.name,
+      title: 'Ship R44',
+      objective: 'Pre-stop resume must not survive newer stop',
+      acceptance: 'done',
+      stages: [{ title: 'Work', acceptance: 'done', tasks: [{ bot: writer.name, task: 'work' }] }],
+    },
+    { agent: { id: host.rt.chatOf(chief.id) }, concludeTurn() {} },
+  )), /Started\./)
+  const goalId = liveRoom.goal.id
+  assert.equal((await host.postBot('goal-control', { roomId: room.id, goalId, action: 'pause' })).body.ok, true)
+  assert.equal(liveRoom.goal.status, 'paused')
+
+  const { agent: roomAgent } = await host.root.sessionController.resolveAgent(sid)
+  await roomAgent.whenIdle()
+
+  const adminDeliveries = []
+  const origDeliver = host.rt.deliver
+  host.rt.deliver = function (args) {
+    if (args.roomId === room.id && args.toId === chief.id && args.role === 'room') {
+      adminDeliveries.push(String(args.text ?? ''))
+    }
+    return origDeliver.call(this, args)
+  }
+
+  const origSave = host.rt.save
+  let armResumeSave = false
+  let heldResumeSave = false
+  host.rt.save = async function (...args) {
+    if (armResumeSave && !heldResumeSave && new Error().stack.includes('goalControl')) {
+      heldResumeSave = true
+      const out = await origSave.apply(this, args)
+      atResumeSave.resolve()
+      await releaseResumeSave.promise
+      return out
+    }
+    return origSave.apply(this, args)
+  }
+
+  const origResolveAgent = host.rt.resolveAgent
+  let heldCleanup = false
+  host.rt.resolveAgent = async function (requested, ...args) {
+    if (requested === sid && !heldCleanup && new Error().stack.includes('cancelRoomQueues')) {
+      heldCleanup = true
+      atCleanup.resolve()
+      await releaseCleanup.promise
+    }
+    return origResolveAgent.call(this, requested, ...args)
+  }
+  t.after(() => {
+    releaseResumeSave.resolve()
+    releaseCleanup.resolve()
+    releaseMaint.resolve()
+    host.rt.deliver = origDeliver
+    host.rt.save = origSave
+    host.rt.resolveAgent = origResolveAgent
+  })
+
+  // Hold roomAgent in maintenance so any queued relay stays observable in inbox until stop returns.
+  const maint = roomAgent.runMaintenance(() => { atMaint.resolve(); return releaseMaint.promise })
+  await Promise.race([atMaint.promise, delay(5000).then(() => assert.fail('maintenance did not start'))])
+
+  // 1. Start pre-stop `goal-control` resume and pause right across its `rt.save()`.
+  armResumeSave = true
+  const resumePromise = host.postBot('goal-control', { roomId: room.id, goalId, action: 'resume' })
+  await Promise.race([atResumeSave.promise, delay(6000).then(() => assert.fail('resume did not reach rt.save'))])
+
+  // 2. User presses Stop AFTER resume was accepted; hold stop at cancelRoomQueues.
+  const stopPromise = host.postBot('stop-room-work', { roomId: room.id })
+  await Promise.race([atCleanup.promise, delay(6000).then(() => assert.fail('stop did not reach cancelRoomQueues'))])
+  assert.equal(liveRoom.goal.idle, true, 'stop must park the goal synchronously at stop entry')
+
+  // 3. Resume's save returns while stop is in flight; resume must NOT borrow post-stop stopGen or enqueue.
+  releaseResumeSave.resolve()
+  assert.equal((await Promise.race([resumePromise, delay(6000).then(() => assert.fail('resume did not return'))])).body.ok, true)
+
+  // 4. Finish stop and release maintenance: admin must NOT be woken and room must have 0 `[Goal resumed]` user/message.
+  releaseCleanup.resolve()
+  assert.equal((await Promise.race([stopPromise, delay(6000).then(() => assert.fail('stop did not return'))])).body.ok, true)
+  assert.equal(roomAgent.inbox.nextTurn.some(m => m?.source?.role === 'goal' && m?.source?.goal === 'resume'), false, 'stale pre-stop resume must NOT remain in room inbox after stop')
+
+  releaseMaint.resolve()
+  await maint
+  await settle(() => roomAgent.status === 'idle' && !host.rt.roomActive(room.id), 6000, 'room did not settle')
+  await delay(150)
+
+  assert.equal(liveRoom.goal.idle, true, 'goal must remain parked after stop')
+  assert.equal(roomAgent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.role === 'goal' && e.data?.source?.goal === 'resume').length, 0, 'pre-stop resume must land 0 user/message in room transcript')
+  assert.equal(adminDeliveries.length, 0, 'admin must NOT be woken by pre-stop resume after stop succeeded')
+
+  assert.equal(await host.root.sessions.flush(roomAgent.session), true)
+  const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  await witness.rt.load()
+  const wEv = await witness.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(wEv.status, 'ok')
+  assert.equal(wEv.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'goal' && e.data?.source?.goal === 'resume').length, 0, 'cold witness must have 0 resume user/message')
+  assert.equal(witness.rt.roomOf(room.id)?.goal?.idle, true, 'cold witness must keep goal parked')
 })
