@@ -607,7 +607,7 @@ test('useTeamLink distinguishes transient hello RPC failure from outdated deskto
   assert.deepEqual(stateCalls, [])
 })
 
-test('useTeamLink holds background disconnect until an active file-download finishes and clears pending disconnect on return', async (t) => {
+for (const transferEndpoint of ['file-download', 'stage-file', 'stage-image']) test(`useTeamLink holds background disconnect until an active ${transferEndpoint} finishes`, async (t) => {
   const scheduled: { id: number; ms: number; run: () => void }[] = []
   const origSetTimeout = globalThis.setTimeout
   const origClearTimeout = globalThis.clearTimeout
@@ -640,7 +640,7 @@ test('useTeamLink holds background disconnect until an active file-download fini
       return { revision: 1, liveKey: 'ok', bots: [], questions: {} }
     },
     async onCallBotState(endpoint) {
-      if (endpoint === 'file-download') {
+      if (endpoint === transferEndpoint) {
         return new Promise(resolve => { resolveDownload = resolve })
       }
       return { value: true }
@@ -652,18 +652,18 @@ test('useTeamLink holds background disconnect until an active file-download fini
   await new Promise(resolve => origSetTimeout(resolve, 20))
   assert.equal(h.render().online, true)
 
-  // Start a chunked file download, then background the app past the 4s grace timer.
-  const dlPromise = h.render().call('file-download', { sessionId: 's1', offset: 0 })
+  // Start a transfer, then background the app past the 4s grace timer.
+  const dlPromise = h.render().call(transferEndpoint, {})
   await new Promise(resolve => origSetTimeout(resolve, 10))
   h.appState('background')
   const bgEntry = scheduled.find(entry => entry.ms === bgDisconnectMs && !timers.get(entry.id)?.cleared)
   assert.ok(bgEntry, 'expected background grace timer')
   bgEntry.run()
-  // Socket must stay open while the download chunk is in flight.
+  // Socket must stay open while the transfer is in flight.
   assert.equal(closes, 0)
   assert.equal(h.render().online, true)
 
-  // Once the download finishes while still backgrounded, the deferred disconnect applies immediately.
+  // Once the transfer finishes while still backgrounded, the deferred disconnect applies immediately.
   resolveDownload({ value: { bytes: '', done: true } })
   await dlPromise
   assert.equal(closes, 1)

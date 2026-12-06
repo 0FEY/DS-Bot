@@ -136,7 +136,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
   const call = useCallback(async (endpoint: string, payload: unknown = {}) => {
     const client = clientRef.current
     if (client === undefined) throw offline()
-    const releaseTransfer = endpoint === 'file-download' ? acquireTransferHold() : undefined
+    const releaseTransfer = endpoint === 'file-download' || endpoint === 'stage-file' || endpoint === 'stage-image' ? acquireTransferHold() : undefined
     try {
       await ensureUnlock(endpoint)
       if (clientRef.current !== client) throw offline()
