@@ -3,7 +3,10 @@
 // platform's per-message limit without breaking inside a code fence when it can help it.
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+// A destination may hold balanced parentheses (".../wiki/Foo_(bar)", CommonMark's own
+// rule for links without the <...> form). Stopping at the first ")" cut such a URL one
+// character short and left the real ")" in the message as stray text.
+const INLINE_LINK = /\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g
 const LINK_MARKER = '\x01'
 const LINK_ESCAPE = LINK_MARKER.repeat(2)
 const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')

@@ -19,6 +19,15 @@ test('Markdown becomes Telegram HTML', () => {
   assert.equal(toTelegramHtml('done ~~deal~~'), 'done <s>deal</s>')
 })
 
+test('a link whose destination holds balanced parentheses keeps the whole URL', () => {
+  const markdown = 'See [the article](https://en.wikipedia.org/wiki/Foo_(bar)) for details.'
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: 'See <a href="https://en.wikipedia.org/wiki/Foo_(bar)">the article</a> for details.',
+    text: 'See the article (https://en.wikipedia.org/wiki/Foo_(bar)) for details.',
+  }])
+  assert.equal(toPlain(markdown), 'See the article (https://en.wikipedia.org/wiki/Foo_(bar)) for details.')
+})
+
 test('Telegram escapes link destinations once in the quoted HTML attribute', () => {
   const url = 'https://example.com/?a=1&b=<x>&c="two"&literal=&amp;'
   const link = '[A & B](' + url + ')'
