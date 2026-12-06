@@ -23,6 +23,10 @@ const loadClassicFeedbackUi = createChunkLoader(
   () => import('../classic-feedback-ui.js'),
   /\/classic-feedback-ui(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
+const loadClassicGoalIsland = createChunkLoader(
+  () => import('../classic-goal-island.js'),
+  /\/classic-goal-island(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+)
 const loadSubagentViewer = createChunkLoader(
   () => import('../subagent-viewer.js'),
   /\/subagent-viewer(?:-[^/?#]+)?\.js(?:$|[?#])/i,
@@ -45,6 +49,7 @@ const LazyClassicStatsFooter = createRetryableLazy(loadClassicSessionUi, m => m.
 const LazyClassicFeedbackActions = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicFeedbackActions)
 const LazyClassicFeedbackDialog = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicFeedbackDialog)
 const LazyClassicSessionFeedbackDialog = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicSessionFeedbackDialog)
+const LazyClassicGoalIslandPod = createRetryableLazy(loadClassicGoalIsland, m => m.ClassicGoalIslandPod)
 const LazySubagentLineageBar = createRetryableLazy(loadSubagentViewer, m => m.SubagentLineageBar)
 const LazySubagentReadOnlyBar = createRetryableLazy(loadSubagentViewer, m => m.SubagentReadOnlyBar)
 const LazyComputerToolView = createRetryableLazy(loadComputerToolView, m => m.ComputerToolView)
@@ -176,4 +181,8 @@ export function ClassicSessionFeedbackDialog(props) {
   if (props?.open) everOpenedRef.current = true
   if (!everOpenedRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyClassicSessionFeedbackDialog, props))
+}
+export function ClassicGoalIslandPod(props) {
+  if (!props?.goal || props.goal.phase === 'complete') return null
+  return h(Suspense, { fallback: null }, h(LazyClassicGoalIslandPod, props))
 }

@@ -2,7 +2,7 @@
 // Text drafts persist synchronously in browser storage (`flushDrafts`), while staged
 // attachments (files, images, and long pastes folded into files) live only in memory.
 // Reload directly when no unsent attachments exist; otherwise ask explicit confirmation first.
-import { flushDrafts, hasKeptDraftFiles } from './draft-keep.js'
+import { flushDrafts, hasKeptDraftFiles, hasUnpersistedDraftTexts } from './draft-keep.js'
 import { t } from './i18n.js'
 
 const hostListeners = new Set()
@@ -47,7 +47,7 @@ export function registerReloadFlush(flush) {
  */
 export function getUnsentReloadRisk() {
   let attachments = hasKeptDraftFiles()
-  let unpersistedText = false
+  let unpersistedText = hasUnpersistedDraftTexts()
   for (const check of Array.from(reloadGuards)) {
     try {
       const result = check()

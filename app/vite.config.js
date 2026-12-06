@@ -78,6 +78,7 @@ const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
   ['classic-controls.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-feedback-ui.js', resolve(lazyClientDir, 'classic-lazy.js')],
+  ['classic-goal-island.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-questions.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-session-ui.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-sidebar.js', resolve(lazyClientDir, 'classic-lazy.js')],
@@ -87,6 +88,7 @@ const UI_LAZY_ALIASES = new Map([
   ['failed-send-bar.js', resolve(lazyClientDir, 'failed-send-bar-lazy.js')],
   ['image-lightbox.js', resolve(lazyClientDir, 'image-lightbox-lazy.js')],
   ['queue-dock.js', resolve(lazyClientDir, 'queue-dock-lazy.js')],
+  ['shortcuts.js', resolve(lazyClientDir, 'shortcuts-lazy.js')],
 ])
 
 const isEagerImporter = (importer) => {

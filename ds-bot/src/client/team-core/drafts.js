@@ -24,6 +24,8 @@ const knownDiskIdsByChat = new Map()
 const storageSnapshotCache = new WeakMap()
 let listeningFailedStorage = false
 const MAX_CONFIRMED_PER_CHAT = 256
+const FAILED_REC_PREFIX = `${STORAGE.failedSends}:rec:`
+const FAILED_LAST_KEY = `${STORAGE.failedSends}:__last`
 
 export function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID()
@@ -132,6 +134,70 @@ function readRawFailedSends(storage) {
   }
 }
 
+function readPerRecordEntry(storage, id) {
+  if (!storage || typeof storage.getItem !== 'function' || !id) return { ok: false, record: null }
+  try {
+    const raw = storage.getItem(`${FAILED_REC_PREFIX}${id}`)
+    if (raw === null || raw === undefined || raw === '') return { ok: true, record: null }
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.chatKey !== 'string' || parsed.chatKey === '') {
+      return { ok: true, record: null }
+    }
+    const clean = serializeFailedEntry(parsed.entry)
+    if (!clean || clean.id !== id) return { ok: true, record: null }
+    return { ok: true, record: { chatKey: parsed.chatKey, entry: clean } }
+  } catch {
+    return { ok: false, record: null }
+  }
+}
+
+function readAllDiskRecords(storage) {
+  const base = readRawFailedSends(storage)
+  if (!base.ok) return { ok: false, raw: null, disk: {} }
+  const parsed = parseFailedMap(base.raw)
+  const disk = {}
+  const byChatId = new Map()
+  const addEntry = (chatKey, rawItem) => {
+    const clean = serializeFailedEntry(rawItem)
+    if (!clean || !chatKey) return
+    let map = byChatId.get(chatKey)
+    if (!map) {
+      map = new Map()
+      byChatId.set(chatKey, map)
+    }
+    map.set(clean.id, clean)
+  }
+  for (const [chatKey, list] of Object.entries(parsed)) {
+    if (!Array.isArray(list)) continue
+    for (const item of list) addEntry(chatKey, item)
+  }
+  // Scan atomic per-record keys when supported (real browser localStorage), plus the
+  // lightweight last-write breadcrumb so even 3-method mock storages recover records
+  // written concurrently during another window's read-modify-write.
+  if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+    for (let i = 0; i < storage.length; i += 1) {
+      let k = null
+      try { k = storage.key(i) } catch { continue }
+      if (typeof k !== 'string' || !k.startsWith(FAILED_REC_PREFIX)) continue
+      const id = k.slice(FAILED_REC_PREFIX.length)
+      const rec = readPerRecordEntry(storage, id)
+      if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry)
+    }
+  }
+  try {
+    const lastId = storage.getItem(FAILED_LAST_KEY)
+    if (typeof lastId === 'string' && lastId !== '') {
+      const rec = readPerRecordEntry(storage, lastId)
+      if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry)
+    }
+  } catch { /* breadcrumb optional */ }
+
+  for (const [chatKey, map] of byChatId.entries()) {
+    if (map.size > 0) disk[chatKey] = Array.from(map.values())
+  }
+  return { ok: true, raw: base.raw, disk }
+}
+
 function releaseRemovedEntryUrls(entry) {
   for (const item of entry?.items ?? []) {
     if (!item?.previewUrl) continue
@@ -232,11 +298,16 @@ function mergeDiskSnapshotIntoMemory(disk, { notify = false } = {}) {
             next.push(hydrated)
           }
         }
-      } else if (prevKnown.has(id) && op?.kind !== 'upsert') {
-        // Previously persisted on disk, now absent from disk and no pending local upsert:
-        // deleted/reconciled by another window/tab. Drop locally and release any held URLs.
+      } else if (prevKnown.has(id) && op?.kind !== 'create') {
+        // Previously persisted on disk, now absent from disk and not a brand-new uncommitted create:
+        // deleted/reconciled by another window/tab. Drop any stale pending `update` too so it can
+        // never resurrect the deleted row, and release any held URLs.
         chatChanged = true
         unpersistedFailedIds.delete(id)
+        if (op?.kind === 'update') {
+          ops.delete(id)
+          if (ops.size === 0) pendingOpsByChat.delete(chatKey)
+        }
         releaseRemovedEntryUrls(localEntry)
       } else {
         keptIds.add(id)
@@ -267,12 +338,12 @@ function mergeDiskSnapshotIntoMemory(disk, { notify = false } = {}) {
 export function hydrateFailedSends(storage = globalThis.localStorage, { notify = false } = {}) {
   if (!storage || typeof storage !== 'object' || typeof storage.getItem !== 'function') return
   if (storage === globalThis.localStorage) watchFailedSendsStorage()
-  const { ok, raw } = readRawFailedSends(storage)
+  const { ok, raw, disk } = readAllDiskRecords(storage)
   if (!ok) return
+  const fingerprint = JSON.stringify(disk)
   const cached = storageSnapshotCache.has(storage) ? storageSnapshotCache.get(storage) : undefined
-  if (cached !== undefined && cached === raw) return
-  storageSnapshotCache.set(storage, raw)
-  const disk = parseFailedMap(raw)
+  if (cached !== undefined && cached === `${raw ?? ''}\0${fingerprint}`) return
+  storageSnapshotCache.set(storage, `${raw ?? ''}\0${fingerprint}`)
   mergeDiskSnapshotIntoMemory(disk, { notify })
 }
 
@@ -282,98 +353,137 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
     : Array.from(new Set(Array.isArray(chatKeys) ? chatKeys : [chatKeys])).filter(key => pendingOpsByChat.has(key))
   if (targetKeys.length === 0) return true
 
-  const markUpsertsUnpersisted = () => {
+  const failCommit = (rollback) => {
+    rollback?.()
+    for (const key of targetKeys) {
+      for (const [id, op] of pendingOpsByChat.get(key) ?? []) {
+        if (op.kind === 'create') unpersistedFailedIds.add(id)
+      }
+    }
+    return false
+  }
+
+  if (!storage || typeof storage !== 'object') return failCommit()
+
+  const writtenIds = new Set()
+  const deletedIds = new Set()
+
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const snap = readAllDiskRecords(storage)
+    const verify = snap.ok ? readRawFailedSends(storage) : snap
+    if (!verify.ok) return failCommit()
+    if (verify.raw !== snap.raw) continue
+
+    const disk = Object.fromEntries(Object.entries(snap.disk).map(([k, list]) => [k, list.slice()]))
+    let diskChanged = false
+    const recordDeletes = []
+    const recordWrites = []
+    const createdRecIds = []
+    const droppedStaleUpdates = []
+
     for (const key of targetKeys) {
       const ops = pendingOpsByChat.get(key)
-      if (!ops) continue
+      if (!ops || ops.size === 0) continue
+      const nextList = disk[key] ?? []
       for (const [id, op] of ops.entries()) {
-        if (op.kind === 'upsert') unpersistedFailedIds.add(id)
-      }
-    }
-  }
-
-  if (!storage || typeof storage !== 'object') {
-    markUpsertsUnpersisted()
-    return false
-  }
-  const read = readRawFailedSends(storage)
-  if (!read.ok) {
-    // Never overwrite storage when we cannot read its current state: keep pending ops intact.
-    markUpsertsUnpersisted()
-    return false
-  }
-  const disk = parseFailedMap(read.raw)
-  let diskChanged = false
-  for (const key of targetKeys) {
-    const ops = pendingOpsByChat.get(key)
-    if (!ops || ops.size === 0) continue
-    const beforeList = Array.isArray(disk[key]) ? disk[key].map(serializeFailedEntry).filter(Boolean) : []
-    const nextList = beforeList.slice()
-    for (const [id, op] of ops.entries()) {
-      const at = nextList.findIndex(item => item.id === id)
-      if (op.kind === 'delete') {
-        if (at >= 0) {
-          nextList.splice(at, 1)
+        const at = nextList.findIndex(item => item.id === id)
+        if (op.kind === 'delete') {
+          deletedIds.add(id)
+          recordDeletes.push(id)
+          if (at >= 0) { nextList.splice(at, 1); diskChanged = true }
+        } else if (op.entry && (op.kind === 'create' || op.kind === 'update')) {
+          if (op.kind === 'update') {
+            const perRec = readPerRecordEntry(storage, id)
+            if (at < 0 && !(perRec.ok && perRec.record !== null)) {
+              droppedStaleUpdates.push({ chatKey: key, id })
+              continue
+            }
+          } else if (at < 0) {
+            createdRecIds.push(id)
+          }
+          writtenIds.add(id)
+          recordWrites.push({ chatKey: key, id, entry: op.entry })
+          if (at >= 0) nextList[at] = op.entry
+          else nextList.push(op.entry)
           diskChanged = true
         }
-      } else if (op.kind === 'upsert' && op.entry) {
-        if (at >= 0) nextList[at] = op.entry
-        else nextList.push(op.entry)
-        diskChanged = true
+      }
+      if (nextList.length > 0) disk[key] = nextList
+      else if (Object.prototype.hasOwnProperty.call(disk, key)) { delete disk[key]; diskChanged = true }
+    }
+
+    const rollbackCreatedRecs = () => {
+      if (typeof storage.removeItem !== 'function') return
+      for (const id of createdRecIds) {
+        try { storage.removeItem(`${FAILED_REC_PREFIX}${id}`) } catch { /* best-effort rollback */ }
       }
     }
-    if (nextList.length > 0) disk[key] = nextList
-    else if (Object.prototype.hasOwnProperty.call(disk, key)) {
-      delete disk[key]
-      diskChanged = true
-    }
-  }
-
-  let nextRaw = read.raw
-  if (diskChanged) {
     try {
-      if (Object.keys(disk).length === 0) {
-        if (typeof storage.removeItem === 'function') {
-          storage.removeItem(STORAGE.failedSends)
-          nextRaw = null
-        } else if (typeof storage.setItem === 'function') {
-          storage.setItem(STORAGE.failedSends, '{}')
-          nextRaw = '{}'
-        } else {
-          markUpsertsUnpersisted()
-          return false
-        }
-      } else {
-        if (typeof storage.setItem !== 'function') {
-          markUpsertsUnpersisted()
-          return false
-        }
-        nextRaw = JSON.stringify(disk)
-        storage.setItem(STORAGE.failedSends, nextRaw)
+      for (const id of recordDeletes) storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`)
+      if (recordWrites.length > 0 && typeof storage.setItem !== 'function') return failCommit()
+      for (const rec of recordWrites) {
+        storage.setItem(`${FAILED_REC_PREFIX}${rec.id}`, JSON.stringify({ chatKey: rec.chatKey, entry: rec.entry }))
+        try { storage.setItem(FAILED_LAST_KEY, rec.id) } catch { /* breadcrumb optional */ }
       }
     } catch {
-      markUpsertsUnpersisted()
-      return false
+      return failCommit(rollbackCreatedRecs)
     }
-  }
 
-  storageSnapshotCache.set(storage, nextRaw)
-  for (const key of targetKeys) {
-    const ops = pendingOpsByChat.get(key)
-    if (ops) {
-      for (const id of ops.keys()) unpersistedFailedIds.delete(id)
+    let nextRaw = snap.raw
+    if (diskChanged) {
+      try {
+        if (Object.keys(disk).length === 0) {
+          if (typeof storage.removeItem === 'function') { storage.removeItem(STORAGE.failedSends); nextRaw = null }
+          else if (typeof storage.setItem === 'function') { storage.setItem(STORAGE.failedSends, '{}'); nextRaw = '{}' }
+          else return failCommit(rollbackCreatedRecs)
+        } else {
+          if (typeof storage.setItem !== 'function') return failCommit(rollbackCreatedRecs)
+          nextRaw = JSON.stringify(disk)
+          storage.setItem(STORAGE.failedSends, nextRaw)
+        }
+      } catch {
+        return failCommit(rollbackCreatedRecs)
+      }
+
+      try {
+        const lastAfter = storage.getItem(FAILED_LAST_KEY)
+        if (typeof lastAfter === 'string' && lastAfter !== '' && !writtenIds.has(lastAfter) && !deletedIds.has(lastAfter)) {
+          const rec = readPerRecordEntry(storage, lastAfter)
+          if (rec.ok && rec.record && !(disk[rec.record.chatKey] ?? []).some(item => item.id === rec.record.entry.id)) {
+            disk[rec.record.chatKey] = [...(disk[rec.record.chatKey] ?? []), rec.record.entry]
+            nextRaw = JSON.stringify(disk)
+            storage.setItem?.(STORAGE.failedSends, nextRaw)
+          }
+        }
+      } catch { /* ignore breadcrumb read/merge errors */ }
+    }
+
+    for (const stale of droppedStaleUpdates) {
+      const list = pendingFailedByChat.get(stale.chatKey) ?? []
+      const kept = list.filter(item => item?.id !== stale.id)
+      if (kept.length > 0) pendingFailedByChat.set(stale.chatKey, kept)
+      else pendingFailedByChat.delete(stale.chatKey)
+      const removed = list.find(item => item?.id === stale.id)
+      if (removed) releaseRemovedEntryUrls(removed)
+    }
+
+    storageSnapshotCache.set(storage, `${nextRaw ?? ''}\0${JSON.stringify(disk)}`)
+    for (const key of targetKeys) {
+      for (const id of pendingOpsByChat.get(key)?.keys() ?? []) unpersistedFailedIds.delete(id)
       pendingOpsByChat.delete(key)
     }
+    mergeDiskSnapshotIntoMemory(disk, { notify: false })
+    return true
   }
-  mergeDiskSnapshotIntoMemory(disk, { notify: false })
-  return true
+
+  return failCommit()
 }
 
 export function persistFailedSends(chatKeys = null, storage = globalThis.localStorage) {
   return commitFailedSendOps(chatKeys, storage)
 }
 
-export function upsertFailedSend(chatKey, entry, { storage = globalThis.localStorage } = {}) {
+export function upsertFailedSend(chatKey, entry, { storage = globalThis.localStorage, create } = {}) {
   hydrateFailedSends(storage)
   if (!chatKey || !entry?.id) return true
   const current = pendingFailedByChat.get(chatKey) ?? []
@@ -384,7 +494,11 @@ export function upsertFailedSend(chatKey, entry, { storage = globalThis.localSto
   pendingFailedByChat.set(chatKey, next)
   const serialized = serializeFailedEntry(entry)
   if (!serialized) return true
-  recordPendingOp(chatKey, entry.id, { kind: 'upsert', entry: serialized })
+  const existingOp = pendingOpsByChat.get(chatKey)?.get(entry.id)
+  const isCreate = existingOp?.kind === 'create'
+    ? true
+    : (typeof create === 'boolean' ? create : !knownDiskIdsByChat.get(chatKey)?.has(entry.id))
+  recordPendingOp(chatKey, entry.id, { kind: isCreate ? 'create' : 'update', entry: serialized })
   return commitFailedSendOps([chatKey], storage)
 }
 
@@ -453,7 +567,9 @@ export function setFailedSendsForChat(chatKey, list, { storage = globalThis.loca
     const prevEntry = prevById.get(id)
     const prevSerialized = prevEntry ? serializeFailedEntry(prevEntry) : null
     if (!prevEntry || JSON.stringify(prevSerialized) !== JSON.stringify(serialized)) {
-      recordPendingOp(chatKey, id, { kind: 'upsert', entry: serialized })
+      const existingOp = pendingOpsByChat.get(chatKey)?.get(id)
+      const isCreate = existingOp?.kind === 'create' || (!prevEntry && !knownDiskIdsByChat.get(chatKey)?.has(id))
+      recordPendingOp(chatKey, id, { kind: isCreate ? 'create' : 'update', entry: serialized })
     }
   }
   if (next.length > 0) pendingFailedByChat.set(chatKey, next)
@@ -726,8 +842,10 @@ export function pruneFailedSends(chatIds) {
 }
 
 export function clearFailedSends() {
+  const knownIds = new Set()
   for (const list of pendingFailedByChat.values()) {
     for (const entry of list) {
+      if (entry?.id) knownIds.add(entry.id)
       for (const item of entry.items ?? []) {
         if (item?.previewUrl) {
           heldFailedUrls.delete(item.previewUrl)
@@ -735,6 +853,9 @@ export function clearFailedSends() {
         }
       }
     }
+  }
+  for (const set of knownDiskIdsByChat.values()) {
+    for (const id of set) knownIds.add(id)
   }
   pendingFailedByChat.clear()
   pendingOpsByChat.clear()
@@ -749,9 +870,21 @@ export function clearFailedSends() {
   const storage = globalThis.localStorage
   if (storage && typeof storage === 'object') {
     try {
-      if (typeof storage.removeItem === 'function') storage.removeItem(STORAGE.failedSends)
+      if (typeof storage.removeItem === 'function') {
+        storage.removeItem(STORAGE.failedSends)
+        storage.removeItem(FAILED_LAST_KEY)
+        for (const id of knownIds) storage.removeItem(`${FAILED_REC_PREFIX}${id}`)
+        if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+          const toDelete = []
+          for (let i = 0; i < storage.length; i += 1) {
+            const k = storage.key(i)
+            if (typeof k === 'string' && k.startsWith(FAILED_REC_PREFIX)) toDelete.push(k)
+          }
+          for (const k of toDelete) storage.removeItem(k)
+        }
+      }
     } catch { /* storage unavailable */ }
-    storageSnapshotCache.set(storage, null)
+    storageSnapshotCache.set(storage, `\0{}`)
   }
   notifyFailedSends(null)
 }

@@ -24,24 +24,9 @@ function useShortcutOverrides(store = shortcutsStore) {
   return overrides
 }
 
-export { isMacPlatform }
+import { getLiveShortcutContext, setLiveShortcutContext } from './shortcut-context.js'
 
-let liveShortcutContext = null
-
-/**
- * Registers the desktop window's live shortcut context provider (modal, settingsOpen,
- * capabilities) so focused embedded views like xterm mirror the window dispatcher exactly.
- */
-export function setLiveShortcutContext(provider) {
-  liveShortcutContext = typeof provider === 'function' ? provider : null
-  return () => {
-    if (liveShortcutContext === provider) liveShortcutContext = null
-  }
-}
-
-export function getLiveShortcutContext() {
-  return liveShortcutContext ? liveShortcutContext() : {}
-}
+export { getLiveShortcutContext, isMacPlatform, setLiveShortcutContext }
 
 /**
  * Resolves the topmost active modal kind following actual z-index stacking

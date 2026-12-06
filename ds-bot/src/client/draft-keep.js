@@ -18,6 +18,8 @@ const NO_FILES = []
 // shell's own images too. Live chats' unsent attachments (including long pasted text folded
 // into paste cards) are never silently evicted; `pruneDrafts` drops deleted chats.
 const keptFiles = new Map()
+const unpersistedTextDrafts = new Set()
+const pendingConditionalClears = new Map()
 const storageCache = new WeakMap()
 let listeningStorage = false
 
@@ -151,13 +153,24 @@ const normalizePendingSend = (value) => {
   if (requestId === '') return null
   const phase = value.phase === 'delivered-unknown' ? 'delivered-unknown' : 'not-delivered'
   const mode = typeof value.mode === 'string' && value.mode !== '' ? value.mode : undefined
-  return { requestId, phase, ...(mode ? { mode } : {}) }
+  const attachmentCount = Number.isInteger(value.attachmentCount) && value.attachmentCount > 0
+    ? value.attachmentCount
+    : 0
+  return {
+    requestId,
+    phase,
+    ...(mode ? { mode } : {}),
+    ...(attachmentCount > 0 ? { attachmentCount } : {}),
+  }
 }
 
 const pendingSendEqual = (a, b) => {
   if (a === null && b === null) return true
   if (a === null || b === null) return false
-  return a.requestId === b.requestId && a.phase === b.phase && a.mode === b.mode
+  return a.requestId === b.requestId
+    && a.phase === b.phase
+    && a.mode === b.mode
+    && (a.attachmentCount ?? 0) === (b.attachmentCount ?? 0)
 }
 
 /**
@@ -167,12 +180,27 @@ const pendingSendEqual = (a, b) => {
 export function flushDrafts(storage = globalThis.localStorage) {
   if (!storage || typeof storage !== 'object') return
   const entry = storageCache.get(storage)
-  if (entry === undefined) return
-  if (entry.timer && typeof clearTimeout === 'function') {
-    clearTimeout(entry.timer)
-    entry.timer = 0
+  if (entry !== undefined) {
+    if (entry.timer && typeof clearTimeout === 'function') {
+      clearTimeout(entry.timer)
+      entry.timer = 0
+    }
+    if (entry.dirtyKeys.size > 0) writeEntry(storage, entry)
   }
-  if (entry.dirtyKeys.size > 0) writeEntry(storage, entry)
+  if (pendingConditionalClears.size > 0) {
+    for (const [chatId, spec] of Array.from(pendingConditionalClears.entries())) {
+      clearDraftIfMatches({ chatId, ...spec }, storage)
+    }
+  }
+}
+
+/**
+ * Whether any chat currently holds a non-empty text/quote draft that failed to
+ * persist to browser storage and therefore exists only in memory.
+ * @returns {boolean}
+ */
+export function hasUnpersistedDraftTexts() {
+  return unpersistedTextDrafts.size > 0
 }
 
 /**
@@ -241,6 +269,7 @@ export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSe
     const beforeQuotes = normalizeDraftQuotes(before.quotes)
     if (before.text !== text || !draftQuotesContentEqual(beforeQuotes, nextQuotes)) return false
   }
+  pendingConditionalClears.delete(chatId)
   entry.texts[chatId] = {
     part,
     text,
@@ -248,35 +277,58 @@ export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSe
     pendingSend: cleanPending,
   }
   entry.dirtyKeys.add(chatId)
-  return writeEntry(storage, entry)
+  const wrote = writeEntry(storage, entry)
+  if (wrote) unpersistedTextDrafts.delete(chatId)
+  else unpersistedTextDrafts.add(chatId)
+  return wrote
 }
 
-/**
- * Conditionally clear the persisted draft for `chatId` ONLY if the live storage slot still
- * matches the exact unconfirmed draft identity (`requestId`) and content (`text`, `quotes`).
- * Prevents a stale confirmation in one window from erasing a newer draft written by another.
- * @param {{ chatId: string, part?: string, text: string, quotes?: readonly { id?: string, quote: string, note?: string }[], requestId: string }} expected
- * @param {Storage} [storage]
- * @returns {boolean}
- */
-export function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId }, storage = globalThis.localStorage) {
+const syncUnpersisted = (chatId, ok) => {
+  if (ok) unpersistedTextDrafts.delete(chatId)
+  else unpersistedTextDrafts.add(chatId)
+}
+
+function clearDraftConditional({ chatId, part, text, quotes = [], requestId = null, requirePending = true }, storage = globalThis.localStorage) {
   if (typeof chatId !== 'string' || chatId === '') return false
   const reqId = typeof requestId === 'string' ? requestId.trim() : ''
-  if (reqId === '') return false
+  if (requirePending && reqId === '') return false
   const entry = entryFor(storage, { sync: true })
   const current = entry.texts[chatId]
-  if (!textEntry(current)) return false
+  if (!textEntry(current)) {
+    pendingConditionalClears.delete(chatId)
+    unpersistedTextDrafts.delete(chatId)
+    return !requirePending
+  }
   const currentPending = normalizePendingSend(current.pendingSend)
-  if (!currentPending || currentPending.requestId !== reqId) return false
-  if (typeof part === 'string' && part !== '' && current.part !== part) return false
-  if (current.text !== text) return false
-  const currentQuotes = normalizeDraftQuotes(current.quotes)
+  const pendingMatches = currentPending !== null && reqId !== '' && currentPending.requestId === reqId
+  if (requirePending ? !pendingMatches : (currentPending !== null && reqId !== '' && !pendingMatches)) {
+    if (requirePending) pendingConditionalClears.delete(chatId)
+    return false
+  }
   const expectedQuotes = normalizeDraftQuotes(quotes)
-  if (!draftQuotesContentEqual(currentQuotes, expectedQuotes)) return false
+  if ((requirePending && typeof part === 'string' && part !== '' && current.part !== part)
+    || current.text !== text
+    || !draftQuotesContentEqual(normalizeDraftQuotes(current.quotes), expectedQuotes)) {
+    if (requirePending) pendingConditionalClears.delete(chatId)
+    return false
+  }
   delete entry.texts[chatId]
   entry.dirtyKeys.add(chatId)
-  writeEntry(storage, entry)
-  return true
+  if (writeEntry(storage, entry)) {
+    pendingConditionalClears.delete(chatId)
+    unpersistedTextDrafts.delete(chatId)
+    return true
+  }
+  if (pendingMatches) pendingConditionalClears.set(chatId, { part: current.part, text, quotes: expectedQuotes, requestId: reqId })
+  return false
+}
+
+export function clearDraftIfMatches(expected, storage = globalThis.localStorage) {
+  return clearDraftConditional({ ...expected, requirePending: true }, storage)
+}
+
+export function clearDraftIfContentMatches(expected, storage = globalThis.localStorage) {
+  return clearDraftConditional({ ...expected, requirePending: false }, storage)
 }
 
 /**
@@ -344,8 +396,14 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
     changed = true
   }
   if (changed) {
+    pendingConditionalClears.delete(chatId)
     entry.dirtyKeys.add(chatId)
-    writeEntry(storage, entry)
+    const wrote = writeEntry(storage, entry)
+    if (text === '' && existingQuotes.length === 0) unpersistedTextDrafts.delete(chatId)
+    else if (wrote) unpersistedTextDrafts.delete(chatId)
+    else unpersistedTextDrafts.add(chatId)
+  } else if (text === '' && existingQuotes.length === 0) {
+    unpersistedTextDrafts.delete(chatId)
   }
 }
 
@@ -384,20 +442,27 @@ export function keepDraft({ chatId, part, text, files, quotes, pendingSend }, st
     }
     changed = true
   }
+  const isEmpty = text === '' && nextQuotes.length === 0
   if (!changed) {
-    if (deferMs <= 0 && entry.dirtyKeys.size > 0) return writeEntry(storage, entry)
-    return !entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === 'function')
+    const ok = deferMs <= 0 && entry.dirtyKeys.size > 0
+      ? writeEntry(storage, entry)
+      : (!entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === 'function'))
+    syncUnpersisted(chatId, isEmpty || ok)
+    return ok
   }
+  pendingConditionalClears.delete(chatId)
   entry.dirtyKeys.add(chatId)
   if (deferMs > 0 && typeof setTimeout === 'function' && typeof clearTimeout === 'function') {
     if (entry.timer) clearTimeout(entry.timer)
     entry.timer = setTimeout(() => {
       entry.timer = 0
-      if (entry.dirtyKeys.size > 0) writeEntry(storage, entry)
+      if (entry.dirtyKeys.size > 0) syncUnpersisted(chatId, isEmpty || writeEntry(storage, entry))
     }, deferMs)
     return true
   }
-  return writeEntry(storage, entry)
+  const wrote = writeEntry(storage, entry)
+  syncUnpersisted(chatId, isEmpty || wrote)
+  return wrote
 }
 
 /**
@@ -409,6 +474,8 @@ export function keepDraft({ chatId, part, text, files, quotes, pendingSend }, st
  */
 export function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
   if (keptFiles.get(chatId)?.part === part) keptFiles.delete(chatId)
+  unpersistedTextDrafts.delete(chatId)
+  pendingConditionalClears.delete(chatId)
   const entry = entryFor(storage, { sync: true })
   if (entry.texts[chatId]?.part !== part) return
   delete entry.texts[chatId]
@@ -768,6 +835,8 @@ export function pruneDrafts(gone, storage = globalThis.localStorage) {
   if (gone.length === 0) return
   for (const chatId of gone) {
     keptFiles.delete(chatId)
+    unpersistedTextDrafts.delete(chatId)
+    pendingConditionalClears.delete(chatId)
     const prefix = `${chatId}:`
     for (const key of sentTexts.keys()) if (key.startsWith(prefix)) sentTexts.delete(key)
   }
@@ -785,5 +854,7 @@ export function pruneDrafts(gone, storage = globalThis.localStorage) {
 /** Test seam: start from an empty page. */
 export function forgetKeptFiles() {
   keptFiles.clear()
+  unpersistedTextDrafts.clear()
+  pendingConditionalClears.clear()
   sentTexts.clear()
 }

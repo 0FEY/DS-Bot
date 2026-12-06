@@ -573,6 +573,10 @@ var init_zh = __esm({
       "Reload window": "重新加载窗口",
       "Reload window?": "重新加载窗口？",
       "Unsent attachments will be removed.": "未发送的附件将会被移除。",
+      "Unsent messages and attachments could not be saved and will be removed.": "未发送的消息和附件未能保存，重载后将会丢失。",
+      "Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.": "未发送的消息未能保存，重载后将会丢失。可先取消以保留或复制内容。",
+      "Could not save draft — kept in failed sends.": "草稿未能保存，已保留在发送失败列表中。",
+      "Attachments are unavailable here — restore to re-attach before sending": "此处无法获取原附件，请先恢复到输入框并重新添加附件后再发送",
       "Retrying…": "正在重试…",
       "Continuing…": "正在继续…",
       "{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.": "{name} 的工具调用连续失败或重复循环，已自动暂停。回复指导或点击「继续」。",
@@ -4589,6 +4593,10 @@ var init_ja = __esm({
       "Reload window": "ウィンドウを再読み込み",
       "Reload window?": "ウィンドウを再読み込みしますか？",
       "Unsent attachments will be removed.": "未送信の添付ファイルは削除されます。",
+      "Unsent messages and attachments could not be saved and will be removed.": "未送信のメッセージと添付ファイルを保存できなかったため、再読み込みすると削除されます。",
+      "Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.": "未送信のメッセージを保存できなかったため、再読み込みすると失われます。キャンセルして先に内容を保持またはコピーしてください。",
+      "Could not save draft — kept in failed sends.": "下書きを保存できなかったため、送信失敗リストに保持しました。",
+      "Attachments are unavailable here — restore to re-attach before sending": "ここでは元の添付ファイルを利用できません。入力欄に復元して再度添付してから送信してください",
       "Retrying…": "再試行中…",
       "Continuing…": "再開中…",
       "{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.": "{name} のツール呼び出しが連続して失敗または反復したため自動一時停止しました。指示を入力するか「続行」をクリックしてください。",
@@ -8928,6 +8936,10 @@ var init_ko = __esm({
       "Reload window": "창 새로고침",
       "Reload window?": "창을 새로고침할까요?",
       "Unsent attachments will be removed.": "보내지 않은 첨부 파일은 제거됩니다.",
+      "Unsent messages and attachments could not be saved and will be removed.": "보내지 않은 메시지와 첨부 파일을 저장하지 못해 새로고침하면 제거됩니다.",
+      "Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.": "보내지 않은 메시지를 저장하지 못해 새로고침하면 사라집니다. 취소하고 먼저 보관하거나 복사하세요.",
+      "Could not save draft — kept in failed sends.": "초안을 저장하지 못해 전송 실패 목록에 유지했습니다.",
+      "Attachments are unavailable here — restore to re-attach before sending": "여기서는 원래 첨부 파일을 사용할 수 없습니다. 입력창으로 복원해 다시 첨부한 뒤 보내세요",
       "Retrying…": "재시도 중…",
       "Continuing…": "계속하는 중…",
       "{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.": "{name}의 도구 호출이 연속 실패하거나 반복되어 자동 일시 중지되었습니다. 안내를 입력하거나 계속을 클릭하세요.",
@@ -13306,6 +13318,10 @@ var init_es = __esm({
       "Reload window": "Recargar ventana",
       "Reload window?": "¿Recargar la ventana?",
       "Unsent attachments will be removed.": "Se eliminarán los archivos adjuntos sin enviar.",
+      "Unsent messages and attachments could not be saved and will be removed.": "No se pudieron guardar los mensajes y archivos adjuntos sin enviar y se eliminarán.",
+      "Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.": "No se pudieron guardar los mensajes sin enviar y se perderán si recargas. Cancela para conservarlos o copiarlos primero.",
+      "Could not save draft — kept in failed sends.": "No se pudo guardar el borrador; se conservó en envíos fallidos.",
+      "Attachments are unavailable here — restore to re-attach before sending": "Los archivos adjuntos no están disponibles aquí; restaura para volver a adjuntarlos antes de enviar",
       "Retrying…": "Reintentando…",
       "Continuing…": "Continuando…",
       "{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.": "{name} se pausó porque las llamadas a herramientas fallaban o se repetían sin parar. Responde con indicaciones o haz clic en Continuar.",
@@ -17678,6 +17694,10 @@ var init_fr = __esm({
       "Reload window": "Recharger la fenêtre",
       "Reload window?": "Recharger la fenêtre ?",
       "Unsent attachments will be removed.": "Les pièces jointes non envoyées seront supprimées.",
+      "Unsent messages and attachments could not be saved and will be removed.": "Les messages et pièces jointes non envoyés n'ont pas pu être enregistrés et seront supprimés.",
+      "Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.": "Les messages non envoyés n'ont pas pu être enregistrés et seront perdus si vous rechargez. Annulez pour les conserver ou les copier d'abord.",
+      "Could not save draft — kept in failed sends.": "Impossible d'enregistrer le brouillon — conservé dans les envois échoués.",
+      "Attachments are unavailable here — restore to re-attach before sending": "Les pièces jointes ne sont pas disponibles ici — restaurez pour les joindre à nouveau avant d'envoyer",
       "Retrying…": "Nouvelle tentative…",
       "Continuing…": "Reprise…",
       "{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.": "{name} s’est mis en pause car les appels d’outils échouaient ou se répétaient sans cesse. Répondez avec des instructions ou cliquez sur Continuer.",
@@ -22017,6 +22037,10 @@ var init_de = __esm({
       "Reload window": "Fenster neu laden",
       "Reload window?": "Fenster neu laden?",
       "Unsent attachments will be removed.": "Nicht gesendete Anhänge werden entfernt.",
+      "Unsent messages and attachments could not be saved and will be removed.": "Nicht gesendete Nachrichten und Anhänge konnten nicht gespeichert werden und werden entfernt.",
+      "Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.": "Nicht gesendete Nachrichten konnten nicht gespeichert werden und gehen beim Neuladen verloren. Brechen Sie ab, um sie zuerst zu sichern oder zu kopieren.",
+      "Could not save draft — kept in failed sends.": "Entwurf konnte nicht gespeichert werden — bleibt in fehlgeschlagenen Sendungen.",
+      "Attachments are unavailable here — restore to re-attach before sending": "Anhänge sind hier nicht verfügbar — zum erneuten Anhängen vor dem Senden wiederherstellen",
       "Retrying…": "Wird erneut versucht…",
       "Continuing…": "Wird fortgesetzt…",
       "{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.": "{name} wurde pausiert, weil Tool-Aufrufe wiederholt fehlschlugen oder sich wiederholten. Antworte mit Hinweisen oder klicke auf Fortfahren.",
@@ -27762,6 +27786,8 @@ function runStatsOf(values) {
 // src/client/draft-keep.js
 var NO_FILES = [];
 var keptFiles = /* @__PURE__ */ new Map();
+var unpersistedTextDrafts = /* @__PURE__ */ new Set();
+var pendingConditionalClears = /* @__PURE__ */ new Map();
 var storageCache = /* @__PURE__ */ new WeakMap();
 var listeningStorage = false;
 var parseTexts = (raw) => {
@@ -27896,22 +27922,37 @@ var normalizePendingSend = (value) => {
   if (requestId === "") return null;
   const phase = value.phase === "delivered-unknown" ? "delivered-unknown" : "not-delivered";
   const mode = typeof value.mode === "string" && value.mode !== "" ? value.mode : void 0;
-  return { requestId, phase, ...mode ? { mode } : {} };
+  const attachmentCount = Number.isInteger(value.attachmentCount) && value.attachmentCount > 0 ? value.attachmentCount : 0;
+  return {
+    requestId,
+    phase,
+    ...mode ? { mode } : {},
+    ...attachmentCount > 0 ? { attachmentCount } : {}
+  };
 };
 var pendingSendEqual = (a, b2) => {
   if (a === null && b2 === null) return true;
   if (a === null || b2 === null) return false;
-  return a.requestId === b2.requestId && a.phase === b2.phase && a.mode === b2.mode;
+  return a.requestId === b2.requestId && a.phase === b2.phase && a.mode === b2.mode && (a.attachmentCount ?? 0) === (b2.attachmentCount ?? 0);
 };
 function flushDrafts(storage = globalThis.localStorage) {
   if (!storage || typeof storage !== "object") return;
   const entry = storageCache.get(storage);
-  if (entry === void 0) return;
-  if (entry.timer && typeof clearTimeout === "function") {
-    clearTimeout(entry.timer);
-    entry.timer = 0;
+  if (entry !== void 0) {
+    if (entry.timer && typeof clearTimeout === "function") {
+      clearTimeout(entry.timer);
+      entry.timer = 0;
+    }
+    if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
   }
-  if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
+  if (pendingConditionalClears.size > 0) {
+    for (const [chatId, spec] of Array.from(pendingConditionalClears.entries())) {
+      clearDraftIfMatches({ chatId, ...spec }, storage);
+    }
+  }
+}
+function hasUnpersistedDraftTexts() {
+  return unpersistedTextDrafts.size > 0;
 }
 function readDraftText(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== "string" || chatId === "") return "";
@@ -27948,6 +27989,7 @@ function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, s
     const beforeQuotes = normalizeDraftQuotes(before.quotes);
     if (before.text !== text || !draftQuotesContentEqual(beforeQuotes, nextQuotes)) return false;
   }
+  pendingConditionalClears.delete(chatId);
   entry.texts[chatId] = {
     part,
     text,
@@ -27955,26 +27997,52 @@ function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, s
     pendingSend: cleanPending
   };
   entry.dirtyKeys.add(chatId);
-  return writeEntry(storage, entry);
+  const wrote = writeEntry(storage, entry);
+  if (wrote) unpersistedTextDrafts.delete(chatId);
+  else unpersistedTextDrafts.add(chatId);
+  return wrote;
 }
-function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId }, storage = globalThis.localStorage) {
+var syncUnpersisted = (chatId, ok) => {
+  if (ok) unpersistedTextDrafts.delete(chatId);
+  else unpersistedTextDrafts.add(chatId);
+};
+function clearDraftConditional({ chatId, part, text, quotes = [], requestId = null, requirePending = true }, storage = globalThis.localStorage) {
   if (typeof chatId !== "string" || chatId === "") return false;
   const reqId = typeof requestId === "string" ? requestId.trim() : "";
-  if (reqId === "") return false;
+  if (requirePending && reqId === "") return false;
   const entry = entryFor(storage, { sync: true });
   const current2 = entry.texts[chatId];
-  if (!textEntry(current2)) return false;
+  if (!textEntry(current2)) {
+    pendingConditionalClears.delete(chatId);
+    unpersistedTextDrafts.delete(chatId);
+    return !requirePending;
+  }
   const currentPending = normalizePendingSend(current2.pendingSend);
-  if (!currentPending || currentPending.requestId !== reqId) return false;
-  if (typeof part === "string" && part !== "" && current2.part !== part) return false;
-  if (current2.text !== text) return false;
-  const currentQuotes = normalizeDraftQuotes(current2.quotes);
+  const pendingMatches = currentPending !== null && reqId !== "" && currentPending.requestId === reqId;
+  if (requirePending ? !pendingMatches : currentPending !== null && reqId !== "" && !pendingMatches) {
+    if (requirePending) pendingConditionalClears.delete(chatId);
+    return false;
+  }
   const expectedQuotes = normalizeDraftQuotes(quotes);
-  if (!draftQuotesContentEqual(currentQuotes, expectedQuotes)) return false;
+  if (requirePending && typeof part === "string" && part !== "" && current2.part !== part || current2.text !== text || !draftQuotesContentEqual(normalizeDraftQuotes(current2.quotes), expectedQuotes)) {
+    if (requirePending) pendingConditionalClears.delete(chatId);
+    return false;
+  }
   delete entry.texts[chatId];
   entry.dirtyKeys.add(chatId);
-  writeEntry(storage, entry);
-  return true;
+  if (writeEntry(storage, entry)) {
+    pendingConditionalClears.delete(chatId);
+    unpersistedTextDrafts.delete(chatId);
+    return true;
+  }
+  if (pendingMatches) pendingConditionalClears.set(chatId, { part: current2.part, text, quotes: expectedQuotes, requestId: reqId });
+  return false;
+}
+function clearDraftIfMatches(expected2, storage = globalThis.localStorage) {
+  return clearDraftConditional({ ...expected2, requirePending: true }, storage);
+}
+function clearDraftIfContentMatches(expected2, storage = globalThis.localStorage) {
+  return clearDraftConditional({ ...expected2, requirePending: false }, storage);
 }
 function chatOfSession(roster, sessionId) {
   if (typeof sessionId !== "string" || sessionId === "") return void 0;
@@ -28015,8 +28083,14 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
     changed = true;
   }
   if (changed) {
+    pendingConditionalClears.delete(chatId);
     entry.dirtyKeys.add(chatId);
-    writeEntry(storage, entry);
+    const wrote = writeEntry(storage, entry);
+    if (text === "" && existingQuotes.length === 0) unpersistedTextDrafts.delete(chatId);
+    else if (wrote) unpersistedTextDrafts.delete(chatId);
+    else unpersistedTextDrafts.add(chatId);
+  } else if (text === "" && existingQuotes.length === 0) {
+    unpersistedTextDrafts.delete(chatId);
   }
 }
 function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage = globalThis.localStorage, { deferMs = 0 } = {}) {
@@ -28044,23 +28118,30 @@ function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage =
     };
     changed = true;
   }
+  const isEmpty = text === "" && nextQuotes.length === 0;
   if (!changed) {
-    if (deferMs <= 0 && entry.dirtyKeys.size > 0) return writeEntry(storage, entry);
-    return !entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === "function");
+    const ok = deferMs <= 0 && entry.dirtyKeys.size > 0 ? writeEntry(storage, entry) : !entry.failedKeys.has(chatId) && Boolean(storage && typeof storage.setItem === "function");
+    syncUnpersisted(chatId, isEmpty || ok);
+    return ok;
   }
+  pendingConditionalClears.delete(chatId);
   entry.dirtyKeys.add(chatId);
   if (deferMs > 0 && typeof setTimeout === "function" && typeof clearTimeout === "function") {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       entry.timer = 0;
-      if (entry.dirtyKeys.size > 0) writeEntry(storage, entry);
+      if (entry.dirtyKeys.size > 0) syncUnpersisted(chatId, isEmpty || writeEntry(storage, entry));
     }, deferMs);
     return true;
   }
-  return writeEntry(storage, entry);
+  const wrote = writeEntry(storage, entry);
+  syncUnpersisted(chatId, isEmpty || wrote);
+  return wrote;
 }
 function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
   if (keptFiles.get(chatId)?.part === part) keptFiles.delete(chatId);
+  unpersistedTextDrafts.delete(chatId);
+  pendingConditionalClears.delete(chatId);
   const entry = entryFor(storage, { sync: true });
   if (entry.texts[chatId]?.part !== part) return;
   delete entry.texts[chatId];
@@ -28310,6 +28391,8 @@ function pruneDrafts(gone, storage = globalThis.localStorage) {
   if (gone.length === 0) return;
   for (const chatId of gone) {
     keptFiles.delete(chatId);
+    unpersistedTextDrafts.delete(chatId);
+    pendingConditionalClears.delete(chatId);
     const prefix = `${chatId}:`;
     for (const key of sentTexts.keys()) if (key.startsWith(prefix)) sentTexts.delete(key);
   }
@@ -28325,6 +28408,8 @@ function pruneDrafts(gone, storage = globalThis.localStorage) {
 }
 function forgetKeptFiles() {
   keptFiles.clear();
+  unpersistedTextDrafts.clear();
+  pendingConditionalClears.clear();
   sentTexts.clear();
 }
 
@@ -33759,7 +33844,7 @@ function registerReloadFlush(flush) {
 }
 function getUnsentReloadRisk() {
   let attachments = hasKeptDraftFiles();
-  let unpersistedText = false;
+  let unpersistedText = hasUnpersistedDraftTexts();
   for (const check of Array.from(reloadGuards)) {
     try {
       const result = check();
@@ -33850,6 +33935,8 @@ var knownDiskIdsByChat = /* @__PURE__ */ new Map();
 var storageSnapshotCache = /* @__PURE__ */ new WeakMap();
 var listeningFailedStorage = false;
 var MAX_CONFIRMED_PER_CHAT = 256;
+var FAILED_REC_PREFIX = `${STORAGE.failedSends}:rec:`;
+var FAILED_LAST_KEY = `${STORAGE.failedSends}:__last`;
 function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
   const hex = (len2) => {
@@ -33942,6 +34029,69 @@ function readRawFailedSends(storage) {
     return { ok: false, raw: null };
   }
 }
+function readPerRecordEntry(storage, id) {
+  if (!storage || typeof storage.getItem !== "function" || !id) return { ok: false, record: null };
+  try {
+    const raw = storage.getItem(`${FAILED_REC_PREFIX}${id}`);
+    if (raw === null || raw === void 0 || raw === "") return { ok: true, record: null };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || typeof parsed.chatKey !== "string" || parsed.chatKey === "") {
+      return { ok: true, record: null };
+    }
+    const clean = serializeFailedEntry(parsed.entry);
+    if (!clean || clean.id !== id) return { ok: true, record: null };
+    return { ok: true, record: { chatKey: parsed.chatKey, entry: clean } };
+  } catch {
+    return { ok: false, record: null };
+  }
+}
+function readAllDiskRecords(storage) {
+  const base = readRawFailedSends(storage);
+  if (!base.ok) return { ok: false, raw: null, disk: {} };
+  const parsed = parseFailedMap(base.raw);
+  const disk = {};
+  const byChatId = /* @__PURE__ */ new Map();
+  const addEntry = (chatKey, rawItem) => {
+    const clean = serializeFailedEntry(rawItem);
+    if (!clean || !chatKey) return;
+    let map = byChatId.get(chatKey);
+    if (!map) {
+      map = /* @__PURE__ */ new Map();
+      byChatId.set(chatKey, map);
+    }
+    map.set(clean.id, clean);
+  };
+  for (const [chatKey, list] of Object.entries(parsed)) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) addEntry(chatKey, item);
+  }
+  if (typeof storage.length === "number" && typeof storage.key === "function") {
+    for (let i = 0; i < storage.length; i += 1) {
+      let k = null;
+      try {
+        k = storage.key(i);
+      } catch {
+        continue;
+      }
+      if (typeof k !== "string" || !k.startsWith(FAILED_REC_PREFIX)) continue;
+      const id = k.slice(FAILED_REC_PREFIX.length);
+      const rec = readPerRecordEntry(storage, id);
+      if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry);
+    }
+  }
+  try {
+    const lastId = storage.getItem(FAILED_LAST_KEY);
+    if (typeof lastId === "string" && lastId !== "") {
+      const rec = readPerRecordEntry(storage, lastId);
+      if (rec.ok && rec.record) addEntry(rec.record.chatKey, rec.record.entry);
+    }
+  } catch {
+  }
+  for (const [chatKey, map] of byChatId.entries()) {
+    if (map.size > 0) disk[chatKey] = Array.from(map.values());
+  }
+  return { ok: true, raw: base.raw, disk };
+}
 function releaseRemovedEntryUrls(entry) {
   for (const item of entry?.items ?? []) {
     if (!item?.previewUrl) continue;
@@ -34032,9 +34182,13 @@ function mergeDiskSnapshotIntoMemory(disk, { notify: notify2 = false } = {}) {
             next.push(hydrated);
           }
         }
-      } else if (prevKnown.has(id) && op?.kind !== "upsert") {
+      } else if (prevKnown.has(id) && op?.kind !== "create") {
         chatChanged = true;
         unpersistedFailedIds.delete(id);
+        if (op?.kind === "update") {
+          ops.delete(id);
+          if (ops.size === 0) pendingOpsByChat.delete(chatKey);
+        }
         releaseRemovedEntryUrls(localEntry);
       } else {
         keptIds.add(id);
@@ -34062,103 +34216,152 @@ function mergeDiskSnapshotIntoMemory(disk, { notify: notify2 = false } = {}) {
 function hydrateFailedSends(storage = globalThis.localStorage, { notify: notify2 = false } = {}) {
   if (!storage || typeof storage !== "object" || typeof storage.getItem !== "function") return;
   if (storage === globalThis.localStorage) watchFailedSendsStorage();
-  const { ok, raw } = readRawFailedSends(storage);
+  const { ok, raw, disk } = readAllDiskRecords(storage);
   if (!ok) return;
+  const fingerprint = JSON.stringify(disk);
   const cached = storageSnapshotCache.has(storage) ? storageSnapshotCache.get(storage) : void 0;
-  if (cached !== void 0 && cached === raw) return;
-  storageSnapshotCache.set(storage, raw);
-  const disk = parseFailedMap(raw);
+  if (cached !== void 0 && cached === `${raw ?? ""}\0${fingerprint}`) return;
+  storageSnapshotCache.set(storage, `${raw ?? ""}\0${fingerprint}`);
   mergeDiskSnapshotIntoMemory(disk, { notify: notify2 });
 }
 function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage) {
   const targetKeys = chatKeys === null ? Array.from(pendingOpsByChat.keys()) : Array.from(new Set(Array.isArray(chatKeys) ? chatKeys : [chatKeys])).filter((key) => pendingOpsByChat.has(key));
   if (targetKeys.length === 0) return true;
-  const markUpsertsUnpersisted = () => {
+  const failCommit = (rollback) => {
+    rollback?.();
     for (const key of targetKeys) {
-      const ops = pendingOpsByChat.get(key);
-      if (!ops) continue;
-      for (const [id, op] of ops.entries()) {
-        if (op.kind === "upsert") unpersistedFailedIds.add(id);
+      for (const [id, op] of pendingOpsByChat.get(key) ?? []) {
+        if (op.kind === "create") unpersistedFailedIds.add(id);
       }
     }
+    return false;
   };
-  if (!storage || typeof storage !== "object") {
-    markUpsertsUnpersisted();
-    return false;
-  }
-  const read = readRawFailedSends(storage);
-  if (!read.ok) {
-    markUpsertsUnpersisted();
-    return false;
-  }
-  const disk = parseFailedMap(read.raw);
-  let diskChanged = false;
-  for (const key of targetKeys) {
-    const ops = pendingOpsByChat.get(key);
-    if (!ops || ops.size === 0) continue;
-    const beforeList = Array.isArray(disk[key]) ? disk[key].map(serializeFailedEntry).filter(Boolean) : [];
-    const nextList = beforeList.slice();
-    for (const [id, op] of ops.entries()) {
-      const at2 = nextList.findIndex((item) => item.id === id);
-      if (op.kind === "delete") {
-        if (at2 >= 0) {
-          nextList.splice(at2, 1);
+  if (!storage || typeof storage !== "object") return failCommit();
+  const writtenIds = /* @__PURE__ */ new Set();
+  const deletedIds = /* @__PURE__ */ new Set();
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const snap = readAllDiskRecords(storage);
+    const verify = snap.ok ? readRawFailedSends(storage) : snap;
+    if (!verify.ok) return failCommit();
+    if (verify.raw !== snap.raw) continue;
+    const disk = Object.fromEntries(Object.entries(snap.disk).map(([k, list]) => [k, list.slice()]));
+    let diskChanged = false;
+    const recordDeletes = [];
+    const recordWrites = [];
+    const createdRecIds = [];
+    const droppedStaleUpdates = [];
+    for (const key of targetKeys) {
+      const ops = pendingOpsByChat.get(key);
+      if (!ops || ops.size === 0) continue;
+      const nextList = disk[key] ?? [];
+      for (const [id, op] of ops.entries()) {
+        const at2 = nextList.findIndex((item) => item.id === id);
+        if (op.kind === "delete") {
+          deletedIds.add(id);
+          recordDeletes.push(id);
+          if (at2 >= 0) {
+            nextList.splice(at2, 1);
+            diskChanged = true;
+          }
+        } else if (op.entry && (op.kind === "create" || op.kind === "update")) {
+          if (op.kind === "update") {
+            const perRec = readPerRecordEntry(storage, id);
+            if (at2 < 0 && !(perRec.ok && perRec.record !== null)) {
+              droppedStaleUpdates.push({ chatKey: key, id });
+              continue;
+            }
+          } else if (at2 < 0) {
+            createdRecIds.push(id);
+          }
+          writtenIds.add(id);
+          recordWrites.push({ chatKey: key, id, entry: op.entry });
+          if (at2 >= 0) nextList[at2] = op.entry;
+          else nextList.push(op.entry);
           diskChanged = true;
         }
-      } else if (op.kind === "upsert" && op.entry) {
-        if (at2 >= 0) nextList[at2] = op.entry;
-        else nextList.push(op.entry);
+      }
+      if (nextList.length > 0) disk[key] = nextList;
+      else if (Object.prototype.hasOwnProperty.call(disk, key)) {
+        delete disk[key];
         diskChanged = true;
       }
     }
-    if (nextList.length > 0) disk[key] = nextList;
-    else if (Object.prototype.hasOwnProperty.call(disk, key)) {
-      delete disk[key];
-      diskChanged = true;
-    }
-  }
-  let nextRaw = read.raw;
-  if (diskChanged) {
+    const rollbackCreatedRecs = () => {
+      if (typeof storage.removeItem !== "function") return;
+      for (const id of createdRecIds) {
+        try {
+          storage.removeItem(`${FAILED_REC_PREFIX}${id}`);
+        } catch {
+        }
+      }
+    };
     try {
-      if (Object.keys(disk).length === 0) {
-        if (typeof storage.removeItem === "function") {
-          storage.removeItem(STORAGE.failedSends);
-          nextRaw = null;
-        } else if (typeof storage.setItem === "function") {
-          storage.setItem(STORAGE.failedSends, "{}");
-          nextRaw = "{}";
-        } else {
-          markUpsertsUnpersisted();
-          return false;
+      for (const id of recordDeletes) storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`);
+      if (recordWrites.length > 0 && typeof storage.setItem !== "function") return failCommit();
+      for (const rec of recordWrites) {
+        storage.setItem(`${FAILED_REC_PREFIX}${rec.id}`, JSON.stringify({ chatKey: rec.chatKey, entry: rec.entry }));
+        try {
+          storage.setItem(FAILED_LAST_KEY, rec.id);
+        } catch {
         }
-      } else {
-        if (typeof storage.setItem !== "function") {
-          markUpsertsUnpersisted();
-          return false;
-        }
-        nextRaw = JSON.stringify(disk);
-        storage.setItem(STORAGE.failedSends, nextRaw);
       }
     } catch {
-      markUpsertsUnpersisted();
-      return false;
+      return failCommit(rollbackCreatedRecs);
     }
-  }
-  storageSnapshotCache.set(storage, nextRaw);
-  for (const key of targetKeys) {
-    const ops = pendingOpsByChat.get(key);
-    if (ops) {
-      for (const id of ops.keys()) unpersistedFailedIds.delete(id);
+    let nextRaw = snap.raw;
+    if (diskChanged) {
+      try {
+        if (Object.keys(disk).length === 0) {
+          if (typeof storage.removeItem === "function") {
+            storage.removeItem(STORAGE.failedSends);
+            nextRaw = null;
+          } else if (typeof storage.setItem === "function") {
+            storage.setItem(STORAGE.failedSends, "{}");
+            nextRaw = "{}";
+          } else return failCommit(rollbackCreatedRecs);
+        } else {
+          if (typeof storage.setItem !== "function") return failCommit(rollbackCreatedRecs);
+          nextRaw = JSON.stringify(disk);
+          storage.setItem(STORAGE.failedSends, nextRaw);
+        }
+      } catch {
+        return failCommit(rollbackCreatedRecs);
+      }
+      try {
+        const lastAfter = storage.getItem(FAILED_LAST_KEY);
+        if (typeof lastAfter === "string" && lastAfter !== "" && !writtenIds.has(lastAfter) && !deletedIds.has(lastAfter)) {
+          const rec = readPerRecordEntry(storage, lastAfter);
+          if (rec.ok && rec.record && !(disk[rec.record.chatKey] ?? []).some((item) => item.id === rec.record.entry.id)) {
+            disk[rec.record.chatKey] = [...disk[rec.record.chatKey] ?? [], rec.record.entry];
+            nextRaw = JSON.stringify(disk);
+            storage.setItem?.(STORAGE.failedSends, nextRaw);
+          }
+        }
+      } catch {
+      }
+    }
+    for (const stale of droppedStaleUpdates) {
+      const list = pendingFailedByChat.get(stale.chatKey) ?? [];
+      const kept = list.filter((item) => item?.id !== stale.id);
+      if (kept.length > 0) pendingFailedByChat.set(stale.chatKey, kept);
+      else pendingFailedByChat.delete(stale.chatKey);
+      const removed = list.find((item) => item?.id === stale.id);
+      if (removed) releaseRemovedEntryUrls(removed);
+    }
+    storageSnapshotCache.set(storage, `${nextRaw ?? ""}\0${JSON.stringify(disk)}`);
+    for (const key of targetKeys) {
+      for (const id of pendingOpsByChat.get(key)?.keys() ?? []) unpersistedFailedIds.delete(id);
       pendingOpsByChat.delete(key);
     }
+    mergeDiskSnapshotIntoMemory(disk, { notify: false });
+    return true;
   }
-  mergeDiskSnapshotIntoMemory(disk, { notify: false });
-  return true;
+  return failCommit();
 }
 function persistFailedSends(chatKeys = null, storage = globalThis.localStorage) {
   return commitFailedSendOps(chatKeys, storage);
 }
-function upsertFailedSend(chatKey, entry, { storage = globalThis.localStorage } = {}) {
+function upsertFailedSend(chatKey, entry, { storage = globalThis.localStorage, create } = {}) {
   hydrateFailedSends(storage);
   if (!chatKey || !entry?.id) return true;
   const current2 = pendingFailedByChat.get(chatKey) ?? [];
@@ -34167,7 +34370,9 @@ function upsertFailedSend(chatKey, entry, { storage = globalThis.localStorage } 
   pendingFailedByChat.set(chatKey, next);
   const serialized = serializeFailedEntry(entry);
   if (!serialized) return true;
-  recordPendingOp(chatKey, entry.id, { kind: "upsert", entry: serialized });
+  const existingOp = pendingOpsByChat.get(chatKey)?.get(entry.id);
+  const isCreate = existingOp?.kind === "create" ? true : typeof create === "boolean" ? create : !knownDiskIdsByChat.get(chatKey)?.has(entry.id);
+  recordPendingOp(chatKey, entry.id, { kind: isCreate ? "create" : "update", entry: serialized });
   return commitFailedSendOps([chatKey], storage);
 }
 function deleteFailedSend(chatKey, entryId, { storage = globalThis.localStorage } = {}) {
@@ -34231,7 +34436,9 @@ function setFailedSendsForChat(chatKey, list, { storage = globalThis.localStorag
     const prevEntry = prevById.get(id);
     const prevSerialized = prevEntry ? serializeFailedEntry(prevEntry) : null;
     if (!prevEntry || JSON.stringify(prevSerialized) !== JSON.stringify(serialized)) {
-      recordPendingOp(chatKey, id, { kind: "upsert", entry: serialized });
+      const existingOp = pendingOpsByChat.get(chatKey)?.get(id);
+      const isCreate = existingOp?.kind === "create" || !prevEntry && !knownDiskIdsByChat.get(chatKey)?.has(id);
+      recordPendingOp(chatKey, id, { kind: isCreate ? "create" : "update", entry: serialized });
     }
   }
   if (next.length > 0) pendingFailedByChat.set(chatKey, next);
@@ -34466,8 +34673,10 @@ function pruneFailedSends(chatIds) {
   if (removedKeys.length > 0) commitFailedSendOps(removedKeys);
 }
 function clearFailedSends() {
+  const knownIds = /* @__PURE__ */ new Set();
   for (const list of pendingFailedByChat.values()) {
     for (const entry of list) {
+      if (entry?.id) knownIds.add(entry.id);
       for (const item of entry.items ?? []) {
         if (item?.previewUrl) {
           heldFailedUrls.delete(item.previewUrl);
@@ -34475,6 +34684,9 @@ function clearFailedSends() {
         }
       }
     }
+  }
+  for (const set of knownDiskIdsByChat.values()) {
+    for (const id of set) knownIds.add(id);
   }
   pendingFailedByChat.clear();
   pendingOpsByChat.clear();
@@ -34489,10 +34701,22 @@ function clearFailedSends() {
   const storage = globalThis.localStorage;
   if (storage && typeof storage === "object") {
     try {
-      if (typeof storage.removeItem === "function") storage.removeItem(STORAGE.failedSends);
+      if (typeof storage.removeItem === "function") {
+        storage.removeItem(STORAGE.failedSends);
+        storage.removeItem(FAILED_LAST_KEY);
+        for (const id of knownIds) storage.removeItem(`${FAILED_REC_PREFIX}${id}`);
+        if (typeof storage.length === "number" && typeof storage.key === "function") {
+          const toDelete = [];
+          for (let i = 0; i < storage.length; i += 1) {
+            const k = storage.key(i);
+            if (typeof k === "string" && k.startsWith(FAILED_REC_PREFIX)) toDelete.push(k);
+          }
+          for (const k of toDelete) storage.removeItem(k);
+        }
+      }
     } catch {
     }
-    storageSnapshotCache.set(storage, null);
+    storageSnapshotCache.set(storage, `\0{}`);
   }
   notifyFailedSends(null);
 }
