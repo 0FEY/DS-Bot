@@ -10,7 +10,7 @@ import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { replaceFile } from './files.js'
 import { looksLikeKey, looksSecret, writtenIn } from './memory.js'
-import { validateCapabilityName } from './capabilities.js'
+import { canBotEditCapability, validateCapabilityName } from './capabilities.js'
 import { BUILTIN_CAPABILITIES } from './catalog-skills.js'
 
 export const LEARNING = {
@@ -84,13 +84,16 @@ export function skillSystem() {
   ].join('\n')
 }
 
-// `learned`: this Bot's learned skills, in full. `library`: every other skill on the
-// team, by name and description. `declined`: proposals the user turned down.
-export function skillRequest({ bot, lines, learned = [], library = [], declined = [], language, limit = LEARNING.learnedMax }) {
+// `learned`: this Bot's editable learned skills, in full. `learnedCount`: total learned
+// skills counting toward `limit` (including shared ones that cannot be updated directly).
+// `library`: every other skill on the team, by name and description. `declined`: proposals the user turned down.
+export function skillRequest({ bot, lines, learned = [], learnedCount = learned.length, library = [], declined = [], language, limit = LEARNING.learnedMax }) {
   const parts = [`The Bot: ${bot.name}${bot.role ? `, ${bot.role}` : ''}.`]
   parts.push(learned.length === 0
-    ? 'This Bot has no learned skills yet.'
-    : `This Bot's learned skills (${learned.length} of ${limit}${learned.length >= limit ? '; at the limit, only update one' : ''}):\n${learned.map(skill => `<skill name="${skill.name}">\ndescription: ${skill.description}\n${skill.content}\n</skill>`).join('\n')}`)
+    ? (learnedCount === 0
+      ? 'This Bot has no learned skills yet.'
+      : `This Bot has ${learnedCount} of ${limit} learned skills${learnedCount >= limit ? ' (at the limit)' : ''}, none of which this Bot can edit directly.`)
+    : `This Bot's learned skills (${learnedCount} of ${limit}${learnedCount >= limit ? '; at the limit, only update one' : ''}):\n${learned.map(skill => `<skill name="${skill.name}">\ndescription: ${skill.description}\n${skill.content}\n</skill>`).join('\n')}`)
   if (library.length > 0) parts.push(`Other skills on the team:\n${library.map(skill => `- ${skill.name}: ${skill.description}`).join('\n')}`)
   if (declined.length > 0) parts.push(`Proposals the user declined. Do not propose them again unless this work shows something new:\n${declined.map(entry => `- ${entry.name}: ${entry.description}`).join('\n')}`)
   if (language) parts.push(`Write the description and the content in ${language}.`)
@@ -466,7 +469,11 @@ export function install(rt) {
   async function reviewSkill(bot, lines) {
     const skills = skillsOf()
     const learned = learnedOf(bot)
-    const editable = name => rt.canEditCapability(name, bot.id)
+    const editable = name => canBotEditCapability({
+      isMain: id => rt.isMain?.(id) === true,
+      bots: state.bots,
+      savedItems: state.capabilities?.items,
+    }, name, bot.id)
     // A learned skill this Bot cannot write (another Bot uses it directly or through a
     // pack, or it is no longer this Bot's own) never leaves the learned list: it still
     // belongs to the Bot and counts toward its limit. But it is not an update candidate,
@@ -480,6 +487,7 @@ export function install(rt) {
       bot,
       lines,
       learned: updatable.map(name => skills[name]),
+      learnedCount: learned.length,
       library,
       declined: data().declined.filter(entry => entry.kind !== 'agents'),
       language: writtenIn(lines.filter(line => line.startsWith('User: ')).map(line => line.slice(6)), rt.uiLanguage?.()),

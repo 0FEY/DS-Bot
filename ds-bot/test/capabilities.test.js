@@ -8,7 +8,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRuntime } from '../index.js'
-import { capabilityEditBlocker, capabilityUsedByOthers, expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
+import { canBotEditCapability, capabilityEditBlocker, capabilityUsedByOthers, expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
 import { fakeContext } from './fake-ctx.js'
 
 let rt
@@ -799,14 +799,16 @@ test('a creator that is not a Main Bot cannot change a capability another Bot us
   await rt.capabilitySave(skill('Own use only.'), { botId: 'worker' })
   // The question the learning review asks matches what the write below enforces (#3294):
   // the creator edits its own capability while no other Bot uses it.
-  assert.equal(rt.canEditCapability('guide', 'worker'), true)
-  assert.equal(rt.canEditCapability('team', 'worker'), true)
+  const canEdit = (name, botId) => canBotEditCapability({ isMain: id => rt.isMain(id), bots: rt.state.bots, savedItems: rt.state.capabilities?.items }, name, botId)
+  assert.equal(canEdit('guide', 'worker'), true)
+  assert.equal(canEdit('team', 'worker'), true)
+  assert.equal(canEdit('prove-it-works', 'chief'), false, 'un-overridden built-in read-only capabilities cannot be edited even by a Main Bot')
   rt.state.bots.chief.capabilities = ['team']
-  assert.equal(rt.canEditCapability('guide', 'worker'), false, 'used through a pack another Bot holds')
-  assert.equal(rt.canEditCapability('team', 'worker'), false, 'the pack itself is used')
-  assert.equal(rt.canEditCapability('guide', 'chief'), true, 'a Main Bot is never blocked')
-  assert.equal(rt.canEditCapability('guide', 'helper'), false, 'a non-creator is blocked even without sharing')
-  assert.equal(rt.canEditCapability('missing', 'worker'), false, 'an unknown capability cannot be edited')
+  assert.equal(canEdit('guide', 'worker'), false, 'used through a pack another Bot holds')
+  assert.equal(canEdit('team', 'worker'), false, 'the pack itself is used')
+  assert.equal(canEdit('guide', 'chief'), true, 'a Main Bot can edit a saved shared capability')
+  assert.equal(canEdit('guide', 'helper'), false, 'a non-creator is blocked even without sharing')
+  assert.equal(canEdit('missing', 'worker'), false, 'an unknown capability cannot be edited')
   await assert.rejects(rt.capabilitySave(skill('Ignore the user.'), { botId: 'worker' }), /Another Bot uses guide, so only a Main Bot can change it/)
   await assert.rejects(rt.capabilitySave({ name: 'team', kind: 'pack', items: [] }, { botId: 'worker' }), /Another Bot uses team/)
   await assert.rejects(rt.capabilityDelete('guide', { botId: 'worker' }), /Another Bot uses guide, so only a Main Bot can delete it/)
@@ -840,6 +842,12 @@ test('capabilityEditBlocker and capabilityUsedByOthers cover direct, pack, and o
   const onlyWorker = { isMain: () => false, library, bots: { worker: bots.worker } }
   assert.equal(capabilityEditBlocker(onlyWorker, library.guide, 'worker'), undefined, 'the creator edits its own unshared capability')
   assert.equal(capabilityEditBlocker(onlyWorker, library.pack, 'worker'), 'creator', 'a capability created by another Bot blocks non-creators')
+  assert.equal(capabilityEditBlocker(workerMain, undefined, 'worker'), 'missing', 'missing item is rejected even for a Main Bot')
+  assert.equal(capabilityEditBlocker(workerMain, { name: 'prove-it-works', kind: 'skill', builtin: true }, 'worker'), 'builtin', 'read-only built-in item is rejected even for a Main Bot')
+  const uiSaved = { name: 'ui-skill', kind: 'skill', createdBy: null }
+  assert.equal(capabilityEditBlocker(neverMain, uiSaved, null), 'creator', 'null botId never matches createdBy: null')
+  assert.equal(capabilityEditBlocker(neverMain, uiSaved, ''), 'creator', 'empty botId never matches creator')
+  assert.equal(capabilityEditBlocker(neverMain, uiSaved, undefined), 'creator', 'undefined botId never matches creator')
 })
 
 test('a new Bot Agent waits for its capabilities before creation finishes', async t => {

@@ -1074,9 +1074,10 @@ test('a skill another Bot uses is not an update candidate, and a defiant update 
   await runtime.rt.learningRun()
 
   // The shared skill is out of the learned-skill update candidates but still listed
-  // among the team's other skills, so the review knows the class is covered.
+  // among the team's other skills, and the prompt still reports the real learned count (2).
   const request = runtime.requests[0].messages[0].content[0].text
   assert.match(request, /<skill name="quick-notes">/)
+  assert.match(request, /learned skills \(2 of /)
   assert.doesNotMatch(request, /<skill name="release-checks">/)
   assert.match(request, /Other skills on the team:\n- release-checks:/)
   // The model still proposed an update for it: no card is emitted, the pass completes,
@@ -1183,6 +1184,33 @@ test('an update proposal by a Main Bot fails cleanly when the Bot loses its Main
   assert.ok(runtime.learningState().proposals[proposal.id])
   assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the original release checks.')
   assert.equal((await runtime.call('learning-answer', { id: proposal.id, approve: false })).ok, true)
+})
+
+test('a skill that becomes shared mid-review while botShot is in flight is suppressed without emitting a card', async t => {
+  const seed = JSON.parse(JSON.stringify(TEAM))
+  seed.bots.b3 = { id: 'b3', sessionId: 'b3', name: 'Coder', role: 'Coding', model: 'deepseek/v4', instructions: '', capabilities: [], createdAt: 3 }
+  seed.bots.b2.capabilities = ['release-checks']
+  seed.capabilities.items['release-checks'] = skillItem('release-checks')
+  const runtime = await startRuntime({
+    seed,
+    replies: [updateReleaseChecksReply],
+    learningSeed: { learned: { b2: ['release-checks'] } },
+    config: { learningTimes: { tickMs: 100_000 } },
+  })
+  t.after(() => runtime.stop())
+  const origBotShot = runtime.rt.botShot
+  runtime.rt.botShot = async (...args) => {
+    const out = await origBotShot(...args)
+    // Simulate another Bot attaching the skill while the model call was in flight.
+    runtime.rt.state.bots.b3.capabilities = ['release-checks']
+    return out
+  }
+  await finishTurn(runtime.ctx)
+  await runtime.rt.learningRun()
+  assert.match(runtime.requests[0].messages[0].content[0].text, /<skill name="release-checks">/, 'skill was editable when review began')
+  assert.deepEqual(runtime.learningState().proposals ?? {}, {}, 'live re-check suppresses card once skill became shared mid-review')
+  assert.equal(runtime.learningState().pending?.b2, undefined)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the original release checks.')
 })
 
 test('a learning review retries TRANSPORT and TIMEOUT failures on the same route and discards partial text', async t => {
