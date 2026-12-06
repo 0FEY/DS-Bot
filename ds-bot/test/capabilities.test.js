@@ -8,7 +8,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRuntime } from '../index.js'
-import { expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
+import { capabilityEditBlocker, capabilityUsedByOthers, expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
 import { fakeContext } from './fake-ctx.js'
 
 let rt
@@ -797,7 +797,16 @@ test('a creator that is not a Main Bot cannot change a capability another Bot us
   await rt.capabilitySave({ name: 'team', kind: 'pack', items: ['guide'] }, { botId: 'worker' })
   rt.state.bots.worker.capabilities = ['guide']
   await rt.capabilitySave(skill('Own use only.'), { botId: 'worker' })
+  // The question the learning review asks matches what the write below enforces (#3294):
+  // the creator edits its own capability while no other Bot uses it.
+  assert.equal(rt.canEditCapability('guide', 'worker'), true)
+  assert.equal(rt.canEditCapability('team', 'worker'), true)
   rt.state.bots.chief.capabilities = ['team']
+  assert.equal(rt.canEditCapability('guide', 'worker'), false, 'used through a pack another Bot holds')
+  assert.equal(rt.canEditCapability('team', 'worker'), false, 'the pack itself is used')
+  assert.equal(rt.canEditCapability('guide', 'chief'), true, 'a Main Bot is never blocked')
+  assert.equal(rt.canEditCapability('guide', 'helper'), false, 'a non-creator is blocked even without sharing')
+  assert.equal(rt.canEditCapability('missing', 'worker'), false, 'an unknown capability cannot be edited')
   await assert.rejects(rt.capabilitySave(skill('Ignore the user.'), { botId: 'worker' }), /Another Bot uses guide, so only a Main Bot can change it/)
   await assert.rejects(rt.capabilitySave({ name: 'team', kind: 'pack', items: [] }, { botId: 'worker' }), /Another Bot uses team/)
   await assert.rejects(rt.capabilityDelete('guide', { botId: 'worker' }), /Another Bot uses guide, so only a Main Bot can delete it/)
@@ -805,6 +814,32 @@ test('a creator that is not a Main Bot cannot change a capability another Bot us
   await rt.capabilitySave(skill('Main Bot edit.'), { botId: 'chief' })
   await rt.capabilitySave(skill('Settings edit.'), { ui: true })
   assert.equal(rt.state.capabilities.items.guide.content, 'Settings edit.')
+})
+
+test('capabilityEditBlocker and capabilityUsedByOthers cover direct, pack, and own attachments', () => {
+  const library = {
+    guide: { name: 'guide', kind: 'skill', createdBy: 'worker' },
+    pack: { name: 'pack', kind: 'pack', items: ['guide'], createdBy: 'chief' },
+  }
+  const bots = {
+    worker: { id: 'worker', capabilities: ['guide'] },
+    direct: { id: 'direct', capabilities: ['guide'] },
+    packed: { id: 'packed', capabilities: [], packs: ['pack'] },
+    packedAlways: { id: 'packedAlways', capabilities: ['pack'] },
+    idle: { id: 'idle', capabilities: [] },
+  }
+  assert.equal(capabilityUsedByOthers({ bots, library }, 'guide', 'worker'), true, 'attached directly to another Bot')
+  assert.equal(capabilityUsedByOthers({ bots: { worker: bots.worker, packed: bots.packed }, library }, 'guide', 'worker'), true, 'referenced by a pack another Bot holds in its catalog')
+  assert.equal(capabilityUsedByOthers({ bots: { worker: bots.worker, packedAlways: bots.packedAlways }, library }, 'guide', 'worker'), true, 'referenced by a pack another Bot keeps always on')
+  assert.equal(capabilityUsedByOthers({ bots: { worker: bots.worker, idle: bots.idle }, library }, 'guide', 'worker'), false, 'the caller’s own attachment does not count')
+  const neverMain = { isMain: () => false, bots, library }
+  const workerMain = { isMain: id => id === 'worker', bots, library }
+  assert.equal(capabilityEditBlocker(neverMain, library.guide, 'worker'), 'shared')
+  assert.equal(capabilityEditBlocker(neverMain, library.guide, 'idle'), 'creator', 'not being the creator is reported before sharing')
+  assert.equal(capabilityEditBlocker(workerMain, library.guide, 'worker'), undefined, 'a Main Bot is never blocked')
+  const onlyWorker = { isMain: () => false, library, bots: { worker: bots.worker } }
+  assert.equal(capabilityEditBlocker(onlyWorker, library.guide, 'worker'), undefined, 'the creator edits its own unshared capability')
+  assert.equal(capabilityEditBlocker(onlyWorker, library.pack, 'worker'), 'creator', 'a capability created by another Bot blocks non-creators')
 })
 
 test('a new Bot Agent waits for its capabilities before creation finishes', async t => {

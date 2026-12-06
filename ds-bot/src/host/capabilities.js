@@ -69,6 +69,27 @@ export function expandCapabilityNames(capabilities, library) {
   return expanded
 }
 
+// The edit-permission rules as pure functions so `editCheck` inside `install` and the
+// learning review share one source of truth and cannot drift: when a skill's update
+// proposal passes review but the write here refuses it, the approval card can never be
+// settled and blocks every later pass for that Bot (#3294).
+// Whether Bots other than `botId` use the capability: attached directly, or through a
+// pack they hold that references it. `library` is the merged built-in and saved map.
+export const capabilityUsedByOthers = ({ bots, library }, name, botId) => Object.values(bots ?? {}).some(bot => bot.id !== botId
+  && [...(bot.capabilities ?? []), ...(bot.packs ?? [])].some((attached) => {
+    const item = own(library, attached)
+    return attached === name || (item?.kind === 'pack' && (item.items ?? []).includes(name))
+  }))
+// Why `botId` cannot change or delete `item`: 'creator' when only its creator or a
+// Main Bot may, or 'shared' when another Bot uses it, so only a Main Bot may. Main
+// Bots are never blocked; undefined means the edit is allowed.
+export const capabilityEditBlocker = ({ isMain, bots, library }, item, botId) => {
+  if (isMain(botId)) return undefined
+  if (item.createdBy !== botId) return 'creator'
+  if (capabilityUsedByOthers({ bots, library }, item.name, botId)) return 'shared'
+  return undefined
+}
+
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const strings = value => {
   if (value === undefined) return []
@@ -169,16 +190,19 @@ export function install(rt) {
     const readOnly = rt.readOnly()
     if (readOnly !== undefined) throw new Error(readOnly)
   }
-  const allowedToEdit = (item, botId) => rt.isMain(botId) || item.createdBy === botId
-  const usedByOthers = (name, botId) => Object.values(state.bots).some(bot => bot.id !== botId
-    && [...(bot.capabilities ?? []), ...(bot.packs ?? [])].some((attached) => {
-      const item = own(library(), attached)
-      return attached === name || (item?.kind === 'pack' && (item.items ?? []).includes(name))
-    }))
+  const usedByOthers = (name, botId) => capabilityUsedByOthers({ bots: state.bots, library: library() }, name, botId)
+  const editBlocker = (item, botId) => capabilityEditBlocker({ isMain: id => rt.isMain(id), bots: state.bots, library: library() }, item, botId)
   // A creator that is not a Main Bot could otherwise rewrite what a Main Bot runs.
   const editCheck = (item, botId, verb) => {
-    if (!allowedToEdit(item, botId)) throw new Error(`Only ${item.createdBy ? 'its creator or a Main Bot' : 'a Main Bot'} can ${verb} ${item.name}.`)
-    if (!rt.isMain(botId) && usedByOthers(item.name, botId)) throw new Error(`Another Bot uses ${item.name}, so only a Main Bot can ${verb} it.`)
+    const blocker = editBlocker(item, botId)
+    if (blocker === 'creator') throw new Error(`Only ${item.createdBy ? 'its creator or a Main Bot' : 'a Main Bot'} can ${verb} ${item.name}.`)
+    if (blocker === 'shared') throw new Error(`Another Bot uses ${item.name}, so only a Main Bot can ${verb} it.`)
+  }
+  // The same permission `editCheck` enforces at write time, as a question the learning
+  // review asks before proposing an update a Bot could never approve (#3294).
+  const canEditCapability = (name, botId) => {
+    const item = own(library(), String(name ?? ''))
+    return item !== undefined && editBlocker(item, botId) === undefined
   }
   const buildItemInput = (body, { botId, ui }) => {
     const name = validateCapabilityName(body.name)
@@ -1143,6 +1167,7 @@ export function install(rt) {
   Object.assign(rt, {
     capabilitySave,
     capabilityDelete,
+    canEditCapability,
     dropOrphanCapabilities,
     capabilityEndpoint,
     capabilityLibraryView: libraryView,

@@ -266,7 +266,7 @@ export function agentsProblem(proposal, current) {
   return undefined
 }
 
-export function skillProblem(proposal, { skills, learned, limit = LEARNING.learnedMax }) {
+export function skillProblem(proposal, { skills, learned, editable, limit = LEARNING.learnedMax }) {
   if (proposal === undefined) return 'the answer is not a JSON object'
   const { action } = proposal
   if (action === 'none') return undefined
@@ -290,6 +290,9 @@ export function skillProblem(proposal, { skills, learned, limit = LEARNING.learn
     if (learned.length >= limit) return `the Bot already keeps ${limit} learned skills`
   } else {
     if (existing === undefined || existing.kind !== 'skill' || !learned.includes(name)) return `${name} is not a learned skill of this Bot`
+    // Re-validated against live team state at review time: a skill another Bot came to
+    // use cannot be written by this Bot, so its update card could never be approved (#3294).
+    if (editable !== undefined && !editable(name)) return `this Bot is not allowed to change ${name}`
     if (existing.content.trim() === content && existing.description.trim() === description) return 'the update changes nothing'
   }
   return undefined
@@ -463,11 +466,20 @@ export function install(rt) {
   async function reviewSkill(bot, lines) {
     const skills = skillsOf()
     const learned = learnedOf(bot)
-    const library = Object.values(skills).filter(item => !learned.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
+    const editable = name => rt.canEditCapability(name, bot.id)
+    // A learned skill this Bot cannot write (another Bot uses it directly or through a
+    // pack, or it is no longer this Bot's own) never leaves the learned list: it still
+    // belongs to the Bot and counts toward its limit. But it is not an update candidate,
+    // because approving its card would throw at write time and stall every later pass
+    // (#3294). The request lists it among the team's other skills instead, so the review
+    // still knows the class is covered; validation below re-checks permission against
+    // live state in case the model proposes an update anyway.
+    const updatable = learned.filter(editable)
+    const library = Object.values(skills).filter(item => !updatable.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
     const text = skillRequest({
       bot,
       lines,
-      learned: learned.map(name => skills[name]),
+      learned: updatable.map(name => skills[name]),
       library,
       declined: data().declined.filter(entry => entry.kind !== 'agents'),
       language: writtenIn(lines.filter(line => line.startsWith('User: ')).map(line => line.slice(6)), rt.uiLanguage?.()),
@@ -482,7 +494,7 @@ export function install(rt) {
       rt.warn('ds-bot: the skill review of %s proposed content containing a saved secret', bot.name)
       return undefined
     }
-    const problem = skillProblem(proposal, { skills, learned, limit: settings.learnedMax })
+    const problem = skillProblem(proposal, { skills, learned, editable, limit: settings.learnedMax })
     if (problem !== undefined) {
       rt.warn('ds-bot: the skill review of %s proposed nothing usable: %s', bot.name, problem)
       return undefined
