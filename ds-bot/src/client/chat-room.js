@@ -58,6 +58,11 @@ export const chatRoom = {
   setRight(width) { margin('right', width, roomRule().style) },
   /** The margin our own left column takes while the shell sidebar is collapsed. */
   setLeft(width) { margin('left', width, roomRule().style) },
+  /** The width full-width host rows must leave clear for our docked left column. */
+  setLeftInset(width) {
+    if (typeof document === 'undefined') return
+    document.documentElement.style.setProperty('--bt-left-inset', `${Math.max(0, Math.round(width))}px`)
+  },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on) {
     cancelAnimationFrame(roomHold)

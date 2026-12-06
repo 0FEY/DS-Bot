@@ -26780,6 +26780,7 @@ var SIDEBAR_MIN = 264;
 var SIDEBAR_MAX = 420;
 var FALLBACK_SIDEBAR_WIDTH = 280;
 var RAIL_SNAP = (RAIL_WIDTH + SIDEBAR_MIN) / 2;
+var measuredLeftInset = (panelRight, columnLeft, currentInset = 0) => currentInset + Math.max(0, panelRight - columnLeft);
 var nextCollapsedWidth = ({ measured, collapsed, animating = false, last }) => {
   if (animating) return last;
   if (collapsed === null) return 0;
@@ -42302,7 +42303,7 @@ var UI_CSS = ISLAND_CSS + CARD_CSS + SLIDER_CSS + DIALOG_CSS + CONTROLS_CSS;
 
 // src/client/styles-dsh.js
 var DSH_SHELL_CSS = `
-:root{--bt-chrome-top:var(--dsh-frame-chrome-top,0px);--bt-top-clearance:var(--dsh-frame-top-clearance,var(--dsh-windows-titlebar-height,0px));--bt-overlay-top:var(--dsh-frame-overlay-top,32px);--bt-titlebar-h:var(--dsh-windows-titlebar-height,0px);--bt-reply-font-default:var(--dsh-font-family-text-default,sans-serif)}
+:root{--bt-left-inset:0px;--bt-chrome-top:var(--dsh-frame-chrome-top,0px);--bt-top-clearance:var(--dsh-frame-top-clearance,var(--dsh-windows-titlebar-height,0px));--bt-overlay-top:var(--dsh-frame-overlay-top,32px);--bt-titlebar-h:var(--dsh-windows-titlebar-height,0px);--bt-reply-font-default:var(--dsh-font-family-text-default,sans-serif)}
 html body{--bt-content-fs:var(--dsh-content-font-size,14px);--bt-reply-font:var(--dsh-font-family-text);--bt-mono:var(--dsh-font-family-code,var(--dsh-font-mono,ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace))}
 [class*="_body"],[class*="_embeddedBody"]{--bt-chat-w:var(--dsh-chat-content-width,748px);--bt-composer-max-w:var(--dsh-composer-card-max-width,748px);--bt-composer-side:var(--dsh-composer-side-clearance,0px);--bt-composer-dock-inset:var(--dsh-composer-dock-inset,8px)}
 [class*="_composerStack"]{--bt-composer-gap:var(--dsh-composer-stack-gap,8px)}
@@ -42316,6 +42317,7 @@ html body{--bt-content-fs:var(--dsh-content-font-size,14px);--bt-reply-font:var(
 [class*="_frame"][data-sidebar-collapsed][data-rightbar-collapsed]:has(>[class*="_centerCol"] .bt-head)>[class*="_centerCol"]{grid-column:2!important;width:auto!important}
 }
 html[data-bt-collapsing] [class*="_frame"]:has(>[class*="_sidebarCol"]){transition:none!important}
+[data-shell-bottom]{padding-left:var(--bt-left-inset,0px)}
 .bt-bubble [class*="_markdown"]>*+*{margin-top:10px}
 .bt-bubble [class*="_markdown"]{color:inherit!important;font-size:inherit!important;line-height:inherit!important}
 .bt-bubble [class*="_markdown"] li+li{margin-top:6px}
@@ -42516,6 +42518,11 @@ var chatRoom = {
   /** The margin our own left column takes while the shell sidebar is collapsed. */
   setLeft(width) {
     margin("left", width, roomRule().style);
+  },
+  /** The width full-width host rows must leave clear for our docked left column. */
+  setLeftInset(width) {
+    if (typeof document === "undefined") return;
+    document.documentElement.style.setProperty("--bt-left-inset", `${Math.max(0, Math.round(width))}px`);
   },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on) {
@@ -61292,6 +61299,20 @@ function TeamSidebar(props) {
   collapsedWidthRef.current = collapsedWidth;
   const modeRef = (0, import_react58.useRef)(mode);
   modeRef.current = mode;
+  const correctRoom = () => {
+    if (typeof document === "undefined" || modeRef.current === "hidden" || activeDrag.current !== null) return;
+    if (document.querySelector("[data-animating]") !== null) return;
+    const state = slideRef.current;
+    if (state?.springs?.isRunning()) return;
+    const panel = document.querySelector(".bt-leftcol");
+    const column = document.querySelector("[data-bt-center]") ?? document.querySelector('[class*="_centerCol"]');
+    if (!panel || !column) return;
+    const current2 = Number.parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0;
+    const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current2);
+    if (Math.abs(next - current2) < 0.5) return;
+    if (state) state.finalMargin = next;
+    chatRoom.setLeft(next);
+  };
   const slideRef = (0, import_react58.useRef)(null);
   if (slideRef.current === null) {
     const snapPx2 = (value) => {
@@ -61364,7 +61385,10 @@ function TeamSidebar(props) {
         for (const pane of state.activePanes) pane.style.left = `${paneLeft}px`;
         return;
       }
-      if (typeof document !== "undefined") chatRoom.setLeft(state.finalMargin);
+      if (typeof document !== "undefined") {
+        chatRoom.setLeft(state.finalMargin);
+        correctRoom();
+      }
       state.clearInline(true);
       if (col) {
         delete col.dataset.sliding;
@@ -61385,6 +61409,7 @@ function TeamSidebar(props) {
     }
     if (mode !== "hidden") setHeldMode(mode);
     const docked = shown !== "drawer";
+    chatRoom.setLeftInset(mode === "hidden" ? 0 : pushed);
     if (activeDrag.current !== null) {
       state.springs.seed({ slide: targetSlide, margin: targetMargin, pane: pushed });
       state.docked = docked;
@@ -61449,10 +61474,39 @@ function TeamSidebar(props) {
     }
     state.springs.set({ slide: targetSlide, margin: targetMargin, pane: pushed }, curves, false);
   }, [mode, shown, ourWidth, pushed, targetMargin, targetSlide, collapsedWidth, frameSnap.viewport]);
+  (0, import_react58.useEffect)(() => {
+    if (typeof document === "undefined") return void 0;
+    const run2 = () => correctRoom();
+    run2();
+    const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run2) : 0;
+    const observer2 = typeof ResizeObserver === "function" ? new ResizeObserver(run2) : null;
+    const panel = document.querySelector(".bt-leftcol");
+    const column = document.querySelector("[data-bt-center]") ?? document.querySelector('[class*="_centerCol"]');
+    const hostSidebar = document.querySelector('[class*="_sidebarCol"]');
+    if (observer2 && panel) observer2.observe(panel);
+    if (observer2 && column) observer2.observe(column);
+    if (observer2 && hostSidebar) observer2.observe(hostSidebar);
+    const frame3 = document.querySelector('[class*="_frame"]');
+    frame3?.addEventListener?.("transitionend", run2);
+    hostSidebar?.addEventListener?.("transitionend", run2);
+    window.addEventListener?.("resize", run2);
+    const timers = [250, 700].map((ms) => setTimeout(run2, ms));
+    return () => {
+      if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
+      observer2?.disconnect();
+      frame3?.removeEventListener?.("transitionend", run2);
+      hostSidebar?.removeEventListener?.("transitionend", run2);
+      window.removeEventListener?.("resize", run2);
+      for (const timer3 of timers) clearTimeout(timer3);
+    };
+  }, [mode, shown, pushed, ourWidth, frameSnap.viewport]);
   (0, import_react58.useEffect)(() => () => {
     activeDrag.current?.cancel(false);
     slideRef.current?.stop(true);
-    if (typeof document !== "undefined") chatRoom.setLeft(null);
+    if (typeof document !== "undefined") {
+      chatRoom.setLeft(null);
+      chatRoom.setLeftInset(0);
+    }
   }, []);
   const startDrag = (event) => {
     if (event.button !== 0) return;

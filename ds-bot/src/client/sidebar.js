@@ -19,7 +19,7 @@ import { hostText, t } from './i18n.js'
 import { clientErrors } from './diagnostics.js'
 import { showsDshRow } from './dsh-offer.js'
 import { quietly } from './diagnostics.js'
-import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSidebarToggle } from './frame-layout.js'
+import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSidebarToggle, measuredLeftInset } from './frame-layout.js'
 import { chatRoom, dshCollapsed } from './chat-room.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { InboxEntry, waitLineOf, waitsOf } from './inbox-summary.js'
@@ -734,6 +734,24 @@ export function TeamSidebar(props) {
   collapsedWidthRef.current = collapsedWidth
   const modeRef = useRef(mode)
   modeRef.current = mode
+  // The host can fold its own sidebar track after this commit has painted. Follow
+  // the rendered overlap instead of the collapsed-width snapshot (#936): adding the
+  // visible overlap to the inset already applied converges without overshooting.
+  const correctRoom = () => {
+    if (typeof document === 'undefined' || modeRef.current === 'hidden' || activeDrag.current !== null) return
+    // While the shell slides its own sidebar, its in-between track is not settled.
+    if (document.querySelector('[data-animating]') !== null) return
+    const state = slideRef.current
+    if (state?.springs?.isRunning()) return
+    const panel = document.querySelector('.bt-leftcol')
+    const column = document.querySelector('[data-bt-center]') ?? document.querySelector('[class*="_centerCol"]')
+    if (!panel || !column) return
+    const current = Number.parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0
+    const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current)
+    if (Math.abs(next - current) < 0.5) return
+    if (state) state.finalMargin = next
+    chatRoom.setLeft(next)
+  }
   // One critically damped spring drives .bt-leftcol's transform, _centerCol's
   // left margin, and any open .bt-pane in the exact same animation frame commit.
   // Keeping all three on the same frame prevents the compositor thread from
@@ -816,7 +834,10 @@ export function TeamSidebar(props) {
         for (const pane of state.activePanes) pane.style.left = `${paneLeft}px`
         return
       }
-      if (typeof document !== 'undefined') chatRoom.setLeft(state.finalMargin)
+      if (typeof document !== 'undefined') {
+        chatRoom.setLeft(state.finalMargin)
+        correctRoom()
+      }
       state.clearInline(true)
       if (col) {
         delete col.dataset.sliding
@@ -838,6 +859,7 @@ export function TeamSidebar(props) {
     }
     if (mode !== 'hidden') setHeldMode(mode)
     const docked = shown !== 'drawer'
+    chatRoom.setLeftInset(mode === 'hidden' ? 0 : pushed)
     if (activeDrag.current !== null) {
       state.springs.seed({ slide: targetSlide, margin: targetMargin, pane: pushed })
       state.docked = docked
@@ -909,10 +931,44 @@ export function TeamSidebar(props) {
     }
     state.springs.set({ slide: targetSlide, margin: targetMargin, pane: pushed }, curves, false)
   }, [mode, shown, ourWidth, pushed, targetMargin, targetSlide, collapsedWidth, frameSnap.viewport])
+  // Follow the host frame after a mode switch: the shell may fold its sidebar track
+  // a frame later than our first paint, and a resize or a panel settle can move the
+  // column again. Observing the real boxes keeps the conversation clear (#936).
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const run = () => correctRoom()
+    run()
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : 0
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(run) : null
+    const panel = document.querySelector('.bt-leftcol')
+    const column = document.querySelector('[data-bt-center]') ?? document.querySelector('[class*="_centerCol"]')
+    // The host's own sidebar track can fold after this paint; follow its box too.
+    const hostSidebar = document.querySelector('[class*="_sidebarCol"]')
+    if (observer && panel) observer.observe(panel)
+    if (observer && column) observer.observe(column)
+    if (observer && hostSidebar) observer.observe(hostSidebar)
+    const frame = document.querySelector('[class*="_frame"]')
+    frame?.addEventListener?.('transitionend', run)
+    hostSidebar?.addEventListener?.('transitionend', run)
+    window.addEventListener?.('resize', run)
+    const timers = [250, 700].map(ms => setTimeout(run, ms))
+    return () => {
+      if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
+      observer?.disconnect()
+      frame?.removeEventListener?.('transitionend', run)
+      hostSidebar?.removeEventListener?.('transitionend', run)
+      window.removeEventListener?.('resize', run)
+      for (const timer of timers) clearTimeout(timer)
+    }
+  }, [mode, shown, pushed, ourWidth, frameSnap.viewport])
+
   useEffect(() => () => {
     activeDrag.current?.cancel(false)
     slideRef.current?.stop(true)
-    if (typeof document !== 'undefined') chatRoom.setLeft(null)
+    if (typeof document !== 'undefined') {
+      chatRoom.setLeft(null)
+      chatRoom.setLeftInset(0)
+    }
   }, [])
 
   // The edge drag: live while the pointer moves, the column's new state on release.

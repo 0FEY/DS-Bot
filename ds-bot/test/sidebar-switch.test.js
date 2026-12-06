@@ -856,8 +856,11 @@ test('slide spring keeps open .bt-pane pinned before first frame, settles cleanl
     assert.ok(Math.abs((300 + afterAbortTx) - afterAbortMl) < 0.01, `aborted drag collapse stays flush (${300 + afterAbortTx} vs ${afterAbortMl})`)
     for (let i = 0; i < 40 && rafQueue.size > 0; i++) stepFrame(16)
 
-    // 4. Non-zero collapsedWidth (56px host track): docked expand keeps 56 + margin === slide once past 56px.
+    // 4. Non-zero host track (56px): docked expand keeps 56 + margin === slide once past 56px.
+    // The measured track is the column's left edge minus the inset already applied; the
+    // host track stays 56 even when the frame snapshot lags behind.
     frame.collapsedWidth = 56
+    center.getBoundingClientRect = () => ({ x: 56, y: 0, top: 0, right: 56, bottom: 0, left: 56, width: 0, height: 0, toJSON() {} })
     render('open', 300)
     for (let i = 0; i < 6; i++) {
       stepFrame(16)
