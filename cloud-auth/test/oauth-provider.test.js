@@ -1758,6 +1758,10 @@ test('token exchange re-reads client config after atomic consumption, empty allo
     assert.equal(wrongSessionRes.headers.get('location'), null)
     const wrongBody = await wrongSessionRes.text()
     assert.equal(wrongBody.includes('secret-state-1'), false)
+    const txIdFromResume = new URL(resumeUrl).searchParams.get('tx')
+    const txStillPresent = await env.DB.prepare('SELECT id FROM oauth_transactions WHERE id = ?')
+      .bind(txIdFromResume).first()
+    assert.ok(txStillPresent, 'wrong-session resume must not delete the bound transaction')
 
     // Now revoke redirect_uri simultaneously with narrowed scope -> owning session gets local 400, no Location.
     await env.DB.prepare('UPDATE oauth_clients SET redirect_uris = ? WHERE client_id = ?')
@@ -1792,7 +1796,7 @@ test('token exchange re-reads client config after atomic consumption, empty allo
     assert.equal(bothRevokedPost.status, 400)
     assert.equal(bothRevokedPost.headers.get('location'), null)
 
-    // 4. Mid-request revocation AFTER client auth / BEFORE post-consumption check on /oauth2/token.
+    // 4. Mid-request revocation AFTER post-consumption check (during loadUserSummary) on /oauth2/token.
     await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ?, redirect_uris = ? WHERE client_id = ?')
       .bind('openid profile email', JSON.stringify([redirectUri]), 'r2-guard-app').run()
     const start3 = await handleRequest(new Request(
@@ -1817,20 +1821,21 @@ test('token exchange re-reads client config after atomic consumption, empty allo
     assert.ok(inflightCode)
 
     const origPrepare = env.DB.prepare.bind(env.DB)
-    let injected = false
+    let injectedToken = false
     env.DB.prepare = (sql) => {
       const stmt = origPrepare(sql)
-      if (!injected && sql.includes('UPDATE oauth_codes SET used_at')) {
+      if (!injectedToken && sql.includes('FROM users')) {
         const origBind = stmt.bind.bind(stmt)
         stmt.bind = (...args) => {
           const bound = origBind(...args)
-          const origRun = bound.run.bind(bound)
-          bound.run = async () => {
-            injected = true
-            // Admin commits scope narrowing right as the code is consumed.
+          const origFirst = bound.first.bind(bound)
+          bound.first = async () => {
+            const res = await origFirst()
+            injectedToken = true
+            // Admin narrows allowed_scopes AFTER post-consume client read & user load.
             await origPrepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
               .bind('openid profile', 'r2-guard-app').run()
-            return origRun()
+            return res
           }
           return bound
         }
@@ -1851,12 +1856,59 @@ test('token exchange re-reads client config after atomic consumption, empty allo
       }),
     }), env, { nowMs: now + 800 })
     env.DB.prepare = origPrepare
-    assert.equal(injected, true)
+    assert.equal(injectedToken, true)
     assert.equal(inflightTok.status, 400)
     const inflightBody = await inflightTok.json()
     assert.equal(inflightBody.error, 'invalid_grant')
     assert.equal('access_token' in inflightBody, false)
     assert.equal('id_token' in inflightBody, false)
+
+    // 5. Mid-request redirect_uri revocation AFTER issueOAuthCode during consent POST -> local 400, no Location, code deleted.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ?, redirect_uris = ? WHERE client_id = ?')
+      .bind('openid profile email', JSON.stringify([redirectUri]), 'r2-guard-app').run()
+    const start4 = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=r2-guard-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile')}`,
+      { headers: { cookie: `__Host-dsb_session=${sessionCookie}` } },
+    ), env, { nowMs: now + 900 })
+    const cHtml4 = await start4.text()
+    let injectedRedirect = false
+    env.DB.prepare = (sql) => {
+      const stmt = origPrepare(sql)
+      if (!injectedRedirect && sql.includes('INSERT INTO oauth_codes')) {
+        const origBind = stmt.bind.bind(stmt)
+        stmt.bind = (...args) => {
+          const bound = origBind(...args)
+          const origRun = bound.run.bind(bound)
+          bound.run = async () => {
+            const res = await origRun()
+            injectedRedirect = true
+            await origPrepare('UPDATE oauth_clients SET redirect_uris = ? WHERE client_id = ?')
+              .bind(JSON.stringify(['https://r2-guard.example/other-cb']), 'r2-guard-app').run()
+            return res
+          }
+          return bound
+        }
+      }
+      return stmt
+    }
+    const midRevokePost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${sessionCookie}`,
+      },
+      body: new URLSearchParams({
+        tx: extractInputValue(cHtml4, 'tx'),
+        csrf_token: extractInputValue(cHtml4, 'csrf_token'),
+        decision: 'allow',
+      }),
+    }), env, { nowMs: now + 1_000 })
+    env.DB.prepare = origPrepare
+    assert.equal(injectedRedirect, true)
+    assert.equal(midRevokePost.status, 400)
+    assert.equal(midRevokePost.headers.get('location'), null)
+    const unconsumed = await env.DB.prepare('SELECT code_hash FROM oauth_codes WHERE used_at IS NULL').bind().all()
+    assert.equal(unconsumed.results.length, 0, 'code issued before mid-request redirect_uri revocation must be deleted')
   } finally {
     resetRateLimits()
     env.DB.close()

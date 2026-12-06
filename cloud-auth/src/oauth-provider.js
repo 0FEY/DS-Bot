@@ -465,14 +465,6 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
       }), { status: 400 })
     }
 
-    client = await findOAuthClient(env, row.client_id)
-    if (!client || !client.redirect_uris.includes(row.redirect_uri)) {
-      await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(row.id).run()
-      return htmlResponse(renderErrorPage({
-        message: 'The requesting application is no longer authorized.',
-        code: 'invalid_client',
-      }), { status: 400 })
-    }
     tx = row
   } else {
     // Step A (RFC 6749 §4.1.2.1): Never redirect until client_id and redirect_uri are verified.
@@ -626,12 +618,20 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     }), { status: 403 })
   }
 
-  // Re-verify client config after async session/user lookups so revoked scopes or callbacks
-  // are never presented, auto-approved, or redirected to (RFC 6749 §4.1.2.1).
+  // Re-verify client config after session ownership check so revoked scopes or callbacks
+  // are never presented, auto-approved, or redirected to (RFC 6749 §4.1.2.1), and bound
+  // transactions are only ever deleted by their owning session.
+  const deleteOwnedTx = () => (
+    session
+      ? env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ? AND (session_id IS NULL OR session_id = ?)')
+        .bind(tx.id, session.id).run()
+      : env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ? AND session_id IS NULL')
+        .bind(tx.id).run()
+  )
   {
     const freshClient = await findOAuthClient(env, tx.client_id)
     if (!freshClient || !freshClient.redirect_uris.includes(tx.redirect_uri)) {
-      await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+      await deleteOwnedTx()
       return htmlResponse(renderErrorPage({
         message: 'The requesting application is no longer authorized.',
         code: 'invalid_client',
@@ -639,7 +639,20 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     }
     client = freshClient
     if (!isScopeSubsetAllowed(tx.scope, client)) {
-      await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+      const deleted = await deleteOwnedTx()
+      if ((deleted?.meta?.changes ?? 0) !== 1) {
+        return htmlResponse(renderErrorPage({
+          message: 'This authorization request has already been processed.',
+          code: 'invalid_request',
+        }), { status: 400 })
+      }
+      const redirectClient = await findOAuthClient(env, tx.client_id)
+      if (!redirectClient || !redirectClient.redirect_uris.includes(tx.redirect_uri)) {
+        return htmlResponse(renderErrorPage({
+          message: 'The requesting application is no longer authorized.',
+          code: 'invalid_client',
+        }), { status: 400 })
+      }
       return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
         error: 'invalid_scope',
         state: tx.state,
@@ -710,6 +723,14 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
       authTime: session.auth_time,
       nowMs,
     })
+    const finalClient = await findOAuthClient(env, tx.client_id)
+    if (!finalClient || !finalClient.redirect_uris.includes(tx.redirect_uri)) {
+      await env.DB.prepare('DELETE FROM oauth_codes WHERE code_hash = ?').bind(await sha256Hex(rawCode)).run()
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400 })
+    }
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       code: rawCode,
       state: tx.state,
@@ -894,6 +915,13 @@ export async function handleOAuth2IdpCallback(request, env, {
 
   if (upstreamError || !upstreamCode) {
     await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+    const currentClient = await findOAuthClient(env, tx.client_id)
+    if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400, extraHeaders: { 'set-cookie': updateLoginCookie } })
+    }
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: upstreamError === 'access_denied' ? 'access_denied' : 'server_error',
       state: tx.state,
@@ -1129,6 +1157,14 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
     authTime: session.auth_time,
     nowMs,
   })
+  const finalClient = await findOAuthClient(env, tx.client_id)
+  if (!finalClient || !finalClient.redirect_uris.includes(tx.redirect_uri)) {
+    await env.DB.prepare('DELETE FROM oauth_codes WHERE code_hash = ?').bind(await sha256Hex(rawCode)).run()
+    return htmlResponse(renderErrorPage({
+      message: 'The requesting application is no longer authorized.',
+      code: 'invalid_client',
+    }), { status: 400 })
+  }
   return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
     code: rawCode,
     state: tx.state,
@@ -1297,6 +1333,17 @@ export async function handleOAuth2Token(request, env, { issuer, nowMs, loadUserS
       ...(row.nonce ? { nonce: row.nonce } : {}),
       ...oidcClaims,
     }, { typ: 'JWT' })
+  }
+
+  // Re-read the client record right before emitting the response (after atomic consumption,
+  // user lookup, and token signing) so no revocation committed mid-request can slip through.
+  const finalClient = await findOAuthClient(env, client.client_id)
+  if (!finalClient) return invalidClient()
+  if (!finalClient.redirect_uris.includes(row.redirect_uri)) {
+    return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
+  }
+  if (!isScopeSubsetAllowed(row.scope, finalClient)) {
+    return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
   }
 
   return oauthJsonResponse(responseBody, { status: 200 })
