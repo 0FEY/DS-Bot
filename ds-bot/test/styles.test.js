@@ -519,3 +519,56 @@ test('Windows frameless right panel compacts drawer top and subhead below the ca
   assert.equal(mac.drawerTop.minHeight, '52px')
   assert.equal(mac.drawerTop.paddingTop, '11px')
 })
+
+test('lively alert question badge stays inside sidebar tile, row, and rail highlight bounds across its bounce', () => {
+  const { module } = bench([])
+  const css = module.exports.SHELL_CSS
+  const { window } = new JSDOM(`<!doctype html><html><head></head><body data-bt-motion="lively">
+    <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-badge bt-badge-alert" id="tile-q">?</span></span></div>
+    <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-badge bt-badge-alert" id="row-q">?</span></span></div>
+    <div class="bt-side bt-rail"><div class="bt-row"><span class="bt-mark" style="--bt-size:44px"><span class="bt-badge bt-badge-alert" id="rail-q">?</span></span></div></div>
+  </body></html>`)
+  const style = window.document.createElement('style')
+  style.textContent = css
+  window.document.head.appendChild(style)
+
+  const hopMatch = /@keyframes bt-q-ride\{[^\n]*20%\{transform:translateY\(var\(--bt-q-hop,(-?\d+(?:\.\d+)?)px\)\)\}/.exec(css)
+  assert.ok(hopMatch, 'bt-q-ride defines a bounded pixel hop rather than an unbounded --bt-size fraction')
+  const hopPx = Number(hopMatch[1])
+  assert.ok(hopPx < 0 && hopPx >= -4, `bt-q-ride hop (${hopPx}px) stays a subtle upward bounce`)
+
+  const ringPx = 1.5
+  const topPxOf = (id, fallback) => {
+    const cs = window.getComputedStyle(window.document.getElementById(id))
+    const raw = cs.getPropertyValue('--bt-q-top').trim()
+    return raw ? Number.parseFloat(raw) : fallback
+  }
+  const baseTopMatch = /body\[data-bt-motion=lively\] \.bt-badge-alert\{[^}]*top:var\(--bt-q-top,(-?\d+(?:\.\d+)?)px\)/.exec(css)
+  assert.ok(baseTopMatch, 'lively .bt-badge-alert reads --bt-q-top with pixel fallback')
+  const baseTop = Number(baseTopMatch[1])
+
+  // Derive each card's top clearance directly from computed CSS geometry so sidebar sizing changes stay verified:
+  // .bt-tile uses padding-top; .bt-rail .bt-row and .bt-row vertically center their 44px / 36px .bt-mark.
+  const tileEl = window.document.querySelector('.bt-tile')
+  const rowEl = window.document.querySelector('body > .bt-row')
+  const railRowEl = window.document.querySelector('.bt-rail .bt-row')
+  const tileClearance = Number.parseFloat(window.getComputedStyle(tileEl).paddingTop)
+  const railClearance = (Number.parseFloat(window.getComputedStyle(railRowEl).height) - 44) / 2
+  const rowClearance = (Number.parseFloat(window.getComputedStyle(rowEl).minHeight) - 36) / 2
+  assert.equal(tileClearance, 6)
+  assert.equal(railClearance, 6)
+  assert.equal(rowClearance, 9)
+
+  const cases = [
+    ['tile-q', tileClearance],
+    ['rail-q', railClearance],
+    ['row-q', rowClearance],
+  ]
+  for (const [id, clearance] of cases) {
+    const restTop = topPxOf(id, baseTop)
+    const restClearance = clearance + restTop - ringPx
+    const peakClearance = clearance + restTop + hopPx - ringPx
+    assert.ok(restClearance >= 4, `${id}: rest badge clears highlight top edge by ${restClearance.toFixed(1)}px`)
+    assert.ok(peakClearance >= 2, `${id}: bounced badge stays inside highlight top edge by ${peakClearance.toFixed(1)}px`)
+  }
+})
