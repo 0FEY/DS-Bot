@@ -259,14 +259,9 @@ function cutInlineHtml(html, text, limit) {
     const width = points(markup)
     const plainWidth = points(content)
     if (used + pending.length + width + endTags.length > limit || plainUsed + plainWidth > limit) {
-      // Telegram rejects a standalone blank message. Keep its whitespace in the
-      // fallback when it fits alongside the next visible content.
-      const blank = plain.trim() === ''
-      if (!blank) chunks.push({ html: body + close, text: plain })
-      if (!blank || plainUsed + plainWidth > limit) {
-        plain = ''
-        plainUsed = 0
-      }
+      if (plain !== '') chunks.push({ html: body + close, text: plain })
+      plain = ''
+      plainUsed = 0
       body = tags.map(name => `<${name}>`).join('')
       used = body.length
       pending = ''
@@ -288,10 +283,14 @@ function cutInlineHtml(html, text, limit) {
       if (link !== undefined) return undefined
       link = { start: match.index, url: unescapeHtml(href), depth: tags.length, label: '', formatted: false }
     } else if (endLink !== undefined) {
-      if (link === undefined || tags.length !== link.depth || link.label === '') return undefined
+      if (link === undefined || tags.length !== link.depth) return undefined
       // Keep the label and its plain-text destination in the same chunk.
       const content = !link.formatted && link.label === link.url ? link.url : `${link.label} (${link.url})`
-      if (!append(html.slice(link.start, match.index + token.length), content)) return undefined
+      const markup = html.slice(link.start, match.index + token.length)
+      const wrapperWidth = tags.reduce((width, name) => width + name.length * 2 + 5, 0)
+      if (link.label.trim() === '' || points(markup) + wrapperWidth > limit || points(content) > limit) {
+        for (const char of content) if (!append(escapeHtml(char), char)) return undefined
+      } else if (!append(markup, content)) return undefined
       link = undefined
     } else if (tag !== undefined) {
       if (closing) {
@@ -311,11 +310,7 @@ function cutInlineHtml(html, text, limit) {
   return chunks
 }
 
-function cutInlineLine(html, text, limit) {
-  const formatted = cutInlineHtml(html, text, limit)
-  if (formatted !== undefined) return formatted
-  // An indivisible link or formatting wrapper can exceed the budget by itself.
-  // In that case keep all the fallback text and send it escaped rather than emit broken HTML.
+function cutEscapedText(text, limit) {
   const chunks = []
   let part = { html: '', text: '' }
   let used = 0
@@ -333,6 +328,39 @@ function cutInlineLine(html, text, limit) {
   }
   if (part.text !== '') chunks.push(part)
   return chunks
+}
+
+function withoutBlankTelegramChunks(chunks, limit) {
+  const visible = []
+  let whitespace = { html: '', text: '' }
+  const within = (space, content) => codeUnitIndex(space, Math.max(0, Math.floor(limit) - points(content)))
+  const add = ({ html, text }) => {
+    const body = unescapeHtml(html.replace(/<[^>]*>/g, ''))
+    if (body.trim() === '') {
+      if (text.trim() !== '') {
+        for (const part of cutEscapedText(text, limit)) add(part)
+        return
+      }
+      // A blank chunk isn't a valid Telegram message, but its whitespace can
+      // still fit next to the visible text in either neighboring message.
+      for (const field of ['html', 'text']) {
+        const blank = field === 'html' ? body : text
+        const previous = visible.at(-1)
+        const cut = previous === undefined ? 0 : within(blank, previous[field])
+        if (cut > 0) previous[field] += blank.slice(0, cut)
+        whitespace[field] += blank.slice(cut)
+      }
+      return
+    }
+    if (text.trim() === '') text = body
+    visible.push({
+      html: whitespace.html.slice(0, within(whitespace.html, html)) + html,
+      text: whitespace.text.slice(0, within(whitespace.text, text)) + text,
+    })
+    whitespace = { html: '', text: '' }
+  }
+  for (const chunk of chunks) add(chunk)
+  return visible
 }
 
 // Split oversized blocks at line boundaries and code fences into several fenced blocks.
@@ -360,7 +388,7 @@ function forceCut(block, limit, lines) {
         text = lineText
         continue
       }
-      const parts = cutInlineLine(lineHtml, lineText, limit)
+      const parts = cutInlineHtml(lineHtml, lineText, limit) ?? cutEscapedText(lineText, limit)
       const last = parts.pop()
       for (const part of parts) chunks.push(part)
       if (last !== undefined) ({ html, text } = last)
@@ -569,5 +597,5 @@ export function chunkTelegram(markdown, limit = 4096) {
     chunks.push(...forceCut(block, limit, lines))
   }
   flush()
-  return chunks
+  return withoutBlankTelegramChunks(chunks, limit)
 }

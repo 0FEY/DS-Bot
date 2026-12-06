@@ -489,9 +489,9 @@ function editedPair(text, sentLength) {
     // Nothing came after the sent part: the message keeps exactly the chunk it showed.
     return chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   }
-  if (tailChunks.length > 1) {
-    // The appended tail alone exceeds one message. Keep the full trailing suffix of the
-    // answer, matching Discord and Feishu.
+  if (tailChunks.length > 1 || points(tail.slice(tail.trimEnd().length)) >= TEXT_LIMIT) {
+    // The appended tail alone exceeds one message, including padding the chunker
+    // may have dropped. Keep its full visible suffix, matching Discord and Feishu.
     return plainTailPair(tail, TEXT_LIMIT) ?? chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   }
   const tailPair = tailChunks[0]

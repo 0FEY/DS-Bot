@@ -429,7 +429,7 @@ test('IM preserves literal backticks and emphasis markers inside multi-backtick 
     ['` a `', '<code> a </code>', ' a '],
   ]
   for (const [markdown, html, text] of cases) {
-    assert.deepEqual(chunkTelegram(markdown), [{ html, text }], markdown)
+    assert.deepEqual(chunkTelegram(markdown), text.trim() === '' ? [] : [{ html, text }], markdown)
     assert.equal(toPlain(markdown), text, markdown)
   }
 })
@@ -540,6 +540,30 @@ test('Telegram falls back to escaped text when one inline link cannot fit', () =
   const chunks = chunkTelegram(markdown, 45)
   assert.ok(chunks.every(({ html, text }) => text !== '' && html.length <= 45 && html === text.replaceAll('&', '&amp;')))
   assert.equal(chunks.map(chunk => chunk.text).join(''), 'Open (' + url + ')')
+})
+
+test('an indivisible Telegram link does not remove surrounding formatting', () => {
+  const url = 'https://example.invalid/' + 'x'.repeat(40)
+  const markdown = `**Keep** [Open](${url}) **end**`
+  const chunks = chunkTelegram(markdown, 40)
+  assert.ok(chunks[0].html.startsWith('<b>Keep</b> '))
+  assert.ok(chunks.at(-1).html.endsWith(' <b>end</b>'))
+  assert.equal(chunks.map(chunk => chunk.text).join(''), toPlain(markdown))
+})
+
+test('Telegram merges only the whitespace that fits beside visible chunks', () => {
+  const first = 'x'.repeat(20)
+  assert.deepEqual(chunkTelegram(first + ' '.repeat(20) + 'next', 20), [
+    { html: first, text: first },
+    { html: ' '.repeat(16) + 'next', text: ' '.repeat(16) + 'next' },
+  ])
+  assert.deepEqual(chunkTelegram('~~' + ' '.repeat(12) + 'end~~', 5), [
+    { html: '  end', text: '  end' },
+  ])
+  assert.deepEqual(chunkTelegram('```\n \n```'), [])
+  assert.deepEqual(chunkTelegram('[ ](https://x)'), [
+    { html: '  (https://x)', text: '  (https://x)' },
+  ])
 })
 
 test('Telegram does not send leading whitespace as a separate chunk before a limit-sized link', () => {
