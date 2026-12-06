@@ -32,7 +32,6 @@ export const CONTEXT_ONLY_SOURCE_FORMS = new Set([
   'snapshot',
   'instructions',
   'catalog',
-  'recall',
 ])
 
 export const isSilentBotSource = source => source?.kind === SOURCE_KIND

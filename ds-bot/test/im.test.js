@@ -6370,52 +6370,59 @@ test('#3337: Telegram bound group reply survives workspace instruction load/refr
   assert.equal(t3[0].chat.key, 'g1')
   assert.equal(t3[0].text, '**Writer**: reply-3')
 
-  // Turn 4: other DSH context forms (skill-invocation, catalog, recall) also keep the origin.
+  // Turn 4: other safe DSH context forms (skill-invocation, catalog) also keep the origin.
   const t4 = await runGroupTurn(4, '@fakebot ping 4', [
     { source: { kind: 'skill-invocation', name: 'demo', form: 'instructions' }, content: [{ type: 'text', text: 'skill' }] },
     { source: { kind: 'custom-catalog', form: 'catalog' }, content: [{ type: 'text', text: 'catalog' }] },
-    { source: { kind: 'session-reference', form: 'recall' }, content: [{ type: 'text', text: 'recall' }] },
   ])
   assert.equal(t4.length, 1)
   assert.equal(t4[0].chat.key, 'g1')
   assert.equal(t4[0].text, '**Writer**: reply-4')
   assert.equal(warnings.length, 0, 'no withheld warning during normal context-only injections')
 
-  // Isolation 1: non-IM (Web/Desktop) user message joining the turn still drops origin.
-  const t5 = await runGroupTurn(5, '@fakebot ping 5', [{
+  // Isolation 1: cross-session recall (form: 'recall', e.g. session-reference) must still drop origin and withhold.
+  const t5Recall = await runGroupTurn(5, '@fakebot ping recall', [{
+    source: { kind: 'session-reference', form: 'recall' },
+    content: [{ type: 'text', text: 'private text from another session' }],
+  }])
+  assert.equal(t5Recall.length, 0, 'cross-session recall joining a group turn must still withhold IM reply')
+  assert.ok(warnings.some(args => args[1] === 'turn origin was dropped or mixed'))
+
+  // Isolation 2: non-IM (Web/Desktop) user message joining the turn still drops origin.
+  const t5 = await runGroupTurn(6, '@fakebot ping 5', [{
     source: { kind: 'user' },
     content: [{ type: 'text', text: 'desktop interruption' }],
   }])
   assert.equal(t5.length, 0, 'non-IM input joining a group turn must still withhold IM reply')
   assert.ok(warnings.some(args => args[1] === 'turn origin was dropped or mixed'))
 
-  // Isolation 2: another Telegram group joining the same turn still mixes and withholds.
+  // Isolation 3: another Telegram group joining the same turn still mixes and withholds.
   const beforeMixed = s.fake.sent.length
   await gm(s, 'u1', '@fakebot from g1', { mentioned: true, chat: { key: 'g1', kind: 'group', title: 'Private Group' } })
   const req1 = s.prompts.at(-1).requestId
   await gm(s, 'u1', '@fakebot from g2', { mentioned: true, chat: { key: 'g2', kind: 'group', title: 'Other Group' } })
   const req2 = s.prompts.at(-1).requestId
-  s.emitEvent(roomSid, 'turn/start', { turn: 6 })
+  s.emitEvent(roomSid, 'turn/start', { turn: 7 })
   s.emitEvent(roomSid, 'user/message', { source: { kind: 'user', rpcId: req1 }, content: [{ type: 'text', text: 'from g1' }] })
   s.emitEvent(roomSid, 'user/message', { source: { kind: 'user', rpcId: req2 }, content: [{ type: 'text', text: 'from g2' }] })
-  s.rt.logRoom(room, { who: 'Writer', botId: 'b', text: 'reply-6' })
-  s.emitEvent(roomSid, 'turn/end', { turn: 6, reason: { kind: 'completed' } })
+  s.rt.logRoom(room, { who: 'Writer', botId: 'b', text: 'reply-7' })
+  s.emitEvent(roomSid, 'turn/end', { turn: 7, reason: { kind: 'completed' } })
   await s.flush()
   assert.equal(s.fake.sent.length, beforeMixed, 'conflicting IM group claims must still withhold reply')
 
-  // Isolation 3: rebinding g1 away from r1 mid-turn still blocks reply to g1.
+  // Isolation 4: rebinding g1 away from r1 mid-turn still blocks reply to g1.
   const beforeRebind = s.fake.sent.length
   await gm(s, 'u1', '@fakebot before rebind', { mentioned: true, chat: { key: 'g1', kind: 'group', title: 'Private Group' } })
   const req3 = s.prompts.at(-1).requestId
-  s.emitEvent(roomSid, 'turn/start', { turn: 7 })
+  s.emitEvent(roomSid, 'turn/start', { turn: 8 })
   s.emitEvent(roomSid, 'user/message', { source: { kind: 'user', rpcId: req3 }, content: [{ type: 'text', text: 'before rebind' }] })
   s.emitEvent(roomSid, 'user/message', {
     source: { kind: 'agent-instructions', form: 'instructions', changes: [{ action: 'update', scope: 'workspace', path: 'AGENTS.md' }] },
     content: [{ type: 'text', text: '# Refreshed' }],
   })
   await s.rt.imEndpoint('im-chat', { id: conn.id, chatKey: 'g1', target: { botId: 'a' } })
-  s.rt.logRoom(room, { who: 'Writer', botId: 'b', text: 'reply-7' })
-  s.emitEvent(roomSid, 'turn/end', { turn: 7, reason: { kind: 'completed' } })
+  s.rt.logRoom(room, { who: 'Writer', botId: 'b', text: 'reply-8' })
+  s.emitEvent(roomSid, 'turn/end', { turn: 8, reason: { kind: 'completed' } })
   await s.flush()
   assert.equal(s.fake.sent.length, beforeRebind, 'rebound group must still not receive the old room reply')
 })

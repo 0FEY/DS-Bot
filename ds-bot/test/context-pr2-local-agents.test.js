@@ -218,12 +218,13 @@ test('R1: isContextOnlyMessage classifies clocks, memory snapshots/updates/recal
   for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'agent-instructions', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
     assert.equal(isContextOnlyMessage(user('u', 'ctx', { kind })), true, kind)
   }
-  for (const form of ['snapshot', 'instructions', 'catalog', 'recall']) {
+  for (const form of ['snapshot', 'instructions', 'catalog']) {
     assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), true, form)
   }
-  for (const form of ['notice', 'relay']) {
+  for (const form of ['notice', 'relay', 'recall']) {
     assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), false, form)
   }
+  assert.equal(isContextOnlyMessage(user('u', 'session ref', { kind: 'session-reference', form: 'recall' })), false)
   for (const role of ['note', 'cancelled', 'stopped', 'update']) {
     assert.equal(isContextOnlyMessage(user('u', 'notice', { kind: 'bot', role })), true, role)
   }
