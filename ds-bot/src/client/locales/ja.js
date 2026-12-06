@@ -1,6 +1,19 @@
 // Japanese (ja) localization for DS Bot client and DSH settings namespaces.
 
 export const JA = {
+  'Starting': '開始中',
+  'Ended': '終了',
+  'View {name}’s group activity': '{name} のグループ活動を表示',
+  'Activity for {name}': '{name} の活動',
+  'Group message': 'グループメッセージ',
+  'Assignment': '割り当て',
+  'Recent error': '最近のエラー',
+  'Execution': '実行',
+  'Execution · Step {step}': '実行 · ステップ {step}',
+  'Showing recent activity only.': '最近のアクティビティのみ表示しています。',
+  'Bot output': 'Bot の出力',
+  'Step {step}': 'ステップ {step}',
+  'No execution steps recorded yet.': '実行ステップはまだ記録されていません。',
   'Could not load earlier messages': '以前のメッセージを読み込めませんでした',
   'Message is further back; scroll up to load more': 'さらに以前のメッセージです。上にスクロールして読み込んでください',
   'Message not found in history': '履歴にこのメッセージが見つかりませんでした',

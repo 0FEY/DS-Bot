@@ -312,9 +312,11 @@ export function install(rt) {
   const queueRoomMessage = (roomId, item) => roomInbox.set(roomId, [...(roomInbox.get(roomId) ?? []), item])
   // Member turns of a group round the user stopped: what they end with stays out of the group.
   const stoppedRoomTurns = new Set()
-  // Running DSH subagents spawned by each Bot Session: parentSessionId -> Map<childId, {childId, label?, since}>.
-  /** @type {Map<string, Map<string, {childId:string, label?:string, since:number}>>} */
+  // Running DSH subagents spawned by each Bot Session: parentSessionId -> Map<childId, info>.
+  /** @type {Map<string, Map<string, {childId:string, label?:string, since:number, parentTurn?:number, workId?:string}>>} */
   const subagentsByParent = new Map()
+  const stoppedRoomBackgroundTurns = new Map()
+  const roomJobTurns = new Map()
   /** @type {Map<string, string>} childId -> parentSessionId */
   const subagentParent = new Map()
   // Subagent child IDs and parent Sessions whose subagents were stopped by the user;
@@ -373,6 +375,7 @@ export function install(rt) {
       childId,
       label: redact(label) || existing?.label || subagentLabelFromCall(parentEntry, redact),
       since: existing?.since ?? since,
+      parentTurn: existing?.parentTurn ?? parentEntry?.turn,
       ...(typeof workId === 'string' && workId !== '' ? { workId } : {}),
     })
     if (rt.groupOwners.has(parentId)) {
@@ -420,6 +423,49 @@ export function install(rt) {
   }
 
   const hasSubagents = id => (subagentsByParent.get(id)?.size ?? 0) > 0
+  rt.activeRoomSubagentTurn = (id, { since, turn, afterSince } = {}) => {
+    for (const sub of subagentsByParent.get(id)?.values() ?? []) {
+      if (sub.parentTurn === undefined) continue
+      if (turn !== undefined) {
+        if (sub.parentTurn === turn) return sub.parentTurn
+        continue
+      }
+      if (sub.since === since) return sub.parentTurn
+      if (afterSince === true && Number.isFinite(since) && sub.since >= since) return sub.parentTurn
+    }
+    return undefined
+  }
+  rt.liveRoomActivityJobTurn = (id, { except } = {}) => {
+    const jobTurns = roomJobTurns.get(id)
+    if (jobTurns === undefined) return undefined
+    const running = new Set((rt.runningJobs?.(id) ?? []).map(job => job.id))
+    let found
+    for (const [jobId, jobTurn] of jobTurns) {
+      if (!running.has(jobId) || jobTurn === except) continue
+      found = jobTurn
+    }
+    return found
+  }
+  const noteStoppedRoomBackground = (id, turn) => {
+    const key = `${id}:${turn}`
+    stoppedRoomBackgroundTurns.delete(key)
+    stoppedRoomBackgroundTurns.set(key, Date.now())
+    if (stoppedRoomBackgroundTurns.size > STOPPED_KEPT) {
+      stoppedRoomBackgroundTurns.delete(stoppedRoomBackgroundTurns.keys().next().value)
+    }
+  }
+  rt.stoppedRoomBackgroundAt = (id, turn) => stoppedRoomBackgroundTurns.get(`${id}:${turn}`)
+  const roomActivityJobIds = (id, turn) => {
+    const jobTurns = roomJobTurns.get(id)
+    return jobTurns === undefined ? [] : (rt.runningJobs?.(id) ?? [])
+      .filter(job => jobTurns.get(job.id) === turn).map(job => job.id)
+  }
+  rt.hasRoomActivityJobs = (id, turn) => roomActivityJobIds(id, turn).length > 0
+  rt.canStopRoomActivity = (id, turn) => {
+    const liveTurn = live.get(id)?.turn
+    return liveTurn === turn || (liveTurn === undefined
+      && (rt.activeRoomSubagentTurn(id, { turn }) === turn || rt.hasRoomActivityJobs(id, turn)))
+  }
 
   const subagentsForWork = (sessionId, workId) => {
     if (typeof sessionId !== 'string' || sessionId === '' || typeof workId !== 'string' || workId === '') return []
@@ -496,7 +542,7 @@ export function install(rt) {
       if (ids !== undefined && ids.size > 0) return false
       return stoppedToolJobSessions.has(sessionId)
     }
-    return (ids !== undefined && ids.size > 0) || stoppedToolJobSessions.has(sessionId)
+    return stoppedToolJobSessions.has(sessionId)
   }
 
   const suppressToolJobs = (sessionId) => {
@@ -517,26 +563,27 @@ export function install(rt) {
     void (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).then(agent => agent?.cancel?.(reason, { keepInbox: true })).catch(() => {})
   }
 
-  function clearQueuedToolJobNotices(sessionId) {
+  function clearQueuedToolJobNotices(sessionId, jobIds, agent = liveAgentInMemory(sessionId)) {
     if (typeof sessionId !== 'string' || sessionId === '') return 0
-    const agent = liveAgentInMemory(sessionId)
     if (agent === undefined) return 0
     let removed = 0
     for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-      if (message?.source?.kind === 'tool-jobs') {
+      if (message?.source?.kind === 'tool-jobs'
+        && (jobIds === undefined || jobIds.has(extractToolJobId(message.source, message.content)))) {
         if (agent.inbox.remove(message.id)) removed += 1
       }
     }
     return removed
   }
 
-  async function stopSessionJobs(sessionId, reason = 'stopped') {
+  async function stopSessionJobs(sessionId, reason = 'stopped', { jobIds, agent } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return false
     const jobs = serviceOf(ctx, 'jobs')
-    const active = rt.runningJobs?.(sessionId) ?? []
+    const active = (rt.runningJobs?.(sessionId) ?? []).filter(job => jobIds === undefined || jobIds.has(job.id))
     let killedAny = false
+    if (jobIds !== undefined) for (const jobId of jobIds) rememberStoppedJobId(sessionId, jobId)
     for (const job of active) {
-      rememberStoppedJobId(sessionId, job.id)
+      if (jobIds === undefined) rememberStoppedJobId(sessionId, job.id)
       try {
         const res = await jobs?.kill?.(job.id, sessionId, reason)
         if (res !== 'already-finished') killedAny = true
@@ -546,8 +593,8 @@ export function install(rt) {
         }
       }
     }
-    const cleared = clearQueuedToolJobNotices(sessionId)
-    if (active.length > 0 || cleared > 0) suppressToolJobs(sessionId)
+    const cleared = clearQueuedToolJobNotices(sessionId, jobIds, agent)
+    if (jobIds === undefined && (active.length > 0 || cleared > 0)) suppressToolJobs(sessionId)
     return killedAny || active.length > 0 || cleared > 0
   }
 
@@ -621,6 +668,12 @@ export function install(rt) {
       childIds = descendantSubagentIds(sessionId)
     }
     if (childIds.length === 0) return false
+    if (rt.groupOwners.has(sessionId) && map !== undefined) {
+      for (const childId of childIds) {
+        const turn = map.get(childId)?.parentTurn
+        if (turn !== undefined) noteStoppedRoomBackground(sessionId, turn)
+      }
+    }
     if (scoped) {
       if (map !== undefined) {
         for (const childId of childIds) map.delete(childId)
@@ -654,6 +707,32 @@ export function install(rt) {
         : (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(senderId))
       if (shouldRemove) parent.inbox.remove(message.id)
     }
+    return true
+  }
+
+  rt.stopRoomActivity = async ({ sessionId, turn, roomId, botId }, verify) => {
+    const agent = live.get(sessionId)?.turn === turn
+      ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId) : undefined
+    verify()
+    const parentRunning = live.get(sessionId)?.turn === turn
+    if (parentRunning && !agent?.cancel) return false
+    const children = [...(subagentsByParent.get(sessionId)?.values() ?? [])]
+      .filter(child => child.parentTurn === turn)
+      .map(child => child.childId)
+    const jobIds = new Set(roomActivityJobIds(sessionId, turn))
+    if (jobIds.size > 0 || children.length > 0) noteStoppedRoomBackground(sessionId, turn)
+    const cancelledApprovals = rt.cancelApprovals?.(sessionId, turn) === true
+    const closedSecrets = roomId && botId
+      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: true, sessionId, turn }) === true
+      : false
+    if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
+    const [stoppedJobs, stoppedChildren] = await Promise.all([
+      jobIds.size > 0 && stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }),
+      children.length > 0 && stopSubagents(sessionId, { childIds: children }),
+    ])
+    if (closedSecrets) await rt.save?.()
+    const stopped = Boolean(parentRunning || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets)
+    if (!stopped) throw Object.assign(new Error('This group activity is no longer active'), { code: 'bot/stale' })
     return true
   }
 
@@ -1122,7 +1201,10 @@ export function install(rt) {
 
   const claimTrigger = (sessionId, entry, info) => {
     entry.info = info
-    if (rt.groupOwners.has(sessionId)) return
+    if (rt.groupOwners.has(sessionId)) {
+      if (info.role === 'room') roomWaiters.get(info.exchangeId)?.recordActivity?.(entry.turn)
+      return
+    }
     const work = rt.workOf?.(info)
     const internalWork = !answersUser(info) && rt.ownsWork?.(rt.selfOf(sessionId), work)
       && rt.workAsker(work)?.senderSessionId !== undefined
@@ -1710,6 +1792,16 @@ export function install(rt) {
     if (rt.groupOwners.has(id) && ROOM_PROGRESS_EVENTS.has(event.type)) rt.touchRoomTurn?.(id)
     if (event.type === 'turn/end') lastRoomStreamTouch.delete(id)
     switch (event.type) {
+      case 'job/registered': {
+        const { owner, jobId, toolCall } = event.data ?? {}
+        if (owner !== id || !rt.groupOwners.has(id) || entry.turn === undefined || typeof jobId !== 'string'
+          || !entry.calls?.has(toolCall?.rootCallId ?? toolCall?.callId)) break
+        let jobTurns = roomJobTurns.get(id)
+        if (jobTurns === undefined) roomJobTurns.set(id, jobTurns = new Map())
+        jobTurns.set(jobId, entry.turn)
+        if (jobTurns.size > STOPPED_KEPT) jobTurns.delete(jobTurns.keys().next().value)
+        break
+      }
       case 'subagent/catalog': {
         const childId = event.data?.childId
         const label = typeof event.data?.label === 'string' ? event.data.label.trim() : undefined
@@ -2870,6 +2962,7 @@ export function install(rt) {
     lastRoomStreamTouch.delete(sessionId)
     stoppedSubagentParents.delete(sessionId)
     stoppedToolJobSessions.delete(sessionId)
+    roomJobTurns.delete(sessionId)
     if ((rt.runningJobs?.(sessionId)?.length ?? 0) === 0) subagentJobParents.delete(sessionId)
     clearRunawayGuard(sessionId)
   }

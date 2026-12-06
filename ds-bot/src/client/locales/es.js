@@ -1,6 +1,19 @@
 // Spanish (es) localization for DS Bot client and DSH settings namespaces.
 
 export const ES = {
+  'Starting': 'Iniciando',
+  'Ended': 'Terminado',
+  'View {name}’s group activity': 'Ver la actividad de grupo de {name}',
+  'Activity for {name}': 'Actividad de {name}',
+  'Group message': 'Mensaje del grupo',
+  'Assignment': 'Asignación',
+  'Recent error': 'Error reciente',
+  'Execution': 'Ejecución',
+  'Execution · Step {step}': 'Ejecución · Paso {step}',
+  'Showing recent activity only.': 'Solo se muestra la actividad reciente.',
+  'Bot output': 'Salida del Bot',
+  'Step {step}': 'Paso {step}',
+  'No execution steps recorded yet.': 'Aún no hay pasos de ejecución registrados.',
   'Could not load earlier messages': 'No se pudieron cargar los mensajes anteriores',
   'Message is further back; scroll up to load more': 'El mensaje está más atrás; desplázate hacia arriba para cargar más',
   'Message not found in history': 'No se encontró el mensaje en el historial',
