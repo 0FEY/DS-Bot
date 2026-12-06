@@ -3038,7 +3038,11 @@ var init_zh = __esm({
       "In list": "已在列表",
       "Max output": "最大输出",
       "Model id": "模型 ID",
-      "Model id, e.g. gpt-5": "模型 ID，例如 gpt-5",
+      "Model ids, e.g. gpt-5, o3": "模型 ID，可逗号分隔批量输入，如 gpt-5, o3",
+      "At most {max} models can be kept": "最多只能保留 {max} 个模型",
+      "Save to restore the built-in reasoning levels.": "保存后将恢复内置推理档位。",
+      "Use built-in": "恢复内置",
+      "Omit": "省略",
       "No model matches": "没有匹配的模型",
       "Reasoning": "推理",
       "Reasoning levels": "推理档位",
@@ -7154,7 +7158,11 @@ var init_ja = __esm({
       "In list": "リスト内",
       "Max output": "最大出力",
       "Model id": "モデル ID",
-      "Model id, e.g. gpt-5": "モデル ID（例: gpt-5）",
+      "Model ids, e.g. gpt-5, o3": "モデル ID（カンマ区切りで複数可、例: gpt-5, o3）",
+      "At most {max} models can be kept": "保持できるモデルは最大 {max} 件です",
+      "Save to restore the built-in reasoning levels.": "保存すると組み込みの推論レベルに戻ります。",
+      "Use built-in": "組み込みを使用",
+      "Omit": "省略",
       "No model matches": "一致するモデルはありません",
       "Reasoning": "推論",
       "Reasoning levels": "推論レベル",
@@ -11523,7 +11531,11 @@ var init_ko = __esm({
       "In list": "목록에 있음",
       "Max output": "최대 출력",
       "Model id": "모델 ID",
-      "Model id, e.g. gpt-5": "모델 ID (예: gpt-5)",
+      "Model ids, e.g. gpt-5, o3": "모델 ID (쉼표로 여러 개 입력 가능, 예: gpt-5, o3)",
+      "At most {max} models can be kept": "모델은 최대 {max}개까지 유지할 수 있습니다",
+      "Save to restore the built-in reasoning levels.": "저장하면 기본 추론 단계가 복원됩니다.",
+      "Use built-in": "기본값 사용",
+      "Omit": "생략",
       "No model matches": "일치하는 모델이 없습니다",
       "Reasoning": "추론",
       "Reasoning levels": "추론 수준",
@@ -15893,7 +15905,11 @@ var init_es = __esm({
       "In list": "En la lista",
       "Max output": "Salida máxima",
       "Model id": "ID del modelo",
-      "Model id, e.g. gpt-5": "ID del modelo, p. ej. gpt-5",
+      "Model ids, e.g. gpt-5, o3": "ID de modelos, p. ej. gpt-5, o3",
+      "At most {max} models can be kept": "Se pueden conservar como máximo {max} modelos",
+      "Save to restore the built-in reasoning levels.": "Guarda para restaurar los niveles de razonamiento integrados.",
+      "Use built-in": "Usar integrado",
+      "Omit": "Omitir",
       "No model matches": "Ningún modelo coincide",
       "Reasoning": "Razonamiento",
       "Reasoning levels": "Niveles de razonamiento",
@@ -20219,7 +20235,11 @@ var init_fr = __esm({
       "In list": "Dans la liste",
       "Max output": "Sortie maximale",
       "Model id": "ID du modèle",
-      "Model id, e.g. gpt-5": "ID du modèle, p. ex. gpt-5",
+      "Model ids, e.g. gpt-5, o3": "ID des modèles, p. ex. gpt-5, o3",
+      "At most {max} models can be kept": "Au plus {max} modèles peuvent être conservés",
+      "Save to restore the built-in reasoning levels.": "Enregistrez pour restaurer les niveaux de raisonnement intégrés.",
+      "Use built-in": "Utiliser intégré",
+      "Omit": "Omettre",
       "No model matches": "Aucun modèle ne correspond",
       "Reasoning": "Raisonnement",
       "Reasoning levels": "Niveaux de raisonnement",
@@ -24588,7 +24608,11 @@ var init_de = __esm({
       "In list": "In der Liste",
       "Max output": "Max. Ausgabe",
       "Model id": "Modell-ID",
-      "Model id, e.g. gpt-5": "Modell-ID, z. B. gpt-5",
+      "Model ids, e.g. gpt-5, o3": "Modell-IDs, z. B. gpt-5, o3",
+      "At most {max} models can be kept": "Höchstens {max} Modelle können behalten werden",
+      "Save to restore the built-in reasoning levels.": "Speichern, um die integrierten Reasoning-Stufen wiederherzustellen.",
+      "Use built-in": "Standard verwenden",
+      "Omit": "Weglassen",
       "No model matches": "Kein Modell passt",
       "Reasoning": "Reasoning",
       "Reasoning levels": "Reasoning-Stufen",
@@ -59418,6 +59442,10 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
     return out;
   });
 }
+function ProfileUpdateCell({ node }) {
+  const source = node?.data?.source;
+  return source?.kind === "bot" && source.role === "update" ? (0, import_react54.createElement)("div", { className: "bt-event" }, t("Profile updated")) : (0, import_react54.createElement)(CellEmpty);
+}
 function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS);
   const data = node.data;
@@ -59456,8 +59484,8 @@ function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTur
       if (source.handoff === true) return (0, import_react54.createElement)(EarlierParts, { sessionId, roster, actions, openFile, useUi, renderUserAttachments: renderEarlierAttachments });
       if (source.role === "kickoff" || source.role === "room" || source.role === "goal" || source.role === "task-handoff" || source.role === "handback") return null;
       if (source.role === "secret" || deferred) return null;
+      if (source.role === "update") return (0, import_react54.createElement)(ProfileUpdateCell, { node });
       if (source.role === "note" || source.role === "cancelled" || source.silent === true) return null;
-      if (source.role === "update") return (0, import_react54.createElement)("div", { className: "bt-event" }, t("Profile updated"));
       if (source.role === "post") {
         if (source.logged !== void 0) return null;
         if (source.failed !== void 0 || source.resumed === true || source.stopped === true || source.done === true || source.resumedPause === true) return null;
@@ -74897,6 +74925,321 @@ var presetOptions = (value) => {
 };
 var LEVEL_NAMES = { off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 var levelName = (level) => LEVEL_NAMES[level] ? t(LEVEL_NAMES[level]) : level;
+function starterEfforts(levels, levelsOnly = false) {
+  if (!Array.isArray(levels) || levels.length === 0) return void 0;
+  const shown = levelsOnly ? levels.filter((level) => level !== "off") : levels;
+  const base = ["low", "medium", "high"];
+  const picked = base.filter((level) => shown.includes(level));
+  const effective = picked.length > 0 ? picked : shown.filter((level) => level !== "off").slice(0, 1);
+  if (effective.length === 0) return void 0;
+  return Object.fromEntries(effective.map((level) => [level, level]));
+}
+var SWIPE_MAX_DY = 24;
+var SWIPE_MAX_DX = 32;
+var SWIPE_SCROLL_EDGE = 36;
+var SWIPE_SCROLL_OUTSIDE = 64;
+function hitSwipeIndex(container, clientX, clientY) {
+  if (!container || typeof container.querySelectorAll !== "function") return -1;
+  const nodes = [...container.querySelectorAll("[data-swipe-index]")];
+  if (nodes.length === 0) return -1;
+  const scrollable = container.scrollHeight > container.clientHeight + 1;
+  const box = scrollable && typeof container.getBoundingClientRect === "function" ? container.getBoundingClientRect() : null;
+  let y = clientY;
+  if (box) {
+    if (clientX < box.left - SWIPE_MAX_DX || clientX > box.right + SWIPE_MAX_DX) return -1;
+    if (clientY < box.top - SWIPE_SCROLL_OUTSIDE || clientY > box.bottom + SWIPE_SCROLL_OUTSIDE) return -1;
+    y = Math.max(box.top, Math.min(box.bottom, clientY));
+  }
+  const rects = nodes.map((node) => ({ index: Number(node.dataset.swipeIndex), rect: node.getBoundingClientRect() })).filter((item) => item.rect.width > 0 && item.rect.height > 0 && (!box || item.rect.bottom > box.top && item.rect.top < box.bottom));
+  if (rects.length === 0) return -1;
+  for (const item of rects) {
+    if (clientX >= item.rect.left && clientX <= item.rect.right && y >= item.rect.top && y <= item.rect.bottom) {
+      return item.index;
+    }
+  }
+  const rows2 = [];
+  for (const item of rects) {
+    const midY = (item.rect.top + item.rect.bottom) / 2;
+    const row = rows2.find((group) => Math.abs(group.midY - midY) < Math.min(group.height, item.rect.height) * 0.6);
+    if (row) {
+      row.items.push(item);
+      row.top = Math.min(row.top, item.rect.top);
+      row.bottom = Math.max(row.bottom, item.rect.bottom);
+      row.height = row.bottom - row.top;
+      row.midY = (row.top + row.bottom) / 2;
+    } else {
+      rows2.push({ top: item.rect.top, bottom: item.rect.bottom, height: item.rect.height, midY, items: [item] });
+    }
+  }
+  let bestRow = rows2[0];
+  let bestDy = Infinity;
+  for (const row of rows2) {
+    const dy = y < row.top ? row.top - y : y > row.bottom ? y - row.bottom : 0;
+    if (dy < bestDy) {
+      bestDy = dy;
+      bestRow = row;
+    }
+  }
+  if (bestDy > SWIPE_MAX_DY) return -1;
+  let best = bestRow.items[0];
+  let bestDx = Infinity;
+  for (const item of bestRow.items) {
+    const dx = clientX < item.rect.left ? item.rect.left - clientX : clientX > item.rect.right ? clientX - item.rect.right : 0;
+    if (dx < bestDx) {
+      bestDx = dx;
+      best = item;
+    }
+  }
+  if (bestDx > SWIPE_MAX_DX) return -1;
+  return best.index;
+}
+function useSwipeSelect({ keys, isSelected, onCommit, canCommit, captureSnapshot, disabled = false, touch = true }) {
+  const containerRef = (0, import_react83.useRef)(null);
+  const [swiping, setSwiping] = (0, import_react83.useState)(false);
+  const dragRef = (0, import_react83.useRef)(null);
+  const suppressClickRef = (0, import_react83.useRef)(false);
+  const suppressTimerRef = (0, import_react83.useRef)(null);
+  const rafRef = (0, import_react83.useRef)(null);
+  const latestRef = (0, import_react83.useRef)({ keys, isSelected, onCommit, canCommit, captureSnapshot });
+  latestRef.current = { keys, isSelected, onCommit, canCommit, captureSnapshot };
+  const clearSuppressTimer = () => {
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+  };
+  const stopAutoScroll = () => {
+    if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafRef.current);
+    }
+    rafRef.current = null;
+  };
+  (0, import_react83.useEffect)(() => () => {
+    dragRef.current = null;
+    clearSuppressTimer();
+    stopAutoScroll();
+  }, []);
+  const buildRange = (state, endIndex) => {
+    const currentKeys = latestRef.current.keys;
+    const from = Math.min(state.startIndex, endIndex);
+    const to = Math.max(state.startIndex, endIndex);
+    const next = new Set(state.base);
+    for (let i = from; i <= to; i += 1) {
+      if (state.paint) next.add(currentKeys[i]);
+      else next.delete(currentKeys[i]);
+    }
+    return next;
+  };
+  const applyRange = (state, endIndex) => {
+    const currentKeys = latestRef.current.keys;
+    if (endIndex < 0 || endIndex >= currentKeys.length || state.startIndex >= currentKeys.length || state.lastIndex === endIndex) return;
+    state.lastIndex = endIndex;
+    const check = latestRef.current.canCommit;
+    let target = endIndex;
+    const step = target > state.startIndex ? -1 : 1;
+    while (true) {
+      const next = buildRange(state, target);
+      if (!check || check(next)) {
+        latestRef.current.onCommit(next, state.snapshot);
+        return;
+      }
+      if (target === state.startIndex) return;
+      target += step;
+    }
+  };
+  const releaseCapture = (state) => {
+    const container = containerRef.current;
+    if (!state?.captured || !container || typeof container.releasePointerCapture !== "function") return;
+    state.captured = false;
+    try {
+      if (typeof container.hasPointerCapture !== "function" || container.hasPointerCapture(state.pointerId)) {
+        container.releasePointerCapture(state.pointerId);
+      }
+    } catch {
+    }
+  };
+  const finish = (event) => {
+    const state = dragRef.current;
+    if (!state || event && event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
+    const wasActive = state.active;
+    dragRef.current = null;
+    releaseCapture(state);
+    stopAutoScroll();
+    setSwiping(false);
+    if (wasActive) {
+      clearSuppressTimer();
+      suppressClickRef.current = true;
+      suppressTimerRef.current = setTimeout(() => {
+        suppressClickRef.current = false;
+        suppressTimerRef.current = null;
+      }, 0);
+    }
+  };
+  const cancel = (event) => {
+    const state = dragRef.current;
+    if (!state || event && event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
+    const shouldRevert = state.pointerType === "touch" && state.active;
+    dragRef.current = null;
+    releaseCapture(state);
+    stopAutoScroll();
+    setSwiping(false);
+    if (shouldRevert) latestRef.current.onCommit(new Set(state.base), state.snapshot);
+  };
+  const scrollDeltaFor = (container, clientX, clientY) => {
+    if (!container || container.scrollHeight <= container.clientHeight + 1 || typeof container.getBoundingClientRect !== "function") return 0;
+    const box = container.getBoundingClientRect();
+    if (clientX < box.left - SWIPE_MAX_DX || clientX > box.right + SWIPE_MAX_DX) return 0;
+    if (clientY < box.top + SWIPE_SCROLL_EDGE && clientY >= box.top - SWIPE_SCROLL_OUTSIDE && container.scrollTop > 0) {
+      const ratio = Math.min(1, (box.top + SWIPE_SCROLL_EDGE - clientY) / SWIPE_SCROLL_EDGE);
+      return -Math.max(2, Math.round(ratio * 12));
+    }
+    if (clientY > box.bottom - SWIPE_SCROLL_EDGE && clientY <= box.bottom + SWIPE_SCROLL_OUTSIDE && container.scrollTop + container.clientHeight < container.scrollHeight) {
+      const ratio = Math.min(1, (clientY - (box.bottom - SWIPE_SCROLL_EDGE)) / SWIPE_SCROLL_EDGE);
+      return Math.max(2, Math.round(ratio * 12));
+    }
+    return 0;
+  };
+  const ensureAutoScroll = () => {
+    if (rafRef.current !== null || typeof requestAnimationFrame !== "function") return;
+    const step = () => {
+      rafRef.current = null;
+      const state = dragRef.current;
+      const container = containerRef.current;
+      if (!state || !state.active || !container || !state.captured) return;
+      if (typeof container.hasPointerCapture === "function" && !container.hasPointerCapture(state.pointerId)) {
+        finish({ pointerId: state.pointerId });
+        return;
+      }
+      const delta = scrollDeltaFor(container, state.clientX, state.clientY);
+      if (delta === 0) return;
+      const before = container.scrollTop;
+      container.scrollTop = before + delta;
+      if (container.scrollTop !== before) {
+        const index = hitSwipeIndex(container, state.clientX, state.clientY);
+        if (index >= 0) applyRange(state, index);
+        rafRef.current = requestAnimationFrame(step);
+      }
+    };
+    rafRef.current = requestAnimationFrame(step);
+  };
+  (0, import_react83.useEffect)(() => {
+    if (!disabled) return;
+    releaseCapture(dragRef.current);
+    dragRef.current = null;
+    stopAutoScroll();
+    setSwiping(false);
+  }, [disabled]);
+  (0, import_react83.useEffect)(() => {
+    if (!swiping || typeof window === "undefined") return void 0;
+    const move = (event) => {
+      const state = dragRef.current;
+      if (!state || event.pointerId !== state.pointerId) return;
+      if (state.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+        finish(event);
+        return;
+      }
+      state.clientX = event.clientX;
+      state.clientY = event.clientY;
+      if (!state.active) {
+        const dx = Math.abs(event.clientX - state.startX);
+        const dy = Math.abs(event.clientY - state.startY);
+        if (dx < 6 || dx <= dy) return;
+        state.active = true;
+        suppressClickRef.current = true;
+      }
+      const index = hitSwipeIndex(containerRef.current, event.clientX, event.clientY);
+      if (index >= 0) applyRange(state, index);
+      if (state.captured && scrollDeltaFor(containerRef.current, event.clientX, event.clientY) !== 0) ensureAutoScroll();
+      else stopAutoScroll();
+    };
+    const onBlur = () => finish();
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      stopAutoScroll();
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [swiping]);
+  const containerProps = {
+    ref: containerRef,
+    "data-swiping": swiping ? "" : void 0,
+    onPointerUp: finish,
+    onPointerCancel: cancel,
+    onLostPointerCapture: finish
+  };
+  const itemProps = (key, index, itemDisabled = false) => ({
+    "data-swipe-index": index,
+    onPointerDown: (event) => {
+      if (disabled || itemDisabled || dragRef.current !== null) return;
+      if (event.button !== void 0 && event.button !== 0) return;
+      const pointerType = event.pointerType ?? "mouse";
+      if (pointerType === "touch" && !touch) return;
+      if (pointerType !== "touch") event.preventDefault?.();
+      const currentKeys = latestRef.current.keys;
+      const base = new Set(currentKeys.filter((item) => latestRef.current.isSelected(item)));
+      const snapshot = latestRef.current.captureSnapshot?.();
+      let captured = false;
+      if (pointerType !== "touch" && event.pointerId !== void 0 && typeof containerRef.current?.setPointerCapture === "function") {
+        try {
+          containerRef.current.setPointerCapture(event.pointerId);
+          captured = true;
+        } catch {
+        }
+      }
+      const state = {
+        pointerId: event.pointerId,
+        pointerType,
+        captured,
+        startIndex: index,
+        startX: event.clientX ?? 0,
+        startY: event.clientY ?? 0,
+        clientX: event.clientX ?? 0,
+        clientY: event.clientY ?? 0,
+        lastIndex: -1,
+        base,
+        snapshot,
+        paint: !base.has(key),
+        active: pointerType !== "touch"
+      };
+      dragRef.current = state;
+      setSwiping(true);
+      if (state.active) {
+        clearSuppressTimer();
+        suppressClickRef.current = true;
+        applyRange(state, index);
+      }
+    },
+    onPointerEnter: (event) => {
+      const state = dragRef.current;
+      if (!state || !state.active) return;
+      if (event.pointerId !== void 0 && event.pointerId !== state.pointerId) return;
+      if (state.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+        finish(event);
+        return;
+      }
+      applyRange(state, index);
+    },
+    onClick: () => {
+      if (suppressClickRef.current) {
+        suppressClickRef.current = false;
+        return;
+      }
+      if (disabled || itemDisabled) return;
+      const currentKeys = latestRef.current.keys;
+      const next = new Set(currentKeys.filter((item) => latestRef.current.isSelected(item)));
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      if (latestRef.current.canCommit && !latestRef.current.canCommit(next)) return;
+      latestRef.current.onCommit(next, latestRef.current.captureSnapshot?.());
+    }
+  });
+  return { containerProps, itemProps };
+}
 function modelRows(detail, draft) {
   const family = detail.family;
   const models2 = detail.models ?? {};
@@ -74926,14 +75269,16 @@ function materialize(detail, draft, rows2) {
   if (detail.family === "deepseek" || detail.declared && !Array.isArray(draft.models)) return rows2.map((row) => structuredClone(row.model));
   return rows2.map((row) => ({ ...row.model }));
 }
-function adopt(candidate, family) {
+function adopt(candidate, family, defaultEfforts) {
   const input = candidate.inputModalities ?? candidate.input;
+  const reasoningEfforts = candidate.reasoningEfforts === false ? void 0 : candidate.reasoningEfforts && typeof candidate.reasoningEfforts === "object" ? { ...candidate.reasoningEfforts } : defaultEfforts ? { ...defaultEfforts } : void 0;
   return {
     id: candidate.id,
     ...candidate.name && candidate.name !== candidate.id ? { name: candidate.name } : {},
     ...candidate.contextWindow ? { contextWindow: candidate.contextWindow } : {},
     ...candidate.maxTokens ? { maxTokens: candidate.maxTokens } : {},
-    ...Array.isArray(input) && input.length > 0 ? { [inputKey(family)]: [...input] } : {}
+    ...Array.isArray(input) && input.length > 0 ? { [inputKey(family)]: [...input] } : {},
+    ...reasoningEfforts !== void 0 ? { reasoningEfforts } : {}
   };
 }
 function facts(row, detail) {
@@ -74942,8 +75287,19 @@ function facts(row, detail) {
   const context = model.contextWindow ?? row.info?.contextWindow;
   const fallbackContext = context ?? (detail.family === "pi-ai" ? detail.models?.defaults?.contextWindow : void 0);
   const input = model[key] ?? model.input ?? row.info?.input ?? row.info?.inputModalities ?? (detail.family === "deepseek" ? void 0 : detail.models?.defaults?.input);
-  const reasoning = model.reasoningEfforts && typeof model.reasoningEfforts === "object";
+  const hasInheritedReasoning = Array.isArray(row.info?.reasoningLevels) && row.info.reasoningLevels.length > 0;
+  const reasoning = model.reasoningEfforts === false ? false : Boolean(model.reasoningEfforts && typeof model.reasoningEfforts === "object" || hasInheritedReasoning);
   return { context, fallbackContext, image: Array.isArray(input) && input.includes("image"), reasoning };
+}
+function parseModelIds(raw) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const part of String(raw ?? "").split(/[\s,，;；、]+/u)) {
+    if (part === "" || seen.has(part)) continue;
+    seen.add(part);
+    out.push(part);
+  }
+  return out;
 }
 function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onExpanded }) {
   const view = modelRows(detail, draft);
@@ -74953,6 +75309,7 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
   const [picker, setPicker] = (0, import_react83.useState)(null);
   const [asking, setAsking] = (0, import_react83.useState)(false);
   const [askError, setAskError] = (0, import_react83.useState)("");
+  const [addError, setAddError] = (0, import_react83.useState)("");
   const [filter, setFilter] = (0, import_react83.useState)("");
   const [showAll, setShowAll] = (0, import_react83.useState)(false);
   const [focusContext, setFocusContext] = (0, import_react83.useState)(null);
@@ -75005,15 +75362,29 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     models2.splice(to, 0, moved);
     setList(models2);
   };
-  const addRow2 = (id) => {
-    const clean = id.trim();
-    if (clean === "") return false;
-    if (view.rows.some((row) => row.id === clean)) {
-      setOpen(clean);
+  const defaultEfforts = starterEfforts(detail.models?.reasoningLevels, detail.models?.levelsOnly === true);
+  const installedIds = new Set((detail.models?.installed ?? []).map((model) => model.id));
+  const maxModels = detail.models?.maxModels ?? 500;
+  const addRow2 = (raw) => {
+    const ids = parseModelIds(raw);
+    if (ids.length === 0) return false;
+    const have = new Set(view.rows.map((row) => row.id));
+    const added = ids.filter((id) => !have.has(id));
+    if (added.length === 0) {
+      setAddError("");
+      if (ids.length === 1) setOpen(ids[0]);
       return true;
     }
-    setList([...materialize(detail, draft, view.rows), { id: clean }]);
-    setOpen(clean);
+    if (view.rows.length + added.length > maxModels) {
+      setAddError(t("At most {max} models can be kept", { max: maxModels }));
+      return false;
+    }
+    setAddError("");
+    setList([
+      ...materialize(detail, draft, view.rows),
+      ...added.map((id) => ({ id, ...defaultEfforts && !installedIds.has(id) ? { reasoningEfforts: { ...defaultEfforts } } : {} }))
+    ]);
+    setOpen(ids.length === 1 ? added[0] : null);
     return true;
   };
   const ask = () => {
@@ -75045,7 +75416,12 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     const current2 = materialize(detail, draft, view.rows);
     const kept = current2.filter((model) => selected.has(model.id) || keepUnlisted && !returned.has(model.id));
     const have = new Set(kept.map((model) => model.id));
-    const added = picker.filter((model) => selected.has(model.id) && !have.has(model.id)).map((model) => adopt(model, detail.family));
+    const added = picker.filter((model) => selected.has(model.id) && !have.has(model.id)).map((model) => adopt(model, detail.family, installedIds.has(model.id) ? void 0 : defaultEfforts));
+    if (kept.length + added.length > maxModels) {
+      setAskError(t("At most {max} models can be kept", { max: maxModels }));
+      return;
+    }
+    setAskError("");
     setList([...kept, ...added]);
     setPicker(null);
   };
@@ -75072,10 +75448,20 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
       (0, import_react83.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-with-icon", "aria-expanded": adding, onClick: () => setAdding((value) => !value) }, (0, import_react83.createElement)(PlusIcon), t("Add"))
     ) : null
   );
-  const body = picker !== null ? (0, import_react83.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, keepUnlisted, onCancel: () => setPicker(null), onApply: applyPicker }) : (0, import_react83.createElement)(
+  const body = picker !== null ? (0, import_react83.createElement)(ModelPicker, { key: "picker", candidates: picker, rows: view.rows, catalogMode: view.mode === "catalog" && !overridden, keepUnlisted, error: askError, onClearError: () => {
+    if (askError) setAskError("");
+  }, onCancel: () => {
+    setAskError("");
+    setPicker(null);
+  }, onApply: applyPicker }) : (0, import_react83.createElement)(
     "div",
     { key: "list" },
-    adding && editable ? (0, import_react83.createElement)(AddModel, { onAdd: (id) => addRow2(id), onClose: () => setAdding(false) }) : null,
+    adding && editable ? (0, import_react83.createElement)(AddModel, { onAdd: (id) => addRow2(id), onEdit: () => {
+      if (addError) setAddError("");
+    }, onClose: () => {
+      setAdding(false);
+      setAddError("");
+    }, error: addError }) : null,
     long ? (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-filter" },
@@ -75145,38 +75531,57 @@ function ModelsEditor({ detail, draft, update, disabled, discover, expandId, onE
     (0, import_react83.createElement)("div", { ref: box, className: "bt-set-card bt-pv-card" }, body)
   );
 }
-function AddModel({ onAdd, onClose }) {
+function AddModel({ onAdd, onEdit, onClose, error = "" }) {
   const [value, setValue] = (0, import_react83.useState)("");
   const submit = () => {
     if (onAdd(value)) setValue("");
   };
+  const change = (next) => {
+    setValue(next);
+    onEdit?.();
+  };
+  const onPaste = (event) => {
+    const pasted = event.clipboardData?.getData?.("text");
+    if (typeof pasted !== "string" || !/[\r\n]/u.test(pasted)) return;
+    event.preventDefault();
+    const normalized2 = pasted.trim().replace(/\s*[\r\n]+\s*/gu, ", ");
+    const start = event.currentTarget?.selectionStart ?? value.length;
+    const end = event.currentTarget?.selectionEnd ?? value.length;
+    change(value.slice(0, start) + normalized2 + value.slice(end));
+  };
   return (0, import_react83.createElement)(
     "div",
-    { className: "bt-pv-add" },
-    (0, import_react83.createElement)("input", {
-      className: "bt-input bt-pv-mono",
-      autoFocus: true,
-      value,
-      spellCheck: false,
-      autoComplete: "off",
-      placeholder: t("Model id, e.g. gpt-5"),
-      "aria-label": t("Model id"),
-      onChange: (event) => setValue(event.target.value),
-      onKeyDown: (event) => {
-        if (event.nativeEvent?.isComposing) return;
-        if (event.key === "Enter") {
-          event.preventDefault();
-          submit();
+    null,
+    (0, import_react83.createElement)(
+      "div",
+      { className: "bt-pv-add" },
+      (0, import_react83.createElement)("input", {
+        className: "bt-input bt-pv-mono",
+        autoFocus: true,
+        value,
+        spellCheck: false,
+        autoComplete: "off",
+        placeholder: t("Model ids, e.g. gpt-5, o3"),
+        "aria-label": t("Model id"),
+        onChange: (event) => change(event.target.value),
+        onPaste,
+        onKeyDown: (event) => {
+          if (event.nativeEvent?.isComposing) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            submit();
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onClose();
+          }
         }
-        if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
-        }
-      }
-    }),
-    (0, import_react83.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: value.trim() === "", onClick: submit }, t("Add")),
-    (0, import_react83.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Close"), onClick: onClose }, (0, import_react83.createElement)(CloseIcon))
+      }),
+      (0, import_react83.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: parseModelIds(value).length === 0, onClick: submit }, t("Add")),
+      (0, import_react83.createElement)("button", { type: "button", className: "bt-icon-btn", "aria-label": t("Close"), onClick: onClose }, (0, import_react83.createElement)(CloseIcon))
+    ),
+    error ? (0, import_react83.createElement)("div", { className: "bt-pv-row-note", "data-error": "", role: "alert" }, error) : null
   );
 }
 function DragList({ listRef, rows: rows2, open, draggable, detail, editable, onToggle, onMove, onContext, renderEditor }) {
@@ -75410,17 +75815,22 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
   const inheritedInput = info.input ?? info.inputModalities ?? defaults.input ?? ["text"];
   const explicitInput = Array.isArray(model[key]) ? model[key] : Array.isArray(model.input) ? model.input : void 0;
   const input = explicitInput ?? inheritedInput;
-  const toggleInput = (kind) => {
-    const has = input.includes(kind);
-    const next = has ? input.filter((item) => item !== kind) : ["text", "image"].filter((item) => item === kind || input.includes(item));
-    if (next.length === 0) return;
-    const updated = { ...model, [key]: next };
-    if (family === "deepseek" && !next.includes("image")) {
-      delete updated.imagePixelBudget;
-      delete updated.imageMaxBytes;
+  const inputSwipe = useSwipeSelect({
+    keys: ["text", "image"],
+    isSelected: (kind) => input.includes(kind),
+    canCommit: (nextSet) => nextSet.size > 0,
+    disabled,
+    onCommit: (nextSet) => {
+      const next = ["text", "image"].filter((kind) => nextSet.has(kind));
+      if (next.length === 0) return;
+      const updated = { ...model, [key]: next };
+      if (family === "deepseek" && !next.includes("image")) {
+        delete updated.imagePixelBudget;
+        delete updated.imageMaxBytes;
+      }
+      onChange(updated);
     }
-    onChange(updated);
-  };
+  });
   const idEditable = mode === "list" || mode === "inherited";
   const reasoningLevels = detail.models?.reasoningLevels ?? [];
   return (0, import_react83.createElement)(
@@ -75445,18 +75855,30 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
       (0, import_react83.createElement)("span", { className: "bt-pv-inline-label" }, t("Input")),
       (0, import_react83.createElement)(
         "div",
-        { className: "bt-pv-chips", role: "group", "aria-label": t("Input") },
-        [["text", t("Text"), TextIcon], ["image", t("Images"), ImageIcon]].map(([kind, label, Icon]) => (0, import_react83.createElement)("button", {
-          key: kind,
-          type: "button",
-          className: "bt-pv-chip",
-          "aria-pressed": input.includes(kind),
-          disabled: disabled || input.length === 1 && input.includes(kind),
-          onClick: () => toggleInput(kind)
-        }, (0, import_react83.createElement)(Icon), label))
+        { ...inputSwipe.containerProps, className: "bt-pv-chips", role: "group", "aria-label": t("Input") },
+        [["text", t("Text"), TextIcon], ["image", t("Images"), ImageIcon]].map(([kind, label, Icon], index) => {
+          const itemDisabled = disabled || input.length === 1 && input.includes(kind);
+          return (0, import_react83.createElement)("button", {
+            key: kind,
+            type: "button",
+            className: "bt-pv-chip",
+            "aria-pressed": input.includes(kind),
+            disabled: itemDisabled,
+            ...inputSwipe.itemProps(kind, index, itemDisabled)
+          }, (0, import_react83.createElement)(Icon), label);
+        })
       )
     ),
-    reasoningLevels.length > 0 ? (0, import_react83.createElement)(ReasoningEditor, { value: model.reasoningEfforts, levels: reasoningLevels, levelsOnly: detail.models?.levelsOnly === true, disabled, onChange: (value) => set("reasoningEfforts", value) }) : null,
+    reasoningLevels.length > 0 ? (0, import_react83.createElement)(ReasoningEditor, {
+      value: model.reasoningEfforts,
+      inherited: info.reasoningLevels,
+      isCatalog: !detail.declared && row.info !== null,
+      savedValue: detail.models?.overrides?.[row.id]?.reasoningEfforts ?? detail.models?.user?.find((item) => item?.id === row.id)?.reasoningEfforts,
+      levels: reasoningLevels,
+      levelsOnly: detail.models?.levelsOnly === true,
+      disabled,
+      onChange: (value) => set("reasoningEfforts", value)
+    }) : null,
     canDelete ? (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-form-foot" },
@@ -75464,27 +75886,48 @@ function ModelForm({ row, detail, mode, disabled, canDelete, taken, focusContext
     ) : null
   );
 }
-function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
-  const on = value !== void 0 && value !== false && value !== null;
-  const efforts = on ? recordOf(value) : {};
-  const starter = levelsOnly ? ["low", "medium", "high"] : ["off", "low", "medium", "high"];
+function ReasoningEditor({ value, inherited, isCatalog = false, savedValue, levels, levelsOnly, disabled, onChange }) {
+  const inheritedLevels = Array.isArray(inherited) && inherited.length > 0 ? inherited : void 0;
+  const customEfforts = value && typeof value === "object" ? recordOf(value) : void 0;
+  const usingInherited = value === void 0 && inheritedLevels !== void 0;
+  const restoringCatalog = isCatalog && savedValue === false && value === void 0 && inherited === void 0;
+  const on = value === false ? false : customEfforts !== void 0 || usingInherited || restoringCatalog;
   const shown = levelsOnly ? levels.filter((level) => level !== "off") : levels;
   const enable = (next) => {
     if (!next) {
+      onChange(isCatalog && inherited !== false ? false : void 0);
+      return;
+    }
+    if (value === false && isCatalog && inherited !== false) {
       onChange(void 0);
       return;
     }
-    onChange(Object.fromEntries(starter.filter((level) => shown.includes(level)).map((level) => [level, level === "off" ? null : level])));
+    onChange(starterEfforts(levels, levelsOnly));
   };
-  const toggle = (level) => {
-    const next = { ...efforts };
-    if (level in next) delete next[level];
-    else next[level] = level === "off" ? null : level;
-    if (!Object.keys(next).some((item) => item !== "off")) return;
-    onChange(Object.fromEntries(shown.filter((item) => item in next).map((item) => [item, next[item]])));
+  const levelSwipe = useSwipeSelect({
+    keys: shown,
+    isSelected: (level) => customEfforts ? level in customEfforts : usingInherited ? inheritedLevels.includes(level) : false,
+    canCommit: (nextSet) => [...nextSet].some((level) => level !== "off"),
+    disabled: disabled || !on,
+    captureSnapshot: () => ({ efforts: customEfforts ? { ...customEfforts } : void 0, fromInherited: usingInherited }),
+    onCommit: (nextSet, snapshot) => {
+      const source = snapshot ? snapshot.efforts : customEfforts;
+      const fromInherited = snapshot ? snapshot.fromInherited : usingInherited;
+      const next = {};
+      for (const level of shown) {
+        if (!nextSet.has(level)) continue;
+        if (level === "off" && fromInherited && inheritedLevels?.includes("off")) continue;
+        next[level] = source && Object.hasOwn(source, level) ? source[level] : level === "off" ? null : level;
+      }
+      if (!Object.keys(next).some((item) => item !== "off")) return;
+      onChange(next);
+    }
+  });
+  const setWire = (level, wire) => {
+    if (!customEfforts) return;
+    onChange({ ...customEfforts, [level]: wire });
   };
-  const setWire = (level, wire) => onChange({ ...efforts, [level]: wire });
-  const wired = Object.keys(efforts).filter((level) => level !== "off" && shown.includes(level));
+  const wired = customEfforts ? shown.filter((level) => level in customEfforts) : [];
   return (0, import_react83.createElement)(
     "div",
     { className: "bt-pv-reasoning" },
@@ -75492,20 +75935,22 @@ function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
       "div",
       { className: "bt-pv-inline" },
       (0, import_react83.createElement)("span", { className: "bt-pv-inline-label" }, t("Reasoning")),
-      (0, import_react83.createElement)(Switch, { on, label: t("Reasoning"), disabled, onChange: enable })
+      (0, import_react83.createElement)(Switch, { on, label: t("Reasoning"), disabled, onChange: enable }),
+      isCatalog && customEfforts !== void 0 && !disabled ? (0, import_react83.createElement)("button", { type: "button", className: "bt-pv-link", onClick: () => onChange(void 0) }, t("Use built-in")) : null
     ),
     on ? (0, import_react83.createElement)(
       "div",
-      { className: "bt-pv-chips bt-pv-levels", role: "group", "aria-label": t("Reasoning levels") },
-      shown.map((level) => (0, import_react83.createElement)("button", {
+      { ...levelSwipe.containerProps, className: "bt-pv-chips bt-pv-levels", role: "group", "aria-label": t("Reasoning levels") },
+      shown.map((level, index) => (0, import_react83.createElement)("button", {
         key: level,
         type: "button",
         className: "bt-pv-chip",
-        "aria-pressed": level in efforts,
+        "aria-pressed": customEfforts ? level in customEfforts : usingInherited ? inheritedLevels.includes(level) : false,
         disabled,
-        onClick: () => toggle(level)
+        ...levelSwipe.itemProps(level, index, disabled)
       }, levelName(level)))
     ) : null,
+    restoringCatalog ? (0, import_react83.createElement)("div", { className: "bt-pv-row-note" }, t("Save to restore the built-in reasoning levels.")) : null,
     on && !levelsOnly && wired.length > 0 ? (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-wires" },
@@ -75516,20 +75961,25 @@ function ReasoningEditor({ value, levels, levelsOnly, disabled, onChange }) {
         (0, import_react83.createElement)("span", null, levelName(level)),
         (0, import_react83.createElement)("input", {
           className: "bt-input bt-pv-mono",
-          value: efforts[level] ?? "",
-          placeholder: level,
+          value: customEfforts[level] ?? "",
+          placeholder: level === "off" ? t("Omit") : level,
           disabled,
           spellCheck: false,
-          onChange: (event) => setWire(level, event.target.value),
+          onChange: (event) => setWire(level, level === "off" && event.target.value === "" ? null : event.target.value),
           onBlur: (event) => {
-            if (event.target.value.trim() === "") setWire(level, level);
+            const trimmed2 = event.target.value.trim();
+            if (level === "off") {
+              setWire("off", trimmed2 === "" ? null : trimmed2);
+              return;
+            }
+            if (trimmed2 === "") setWire(level, level);
           }
         })
       )))
     ) : null
   );
 }
-function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCancel, onApply }) {
+function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, error = "", onClearError, onCancel, onApply }) {
   const configured = (0, import_react83.useMemo)(() => new Set(rows2.map((row) => row.id)), [rows2]);
   const [selected, setSelected] = (0, import_react83.useState)(() => new Set(candidates.filter((model) => catalogMode || configured.has(model.id) || configured.size === 0).map((model) => model.id)));
   const [query, setQuery] = (0, import_react83.useState)("");
@@ -75540,20 +75990,33 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
   const kept = keepUnlisted ? rows2.filter((row) => !candidates.some((model) => model.id === row.id)).length : 0;
   const total = candidates.filter((model) => selected.has(model.id)).length + kept;
   const allVisible = visible.length > 0 && visible.every((model) => selected.has(model.id));
-  const toggle = (id) => setSelected((current2) => {
-    const next = new Set(current2);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    return next;
-  });
-  const toggleVisible = () => setSelected((current2) => {
-    const next = new Set(current2);
-    for (const model of visible) {
-      if (allVisible) next.delete(model.id);
-      else next.add(model.id);
+  const visibleIds = visible.map((model) => model.id);
+  const visibleSet = new Set(visibleIds);
+  const pickerSwipe = useSwipeSelect({
+    keys: visibleIds,
+    isSelected: (id) => selected.has(id),
+    touch: false,
+    onCommit: (nextVisible) => {
+      onClearError?.();
+      setSelected((current2) => {
+        const next = /* @__PURE__ */ new Set();
+        for (const id of current2) if (!visibleSet.has(id)) next.add(id);
+        for (const id of nextVisible) next.add(id);
+        return next;
+      });
     }
-    return next;
   });
+  const toggleVisible = () => {
+    onClearError?.();
+    setSelected((current2) => {
+      const next = new Set(current2);
+      for (const model of visible) {
+        if (allVisible) next.delete(model.id);
+        else next.add(model.id);
+      }
+      return next;
+    });
+  };
   return (0, import_react83.createElement)(
     "div",
     { className: "bt-pv-picker" },
@@ -75576,8 +76039,8 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
     ),
     (0, import_react83.createElement)(
       "div",
-      { className: "bt-pv-picker-list", role: "listbox", "aria-multiselectable": true, "aria-label": t("Models") },
-      visible.length === 0 ? (0, import_react83.createElement)("div", { className: "bt-pv-empty" }, t("No model matches")) : visible.map((model) => (0, import_react83.createElement)(
+      { ...pickerSwipe.containerProps, className: "bt-pv-picker-list", role: "listbox", "aria-multiselectable": true, "aria-label": t("Models") },
+      visible.length === 0 ? (0, import_react83.createElement)("div", { className: "bt-pv-empty" }, t("No model matches")) : visible.map((model, index) => (0, import_react83.createElement)(
         "button",
         {
           key: model.id,
@@ -75586,7 +76049,7 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
           className: "bt-pv-option",
           "aria-selected": selected.has(model.id),
           title: model.name && model.name !== model.id ? model.name : model.id,
-          onClick: () => toggle(model.id)
+          ...pickerSwipe.itemProps(model.id, index)
         },
         (0, import_react83.createElement)("span", { className: "bt-pv-check", "aria-hidden": true }, selected.has(model.id) ? (0, import_react83.createElement)(CheckIcon) : null),
         (0, import_react83.createElement)("code", { className: "bt-pv-option-id" }, model.id),
@@ -75594,6 +76057,7 @@ function ModelPicker({ candidates, rows: rows2, catalogMode, keepUnlisted, onCan
         configured.has(model.id) ? (0, import_react83.createElement)("span", { className: "bt-pv-option-tag" }, t("In list")) : null
       ))
     ),
+    error ? (0, import_react83.createElement)("div", { className: "bt-pv-row-note", "data-error": "", role: "alert" }, error) : null,
     (0, import_react83.createElement)(
       "div",
       { className: "bt-pv-picker-foot" },
@@ -75651,7 +76115,7 @@ var MODEL_EDITOR_CSS = `
 .bt-pv-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
 .bt-pv-inline{display:flex;align-items:center;gap:12px;min-height:28px}
 .bt-pv-inline-label{flex:none;width:72px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
-.bt-pv-chips{display:flex;flex-wrap:wrap;gap:6px}
+.bt-pv-chips{display:flex;flex-wrap:wrap;gap:6px;touch-action:pan-y;user-select:none;-webkit-user-select:none}
 .bt-pv-chip{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 10px;border-radius:999px;border:1px solid var(--bt-line);background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .bt-pv-chip svg{width:13px;height:13px}
 .bt-pv-chip:hover:not(:disabled){background:var(--bt-hover)}
@@ -75685,6 +76149,7 @@ var MODEL_EDITOR_CSS = `
 .bt-pv-search{flex:1;display:flex;align-items:center;gap:8px;height:32px;padding:0 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-3);min-width:0}
 .bt-pv-search input{flex:1;min-width:0;border:0;background:none;outline:none;font:inherit;font-size:13px;color:var(--bt-ink)}
 .bt-pv-picker-list{max-height:320px;overflow-y:auto;scrollbar-width:thin;padding:4px}
+.bt-pv-picker-list[data-swiping]{user-select:none;-webkit-user-select:none}
 .bt-pv-option{display:flex;align-items:center;gap:10px;width:100%;min-height:34px;padding:0 10px;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .bt-pv-option:hover{background:var(--bt-hover)}
 .bt-pv-option:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
@@ -75790,10 +76255,16 @@ function RetryEditor({ retry, value, disabled, onChange }) {
     const same2 = next.length === inheritedCodes.length && next.every((code) => inheritedCodes.includes(code));
     set("retryableCodes", same2 ? void 0 : next);
   };
-  const toggleCode = (code) => {
-    const next = codes.includes(code) ? codes.filter((item) => item !== code) : [...codes, code];
-    if (next.length > 0) setCodes(next);
-  };
+  const codeSwipe = useSwipeSelect({
+    keys: offered,
+    isSelected: (code) => codes.includes(code),
+    canCommit: (nextSet) => nextSet.size > 0,
+    disabled,
+    onCommit: (nextSet) => {
+      const next = offered.filter((code) => nextSet.has(code));
+      if (next.length > 0) setCodes(next);
+    }
+  });
   const addCustom = () => {
     const code = custom.trim();
     if (code === "") return;
@@ -75828,15 +76299,18 @@ function RetryEditor({ retry, value, disabled, onChange }) {
         (0, import_react84.createElement)(
           "div",
           { className: "bt-pv-codes" },
-          (0, import_react84.createElement)("div", { className: "bt-pv-chips" }, offered.map((code) => (0, import_react84.createElement)("button", {
-            key: code,
-            type: "button",
-            className: "bt-pv-chip",
-            "aria-pressed": codes.includes(code),
-            title: code,
-            disabled: disabled || codes.length === 1 && codes.includes(code),
-            onClick: () => toggleCode(code)
-          }, codeName(code)))),
+          (0, import_react84.createElement)("div", { ...codeSwipe.containerProps, className: "bt-pv-chips" }, offered.map((code, index) => {
+            const itemDisabled = disabled || codes.length === 1 && codes.includes(code);
+            return (0, import_react84.createElement)("button", {
+              key: code,
+              type: "button",
+              className: "bt-pv-chip",
+              "aria-pressed": codes.includes(code),
+              title: code,
+              disabled: itemDisabled,
+              ...codeSwipe.itemProps(code, index, itemDisabled)
+            }, codeName(code));
+          })),
           (0, import_react84.createElement)(
             "div",
             { className: "bt-pv-code-add" },
@@ -76456,23 +76930,26 @@ function ProviderEditor({ kind, id, actions, roster }) {
         customFields ? keyField : null
       )
     ) : null,
-    detail.family !== void 0 ? (0, import_react85.createElement)(ModelsEditor, {
-      key: `models-${epoch}`,
-      detail: {
-        ...detail,
-        isCustom: customFields,
-        models: {
-          ...detail.models,
-          listable: customFields ? draft.baseURL.trim() !== "" : detail.models?.listable,
-          levelsOnly: api === GEMINI,
-          reasoningLevels: api === GEMINI ? (detail.models?.reasoningLevels ?? []).filter((level) => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels
-        }
-      },
-      draft,
-      update: setDraft,
-      disabled: !writable && !customFields,
-      discover
-    }) : null,
+    detail.family !== void 0 ? (() => {
+      const isGemini = customFields || fields.includes("api") ? api === GEMINI : detail.models?.levelsOnly === true;
+      return (0, import_react85.createElement)(ModelsEditor, {
+        key: `models-${epoch}`,
+        detail: {
+          ...detail,
+          isCustom: customFields,
+          models: {
+            ...detail.models,
+            listable: customFields ? draft.baseURL.trim() !== "" : detail.models?.listable,
+            levelsOnly: isGemini,
+            reasoningLevels: isGemini ? (detail.models?.reasoningLevels ?? []).filter((level) => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels
+          }
+        },
+        draft,
+        update: setDraft,
+        disabled: !writable && !customFields,
+        discover
+      });
+    })() : null,
     detail.retry ? (0, import_react85.createElement)(
       "section",
       { className: "bt-set-section" },
@@ -94414,7 +94891,7 @@ function watchBotCompletions({ roster, sessions: sessions2, statuses, unread, ui
 // src/client/index.js
 var import_react127 = require("react");
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
-var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || /^Win/u.test(globalThis.navigator?.platform ?? "");
+var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || String(globalThis.navigator?.platform ?? "").startsWith("Win");
 function apply(ctx) {
   ctx.effect(() => installTitle(document), "ds-bot: window title");
   ctx.effect(() => {
@@ -95488,9 +95965,8 @@ ${rules.join("\n")}` : rules.join("\n");
     // every message.
     () => shadow("conversation.chat.node", { key: "question-reply", priority: BOT_PRIORITY, locale: "chat" }, AnsweredReply),
     () => shadow("conversation.chat.node", { key: "compaction", priority: BOT_PRIORITY, locale: "chat" }, CellEmpty),
-    // A Bot chat leaves DSH's context lines (tool updates, injected context) out; a Bot
-    // message spliced in mid-turn gets an event line from the step that reads it instead.
-    () => shadow("conversation.chat.node", { key: "context", priority: BOT_PRIORITY, locale: "chat" }, CellEmpty),
+    // A profile update is a chat event even when it arrives as a non-waking note.
+    () => shadow("conversation.chat.node", { key: "context", priority: BOT_PRIORITY, locale: "chat" }, ProfileUpdateCell),
     ...canDrawUserMessages(hostDrawsUserText) ? [() => installUserBubble(ctx.slots, () => {
       const offs = ["user", "steering"].map((key) => shadow("conversation.chat.node", { key, priority: BOT_PRIORITY, locale: "chat", inject: face }, UserMessageCell));
       return () => {

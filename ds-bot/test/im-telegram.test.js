@@ -917,3 +917,31 @@ test('IM runtime forwards captionless video and notifies Bot when >20MB Telegram
   assert.match(prompts[1].content[0].text, /huge\.tar\.gz/)
   assert.match(prompts[1].content[0].text, /20 MB/)
 })
+
+test('an unaddressed group photo whose download keeps failing does not hold back later messages', async (t) => {
+  const api = await fakeApi()
+  const got = []
+  const sent = [
+    { update_id: 1, message: { message_id: 21, chat: { id: -8, type: 'supergroup', title: 'Crew' }, from: { id: 9, first_name: 'Ann' }, caption: 'holiday', photo: [{ file_id: 'p', file_size: 10 }] } },
+    { update_id: 2, message: { message_id: 22, chat: { id: 5, type: 'private' }, from: { id: 9, first_name: 'Ann' }, text: 'are you there?' } },
+  ]
+  // Honours the offset like the real Bot API: an update not yet confirmed comes back.
+  api.replies.getUpdates = params => ({ result: sent.filter(update => update.update_id >= (params.offset ?? 0)) })
+  const base = env(api.api)
+  const fetch = async (url, ...rest) => (String(url).includes('/file/bot') ? new Response('', { status: 502 }) : base.fetch(url, ...rest))
+  const handle = telegram.connect({ token: 'TOKEN' }, { ...base, fetch, log: { warn: () => {} } }, {
+    onMessage: msg => { got.push(msg) },
+    onAction: () => {},
+    onStatus: () => {},
+  })
+  t.after(async () => { handle.stop(); await api.close() })
+  // The host drops a group message that does not address the Bot, so its photo is
+  // never needed and a failing download must not stall the queue behind it.
+  const dm = await until(() => got.find(msg => msg.chat.kind === 'direct'))
+  assert.equal(dm.text, 'are you there?')
+  const group = got.find(msg => msg.chat.kind === 'group')
+  assert.equal(group.mentioned, false)
+  assert.equal(group.text, 'holiday')
+  assert.deepEqual(group.images, [])
+  assert.equal(api.calls.some(call => call.method === 'getFile'), false)
+})

@@ -778,44 +778,58 @@ export function install(rt) {
     })
   }
 
-  const webServer = ctx.get?.('webServer')
-  if (webServer !== undefined && typeof webServer.register === 'function') {
-    ctx.effect(() => webServer.register({
+  const canvasRouteHandler = async (req, res) => {
+    const method = String(req.method ?? 'GET').toUpperCase()
+    const write = async (response) => {
+      res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
+      if (method === 'HEAD') {
+        res.end()
+        return
+      }
+      res.end(Buffer.from(await response.arrayBuffer()))
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' })
+      res.end('Method not allowed')
+      return
+    }
+    try {
+      const url = new URL(req.url ?? '/', 'http://canvas.invalid')
+      const route = parseCanvasRoute(url.pathname)
+      const ticket = route === undefined ? undefined : tickets.get(route.ticketId)
+      if (ticket === undefined || ticket.expiresAt <= Date.now()) {
+        await write(errorPage(404, 'This preview is no longer available; refresh it from the Canvas tab.'))
+        return
+      }
+      // The ticket itself is the authorization: this route answers any browser
+      // that presents it, never a cookie, and it only ever serves files inside
+      // the entry document's own directory.
+      await write(await serveRequest(ticket, url, req))
+    } catch (error) {
+      rt.warn('ds-bot: canvas route failed: %s', error?.message ?? error)
+      await write(errorPage(500, 'The preview could not be served.'))
+    }
+  }
+
+  // The webServer service can load after ds-bot (Web composition ordering), and an
+  // in-place reload retires one instance for a fresh one. A one-shot `ctx.get` at
+  // install time would then leave the Canvas route unregistered — every preview
+  // 404s — or registered on a dead instance. `ctx.inject` instead owns one fiber
+  // per availability epoch: the effect registers the route whenever an instance is
+  // active, and the disposer removes it the moment the instance unloads.
+  const attach = (sub) => {
+    const webServer = sub.webServer ?? sub.get?.('webServer')
+    if (typeof webServer?.register !== 'function') return
+    sub.effect(() => webServer.register({
       kind: 'prefix',
       path: CANVAS_ROUTE,
-      handler: async (req, res) => {
-        const method = String(req.method ?? 'GET').toUpperCase()
-        const write = async (response) => {
-          res.writeHead(response.status, Object.fromEntries(response.headers.entries()))
-          if (method === 'HEAD') {
-            res.end()
-            return
-          }
-          res.end(Buffer.from(await response.arrayBuffer()))
-        }
-        if (method !== 'GET' && method !== 'HEAD') {
-          res.writeHead(405, { allow: 'GET, HEAD', 'content-type': 'text/plain; charset=utf-8' })
-          res.end('Method not allowed')
-          return
-        }
-        try {
-          const url = new URL(req.url ?? '/', 'http://canvas.invalid')
-          const route = parseCanvasRoute(url.pathname)
-          const ticket = route === undefined ? undefined : tickets.get(route.ticketId)
-          if (ticket === undefined || ticket.expiresAt <= Date.now()) {
-            await write(errorPage(404, 'This preview is no longer available; refresh it from the Canvas tab.'))
-            return
-          }
-          // The ticket itself is the authorization: this route answers any browser
-          // that presents it, never a cookie, and it only ever serves files inside
-          // the entry document's own directory.
-          await write(await serveRequest(ticket, url, req))
-        } catch (error) {
-          rt.warn('ds-bot: canvas route failed: %s', error?.message ?? error)
-          await write(errorPage(500, 'The preview could not be served.'))
-        }
-      },
+      handler: canvasRouteHandler,
     }), 'ds-bot: canvas route')
+  }
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], attach)
+  } else if (ctx.get?.('webServer') !== undefined) {
+    attach({ webServer: ctx.get('webServer'), effect: (execute, label) => ctx.effect(execute, label) })
   }
 
   const frameUrl = (ticket) => {
