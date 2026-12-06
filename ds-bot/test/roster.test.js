@@ -3003,3 +3003,45 @@ test('a Session whose creation fails mid-way is archived, never orphaned', async
   assert.equal(archived.length, 2, 'the half-made relay session of a failed group create must be archived too')
   assert.equal(Object.keys(rt.state.rooms).length, 0)
 })
+
+// Regression for #1095 (crash-window half): a queued save snapshots the state when it
+// runs, so the Bot record must enter state.bots BEFORE the first await after
+// createSession — before then, it entered only after the post-create folder recheck,
+// and a host crash anywhere in that window lost the record while the Session was
+// already on disk: the exact orphan state the issue found after its host exits.
+test('the Bot record is in state before the first post-create await, so a crash cannot orphan it', async (t) => {
+  const { stop } = start(undefined, { models: ['deepseek-v4-flash'] })
+  t.after(stop)
+  await rt.load()
+  await rt.bootstrap()
+
+  let gate
+  const release = Promise.withResolvers()
+  const original = rt.cleanWorkDir
+  rt.cleanWorkDir = async input => {
+    const cleaned = await original(input)
+    if (gate === undefined) return cleaned
+    await gate
+    return cleaned
+  }
+  t.after(() => { rt.cleanWorkDir = original })
+
+  const creating = rt.createBot({ name: 'Midway', model: 'deepseek/deepseek-v4-flash', createdBy: null })
+  // createSession resolved; the build now sits in the post-create folder recheck,
+  // the first await after the Session exists.
+  for (let turn = 0; turn < 200 && rt.resolveAgent === undefined; turn += 1) await new Promise(resolve => setImmediate(resolve))
+  gate = release.promise
+  const record = await new Promise((resolve) => {
+    const poll = () => {
+      const found = Object.values(rt.state.bots).find(bot => bot.name === 'Midway')
+      if (found !== undefined) resolve(found)
+      else setImmediate(poll)
+    }
+    poll()
+  })
+  assert.equal(typeof record.id, 'string', 'the record enters state.bots before the first post-create await')
+  assert.match(record.id, /^s\d+$/, 'the record is keyed by its session id')
+  release.resolve()
+  const bot = await creating
+  assert.equal(bot.id, record.id)
+})
