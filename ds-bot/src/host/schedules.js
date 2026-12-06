@@ -7,6 +7,7 @@
 // the service is optional and every endpoint reports whether it is there.
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { isContextOnlySource } from './context-messages.js'
 import { GROUP_SCHEDULE_LOCKED, redactDeep } from './secrets.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
@@ -17,7 +18,6 @@ const MAX_TITLE = 120
 // high-frequency chat and surface as the notification storm of #2373. DS Bot therefore
 // (a) never writes a no-op change itself, and (b) coalesces pending notices for the same
 // task so only the newest one survives. Only genuine changes may still notify.
-const SCHEDULE_CHANGE_PREFIX = '[SCHEDULE CHANGE]'
 
 // `formatScheduleLocalTime` exists on dsh-schedule 0.2.2-rc.x; older optional installs
 // may lack it entirely, and in strict pnpm plugin isolation the dynamic import may not
@@ -57,15 +57,21 @@ const scheduleFormatters = () => {
   return scheduleFmtPromise
 }
 
-const textOfContent = content => (Array.isArray(content) ? content.map(block => block?.text ?? '').join('\n') : String(content ?? ''))
+// Only real text blocks carry text: a leading non-text block (an image or file ref) must
+// not contribute a `''` that puts a phantom newline in front of the first line.
+const textOfContent = content => (Array.isArray(content)
+  ? content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+  : String(content ?? ''))
 
 // DSH marks one administrative `[SCHEDULE CHANGE]` notice (dsh-schedule's notify()) with
 // the same source.kind 'schedule' as a genuine reminder delivery. The first line still
 // separates them without ambiguity: every delivery frames its content as JSON field lines
 // under `[SCHEDULE REMINDER]` / `[SCHEDULE REMINDER BATCH]`, so a prompt that even starts
-// with or mentions `[SCHEDULE CHANGE]` can never move it to the first line.
+// with or mentions `[SCHEDULE CHANGE]` can never move it to the first line. The header
+// must be its own line: `[SCHEDULE CHANGE]ing the plan` is user text, not a notice.
+const SCHEDULE_CHANGE_FIRST_LINE = /^\[SCHEDULE CHANGE\](?:\r?\n|$)/
 const isScheduleChangeNotice = (message) => message?.source?.kind === 'schedule'
-  && textOfContent(message.content).startsWith(SCHEDULE_CHANGE_PREFIX)
+  && SCHEDULE_CHANGE_FIRST_LINE.test(textOfContent(message.content).trimStart())
 
 // A `[SCHEDULE CHANGE]` notice's task id, or undefined for any other message
 // (including genuine `[SCHEDULE REMINDER]` deliveries, which must never be coalesced).
@@ -459,7 +465,14 @@ export function install(rt) {
       : redactDeep(block, mask))
   }
 
-  async function projectScheduledStep(sessionId, decision) {
+  // A group's own relay Session: its current part (`roomOwners`, plus the first part the
+  // room id itself answers for) or an earlier part still lying around (`pastOwners` keeps
+  // one with a roomId and no botId, unlike a member's own segments). Member sessions and
+  // Bot chats are never relay Sessions.
+  const isRelaySession = (sessionId) => rt.roomOf(sessionId) !== undefined
+    || (rt.pastOwners?.get(sessionId)?.roomId !== undefined && rt.pastOwners.get(sessionId).botId === undefined)
+
+  async function projectScheduledStep(sessionId, decision, step) {
     if (!decision?.messages?.some(message => message.source?.kind === 'schedule')) return decision
     // A group chat's own Session is only the relay: it never reads its messages, but every
     // admitted one commits as `user/message` and is forwarded to the group as a post from
@@ -467,8 +480,20 @@ export function install(rt) {
     // so it is dropped from admission here — before it can be logged, queued as a fake user
     // post or invite the members ahead of the task's time. Genuine reminders always enter.
     // Bots' own chats keep the notice: their agent does read it as informational context.
-    const relay = rt.roomOf(sessionId) !== undefined
+    const relay = isRelaySession(sessionId)
     const messages = relay ? decision.messages.filter(message => !isScheduleChangeNotice(message)) : decision.messages
+    // Defense in depth for notices persisted in an inbox before this filter existed: when
+    // the drop leaves nothing but context-only messages (runtime/time context, snapshots —
+    // the same non-waking sources isContextOnlySource classifies), the step itself has no
+    // input to run. The collapse mirrors parts.js' takeOverStep: a reject ends the opening
+    // step as a no-op without a model call (the turn's ending is recorded as 'blocked',
+    // which turns.js deliberately does not read as a failure, unlike 'error'); it also
+    // passes straight through the outer clock listeners, so no time-context message revives
+    // the empty batch into a wasted step. Past the first step an empty batch ends the turn
+    // completed instead of degrading it to blocked.
+    if (relay && messages.length < decision.messages.length && !messages.some(message => !isContextOnlySource(message?.source))) {
+      return step === 1 ? { kind: 'reject' } : { kind: 'enter', messages: [] }
+    }
     if (rt.groupVaultMask(sessionId) === undefined) return messages === decision.messages ? decision : { ...decision, messages }
     await rt.loadSecrets()
     return { ...decision, messages: messages.map(message => message.source?.kind === 'schedule'
@@ -907,12 +932,23 @@ export function install(rt) {
   // Every notice already describes the task's CURRENT state and needs no action, so when
   // a newer notice for the same task arrives, pending older ones for it are obsolete and
   // are dropped here; reminders and messages of any other kind are never touched.
+  // A group relay Session drops the notice outright instead: its agent never reads it,
+  // while any copy left pending in nextStep can be promoted into a waking followup when a
+  // folder switch moves the group on to a fresh part. Member sessions and Bot chats keep
+  // theirs — their agents genuinely read it — and a notice without a parseable task id is
+  // still a noise notice on a relay Session, so the immediate drop precedes the id check.
   ctx.on('agent/inbox/inserted', ({ agent, message } = {}) => {
     if (message === undefined || message === null) return
-    const taskId = scheduleChangeTaskId(message)
-    if (taskId === undefined) return
     const inbox = agent?.inbox
     if (typeof inbox?.remove !== 'function') return
+    if (isScheduleChangeNotice(message) && isRelaySession(agent?.id)) {
+      if (typeof message.id === 'string' && message.id !== '') {
+        try { inbox.remove(message.id) } catch { /* a notice that already left the inbox is gone anyway */ }
+      }
+      return
+    }
+    const taskId = scheduleChangeTaskId(message)
+    if (taskId === undefined) return
     const insertedId = message.id
     for (const list of [inbox.nextStep ?? [], inbox.nextTurn ?? []]) {
       for (const pending of [...list]) {

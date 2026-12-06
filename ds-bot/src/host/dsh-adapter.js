@@ -899,8 +899,10 @@ export function install(rt) {
     }
     const proposed = await next()
     if (proposed?.kind === 'reject' || signal?.aborted || !Array.isArray(proposed?.messages)) return proposed
-    const decision = await (rt.projectScheduledStep?.(id, proposed) ?? proposed)
-    if (step !== 1 || id === undefined) return decision
+    const decision = await (rt.projectScheduledStep?.(id, proposed, step) ?? proposed)
+    // A schedule gate may collapse a noise-only batch into a reject, which carries no
+    // messages at all: it must pass through untouched, exactly like a reject from next().
+    if (decision?.kind === 'reject' || step !== 1 || id === undefined) return decision
     const gated = gateCoordinationStep(id, step, messages, decision)
     if (gated !== undefined) return gated
     if (!decision.messages.some(isWakingPreStepMessage) || (Array.isArray(messages) && !messages.some(isWakingPreStepMessage))) {

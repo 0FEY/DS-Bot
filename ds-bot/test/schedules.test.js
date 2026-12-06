@@ -546,6 +546,207 @@ test('a group relay drops [SCHEDULE CHANGE] notices at step admission but relays
   assert.deepEqual(relay('chief-in-launch', memberAdmitted.messages), [])
 })
 
+test('[SCHEDULE CHANGE] leaves a group relay inbox the moment it is inserted, but stays for members and Bots', async (t) => {
+  // The relay moved on to a fresh part once, so its earlier part is a past owner with a
+  // roomId and no botId — the exact shape a folder switch leaves behind.
+  const team = structuredClone(TEAM)
+  team.rooms.g1.sessionId = 'launch-current'
+  team.rooms.g1.parts = [{ sessionId: 'launch-old-part', endedAt: 9 }]
+  team.rooms.g1.sessions = { m1: 'chief-in-launch' }
+  const { ctx, home, rt } = setup({}, team)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const inboxOf = () => {
+    const state = { nextStep: [], nextTurn: [] }
+    return Object.assign(state, {
+      prepend(queue, msg) { (queue === 'next-step' ? state.nextStep : state.nextTurn).unshift(msg) },
+      append(queue, msg) { (queue === 'next-step' ? state.nextStep : state.nextTurn).push(msg) },
+      remove(msgId) {
+        for (const list of [state.nextStep, state.nextTurn]) {
+          const at = list.findIndex(item => item?.id === msgId)
+          if (at !== -1) { list.splice(at, 1); return true }
+        }
+        return false
+      },
+    })
+  }
+  const insert = (sessionId, msg, inbox = inboxOf()) => {
+    inbox.nextStep.push(msg)
+    ctx.emit('agent/inbox/inserted', { agent: { id: sessionId, session: { id: sessionId }, inbox }, message: msg })
+    return inbox
+  }
+
+  // On the relay Session itself the notice never lingers in nextStep — where a folder
+  // switch could promote it into a waking followup on the fresh part. The drop needs no
+  // task id: even a truncated body the coalescing pass cannot parse is relay noise.
+  const notice = (id, body) => ({
+    id,
+    role: 'user',
+    source: { kind: 'schedule' },
+    content: [{ type: 'text', text: body ?? scheduleChangeNoticeText('schedule-1', 'Standup', 'updated') }],
+  })
+  const relayInbox = insert('launch-current', notice('n1'))
+  assert.deepEqual(relayInbox.nextStep, [], 'the inserted notice leaves the current relay inbox immediately')
+  assert.deepEqual(insert('launch-old-part', notice('n-old')).nextStep, [], 'a historical relay part is covered the same way')
+  assert.deepEqual(insert('launch-current', notice('n-bare', '[SCHEDULE CHANGE]')).nextStep, [], 'even a truncated notice body is dropped on the relay')
+  assert.deepEqual(
+    insert('launch-current', {
+      id: 'n-image',
+      role: 'user',
+      source: { kind: 'schedule' },
+      content: [
+        { type: 'image', ref: { attachmentId: 'sha256:x', mediaType: 'image/png' } },
+        { type: 'text', text: scheduleChangeNoticeText('schedule-1', 'Standup', 'updated') },
+      ],
+    }).nextStep,
+    [],
+    'a leading non-text block does not hide the header behind a phantom newline',
+  )
+  // Genuine input — including a user-authored message that merely starts with the same
+  // words but is not schedule-sourced — is never touched.
+  const userWords = { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nDiscuss the rollout' }] }
+  const reminder = { id: 'r1', role: 'user', source: { kind: 'schedule' }, content: [{ type: 'text', text: `[SCHEDULE REMINDER]\nreminder_prompt_json: ${JSON.stringify('[SCHEDULE CHANGE]\nDiscuss the rollout')}` }] }
+  const mixed = insert('launch-current', userWords)
+  insert('launch-current', reminder, mixed)
+  assert.deepEqual(mixed.nextStep.map(msg => msg.id), ['u1', 'r1'], 'user text and genuine reminder deliveries stay in the relay inbox')
+
+  // A member's own group session and a Bot's direct chat are not relay Sessions: the
+  // notice stays there for their agents to read, and only same-task coalescing runs.
+  for (const sessionId of ['chief-in-launch', 'm1']) {
+    const kept = insert(sessionId, notice(`n-${sessionId}`))
+    assert.equal(kept.nextStep.length, 1, `${sessionId} keeps its notice`)
+  }
+  const unrelated = insert('outside-team', notice('n-outside'))
+  assert.equal(unrelated.nextStep.length, 1, 'a Session outside the team keeps its notice')
+})
+
+test('a relay step that drops its only input as [SCHEDULE CHANGE] noise collapses without a model step', async (t) => {
+  const schedule = hostSchedule()
+  const team = structuredClone(TEAM)
+  team.rooms.g1.sessions = { m1: 'chief-in-launch' }
+  // dsh-time-context's listener is registered prepended, so it composes around every
+  // other agent/pre-step listener: a reject passes through it untouched, while an enter
+  // earns a time-context message whenever the session's clock injection is due. This
+  // harness copy (registered first, which the reduceRight composition below makes the
+  // outermost hook, like production's prepend) is injection-due, so any surviving empty
+  // batch would still burn a model step.
+  let clockInjections = 0
+  const outerClock = async (payload, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject' || payload.signal?.aborted) return decision
+    clockInjections += 1
+    return {
+      ...decision,
+      messages: [...decision.messages, { id: `clock-${clockInjections}`, role: 'user', source: { kind: 'time-context', form: 'snapshot' }, content: [{ type: 'text', text: 'clock' }] }],
+    }
+  }
+  const { ctx, home, rt } = setup({ schedule, sessionProjections: { stateOf: (session, name) => (name === 'timeContext' ? { clock: true } : undefined) } }, team, undefined,
+    (context) => { context.on('agent/pre-step', outerClock) })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  // The innermost pre-step callback is dsh-agent-loop's own: it admits the claimed batch
+  // plus the runtime-context message. The composition wraps the registered listeners in
+  // production's outermost-first order.
+  const runtimeContext = (id) => ({ id, role: 'user', source: { kind: 'runtime-context', form: 'snapshot' }, content: [{ type: 'text', text: 'runtime' }] })
+  const admit = (sessionId, claimed, step) => (ctx.listeners.get('agent/pre-step') ?? []).reduceRight(
+    (next, hook) => () => hook({
+      agent: { id: sessionId, session: { header: { id: sessionId }, id: sessionId } }, messages: claimed, step, signal: AbortSignal.timeout(2000),
+    }, next),
+    async () => ({ kind: 'enter', messages: [...claimed, runtimeContext('runtime-ctx')] }),
+  )()
+  const scheduledMessage = (id, text) => ({ id, role: 'user', source: { kind: 'schedule' }, content: [{ type: 'text', text }] })
+
+  // Step 1: the persisted-before-upgrade notice is the only waking input; once it drops,
+  // just the runtime context remains. The step collapses as a reject — which ends the
+  // turn's opening step without a model call (turns.js does not read the resulting
+  // 'blocked' ending as a failure, unlike 'error') — and the outer clock listener passes
+  // the reject straight through, so no time-context message revives the empty batch.
+  const notice = scheduledMessage('notice-1', scheduleChangeNoticeText('schedule-1', 'Standup', 'updated'))
+  let injectedBefore = clockInjections
+  const collapsed = await admit('g1', [notice], 1)
+  assert.equal(collapsed.kind, 'reject', 'a step-1 batch reduced to context-only collapses as a reject')
+  assert.equal(clockInjections - injectedBefore, 0, 'the outer time-context listener never injects behind a reject')
+
+  // Mid-turn the same batch instead empties the step: an empty enter keeps the running
+  // turn completable instead of degrading it to blocked. dsh-time-context's own semantics
+  // apply untouched — its message may still join, but never a schedule notice or anything
+  // the relay would post into the group.
+  injectedBefore = clockInjections
+  const midTurn = await admit('g1', [scheduledMessage('notice-2', scheduleChangeNoticeText('schedule-1', 'Standup', 'updated'))], 2)
+  assert.equal(midTurn.kind, 'enter', 'a mid-turn batch reduced to context-only still enters')
+  const midTurnMessages = midTurn.messages.map(message => message?.source?.kind)
+  assert.ok(!midTurnMessages.includes('schedule'), 'the notice never survives the mid-turn collapse')
+  assert.ok(midTurnMessages.every(kind => kind === 'time-context'), 'nothing but the outer clock remains in the emptied batch')
+  assert.equal(clockInjections - injectedBefore, 1, 'the emptied enter carries only what the outer listeners add')
+
+  // Control: real input alongside the noise must not collapse at all. The notice drops,
+  // the user message and runtime context enter, and the injection-due clock appends its
+  // own message exactly as it does for any ordinary step.
+  const userInput = { id: 'user-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Hi all' }] }
+  injectedBefore = clockInjections
+  const mixed = await admit('g1', [scheduledMessage('notice-3', scheduleChangeNoticeText('schedule-1', 'Standup', 'updated')), userInput], 1)
+  assert.equal(mixed.kind, 'enter', 'real input never collapses the step')
+  assert.deepEqual(mixed.messages.map(message => message.id), ['user-1', 'runtime-ctx', `clock-${clockInjections}`])
+  assert.equal(clockInjections - injectedBefore, 1, 'an ordinary step still receives its time-context injection')
+
+  // A member session is not a relay: even alone, its notice stays readable context and
+  // the step never collapses.
+  const member = await admit('chief-in-launch', [scheduledMessage('notice-4', scheduleChangeNoticeText('schedule-1', 'Standup', 'updated'))], 1)
+  assert.equal(member.kind, 'enter')
+  assert.ok(member.messages.some(message => message.id === 'notice-4'), 'a member session keeps its notice, collapse or not')
+})
+
+test('a reminder whose prompt itself starts with [SCHEDULE CHANGE] relays intact to the group', async (t) => {
+  const schedule = hostSchedule()
+  const team = structuredClone(TEAM)
+  team.rooms.g1.sessions = { m1: 'chief-in-launch' }
+  const sessionProjections = { stateOf: (session, name) => (name === 'timeContext' ? { clock: true } : undefined) }
+  const { ctx, home, rt } = setup({ schedule, sessionProjections }, team)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const admit = (sessionId, messages) => (ctx.listeners.get('agent/pre-step') ?? []).reduceRight(
+    (next, hook) => () => hook({
+      agent: { id: sessionId, session: { header: { id: sessionId } } }, messages, step: 2, signal: AbortSignal.timeout(2000),
+    }, next),
+    async () => ({ kind: 'enter', messages }),
+  )()
+  const relay = (sessionId, messages) => {
+    rt.roomInbox.delete('g1')
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      for (const message of messages) listener({ id: sessionId }, { type: 'user/message', data: message })
+    }
+    return rt.roomInbox.get('g1') ?? []
+  }
+
+  // The task owner's own prompt literally opens with the administrative header. DSH frames
+  // it as one JSON field line under [SCHEDULE REMINDER], so the first line can never read
+  // as a notice: the delivery survives every filter and reaches the group as the verbatim
+  // prompt, newline and all.
+  const prompt = '[SCHEDULE CHANGE]\nDiscuss the rollout before Friday'
+  const occurrence = '2030-01-01T01:00:00.000Z'
+  const framing = renderReminderFraming({ id: 'schedule-1', prompt, scheduledAt: occurrence })
+  assert.ok(framing.startsWith('[SCHEDULE REMINDER]\n'), 'DSH frames even this prompt under the reminder header')
+  const reminder = { id: 'reminder-tricky', role: 'user', source: { kind: 'schedule' }, content: [{ type: 'text', text: framing }] }
+  const admitted = await admit('g1', [reminder])
+  assert.deepEqual(admitted.messages.map(message => message.id), ['reminder-tricky'], 'the delivery is never mistaken for administrative noise')
+  assert.deepEqual(relay('g1', admitted.messages).map(post => post.text), [`[Scheduled task] ${prompt}`], 'the verbatim prompt reaches the group intact')
+
+  // The same text arriving as the relay inbox insertion is delivery input, not a notice:
+  // nothing removes it at insertion either.
+  const inbox = {
+    nextStep: [reminder],
+    nextTurn: [],
+    remove(msgId) {
+      const at = this.nextStep.findIndex(item => item?.id === msgId)
+      if (at === -1) return false
+      this.nextStep.splice(at, 1)
+      return true
+    },
+  }
+  ctx.emit('agent/inbox/inserted', { agent: { id: 'g1', session: { id: 'g1' }, inbox }, message: reminder })
+  assert.deepEqual(inbox.nextStep.map(message => message.id), ['reminder-tricky'], 'a framed delivery stays pending even on the relay session')
+})
+
 test('retained group schedules withhold while locked and mask deleted keys without changing storage', async (t) => {
   const schedule = scheduleService()
   const secret = { name: 'SCHEDULE_KEY', purpose: 'private schedule purpose', value: 'synthetic-schedule-value', scope: 'all' }
