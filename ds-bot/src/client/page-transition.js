@@ -44,7 +44,8 @@ export function pageTransition(doc = globalThis.document) {
       update()
       return
     }
-    // A newer change takes over: the browser skips the older transition.
+    // A newer change takes over: the browser skips the older transition, and the older
+    // one's route, if it has not run yet, never does.
     settle(current, null)
     const entry = { transition: null, resolve: null, timer: 0, move: null, watch: null }
     current = entry
@@ -53,6 +54,10 @@ export function pageTransition(doc = globalThis.document) {
     try {
       // The page may render inside `update`, so the landing is ready before it runs.
       entry.transition = doc.startViewTransition(() => new Promise((resolve) => {
+        if (current !== entry) {
+          resolve()
+          return
+        }
         entry.resolve = resolve
         entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS)
         update()
@@ -89,9 +94,21 @@ export function pageTransition(doc = globalThis.document) {
     entry.watch = new MutationObserver(() => { if (!loading()) settle(entry, move) })
     entry.watch.observe(box, { childList: true, subtree: true })
   }
+  // Settings is closing: the change that has not run stays undone, and one under way
+  // stops, so no picture of the page outlives the dialog.
+  const cancel = () => {
+    const entry = current
+    if (!entry) return
+    current = null
+    settle(entry, null)
+    entry.transition?.skipTransition?.()
+    root().classList.remove(PAGE_MOVING)
+    root().removeAttribute(PAGE_MOVE)
+  }
   return {
     start,
     land,
+    cancel,
     // Whether a change is waiting for its page to render.
     pending: () => Boolean(current?.resolve),
     // Whether a change has started and not yet finished.

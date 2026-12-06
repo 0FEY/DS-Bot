@@ -63069,6 +63069,10 @@ function pageTransition(doc = globalThis.document) {
     root().removeAttribute(PAGE_MOVE);
     try {
       entry.transition = doc.startViewTransition(() => new Promise((resolve2) => {
+        if (current2 !== entry) {
+          resolve2();
+          return;
+        }
         entry.resolve = resolve2;
         entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS);
         update();
@@ -63104,9 +63108,19 @@ function pageTransition(doc = globalThis.document) {
     });
     entry.watch.observe(box, { childList: true, subtree: true });
   };
+  const cancel = () => {
+    const entry = current2;
+    if (!entry) return;
+    current2 = null;
+    settle(entry, null);
+    entry.transition?.skipTransition?.();
+    root().classList.remove(PAGE_MOVING);
+    root().removeAttribute(PAGE_MOVE);
+  };
   return {
     start,
     land,
+    cancel,
     // Whether a change is waiting for its page to render.
     pending: () => Boolean(current2?.resolve),
     // Whether a change has started and not yet finished.
@@ -80734,23 +80748,36 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
   const routeRef = (0, import_react91.useRef)({ page, id });
   routeRef.current = { page, id };
   const askedRef = (0, import_react91.useRef)(null);
-  const actions = (0, import_react91.useMemo)(() => {
-    const openSettings = (...route2) => {
-      const [nextPage = "general", nextId = null] = route2;
-      const same2 = (asked) => asked?.page === nextPage && (asked.id ?? null) === nextId;
-      if (tourRef.current || same2(routeRef.current)) return hostActions.openSettings(...route2);
-      if (transition.busy() && same2(askedRef.current)) return void 0;
-      askedRef.current = { page: nextPage, id: nextId };
-      transition.start(() => hostActions.openSettings(...route2));
-      return void 0;
+  const [jump, setJump] = (0, import_react91.useState)(0);
+  const navigate = (0, import_react91.useMemo)(() => (route2, counted) => {
+    const [nextPage = "general", nextId = null] = route2;
+    const apply2 = () => {
+      if (counted) setJump((count) => count + 1);
+      return hostActions.openSettings(...route2);
     };
-    return new Proxy(hostActions, { get: (target, key) => key === "openSettings" ? openSettings : target[key] });
+    const same2 = (asked) => asked?.page === nextPage && (asked.id ?? null) === nextId;
+    if (tourRef.current || same2(routeRef.current)) {
+      if (transition.busy() && !same2(askedRef.current)) transition.cancel();
+      return apply2();
+    }
+    if (transition.busy() && same2(askedRef.current)) return void 0;
+    askedRef.current = { page: nextPage, id: nextId };
+    transition.start(apply2);
+    return void 0;
   }, [hostActions, transition]);
+  const actions = (0, import_react91.useMemo)(
+    () => new Proxy(hostActions, { get: (target, key) => key === "openSettings" ? (...route2) => navigate(route2, false) : target[key] }),
+    [hostActions, navigate]
+  );
+  (0, import_react91.useLayoutEffect)(() => {
+    if (leaving) transition.cancel();
+  }, [leaving, transition]);
   const update = useUpdate?.((value) => value) ?? {};
   const close = (0, import_react91.useCallback)(() => {
     if (tourRef.current?.mode === "full") markTourSeen();
+    transition.cancel();
     actions.closeSettings();
-  }, [actions]);
+  }, [actions, transition]);
   const onEscape = (0, import_react91.useCallback)(() => {
     if (palette) {
       setPalette(false);
@@ -80791,12 +80818,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [leaving, openPalette]);
-  const [jump, setJump] = (0, import_react91.useState)(0);
-  const go = (0, import_react91.useCallback)((nextPage, nextId) => {
-    setJump((count) => count + 1);
-    if (nextId === void 0) actions.openSettings(nextPage);
-    else actions.openSettings(nextPage, nextId);
-  }, [actions]);
+  const go = (0, import_react91.useCallback)((nextPage, nextId) => navigate(nextId === void 0 ? [nextPage] : [nextPage, nextId], true), [navigate]);
   const navigateForTour = (0, import_react91.useCallback)((nextPage) => {
     setPalette(false);
     go(nextPage);
@@ -81128,7 +81150,7 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
     landed.current = pageKey;
     transition.land(moved ? moveRef.current.move ?? "swap" : null, dialogRef.current?.querySelector(".bt-settings-main"));
   }, [page, id, pageKey, transition]);
-  (0, import_react91.useEffect)(() => () => transition.land(null), [transition]);
+  (0, import_react91.useEffect)(() => () => transition.cancel(), [transition]);
   const [usageOpened, setUsageOpened] = (0, import_react91.useState)(shown === "usage");
   if (shown === "usage" && !usageOpened) setUsageOpened(true);
   const errorLine = error ? (0, import_react91.createElement)(

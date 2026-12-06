@@ -4,6 +4,7 @@
 import { Suspense, createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
+import { PAGE_LOADING } from '../../../ds-bot/src/client/page-transition.js'
 import { SelectMenu } from '../../../ds-bot/src/client/select-menu.js'
 import { bustImportUrl } from './import-url.js'
 import { LANGUAGE_OPTIONS, getAppLocale } from './locale.js'
@@ -55,7 +56,7 @@ function defaultLoadEngineSettings(attempt = 0) {
   })
 }
 
-const LazyFallback = () => h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
+const LazyFallback = () => h('div', { className: 'dsb-engine-loading', role: 'status', [PAGE_LOADING]: '' }, t('Loading…'))
 
 function InjectedSettingsSlot({ entry, owner }) {
   return h(entry.component, { ...entry.inject(), ...owner })

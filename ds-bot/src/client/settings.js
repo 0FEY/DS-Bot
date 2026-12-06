@@ -576,24 +576,39 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   const routeRef = useRef({ page, id })
   routeRef.current = { page, id }
   const askedRef = useRef(null)
-  const actions = useMemo(() => {
-    const openSettings = (...route) => {
-      const [nextPage = 'general', nextId = null] = route
-      const same = asked => asked?.page === nextPage && (asked.id ?? null) === nextId
-      if (tourRef.current || same(routeRef.current)) return hostActions.openSettings(...route)
-      // A second click on the way to the same page: the change under way brings it.
-      if (transition.busy() && same(askedRef.current)) return undefined
-      askedRef.current = { page: nextPage, id: nextId }
-      transition.start(() => hostActions.openSettings(...route))
-      return undefined
+  // Each explicit trip to a page counts, so going again to the part already routed (or to
+  // the first part of the open domain) still scrolls to it. The count moves with the route,
+  // inside the change, so the old page does not scroll before it is captured.
+  const [jump, setJump] = useState(0)
+  const navigate = useMemo(() => (route, counted) => {
+    const [nextPage = 'general', nextId = null] = route
+    const apply = () => {
+      if (counted) setJump(count => count + 1)
+      return hostActions.openSettings(...route)
     }
-    return new Proxy(hostActions, { get: (target, key) => (key === 'openSettings' ? openSettings : target[key]) })
+    const same = asked => asked?.page === nextPage && (asked.id ?? null) === nextId
+    if (tourRef.current || same(routeRef.current)) {
+      // Back to where the page already is: a change on its way elsewhere is dropped.
+      if (transition.busy() && !same(askedRef.current)) transition.cancel()
+      return apply()
+    }
+    // A second click on the way to the same page: the change under way brings it.
+    if (transition.busy() && same(askedRef.current)) return undefined
+    askedRef.current = { page: nextPage, id: nextId }
+    transition.start(apply)
+    return undefined
   }, [hostActions, transition])
+  const actions = useMemo(
+    () => new Proxy(hostActions, { get: (target, key) => (key === 'openSettings' ? (...route) => navigate(route, false) : target[key]) }),
+    [hostActions, navigate],
+  )
+  useLayoutEffect(() => { if (leaving) transition.cancel() }, [leaving, transition])
   const update = useUpdate?.(value => value) ?? {}
   const close = useCallback(() => {
     if (tourRef.current?.mode === 'full') markTourSeen()
+    transition.cancel()
     actions.closeSettings()
-  }, [actions])
+  }, [actions, transition])
   const onEscape = useCallback(() => {
     if (palette) { setPalette(false); return }
     close()
@@ -635,14 +650,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [leaving, openPalette])
-  // Each explicit trip to a page counts, so going again to the part already routed (or to
-  // the first part of the open domain) still scrolls to it.
-  const [jump, setJump] = useState(0)
-  const go = useCallback((nextPage, nextId) => {
-    setJump(count => count + 1)
-    if (nextId === undefined) actions.openSettings(nextPage)
-    else actions.openSettings(nextPage, nextId)
-  }, [actions])
+  const go = useCallback((nextPage, nextId) => navigate(nextId === undefined ? [nextPage] : [nextPage, nextId], true), [navigate])
   const navigateForTour = useCallback((nextPage) => {
     setPalette(false)
     go(nextPage)
@@ -1004,7 +1012,7 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
     landed.current = pageKey
     transition.land(moved ? moveRef.current.move ?? 'swap' : null, dialogRef.current?.querySelector('.bt-settings-main'))
   }, [page, id, pageKey, transition])
-  useEffect(() => () => transition.land(null), [transition])
+  useEffect(() => () => transition.cancel(), [transition])
   // Usage stays mounted from its first visit until Settings closes: coming back to it
   // shows the same page at once instead of loading it again. Meanwhile it keeps its
   // rendered state off screen (content-visibility).

@@ -121,3 +121,24 @@ test('a page that renders inside the change still lands it', async () => {
   assert.equal(moves.busy(), false)
   assert.equal(started[0].skipped, false)
 })
+
+test('a change taken over before it runs never routes, and closing stops the one under way', async () => {
+  const { doc, root, started } = fakeDocument()
+  const moves = pageTransition(doc)
+  const routes = []
+  moves.start(() => routes.push('b'))
+  moves.start(() => routes.push('c'))
+  await started[0].run()
+  assert.deepEqual(routes, [], 'the older change does not route once a newer one starts')
+  const second = started[1].run()
+  assert.deepEqual(routes, ['c'])
+  moves.land('down')
+  await second
+  moves.start(() => routes.push('d'))
+  moves.cancel()
+  assert.equal(root.classList.contains(PAGE_MOVING), false)
+  assert.equal(moves.busy(), false)
+  await started[2].run()
+  assert.deepEqual(routes, ['c'], 'a change cancelled before it runs never routes')
+  assert.equal(started[2].skipped, true)
+})
