@@ -1383,19 +1383,12 @@ export function install(rt) {
           }
           await rt.answerApproval(body.id, body.choice)
           return ok(true)
-        // A stop that fails partway still parks the goal, or it wakes the admin again.
+        // Stopping parks the active goal synchronously at stop entry (inside stopMemberWork /
+        // stopRoomWork) so partial failures still park it, while post-stop messages are never overwritten.
         case 'stop-member-work':
-          try {
-            return ok(await rt.stopMemberWork(String(body.roomId ?? ''), String(body.botId ?? '')))
-          } finally {
-            rt.goalUserStopped?.(String(body.roomId ?? ''))
-          }
+          return ok(await rt.stopMemberWork(String(body.roomId ?? ''), String(body.botId ?? '')))
         case 'stop-room-work':
-          try {
-            return ok(await rt.stopRoomWork(String(body.roomId ?? '')))
-          } finally {
-            rt.goalUserStopped?.(String(body.roomId ?? ''))
-          }
+          return ok(await rt.stopRoomWork(String(body.roomId ?? '')))
         case 'goal-draft': {
           await rt.load()
           const result = await rt.goalDraft(String(body.roomId ?? ''), body.text)

@@ -522,23 +522,29 @@ export function install(rt) {
     void (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).then(agent => agent?.cancel?.(reason, { keepInbox: true })).catch(() => {})
   }
 
-  function clearQueuedToolJobNotices(sessionId) {
+  function clearQueuedToolJobNotices(sessionId, jobIds) {
     if (typeof sessionId !== 'string' || sessionId === '') return 0
     const agent = liveAgentInMemory(sessionId)
     if (agent === undefined) return 0
     let removed = 0
     for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-      if (message?.source?.kind === 'tool-jobs') {
-        if (agent.inbox.remove(message.id)) removed += 1
+      if (message?.source?.kind !== 'tool-jobs') continue
+      if (jobIds !== undefined) {
+        const msgJobId = typeof message.source?.jobId === 'string' ? message.source.jobId : undefined
+        if (msgJobId === undefined || !jobIds.has(msgJobId)) continue
       }
+      if (agent.inbox.remove(message.id)) removed += 1
     }
     return removed
   }
 
-  async function stopSessionJobs(sessionId, reason = 'stopped') {
+  async function stopSessionJobs(sessionId, reason = 'stopped', options = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return false
+    const scopedJobIds = options?.jobIds instanceof Set ? options.jobIds : undefined
+    if (scopedJobIds !== undefined && scopedJobIds.size === 0) return false
     const jobs = serviceOf(ctx, 'jobs')
-    const active = rt.runningJobs?.(sessionId) ?? []
+    const active = (rt.runningJobs?.(sessionId) ?? [])
+      .filter(job => scopedJobIds === undefined || scopedJobIds.has(job.id))
     let killedAny = false
     for (const job of active) {
       rememberStoppedJobId(sessionId, job.id)
@@ -551,8 +557,8 @@ export function install(rt) {
         }
       }
     }
-    const cleared = clearQueuedToolJobNotices(sessionId)
-    if (active.length > 0 || cleared > 0) suppressToolJobs(sessionId)
+    const cleared = clearQueuedToolJobNotices(sessionId, scopedJobIds)
+    if (scopedJobIds === undefined && (active.length > 0 || cleared > 0)) suppressToolJobs(sessionId)
     return killedAny || active.length > 0 || cleared > 0
   }
 

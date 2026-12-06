@@ -419,7 +419,7 @@ export function stopGoal(room, reason, by, now = Date.now()) {
 // the admin calling a member moves its task to working, the member's answer
 // moves it to reported, and a failure or a user stop puts it back to pending.
 // No log line, no round reply — only a new revision.
-export function markTasks(room, botId, from, to, note, now = Date.now()) {
+export function markTasks(room, botId, from, to, note, now = Date.now(), { keepIdle = false } = {}) {
   const goal = room.goal
   if (goal?.status !== 'active') return false
   const stage = goal.stages[goal.current]
@@ -434,7 +434,7 @@ export function markTasks(room, botId, from, to, note, now = Date.now()) {
   }
   if (!changed) return false
   goal.nudges = 0
-  delete goal.idle
+  if (!keepIdle) delete goal.idle
   goal.revision += 1
   goal.updatedAt = now
   return true
@@ -752,9 +752,11 @@ export function install(rt) {
 
   // The user pressed stop in the group: the goal waits for them instead of
   // waking the admin through the stop-notice round.
-  const goalUserStopped = (roomId) => {
+  const goalUserStopped = (roomId, { expectedRevision } = {}) => {
     const goal = rt.roomOf(roomId)?.goal
     if (goal?.status !== 'active') return
+    if (Number.isInteger(expectedRevision) && goal.revision !== expectedRevision) return
+    if (goal.idle === true) return
     goal.idle = true
     goal.revision += 1
     goal.updatedAt = Date.now()
@@ -808,9 +810,9 @@ export function install(rt) {
     return true
   }
 
-  const mark = (roomId, botId, from, to, note) => {
+  const mark = (roomId, botId, from, to, note, options) => {
     const room = rt.roomOf(roomId)
-    if (room !== undefined && markTasks(room, botId, from, to, note)) void rt.save().catch(() => {})
+    if (room !== undefined && markTasks(room, botId, from, to, note, Date.now(), options)) void rt.save().catch(() => {})
   }
 
   rt.teamTools.push(defineTool({
@@ -981,6 +983,6 @@ export function install(rt) {
     goalAdminCleared, goalMemberRemoved,
     goalTaskWorking: (roomId, botId) => mark(roomId, botId, 'pending', 'working'),
     goalTaskReported: (roomId, botId) => mark(roomId, botId, 'working', 'reported'),
-    goalTaskReset: (roomId, botId, note) => mark(roomId, botId, 'working', 'pending', note),
+    goalTaskReset: (roomId, botId, note, options) => mark(roomId, botId, 'working', 'pending', note, options),
   })
 }

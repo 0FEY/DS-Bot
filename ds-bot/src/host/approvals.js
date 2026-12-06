@@ -725,8 +725,11 @@ export function install(rt) {
     }
     throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
   }
-  const cancelApprovals = sessionId => {
-    for (const entry of pending.values()) {
+  const cancelApprovals = (sessionId, options = {}) => {
+    const scopedIds = options?.approvalIds instanceof Set ? options.approvalIds : undefined
+    if (scopedIds !== undefined && scopedIds.size === 0) return
+    for (const [id, entry] of pending) {
+      if (scopedIds !== undefined && !scopedIds.has(id)) continue
       if (entry.lineageSessionIds.includes(sessionId)) entry.cancel()
     }
   }

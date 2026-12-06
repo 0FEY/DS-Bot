@@ -10,6 +10,7 @@ import { Worker } from 'node:worker_threads'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
@@ -20,6 +21,7 @@ import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
+import * as toolJobs from '@deepseek-ai/dsh-tool-jobs'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { createRuntime } from '../index.js'
@@ -188,6 +190,7 @@ async function createRealDshWebHost(t, {
   holdStreamFor,
   onStream,
   withSessionReferences = false,
+  withJobs = false,
 } = {}) {
   const baseDir = existingBaseDir ?? mkdtempSync(join(tmpdir(), 'ds-bot-3035-'))
   if (!existingBaseDir) tempDirs.push(baseDir)
@@ -249,6 +252,10 @@ async function createRealDshWebHost(t, {
   }
   root.llm.registerAdapter(['durability-test'], new DurabilityTestAdapter())
   await mountAgentLoopTestHarness(root)
+  if (withJobs) {
+    await root.plugin(LocalJobRegistry)
+    await root.plugin(toolJobs)
+  }
 
   const defaultSelection = { provider: 'durability-test', model: 'm1' }
   root.provide('agentDefaultModel', {
@@ -324,7 +331,7 @@ async function createRealDshWebHost(t, {
   let rt
   const plugin = {
     name: 'ds-bot-durability-test',
-    inject: ['llm', 'tools', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection'],
+    inject: ['llm', 'tools', 'systemPrompt', 'sessionController', 'sessions', 'sessionTitle', 'workspaceRegistry', 'connection', ...(withJobs ? ['jobs'] : [])],
     apply(ctx) {
       rt = createRuntime(ctx, { home, memory: false })
     },
@@ -13611,4 +13618,346 @@ test('PR #3128 R41 P1-2: old round stop resuming member resolveAgent after old t
   assert.equal(wEv.status, 'ok')
   verifyMemberTurnCompleted(cEv.events, 'cold witness Chief')
   verifyMemberTurnCompleted(wEv.events, 'cold witness Writer')
+})
+
+test('PR #3128 R42 P1-1: cold cancel failing twice consecutively fails stop explicitly and never writes a late tombstone after A lands in user/message', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const seed = await createRealDshWebHost(t)
+  const st = (await seed.postBot('state', {})).body.value
+  const chief = st.bots.find(b => b.id === st.mainBotId)
+  const writer = (await seed.postBot('create-bot', { name: 'WriterR42ColdFail', role: 'Writer' })).body.value
+  const room = (await seed.postBot('create-room', { name: 'R42ColdDoubleEio', members: [chief.id, writer.id], admin: chief.id })).body.value
+  const sid = seed.rt.sessionOfRoom(seed.rt.roomOf(room.id))
+  const book = `group-${room.id}`
+
+  const { agent: seedAgent } = await seed.root.sessionController.resolveAgent(sid)
+  const seedMaintAt = Promise.withResolvers()
+  const seedMaintGo = Promise.withResolvers()
+  const seedMaint = seedAgent.runMaintenance(() => { seedMaintAt.resolve(); return seedMaintGo.promise })
+  await Promise.race([seedMaintAt.promise, delay(5000).then(() => assert.fail('seed maintenance not started'))])
+  const ridA = randomUUID()
+  const markerA = `r42colda-${randomUUID()}`
+  assert.deepEqual((await seed.postBot('send', { sessionId: room.id, requestId: ridA, mode: 'queue', text: `@${writer.name} ${markerA}` })).body, { ok: true, value: true })
+  assert.equal(await seed.root.sessions.flush(seedAgent.session), true)
+  const snapDisk = seed.snapshotCrashDisk()
+  seedMaintGo.resolve()
+  await seedMaint
+  await seedAgent.whenIdle()
+
+  const cold = await createRealDshWebHost(t, { baseDir: snapDisk })
+  await cold.rt.load()
+  assert.equal(cold.root.get('agents').get(sid), undefined)
+
+  const atEvidence = Promise.withResolvers()
+  const resumeEvidence = Promise.withResolvers()
+  const origReadEvidence = cold.rt.readSessionEvidence
+  let heldEvidence = false
+  cold.rt.readSessionEvidence = async function (requested, ...args) {
+    if (requested === sid && !heldEvidence) {
+      heldEvidence = true
+      atEvidence.resolve()
+      await resumeEvidence.promise
+    }
+    return origReadEvidence.call(this, requested, ...args)
+  }
+
+  const origAppend = fsPromises.appendFile
+  let aCancelAttempts = 0
+  fsPromises.appendFile = async function (path, data, ...rest) {
+    if (String(path).endsWith(`${book}.jsonl`) && String(data).includes(ridA) && String(data).includes('"cancelled":true')) {
+      aCancelAttempts += 1
+      if (aCancelAttempts <= 2) {
+        throw Object.assign(new Error(`R42 cold cancel EIO #${aCancelAttempts}`), { code: 'EIO' })
+      }
+    }
+    return origAppend.call(this, path, data, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    resumeEvidence.resolve()
+    cold.rt.readSessionEvidence = origReadEvidence
+    fsPromises.appendFile = origAppend
+    syncBuiltinESMExports()
+  })
+
+  const stopPromise = cold.postBot('stop-room-work', { roomId: room.id })
+  await Promise.race([atEvidence.promise, delay(6000).then(() => assert.fail('stop did not reach readSessionEvidence'))])
+
+  const ridC = randomUUID()
+  const markerC = `r42coldc-${randomUUID()}`
+  const { agent } = await cold.root.sessionController.resolveAgent(sid)
+  const promptRes = await cold.root.sessionController.prompt(
+    { requestId: ridC, sessionId: sid, mode: 'steer', content: [{ type: 'text', text: `@${writer.name} ${markerC}` }] },
+    AbortSignal.timeout(5000),
+  )
+  assert.equal(promptRes.accepted, true)
+  assert.equal(await cold.root.sessions.flush(agent.session), true)
+  await delay(100)
+  assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length, 0)
+
+  resumeEvidence.resolve()
+  const stopRes = await Promise.race([stopPromise, delay(8000).then(() => assert.fail('stop did not return'))])
+  assert.equal(stopRes.body.ok, false, 'stop must fail explicitly when cold cancel fails twice consecutively')
+  assert.equal(aCancelAttempts, 2, 'must NOT attempt a 3rd late cancel write after cold boundary was released')
+
+  await settle(() => (
+    agent.status === 'idle'
+    && !cold.rt.roomActive(room.id)
+    && agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridC).length === 1
+  ), 10000, 'room did not settle after failed cold cancel')
+
+  const roomEvents = agent.session.snapshotEvents()
+  const aLanded = roomEvents.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length
+  const cLanded = roomEvents.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridC).length
+  const cancelsA = cold.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridA).length
+  const cancelsC = cold.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridC).length
+  assert.equal(aLanded, 1, 'uncancelled A must land in room transcript when its cancel failed twice')
+  assert.equal(cancelsA, 0, 'A must have 0 cancel records when it was admitted to transcript')
+  assert.equal(cLanded, 1, 'C must land strictly once')
+  assert.equal(cancelsC, 0, 'C must have 0 cancel records')
+
+  assert.equal(await cold.root.sessions.flush(agent.session), true)
+  await cold.rt.ledger.flush()
+  const witness = await createRealDshWebHost(t, { baseDir: cold.snapshotCrashDisk() })
+  await witness.rt.load()
+  const wEv = await witness.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(wEv.status, 'ok')
+  assert.equal(wEv.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length, 1)
+  assert.equal(wEv.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridC).length, 1)
+  assert.equal(witness.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridA).length, 0)
+  assert.equal(witness.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridC).length, 0)
+})
+
+test('PR #3128 R42 P1-2: old stop resuming member resolveAgent after new round and turn already ended never kills background job from new round', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const markerA = `r42joba-${randomUUID()}`
+  const markerC = `r42jobc-${randomUUID()}`
+  const atOldChiefStream = Promise.withResolvers()
+  const releaseOldChiefStream = Promise.withResolvers()
+  const atStopMemberResolve = Promise.withResolvers()
+  const releaseStopMemberResolve = Promise.withResolvers()
+  const newJobDone = Promise.withResolvers()
+  let sid
+  let chiefSid
+  let chiefId
+  let roomId
+  let hostRef
+  let sawOldChief = false
+  let startedNewJob = false
+  let newJobId
+  let newJobCancelCount = 0
+
+  const host = await createRealDshWebHost(t, {
+    withJobs: true,
+    onStream: async (opts) => {
+      const actualSid = hostRef?.rt.originalSessionId?.(opts) ?? opts.sessionId
+      const currentChiefSid = hostRef?.rt.roomOf(roomId)?.sessions?.[chiefId]
+      if (actualSid === sid || typeof currentChiefSid !== 'string' || actualSid !== currentChiefSid) return
+      const joined = opts.messages.map(textOf).join('\n')
+      if (!sawOldChief && joined.includes(markerA)) {
+        sawOldChief = true
+        chiefSid = actualSid
+        atOldChiefStream.resolve()
+        await releaseOldChiefStream.promise
+      } else if (!startedNewJob && actualSid === chiefSid && joined.includes(markerC)) {
+        startedNewJob = true
+        const jobs = hostRef.root.get('jobs')
+        assert.ok(jobs !== undefined, 'real DSH jobs service must exist')
+        newJobId = jobs.start({
+          kind: 'bash',
+          label: 'R42 new round background job',
+          owner: chiefSid,
+          run: () => ({
+            done: newJobDone.promise,
+            cancel: () => {
+              newJobCancelCount += 1
+              newJobDone.resolve({ status: 'killed' })
+            },
+          }),
+        })
+      }
+    },
+  })
+
+  const st = (await host.postBot('state', {})).body.value
+  const chief = st.bots.find(b => b.id === st.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR42Job', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R42JobRace', members: [chief.id, writer.id], admin: chief.id })).body.value
+  hostRef = host
+  roomId = room.id
+  chiefId = chief.id
+  sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  const book = `group-${room.id}`
+  assert.equal((await host.postBot('update-room', { id: room.id, mode: 'everyone' })).body.ok, true)
+
+  const origResolveAgent = host.rt.resolveAgent
+  let armChiefResolve = false
+  let heldChiefResolve = false
+  host.rt.resolveAgent = async function (requested, ...args) {
+    if (armChiefResolve && chiefSid !== undefined && requested === chiefSid && !heldChiefResolve) {
+      heldChiefResolve = true
+      atStopMemberResolve.resolve()
+      await releaseStopMemberResolve.promise
+    }
+    return origResolveAgent.call(this, requested, ...args)
+  }
+  t.after(() => {
+    releaseOldChiefStream.resolve()
+    releaseStopMemberResolve.resolve()
+    newJobDone.resolve({ status: 'completed', result: 'cleanup' })
+    host.rt.resolveAgent = origResolveAgent
+  })
+
+  // 1. Open old round A and pause Chief streaming.
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: markerA })).body, { ok: true, value: true })
+  await Promise.race([atOldChiefStream.promise, delay(8000).then(() => assert.fail('old Chief stream did not start'))])
+
+  // 2. Start stop-room-work, pausing at stopMemberWork's resolveAgent(chiefSid).
+  armChiefResolve = true
+  const stopPromise = host.postBot('stop-room-work', { roomId: room.id })
+  await Promise.race([atStopMemberResolve.promise, delay(6000).then(() => assert.fail('stop did not reach stopMemberWork resolveAgent(chiefSid)'))])
+
+  // 3. Let old Chief turn and old round finish completely.
+  releaseOldChiefStream.resolve()
+  const chiefAgent = host.root.get('agents').get(chiefSid)
+  const { agent: roomAgent } = await host.root.sessionController.resolveAgent(sid)
+  await settle(() => chiefAgent.status === 'idle' && roomAgent.status === 'idle' && !host.rt.roomActive(room.id), 8000, 'old round did not exit')
+
+  // 4. Send C; Chief starts a real background job, AND BOTH C's Chief turn and C's room round finish while job stays running.
+  const ridC = randomUUID()
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridC, text: markerC })).body, { ok: true, value: true })
+  await settle(() => (
+    startedNewJob
+    && chiefAgent.status === 'idle'
+    && roomAgent.status === 'idle'
+    && !host.rt.roomActive(room.id)
+  ), 10000, 'new round C did not finish while background job stayed running')
+  assert.ok(host.rt.runningJobs(chiefSid).some(job => job.id === newJobId), 'new round background job must still be running before old stop resumes')
+
+  // 5. Resume old stop; it MUST NOT kill the background job started by the newer round.
+  releaseStopMemberResolve.resolve()
+  assert.deepEqual((await Promise.race([stopPromise, delay(8000).then(() => assert.fail('old stop did not finish'))])).body, { ok: true, value: true })
+
+  assert.equal(newJobCancelCount, 0, 'old stop must NOT call cancel on background job started by newer round')
+  assert.ok(host.rt.runningJobs(chiefSid).some(job => job.id === newJobId), 'background job started by newer round must remain running after old stop finishes')
+  assert.equal(host.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridC).length, 0)
+
+  assert.equal(await host.root.sessions.flush(chiefAgent.session), true)
+  const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  await witness.rt.load()
+  const cEv = await witness.rt.readSessionEvidence(chiefSid, AbortSignal.timeout(5000), { preferPersisted: true })
+  assert.equal(cEv.status, 'ok')
+  const killedJobSettled = cEv.events.some(e => e.type === 'job/settled' && e.data?.jobId === newJobId && e.data?.status === 'killed')
+  assert.equal(killedJobSettled, false, 'cold disk witness must have no killed job/settled for newer round job')
+})
+
+test('PR #3128 R42 P1-3: late-completing stop-room-work never re-parks an active group goal already woken by a post-stop Web send', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const markerC = `r42goalc-${randomUUID()}`
+  const atNewChiefStream = Promise.withResolvers()
+  const releaseNewChiefStream = Promise.withResolvers()
+  const atCleanup = Promise.withResolvers()
+  const releaseCleanup = Promise.withResolvers()
+  let sid
+  let chiefId
+  let roomId
+  let hostRef
+  let sawC = false
+
+  const host = await createRealDshWebHost(t, {
+    onStream: async (opts) => {
+      const actualSid = hostRef?.rt.originalSessionId?.(opts) ?? opts.sessionId
+      const currentChiefSid = hostRef?.rt.roomOf(roomId)?.sessions?.[chiefId]
+      if (actualSid === sid || typeof currentChiefSid !== 'string' || actualSid !== currentChiefSid) return
+      if (!sawC && opts.messages.some(m => textOf(m).includes(markerC))) {
+        sawC = true
+        atNewChiefStream.resolve()
+        await releaseNewChiefStream.promise
+      }
+    },
+  })
+
+  const st = (await host.postBot('state', {})).body.value
+  const chief = st.bots.find(b => b.id === st.mainBotId)
+  const writer = (await host.postBot('create-bot', { name: 'WriterR42Goal', role: 'Writer' })).body.value
+  const room = (await host.postBot('create-room', { name: 'R42GoalWake', members: [chief.id, writer.id], admin: chief.id })).body.value
+  hostRef = host
+  roomId = room.id
+  chiefId = chief.id
+  sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+  const book = `group-${room.id}`
+
+  // Start a real active group goal via the real `group_goal` tool.
+  const liveRoom = host.rt.roomOf(room.id)
+  const goalTool = host.rt.teamTools.find(entry => entry.name === 'group_goal')
+  assert.ok(goalTool !== undefined, 'real group_goal tool must be registered')
+  const startedGoal = await goalTool.execute(
+    {
+      action: 'start',
+      group: room.name,
+      title: 'Ship R42',
+      objective: 'Keep goal awake after post-stop user message',
+      acceptance: 'done',
+      stages: [{ title: 'Work', acceptance: 'done', tasks: [{ bot: writer.name, task: 'work' }] }],
+    },
+    { agent: { id: host.rt.chatOf(chief.id) }, concludeTurn() {} },
+  )
+  assert.match(String(startedGoal), /Started\./, 'group_goal start must succeed')
+  assert.equal(liveRoom.goal?.status, 'active')
+
+  const { agent: roomAgent } = await host.root.sessionController.resolveAgent(sid)
+  await roomAgent.whenIdle()
+
+  const origResolveAgent = host.rt.resolveAgent
+  let heldCleanup = false
+  host.rt.resolveAgent = async function (requested, ...args) {
+    if (requested === sid && !heldCleanup) {
+      heldCleanup = true
+      atCleanup.resolve()
+      await releaseCleanup.promise
+    }
+    return origResolveAgent.call(this, requested, ...args)
+  }
+  t.after(() => {
+    releaseCleanup.resolve()
+    releaseNewChiefStream.resolve()
+    host.rt.resolveAgent = origResolveAgent
+  })
+
+  // 1. Start stop-room-work and pause at cancelRoomQueues resolveAgent(sid).
+  const stopPromise = host.postBot('stop-room-work', { roomId: room.id })
+  await Promise.race([atCleanup.promise, delay(6000).then(() => assert.fail('stop did not reach cancelRoomQueues resolveAgent'))])
+  assert.equal(liveRoom.goal.idle, true, 'stop must park active goal synchronously at stop entry')
+
+  // 2. Send fresh C via real Web send; C wakes the goal (`idle` cleared).
+  const ridC = randomUUID()
+  assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridC, text: `@${chief.name} ${markerC}` })).body, { ok: true, value: true })
+  await Promise.race([atNewChiefStream.promise, delay(8000).then(() => assert.fail('C did not reach Chief stream'))])
+  assert.notEqual(liveRoom.goal.idle, true, 'post-stop user message C must wake the parked goal')
+  const revAfterWake = liveRoom.goal.revision
+
+  // 3. Let old stop finish; it MUST NOT re-park the goal back to `idle: true`.
+  releaseCleanup.resolve()
+  assert.equal((await Promise.race([stopPromise, delay(8000).then(() => assert.fail('stop did not return'))])).body.ok, true)
+  assert.notEqual(liveRoom.goal.idle, true, 'late-completing old stop must NOT re-park goal woken by C')
+  assert.equal(liveRoom.goal.revision, revAfterWake, 'late-completing old stop must NOT bump goal revision')
+
+  // Persist and verify cold disk witness while C's round is still awake (before goalDrive's
+  // own idle-nudge ceiling parks it on empty mock replies).
+  await host.rt.save()
+  const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  await witness.rt.load()
+  assert.notEqual(witness.rt.roomOf(room.id)?.goal?.idle, true, 'cold disk witness must preserve awake goal state')
+
+  // Release Chief's stream and verify `goalDrive` actually advances (nudges >= 1) instead of
+  // staying silently stuck in `idle: true`.
+  releaseNewChiefStream.resolve()
+  await settle(() => roomAgent.status === 'idle' && !host.rt.roomActive(room.id) && liveRoom.goal.nudges >= 1, 10000, 'C round and goalDrive did not advance')
+  assert.equal(host.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridC).length, 0)
 })
