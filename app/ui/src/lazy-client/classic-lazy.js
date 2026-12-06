@@ -36,9 +36,7 @@ const LazyClassicSidebar = createRetryableLazy(loadClassicSidebar, m => m.Classi
 const LazyClassicHeader = createRetryableLazy(loadClassicSidebar, m => m.ClassicHeader)
 const LazyAgentEmptyHero = createRetryableLazy(loadClassicSidebar, m => m.AgentEmptyHero)
 const LazyClassicControls = createRetryableLazy(loadClassicControls, m => m.ClassicControls)
-const LazyClassicGoalDock = createRetryableLazy(loadClassicControls, m => m.ClassicGoalDock)
 const LazyContextMeter = createRetryableLazy(loadClassicControls, m => m.ContextMeter)
-const LazyTodoDock = createRetryableLazy(loadClassicControls, m => m.TodoDock)
 const LazyClassicPlanReviewDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicPlanReviewDock)
 const LazyClassicQuestionDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicQuestionDock)
 const LazyClassicSessionBar = createRetryableLazy(loadClassicSessionUi, m => m.ClassicSessionBar)
@@ -97,17 +95,13 @@ export function AgentEmptyHero(props) {
 export function ClassicControls(props) {
   return h(Suspense, { fallback: null }, h(LazyClassicControls, props))
 }
-export function ClassicGoalDock(props) {
-  if (!props?.goal || props.goal.phase === 'complete') return null
-  return h(Suspense, { fallback: null }, h(LazyClassicGoalDock, props))
-}
 export function ContextMeter(props) {
   const windowTokens = props?.pressure?.contextWindow
   if (!Number.isFinite(windowTokens) || windowTokens <= 0) return null
   if (props?.subtle) {
-    const rawUsed = Number.isFinite(props.pressure?.pressureTokens)
-      ? props.pressure.pressureTokens
-      : (Number.isFinite(props.pressure?.projectedTokens) ? props.pressure.projectedTokens : null)
+    const rawUsed = Number.isFinite(props.pressure?.projectedTokens)
+      ? props.pressure.projectedTokens
+      : (Number.isFinite(props.pressure?.pressureTokens) ? props.pressure.pressureTokens : null)
     const bd = props.breakdown
     const breakdownSum = bd ? (bd.systemTokens ?? 0) + (bd.toolsTokens ?? 0) + (bd.messageTokens ?? 0) : 0
     const used = rawUsed ?? (breakdownSum > 0 ? breakdownSum : 0)
@@ -115,11 +109,6 @@ export function ContextMeter(props) {
     if (pct < 70) return null
   }
   return h(Suspense, { fallback: null }, h(LazyContextMeter, props))
-}
-export function TodoDock(props) {
-  const items = Array.isArray(props?.todos) ? props.todos : []
-  if (items.length === 0 || !items.some(item => item?.status !== 'completed')) return null
-  return h(Suspense, { fallback: null }, h(LazyTodoDock, props))
 }
 export function ComputerToolView(props) {
   return h(Suspense, { fallback: null }, h(LazyComputerToolView, props))

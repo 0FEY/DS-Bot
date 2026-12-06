@@ -30,7 +30,7 @@ import { WidgetDock } from '../../../ds-bot/src/client/widget-cell.js'
 import { WorkPauseDock } from '../../../ds-bot/src/client/work-pause-card.js'
 import { CardDock } from '../../../ds-bot/src/client/ui/card.js'
 import { ApprovalDock } from './approval-dock.js'
-import { ClassicControls, ClassicGoalDock, ContextMeter, TodoDock } from './classic-controls.js'
+import { ClassicControls, ContextMeter } from './classic-controls.js'
 import { ClassicSessionFeedbackDialog } from './classic-feedback-ui.js'
 import { ClassicPlanReviewDock, ClassicQuestionDock } from './classic-questions.js'
 import { ComposerMenu, activeComposerTrigger, applyTriggerText, buildComposerMenuItems, buildSlashCommands, resolveClassicCommand } from './composer-menus.js'
@@ -2640,14 +2640,6 @@ export const Composer = memo(function Composer({
     }, h(ArrowUpIcon)))
 
   return h('div', { className: 'dsb-composer-wrap' },
-    !hasExternalControls ? h(TodoDock, { todos: classicControls?.todos, classic: isAgentChat }) : null,
-    !hasExternalControls && isAgentChat ? h(ClassicGoalDock, {
-      sessionId,
-      goal: classicControls?.goal,
-      disabled,
-      actions,
-      onUpdated: setClassicControls,
-    }) : null,
     h(FailedSendBar, {
       items: failedSends,
       disabled,
@@ -2768,6 +2760,8 @@ export const ComposerArea = memo(function ComposerArea({
   actions,
   hooks,
   feed,
+  externalSessionControls,
+  onExternalSessionControlsChange,
 }) {
   const useWork = hooks.useWork ?? NO_WORK_HOOK
   const useUserQuestions = hooks.useUserQuestions ?? NO_LIST_HOOK
@@ -2786,22 +2780,26 @@ export const ComposerArea = memo(function ComposerArea({
   const running = sessionRunning || (!isRoom && dmWriting)
   if (runningRef) runningRef.current = running
 
-  const [sessionControls, setSessionControls] = useState(null)
+  const hasSharedSessionControls = typeof onExternalSessionControlsChange === 'function'
+  const [localSessionControls, setLocalSessionControls] = useState(null)
+  const sessionControls = hasSharedSessionControls ? externalSessionControls : localSessionControls
+  const setSessionControls = hasSharedSessionControls ? onExternalSessionControlsChange : setLocalSessionControls
   const activeSessionRef = useRef(activeSessionId)
   activeSessionRef.current = activeSessionId
   const fetchSessionControls = useCallback(() => {
-    if (isRoom || !activeSessionId || typeof actions?.sessionControls !== 'function') return
+    if (hasSharedSessionControls || isRoom || !activeSessionId || typeof actions?.sessionControls !== 'function') return
     const targetId = activeSessionId
     void Promise.resolve(actions.sessionControls(targetId))
       .then((value) => {
-        if (activeSessionRef.current === targetId && value) setSessionControls(value)
+        if (activeSessionRef.current === targetId && value) setLocalSessionControls(value)
       })
       .catch(() => {})
-  }, [isRoom, activeSessionId, actions])
+  }, [hasSharedSessionControls, isRoom, activeSessionId, actions])
   const fetchSessionControlsRef = useRef(fetchSessionControls)
   fetchSessionControlsRef.current = fetchSessionControls
   useEffect(() => {
-    setSessionControls(null)
+    if (hasSharedSessionControls) return undefined
+    setLocalSessionControls(null)
     if (isRoom || !activeSessionId) return undefined
     fetchSessionControlsRef.current()
     const offFeed = feed?.on?.((event, data) => {
@@ -2810,7 +2808,7 @@ export const ComposerArea = memo(function ComposerArea({
       }
     })
     return () => { offFeed?.() }
-  }, [isRoom, activeSessionId, feed])
+  }, [hasSharedSessionControls, isRoom, activeSessionId, feed])
 
   const subagentLabel = viewingSubagent?.label || viewingSubagent?.name || ''
   const placeholder = subagentContinuable
@@ -2848,14 +2846,6 @@ export const ComposerArea = memo(function ComposerArea({
         ? h(CardDock, null,
           dock('approval', h(MemoApprovalDock, { botId, sessionId: activeSessionId, subagentSessionId: viewingSubagent?.sessionId ?? null, useWork, actions, readOnly })))
         : null),
-    !isRoom && !viewingSubagent ? dock('todo', h(TodoDock, { todos: sessionControls?.todos, classic: isClassic })) : null,
-    isClassic && !viewingSubagent ? dock('classic-goal', h(ClassicGoalDock, {
-      sessionId: activeSessionId,
-      goal: sessionControls?.goal,
-      disabled: locked,
-      actions,
-      onUpdated: setSessionControls,
-    })) : null,
     !subagentReadOnly ? dock('queue', h(MemoDesktopQueueDock, {
       sessionId: composerSessionId,
       running,
