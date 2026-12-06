@@ -3048,13 +3048,16 @@ test('a group deleted while its review writes keeps no more of it, and its folde
     }
   }
   const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0, memoryReviewBeforeWrite: beforeWrite } })
-  t.after(() => stop())
+  t.after(() => { releaseWrite(); return stop() })
   await call('state', {})
   ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
   // The first entry is durable in the group's memory and the loop waits on the second.
   await held
-  assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
-  releaseWrite()
+  try {
+    assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  } finally {
+    releaseWrite()
+  }
   await reviewed(call)
   const folder = join(home, 'memory', 'groups', 'r1')
   assert.equal(existsSync(folder), false)
@@ -3121,13 +3124,16 @@ test('a Bot deleted while its review writes keeps no more of it, and its folder 
     }
   }
   const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0, memoryReviewBeforeWrite: beforeWrite } })
-  t.after(() => stop())
+  t.after(() => { releaseWrite(); return stop() })
   await call('state', {})
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
   // The first entry is durable in the Bot's memory and the loop waits on the second.
   await held
-  assert.equal((await call('delete-bot', { id: 'b2' })).ok, true)
-  releaseWrite()
+  try {
+    assert.equal((await call('delete-bot', { id: 'b2' })).ok, true)
+  } finally {
+    releaseWrite()
+  }
   await reviewed(call)
   const folder = join(home, 'memory', 'bots', 'b2')
   assert.equal(existsSync(folder), false)

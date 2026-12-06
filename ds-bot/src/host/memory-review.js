@@ -428,10 +428,7 @@ export function installReview(rt, memory) {
       // The hook waits between the writes, never inside one: a test can let a
       // deletion archive the memory while the loop is parked here, where the
       // write queue is empty and the earlier changes are durable.
-      if (beforeWrite !== undefined) {
-        await beforeWrite(change)
-        if (signal.aborted || !reviewOn() || rt.botOf(keeper.id) === undefined) return counts()
-      }
+      if (beforeWrite !== undefined) await beforeWrite(change)
       try {
         if (op === 'add') done.push(await addEntry({ scope, topic, text, meta, actor, label, signal }))
         else if (op === 'edit') done.push(await replaceEntry({ scope, topic: target.file.topic, match: targetMatch(target), text, meta, actor, label, signal }))
