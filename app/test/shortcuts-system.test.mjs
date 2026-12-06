@@ -588,6 +588,7 @@ test('resolveActiveModal ranks releaseNotes above settings so shortcuts do not l
   const uiSnap = { settings: { page: 'about' }, releaseNotes: { mode: 'manual', current: '0.3.10' } }
   assert.equal(resolveActiveModal(uiSnap, null), 'dialog')
   assert.equal(resolveActiveModal({ settings: { page: 'about' }, releaseNotes: null }, null), 'settings')
+  assert.equal(resolveActiveModal({ groupActivity: { roomId: 'room', botId: 'bot' } }, null), 'dialog')
 
   // Cmd+, (settings toggle) must be blocked when releaseNotes is open over Settings.
   const hit = matchGlobalShortcut(

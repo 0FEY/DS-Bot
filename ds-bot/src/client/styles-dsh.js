@@ -6,6 +6,13 @@ import { SPRING_POP, SPRING_SLIDE, SPRING_TAP, spring } from './motion.js'
 import { REPLY_FAMILY } from '../shared/reply-fonts.js'
 import { SERIF_REPLIES } from './themes.js'
 
+const SHELL_FRAME = ':is([class*="_frame"],.dshDesktopFrame)'
+const DESKTOP_SIDEBAR_ANCHOR = ':is([data-pane="sidebar"],[class*="_sidebarCol"])'
+const SHELL_SIDEBAR = `:has(>[class*="_sidebarCol"],>.dshDesktopSidebarSurface ${DESKTOP_SIDEBAR_ANCHOR})`
+const SHELL_CENTER = ':is([class*="_centerCol"],.dshDesktopConversationSurface)'
+const COLLAPSED_SHELL = `${SHELL_FRAME}[data-sidebar-collapsed][data-rightbar-collapsed]`
+const COLLAPSED_BOT_SHELL = `${COLLAPSED_SHELL}:has(>${SHELL_CENTER} .bt-head)`
+
 // Maps DSH's private `--dsh-*` tokens onto DS Bot's `--bt-*` contract at the exact
 // DOM element level where DSH declares each token (CSS custom properties resolve var()
 // on the declaring element before inheritance), and adapts DSH's own shell frame.
@@ -16,14 +23,20 @@ html body{--bt-content-fs:var(--dsh-content-font-size,14px);--bt-reply-font:var(
 [class*="_composerStack"]{--bt-composer-gap:var(--dsh-composer-stack-gap,8px)}
 [data-chat-flow],[data-chat-flow]>*,[data-chat-group-key]{--bt-flow-gap:var(--dsh-chat-flow-gap,12px)}
 @media (prefers-reduced-motion:reduce){[class*="_centerCol"]{transition:none}}
+/* Leave width to the host while its right column is open. In a zero-width
+   desktop track, remove the border and the inner macOS rail's fixed width. */
 @media (min-width:${DSH_NARROW}px){
-[class*="_frame"][data-sidebar-collapsed][data-rightbar-collapsed]:has(>[class*="_sidebarCol"]){grid-template-columns:0px minmax(0,1fr) 0px!important}
+${COLLAPSED_SHELL}${SHELL_SIDEBAR}{grid-template-columns:0px minmax(0,1fr) 0px!important}
+${COLLAPSED_SHELL}${SHELL_SIDEBAR}>.dshDesktopSidebarSurface{border-right-width:0}
+${COLLAPSED_SHELL}${SHELL_SIDEBAR}>.dshDesktopSidebarSurface>${DESKTOP_SIDEBAR_ANCHOR}{width:0!important;margin:0!important}
 }
 @media (max-width:${DSH_NARROW - 1}px){
-[class*="_frame"][data-sidebar-collapsed][data-rightbar-collapsed]:has(>[class*="_centerCol"] .bt-head){grid-template-columns:0px minmax(0,1fr) 0px!important}
-[class*="_frame"][data-sidebar-collapsed][data-rightbar-collapsed]:has(>[class*="_centerCol"] .bt-head)>[class*="_centerCol"]{grid-column:2!important;width:auto!important}
+${COLLAPSED_BOT_SHELL}{grid-template-columns:0px minmax(0,1fr) 0px!important}
+${COLLAPSED_BOT_SHELL}>${SHELL_CENTER}{grid-column:2!important;width:auto!important}
+${COLLAPSED_BOT_SHELL}>.dshDesktopSidebarSurface{border-right-width:0}
+${COLLAPSED_BOT_SHELL}>.dshDesktopSidebarSurface>${DESKTOP_SIDEBAR_ANCHOR}{width:0!important;margin:0!important}
 }
-html[data-bt-collapsing] [class*="_frame"]:has(>[class*="_sidebarCol"]){transition:none!important}
+html[data-bt-collapsing] ${SHELL_FRAME}${SHELL_SIDEBAR}{transition:none!important}
 .bt-bubble [class*="_markdown"]>*+*{margin-top:10px}
 .bt-bubble [class*="_markdown"]{color:inherit!important;font-size:inherit!important;line-height:inherit!important}
 .bt-bubble [class*="_markdown"] li+li{margin-top:6px}
@@ -61,8 +74,11 @@ html:not([data-windows-titlebar]) [class*="_footArea"],:not([class*="_collapsed"
 [class*="_footArea"]>[class*="_footerActions"]>div>.bt-foot-account{grid-column:1;order:1;display:inline-flex}
 [class*="_footArea"]:has(.bt-foot-account)>[class*="_settingsArea"]{grid-column:3}
 [class*="_footArea"]:has(.bt-foot-account)>[class*="_settingsArea"] button[class*="_trigger"] [class*="_label"]{display:none!important}
+/* Keep each plugin's own row when an open right column leaves the collapsed sidebar visible. */
+[class*="_collapsed"]>[class*="_footArea"]{grid-template-columns:minmax(0,1fr);justify-items:center;column-gap:0;padding-inline:0!important}
+[class*="_collapsed"]>[class*="_footArea"]>[class*="_settingsArea"]{grid-column:1}
 [class*="_widthHandle"]{display:none!important}
-body[data-bt-os=windows] :is([data-composer-card],[class*="_toBottomSlot"]>button){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+body :is([data-composer-card],[class*="_toBottomSlot"]>button){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 body[data-bt-effects=off] [class*="_centerCol"]{transition:none!important}
 [data-composer-overlay] [data-menu-material],[data-trigger-menu]{--dsw-menu-surface-fill:var(--bt-card);--dsw-specific-menu:var(--bt-card)}
 `
@@ -172,7 +188,6 @@ div:has(> nav [class*="_marks"]){display:none!important}
 .bt-ububble [class*="_markdown"]{color:inherit!important}
 [data-composer-dock]:has(.bt-btw){display:flex!important;flex-direction:column;align-items:center;width:100%;max-width:var(--dsh-composer-card-max-width,748px)}
 [data-composer-dock]:has(.bt-btw)>:not([data-slot="conversation.composer.dock"]){display:none!important}
-body:is([data-bt-effects=reduced],[data-bt-effects=off]) :is([data-composer-card],[class*="_toBottomSlot"]>button){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 body[data-bt-effects=off] :is([data-composer-card],[data-chat-flow-kind=user] [class*="_actions"],[class*="_toBottomSlot"]>button){transition:none!important}
 body[data-bt-effects=off] [class*="_toBottomSlot"]>button{animation:none!important}
 `

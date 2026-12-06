@@ -104,7 +104,7 @@ process.stdin.on('data', (chunk) => {
   // Turn 1: normal round-trip with result.
   const t1 = await collect(adapter.stream(options('s1', [user('m1', 'first')])))
   assert.equal(t1.finish?.kind, 'stop')
-  assert.match(t1.text, /reply:[\s\S]*first:resume=none/)
+  assert.match(t1.text, /reply:[\s\S]*User: first\n\n\[Current input\][\s\S]*:resume=none/)
   const firstSession = adapter.engines.get('local-claude-code').sessions.get('s1')
   const savedId = records.s1.cliSessionId
   assert.match(savedId, /^claude-2382-/)

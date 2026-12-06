@@ -994,6 +994,8 @@ test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores foc
     'enter-key.js': 'export const sendsOnEnter = () => true; export const isImeComposing = () => false',
     'feedback.js': 'export const ErrorToast = () => null',
     'header.js': 'export const HeaderPill = () => null; export const ConnectionIslandPod = () => null',
+    'todo-island.js': 'export const TodoIslandPod = () => null; export const hasActiveTodos = () => false',
+    'classic-goal-island.js': 'export const ClassicGoalIslandPod = () => null',
     'island.js': 'export const DynamicIsland = () => null',
     'i18n.js': 'export const t = s => s; export const language = () => "en"',
     'icons.js': 'export const SidebarIcon = () => ({ type: "svg", props: { children: [] } })',

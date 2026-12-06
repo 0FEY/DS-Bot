@@ -249,6 +249,9 @@ export function createCloudAuthClient(deps: {
   const trustedRelaysCache = new Map<string, { at: number; relays: string[] }>()
   let cachedAccess: { issuer: string; token: string; expiresAt: number } | null = null
   let refreshInFlight: Promise<string | undefined> | null = null
+  // Bumped whenever the session is replaced (signed in or out): a refresh already on
+  // the wire carries the old session, and its answer must not overwrite the new one.
+  let sessionGen = 0
   const now = deps.now ?? (() => Date.now())
   const defaultFetch = deps.fetchFn ?? fetch
   const authInfoTimeoutMs = deps.authInfoTimeoutMs ?? DEFAULT_AUTH_INFO_TIMEOUT_MS
@@ -423,6 +426,7 @@ export function createCloudAuthClient(deps: {
   }
 
   const clearCloudSession = async (): Promise<void> => {
+    sessionGen += 1
     cachedAccess = null
     await deps.store.deleteItemAsync(SESSION_KEY).catch(() => {})
     notify()
@@ -550,6 +554,7 @@ export function createCloudAuthClient(deps: {
     }
 
     const ttlSec = typeof json.expires_in === 'number' && Number.isFinite(json.expires_in) ? json.expires_in : 900
+    sessionGen += 1
     cachedAccess = {
       issuer: pending.issuer,
       token: json.access_token,
@@ -569,6 +574,8 @@ export function createCloudAuthClient(deps: {
     options: { issuer?: string; forceRefresh?: boolean; fetchFn?: typeof fetch } = {},
   ): Promise<string | undefined> => {
     const fetchFn = options.fetchFn ?? defaultFetch
+    // Taken before the session is read, so a sign-out during the read still counts.
+    const gen = sessionGen
     const session = await loadCloudSession()
     if (!session) return undefined
     const expectedIssuer = options.issuer?.replace(/\/+$/, '')
@@ -591,6 +598,7 @@ export function createCloudAuthClient(deps: {
         body: JSON.stringify({ grant_type: 'refresh_token', refresh_token: session.refreshToken }),
       }, tokenTimeoutMs)
       const json = res.json
+      if (gen !== sessionGen) return undefined
       if (!res.ok) {
         if (res.status === 400 || res.status === 401) await clearCloudSession()
         return undefined
@@ -608,6 +616,7 @@ export function createCloudAuthClient(deps: {
         user: json.user ?? session.user,
         updatedAt: now(),
       })
+      if (gen !== sessionGen) return undefined
       return json.access_token
     })()
       .catch(() => undefined)
@@ -617,6 +626,7 @@ export function createCloudAuthClient(deps: {
   }
 
   const signOutCloudAuth = async (fetchFn: typeof fetch = defaultFetch): Promise<void> => {
+    sessionGen += 1
     const session = await loadCloudSession()
     await clearCloudSession()
     if (session) {

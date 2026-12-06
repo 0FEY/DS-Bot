@@ -77,12 +77,17 @@ test('android-native plugin patches MainApplication and AndroidManifest idempote
     'class MainApplication {',
     '  val packages = PackageList(this).packages.apply {',
     '  }',
+    '  override fun onCreate() {',
+    '    loadReactNative(this)',
+    '  }',
     '}',
     '',
   ].join('\n')
   const patched = patchMainApplication(sampleMain)
   assert.match(patched, /import io\.github\.fei2411\.dsbot\.system\.DsBotAndroidPackage/)
   assert.match(patched, /add\(DsBotAndroidPackage\(\)\)/)
+  assert.match(patched, /import io\.github\.fei2411\.dsbot\.system\.DsBotRelaySockets/)
+  assert.match(patched, /DsBotRelaySockets\.install\(\)\n    loadReactNative\(this\)/)
   assert.equal(patchMainApplication(patched), patched)
   assert.throws(() => patchMainApplication('class Broken {}'), /package declaration/)
 
@@ -108,4 +113,5 @@ test('android-native plugin patches MainApplication and AndroidManifest idempote
   assert.equal(again.manifest.application[0].service.length, 2)
   assert.equal(again.manifest.application[0].receiver.length, 2)
   assert.ok(KOTLIN_FILES.length >= 10)
+  assert.ok(KOTLIN_FILES.includes('DsBotRelaySockets.kt'))
 })

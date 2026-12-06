@@ -763,8 +763,14 @@ test('workspace-watch never passes recursive:true on Linux, falls back to pollin
   const { rt: rtRace } = createRuntime(workDir, { dshHome })
   const origReal = rtRace.real
   let releaseReal
+  let enteredReal = false
+  const realGate = new Promise((resolve) => { releaseReal = resolve })
+  t.after(() => { releaseReal?.() })
   rtRace.real = async (p) => {
-    await new Promise((resolve) => { releaseReal = resolve })
+    if (!enteredReal) {
+      enteredReal = true
+      await realGate
+    }
     return origReal(p)
   }
   rtRace.watchWorkspaceDir = (dir, opts, onEvent) => {
@@ -773,7 +779,7 @@ test('workspace-watch never passes recursive:true on Linux, falls back to pollin
     return w
   }
   const watchPending = rtRace.workspaceEndpoint('watch', { sessionId: 'b1' })
-  await new Promise(resolve => setTimeout(resolve, 10))
+  await waitUntil(() => enteredReal, { label: 'watch reaches gated rt.real before terminalDispose' })
   const disposePending = rtRace.terminalDispose()
   releaseReal()
   await assert.rejects(() => watchPending, { code: 'bot/refused' })
@@ -811,17 +817,19 @@ test('workspace-watch never passes recursive:true on Linux, falls back to pollin
   const origReuseInData = rtReuse.inData
   let holdSync
   let enteredSync = false
+  const syncGate = new Promise((resolve) => { holdSync = resolve })
+  t.after(() => { holdSync?.() })
   rtReuse.inData = async (p) => {
-    if (p.endsWith('good') && !enteredSync) {
+    if (p.toLowerCase().endsWith('good') && !enteredSync) {
       enteredSync = true
-      await new Promise((resolve) => { holdSync = resolve })
+      await syncGate
     }
     return origReuseInData(p)
   }
   const reusePending = rtReuse.workspaceEndpoint('watch', { sessionId: 'b1', watchId: firstReuse.watchId, dirs: ['good'] })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitUntil(() => enteredSync, { label: 'reuse watch reaches gated syncDirsForRoot before terminalDispose' })
   const reuseDispose = rtReuse.terminalDispose()
-  holdSync?.()
+  holdSync()
   const reuseRes = await reusePending
   await reuseDispose
   assert.equal(reuseRes.watchId, null)

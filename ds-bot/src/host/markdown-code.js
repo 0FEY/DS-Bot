@@ -1,6 +1,6 @@
 // The code boundaries used by host consumers that read Markdown prose.
 // Keep the original characters, including delimiters and line endings.
-function* inlineCodeRanges(text, start, end) {
+export function* inlineCodeRanges(text, start = 0, end = text.length) {
   const paragraph = text.slice(start, end)
   const runs = Array.from(paragraph.matchAll(/`+/g), match => ({
     start: match.index,

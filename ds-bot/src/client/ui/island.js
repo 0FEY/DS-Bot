@@ -209,7 +209,9 @@ export const ISLAND_CSS = `
 :where(.bt-island-pod-dot[data-tone=warn]){background:var(--bt-warn)}
 :where(.bt-island-pod-dot[data-tone=danger]){background:var(--bt-danger)}
 :where(.bt-island-pod-dot[data-tone=green]){background:var(--bt-green)}
-:where(.bt-island-pod-ico){flex:none;display:inline-flex;width:15px;height:15px;color:var(--bt-ink-2)}
+:where(.bt-island-pod-ico){flex:none;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;color:var(--bt-ink-2)}
+:where(.bt-island-pod-ico svg){width:15px;height:15px}
+:where(.bt-island-pod-bar[aria-expanded=true] .bt-goal-chev svg){transform:rotate(180deg)}
 :where(.bt-island-pod-label){flex:1 1 auto;min-width:0;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 :where(.bt-island-pod-meta){flex:none;font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap}
 :where(.bt-island-pod-count){flex:none;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11px;line-height:16px;font-weight:600;font-variant-numeric:tabular-nums}
@@ -229,5 +231,30 @@ export const ISLAND_CSS = `
 :where(.bt-island-panel .bt-q){border-radius:12px}
 :where(.bt-island-panel .bt-q-head){flex-wrap:wrap}
 :where(.bt-island-panel .bt-q-text){flex-basis:140px}
+:where(.bt-todo-island-bar[data-active] .bt-island-pod-ico){color:var(--bt-accent)}
+:where(.bt-todo-island-panel .bt-island-panel-body){gap:0;padding:10px 14px 12px}
+:where(.bt-todo-island-list){list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+:where(.bt-todo-island-item){display:flex;align-items:flex-start;gap:8px;font-size:13px;line-height:19px;color:var(--bt-ink)}
+:where(.bt-todo-island-item[data-status=in_progress] .bt-todo-island-text){font-weight:500}
+:where(.bt-todo-island-item[data-status=completed]){color:var(--bt-ink-3);text-decoration:line-through}
+:where(.bt-todo-island-mark){flex:none;width:15px;height:15px;margin-top:2px;border-radius:50%;corner-shape:round;border:1.5px solid var(--bt-line-2);display:inline-grid;place-items:center;box-sizing:border-box}
+:where(.bt-todo-island-item[data-status=in_progress] .bt-todo-island-mark){border-color:var(--bt-accent);background:color-mix(in srgb,var(--bt-accent) 16%,transparent)}
+:where(.bt-todo-island-item[data-status=in_progress] .bt-todo-island-mark)::after{content:"";width:5px;height:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
+:where(.bt-todo-island-item[data-status=completed] .bt-todo-island-mark){border-color:var(--bt-green);background:var(--bt-green);color:var(--bt-knob,var(--bt-main))}
+:where(.bt-todo-island-mark svg){width:10px;height:10px}
+:where(.bt-todo-island-text){min-width:0;overflow-wrap:anywhere}
+:where(.bt-cgoal-island-bar .bt-island-pod-label){display:flex;align-items:center;gap:8px}
+:where(.bt-cgoal-island-bar[data-phase=active] .bt-island-pod-ico){color:var(--bt-accent)}
+:where(.bt-cgoal-island-bar[data-phase=blocked] .bt-island-pod-ico){color:var(--bt-danger)}
+:where(.bt-cgoal-island-phase){flex:none;padding:1px 7px;border-radius:999px;background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent);font-size:11px;line-height:16px;font-weight:600;white-space:nowrap}
+:where(.bt-cgoal-island-bar[data-phase=paused] .bt-cgoal-island-phase){background:var(--bt-hover);color:var(--bt-ink-2)}
+:where(.bt-cgoal-island-bar[data-phase=blocked] .bt-cgoal-island-phase){background:var(--bt-danger-soft);color:var(--bt-danger)}
+:where(.bt-cgoal-island-obj){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+:where(.bt-cgoal-island-acts){flex:none;display:inline-flex;align-items:center;gap:2px}
+:where(.bt-cgoal-island-btn){width:26px;height:26px;padding:0;border:0;border-radius:8px;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-2);cursor:pointer;transition:background-color .12s ease,color .12s ease}
+:where(.bt-cgoal-island-btn:hover:not(:disabled)){background:var(--bt-hover);color:var(--bt-ink)}
+:where(.bt-cgoal-island-btn:disabled){opacity:.4;cursor:default}
+:where(.bt-cgoal-island-btn:focus-visible){outline:2px solid var(--bt-accent);outline-offset:-2px}
+:where(.bt-cgoal-island-btn svg){width:13px;height:13px}
 @media (prefers-reduced-motion:reduce){:where(.bt-island-panel){animation:none}:where(.bt-island-page-btn,.bt-island-page-dot){transition:none}}
 `

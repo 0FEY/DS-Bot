@@ -45,13 +45,15 @@ export function installReview(rt, memory) {
 
   // Test seams, in the same shape as memoryReviewRetryMax/memoryReviewRetryMs: a
   // controllable clock and timer pair so retry/backoff tests never race wall time,
-  // and a cursor-write hook so write failures can be injected deterministically on
+  // a cursor-write hook so write failures can be injected deterministically on
   // every platform (chmod-based read-only folders do not block writes on Windows
-  // or for root).
+  // or for root), and a hook before each memory write of a review so tests can
+  // synchronize a deletion with the write loop instead of racing wall time.
   const clockNow = typeof config.memoryReviewNow === 'function' ? config.memoryReviewNow : Date.now
   const setTimer = typeof config.memoryReviewSetTimeout === 'function' ? config.memoryReviewSetTimeout : setTimeout
   const clearTimer = typeof config.memoryReviewClearTimeout === 'function' ? config.memoryReviewClearTimeout : clearTimeout
   const writeCursors = typeof config.memoryReviewWriteText === 'function' ? config.memoryReviewWriteText : writeText
+  const beforeWrite = typeof config.memoryReviewBeforeWrite === 'function' ? config.memoryReviewBeforeWrite : undefined
 
   const cursorsPath = join(root, 'reviewed.json')
   /** @type {Record<string, number> | undefined} */
@@ -423,6 +425,10 @@ export function installReview(rt, memory) {
         rt.warn('ds-bot: memory review of %s left out a change: %s', name, leftOut)
         continue
       }
+      // The hook waits between the writes, never inside one: a test can let a
+      // deletion archive the memory while the loop is parked here, where the
+      // write queue is empty and the earlier changes are durable.
+      if (beforeWrite !== undefined) await beforeWrite(change)
       try {
         if (op === 'add') done.push(await addEntry({ scope, topic, text, meta, actor, label, signal }))
         else if (op === 'edit') done.push(await replaceEntry({ scope, topic: target.file.topic, match: targetMatch(target), text, meta, actor, label, signal }))

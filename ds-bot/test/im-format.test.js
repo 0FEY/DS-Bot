@@ -19,6 +19,15 @@ test('Markdown becomes Telegram HTML', () => {
   assert.equal(toTelegramHtml('done ~~deal~~'), 'done <s>deal</s>')
 })
 
+test('a link whose destination holds balanced parentheses keeps the whole URL', () => {
+  const markdown = 'See [the article](https://en.wikipedia.org/wiki/Foo_(bar)) for details.'
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: 'See <a href="https://en.wikipedia.org/wiki/Foo_(bar)">the article</a> for details.',
+    text: 'See the article (https://en.wikipedia.org/wiki/Foo_(bar)) for details.',
+  }])
+  assert.equal(toPlain(markdown), 'See the article (https://en.wikipedia.org/wiki/Foo_(bar)) for details.')
+})
+
 test('Telegram escapes link destinations once in the quoted HTML attribute', () => {
   const url = 'https://example.com/?a=1&b=<x>&c="two"&literal=&amp;'
   const link = '[A & B](' + url + ')'
@@ -57,6 +66,14 @@ test('an unclosed tilde fence keeps the comment literal like dev', () => {
   const markdown = '~~~sh\n# code comment'
   assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
 })
+test('a fence whose info string holds a language and a title stays one code block', () => {
+  const markdown = 'before\n```js title=demo.js\nlet x = a*b*c < 2\n```\nafter'
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: 'before\n<pre><code class="language-js">let x = a*b*c &lt; 2</code></pre>\nafter',
+    text: 'before\nlet x = a*b*c < 2\nafter',
+  }])
+  assert.equal(toPlain(markdown), 'before\nlet x = a*b*c < 2\nafter')
+})
 
 test('Telegram leaves headings and tables inside indented backtick fences literal', () => {
   const comment = '   ```sh\n   # Literal shell comment\n   ``` '
@@ -91,20 +108,23 @@ test('a four-space fence inside a list keeps its headings and table literal', ()
 
 test('a triple-backtick line inside a four-backtick fence does not expose headings or tables', () => {
   const body = '# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
-  const markdown = '````\ncode\n```\n' + body + '\n````'
+  const code = 'code\n```\n' + body
+  const markdown = '````sh title=example.sh\n' + code + '\n`````'
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: '<pre><code class="language-`">code</code></pre>\n' + body + '\n<pre><code class="language-`"></code></pre>',
-    text: 'code\n' + body + '\n',
+    html: '<pre><code class="language-sh">' + code + '</code></pre>',
+    text: code,
   }])
+  assert.equal(toPlain(markdown), code)
 })
 
 test('a standalone triple-backtick span cannot expose a later fence body', () => {
   const body = '# Literal comment\n| A | B |\n| --- | --- |\n| x | y |'
   const markdown = '```run```\n\n```\n' + body + '\n```\nAfter'
   assert.deepEqual(chunkTelegram(markdown), [{
-    html: '<pre><code class="language-run```"></code></pre>\n' + body + '\n<pre><code>After</code></pre>',
-    text: body + '\nAfter',
+    html: '<code>run</code>\n<pre><code>' + body + '</code></pre>\nAfter',
+    text: 'run\n' + body + '\nAfter',
   }])
+  assert.equal(toPlain(markdown), 'run\n' + body + '\nAfter')
 })
 
 test('a literal fence with pipes in its info is not a Telegram table row', () => {
@@ -393,6 +413,39 @@ test('Markdown becomes plain text', () => {
 test('plain text preserves the literal content of inline code spans', () => {
   const code = '**bold** __name__ *glob* _key_ ~~strike~~ [label](https://example.invalid)'
   assert.equal(toPlain('**Run `' + code + '` now**'), 'Run ' + code + ' now')
+})
+
+test('IM preserves literal backticks and emphasis markers inside multi-backtick code spans', () => {
+  const cases = [
+    ['``a ` b``', '<code>a ` b</code>', 'a ` b'],
+    ['`` `**bold**` `` and `x`', '<code>`**bold**`</code> and <code>x</code>', '`**bold**` and x'],
+    ['```a `` b```', '<code>a `` b</code>', 'a `` b'],
+    ['````a ``` b````', '<code>a ``` b</code>', 'a ``` b'],
+    ['See ```a `` b``` and [docs](https://example.invalid/wiki/Foo_(bar))',
+      'See <code>a `` b</code> and <a href="https://example.invalid/wiki/Foo_(bar)">docs</a>',
+      'See a `` b and docs (https://example.invalid/wiki/Foo_(bar))'],
+    ['``  a ` b  ``', '<code> a ` b </code>', ' a ` b '],
+    ['``   ``', '<code>   </code>', '   '],
+    ['` a `', '<code> a </code>', ' a '],
+  ]
+  for (const [markdown, html, text] of cases) {
+    assert.deepEqual(chunkTelegram(markdown), [{ html, text }], markdown)
+    assert.equal(toPlain(markdown), text, markdown)
+  }
+})
+
+test('IM leaves unmatched backtick runs literal while rendering later matching spans', () => {
+  const markdown = '``unclosed, then `**code**` and **bold**'
+  const text = '``unclosed, then **code** and bold'
+  assert.deepEqual(chunkTelegram(markdown), [{ html: '``unclosed, then <code>**code**</code> and <b>bold</b>', text }])
+  assert.equal(toPlain(markdown), text)
+})
+
+test('IM does not open a code span at an escaped backtick', () => {
+  const markdown = '\\`literal and `**code**`'
+  const text = '\\`literal and **code**'
+  assert.deepEqual(chunkTelegram(markdown), [{ html: '\\`literal and <code>**code**</code>', text }])
+  assert.equal(toPlain(markdown), text)
 })
 
 test('long Telegram table cells use legacy HTML and plain-text cuts', () => {

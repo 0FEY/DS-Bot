@@ -14,11 +14,13 @@
 // re-bind the way the old mock (realListen replayed after close) did.
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { test } from 'node:test'
 import { install } from '../src/host/api/index.js'
+import { createApiRoutes } from '../src/host/api/routes.js'
 import { fakeContext } from './fake-ctx.js'
 
 const ENDPOINT_FILE = 'api-endpoint.json'
@@ -323,4 +325,225 @@ test('back-to-back startup reconciles and an unrelated config change bind exactl
   assert.ok(view.boundPort > 0)
   assert.ok(view.openaiUrl?.endsWith('/compat/openai/v1'), `unexpected openaiUrl: ${view.openaiUrl}`)
   assert.equal(existsSync(h.endpointPath), true, 'the adopted server writes api-endpoint.json')
+})
+
+async function waitUntil(predicate, { timeoutMs = 5_000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) return false
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return true
+}
+
+test('startup sweeps pre-existing orphaned api-uploads without touching symlinks or subdirectories', async (t) => {
+  const h = createApiHarness({ config: { enabled: true, host: '127.0.0.1', port: 0 } })
+  t.after(async () => {
+    h.gates.load.resolve()
+    await h.stop()
+  })
+
+  const uploadsDir = join(h.home, 'api-uploads')
+  mkdirSync(uploadsDir, { recursive: true })
+  const orphanA = join(uploadsDir, 'upl_prior_run_a')
+  const orphanB = join(uploadsDir, 'upl_prior_run_b')
+  writeFileSync(orphanA, Buffer.from('stale upload A'))
+  writeFileSync(orphanB, Buffer.from('stale upload B'))
+
+  const nestedDir = join(uploadsDir, 'nested')
+  mkdirSync(nestedDir, { recursive: true })
+  const nestedFile = join(nestedDir, 'keep.bin')
+  writeFileSync(nestedFile, Buffer.from('keep subdirectory intact'))
+
+  const externalTarget = join(h.home, 'external-sentinel.txt')
+  writeFileSync(externalTarget, 'do-not-delete')
+  const linkPath = join(uploadsDir, 'upl_symlink')
+  let createdSymlink = false
+  try {
+    symlinkSync(externalTarget, linkPath)
+    createdSymlink = true
+  } catch {
+    // Platforms without symlink privileges still exercise file & subdirectory safety.
+  }
+
+  install(h.rt, h.deps)
+  await flush(4)
+  assert.equal(existsSync(orphanA), true, 'startup sweep must wait for rt.load() before touching disk')
+  assert.equal(existsSync(orphanB), true)
+
+  h.gates.load.resolve()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  assert.equal(view.status, 'running')
+
+  const swept = await waitUntil(() => !existsSync(orphanA) && !existsSync(orphanB))
+  assert.equal(swept, true, 'pre-existing orphaned upload files must be removed after startup')
+  assert.equal(existsSync(nestedFile), true, 'subdirectories inside api-uploads must not be removed')
+  assert.equal(readFileSync(externalTarget, 'utf8'), 'do-not-delete', 'symlink target outside api-uploads must stay intact')
+  if (createdSymlink) {
+    assert.equal(existsSync(linkPath), true, 'symlinks inside api-uploads must not be followed or unlinked')
+  }
+})
+
+test('concurrent fresh uploads during startup sweep are preserved and readable', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-sweep-race-'))
+  const uploadsDir = join(home, 'api-uploads')
+  mkdirSync(uploadsDir, { recursive: true })
+  const orphanNames = []
+  for (let i = 0; i < 40; i += 1) {
+    const name = `upl_orphan_${String(i).padStart(2, '0')}`
+    orphanNames.push(name)
+    writeFileSync(join(uploadsDir, name), Buffer.alloc(1024, i))
+  }
+
+  const loadedPayloads = []
+  const bot = { id: 'b1', name: 'Chief', private: false }
+  const rt = {
+    home,
+    ctx: {},
+    state: { bots: { b1: bot }, rooms: {}, exchanges: [], exchangeTurns: {}, revision: 1 },
+    readOnly: () => undefined,
+    botOf: (id) => (id === 'b1' ? bot : undefined),
+    chatOf: () => undefined,
+    isMain: () => true,
+  }
+  const runs = {
+    startBotRun: async ({ attachments }) => {
+      for (const att of attachments) {
+        loadedPayloads.push({ id: att.id, bytes: await att.load() })
+      }
+      return { run: { runId: 'run_1', target: { kind: 'bot', id: 'b1', name: 'Chief' }, status: 'running' }, replayed: false }
+    },
+  }
+  const principal = {
+    keyId: 'tok_race',
+    hasScope: () => true,
+    assertBotAccess: () => ({ ok: true }),
+    canAccessBot: () => true,
+  }
+
+  // Starts the async startup sweep immediately in the background.
+  const routes = createApiRoutes(rt, { auth: {}, runs, sseClients: new Set() })
+  t.after(async () => {
+    await routes.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const stageNow = async (payload, name) => {
+    const req = Readable.from([payload])
+    req.method = 'POST'
+    req.headers = { 'content-type': 'application/octet-stream', 'x-filename': name }
+    let status = 0
+    let body = ''
+    const res = {
+      writeHead(code) { status = code },
+      end(chunk) { if (chunk) body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk) },
+    }
+    await routes.handleV1(req, res, new URL('http://127.0.0.1/v1/uploads'), principal, {})
+    assert.equal(status, 201, `expected 201 for ${name}, got ${status}: ${body}`)
+    return JSON.parse(body)
+  }
+
+  // Stage 3 fresh uploads in the exact same tick while the startup sweep is in flight.
+  const freshInputs = [
+    { name: 'fresh-0.bin', payload: Buffer.from('fresh upload payload zero') },
+    { name: 'fresh-1.bin', payload: Buffer.from('fresh upload payload one') },
+    { name: 'fresh-2.bin', payload: Buffer.from('fresh upload payload two') },
+  ]
+  const staged = await Promise.all(freshInputs.map(({ name, payload }) => stageNow(payload, name)))
+  await flush(4)
+
+  const remaining = new Set(readdirSync(uploadsDir))
+  for (const orphan of orphanNames) {
+    assert.equal(remaining.has(orphan), false, `orphan ${orphan} must be swept`)
+  }
+  assert.equal(remaining.size, freshInputs.length, 'only the newly staged uploads should remain')
+  for (let i = 0; i < staged.length; i += 1) {
+    const filePath = join(uploadsDir, staged[i].uploadId)
+    assert.equal(existsSync(filePath), true, `fresh upload ${staged[i].uploadId} must survive startup sweep`)
+    assert.deepEqual(readFileSync(filePath), freshInputs[i].payload)
+  }
+
+  // Verify every concurrently staged upload is still consumable through sendToBot().
+  await routes.service.sendToBot(principal, 'b1', {
+    text: 'consume staged uploads',
+    attachments: staged.map(({ uploadId }) => ({ uploadId })),
+  })
+  assert.equal(loadedPayloads.length, freshInputs.length)
+  for (let i = 0; i < freshInputs.length; i += 1) {
+    assert.equal(loadedPayloads[i].id, staged[i].uploadId)
+    assert.deepEqual(loadedPayloads[i].bytes, freshInputs[i].payload)
+  }
+
+  await routes.dispose()
+  assert.deepEqual(readdirSync(uploadsDir), [], 'dispose must clean up all live staged uploads')
+})
+
+test('missing api-uploads directory on startup causes zero errors and allows subsequent uploads', async (t) => {
+  const h = createApiHarness({ config: { enabled: true, host: '127.0.0.1', port: 0 } })
+  t.after(async () => {
+    h.gates.load.resolve()
+    await h.stop()
+  })
+
+  const uploadsDir = join(h.home, 'api-uploads')
+  assert.equal(existsSync(uploadsDir), false)
+
+  install(h.rt, h.deps)
+  h.gates.load.resolve()
+  const view = await h.rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  await flush(4)
+
+  assert.equal(view.status, 'running')
+  assert.equal(view.error, undefined)
+  assert.equal(existsSync(uploadsDir), false, 'startup sweep must not create api-uploads when absent')
+
+  const { token } = await h.rt.apiEndpoint('api-token-create', { name: 'upload-test', scopes: ['message'] })
+  const res = await fetch(`${view.baseUrl}/v1/uploads`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/octet-stream',
+      'x-filename': 'hello.txt',
+    },
+    body: Buffer.from('hello after clean start'),
+  })
+  assert.equal(res.status, 201)
+  const uploaded = await res.json()
+  assert.equal(existsSync(join(uploadsDir, uploaded.uploadId)), true)
+
+  await disposeContext(h.ctx)
+  assert.equal(existsSync(join(uploadsDir, uploaded.uploadId)), false)
+})
+
+test('read-only host skips startup api-uploads sweep until it takes over write ownership', async (t) => {
+  const h = createApiHarness({ config: { enabled: false, host: '127.0.0.1', port: 0 } })
+  t.after(async () => {
+    h.gates.load.resolve()
+    await h.stop()
+  })
+
+  let readOnlyReason = 'open in another dsh'
+  const adoptedListeners = new Set()
+  h.rt.readOnly = () => readOnlyReason
+  h.rt.onAdopted = (fn) => {
+    adoptedListeners.add(fn)
+    return () => adoptedListeners.delete(fn)
+  }
+
+  const uploadsDir = join(h.home, 'api-uploads')
+  mkdirSync(uploadsDir, { recursive: true })
+  const liveWriterUpload = join(uploadsDir, 'upl_live_writer')
+  writeFileSync(liveWriterUpload, Buffer.from('writer owns this'))
+
+  install(h.rt, h.deps)
+  h.gates.load.resolve()
+  await flush(6)
+  assert.equal(existsSync(liveWriterUpload), true, 'read-only host must never delete another writer upload')
+
+  // Simulate lock takeover after the prior writer exited.
+  readOnlyReason = undefined
+  for (const fn of adoptedListeners) fn()
+
+  const swept = await waitUntil(() => !existsSync(liveWriterUpload))
+  assert.equal(swept, true, 'taking over write ownership must sweep orphaned uploads')
 })

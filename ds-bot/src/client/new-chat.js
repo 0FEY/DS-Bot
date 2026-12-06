@@ -8,6 +8,7 @@ import { QUICK_EDGES, useFlip, useGlide, useMorph } from './motion.js'
 import { t } from './i18n.js'
 import { sendsOnEnter } from './enter-key.js'
 import { PasteCard, foldPastedText } from './paste-card.js'
+import { sendDraft } from './send-request.js'
 
 export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [query, setQuery] = useState('')
@@ -25,6 +26,19 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [draft, setDraft] = useState(mode === 'create' ? { name: '', fromList: false, sectionId } : null)
   const inputRef = useRef(null)
   const messageRef = useRef(null)
+  const pendingSend = useRef({ current: null })
+  const pendingRoom = useRef(null)
+  const send = async (sessionId, text, draftSend) => {
+    await sendDraft(actions.send, draftSend, sessionId, text)
+    return pendingSend.current === draftSend
+  }
+  const roomFor = async (members, options) => {
+    const key = JSON.stringify([members, options])
+    if (pendingRoom.current?.key === key) return pendingRoom.current.room
+    const room = await actions.createRoom(members, options)
+    pendingRoom.current = { key, room }
+    return room
+  }
   const draftText = () => `${message}${pasted?.text ?? ''}`
   const close = () => actions.closeOverlay()
   useEscape(close)
@@ -55,10 +69,12 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const openBot = bot => run(async () => {
     if (choosingAdmin) { chooseAdmin(bot); return }
     if (group || picked.length > 0) { pick(bot); return }
+    const draftSend = pendingSend.current
+    const text = draftText().trim()
     if (bot.hidden || (sectionId && bot.sectionId !== sectionId)) {
       await actions.setFlags(bot.id, { ...(bot.hidden ? { hidden: false } : {}), ...(sectionId ? { sectionId } : {}) })
     }
-    if (draftText().trim()) await actions.send(bot.id, draftText().trim())
+    if (text && !await send(bot.id, text, draftSend)) return
     actions.openSession(bot.id)
     close()
   })
@@ -78,26 +94,28 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   // else the admin opens by asking what the group is for.
   const makeGroup = async () => {
     if (admin === null || picked.length === 0) return
+    const draftSend = pendingSend.current
     const text = draftText().trim()
-    const room = await actions.createRoom([admin, ...picked], { admin, ...(sectionId ? { sectionId } : {}), ...(text ? {} : { greet: true }) })
-    if (text) await actions.send(room.id, text)
+    const room = await roomFor([admin, ...picked], { admin, ...(sectionId ? { sectionId } : {}), ...(text ? {} : { greet: true }) })
+    if (text && !await send(room.id, text, draftSend)) return
     actions.openSession(room.id)
     close()
   }
   const createGroup = () => run(makeGroup)
   const sendMessage = () => run(async () => {
+    const draftSend = pendingSend.current
     const text = draftText().trim()
     if (group && admin !== null) { await makeGroup(); return }
     if (text === '' || picked.length === 0) return
     if (picked.length === 1) {
       if (sectionId) await actions.setFlags(picked[0], { sectionId })
-      await actions.send(picked[0], text)
+      if (!await send(picked[0], text, draftSend)) return
       actions.openSession(picked[0])
       close()
       return
     }
-    const room = await actions.createRoom(picked, sectionId ? { sectionId } : {})
-    await actions.send(room.id, text)
+    const room = await roomFor(picked, sectionId ? { sectionId } : {})
+    if (!await send(room.id, text, draftSend)) return
     actions.openSession(room.id)
     close()
   })
@@ -200,13 +218,20 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
         pasted === null ? null : h('div', { className: 'bt-paste-dock' }, h(PasteCard, {
           text: pasted.text,
           onPutBack: () => { setMessage(current => `${current}${pasted.text}`); setPasted(null); messageRef.current?.focus() },
-          onRemove: () => setPasted(null),
+          onRemove: () => {
+            if (message.trim() === '') pendingSend.current = { current: null }
+            setPasted(null)
+          },
         })),
         h('div', { className: 'bt-nc-card' },
           h('span', { className: 'bt-nc-plus', 'aria-hidden': true }, h(PlusIcon)),
           h('textarea', {
             ref: messageRef, rows: 1, value: message, placeholder, 'aria-label': placeholder,
-            onChange: event => setMessage(event.target.value),
+            onChange: event => {
+              const next = event.target.value
+              if (`${next}${pasted?.text ?? ''}`.trim() === '') pendingSend.current = { current: null }
+              setMessage(next)
+            },
             onPaste: (event) => {
               if ((event.clipboardData?.files?.length ?? 0) > 0) return
               const kept = foldPastedText(event.clipboardData?.getData('text/plain') ?? '')
