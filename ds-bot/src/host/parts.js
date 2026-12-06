@@ -3149,17 +3149,20 @@ export function install(rt) {
     const resume = !hasRuntimeLostUnread && activeTurn
     const expectedExchangeId = meta.info?.exchangeId
     const sourceCorrupt = entries.some(entry => entry.sourceCorrupt === true)
+    const immediateSuccessor = targetPart !== undefined && oldPart?.number === targetPart.number - 1
     // Before handoffFrom, the package heading identified the immediate successor.
-    const legacyHeading = !sourceCorrupt && targetPart !== undefined && oldPart?.number === targetPart.number - 1
+    const legacyHeading = !sourceCorrupt && immediateSuccessor
       && entries.some(entry => entry.sessionId === oldSessionId && entry.agent !== undefined)
       ? `[Handoff · part ${targetPart.number}]\n`
       : undefined
     const receiptSources = new Set([oldSessionId])
     const matchesExistingHandoff = (m) => {
       if (m?.source?.handoff !== true) return false
-      if (m.source.handoffFrom !== undefined && !receiptSources.has(m.source.handoffFrom)) return false
-      if (expectedExchangeId !== undefined) return m.source.exchangeId === expectedExchangeId
-      if (m.source.handoffFrom !== undefined) return true
+      if (m.source.handoffFrom !== undefined) {
+        return receiptSources.has(m.source.handoffFrom)
+          && (expectedExchangeId === undefined || m.source.exchangeId === expectedExchangeId)
+      }
+      if (expectedExchangeId !== undefined) return immediateSuccessor && m.source.exchangeId === expectedExchangeId
       return legacyHeading !== undefined
         && (m.source.resume === true) === resume
         && textOf(m.content).startsWith(legacyHeading)

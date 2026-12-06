@@ -1426,6 +1426,32 @@ test('held recovery does not use an unrelated receipt for a corrupt part in a ch
   assert.equal(host.archived.some(([id]) => id === 'b'), false)
 })
 
+for (const immediate of [true, false]) {
+  test(`held recovery handles an untagged same-exchange receipt ${immediate ? 'on the immediate successor' : 'across an intervening part'} (#3349)`, async (t) => {
+    const host = await makeCorruptHandoffChain(t)
+    const bot = host.rt.state.bots.b
+    if (immediate) {
+      bot.sessionId = 's1'
+      bot.segments.pop()
+      delete host.rt.state.switching.s1
+    }
+    const fresh = host.agentOf(bot.sessionId)
+    fresh.session.snapshotEvents = () => [{
+      type: 'user/message',
+      data: {
+        content: [{ type: 'text', text: `[Handoff · part ${immediate ? 2 : 3}]\nSaved context` }],
+        source: { kind: SOURCE_KIND, handoff: true, resume: true, exchangeId: 'ex-corrupt' },
+      },
+    }]
+    await host.rt.save()
+    await host.rt.heldBack()
+
+    assert.equal(host.state().switching.b?.handoffPending, immediate ? undefined : true)
+    assert.equal(host.archived.some(([id]) => id === 'b'), immediate)
+    assert.deepEqual(fresh.calls, [])
+  })
+}
+
 test('held recovery rejects a corrupt part receipt tagged for another part of the same exchange (#3349)', async (t) => {
   const host = await makeCorruptHandoffChain(t)
   host.agentOf('s2').session.snapshotEvents = () => [{
