@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { app, paths, state } from './helpers/fake-electron.mjs'
+import { app, notifications, paths, state } from './helpers/fake-electron.mjs'
 import { state as hostState } from './helpers/fake-host-process.mjs'
 import { handOff, startAct, startApp, startState, teamWindows, trayMenu, waitFor, window } from './helpers/app-harness.mjs'
 import { installHooks } from './helpers/register.mjs'
@@ -116,4 +116,85 @@ test('locale sync skips a disposed frame and resumes after a successful load', (
     contents.send = send
     contents.mainFrame = frame
   }
+})
+
+const showNotification = (sessionId) => {
+  assert.equal(state.ipc.get('ds-bot:notify')(mainFrameEvent(), {
+    sessionId, title: 'Synthetic notification', body: 'Task ready.',
+  }), true)
+  return notifications.at(-1)
+}
+const openedSessions = () => contents.sent.filter(([channel]) => channel === 'ds-bot:open-session').map(([, id]) => id)
+
+test('notification clicks keep their conversation through a team window reload', () => {
+  loaded()
+  const conversation = 'notification-after-reload'
+  const notification = showNotification(conversation)
+  const withoutTarget = showNotification()
+  const firstOpen = openedSessions().length
+  const focused = win.focused
+  const send = contents.send
+  const frame = contents.mainFrame
+  let disposed = true
+  let earlyAttempts = 0
+  contents.send = (channel, ...args) => {
+    if (disposed && channel === 'ds-bot:open-session') {
+      earlyAttempts += 1
+      throw new Error('Render frame was disposed before WebFrameMain could be accessed')
+    }
+    send(channel, ...args)
+  }
+  try {
+    contents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+    notification.emit('click')
+    withoutTarget.emit('click')
+    assert.equal(win.focused, focused + 2, 'both clicks bring the window forward immediately')
+    assert.deepEqual(openedSessions().slice(firstOpen), [], 'the old page does not receive navigation')
+    disposed = false
+    contents.mainFrame = { ...frame }
+    loaded()
+    assert.deepEqual(openedSessions().slice(firstOpen), [conversation], 'the targetless click does not replace the pending conversation')
+    assert.equal(earlyAttempts, 0)
+    notification.emit('click')
+    loaded()
+    assert.deepEqual(openedSessions().slice(firstOpen), [conversation], 'the click is delivered only once')
+  } finally {
+    contents.send = send
+    contents.mainFrame = frame
+  }
+})
+
+test('notification clicks open immediately after the team page is ready, even while a child frame loads', () => {
+  loaded()
+  const firstOpen = openedSessions().length
+  const conversation = 'notification-during-child-load'
+  const notification = showNotification(conversation)
+  const isLoading = contents.isLoading
+  contents.isLoading = () => true
+  try {
+    contents.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false })
+    notification.emit('click')
+    assert.deepEqual(openedSessions().slice(firstOpen), [conversation])
+  } finally {
+    contents.isLoading = isLoading
+  }
+})
+
+test('a delivered notification click supersedes a pending click from a disposed frame', () => {
+  loaded()
+  const older = showNotification('notification-older')
+  const latest = 'notification-newer'
+  const newer = showNotification(latest)
+  const firstOpen = openedSessions().length
+  const send = contents.send
+  contents.send = (channel, ...args) => {
+    if (channel === 'ds-bot:open-session') throw new Error('Render frame was disposed before WebFrameMain could be accessed')
+    send(channel, ...args)
+  }
+  try { older.emit('click') } finally { contents.send = send }
+  assert.deepEqual(openedSessions().slice(firstOpen), [])
+  newer.emit('click')
+  assert.deepEqual(openedSessions().slice(firstOpen), [latest])
+  loaded()
+  assert.deepEqual(openedSessions().slice(firstOpen), [latest])
 })
