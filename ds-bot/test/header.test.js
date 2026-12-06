@@ -495,4 +495,9 @@ test('a foreground approval the chat draws inline stays out of the island; the i
   // Plugin and phone hosts have no composer dock: the island holds the approval until the chat draws it.
   assert.equal(findAll(render({}), node => node.props?.className === 'bt-apv-bar').length, 1)
   assert.equal(findAll(render({ a: { 'c-bash': 1 } }), node => node.props?.className === 'bt-apv-bar').length, 0, 'drawn inline, not twice')
+
+  // A subagent's approval drawn in the subagent's own transcript also leaves the island.
+  work.approvals = [{ id: 'ap-sub', botId: 'a', sessionId: 'sub-1', ownerSessionId: 'a', callId: 'c-sub', tool: 'bash', answerable: true, at: 100 }]
+  assert.equal(findAll(render({}), node => node.props?.className === 'bt-apv-bar').length, 1)
+  assert.equal(findAll(render({ 'sub-1': { 'c-sub': 1 } }), node => node.props?.className === 'bt-apv-bar').length, 0, 'drawn in the subagent view, not twice')
 })

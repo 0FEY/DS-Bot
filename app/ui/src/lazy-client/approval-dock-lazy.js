@@ -2,6 +2,7 @@
 // Only loads when this Bot/session actually has an answerable foreground approval.
 import { createElement as h, Suspense, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
+import { approvalMatchesCall } from '../../../../ds-bot/src/client/approval-match.js'
 
 const loadMod = createChunkLoader(
   () => import('../approval-dock.js'),
@@ -51,12 +52,7 @@ export function InlineToolApproval({ sessionId, callId, useWork, actions, readOn
   const approval = (useWork ?? NO_WORK)(work => {
     const approvals = work?.approvals
     if (!Array.isArray(approvals) || !sessionId || !callId) return undefined
-    return approvals.find(entry => entry
-      && entry.callId === callId
-      && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
-      && !entry.taskId
-      && !entry.roomId
-      && entry.answerable !== false)
+    return approvals.find(entry => approvalMatchesCall(entry, sessionId, callId))
   })
   if (!approval || typeof approval !== 'object') return null
   return h(Suspense, { fallback: null }, h(LazyInlineApproval, { approval, sessionId, actions, readOnly }))

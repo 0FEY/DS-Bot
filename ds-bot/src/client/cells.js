@@ -18,6 +18,7 @@ import { SecretToolCell } from './secret-card.js'
 import { ConnectorToolCell, MailToolCell } from './connectors.js'
 import { HandoffCall } from './handoff-card.js'
 import { AppAccessCall, ComputerCallRow, ComputerHandoffCall } from './computer.js'
+import { approvalMatchesCall } from './approval-match.js'
 import { localeKey, mdLabels, t } from './i18n.js'
 import { call } from './api.js'
 import { extractProviderReason, failureLabelWithStatus, isAuthLikeFailure, shouldShowProviderReason } from './diagnostics.js'
@@ -2385,7 +2386,8 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   }), approvalCards)
 }
 
-// The approval card (with its zh-Hant helper) loads on demand, out of the first paint.
+// The approval card (with its zh-Hant helper) loads on demand, out of the desktop
+// app's first paint (the single-file plugin bundle carries it anyway).
 // It tells the dock and the island it is drawn only once it is on screen, so until
 // then, or if loading fails, the approval stays where it was.
 let approvalCardModule = null
@@ -2404,20 +2406,14 @@ function InlineToolApproval({ approval, sessionId, actions, readOnly }) {
     if (!mod || !sessionId || !callId || typeof actions?.noteCards !== 'function') return undefined
     actions.noteCards(sessionId, [callId], 1)
     return () => actions.noteCards(sessionId, [callId], -1)
-  }, [mod, sessionId, callId])
+  }, [mod, actions, sessionId, callId])
   if (!mod) return null
   return h('div', { className: 'bt-q-inline' }, h(mod.ToolApprovalCard, { approval, actions, readOnly, shortcuts: true }))
 }
 
-// The foreground approvals these calls wait on, as a stable id list: same Session,
-// not a group or background-task approval (those live in the island and the task deck).
+// The foreground approvals these calls wait on, as a stable id list (approval-match.js).
 function approvalIdsForCalls(approvals, sessionId, callKey) {
   if (!Array.isArray(approvals) || !sessionId || !callKey) return ''
   const ids = new Set(callKey.split('\n'))
-  return approvals.filter(entry => entry
-    && typeof entry.callId === 'string' && ids.has(entry.callId)
-    && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
-    && !entry.taskId
-    && !entry.roomId
-    && entry.answerable !== false).map(entry => entry.id).join('\n')
+  return approvals.filter(entry => approvalMatchesCall(entry, sessionId, ids)).map(entry => entry.id).join('\n')
 }

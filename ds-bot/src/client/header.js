@@ -1,5 +1,6 @@
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { approvalDrawnInline } from './approval-match.js'
 import { currentPart, latestMemoryChange } from './text.js'
 import { ArrowUpIcon, CloseIcon, ArrowDownIcon, GoalIcon, MemoryIcon, SearchIcon } from './icons.js'
 import { botPendingOf, dmMarkState, lastTurnFailed, latestTurnOf, useBotApprovals, useBotHandoff, BotAvatar, RoomAvatar } from './mark.js'
@@ -178,8 +179,9 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     }
     return ''
   }) ?? ''
-  // A foreground approval the chat draws inline at its call stays out of the island.
-  const drawnCards = useCards?.(state => state?.[sessionId]) ?? null
+  // A foreground approval the chat draws inline at its call stays out of the island,
+  // looked up under the approval's own Session too (a subagent's transcript).
+  const drawnCards = useCards?.(state => state) ?? null
   const computerAsksKey = useComputer?.(comp => {
     if (!room || !comp?.asks) return ''
     const matched = Object.values(comp.asks).filter(ask => ask.roomId === room.id)
@@ -198,7 +200,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     if (bot) {
       if (!workApprovalsKey) return []
       return JSON.parse(workApprovalsKey)
-        .filter(entry => !(!entry.taskId && entry.callId && drawnCards?.[entry.callId] > 0))
+        .filter(entry => !approvalDrawnInline(entry, drawnCards))
         .map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
     }
     return []

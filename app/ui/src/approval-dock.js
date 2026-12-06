@@ -1,6 +1,7 @@
 import { createElement as h, useLayoutEffect } from 'react'
 import { alwaysAllowScopeLabel, cleanApprovalReason, resolveApprovalReason } from '../../../ds-bot/src/client/approval-helpers.js'
 import { matchApprovalShortcut, ToolApprovalCard } from '../../../ds-bot/src/client/approval-card.js'
+import { approvalDrawnInline, approvalMatchesCall } from '../../../ds-bot/src/client/approval-match.js'
 
 export { alwaysAllowScopeLabel, cleanApprovalReason, matchApprovalShortcut, resolveApprovalReason }
 
@@ -40,12 +41,7 @@ export function foregroundApprovalsOf(approvals, botId, sessionId = null, subage
  */
 export function inlineApprovalOf(approvals, sessionId, callId) {
   if (!Array.isArray(approvals) || !sessionId || !callId) return undefined
-  return approvals.find(entry => entry
-    && entry.callId === callId
-    && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
-    && !entry.taskId
-    && !entry.roomId
-    && entry.answerable !== false)
+  return approvals.find(entry => approvalMatchesCall(entry, sessionId, callId))
 }
 
 /**
@@ -70,10 +66,9 @@ export function InlineApproval({ approval, sessionId, actions, readOnly = false 
  */
 export function ApprovalDock({ botId, sessionId, subagentSessionId = null, useWork, useCards, actions, readOnly = false }) {
   const approvals = useWork?.(work => work?.approvals) ?? EMPTY_APPROVALS
-  const drawn = useCards?.(state => state?.[sessionId]) ?? null
-  const drawnSub = useCards?.(state => (subagentSessionId ? state?.[subagentSessionId] : null)) ?? null
+  const cards = useCards?.(state => state) ?? null
   const pending = foregroundApprovalsOf(approvals, botId, sessionId, subagentSessionId)
-    .filter(entry => !(entry.callId && (drawn?.[entry.callId] > 0 || drawnSub?.[entry.callId] > 0)))
+    .filter(entry => !approvalDrawnInline(entry, cards))
   if (pending.length === 0) return null
   return h('div', { className: 'dsb-approval-dock', 'data-approval-dock': '' },
     pending.map(entry => h(ToolApprovalCard, {

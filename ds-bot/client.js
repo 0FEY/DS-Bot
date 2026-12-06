@@ -56326,6 +56326,15 @@ var CONNECTOR_CSS = `
 .dv-q-textarea{field-sizing:content;min-height:66px;max-height:240px;overflow-y:auto;line-height:22px}
 `;
 
+// src/client/approval-match.js
+function approvalMatchesCall(entry, sessionId, callIds) {
+  return Boolean(entry && typeof entry.callId === "string" && (typeof callIds === "string" ? entry.callId === callIds : callIds.has(entry.callId)) && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId) && !entry.taskId && !entry.roomId && entry.answerable !== false);
+}
+function approvalDrawnInline(entry, cards) {
+  if (!entry || typeof entry.callId !== "string" || entry.taskId || !cards) return false;
+  return (cards[entry.sessionId]?.[entry.callId] ?? 0) > 0 || entry.ownerSessionId !== void 0 && (cards[entry.ownerSessionId]?.[entry.callId] ?? 0) > 0;
+}
+
 // src/shared/failure-recovery.js
 var NON_CONSECUTIVE_RECOVERY_CODES = /* @__PURE__ */ new Set([
   "MISSING_CREDENTIAL",
@@ -60730,14 +60739,14 @@ function InlineToolApproval({ approval, sessionId, actions, readOnly }) {
     if (!mod || !sessionId || !callId || typeof actions?.noteCards !== "function") return void 0;
     actions.noteCards(sessionId, [callId], 1);
     return () => actions.noteCards(sessionId, [callId], -1);
-  }, [mod, sessionId, callId]);
+  }, [mod, actions, sessionId, callId]);
   if (!mod) return null;
   return (0, import_react54.createElement)("div", { className: "bt-q-inline" }, (0, import_react54.createElement)(mod.ToolApprovalCard, { approval, actions, readOnly, shortcuts: true }));
 }
 function approvalIdsForCalls(approvals, sessionId, callKey) {
   if (!Array.isArray(approvals) || !sessionId || !callKey) return "";
   const ids = new Set(callKey.split("\n"));
-  return approvals.filter((entry) => entry && typeof entry.callId === "string" && ids.has(entry.callId) && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId) && !entry.taskId && !entry.roomId && entry.answerable !== false).map((entry) => entry.id).join("\n");
+  return approvals.filter((entry) => approvalMatchesCall(entry, sessionId, ids)).map((entry) => entry.id).join("\n");
 }
 
 // src/client/activity-row.js
@@ -85299,7 +85308,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     }
     return "";
   }) ?? "";
-  const drawnCards = useCards?.((state) => state?.[sessionId]) ?? null;
+  const drawnCards = useCards?.((state) => state) ?? null;
   const computerAsksKey = useComputer?.((comp) => {
     if (!room2 || !comp?.asks) return "";
     const matched = Object.values(comp.asks).filter((ask) => ask.roomId === room2.id);
@@ -85317,7 +85326,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     }
     if (bot) {
       if (!workApprovalsKey) return [];
-      return JSON.parse(workApprovalsKey).filter((entry) => !(!entry.taskId && entry.callId && drawnCards?.[entry.callId] > 0)).map((entry) => ({ kind: "tool", id: entry.id, bot, approval: entry, at: entry.at ?? 0 }));
+      return JSON.parse(workApprovalsKey).filter((entry) => !approvalDrawnInline(entry, drawnCards)).map((entry) => ({ kind: "tool", id: entry.id, bot, approval: entry, at: entry.at ?? 0 }));
     }
     return [];
   }, [room2, bot, workApprovalsKey, computerAsksKey, roster, drawnCards]);
