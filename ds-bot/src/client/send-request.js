@@ -6,7 +6,6 @@ export function updateSendRequest(request, error) {
   const details = error?.details
   if (error?.code !== 'bot/unavailable' || typeof details?.requestId !== 'string' || details.requestId.trim() === '') return false
   request.requestId = details.requestId
-  request.restageAttachments = details.restageAttachments === true
   return true
 }
 

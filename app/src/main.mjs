@@ -140,7 +140,7 @@ let mainReady = false
 let mainReadySince
 let mainHadRenderer = false
 let mainRecoveryTimer
-let pendingTrayAction
+let pendingMainAction
 // Settles once the hidden team window exists.
 let mainCreated
 let startWindow
@@ -1085,7 +1085,7 @@ function handleIpc() {
     return notifications.show({ title: String(notice?.title ?? ''), body: String(notice?.body ?? '') }, {
       open: () => {
         toFront(mainWindow)
-        mainWindow?.webContents.send(IPC.openSession, sessionId)
+        if (sessionId) deliverToMain(IPC.openSession, sessionId)
       },
     })
   })
@@ -1119,7 +1119,7 @@ function handleIpc() {
   powerMonitor.on('resume', onResume)
   powerMonitor.on('unlock-screen', onUnlockScreen)
   app.on('before-quit', () => {
-    pendingTrayAction = undefined
+    pendingMainAction = undefined
     powerMonitor.off?.('suspend', onSuspend)
     powerMonitor.off?.('lock-screen', onLockScreen)
     powerMonitor.off?.('resume', onResume)
@@ -1138,7 +1138,7 @@ function handleIpc() {
     mainHadRenderer = true
     clearTimeout(mainRecoveryTimer)
     startWindow.ready(report)
-    flushPendingTrayAction()
+    flushPendingMainAction()
   })
   // It has drawn the whale the start window hands over: the windows cross-fade.
   ipcMain.on(IPC.handoffReady, (event) => { if (fromWindow(event)) startWindow.teamReady() })
@@ -2430,15 +2430,19 @@ function sendToMainFrame(contents, channel, ...args) {
 
 function deliverToMain(channel, arg) {
   const args = arg === undefined ? [] : [arg]
-  if (mainWindow && !mainWindow.isDestroyed() && mainReady && !mainWindow.webContents.isLoading()
-    && sendToMainFrame(mainWindow.webContents, channel, ...args)) return
-  pendingTrayAction = { channel, arg }
+  // The team page reports readiness itself. Child-frame loads do not reset that handshake.
+  if (mainWindow && !mainWindow.isDestroyed() && mainReady
+    && sendToMainFrame(mainWindow.webContents, channel, ...args)) {
+    pendingMainAction = undefined
+    return
+  }
+  pendingMainAction = { channel, arg }
 }
 
-function flushPendingTrayAction() {
-  if (pendingTrayAction === undefined || !mainWindow || mainWindow.isDestroyed()) return
-  const { channel, arg } = pendingTrayAction
-  if (sendToMainFrame(mainWindow.webContents, channel, ...(arg === undefined ? [] : [arg]))) pendingTrayAction = undefined
+function flushPendingMainAction() {
+  if (pendingMainAction === undefined || !mainWindow || mainWindow.isDestroyed()) return
+  const { channel, arg } = pendingMainAction
+  if (sendToMainFrame(mainWindow.webContents, channel, ...(arg === undefined ? [] : [arg]))) pendingMainAction = undefined
 }
 
 function trayBotIcon(dataUrl) {

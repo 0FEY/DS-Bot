@@ -112,6 +112,7 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
   const toggle = () => {
     if (isOpen) { close(); return }
     setQuery('')
+    if (list.current) list.current.scrollTop = 0
     open()
   }
   const pick = (next) => {

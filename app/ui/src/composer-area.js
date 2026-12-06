@@ -125,7 +125,7 @@ const sameDraftFile = (a, b) => a.file === b.file && a.pastedText === b.pastedTe
 const sameDraftQuote = (a, b) => a.id === b.id && a.quote === b.quote && a.note.trim() === b.note.trim()
 const sameDraftFiles = (a, b) => a.length === b.length && a.every((item, i) => sameDraftFile(item, b[i]))
 const sameDraftQuotes = (a, b) => a.length === b.length && a.every((item, i) => sameDraftQuote(item, b[i]))
-const sameSubmittedComposer = (text, files, quotes, submitted) => text === submitted.rawText
+const sameSubmittedComposer = (text, files, quotes, submitted) => !submitted.textEdited && text === submitted.rawText
   && sameDraftFiles(files, submitted.files)
   && sameDraftQuotes(quotes ?? [], submitted.quotes ?? [])
 const draftRevision = id => lruGet(draftRevisions, id)?.revision
@@ -2035,7 +2035,7 @@ export const Composer = memo(function Composer({
     const editSeq = draftEditSeqRef.current
     const isLive = () => mountedRef.current && chatKeyRef.current === originChatKey
     const liveRollover = () => {
-      if (!mountedRef.current || draftEditSeqRef.current !== editSeq || textRef.current !== '') return false
+      if (!mountedRef.current || draft.textEdited || draftEditSeqRef.current !== editSeq || textRef.current !== '') return false
       const active = rosterRef.current?.byId?.[sessionIdRef.current] ?? rosterRef.current?.roomsById?.[sessionIdRef.current]
       return active?.parts?.includes(originSessionId) === true
     }
