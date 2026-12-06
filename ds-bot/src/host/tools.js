@@ -3343,25 +3343,26 @@ export function install(rt) {
 
   const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
   // DSH resolves prompt variables before collecting tools. The presentation
-  // waterfall runs after the schema snapshot and cannot remove captured tools.
+  // waterfall cannot remove captured tools. Scope-local registrations can't
+  // be restricted here; the stream filter also checks those schemas.
   systemPrompt?.variable?.('ds_bot_connector_scope', ({ agent, scope }) => {
     const target = scope?.session?.id !== undefined ? scope : agent
     const id = target?.session?.id ?? target?.id
-    if (!rt.isBotSession(id)) return
+    if (!rt.isBotSession(id) || scope !== target || isAgentInactive(target)) return
     const prefixes = connectorPrefixesFor(rt.selfOf(id))
     if (!prefixes.some(Boolean)) return
-    const hasDisabledTool = () => [...(toolNamesOf(ctx, scope) ?? [])]
-      .some(name => matchesConnectorPrefix(name, prefixes))
-    if (!hasDisabledTool()) return
+    const names = toolNamesOf(ctx, scope)
+    if (names === undefined || ![...names].some(name => matchesConnectorPrefix(name, prefixes))) return
     const held = scoped.get(id)
-    if (scope === target && !isAgentInactive(target)) {
+    try {
       if (held?.agent === target) {
         withToolMutation(id, () => maskConnectorTools(target, held), { notify: false })
       } else {
         hideBotUnusedTools(target)
       }
+    } catch (error) {
+      rt.warn('ds-bot: scoping connector tools before assembly for %s failed: %s', id, error)
     }
-    if (hasDisabledTool()) throw new Error('Cannot assemble a Bot prompt while its disabled connector tools are visible.')
   })
 
   const filterAssembled = (agent, id, assembled) => {

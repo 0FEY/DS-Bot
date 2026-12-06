@@ -1674,3 +1674,47 @@ test('a prompt assembled during nested tools/change excludes the second Bot’s 
   assert.deepEqual(assembled.tools.filter(tool => tool.name === name).map(tool => tool.name), [],
     'the second Bot’s prompt must exclude its disabled connector during nested tools/change')
 })
+
+test('an attached MCP capability sharing a disabled custom connector prefix does not abort a Bot turn', async (t) => {
+  const root = new Context()
+  await mountAgentLoopTestDependencies(root)
+  const host = start({
+    ...TEAM,
+    connectors: { shared: { custom: { name: 'Shared', url: 'https://example.invalid/mcp' }, offFor: ['b'] } },
+  }, { systemPrompt: root.systemPrompt })
+  t.after(async () => {
+    await root.fiber.dispose()
+    await host.stop()
+  })
+  await host.call('state', {})
+  host.ctx.tools.schemas = scope => root.tools.schemas(scope)
+  let offered
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+    async *stream(options) {
+      offered = options.tools.map(tool => tool.name)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  }
+  root.llm.registerAdapter(['connector-collision-test'], new Adapter())
+  await mountAgentLoopTestHarness(root)
+  attachHostBuiltinFilters(root, host)
+  root.on('llm/stream', host.ctx.listeners.get('llm/stream').find(listener => listener.name === 'plainConnectorSchemas'))
+  const agent = await root.agentLoop.create(SessionId('b'), { provider: 'connector-collision-test', model: 'test' })
+  const name = 'mcp__shared__search'
+  agent.ctx.tools.register({
+    name,
+    description: 'Search the attached MCP server',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    execute: async () => 'ok',
+  })
+  assert.deepEqual(rt.connectorOffFor('b'), ['mcp__shared__'])
+  assert.ok(root.tools.definitions(agent).some(tool => tool.name === name))
+
+  await assert.doesNotReject(root.systemPrompt.assemble({ agent, scope: agent }))
+  agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Hello' }] }))
+  await agent.whenIdle()
+  assert.ok(offered?.includes('list_bots'), 'the turn reaches the model with its usual tools')
+  assert.equal(offered.includes(name), false, 'the model does not receive the denied schema')
+})
