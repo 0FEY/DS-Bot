@@ -66,6 +66,14 @@ test('an unclosed tilde fence keeps the comment literal like dev', () => {
   const markdown = '~~~sh\n# code comment'
   assert.deepEqual(chunkTelegram(markdown), [{ html: markdown, text: markdown }])
 })
+test('a fence whose info string holds a language and a title stays one code block', () => {
+  const markdown = 'before\n```js title=demo.js\nlet x = a*b*c < 2\n```\nafter'
+  assert.deepEqual(chunkTelegram(markdown), [{
+    html: 'before\n<pre><code class="language-js">let x = a*b*c &lt; 2</code></pre>\nafter',
+    text: 'before\nlet x = a*b*c < 2\nafter',
+  }])
+  assert.equal(toPlain(markdown), 'before\nlet x = a*b*c < 2\nafter')
+})
 
 test('Telegram leaves headings and tables inside indented backtick fences literal', () => {
   const comment = '   ```sh\n   # Literal shell comment\n   ``` '
