@@ -88,6 +88,8 @@ const MOVE_REASONS = { drive: 'drive', nested: 'nested', workspace: 'workspace',
 const CARD_SHOWN_MS = 2000
 // Maximum wait for the renderer to acknowledge a macOS menu Cmd+W / Cmd+R before falling back.
 const MENU_ACTION_TIMEOUT_MS = 400
+const MAIN_RENDERER_STABLE_MS = 60_000
+const MAIN_RENDERER_READY_MS = 20_000
 const UPDATE_CHECK_WAIT_MS = 15_000
 const UPDATE_DOWNLOAD_WAIT_MS = 15 * 60_000
 // Under this, the start page notes the drive's free space for the first 10 s (onboarding §3).
@@ -135,6 +137,9 @@ let watchReleases, watchUpdates, RELEASE_PAGE, createMacUpdater, resolveMacAppBu
 
 let mainWindow
 let mainReady = false
+let mainReadySince
+let mainHadRenderer = false
+let mainRecoveryTimer
 let pendingTrayAction
 // Settles once the hidden team window exists.
 let mainCreated
@@ -352,38 +357,7 @@ if (canonical !== undefined) {
     version: app.getVersion(), program: [dirname(process.execPath), process.resourcesPath, app.getAppPath()], log: logs, mainWindow: () => mainWindow,
     savedBounds: savedMainBounds,
     onRetry: () => { retry().catch(fail) },
-    onReload: () => {
-      stopReloadWatch?.()
-      stopReloadWatch = undefined
-      const win = mainWindow
-      if (win === undefined || win.isDestroyed()) return
-      const mine = attempt
-      if (hostReady && win.webContents.getURL().startsWith(`${origin}/`)) {
-        const wc = win.webContents
-        const done = () => {
-          if (stopReloadWatch === done) stopReloadWatch = undefined
-          wc.removeListener?.('did-fail-load', onFail)
-          wc.removeListener?.('did-finish-load', done)
-          wc.removeListener?.('did-stop-loading', done)
-        }
-        const onFail = (_event, errorCode, errorDescription, _url, isMainFrame) => {
-          if (isMainFrame === false || errorCode === -3) return
-          done()
-          if (mine === attempt && !stopping) {
-            startWindow.teamViewFailed(new Error(`ERR_LOAD_${String(errorCode)}: ${errorDescription || 'reload failed'}`))
-          }
-        }
-        stopReloadWatch = done
-        wc.on?.('did-fail-load', onFail)
-        wc.once?.('did-finish-load', done)
-        wc.once?.('did-stop-loading', done)
-        wc.reload()
-        return
-      }
-      void connectHost(win).catch((error) => {
-        if (mine === attempt && !stopping && !isAbortedLoad(error)) startWindow.teamViewFailed(error)
-      })
-    },
+    onReload: () => reloadTeamView(mainWindow, error => startWindow.teamViewFailed(error)),
     // Closing the start window before the hand-off quits: there is no team window yet to stay in
     // the tray with.
     onClose: () => { app.quit() },
@@ -653,6 +627,7 @@ async function retry() {
 // The handshake of the Host that goes: a window rebuilt before the next engine answers must not
 // load against a Host that is stopped, nor take its cookie for the new one's.
 function forgetHost() {
+  clearTimeout(mainRecoveryTimer)
   stopReloadWatch?.()
   stopReloadWatch = undefined
   hostReady = false
@@ -1158,7 +1133,10 @@ function handleIpc() {
   })
   ipcMain.on(IPC.ready, (event, report) => {
     if (!fromWindow(event)) return
+    if (!mainReady) mainReadySince = performance.now()
     mainReady = true
+    mainHadRenderer = true
+    clearTimeout(mainRecoveryTimer)
     startWindow.ready(report)
     flushPendingTrayAction()
   })
@@ -2121,6 +2099,9 @@ function createWindow() {
   if (material === 'vibrancy') keepVibrancy(win, sidebarFill)
   mainWindow = win
   mainReady = false
+  mainReadySince = undefined
+  mainHadRenderer = false
+  clearTimeout(mainRecoveryTimer)
   if (!rebuilt) startWindow.placeMain(win)
   else win.setBounds(initialBounds)
   let rebuiltReady = !(rebuilt && savedBounds?.maximized === true)
@@ -2147,6 +2128,10 @@ function createWindow() {
     if (mainWindow !== win) return
     mainWindow = undefined
     mainReady = false
+    mainReadySince = undefined
+    mainHadRenderer = false
+    clearTimeout(mainRecoveryTimer)
+    stopReloadWatch?.()
     // The Bot browsers' tabs belonged to this window; they wait for the next one.
     botViews.release()
   })
@@ -2156,6 +2141,37 @@ function createWindow() {
   // The tabs that outlived the last window join this one.
   botViews.attach(win)
   const contents = win.webContents
+  let mainFrameLoaded = false
+  let mainNavigation = 0
+  let triedRendererRecovery = false
+  let recoveryFailure
+  const canRecover = () => mainWindow === win && !win.isDestroyed() && !contents.isDestroyed()
+    && hostReady && !failed && !stopping && !relaunching && copying === undefined && !shell.isQuitting() && !shell.isSessionEnding()
+  const stableRenderer = () => mainReadySince !== undefined && performance.now() - mainReadySince >= MAIN_RENDERER_STABLE_MS
+  const showRecoveryFailure = () => {
+    if (recoveryFailure === undefined || mainReady || !canRecover() || !windowShown() || !startWindow.revealed) return
+    const error = recoveryFailure
+    startWindow.open('later')
+    // The original start window may still be fading out after the first hand-off.
+    if (startWindow.revealed) {
+      clearTimeout(mainRecoveryTimer)
+      mainRecoveryTimer = setTimeout(showRecoveryFailure, 500)
+      mainRecoveryTimer.unref?.()
+      return
+    }
+    recoveryFailure = undefined
+    startWindow.done('data')
+    startWindow.done('engine')
+    startWindow.teamViewFailed(error)
+    win.hide()
+  }
+  const recoveryFailed = (reason) => {
+    clearTimeout(mainRecoveryTimer)
+    if (!canRecover() || mainReady) return
+    console.warn(`DS Bot: main renderer recovery stopped (${reason})`)
+    recoveryFailure = new Error(`The team window could not recover (${reason}).`)
+    showRecoveryFailure()
+  }
   attachContextMenu(win, {
     Menu,
     clipboard,
@@ -2163,14 +2179,47 @@ function createWindow() {
     getLang: () => langOf(preferredSystemLanguage() || app.getLocale()),
     isPackaged: app.isPackaged,
   })
-  contents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (mainWindow === win && isMainFrame && !isInPlace) {
-      mainReady = false
-      clearPendingMenuActions(win)
-    }
-  })
-  contents.on('render-process-gone', () => {
+  contents.on('did-start-navigation', (event, _url, isInPlace, isMainFrame) => {
+    if (mainWindow !== win || !(event.isMainFrame ?? isMainFrame) || (event.isSameDocument ?? isInPlace)) return
+    if (mainReady) recoveryFailure = undefined
+    if (stableRenderer()) triedRendererRecovery = false
+    mainNavigation += 1
+    mainFrameLoaded = false
+    mainReady = false
+    mainReadySince = undefined
     clearPendingMenuActions(win)
+    if (mainHadRenderer) console.log('DS Bot: main renderer navigation started')
+  })
+  contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+    if (mainWindow === win && isMainFrame && code !== -3) console.warn(`DS Bot: main renderer load failed (code=${String(code)})`)
+  })
+  contents.on('unresponsive', () => {
+    if (mainWindow === win) console.warn('DS Bot: main renderer became unresponsive')
+  })
+  contents.on('render-process-gone', (_event, details) => {
+    if (mainWindow !== win) return
+    const stable = stableRenderer()
+    if (mainReady) recoveryFailure = undefined
+    mainFrameLoaded = false
+    mainReady = false
+    mainReadySince = undefined
+    clearTimeout(mainRecoveryTimer)
+    clearPendingMenuActions(win)
+    stopReloadWatch?.()
+    const { reason, exitCode } = details ?? {}
+    if (reason === 'clean-exit') return
+    console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'})`)
+    if (!mainHadRenderer || !canRecover()) return
+    if (triedRendererRecovery && !stable) { recoveryFailed('another renderer exit'); return }
+    triedRendererRecovery = true
+    const navigation = mainNavigation
+    queueMicrotask(() => {
+      if (!canRecover() || mainNavigation !== navigation || recoveryFailure !== undefined) return
+      console.log('DS Bot: reloading the main renderer')
+      mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
+      mainRecoveryTimer.unref?.()
+      reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
+    })
   })
   // The session is the same for every window of the app, so the handler is bound once.
   if (!downloadsBound) {
@@ -2183,12 +2232,15 @@ function createWindow() {
     }))
   }
   const sendSystemLanguage = () => {
-    if (win !== mainWindow || win.isDestroyed() || contents.isDestroyed()) return
+    if (win !== mainWindow || win.isDestroyed() || (!mainFrameLoaded && !mainReady)) return
     const tag = preferredSystemLanguage()
-    if (tag) contents.send(IPC.systemLanguage, tag)
+    if (tag) sendToMainFrame(contents, IPC.systemLanguage, tag)
   }
   win.on('focus', sendSystemLanguage)
-  contents.on('did-finish-load', sendSystemLanguage)
+  contents.on('did-finish-load', () => {
+    mainFrameLoaded = true
+    sendSystemLanguage()
+  })
   if (frameless) {
     // Fullscreen hides the window controls, and the page drops its band meanwhile. A reload
     // registers the page's listener again, so the state goes out after every load too.
@@ -2232,7 +2284,23 @@ function createWindow() {
     child.webContents.on('will-redirect', away)
   })
   contents.on('will-frame-navigate', (details) => {
-    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame)) return
+    if (details.isMainFrame || subframeNavigationAllowed(details.url, origin, details.frame, details)) return
+    details.preventDefault()
+  })
+  // Server-side redirects navigate the frame too, without ever firing will-frame-navigate:
+  // a subframe redirect answers the same subframe guard, a main-frame redirect the same
+  // same-origin rule as will-navigate, so neither can smuggle a navigation past them.
+  contents.on('will-redirect', (details, legacyUrl) => {
+    // Electron 44 passes one details object; the positional url argument is the deprecated form.
+    const url = typeof details?.url === 'string' ? details.url : legacyUrl
+    if (typeof url !== 'string' || typeof details?.preventDefault !== 'function') return
+    if (details.isMainFrame === true) {
+      if (url.startsWith(`${origin}/`)) return
+      details.preventDefault()
+      openOutside(url)
+      return
+    }
+    if (subframeNavigationAllowed(url, origin, details.frame ?? null, details)) return
     details.preventDefault()
   })
   contents.on('will-navigate', (event, url) => {
@@ -2260,10 +2328,12 @@ function createWindow() {
   // minimized asks for it when it comes back.
   win.on('show', () => {
     botViews?.setWindowHidden(false)
+    showRecoveryFailure()
     void flushDeferredUpdate().catch((error) => { console.error(error) })
   })
   win.on('restore', () => {
     botViews?.setWindowHidden(false)
+    showRecoveryFailure()
     void flushDeferredUpdate().catch((error) => { console.error(error) })
   })
   return win
@@ -2274,6 +2344,38 @@ function rebuildWindow() {
   const win = createWindow()
   void connectHost(win).catch((error) => { console.error(error) })
   return win
+}
+
+function reloadTeamView(win, onFailure) {
+  stopReloadWatch?.()
+  if (win === undefined || win.isDestroyed() || win.webContents.isDestroyed()) return
+  const mine = attempt
+  const failReload = (error) => {
+    if (mine === attempt && win === mainWindow && !stopping && !isAbortedLoad(error)) onFailure(error)
+  }
+  const contents = win.webContents
+  const url = contents.getURL()
+  // Never reload a page that still carries the one-use launch token.
+  if (!hostReady || !url.startsWith(`${origin}/`) || new URL(url).searchParams.has('token')) {
+    void connectHost(win).catch(failReload)
+    return
+  }
+  const done = () => {
+    if (stopReloadWatch === done) stopReloadWatch = undefined
+    contents.removeListener('did-fail-load', onFail)
+    contents.removeListener('did-finish-load', done)
+    contents.removeListener('did-stop-loading', done)
+  }
+  const onFail = (_event, code, description, _url, isMainFrame) => {
+    if (isMainFrame === false || code === -3) return
+    done()
+    failReload(new Error(`ERR_LOAD_${String(code)}: ${description || 'reload failed'}`))
+  }
+  stopReloadWatch = done
+  contents.on('did-fail-load', onFail)
+  contents.once('did-finish-load', done)
+  contents.once('did-stop-loading', done)
+  try { contents.reload() } catch (error) { done(); failReload(error) }
 }
 
 // The window talks to the Host that runs. The first one trades the launch URL for the Host's
@@ -2313,21 +2415,30 @@ async function hostCookie() {
   }
 }
 
-function deliverToMain(channel, arg) {
-  if (mainWindow && !mainWindow.isDestroyed() && mainReady && !mainWindow.webContents.isLoading()) {
-    if (arg === undefined) mainWindow.webContents.send(channel)
-    else mainWindow.webContents.send(channel, arg)
-    return
+function sendToMainFrame(contents, channel, ...args) {
+  if (contents.isDestroyed() || contents.isCrashed?.()) return false
+  try {
+    contents.send(channel, ...args)
+    return true
+  } catch (error) {
+    // The frame can disappear after the WebContents checks but before Electron sends.
+    if (!contents.isDestroyed() && !contents.isCrashed?.()
+      && !/Render frame was disposed before WebFrameMain could be accessed/i.test(error?.message ?? '')) throw error
+    return false
   }
+}
+
+function deliverToMain(channel, arg) {
+  const args = arg === undefined ? [] : [arg]
+  if (mainWindow && !mainWindow.isDestroyed() && mainReady && !mainWindow.webContents.isLoading()
+    && sendToMainFrame(mainWindow.webContents, channel, ...args)) return
   pendingTrayAction = { channel, arg }
 }
 
 function flushPendingTrayAction() {
   if (pendingTrayAction === undefined || !mainWindow || mainWindow.isDestroyed()) return
-  const action = pendingTrayAction
-  pendingTrayAction = undefined
-  if (action.arg === undefined) mainWindow.webContents.send(action.channel)
-  else mainWindow.webContents.send(action.channel, action.arg)
+  const { channel, arg } = pendingTrayAction
+  if (sendToMainFrame(mainWindow.webContents, channel, ...(arg === undefined ? [] : [arg]))) pendingTrayAction = undefined
 }
 
 function trayBotIcon(dataUrl) {

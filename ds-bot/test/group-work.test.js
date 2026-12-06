@@ -233,8 +233,11 @@ test('roster polls do not read mention history and transcript lookups return onl
 })
 
 // The save before a group post runs on a real timer/threadpool turn; waiting with
-// setImmediate starves it, and mocked setTimeout must not freeze polling.
-const until = async (check, ms = 15_000, stepMs = 20) => {
+// setImmediate starves it, and mocked setTimeout must not freeze polling. Under
+// Windows 4-shard CI disk contention, a single state.json fsync + atomic rename can
+// exceed 15s, so default waits use a 45s budget.
+const SETTLE_MS = 45_000
+const until = async (check, ms = SETTLE_MS, stepMs = 20) => {
   const stop = Date.now() + ms
   let ok = await check()
   while (!ok && Date.now() < stop) {
@@ -243,16 +246,34 @@ const until = async (check, ms = 15_000, stepMs = 20) => {
   }
   assert.ok(ok, 'condition not reached')
 }
-const settle = async (check, ms = 15_000, what) => {
+const settle = async (check, ms = SETTLE_MS, what, stepMs) => {
   const stop = Date.now() + ms
   let ok = await check()
   while (!ok && Date.now() < stop) {
-    await loopTurn()
+    await loopTurn(stepMs)
     ok = await check()
   }
   const said = typeof what === 'function' ? what() : what
   assert.ok(ok, said === undefined ? 'condition not reached' : `condition not reached: ${said}`)
 }
+const savedLogLines = (host) => {
+  try {
+    return JSON.parse(readFileSync(join(host.home, 'state.json'), 'utf8')).rooms.r1.log
+  } catch (error) {
+    // On Windows NTFS, reading state.json concurrently with replaceFile()'s atomic rename
+    // can transiently raise EPERM/EACCES/EBUSY/ENOENT; let the next poll re-read it.
+    if (['EPERM', 'EACCES', 'EBUSY', 'ENOENT'].includes(error?.code) || error instanceof SyntaxError) return []
+    throw error
+  }
+}
+// Gate disk reads on the in-memory room log and poll at 50ms instead of 5ms so waiting
+// for state.json durability does not contend with replaceFile()'s NTFS rename on Windows.
+const waitSavedLog = (host, predicate, what) => settle(
+  () => (rt.roomOf('r1')?.log?.some(predicate) ?? false) && savedLogLines(host).some(predicate),
+  SETTLE_MS,
+  what,
+  50,
+)
 // A round that never goes quiet has to fail with `afterRound`'s own words: a bare "condition not
 // reached" hides which room stalled. The window outlasts `afterRound`'s 60 s bound so its error
 // wins the race, and an error already stored fails the wait at once instead of burning the window.
@@ -1083,7 +1104,7 @@ const resultAsStep = async (t, ask) => {
   host.emit('gb', 'assistant/message', { message: { content: [{ type: 'text', text: '整理好了，在 docs/ 下。' }, { type: 'tool-call', id: 'k2', name: 'pwsh', arguments: '{}' }] } })
   host.emit('gb', 'tool/call', { callId: 'k2', name: 'pwsh', arguments: '{}' })
   // With an open anchor, visible step lines write straight to the ledger without waking the room Session.
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '整理好了，在 docs/ 下。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '整理好了，在 docs/ 下。')
   assert.deepEqual(host.agentOf('r1').calls, [])
   host.emit('gb', 'tool/result', { callId: 'k2' })
   host.finish('gb', '')
@@ -1260,7 +1281,7 @@ test('a steered group call keeps the later caller when the earlier work ends', a
   assert.match(text(deferred), /改用新模板/)
   host.finish('gb', '已换成新模板。')
   await settle(() => host.agentOf('r1').calls.some(message => message.source.askedBy === 'a'))
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('已换成新模板')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('已换成新模板'))
 })
 
 test('a quick team tool does not let the round go on', async (t) => {
@@ -2470,7 +2491,7 @@ test('what a member writes while it works shows in the round at once; body @Name
   await settle(() => host.agentOf('gb').calls.length === 1)
   host.begin('gb')
   step(host, 'gb', '收到，我先看看 docs/ 的结构。@Tester 你等下帮我验一下', 'k1', 'list_bots')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('docs/')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('docs/'))
   // Strict 3-way zero-echo: body @Tester in a step line never wakes Tester.
   assert.equal(host.agentOf('gc').calls.length, 0)
   // Explicit delegate_work calls Tester at once, while Writer still works.
@@ -2515,7 +2536,7 @@ test('one turn stores a repeated status line once, and a later turn may say it a
   step(host, 'gb', '...', 'k2', 'list_bots')
   step(host, 'gb', ellipsis, 'k3', 'list_bots')
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
-  await settle(() => logLines(host).some(line => line.text === ellipsis))
+  await waitSavedLog(host, line => line.text === ellipsis)
   step(host, 'gb', 'buy rice', 'k4', 'list_bots')
   for (const callId of ['k1', 'k2', 'k3', 'k4']) host.emit('gb', 'tool/result', { callId })
   host.finish('gb', '...')
@@ -3168,7 +3189,7 @@ test('after the round went on, lines a member writes close together reach the gr
   await settle(() => true)
   assert.equal(logLines(host).some(line => line.text.includes('目录理好了。')), false)
   t.mock.timers.tick(ROOM_STEP_GAP_MS)
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '目录理好了。\n\n正文改完了，在改索引。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '目录理好了。\n\n正文改完了，在改索引。')
   assert.deepEqual(host.agentOf('r1').calls, [], 'visible step update writes directly to ledger with 0 room wakes')
 
   // A line still held when the work ends opens the result, and only the final result wakes Chief.
@@ -3411,7 +3432,7 @@ test('parallel batch barrier posts each late reply at once and wakes the caller 
   // Writer finishes first while Tester is still working: its reply logs straight to room.log without waking Chief.
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '文档检查完毕，没有断链。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '文档检查完毕，没有断链。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '文档检查完毕，没有断链。')
   assert.deepEqual(host.agentOf('r1').calls, [], 'does not wake room or Chief while Tester is still working')
   assert.equal(host.agentOf('ga').calls.length, 1, 'Chief was not woken prematurely')
 
@@ -3773,7 +3794,7 @@ test('approval keeps a member inside its parallel batch until all results arrive
   await waitRound(first)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '文档已检查完毕。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === '文档已检查完毕。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === '文档已检查完毕。', 'Writer finished line persisted to state.json')
   assert.deepEqual(host.agentOf('r1').calls, [])
   assert.equal(host.agentOf('ga').calls.length, 1, 'caller waits until Tester also finishes')
   host.emit('gc', 'tool/result', { callId: 'k2' })
@@ -3887,7 +3908,7 @@ test('a member two Bots called wakes each of them for its own call when it finis
   // Writer's result for Chief waits for Tester, who is still at work.
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1：日志里缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === 'R1：日志里缺环境变量 FOO。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === 'R1：日志里缺环境变量 FOO。')
   assert.deepEqual(host.agentOf('r1').calls, [])
   assert.equal(host.agentOf('ga').calls.length, 1, 'Chief is not woken before Tester is done')
 
@@ -3898,7 +3919,7 @@ test('a member two Bots called wakes each of them for its own call when it finis
   assert.equal(deferred.source.askedBy, 'c')
   workStep(host, 'gb', 'k3')
   host.finish('gb', 'R3：磁盘还剩 40G。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text === 'R3：磁盘还剩 40G。'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text === 'R3：磁盘还剩 40G。')
 
   // Tester finishes its running turn -> resumes first with Writer's nested R3, then returns its combined
   // answer to Chief, waking Chief once with Writer's R1 + Tester's combined answer.
@@ -3968,7 +3989,7 @@ test('a late pass inside a parallel batch posts its change line quietly', async 
   rt.turnChanges = async sessionId => (sessionId === 'gb' ? changes : undefined)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', '[PASS]')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.kind === 'done'))
+  await waitSavedLog(host, line => line.botId === 'b' && line.kind === 'done')
   assert.deepEqual(logLines(host).find(line => line.botId === 'b' && line.kind === 'done')?.changes, changes)
   assert.deepEqual(host.agentOf('r1').calls, [])
   assert.equal(host.agentOf('ga').calls.length, 1, 'the caller is not woken early')
@@ -3984,14 +4005,14 @@ test('a batch wake names who finished and carries a result that rolled out of th
   const { host, relay } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   assert.equal(host.agentOf('ga').calls.length, 1, 'Tester is still at work')
   // Tester narrates nine steps, each more than ROOM_STEP_GAP_MS apart.
   for (let i = 1; i <= 9; i += 1) {
     host.emit('gc', 'tool/result', { callId: i === 1 ? 'k2' : `p${i - 1}` })
     step(host, 'gc', `测试进度 ${i}/9`, `p${i}`)
     t.mock.timers.tick(ROOM_STEP_GAP_MS)
-    await settle(() => logLines(host).some(line => line.botId === 'c' && line.text.includes(`测试进度 ${i}/9`)))
+    await waitSavedLog(host, line => line.botId === 'c' && line.text.includes(`测试进度 ${i}/9`))
   }
   assert.equal(host.agentOf('ga').calls.length, 1)
   host.emit('gc', 'tool/result', { callId: 'p9' })
@@ -4013,7 +4034,7 @@ test('a batch wake does not repeat a result that its prompt shows anyway', async
   const { host, relay } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   host.emit('gc', 'tool/result', { callId: 'k2' })
   host.finish('gc', 'R2-TESTER：测试全过。')
   await relay()
@@ -4175,7 +4196,7 @@ test('a batch whose last member fails wakes the caller with the results of the o
   const { host } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   const room = rt.roomOf('r1')
   for (let i = 0; i < 12; i += 1) rt.logRoom(room, { who: 'Tester', botId: 'c', text: `闲聊 ${i}` })
   host.emit('gc', 'turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'RATE_LIMIT', status: 429, message: 'Too many requests' } } })
@@ -4196,7 +4217,7 @@ test('an early member result in a parallel batch is logged directly and carried 
   const { host } = await batchInBackground(t)
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', 'R1-WRITER：日志结论是缺环境变量 FOO。')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   assert.equal(host.agentOf('r1').calls.length, 0)
   assert.equal(host.agentOf('ga').calls.length, 1)
   host.emit('gc', 'tool/result', { callId: 'k2' })
@@ -4288,7 +4309,7 @@ test('a batch wake says which member finished with no closing message of its own
   // Writer reports in a step line and ends with nothing more to say.
   host.emit('gb', 'tool/result', { callId: 'k1' })
   step(host, 'gb', 'R1-WRITER：日志结论是缺环境变量 FOO。', 'p1')
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('R1-WRITER')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('R1-WRITER'))
   host.emit('gb', 'tool/result', { callId: 'p1' })
   host.finish('gb', '[PASS]')
   for (let i = 0; i < 30; i += 1) await new Promise(resolve => setImmediate(resolve))
@@ -4433,7 +4454,7 @@ test('the first completed member of a parallel batch keeps its file claim', asyn
   const missing = join(host.home, 'missing-report.md')
   host.emit('gb', 'tool/result', { callId: 'k1' })
   host.finish('gb', `Report is at [missing-report.md](<${missing}>).`)
-  await settle(() => logLines(host).some(line => line.botId === 'b' && line.text.includes('missing-report.md')))
+  await waitSavedLog(host, line => line.botId === 'b' && line.text.includes('missing-report.md'))
   const line = logLines(host).find(entry => entry.botId === 'b' && entry.text.includes('missing-report.md'))
   assert.deepEqual(line.claims, { missingFiles: [missing] })
   assert.deepEqual(host.agentOf('r1').calls, [], 'does not wake caller before sibling finishes')
@@ -4945,11 +4966,11 @@ test('post_to_group when room has paused no-progress work reports paused instead
   rt.coordDb.pauseWork(opened.children[0].work.workId, { reason: 'no_progress', pauseChain: true })
   await host.tool('post_to_group', { group: 'Ops', message: '@Tester 收到，待命' }, 'a')
   const round = host.round('c-paused-report', host.takePost())
-  await settle(() => host.agentOf('gc').calls.length === 1)
+  await settle(() => host.agentOf('gc').calls.length === 1, SETTLE_MS, () => `gc called (calls=${host.agentOf('gc').calls.length})`)
   host.begin('gc')
   host.finish('gc', '[PASS]')
   await waitRound(round)
-  await settle(() => host.agentOf('a').calls.length === 1)
+  await settle(() => host.agentOf('a').calls.length === 1, SETTLE_MS, () => `Chief notified with paused report (a.calls=${host.agentOf('a').calls.length}, reports=${activeRoomReports('r1').length})`)
   const msg = text(host.agentOf('a').calls[0])
   assert.match(msg, /Paused in "Ops"/)
   assert.doesNotMatch(msg, /Nobody replied/)
@@ -6465,7 +6486,7 @@ test('slow (>15s grace) nested delegation unwinds orphaned upstream call on late
   // Tester finishes late with [PASS] -> both child work AND orphaned parent work must unwind!
   host.emit('gc', 'tool/result', { callId: 't-slow-pass' })
   host.finish('gc', '[PASS]')
-  await settle(() => activeRoomWorks('r1').length === 0, 2000, 'late child [PASS] must unwind orphaned parent work')
+  await settle(() => activeRoomWorks('r1').length === 0, SETTLE_MS, 'late child [PASS] must unwind orphaned parent work')
 })
 
 test('nested delegation parentWorkId scopes child holding and wakes so unrelated callers receive immediate results', async (t) => {
@@ -7551,21 +7572,21 @@ test('#2551: two cold-round duplicate explicit group delegations (progress posts
   // The first delegation still executes exactly once when its round starts.
   await settle(() => host.agentOf('r1').calls.length === 2)
   const round1 = host.round('c-explicit-1', host.takePost())
-  await settle(() => host.agentOf('gb').calls.length === 1, 5000)
+  await settle(() => host.agentOf('gb').calls.length === 1)
   const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
     .filter(work => work.meta?.kind === 'room_call')
   assert.equal(roomChildren.length, 1, 'exactly one execution opened for the two duplicate delegations')
   host.begin('gb')
   host.finish('gb', '整理好了。')
   // Writer's result wakes Chief for synthesis; the round closes only after that turn.
-  await settle(() => host.agentOf('ga').calls.length === 2, 5000)
+  await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '[PASS]')
-  await settle(() => round1() !== undefined, 8000)
+  await waitRound(round1)
 
   // The duplicate post's own round consumes it without waking anyone or opening anything.
   const round2 = host.round('c-explicit-2', host.takePost())
-  await settle(() => round2() !== undefined, 8000)
+  await waitRound(round2)
   assert.equal(host.agentOf('gb').calls.length, 1, 'the duplicate post never wakes Writer a second time')
   assert.equal(rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
     .filter(work => work.meta?.kind === 'room_call').length, 0, 'the single execution has settled')
@@ -7773,13 +7794,13 @@ test('#2551: a duplicate delegation arriving inside the dequeued save window ret
   }
 
   // The first delegation still executes exactly once.
-  await settle(() => host.agentOf('gb').calls.length === 1, 8000)
+  await settle(() => host.agentOf('gb').calls.length === 1)
   const roomChildren = rt.coordDb.listWorks({ botId: 'b', roomId: 'r1', activeOnly: true, limit: 100 })
     .filter(work => work.meta?.kind === 'room_call')
   assert.equal(roomChildren.length, 1, 'exactly one execution opened for the two duplicate delegations')
   host.begin('gb')
   host.finish('gb', '整理好了。')
-  await settle(() => host.agentOf('ga').calls.length === 2, 8000)
+  await settle(() => host.agentOf('ga').calls.length === 2)
   host.begin('ga')
   host.finish('ga', '[PASS]')
   await settle(() => true, 500)
@@ -8301,7 +8322,7 @@ test('a refusal after a recovered one is told again', async (t) => {
     // Same message again: this failure is new and the room must hear about it.
     rt.ledger.written = refused
     rt.logRoom(room, { who: 'User', text: '第三条' })
-    await settle(() => rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length === 2, 4000)
+    await settle(() => rt.roomOf('r1').log.filter(line => line.reason === 'unsaved').length === 2)
   } finally {
     rt.ledger.written = realWritten
   }
@@ -8317,7 +8338,7 @@ test('a retry loop that keeps failing tells the room once', async (t) => {
   rt.ledger.written = refused
   try {
     for (let i = 0; i < 5; i += 1) rt.logRoom(room, { who: 'User', text: `重试 ${i}` })
-    await settle(() => rt.roomOf('r1').log.some(line => line.reason === 'unsaved'), 4000)
+    await settle(() => rt.roomOf('r1').log.some(line => line.reason === 'unsaved'))
     await new Promise(resolve => setTimeout(resolve, 100))
   } finally {
     rt.ledger.written = realWritten

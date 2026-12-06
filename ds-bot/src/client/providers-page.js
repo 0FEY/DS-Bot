@@ -489,20 +489,23 @@ function ProviderEditor({ kind, id, actions, roster }) {
             onChange: value => setDraft({ api: value }),
           })) : null,
         customFields ? keyField : null)) : null,
-    detail.family !== undefined ? h(ModelsEditor, {
-      key: `models-${epoch}`,
-      detail: {
-        ...detail,
-        isCustom: customFields,
-        models: {
-          ...detail.models,
-          listable: customFields ? draft.baseURL.trim() !== '' : detail.models?.listable,
-          levelsOnly: api === GEMINI,
-          reasoningLevels: api === GEMINI ? (detail.models?.reasoningLevels ?? []).filter(level => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels,
+    detail.family !== undefined ? (() => {
+      const isGemini = customFields || fields.includes('api') ? api === GEMINI : detail.models?.levelsOnly === true
+      return h(ModelsEditor, {
+        key: `models-${epoch}`,
+        detail: {
+          ...detail,
+          isCustom: customFields,
+          models: {
+            ...detail.models,
+            listable: customFields ? draft.baseURL.trim() !== '' : detail.models?.listable,
+            levelsOnly: isGemini,
+            reasoningLevels: isGemini ? (detail.models?.reasoningLevels ?? []).filter(level => GEMINI_LEVELS.includes(level)) : detail.models?.reasoningLevels,
+          },
         },
-      },
-      draft, update: setDraft, disabled: !writable && !customFields, discover,
-    }) : null,
+        draft, update: setDraft, disabled: !writable && !customFields, discover,
+      })
+    })() : null,
     detail.retry ? h('section', { className: 'bt-set-section' },
       h('h3', null, t('Advanced')),
       h('div', { className: 'bt-set-card bt-pv-card bt-pv-fields' },

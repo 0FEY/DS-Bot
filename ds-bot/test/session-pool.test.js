@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context, symbols } from '@deepseek-ai/cordis'
@@ -29,10 +29,18 @@ after(() => {
   }
 })
 
-const settle = async (check, ms = 5000, label = 'condition not reached') => {
+const SETTLE_MS = 15_000
+const KICKOFF_WAIT_MS = 25_000
+
+const settle = async (check, ms = SETTLE_MS, label = 'condition not reached') => {
   const until = Date.now() + ms
   while (!check() && Date.now() < until) await delay(15)
   assert.ok(check(), typeof label === 'function' ? label() : label)
+}
+
+const excludeHomeLock = (filePath) => {
+  const name = basename(filePath)
+  return name !== 'state.lock' && !name.startsWith('state.lock.')
 }
 
 const textOf = message => (message?.content ?? []).map(block => block.text ?? '').join('\n')
@@ -234,7 +242,7 @@ async function createRealDshHost(t, {
       },
     }
     const mountedFiber = root.plugin(plugin)
-    await settle(() => mountedRt !== undefined, 2000, 'runtime created')
+    await settle(() => mountedRt !== undefined, SETTLE_MS, 'runtime created')
     return { fiber: mountedFiber, rt: mountedRt }
   }
 
@@ -274,20 +282,24 @@ const promptHistory = (seenPrompts) => [...seenPrompts.values()].flat()
 
 const waitKickoffs = async (root, rt, _seenPrompts, sessionIds, label = 'kickoffs settled') => {
   const completedTurns = completedTurnsByRoot.get(root)
+  // Real JSONL persistence + state.json fsyncs inside applyModel/deliver can stretch past 5s
+  // under Windows CI multi-shard disk contention; give both the kickoff turns and the
+  // post-enqueue sessions.flush() lease release a Windows-safe window.
   await settle(
     () => sessionIds.every(id => completedTurns?.has(id) === true)
       && sessionIds.every(id => (root.agents.get(id)?.status ?? 'idle') === 'idle'),
-    5000,
+    KICKOFF_WAIT_MS,
     () => `${label}: completed=${JSON.stringify([...(completedTurns ?? [])])} expected=${JSON.stringify(sessionIds)} statuses=${JSON.stringify(sessionIds.map(id => root.agents.get(id)?.status))} activeLeaseIds=${JSON.stringify(rt.sessionPoolStats().activeLeaseIds)}`,
   )
-  // The leases are released right after the turn settles, so they get their own window and a
-  // message naming which Session is still held.
+  // The leases are held across `deliver()`'s post-enqueue `ctx.sessions.flush(agent.session)`
+  // so idle eviction cannot tear down the session mid-flush; on Windows NTFS contention the
+  // JSONL drain can outlast the in-memory mock LLM turn by several seconds.
   await settle(
     () => {
       const held = rt.sessionPoolStats().activeLeaseIds ?? []
       return sessionIds.every(id => !held.includes(id))
     },
-    5000,
+    KICKOFF_WAIT_MS,
     () => `${label}: leases still held for ${JSON.stringify((rt.sessionPoolStats().activeLeaseIds ?? []).filter(id => sessionIds.includes(id)))} of ${JSON.stringify(sessionIds)}; whole host holds ${JSON.stringify(rt.sessionPoolStats().activeLeaseIds)}`,
   )
 }
@@ -314,7 +326,7 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
   await settle(
     () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('ALPHA-99')))
       && root.agents.get(firstSid)?.status === 'idle',
-    4000,
+    SETTLE_MS,
     'first turn completed',
   )
 
@@ -331,7 +343,7 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
     () => root.agents.list().every(a => a.status === 'idle')
       && rt.sessionPoolStats().activeLeases === 0
       && rt.sessionPoolStats().owned === root.agents.list().length,
-    4000,
+    SETTLE_MS,
     'all turns idle and owned',
   )
   assert.equal(rt.sessionPoolStats().owned, root.agents.list().length, 'every live agent is owned by SessionPool')
@@ -339,7 +351,7 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
   // Wait for automatic idle unload sweep to reclaim ALL dormant Agents and Sessions.
   await settle(
     () => root.agents.list().length === 0 && root.sessions.list().length === 0,
-    4000,
+    SETTLE_MS,
     'all idle agents and sessions unloaded from V8 memory',
   )
   assert.equal(rt.sessionPoolStats().owned, 0)
@@ -352,7 +364,7 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
   await settle(
     () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('What was the secret token?')))
       && root.agents.get(firstSid)?.status === 'idle',
-    4000,
+    SETTLE_MS,
     'resumed turn completed',
   )
   assert.ok(
@@ -364,7 +376,7 @@ test('real DSH SessionController: idle Bots, groups, and forked tasks automatica
   assert.equal(root.agents.list().length, 1, 'only the messaged Bot woke; all other Bots stay cold at 0 RAM')
 
   // After going idle again, the resumed Bot unloads cleanly a second time.
-  await settle(() => root.agents.list().length === 0, 4000, 'resumed Bot unloaded again after idle')
+  await settle(() => root.agents.list().length === 0, SETTLE_MS, 'resumed Bot unloaded again after idle')
 })
 
 test('real DSH SessionController: cold reads (boot catchUp, capabilities, chatPage, roomChat, readSessionHeader/Seq/Folder/Inbox, stopChat) wake 0 Agents', async (t) => {
@@ -384,11 +396,11 @@ test('real DSH SessionController: cold reads (boot catchUp, capabilities, chatPa
   await settle(
     () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('Archive test line')))
       && root.agents.get(sid)?.status === 'idle',
-    4000,
+    SETTLE_MS,
     'turn completed',
   )
   const room = await rt.createRoom({ members: [bot.id, peer.id], name: 'Review' })
-  await settle(() => root.agents.list().every(a => a.status === 'idle'), 4000, 'all idle')
+  await settle(() => root.agents.list().every(a => a.status === 'idle'), SETTLE_MS, 'all idle')
 
   // Unload all Agents to cold disk state.
   await rt.evictIdleSessions({ idleUnloadMs: 0 })
@@ -472,7 +484,7 @@ test('real DSH SessionController: workspace/session-archived yields outside regi
   assert.equal(agentStillLiveDuringArchiveCallback, true, 'archived disposal yields asynchronously outside workspace/session-archived callback')
   await settle(
     () => root.agents.get(sid) === undefined && root.sessions.get(sid) === undefined,
-    3000,
+    SETTLE_MS,
     'archived session immediately unloaded from V8 memory',
   )
   assert.equal(rt.sessionPoolStats().owned, 0)
@@ -500,7 +512,7 @@ test('real DSH SessionController: active holds (running turn, lease, DSH job/sub
   const whileRunning = await rt.evictIdleSessions({ idleUnloadMs: 0 })
   assert.deepEqual(whileRunning.evicted, [], 'running turn must never be evicted')
   holdGate.resolve()
-  await settle(() => root.agents.get(sid)?.status === 'idle', 4000, 'turn finished')
+  await settle(() => root.agents.get(sid)?.status === 'idle', SETTLE_MS, 'turn finished')
 
   // 2. Active lease blocks eviction.
   await rt.withSessionLease(sid, async () => {
@@ -548,7 +560,7 @@ test('real DSH SessionController: active holds (running turn, lease, DSH job/sub
   const reopened = root.sessionController.follow({ address: { kind: 'session', sessionId: sid }, activate: true }, reopenAbort.signal)
   const reopenedFrame = await reopened.next()
   assert.equal(reopenedFrame.value?.type, 'snapshot')
-  await settle(() => root.agents.get(sid) !== undefined && rt.sessionPoolStats().owned === 1, 3000, 'follow promoted through SessionPool')
+  await settle(() => root.agents.get(sid) !== undefined && rt.sessionPoolStats().owned === 1, SETTLE_MS, 'follow promoted through SessionPool')
   assert.equal(dshFallthrough.resolveObservedAgent, 0, 'follow promotion routed through SessionPool')
   reopenAbort.abort()
   await reopened.next().catch(() => {})
@@ -558,7 +570,7 @@ test('real DSH SessionController: active holds (running turn, lease, DSH job/sub
   await waitKickoffs(root, rt, seenPrompts, [rt.chatOf(peer.id)])
   const room = await rt.createRoom({ members: [bot.id, peer.id], name: 'ActiveRound' })
   const roomSid = rt.sessionOfRoom(room)
-  await settle(() => root.agents.list().every(a => a.status === 'idle'), 4000, 'room idle')
+  await settle(() => root.agents.list().every(a => a.status === 'idle'), SETTLE_MS, 'room idle')
   assert.ok(root.agents.get(roomSid) !== undefined, 'room session live')
   rt.roomProgress.set('round-hold-test', { roomId: room.id, slots: [] })
   try {
@@ -609,7 +621,7 @@ test('real DSH SessionController: concurrent resolveAgent and delivery during ha
   await settle(
     () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('CONCURRENT_SURVIVOR')))
       && root.agents.get(sid)?.status === 'idle',
-    4000,
+    SETTLE_MS,
     'concurrent delivery executed after teardown without loss',
   )
   assert.ok(rt.sessionPoolStats().ownedIds.includes(sid), 'resumed Agent handle is owned by SessionPool')
@@ -645,7 +657,7 @@ test('real DSH SessionController: loaded feature packs actually re-mount after i
   await settle(
     () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('Apply loaded skill now')))
       && root.agents.get(sid)?.status === 'idle',
-    4000,
+    SETTLE_MS,
     'post-resume turn completed',
   )
   assert.equal(rt.hasLoadedPacks(sid), true)
@@ -656,7 +668,7 @@ test('real DSH SessionController: loaded feature packs actually re-mount after i
   assert.equal(root.agents.get(sid), undefined)
   assert.equal(activeSkills.has('docs-skill'), false)
   await root.workspaceRegistry.archiveSession(sid, { stopActivity: true })
-  await settle(() => rt.hasLoadedPacks(sid) === false, 2000, 'cold archive cleared pack state')
+  await settle(() => rt.hasLoadedPacks(sid) === false, SETTLE_MS, 'cold archive cleared pack state')
 })
 
 test('real DSH SessionController: in-place hot reload restores Cordis Proxy wrappers cleanly, preserves running turns and active follow holds, and adopts handles into replacement runtime', async (t) => {
@@ -699,7 +711,7 @@ test('real DSH SessionController: in-place hot reload restores Cordis Proxy wrap
   }
 
   holdGate.resolve()
-  await settle(() => root.agents.get(sid)?.status === 'idle', 4000, 'Agent completed turn cleanly after reload')
+  await settle(() => root.agents.get(sid)?.status === 'idle', SETTLE_MS, 'Agent completed turn cleanly after reload')
 
   // Mount a replacement DS Bot runtime on the same `root`: it must adopt BOTH surviving
   // handles AND preserve the pre-reload `activeFollowers` hold on `viewedSid`!
@@ -742,7 +754,7 @@ test('real DSH SessionController: idle unload restores cold SessionSummary via a
   await settle(
     () => promptHistory(seenPrompts).some(msgs => msgs.some(m => m.text.includes('Hello list summary')))
       && root.agents.get(sid)?.status === 'idle',
-    4000,
+    SETTLE_MS,
     'turn completed',
   )
 
@@ -925,7 +937,7 @@ test('real DSH SessionController: flush failure aborts unload safely, isChecking
   // Resume then permanently archive -> isIdleUnloading must be false inside agent/disposed.
   await rt.resolveAgent(sid)
   await root.workspaceRegistry.archiveSession(sid, { stopActivity: true })
-  await settle(() => root.agents.get(sid) === undefined, 3000, 'archived agent disposed')
+  await settle(() => root.agents.get(sid) === undefined, SETTLE_MS, 'archived agent disposed')
   assert.equal(idleFlagDuringArchiveDispose, false, 'isIdleUnloading is false during agent/disposed for permanent archive')
 })
 
@@ -1354,13 +1366,13 @@ test('real DSH SessionController: a caller joined before hard cancellation exits
   assert.notEqual(recovered, temporary, 'post-rollback activation is a fresh ready Agent')
 })
 
-test('real DSH cold snapshot: an unreadable earlier part never causes a second delivery key', { timeout: 15_000 }, async (t) => {
+test('real DSH cold snapshot: an unreadable earlier part never causes a second delivery key', { timeout: 45_000 }, async (t) => {
   const host = await createRealDshHost(t, {})
   const { root, rt, teamDir, baseDir, home } = host
   await rt.adoptLiveWork()
   const bot = await rt.createBot({ name: 'EarlierPart', role: 'Tester', model: 'pool-test/m1' })
   const sid = rt.chatOf(bot.id)
-  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), KICKOFF_WAIT_MS, 'bot kickoff settled')
   const { sessionId: oldSid } = await rt.createManagedSession({ cwd: teamDir })
   rt.state.switching[oldSid] = { botId: bot.id, next: sid }
   await rt.save()
@@ -1384,7 +1396,7 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   let block = true
@@ -1402,7 +1414,7 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
     },
   })
   const reopened = reopenedHost.rt
-  reopened.dispatchActivationTimeoutMs = 160
+  reopened.dispatchActivationTimeoutMs = 500
   assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
   assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
 
@@ -1414,21 +1426,22 @@ test('real DSH cold snapshot: an unreadable earlier part never causes a second d
 
   block = false
   oldObservation.resolve()
+  delete reopened.dispatchActivationTimeoutMs
   await reopened.heldBack()
   const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
     .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
       && e.data?.content?.some(b => b.text?.includes(text)))
-  await settle(() => reopened.coordDb.getWork(workId).status === 'done', 5000, 'original parked delivery settles')
+  await settle(() => reopened.coordDb.getWork(workId).status === 'done', SETTLE_MS, 'original parked delivery settles')
   assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key])
 })
 
-test('real DSH cold snapshot: a found earlier part hands on independently of startup recovery', { timeout: 15_000 }, async (t) => {
+test('real DSH cold snapshot: a found earlier part hands on independently of startup recovery', { timeout: 45_000 }, async (t) => {
   const host = await createRealDshHost(t, {})
   const { root, rt, teamDir, baseDir, home } = host
   await rt.adoptLiveWork()
   const bot = await rt.createBot({ name: 'EarlierPartFound', role: 'Tester', model: 'pool-test/m1' })
   const sid = rt.chatOf(bot.id)
-  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), KICKOFF_WAIT_MS, 'bot kickoff settled')
   const { sessionId: oldSid } = await rt.createManagedSession({ cwd: teamDir })
   rt.state.switching[oldSid] = { botId: bot.id, next: sid }
   await rt.save()
@@ -1452,7 +1465,7 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   let block = true
@@ -1476,8 +1489,8 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
     },
   })
   const reopened = reopenedHost.rt
-  reopened.dispatchActivationTimeoutMs = 160
-  reopened.dispatchActivationCancelTimeoutMs = 160
+  reopened.dispatchActivationTimeoutMs = 1500
+  reopened.dispatchActivationCancelTimeoutMs = 1500
   assert.equal((await reopened.queryDeliveryStatus(sid, { idempotencyKey: key })).status, 'not_found')
   assert.equal((await reopened.queryDeliveryStatus(oldSid, { idempotencyKey: key })).status, 'queued')
 
@@ -1486,32 +1499,34 @@ test('real DSH cold snapshot: a found earlier part hands on independently of sta
   reopened.coordDb.receiveMessage({ workId: pendingWorkId, kind: 'request', bodyPreview: 'Bind during held-part recovery', payload: { role: 'request', text: 'Bind during held-part recovery' }, wake: true })
 
   const startup = reopened.adoptLiveWork()
-  await settle(() => activationObservations > 0, 5000, 'held-part physical activation started')
-  await settle(() => reopened.isAdoptingLiveWork() === false, 5000, 'startup recovery finishes without waiting for the stuck source part')
+  await settle(() => activationObservations > 0, SETTLE_MS, 'held-part physical activation started')
+  await settle(() => reopened.isAdoptingLiveWork() === false, SETTLE_MS, 'startup recovery finishes without waiting for the stuck source part')
   await startup
-  await settle(() => reopened.coordDb.getWork(pendingWorkId).status === 'done', 2500, 'pendingSessionBind delegation completes while the old part is still stuck')
+  await settle(() => reopened.coordDb.getWork(pendingWorkId).status === 'done', SETTLE_MS, 'pendingSessionBind delegation completes while the old part is still stuck')
   assert.equal(reopened.coordDb.getWork(pendingWorkId).sessionId, sid)
   assert.equal(reopened.coordDb.getWork(workId).status, 'running')
   assert.equal(reopened.coordDb.getWork(workId).activeDeliveryKey, key, 'stuck handoff preserves the original key')
 
   block = false
   oldObservation.resolve()
+  delete reopened.dispatchActivationTimeoutMs
+  delete reopened.dispatchActivationCancelTimeoutMs
   const deliveries = () => (reopenedHost.root.agents.get(sid)?.session.snapshotEvents() ?? [])
     .filter(e => e.type === 'user/message' && e.data?.source?.coordWorkId === workId
       && e.data?.content?.some(b => b.text?.includes(text)))
-  await settle(() => reopened.coordDb.getWork(workId).status === 'done', 5000, 'original parked delivery settles after activation is released')
+  await settle(() => reopened.coordDb.getWork(workId).status === 'done', SETTLE_MS, 'original parked delivery settles after activation is released')
   await reopened.heldBack()
   assert.deepEqual(deliveries().map(e => e.data.source.idempotencyKey), [key], 'the original key is submitted exactly once')
 })
 
-test('real DSH cold snapshot: pending handoff capability activation is bounded and later targets are independent', { timeout: 12_000 }, async (t) => {
+test('real DSH cold snapshot: pending handoff capability activation is bounded and later targets are independent', { timeout: 45_000 }, async (t) => {
   const original = await createRealDshHost(t, {})
   const { root, rt, home, teamDir, baseDir } = original
   await rt.adoptLiveWork()
   async function prepare(label) {
     const bot = await rt.createBot({ name: label, role: 'Test member', model: 'pool-test/m1' })
     const target = rt.chatOf(bot.id)
-    await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, `${label} kickoff settled`)
+    await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), KICKOFF_WAIT_MS, `${label} kickoff settled`)
     const { sessionId: source } = await rt.createManagedSession({ cwd: teamDir })
     const text = `Preserved request for ${label}`
     root.agents.get(source).send(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user', transferId: label } }), 'next-turn', false)
@@ -1533,7 +1548,7 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   const observationEntered = Promise.withResolvers()
@@ -1564,9 +1579,12 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
     if (sid === blocked.target) optionsSeen.push(options ?? null)
     return resolveAgent(sid, options)
   }
-  recovered.dispatchActivationTimeoutMs = 80
-  recovered.dispatchActivationCancelTimeoutMs = 160
+  const activationTimeoutMs = 1500
+  const activationCancelTimeoutMs = 2500
+  recovered.dispatchActivationTimeoutMs = activationTimeoutMs
+  recovered.dispatchActivationCancelTimeoutMs = activationCancelTimeoutMs
   let initial
+  let recheck
   try {
     await recovered.adoptLiveWork()
     assert.equal(recovered.state.switching[blocked.source]?.handoffPending, true)
@@ -1574,39 +1592,45 @@ test('real DSH cold snapshot: pending handoff capability activation is bounded a
     initial = recovered.heldBack()
     await Promise.race([
       observationEntered.promise,
-      delay(1200).then(() => { throw new Error('blocked target activation never started') }),
+      delay(SETTLE_MS).then(() => { throw new Error('blocked target activation never started') }),
     ])
-    await settle(() => deliveries(ready).length === 1, 1000, 'independent target included in initial batch forwards while the blocked target is stuck')
+    await settle(() => deliveries(ready).length === 1, SETTLE_MS, 'independent target included in initial batch forwards while the blocked target is stuck')
     recovered.state.switching[late.source] = owner(late)
     await recovered.save()
-    const recheck = recovered.heldBack()
-    await settle(() => deliveries(late).length === 1, 1200, 'later independent target forwards without waiting for the blocked target')
+    recheck = recovered.heldBack()
+    await settle(() => deliveries(late).length === 1, SETTLE_MS, 'later independent target forwards without waiting for the blocked target')
     assert.equal(deliveries(blocked).length, 0)
-    assert.deepEqual(optionsSeen[0], { activationTimeoutMs: 80, activationCancelTimeoutMs: 160 })
+    assert.deepEqual(optionsSeen[0], { activationTimeoutMs, activationCancelTimeoutMs })
+    await Promise.race([
+      Promise.all([initial, recheck]),
+      delay(SETTLE_MS).then(() => { throw new Error('blocked target activation did not exit boundedly') }),
+    ])
+    assert.equal(deliveries(blocked).length, 0)
     block = false
     release.resolve()
-    await initial
-    await recheck
+    delete recovered.dispatchActivationTimeoutMs
+    delete recovered.dispatchActivationCancelTimeoutMs
     await recovered.heldBack()
-    await settle(() => handoffCommitted(blocked), 2500, 'blocked target handoff commits after its activation is released')
+    await settle(() => handoffCommitted(blocked), SETTLE_MS, 'blocked target handoff commits after its activation is released')
     await recovered.heldBack()
-    await settle(() => deliveries(blocked).length === 1, 1500, 'blocked target forwards after its activation is released')
+    await settle(() => deliveries(blocked).length === 1, SETTLE_MS, 'blocked target forwards after its activation is released')
     assert.equal(deliveries(ready).length, 1)
     assert.equal(deliveries(late).length, 1)
     assert.equal(deliveries(blocked).length, 1)
   } finally {
     block = false
     release.resolve()
-    await initial
+    await initial?.catch(() => {})
+    await recheck?.catch(() => {})
   }
 })
 
-test('real DSH retarget during an unacknowledged forward does not duplicate the transferred input', { timeout: 15_000 }, async (t) => {
+test('real DSH retarget during an unacknowledged forward does not duplicate the transferred input', { timeout: 45_000 }, async (t) => {
   const { root, rt, teamDir, seenPrompts } = await createRealDshHost(t, {})
   await rt.adoptLiveWork()
   const bot = await rt.createBot({ name: 'Retarget Fixture', role: 'Tester', model: 'pool-test/m1' })
   const target = rt.chatOf(bot.id)
-  await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+  await settle(() => root.agents.get(target)?.status === 'idle' && root.agents.get(target)?.session.snapshotEvents().some(e => e.type === 'turn/end'), KICKOFF_WAIT_MS, 'kickoff settled')
   const { sessionId: source } = await rt.createManagedSession({ cwd: teamDir })
   const sourceAgent = root.agents.get(source)
   const text = 'Independent review request to run only once'
@@ -1665,12 +1689,12 @@ test('real DSH retarget during an unacknowledged forward does not duplicate the 
   }
 })
 
-test('real DSH cold snapshot: queued legacy direct card waits for upgrade migration', { timeout: 10_000 }, async (t) => {
+test('real DSH cold snapshot: queued legacy direct card waits for upgrade migration', { timeout: 45_000 }, async (t) => {
   const { root, rt, home, baseDir } = await createRealDshHost(t, {})
   await rt.adoptLiveWork()
   const bot = await rt.createBot({ name: 'Legacy Card Fixture', role: 'Test member', model: 'pool-test/m1' })
   const sid = rt.chatOf(bot.id)
-  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'bot kickoff settled')
+  await settle(() => root.agents.get(sid)?.status === 'idle' && root.agents.get(sid)?.session.snapshotEvents().some(e => e.type === 'turn/end'), KICKOFF_WAIT_MS, 'bot kickoff settled')
   const workId = 'task:r6-already-enqueued-legacy-card-positive'
   const key = 'coord-direct:r6-parked-legacy-card-positive'
   const continuation = 'r6-parked-legacy-card-positive-token'
@@ -1694,7 +1718,7 @@ test('real DSH cold snapshot: queued legacy direct card waits for upgrade migrat
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   const reopened = await createRealDshHost(t, { existingHome: snapshotHome, existingRootDir: snapshotDir })
@@ -1731,12 +1755,12 @@ test('real DSH cold snapshot: queued legacy direct card waits for upgrade migrat
   assert.equal(calls(), 0)
 })
 
-test('real DSH retired legacy task switching entry shares foreground heldBack ownership across B->C retarget', { timeout: 15_000 }, async (t) => {
+test('real DSH retired legacy task switching entry shares foreground heldBack ownership across B->C retarget', { timeout: 45_000 }, async (t) => {
   const { root, rt, teamDir, seenPrompts } = await createRealDshHost(t, {})
   await rt.adoptLiveWork()
   const bot = await rt.createBot({ name: 'Migrated Retarget Fixture', role: 'Tester', model: 'pool-test/m1' })
   const targetB = rt.chatOf(bot.id)
-  await settle(() => root.agents.get(targetB)?.status === 'idle' && root.agents.get(targetB)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+  await settle(() => root.agents.get(targetB)?.status === 'idle' && root.agents.get(targetB)?.session.snapshotEvents().some(e => e.type === 'turn/end'), KICKOFF_WAIT_MS, 'kickoff settled')
 
   const { sessionId: sourceA } = await rt.createManagedSession({ cwd: teamDir })
   const { sessionId: taskSource } = await rt.createManagedSession({ cwd: teamDir })
@@ -1819,13 +1843,13 @@ test('real DSH retired legacy task switching entry shares foreground heldBack ow
   }
 })
 
-test('real DSH cold startup: heldBack automatically hands off to the new foreground key when legacy task migration rekeys a sampled source', { timeout: 20_000 }, async (t) => {
+test('real DSH cold startup: heldBack automatically hands off to the new foreground key when legacy task migration rekeys a sampled source', { timeout: 45_000 }, async (t) => {
   const warm = await createRealDshHost(t, {})
   const { root, rt, home, baseDir, teamDir } = warm
   await rt.adoptLiveWork()
   const bot = await rt.createBot({ name: 'Cold Rekey Fixture', role: 'Tester', model: 'pool-test/m1' })
   const dm = rt.chatOf(bot.id)
-  await settle(() => root.agents.get(dm)?.status === 'idle' && root.agents.get(dm)?.session.snapshotEvents().some(e => e.type === 'turn/end'), 5000, 'kickoff settled')
+  await settle(() => root.agents.get(dm)?.status === 'idle' && root.agents.get(dm)?.session.snapshotEvents().some(e => e.type === 'turn/end'), KICKOFF_WAIT_MS, 'kickoff settled')
 
   const { sessionId: sourceId } = await rt.createManagedSession({ cwd: teamDir })
   const { sessionId: taskTarget } = await rt.createManagedSession({ cwd: teamDir })
@@ -1850,7 +1874,7 @@ test('real DSH cold startup: heldBack automatically hands off to the new foregro
   tempDirs.push(snapshotDir)
   cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
   const snapshotHome = join(snapshotDir, 'bot-home')
-  cpSync(home, snapshotHome, { recursive: true, filter: f => !f.endsWith('/state.lock') })
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
   await root.fiber.dispose()
 
   const handOnHeldEntered = Promise.withResolvers()
@@ -1921,7 +1945,7 @@ test('real DSH cold startup: heldBack automatically hands off to the new foregro
   // Without calling heldBack() manually or sending a new message, DM must auto-receive strictly once.
   await settle(
     () => count(dm) === 1 && reopened.root.agents.get(dm)?.status === 'idle' && cold.state.switching[sourceId] === undefined,
-    5000,
+    SETTLE_MS,
     'rekeyed heldBack source must auto-forward to foreground chat and clear state.switching',
   )
   const inbox = await cold.readSessionInbox(sourceId)

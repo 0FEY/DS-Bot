@@ -1164,7 +1164,7 @@ test('Failed send protects in-flight image URLs across unmount, re-keys restored
     all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
     await tick()
     tree = inst.render()
-    assert.equal(ta().props.value, '')
+    assert.equal(ta().props.value, 'first important message', 'draft remains in the composer until acknowledged')
 
     // User immediately starts typing the next message before the first send fails.
     ta().props.onChange({ target: { value: 'next message in progress', selectionStart: 24 } })

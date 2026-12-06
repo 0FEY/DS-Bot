@@ -9,7 +9,7 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { ToolCell, TriggerCell, ChatRows, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
+      "export { ToolCell, TriggerCell, ProfileUpdateCell, ChatRows, callTree, CellEmpty, Bubbles } from './src/client/cells.js'",
       "export { stackReplies } from './src/shared/group-replies.js'",
       "export { QuestionDock, SettledQuestion } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
@@ -70,7 +70,7 @@ runInNewContext(outputFiles[0].text, {
     throw new Error(`Unexpected platform module ${name}`)
   },
 })
-const { ToolCell, TriggerCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
+const { ToolCell, TriggerCell, ProfileUpdateCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -1497,4 +1497,14 @@ test('a group post trigger and ChatRows earlier part pass openFile through to pr
   earlierCards[0].props.onClick()
   await Promise.resolve()
   assert.deepEqual(opened, ['/work/plan.pdf', '/work/old.pdf'])
+})
+
+test('#3204: only a profile update gets a visible event in the passive context cell', () => {
+  const render = role => expand(ProfileUpdateCell({
+    node: { data: { source: { kind: 'bot', role, silent: true }, content: text$('Private instructions') } },
+  }))
+  assert.match(text(render('update')), /Profile updated/)
+  assert.doesNotMatch(text(render('update')), /Private instructions/)
+  assert.ok(emptied(render('note')))
+  assert.ok(emptied(expand(ProfileUpdateCell({ node: {} }))))
 })
