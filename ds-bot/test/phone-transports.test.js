@@ -169,24 +169,245 @@ test('probeTailscale parses CLI JSON and falls back to CGNAT interfaces when CLI
   assert.match(sshOk.version, /OpenSSH/)
 })
 
+// Stateful fake of the real `tailscale` CLI for the serve commands the bridge uses,
+// mirroring Tailscale 1.92.5 semantics (cmd/tailscale/cli/serve_v2.go, ipn/serve.go):
+//   - `serve status --json` prints the raw ServeConfig (or `null` when empty)
+//   - `serve --bg --https=P --set-path=M <proxy>` upserts the handler at mount M and
+//     marks TCP[P] as HTTPS web serving
+//   - `serve --https=P --set-path=M off` removes ONLY mount M and errors when it does
+//     not exist; the TCP entry is dropped once the last handler on the port is gone
+function makeFakeTailscale({ config = null, hostKey = 'desk.tail99.ts.net', failStatus = false } = {}) {
+  const state = {
+    config: config === null || config === undefined ? null : JSON.parse(JSON.stringify(config)),
+    calls: [],
+    failStatus,
+  }
+  const serveError = (message) => Object.assign(new Error(`tailscale serve: ${message}`), { stderr: `error: ${message}\n` })
+  const execFileFn = async (bin, args) => {
+    state.calls.push([bin, [...args]])
+    if (args[0] !== 'serve') throw serveError(`unexpected command ${args.join(' ')}`)
+    if (args[1] === 'status') {
+      if (state.failStatus) throw serveError('failed to connect to local tailscaled')
+      return { stdout: `${JSON.stringify(state.config)}\n`, stderr: '' }
+    }
+    const httpsFlag = args.find(a => a.startsWith('--https='))
+    const port = httpsFlag ? Number(httpsFlag.slice('--https='.length)) : 443
+    const setPath = args.find(a => a.startsWith('--set-path='))
+    const key = `${hostKey}:${port}`
+    if (args[args.length - 1] === 'off') {
+      const handlers = state.config?.Web?.[key]?.Handlers
+      // Real CLI: without --set-path the removal targets EVERY mount on the port;
+      // with --set-path only that mount, erroring when it does not exist.
+      const mounts = setPath === undefined
+        ? Object.keys(handlers ?? {})
+        : [setPath.slice('--set-path='.length)]
+      if (mounts.length === 0 || (setPath !== undefined && handlers?.[mounts[0]] === undefined)) {
+        throw serveError('failed to remove web serve: handler does not exist')
+      }
+      for (const m of mounts) delete handlers[m]
+      if (Object.keys(handlers).length === 0) {
+        delete state.config.Web[key]
+        delete state.config.TCP[String(port)]
+      }
+      // Real RemoveWebHandler empties the maps entirely.
+      if (state.config.Web && Object.keys(state.config.Web).length === 0) delete state.config.Web
+      if (state.config.TCP && Object.keys(state.config.TCP).length === 0) delete state.config.TCP
+      return { stdout: '', stderr: '' }
+    }
+    const mount = setPath ? setPath.slice('--set-path='.length) : '/'
+    const target = args[args.length - 1]
+    if (state.config === null) state.config = {}
+    state.config.TCP = state.config.TCP ?? {}
+    state.config.TCP[String(port)] = { HTTPS: true }
+    state.config.Web = state.config.Web ?? {}
+    state.config.Web[key] = state.config.Web[key] ?? { Handlers: {} }
+    state.config.Web[key].Handlers = state.config.Web[key].Handlers ?? {}
+    state.config.Web[key].Handlers[mount] = { Proxy: target }
+    return { stdout: '', stderr: '' }
+  }
+  return { state, execFileFn }
+}
+
+function serveCallsOnly(state) {
+  return state.calls.map(([, args]) => args)
+}
+
 test('TailscaleServeBridge uses private serve (never funnel) and cleans up on stop', async () => {
-  const calls = []
+  const { state, execFileFn } = makeFakeTailscale()
   const bridge = new TailscaleServeBridge({
     cliPath: '/usr/local/bin/tailscale',
     servePort: 8443,
     localPort: 8789,
-    execFileFn: async (bin, args) => {
-      calls.push([bin, args])
-      return { stdout: '', stderr: '' }
-    },
+    execFileFn,
   })
   await bridge.start()
   await bridge.stop()
   await bridge.stop() // idempotent
-  assert.deepEqual(calls, [
-    ['/usr/local/bin/tailscale', ['serve', '--bg', '--https=8443', 'http://127.0.0.1:8789']],
-    ['/usr/local/bin/tailscale', ['serve', '--https=8443', 'off']],
+  assert.deepEqual(serveCallsOnly(state), [
+    ['serve', 'status', '--json'],
+    ['serve', '--bg', '--https=8443', '--set-path=/', 'http://127.0.0.1:8789'],
+    ['serve', 'status', '--json'],
+    ['serve', '--https=8443', '--set-path=/', 'off'],
   ])
+  assert.equal(state.config.Web, undefined, 'stop removes the only handler and the empty Web entry')
+  assert.equal(state.config.TCP?.['8443'], undefined, 'stop drops the TCP entry when no handlers remain')
+  assert.ok(serveCallsOnly(state).every(args => !args.includes('funnel')))
+})
+
+test('TailscaleServeBridge refuses to overwrite a foreign `/` handler on the port', async () => {
+  const foreignConfigs = [
+    // user proxying their own app at /
+    { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } } },
+    // user serving files at / (no Proxy field at all)
+    { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Path: '/srv/site' } } } } },
+    // localhost variant of our own port is NOT ours: only the exact target counts
+    { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://localhost:8789' } } } } },
+    // foreign `/` left under a renamed-away host key still blocks (fail closed)
+    { TCP: { 8443: { HTTPS: true } }, Web: { 'oldname.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } } },
+  ]
+  for (const config of foreignConfigs) {
+    const { state, execFileFn } = makeFakeTailscale({ config })
+    const bridge = new TailscaleServeBridge({
+      cliPath: '/usr/local/bin/tailscale',
+      servePort: 8443,
+      localPort: 8789,
+      execFileFn,
+    })
+    await assert.rejects(() => bridge.start(), /already serves another app at \//)
+    assert.deepEqual(serveCallsOnly(state), [['serve', 'status', '--json']], 'never runs serve --bg over a foreign route')
+    await bridge.stop()
+    assert.deepEqual(serveCallsOnly(state), [['serve', 'status', '--json']], 'stop never runs serve off for a route it does not own')
+    assert.deepEqual(state.config.Web, config.Web, 'user route untouched')
+  }
+})
+
+test('TailscaleServeBridge refuses ports used by TCP forwarding or plain HTTP serving', async () => {
+  const tcpForward = makeFakeTailscale({
+    config: { TCP: { 8443: { TCPForward: '127.0.0.1:22' } } },
+  })
+  const bridgeA = new TailscaleServeBridge({ cliPath: 'tailscale', servePort: 8443, localPort: 8789, execFileFn: tcpForward.execFileFn })
+  await assert.rejects(() => bridgeA.start(), /already forwards TCP/)
+  assert.deepEqual(serveCallsOnly(tcpForward.state), [['serve', 'status', '--json']])
+
+  const plainHttp = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTP: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:3000' } } } } },
+  })
+  const bridgeB = new TailscaleServeBridge({ cliPath: 'tailscale', servePort: 8443, localPort: 8789, execFileFn: plainHttp.execFileFn })
+  await assert.rejects(() => bridgeB.start(), /already serves plain HTTP/)
+  assert.deepEqual(serveCallsOnly(plainHttp.state), [['serve', 'status', '--json']])
+})
+
+test('TailscaleServeBridge scopes mount / so sibling mounts are never overwritten or deleted', async () => {
+  const { state, execFileFn } = makeFakeTailscale({
+    config: {
+      TCP: { 8443: { HTTPS: true } },
+      Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/app': { Proxy: 'http://127.0.0.1:3000' } } } },
+    },
+  })
+  const bridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn,
+  })
+  await bridge.start()
+  assert.deepEqual(serveCallsOnly(state), [
+    ['serve', 'status', '--json'],
+    ['serve', '--bg', '--https=8443', '--set-path=/', 'http://127.0.0.1:8789'],
+  ])
+  assert.deepEqual(state.config.Web['desk.tail99.ts.net:8443'].Handlers['/app'], { Proxy: 'http://127.0.0.1:3000' }, 'sibling /app untouched by start')
+
+  await bridge.stop()
+  assert.deepEqual(serveCallsOnly(state).slice(2), [
+    ['serve', 'status', '--json'],
+    ['serve', '--https=8443', '--set-path=/', 'off'],
+  ])
+  assert.deepEqual(state.config.Web['desk.tail99.ts.net:8443'].Handlers, { '/app': { Proxy: 'http://127.0.0.1:3000' } }, 'sibling /app survives stop')
+  assert.ok(state.config.TCP['8443'], 'TCP entry stays while the user still has handlers on the port')
+})
+
+test('TailscaleServeBridge adopts a stale handler of its own and removes only that mount', async () => {
+  const { state, execFileFn } = makeFakeTailscale({
+    config: {
+      TCP: { 8443: { HTTPS: true } },
+      Web: {
+        'desk.tail99.ts.net:8443': {
+          Handlers: {
+            '/': { Proxy: 'http://127.0.0.1:8789' },
+            '/app': { Proxy: 'http://127.0.0.1:3000' },
+          },
+        },
+      },
+    },
+  })
+  const bridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn,
+  })
+  await bridge.start()
+  await bridge.stop()
+  assert.deepEqual(state.config.Web['desk.tail99.ts.net:8443'].Handlers, { '/app': { Proxy: 'http://127.0.0.1:3000' } })
+  assert.equal(serveCallsOnly(state).filter(args => args.includes('--bg')).length, 1)
+  assert.equal(serveCallsOnly(state).filter(args => args[args.length - 1] === 'off').length, 1)
+})
+
+test('TailscaleServeBridge never deletes a route the user swapped in while it was running', async () => {
+  const { state, execFileFn } = makeFakeTailscale()
+  const bridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn,
+  })
+  await bridge.start()
+  // User reconfigures `/` to their own app while the bridge is active.
+  state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'] = { Proxy: 'http://127.0.0.1:9999' }
+  await bridge.stop()
+  assert.deepEqual(serveCallsOnly(state).slice(2), [['serve', 'status', '--json']], 'no serve off against the user route')
+  assert.deepEqual(state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: 'http://127.0.0.1:9999' }, 'user replacement survives')
+
+  // Same protection when the user replaces `/` with a non-proxy handler.
+  const again = makeFakeTailscale()
+  const bridgeB = new TailscaleServeBridge({ cliPath: 'tailscale', servePort: 8443, localPort: 8789, execFileFn: again.execFileFn })
+  await bridgeB.start()
+  again.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'] = { Text: 'mine' }
+  await bridgeB.stop()
+  assert.deepEqual(serveCallsOnly(again.state).slice(2), [['serve', 'status', '--json']])
+  assert.deepEqual(again.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Text: 'mine' })
+})
+
+test('TailscaleServeBridge fails closed when serve status cannot be verified', async () => {
+  const failing = makeFakeTailscale({ failStatus: true })
+  const bridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn: failing.execFileFn,
+  })
+  await assert.rejects(() => bridge.start(), /Could not verify existing Tailscale Serve routes/)
+  assert.deepEqual(serveCallsOnly(failing.state), [['serve', 'status', '--json']], 'never writes when verification fails')
+
+  for (const badStdout of ['', 'not json', '[]']) {
+    const broken = makeFakeTailscale()
+    const execFileFn = async (bin, args) => {
+      if (args[1] === 'status') return { stdout: badStdout, stderr: '' }
+      return broken.execFileFn(bin, args)
+    }
+    const probe = new TailscaleServeBridge({ cliPath: 'tailscale', servePort: 8443, localPort: 8789, execFileFn })
+    await assert.rejects(() => probe.start(), /Could not verify existing Tailscale Serve routes/, `stdout ${JSON.stringify(badStdout)} fails closed`)
+    assert.equal(serveCallsOnly(broken.state).length, 0, 'no write attempted')
+  }
+
+  // Teardown also fails closed: a broken status query means nothing is removed.
+  const running = makeFakeTailscale()
+  const active = new TailscaleServeBridge({ cliPath: 'tailscale', servePort: 8443, localPort: 8789, execFileFn: running.execFileFn })
+  await active.start()
+  running.state.failStatus = true
+  await active.stop()
+  assert.ok(!serveCallsOnly(running.state).some(args => args[args.length - 1] === 'off'), 'stop never runs serve off unverified')
+  assert.ok(running.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], 'route left in place for the user or a retry')
 })
 
 test('SshTunnelBridge passes -- before target, transitions online, and surfaces stderr on exit', async (t) => {
@@ -281,6 +502,7 @@ test('host phone module supports SSH manual direct pairing, Tailscale Serve life
   }))
   const ctx = fakeContext()
   const serveCalls = []
+  const fakeTailscale = makeFakeTailscale()
   const rt = {
     home,
     ctx,
@@ -304,7 +526,7 @@ test('host phone module supports SSH manual direct pairing, Tailscale Serve life
     probeSshFn: async () => ({ available: true, version: 'OpenSSH_9.9' }),
     execFileFn: async (bin, args) => {
       serveCalls.push([bin, args])
-      return { stdout: '', stderr: '' }
+      return fakeTailscale.execFileFn(bin, args)
     },
   })
   rt.phoneServe(async (endpoint) => ({ ok: true, value: { endpoint, ok: true } }))
@@ -348,7 +570,8 @@ test('host phone module supports SSH manual direct pairing, Tailscale Serve life
   assert.equal(sanitized.phone.probe, undefined)
   assert.equal(sanitized.phone.listening, undefined)
 
-  // Switch to Tailscale Serve mode: runs `tailscale serve --bg --https=8443 http://127.0.0.1:<port>`.
+  // Switch to Tailscale Serve mode: verifies ownership, then runs
+  // `tailscale serve --bg --https=8443 --set-path=/ http://127.0.0.1:<port>`.
   await rt.phoneEndpoint('phone-set', {
     mode: 'tailscale',
     tailscale: { useServe: true, servePort: 8443, localPort: 0 },
@@ -358,13 +581,22 @@ test('host phone module supports SSH manual direct pairing, Tailscale Serve life
   assert.equal(tsView.mode, 'tailscale')
   assert.equal(tsView.server, 'wss://desk.tail99.ts.net:8443/v1/link')
   assert.equal(tsView.listening.host, '127.0.0.1')
-  assert.equal(serveCalls.length, 1)
-  assert.deepEqual(serveCalls[0][1].slice(0, 3), ['serve', '--bg', '--https=8443'])
+  assert.equal(serveCalls.length, 2)
+  assert.deepEqual(serveCalls[0][1], ['serve', 'status', '--json'])
+  assert.deepEqual(serveCalls[1][1].slice(0, 4), ['serve', '--bg', '--https=8443', '--set-path=/'])
+  assert.match(serveCalls[1][1][4], /^http:\/\/127\.0\.0\.1:\d+$/)
+  assert.deepEqual(
+    fakeTailscale.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'],
+    { Proxy: serveCalls[1][1][4] },
+    'bridge mounted its own loopback proxy at /',
+  )
 
-  // Turning off cleans up `tailscale serve --https=8443 off`.
+  // Turning off re-verifies ownership, then removes only the `/` mount.
   await rt.phoneEndpoint('phone-set', { on: false })
-  await until(async () => serveCalls.length, n => n >= 2)
-  assert.deepEqual(serveCalls[1][1], ['serve', '--https=8443', 'off'])
+  await until(async () => serveCalls.length, n => n >= 4)
+  assert.deepEqual(serveCalls[2][1], ['serve', 'status', '--json'])
+  assert.deepEqual(serveCalls[3][1], ['serve', '--https=8443', '--set-path=/', 'off'])
+  assert.equal(fakeTailscale.state.config.Web, undefined, 'teardown removed the owned mount')
 
   // Turning back on with invalid SSH target rejects cleanly via phone-set validation.
   await assert.rejects(

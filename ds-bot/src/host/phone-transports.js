@@ -243,9 +243,90 @@ export async function probeSsh({ execFileFn = defaultExecFile } = {}) {
   }
 }
 
+// `tailscale serve status --json` prints the raw ServeConfig:
+//   { TCP: { "443": { HTTPS: true } },
+//     Web: { "<host>:<port>": { Handlers: { "/": { Proxy: "http://127.0.0.1:8789" } } } } }
+// or the literal `null` when nothing is configured.
+function parseServeStatusJson(stdout) {
+  const text = String(stdout ?? '').trim()
+  if (text === '') throw new Error('empty serve status output')
+  const parsed = JSON.parse(text) // invalid JSON must throw so callers fail closed
+  if (parsed === null) return null
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('unexpected serve status output')
+  return parsed
+}
+
+function hostPortMatches(key, port) {
+  if (typeof key !== 'string') return false
+  const at = key.lastIndexOf(':')
+  if (at < 0) return false
+  const digits = key.slice(at + 1)
+  return /^\d+$/.test(digits) && Number(digits) === port
+}
+
+function trimTrailingSlashes(text) {
+  return String(text ?? '').replace(/\/+$/, '')
+}
+
+function proxyTargetsMatch(a, b) {
+  // Tailscale stores the proxy target exactly as passed (normalizing only the port),
+  // so compare literal targets after stripping trailing slashes; a user's
+  // `http://localhost:<port>` variant is deliberately NOT treated as ours.
+  return trimTrailingSlashes(a) === trimTrailingSlashes(b)
+}
+
 /**
- * Manages a private `tailscale serve --bg --https=<port> http://127.0.0.1:<localPort>` route.
+ * Inspects a parsed ServeConfig for everything occupying `port` in the node-level
+ * (non-service) config. Host keys are not matched to the current node name because
+ * the bridge cannot know it reliably; any non-owned `/` handler on the port is a
+ * conflict regardless of which host key holds it.
+ */
+function analyzeServePort(config, port, ownTarget) {
+  const state = { tcpForwarding: false, nonHttpsWeb: false, slashHandlers: [] }
+  if (!config || typeof config !== 'object') return state
+  const tcp = config.TCP && typeof config.TCP === 'object' ? config.TCP : {}
+  let tcpEntry = null
+  for (const [key, value] of Object.entries(tcp)) {
+    if (Number(key) === port && value && typeof value === 'object') tcpEntry = value
+  }
+  if (tcpEntry !== null) {
+    if (tcpEntry.HTTPS !== true && tcpEntry.HTTP !== true) state.tcpForwarding = true
+    if (tcpEntry.HTTP === true) state.nonHttpsWeb = true
+  }
+  const web = config.Web && typeof config.Web === 'object' ? config.Web : {}
+  for (const [hostKey, serverConfig] of Object.entries(web)) {
+    if (!hostPortMatches(hostKey, port)) continue
+    const handlers = serverConfig && typeof serverConfig === 'object' ? serverConfig.Handlers : null
+    if (!handlers || typeof handlers !== 'object') continue
+    for (const [mount, handler] of Object.entries(handlers)) {
+      if (mount !== '/') continue
+      const proxy = handler && typeof handler === 'object' && typeof handler.Proxy === 'string' ? handler.Proxy : ''
+      state.slashHandlers.push({ hostKey, proxy, ours: proxy !== '' && proxyTargetsMatch(proxy, ownTarget) })
+    }
+  }
+  state.foreignSlash = state.slashHandlers.some(entry => !entry.ours)
+  return state
+}
+
+/**
+ * Manages a private `tailscale serve --bg --https=<port> --set-path=/ http://127.0.0.1:<localPort>` route.
  * Never invokes `tailscale funnel`: access stays strictly inside the user's own Tailnet.
+ *
+ * Ownership discipline (Tailscale's SetWebHandler silently overwrites an existing
+ * same-mount handler, and `serve off` without `--set-path` deletes EVERY mount on
+ * the port, so blind setup/teardown would destroy the user's own routes):
+ *   - start() first reads `serve status --json` and refuses (without touching
+ *     anything) when the port already forwards TCP, serves plain HTTP, or has a
+ *     `/` mount that does not point at this bridge's own loopback proxy; when the
+ *     status cannot be read it fails closed for the same reason.
+ *   - The mount is always scoped with `--set-path=/` so sibling mounts such as a
+ *     user's `/app` are never overwritten or deleted.
+ *   - stop() re-reads the status and only removes `/` when every `/` handler on
+ *     the port still points at this bridge's proxy, so a route the user swapped
+ *     in while the bridge was running is never deleted.
+ * The check-then-set sequence is not atomic, but the Tailscale CLI itself applies
+ * serve config with preconditions, so a concurrent edit surfaces as a CLI error
+ * rather than silent corruption.
  */
 export class TailscaleServeBridge {
   constructor({ cliPath, servePort = DEFAULT_TAILSCALE_SERVE_PORT, localPort, execFileFn = defaultExecFile }) {
@@ -254,14 +335,47 @@ export class TailscaleServeBridge {
     this.localPort = normalizePort(localPort, DEFAULT_DIRECT_PORT)
     this.execFileFn = execFileFn
     this.active = false
+    this.owned = false
+  }
+
+  ownTarget() {
+    return `http://127.0.0.1:${this.localPort}`
+  }
+
+  async readServeConfig() {
+    const { stdout } = await this.execFileFn(this.cliPath, ['serve', 'status', '--json'], {
+      timeout: SERVE_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+    })
+    return parseServeStatusJson(stdout)
   }
 
   async start() {
     if (!this.cliPath) throw new Error('Tailscale CLI not found')
-    const args = ['serve', '--bg', `--https=${this.servePort}`, `http://127.0.0.1:${this.localPort}`]
+    let config = null
+    try {
+      config = await this.readServeConfig()
+    } catch (error) {
+      const detail = firstLine(error?.stderr || error?.message || String(error))
+      throw new Error(detail
+        ? `Could not verify existing Tailscale Serve routes, leaving them untouched: ${detail}`
+        : 'Could not verify existing Tailscale Serve routes, leaving them untouched')
+    }
+    const state = analyzeServePort(config, this.servePort, this.ownTarget())
+    if (state.tcpForwarding) {
+      throw new Error(`Tailscale Serve port ${this.servePort} already forwards TCP for another app; pick a different port or remove that route first`)
+    }
+    if (state.nonHttpsWeb) {
+      throw new Error(`Tailscale Serve port ${this.servePort} already serves plain HTTP; pick a different port or remove that route first`)
+    }
+    if (state.foreignSlash) {
+      throw new Error(`Tailscale Serve port ${this.servePort} already serves another app at /; pick a different port or remove that route first`)
+    }
+    const args = ['serve', '--bg', `--https=${this.servePort}`, '--set-path=/', this.ownTarget()]
     try {
       await this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS })
       this.active = true
+      this.owned = true
     } catch (error) {
       const detail = firstLine(error?.stderr || error?.stdout || error?.message || String(error))
       throw new Error(detail ? `Tailscale Serve failed: ${detail}` : 'Tailscale Serve failed')
@@ -271,9 +385,18 @@ export class TailscaleServeBridge {
   async stop() {
     if (!this.active || !this.cliPath) return
     this.active = false
+    const owned = this.owned
+    this.owned = false
+    if (!owned) return
     try {
-      await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, 'off'], { timeout: SERVE_TIMEOUT_MS })
-    } catch { /* best-effort teardown */ }
+      const config = await this.readServeConfig()
+      const state = analyzeServePort(config, this.servePort, this.ownTarget())
+      // Remove only when `/` is still exclusively ours; never delete a route the
+      // user swapped in, and never run `off` without `--set-path` (that would wipe
+      // every mount on the port, including the user's sibling routes).
+      if (state.slashHandlers.length === 0 || state.foreignSlash) return
+      await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, '--set-path=/', 'off'], { timeout: SERVE_TIMEOUT_MS })
+    } catch { /* best-effort teardown: fail closed, never delete unverified routes */ }
   }
 }
 
