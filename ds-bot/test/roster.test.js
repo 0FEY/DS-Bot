@@ -3010,7 +3010,7 @@ test('a Session whose creation fails mid-way is archived, never orphaned', async
 // and a host crash anywhere in that window lost the record while the Session was
 // already on disk: the exact orphan state the issue found after its host exits.
 test('the Bot record is in state before the first post-create await, so a crash cannot orphan it', async (t) => {
-  const { stop } = start(undefined, { models: ['deepseek-v4-flash'] })
+  const { stop, home } = start(undefined, { models: ['deepseek-v4-flash'] })
   t.after(stop)
   await rt.load()
   await rt.bootstrap()
@@ -3026,22 +3026,30 @@ test('the Bot record is in state before the first post-create await, so a crash 
   }
   t.after(() => { rt.cleanWorkDir = original })
 
-  const creating = rt.createBot({ name: 'Midway', model: 'deepseek/deepseek-v4-flash', createdBy: null })
+  // workDir makes the post-create recheck actually run: without one, cleanWorkDir is
+  // never called, the gate never engages, and this test passes vacuously.
+  const creating = rt.createBot({ name: 'Midway', model: 'deepseek/deepseek-v4-flash', createdBy: null, workDir: home })
+
   // createSession resolved; the build now sits in the post-create folder recheck,
   // the first await after the Session exists.
   for (let turn = 0; turn < 200 && rt.resolveAgent === undefined; turn += 1) await new Promise(resolve => setImmediate(resolve))
   gate = release.promise
   const record = await new Promise((resolve) => {
+    let turns = 0
     const poll = () => {
       const found = Object.values(rt.state.bots).find(bot => bot.name === 'Midway')
-      if (found !== undefined) resolve(found)
+      // A bounded wait: on the unfixed ordering the record can only appear after the
+      // gated recheck, so it would never resolve here — end the poll instead of
+      // deadlocking the test on the gate.
+      if (found !== undefined || ++turns > 100) resolve(found)
       else setImmediate(poll)
     }
     poll()
   })
-  assert.equal(typeof record.id, 'string', 'the record enters state.bots before the first post-create await')
-  assert.match(record.id, /^s\d+$/, 'the record is keyed by its session id')
   release.resolve()
+  assert.ok(record !== undefined, 'the record enters state.bots before the first post-create await')
+  assert.equal(typeof record.id, 'string')
+  assert.match(record.id, /^s\d+$/, 'the record is keyed by its session id')
   const bot = await creating
   assert.equal(bot.id, record.id)
 })
