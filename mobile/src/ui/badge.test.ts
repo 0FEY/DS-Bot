@@ -3,7 +3,7 @@
 // on a Bot's own avatar).
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { avatarBadge } from '../../../ds-bot/src/client/mark-states.js'
+import { avatarBadge } from '../../../ds-bot/src/shared/mark-states.js'
 import { badgeOf } from './badge.ts'
 
 test('one badge at a time: waiting for you, then working, then the Main Bot star', () => {

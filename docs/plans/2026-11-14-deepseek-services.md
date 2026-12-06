@@ -16,15 +16,16 @@ DS Bot 的基础路径不依赖官方 API：回复由系统语音朗读，听写
 
 ### 状态与持久化
 
-- `deepseekServices()` 返回的 `tts` 带 `supported`、`enabled`、`configured`、`voices: ['stella','tide']` 与 `reason`；`speech` 带 `registered`、`providerId`、`configured`、`ready`、`reason`，**没有** `supported` / `enabled`。
-- 偏好存在 `roster.prefs.deepseekServices`。`tts` 默认 `system`、`voice` 默认 `stella`，读取时由 `defaultServices()` 补齐；`normalizeServices` 只保留合法值。`setDeepseekServices({ tts, voice })`：缺省保留原值，`null` 删除该字段，非法值返回 `bot/invalid`；只有清洗后的对象为空才删掉整个 `deepseekServices` 键。
+- `deepseekServices()` 返回的 `tts` 带 `supported`、`enabled`、`configured`、`voices: ['stella','tide']` 与 `reason`；`speech` 带 `registered`、`providerId`、`enabled`、`configured`、`ready`、`reason`，没有 `supported`。
+- 偏好存在 `roster.prefs.deepseekServices`。`tts` 默认 `system`、`voice` 默认 `stella`，读取时由 `defaultServices()` 补齐；`normalizeServices` 只保留合法值。`setDeepseekServices({ tts, voice, asr })`：缺省保留原值，`null` 删除该字段，非法值返回 `bot/invalid`；只有清洗后的对象为空才删掉整个 `deepseekServices` 键。`asr` 是布尔旗标而非服务默认：缺省按启用处理（启用本身不生效，需用户在 speech Remote 选择该 recognizer），升级不会把已在用的听写静默关掉。
 - 页面按 `configured` / `enabled` / `registered` / `ready` 与 `reason` 显示真实就绪状态和未就绪原因；`reason` 走 `hostText()`。
 
 ### ASR：服务选择与 readiness
 
 - host 通过 `ctx.inject` 把 `deepseek-asr` 注册进 DSH 的 `speechToText` 服务，语言只声明 `auto`；provider 的 `ready` 阶段随 key 是否配置变化。
-- 选择不另存偏好：客户端沿现有 speech Remote 的选择补丁 `configure({ providerId: 'deepseek-asr', language: 'auto' })` 选取，当前选择从 `speech.catalog().selection` 读取。DS Bot 的偏好里没有 ASR 项。
-- `speech` 状态：`registered` 表示 provider 已注册，`configured` 表示 key 就绪，`ready` 表示 provider 可用（注册期间、重复 id、缺 `speechToText` 服务都给 `reason`）。Voice Input 插件没挂载时沿用浏览器听写，页面给出正常安装入口；缺 key 时状态与原因可见。账号登录不解锁 ASR。
+- 选择在 speech Remote：客户端沿现有的选择补丁 `configure({ providerId: 'deepseek-asr', language: 'auto' })` 选取，当前选择从 `speech.catalog().selection` 读取；rc.5 实证 `configure()` 必须指向已注册 provider，`null` 不能表示停用，DSH 侧没有"停用识别"的概念。DS Bot 偏好里只存一个 `asr` 布尔旗标：用户是否允许 DeepSeek 听写。
+- 停用与恢复：停用先持久化 `asr: false`（fail-closed），再尝试把选择切到实际可用的本地 recognizer，切换失败不回滚 off；恢复先 `configure` 选回 DeepSeek，成功后才保存 `asr: true`。宿主在 `asrProvider.transcribe` 独立检查 off 并拒绝付费转写（先于 key 检查与上传），即使选择仍指在 DeepSeek 上也不计费；转写前 `rt.load()` 保证冷启动读到已存偏好。
+- `speech` 状态：`registered` 表示 provider 已注册，`enabled` 表示 `asr` 旗标（缺省 true），`configured` 表示 key 就绪，`ready` 表示 provider 可用（注册期间、重复 id、缺 `speechToText` 服务都给 `reason`）。Voice Input 插件没挂载时沿用浏览器听写，页面给出正常安装入口；缺 key 时状态与原因可见。账号登录不解锁 ASR。
 
 ### TTS：分段与取消
 
@@ -48,7 +49,7 @@ DS Bot 的基础路径不依赖官方 API：回复由系统语音朗读，听写
 ## 不做什么
 
 - 不因配置 key 自动切语音、不自动回落到账号登录。
-- 不新建第二套凭据、网络客户端或 ASR 偏好来源。
+- 不新建第二套凭据、网络客户端或语音识别器；只新增 `asr` 这一项 DeepSeek 启停偏好，provider 选择仍由 speech Remote 负责。
 - 不把账号登录写成 ASR / TTS 的开关；不显示余额、费用、充值或升级广告。
 
 ## 已知限制
@@ -60,8 +61,8 @@ DS Bot 的基础路径不依赖官方 API：回复由系统语音朗读，听写
 ## 验收
 
 - 未配 key / 缺服务时基础路径不变（系统朗读、原听写），页面显示未就绪原因；配置 key 不启用任何语音能力。
-- `tts` / `voice` 偏好分别保存，缺省保留、`null` 重置、非法值报错，默认值与持久化正确；状态字段与实际一致（`speech` 只有 `registered` / `configured` / `ready`）。
-- ASR 通过现有 `speech.configure` 选择，`registered` / `configured` / `ready` 与选择一致，插件缺失时保留原听写。
+- `tts` / `voice` / `asr` 偏好分别保存，缺省保留、`null` 重置、非法值报错，默认值与持久化正确；状态字段与实际一致。
+- ASR 通过现有 `speech.configure` 选择；`asr: false` 时宿主拒绝付费转写且不发出请求，选择仍指在 DeepSeek 上也不例外；插件缺失时保留原听写。
 - TTS 分段串行，停止即取消在途请求，迟到应答不影响当前状态。
 - 凭据只走官方 origin；网关指向别处且同名时语音能力判为未配置，不泄漏网关 key；页面不出现 key 值。
 - 界面：全语言文案、键盘、保存 / 错误状态、分区留白。
@@ -76,3 +77,4 @@ DS Bot 的基础路径不依赖官方 API：回复由系统语音朗读，听写
 
 - 2026-11-14：初版。
 - 2026-11-22：补齐 DeepSeek services 所在的 Models 设置分组，对照 dev 代码校正。
+- 2026-11-30：按 rc.5 实证补齐 ASR 停用路径：`asr` 布尔偏好 + `speech.enabled` 状态，宿主 transcribe fail-closed 拒绝付费调用；停用/恢复顺序以宿主拒绝为兜底，不以替代 recognizer 存在为前提。

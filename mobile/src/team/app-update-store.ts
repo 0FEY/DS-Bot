@@ -5,9 +5,12 @@ import { currentAppVersion } from './app-version.ts'
 import {
   AUTO_CHECK_INTERVAL_MS,
   checkAndroidUpdate,
-  isNewerVersion,
+  defaultUpdateChannel,
+  isEligibleVersion,
   normalizeMirrorBase,
+  normalizeUpdateChannel,
   type AndroidReleaseInfo,
+  type UpdateChannel,
 } from './app-update.ts'
 import {
   cancelApkDownload,
@@ -35,6 +38,7 @@ export type AppUpdatePhase =
 export interface AppUpdateState {
   supported: boolean
   currentVersion: string
+  channel: UpdateChannel
   phase: AppUpdatePhase
   release: AndroidReleaseInfo | null
   cached: CachedApk | null
@@ -49,6 +53,7 @@ export interface AppUpdateState {
 
 interface PersistedUpdateSnapshot {
   appVersion: string
+  channel: UpdateChannel
   mirror: string
   checkedAt: number
   status: 'up-to-date' | 'available'
@@ -56,9 +61,11 @@ interface PersistedUpdateSnapshot {
   etag?: string
 }
 
+const initialVersion = currentAppVersion()
 let state: AppUpdateState = {
   supported: Platform.OS === 'android' && isAndroidUpdaterAvailable(),
-  currentVersion: currentAppVersion(),
+  currentVersion: initialVersion,
+  channel: defaultUpdateChannel(initialVersion),
   phase: 'idle',
   release: null,
   cached: null,
@@ -90,9 +97,11 @@ export function resetAppUpdateStoreForTest(overrides: Partial<AppUpdateState> = 
   checkGen = 0
   activeCheckGen = 0
   downloadGen = 0
+  const version = overrides.currentVersion ?? currentAppVersion()
   state = {
     supported: Platform.OS === 'android' && isAndroidUpdaterAvailable(),
-    currentVersion: currentAppVersion(),
+    currentVersion: version,
+    channel: defaultUpdateChannel(version),
     phase: 'idle',
     release: null,
     cached: null,
@@ -107,18 +116,19 @@ export function resetAppUpdateStoreForTest(overrides: Partial<AppUpdateState> = 
   }
 }
 
-function parseSnapshot(raw: string | undefined, appVersion: string, mirror: string): PersistedUpdateSnapshot | null {
+function parseSnapshot(raw: string | undefined, appVersion: string, channel: UpdateChannel, mirror: string): PersistedUpdateSnapshot | null {
   if (!raw) return null
   try {
     const parsed = JSON.parse(raw) as Partial<PersistedUpdateSnapshot>
-    if (parsed.appVersion !== appVersion || (parsed.mirror ?? '') !== mirror) return null
+    const savedChannel = normalizeUpdateChannel(parsed.channel) ?? defaultUpdateChannel(appVersion)
+    if (parsed.appVersion !== appVersion || savedChannel !== channel || (parsed.mirror ?? '') !== mirror) return null
     if (typeof parsed.checkedAt !== 'number' || !Number.isFinite(parsed.checkedAt)) return null
     if (parsed.status === 'up-to-date') {
-      return { appVersion, mirror, checkedAt: parsed.checkedAt, status: 'up-to-date', release: null, etag: parsed.etag }
+      return { appVersion, channel, mirror, checkedAt: parsed.checkedAt, status: 'up-to-date', release: null, etag: parsed.etag }
     }
     if (parsed.status === 'available' && parsed.release && typeof parsed.release.version === 'string' && typeof parsed.release.sha256 === 'string') {
-      if (!isNewerVersion(parsed.release.version, appVersion)) return null
-      return { appVersion, mirror, checkedAt: parsed.checkedAt, status: 'available', release: parsed.release, etag: parsed.etag }
+      if (!isEligibleVersion(parsed.release.version, appVersion, channel)) return null
+      return { appVersion, channel, mirror, checkedAt: parsed.checkedAt, status: 'available', release: parsed.release, etag: parsed.etag }
     }
   } catch { /* ignore corrupted snapshot */ }
   return null
@@ -188,7 +198,9 @@ export async function checkForAppUpdate(options: { manual?: boolean } = {}): Pro
     const prefs = await readPrefs()
     if (gen !== checkGen) return
     const customMirror = prefs.updateMirror ?? ''
-    const snapshot = parseSnapshot(prefs.updateSnapshot, state.currentVersion, customMirror)
+    const channel = normalizeUpdateChannel(prefs.updateChannel) ?? defaultUpdateChannel(state.currentVersion)
+    if (state.channel !== channel) emit({ channel })
+    const snapshot = parseSnapshot(prefs.updateSnapshot, state.currentVersion, channel, customMirror)
     const now = Date.now()
 
     if (options.manual !== true) {
@@ -209,6 +221,7 @@ export async function checkForAppUpdate(options: { manual?: boolean } = {}): Pro
     const allowLoopbackHttp = typeof __DEV__ !== 'undefined' && __DEV__ === true
     const result = await checkAndroidUpdate({
       currentVersion: state.currentVersion,
+      channel,
       customMirror,
       etag: options.manual === true ? undefined : lastEtag,
       allowLoopbackHttp,
@@ -218,7 +231,7 @@ export async function checkForAppUpdate(options: { manual?: boolean } = {}): Pro
 
     if (result.status === 'unchanged') {
       const nextStatus = state.release !== null ? 'available' : 'up-to-date'
-      persistSnapshot({ appVersion: state.currentVersion, mirror: customMirror, checkedAt, status: nextStatus, release: state.release, etag: lastEtag })
+      persistSnapshot({ appVersion: state.currentVersion, channel, mirror: customMirror, checkedAt, status: nextStatus, release: state.release, etag: lastEtag })
       emit({ phase: state.release !== null ? (state.cached !== null ? 'ready' : 'available') : 'up-to-date', checkedAt })
       return
     }
@@ -228,7 +241,7 @@ export async function checkForAppUpdate(options: { manual?: boolean } = {}): Pro
     if (result.status === 'up-to-date') {
       void cleanupUpdateCache(null)
       void writePrefs({ updateCacheVersion: state.currentVersion }).catch(() => {})
-      persistSnapshot({ appVersion: state.currentVersion, mirror: customMirror, checkedAt, status: 'up-to-date', release: null, etag: lastEtag })
+      persistSnapshot({ appVersion: state.currentVersion, channel, mirror: customMirror, checkedAt, status: 'up-to-date', release: null, etag: lastEtag })
       emit({ phase: 'up-to-date', release: null, cached: null, checkedAt, error: null })
       return
     }
@@ -237,7 +250,7 @@ export async function checkForAppUpdate(options: { manual?: boolean } = {}): Pro
     const cached = await getCachedApk(result.release.apkName, result.release.sha256).catch(() => null)
     if (gen !== checkGen) return
     void writePrefs({ updateCacheVersion: state.currentVersion }).catch(() => {})
-    persistSnapshot({ appVersion: state.currentVersion, mirror: customMirror, checkedAt, status: 'available', release: result.release, etag: lastEtag })
+    persistSnapshot({ appVersion: state.currentVersion, channel, mirror: customMirror, checkedAt, status: 'available', release: result.release, etag: lastEtag })
     emit({
       phase: cached !== null ? 'ready' : 'available',
       release: result.release,
@@ -369,6 +382,26 @@ export async function saveUpdateMirror(raw: string): Promise<{ ok: boolean; valu
   return { ok: true, value: normalized }
 }
 
+export async function saveUpdateChannel(next: UpdateChannel): Promise<{ ok: boolean; value?: UpdateChannel }> {
+  const normalized = normalizeUpdateChannel(next)
+  if (normalized === null) return { ok: false }
+  checkGen += 1
+  activeCheckGen = 0
+  if (state.phase === 'downloading') {
+    downloadGen += 1
+    await cancelApkDownload().catch(() => {})
+  }
+  await writePrefs({ updateChannel: normalized })
+  lastEtag = undefined
+  persistSnapshot(null)
+  if (state.phase !== 'installing') {
+    emit({ channel: normalized, phase: 'idle', release: null, cached: null, error: null, checkedAt: null, bytesWritten: 0, totalBytes: 0, progress: -1 })
+  } else {
+    emit({ channel: normalized })
+  }
+  return { ok: true, value: normalized }
+}
+
 /** Called once on Android boot to restore persisted update state, clean stale APKs, and run throttled check. */
 export function startAppUpdateMonitor(): () => void {
   if (!state.supported) return () => {}
@@ -393,7 +426,7 @@ export function useAppUpdate(): AppUpdateState & {
 } {
   const [snap, setSnap] = useState<AppUpdateState>(state)
   useEffect(() => subscribeAppUpdate(() => setSnap(state)), [])
-  const hasUpdate = snap.release !== null && isNewerVersion(snap.release.version, snap.currentVersion)
+  const hasUpdate = snap.release !== null && isEligibleVersion(snap.release.version, snap.currentVersion, snap.channel)
   return {
     ...snap,
     hasUpdate,

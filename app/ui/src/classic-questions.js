@@ -8,7 +8,7 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, CopyIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
 import { useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { keyLetter, useOptionKeys } from '../../../ds-bot/src/client/questions.js'
-import { ActionCard } from '../../../ds-bot/src/client/ui/card.js'
+import { ViewCard } from '../../../ds-bot/src/client/ui/card.js'
 import { PlanModeIcon } from './classic-controls.js'
 
 const RECOMMENDED_SUFFIX = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/iu
@@ -373,7 +373,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   }
 
   if (minimized) {
-    return h(ActionCard, {
+    return h(ViewCard, {
       mode: 'dock',
       wrap: false,
       as: 'div',
@@ -401,7 +401,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     }
   }
 
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: 'dock',
     wrap: false,
     as: 'form',
@@ -688,7 +688,7 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
     })
   }
 
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: 'dock',
     wrap: false,
     className: 'dsb-plan-review',

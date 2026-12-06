@@ -233,8 +233,8 @@ function classifyUserMessage(event, { turn, roster, sessionId, classic = false }
   if (source.kind === 'compact-checkpoint') return null
   if (source.kind === 'bot') {
     if (source.handoff === true) return { kind: 'part-start', key: `part:${event.seq}`, seq: event.seq, time: event.time, turn }
-    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true || source.silent === true || source.role === 'note' || source.role === 'cancelled') return null
     if (source.role === 'update') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'update' }
+    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true || source.silent === true || source.role === 'note' || source.role === 'cancelled') return null
     if (source.role === 'resume' || source.resumed === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'resume' }
     if (source.role === 'retry' || source.retried === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'retry' }
     if (source.role === 'continue') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'continue' }
@@ -1255,6 +1255,13 @@ export function buildSessionRowParts(log, { roster, sessionId, classic = false }
   if (suppressedCommittedKeys === null) {
     return { committed: committed.rows, live }
   }
+  let sig = 'R:'
+  for (const k of suppressedCommittedKeys.reasoning) sig += `${k}\0`
+  sig += '|A:'
+  for (const k of suppressedCommittedKeys.activity) sig += `${k}\0`
+  if (committed._suppressedSig === sig && committed._suppressedRows !== undefined) {
+    return { committed: committed._suppressedRows, live }
+  }
   const adjusted = committed.rows.map((row) => {
     const clearReasoning = suppressedCommittedKeys.reasoning.has(row.key)
     const clearActivity = suppressedCommittedKeys.activity.has(row.key)
@@ -1265,6 +1272,8 @@ export function buildSessionRowParts(log, { roster, sessionId, classic = false }
       ...(clearActivity ? { activity: [] } : {}),
     }
   })
+  committed._suppressedSig = sig
+  committed._suppressedRows = adjusted
   return { committed: adjusted, live }
 }
 

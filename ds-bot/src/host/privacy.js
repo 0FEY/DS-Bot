@@ -10,11 +10,15 @@ import { manualDirectory } from './manual-skills.js'
 import { within } from './folders.js'
 import { unquote } from './text.js'
 import { openSessions, retiredTaskSessionIds } from './threads.js'
+import { derivePrivacyLists } from './storage-manifest.js'
+
+const PRIVACY_LISTS = derivePrivacyLists()
+const joinManifestPath = (base, rel) => join(base, ...rel.split('/'))
 
 // Older DSH releases lack @deepseek-ai/dsh-fs-patch; patchPathsOf also scans headers directly.
 const { parsePatch } = await import('@deepseek-ai/dsh-fs-patch').catch(() => ({}))
 
-const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path', read_document: 'path' }
+const FILE_TOOLS = { read: 'file_path', write: 'file_path', edit: 'file_path', read_image: 'file_path', str_replace_editor: 'path', read_document: 'path', open_canvas: 'path', open_reader: 'path' }
 const WRITE_TOOLS = ['write', 'edit', 'str_replace_editor']
 const SEARCH_TOOLS = ['glob', 'grep']
 const SHELL_TOOLS = ['bash', 'pwsh', 'terminal_open', 'terminal_send', 'run_code', VAULT_SHELL_TOOL]
@@ -53,13 +57,416 @@ const GREP_VALUE_FLAGS = new Set([
   '--max-columns', '--path-separator', '--sort', '--sortr',
 ])
 const RG_ONLY_VALUE_FLAGS = new Set(['-g', '-t', '-T', '-r', '-M', '-j'])
-const API_FILE_NAMES = ['api-endpoint.json', 'api-tokens.json', 'api-token-usage.json', 'api-audit.jsonl', 'api-config.json', 'api-runs.json', 'api-uploads']
+const API_FILE_NAMES = PRIVACY_LISTS.apiFileNames
+const API_FILE_MAX_LENGTH = Math.max(...API_FILE_NAMES.map(file => file.length))
+const POWERSHELL_SEGMENT_HEAD_RE = /^\s*(?:(?:\(|!|then|else|do)\s+)*(?:(?:env|command|exec|nohup|time|nice|timeout|sudo)\s+(?:-[^\s]+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:[A-Za-z0-9_./\\-]*[\\/])?(?:pwsh|powershell)(?:\.exe)?(?=\s|$)/i
+const POWERSHELL_CMDLET_HEAD_RE = /^\s*(?:get|set|copy|move|remove|new|out|write)-[a-z][a-z0-9]*(?=\s|$)/i
+const POWERSHELL_SYNTAX_RE = /\$env:|\$\{env:|\[[a-z_][\w.]*]::/i
+const hasPowerShellSegmentContext = segment => POWERSHELL_SEGMENT_HEAD_RE.test(segment)
+  || POWERSHELL_CMDLET_HEAD_RE.test(segment)
+  || POWERSHELL_SYNTAX_RE.test(segment)
+const hasPowerShellCodeContext = code => /(?:^|[;\n|&(\s])(?:get|set|copy|move|remove|new|out|write)-[a-z][a-z0-9]*(?=\s|$)/i.test(code)
+  || POWERSHELL_SYNTAX_RE.test(code)
 
-function referencesApiFile(text) {
-  // Shell expansions and string operations can extend or trim a filename.
-  for (const [, suffix] of text.matchAll(/api-(?=([\w.-]*))/g)) {
-    const name = `api-${suffix}`
-    if (API_FILE_NAMES.some(file => file.startsWith(name) || name.startsWith(file))) return true
+const searchPathPatterns = (name, args) => {
+  if (name === 'glob') return typeof args.pattern === 'string' && args.pattern !== '' ? [args.pattern] : []
+  return [...new Set([args.include, args.glob].filter(value => typeof value === 'string' && value !== ''))]
+}
+
+function shellQuoteStates(text) {
+  const states = new Uint8Array(text.length + 1)
+  let quote = 0
+  let escaped = false
+  for (let i = 0; i < text.length; i += 1) {
+    states[i] = quote
+    const ch = text[i]
+    if (quote === 1) {
+      if (ch === '\'') quote = 0
+      continue
+    }
+    if (quote === 2) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\' && i + 1 < text.length && '"\\$`'.includes(text[i + 1])) {
+        escaped = true
+      } else if (ch === '"') {
+        quote = 0
+      }
+      continue
+    }
+    if (ch === '\'') quote = 1
+    else if (ch === '"') quote = 2
+  }
+  states[text.length] = quote
+  return states
+}
+
+export function referencesApiFile(text, { powerShell = false } = {}) {
+  if (!/api-/i.test(text)) return false
+  // Shell expansions and string operations can extend or trim a filename. Bare
+  // `api-` alone is not such evidence; shell syntax after it may still continue it.
+  const protectedName = name => API_FILE_NAMES.some(file => file.startsWith(name) || name.startsWith(file))
+  const quoteStates = shellQuoteStates(text)
+  const len = text.length
+  const joinPositions = new Set()
+  if (powerShell) {
+    for (const match of text.matchAll(/(?:^|[\s)\]'"])-join\b/gi)) {
+      const at = match.index + match[0].length - 5
+      if (quoteStates[at] === 0) joinPositions.add(at)
+    }
+  } else {
+    // Scope PowerShell `-join` detection to each unquoted shell command segment so
+    // quoted mentions of `pwsh` or a separate later `pwsh` command cannot taint Bash args.
+    let segStart = 0
+    const collectSegmentJoins = (start, end) => {
+      let unquoted = ''
+      for (let k = start; k < end; k += 1) unquoted += quoteStates[k] === 0 ? text[k] : ' '
+      if (!hasPowerShellSegmentContext(unquoted)) return
+      for (const match of unquoted.matchAll(/(?:^|[\s)\]'"])-join\b/gi)) {
+        const at = start + match.index + match[0].length - 5
+        if (quoteStates[at] === 0) joinPositions.add(at)
+      }
+    }
+    for (let i = 0; i <= len; i += 1) {
+      if (i === len || (quoteStates[i] === 0 && ';\n|&'.includes(text[i]))) {
+        if (i > segStart) collectSegmentJoins(segStart, i)
+        segStart = i + 1
+      }
+    }
+  }
+  const skipSpace = (start) => {
+    let i = start
+    while (i < len && /\s/.test(text[i])) i += 1
+    return i
+  }
+  const hasJoinBeforeBoundary = (start) => {
+    if (joinPositions.size === 0) return false
+    for (let i = start; i < len; i += 1) {
+      if (quoteStates[i] === 0 && ';\n|&'.includes(text[i])) return false
+      if (joinPositions.has(i)) return true
+    }
+    return false
+  }
+  const hasCompositionAfterQuote = (start) => {
+    const i = skipSpace(start)
+    if (text[i] === '+') return true
+    if (text.slice(i, i + 7).toLowerCase() === '.concat' && text[skipSpace(i + 7)] === '(') return true
+    if (text[i] === '.' && (text[skipSpace(i + 1)] === '\'' || text[skipSpace(i + 1)] === '"')) return true
+    if (text[i] !== ',') return false
+    return hasJoinBeforeBoundary(start)
+  }
+  for (const match of text.matchAll(/api-/g)) {
+    const at = match.index + match[0].length
+    const direct = /^[\w.-]*/.exec(text.slice(at, at + API_FILE_MAX_LENGTH + 1))[0]
+    if (direct !== '') {
+      if (protectedName(`api-${direct}`)) return true
+      continue
+    }
+    if ((text[at] === '\'' || text[at] === '"') && hasCompositionAfterQuote(at + 1)) return true
+    const quotedHere = quoteStates[match.index] !== 0
+    let continued = ''
+    for (let i = at; i < text.length; i += 1) {
+      const ch = text[i]
+      if (ch === '\'' || ch === '"') continue
+      if (/[\w.-]/.test(ch)) {
+        continued += ch
+        if (continued.length > API_FILE_MAX_LENGTH) break
+        continue
+      }
+      if (ch === '\\') {
+        if (!quotedHere) {
+          if (i + 1 < text.length && /[\w.-]/.test(text[i + 1])) continue
+          return true
+        }
+        break
+      }
+      if ('*?[{`$'.includes(ch)) return true
+      break
+    }
+    if (continued !== '' && protectedName(`api-${continued}`)) return true
+  }
+  return false
+}
+
+function referencesApiFileInCode(code, { powerShell = false, comments = undefined } = {}) {
+  if (typeof code !== 'string' || code === '' || !/api-/i.test(code)) return false
+  const commentStyle = comments ?? (powerShell ? 'pwsh' : undefined)
+  const tokens = scanCodeTokens(code, undefined, { lines: true, comments: commentStyle })
+  const len = tokens.length
+  if (len === 0) return false
+  const closeForOpen = new Int32Array(len).fill(-1)
+  const openForClose = new Int32Array(len).fill(-1)
+  const stack = []
+  const openBracket = { '(': ')', '[': ']', '{': '}' }
+  for (let i = 0; i < len; i += 1) {
+    const value = tokens[i].value
+    if (tokens[i].kind === 'punct' && value in openBracket) {
+      stack.push([value, i])
+    } else if (tokens[i].kind === 'punct' && (value === ')' || value === ']' || value === '}')) {
+      const top = stack.at(-1)
+      if (top !== undefined && openBracket[top[0]] === value) {
+        const [, open] = stack.pop()
+        closeForOpen[open] = i
+        openForClose[i] = open
+      }
+    }
+  }
+
+  const continuesExpression = (before, after) => ['+', '%', '.', ',', '='].includes(before.value)
+    || ['+', '%', '.', ','].includes(after.value)
+  const lineIndents = [0]
+  for (const lineText of code.split(/\r\n|[\n\r\u2028\u2029]/)) {
+    const lead = /^[ \t]*/.exec(lineText)[0]
+    lineIndents.push(lead.length)
+  }
+  const statementAt = new Uint32Array(len)
+  const blockPathAt = new Array(len)
+  const delimStack = []
+  const blockStack = [0]
+  let currentBlockPath = [0]
+  let nextBlockId = 1
+  let statement = 0
+  let boundaryBeforeNext = false
+  for (let i = 0; i < len; i += 1) {
+    const value = tokens[i].value
+    const isPunct = tokens[i].kind === 'punct'
+    const inBlock = delimStack.length === 0 || delimStack[delimStack.length - 1] === '{'
+    if (isPunct && value === '}' && inBlock) {
+      if (delimStack.length > 0) delimStack.pop()
+      if (blockStack.length > 1) {
+        blockStack.pop()
+        currentBlockPath = blockStack.slice()
+      }
+      statement += 1
+      boundaryBeforeNext = true
+    } else if (i > 0) {
+      const newlineBoundary = inBlock && tokens[i].line > tokens[i - 1].line && !continuesExpression(tokens[i - 1], tokens[i])
+      if (boundaryBeforeNext || newlineBoundary) {
+        statement += 1
+        boundaryBeforeNext = false
+      }
+    }
+    statementAt[i] = statement
+    blockPathAt[i] = currentBlockPath
+    if (isPunct && (value === '(' || value === '[')) {
+      delimStack.push(value)
+    } else if (isPunct && (value === ')' || value === ']')) {
+      const match = value === ')' ? '(' : '['
+      let blockPopped = false
+      while (delimStack.length > 0) {
+        const popped = delimStack.pop()
+        if (popped === '{' && blockStack.length > 1) {
+          blockStack.pop()
+          blockPopped = true
+        }
+        if (popped === match) break
+      }
+      if (blockPopped) currentBlockPath = blockStack.slice()
+    } else if (isPunct && value === '{') {
+      delimStack.push('{')
+      blockStack.push(nextBlockId)
+      currentBlockPath = blockStack.slice()
+      nextBlockId += 1
+      boundaryBeforeNext = true
+    } else if (isPunct && value === '}' && !inBlock) {
+      while (delimStack.length > 0) {
+        const popped = delimStack.pop()
+        if (popped === '{') {
+          if (blockStack.length > 1) {
+            blockStack.pop()
+            currentBlockPath = blockStack.slice()
+          }
+          break
+        }
+      }
+    }
+    if ((delimStack.length === 0 || delimStack[delimStack.length - 1] === '{') && value === ';') {
+      boundaryBeforeNext = true
+    }
+  }
+  const sameStatement = (a, b) => a >= 0 && b >= 0 && a < len && b < len && statementAt[a] === statementAt[b]
+
+  const rangeDiff = new Int32Array(len + 1)
+  const markRange = (first, last) => {
+    if (first < 0 || last < first || first >= len) return
+    const end = Math.min(last, len - 1)
+    rangeDiff[first] += 1
+    rangeDiff[end + 1] -= 1
+  }
+  const powerShellContext = powerShell || hasPowerShellCodeContext(code)
+  for (let i = 0; i < len; i += 1) {
+    const tok = tokens[i]
+    if (tok.kind === 'id' && /^(?:join|concat)$/i.test(tok.value)) {
+      if (tokens[i + 1]?.kind === 'punct' && tokens[i + 1].value === '(' && closeForOpen[i + 1] !== -1) {
+        markRange(i + 1, closeForOpen[i + 1])
+      }
+      if (tokens[i - 1]?.kind === 'punct' && tokens[i - 1].value === '.') {
+        const receiverEnd = i - 2
+        if ((tokens[receiverEnd]?.value === ')' || tokens[receiverEnd]?.value === ']') && openForClose[receiverEnd] !== -1) {
+          markRange(openForClose[receiverEnd], receiverEnd)
+        } else if (tokens[receiverEnd]?.kind === 'str') {
+          markRange(receiverEnd, receiverEnd)
+        }
+      }
+    }
+    if (powerShellContext && tok.value === '-' && tokens[i + 1]?.kind === 'id' && tokens[i + 1].value.toLowerCase() === 'join') {
+      const before = i - 1
+      if ((tokens[before]?.value === ')' || tokens[before]?.value === ']') && openForClose[before] !== -1) {
+        markRange(openForClose[before], before)
+      }
+      const after = i + 2
+      if ((tokens[after]?.value === '(' || tokens[after]?.value === '[') && closeForOpen[after] !== -1) {
+        markRange(after, closeForOpen[after])
+      }
+    }
+  }
+  const inComposition = new Uint8Array(len)
+  let depth = 0
+  for (let i = 0; i < len; i += 1) {
+    depth += rangeDiff[i]
+    if (depth > 0) inComposition[i] = 1
+  }
+
+  const nextNonCloser = new Int32Array(len + 1)
+  nextNonCloser[len] = len
+  for (let i = len - 1; i >= 0; i -= 1) {
+    nextNonCloser[i] = (tokens[i].value === ')' || tokens[i].value === ']' || tokens[i].value === '}') ? nextNonCloser[i + 1] : i
+  }
+  const prevNonOpener = new Int32Array(len)
+  for (let i = 0; i < len; i += 1) {
+    prevNonOpener[i] = (tokens[i].value === '(' || tokens[i].value === '[' || tokens[i].value === '{') ? (i > 0 ? prevNonOpener[i - 1] : -1) : i
+  }
+  const composedAt = (idx) => {
+    if (inComposition[idx] === 1) return true
+    const nextScanned = nextNonCloser[idx + 1]
+    const nextIdx = sameStatement(idx, nextScanned) ? nextScanned : len
+    const next = tokens[nextIdx]
+    const prevScanned = idx > 0 ? prevNonOpener[idx - 1] : -1
+    const prevIdx = sameStatement(idx, prevScanned) ? prevScanned : -1
+    const prev = prevIdx >= 0 ? tokens[prevIdx] : undefined
+    if (next?.kind === 'str' || prev?.kind === 'str') return true
+    if (next?.value === '+' || next?.value === '%' || prev?.value === '+' || prev?.value === '%') return true
+    if (next?.value === '.' && sameStatement(idx, nextIdx + 1) && tokens[nextIdx + 1]?.kind === 'id' && /^(?:concat|join)$/i.test(tokens[nextIdx + 1].value)) return true
+    return false
+  }
+
+  const apiUse = (value) => {
+    const folded = fold(value)
+    const uses = []
+    for (let at = folded.indexOf('api-'); at !== -1; at = folded.indexOf('api-', at + 1)) {
+      const before = at === 0 ? '' : folded[at - 1]
+      if (before !== '' && /[\w.-]/.test(before)) continue
+      const after = at + 4 >= folded.length ? '' : folded[at + 4]
+      const bare = after === '' || !/[\w.-]/.test(after)
+      const dynamicTail = after === '$' || after === '%' || after === '{'
+      if (bare || dynamicTail) uses.push({ bare, dynamicTail })
+    }
+    return uses
+  }
+
+  const assignmentTargetAt = (eqIdx) => {
+    if (tokens[eqIdx]?.value !== '=') return undefined
+    if (tokens[eqIdx + 1]?.value === '=' || tokens[eqIdx + 1]?.value === '>') return undefined
+    if (['=', '+', '-', '*', '/', '%', '!', '<', '>'].includes(tokens[eqIdx - 1]?.value)) return undefined
+    const targetIdx = eqIdx > 0 ? prevNonOpener[eqIdx - 1] : -1
+    return tokens[targetIdx]?.kind === 'id' ? tokens[targetIdx].value : undefined
+  }
+
+  const statements = []
+  for (let i = 0; i < len; i += 1) {
+    const id = statementAt[i]
+    if (statements[id] === undefined) statements[id] = []
+    statements[id].push(i)
+  }
+
+  const commonPrefix = (a, b) => {
+    const out = []
+    const limit = Math.min(a.length, b.length)
+    for (let k = 0; k < limit; k += 1) {
+      if (a[k] !== b[k]) break
+      out.push(a[k])
+    }
+    return out
+  }
+  const CONTROL_HEADER_KEYWORDS = new Set(['if', 'else', 'elif', 'while', 'for', 'try', 'catch', 'finally'])
+  const indentStack = [{ indent: 0, id: 0 }]
+  let nextIndentBlockId = 1
+  const tainted = new Map()
+  let nextStmtConditional = false
+  for (const indexes of statements) {
+    if (indexes === undefined) continue
+    const firstTok = tokens[indexes[0]]
+    const lastTok = tokens[indexes[indexes.length - 1]]
+    const stmtConditional = nextStmtConditional
+    const stmtIndent = lineIndents[firstTok.line] ?? 0
+    while (indentStack.length > 1 && indentStack[indentStack.length - 1].indent > stmtIndent) {
+      indentStack.pop()
+    }
+    if (stmtIndent > indentStack[indentStack.length - 1].indent) {
+      indentStack.push({ indent: stmtIndent, id: nextIndentBlockId })
+      nextIndentBlockId += 1
+    }
+    const curIndentPath = indentStack.map(frame => frame.id)
+    const curIndentBlockId = curIndentPath[curIndentPath.length - 1]
+    nextStmtConditional = firstTok?.kind === 'id'
+      && CONTROL_HEADER_KEYWORDS.has(firstTok.value)
+      && lastTok?.value !== '{'
+      && lastTok?.value !== ';'
+    for (let pos = 0; pos < indexes.length; pos += 1) {
+      const i = indexes[pos]
+      const tok = tokens[i]
+      if (tok.value === '=') {
+        const target = assignmentTargetAt(i)
+        if (target !== undefined) {
+          let rhsHasApi = false
+          let rhsUsesTainted = false
+          let rhsDepth = 0
+          for (let rhsPos = pos + 1; rhsPos < indexes.length; rhsPos += 1) {
+            const rhsIdx = indexes[rhsPos]
+            const rhs = tokens[rhsIdx]
+            if (rhs.kind === 'punct') {
+              if (rhs.value === '(' || rhs.value === '[' || rhs.value === '{') {
+                rhsDepth += 1
+              } else if (rhs.value === ')' || rhs.value === ']' || rhs.value === '}') {
+                if (rhsDepth === 0) break
+                rhsDepth -= 1
+              }
+            }
+            if (rhsDepth === 0 && (rhs.value === ',' || rhs.value === ';')) break
+            if (rhs.kind === 'str' && apiUse(rhs.value).some(use => use.bare)) rhsHasApi = true
+            if (rhs.kind === 'id' && tainted.has(rhs.value)) rhsUsesTainted = true
+          }
+          const curBlockPath = blockPathAt[i]
+          const curBlockId = curBlockPath[curBlockPath.length - 1]
+          const isUnconditionalAssign = !stmtConditional && (
+            pos === 1
+            || (pos === 2 && firstTok?.kind === 'id' && (firstTok.value === 'let' || firstTok.value === 'var' || firstTok.value === 'const'))
+          )
+          if (rhsHasApi || rhsUsesTainted) {
+            const prev = tainted.get(target)
+            tainted.set(target, prev === undefined
+              ? { blockPath: curBlockPath, indentPath: curIndentPath }
+              : { blockPath: commonPrefix(prev.blockPath, curBlockPath), indentPath: commonPrefix(prev.indentPath, curIndentPath) })
+          } else if (isUnconditionalAssign) {
+            const prev = tainted.get(target)
+            const braceDominates = prev !== undefined && prev.blockPath.includes(curBlockId)
+            const indentDominates = prev !== undefined && (
+              (prev.blockPath.length > 1 && curBlockPath.length > 1)
+              || prev.indentPath.includes(curIndentBlockId)
+            )
+            if (braceDominates && indentDominates) {
+              tainted.delete(target)
+            }
+          }
+        }
+      }
+      if (tok.kind === 'str') {
+        const uses = apiUse(tok.value)
+        if (uses.some(use => use.dynamicTail)) return true
+        if (uses.some(use => use.bare) && composedAt(i)) return true
+      }
+      if (tok.kind === 'id' && tainted.has(tok.value) && composedAt(i)) return true
+    }
   }
   return false
 }
@@ -1182,17 +1589,12 @@ function hasDirectHostModuleAccess(code) {
   return false
 }
 
-const HOST_UNAMBIGUOUS_FILES = [
-  'chat-index.sqlite', 'usage.sqlite', 'coordination.sqlite',
-  '.credentials.yaml', 'api-tokens.json', 'api-token-usage.json',
-  'api-endpoint.json', 'api-config.json', 'api-audit.jsonl', 'api-runs.json', 'api-uploads',
-  'secrets.lock', 'state.lock', 'secret-refs', 'secret-files',
-]
+const HOST_UNAMBIGUOUS_FILES = PRIVACY_LISTS.hostUnambiguousFiles
 const HOST_UNAMBIGUOUS_FILE_SET = new Set(HOST_UNAMBIGUOUS_FILES.map(fold))
-const HOME_GENERIC_FILES = ['secrets.json', 'state.json', '.env', 'mcp.json', 'telemetry.json']
-const DSH_GENERIC_FILES = ['.env', 'credentials']
-const HOST_GENERIC_FILES = [...new Set([...HOME_GENERIC_FILES, ...DSH_GENERIC_FILES])]
-const BARE_KNOWN_HOST_DIRS = new Set(['credentials', 'secret-refs', 'secret-files', 'api-uploads'])
+const HOME_GENERIC_FILES = PRIVACY_LISTS.homeGenericFiles
+const DSH_GENERIC_FILES = PRIVACY_LISTS.dshGenericFiles
+const HOST_GENERIC_FILES = PRIVACY_LISTS.hostGenericFiles
+const BARE_KNOWN_HOST_DIRS = new Set(PRIVACY_LISTS.bareKnownHostDirs)
 
 const isHomeVarKey = key => typeof key === 'string' && /^(?:HOME|USERPROFILE)$/i.test(key)
 
@@ -1270,28 +1672,139 @@ function joinCodeSegments(segments, isResolve) {
   return acc
 }
 
+const JS_REGEX_PREFIX_CHARS = new Set(['(', '[', '{', '}', ',', ':', '=', ';', '?', '!', '&', '|', '<', '>', '*', '%', '^', '~', '...'])
+const JS_REGEX_PREFIX_KEYWORDS = new Set(['return', 'case', 'throw', 'in', 'typeof', 'void', 'delete', 'new', 'await', 'yield', 'else', 'do', 'export', 'default'])
+const JS_DECL_KEYWORDS = new Set(['var', 'let', 'const'])
+const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with'])
+const JS_UNICODE_ID_START_RE = /^\p{ID_Start}$/u
+const JS_UNICODE_ID_CONTINUE_RE = /^\p{ID_Continue}$/u
+
 // Single-pass O(n) tokenizer for codePathCandidates — never rescans unclosed delimiters.
-function scanCodeTokens(text, vars) {
+function scanCodeTokens(text, vars, { lines = false, comments = undefined } = {}) {
   const tokens = []
   const len = text.length
+  const jsComments = comments === 'js'
+  const isBreak = c => c === '\n' || c === '\r' || (jsComments && (c === '\u2028' || c === '\u2029'))
+  const parenControlStack = []
   let i = 0
+  let line = 1
+  let noMoreJsBlockClose = false
+  let noMorePwshBlockClose = false
+  let noRegexCloseLine = -1
+  let noBracketCloseLine = -1
+  const isMemberPropAt = (idIdx) => {
+    const prev = tokens[idIdx - 1]
+    if (prev === undefined) return false
+    if (prev.kind === 'punct' && prev.value === '.') return true
+    if (prev.kind === 'other' && prev.value === '#') {
+      const before = tokens[idIdx - 2]
+      return before?.kind === 'punct' && before.value === '.'
+    }
+    return false
+  }
+  const isForOfLhsEnd = (idx) => {
+    const tok = tokens[idx]
+    if (tok === undefined) return false
+    if (tok.kind === 'punct') {
+      return tok.value === ']' || tok.value === '}' || (tok.value === ')' && !tok._controlClose)
+    }
+    if (tok.kind === 'id') {
+      return isMemberPropAt(idx)
+        || (!JS_REGEX_PREFIX_KEYWORDS.has(tok.value) && !JS_DECL_KEYWORDS.has(tok.value))
+    }
+    return false
+  }
+  const push = (kind, value, startLine, extra) => {
+    const token = extra === undefined ? { kind, value } : { kind, value, ...extra }
+    if (lines) token.line = startLine
+    if (jsComments) {
+      if (kind === 'punct' && value === '(') {
+        const prevIdx = tokens.length - 1
+        const prev = tokens[prevIdx]
+        const isForAwait = prev?.kind === 'id'
+          && prev.value === 'await'
+          && !isMemberPropAt(prevIdx)
+          && tokens[prevIdx - 1]?.kind === 'id'
+          && tokens[prevIdx - 1].value === 'for'
+          && !isMemberPropAt(prevIdx - 1)
+        const isDirectControl = prev?.kind === 'id'
+          && JS_CONTROL_PAREN_KEYWORDS.has(prev.value)
+          && !isMemberPropAt(prevIdx)
+        const frameKind = isForAwait ? 'for' : (isDirectControl ? (prev.value === 'for' ? 'for' : 'ctrl') : '')
+        parenControlStack.push({ kind: frameKind, sawSemi: false, sawTopEq: false, sawOf: false, nested: 0 })
+      } else if (kind === 'punct' && value === ')') {
+        const frame = parenControlStack.pop()
+        token._controlClose = Boolean(frame?.kind)
+      } else {
+        const top = parenControlStack[parenControlStack.length - 1]
+        if (top?.kind === 'for') {
+          if (kind === 'punct' && (value === '{' || value === '[')) {
+            top.nested += 1
+          } else if (kind === 'punct' && (value === '}' || value === ']') && top.nested > 0) {
+            top.nested -= 1
+          } else if (top.nested === 0 && kind === 'other' && value === ';') {
+            top.sawSemi = true
+          } else if (top.nested === 0 && kind === 'punct' && value === '=') {
+            top.sawTopEq = true
+          } else if (top.nested === 0 && !top.sawSemi && !top.sawTopEq && !top.sawOf
+            && kind === 'id' && value === 'of' && !isMemberPropAt(tokens.length) && isForOfLhsEnd(tokens.length - 1)) {
+            token._forOfSep = true
+            top.sawOf = true
+          }
+        }
+      }
+    }
+    tokens.push(token)
+  }
+  const canStartJsRegex = () => {
+    const prevIdx = tokens.length - 1
+    const prev = tokens[prevIdx]
+    if (prev === undefined) return true
+    if (prev.kind === 'id') {
+      if (isMemberPropAt(prevIdx)) return false
+      if (prev.value === 'of') return prev._forOfSep === true
+      return JS_REGEX_PREFIX_KEYWORDS.has(prev.value)
+    }
+    if (prev.kind === 'str') return false
+    if (prev.value === ')') return prev._controlClose === true
+    if (prev.value === '+' || prev.value === '-') {
+      const prev2 = tokens[tokens.length - 2]
+      if (prev2?.value === prev.value && prev2.line === prev.line) return prev.line < line
+      return true
+    }
+    return JS_REGEX_PREFIX_CHARS.has(prev.value)
+  }
   while (i < len) {
     const ch = text[i]
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v') {
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
       i += 1
+      continue
+    }
+    if (isBreak(ch)) {
+      if (ch === '\r' && text[i + 1] === '\n') i += 2
+      else i += 1
+      line += 1
       continue
     }
     if (ch === '\'' || ch === '"' || ch === '`') {
       const start = i
+      const startLine = line
       i += 1
       let closed = false
       while (i < len) {
         const sc = text[i]
         if (sc === '\\' && i + 1 < len) {
+          if (text[i + 1] === '\r' && text[i + 2] === '\n') { line += 1; i += 3; continue }
+          if (isBreak(text[i + 1])) line += 1
           i += 2
           continue
         }
         if (sc === '\r' || sc === '\n') break
+        if (jsComments && (sc === '\u2028' || sc === '\u2029')) {
+          line += 1
+          i += 1
+          continue
+        }
         if (sc === ch) {
           closed = true
           i += 1
@@ -1301,32 +1814,142 @@ function scanCodeTokens(text, vars) {
       }
       if (closed) {
         const unquoted = unquoteCodeLiteralWithMeta(text.slice(start, i), vars)
-        if (unquoted !== undefined) tokens.push({ kind: 'str', value: unquoted.value, hasHome: unquoted.hasHome })
+        if (unquoted !== undefined) push('str', unquoted.value, startLine, { hasHome: unquoted.hasHome })
       }
       continue
     }
-    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
-      const start = i
+    if (jsComments && ch === '/') {
+      if (text[i + 1] === '/') {
+        i += 2
+        while (i < len && !isBreak(text[i])) i += 1
+        continue
+      }
+      if (text[i + 1] === '*') {
+        if (!noMoreJsBlockClose) {
+          let j = i + 2
+          let blockLines = 0
+          let closedBlock = false
+          while (j < len) {
+            if (text[j] === '*' && text[j + 1] === '/') {
+              j += 2
+              closedBlock = true
+              break
+            }
+            if (isBreak(text[j])) {
+              if (text[j] === '\r' && text[j + 1] === '\n') j += 2
+              else j += 1
+              blockLines += 1
+              continue
+            }
+            j += 1
+          }
+          if (closedBlock) {
+            i = j
+            line += blockLines
+            continue
+          }
+          noMoreJsBlockClose = true
+        }
+      } else if (line !== noRegexCloseLine && canStartJsRegex()) {
+        let j = i + 1
+        let inClass = false
+        let closedRegex = false
+        while (j < len) {
+          const rc = text[j]
+          if (isBreak(rc)) break
+          if (rc === '\\' && j + 1 < len && !isBreak(text[j + 1])) {
+            j += 2
+            continue
+          }
+          if (rc === '[' && !inClass) {
+            if (line === noBracketCloseLine) {
+              inClass = true
+              break
+            }
+            inClass = true
+          } else if (rc === ']' && inClass) {
+            inClass = false
+          } else if (rc === '/' && !inClass) {
+            closedRegex = true
+            j += 1
+            break
+          }
+          j += 1
+        }
+        if (closedRegex) {
+          while (j < len && /[a-z]/i.test(text[j])) j += 1
+          push('other', 'regex', line)
+          i = j
+          continue
+        }
+        if (inClass) noBracketCloseLine = line
+        else noRegexCloseLine = line
+      }
+    }
+    if ((comments === 'hash' || comments === 'pwsh') && ch === '#') {
       i += 1
+      while (i < len && text[i] !== '\n' && text[i] !== '\r') i += 1
+      continue
+    }
+    if (comments === 'pwsh' && ch === '<' && text[i + 1] === '#' && !noMorePwshBlockClose) {
+      let j = i + 2
+      let blockLines = 0
+      let closedBlock = false
+      while (j < len) {
+        if (text[j] === '#' && text[j + 1] === '>') {
+          j += 2
+          closedBlock = true
+          break
+        }
+        if (text[j] === '\r' && text[j + 1] === '\n') { j += 2; blockLines += 1; continue }
+        if (text[j] === '\n' || text[j] === '\r') blockLines += 1
+        j += 1
+      }
+      if (closedBlock) {
+        i = j
+        line += blockLines
+        continue
+      }
+      noMorePwshBlockClose = true
+    }
+    if (jsComments && ch === '.' && text[i + 1] === '.' && text[i + 2] === '.') {
+      push('punct', '...', line)
+      i += 3
+      continue
+    }
+    const isAsciiIdStart = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_' || (jsComments && ch === '$')
+    let idStartStep = isAsciiIdStart ? 1 : 0
+    if (idStartStep === 0 && jsComments && ch.charCodeAt(0) > 127) {
+      const cp = text.codePointAt(i)
+      if (JS_UNICODE_ID_START_RE.test(String.fromCodePoint(cp))) idStartStep = cp > 0xffff ? 2 : 1
+    }
+    if (idStartStep > 0) {
+      const start = i
+      const startLine = line
+      i += idStartStep
       while (i < len) {
         const ic = text[i]
-        if ((ic >= 'A' && ic <= 'Z') || (ic >= 'a' && ic <= 'z') || (ic >= '0' && ic <= '9') || ic === '_') {
+        if ((ic >= 'A' && ic <= 'Z') || (ic >= 'a' && ic <= 'z') || (ic >= '0' && ic <= '9') || ic === '_' || (jsComments && ic === '$')) {
           i += 1
+        } else if (jsComments && ic.charCodeAt(0) > 127) {
+          const cp = text.codePointAt(i)
+          if (JS_UNICODE_ID_CONTINUE_RE.test(String.fromCodePoint(cp))) i += cp > 0xffff ? 2 : 1
+          else break
         } else {
           break
         }
       }
-      tokens.push({ kind: 'id', value: text.slice(start, i) })
+      push('id', text.slice(start, i), startLine)
       continue
     }
     if (ch === '+' || ch === '/' || ch === ',' || ch === '(' || ch === ')'
       || ch === '[' || ch === ']' || ch === '{' || ch === '}'
       || ch === '.' || ch === ':' || ch === '$' || ch === '=') {
-      tokens.push({ kind: 'punct', value: ch })
+      push('punct', ch, line)
       i += 1
       continue
     }
-    tokens.push({ kind: 'other', value: ch })
+    push('other', ch, line)
     i += 1
   }
   return tokens
@@ -2574,6 +3197,7 @@ function extractInlineInterpreterScripts(tokens) {
   const cmd = normalizeCommandName(tokens[cmdIdx].value)
   if (!INLINE_INTERPRETER_RE.test(cmd)) return []
   const scripts = []
+  const powerShell = cmd === 'pwsh' || cmd === 'powershell'
   for (let i = cmdIdx + 1; i < tokens.length; i += 1) {
     const tok = tokens[i]
     if (tok.redir) continue
@@ -2615,7 +3239,12 @@ function extractInlineInterpreterScripts(tokens) {
       }
     }
   }
-  return scripts
+  const comments = (cmd === 'node' || cmd === 'nodejs' || cmd === 'deno' || cmd === 'bun')
+    ? 'js'
+    : (powerShell
+      ? 'pwsh'
+      : (/^python|^py$/i.test(cmd) || cmd === 'ruby' || cmd === 'perl' ? 'hash' : undefined))
+  return scripts.map(script => ({ text: script, powerShell, comments }))
 }
 
 const ALWAYS_RECURSIVE_CMDS = new Set(['rg', 'ag', 'ack', 'fd', 'fdfind', 'find', 'tree', 'du', 'tar', 'rsync'])
@@ -4071,58 +4700,15 @@ export function install(rt) {
     bot.archivePath,
   ].filter(Boolean).map(dir => spellings(dir, memo))).then(list => list.flat())
 
-  const sharedFiles = memo => Promise.all([
+  const sharedFiles = memo => Promise.all([...new Set([
     rt.statePath,
-    join(rt.home, 'state.json'),
-    join(rt.home, 'state.lock'),
-    join(rt.home, 'chat-index.sqlite'),
-    join(rt.home, 'chat-index.sqlite-wal'),
-    join(rt.home, 'chat-index.sqlite-shm'),
-    join(rt.home, 'chat-index.sqlite-journal'),
-    join(rt.home, 'usage.sqlite'),
-    join(rt.home, 'usage.sqlite-wal'),
-    join(rt.home, 'usage.sqlite-shm'),
-    join(rt.home, 'usage.sqlite-journal'),
-    join(rt.home, 'coordination.sqlite'),
-    join(rt.home, 'coordination.sqlite-wal'),
-    join(rt.home, 'coordination.sqlite-shm'),
-    join(rt.home, 'coordination.sqlite-journal'),
-    join(rt.home, 'inflight.json'),
-    join(rt.home, 'learning', 'state.json'),
-    join(rt.home, 'ocr.json'),
-    join(rt.home, 'secrets.json'),
-    join(rt.home, 'secrets.lock'),
-    join(rt.home, 'api-tokens.json'),
-    // The lastUsedAt sidecar carries token IDs and usage timestamps, so it gets
-    // exactly the same file/search/shell protection as api-tokens.json itself
-    // (its atomic-write *.tmp variants ride the same prefix rules).
-    join(rt.home, 'api-token-usage.json'),
-    join(rt.home, 'mcp.json'),
-    join(rt.home, 'api-config.json'),
-    join(rt.home, 'api-audit.jsonl'),
-    join(rt.home, 'api-runs.json'),
-    join(rt.home, 'api-endpoint.json'),
-    join(rt.home, 'memory', 'journal.jsonl'),
-    join(rt.home, 'memory', 'journal.torn'),
-    join(rt.home, 'memory', 'pending.json'),
-    join(rt.home, 'logs', 'diagnostics.jsonl'),
-    join(rt.home, 'telemetry.json'),
-  ].filter(Boolean).map(file => spellings(file, memo))).then(list => list.flat())
+    ...PRIVACY_LISTS.sharedBotHomeFiles.map(rel => joinManifestPath(rt.home, rel)),
+  ].filter(Boolean))].map(file => spellings(file, memo))).then(list => list.flat())
 
   // Cross-Bot host directories whose entries may not carry a Bot/Session id in their filename.
-  const sharedDirs = memo => Promise.all([
-    join(rt.home, 'api-uploads'),
-    join(rt.home, 'task-reports'),
-    join(rt.home, 'reports'),
-    join(rt.home, 'transfer-wal'),
-    join(rt.home, 'im'),
-    join(rt.home, 'group-lines'),
-    join(rt.home, 'group-logs'),
-    join(rt.home, 'handoff-results'),
-    join(rt.home, 'segment-notes'),
-    join(rt.home, 'ledger'),
-    join(rt.home, 'logs'),
-  ].filter(Boolean).map(dir => spellings(dir, memo))).then(list => list.flat())
+  const sharedDirs = memo => Promise.all(
+    PRIVACY_LISTS.sharedBotHomeDirs.map(rel => joinManifestPath(rt.home, rel)).map(dir => spellings(dir, memo)),
+  ).then(list => list.flat())
 
   const shellPathVars = () => {
     const home = homedir()
@@ -4141,7 +4727,11 @@ export function install(rt) {
   const expandedShellTexts = async (rawText, effectiveBase, vars, _memo, { initialBases, initialLocalVars, isCode = false } = {}) => {
     const forms = new Set()
     const add = (text) => {
-      if (text) forms.add(fold(normalizeSlashes(text)))
+      if (!text) return
+      forms.add(fold(normalizeSlashes(text)))
+      const raw = fold(text)
+      // Slash normalization erases the difference between a path separator and a shell escape.
+      if (/api-(?![\w.-])/.test(raw)) forms.add(raw)
     }
     const baseList = initialBases !== undefined && initialBases.length > 0
       ? initialBases
@@ -5120,8 +5710,7 @@ export function install(rt) {
         const searchBase = (hasDotDotSegment(expandedWhere) || hasDotDotSegment(base))
           ? (walkRealPosixSync(expandedWhere, base) ?? (base === undefined ? resolve(expandedWhere) : resolve(base, expandedWhere)))
           : (base === undefined ? expandedWhere : resolve(base, expandedWhere))
-        const pathPattern = name === 'glob' ? args.pattern : args.glob
-        if (typeof pathPattern === 'string' && pathPattern !== '') {
+        for (const pathPattern of searchPathPatterns(name, args)) {
           const vars = cache.getVars()
           const patMeta = expandShellTokenVariantsWithMeta(pathPattern.replace(/\\/g, '/'), vars, searchBase)
           const expandedPat = patMeta.values[0] ?? pathPattern.replace(/\\/g, '/')
@@ -5384,17 +5973,9 @@ export function install(rt) {
   // Host-owned API credential/audit and telemetry consent files are always off-limits
   // to every Bot, even in teams with no private Bots.
   const apiProtectedSet = async (memo = new Map()) => {
-    const rawFiles = [
-      ...API_FILE_NAMES.filter(file => file !== 'api-uploads').map(file => join(rt.home, file)),
-      join(rt.home, 'mcp.json'),
-      join(rt.home, 'coordination.sqlite'),
-      join(rt.home, 'coordination.sqlite-wal'),
-      join(rt.home, 'coordination.sqlite-shm'),
-      join(rt.home, 'coordination.sqlite-journal'),
-      join(rt.home, 'telemetry.json'),
-    ]
-    const rawFilePrefixes = [join(rt.home, 'api-')]
-    const rawDirs = [join(rt.home, 'api-uploads')]
+    const rawFiles = PRIVACY_LISTS.apiProtectedFiles.map(rel => joinManifestPath(rt.home, rel))
+    const rawFilePrefixes = PRIVACY_LISTS.apiProtectedPrefixes.map(rel => joinManifestPath(rt.home, rel))
+    const rawDirs = PRIVACY_LISTS.apiProtectedDirs.map(rel => joinManifestPath(rt.home, rel))
     const [fileLists, prefixLists, dirLists] = await Promise.all([
       Promise.all(rawFiles.map(file => spellings(file, memo))),
       Promise.all(rawFilePrefixes.map(file => spellings(file, memo))),
@@ -5450,8 +6031,6 @@ export function install(rt) {
     }
     if (SEARCH_TOOLS.includes(name)) {
       const where = expandHome(typeof args.path === 'string' && args.path !== '' ? args.path : '.')
-      const pattern = typeof args.pattern === 'string' ? fold(args.pattern) : ''
-      if (pattern.includes('api-') || pattern.includes('mcp.json') || pattern.includes('coordination.sqlite')) throw closedApi()
       const base = folder()
       const [keys, protectedSet] = await Promise.all([
         spellings(where, memo, base),
@@ -5461,8 +6040,7 @@ export function install(rt) {
       const searchBase = (hasDotDotSegment(where) || hasDotDotSegment(base))
         ? (walkRealPosixSync(where, base) ?? (base === undefined ? resolve(where) : resolve(base, where)))
         : (base === undefined ? where : resolve(base, where))
-      const pathPattern = name === 'glob' ? args.pattern : args.glob
-      if (typeof pathPattern === 'string' && pathPattern !== '') {
+      for (const pathPattern of searchPathPatterns(name, args)) {
         const vars = cache.getVars()
         const patMeta = expandShellTokenVariantsWithMeta(pathPattern.replace(/\\/g, '/'), vars, searchBase)
         const expandedPat = patMeta.values[0] ?? pathPattern.replace(/\\/g, '/')
@@ -5504,7 +6082,11 @@ export function install(rt) {
         initialLocalVars,
         isCode: name === 'run_code',
       })
-      const mentionsApiFile = flats.some(flat => referencesApiFile(flat))
+      const scriptTexts = name === 'run_code'
+        ? [{ text: rawText, powerShell: false, comments: 'js' }]
+        : (name === 'pwsh' ? [{ text: rawText, powerShell: true, comments: 'pwsh' }] : cache.getInlineScripts(rawText))
+      const mentionsApiFile = flats.some(flat => referencesApiFile(flat, { powerShell: name === 'pwsh' }))
+        || scriptTexts.some(script => referencesApiFileInCode(script.text, { powerShell: script.powerShell, comments: script.comments }))
       if (name !== 'run_code' && (mentionsApiFile || flats.some(flat => flat.includes('mcp.json') || flat.includes('coordination.sqlite')))) throw closedApi()
       for (const file of [...protectedSet.files, ...protectedSet.filePrefixes, ...protectedSet.dirs]) {
         const spelled = asShell(file)
@@ -5556,22 +6138,10 @@ export function install(rt) {
     const dshRoots = [rt.dshHome, process.env.DS_BOT_USER_DSH_HOME?.trim()].filter(Boolean)
     const rawFiles = [
       rt.statePath,
-      join(rt.home, 'state.json'),
-      join(rt.home, 'state.lock'),
-      join(rt.home, 'secrets.json'),
-      join(rt.home, 'secrets.lock'),
-      join(rt.home, 'chat-index.sqlite'),
-      join(rt.home, 'chat-index.sqlite-wal'),
-      join(rt.home, 'chat-index.sqlite-shm'),
-      join(rt.home, 'chat-index.sqlite-journal'),
-      join(rt.home, 'usage.sqlite'),
-      join(rt.home, 'usage.sqlite-wal'),
-      join(rt.home, 'usage.sqlite-shm'),
-      join(rt.home, 'usage.sqlite-journal'),
-      join(rt.home, '.env'),
-      ...dshRoots.flatMap(root => [join(root, '.credentials.yaml'), join(root, '.env')]),
+      ...PRIVACY_LISTS.hostProtectedBotHomeFiles.map(rel => joinManifestPath(rt.home, rel)),
+      ...dshRoots.flatMap(root => PRIVACY_LISTS.hostProtectedDshHomeFiles.map(rel => joinManifestPath(root, rel))),
     ].filter(Boolean)
-    const rawDirs = dshRoots.map(root => join(root, 'credentials'))
+    const rawDirs = dshRoots.flatMap(root => PRIVACY_LISTS.hostProtectedDshHomeDirs.map(rel => joinManifestPath(root, rel)))
     const rawContainers = [rt.home, ...dshRoots].filter(Boolean)
     const [fileLists, dirLists, containerLists] = await Promise.all([
       Promise.all([...new Set(rawFiles)].map(file => spellings(file, memo))),
@@ -5637,8 +6207,7 @@ export function install(rt) {
       const searchBase = (hasDotDotSegment(where) || hasDotDotSegment(base))
         ? (walkRealPosixSync(where, base) ?? (base === undefined ? resolve(where) : resolve(base, where)))
         : (base === undefined ? where : resolve(base, where))
-      const pathPattern = name === 'glob' ? args.pattern : args.glob
-      if (typeof pathPattern === 'string' && pathPattern !== '') {
+      for (const pathPattern of searchPathPatterns(name, args)) {
         const vars = cache.getVars()
         const patMeta = expandShellTokenVariantsWithMeta(pathPattern.replace(/\\/g, '/'), vars, searchBase)
         const expandedPat = patMeta.values[0] ?? pathPattern.replace(/\\/g, '/')
@@ -5725,8 +6294,8 @@ export function install(rt) {
         }
         // Only apply bare-filename substring fallback when cwd is the exact protected root
         // itself (never an ancestor like `$HOME`), and never for generic `.env` prose strings.
-        const homeFileNames = ['secrets.json', 'secrets.lock', 'state.json', 'state.lock', 'chat-index.sqlite', 'usage.sqlite']
-        const dshFileNames = ['.credentials.yaml', 'credentials']
+        const homeFileNames = PRIVACY_LISTS.hostRunCodeHomeFileNames
+        const dshFileNames = PRIVACY_LISTS.hostRunCodeDshFileNames
         const mentionsHomeFile = flats.some(flat => homeFileNames.some(f => flat.includes(f)))
         const mentionsDshFile = flats.some(flat => dshFileNames.some(f => flat.includes(f)))
         if ((mentionsHomeFile || mentionsDshFile) && effectiveBase !== undefined) {
@@ -5743,7 +6312,7 @@ export function install(rt) {
         return
       }
       for (const script of cache.getInlineScripts(rawText)) {
-        if (detectInlineInterpreterHostAccess(script, vars, { homeRoot: rt.home, dshRoots })) {
+        if (detectInlineInterpreterHostAccess(script.text, vars, { homeRoot: rt.home, dshRoots })) {
           throw closedHost()
         }
       }
@@ -5869,9 +6438,8 @@ export function install(rt) {
       await checkKeys(keys)
 
       // `grep`'s `pattern` searches file contents, not file paths; only validate
-      // path-like globs (`glob.pattern` or `grep.glob`).
-      const pathPattern = name === 'glob' ? args.pattern : args.glob
-      if (typeof pathPattern === 'string' && pathPattern !== '') {
+      // path-like globs (`glob.pattern`, `grep.include`, or legacy `grep.glob`).
+      for (const pathPattern of searchPathPatterns(name, args)) {
         const vars = cache.getVars()
         const normalizedPat = pathPattern.replace(/\\/g, '/')
         const patMeta = expandShellTokenVariantsWithMeta(normalizedPat, vars, searchBase)
@@ -6327,7 +6895,7 @@ export function install(rt) {
     : false)
 
   Object.assign(rt, {
-    isPrivate, isPrivatePathBlocked, privateClash, prepareRoomFolderCheck, checkPrivacyChange: checkChange, checkBotSettingsAccess, checkNoPrivate, checkWorkVisibility, releaseArchive, archivesView,
+    isPrivate, isPrivacyScopedWork, isPrivatePathBlocked, privateClash, prepareRoomFolderCheck, checkPrivacyChange: checkChange, checkBotSettingsAccess, checkNoPrivate, checkWorkVisibility, releaseArchive, archivesView,
     // The private Bot a real path belongs to, for callers outside the file tools that read
     // a file the user names: a photo must not come out of a folder that is closed.
     privateOwnerOf: (path, options) => ownerOfPath(path, options),

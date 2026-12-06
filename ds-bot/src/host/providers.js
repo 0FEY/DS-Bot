@@ -95,6 +95,18 @@ function normalizeReasoningEfforts(raw) {
   return Object.keys(mapped).some(level => level !== 'off') ? mapped : undefined
 }
 
+function reasoningLevelsFromModelInfo(info) {
+  const efforts = info?.reasoning?.efforts
+  if (!Array.isArray(efforts) || efforts.length === 0) return undefined
+  const levels = []
+  for (const effort of efforts) {
+    const id = typeof effort?.id === 'string' ? effort.id : ''
+    if (!THINKING_LEVELS.has(id) || levels.includes(id)) continue
+    levels.push(id)
+  }
+  return levels.some(level => level !== 'off') ? levels : undefined
+}
+
 function openaiReasoningEfforts(info) {
   const efforts = info?.reasoning?.efforts
   if (!Array.isArray(efforts) || efforts.length === 0) return undefined
@@ -529,7 +541,9 @@ export function install(rt) {
 
   function customProfile(body, known, protocols = PROTOCOLS) {
     if (!protocols.includes(body.api)) throw invalid(`The protocol must be one of ${protocols.join(', ')}`)
-    const models = Array.isArray(body.models) ? body.models.slice(0, MAX_MODELS).map(model => modelEntry(model, known)) : []
+    const rawModels = Array.isArray(body.models) ? body.models : []
+    if (rawModels.length > MAX_MODELS) throw invalid(`At most ${MAX_MODELS} models can be kept`)
+    const models = rawModels.map(model => modelEntry(model, known))
     if (models.length === 0) throw invalid('Add at least one model')
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : ''
@@ -542,6 +556,11 @@ export function install(rt) {
       models,
     }
   }
+
+  // Cached unmodified catalog reasoning level ids per `provider\0modelId`, observed only
+  // when the user layer has no explicit reasoningEfforts override on that model. Stores
+  // supported level ids (never fabricated wire spellings) or `false` for non-reasoning.
+  const nativeCatalogLevels = new Map()
 
   // The models an endpoint (or a provider DSH ships) says it serves. The key typed for
   // the question goes with it and is not stored.
@@ -631,7 +650,7 @@ export function install(rt) {
       displayName: { value: '', placeholder: '' },
       baseURL: { value: '', placeholder: '', env: [] },
       api: { value: '', choices: protocolsOf(section) },
-      models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true },
+      models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true, maxModels: MAX_MODELS },
       retry: { ...retryShapeOf(section, ['providers', '_', 'retryPolicy']) ?? retryShapeOf(undefined, []), value: null, inherited: null },
     }
   }
@@ -734,7 +753,53 @@ export function install(rt) {
           input: Array.isArray(profile?.defaultInput) && profile.defaultInput.length > 0 ? profile.defaultInput : PI_AI_DEFAULTS.input,
         }
     const retry = fields.includes('retryPolicy') ? retryShapeOf(section, sectionPath(entry, 'retryPolicy')) : undefined
-    const reasoningLevels = family === 'pi-ai' && declared ? reasoningLevelsOf(section) : []
+    const isBuiltInGemini = !declared && entry.provider === 'google'
+    const isGemini = api === 'google-generative-ai' || isBuiltInGemini
+    const rawLevels = family === 'pi-ai' ? reasoningLevelsOf(section) : []
+    const reasoningLevels = isBuiltInGemini
+      ? rawLevels.filter(level => ['minimal', 'low', 'medium', 'high'].includes(level))
+      : rawLevels
+    // Surface each built-in pi-ai model's native supported reasoning level ids (without
+    // guessing wire spellings) so the editor can show inherited reasoning state and write
+    // `false` when disabled. Verified non-reasoning models carry `reasoningLevels: false`
+    // to distinguish them from unknown cold-start state over an existing override.
+    const nativeReasoning = new Map()
+    if (family === 'pi-ai' && !declared && !isNew) {
+      const explicitIds = new Set()
+      if (user.modelOverrides && typeof user.modelOverrides === 'object') {
+        for (const [id, override] of Object.entries(user.modelOverrides)) {
+          if (override && typeof override === 'object' && Object.hasOwn(override, 'reasoningEfforts') && override.reasoningEfforts !== undefined) {
+            explicitIds.add(id)
+          }
+        }
+      }
+      if (Array.isArray(user.models)) {
+        for (const item of user.models) {
+          if (item && typeof item === 'object' && typeof item.id === 'string' && Object.hasOwn(item, 'reasoningEfforts') && item.reasoningEfforts !== undefined) {
+            explicitIds.add(item.id)
+          }
+        }
+      }
+      const ids = [...new Set([...installed.slice(0, MAX_MODELS).map(model => model.id), ...catalog.map(model => model.id)])]
+      const toQuery = []
+      for (const id of ids) {
+        const cacheKey = `${entry.provider}\u0000${id}`
+        if (nativeCatalogLevels.has(cacheKey)) {
+          nativeReasoning.set(id, nativeCatalogLevels.get(cacheKey))
+        } else if (!explicitIds.has(id) && typeof ctx.llm.resolveModelInfo === 'function') {
+          toQuery.push([id, cacheKey])
+        }
+      }
+      if (toQuery.length > 0) {
+        await Promise.all(toQuery.map(async ([id, cacheKey]) => {
+          const info = await ctx.llm.resolveModelInfo(entry.provider, id).catch(() => undefined)
+          if (info === undefined) return
+          const levels = reasoningLevelsFromModelInfo(info) ?? false
+          nativeCatalogLevels.set(cacheKey, levels)
+          nativeReasoning.set(id, levels)
+        }))
+      }
+    }
     return {
       id: entry.provider,
       name: entry.displayName,
@@ -766,12 +831,20 @@ export function install(rt) {
           ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
           ...(model.maxTokens ? { maxTokens: model.maxTokens } : {}),
           ...(model.inputModalities ? { input: [...model.inputModalities] } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningLevels: nativeReasoning.get(model.id) } : {}),
         })),
-        served: catalog.map(model => ({ id: model.id, ref: model.ref, name: model.name, ...(model.input ? { input: model.input } : {}) })),
+        served: catalog.map(model => ({
+          id: model.id,
+          ref: model.ref,
+          name: model.name,
+          ...(model.input ? { input: model.input } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningLevels: nativeReasoning.get(model.id) } : {}),
+        })),
         defaults,
         reasoningLevels,
-        levelsOnly: api === 'google-generative-ai',
+        levelsOnly: isGemini,
         listable,
+        maxModels: MAX_MODELS,
       },
       retry: retry === undefined ? null : {
         ...retry,

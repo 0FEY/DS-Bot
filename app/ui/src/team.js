@@ -24,6 +24,7 @@ import {
   createTeamStore,
   createUpdateController,
   EMPTY_PENDING,
+  ownerOfSession,
   pruneRemovedChatDrafts,
   sectionFoldWrites,
   startComputerBridge,
@@ -45,6 +46,7 @@ import { slots } from './slots.js'
 // Memory news and connector states change without a notice on the feed.
 const CATCH_UP_MS = 15_000
 const RECONNECT_NOTICE_MS = 2_000
+const SHOWN_SESSION_KEY = 'ds-bot:desktop-session'
 export const CLASSIC_BROWSER_OWNER = 'classic'
 
 // A selection from a source. The value is kept per snapshot and selector, so React reads
@@ -91,6 +93,9 @@ export function createTeam() {
   // Remember positions in both modes so switching Bot <-> Classic preserves each side.
   let lastTeamSession = null
   let lastAgentSession = null
+  // Session storage survives a reload of this window, including after renderer loss.
+  let restoreSession = null
+  try { restoreSession = globalThis.sessionStorage?.getItem(SHOWN_SESSION_KEY) ?? null } catch { /* storage unavailable */ }
   let terminalNonceSeq = 0
   const agentNewInFlight = new Map()
   const pendingAgentSession = new Map()
@@ -256,19 +261,24 @@ export function createTeam() {
         void refreshClassicSessions()
       }
       // Follow a Bot or group chat onto its new segment when context rolls over or moves to background.
-      // On first load in Bot mode, land on the Main Bot in the same tick as `roster.set` so the
+      // On first load in Bot mode, land on the chosen chat in the same tick as `roster.set` so the
       // team window paints the chat immediately instead of sitting 400 ms on a blank main area.
       const open = shown.getSnapshot()
+      const remembered = restoreSession
+      restoreSession = null
       if (open) {
         const target = indexed.byId[open] ?? indexed.roomsById[open]
         const nextPart = target ? currentPart(target) : open
         if (nextPart && nextPart !== open) show(nextPart)
       } else if (surface.getSnapshot().mode === 'agent') {
         const firstAgent = (indexed.agents ?? [])[0]
-        const latest = firstAgent ? (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0]) : undefined
-        if (latest) show(latest)
+        const target = remembered && indexed.agentOf?.[remembered] !== undefined
+          ? remembered
+          : firstAgent && (latestAgentSession(firstAgent.id) ?? firstAgent.sessions?.[0])
+        if (target) show(target)
       } else {
-        const target = indexed.mainBotId ?? indexed.bots?.[0]?.id
+        const target = (remembered ? (indexed.byId[remembered] ?? indexed.roomsById[remembered])?.id : undefined)
+          ?? indexed.mainBotId ?? indexed.bots?.[0]?.id
         if (target) show(partFor(target))
       }
       pruneSessions(indexed)
@@ -387,6 +397,7 @@ export function createTeam() {
             endLine: Number.isInteger(meta.endLine) && meta.endLine > 0 ? meta.endLine : null,
             lineNonce: 0,
             sessionId: typeof meta.sessionId === 'string' && meta.sessionId !== '' ? meta.sessionId : null,
+            botId: typeof meta.botId === 'string' && meta.botId !== '' ? meta.botId : null,
             root: typeof meta.root === 'string' && meta.root !== '' ? meta.root : null,
             fallback: null,
           }
@@ -437,6 +448,7 @@ export function createTeam() {
         endLine: Number.isInteger(entry.endLine) && entry.endLine > 0 ? entry.endLine : null,
         lineNonce: 0,
         sessionId: typeof entry.sessionId === 'string' && entry.sessionId !== '' ? entry.sessionId : null,
+        botId: typeof entry.botId === 'string' && entry.botId !== '' ? entry.botId : null,
         root: typeof entry.root === 'string' && entry.root !== '' ? entry.root : null,
         fallback: null,
       }
@@ -1050,6 +1062,7 @@ export function createTeam() {
       const target = typeof path === 'string' ? path : (typeof path?.path === 'string' ? path.path : '')
       if (target === '') return
       const fileSessionId = typeof path?.sessionId === 'string' && path.sessionId !== '' ? path.sessionId : null
+      const fileBotId = typeof path?.botId === 'string' && path.botId !== '' ? path.botId : null
       const isDir = path?.isDir === true || (/[\\/]$/.test(target) && target !== '/' && !/^[A-Za-z]:[\\/]$/.test(target))
       if (isDir) {
         actions.revealFolder({ path: target, sessionId: fileSessionId })
@@ -1065,9 +1078,24 @@ export function createTeam() {
       const targetIsAbs = normTarget.startsWith('/') || /^[a-z]:\//.test(normTarget)
       const activeSid = fileSessionId ?? currentPanel?.sessionId ?? ui.getSnapshot().subject ?? null
       const rosterSnap = roster.getSnapshot?.() ?? null
-      const primaryRoot = activeSid
-        ? (rosterSnap?.roomsById?.[activeSid]?.workDir || rosterSnap?.byId?.[activeSid]?.workDir || null)
-        : null
+      const resolvePrimaryRootFor = (sid, botId) => {
+        if (!sid || !rosterSnap) return null
+        const room = rosterSnap.roomsById?.[sid]
+          ?? (rosterSnap.rooms ?? []).find(item => item.id === sid || item.sessionId === sid || (item.parts ?? []).includes(sid))
+          ?? null
+        if (room) {
+          if (room.workDir) return room.workDir
+          if (botId && Array.isArray(room.members) && room.members.includes(botId)) {
+            return rosterSnap.byId?.[botId]?.workDir || null
+          }
+          return null
+        }
+        const bot = rosterSnap.byId?.[sid]
+          ?? (rosterSnap.bots ?? []).find(item => item.id === sid || item.sessionId === sid || (item.parts ?? []).includes(sid))
+          ?? null
+        return bot?.workDir || null
+      }
+      const primaryRoot = resolvePrimaryRootFor(activeSid, fileBotId)
       // Never borrow an arbitrary open preview's root for an unqualified relative chat link:
       // resolve relative links only against an explicit `fileRoot` or the session's primary root.
       const effectiveRoot = fileRoot ?? (targetIsAbs ? null : primaryRoot)
@@ -1076,13 +1104,15 @@ export function createTeam() {
         if (!entry) return false
         const entryNorm = normalizePreviewPosix(entry.path)
         const entryIsAbs = entryNorm.startsWith('/') || /^[a-z]:\//.test(entryNorm)
-        const entryRoot = entry.root ?? (entryIsAbs ? null : primaryRoot)
+        const entryPrimaryRoot = resolvePrimaryRootFor(entry.sessionId ?? activeSid, entry.botId ?? null)
+        const entryRoot = entry.root ?? (entryIsAbs ? null : entryPrimaryRoot)
         // Without a known primary root, do not match an unqualified relative link against an explicit-root tab.
         if (!targetIsAbs && effectiveRoot === null && entryRoot !== null) return false
+        if (!targetIsAbs && effectiveRoot === null && entryRoot === null && (entry.botId ?? null) !== fileBotId) return false
         const entryCanon = canonicalPreviewPath(entry.path, entryRoot)
         return entryCanon !== '' && entryCanon === targetCanon
       })
-      const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileSessionId, effectiveRoot)
+      const tabId = matchedExisting?.id ?? previewTabIdFor(target, fileBotId ? `${fileSessionId ?? activeSid ?? ''}:${fileBotId}` : fileSessionId, effectiveRoot)
       openWorkspaceTab(tabId, (prev) => {
         const prevEntry = prev.previews?.[tabId] ?? null
         const nextLineNonce = fileLine !== null ? ((prevEntry?.lineNonce ?? 0) + 1) : (prevEntry?.lineNonce ?? 0)
@@ -1095,6 +1125,7 @@ export function createTeam() {
             endLine: fileLine !== null ? fileEndLine : (prevEntry?.endLine ?? null),
             lineNonce: nextLineNonce,
             sessionId: fileSessionId ?? prevEntry?.sessionId ?? null,
+            botId: fileBotId ?? prevEntry?.botId ?? null,
             root: fileRoot ?? (matchedExisting ? (prevEntry?.root ?? null) : null),
             fallback: fileFallback ?? prevEntry?.fallback ?? null,
           },
@@ -1377,6 +1408,11 @@ export function createTeam() {
       ui,
       onReconcile: sessionStore.onOutlineReconcile,
     })
+    const stopTakeoverNotice = chat.on(event => {
+      if (event === 'team-lock-takeover' && roster.getSnapshot().ready) {
+        actions.notice(t('This window now saves changes to the team.'))
+      }
+    })
     const stopFeed = feed.start()
     const stopApprovalNotices = noticeApprovals({
       work,
@@ -1427,6 +1463,15 @@ export function createTeam() {
         onAllowForeground: botId => actions.computerAllowForeground(botId),
       }),
       installFrameSync(),
+      shown.subscribe(() => {
+        const id = shown.getSnapshot()
+        const snap = roster.getSnapshot()
+        const remembered = snap.agentOf?.[id] !== undefined ? id : ownerOfSession(snap, id)?.id
+        try {
+          if (remembered) globalThis.sessionStorage?.setItem(SHOWN_SESSION_KEY, remembered)
+          else globalThis.sessionStorage?.removeItem(SHOWN_SESSION_KEY)
+        } catch { /* storage unavailable */ }
+      }),
       roster.subscribe(() => { questionDrafts.reconcileRoster(roster.getSnapshot()) }),
       userQuestions.subscribe(reconcileBlockingQuestions),
       status.subscribe(reconcileBlockingQuestions),
@@ -1442,6 +1487,7 @@ export function createTeam() {
       stopBotCompletions()
       resetPull()
       stopFeed()
+      stopTakeoverNotice()
       stopApprovalNotices()
       stopBrowsers()
       for (const cleanup of cleanups) cleanup()
@@ -1505,6 +1551,7 @@ export function createTeam() {
     surface: () => surface.getSnapshot(),
     status: () => status.getSnapshot(),
     connection: () => connection.getSnapshot(),
+    browserTabs: () => browserTabs.getSnapshot(),
   }
   return { actions, hooks, snapshots, sessionHook, chat, start }
 }

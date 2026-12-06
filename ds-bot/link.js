@@ -7760,6 +7760,9 @@ var HostLink = class {
   endAttempt;
   currentStatus = "stopped";
   lastError;
+  lastAuthError;
+  forceRefreshNext = false;
+  immediateReconnect = false;
   statusWaiters = /* @__PURE__ */ new Set();
   constructor(options) {
     if (deviceIdFor(options.identity.publicKey) !== options.identity.deviceId) {
@@ -7773,6 +7776,23 @@ var HostLink = class {
   /** Why the last connect attempt failed, kept for surfaces that show 'offline'. */
   get error() {
     return this.lastError;
+  }
+  /** Set when the Server rejected the cloud account token (e.g. ACCOUNT_AUTH_REQUIRED). */
+  get authError() {
+    return this.lastAuthError;
+  }
+  /** Wakes or restarts the reconnect loop immediately, e.g. right after the user signs in or out. */
+  reconnectNow() {
+    this.lastAuthError = void 0;
+    this.forceRefreshNext = false;
+    if (!this.running) return;
+    this.immediateReconnect = true;
+    if (this.wake !== void 0) {
+      this.wake();
+      return;
+    }
+    this.socket?.close();
+    this.endAttempt?.();
   }
   start() {
     if (this.running) return;
@@ -7838,22 +7858,30 @@ var HostLink = class {
     const [min, max] = this.options.retryMs ?? [1e3, 6e4];
     let delay = min;
     while (this.running) {
+      this.immediateReconnect = false;
       this.setStatus("connecting");
       const reachedServer = await this.connectOnce().catch(() => false);
       this.dropAll();
       if (!this.running) break;
+      if (this.immediateReconnect) {
+        this.immediateReconnect = false;
+        this.lastAuthError = void 0;
+        delay = min;
+        continue;
+      }
       this.setStatus("offline");
       if (reachedServer) delay = min;
+      const waitMs = this.forceRefreshNext ? min : this.lastAuthError === "ACCOUNT_AUTH_REQUIRED" || this.lastAuthError === "ACCOUNT_AUTH_INVALID" ? max : delay;
       await new Promise((resolve) => {
         const done = () => {
           clearTimeout(timer);
           if (this.wake === done) this.wake = void 0;
           resolve();
         };
-        const timer = setTimeout(done, delay * (0.8 + Math.random() * 0.4));
+        const timer = setTimeout(done, waitMs * (0.8 + Math.random() * 0.4));
         this.wake = done;
       });
-      delay = Math.min(delay * 2, max);
+      delay = this.forceRefreshNext || this.immediateReconnect ? min : Math.min(delay * 2, max);
     }
     this.setStatus("stopped");
   }
@@ -7869,14 +7897,30 @@ var HostLink = class {
         if (Date.now() - lastHeard > SERVER_SILENCE_MS) socket.close();
       }, 15e3);
       socket.onopen = () => {
-        this.sendControl("hello", {
-          role: "host",
-          deviceId: this.options.identity.deviceId,
-          identityKey: this.options.identity.publicKey,
-          accessToken: this.options.accessToken,
-          protocols: [PROTOCOL_VERSION],
-          capabilities: [RELAY_CAPABILITY]
-        });
+        const forceRefresh = this.forceRefreshNext;
+        this.forceRefreshNext = false;
+        const sendHello = (accountToken) => {
+          if (this.socket !== socket || socket.readyState !== 1) return;
+          try {
+            this.sendControl("hello", {
+              role: "host",
+              deviceId: this.options.identity.deviceId,
+              identityKey: this.options.identity.publicKey,
+              accessToken: this.options.accessToken,
+              ...accountToken ? { accountToken } : {},
+              protocols: [PROTOCOL_VERSION],
+              capabilities: [RELAY_CAPABILITY]
+            });
+          } catch (error) {
+            this.lastError = error instanceof Error ? error.message : String(error);
+            socket.close();
+          }
+        };
+        if (this.options.getAccountToken !== void 0) {
+          void Promise.resolve(this.options.getAccountToken({ forceRefresh })).then((token) => sendHello(token || this.options.accountToken)).catch(() => sendHello(this.options.accountToken));
+        } else {
+          sendHello(this.options.accountToken);
+        }
       };
       socket.onmessage = (event) => {
         lastHeard = Date.now();
@@ -7887,10 +7931,30 @@ var HostLink = class {
             this.acceptHello(frame.payload);
             accepted = true;
             this.lastError = void 0;
+            this.lastAuthError = void 0;
+            this.forceRefreshNext = false;
             this.setStatus("online");
             return;
           }
-          if (!accepted) throw new Error("The Server did not answer hello first.");
+          if (!accepted) {
+            if (frame.type === "error") {
+              const payload = frame.payload;
+              const code = typeof payload.code === "string" ? payload.code : "AUTH_INVALID";
+              const message = typeof payload.message === "string" && payload.message !== "" ? payload.message : code;
+              if (code === "ACCOUNT_AUTH_EXPIRED") {
+                this.forceRefreshNext = true;
+                this.lastAuthError = code;
+                this.lastError = message;
+                this.options.onAuthError?.(code, message);
+              } else if (code === "ACCOUNT_AUTH_REQUIRED" || code === "ACCOUNT_AUTH_INVALID") {
+                this.lastAuthError = code;
+                this.lastError = message;
+                this.options.onAuthError?.(code, message);
+              }
+              throw new Error(message);
+            }
+            throw new Error("The Server did not answer hello first.");
+          }
           this.handleFrame(frame);
         } catch (error) {
           this.lastError = error instanceof Error ? error.message : String(error);
@@ -9173,14 +9237,27 @@ var RelayTransport = class extends BaseTransport {
       };
       socket.onopen = () => {
         if (stale()) return;
-        this.sendControl("hello", {
-          role: "client",
-          deviceId: this.options.deviceId,
-          identityKey: this.options.identityKey,
-          accessToken: this.options.accessToken,
-          protocols: [PROTOCOL_VERSION],
-          capabilities: this.offeredCapabilities()
-        });
+        const sendHello = (accountToken) => {
+          if (stale() || socket.readyState !== 1) return;
+          try {
+            this.sendControl("hello", {
+              role: "client",
+              deviceId: this.options.deviceId,
+              identityKey: this.options.identityKey,
+              accessToken: this.options.accessToken,
+              ...accountToken ? { accountToken } : {},
+              protocols: [PROTOCOL_VERSION],
+              capabilities: this.offeredCapabilities()
+            });
+          } catch (error) {
+            this.failConnection(error instanceof Error ? error : new Error("Failed to send hello frame"));
+          }
+        };
+        if (this.options.getAccountToken !== void 0) {
+          void Promise.resolve(this.options.getAccountToken()).then((token) => sendHello(token || this.options.accountToken)).catch(() => sendHello(this.options.accountToken));
+        } else {
+          sendHello(this.options.accountToken);
+        }
       };
       socket.onerror = () => {
         if (!stale()) this.failConnection(Object.assign(new Error(`RelayTransport failed to connect to ${this.url}`), { code: "SERVER_UNREACHABLE" }));

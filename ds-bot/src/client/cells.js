@@ -7,6 +7,7 @@ import { messageAnchor, sessionEventMessageId } from './message-jump.js'
 import { SmileIcon, ReplyIcon, DotsIcon, CheckIcon, DownloadIcon, CopyIcon, EyeIcon, HideIcon, GoalIcon, MemoryIcon } from './icons.js'
 import { detectSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { ChangesCard } from './changes-card.js'
+import { SideAppCard } from './side-app-card.js'
 import { goalEventText } from './goal.js'
 import { colorOf, toolState, BotMark, RoomAvatar } from './mark.js'
 import { CellEmpty } from './cell-empty.js'
@@ -201,9 +202,9 @@ const Bubble = memo(function Bubble({ text, index, first = true, last = true, ro
   const linked = useMemo(() => normalizeFileLinks(linkMentions(shown, roster.bots, selfId, mentionTime, shownMentionRefs)), [shown, roster.bots, selfId, mentionTime, shownMentionRefs])
   const openFile = useMemo(() => (typeof actions?.openFile === 'function'
     ? target => actions.openFile(typeof target === 'string'
-      ? { path: target, sessionId }
-      : { ...target, sessionId: target?.sessionId ?? sessionId })
-    : undefined), [actions, sessionId])
+      ? { path: target, sessionId, ...(selfId ? { botId: selfId } : {}) }
+      : { ...target, sessionId: target?.sessionId ?? sessionId, ...(selfId && !target?.botId ? { botId: selfId } : {}) })
+    : undefined), [actions, sessionId, selfId])
   const revealFolder = useMemo(() => (typeof actions?.revealFolder === 'function'
     ? target => actions.revealFolder(typeof target === 'string'
       ? { path: target, sessionId }
@@ -633,8 +634,13 @@ export function syncGroupChains(flow) {
     const chainNext = Boolean(botId && next?.classList.contains('bt-group-msg') && next.dataset.botId === botId)
     if (chainPrev) curr.dataset.chainPrev = ''; else delete curr.dataset.chainPrev
     if (chainNext) curr.dataset.chainNext = ''; else delete curr.dataset.chainNext
-    syncHostAncestors(curr)
-    const turn = curr.closest('[data-bt-group-key]')
+    // Only stamp host ancestors when the turn wrapper is missing `data-bt-group-key`
+    // (avoid O(M^2) full-scroller queries across every existing message on each append).
+    let turn = curr.closest('[data-bt-group-key]')
+    if (!turn) {
+      syncHostAncestors(curr)
+      turn = curr.closest('[data-bt-group-key]')
+    }
     if (turn) {
       if (chainPrev) turn.dataset.btChainPrev = ''; else delete turn.dataset.btChainPrev
       if (chainNext) turn.dataset.btChainNext = ''; else delete turn.dataset.btChainNext
@@ -1417,6 +1423,13 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
   })
 }
 
+export function ProfileUpdateCell({ node }) {
+  const source = node?.data?.source
+  return source?.kind === 'bot' && source.role === 'update'
+    ? h('div', { className: 'bt-event' }, t('Profile updated'))
+    : h(CellEmpty)
+}
+
 export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions, useTurnClock, useUi, actions }) {
   const roster = useRosterPick(useRoster, TRIGGER_ROSTER_FIELDS)
   const data = node.data
@@ -1470,10 +1483,9 @@ export function TriggerCell({ node, sessionId, openFile, useRoster, useSessions,
       if (source.role === 'kickoff' || source.role === 'room' || source.role === 'goal' || source.role === 'task-handoff' || source.role === 'handback') return null
       // The secret card itself shows what the user did; the note to the Bot stays out.
       if (source.role === 'secret' || deferred) return null
+      // A non-waking profile notice still appears as a chat event.
+      if (source.role === 'update') return h(ProfileUpdateCell, { node })
       if (source.role === 'note' || source.role === 'cancelled' || source.silent === true) return null
-      // A profile notice is the user's edit landing in the Bot's chat, not a peer
-      // message: show it as an event, with no exchange to open.
-      if (source.role === 'update') return h('div', { className: 'bt-event' }, t('Profile updated'))
       if (source.role === 'post') {
         // A post logged into a running round already shows there, not again as a trigger.
         if (source.logged !== undefined) return null
@@ -1597,13 +1609,41 @@ export { CellEmpty }
 
 // A pause longer than this splits the transcript with a time separator.
 const SEPARATOR_GAP_MS = 30 * 60 * 1000
-function nextTurnStart(turns, turn) {
-  let next
+const turnStartIndexCache = new WeakMap()
+function turnStartIndexOf(turns) {
+  let cached = turnStartIndexCache.get(turns)
+  if (cached !== undefined) return cached
+  const ordered = []
   for (const key in turns) {
-    const candidate = Number(key)
-    if (candidate > turn && turns[key].first !== undefined && (next === undefined || candidate < next)) next = candidate
+    const first = turns[key]?.first
+    if (first !== undefined) ordered.push([Number(key), first])
   }
-  return next === undefined ? undefined : turns[next].first
+  ordered.sort((a, b) => a[0] - b[0])
+  const nextByTurn = new Map()
+  for (let i = 0; i < ordered.length - 1; i += 1) {
+    nextByTurn.set(ordered[i][0], ordered[i + 1][1])
+  }
+  cached = { ordered, nextByTurn }
+  turnStartIndexCache.set(turns, cached)
+  return cached
+}
+function nextTurnStart(turns, turn) {
+  if (!turns || (!Number.isFinite(turn) && turn !== -Infinity)) return undefined
+  const { ordered, nextByTurn } = turnStartIndexOf(turns)
+  if (ordered.length === 0) return undefined
+  if (turn === -Infinity) return ordered[0][1]
+  const direct = nextByTurn.get(turn)
+  if (direct !== undefined) return direct
+  // Binary search for the smallest turn strictly greater than `turn` (handles turns
+  // without their own `first` timestamp or the final turn).
+  let lo = 0
+  let hi = ordered.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (ordered[mid][0] <= turn) lo = mid + 1
+    else hi = mid
+  }
+  return lo < ordered.length ? ordered[lo][1] : undefined
 }
 // The first turn the transcript shows: the earliest rendered start, with only hidden
 // exchange turns before it. `firstTurns` lists the outline's first turns.
@@ -2128,7 +2168,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
 // The calls ToolCell draws. A PTC program (`run_code`) dispatches the real tools as
 // its sub-calls, so a call draws by its own name wherever it sits in the tree.
 const isComputerCall = name => name === 'cua' || name?.startsWith('cua_driver_native__') === true
-const DRAWN = new Set(['message_bot', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'computer_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget'])
+const DRAWN = new Set(['message_bot', 'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'stop_bot', 'create_bot', 'update_bot', 'group_relay', 'create_group', 'update_group', 'delete_group', 'post_to_group', 'ask_user', 'request_secret', 'request_connector', 'mail_send', 'ask_user_question', 'show_view', 'browser_handoff', 'computer_handoff', 'read_group_chat', 'bot_remember', 'bot_forget', 'remember', 'forget', 'open_canvas', 'open_reader'])
 // Calls whose card a dock above the composer carries when the call is not drawn.
 const CARDS = new Set(['ask_user', 'request_secret', 'request_connector', 'mail_send', 'show_view', 'browser_handoff', 'computer_handoff'])
 export const isBotTool = name => DRAWN.has(name) || isComputerCall(name)
@@ -2250,6 +2290,9 @@ function renderCall(call, { sessionId, roster, actions, useRoster, useUi, useWor
       return h(ConnectorToolCell, { sessionId, callId: call.callId, done, content: call.content, roster, actions, heldCards })
     case 'mail_send':
       return h(MailToolCell, { sessionId, callId: call.callId, done, content: call.content, roster, actions, heldCards })
+    case 'open_canvas':
+    case 'open_reader':
+      return h(SideAppCard, { tool, done, isError: call.isError === true, content: call.content, arg, sessionId, actions })
     case 'browser_handoff':
       return h(HandoffCall, { sessionId, callId: call.callId, roster, actions, heldCards, hooks })
     case 'computer_handoff':

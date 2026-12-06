@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { LlmError, createAssistantMessage, createSystemMessage, createUserMessage, isContextWindowExceededError } from '@deepseek-ai/dsh-llm'
 import { openTurnAt } from './btw.js'
-import { AUTO_SWITCH_RESUME_LIMIT, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND, VAULT_SHELL_TOOL } from './constants.js'
+import { AUTO_SWITCH_RESUME_LIMIT, DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS, DISPATCH_ACTIVATION_TIMEOUT_MS, HANDOFF_ACK, HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isSilentTurnText, LOCAL_AGENT_SESSION_LOST_LIMIT, REPLY_KIND, SOURCE_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { BLOCKING_CODES, PAUSED_CODES } from './turns.js'
 import { INPUT_CONTENT_BLOCKED, isContentModerationFailure, isContextOverflowMessage, isOutputConfigLimitMessage, isRequestTooLargeMessage, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 import { isConsecutiveRecoverableCode } from '../shared/failure-recovery.js'
@@ -35,7 +35,7 @@ import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, split
 import { stripToolCallTags } from '../shared/assistant-text.js'
 import { pageThinkingMs } from './thinking.js'
 import { viaOf } from '../shared/im-platforms.js'
-import { isMissingSessionError, ownChatSessions, pushThreadPart, successorOfMovedPart, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
+import { foregroundAddress, isMissingSessionError, ownChatSessions, pushThreadPart, roomMemberAddress, successorOfMovedPart, taskAddress, threadCurrent, threadCurrentOfPart, threadOf, threadOfPart } from './threads.js'
 import { findMalformedToolHistory } from './session-log-repair.js'
 import { checkShownView, normalizeView, readViewReply, viewCardText, viewReply, viewReplyText } from 'deep-view/core'
 
@@ -2893,18 +2893,40 @@ export function install(rt) {
       : base
   }
 
+  const partActivationOptions = () => ({
+    activationTimeoutMs: Math.max(1, Number(rt.dispatchActivationTimeoutMs) || DISPATCH_ACTIVATION_TIMEOUT_MS),
+    activationCancelTimeoutMs: Math.max(1, Number(rt.dispatchActivationCancelTimeoutMs) || DISPATCH_ACTIVATION_CANCEL_TIMEOUT_MS),
+  })
+
+  function followupPartInput(agent, message, heldSessionId) {
+    const restoreClaim = rt.movePartDeliveryClaim?.(message, agent.id, heldSessionId)
+    try {
+      agent.followup(message)
+    } catch (error) {
+      restoreClaim?.()
+      throw error
+    }
+  }
+
   // Input for an earlier part goes on in the current one: a browser may still show the
   // old part, and a turn stopped for a switch hands on what it claimed.
-  async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false } = {}) {
+  async function forward(owner, messages, target = currentOf(owner), { recordToolHistoryRecovery = false, onForwarded, heldOrigins } = {}) {
     if (target === undefined || messages.length === 0) return
-    await rt.ensureCapabilities(target)
-    const agent = await rt.resolveAgent(target)
+    await rt.ensureCapabilities(target, partActivationOptions())
+    const agent = await rt.resolveAgent(target, partActivationOptions())
     // A retry after a forward that stopped halfway must not deliver the same input twice,
     // including prompts the target already claimed out of its inbox before flush failed.
     const { seenTransferIds, seenExchangeIds } = collectTargetSeen(agent)
     const recoveryEntry = recordToolHistoryRecovery ? toolHistoryRecovered.get(target) : undefined
     let flushNeeded = false
-    for (const message of messages) {
+    for (const [index, message] of messages.entries()) {
+      if (onForwarded && index > 0) {
+        // The old part may retry against a different successor. Retire its prefix
+        // only after the current successor has made that prefix durable.
+        if (flushNeeded) await ctx.sessions.flush(agent.session)
+        onForwarded(index)
+        flushNeeded = false
+      }
       const kind = message.source?.kind
       // DSH's notice of a folder change is about the Session it was queued in; the part
       // that goes on has its own folder, which its handoff names.
@@ -2927,9 +2949,10 @@ export function install(rt) {
       // misclassify a recovery re-enqueue as fresh user input that clears the guard.
       if (recoveryEntry !== undefined) addToolHistoryRecoveryKeys(recoveryEntry.forwardedTransferIds, copy)
       if (isSilentRelay(message)) {
-        if (rt.injectSilent ? rt.injectSilent(target, copy, agent) : (agent.inject(copy), true)) flushNeeded = true
+        agent.inject(copy)
+        flushNeeded = true
       } else if (isWakingSource(message.source)) {
-        agent.followup(copy)
+        followupPartInput(agent, copy, heldOrigins?.get(message))
         flushNeeded = true
       } else {
         agent.inject(copy)
@@ -2956,9 +2979,12 @@ export function install(rt) {
   // still work while it is being unloaded.
   const restore = (agent, messages) => {
     for (const message of [...messages].reverse()) {
+      const key = transferKeyOf(message)
       const exchangeId = message.source?.exchangeId
       const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
-      if (pending.some(queued => queued.id === message.id || (exchangeId !== undefined && queued.source?.exchangeId === exchangeId))) continue
+      if (pending.some(queued => (key !== undefined && transferKeyOf(queued) === key)
+        || (message.source?.transferId === undefined && queued.source?.transferId === undefined
+          && exchangeId !== undefined && queued.source?.exchangeId === exchangeId))) continue
       agent.inbox.prepend(inboxTargetOf(message), message)
     }
   }
@@ -3100,8 +3126,9 @@ export function install(rt) {
   // Recovers a handoff package that was not yet flushed to `target` when the process
   // crashed or errored between flipping the current-part pointer and flushing flush #1.
   async function ensureHandoffDelivered(oldSessionId, owner, targetId, { metaOverride, fallbackSessionId, entries = [] } = {}) {
-    await rt.ensureCapabilities(targetId)
-    const fresh = await rt.resolveAgent(targetId)
+    const activationOptions = partActivationOptions()
+    await rt.ensureCapabilities(targetId, activationOptions)
+    const fresh = await rt.resolveAgent(targetId, activationOptions)
     const meta = metaOverride ?? owner.handoffMeta ?? {}
     const expectedExchangeId = meta.info?.exchangeId
     const matchesExistingHandoff = (m) => {
@@ -3213,7 +3240,7 @@ export function install(rt) {
       ...(Array.isArray(meta.joined) && meta.joined.length > 0 ? { joined: meta.joined } : {}),
       ...(meta.resumeOrigin !== undefined ? { resumeOrigin: meta.resumeOrigin } : {}),
     }
-    fresh.followup(createUserMessage({
+    followupPartInput(fresh, createUserMessage({
       content: [{ type: 'text', text }],
       source: handoffSource(recoveredJob, resume, { omitOrigin: hasRuntimeLostUnread }),
     }))
@@ -3307,20 +3334,171 @@ export function install(rt) {
     })
   }
 
-  let heldBackRun
-  let heldBackAgain = false
-  function heldBack() {
-    if (heldBackRun !== undefined) {
-      heldBackAgain = true
-      return heldBackRun
+  const heldBackRuns = new Map()
+  const activeHeldSources = new Set()
+  async function hasHeldPartDelivery(target, work) {
+    if (!work.activeDeliveryKey) return 'absent'
+    const timeoutMs = Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
+    const matches = ({ source }) => source?.kind === SOURCE_KIND && source.coordWorkId === work.workId
+      && source.idempotencyKey === work.activeDeliveryKey && source.coordClaimToken === work.claimToken
+    const readColdInbox = async (sid) => {
+      let timer
+      try {
+        return await Promise.race([
+          rt.readSessionInbox(sid),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Object.assign(
+              new Error(`Earlier part inbox read for ${sid} did not finish within ${timeoutMs}ms`),
+              { code: 'session/activation-timeout', sessionId: sid, timeoutMs },
+            )), timeoutMs)
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+      }
     }
-    heldBackRun = (async () => {
-      do {
-        heldBackAgain = false
-        await handOnHeld()
-      } while (heldBackAgain)
-    })().finally(() => { heldBackRun = undefined })
-    return heldBackRun
+    let unknown = false
+    for (const [sid, owner] of Object.entries(state.switching ?? {})) {
+      if (sid === target || owner.missing || owner.contentBlocked || threadTargetOf(sid, owner) !== target) continue
+      let coldVerified = false
+      if (typeof rt.readSessionInbox === 'function') {
+        let inbox
+        try {
+          inbox = await readColdInbox(sid)
+        } catch {
+          unknown = true
+          continue
+        }
+        if (inbox === undefined) {
+          unknown = true
+          continue
+        }
+        if ([...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])].some(matches)) return 'found'
+        coldVerified = inbox.inboxPresent === true
+        if (coldVerified) continue
+      }
+      let agent
+      try {
+        agent = await rt.resolveAgent(sid, { activationTimeoutMs: timeoutMs, activationCancelTimeoutMs: partActivationOptions().activationCancelTimeoutMs })
+      } catch {
+        unknown = true
+        continue
+      }
+      if ([...agent.inbox.nextStep, ...agent.inbox.nextTurn].some(matches)) return 'found'
+    }
+    return unknown ? 'unknown' : 'absent'
+  }
+
+  // Recovery ownership belongs to the logical conversation, not to the mutable
+  // successor Session. A foreground chat, one task thread, one room membership, or a
+  // room's own Session keeps one key across every consecutive part switch, so a retry
+  // after A → B cannot run beside a retargeted A → C; unrelated conversations still
+  // recover in parallel.
+  function heldBackKeyOf(sessionId, owner) {
+    if (owner?.botId !== undefined) {
+      const bot = rt.botOf(owner.botId)
+      const thread = threadOfPart(bot, sessionId)
+      if (thread?.thread === 'task') {
+        const live = threadCurrentOfPart(bot, sessionId)
+        if (live !== undefined || (owner.next !== undefined && rt.taskOwners?.has(owner.next))) {
+          return taskAddress(thread.taskId) ?? `task:${thread.taskId}`
+        }
+        return owner.roomId !== undefined
+          ? `room:${owner.roomId}`
+          : (foregroundAddress(owner.botId) ?? `dm:${owner.botId}`)
+      }
+      if (owner.roomId !== undefined) return roomMemberAddress(owner.roomId, owner.botId) ?? `room:${owner.roomId}:${owner.botId}`
+      if (thread?.thread === 'current') return foregroundAddress(owner.botId) ?? `dm:${owner.botId}`
+      if (owner.next !== undefined) {
+        const taskOwner = rt.taskOwners?.get(owner.next)
+        if (taskOwner?.taskId !== undefined) return taskAddress(taskOwner.taskId) ?? `task:${taskOwner.taskId}`
+        if (rt.chatOwners?.has(owner.next)) return foregroundAddress(owner.botId) ?? `dm:${owner.botId}`
+      }
+      return foregroundAddress(owner.botId) ?? `dm:${owner.botId}`
+    }
+    if (owner?.roomId !== undefined) return `room:${owner.roomId}`
+    return `session:${sessionId}`
+  }
+
+  function heldBackUnitsFor(key) {
+    // Inside one conversation there is at most one live successor, so its recovery
+    // units are serialized by the caller. Independent conversations use other keys.
+    const units = []
+    const targets = new Map()
+    for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+      if (heldBackKeyOf(sessionId, owner) !== key) continue
+      const target = threadTargetOf(sessionId, owner)
+      if (target === sessionId) {
+        units.push({ kind: 'same', key, sessionId, sources: [sessionId] })
+      } else {
+        let unit = targets.get(target)
+        if (unit === undefined) {
+          unit = { kind: 'target', key, target, sources: [] }
+          targets.set(target, unit)
+        }
+        unit.sources.push(sessionId)
+      }
+    }
+    units.push(...targets.values())
+    return units
+  }
+
+  function runHeldBackKey(key) {
+    let run = heldBackRuns.get(key)
+    if (run !== undefined) {
+      run.again = true
+      return run.promise
+    }
+    run = { again: false, promise: undefined }
+    heldBackRuns.set(key, run)
+    const handoffKeys = new Set()
+    run.promise = (async () => {
+      try {
+        do {
+          run.again = false
+          const units = heldBackUnitsFor(key)
+          let failure
+          for (const unit of units) {
+            try {
+              const drift = await handOnHeld(unit)
+              if (drift?.driftedSameKey === true) run.again = true
+              for (const nextKey of drift?.driftedKeys ?? []) {
+                if (nextKey !== key) handoffKeys.add(nextKey)
+              }
+            } catch (error) {
+              failure ??= error
+            }
+          }
+          if (failure !== undefined) throw failure
+        } while (run.again)
+      } finally {
+        if (heldBackRuns.get(key) === run) heldBackRuns.delete(key)
+      }
+      if (handoffKeys.size > 0) {
+        const nextRuns = [...handoffKeys].map(nextKey => runHeldBackKey(nextKey))
+        if (nextRuns.length === 1) await nextRuns[0]
+        else {
+          const settled = await Promise.allSettled(nextRuns)
+          const failed = settled.find(result => result.status === 'rejected')
+          if (failed !== undefined) throw failed.reason
+        }
+      }
+    })()
+    return run.promise
+  }
+
+  function heldBack() {
+    const keys = new Set()
+    for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+      keys.add(heldBackKeyOf(sessionId, owner))
+    }
+    const runs = [...keys].map(key => runHeldBackKey(key))
+    if (runs.length === 0) return Promise.resolve()
+    if (runs.length === 1) return runs[0]
+    return Promise.allSettled(runs).then((settled) => {
+      const failed = settled.find(result => result.status === 'rejected')
+      if (failed !== undefined) throw failed.reason
+    })
   }
   // Orders multiple unfinished switching parts targeting the same successor from
   // oldest to newest using the thread's recorded parts list (falling back to
@@ -3396,15 +3574,37 @@ export function install(rt) {
     }
   }
 
-  async function handOnHeld() {
+  async function handOnHeld(unit) {
     await rt.load()
-    if (rt.readOnly() !== undefined) return
+    if (rt.readOnly() !== undefined) return { driftedKeys: new Set(), driftedSameKey: false }
     let retryNeeded = false
+    const driftedKeys = new Set()
+    let driftedSameKey = false
+    const noteSourceDrift = (sid) => {
+      const owner = state.switching?.[sid]
+      if (owner === undefined) return
+      const currentKey = heldBackKeyOf(sid, owner)
+      if (unit?.key !== undefined && currentKey !== unit.key) {
+        driftedKeys.add(currentKey)
+        return
+      }
+      const currentTarget = threadTargetOf(sid, owner)
+      if (
+        (unit?.kind === 'same' && currentTarget !== sid)
+        || (unit?.kind === 'target' && (currentTarget === sid || currentTarget !== unit.target))
+      ) {
+        driftedSameKey = true
+      }
+    }
+    for (const sid of unit?.sources ?? []) noteSourceDrift(sid)
     const samePart = []
     const byTarget = new Map()
     let insertionIndex = 0
     for (const [sessionId, owner] of Object.entries(state.switching ?? {})) {
+      if (unit?.key !== undefined && heldBackKeyOf(sessionId, owner) !== unit.key) continue
       const target = threadTargetOf(sessionId, owner)
+      if (unit?.kind === 'same' && sessionId !== unit.sessionId) continue
+      if (unit?.kind === 'target' && (target === sessionId || target !== unit.target)) continue
       if (target === sessionId) {
         samePart.push({ sessionId, owner })
       } else {
@@ -3419,14 +3619,18 @@ export function install(rt) {
     }
 
     for (const { sessionId, owner } of samePart) {
-      if (switches.has(sessionId)) continue
+      if (switches.has(sessionId) || activeHeldSources.has(sessionId)) {
+        if (activeHeldSources.has(sessionId)) retryNeeded = true
+        continue
+      }
+      activeHeldSources.add(sessionId)
       try {
         const hadFresh = owner.freshId !== undefined
         const orphanPending = await retireOrphanFresh(sessionId, owner)
         if (orphanPending) retryNeeded = true
         let wokeNow = false
         if (owner.contentBlocked !== true && owner.woken !== true) {
-          const agent = await rt.resolveAgent(sessionId)
+          const agent = await rt.resolveAgent(sessionId, partActivationOptions())
           if (switches.has(sessionId)) continue
           if (owner.toolHistoryRepair === true) {
             const pending = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
@@ -3453,6 +3657,8 @@ export function install(rt) {
       } catch (error) {
         retryNeeded = true
         rt.warn('ds-bot: input kept in part %s was not handed on: %s', sessionId, error)
+      } finally {
+        activeHeldSources.delete(sessionId)
       }
     }
 
@@ -3461,9 +3667,10 @@ export function install(rt) {
       let blockedIdx = -1
       for (let i = 0; i < group.length; i += 1) {
         const entry = group[i]
-        if (switches.has(entry.sessionId)) {
+        if (switches.has(entry.sessionId) || activeHeldSources.has(entry.sessionId)) {
           entry.active = true
           blockedIdx = i
+          if (activeHeldSources.has(entry.sessionId)) retryNeeded = true
           continue
         }
         if (entry.owner.missing === true || entry.owner.contentBlocked === true) {
@@ -3471,7 +3678,7 @@ export function install(rt) {
           continue
         }
         try {
-          const agent = await rt.resolveAgent(entry.sessionId)
+          const agent = await rt.resolveAgent(entry.sessionId, partActivationOptions())
           if (switches.has(entry.sessionId)) {
             entry.active = true
             blockedIdx = i
@@ -3498,11 +3705,15 @@ export function install(rt) {
       // Re-verify destination after async source resolution: if the destination started
       // switching or already moved on to a newer part, defer so we never deliver handoffs,
       // input, or reminders onto a retiring part.
-      if (switches.has(target) || ready.some(entry => threadTargetOf(entry.sessionId, entry.owner) !== target)) {
+      if (switches.has(target)
+        || ready.some(entry => activeHeldSources.has(entry.sessionId)
+          || (unit?.key !== undefined && heldBackKeyOf(entry.sessionId, entry.owner) !== unit.key)
+          || threadTargetOf(entry.sessionId, entry.owner) !== target)) {
         retryNeeded = true
         continue
       }
 
+      for (const entry of ready) activeHeldSources.add(entry.sessionId)
       try {
         // Re-arm tool-history recovery on `target` before delivering handoffs or held
         // input so a retry after new-part init failure or host restart keeps the 1-attempt
@@ -3558,6 +3769,7 @@ export function install(rt) {
           }
         }
         const toForward = []
+        const heldOrigins = new Map()
         for (let i = 0; i < ready.length; i += 1) {
           const entry = ready[i]
           if (entry.owner.runtimeLost === true && entry.agent?.session !== undefined) {
@@ -3571,11 +3783,14 @@ export function install(rt) {
             const ex = msg.source?.exchangeId
             const superseded = (key !== undefined && latestTransferPart.get(key) > i)
               || (explicitTransfer === undefined && ex !== undefined && latestExchangePart.get(ex) > i)
-            if (!superseded) toForward.push(msg)
+            if (!superseded) {
+              heldOrigins.set(msg, entry.sessionId)
+              toForward.push(msg)
+            }
           }
         }
         if (isToolHistoryRepair) registerToolHistoryRecoveryMessages(target, toForward)
-        await forward(ready[ready.length - 1].owner, toForward, target, { recordToolHistoryRecovery: isToolHistoryRepair })
+        await forward(ready[ready.length - 1].owner, toForward, target, { recordToolHistoryRecovery: isToolHistoryRepair, heldOrigins })
         // Target admission is now durable on disk: remove acknowledged originals at once
         // so a later switch of `target` before reminder/archive cleanup cannot replay
         // prompts `target` already answered.
@@ -3588,6 +3803,8 @@ export function install(rt) {
         retryNeeded = true
         rt.warn('ds-bot: input kept in parts targeting %s was not handed on: %s', target, error)
         continue
+      } finally {
+        for (const entry of ready) activeHeldSources.delete(entry.sessionId)
       }
 
       for (const { sessionId, owner } of ready) {
@@ -3647,6 +3864,7 @@ export function install(rt) {
     }
     if (!retryNeeded) heldRetryCount = 0
     else scheduleHeldBackRetry()
+    return { driftedKeys, driftedSameKey }
   }
 
   // `hard`: past the hard line or the window, the part moves on even without a note
@@ -4110,8 +4328,10 @@ export function install(rt) {
       const current = bot === undefined ? rt.sessionOfRoom(room)
         : room !== undefined ? room.sessions?.[bot.id]
           : thread === undefined ? rt.chatOf(bot.id) : threadCurrent(bot, agent.id)
-      const gone = bot === undefined ? rt.roomOf(room.id) !== room
-        : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || !effectiveRoom.members.includes(bot.id)))
+      const gone = bot === undefined
+        ? (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) === true)
+        : rt.botOf(bot.id) === undefined || (effectiveRoom !== undefined
+          && (rt.roomOf(effectiveRoom.id) !== effectiveRoom || rt.deletingRooms?.has(effectiveRoom.id) === true || !effectiveRoom.members.includes(bot.id)))
       return gone || current !== agent.id
     }
     const archiveUnusedFresh = async () => {
@@ -4335,6 +4555,9 @@ export function install(rt) {
       try {
         await rt.save({
           required: true,
+          beforeCommit() {
+            if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
+          },
           stage() {
             if (isGoneOrStale()) throw new Error('The conversation part changed before recovery could be saved')
             const keys = ['segments', 'sessionId', 'foregroundNoteGeneration', 'agentPresetDefaultPending']
@@ -4385,6 +4608,10 @@ export function install(rt) {
       try {
         await rt.save({
           required: true,
+          syncRename: effectiveRoom !== undefined,
+          beforeCommit() {
+            if (isGoneOrStale()) throw new Error('The conversation part changed before switch could be saved')
+          },
           stage() {
             if (isGoneOrStale()) throw new Error('The conversation part changed before switch could be saved')
             const undo = snapshotMove()
@@ -4511,7 +4738,7 @@ export function install(rt) {
         const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
         const matchesHandoff = (m) => m?.source?.handoff === true
           && (handoffSrc.exchangeId === undefined || m.source?.exchangeId === handoffSrc.exchangeId)
-        fresh.followup(createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
+        followupPartInput(fresh, createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
         const handoffConfirmed = await confirmHandoffFlushed(fresh, matchesHandoff, { justQueued: true })
         if (handoffConfirmed) {
           // Handoff package is now durably flushed to the fresh part: clear the pending flag
@@ -4676,8 +4903,28 @@ export function install(rt) {
             registerToolHistoryRecoveryMessages(target, payload.messages)
           }
         }
-        await forward(past, payload.messages, target, { recordToolHistoryRecovery: switchingRepair })
-          .catch(error => rt.warn('ds-bot: input for %s was not handed on: %s', agent.id, error))
+        let forwarded = 0
+        await forward(past, payload.messages, target, {
+          recordToolHistoryRecovery: switchingRepair,
+          onForwarded: count => { forwarded = count },
+        }).catch(async error => {
+          restore(agent, payload.messages.slice(forwarded))
+          const job = switches.get(agent.id)
+          if (job !== undefined) job.kept = true
+          state.switching[agent.id] ??= { ...past }
+          scheduleHeldBackRetry()
+          if (!unloaded(error)) rt.warn('ds-bot: input for %s was not handed on: %s', agent.id, error)
+          try {
+            await ctx.sessions.flush(agent.session)
+          } catch (flushError) {
+            if (!unloaded(flushError)) rt.warn('ds-bot: flushing parked input on part %s failed: %s', agent.id, flushError)
+          }
+          try {
+            await rt.save()
+          } catch (saveError) {
+            if (!unloaded(saveError)) rt.warn('ds-bot: saving the retry for part %s failed: %s', agent.id, saveError)
+          }
+        })
       }
       return takeOverStep(agent, payload)
     }
@@ -6516,5 +6763,5 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
 }

@@ -1,4 +1,4 @@
-import { botState, isBrowserHandoff, isComputerHandoff, RUNNING_STATES, toolState } from '../../../ds-bot/src/client/mark-states.js'
+import { botState, isBrowserHandoff, isComputerHandoff, RUNNING_STATES, toolState } from '../../../ds-bot/src/shared/mark-states.js'
 import type { Bot, TeamState } from '../connection.ts'
 import { runningActivityOf, type WorkDetail } from '../ui/phrases.ts'
 
