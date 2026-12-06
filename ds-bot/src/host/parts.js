@@ -31,6 +31,7 @@ import { markPrefixReusableCompaction, unmarkPrefixReusableCompaction } from './
 import { compressedRelayPreview, parseReplies, presentedFileName, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { CHECKPOINT_PROMPT, DEFAULT_CHECK_RATIO, STEWARD_SYSTEM, checkpointCount, checkpointTail, checkpointTailNote, checkpointText, parseDecision, selectRetainedRange, stewardRequest } from './steward.js'
 import { RESUME_DELAY_MS } from './resume.js'
+import { serviceOf } from './services.js'
 import { clip, createClock, escapeRegExp, estimateTokens, reminderPrompts, splitRef, textOf } from './text.js'
 import { stripToolCallTags } from '../shared/assistant-text.js'
 import { pageThinkingMs } from './thinking.js'
@@ -2649,7 +2650,7 @@ export function install(rt) {
     })
   }
   const targetTurnOf = (id) => {
-    const targetAgent = ctx.agents?.get?.(id)
+    const targetAgent = serviceOf(ctx, 'agents')?.get?.(id)
     const endedTurn = targetAgent !== undefined ? (lastTurnEnd(targetAgent)?.data?.turn ?? 0) : 0
     const liveTurn = rt.live?.get(id)?.turn ?? 0
     return Math.max(endedTurn, liveTurn)
@@ -3096,7 +3097,7 @@ export function install(rt) {
   // entry remained unspliced across the flush. Returns false when the handoff is currently
   // claimed mid-preStep (before `user/message` is logged) so the caller defers without
   // duplicating the handoff or clearing `handoffPending`.
-  async function confirmHandoffFlushed(fresh, match, { justQueued = false } = {}) {
+  async function confirmHandoffFlushed(fresh, match, { justQueued = false, requireDurable = false } = {}) {
     for (let pass = 0; pass < 4; pass += 1) {
       const before = inspectHandoffState(fresh, match)
       if (before.state === 'claimed') return false
@@ -3109,7 +3110,7 @@ export function install(rt) {
         }
         return false
       }
-      await ctx.sessions.flush(fresh.session)
+      if ((await ctx.sessions.flush(fresh.session)) !== true && requireDurable) return false
       if (before.state === 'logged' || before.len === undefined) return true
       const afterEvents = fresh.session?.snapshotEvents?.()
       if (!Array.isArray(afterEvents)) return true
@@ -3136,11 +3137,13 @@ export function install(rt) {
       if (expectedExchangeId === undefined) return true
       return m.source?.exchangeId === expectedExchangeId
     }
+    const sourceCorrupt = entries.some(entry => entry.sourceCorrupt === true)
     const existing = inspectHandoffState(fresh, matchesExistingHandoff)
     if (existing.state === 'claimed') return false
     if (existing.state !== 'missing') {
-      return confirmHandoffFlushed(fresh, matchesExistingHandoff)
+      return confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt })
     }
+    if (sourceCorrupt) return false
     const bot = owner.botId === undefined ? undefined : rt.botOf(owner.botId)
     const room = rt.roomOf(owner.roomId)
     const taskEntry = rt.taskBySession?.(targetId)?.task ?? rt.taskBySession?.(oldSessionId)?.task
@@ -3360,6 +3363,10 @@ export function install(rt) {
     let unknown = false
     for (const [sid, owner] of Object.entries(state.switching ?? {})) {
       if (sid === target || owner.missing || owner.contentBlocked || threadTargetOf(sid, owner) !== target) continue
+      if (owner.sourceCorrupt === true) {
+        unknown = true
+        continue
+      }
       let coldVerified = false
       if (typeof rt.readSessionInbox === 'function') {
         let inbox
@@ -3673,7 +3680,7 @@ export function install(rt) {
           if (activeHeldSources.has(entry.sessionId)) retryNeeded = true
           continue
         }
-        if (entry.owner.missing === true || entry.owner.contentBlocked === true) {
+        if (entry.owner.missing === true || entry.owner.contentBlocked === true || entry.owner.sourceCorrupt === true) {
           entry.held = []
           continue
         }
@@ -3687,6 +3694,13 @@ export function install(rt) {
           entry.agent = agent
           entry.held = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
         } catch (error) {
+          // Only a matching successor receipt can move recovery past an unreadable source.
+          if (entry.owner.handoffPending === true && entry.owner.handoffMeta?.info?.exchangeId
+            && (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || rt.isCorruptSessionError?.(error))) {
+            entry.sourceCorrupt = true
+            entry.held = []
+            continue
+          }
           entry.error = error
           blockedIdx = i
           retryNeeded = true
@@ -3746,6 +3760,13 @@ export function install(rt) {
               break
             }
             for (const entry of entries) {
+              if (entry.sourceCorrupt === true) {
+                entry.owner.sourceCorrupt = true
+                // A later cleanup retry must not wake this part if it becomes its own target.
+                entry.owner.woken = true
+                rt.warn('ds-bot: handoff from corrupt part %s is saved on %s; any remaining input on the old part could not be recovered',
+                  entry.sessionId, target)
+              }
               delete entry.owner.handoffPending
               delete entry.owner.handoffMeta
             }

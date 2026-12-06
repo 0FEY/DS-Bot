@@ -1307,6 +1307,82 @@ test('recovery clears acknowledged originals after forward flush even when targe
   }
 })
 
+for (const corrupt of [true, false]) {
+  test(`held recovery confirms a saved handoff ${corrupt ? 'from a corrupt source part' : 'without an injected agents service'} (#3349)`, async (t) => {
+    const flushed = []
+    const host = makeSwitchFixture({ fail: { onFlush: session => { flushed.push(session.id) } } })
+    t.after(host.stop)
+    await host.rt.load()
+
+    const bot = host.rt.state.bots.b
+    bot.sessionId = 's1'
+    bot.segments = [{ sessionId: 'b', endedAt: 1 }]
+    host.rt.chatOwners.set('s1', 'b')
+    const exchangeId = 'ex-corrupt-source'
+    host.rt.state.switching = {
+      b: { botId: 'b', handoffPending: true, toolHistoryRepair: true, handoffMeta: { resume: true, info: { exchangeId } } },
+    }
+    let loggedExchange = corrupt ? 'another-exchange' : exchangeId
+    const fresh = host.agentOf('s1')
+    fresh.session.snapshotEvents = () => [{
+      type: 'user/message',
+      data: { source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, exchangeId: loggedExchange } },
+    }]
+    let oldOpens = 0
+    const resolve = host.ctx.sessionController.resolveAgent
+    host.ctx.sessionController.resolveAgent = async (id) => {
+      if (id === 'b') {
+        oldOpens += 1
+        if (corrupt) throw Object.assign(new Error('source cannot be read'), { name: 'SessionFormatError' })
+      }
+      return resolve(id)
+    }
+    Object.defineProperty(host.ctx, 'agents', {
+      get() { throw new Error('cannot get property "agents" without inject') },
+    })
+    const warnings = []
+    host.rt.warn = (...args) => warnings.push(args)
+    await host.rt.save()
+
+    if (corrupt) {
+      await host.rt.heldBack()
+      assert.equal(host.state().switching.b?.handoffPending, true, 'an unrelated handoff cannot settle recovery')
+      assert.deepEqual(host.archived, [])
+      assert.deepEqual(fresh.calls, [])
+      loggedExchange = exchangeId
+      const flush = host.ctx.sessions.flush
+      let durable = false
+      host.ctx.sessions.flush = async (session) => {
+        await flush(session)
+        return durable
+      }
+      await host.rt.heldBack()
+      assert.equal(host.state().switching.b?.handoffPending, true, 'an unconfirmed flush cannot settle recovery')
+      assert.deepEqual(host.archived, [])
+      durable = true
+      const archiveSession = host.ctx.workspaceRegistry.archiveSession
+      let failArchive = true
+      host.ctx.workspaceRegistry.archiveSession = async (...args) => {
+        if (failArchive) {
+          failArchive = false
+          throw new Error('transient archive failure')
+        }
+        return archiveSession(...args)
+      }
+    }
+
+    await host.rt.heldBack()
+    await host.rt.heldBack()
+
+    assert.deepEqual(flushed, corrupt ? ['s1', 's1'] : ['s1'], `confirm the saved handoff on the successor: ${warnings.flat().join(' ')}`)
+    assert.equal(oldOpens, corrupt ? 3 : 1, 'do not reopen a corrupt source after verifying the handoff')
+    assert.deepEqual(fresh.calls, [], 'do not enqueue another handoff')
+    assert.deepEqual(host.archived, [['b', { stopActivity: true }]])
+    assert.deepEqual(host.state().switching, {}, 'remove the persisted retry marker')
+    assert.equal(warnings.some(([message]) => message.includes('remaining input') && message.includes('corrupt')), corrupt)
+  })
+}
+
 test('ensureHandoffDelivered still flushes fresh.session when handoff already exists in memory (inbox or deriveMessages) with no held input', async (t) => {
   // 1) Handoff sits in fresh.inbox after an initial flush failure, with ZERO held user input.
   {
