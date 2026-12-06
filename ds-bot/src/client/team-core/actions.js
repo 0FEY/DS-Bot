@@ -7,6 +7,7 @@ import { sameVersion } from '../dsh-offer.js'
 import { t } from '../i18n.js'
 import { lookOf } from '../mark.js'
 import { needsIdleSample } from '../polling.js'
+import { DELIVERY_PHASE, deliveryPhaseOf } from '../rpc-error.js'
 import { newSendRequestId, updateSendRequest } from '../send-request.js'
 import { FILE_TABS_MAX, closeFileTab, isFileApp, isSideApp, openFileTab, parseDescriptor, reopenBody, setTabMode, tabFromDescriptor } from '../side-apps.js'
 import { dropSession } from '../side-file-registry.js'
@@ -454,10 +455,16 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
         try {
           return await dispatch(payload)
         } catch (error) {
+          if (deliveryPhaseOf(error) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+            request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
+          }
           if (!updateSendRequest(request, error) || explicitRequestId || request.restageAttachments) throw error
           try {
             return await dispatch({ ...payload, requestId: request.requestId })
           } catch (retryError) {
+            if (deliveryPhaseOf(retryError) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+              request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
+            }
             updateSendRequest(request, retryError)
             throw retryError
           }

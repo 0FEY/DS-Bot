@@ -35545,10 +35545,16 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
         try {
           return await dispatch(payload);
         } catch (error) {
+          if (deliveryPhaseOf(error) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+            request2.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN;
+          }
           if (!updateSendRequest(request2, error) || explicitRequestId || request2.restageAttachments) throw error;
           try {
             return await dispatch({ ...payload, requestId: request2.requestId });
           } catch (retryError) {
+            if (deliveryPhaseOf(retryError) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+              request2.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN;
+            }
             updateSendRequest(request2, retryError);
             throw retryError;
           }

@@ -1723,3 +1723,78 @@ test('R3 P1-2: legacy host (no requestId) identical message from another client 
     mod.clearFailedSends()
   }
 })
+
+test('PR #3128 R48 P2: auto-retry failing offline after initial bot/unavailable preserves delivered-unknown phase so durable send-confirmed still clears FailedSendBar', async () => {
+  storageMap.clear()
+  mod.forgetKeptFiles()
+  mod.clearFailedSends()
+  navigatorState.onLine = true
+
+  const sentIds = []
+  sandbox.fetch = async (url, init) => {
+    if (String(url).startsWith('api/bot/session')) {
+      return {
+        ok: true,
+        status: 200,
+        body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]),
+      }
+    }
+    const body = JSON.parse(init.body)
+    if (body.endpoint === 'send') {
+      const reqId = body.payload.requestId
+      sentIds.push(reqId)
+      if (sentIds.length === 1) {
+        // Attempt 1 reaches the host and returns bot/unavailable (delivered-unknown);
+        // then the browser goes offline right before Chat's automatic retry!
+        navigatorState.onLine = false
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: false,
+            error: {
+              code: 'bot/unavailable',
+              message: 'The message could not be confirmed saved to disk. Retry with the same requestId.',
+              details: { requestId: reqId },
+            },
+          }),
+        }
+      }
+      throw new TypeError('Failed to fetch')
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+  }
+
+  const team = makeTeam()
+  const inst = mountChat({ sessionId: 'b1', team })
+  try {
+    let tree = inst.render()
+    await tick()
+    tree = inst.render()
+
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'auto retry offline', selectionStart: 18 } })
+    tree = inst.render()
+    all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    await tick()
+    await tick()
+    await tick()
+    tree = inst.render()
+
+    assert.equal(sentIds.length, 2, 'bot/unavailable with details.requestId must auto-retry once')
+    assert.equal(sentIds[1], sentIds[0], 'auto-retry must reuse the exact same requestId')
+    const failedRows = all(tree, n => n.props?.className === 'dsb-failed-row')
+    assert.equal(failedRows.length, 1, 'offline retry failure must land in FailedSendBar')
+    assert.equal(failedRows[0].props['data-phase'], 'delivered-unknown', 'initial delivered-unknown must NEVER downgrade to not-delivered after offline auto-retry')
+
+    // Reconnect and receive durable host send-confirmed with the matching requestId -> must clear FailedSendBar!
+    navigatorState.onLine = true
+    team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], text: 'auto retry offline', durable: true })
+    await tick()
+    tree = inst.render()
+    assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0, 'durable send-confirmed must clear FailedSendBar once phase stays delivered-unknown')
+  } finally {
+    navigatorState.onLine = true
+    inst.unmount()
+    mod.clearFailedSends()
+  }
+})

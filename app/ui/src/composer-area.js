@@ -1584,7 +1584,11 @@ export const Composer = memo(function Composer({
         return
       }
       const msg = failure?.message ?? String(failure)
-      const { code: errCode, transport: isTransport, phase } = classifyRpcFailure(failure)
+      const { code: errCode, transport: isTransport, phase: failurePhase } = classifyRpcFailure(failure)
+      const phase = retryRequest.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN
+        ? DELIVERY_PHASE.DELIVERED_UNKNOWN
+        : failurePhase
+      if (phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) retryRequest.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
       const currentList = pendingFailedByChat.get(targetKey) ?? []
       if (!currentList.some(item => item.id === entry.id)) return
       const next = currentList.map(item => (
@@ -2208,7 +2212,11 @@ export const Composer = memo(function Composer({
         return
       }
       const errMsg = failure?.message ?? String(failure)
-      const { code: errCode, transport: isTransport, phase, aborted } = classifyRpcFailure(failure)
+      const { code: errCode, transport: isTransport, phase: failurePhase, aborted } = classifyRpcFailure(failure)
+      const phase = request.phase === DELIVERY_PHASE.DELIVERED_UNKNOWN
+        ? DELIVERY_PHASE.DELIVERED_UNKNOWN
+        : failurePhase
+      if (phase === DELIVERY_PHASE.DELIVERED_UNKNOWN) request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
       const keepInFailedBar = !aborted && isTransport
       const live = liveDraftsByChat.get(originChatKey)
       if (!keepInFailedBar) {

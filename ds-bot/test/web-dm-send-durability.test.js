@@ -15285,3 +15285,291 @@ test('PR #3128 R47 P2: synchronous throws from sessions.flush and rt.save preser
   assert.equal(saveCalls, 2)
   assert.equal(fakeRt.goalUserStopped(room.id), undefined, 'once persisted, same goal revision is a no-op')
 })
+
+test('PR #3128 R48 P1-1: whole-agent stopAgent freezes turn identities, cancels all sessions before waiting on flushes, preserves post-stop queued input, and isolates flush EIO across sessions', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const host = await createRealDshWebHost(t)
+  const agent = (await host.postBot('add-agent', {})).body.value
+  const s1 = agent.sessions[0]
+  const s2 = (await host.postBot('agent-session', { agentId: agent.id })).body.value.sessionId
+  assert.ok(s1 && s2 && s1 !== s2)
+
+  const s1Entered = Promise.withResolvers()
+  const releaseS1 = Promise.withResolvers()
+  const s2OldEntered = Promise.withResolvers()
+  const releaseS2Old = Promise.withResolvers()
+  const s2NewEntered = Promise.withResolvers()
+  const releaseS2New = Promise.withResolvers()
+  let s1Count = 0
+  let s2Count = 0
+  const offStream = host.root.on('llm/stream', (options, next) => {
+    const origSid = host.rt.originalSessionId?.(options) ?? options.sessionId
+    if (origSid === s1) {
+      s1Count += 1
+      if (s1Count === 1) {
+        return (async function* () {
+          s1Entered.resolve()
+          await releaseS1.promise
+          yield { type: 'text-delta', text: 's1-done' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+    } else if (origSid === s2) {
+      s2Count += 1
+      if (s2Count === 1) {
+        return (async function* () {
+          s2OldEntered.resolve()
+          await releaseS2Old.promise
+          yield { type: 'text-delta', text: 's2-old-done' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      if (s2Count === 2) {
+        return (async function* () {
+          s2NewEntered.resolve()
+          await releaseS2New.promise
+          yield { type: 'text-delta', text: 's2-new-done' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+    }
+    return next()
+  }, { prepend: true })
+  t.after(() => {
+    releaseS1.resolve()
+    releaseS2Old.resolve()
+    releaseS2New.resolve()
+    offStream()
+  })
+
+  // Start running turns on both s1 and s2, and queue an extra pre-stop message on s1 so cancelling s1 dirties s1 inbox.
+  assert.deepEqual((await host.postBot('send', { sessionId: s1, requestId: randomUUID(), text: 's1-turn-1' })).body, { ok: true, value: true })
+  assert.deepEqual((await host.postBot('send', { sessionId: s2, requestId: randomUUID(), text: 's2-turn-1' })).body, { ok: true, value: true })
+  await Promise.race([Promise.all([s1Entered.promise, s2OldEntered.promise]), delay(8000).then(() => assert.fail('s1/s2 old turns did not start'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: s1, requestId: randomUUID(), text: 's1-queued-before-stop', mode: 'queue' })).body, { ok: true, value: true })
+
+  const { agent: agentS1 } = await host.root.sessionController.resolveAgent(s1)
+  const { agent: agentS2 } = await host.root.sessionController.resolveAgent(s2)
+  assert.equal(await host.root.sessions.flush(agentS1.session), true)
+
+  // Block s1's JSONL append when stop-agent flushes s1's cleared inbox.
+  const realOpen = fsPromises.open
+  const atS1Append = Promise.withResolvers()
+  const releaseS1Append = Promise.withResolvers()
+  let s1Appends = 0
+  fsPromises.open = async function (path, flags, ...rest) {
+    if (flags === 'a' && typeof path === 'string' && path.startsWith(host.baseDir + sep) && path.includes(s1) && path.includes('.jsonl')) {
+      s1Appends += 1
+      if (s1Appends === 1) {
+        atS1Append.resolve()
+        await releaseS1Append.promise
+      }
+    }
+    return realOpen.call(this, path, flags, ...rest)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    releaseS1Append.resolve()
+    fsPromises.open = realOpen
+    syncBuiltinESMExports()
+  })
+
+  // Whole-agent stop (no sessionId): must cancel BOTH s1 and s2 BEFORE blocking on s1's flush!
+  const stopPromise = host.postBot('stop-agent', { agentId: agent.id })
+  await Promise.race([atS1Append.promise, delay(6000).then(() => assert.fail('stop-agent did not reach s1 JSONL flush'))])
+
+  // Release s2's old turn stream so s2 finishes cancelling and becomes idle while s1 flush is STILL hung.
+  releaseS2Old.resolve()
+  await settle(() => agentS2.status === 'idle', 6000, 's2 old turn was not cancelled before s1 flush completed')
+
+  // Start a brand-new post-stop turn on s2 AND queue a brand-new confirmed user message on s2 while s1 flush is STILL hung!
+  const freshTurnMarker = `r48s2newturn-${randomUUID()}`
+  const freshQueuedMarker = `r48s2queued-${randomUUID()}`
+  const freshQueuedRid = randomUUID()
+  assert.deepEqual((await host.postBot('send', { sessionId: s2, requestId: randomUUID(), text: freshTurnMarker })).body, { ok: true, value: true })
+  await Promise.race([s2NewEntered.promise, delay(6000).then(() => assert.fail('s2 post-stop turn did not start'))])
+  assert.deepEqual((await host.postBot('send', { sessionId: s2, requestId: freshQueuedRid, text: freshQueuedMarker, mode: 'queue' })).body, { ok: true, value: true })
+  assert.equal(agentS2.inbox.nextTurn.some(m => m?.source?.rpcId === freshQueuedRid), true, 'post-stop queued message must be in s2 inbox')
+
+  // Now release s1's flush: old stop-agent succeeds WITHOUT touching s2's new turn or queued message!
+  releaseS1Append.resolve()
+  assert.deepEqual((await stopPromise).body, { ok: true, value: true })
+  assert.equal(agentS2.status, 'running', 'old stop-agent must NOT cancel s2 post-stop turn')
+  assert.equal(agentS2.inbox.nextTurn.some(m => m?.source?.rpcId === freshQueuedRid), true, 'old stop-agent must NOT clear s2 post-stop queued message')
+
+  // Immediate crash disk cut: post-stop queued message MUST survive on disk in cold host!
+  const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+  const { agent: coldS2 } = await cold.root.sessionController.resolveAgent(s2)
+  const coldQueuedHits = [...(coldS2.inbox.nextStep ?? []), ...(coldS2.inbox.nextTurn ?? [])]
+    .filter(m => m?.source?.rpcId === freshQueuedRid || textOf(m).includes(freshQueuedMarker))
+  assert.equal(coldQueuedHits.length, 1, 'post-stop confirmed queued message on s2 must survive cold restart')
+
+  releaseS1.resolve()
+  releaseS2New.resolve()
+  await Promise.all([agentS1.whenIdle(), agentS2.whenIdle()])
+})
+
+test('PR #3128 R48 P1-2: repeated stop-chat when only a subagent is running waits for hung subagent flush and retries failed subagent EIO before returning', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  for (const mode of ['overlap-hang', 'eio-retry']) {
+    const host = await createRealDshWebHost(t, { withJobs: true })
+    const st = (await host.postBot('state', {})).body.value
+    const chief = st.bots.find(b => b.id === st.mainBotId)
+    const dmSid = host.rt.chatOf(chief.id)
+    assert.ok(dmSid)
+
+    // Ensure parent DM session exists and is IDLE.
+    const { agent: dmAgent } = await host.root.sessionController.resolveAgent(dmSid)
+    await dmAgent.whenIdle()
+
+    // Create a real DSH subagent session via AgentRegistry with persisted parentSession=dmSid and origin='subagent'.
+    const childSid = `session-r48sub-${randomUUID()}`
+    const childHandle = await host.root.agents.create({
+      sessionId: childSid,
+      meta: { cwd: host.baseDir, parentSession: dmSid, origin: 'subagent' },
+      agentOptions: { provider: 'durability-test', model: 'm1' },
+    })
+    const childAgent = childHandle.agent
+    assert.ok(childAgent !== undefined, `${mode}: childAgent must resolve`)
+
+    const childEntered = Promise.withResolvers()
+    const releaseChild = Promise.withResolvers()
+    let holdChildOnce = true
+    const offStream = host.root.on('llm/stream', (options, next) => {
+      const origSid = host.rt.originalSessionId?.(options) ?? options.sessionId
+      if (holdChildOnce && origSid === childSid) {
+        holdChildOnce = false
+        return (async function* () {
+          childEntered.resolve()
+          await releaseChild.promise
+          yield { type: 'text-delta', text: 'child-done' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return next()
+    }, { prepend: true })
+    t.after(() => {
+      releaseChild.resolve()
+      offStream()
+    })
+
+    // Start a running turn on the child subagent and adopt it into host live turn/subagent maps.
+    childAgent.send(createUserMessage({ content: [{ type: 'text', text: `child-work-${mode}` }], source: { kind: 'user' } }), 'next-turn', true)
+    await Promise.race([childEntered.promise, delay(8000).then(() => assert.fail(`${mode}: child turn did not start`))])
+    await host.rt.adoptLiveTurnMaps()
+    assert.equal(host.rt.hasSubagents(dmSid), true, `${mode}: host must recognize active subagent under idle DM`)
+
+    // Enqueue and durably persist a real tool-jobs notice on the running child subagent.
+    const jobs = host.root.get('jobs')
+    const jobMarker = `r48subjob-${mode}-${randomUUID()}`
+    const jobDone = Promise.withResolvers()
+    jobs.start({
+      owner: childSid,
+      kind: 'bash',
+      label: jobMarker,
+      run: () => ({ done: jobDone.promise, cancel: () => jobDone.resolve({ status: 'killed' }) }),
+    })
+    jobDone.resolve({ status: 'completed', summary: `Finished ${jobMarker}` })
+
+    await settle(() => (
+      [...(childAgent.inbox.nextStep ?? []), ...(childAgent.inbox.nextTurn ?? [])].some(m => m?.source?.kind === 'tool-jobs' && textOf(m).includes(jobMarker))
+    ), 5000, `${mode}: real tool-jobs notice did not reach child inbox`)
+    assert.equal(await host.root.sessions.flush(childAgent.session), true)
+
+    const realOpen = fsPromises.open
+    const isChildJsonlAppend = (p, flags) => (
+      flags === 'a'
+      && typeof p === 'string'
+      && p.startsWith(host.baseDir + sep)
+      && p.includes(childSid)
+      && p.includes('.jsonl')
+    )
+
+    if (mode === 'overlap-hang') {
+      const atAppend = Promise.withResolvers()
+      const releaseAppend = Promise.withResolvers()
+      let hits = 0
+      fsPromises.open = async function (path, flags, ...rest) {
+        if (isChildJsonlAppend(path, flags)) {
+          hits += 1
+          if (hits === 1) {
+            atAppend.resolve()
+            await releaseAppend.promise
+          }
+        }
+        return realOpen.call(this, path, flags, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        releaseAppend.resolve()
+        fsPromises.open = realOpen
+        syncBuiltinESMExports()
+      })
+
+      let stop1Settled = false
+      const stop1Promise = host.postBot('stop-chat', { botId: chief.id }).then((res) => { stop1Settled = true; return res })
+      await Promise.race([atAppend.promise, delay(6000).then(() => assert.fail('overlap-hang: stop1 did not reach child JSONL append'))])
+
+      let stop2Settled = false
+      const stop2Promise = host.postBot('stop-chat', { botId: chief.id }).then((res) => { stop2Settled = true; return res })
+      await delay(150)
+      assert.equal(stop1Settled, false, 'overlap-hang: first stop-chat must wait for child JSONL append')
+      assert.equal(stop2Settled, false, 'overlap-hang: overlapping stop-chat must NOT return early while child JSONL append is hung')
+
+      releaseAppend.resolve()
+      const [stop1, stop2] = await Promise.all([stop1Promise, stop2Promise])
+      assert.equal(stop1.body.ok, true)
+      assert.equal(stop2.body.ok, true)
+    } else {
+      let eioCount = 0
+      fsPromises.open = async function (path, flags, ...rest) {
+        if (eioCount === 0 && isChildJsonlAppend(path, flags)) {
+          eioCount += 1
+          throw Object.assign(new Error('R48 P1-2 single-shot child JSONL append EIO'), { code: 'EIO' })
+        }
+        return realOpen.call(this, path, flags, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        fsPromises.open = realOpen
+        syncBuiltinESMExports()
+      })
+
+      const stop1 = await host.postBot('stop-chat', { botId: chief.id })
+      assert.equal(eioCount, 1, 'eio-retry: single-shot child JSONL EIO must fire once')
+      assert.equal(stop1.body.ok, false, 'eio-retry: first stop-chat must fail explicitly on child JSONL EIO')
+
+      const stop2 = await host.postBot('stop-chat', { botId: chief.id })
+      assert.equal(stop2.body.ok, true, 'eio-retry: retry stop-chat must flush pending child inbox and succeed')
+      assert.equal(eioCount, 1)
+    }
+
+    // Immediate cold cut -> waking child session must replay 0 stale tool-jobs notice!
+    const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withJobs: true })
+    const coldHandle = await cold.root.agents.resume({
+      resumeSessionId: childSid,
+      agentOptions: { provider: 'durability-test', model: 'm1' },
+    })
+    const coldChild = coldHandle.agent
+    const coldInboxHits = [...(coldChild.inbox.nextStep ?? []), ...(coldChild.inbox.nextTurn ?? [])]
+      .filter(m => m?.source?.kind === 'tool-jobs' && textOf(m).includes(jobMarker))
+    assert.equal(coldInboxHits.length, 0, `${mode}: immediate cold restart must have 0 stale tool-jobs notice in child inbox`)
+
+    const wakeMarker = `r48subwake-${mode}-${randomUUID()}`
+    coldChild.send(createUserMessage({ content: [{ type: 'text', text: wakeMarker }], source: { kind: 'user' } }), 'next-turn', true)
+    await settle(() => (
+      coldChild.status === 'idle'
+      && coldChild.session.snapshotEvents().some(e => e.type === 'user/message' && textOf(e.data).includes(wakeMarker))
+    ), 10000, `${mode}: cold child wake did not settle`)
+    const coldJobUserMsgs = coldChild.session.snapshotEvents()
+      .filter(e => e.type === 'user/message' && (e.data?.source?.kind === 'tool-jobs' || textOf(e.data).includes(jobMarker)))
+    assert.equal(coldJobUserMsgs.length, 0, `${mode}: stale tool-jobs notice must NOT replay into child user/message`)
+
+    releaseChild.resolve()
+    await childAgent.whenIdle()
+  }
+})

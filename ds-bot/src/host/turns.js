@@ -298,6 +298,28 @@ export function install(rt) {
   // can tell a stopped retry superseded an earlier turn failure just like desktop's outline.
   /** @type {Map<string, number>} */
   const latestTurns = new Map()
+  /** @type {Map<string, number>} */
+  const sessionTurnGen = new Map()
+  const bumpTurnGen = (id) => {
+    if (typeof id !== 'string' || id === '') return 0
+    const next = (sessionTurnGen.get(id) ?? 0) + 1
+    sessionTurnGen.set(id, next)
+    return next
+  }
+  const captureTurnIdentity = (id) => {
+    const entry = live.get(id)
+    if (entry?.turn === undefined) return undefined
+    return { turn: entry.turn, since: entry.since, turnGen: sessionTurnGen.get(id) ?? 0 }
+  }
+  const isSameCapturedTurn = (id, captured) => {
+    if (captured === undefined) return false
+    const cur = live.get(id)
+    if (cur?.turn === undefined) return false
+    if (cur.turn !== captured.turn) return false
+    if (captured.since !== undefined && cur.since !== undefined && cur.since !== captured.since) return false
+    if ((sessionTurnGen.get(id) ?? 0) > captured.turnGen) return false
+    return true
+  }
   const recordTurn = (id, turn) => {
     if (typeof turn === 'number' && Number.isInteger(turn) && turn >= 1) {
       latestTurns.set(id, Math.max(latestTurns.get(id) ?? 0, turn))
@@ -611,7 +633,63 @@ export function install(rt) {
     return found
   }
 
+  /** @type {Map<string, Set<object>>} */
+  const pendingSubagentFlushSessions = new Map()
+  /** @type {Map<string, Set<Promise<void>>>} */
+  const inFlightSubagentStops = new Map()
+
+  const notePendingSubagentFlush = (parentSessionId, childSession) => {
+    if (typeof parentSessionId !== 'string' || parentSessionId === '' || childSession === null || typeof childSession !== 'object') return
+    let set = pendingSubagentFlushSessions.get(parentSessionId)
+    if (set === undefined) {
+      set = new Set()
+      pendingSubagentFlushSessions.set(parentSessionId, set)
+    }
+    set.add(childSession)
+  }
+
+  const clearPendingSubagentFlush = (parentSessionId, childSession) => {
+    const set = pendingSubagentFlushSessions.get(parentSessionId)
+    if (set === undefined) return
+    set.delete(childSession)
+    if (set.size === 0) pendingSubagentFlushSessions.delete(parentSessionId)
+  }
+
+  async function flushPendingSubagentInboxes(parentSessionId) {
+    if (typeof parentSessionId !== 'string' || parentSessionId === '') return false
+    const inFlight = inFlightSubagentStops.get(parentSessionId)
+    if (inFlight !== undefined && inFlight.size > 0) {
+      const settled = await Promise.allSettled(inFlight)
+      const firstInFlightError = settled.find(r => r.status === 'rejected')?.reason
+      if (firstInFlightError !== undefined) throw firstInFlightError
+    }
+    const pending = pendingSubagentFlushSessions.get(parentSessionId)
+    if (pending === undefined || pending.size === 0) return false
+    const sessionsToFlush = [...pending]
+    const results = await Promise.allSettled(sessionsToFlush.map(async (childSession) => {
+      await ensureSessionInboxFlushed(ctx, childSession, {
+        markDirty: false,
+        label: `cancelled subagent inbox for ${childSession?.id ?? parentSessionId}`,
+      })
+      clearPendingSubagentFlush(parentSessionId, childSession)
+    }))
+    const firstError = results.find(r => r.status === 'rejected')?.reason
+    if (firstError !== undefined) throw firstError
+    return true
+  }
+
   async function stopSubagents(sessionId, options = {}) {
+    if (options?.flushOnly === true) {
+      await flushPendingSubagentInboxes(sessionId)
+      const parent = liveAgentInMemory(sessionId)
+      if (parent?.session !== undefined) {
+        await ensureSessionInboxFlushed(ctx, parent.session, {
+          markDirty: false,
+          label: `cleared subagent notices for ${sessionId}`,
+        })
+      }
+      return false
+    }
     const scoped = options?.workId !== undefined || options?.childIds !== undefined
     const map = subagentsByParent.get(sessionId)
     let childIds
@@ -619,13 +697,14 @@ export function install(rt) {
       const found = []
       const seen = new Set()
       const addWithDescendants = (childId) => {
-        if (typeof childId !== 'string' || childId === '' || seen.has(childId)) return
-        seen.add(childId)
-        found.push(childId)
-        for (const desc of descendantSubagentIds(childId)) {
-          if (!seen.has(desc)) {
-            seen.add(desc)
-            found.push(desc)
+        if (typeof childId === 'string' && childId !== '' && !seen.has(childId)) {
+          seen.add(childId)
+          found.push(childId)
+          for (const desc of descendantSubagentIds(childId)) {
+            if (!seen.has(desc)) {
+              seen.add(desc)
+              found.push(desc)
+            }
           }
         }
       }
@@ -641,7 +720,25 @@ export function install(rt) {
     } else {
       childIds = descendantSubagentIds(sessionId)
     }
-    if (childIds.length === 0) return false
+    if (childIds.length === 0) {
+      const errors = []
+      if (!scoped) {
+        try { await flushPendingSubagentInboxes(sessionId) } catch (error) { errors.push(error) }
+        const parent = liveAgentInMemory(sessionId)
+        if (parent?.session !== undefined) {
+          try {
+            await ensureSessionInboxFlushed(ctx, parent.session, {
+              markDirty: false,
+              label: `cleared subagent notices for ${sessionId}`,
+            })
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+      }
+      if (errors.length > 0) throw errors[0]
+      return false
+    }
     if (scoped) {
       if (map !== undefined) {
         for (const childId of childIds) map.delete(childId)
@@ -652,7 +749,7 @@ export function install(rt) {
       stoppedSubagentParents.add(sessionId)
     }
     const stoppedSet = new Set(childIds)
-    for (const childId of childIds) {
+    const childTargets = childIds.map((childId) => {
       const parentId = subagentParent.get(childId) ?? subagentJobParents.get(childId) ?? sessionId
       subagentsByParent.delete(childId)
       subagentParent.delete(childId)
@@ -660,34 +757,116 @@ export function install(rt) {
       rememberStopped(stoppedSubagents, childId)
       const childAgentBefore = liveAgentInMemory(childId)
       const childInboxBefore = (childAgentBefore?.inbox?.nextStep?.length ?? 0) + (childAgentBefore?.inbox?.nextTurn?.length ?? 0)
-      try { await serviceOf(ctx, 'subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: parentId }) } catch {}
-      const childAgent = liveAgentInMemory(childId) ?? childAgentBefore
-      if (childAgent !== undefined) {
-        try { childAgent.cancel?.({ kind: 'user' }) } catch {}
-        const childInboxAfter = (childAgent.inbox?.nextStep?.length ?? 0) + (childAgent.inbox?.nextTurn?.length ?? 0)
-        if (childInboxBefore > 0 && childInboxAfter < childInboxBefore) {
-          markSessionInboxDirty(childAgent.session)
+      if (childAgentBefore?.session !== undefined) {
+        notePendingSubagentFlush(sessionId, childAgentBefore.session)
+      }
+      return { childId, parentId, childAgentBefore, childInboxBefore }
+    })
+    let set = inFlightSubagentStops.get(sessionId)
+    if (set === undefined) {
+      set = new Set()
+      inFlightSubagentStops.set(sessionId, set)
+    }
+    let settled = false
+    let run
+    run = (async () => {
+      try {
+        const errors = []
+        // 1. Cancel every targeted child subagent first so a flush hang or EIO on one
+        //    child never delays cancelling sibling children.
+        const childSessions = []
+        for (const target of childTargets) {
+          const { childId, parentId, childAgentBefore, childInboxBefore } = target
+          try { await serviceOf(ctx, 'subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: parentId }) } catch {}
+          const childAgent = liveAgentInMemory(childId) ?? childAgentBefore
+          if (childAgent !== undefined) {
+            try { childAgent.cancel?.({ kind: 'user' }) } catch {}
+            const childInboxAfter = (childAgent.inbox?.nextStep?.length ?? 0) + (childAgent.inbox?.nextTurn?.length ?? 0)
+            if (childInboxBefore > 0 && childInboxAfter < childInboxBefore) {
+              markSessionInboxDirty(childAgent.session)
+            }
+            if (childAgent.session !== undefined) {
+              notePendingSubagentFlush(sessionId, childAgent.session)
+              childSessions.push({ childId, session: childAgent.session })
+            }
+          }
+          rt.cancelApprovals?.(childId)
+        }
+        // 2. Kill child jobs and flush every child session independently (including any
+        //    older unconfirmed child session still pending for this parent when unscoped),
+        //    keeping any unconfirmed child session registered for retry.
+        const flushedChildSessions = new Set()
+        const childJobResults = await Promise.allSettled(childTargets.map(async ({ childId, childAgentBefore }) => {
+          const sessionBefore = (liveAgentInMemory(childId) ?? childAgentBefore)?.session
+          await stopSessionJobs(childId, 'stopped in group')
+          const sessionAfter = (liveAgentInMemory(childId) ?? childAgentBefore)?.session ?? sessionBefore
+          if (sessionAfter !== undefined) {
+            await ensureSessionInboxFlushed(ctx, sessionAfter, {
+              markDirty: false,
+              label: `cancelled subagent inbox for ${childId}`,
+            })
+            clearPendingSubagentFlush(sessionId, sessionAfter)
+            flushedChildSessions.add(sessionAfter)
+          }
+          if (sessionBefore !== undefined && sessionBefore !== sessionAfter) {
+            clearPendingSubagentFlush(sessionId, sessionBefore)
+            flushedChildSessions.add(sessionBefore)
+          }
+        }))
+        for (const res of childJobResults) {
+          if (res.status === 'rejected') errors.push(res.reason)
+        }
+        if (!scoped) {
+          const remainingPending = [...(pendingSubagentFlushSessions.get(sessionId) ?? [])]
+            .filter(s => !flushedChildSessions.has(s) && !childSessions.some(c => c.session === s))
+          if (remainingPending.length > 0) {
+            const extraResults = await Promise.allSettled(remainingPending.map(async (childSession) => {
+              await ensureSessionInboxFlushed(ctx, childSession, {
+                markDirty: false,
+                label: `cancelled subagent inbox for ${childSession?.id ?? sessionId}`,
+              })
+              clearPendingSubagentFlush(sessionId, childSession)
+            }))
+            for (const res of extraResults) {
+              if (res.status === 'rejected') errors.push(res.reason)
+            }
+          }
+        }
+        // 3. Clean parent's settled-subagent inbox notices and flush parent's inbox barrier
+        //    even when `parentRemoved === 0` so an earlier failed parent flush still retries.
+        const parent = liveAgentInMemory(sessionId)
+          ?? (serviceOf(ctx, 'agents') === undefined ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined) : undefined)
+        let parentRemoved = 0
+        for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
+          const senderId = message?.source?.senderSessionId
+          const shouldRemove = scoped
+            ? (typeof senderId === 'string' && stoppedSet.has(senderId))
+            : (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(senderId))
+          if (shouldRemove && parent.inbox.remove(message.id) !== false) parentRemoved += 1
+        }
+        if (parent?.session !== undefined) {
+          try {
+            await ensureSessionInboxFlushed(ctx, parent.session, {
+              markDirty: parentRemoved > 0,
+              label: `cleared subagent notices for ${sessionId}`,
+            })
+          } catch (error) {
+            errors.push(error)
+          }
+        }
+        if (errors.length > 0) throw errors[0]
+      } finally {
+        settled = true
+        if (run !== undefined) {
+          set.delete(run)
+          if (set.size === 0 && inFlightSubagentStops.get(sessionId) === set) {
+            inFlightSubagentStops.delete(sessionId)
+          }
         }
       }
-      await stopSessionJobs(childId, 'stopped in group')
-      rt.cancelApprovals?.(childId)
-    }
-    const parent = liveAgentInMemory(sessionId)
-      ?? (serviceOf(ctx, 'agents') === undefined ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined) : undefined)
-    let parentRemoved = 0
-    for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
-      const senderId = message?.source?.senderSessionId
-      const shouldRemove = scoped
-        ? (typeof senderId === 'string' && stoppedSet.has(senderId))
-        : (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(senderId))
-      if (shouldRemove && parent.inbox.remove(message.id) !== false) parentRemoved += 1
-    }
-    if (parent?.session !== undefined && parentRemoved > 0) {
-      await ensureSessionInboxFlushed(ctx, parent.session, {
-        markDirty: true,
-        label: `cleared subagent notices for ${sessionId}`,
-      })
-    }
+    })()
+    if (!settled) set.add(run)
+    await run
     return true
   }
 
@@ -722,6 +901,7 @@ export function install(rt) {
         const startEvent = activeEvents[0]
         const realTurn = Number.isInteger(startEvent?.data?.turn) ? startEvent.data.turn : undefined
         entry.turn = realTurn ?? RECOVERED_TURN
+        bumpTurnGen(sessionId)
         if (realTurn !== undefined) recordTurn(sessionId, realTurn)
         entry.since ??= startEvent?.time ?? Date.now()
         const collectTexts = entry.texts.length === 0
@@ -778,6 +958,7 @@ export function install(rt) {
         }
       } else {
         entry.turn = RECOVERED_TURN
+      bumpTurnGen(sessionId)
         entry.opened = true
         entry.since ??= Date.now()
       }
@@ -911,32 +1092,53 @@ export function install(rt) {
     const scope = typeof sessionId === 'string' && sessionId !== ''
       ? (owned.includes(sessionId) ? [sessionId] : [])
       : owned
-    const running = scope.filter(id => live.get(id)?.turn !== undefined)
-    const runningSet = new Set(running)
-    for (const sid of running) {
-      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
-      if (agent === undefined) continue
+    // 1. Freeze every running Session's exact turn identity BEFORE any await so a slow
+    //    flush or agent resolution on one Session can never cancel a newer post-stop turn
+    //    or clear newly confirmed queued input on another Session.
+    const targets = scope
+      .map(sid => ({ sid, captured: captureTurnIdentity(sid) }))
+      .filter(item => item.captured !== undefined)
+    const cancelledSessions = new Set()
+    const cancelIfSameTurn = (sid, captured, agent) => {
+      if (agent === undefined || !isSameCapturedTurn(sid, captured)) return
       const inboxBefore = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
       agent.cancel?.({ kind: 'user' })
       const inboxAfter = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
-      if (agent.session !== undefined) {
-        await ensureSessionInboxFlushed(ctx, agent.session, {
-          markDirty: inboxBefore > 0 && inboxAfter < inboxBefore,
-          label: `cancelled agent inbox for ${sid}`,
-        })
+      if (inboxBefore > 0 && inboxAfter < inboxBefore) {
+        markSessionInboxDirty(agent.session)
       }
+      if (agent.session !== undefined) cancelledSessions.add(agent.session)
     }
+    // 2. Cancel all live in-memory targets synchronously first, then resolve any cold
+    //    targets in parallel and re-check turn identity across `await` before cancelling.
+    const needsResolve = []
+    for (const target of targets) {
+      const liveAgent = liveAgentInMemory(target.sid)
+      if (liveAgent !== undefined) cancelIfSameTurn(target.sid, target.captured, liveAgent)
+      else needsResolve.push(target)
+    }
+    if (needsResolve.length > 0) {
+      await Promise.allSettled(needsResolve.map(async ({ sid, captured }) => {
+        const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
+        cancelIfSameTurn(sid, captured, agent)
+      }))
+    }
+    // 3. Wait for every targeted Session's inbox flush independently and aggregate errors
+    //    so a flush failure on one Session never skips flushing sibling Sessions.
+    const flushSessions = new Set(cancelledSessions)
     for (const sid of scope) {
-      if (runningSet.has(sid)) continue
       const liveAgent = liveAgentInMemory(sid)
-      if (liveAgent?.session !== undefined) {
-        await ensureSessionInboxFlushed(ctx, liveAgent.session, {
-          markDirty: false,
-          label: `cancelled agent inbox for ${sid}`,
-        })
-      }
+      if (liveAgent?.session !== undefined) flushSessions.add(liveAgent.session)
     }
-    return running.length > 0
+    const flushResults = await Promise.allSettled(
+      [...flushSessions].map(session => ensureSessionInboxFlushed(ctx, session, {
+        markDirty: false,
+        label: `cancelled agent inbox for ${session?.id ?? agentId}`,
+      })),
+    )
+    const firstFlushError = flushResults.find(r => r.status === 'rejected')?.reason
+    if (firstFlushError !== undefined) throw firstFlushError
+    return targets.length > 0
   }
 
   // The phone's Stop for a Bot's own-chat turn: end the running turn and any subagents.
@@ -944,33 +1146,63 @@ export function install(rt) {
     await rt.load()
     const sessionId = rt.chatOf(botId)
     if (sessionId === undefined) return false
-    const turnRunning = live.get(sessionId)?.turn !== undefined
+    const parentTarget = captureTurnIdentity(sessionId)
     const subRunning = hasSubagents?.(sessionId) === true
-    if (!turnRunning && !subRunning) {
+    if (parentTarget === undefined && !subRunning) {
+      const errors = []
+      try {
+        await flushPendingSubagentInboxes(sessionId)
+      } catch (error) {
+        errors.push(error)
+      }
       const liveAgent = liveAgentInMemory(sessionId)
       if (liveAgent?.session !== undefined) {
-        await ensureSessionInboxFlushed(ctx, liveAgent.session, {
-          markDirty: false,
-          label: `cancelled chat inbox for ${sessionId}`,
-        })
+        try {
+          await ensureSessionInboxFlushed(ctx, liveAgent.session, {
+            markDirty: false,
+            label: `cancelled chat inbox for ${sessionId}`,
+          })
+        } catch (error) {
+          errors.push(error)
+        }
       }
+      if (errors.length > 0) throw errors[0]
       return false
     }
-    await stopSubagents(sessionId)
-    if (turnRunning) {
-      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
-      if (agent !== undefined) {
+    const errors = []
+    let parentSession = liveAgentInMemory(sessionId)?.session
+    if (parentTarget !== undefined) {
+      let agent = liveAgentInMemory(sessionId)
+      if (agent === undefined) {
+        agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
+      }
+      if (agent !== undefined && isSameCapturedTurn(sessionId, parentTarget)) {
         const inboxBefore = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
         agent.cancel?.({ kind: 'user' })
         const inboxAfter = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
-        if (agent.session !== undefined) {
-          await ensureSessionInboxFlushed(ctx, agent.session, {
-            markDirty: inboxBefore > 0 && inboxAfter < inboxBefore,
-            label: `cancelled chat inbox for ${sessionId}`,
-          })
+        if (inboxBefore > 0 && inboxAfter < inboxBefore) {
+          markSessionInboxDirty(agent.session)
         }
+        parentSession = agent.session ?? parentSession
       }
     }
+    try {
+      await stopSubagents(sessionId)
+    } catch (error) {
+      errors.push(error)
+    }
+    const flushSession = liveAgentInMemory(sessionId)?.session ?? parentSession
+    if (flushSession !== undefined) {
+      try {
+        await ensureSessionInboxFlushed(ctx, flushSession, {
+          markDirty: false,
+          label: `cancelled chat inbox for ${sessionId}`,
+        })
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    if (errors.length > 0) throw errors[0]
     return true
   }
 
@@ -1781,8 +2013,10 @@ export function install(rt) {
     const switchedEnd = event.type === 'turn/end' && live.get(id)?.switched === true && rt.pastOwners?.has(id)
     // A DSH Agent's plain Session is only watched for its running turn, for the phone's Stop.
     if (rt.agentOf?.(id) !== undefined && !rt.isBotSession(id)) {
-      if (event.type === 'turn/start') Object.assign(liveOf(id), { turn: event.data?.turn, since: event.time ?? Date.now() })
-      else if (event.type === 'turn/end' && live.delete(id)) setActivity(id, undefined)
+      if (event.type === 'turn/start') {
+        Object.assign(liveOf(id), { turn: event.data?.turn, since: event.time ?? Date.now() })
+        bumpTurnGen(id)
+      } else if (event.type === 'turn/end' && live.delete(id)) setActivity(id, undefined)
       return
     }
     if (!rt.isBotSession(id) && !rt.roomOf(id) && !switchedEnd) {
@@ -1956,6 +2190,7 @@ export function install(rt) {
         if (rt.readOnly?.() === undefined) void rt.retryModel?.(rt.selfOf?.(id))
         setActivity(id, 'thinking')
         entry.turn = event.data.turn
+        bumpTurnGen(id)
         recordTurn(id, event.data?.turn)
         entry.since = event.time ?? Date.now()
         entry.texts = []

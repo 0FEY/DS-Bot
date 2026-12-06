@@ -9104,6 +9104,7 @@ export function install(rt) {
     if (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
       const liveMemberSession = sessionId !== undefined ? ctx.get?.('agents')?.get?.(sessionId)?.session : undefined
       if (!closePrivateRequests()) {
+        if (sessionId !== undefined) await rt.stopSubagents?.(sessionId, { flushOnly: true })
         if (liveMemberSession !== undefined) {
           await ensureSessionInboxFlushed(ctx, liveMemberSession, {
             markDirty: false,
@@ -9114,6 +9115,7 @@ export function install(rt) {
         return false
       }
       await rt.save()
+      if (sessionId !== undefined) await rt.stopSubagents?.(sessionId, { flushOnly: true })
       if (liveMemberSession !== undefined) {
         await ensureSessionInboxFlushed(ctx, liveMemberSession, {
           markDirty: false,
@@ -9316,6 +9318,13 @@ export function install(rt) {
           const liveMember = liveAgents.get(sid)
           if (liveMember === undefined) continue
           const prunedMember = pruneCancelledMemberRoomInbox(room.id, botId, liveMember) > 0
+          if (!skipMemberFlushIds?.has(botId)) {
+            try {
+              await rt.stopSubagents?.(sid, { flushOnly: true })
+            } catch (error) {
+              flushErrors.push(error)
+            }
+          }
           if (liveMember.session !== undefined && (prunedMember || !skipMemberFlushIds?.has(botId))) {
             try {
               await ensureSessionInboxFlushed(ctx, liveMember.session, {

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { chatOfSession } from '../../../ds-bot/src/client/draft-keep.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { lruSet } from '../../../ds-bot/src/client/lru.js'
+import { DELIVERY_PHASE, deliveryPhaseOf } from '../../../ds-bot/src/client/rpc-error.js'
 import { newSendRequestId, updateSendRequest } from '../../../ds-bot/src/client/send-request.js'
 import { currentPart } from '../../../ds-bot/src/client/text.js'
 import { TextSelectionAction } from '../../../ds-bot/src/client/text-annotation.js'
@@ -584,6 +585,9 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
       try {
         await dispatchSend(request.restageAttachments === true)
       } catch (firstError) {
+        if (deliveryPhaseOf(firstError) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+          request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
+        }
         if (updateSendRequest(request, firstError) || (firstError?.code === 'bot/stale' && staged?.hadPreStaged)) {
           await dispatchSend(request.restageAttachments === true || firstError.code === 'bot/stale')
         } else {
@@ -599,6 +603,9 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
         if (sendGen.current === myGen) clearPendingUsers([{ requestId: request.requestId }], false)
       }
     } catch (error) {
+      if (deliveryPhaseOf(error) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+        request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
+      }
       updateSendRequest(request, error)
       if (typeof cancelSent === 'function') cancelSent()
       if (sendGen.current === myGen) {
