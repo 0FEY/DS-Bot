@@ -7,7 +7,7 @@
 // by PATCH. The tiny protobuf codec below implements only this frame shape.
 // Protocol ported from @larksuiteoapi/node-sdk (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import { createChatQueue, discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
 const TEXT_LIMIT = 4000
@@ -157,6 +157,10 @@ export default {
     let botOpenId = ''
     // Split data frames reassemble by (sum, seq) until all parts arrive.
     const parts = new Map()
+    // Two events of one chat run in arrival order: a slow image download on the
+    // first must not let the second overtake it into onMessage, while chats
+    // unrelated to it still run freely.
+    const inOrder = createChatQueue()
 
     // Inbound downloads share the expiry check: a socket that only receives
     // still needs a live token. Callers wait on the one in-flight refresh —
@@ -187,8 +191,14 @@ export default {
       .then(bearer => resource(env, apiBase(env, fields), bearer, messageId, key, resourceType, resourceType === 'image' ? IMAGE_LIMIT : FILE_LIMIT, stopping.signal))
       .catch(() => undefined)
 
-    const dispatch = async (type, body) => {
-      const payload = JSON.parse(body.toString('utf8'))
+    // The key both inbound branches hand to the core: the message event takes
+    // the chat id, the card action the open_chat_id of where its card sits,
+    // whichever shape the frame arrived in. The listener reads it before
+    // queueing so only one chat serializes.
+    const inboundKey = payload => String(payload?.event?.context?.open_chat_id ?? payload?.event?.message?.chat_id ?? '')
+
+    const dispatch = async (type, payload) => {
+      if (stopped) return
       if (type === 'event' && payload.header?.event_type === 'im.message.receive_v1') {
         const event = payload.event ?? {}
         const message = event.message ?? {}
@@ -239,6 +249,7 @@ export default {
           else env.log?.warn?.('ds-bot im: feishu %s download failed for %s', String(message.message_type), String(message.message_id ?? ''))
         }
         const sender = event.sender?.sender_id?.open_id ?? event.sender?.user_id ?? ''
+        if (stopped) return
         await handlers.onMessage({
           chat: { key: String(message.chat_id ?? ''), kind: direct ? 'direct' : 'group', title: String(message.chat_id ?? '') },
           sender: { id: String(sender), name: String(sender) },
@@ -250,6 +261,7 @@ export default {
         const event = payload.event ?? {}
         const action = event.action ?? event.actions?.[0] ?? {}
         const data = action.value ?? action.action_data?.value ?? action.action_data ?? {}
+        if (stopped) return
         await handlers.onAction({
           chat: { key: String(event.context?.open_chat_id ?? event.message?.chat_id ?? ''), kind: 'direct', title: '' },
           sender: { id: String(event.operator?.open_id ?? event.user_id ?? ''), name: '' },
@@ -394,7 +406,25 @@ export default {
           frame.payload = Buffer.concat([...held.received.keys()].sort((a, b) => a - b).map(s => held.received.get(s)))
           parts.delete(messageId)
         }
-        void dispatch(type, frame.payload).catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
+        // The frame is already ACKed above: the queue behind a slow download
+        // must never delay the protocol, only the chat's own delivery.
+        let payload
+        try { payload = JSON.parse(frame.payload.toString('utf8')) } catch (error) {
+          env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error)
+          return
+        }
+        // Valid JSON is not necessarily an event object: a null or scalar
+        // payload must not throw inside the socket listener.
+        if (payload === null || typeof payload !== 'object') {
+          env.log?.warn?.('ds-bot im: feishu event failed: payload is not an object')
+          return
+        }
+        const key = inboundKey(payload)
+        // A frame with no chat at all orders nothing, so keyless events do not
+        // wait on each other in a shared empty-key queue.
+        const task = () => dispatch(type, payload)
+        void (key === '' ? task() : inOrder(key, task))
+          .catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
       })
       next.addEventListener('open', () => {
         if (!current()) return

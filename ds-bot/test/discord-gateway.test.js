@@ -33,10 +33,30 @@ const hanging = () => {
   const gate = new Promise((resolve) => { open = resolve })
   const fn = init => new Promise((resolve, reject) => {
     const signal = init?.signal
-    const abort = () => { state.aborted = true; reject(signal.reason) }
-    if (signal?.aborted) { abort(); return }
+    if (signal?.aborted) {
+      state.aborted = true
+      reject(signal.reason)
+      return
+    }
+    // In Node 22, AbortSignal.timeout() uses an unref'd timer, so an in-memory
+    // route waiting only on signal abort has no ref'd handle and causes
+    // node:test to exit early ("event loop has already resolved"). Hold a
+    // bounded ref'd timer until the request aborts or releases.
+    const keepalive = signal ? setTimeout(() => {}, 30_000) : null
+    let settled = false
+    const finish = (cb) => {
+      if (settled) return
+      settled = true
+      if (keepalive !== null) clearTimeout(keepalive)
+      signal?.removeEventListener('abort', abort)
+      cb()
+    }
+    const abort = () => finish(() => {
+      state.aborted = true
+      reject(signal.reason)
+    })
     signal?.addEventListener('abort', abort, { once: true })
-    void gate.then(value => resolve(jsonResponse(value ?? {})))
+    void gate.then(value => finish(() => resolve(jsonResponse(value ?? {}))))
   })
   return { fn, state, release: value => open(value ?? {}) }
 }
