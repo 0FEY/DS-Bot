@@ -280,8 +280,11 @@ function proxyTargetsMatch(a, b) {
  * (non-service) config. Host keys are not matched to the current node name because
  * the bridge cannot know it reliably; any non-owned `/` handler on the port is a
  * conflict regardless of which host key holds it.
+ * `previousTargets` are loopback proxies this same bridge owned in earlier runs
+ * (for example an ephemeral port leaked by an unclean exit): a `/` handler pointing
+ * at one of them counts as ours too, so it may be replaced instead of blocking.
  */
-function analyzeServePort(config, port, ownTarget) {
+function analyzeServePort(config, port, ownTarget, previousTargets = []) {
   const state = {
     tcpForwarding: false,
     nonHttpsWeb: false,
@@ -322,7 +325,9 @@ function analyzeServePort(config, port, ownTarget) {
         }
         if (mount !== '/') continue
         const proxy = handler && typeof handler === 'object' && typeof handler.Proxy === 'string' ? handler.Proxy : ''
-        state.slashHandlers.push({ hostKey, proxy, ours: proxy !== '' && proxyTargetsMatch(proxy, ownTarget) })
+        const matchesCurrent = proxy !== '' && proxyTargetsMatch(proxy, ownTarget)
+        const ours = matchesCurrent || (proxy !== '' && previousTargets.some(prev => typeof prev === 'string' && prev !== '' && proxyTargetsMatch(proxy, prev)))
+        state.slashHandlers.push({ hostKey, proxy, matchesCurrent, ours })
       }
     }
   }
@@ -346,24 +351,57 @@ function analyzeServePort(config, port, ownTarget) {
  *     anything) when the port already forwards TCP, serves plain HTTP, or has a
  *     `/` mount that does not point at this bridge's own loopback proxy; when the
  *     status cannot be read it fails closed for the same reason.
+ *   - A `/` mount pointing at one of `previousTargets` (loopback proxies this same
+ *     bridge owned in earlier runs, e.g. an ephemeral port leaked by an unclean
+ *     exit) counts as ours: start() replaces it with the current target instead
+ *     of refusing, and a rejected write leaves the stale route untouched for a
+ *     later retry.
+ *   - Ownership is claimed BEFORE the write only when `/` did not already point at
+ *     this exact target, so a write that times out after tailscaled persisted the
+ *     route is still cleaned up, while a rejected write never deletes a matching
+ *     route the bridge did not create.
  *   - The mount is always scoped with `--set-path=/` so sibling mounts such as a
  *     user's `/app` are never overwritten or deleted.
  *   - stop() re-reads the status and only removes `/` when every `/` handler on
- *     the port still points at this bridge's proxy, so a route the user swapped
- *     in while the bridge was running is never deleted.
+ *     the port still points at this bridge's CURRENT proxy, so a route the user
+ *     swapped in — or an untouched previous-generation target — is never deleted.
  * The check-then-set sequence is not atomic, but the Tailscale CLI itself applies
  * serve config with preconditions, so a concurrent edit surfaces as a CLI error
  * rather than silent corruption.
+ *
+ * Optional lifecycle hooks let the host persist which targets it owned so a
+ * restart after an unclean exit can adopt its own stale route: `onBeforeWrite`
+ * fires immediately before the write command (a throwing hook aborts the write
+ * before anything was sent), `onWriteSucceeded` right after it resolves, and
+ * `onRouteRemoved` when teardown confirms the route is gone from the port.
+ * `onWriteSucceeded`/`onRouteRemoved` are best-effort: their errors never turn a
+ * succeeded write into a failure and never interrupt teardown.
  */
 export class TailscaleServeBridge {
-  constructor({ cliPath, servePort = DEFAULT_TAILSCALE_SERVE_PORT, localPort, execFileFn = defaultExecFile }) {
+  constructor({
+    cliPath,
+    servePort = DEFAULT_TAILSCALE_SERVE_PORT,
+    localPort,
+    execFileFn = defaultExecFile,
+    previousTargets = [],
+    onBeforeWrite,
+    onWriteSucceeded,
+    onRouteRemoved,
+  }) {
     this.cliPath = cliPath
     this.servePort = normalizePort(servePort, DEFAULT_TAILSCALE_SERVE_PORT)
     this.localPort = normalizePort(localPort, DEFAULT_DIRECT_PORT)
     this.execFileFn = execFileFn
+    this.previousTargets = Array.isArray(previousTargets)
+      ? previousTargets.filter(target => typeof target === 'string' && target !== '')
+      : []
+    this.onBeforeWrite = typeof onBeforeWrite === 'function' ? onBeforeWrite : null
+    this.onWriteSucceeded = typeof onWriteSucceeded === 'function' ? onWriteSucceeded : null
+    this.onRouteRemoved = typeof onRouteRemoved === 'function' ? onRouteRemoved : null
     this.active = false
     this.owned = false
     this.stopped = false
+    this.writeInFlight = false
   }
 
   ownTarget() {
@@ -390,7 +428,7 @@ export class TailscaleServeBridge {
         ? `Could not verify existing Tailscale Serve routes, leaving them untouched: ${detail}`
         : 'Could not verify existing Tailscale Serve routes, leaving them untouched')
     }
-    const state = analyzeServePort(config, this.servePort, this.ownTarget())
+    const state = analyzeServePort(config, this.servePort, this.ownTarget(), this.previousTargets)
     if (state.funnelEnabled) {
       throw new Error(`Tailscale Funnel is enabled on port ${this.servePort}; pick a different port or disable Funnel on that port first`)
     }
@@ -408,12 +446,30 @@ export class TailscaleServeBridge {
     }
     if (this.stopped) return
     const args = ['serve', '--bg', `--https=${this.servePort}`, '--set-path=/', this.ownTarget()]
-    // Mark ownership attempt before invoking the write command so a timeout after
-    // tailscaled persisted the route (or a concurrent stop()) still verifies and
-    // cleans up our exact ownTarget() mount rather than leaking it permanently.
-    this.owned = true
+    // Ownership timing depends on what `/` held BEFORE the write:
+    //   - `/` already pointed at this exact target (a pre-existing matching route,
+    //     possibly configured by the operator): ownership is claimed only after the
+    //     write succeeds, so a rejected or timed-out write never lets stop() delete
+    //     a route this start did not create.
+    //   - `/` was empty or pointed at one of our stale previousTargets (which this
+    //     write replaces): ownership is claimed BEFORE invoking the write command,
+    //     so a timeout after tailscaled persisted the route (or a concurrent stop())
+    //     still verifies and cleans up our exact ownTarget() mount rather than
+    //     leaking it — while a write that never landed leaves the stale route in
+    //     place because teardown only removes mounts matching the current target.
+    const hadPreexistingOwnTarget = state.slashHandlers.some(entry => entry.matchesCurrent)
+    if (!hadPreexistingOwnTarget) this.owned = true
+    // The hook runs before the write is sent; a throwing hook aborts the write so
+    // nothing is written that the host failed to record.
+    if (this.onBeforeWrite !== null) await this.onBeforeWrite(this.ownTarget())
+    this.writeInFlight = true
     try {
       await this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS })
+      // The write settled, so post-write verification snapshots are accurate again
+      // (the flag only guards snapshots that may predate an in-flight write).
+      this.writeInFlight = false
+      this.owned = true
+      try { if (this.onWriteSucceeded !== null) await this.onWriteSucceeded(this.ownTarget()) } catch { /* best-effort hook */ }
       if (this.stopped) {
         await this.teardownOwnedRoute()
         return
@@ -422,6 +478,8 @@ export class TailscaleServeBridge {
     } catch (error) {
       const detail = firstLine(error?.stderr || error?.stdout || error?.message || String(error))
       throw new Error(detail ? `Tailscale Serve failed: ${detail}` : 'Tailscale Serve failed')
+    } finally {
+      this.writeInFlight = false
     }
   }
 
@@ -429,18 +487,40 @@ export class TailscaleServeBridge {
     if (!this.cliPath) return
     try {
       const config = await this.readServeConfig()
+      // Deliberately analyzed WITHOUT previousTargets: teardown may only remove `/`
+      // when it still points exclusively at this bridge's CURRENT target. An
+      // untouched previous-generation target is not this run's to delete — it stays
+      // in place (and in the host's persisted record) so a later retry can adopt it.
       const state = analyzeServePort(config, this.servePort, this.ownTarget())
       // Remove only when `/` is still exclusively ours on a clean HTTPS Serve port;
       // never delete a route the user swapped in, never touch TCP/HTTP/Funnel ports,
       // and never run `off` without `--set-path`.
       if (
-        state.slashHandlers.length === 0
-        || state.foreignSlash
-        || state.tcpForwarding
+        state.tcpForwarding
         || state.nonHttpsWeb
         || state.funnelEnabled
       ) return
-      await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, '--set-path=/', 'off'], { timeout: SERVE_TIMEOUT_MS })
+      if (state.slashHandlers.length > 0) {
+        if (state.foreignSlash) {
+          // Nothing pointing at the current target or any recorded previous target
+          // remains on the port: the route is confirmed gone (someone else owns `/`
+          // now), so the host may drop its ownership record. Snapshots taken while
+          // our own write may still be in flight say nothing about the final state.
+          if (!this.writeInFlight && !state.slashHandlers.some(entry => entry.matchesCurrent || this.previousTargets.some(prev => proxyTargetsMatch(entry.proxy, prev)))) {
+            try { if (this.onRouteRemoved !== null) await this.onRouteRemoved() } catch { /* best-effort hook */ }
+          }
+          return
+        }
+        await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, '--set-path=/', 'off'], { timeout: SERVE_TIMEOUT_MS })
+        try { if (this.onRouteRemoved !== null) await this.onRouteRemoved() } catch { /* best-effort hook */ }
+        return
+      }
+      // `/` is gone from the port entirely (the user removed it, or a write was
+      // rejected before anything landed): the ownership record is confirmed moot.
+      // Not while our own write is in flight though — the snapshot may predate it.
+      if (!this.writeInFlight) {
+        try { if (this.onRouteRemoved !== null) await this.onRouteRemoved() } catch { /* best-effort hook */ }
+      }
     } catch { /* best-effort teardown: fail closed, never delete unverified routes */ }
   }
 

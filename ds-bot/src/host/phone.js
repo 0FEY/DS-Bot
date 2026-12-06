@@ -831,11 +831,55 @@ export function install(rt, {
         }
 
         if (ts.useServe) {
+          // phone.json remembers which loopback proxies this computer's bridge owned
+          // on this serve port. After an unclean exit the persisted `--bg` route stays
+          // in tailscaled; the targets recorded here let the next run recognize that
+          // stale route as its own (instead of blocking on it as a foreign app) and
+          // replace it — an ephemeral `localPort: 0` changes every run, so without
+          // this record the phone link could never recover on its own.
+          const persistedOwned = data.tailscaleServeOwned
+          const previousTargets = persistedOwned !== null
+            && typeof persistedOwned === 'object'
+            && persistedOwned.servePort === ts.servePort
+            && Array.isArray(persistedOwned.targets)
+            ? persistedOwned.targets.filter(target => typeof target === 'string' && target !== '')
+            : []
+          // The record is crash recovery data, never a reason to fail the phone
+          // link: a failing write (or a read-only home) just loses the recovery.
+          const persistServeOwned = (record) => {
+            try {
+              if (record === undefined) {
+                if (data.tailscaleServeOwned !== undefined) {
+                  delete data.tailscaleServeOwned
+                  write()
+                }
+              } else {
+                data.tailscaleServeOwned = record
+                write()
+              }
+            } catch { /* best-effort: losing the record only costs crash recovery */ }
+          }
           bridge = new TailscaleServeBridge({
             cliPath: info.cliPath,
             servePort: ts.servePort,
             localPort: direct.listeningPort ?? ts.localPort,
             ...(execFileFn ? { execFileFn } : {}),
+            previousTargets,
+            onBeforeWrite: (target) => {
+              // Record BOTH the still-valid previous targets and the new one before
+              // the write is sent: no matter when a crash hits — before, during, or
+              // right after the write — some recorded target always matches what
+              // tailscaled actually holds.
+              persistServeOwned({ servePort: ts.servePort, targets: [...new Set([...previousTargets, target])] })
+            },
+            onWriteSucceeded: (target) => {
+              // Write confirmed: tailscaled now points at exactly this target, so
+              // the older entries are gone from the port and no longer need recording.
+              persistServeOwned({ servePort: ts.servePort, targets: [target] })
+            },
+            onRouteRemoved: () => {
+              persistServeOwned(undefined)
+            },
           })
           await bridge.start()
           if (myGen !== runGen) {
