@@ -77,6 +77,7 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['reload-recovery.js', resolve(lazyClientDir, 'reload-recovery-lazy.js')],
   ['speech.js', resolve(lazyClientDir, 'speech-lazy.js')],
   ['text-annotation.js', resolve(lazyClientDir, 'text-annotation-lazy.js')],
+  ['todo-island.js', resolve(lazyClientDir, 'todo-island-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],

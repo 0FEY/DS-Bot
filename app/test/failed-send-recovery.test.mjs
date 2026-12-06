@@ -3980,6 +3980,138 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
       instA.unmount()
     }
   }
+
+  // --- R60 P1-2 (Path 1 & Path 2): Background send-confirmed probe and rejected clear + attachment edit MUST NEVER promote unseen B into A's clear baseline ---
+  for (const pathKind of ['background-confirm-probe', 'rejected-clear-then-attachment']) {
+    const map = new Map()
+    let denyMirrorB = false
+    const makeLs = rejectMirror => ({
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (rejectMirror() && k === 'ds-bot:drafts') throw new Error('MirrorQuota')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    })
+    const lsA = makeLs(() => false)
+    const lsB = makeLs(() => denyMirrorB)
+    const baseFetch = async (url) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const rA = makeIso(lsA, baseFetch)
+    const rB = makeIso(lsB, baseFetch)
+    const teamA = makeTeam()
+    const instA = mountIso(rA.exports.Chat, { sessionId: 'b1', team: teamA })
+    const instB = mountIso(rB.exports.Chat, { sessionId: 'b1', team: makeTeam() })
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'A visible', selectionStart: 9 } })
+      treeA = instA.render()
+
+      denyMirrorB = true
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'B unseen draft', selectionStart: 14 } })
+      treeB = instB.render()
+      denyMirrorB = false
+
+      const staleManifest = JSON.stringify({ ...JSON.parse(map.get('ds-bot:drafts')), other: { part: 'o1', text: 'other' } })
+      map.set('ds-bot:drafts', staleManifest)
+      rA.dispatchStorage('ds-bot:drafts', staleManifest)
+
+      if (pathKind === 'background-confirm-probe') {
+        // Path 1: Unmatched durable send-confirmed triggers readDraftPendingSend in A, then user clears A -> B MUST survive!
+        teamA.emitFeed('send-confirmed', { sessionId: 'b1', requestId: 'unrelated-req-id', durable: true })
+        await tick(); treeA = instA.render()
+        all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: '', selectionStart: 0 } })
+        treeA = instA.render()
+      } else {
+        // Path 2: User clears A (rejected), then adds an attachment in A's empty box -> B MUST STILL survive!
+        all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: '', selectionStart: 0 } })
+        treeA = instA.render()
+        const midCold = makeIso(lsA, baseFetch)
+        assert.equal(midCold.exports.readDraftText('b1', lsA), 'B unseen draft')
+        const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47])
+        const img = { name: 'pic.png', type: 'image/png', size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer }
+        all(treeA, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [img], value: '' } })
+        await tick(); await tick(); treeA = instA.render()
+      }
+
+      const cold = makeIso(lsA, baseFetch)
+      assert.equal(cold.exports.readDraftText('b1', lsA), 'B unseen draft', `${pathKind}: unseen B draft must survive`)
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
+
+  // --- R60 P1-3: Late bot/unavailable pendingSend attach MUST NOT resurrect A's old draft over B's newer tombstone ---
+  {
+    const map = new Map()
+    const sharedLs = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    let releaseSendA
+    const fetchA = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        await new Promise((resolve) => { releaseSendA = resolve })
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'unavailable', details: { requestId: body.payload.requestId } } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const fetchB = async (url) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const rA = makeIso(sharedLs, fetchA)
+    const rB = makeIso(sharedLs, fetchB)
+    const instA = mountIso(rA.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    const instB = mountIso(rB.exports.Chat, { sessionId: 'b1', team: makeTeam() })
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'A old draft', selectionStart: 11 } })
+      treeA = instA.render()
+
+      // A starts send (RPC hangs).
+      all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick()
+      assert.equal(typeof releaseSendA, 'function')
+
+      // B writes a newer draft and clears it -> cold read is empty!
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'B newer draft', selectionStart: 13 } })
+      treeB = instB.render()
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: '', selectionStart: 0 } })
+      treeB = instB.render()
+      const midCold = makeIso(sharedLs, fetchB)
+      assert.equal(midCold.exports.readDraftText('b1', sharedLs), '')
+
+      // Now A's hung RPC resolves with bot/unavailable -> MUST NOT resurrect A's old draft over B's tombstone!
+      releaseSendA()
+      await tick(); await tick(); await tick(); treeA = instA.render()
+      rA.exports.flushDrafts(sharedLs)
+      const afterCold = makeIso(sharedLs, fetchB)
+      assert.equal(afterCold.exports.readDraftText('b1', sharedLs), '', 'late pendingSend attach must never resurrect old draft over newer tombstone')
+      assert.equal(afterCold.exports.readDraftPendingSend('b1', sharedLs), null)
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
 })
 
 test('PR #3128 R59 P2: speech-lazy caches recovered chunk module across subsequent calls and preserves requestPreparation false contract on load failure', async () => {

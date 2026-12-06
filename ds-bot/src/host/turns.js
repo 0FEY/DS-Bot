@@ -666,6 +666,14 @@ export function install(rt) {
         markDirty: cleared > 0,
         label: `cleared tool-jobs notices for ${sessionId}`,
       })
+      const sessionsSvc = serviceOf(ctx, 'sessions')
+      if (typeof sessionsSvc?.get === 'function') {
+        const storeAfter = sessionsSvc.get(sessionId)
+        const agentAfter = liveAgentInMemory(sessionId)
+        if (storeAfter !== targetAgent.session || (agentAfter !== undefined && agentAfter.session !== targetAgent.session)) {
+          throw new Error(`flushing cleared tool-jobs notices for ${sessionId} superseded by session replacement`)
+        }
+      }
     }
     if (scopedJobIds === undefined && (active.length > 0 || cleared > 0)) suppressToolJobs(sessionId)
     return killedAny || active.length > 0 || cleared > 0
@@ -1040,13 +1048,21 @@ export function install(rt) {
       }
       let firstErr
       let replacementVerified = false
+      const verifyStillLiveAfterFlush = (flushedSession) => {
+        if (!hasStoreLookup) return
+        const storeAfter = sessionsSvc.get(sessionId)
+        const agentAfter = liveAgentInMemory(sessionId)
+        if (storeAfter !== flushedSession || agentAfter?.session !== flushedSession) {
+          throw new Error(`flushing cleared tool-jobs notices for ${sessionId} superseded by session replacement`)
+        }
+      }
       for (const targetSession of sessionsToFlush) {
         const isDetachedFromStore = hasStoreLookup && liveStoreSession !== targetSession
         if (isDetachedFromStore) {
           // Real DSH SessionStore rejects `flush()` on detached/unloaded Session objects.
           // Only retire a detached session after proving the live replacement Agent+Session
-          // has had the stopped job notices removed AND durably flushed; never falsely
-          // confirm success if no live replacement exists or its flush fails.
+          // has had the stopped job notices removed, durably flushed, AND still remains the
+          // live Store+Agent instance after the flush completes (no S2->S3 swap mid-flush).
           if (!replacementLive) {
             firstErr ??= new Error(`flushing cleared tool-jobs notices for ${sessionId} failed: session detached`)
             continue
@@ -1057,6 +1073,7 @@ export function install(rt) {
                 markDirty: true,
                 label: `cleared tool-jobs notices for ${sessionId}`,
               })
+              verifyStillLiveAfterFlush(liveStoreSession)
               replacementVerified = true
             }
             saved.jobSessions?.delete(targetSession)
@@ -1071,6 +1088,7 @@ export function install(rt) {
             markDirty: false,
             label: `cleared tool-jobs notices for ${sessionId}`,
           })
+          verifyStillLiveAfterFlush(targetSession)
           saved.jobSessions?.delete(targetSession)
           if (targetSession === liveStoreSession) replacementVerified = true
         } catch (err) {

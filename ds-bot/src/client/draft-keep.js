@@ -36,13 +36,17 @@ const safeDel = (storage, key) => {
 const createDraftRev = () => `${++draftRevSeq}-${typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID().slice(0, 12) : Math.random().toString(36).slice(2, 10) + Date.now().toString(36)}`
 
 const slotKey = chatId => `${DRAFT_SLOT_PREFIX}${chatId}`
-const delKey = (chatId, rev, reqId = null) => (
-  reqId ? `${DRAFT_SLOT_PREFIX}${chatId}:del:${rev}:req:${reqId}` : `${DRAFT_SLOT_PREFIX}${chatId}:del:${rev}`
-)
-const psKey = (chatId, rev) => `${DRAFT_SLOT_PREFIX}${chatId}:ps:${rev}`
-const repKey = (chatId, base) => `${DRAFT_SLOT_PREFIX}${chatId}:rep:${base}`
-const lockKey = chatId => `${DRAFT_SLOT_PREFIX}${chatId}:lock`
+const slotSub = (chatId, sub) => `${DRAFT_SLOT_PREFIX}${chatId}:${sub}`
+const delKey = (chatId, rev, reqId = null) => slotSub(chatId, reqId ? `del:${rev}:req:${reqId}` : `del:${rev}`)
+const psKey = (chatId, rev) => slotSub(chatId, `ps:${rev}`)
+const repKey = (chatId, base) => slotSub(chatId, `rep:${base}`)
+const lockXKey = chatId => slotSub(chatId, 'lx')
+const lockYKey = chatId => slotSub(chatId, 'ly')
+const lockDoneKey = (chatId, owner) => slotSub(chatId, `ld:${owner}`)
+const lockAbortKey = (chatId, owner) => slotSub(chatId, `la:${owner}`)
+const lockRelKey = (chatId, owner) => slotSub(chatId, `lr:${owner}`)
 const COMMIT_LOCK_TTL_MS = 5000
+const safeSetBestEffort = (storage, key, val) => { try { storage.setItem(key, val) } catch { /* best-effort */ } }
 
 const parseCommitLock = (raw) => {
   if (typeof raw !== 'string' || raw === '') return null
@@ -54,27 +58,53 @@ const parseCommitLock = (raw) => {
   }
 }
 
+const isLockHeld = (storage, chatId, parsedY, now) => (
+  parsedY !== null
+  && now - parsedY.ts < COMMIT_LOCK_TTL_MS
+  && parsedY.ts <= now + COMMIT_LOCK_TTL_MS
+  && safeGet(storage, lockDoneKey(chatId, parsedY.owner)) === null
+)
+
+// Lamport fast mutual exclusion (X/Y two-register try-lock) with monotonic owner-scoped
+// done/abort/release flags: guarantees mutual exclusion across arbitrary interleavings of
+// atomic `getItem`/`setItem`/`removeItem` without ever deleting another holder's lock key.
 const acquireCommitLock = (storage, chatId) => {
   if (!storage || typeof storage.setItem !== 'function') return null
-  const lk = lockKey(chatId)
+  const xk = lockXKey(chatId)
+  const yk = lockYKey(chatId)
   const now = Date.now()
-  const existing = parseCommitLock(safeGet(storage, lk))
-  if (existing !== null && now - existing.ts < COMMIT_LOCK_TTL_MS && existing.ts <= now + COMMIT_LOCK_TTL_MS) {
+  const owner = createDraftRev()
+  const val = JSON.stringify({ owner, ts: now })
+  try { storage.setItem(xk, val) } catch { return null }
+  const prevY = parseCommitLock(safeGet(storage, yk))
+  if (isLockHeld(storage, chatId, prevY, now)) return null
+  try { storage.setItem(yk, val) } catch { return null }
+  if (safeGet(storage, xk) !== val) {
+    safeSetBestEffort(storage, lockAbortKey(chatId, owner), '1')
+    if (safeGet(storage, lockRelKey(chatId, owner)) === '1') {
+      safeSetBestEffort(storage, lockDoneKey(chatId, owner), '1')
+    }
     return null
   }
-  const lockVal = JSON.stringify({ owner: createDraftRev(), ts: now })
-  try {
-    storage.setItem(lk, lockVal)
-  } catch {
-    return null
+  if (prevY !== null && prevY.owner !== owner) {
+    safeDel(storage, lockDoneKey(chatId, prevY.owner))
+    safeDel(storage, lockAbortKey(chatId, prevY.owner))
+    safeDel(storage, lockRelKey(chatId, prevY.owner))
   }
-  if (safeGet(storage, lk) !== lockVal) return null
-  return { key: lk, val: lockVal }
+  return { chatId, owner }
 }
 
 const releaseCommitLock = (storage, lock) => {
   if (!lock) return
-  if (safeGet(storage, lock.key) === lock.val) safeDel(storage, lock.key)
+  const { chatId, owner } = lock
+  safeSetBestEffort(storage, lockDoneKey(chatId, owner), '1')
+  const curY = parseCommitLock(safeGet(storage, lockYKey(chatId)))
+  if (curY !== null && curY.owner !== owner) {
+    safeSetBestEffort(storage, lockRelKey(chatId, curY.owner), '1')
+    if (safeGet(storage, lockAbortKey(chatId, curY.owner)) === '1') {
+      safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), '1')
+    }
+  }
 }
 
 const clearLocalDraftState = (entry, chatId, { clearRev = false } = {}) => {
@@ -446,6 +476,14 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
   const latestTexts = parseTexts(latestRaw)
   const skippedDeletes = new Set()
   const deleteExpectedSlots = new Map()
+  // When a local clear is rejected because storage holds a different/unseen revision B,
+  // clear this window's own displayed entry and mark the chat unobserved so a follow-up
+  // empty save (e.g. adding attachments) can NEVER inherit B as its delete baseline.
+  const markUnobservedClearReject = (key) => {
+    delete entry.texts[key]
+    entry.knownRev.delete(key)
+    entry.unobservedKeys.add(key)
+  }
   for (const key of dirtySnapshot) {
     if (pendingTexts.has(key)) continue
     const diskSlot = readDraftSlot(storage, key)
@@ -458,8 +496,7 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
       if (!baseEntry) {
         if (textEntry(diskEntry)) {
           skippedDeletes.add(key)
-          if (diskSlot) applySlotToTexts(entry, key, diskSlot)
-          else entry.texts[key] = diskEntry
+          markUnobservedClearReject(key)
           continue
         }
       } else {
@@ -470,8 +507,8 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
           || !draftQuotesMatch(normalizeDraftQuotes(diskEntry.quotes), normalizeDraftQuotes(baseEntry.quotes))
         if (revMismatch || contentMismatch) {
           skippedDeletes.add(key)
-          if (diskSlot) applySlotToTexts(entry, key, diskSlot)
-          else if (textEntry(diskEntry)) entry.texts[key] = diskEntry
+          if (textEntry(diskEntry)) markUnobservedClearReject(key)
+          else if (diskSlot) applySlotToTexts(entry, key, diskSlot)
           else delete entry.texts[key]
           continue
         }
@@ -512,7 +549,8 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
       const nowSlot = readDraftSlot(storage, key)
       if (slotSignature(nowSlot) !== info.expectedSig) {
         skippedDeletes.add(key)
-        applySlotToTexts(entry, key, nowSlot)
+        if (nowSlot && !nowSlot.deleted) markUnobservedClearReject(key)
+        else applySlotToTexts(entry, key, nowSlot)
         continue
       }
       if (purgeSlots) {
@@ -543,7 +581,8 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
         const lockedSlot = readDraftSlot(storage, key)
         if (slotSignature(lockedSlot) !== info.expectedSig) {
           skippedDeletes.add(key)
-          applySlotToTexts(entry, key, lockedSlot)
+          if (lockedSlot && !lockedSlot.deleted) markUnobservedClearReject(key)
+          else applySlotToTexts(entry, key, lockedSlot)
           continue
         }
         const delReqId = normalizePendingSend(info.prevEntry?.pendingSend)?.requestId ?? null
@@ -563,7 +602,8 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
             safeDel(storage, targetKey)
           }
           skippedDeletes.add(key)
-          applySlotToTexts(entry, key, afterDel)
+          if (afterDel && !afterDel.deleted) markUnobservedClearReject(key)
+          else applySlotToTexts(entry, key, afterDel)
           continue
         }
         committedTombRev = tombRev
@@ -771,8 +811,16 @@ export function hasUnpersistedDraftTexts() {
  * @param {Storage} [storage]
  * @returns {string}
  */
-const syncStoredDraft = (chatId, storage) => {
+const syncStoredDraft = (chatId, storage, { observe = true } = {}) => {
   if (typeof chatId !== 'string' || chatId === '') return null
+  if (!observe) {
+    // Read-only background probes (e.g. send-confirmed reconciler, cross-tab presence checks)
+    // must NEVER mutate this window's UI-observed baseline (`texts` / `knownRev`).
+    const slot = readDraftSlot(storage, chatId)
+    if (slot !== null) return slot.deleted ? null : { entry: slot.entry, rev: slot.rev }
+    const manifest = parseTexts(safeGet(storage, STORAGE.drafts))
+    return textEntry(manifest[chatId]) ? { entry: manifest[chatId], rev: null } : null
+  }
   const cached = entryFor(storage, { sync: true })
   cached.unobservedKeys.delete(chatId)
   const slot = readDraftSlot(storage, chatId)
@@ -801,7 +849,7 @@ export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
 }
 
 export function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
-  const hit = syncStoredDraft(chatId, storage)
+  const hit = syncStoredDraft(chatId, storage, { observe: false })
   if (!hit) return null
   const pendingSend = normalizePendingSend(hit.entry.pendingSend)
   return pendingSend
@@ -922,6 +970,13 @@ export function replaceDraftIfMatches({
           delete entry.texts[chatId]
           unpersistedTextDrafts.delete(chatId)
           return !requirePending || pendingAttachMatches
+        } else if (
+          (typeof expectedRev === 'string' && expectedRev !== '')
+          || (slotBefore !== null && slotBefore.deleted === true && headBefore !== (entry.knownRev.get(chatId) ?? null))
+        ) {
+          // Never resurrect an older draft by attaching pendingSend over an explicit tombstone
+          // or after the originally saved revision was cleared/replaced in another window.
+          return false
         }
       } else {
         const resolvedExpectedRev = expectedRev ?? entry.knownRev.get(chatId) ?? null
@@ -1017,6 +1072,19 @@ export function replaceDraftIfMatches({
         } catch { /* storage unavailable or quota exceeded */ }
       }
 
+      const keepUnsentRetry = (value, baseEntry, baseRev) => {
+        if (!entry.pendingRetries.has(chatId)) {
+          entry.pendingRetries.set(chatId, {
+            value,
+            baseRaw: serializeDraftEntry(baseEntry),
+            baseRev,
+            editId: sourceEditId ?? ++localEditSeq,
+            ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
+          })
+        }
+        unpersistedTextDrafts.add(chatId)
+      }
+
       if (slotCommitted) {
         const afterChain = resolveSlotWithChain(storage, chatId)
         const afterCommit = afterChain.slot
@@ -1031,22 +1099,13 @@ export function replaceDraftIfMatches({
               unpersistedTextDrafts.delete(chatId)
               return true
             }
-            if (!entry.pendingRetries.has(chatId)) {
-              entry.pendingRetries.set(chatId, {
-                value: nextEntry,
-                baseRaw: serializeDraftEntry(current),
-                baseRev: headBefore,
-                editId: sourceEditId ?? ++localEditSeq,
-                ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
-              })
-            }
-            unpersistedTextDrafts.add(chatId)
+            keepUnsentRetry(nextEntry, current, headBefore)
             return false
           }
           pendingConditionalClears.delete(chatId)
           return false
         }
-        commitOutcome = { headBefore, current, nextEntry, targetRev, matchesTarget, keepOpts }
+        commitOutcome = { headBefore, current, nextEntry, targetRev, matchesTarget, keepOpts, keepUnsentRetry }
       } else {
         if (isDelete && currentExisted) {
           if (pendingAttachMatches) {
@@ -1055,16 +1114,7 @@ export function replaceDraftIfMatches({
           }
           queueFailedClear(chatId, current, headBefore, reqId || null, requirePending && !pendingAttachMatches)
         } else if (!isDelete && nextEntry) {
-          if (!entry.pendingRetries.has(chatId)) {
-            entry.pendingRetries.set(chatId, {
-              value: nextEntry,
-              baseRaw: serializeDraftEntry(current),
-              baseRev: headBefore,
-              editId: sourceEditId ?? ++localEditSeq,
-              ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
-            })
-          }
-          unpersistedTextDrafts.add(chatId)
+          keepUnsentRetry(nextEntry, current, headBefore)
         }
         return false
       }
@@ -1075,7 +1125,7 @@ export function replaceDraftIfMatches({
     if (shouldRetryLoop) continue
     if (commitOutcome === null) return false
 
-    const { headBefore, nextEntry, targetRev, matchesTarget, keepOpts } = commitOutcome
+    const { headBefore, nextEntry, targetRev, matchesTarget, keepOpts, keepUnsentRetry } = commitOutcome
     mirrorSlotsToManifest(storage, entry, [chatId])
     const afterMirrorChain = resolveSlotWithChain(storage, chatId)
     const afterMirror = afterMirrorChain.slot
@@ -1087,16 +1137,7 @@ export function replaceDraftIfMatches({
           unpersistedTextDrafts.delete(chatId)
           return true
         }
-        if (!entry.pendingRetries.has(chatId)) {
-          entry.pendingRetries.set(chatId, {
-            value: nextEntry,
-            baseRaw: serializeDraftEntry(commitOutcome.current),
-            baseRev: headBefore,
-            editId: sourceEditId ?? ++localEditSeq,
-            ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
-          })
-        }
-        unpersistedTextDrafts.add(chatId)
+        keepUnsentRetry(nextEntry, commitOutcome.current, headBefore)
         return false
       }
       // For deletes, our tombstone committed before B wrote a newer draft; finish local cleanup without touching B.
@@ -1388,7 +1429,7 @@ export function dropPartDraft({ chatId, part }, storage = globalThis.localStorag
  * @returns {boolean}
  */
 export function hasLivePartDraft({ chatId, part }, storage = globalThis.localStorage) {
-  const entry = syncStoredDraft(chatId, storage)?.entry
+  const entry = syncStoredDraft(chatId, storage, { observe: false })?.entry
   return textEntry(entry) && entry.part === part && (entry.text !== '' || normalizeDraftQuotes(entry.quotes).length > 0)
 }
 
@@ -1400,7 +1441,7 @@ export function hasLivePartDraft({ chatId, part }, storage = globalThis.localSto
  * @returns {boolean}
  */
 export function hasOtherTabPartDraft({ chatId, part, text }, storage = globalThis.localStorage) {
-  const entry = syncStoredDraft(chatId, storage)?.entry
+  const entry = syncStoredDraft(chatId, storage, { observe: false })?.entry
   return textEntry(entry) && entry.part === part && entry.text !== '' && entry.text !== text
 }
 
