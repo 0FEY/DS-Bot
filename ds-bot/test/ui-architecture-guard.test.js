@@ -52,6 +52,7 @@ test('DS Bot has one card component: ViewCard', () => {
 
 test('top notices and banners live inside DynamicIsland', () => {
   check('topBanners', 'Mount top banners and notices as pods/notices inside DynamicIsland (ds-bot/src/client/ui/island.js).')
+  check('composerStatusDocks', 'Mount session todos and Classic goals as pods inside DynamicIsland (TodoIslandPod / ClassicGoalIslandPod in ds-bot/src/client/todo-island.js), never as status docks above the composer.')
 })
 
 test('no new ad-hoc cubic-bezier curves outside motion.js', () => {
@@ -90,6 +91,10 @@ test('guard detectors catch disallowed patterns and allow canonical carriers', (
   assert.deepEqual(checks.sliders('app/ui/src/foo.js', "el.closest('[role=\"slider\"]')"), [])
   assert.equal(stripComments("const url = 'https://example.com' /* inline */ + 1 // tail\n/* multi\nline */const x = 2"), "const url = 'https://example.com'   + 1 \n\n const x = 2")
   assert.deepEqual(checks.topBanners('app/ui/src/app.css', '.dsb-conn-banner{top:0}'), ['dsb-conn-banner'])
+  assert.deepEqual(checks.composerStatusDocks('app/ui/src/composer-area.js', 'h(TodoDock, { todos })'), ['TodoDock'])
+  assert.deepEqual(checks.composerStatusDocks('app/ui/src/composer-classic.css', '.dsb-todo-dock{margin:0}'), ['dsb-todo-dock'])
+  assert.deepEqual(checks.composerStatusDocks('app/ui/src/classic-controls.js', 'export function ClassicGoalDock() {}'), ['ClassicGoalDock'])
+  assert.deepEqual(checks.composerStatusDocks('ds-bot/src/client/todo-island.js', 'export function TodoIslandPod() {}'), [])
   assert.deepEqual(checks.curves('ds-bot/src/client/foo.js', 'transition:transform .2s cubic-bezier(.2,0,0,1)'), ['cubic-bezier(.2,0,0,1)'])
   assert.deepEqual(checks.curves('ds-bot/src/client/motion.js', 'cubic-bezier(.2,0,0,1)'), [])
   assert.deepEqual(

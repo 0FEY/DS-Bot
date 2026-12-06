@@ -11,6 +11,7 @@ import { LearningIslandPod, usePendingLearning } from './learning-card.js'
 import { ApprovalIslandPod, roomApprovals } from './member-status.js'
 import { Modal } from './dsh-primitives.js'
 import { OverlayBoundary } from './overlay-boundary.js'
+import { hasActiveTodos, TodoIslandPod } from './todo-island.js'
 import { EarlierUserAttachments } from './user-message.js'
 import { IslandNotice, IslandPod } from './ui/island.js'
 import { viewBottom } from './motion.js'
@@ -90,7 +91,7 @@ function followsCleanPart(owner, parts, sessionId) {
   return index > 0 && owner.cleanParts.includes(parts[index - 1])
 }
 
-export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
+export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, todos, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster(value => value)
   const selectedView = useStore?.(state => state.view)
   const away = useConversationViews?.(views => views.some(view => view.id === selectedView && view.id !== 'chat')) === true
@@ -252,15 +253,22 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const connStatus = conn && conn.status !== 'connected' ? conn.status : null
   const learning = usePendingLearning(sessionId, useRoster)
   const showLearning = !away && Boolean(PendingLearning) && learning.proposals.length > 0
-  const [learningOpen, setLearningOpen] = useState(false)
-  useEffect(() => { setLearningOpen(false) }, [sessionId, showLearning])
+  const sessionTodos = useSessions(list => list.projectionsBySession?.[sessionId]?.values?.todos ?? list.byId?.[sessionId]?.projectionValues?.todos)
+  const resolvedTodos = todos !== undefined ? todos : sessionTodos
+  const showTodos = !away && room === undefined && hasActiveTodos(resolvedTodos)
+  const [openExtraPod, setOpenExtraPod] = useState(null)
+  useEffect(() => { setOpenExtraPod(null) }, [sessionId])
   useEffect(() => {
-    if (goalOpen || goalCompose || approvalOpen) setLearningOpen(false)
+    if (openExtraPod === 'learning' && !showLearning) setOpenExtraPod(null)
+    else if (openExtraPod === 'todo' && !showTodos) setOpenExtraPod(null)
+  }, [openExtraPod, showLearning, showTodos])
+  useEffect(() => {
+    if (goalOpen || goalCompose || approvalOpen) setOpenExtraPod(null)
   }, [goalOpen, goalCompose, approvalOpen])
-  const toggleLearning = () => {
-    setLearningOpen((prev) => {
-      const next = !prev
-      if (next) {
+  const toggleExtraPod = (id) => {
+    setOpenExtraPod((prev) => {
+      const next = prev === id ? null : id
+      if (next !== null) {
         if (goalCompose) actions.closeGoalCompose?.()
         if (goalOpen) actions.closeGoal?.()
         if (approvalOpen) actions.closeApproval?.()
@@ -268,6 +276,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
       return next
     })
   }
+  const learningOpen = openExtraPod === 'learning' && showLearning
+  const todoOpen = openExtraPod === 'todo' && showTodos
   const extraPods = [
     connStatus ? { id: 'connection', node: h(ConnectionIslandPod, { status: connStatus, onReconnect }), open: false } : null,
     showLearning ? {
@@ -275,14 +285,24 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
       node: h(LearningIslandPod, {
         proposals: learning.proposals,
         open: learningOpen,
-        onToggle: toggleLearning,
+        onToggle: () => toggleExtraPod('learning'),
         actions,
         onFailure: learning.onFailure,
         onResolved: learning.onResolved,
       }),
       open: learningOpen,
     } : null,
+    showTodos ? {
+      id: 'todo',
+      node: h(TodoIslandPod, {
+        todos: resolvedTodos,
+        open: todoOpen,
+        onToggle: () => toggleExtraPod('todo'),
+      }),
+      open: todoOpen,
+    } : null,
   ].filter(Boolean)
+  const extraOpen = learningOpen || todoOpen
   const showIsland = showGoal || showApprovals || extraPods.length > 0
   // Once the last approval is answered, reset approvalOpen so future approvals
   // appear as a compact bar rather than popping straight into a 560px panel.
@@ -315,7 +335,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
   const approvalPod = showApprovals ? h(ApprovalIslandPod, { approvals, open: approvalOpen, room, targetId: approvalTargetId, actions, readOnly: Boolean(roster.readOnly) }) : null
   const headRef = useRef(null)
   return h('div', { ref: headRef, className: 'bt-head' },
-    showIsland ? h(GoalIsland, { room, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, extraPods, extraOpen: learningOpen, onCloseExtra: () => setLearningOpen(false), roomWork, roster, actions, pill }) : pill,
+    showIsland ? h(GoalIsland, { room, goal, view, open: goalOpen, composing: goalCompose, approvalPod, approvalOpen, approvalsCount: approvals.length, extraPods, extraOpen, onCloseExtra: () => setOpenExtraPod(null), roomWork, roster, actions, pill }) : pill,
     cleanHistory ? h(CleanPartHistory, { key: sessionId, sessionId, roster, actions, useUi }) : null,
     h('span', { className: 'bt-sr', role: 'status' }, memoryNotice ? t('Memory updated') : ''),
     room !== undefined && !away
