@@ -2621,6 +2621,47 @@ test('stopping pinned activity cancels that turn’s approvals and group secret 
   assert.deepEqual(secrets, [['r1', 'b', { includeDirect: true }]])
 })
 
+test('pinned Stop leaves requests from a turn that starts during job cleanup alone', async (t) => {
+  const killing = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  t.after(() => release.resolve())
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [{ id: 'job-1', status: 'running' }] : [],
+      kill: async () => { killing.resolve(); await release.promise; return 'requested' },
+    },
+  })
+  t.after(() => rt.cancelApprovals('gb'))
+  const scope = { roomId: 'r1', botId: 'b' }
+  const approval = () => host.ctx.listeners.get('approval/request')[0](
+    { agent: host.agentOf('gb'), toolName: 'bash', reason: 'Test approval' }, () => 'rejected')
+  const directRequest = id => ({ id, roomId: 'r1', sessionId: 'gb', status: 'pending' })
+  const firstSecret = directRequest('first')
+  rt.state.secretRequests = { b: [firstSecret] }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'call-1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'job-1', toolCall: { callId: 'call-1' } })
+  const firstApproval = approval()
+  await settle(() => rt.waitsForApproval('gb'))
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }] })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const stopped = host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  await killing.promise
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted' } })
+  host.emit('gb', 'turn/start', { turn: 2 })
+  const secondSecret = directRequest('second')
+  rt.state.secretRequests.b.push(secondSecret)
+  const secondApproval = approval()
+  await settle(() => rt.groupTurnApprovalIds('gb', 2).length === 1)
+  release.resolve()
+  assert.equal((await stopped).value, true)
+  assert.equal(await firstApproval, 'cancelled')
+  assert.deepEqual([firstSecret.status, secondSecret.status], ['canceled', 'pending'])
+  assert.equal(rt.groupTurnApprovalIds('gb', 2).length, 1)
+  rt.cancelApprovals('gb')
+  assert.equal(await secondApproval, 'cancelled')
+})
+
 // #592: stopping only the round left a member the round moved on from working. The round
 // runs in DS Bot, not in the group's Session, so the Session has nothing to cancel.
 test('one press stops the group\'s round and every member at work there, and nothing elsewhere', async (t) => {

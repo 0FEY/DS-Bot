@@ -721,17 +721,17 @@ export function install(rt) {
       .map(child => child.childId)
     const jobIds = new Set(roomActivityJobIds(sessionId, turn))
     if (jobIds.size > 0 || children.length > 0) noteStoppedRoomBackground(sessionId, turn)
-    if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
-    const [stoppedJobs, stoppedChildren] = await Promise.all([
-      jobIds.size > 0 && stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }),
-      children.length > 0 && stopSubagents(sessionId, { childIds: children }),
-    ])
     const cancelledApprovals = parentRunning
       ? (rt.cancelApprovals?.(sessionId), true)
       : rt.cancelApprovals?.(sessionId, turn) === true
     const closedSecrets = roomId && botId
       ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: parentRunning }) === true
       : false
+    if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
+    const [stoppedJobs, stoppedChildren] = await Promise.all([
+      jobIds.size > 0 && stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }),
+      children.length > 0 && stopSubagents(sessionId, { childIds: children }),
+    ])
     if (closedSecrets) await rt.save?.()
     const stopped = Boolean(parentRunning || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets)
     if (!stopped) throw Object.assign(new Error('This group activity is no longer active'), { code: 'bot/stale' })
