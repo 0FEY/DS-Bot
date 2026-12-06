@@ -2947,3 +2947,201 @@ test('PR #3128 R60 P1-1: Lamport 2-register commit lock enforces true mutual exc
     }, rawSeedLs), true, 'lock must release immediately after contention without waiting for TTL')
   }
 })
+
+test('PR #3128 R61 P1-1 & P2-1: fencing epochs block expired lock-holder overwrite for rep/rep & ps/ps, and late Step-3 abort releases immediately when winner already exited', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const draftKeepUrl = new URL('../src/client/draft-keep.js', import.meta.url).href
+
+  const runWorkers = async ({ mode, nowA, nowB, schedule }) => {
+    const sabA = new SharedArrayBuffer(4096)
+    const sabB = new SharedArrayBuffer(4096)
+    const ctrlA = new Int32Array(sabA, 0, 8)
+    const ctrlB = new Int32Array(sabB, 0, 8)
+    const bufA = new Uint8Array(sabA, 32)
+    const bufB = new Uint8Array(sabB, 32)
+    const store = new Map()
+    const seedMod = await import(`${draftKeepUrl}?r61seed=${Date.now()}-${mode}-${schedule}`)
+    const rawSeedLs = {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)) },
+      removeItem: k => { store.delete(k) },
+    }
+    seedMod.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'initial', files: [] }, rawSeedLs)
+    const baseRev = seedMod.readDraftRev('bee', rawSeedLs)
+
+    const workerCode = `
+      const { workerData, parentPort } = require('node:worker_threads');
+      Date.now = () => workerData.fixedNow;
+      const ctrl = new Int32Array(workerData.sab, 0, 8);
+      const dataBuf = new Uint8Array(workerData.sab, 32);
+      const dec = new TextDecoder();
+      const enc = new TextEncoder();
+      const rpc = (op, key, val = null) => {
+        const payload = enc.encode(JSON.stringify({ who: workerData.who, op, key, val }));
+        dataBuf.set(payload, 0);
+        Atomics.store(ctrl, 1, payload.length);
+        Atomics.store(ctrl, 0, 1);
+        Atomics.notify(ctrl, 0, 1);
+        while (Atomics.load(ctrl, 0) !== 2) {
+          Atomics.wait(ctrl, 0, 1, 5);
+        }
+        const resLen = Atomics.load(ctrl, 1);
+        const res = JSON.parse(dec.decode(dataBuf.slice(0, resLen)));
+        Atomics.store(ctrl, 0, 0);
+        return res;
+      };
+      (async () => {
+        const mod = await import(workerData.draftKeepUrl + '?w61=' + workerData.who + '-' + Date.now() + '-' + Math.random());
+        let deny = false;
+        const ls = {
+          getItem: k => rpc('get', k).value,
+          setItem: (k, v) => { if (deny) throw new Error('Quota'); rpc('set', k, String(v)); },
+          removeItem: k => { rpc('del', k); },
+        };
+        mod.readDraftText('bee', ls);
+        if (workerData.mode === 'rep-rep') {
+          deny = true;
+          mod.keepDraft({ chatId: 'bee', part: 'bee-2', text: workerData.who + '-draft', files: [] }, ls);
+          deny = false;
+          mod.flushDrafts(ls);
+          parentPort.postMessage({ who: workerData.who, risk: mod.hasUnpersistedDraftTexts() });
+        } else {
+          const ok = mod.setDraftPendingSend({
+            chatId: 'bee',
+            part: 'bee-2',
+            text: 'initial',
+            expectedRev: workerData.baseRev,
+            pendingSend: { requestId: 'req-' + workerData.who, phase: 'delivered-unknown' },
+          }, ls);
+          parentPort.postMessage({ who: workerData.who, ok, risk: mod.hasUnpersistedDraftTexts() });
+        }
+      })().catch(err => parentPort.postMessage({ who: workerData.who, error: String(err) }));
+    `
+
+    const dec = new TextDecoder()
+    const enc = new TextEncoder()
+    const wA = new Worker(workerCode, { eval: true, workerData: { who: 'A', mode, fixedNow: nowA, sab: sabA, draftKeepUrl, baseRev } })
+    const wB = new Worker(workerCode, { eval: true, workerData: { who: 'B', mode, fixedNow: nowB, sab: sabB, draftKeepUrl, baseRev } })
+    const results = new Map()
+    const donePromise = new Promise((resolve, reject) => {
+      const onMsg = (m) => {
+        if (m.error) return reject(new Error(m.error))
+        results.set(m.who, m)
+        if (results.size === 2) resolve()
+      }
+      wA.on('message', onMsg)
+      wB.on('message', onMsg)
+      wA.on('error', reject)
+      wB.on('error', reject)
+    })
+    const execOp = (req) => {
+      if (req.op === 'get') return { value: store.has(req.key) ? store.get(req.key) : null }
+      if (req.op === 'set') { store.set(req.key, req.val); return { ok: true } }
+      if (req.op === 'del') { store.delete(req.key); return { ok: true } }
+      return {}
+    }
+    const peek = (c, b) => (Atomics.load(c, 0) === 1 ? JSON.parse(dec.decode(b.slice(0, Atomics.load(c, 1)))) : null)
+    const reply = (c, b, req) => {
+      const resp = enc.encode(JSON.stringify(execOp(req)))
+      b.set(resp, 0)
+      Atomics.store(c, 1, resp.length)
+      Atomics.store(c, 0, 2)
+      Atomics.notify(c, 0, 1)
+    }
+
+    let phase = 0
+    let done = false
+    donePromise.finally(() => { done = true })
+    const pump = () => new Promise((resolve) => {
+      const step = () => {
+        if (done) return resolve()
+        const reqA = peek(ctrlA, bufA)
+        const reqB = peek(ctrlB, bufB)
+        if (schedule === 'expired-takeover') {
+          // phase 0: run ONLY A until A pauses right before target (:rep:/:ps:) setItem.
+          // phase 1: run ONLY B to completion (at t=15001 ms, taking over expired lock!).
+          // phase 2: resume A to completion!
+          if (phase === 0) {
+            if (reqA) {
+              if (reqA.op === 'set' && (reqA.key.includes(':rep:') || reqA.key.includes(':ps:'))) phase = 1
+              else reply(ctrlA, bufA, reqA)
+            }
+          } else if (phase === 1) {
+            if (results.has('B')) phase = 2
+            else if (reqB) reply(ctrlB, bufB, reqB)
+          } else {
+            if (reqA) reply(ctrlA, bufA, reqA)
+            if (reqB) reply(ctrlB, bufB, reqB)
+          }
+        } else {
+          // 'late-abort-after-release' (R60 P2-1):
+          // phase 0: run ONLY B until B pauses right before `set :ly`.
+          // phase 1: run ONLY A to full completion (commits AND releases lock!).
+          // phase 2: resume B to completion (B writes :ly after A already exited, sees winnerDone -> must release immediately!).
+          if (phase === 0) {
+            if (reqB) {
+              if (reqB.op === 'set' && reqB.key.endsWith(':ly')) phase = 1
+              else reply(ctrlB, bufB, reqB)
+            }
+          } else if (phase === 1) {
+            if (results.has('A')) phase = 2
+            else if (reqA) reply(ctrlA, bufA, reqA)
+          } else {
+            if (reqA) reply(ctrlA, bufA, reqA)
+            if (reqB) reply(ctrlB, bufB, reqB)
+          }
+        }
+        setImmediate(step)
+      }
+      step()
+    })
+    await Promise.all([donePromise, pump()])
+    await Promise.all([wA.terminate(), wB.terminate()])
+    assert.equal(phase, 2)
+    return { rA: results.get('A'), rB: results.get('B'), rawSeedLs }
+  }
+
+  // 1. R61 P1-1: Expired lock takeover (A at t=10000 pauses before target write; B at t=15001 takes over & commits).
+  for (const mode of ['rep-rep', 'ps-ps']) {
+    const { rA, rB, rawSeedLs } = await runWorkers({ mode, nowA: 10000, nowB: 15001, schedule: 'expired-takeover' })
+    const cold = await import(`${draftKeepUrl}?r61cold=${Date.now()}-${mode}`)
+    if (mode === 'rep-rep') {
+      assert.equal(rB.risk, false, 'higher-epoch takeover B must commit cleanly')
+      assert.equal(rA.risk, true, 'expired holder A waking up later must detect shadow & retain reload risk')
+      assert.equal(cold.readDraftText('bee', rawSeedLs), 'B-draft', 'cold read must preserve takeover B, never stale A')
+    } else {
+      assert.equal(rB.ok, true, 'higher-epoch takeover B must attach pendingSend')
+      assert.equal(rA.ok, false, 'expired holder A must return false')
+      assert.equal(rA.risk, true, 'expired holder A must retain reload risk')
+      assert.equal(cold.readDraftPendingSend('bee', rawSeedLs)?.pendingSend?.requestId, 'req-B', 'cold read must preserve B req-B')
+    }
+  }
+
+  // 2. R61 P2-1: B pauses before :ly, A commits & releases completely, B resumes :ly & aborts -> C immediately clears at SAME timestamp (no 5s stall)!
+  const realNow = Date.now
+  try {
+    for (const mode of ['rep-rep', 'ps-ps']) {
+      const { rA, rB, rawSeedLs } = await runWorkers({ mode, nowA: 10000, nowB: 10000, schedule: 'late-abort-after-release' })
+      if (mode === 'rep-rep') {
+        assert.equal(rA.risk, false)
+        assert.equal(rB.risk, true)
+      } else {
+        assert.equal(rA.ok, true)
+        assert.equal(rB.ok, false)
+      }
+      Date.now = () => 10000
+      const modC = await import(`${draftKeepUrl}?r61c=${Date.now()}-${mode}-${Math.random()}`)
+      const textAfterA = modC.readDraftText('bee', rawSeedLs)
+      const revAfterA = modC.readDraftRev('bee', rawSeedLs)
+      assert.equal(modC.clearDraftIfContentMatches({
+        chatId: 'bee',
+        part: 'bee-2',
+        text: textAfterA,
+        expectedRev: revAfterA,
+      }, rawSeedLs), true, `${mode}: C must acquire lock immediately at same timestamp without waiting for 5s TTL`)
+      assert.equal(modC.readDraftText('bee', rawSeedLs), '')
+    }
+  } finally {
+    Date.now = realNow
+  }
+})

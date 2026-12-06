@@ -1,6 +1,8 @@
 // Desktop-only lazy wrapper for todo-island.js: keeps `hasActiveTodos` eager while
-// deferring TodoIslandPod until Classic Agent mode actually has active todos.
-import { createElement as h, Suspense } from 'react'
+// deferring TodoIslandPod until Classic Agent mode actually has active todos, isolating
+// chunk failures inside a local compact boundary with working Retry reset.
+import { createElement as h, Suspense, useEffect, useRef } from 'react'
+import { ChatErrorBoundary } from '../error-boundary.js'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 export function normalizeTodoItems(todos) {
@@ -19,15 +21,38 @@ export function hasActiveTodos(todos) {
   return items.some(item => item.status !== 'completed')
 }
 
-const LazyTodoIslandPod = createRetryableLazy(
-  createChunkLoader(
-    () => import('../../../../ds-bot/src/client/todo-island.js'),
-    /\/todo-island(?:-[^/?#]+)?\.js(?:$|[?#])/i,
-  ),
-  m => m.TodoIslandPod,
+let loadFailed = false
+const baseLoadMod = createChunkLoader(
+  () => import('../../../../ds-bot/src/client/todo-island.js'),
+  /\/todo-island(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
+const loadMod = (attempt = 0) => Promise.resolve()
+  .then(() => baseLoadMod(attempt))
+  .then(
+    (mod) => { loadFailed = false; return mod },
+    (err) => { loadFailed = true; throw err },
+  )
+const LazyTodoIslandPod = createRetryableLazy(loadMod, m => m.TodoIslandPod)
+const resetTodoIsland = () => {
+  loadFailed = false
+  LazyTodoIslandPod.reset()
+}
 
 export function TodoIslandPod(props) {
-  if (!hasActiveTodos(props?.todos)) return null
-  return h(Suspense, { fallback: null }, h(LazyTodoIslandPod, props))
+  const attemptedRef = useRef(false)
+  useEffect(() => () => {
+    if (loadFailed) resetTodoIsland()
+  }, [])
+  if (!hasActiveTodos(props?.todos)) {
+    attemptedRef.current = false
+    return null
+  }
+  if (loadFailed && !attemptedRef.current) resetTodoIsland()
+  attemptedRef.current = true
+  return h(
+    ChatErrorBoundary,
+    { name: 'todo-island', variant: 'compact', onRetry: resetTodoIsland },
+    h(Suspense, { fallback: null }, h(LazyTodoIslandPod, props)),
+  )
 }
+TodoIslandPod.reset = resetTodoIsland

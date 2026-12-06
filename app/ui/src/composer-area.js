@@ -259,8 +259,8 @@ const writeDraft = (entry) => {
   return next
 }
 
-function readSavedDraftText(chatId) {
-  return readDraftText(chatId)
+function readSavedDraftText(chatId, opts) {
+  return readDraftText(chatId, undefined, opts)
 }
 
 export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
@@ -272,7 +272,7 @@ export function withdrawQueuedText({ chatId, chatKey, sessionId, text }) {
     return
   }
   if (!chatId) return
-  const merged = mergeRescuedDraft(readSavedDraftText(chatId), incoming)
+  const merged = mergeRescuedDraft(readSavedDraftText(chatId, { observe: false }), incoming)
   lruSet(draftRevisions, chatId, { ...draftRevisions.get(chatId), revision: nextDraftRevision() }, MAX_DRAFT_REVISIONS)
   keepDraftText({ chatId, part: sessionId, text: merged })
 }
@@ -1022,7 +1022,7 @@ export const Composer = memo(function Composer({
       return
     }
     if (list.length > 0) {
-      const baseSnapshot = (scopeId && hasLocalDraftStorage()) ? JSON.stringify(readDraftQuotes(scopeId)) : '[]'
+      const baseSnapshot = (scopeId && hasLocalDraftStorage()) ? JSON.stringify(readDraftQuotes(scopeId, undefined, { observe: false })) : '[]'
       lruSet(draftQuotesByChat, targetKey, {
         quotes: list.map(item => ({ id: item.id, quote: item.quote, note: item.note ?? '' })),
         baseSnapshot,
@@ -1407,14 +1407,16 @@ export const Composer = memo(function Composer({
     return { next, oversizedBytes, overBudgetBytes, overImageCount, overImageBytes }
   }, [])
 
+  const lastSavedTextKeyRef = useRef('')
+
   // Restore saved draft text, staged quotes, and in-memory files once per chat/subagent scope.
   useEffect(() => {
     if (!draftScopeId || hydratedChatRef.current === draftScopeId) return
     const switching = hydratedChatRef.current !== null
     hydratedChatRef.current = draftScopeId
     hydratedTextEditSeqRef.current = textEditSeqRef.current
-    const savedText = readSavedDraftText(draftScopeId)
-    const savedQuotes = readSavedDraftQuotes(draftScopeId, chatKeyRef.current)
+    const savedText = (switching || textRef.current === '') ? readSavedDraftText(draftScopeId) : ''
+    const savedQuotes = (switching || (quotesRef.current ?? []).length === 0) ? readSavedDraftQuotes(draftScopeId, chatKeyRef.current) : []
     if (switching) {
       draftViewRef.current = {}
       abortAllUploads()
@@ -1493,20 +1495,28 @@ export const Composer = memo(function Composer({
   // Keep unsent draft text & quotes (localStorage) and files (in-memory) synced across chat switches and rollovers.
   useEffect(() => {
     if (!draftScopeId || hydratedChatRef.current !== draftScopeId) return
+    const files = attachments.map(item => ({
+      kind: item.isImage ? 'image' : 'file',
+      file: item.file,
+      ...(item.pastedText ? { pastedText: item.pastedText } : {}),
+    }))
+    const textKey = `${draftScopeId}\0${sessionId}\0${text}\0${JSON.stringify(quotes)}`
     if (skipNextSaveRef.current) {
       skipNextSaveRef.current = false
+      lastSavedTextKeyRef.current = textKey
       return
     }
+    if (text === '' && quotes.length === 0 && lastSavedTextKeyRef.current === textKey) {
+      keepDraftFiles({ chatId: draftScopeId, part: sessionId, files })
+      return
+    }
+    lastSavedTextKeyRef.current = textKey
     writeDraft({
       chatId: draftScopeId,
       part: sessionId,
       text,
       quotes,
-      files: attachments.map(item => ({
-        kind: item.isImage ? 'image' : 'file',
-        file: item.file,
-        ...(item.pastedText ? { pastedText: item.pastedText } : {}),
-      })),
+      files,
     })
     syncSavedQuotes(chatKeyRef.current, quotes, { forceMemory: !lastDraftPersisted })
   }, [draftScopeId, sessionId, text, quotes, attachments, syncSavedQuotes])
@@ -2702,7 +2712,10 @@ export const Composer = memo(function Composer({
         const durableDraftExists = Boolean(
           originDraftId
           && lastDraftPersisted
-          && (readSavedDraftText(originDraftId) === text || (stagedQuotes.length > 0 && readDraftQuotes(originDraftId).length > 0)),
+          && (
+            readSavedDraftText(originDraftId, { observe: false }) === text
+            || (stagedQuotes.length > 0 && readDraftQuotes(originDraftId, undefined, { observe: false }).length > 0)
+          ),
         )
         if (durableDraftExists && liveContentUnchanged()) {
           removeFailedSend(failedEntry.id, { revoke: false, keepOwned: true, targetKey: originChatKey })

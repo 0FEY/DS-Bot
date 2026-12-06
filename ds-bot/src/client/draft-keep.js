@@ -37,9 +37,11 @@ const createDraftRev = () => `${++draftRevSeq}-${typeof globalThis.crypto?.rando
 
 const slotKey = chatId => `${DRAFT_SLOT_PREFIX}${chatId}`
 const slotSub = (chatId, sub) => `${DRAFT_SLOT_PREFIX}${chatId}:${sub}`
-const delKey = (chatId, rev, reqId = null) => slotSub(chatId, reqId ? `del:${rev}:req:${reqId}` : `del:${rev}`)
-const psKey = (chatId, rev) => slotSub(chatId, `ps:${rev}`)
-const repKey = (chatId, base) => slotSub(chatId, `rep:${base}`)
+const fenceSuffix = fence => (fence > 0 ? `:f${fence}` : '')
+const delKey = (chatId, rev, reqId = null, fence = 0) => slotSub(chatId, `${reqId ? `del:${rev}:req:${reqId}` : `del:${rev}`}${fenceSuffix(fence)}`)
+const psKey = (chatId, rev, fence = 0) => slotSub(chatId, `ps:${rev}${fenceSuffix(fence)}`)
+const repKey = (chatId, base, fence = 0) => slotSub(chatId, `rep:${base}${fenceSuffix(fence)}`)
+const fenceKey = chatId => slotSub(chatId, 'fence')
 const lockXKey = chatId => slotSub(chatId, 'lx')
 const lockYKey = chatId => slotSub(chatId, 'ly')
 const lockDoneKey = (chatId, owner) => slotSub(chatId, `ld:${owner}`)
@@ -47,6 +49,11 @@ const lockAbortKey = (chatId, owner) => slotSub(chatId, `la:${owner}`)
 const lockRelKey = (chatId, owner) => slotSub(chatId, `lr:${owner}`)
 const COMMIT_LOCK_TTL_MS = 5000
 const safeSetBestEffort = (storage, key, val) => { try { storage.setItem(key, val) } catch { /* best-effort */ } }
+
+const readFenceEpoch = (storage, chatId) => {
+  const n = Number(safeGet(storage, fenceKey(chatId)))
+  return Number.isInteger(n) && n > 0 ? n : 0
+}
 
 const parseCommitLock = (raw) => {
   if (typeof raw !== 'string' || raw === '') return null
@@ -58,6 +65,12 @@ const parseCommitLock = (raw) => {
   }
 }
 
+const isLockExpired = (storage, chatId, parsedY, now) => (
+  parsedY !== null
+  && safeGet(storage, lockDoneKey(chatId, parsedY.owner)) === null
+  && (now - parsedY.ts >= COMMIT_LOCK_TTL_MS || parsedY.ts > now + COMMIT_LOCK_TTL_MS)
+)
+
 const isLockHeld = (storage, chatId, parsedY, now) => (
   parsedY !== null
   && now - parsedY.ts < COMMIT_LOCK_TTL_MS
@@ -66,8 +79,9 @@ const isLockHeld = (storage, chatId, parsedY, now) => (
 )
 
 // Lamport fast mutual exclusion (X/Y two-register try-lock) with monotonic owner-scoped
-// done/abort/release flags: guarantees mutual exclusion across arbitrary interleavings of
-// atomic `getItem`/`setItem`/`removeItem` without ever deleting another holder's lock key.
+// done/abort/release flags AND a monotonic fencing epoch incremented on lease-expiry
+// takeover so an expired holder waking up later writes only to a lower fenced key that
+// readers ignore in favor of the higher-epoch takeover commit.
 const acquireCommitLock = (storage, chatId) => {
   if (!storage || typeof storage.setItem !== 'function') return null
   const xk = lockXKey(chatId)
@@ -78,20 +92,34 @@ const acquireCommitLock = (storage, chatId) => {
   try { storage.setItem(xk, val) } catch { return null }
   const prevY = parseCommitLock(safeGet(storage, yk))
   if (isLockHeld(storage, chatId, prevY, now)) return null
+  const tookOverExpired = isLockExpired(storage, chatId, prevY, now)
   try { storage.setItem(yk, val) } catch { return null }
-  if (safeGet(storage, xk) !== val) {
+  const rawX = safeGet(storage, xk)
+  if (rawX !== val) {
     safeSetBestEffort(storage, lockAbortKey(chatId, owner), '1')
-    if (safeGet(storage, lockRelKey(chatId, owner)) === '1') {
+    const winner = parseCommitLock(rawX)
+    const winnerDone = winner !== null
+      && safeGet(storage, lockDoneKey(chatId, winner.owner)) === '1'
+      && safeGet(storage, xk) === rawX
+    if (winnerDone || safeGet(storage, lockRelKey(chatId, owner)) === '1') {
       safeSetBestEffort(storage, lockDoneKey(chatId, owner), '1')
     }
     return null
+  }
+  let fence = readFenceEpoch(storage, chatId)
+  if (tookOverExpired) {
+    fence += 1
+    try { storage.setItem(fenceKey(chatId), String(fence)) } catch {
+      safeSetBestEffort(storage, lockDoneKey(chatId, owner), '1')
+      return null
+    }
   }
   if (prevY !== null && prevY.owner !== owner) {
     safeDel(storage, lockDoneKey(chatId, prevY.owner))
     safeDel(storage, lockAbortKey(chatId, prevY.owner))
     safeDel(storage, lockRelKey(chatId, prevY.owner))
   }
-  return { chatId, owner }
+  return { chatId, owner, fence }
 }
 
 const releaseCommitLock = (storage, lock) => {
@@ -144,15 +172,18 @@ const parsePendingSendRaw = (raw) => {
 }
 
 const resolveSlotWithChain = (storage, chatId) => {
-  if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false }
+  if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence: 0 }
+  const maxFence = readFenceEpoch(storage, chatId)
   const base = parseDraftSlot(safeGet(storage, slotKey(chatId)))
   let fromEmpty = false
   let cur = base
   if (cur === null) {
-    cur = parseDraftSlot(safeGet(storage, repKey(chatId, 'empty')))
-    if (cur !== null) fromEmpty = true
+    for (let f = maxFence; f >= 0; f -= 1) {
+      const hit = parseDraftSlot(safeGet(storage, repKey(chatId, 'empty', f)))
+      if (hit !== null) { cur = hit; fromEmpty = true; break }
+    }
   }
-  if (cur === null) return { slot: null, revs: [], reqIds: [], fromEmpty: false }
+  if (cur === null) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence }
   const revs = []
   const reqIds = []
   const seen = new Set()
@@ -161,31 +192,50 @@ const resolveSlotWithChain = (storage, chatId) => {
     revs.push(cur.rev)
     let curDeleted = cur.deleted === true
     let curEntry = curDeleted ? null : cur.entry
-    if (!curDeleted) {
-      const ps = parsePendingSendRaw(safeGet(storage, psKey(chatId, cur.rev)))
+    let next = null
+    if (curDeleted) {
+      for (let f = maxFence; f >= 0; f -= 1) {
+        const hit = parseDraftSlot(safeGet(storage, repKey(chatId, `${cur.rev}:del`, f)))
+        if (hit !== null) { next = hit; break }
+      }
+    } else {
+      // Highest fencing epoch wins for pendingSend, tombstones, and replacements so a stale
+      // expired lock holder waking up later can never shadow a higher-epoch takeover commit.
+      let ps = null
+      for (let f = maxFence; f >= 0; f -= 1) {
+        const hit = parsePendingSendRaw(safeGet(storage, psKey(chatId, cur.rev, f)))
+        if (hit !== null) { ps = hit; break }
+      }
       const effectivePending = ps ?? normalizePendingSend(curEntry.pendingSend)
       const effectiveReqId = effectivePending?.requestId ?? null
       if (effectiveReqId !== null) reqIds.push([cur.rev, effectiveReqId])
       if (ps !== null && !pendingSendEqual(normalizePendingSend(curEntry.pendingSend), ps)) {
         curEntry = { ...curEntry, pendingSend: ps }
       }
-      const delHit = effectiveReqId !== null
-        ? safeGet(storage, delKey(chatId, cur.rev, effectiveReqId)) !== null
-        : safeGet(storage, delKey(chatId, cur.rev)) !== null
-      if (delHit) {
-        curDeleted = true
-        curEntry = null
+      for (let f = maxFence; f >= 0; f -= 1) {
+        const delHit = effectiveReqId !== null
+          ? safeGet(storage, delKey(chatId, cur.rev, effectiveReqId, f)) !== null
+          : safeGet(storage, delKey(chatId, cur.rev, null, f)) !== null
+        if (delHit) {
+          curDeleted = true
+          curEntry = null
+          for (let df = maxFence; df >= f; df -= 1) {
+            const postDel = parseDraftSlot(safeGet(storage, repKey(chatId, `${cur.rev}:del`, df)))
+            if (postDel !== null) { next = postDel; break }
+          }
+          break
+        }
+        const liveRep = parseDraftSlot(safeGet(storage, repKey(chatId, cur.rev, f)))
+        if (liveRep !== null) { next = liveRep; break }
       }
     }
-    // Live revisions advance only along `rep:<rev>`; deleted revisions advance only along
-    // `rep:<rev>:del` so a concurrent live-replacement retry can never bypass a tombstone.
-    const next = parseDraftSlot(safeGet(storage, repKey(chatId, curDeleted ? `${cur.rev}:del` : cur.rev)))
     if (next === null) {
       return {
         slot: curDeleted ? { rev: cur.rev, deleted: true, entry: null } : { rev: cur.rev, deleted: false, entry: curEntry },
         revs,
         reqIds,
         fromEmpty,
+        maxFence,
       }
     }
     cur = next
@@ -195,6 +245,7 @@ const resolveSlotWithChain = (storage, chatId) => {
     revs,
     reqIds,
     fromEmpty,
+    maxFence,
   }
 }
 
@@ -208,17 +259,19 @@ const slotSignature = (slot) => (
     : (slot.deleted ? `D:${slot.rev}` : `L:${slot.rev}:${JSON.stringify(normalizePendingSend(slot.entry.pendingSend))}`)
 )
 
-const cleanupSidecars = (storage, chatId, { revs = [], reqIds = [], fromEmpty = false }, keepRev = null) => {
-  if (fromEmpty) safeDel(storage, repKey(chatId, 'empty'))
-  for (const [rev, reqId] of reqIds) {
-    if (rev !== keepRev) safeDel(storage, delKey(chatId, rev, reqId))
-  }
-  for (const rev of revs) {
-    if (rev === keepRev) continue
-    safeDel(storage, repKey(chatId, rev))
-    safeDel(storage, repKey(chatId, `${rev}:del`))
-    safeDel(storage, delKey(chatId, rev))
-    safeDel(storage, psKey(chatId, rev))
+const cleanupSidecars = (storage, chatId, { revs = [], reqIds = [], fromEmpty = false, maxFence = 0 }, keepRev = null) => {
+  for (let f = 0; f <= maxFence; f += 1) {
+    if (fromEmpty) safeDel(storage, repKey(chatId, 'empty', f))
+    for (const [rev, reqId] of reqIds) {
+      if (rev !== keepRev) safeDel(storage, delKey(chatId, rev, reqId, f))
+    }
+    for (const rev of revs) {
+      if (rev === keepRev) continue
+      safeDel(storage, repKey(chatId, rev, f))
+      safeDel(storage, repKey(chatId, `${rev}:del`, f))
+      safeDel(storage, delKey(chatId, rev, null, f))
+      safeDel(storage, psKey(chatId, rev, f))
+    }
   }
 }
 
@@ -587,7 +640,9 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
         }
         const delReqId = normalizePendingSend(info.prevEntry?.pendingSend)?.requestId ?? null
         const tombRev = info.expectedRev ?? createDraftRev()
-        const targetKey = info.expectedRev !== null ? delKey(key, info.expectedRev, delReqId) : repKey(key, 'empty')
+        const targetKey = info.expectedRev !== null
+          ? delKey(key, info.expectedRev, delReqId, delLock.fence)
+          : repKey(key, 'empty', delLock.fence)
         const targetVal = info.expectedRev !== null ? '1' : JSON.stringify({ rev: tombRev, deleted: true })
         try {
           storage.setItem(targetKey, targetVal)
@@ -839,12 +894,12 @@ const syncStoredDraft = (chatId, storage, { observe = true } = {}) => {
   return textEntry(entry) ? { entry, rev: slot?.rev ?? null } : null
 }
 
-export function readDraftText(chatId, storage = globalThis.localStorage) {
-  return syncStoredDraft(chatId, storage)?.entry.text ?? ''
+export function readDraftText(chatId, storage = globalThis.localStorage, opts) {
+  return syncStoredDraft(chatId, storage, opts)?.entry.text ?? ''
 }
 
-export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
-  const hit = syncStoredDraft(chatId, storage)
+export function readDraftQuotes(chatId, storage = globalThis.localStorage, opts) {
+  const hit = syncStoredDraft(chatId, storage, opts)
   return hit ? normalizeDraftQuotes(hit.entry.quotes) : []
 }
 
@@ -1039,21 +1094,24 @@ export function replaceDraftIfMatches({
       // pendingSend attachments, and replacements write only to rev-scoped sidecars (never
       // the mutable `slot:<chatId>` key) and never delete a sidecar still on the live chain.
       const isScopedPsAttach = !isDelete && isPendingSendAttach && headBefore !== null && currentExisted && cleanNextPending !== null
+      const writeFence = lock?.fence ?? 0
       let targetRev
       let targetKey
       let targetVal
       if (isDelete) {
         targetRev = headBefore ?? createDraftRev()
-        targetKey = headBefore !== null ? delKey(chatId, headBefore, currentPending?.requestId ?? null) : repKey(chatId, 'empty')
+        targetKey = headBefore !== null
+          ? delKey(chatId, headBefore, currentPending?.requestId ?? null, writeFence)
+          : repKey(chatId, 'empty', writeFence)
         targetVal = headBefore !== null ? '1' : JSON.stringify({ rev: targetRev, deleted: true })
       } else if (isScopedPsAttach) {
         targetRev = headBefore
-        targetKey = psKey(chatId, headBefore)
+        targetKey = psKey(chatId, headBefore, writeFence)
         targetVal = JSON.stringify(cleanNextPending)
       } else {
         targetRev = createDraftRev()
         const repBase = headBefore === null ? 'empty' : (slotBefore?.deleted ? `${headBefore}:del` : headBefore)
-        targetKey = repKey(chatId, repBase)
+        targetKey = repKey(chatId, repBase, writeFence)
         targetVal = JSON.stringify({ rev: targetRev, entry: nextEntry })
       }
       const matchesTarget = (slot) => {
@@ -1088,13 +1146,14 @@ export function replaceDraftIfMatches({
       if (slotCommitted) {
         const afterChain = resolveSlotWithChain(storage, chatId)
         const afterCommit = afterChain.slot
+        const onLiveChain = !isScopedPsAttach && afterChain.revs.includes(targetRev)
         if (!matchesTarget(afterCommit)) {
-          if (!afterChain.revs.includes(targetRev) && safeGet(storage, targetKey) === targetVal) {
+          if (!onLiveChain && safeGet(storage, targetKey) === targetVal) {
             safeDel(storage, targetKey)
           }
           applySlotToTexts(entry, chatId, afterCommit)
           if (!isDelete && nextEntry) {
-            if (afterChain.revs.includes(targetRev)) {
+            if (onLiveChain) {
               entry.pendingRetries.delete(chatId)
               unpersistedTextDrafts.delete(chatId)
               return true
@@ -1105,7 +1164,7 @@ export function replaceDraftIfMatches({
           pendingConditionalClears.delete(chatId)
           return false
         }
-        commitOutcome = { headBefore, current, nextEntry, targetRev, matchesTarget, keepOpts, keepUnsentRetry }
+        commitOutcome = { headBefore, current, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry }
       } else {
         if (isDelete && currentExisted) {
           if (pendingAttachMatches) {
@@ -1125,14 +1184,14 @@ export function replaceDraftIfMatches({
     if (shouldRetryLoop) continue
     if (commitOutcome === null) return false
 
-    const { headBefore, nextEntry, targetRev, matchesTarget, keepOpts, keepUnsentRetry } = commitOutcome
+    const { headBefore, nextEntry, targetRev, isScopedPsAttach, matchesTarget, keepOpts, keepUnsentRetry } = commitOutcome
     mirrorSlotsToManifest(storage, entry, [chatId])
     const afterMirrorChain = resolveSlotWithChain(storage, chatId)
     const afterMirror = afterMirrorChain.slot
     if (!matchesTarget(afterMirror)) {
       applySlotToTexts(entry, chatId, afterMirror)
       if (!isDelete && nextEntry) {
-        if (afterMirrorChain.revs.includes(targetRev)) {
+        if (!isScopedPsAttach && afterMirrorChain.revs.includes(targetRev)) {
           entry.pendingRetries.delete(chatId)
           unpersistedTextDrafts.delete(chatId)
           return true
@@ -1756,8 +1815,9 @@ export function dropSentDraft({ chatId, sessionId }) {
 export function takeDraft({ chatId, part, text, attached }, storage = globalThis.localStorage) {
   const kept = keptFiles.get(chatId)
   const files = attached === 0 && kept !== undefined ? kept.files : NO_FILES
-  const entry = syncStoredDraft(chatId, storage)?.entry
+  const entry = syncStoredDraft(chatId, storage, { observe: false })?.entry
   const carried = textEntry(entry) && entry.part !== part && text.trim() === '' ? entry.text : ''
+  if (carried !== '') syncStoredDraft(chatId, storage, { observe: true })
   return { text: carried, files, from: files.length > 0 ? kept.part : (carried === '' ? undefined : entry.part) }
 }
 
