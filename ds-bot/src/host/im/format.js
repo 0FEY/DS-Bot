@@ -286,11 +286,11 @@ function cutInlineHtml(html, text, limit) {
     const [token, href, endLink, closing, tag] = match
     if (href !== undefined) {
       if (link !== undefined) return undefined
-      link = { start: match.index, url: unescapeHtml(href), depth: tags.length, label: '' }
+      link = { start: match.index, url: unescapeHtml(href), depth: tags.length, label: '', formatted: false }
     } else if (endLink !== undefined) {
       if (link === undefined || tags.length !== link.depth || link.label === '') return undefined
       // Keep the label and its plain-text destination in the same chunk.
-      const content = link.label === link.url ? link.url : `${link.label} (${link.url})`
+      const content = !link.formatted && link.label === link.url ? link.url : `${link.label} (${link.url})`
       if (!append(html.slice(link.start, match.index + token.length), content)) return undefined
       link = undefined
     } else if (tag !== undefined) {
@@ -298,6 +298,7 @@ function cutInlineHtml(html, text, limit) {
         if (tags.length === link?.depth || tags.pop() !== tag) return undefined
       } else tags.push(tag)
       if (link === undefined) pending += token
+      else link.formatted = true
     } else {
       if (token === '<' || token === '&') return undefined
       const content = HTML_ENTITIES[token] ?? token

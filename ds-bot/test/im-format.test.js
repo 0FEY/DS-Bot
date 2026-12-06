@@ -522,6 +522,18 @@ test('Telegram keeps a formatted link and its plain-text destination together ac
   ])
 })
 
+test('Telegram preserves links when a formatted URL label matches its destination', () => {
+  const prefix = 'x'.repeat(64)
+  const url = 'https://x'
+  const other = 'https://example.invalid/?a=1&b=2'
+  const markdown = `${prefix} [**${url}**](${url}) [Other](${other})`
+  assert.deepEqual(chunkTelegram(markdown, 64), [
+    { html: prefix, text: prefix },
+    { html: ` <a href="${url}"><b>${url}</b></a> `, text: ` ${url} (${url}) ` },
+    { html: '<a href="https://example.invalid/?a=1&amp;b=2">Other</a>', text: `Other (${other})` },
+  ])
+})
+
 test('Telegram falls back to escaped text when one inline link cannot fit', () => {
   const url = 'https://example.invalid/?id=' + 'x'.repeat(70) + '&done'
   const markdown = '[Open](' + url + ')'
