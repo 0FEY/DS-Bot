@@ -605,6 +605,19 @@ test('an oversized line is hard cut and stays under the limit', () => {
   for (const chunk of chunks) assert.ok(chunk.html.length <= 4096)
 })
 
+test('Telegram treats a grapheme across formatting or escaped code as one unit', () => {
+  const mark = '\u030A'
+  assert.deepEqual(chunkTelegram('**' + 'x'.repeat(13) + '**' + mark + 'next', 20), [
+    { html: '<b>' + 'x'.repeat(12) + '</b>', text: 'x'.repeat(12) },
+    { html: '<b>x</b>' + mark + 'next', text: 'x' + mark + 'next' },
+  ])
+  assert.deepEqual(chunkTelegram('```\n123<' + mark + 'next\n```', 31), [
+    { html: '<pre><code>123</code></pre>', text: '123' },
+    { html: '<pre><code>&lt;' + mark + 'ne</code></pre>', text: '<' + mark + 'ne' },
+    { html: '<pre><code>xt</code></pre>', text: 'xt' },
+  ])
+})
+
 test('an oversized line in a tilde fence preserves literal fences and aligned chunks', () => {
   const markdown = '~~~sh\necho `**keep**` ' + 'x'.repeat(4096) + '\n~~~'
   assert.deepEqual(chunkTelegram(markdown), [

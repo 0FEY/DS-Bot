@@ -240,47 +240,44 @@ export function toPlain(markdown) {
 const points = text => Array.from(text).length
 
 const HTML_ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"' }
-const unescapeHtml = text => text.replace(/&(?:amp|lt|gt|quot);/g, entity => HTML_ENTITIES[entity])
+export const unescapeTelegramHtml = text => text.replace(/&(?:amp|lt|gt|quot);/g, entity => HTML_ENTITIES[entity])
+export const telegramHtmlText = html => unescapeTelegramHtml(html.replace(/<[^>]*>/g, ''))
+
+const telegramSegmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+export const telegramGraphemes = text => telegramSegmenter.segment(text)
+export const telegramGraphemeEnds = text =>
+  new Set(Array.from(telegramGraphemes(text), ({ index, segment }) => index + segment.length))
+export function telegramPrefixEnd(text, limit) {
+  let used = 0
+  let end = 0
+  for (const { index, segment } of telegramGraphemes(text)) {
+    used += points(segment)
+    if (used > limit) break
+    end = index + segment.length
+  }
+  return end
+}
 
 // TDLib treats format controls, Braille blank, object replacement and supplementary
 // tags as empty even where JS trim() would leave them.
 // Prepended_Concatenation_Mark characters are visible despite their Cf category.
 const PREPENDED_MARK = /[\u0600-\u0605\u06DD\u070F\u0890-\u0891\u08E2\u{110BD}\u{110CD}]/u
 export const hasVisibleTelegramText = text =>
-  /[^\p{White_Space}\p{Cc}\p{Cf}\u2800\uFFFC\u{E0000}-\u{E007F}]/u.test(text) || PREPENDED_MARK.test(text)
+  /[^\p{White_Space}\p{Cc}\p{Cf}\u030A\u0333\u033F\u2800\uFFFC\u{E0000}-\u{E007F}]/u.test(text) || PREPENDED_MARK.test(text)
 
 function cutInlineHtml(html, text, limit) {
-  const chunks = []
+  const tokens = []
   const tags = []
   let pending = ''
-  let body = ''
-  let plain = ''
-  let used = 0
-  let plainUsed = 0
   let matched = 0
-  let close = ''
   let link
-  const append = (markup, content) => {
+  const append = (markup, content, visible = content) => {
     if (!text.startsWith(content, matched)) return false
-    const endTags = tags.slice().reverse().map(name => `</${name}>`).join('')
-    const width = points(markup)
-    const plainWidth = points(content)
-    if (used + pending.length + width + endTags.length > limit || plainUsed + plainWidth > limit) {
-      if (plain !== '') chunks.push({ html: body + close, text: plain })
-      plain = ''
-      plainUsed = 0
-      body = tags.map(name => `<${name}>`).join('')
-      used = body.length
-      pending = ''
-      if (used + width + endTags.length > limit || plainWidth > limit) return false
-    }
-    body += pending + markup
-    used += pending.length + width
-    plain += content
-    plainUsed += plainWidth
+    const open = tags.map(name => `<${name}>`).join('')
+    const close = tags.slice().reverse().map(name => `</${name}>`).join('')
+    tokens.push({ pending, markup, content, visible, open, close })
     matched += content.length
     pending = ''
-    close = endTags
     return true
   }
 
@@ -288,7 +285,7 @@ function cutInlineHtml(html, text, limit) {
     const [token, href, endLink, closing, tag] = match
     if (href !== undefined) {
       if (link !== undefined) return undefined
-      link = { start: match.index, url: unescapeHtml(href), depth: tags.length, label: '', formatted: false }
+      link = { start: match.index, url: unescapeTelegramHtml(href), depth: tags.length, label: '', formatted: false }
     } else if (endLink !== undefined) {
       if (link === undefined || tags.length !== link.depth) return undefined
       // Keep the label and its plain-text destination in the same chunk.
@@ -297,7 +294,7 @@ function cutInlineHtml(html, text, limit) {
       const wrapperWidth = tags.reduce((width, name) => width + name.length * 2 + 5, 0)
       if (!hasVisibleTelegramText(link.label) || points(markup) + wrapperWidth > limit || points(content) > limit) {
         for (const char of content) if (!append(escapeHtml(char), char)) return undefined
-      } else if (!append(markup, content)) return undefined
+      } else if (!append(markup, content, link.label)) return undefined
       link = undefined
     } else if (tag !== undefined) {
       if (closing) {
@@ -313,6 +310,50 @@ function cutInlineHtml(html, text, limit) {
     }
   }
   if (link !== undefined || tags.length !== 0 || matched !== text.length) return undefined
+
+  // Formatting and links can make the two renderings differ. A cut must be
+  // a grapheme boundary in both, even if inline tags occur inside a cluster.
+  const visibleEnds = telegramGraphemeEnds(tokens.map(token => token.visible).join(''))
+  const plainEnds = telegramGraphemeEnds(text)
+  const chunks = []
+  let body = ''
+  let plain = ''
+  let used = 0
+  let plainUsed = 0
+  let close = ''
+  let visibleAt = 0
+  let plainAt = 0
+  let first = 0
+  let markup = ''
+  let content = ''
+  for (const [index, token] of tokens.entries()) {
+    markup += (index === first ? '' : token.pending) + token.markup
+    content += token.content
+    visibleAt += token.visible.length
+    plainAt += token.content.length
+    if (!visibleEnds.has(visibleAt) || !plainEnds.has(plainAt)) continue
+    const start = tokens[first]
+    const width = points(markup)
+    const plainWidth = points(content)
+    let prefix = start.pending
+    if (used + prefix.length + width + token.close.length > limit || plainUsed + plainWidth > limit) {
+      if (plain !== '') chunks.push({ html: body + close, text: plain })
+      body = ''
+      plain = ''
+      used = 0
+      plainUsed = 0
+      prefix = start.open
+      if (prefix.length + width + token.close.length > limit || plainWidth > limit) return undefined
+    }
+    body += prefix + markup
+    plain += content
+    used += prefix.length + width
+    plainUsed += plainWidth
+    close = token.close
+    first = index + 1
+    markup = ''
+    content = ''
+  }
   if (plain !== '') chunks.push({ html: body + close, text: plain })
   return chunks
 }
@@ -321,16 +362,18 @@ function cutEscapedText(text, limit) {
   const chunks = []
   let part = { html: '', text: '' }
   let used = 0
-  for (const char of text) {
-    const escaped = escapeHtml(char)
+  for (const { segment } of telegramGraphemes(text)) {
+    const escaped = escapeHtml(segment)
     const width = points(escaped)
+    // A cluster that cannot fit even alone has no valid split.
+    if (width > limit) continue
     if (used > 0 && used + width > limit) {
       chunks.push(part)
       part = { html: '', text: '' }
       used = 0
     }
     part.html += escaped
-    part.text += char
+    part.text += segment
     used += width
   }
   if (part.text !== '') chunks.push(part)
@@ -342,7 +385,7 @@ function withoutBlankTelegramChunks(chunks, limit) {
   let whitespace = { html: '', text: '' }
   const room = content => Math.max(0, Math.floor(limit) - points(content))
   const add = ({ html, text }) => {
-    const body = unescapeHtml(html.replace(/<[^>]*>/g, ''))
+    const body = telegramHtmlText(html)
     if (!hasVisibleTelegramText(body)) {
       if (hasVisibleTelegramText(text)) {
         for (const part of cutEscapedText(text, limit)) add(part)
@@ -354,7 +397,7 @@ function withoutBlankTelegramChunks(chunks, limit) {
       const sharedRoom = previous === undefined ? 0 : Math.min(room(previous.html), room(previous.text))
       for (const field of ['html', 'text']) {
         const blank = field === 'html' ? body : text
-        const cut = codeUnitIndex(blank, sharedRoom)
+        const cut = telegramPrefixEnd(blank, sharedRoom)
         if (cut > 0) previous[field] += blank.slice(0, cut)
         whitespace[field] += blank.slice(cut)
       }
@@ -362,8 +405,8 @@ function withoutBlankTelegramChunks(chunks, limit) {
     }
     if (!hasVisibleTelegramText(text)) text = body
     visible.push({
-      html: whitespace.html.slice(0, codeUnitIndex(whitespace.html, room(html))) + html,
-      text: whitespace.text.slice(0, codeUnitIndex(whitespace.text, room(text))) + text,
+      html: whitespace.html.slice(0, telegramPrefixEnd(whitespace.html, room(html))) + html,
+      text: whitespace.text.slice(0, telegramPrefixEnd(whitespace.text, room(text))) + text,
     })
     whitespace = { html: '', text: '' }
   }
@@ -407,36 +450,39 @@ function forceCut(block, limit, lines) {
   const chunks = []
   const open = codeHtmlOpen(block.lang)
   const close = '</code></pre>'
-  let body = block.lines.join('\n')
-  const room = Math.max(1, limit - points(open) - points(close))
-  while (body !== '') {
-    const chars = Array.from(body)
+  const segments = Array.from(telegramGraphemes(block.lines.join('\n')), ({ segment }) => segment)
+  const room = limit - points(open) - points(close)
+  for (let start = 0; start < segments.length;) {
     // Cut on what the platform receives, not on the raw code: "<" and "&" become
     // "&lt;" and "&amp;", so a fence of markup renders three to five times longer
     // than the text this cut used to be computed from, and the chunk went out over
     // the limit the caller asked for.
-    let at = 0
+    let at = start
     let used = 0
-    while (at < chars.length) {
-      const width = escapeHtml(chars[at]).length
+    while (at < segments.length) {
+      const width = points(escapeHtml(segments[at]))
       if (used + width > room) break
       used += width
       at += 1
     }
-    // A limit too small to hold even one character still has to make progress.
-    if (at === 0) at = 1
+    if (at === start) {
+      chunks.push(...cutEscapedText(segments[start], limit))
+      start += 1
+      continue
+    }
     // Prefer a line boundary in the second half, so a cut does not split a line
     // that would have fit on its own.
     let cut = at
-    for (let index = at - 1; index >= 0; index -= 1) {
-      if (chars[index] === '\n') {
-        if (index > at / 2) cut = index
+    for (let index = at - 1; index > start; index -= 1) {
+      if (segments[index] === '\n' || segments[index] === '\r\n') {
+        if (index - start > (at - start) / 2) cut = index
         break
       }
     }
-    const part = chars.slice(0, cut).join('')
+    const part = segments.slice(start, cut).join('')
     chunks.push({ html: `${open}${escapeHtml(part)}${close}`, text: part })
-    body = chars.slice(cut).join('').replace(/^\n/, '')
+    start = cut
+    if (segments[start] === '\n' || segments[start] === '\r\n') start += 1
   }
   return chunks
 }
