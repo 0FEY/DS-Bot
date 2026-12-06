@@ -708,3 +708,48 @@ test('probe-synthesized effort entries for separate config-only models never tri
   assert.equal(mixedById.example?.reasoning, undefined, 'example stays without reasoning even in variantMode')
   assert.deepEqual(mixedById['example-high']?.reasoning?.efforts?.map(effort => effort.id), ['max'])
 })
+
+function effortWalk(t, outcomes) {
+  const modelIds = ['default-model', 'first', 'second', 'third', 'fourth', 'named-target', 'last']
+  const calls = []
+  const modelOptions = value => ({
+    id: 'model', category: 'model', currentValue: value,
+    options: modelIds.map(id => ({ value: id, name: id })),
+  })
+  const engine = new AcpEngine(ROUTE, { name: 'Synthetic ACP', kind: 'acp' }, {})
+  const peer = {
+    async request(method, { value }) {
+      assert.equal(method, 'session/set_config_option')
+      calls.push(value)
+      const outcome = outcomes.shift()
+      if (typeof outcome === 'number') throw Object.assign(new Error('Synthetic switch error'), { code: outcome })
+      return { configOptions: [modelOptions(outcome === 'mismatch' ? 'default-model' : value)] }
+    },
+  }
+  engine.peer = peer
+  t.after(() => { engine.peer = undefined })
+  const reply = { sessionId: 'probe', configOptions: [modelOptions('default-model'), {
+    id: 'thought_level', category: 'thought_level', currentValue: 'shared', options: [{ value: 'shared' }],
+  }] }
+  return { calls, reply, run: target => engine.probeModelEffortEvidence(peer, reply, target) }
+}
+
+test('a named target goes first and three internal errors stop the walk without model evidence', async t => {
+  const { calls, reply, run } = effortWalk(t, [-32603, -32603, -32603])
+  assert.equal(await run('named-target'), reply)
+  assert.deepEqual(calls, ['named-target', 'first', 'second'])
+})
+
+test('a successful switch and a different error each reset the consecutive internal errors', async t => {
+  for (const reset of [undefined, -32602]) {
+    const { calls, run } = effortWalk(t, [-32603, -32603, reset, -32603, -32603])
+    await run()
+    assert.deepEqual(calls, ['first', 'second', 'third', 'fourth', 'named-target', 'last'])
+  }
+})
+
+test('a mismatched model reply cannot establish per-model evidence before the walk fails', async t => {
+  const { calls, reply, run } = effortWalk(t, ['mismatch', -32603, -32603, -32603])
+  assert.equal(await run(), reply)
+  assert.deepEqual(calls, ['first', 'second', 'third', 'fourth'])
+})

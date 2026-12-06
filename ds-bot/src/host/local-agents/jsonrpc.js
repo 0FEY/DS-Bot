@@ -51,7 +51,7 @@ export class JsonRpcPeer {
     try { this.notificationHandler?.(message.method, message.params, message) } catch { /* one bad notice is dropped */ }
   }
 
-  request(method, params, { signal, timeout = 120_000, onReply } = {}) {
+  request(method, params, { signal, timeout = 120_000, onReply, onSent } = {}) {
     if (this.closeError !== undefined) return Promise.reject(this.closeError)
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
     const id = ++this.nextId
@@ -66,14 +66,39 @@ export class JsonRpcPeer {
         this.pending.delete(id)
         call.reject(signal.reason ?? new Error('aborted'))
       }
+      let sent = false
+      const markSent = () => {
+        if (sent) return
+        sent = true
+        onSent?.()
+      }
+      const wrappedOnReply = onReply === undefined && onSent === undefined
+        ? undefined
+        : (result, error) => {
+            markSent()
+            onReply?.(result, error)
+          }
+      call.onReply = wrappedOnReply
       this.pending.set(id, call)
       if (timeout > 0) timer = setTimeout(() => { if (this.pending.delete(id)) call.reject(new Error(`${method} timed out`)) }, timeout)
       if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
       try {
-        this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })
+        if (this.write.length >= 2) {
+          this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }, (err) => {
+            if (err) {
+              if (this.pending.delete(id)) call.reject(err)
+              return
+            }
+            markSent()
+          })
+        } else {
+          this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })
+          markSent()
+        }
       } catch (error) {
         this.pending.delete(id)
         call.reject(error)
+        return
       }
     })
   }

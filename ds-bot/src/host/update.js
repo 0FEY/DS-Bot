@@ -28,6 +28,19 @@ const VERSION = /^v?(\d+\.\d+\.\d+(?:-[\w.]+)?)(?:\+[\w.]+)?$/
 /** A release version without its `v` and build metadata, or null. */
 export const cleanVersion = value => VERSION.exec(String(value ?? '').trim())?.[1] ?? null
 
+/** Normalize an update channel preference (`'stable' | 'alpha'`), or return `null`. */
+export function normalizeUpdateChannel(value) {
+  if (typeof value !== 'string') return null
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'stable' || normalized === 'alpha' ? normalized : null
+}
+
+/** Derive the default update channel from a package version (`-alpha.` -> `'alpha'`, else `'stable'`). */
+export function defaultUpdateChannel(version) {
+  const cleaned = cleanVersion(version)
+  return cleaned !== null && cleaned.includes('-') ? 'alpha' : 'stable'
+}
+
 /** Whether version `a` is newer than `b` (semver order, prereleases before their release). */
 export function newer(a, b) {
   const parse = (value) => {
@@ -41,6 +54,32 @@ export function newer(a, b) {
   if (x.pre === null) return true
   if (y.pre === null) return false
   return x.pre.localeCompare(y.pre, 'en', { numeric: true }) > 0
+}
+
+/**
+ * Whether `candidate` is an eligible monotonic update from `current` on `channel`.
+ * Prevents same-core rollback when switching back from Alpha (`0.4.7-alpha.3` waits for `0.4.8+`).
+ */
+export function isEligiblePluginUpdate(candidate, current, channel) {
+  const cleanCand = cleanVersion(candidate)
+  const cleanCur = cleanVersion(current)
+  if (cleanCand === null || cleanCur === null) return false
+  const [candCore, candPre = null] = cleanCand.split(/-(.*)/s)
+  const [curCore, curPre = null] = cleanCur.split(/-(.*)/s)
+  const candNums = candCore.split('.').map(Number)
+  const curNums = curCore.split('.').map(Number)
+  let coreCmp = 0
+  for (let i = 0; i < 3; i += 1) {
+    if (candNums[i] !== curNums[i]) { coreCmp = candNums[i] > curNums[i] ? 1 : -1; break }
+  }
+  const resolved = normalizeUpdateChannel(channel) ?? defaultUpdateChannel(current)
+  if (resolved === 'stable') {
+    if (candPre !== null) return false
+    if (curPre !== null) return coreCmp > 0
+    return newer(cleanCand, cleanCur)
+  }
+  if (curPre !== null && candPre === null) return coreCmp > 0
+  return newer(cleanCand, cleanCur)
 }
 
 /**
@@ -325,6 +364,7 @@ function rollbackRepairArgs(snapshot, chosen) {
 export function install(rt) {
   const { ctx, config } = rt
   const enabled = config.updateCheck !== false
+  const channel = normalizeUpdateChannel(config.updateChannel) ?? defaultUpdateChannel(PKG.version)
   const manager = () => ctx.get?.('pluginManager')
   const lifetime = new AbortController()
 
@@ -365,9 +405,9 @@ export function install(rt) {
 
   const view = () => ({
     name: status.name, current: status.current, latest: status.latest, source: status.source, notesUrl: status.notesUrl,
-    repoUrl: repoUrl(), enabled,
+    repoUrl: repoUrl(), enabled, channel,
     checkedAt: status.checkedAt, phase: status.phase, installed: status.installed, error: status.error,
-    available: status.phase !== 'installed' && status.phase !== 'updated' && target !== null && status.latest !== null && newer(status.latest, status.current),
+    available: status.phase !== 'installed' && status.phase !== 'updated' && target !== null && status.latest !== null && isEligiblePluginUpdate(status.latest, status.current, channel),
   })
 
   // Asked only while the About page is open, so a closed page never calls GitHub.
@@ -387,17 +427,47 @@ export function install(rt) {
   }
 
   async function newestFromRegistry() {
+    const tags = channel === 'alpha' ? ['alpha', 'latest'] : ['latest']
     for (const registry of await registryPlan(config, manager())) {
-      try {
-        const version = cleanVersion((await fetchJson(`${registry}${encodeName(PKG.name)}/latest`)).version)
-        if (version) return { version, spec: `${PKG.name}@${version}`, registry }
-      } catch { /* unreachable, or no copy there yet: ask the next one */ }
+      let bestEligible = null
+      let bestAny = null
+      for (const distTag of tags) {
+        try {
+          const version = cleanVersion((await fetchJson(`${registry}${encodeName(PKG.name)}/${distTag}`)).version)
+          if (!version) continue
+          const candidate = { version, spec: `${PKG.name}@${version}`, registry }
+          if (bestAny === null || newer(version, bestAny.version)) bestAny = candidate
+          if (isEligiblePluginUpdate(version, status.current, channel)
+            && (bestEligible === null || newer(version, bestEligible.version))) {
+            bestEligible = candidate
+          }
+        } catch { /* tag absent or registry unreachable */ }
+      }
+      if (bestEligible !== null) return bestEligible
+      if (bestAny !== null) return bestAny
     }
     return null
   }
 
   async function newestFromGitHub(source) {
     if (!source.ref) return null
+    if (channel === 'alpha') {
+      const releases = await fetchJson(`https://api.github.com/repos/${source.owner}/${source.repo}/releases?per_page=100`, { 'user-agent': `${PKG.name}/${PKG.version}` })
+      if (!Array.isArray(releases)) return null
+      let best = null
+      for (const release of releases) {
+        if (!release || release.draft === true) continue
+        const version = cleanVersion(release.tag_name)
+        if (!version || !isEligiblePluginUpdate(version, status.current, 'alpha')) continue
+        if (best === null || newer(version, best.version)) {
+          const current = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/releases\//.exec(release.html_url ?? '')
+          const [owner, repo] = current ? [current[1], current[2]] : [source.owner, source.repo]
+          const fragment = [release.tag_name, ...source.rest].join('&')
+          best = { version, spec: `github:${owner}/${repo}#${fragment}` }
+        }
+      }
+      return best
+    }
     const release = await fetchJson(`https://api.github.com/repos/${source.owner}/${source.repo}/releases/latest`, { 'user-agent': `${PKG.name}/${PKG.version}` })
     const version = cleanVersion(release?.tag_name)
     if (!version) return null
@@ -430,7 +500,7 @@ export function install(rt) {
       return
     }
     status.latest = found.version
-    target = newer(found.version, status.current) ? found : null
+    target = isEligiblePluginUpdate(found.version, status.current, channel) ? found : null
     // The note that reported the last update is a one-time message; a newer
     // release found later in the same run still offers itself.
     if (target !== null && status.phase === 'updated') status.phase = 'idle'

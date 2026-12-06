@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
@@ -531,11 +531,12 @@ test('memory-history lists a Bot\'s own and team changes, newest first', async (
 })
 
 test('memory-history reads a private Bot\'s own log beside the shared one', async (t) => {
-  const { tool, call, stop, home } = start()
-  t.after(() => stop())
-  const team = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const team = structuredClone(TEAM)
   team.bots.b2.private = true
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  const { tool, call, stop } = start({ home })
+  t.after(() => stop())
   await tool('bot_remember', { text: 'A private fact' }, 'b2')
   await tool('bot_remember', { text: 'Team drinks tea', scope: 'team', always: true }, 'm1')
   const page = await call('memory-history', { botId: 'b2' })
@@ -2177,11 +2178,12 @@ test('a move can finish when its exact destination copy is already saved', async
 })
 
 test('an entry moved out of a private Bot is the only thing of it the shared log sees', async (t) => {
-  const { tool, call, read, stop, home } = start()
-  t.after(() => stop())
-  const team = JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const team = structuredClone(TEAM)
   team.bots.b2.private = true
   writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  const { tool, call, read, stop } = start({ home })
+  t.after(() => stop())
   await tool('bot_remember', { text: 'A private fact' }, 'b2')
   await tool('bot_remember', { text: 'A fact to share' }, 'b2')
   await call('memory-move', { botId: 'b2', scope: 'own', text: 'A fact to share', to: 'team' })
@@ -2324,6 +2326,11 @@ test('bot_recall search reads a file again only once it has changed, and still f
   writeFileSync(release, before.replace('signed', 'tagged'))
   assert.equal(realRead(release, 'utf8').length, before.length)
   writeFileSync(main, realRead(main, 'utf8').replace('real phone', 'test phone'))
+  // Same-length in-place writes can keep the cached mtimeNs on a coarse clock;
+  // push both files into the future so the next search must re-read them.
+  const later = new Date(Date.now() + 2000)
+  utimesSync(release, later, later)
+  utimesSync(main, later, later)
   const edited = await search()
   assert.match(edited, /Release check needs the tagged build/)
   assert.match(edited, /Release check runs on a test phone/)

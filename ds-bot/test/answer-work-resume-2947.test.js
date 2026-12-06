@@ -469,7 +469,18 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
   it('recovers a work stranded in running with an open ask wait when answer_work runs', async () => {
     const mainAgent = makeFakeAgent('sess-main')
     const workerAgent = makeFakeAgent('sess-worker')
-    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const workerAgentSuperseded = makeFakeAgent('sess-worker-superseded')
+    const workerAgentRebound = makeFakeAgent('sess-worker-rebound')
+    const workerAgentRecheck = makeFakeAgent('sess-worker-recheck')
+    const workerAgentErr = makeFakeAgent('sess-worker-err')
+    const agentsMap = new Map([
+      ['sess-main', mainAgent],
+      ['sess-worker', workerAgent],
+      ['sess-worker-superseded', workerAgentSuperseded],
+      ['sess-worker-rebound', workerAgentRebound],
+      ['sess-worker-recheck', workerAgentRecheck],
+      ['sess-worker-err', workerAgentErr],
+    ])
     const env = makeHostStub('stranded-running-answer', {
       bots: {
         main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
@@ -580,6 +591,84 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.ok(afterIdle.swept >= 1)
     assert.equal(env.rt.coordDb.getWork(work.id).status, 'queued')
     assert.equal(env.rt.coordDb.peekReady({ botId: 'worker' }).some(r => r.workId === work.id), true)
+  })
+
+  it('reconcileScheduler requeues a stranded running work with an unread answer when its Session is cold', async () => {
+    // The worker's Session is not in the agent registry, so recovery cannot see a live
+    // agent and asks the delivery status instead. Its turn already completed; the answer
+    // that arrived after it must still wake the work.
+    const agentsMap = new Map([['sess-main', makeFakeAgent('sess-main')]])
+    const env = makeHostStub('reconcile-cold-session', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+    let statusQueries = 0
+    env.ctx.sessionController.deliveryStatus = async () => {
+      statusQueries += 1
+      return { status: 'completed', consumed: true, toolCalls: 1, interruptedTools: [] }
+    }
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-2947-cold',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Cold session',
+      initialMessage: { text: 'Cold session', payload: { role: 'request', text: 'Cold session' } },
+    })
+    const workId = delegated.childWork.workId
+    const claim = env.rt.coordDb.claimReady({ workId })
+    env.rt.coordDb.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-worker' })
+    env.rt.askBackWork(workId, 'Question?')
+    env.rt.answerWork(workId, 'Answer!')
+    assert.equal(env.rt.coordDb.getWork(workId).status, 'running')
+
+    env.rt.reconcileScheduler({ reason: 'test_cold', kick: false })
+    await waitUntil(() => statusQueries > 0 && env.rt.coordDb.getWork(workId).status === 'queued', 2_000)
+    assert.equal(env.rt.coordDb.peekReady({ botId: 'worker' }).some(r => r.workId === workId), true)
+  })
+
+  it('reconcileScheduler leaves a cold Session\'s still-queued delivery alone even after an answer arrives', async () => {
+    const agentsMap = new Map([['sess-main', makeFakeAgent('sess-main')]])
+    const env = makeHostStub('reconcile-cold-queued', {
+      bots: {
+        main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
+        worker: { id: 'worker', name: 'Builder', role: 'member', sessionId: 'sess-worker' },
+      },
+      agentsMap,
+    })
+    let statusQueries = 0
+    env.ctx.sessionController.deliveryStatus = async () => {
+      statusQueries += 1
+      return { status: 'queued', consumed: false, toolCalls: 0, interruptedTools: [] }
+    }
+
+    const fgMain = env.rt.ensureForegroundWorkForBot('main')
+    const delegated = env.rt.createCall({
+      workId: 'w-2947-cold-queued',
+      parentWorkId: fgMain.workId,
+      callerBotId: 'main',
+      calleeBotId: 'worker',
+      sessionId: 'sess-worker',
+      title: 'Cold parked',
+      initialMessage: { text: 'Cold parked', payload: { role: 'request', text: 'Cold parked' } },
+    })
+    const workId = delegated.childWork.workId
+    const claim = env.rt.coordDb.claimReady({ workId })
+    env.rt.coordDb.beginDeliveryAttempt({ workId, claimToken: claim.claimToken, throughSeq: claim.claimedInboxSeq, sessionId: 'sess-worker' })
+    env.rt.askBackWork(workId, 'Question?')
+    env.rt.answerWork(workId, 'Answer!')
+
+    env.rt.reconcileScheduler({ reason: 'test_cold_queued', kick: false })
+    await waitUntil(() => statusQueries > 0, 2_000)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    assert.equal(env.rt.coordDb.getWork(workId).status, 'running')
+    assert.ok(env.rt.coordDb.getWork(workId).activeDeliveryKey)
   })
 
   it('answer_work reports dispatch failure honestly instead of returning ok, and statusOf surfaces queued works instead of idle', async () => {
@@ -870,7 +959,18 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
   it('review R2 P1 #2: adoptActiveDelivery holds dispatch guard during session hydration and aborts if claim changes concurrently', async () => {
     const mainAgent = makeFakeAgent('sess-main')
     const workerAgent = makeFakeAgent('sess-worker')
-    const agentsMap = new Map([['sess-main', mainAgent], ['sess-worker', workerAgent]])
+    const workerAgentSuperseded = makeFakeAgent('sess-worker-superseded')
+    const workerAgentRebound = makeFakeAgent('sess-worker-rebound')
+    const workerAgentRecheck = makeFakeAgent('sess-worker-recheck')
+    const workerAgentErr = makeFakeAgent('sess-worker-err')
+    const agentsMap = new Map([
+      ['sess-main', mainAgent],
+      ['sess-worker', workerAgent],
+      ['sess-worker-superseded', workerAgentSuperseded],
+      ['sess-worker-rebound', workerAgentRebound],
+      ['sess-worker-recheck', workerAgentRecheck],
+      ['sess-worker-err', workerAgentErr],
+    ])
     const env = makeHostStub('adopt-race', {
       bots: {
         main: { id: 'main', name: 'Chief', role: 'main', sessionId: 'sess-main' },
@@ -936,14 +1036,13 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.equal(adopted.woken, true)
     // Original delivery was woken exactly once (no duplicate dispatch of Original prompt).
     assert.equal(workerAgent.followups.length, 1)
-
     // Second scenario: claim is superseded externally while adoptActiveDelivery awaits resolveAgent.
     const delegated2 = env.rt.createCall({
       workId: 'w-adopt-superseded',
       parentWorkId: fgMain.workId,
       callerBotId: 'main',
       calleeBotId: 'worker',
-      sessionId: 'sess-worker',
+      sessionId: 'sess-worker-superseded',
       title: 'Adopt superseded',
       initialMessage: { text: 'Stale prompt', payload: { role: 'request', text: 'Stale prompt' } },
     })
@@ -953,9 +1052,9 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       claimToken: claimed2.claimToken,
       throughSeq: claimed2.claimedInboxSeq,
       idempotencyKey: 'dk-adopt-stale',
-      sessionId: 'sess-worker',
+      sessionId: 'sess-worker-superseded',
     })
-    workerAgent.inbox.nextTurn.push({
+    workerAgentSuperseded.inbox.nextTurn.push({
       id: 'parked-stale',
       content: [{ type: 'text', text: 'Stale prompt' }],
       source: { kind: 'bot', idempotencyKey: 'dk-adopt-stale', coordWorkId: delegated2.childWork.workId },
@@ -963,10 +1062,10 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     const workSnap2 = env.rt.coordDb.getWork(delegated2.childWork.workId)
     const capGate2 = Promise.withResolvers()
     env.rt.ensureCapabilities = async (sid) => {
-      if (sid === 'sess-worker') await capGate2.promise
+      if (sid === 'sess-worker-superseded') await capGate2.promise
       return origEnsure?.(sid)
     }
-    const adoptPromise2 = env.rt.adoptActiveDelivery(workSnap2, 'sess-worker', { status: 'queued' })
+    const adoptPromise2 = env.rt.adoptActiveDelivery(workSnap2, 'sess-worker-superseded', { status: 'queued' })
     await Promise.resolve()
     // External stop/cancellation changes DB status while hydration is suspended.
     env.rt.coordDb.stopWork(delegated2.childWork.workId, { reason: 'cancelled_mid_adopt', notifyParents: false })
@@ -976,14 +1075,13 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     assert.equal(adopted2.woken, false)
     assert.equal(adopted2.reconciled?.action, 'stale_snapshot')
     assert.equal(workerAgent.followups.length, 1, 'superseded parked delivery must never be sent')
-
     // Third scenario (R3 P1 #2): part switch rebinds work to a new session while adoptActiveDelivery awaits hydration.
     const delegated3 = env.rt.createCall({
       workId: 'w-adopt-rebound',
       parentWorkId: fgMain.workId,
       callerBotId: 'main',
       calleeBotId: 'worker',
-      sessionId: 'sess-worker',
+      sessionId: 'sess-worker-rebound',
       title: 'Adopt rebound',
       initialMessage: { text: 'Old part prompt', payload: { role: 'request', text: 'Old part prompt' } },
     })
@@ -993,9 +1091,9 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       claimToken: claimed3.claimToken,
       throughSeq: claimed3.claimedInboxSeq,
       idempotencyKey: 'dk-adopt-old-part',
-      sessionId: 'sess-worker',
+      sessionId: 'sess-worker-rebound',
     })
-    workerAgent.inbox.nextTurn.push({
+    workerAgentRebound.inbox.nextTurn.push({
       id: 'parked-old-part',
       content: [{ type: 'text', text: 'Old part prompt' }],
       source: { kind: 'bot', idempotencyKey: 'dk-adopt-old-part', coordWorkId: delegated3.childWork.workId },
@@ -1003,10 +1101,10 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     const workSnap3 = env.rt.coordDb.getWork(delegated3.childWork.workId)
     const capGate3 = Promise.withResolvers()
     env.rt.ensureCapabilities = async (sid) => {
-      if (sid === 'sess-worker') await capGate3.promise
+      if (sid === 'sess-worker-rebound') await capGate3.promise
       return origEnsure?.(sid)
     }
-    const adoptPromise3 = env.rt.adoptActiveDelivery(workSnap3, 'sess-worker', { status: 'queued' })
+    const adoptPromise3 = env.rt.adoptActiveDelivery(workSnap3, 'sess-worker-rebound', { status: 'queued' })
     await Promise.resolve()
     // Rebind work to the new part session while hydration of the old session is in flight.
     env.rt.coordDb.rebindSession(delegated3.childWork.workId, 'sess-worker-part2')
@@ -1024,7 +1122,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       parentWorkId: fgMain.workId,
       callerBotId: 'main',
       calleeBotId: 'worker',
-      sessionId: 'sess-worker',
+      sessionId: 'sess-worker-recheck',
       title: 'Adopt recheck rebound',
       initialMessage: { text: 'Old part recheck prompt', payload: { role: 'request', text: 'Old part recheck prompt' } },
     })
@@ -1034,10 +1132,10 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       claimToken: claimed4.claimToken,
       throughSeq: claimed4.claimedInboxSeq,
       idempotencyKey: 'dk-adopt-recheck-old',
-      sessionId: 'sess-worker',
+      sessionId: 'sess-worker-recheck',
     })
-    const origSnapEvents = workerAgent.session.snapshotEvents
-    workerAgent.session.snapshotEvents = () => [
+    const origSnapEvents = workerAgentRecheck.session.snapshotEvents
+    workerAgentRecheck.session.snapshotEvents = () => [
       { seq: 1, type: 'turn/start', data: { turn: 1 } },
       { seq: 2, type: 'user/message', data: { content: [{ type: 'text', text: 'Old part recheck prompt' }], source: { idempotencyKey: 'dk-adopt-recheck-old' } } },
       { seq: 3, type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Old part done' }] } } },
@@ -1046,11 +1144,11 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
     const workSnap4 = env.rt.coordDb.getWork(delegated4.childWork.workId)
     const capGate4 = Promise.withResolvers()
     env.rt.ensureCapabilities = async (sid) => {
-      if (sid === 'sess-worker') await capGate4.promise
+      if (sid === 'sess-worker-recheck') await capGate4.promise
       return origEnsure?.(sid)
     }
     try {
-      const adoptPromise4 = env.rt.adoptActiveDelivery(workSnap4, 'sess-worker', { status: 'queued' })
+      const adoptPromise4 = env.rt.adoptActiveDelivery(workSnap4, 'sess-worker-recheck', { status: 'queued' })
       await Promise.resolve()
       env.rt.coordDb.rebindSession(delegated4.childWork.workId, 'sess-worker-part2')
       capGate4.resolve()
@@ -1061,7 +1159,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
       assert.equal(env.rt.coordDb.getWork(delegated4.childWork.workId).status, 'running')
       assert.equal(env.rt.coordDb.getWork(delegated4.childWork.workId).sessionId, 'sess-worker-part2')
     } finally {
-      workerAgent.session.snapshotEvents = origSnapEvents
+      workerAgentRecheck.session.snapshotEvents = origSnapEvents
     }
 
     // Fifth scenario (R5 P1): catch branch errors (session/not-found or EIO) after session rebind
@@ -1075,7 +1173,7 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
         parentWorkId: fgMain.workId,
         callerBotId: 'main',
         calleeBotId: 'worker',
-        sessionId: 'sess-worker',
+        sessionId: 'sess-worker-err',
         title: `Adopt err rebound ${tag}`,
         initialMessage: { text: `Err rebound ${tag}`, payload: { role: 'request', text: `Err rebound ${tag}` } },
       })
@@ -1085,18 +1183,18 @@ describe('#2947 answer_work reliable resume and stranded running work recovery',
         claimToken: clmErr.claimToken,
         throughSeq: clmErr.claimedInboxSeq,
         idempotencyKey: `dk-adopt-err-${tag}`,
-        sessionId: 'sess-worker',
+        sessionId: 'sess-worker-err',
       })
       const snapErr = env.rt.coordDb.getWork(delErr.childWork.workId)
       const errGate = Promise.withResolvers()
       env.rt.ensureCapabilities = async (sid) => {
-        if (sid === 'sess-worker') {
+        if (sid === 'sess-worker-err') {
           await errGate.promise
           throw errFactory()
         }
         return origEnsure?.(sid)
       }
-      const errAdoptP = env.rt.adoptActiveDelivery(snapErr, 'sess-worker', { status: 'queued' })
+      const errAdoptP = env.rt.adoptActiveDelivery(snapErr, 'sess-worker-err', { status: 'queued' })
       await Promise.resolve()
       env.rt.coordDb.rebindSession(delErr.childWork.workId, 'sess-worker-part2')
       errGate.resolve()

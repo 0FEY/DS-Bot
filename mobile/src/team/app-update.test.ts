@@ -4,6 +4,7 @@ import {
   androidApkName,
   checkAndroidUpdate,
   formatMegabytes,
+  isEligibleVersion,
   isNewerVersion,
   normalizeMirrorBase,
   parseGitHubDigest,
@@ -169,7 +170,7 @@ test('checkAndroidUpdate falls back to releases/latest on API rate limit and sup
   assert.equal(fallback.release.version, '0.3.12')
   assert.equal(fallback.release.sha256, VALID_SHA)
   assert.deepEqual(requests, [
-    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=20',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
     'https://github.com/Fei-Craft/DS-Bot/releases/latest',
     'https://github.com/Fei-Craft/DS-Bot/releases/download/v0.3.12/SHA256SUMS.txt',
   ])
@@ -210,4 +211,88 @@ test('checkAndroidUpdate rejects insecure HTTP redirects during metadata fetch',
     checkAndroidUpdate({ currentVersion: '0.3.10', fetch: downgradeFetch }),
     /insecure address/i,
   )
+})
+
+test('channel switching allows stable->alpha opt-in and prevents same-core rollback when returning to stable', async () => {
+  assert.equal(isEligibleVersion('0.4.7-alpha.1', '0.4.6', 'stable'), false)
+  assert.equal(isEligibleVersion('0.4.7-alpha.1', '0.4.6', 'alpha'), true)
+  assert.equal(isEligibleVersion('0.4.7', '0.4.7-alpha.3', 'alpha'), false)
+  assert.equal(isEligibleVersion('0.4.7', '0.4.7-alpha.3', 'stable'), false)
+  assert.equal(isEligibleVersion('0.4.8', '0.4.7-alpha.3', 'stable'), true)
+
+  const releases = [
+    {
+      tag_name: 'v0.4.8-alpha.1',
+      prerelease: true,
+      html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.8-alpha.1',
+      assets: [
+        { name: androidApkName('0.4.8-alpha.1'), browser_download_url: 'https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.8-alpha.1/DS-Bot-0.4.8-alpha.1-android.apk', size: 50_000_000, digest: `sha256:${VALID_SHA}` },
+      ],
+    },
+    {
+      tag_name: 'v0.4.7',
+      prerelease: false,
+      html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.7',
+      assets: [
+        { name: androidApkName('0.4.7'), browser_download_url: 'https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.7/DS-Bot-0.4.7-android.apk', size: 50_000_000, digest: `sha256:${VALID_SHA}` },
+      ],
+    },
+  ]
+  const mockFetch: typeof globalThis.fetch = async () => new Response(JSON.stringify(releases), { status: 200 })
+
+  const optedIn = await checkAndroidUpdate({ currentVersion: '0.4.6', channel: 'alpha', fetch: mockFetch })
+  assert.equal(optedIn.status, 'available')
+  assert.equal(optedIn.release.version, '0.4.8-alpha.1')
+
+  const waitingForNextCore = await checkAndroidUpdate({ currentVersion: '0.4.7-alpha.3', channel: 'stable', fetch: mockFetch })
+  assert.equal(waitingForNextCore.status, 'up-to-date')
+
+  // Mirror manifest on alpha channel checks both alpha-android.json and latest-android.json
+  // instead of returning up-to-date early when alpha-android.json lags behind a newer stable.
+  const mirrorLagFetch: typeof globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target === 'https://cn.mirror.test/ds-bot/alpha-android.json') {
+      return new Response(JSON.stringify({ version: '0.4.8-alpha.2', sha256: VALID_SHA }), { status: 200 })
+    }
+    if (target === 'https://cn.mirror.test/ds-bot/latest-android.json') {
+      return new Response(JSON.stringify({ version: '0.4.9', sha256: VALID_SHA }), { status: 200 })
+    }
+    throw new Error(`unexpected fetch: ${target}`)
+  }
+  const mirrorPickedStable = await checkAndroidUpdate({
+    currentVersion: '0.4.8-alpha.2',
+    channel: 'alpha',
+    customMirror: 'https://cn.mirror.test/ds-bot',
+    fetch: mirrorLagFetch,
+  })
+  assert.equal(mirrorPickedStable.status, 'available')
+  assert.equal(mirrorPickedStable.release.version, '0.4.9')
+
+  // Stable channel falls back to /releases/latest when 100 prereleases fill page 1.
+  const page1Prereleases = Array.from({ length: 100 }, (_, i) => ({
+    tag_name: `v0.4.9-alpha.${i + 1}`,
+    prerelease: true,
+    assets: [],
+  }))
+  const stableLatest = {
+    tag_name: 'v0.4.8',
+    prerelease: false,
+    html_url: 'https://github.com/Fei-Craft/DS-Bot/releases/tag/v0.4.8',
+    assets: [
+      { name: androidApkName('0.4.8'), browser_download_url: 'https://github.com/Fei-Craft/DS-Bot/releases/download/v0.4.8/DS-Bot-0.4.8-android.apk', size: 50_000_000, digest: `sha256:${VALID_SHA}` },
+    ],
+  }
+  const seenUrls: string[] = []
+  const starvedFetch: typeof globalThis.fetch = async (url) => {
+    seenUrls.push(String(url))
+    if (String(url).endsWith('/releases/latest')) return new Response(JSON.stringify(stableLatest), { status: 200 })
+    return new Response(JSON.stringify(page1Prereleases), { status: 200 })
+  }
+  const unstarved = await checkAndroidUpdate({ currentVersion: '0.4.7', channel: 'stable', fetch: starvedFetch })
+  assert.equal(unstarved.status, 'available')
+  assert.equal(unstarved.release.version, '0.4.8')
+  assert.deepEqual(seenUrls, [
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases?per_page=100',
+    'https://api.github.com/repos/Fei-Craft/DS-Bot/releases/latest',
+  ])
 })

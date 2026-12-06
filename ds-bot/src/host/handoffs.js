@@ -2029,6 +2029,7 @@ export function install(rt) {
     delivered = true,
   }) {
     if (!writes() || typeof rt.ledger?.append !== 'function') return undefined
+    if (rt.hasLoaded?.() && typeof rt.teamWriteAccess === 'function' && rt.teamWriteAccess() === undefined) return undefined
     if (typeof from !== 'string' || typeof to !== 'string' || from === '' || to === '' || from === to) return undefined
     if (rt.botOf(from) === undefined || rt.botOf(to) === undefined) return undefined
     const entryId = typeof id === 'string' && id !== '' ? id : randomUUID()

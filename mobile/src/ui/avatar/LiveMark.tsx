@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactEleme
 import { Pressable, View, type AccessibilityActionEvent, type GestureResponderEvent } from 'react-native'
 import Svg, { ClipPath, Defs, G, LinearGradient, Mask, Path, Rect, Stop } from 'react-native-svg'
 import { NavigationContext } from '@react-navigation/native'
-import { GRADIENTS, INKS, inkName, isHex } from '../../../../ds-bot/src/client/inks.js'
+import { GRADIENTS, INKS, inkName, isHex } from '../../../../ds-bot/src/shared/inks.js'
 import { CONFETTI_INKS, FLAT_ORIGIN, MARGIN } from '../../../../ds-bot/src/client/avatar/stage.js'
 import { t } from '../i18n.ts'
 import { LiveMark as Live, motionCapabilities, type Look, type MotionSettings, type Picture, type Pose } from './clock.ts'

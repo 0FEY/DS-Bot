@@ -1024,9 +1024,18 @@ test('an answer that grows past 20,000 characters with what came back goes as a 
 })
 
 test('Bots keep delegating and posting with no count of messages or rounds', async (t) => {
-  const { rt, agents, tool, stop } = await start(team({ group: true }))
+  const { rt, agents, emit, tool, stop } = await start(team({ group: true }))
   t.after(stop)
-  for (let count = 0; count < 60; count += 1) assert.match(await tool('delegate_work', { to: 'Writer', goal: `ping ${count}` }, 'a'), /^Delegated work #W\d+ to Writer/)
+  for (let count = 0; count < 60; count += 1) {
+    assert.match(await tool('delegate_work', { to: 'Writer', goal: `ping ${count}` }, 'a'), /^Delegated work #W\d+ to Writer/)
+    if (count === 0) {
+      // Mark Writer running once #W1 is dispatched so a slow runner (>10s reconcile tick)
+      // does not prune #W1 as an abandoned claim on an idle stub agent and dispatch #W2.
+      const firstMsg = agents.get('b').calls[0][1]
+      emit('b', 'turn/start', { turn: 1 })
+      emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
+    }
+  }
   for (let count = 0; count < 5; count += 1) assert.match(await tool('post_to_group', { group: 'Ops', message: `note ${count}` }, 'a'), /^Posted in "Ops"/)
   // All 60 delegations are admitted in SQLite (1 active claim + 59 queued in `ready`).
   assert.equal(agents.get('b').calls.length, 1)

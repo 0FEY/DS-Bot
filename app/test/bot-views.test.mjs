@@ -1014,3 +1014,365 @@ test('Bot browser views never steal focus over CDP and return focus to main wind
   await manager.close('a', created.result.targetId)
   assert.equal(mainFocusCalls, 4, 'closing a visible focused view returns focus to the main window')
 })
+
+async function flushMicrotasks(turns = 6) {
+  for (let index = 0; index < turns; index += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+async function waitUntil(condition, message) {
+  const deadline = Date.now() + 1000
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(message)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
+
+async function queuedAttachRace(t) {
+  const { manager, views, changes } = fixture({ maxLiveViews: 1, idleMs: 0 })
+  t.after(() => manager.dispose())
+  const first = manager.create('a', { tabId: 'T1' })
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  const root = await request(socket, 1, 'Target.attachToTarget', { targetId: first.tabId, flatten: true })
+  const second = manager.create('a', { tabId: 'T2' })
+  const dbg = views[0].webContents.debugger
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  let startEnable
+  let releaseEnable
+  const enableStarted = new Promise(resolve => { startEnable = resolve })
+  const enableGate = new Promise(resolve => { releaseEnable = resolve })
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (method === 'Page.enable') {
+      startEnable()
+      await enableGate
+    }
+    return sendCommand(method, params, childSessionId)
+  }
+  socket.send(JSON.stringify({ id: 2, method: 'Page.enable', params: {}, sessionId: root.result.sessionId }))
+  await enableStarted
+  socket.send(JSON.stringify({ id: 3, method: 'Target.attachToTarget', params: { targetId: second.tabId, flatten: true } }))
+  socket.send(JSON.stringify({ id: 4, method: 'Target.createTarget', params: { url: 'about:blank' } }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  return { manager, views, changes, socket, first, second, releaseEnable }
+}
+
+function assertQueuedAttachDropped({ manager, views, changes }) {
+  assert.equal(views[1].webContents.debugger.attachCount, 0, 'the queued attach must not attach the second view debugger')
+  assert.equal(manager.sync('a').find(entry => entry.tabId === 'T2')?.botAttached ?? false, false)
+  assert.equal(changes.some(change => change.tabId === 'T2' && change.botAttached === true), false)
+}
+
+function assertViewsEvictable(manager) {
+  manager.create('a', { tabId: 'T3' })
+  assert.deepEqual(manager.sync('a').map(entry => entry.tabId), ['T3'])
+  assert.equal(manager.sync('a')[0].botAttached, false)
+}
+
+test('CDP close drops a queued attach behind an in-flight command and leaves views evictable', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  race.socket.close()
+  await done
+  await waitUntil(
+    () => race.manager.sync('a').find(entry => entry.tabId === 'T1')?.botAttached === false,
+    'the server did not clean up the closed socket session',
+  )
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assert.equal(race.views[0].webContents.debugger.attached, false, 'the in-flight command must not reattach the first view debugger')
+  assertViewsEvictable(race.manager)
+})
+
+test('user hold drops queued CDP attach work without leaked sessions and leaves views evictable', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  await race.manager.hold('a', true)
+  await done
+  await waitUntil(
+    () => race.manager.sync('a').find(entry => entry.tabId === 'T1')?.botAttached === false,
+    'hold did not clean up the socket session',
+  )
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assertViewsEvictable(race.manager)
+})
+
+test('forget drops queued CDP attach work without resurrecting a removed Bot view', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  await race.manager.forget('a')
+  await done
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assert.equal(race.manager.sync('a').length, 0)
+  assert.equal(race.views.length, 2, 'the queued command must not create another view')
+})
+
+test('dispose drops queued CDP attach work without resurrecting a removed Bot view', async t => {
+  const race = await queuedAttachRace(t)
+  const done = closed(race.socket)
+  race.manager.dispose()
+  await done
+  race.releaseEnable()
+  await flushMicrotasks()
+  assertQueuedAttachDropped(race)
+  assert.equal(race.manager.sync('a').length, 0)
+  assert.equal(race.views.length, 2, 'the queued command must not create another view')
+})
+
+function emitNativeChild(dbg, nativeId) {
+  dbg.emit('message', {}, 'Target.attachedToTarget', {
+    sessionId: nativeId,
+    targetInfo: { targetId: nativeId, type: 'iframe', title: '', url: 'about:blank', attached: true },
+  }, nativeId)
+}
+
+test('CDP commands from one socket run strictly in FIFO order', async t => {
+  const { manager, views } = fixture()
+  t.after(() => manager.dispose())
+  const entry = manager.create('a', { tabId: 'T1' })
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  const attached = await request(socket, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  const dbg = views[0].webContents.debugger
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  const seen = []
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (['Page.enable', 'Runtime.enable', 'Page.getFrameTree'].includes(method)) seen.push(method)
+    if (method === 'Page.enable') await new Promise(resolve => setImmediate(resolve))
+    return sendCommand(method, params, childSessionId)
+  }
+  const responses = []
+  socket.on('message', raw => {
+    const message = JSON.parse(raw.toString())
+    if (message.id >= 2) responses.push(message)
+  })
+  socket.send(JSON.stringify({ id: 2, method: 'Page.enable', params: {}, sessionId: attached.result.sessionId }))
+  socket.send('null')
+  socket.send(JSON.stringify({ id: 3, method: 'Runtime.enable', params: {}, sessionId: attached.result.sessionId }))
+  socket.send(JSON.stringify({ id: 4, method: 'Page.getFrameTree', params: {}, sessionId: attached.result.sessionId }))
+  await waitUntil(() => responses.length === 3, 'queued FIFO commands did not finish')
+  assert.deepEqual(seen, ['Page.enable', 'Runtime.enable', 'Page.getFrameTree'])
+  assert.deepEqual(responses.map(message => message.id), [2, 3, 4])
+})
+
+test('CDP FIFO queue stops at end and absorbs a late in-flight rejection', async t => {
+  const { manager, views } = fixture()
+  t.after(() => manager.dispose())
+  const entry = manager.create('a', { tabId: 'T1' })
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  const attached = await request(socket, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  const dbg = views[0].webContents.debugger
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  let enableStarted = false
+  let rejectEnable
+  const enableGate = new Promise((_, reject) => { rejectEnable = reject })
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (method === 'Page.enable') {
+      enableStarted = true
+      return enableGate
+    }
+    return sendCommand(method, params, childSessionId)
+  }
+  const unhandled = []
+  const onUnhandled = reason => { unhandled.push(String(reason?.message ?? reason)) }
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.off('unhandledRejection', onUnhandled))
+  const replies = []
+  socket.on('message', raw => {
+    const message = JSON.parse(raw.toString())
+    if (message.id === 2 || message.id === 3) replies.push(message)
+  })
+  socket.send(JSON.stringify({ id: 2, method: 'Page.enable', params: {}, sessionId: attached.result.sessionId }))
+  await waitUntil(() => enableStarted, 'the in-flight command did not start')
+  socket.send(JSON.stringify({ id: 3, method: 'Target.createTarget', params: { url: 'about:blank' } }))
+  const done = closed(socket)
+  socket.close()
+  await done
+  rejectEnable(new Error('late debugger failure'))
+  await flushMicrotasks()
+  assert.equal(views.length, 1, 'the queued createTarget must not run after end')
+  assert.deepEqual(replies, [], 'late in-flight settlement must not write to the closed socket')
+  assert.deepEqual(unhandled, [])
+})
+
+test('user hold waits for native child detaches before releasing the debugger', async t => {
+  const { manager, views } = fixture()
+  t.after(() => manager.dispose())
+  const entry = manager.create('a', { tabId: 'T1' })
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  await request(socket, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  const dbg = views[0].webContents.debugger
+  emitNativeChild(dbg, 'native-child')
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  const order = []
+  let nativeStarted = false
+  let releaseNative
+  const nativeGate = new Promise(resolve => { releaseNative = resolve })
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (method === 'Target.detachFromTarget' && params.sessionId === 'native-child') {
+      nativeStarted = true
+      order.push('native-detach-start')
+      await nativeGate
+      order.push('native-detach-end')
+      return {}
+    }
+    return sendCommand(method, params, childSessionId)
+  }
+  const detach = dbg.detach.bind(dbg)
+  dbg.detach = () => {
+    order.push('debugger-detach')
+    detach()
+  }
+  let settled = false
+  const holdPromise = manager.hold('a', true).then(() => { settled = true })
+  await waitUntil(() => nativeStarted, 'native child detach did not start')
+  await flushMicrotasks(2)
+  assert.equal(settled, false, 'hold must wait for the native detach')
+  assert.deepEqual(order, ['native-detach-start'], 'debugger.detach must not run before the native detach finishes')
+  releaseNative()
+  await holdPromise
+  assert.deepEqual(order, ['native-detach-start', 'native-detach-end', 'debugger-detach'])
+})
+
+test('user hold ends every client before waiting for a native detach', async t => {
+  const { manager, views } = fixture({ maxLiveViews: 8, idleMs: 0 })
+  t.after(() => manager.dispose())
+  const first = manager.create('a', { tabId: 'T1' })
+  const second = manager.create('a', { tabId: 'T2' })
+  const endpoint = await manager.endpoint('a')
+  const socket1 = await openSocket(endpoint)
+  const socket2 = await openSocket(endpoint)
+  t.after(() => { socket1.close(); socket2.close() })
+  await request(socket1, 1, 'Target.attachToTarget', { targetId: first.tabId, flatten: true })
+  const dbg = views[0].webContents.debugger
+  emitNativeChild(dbg, 'native-child')
+  const attached2 = await request(socket2, 1, 'Target.attachToTarget', { targetId: first.tabId, flatten: true })
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  const order = []
+  let enableStarted = false
+  let releaseEnable
+  let nativeStarted = false
+  let releaseNative
+  const enableGate = new Promise(resolve => { releaseEnable = resolve })
+  const nativeGate = new Promise(resolve => { releaseNative = resolve })
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (method === 'Page.enable') {
+      enableStarted = true
+      await enableGate
+    } else if (method === 'Target.detachFromTarget' && params.sessionId === 'native-child') {
+      nativeStarted = true
+      order.push('native-detach-start')
+      await nativeGate
+      order.push('native-detach-end')
+      return {}
+    }
+    return sendCommand(method, params, childSessionId)
+  }
+  const detach = dbg.detach.bind(dbg)
+  dbg.detach = () => {
+    order.push('debugger-detach')
+    detach()
+  }
+  socket2.send(JSON.stringify({ id: 2, method: 'Page.enable', params: {}, sessionId: attached2.result.sessionId }))
+  await waitUntil(() => enableStarted, 'client2 in-flight command did not start')
+  socket2.send(JSON.stringify({ id: 3, method: 'Target.attachToTarget', params: { targetId: second.tabId, flatten: true } }))
+  socket2.send(JSON.stringify({ id: 4, method: 'Target.createTarget', params: { url: 'about:blank' } }))
+  const holdPromise = manager.hold('a', true)
+  await waitUntil(() => nativeStarted, 'client1 native detach did not start')
+  releaseEnable()
+  await flushMicrotasks()
+  assert.equal(views.length, 2, 'client2 queued createTarget must not run while client1 is still detaching')
+  assert.equal(views[1].webContents.debugger.attachCount, 0, 'client2 queued attachToTarget must not attach while client1 is still detaching')
+  releaseNative()
+  await holdPromise
+  assert.deepEqual(order, ['native-detach-start', 'native-detach-end', 'debugger-detach'])
+})
+
+test('forget ends CDP clients before closing tabs when detach rejects in-flight commands', async t => {
+  const { manager, views } = fixture({ maxLiveViews: 12, idleMs: 0 })
+  t.after(() => manager.dispose())
+  const entries = []
+  for (let index = 0; index < 6; index += 1) entries.push(manager.create('a', { tabId: `T${index + 1}` }))
+  const endpoint = await manager.endpoint('a')
+  const started = new Set()
+  for (const [index, view] of views.entries()) {
+    const dbg = view.webContents.debugger
+    const sendCommand = dbg.sendCommand.bind(dbg)
+    let rejectEnable
+    const enableGate = new Promise((_, reject) => { rejectEnable = reject })
+    dbg.sendCommand = async (method, params, childSessionId) => {
+      if (method === 'Page.enable') {
+        started.add(index)
+        return enableGate
+      }
+      return sendCommand(method, params, childSessionId)
+    }
+    const detach = dbg.detach.bind(dbg)
+    dbg.detach = () => {
+      detach()
+      rejectEnable(new Error('debugger detached'))
+    }
+  }
+  const sockets = []
+  for (const entry of entries) {
+    const socket = await openSocket(endpoint)
+    sockets.push(socket)
+    t.after(() => socket.close())
+    const attached = await request(socket, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+    socket.send(JSON.stringify({ id: 2, method: 'Page.enable', params: {}, sessionId: attached.result.sessionId }))
+  }
+  await waitUntil(() => started.size === entries.length, 'not all in-flight Page.enable commands started')
+  for (const socket of sockets) socket.send(JSON.stringify({ id: 3, method: 'Target.createTarget', params: { url: 'about:blank' } }))
+  await manager.forget('a')
+  await flushMicrotasks()
+  assert.equal(manager.sync('a').length, 0, 'forget must leave no views alive')
+  assert.equal(views.length, entries.length, 'queued createTarget commands must not resurrect views during forget')
+})
+
+test('forget closes old WebSockets immediately while hold is still awaiting native child detach', async t => {
+  const { manager, views } = fixture()
+  t.after(() => manager.dispose())
+  const entry = manager.create('a', { tabId: 'T1' })
+  const socket = await openSocket(await manager.endpoint('a'))
+  t.after(() => socket.close())
+  await request(socket, 1, 'Target.attachToTarget', { targetId: entry.tabId, flatten: true })
+  const dbg = views[0].webContents.debugger
+  emitNativeChild(dbg, 'native-child')
+  const sendCommand = dbg.sendCommand.bind(dbg)
+  let nativeStarted = false
+  let releaseNative
+  const nativeGate = new Promise(resolve => { releaseNative = resolve })
+  dbg.sendCommand = async (method, params, childSessionId) => {
+    if (method === 'Target.detachFromTarget' && params.sessionId === 'native-child') {
+      nativeStarted = true
+      await nativeGate
+      return {}
+    }
+    return sendCommand(method, params, childSessionId)
+  }
+
+  let closed = false
+  const closedPromise = new Promise(resolve => socket.once('close', () => { closed = true; resolve() }))
+
+  const holdPromise = manager.hold('a', true)
+  await waitUntil(() => nativeStarted, 'native child detach did not start')
+  assert.equal(closed, false, 'hold keeps waiting for native detach before closing the socket')
+
+  // Concurrent forget() must find and close the draining socket immediately without waiting
+  // for the slow native child detach to finish.
+  await manager.forget('a')
+  await Promise.race([
+    closedPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('old WebSocket stayed open after forget while hold awaited native detach')), 500)),
+  ])
+  assert.equal(closed, true, 'old WebSocket must close promptly on forget even while native detach is pending')
+
+  releaseNative()
+  await holdPromise
+})

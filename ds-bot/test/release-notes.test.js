@@ -64,6 +64,50 @@ test('validateReleaseNotes accepts string[] and { intro, items, outro } and reje
   ]), /non-empty/)
 })
 
+test('validateReleaseNotes enforces plain, scannable user-facing copy for v0.4.7+ while keeping older entries untouched', () => {
+  // Valid v0.4.7+ entry passes.
+  const ok = validateReleaseNotes([
+    {
+      version: '0.4.7',
+      date: '2026-12-04',
+      notes: {
+        zh: { intro: '更稳更快，新增托盘状态与多项改进。', items: ['系统托盘直接显示近期 Bot 状态与快捷操作'] },
+        en: { intro: 'Faster and steadier with tray Bot status.', items: ['System tray now shows recent Bot status and quick actions'] },
+      },
+    },
+  ])
+  assert.equal(ok[0].version, '0.4.7')
+
+  // Rejects internal technical jargon on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['收口客户端 Blob/ObjectURL 内存并改走 kernel32 API'] } },
+  ]), /internal technical jargon/)
+
+  // Rejects semicolon-stacked multi-clause items on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['新增托盘状态；升级排版并修复报错'] } },
+  ]), /semicolons/)
+
+  // Rejects overly long items or intros on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['这是一条明显过长塞满太多信息的面向用户更新日志条目导致用户在弹窗里一屏看不完还要一直往下翻页滚动才能读完'] } },
+  ]), /too long/)
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: { intro: '这是一段过长的开场介绍文字写了一大堆东西已经超过弹窗一屏简洁导语的上限了', items: ['短句'] } } },
+  ]), /intro is too long/)
+
+  // Rejects more than 7 items on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['一', '二', '三', '四', '五', '六', '七', '八'] } },
+  ]), /max 7/)
+
+  // Historical entries <= 0.4.6 remain accepted without rewriting history.
+  const legacy = validateReleaseNotes([
+    { version: '0.4.6', date: '2026-12-03', notes: { zh: ['历史条目含分号；以及 SQLite 等技术词'] } },
+  ])
+  assert.equal(legacy[0].version, '0.4.6')
+})
+
 test('parseChangelog skips [Unreleased], strips download blocks/HTML/PR citations, and preserves angle-bracket tokens inside backticks', () => {
   const md = [
     '# Changelog',

@@ -150,6 +150,11 @@ export const PhonePage = lazyPage(
   'PhonePage',
   { chunkPattern: /\/phone-page(?:-[^/?#]+)?\.js(?:$|[?#])/i },
 )
+export const CloudAccountPage = lazyPage(
+  () => import('../../../ds-bot/src/client/cloud-account.js'),
+  'CloudAccountPage',
+  { chunkPattern: /\/cloud-account(?:-[^/?#]+)?\.js(?:$|[?#])/i },
+)
 export const PluginsPage = lazyPage(
   () => import('../../../ds-bot/src/client/plugins-page.js'),
   'PluginsPage',

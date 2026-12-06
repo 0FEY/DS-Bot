@@ -2,7 +2,7 @@ import { Avatar } from '../../../../ds-bot/src/client/avatar/engine.js'
 import { rigFor, rigJob, rigReady } from '../../../../ds-bot/src/client/avatar/rig.js'
 import { shapesOf } from '../../../../ds-bot/src/client/avatar/render.js'
 import { DOZE_MS, flatPose } from '../../../../ds-bot/src/client/avatar/stage.js'
-import { REST_MS } from '../../../../ds-bot/src/client/motion-rest.js'
+import { REST_MS } from '../../../../ds-bot/src/shared/motion-rest.js'
 
 // The phone's clock for live marks: the rules of the page's clock (avatar/live.js in
 // ds-bot) without a page. One clock serves every mark. It asks for frames only while

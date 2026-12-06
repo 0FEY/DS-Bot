@@ -415,12 +415,26 @@ function devtools(url, problems) {
 // on every platform so selector drift shows here rather than as a broken window. The page is
 // not in fullscreen here, so html:not([data-fullscreen]) is stripped before checking.
 const frameSheets = ['material.css', 'macos.css']
+// A rule that only ever matches a view the team first screen does not show cannot be judged
+// here: the Classic Agent bar mounts lazily (#2953), so a rule styling it would read as stale
+// drift. Such a rule says so in a comment right above it; the marker survives into the prelude
+// as a sentinel, which keeps the position intact for the rule splitting below.
+const FRAME_SKIP_MARKER = 'check-packed: skip-frame-check'
+const FRAME_SKIP_SENTINEL = '\u0000skip\u0000'
 function frameRules(file) {
-  const css = readFileSync(join(root, 'src', file), 'utf8').replace(/\/\*[\s\S]*?\*\//gu, '')
-  return [...css.matchAll(/([^{}]+)\{/gu)].map(([, selectors]) => selectors.split(',')
-    .map(selector => selector.trim().replace(/::(?:before|after)$/u, '').replace(/^html(?::not\(\[data-fullscreen\]\))?\s*/u, ''))
-    .filter(selector => selector !== '' && selector !== 'body'))
-    .filter(rule => rule.length > 0)
+  const css = readFileSync(join(root, 'src', file), 'utf8').replace(/\/\*([\s\S]*?)\*\//gu, (all, body) => (body.includes(FRAME_SKIP_MARKER) ? FRAME_SKIP_SENTINEL : ''))
+  const rules = []
+  const skipped = []
+  for (const [, prelude] of css.matchAll(/([^{}]+)\{/gu)) {
+    const marked = prelude.includes(FRAME_SKIP_SENTINEL)
+    const selectors = prelude.split(',')
+      .map(selector => selector.replaceAll(FRAME_SKIP_SENTINEL, '').trim().replace(/::(?:before|after)$/u, '').replace(/^html(?::not\(\[data-fullscreen\]\))?\s*/u, ''))
+      .filter(selector => selector !== '' && selector !== 'body')
+    if (selectors.length === 0) continue
+    if (marked) skipped.push(selectors)
+    else rules.push(selectors)
+  }
+  return { rules, skipped }
 }
 
 async function chat(cdp) {
@@ -438,7 +452,9 @@ async function chat(cdp) {
   await cdp.call('Log.enable')
   await until("document.querySelector('.bt-tile, .bt-row')", 'the team')
   for (const file of frameSheets) {
-    const stale = await evaluate(`${JSON.stringify(frameRules(file))}.filter(rule => !rule.some(selector => document.querySelector(selector) !== null)).map(rule => rule.join(', '))`)
+    const { rules, skipped } = frameRules(file)
+    for (const rule of skipped) console.log(`check-packed: src/${file}: not judged here (needs another view): ${rule.join(', ')}`)
+    const stale = await evaluate(`${JSON.stringify(rules)}.filter(rule => !rule.some(selector => document.querySelector(selector) !== null)).map(rule => rule.join(', '))`)
     if (stale.length > 0) throw new Error(`src/${file} no longer matches the page: ${stale.join(' | ')}`)
   }
   const main = await evaluate("fetch('api/bot', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ endpoint: 'state', payload: {} }) }).then(r => r.json()).then(r => r.value.mainBotId)")

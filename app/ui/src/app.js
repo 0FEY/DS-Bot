@@ -14,7 +14,7 @@ import { lookOf } from '../../../ds-bot/src/client/mark.js'
 import { DeepSeekSignIn } from '../../../ds-bot/src/client/model-menu.js'
 import { coversConversation, Overlays } from '../../../ds-bot/src/client/overlays.js'
 import { ReloadConfirmHost } from '../../../ds-bot/src/client/reload-recovery.js'
-import { ESCAPE_PRIORITY, useEscape, useInert } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { closeTopCloseLayer, ESCAPE_PRIORITY, useCloseLayer, useEscape, useInert } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { BotReturn, TeamSidebar, YouAvatar } from '../../../ds-bot/src/client/sidebar.js'
 import { installStyles } from '../../../ds-bot/src/client/style-install.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
@@ -31,7 +31,8 @@ import { getAppLocale } from './locale.js'
 import { pluginRuntime, usePluginPage } from './plugin-runtime.js'
 import { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
-import { ShortcutsDialog, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
+import { ShortcutsDialog, isMacPlatform, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
+import { closeActiveSurface, isSurfaceCloseKeyEvent, isSurfaceReloadKeyEvent, reloadActiveSurface } from './surface-shortcuts.js'
 import { SidebarFooterActions, SidebarMainPanel, SidebarSlotRows, useSidebarPanel } from './sidebar-slots.js'
 import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
 import { RIGHT_PANE_TAB_SLOT, ShellOverlayHost, slots, useSlotEntries } from './slots.js'
@@ -425,6 +426,9 @@ export function App({ initialTeam } = {}) {
     }
   }, [isNarrow, drawerOpen])
   useEscape(() => closeDrawer({ restoreFocus: true }), drawerOpen, { priority: ESCAPE_PRIORITY.DRAWER })
+  useCloseLayer(() => closeDrawer({ restoreFocus: true }), drawerOpen, { priority: ESCAPE_PRIORITY.DRAWER })
+  useCloseLayer(closeSidebarPanel, sidebarPanelOpen, { priority: ESCAPE_PRIORITY.DRAWER })
+  const closeActiveTerminalRef = useRef(null)
   const teamSidebarActions = useMemo(() => ({
     ...actions,
     toggleSidebar: undefined,
@@ -761,6 +765,49 @@ export function App({ initialTeam } = {}) {
   const runShortcutRef = useRef(runShortcut)
   runShortcutRef.current = runShortcut
 
+  const closeActiveNow = useCallback(() => {
+    const uiSnap = team.snapshots?.ui?.() ?? {}
+    const rosterSnap = team.snapshots?.roster?.() ?? {}
+    const surfaceMode = team.snapshots?.surface?.()?.mode ?? 'bot'
+    const browserTabsSnap = team.snapshots?.browserTabs?.() ?? {}
+    return closeActiveSurface({
+      uiSnap,
+      rosterSnap,
+      surfaceMode,
+      browserTabsSnap,
+      actions,
+      closeTopOverlay: closeTopCloseLayer,
+      closeActiveTerminal: () => closeActiveTerminalRef.current?.(),
+      isRecording: isShortcutRecording,
+    })
+  }, [team, actions])
+
+  const reloadActiveNow = useCallback(({ fromBrowserView = false, focusEl = null } = {}) => {
+    const uiSnap = team.snapshots?.ui?.() ?? {}
+    const rosterSnap = team.snapshots?.roster?.() ?? {}
+    const surfaceMode = team.snapshots?.surface?.()?.mode ?? 'bot'
+    const browserTabsSnap = team.snapshots?.browserTabs?.() ?? {}
+    const resolvedFocus = focusEl ?? (typeof document !== 'undefined' ? document.activeElement : null)
+    const inRightPanel = Boolean(resolvedFocus && typeof resolvedFocus.closest === 'function' && resolvedFocus.closest('.bt-panel'))
+    return reloadActiveSurface({
+      fromBrowserView,
+      inRightPanel,
+      modal: activeModalOf(uiSnap),
+      uiSnap,
+      rosterSnap,
+      surfaceMode,
+      browserTabsSnap,
+      actions,
+      triggerWorkspaceRefresh: () => setRightPanelRefreshNonce(n => n + 1),
+      isRecording: isShortcutRecording,
+    })
+  }, [team, actions, activeModalOf])
+
+  const closeActiveRef = useRef(closeActiveNow)
+  closeActiveRef.current = closeActiveNow
+  const reloadActiveRef = useRef(reloadActiveNow)
+  reloadActiveRef.current = reloadActiveNow
+
   useEffect(() => {
     const readContext = () => {
       const uiSnap = team.snapshots?.ui?.() ?? {}
@@ -774,65 +821,25 @@ export function App({ initialTeam } = {}) {
     }
     const clearLiveContext = setLiveShortcutContext(readContext)
     const onKeyDown = (event) => {
-      const ctx = readContext()
-      if (!ctx.modal && !event.altKey && !event.shiftKey) {
-        const isMac = typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? '')
-        const hasMod = isMac ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey)
-        const key = String(event.key ?? '').toLowerCase()
-        if (hasMod && (key === 'w' || key === 'r')) {
-          const focusEl = (typeof document !== 'undefined' ? document.activeElement : null) || event.target
-          const inRightPanel = Boolean(focusEl && typeof focusEl.closest === 'function' && focusEl.closest('.bt-panel'))
-          if (inRightPanel) {
-            const uiSnap = team.snapshots?.ui?.() ?? {}
-            if (uiSnap.details) {
-              if (key === 'w') {
-                if (uiSnap.view === 'workspace' && uiSnap.rightPanel?.tab) {
-                  event.preventDefault()
-                  actions.closeWorkspaceTab?.(uiSnap.rightPanel.tab)
-                  return
-                }
-                if (uiSnap.view === 'side' && uiSnap.side) {
-                  event.preventDefault()
-                  void actions.closeSideChat?.(uiSnap.side)
-                  return
-                }
-                if (uiSnap.view === 'browser') {
-                  const rosterSnap = team.snapshots?.roster?.() ?? {}
-                  const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
-                  const ownerId = mode === 'agent'
-                    ? CLASSIC_BROWSER_OWNER
-                    : (rosterSnap.byId?.[uiSnap.details]?.id ?? uiSnap.details)
-                  const activeTab = ownerId ? team.snapshots?.browserTabs?.()?.[ownerId]?.active : null
-                  if (ownerId && activeTab) {
-                    event.preventDefault()
-                    void actions.browserCloseTab?.(ownerId, activeTab)
-                    return
-                  }
-                }
-              } else if (key === 'r') {
-                if (uiSnap.view === 'workspace') {
-                  event.preventDefault()
-                  setRightPanelRefreshNonce(n => n + 1)
-                  return
-                }
-                if (uiSnap.view === 'browser') {
-                  const rosterSnap = team.snapshots?.roster?.() ?? {}
-                  const mode = team.snapshots?.surface?.()?.mode ?? 'bot'
-                  const ownerId = mode === 'agent'
-                    ? CLASSIC_BROWSER_OWNER
-                    : (rosterSnap.byId?.[uiSnap.details]?.id ?? uiSnap.details)
-                  const activeTab = ownerId ? team.snapshots?.browserTabs?.()?.[ownerId]?.active : null
-                  if (activeTab) {
-                    event.preventDefault()
-                    void actions.browserCommand?.(activeTab, 'reload')
-                    return
-                  }
-                }
-              }
-            }
-          }
+      const isMac = isMacPlatform()
+      const focusEl = (typeof document !== 'undefined' ? document.activeElement : null) || event.target
+      const inTerminal = Boolean(focusEl && typeof focusEl.closest === 'function' && focusEl.closest('.xterm'))
+      if (isSurfaceCloseKeyEvent(event, isMac)) {
+        if (!isMac && inTerminal) return
+        if (closeActiveRef.current()) {
+          event.preventDefault()
+          event.stopPropagation()
         }
+        return
       }
+      if (isSurfaceReloadKeyEvent(event, isMac)) {
+        if (!isMac && inTerminal) return
+        if (reloadActiveRef.current({ focusEl })) {
+          event.preventDefault()
+        }
+        return
+      }
+      const ctx = readContext()
       const hit = matchGlobalShortcut(event, ctx)
       if (!hit) return
       event.preventDefault()
@@ -870,9 +877,13 @@ export function App({ initialTeam } = {}) {
       if (modal && !(def.allowInModal && def.allowInModal.includes(modal))) return
       runShortcutRef.current(id)
     })
+    const offCloseActive = bridge.onCloseActive?.(() => closeActiveRef.current())
+    const offReloadActive = bridge.onReloadActive?.(({ fromBrowserView } = {}) => reloadActiveRef.current({ fromBrowserView }))
     return () => {
       offStore()
       if (typeof offShortcut === 'function') offShortcut()
+      if (typeof offCloseActive === 'function') offCloseActive()
+      if (typeof offReloadActive === 'function') offReloadActive()
     }
   }, [team, activeModalOf, capabilitiesOf, browserEnabled, hasSurfaceCap, hasInboxCap, inClassicMode])
   const prefs = hooks.useRoster(value => value.prefs)
@@ -913,6 +924,15 @@ export function App({ initialTeam } = {}) {
     actions.reportError(error, 'workspace')
   }, [actions])
   const rightPluginEntries = useSlotEntries(slots, RIGHT_PANE_TAB_SLOT)
+  useEffect(() => {
+    if (rightPluginEntries.length === 0) return undefined
+    let active = true
+    let dispose = null
+    void import('./lazy-client/right-plugin-bridge.js').then(({ syncPluginSideApps }) => {
+      if (active) dispose = syncPluginSideApps(rightPluginEntries)
+    }).catch(() => {})
+    return () => { active = false; dispose?.() }
+  }, [rightPluginEntries])
   const workspaceTabs = useMemo(
     () => buildWorkspaceTabs(rightPanel, rightPluginEntries),
     [rightPanel, rightPluginEntries, localeVersion],
@@ -948,6 +968,7 @@ export function App({ initialTeam } = {}) {
           terminalFocusNonce,
           onConsumeTerminalFocus: consumeTerminalFocus,
           refreshNonce: rightPanelRefreshNonce,
+          closeActiveTerminalRef,
         }))),
   }), [workspaceTabs, workspacePluginMenuItems, rightPanel, inClassicMode, browserEnabled, actions, closeWorkspace, shown, team, readOnly, terminalFocusNonce, consumeTerminalFocus, rightPanelRefreshNonce])
   const dialogCaps = capabilitiesOf({ browser: browserEnabled }, surfaceMode)

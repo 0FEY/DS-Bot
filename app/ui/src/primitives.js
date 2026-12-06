@@ -16,6 +16,7 @@ import { splitMarkdownBlocks } from '../../../ds-bot/src/client/markdown-blocks.
 import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
 import { ArchiveIcon, CloseIcon, DownloadIcon, GearIcon, PersonIcon, SlidersIcon, SpinnerIcon, StackIcon } from '../../../ds-bot/src/client/icons.js'
+import { remarkCjkAutolink } from './cjk-autolink.js'
 import { renderHighlightedBlock, useHighlightedCode } from './code-highlight.js'
 import { FileRefChip, isInlineCodeFilePath, matchFileMention, parseLocalFileHref, remarkFileReferences } from './file-references.js'
 import { fileSizeText } from './image-cache.js'
@@ -76,10 +77,10 @@ export const writeClipboard = text => (navigator.clipboard === undefined
   : navigator.clipboard.writeText(text).then(() => true, () => fallbackCopy(text)))
 
 const REMARK_GFM = [remarkGfm, { singleTilde: false }]
-const FAST_BASE_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong]
-const FAST_LINKED_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkFileReferences]
-const BASE_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath]
-const LINKED_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath, remarkFileReferences]
+const FAST_BASE_PLUGINS = [REMARK_GFM, remarkCjkAutolink, remarkCjkFriendlyStrong]
+const FAST_LINKED_PLUGINS = [REMARK_GFM, remarkCjkAutolink, remarkCjkFriendlyStrong, remarkFileReferences]
+const BASE_PLUGINS = [REMARK_GFM, remarkCjkAutolink, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath]
+const LINKED_PLUGINS = [REMARK_GFM, remarkCjkAutolink, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath, remarkFileReferences]
 const MAYBE_MATH_RE = /[$]|\\[\(\[]/
 const MAYBE_FILE_REF_RE = /[./\\:]/
 const PLAIN_SINGLE_PARAGRAPH_RE = /^[^*_`~#[\]()<>|$\\!\n\r&+-]+$/
