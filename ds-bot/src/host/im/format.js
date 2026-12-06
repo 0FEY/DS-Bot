@@ -3,7 +3,10 @@
 // platform's per-message limit without breaking inside a code fence when it can help it.
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+// A destination may hold balanced parentheses (".../wiki/Foo_(bar)", CommonMark's own
+// rule for links without the <...> form). Stopping at the first ")" cut such a URL one
+// character short and left the real ")" in the message as stray text.
+const INLINE_LINK = /\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g
 const LINK_MARKER = '\x01'
 const LINK_ESCAPE = LINK_MARKER.repeat(2)
 const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')
@@ -98,12 +101,17 @@ function blocks(markdown) {
   }
   while (at < lines.length) {
     const line = lines[at]
-    const fence = /^```(\S*)\s*$/.exec(line)
+    const fence = /^```\s*(.*?)\s*$/.exec(line)
     if (fence !== null) {
       flush()
       const close = lines.slice(at + 1).findIndex(item => /^```\s*$/.test(item))
       const body = close === -1 ? lines.slice(at + 1) : lines.slice(at + 1, at + 1 + close)
-      out.push({ kind: 'code', lang: fence[1] ?? '', lines: body, open: true })
+      // The info string is free text after the fence ("js title=demo.js"), and only its
+      // first word names the language: the rest is metadata a renderer may show, not a
+      // CSS class. Reading the whole line as the language also meant a fence with a space
+      // was not a fence at all, so its body was formatted as prose (emphasis applied to
+      // code) and its closing ``` opened a new block around what followed.
+      out.push({ kind: 'code', lang: (fence[1] ?? '').split(/\s+/)[0], lines: body, open: true })
       at += 1 + (close === -1 ? body.length : close + 1)
       continue
     }
@@ -330,6 +338,9 @@ export function chunkMarkdown(markdown, limit, { unit = 'code-point' } = {}) {
   // units as well when the platform counts those.
   const fits = (text) => points(text) <= limit && (unit !== 'utf16' || text.length <= limit)
   while (rest !== '') {
+    // A message that ended on blanks and a stray space holds nothing left to send; the
+    // transport would post an empty message for it.
+    if (rest.trim() === '') break
     if (fits(rest)) { chunks.push(rest); break }
     // `limit` counts code points while `slice` and `lastIndexOf` count UTF-16 units, so
     // the cut index has to be converted: taken straight from the limit it lands one unit
@@ -349,10 +360,54 @@ export function chunkMarkdown(markdown, limit, { unit = 'code-point' } = {}) {
       const space = rest.lastIndexOf(' ', at)
       if (space > half) at = space
     }
-    chunks.push(rest.slice(0, at))
-    rest = rest.slice(at).replace(/^\s+/, '')
+    let head = rest.slice(0, at)
+    // A cut inside a CRLF leaves the `\r` on this side of the boundary; a cut just after
+    // a run of blank lines leaves them here too. Neither is content, and a transport that
+    // posts each chunk would otherwise send a message made only of line breaks.
+    if (rest[at] === '\n' && head.endsWith('\r')) head = head.slice(0, -1)
+    // A run of blank lines is walked back line by line: `(?:...)+$` on a chunk of a few
+    // thousand line breaks backtracks over every split of the run, and the work grew with
+    // the square of its length. A head with nothing but blanks carries no message at all.
+    head = trimBlankLines(head, 'end')
+    if (head.trim() !== '') chunks.push(head)
+    // Only the separator the cut landed on goes, plus any blank lines it left behind.
+    // Dropping every leading space also took the four spaces of an indented code block —
+    // and the indent of a nested list item — that happened to start the next chunk, so
+    // those lines arrived as prose and as a top-level item.
+    const next = rest.slice(at)
+    // A cut can land just before a run of blank lines, and Windows-originated messages
+    // use CRLF. Skip those whole lines (including their line break) without touching the
+    // indentation of the first line that carries content.
+    rest = trimBlankLines(next, 'start')
+    // A cut can also land inside a run of spaces that separates two words of one line.
+    // Only that separator goes: taking a single space left four or more of them at the
+    // start of the next chunk, and CommonMark reads those as an indented code block.
+    if (rest === next && next.startsWith(' ')) rest = next.replace(/^[ \t]+/, '')
   }
   return chunks
+}
+
+// Whole blank lines at one edge of `text`, dropped in a single pass. A blank line is one
+// that holds only spaces, tabs, full-width spaces or a stray CR, so `\u3000`-only lines
+// behave the same as `  `-only ones. Lines that carry content keep their own indentation.
+function trimBlankLines(text, edge) {
+  if (edge === 'start') {
+    let at = 0
+    while (at < text.length) {
+      const newline = text.indexOf('\n', at)
+      if (newline === -1 || !BLANK_EDGE_LINE.test(text.slice(at, newline))) break
+      at = newline + 1
+    }
+    return at === 0 ? text : text.slice(at)
+  }
+  let end = text.length
+  while (end > 0) {
+    const newline = text.lastIndexOf('\n', end - 1)
+    if (!BLANK_EDGE_LINE.test(text.slice(newline + 1, end))) break
+    if (newline === -1) return ''
+    end = text[newline - 1] === '\r' ? newline - 1 : newline
+  }
+  return end === text.length ? text : text.slice(0, end)
 }
 
 // The UTF-16 index of the `count`th code point of `text` (its length when it holds fewer).

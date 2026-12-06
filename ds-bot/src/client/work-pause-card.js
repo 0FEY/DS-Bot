@@ -1,6 +1,6 @@
 import { createElement as h, useId, useRef, useState } from 'react'
 import { t } from './i18n.js'
-import { ActionCard } from './ui/card.js'
+import { ViewCard } from './ui/card.js'
 
 // -------------------------------------------------------------------------
 // Paused Bot-to-Bot work card: shown above the composer (and inside the Bot
@@ -48,7 +48,7 @@ export function WorkPauseCard({ work, roster, actions, inline = false, showViewC
     }).finally(() => { busyRef.current = false })
   }
 
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: inline ? 'inline' : 'dock',
     className: 'bt-work-pause',
     titleId,

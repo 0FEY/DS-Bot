@@ -364,3 +364,13 @@ test('toggleDetails closes the details panel when toggled with another part of t
   actions.toggleDetails('chief-p2', true)
   assert.equal(ui.getSnapshot().details, 'chief-p2')
 })
+
+test('Canvas and Reader use the unified panel layout rules and minimums from the Side App registry', () => {
+  assert.equal(PANEL_MIN.canvas, 400)
+  assert.equal(PANEL_MIN.reader, 360)
+  assert.equal(PANEL_MIN.workspace, 360)
+  // 280 + 400 + 420 = 1100: fits at 1100, folds at 1099 unless yielded.
+  assert.equal(at(1100, 280, { panel: { view: 'canvas', yielded: false } }).panel, 'shown')
+  assert.equal(at(1099, 280, { panel: { view: 'canvas', yielded: false } }).panel, 'folded')
+  assert.equal(at(1099, 280, { panel: { view: 'canvas', yielded: true } }).panel, 'shown')
+})

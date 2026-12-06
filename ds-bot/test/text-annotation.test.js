@@ -263,7 +263,8 @@ test('Ctrl+Enter sends the annotated quote to a group through the existing send 
   findAll(app.openEditor(), 'textarea')[0].props.onChange({ target: { value: 'Check this part' } })
   findAll(app.render(), 'textarea')[0].props.onKeyDown(key({ ctrlKey: true }))
   await drain()
-  assert.deepEqual(app.sent, [['room', '> The selected text\n\nCheck this part']])
+  assert.deepEqual(app.sent.map(([sessionId, text]) => [sessionId, text]), [['room', '> The selected text\n\nCheck this part']])
+  assert.ok(app.sent[0][2].request.requestId)
   assert.deepEqual(app.inserted, [])
   assert.equal(app.calls.clear, 1)
   assert.equal(app.calls.dismiss, 0)
@@ -276,7 +277,8 @@ test('an empty annotation is a normal quote, including on direct send', async t 
   app.openEditor()
   findAll(app.render(), 'textarea')[0].props.onKeyDown(key({ ctrlKey: true }))
   await settle(t)
-  assert.deepEqual(app.sent, [['bot', '> The selected text']])
+  assert.deepEqual(app.sent.map(([sessionId, text]) => [sessionId, text]), [['bot', '> The selected text']])
+  assert.ok(app.sent[0][2].request.requestId)
 })
 
 test('Shift+Enter leaves the annotation open and Escape dismisses it without sending', async t => {

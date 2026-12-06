@@ -8,6 +8,9 @@
     },
     "ds-bot/src/client/secret-card.js": {
       "bt-q-dock": 1
+    },
+    "ds-bot/src/client/widget-cell.js": {
+      "bt-q-dock": 2
     }
   },
   "curves": {

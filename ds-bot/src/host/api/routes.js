@@ -2,7 +2,7 @@
 // Exported `service` methods are shared verbatim by REST routes, MCP (/mcp), and OpenAI compat.
 import { createHash, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { openTasksOf } from '../tasks.js'
 import { API_ACTOR } from '../roster.js'
@@ -526,7 +526,71 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   const writes = () => rt.readOnly?.() === undefined
 
-  const ensureUploadsDir = () => {
+  let startupLoadSettled = typeof rt.load !== 'function'
+  let orphanSweepDone = false
+  let orphanSweepInFlight = null
+
+  // Sweep orphaned staged upload files left in <rt.home>/api-uploads/ by prior
+  // runs or crashes. Gated on rt.load() + writes() so a read-only window never
+  // removes a live writer's uploads, and awaited by ensureUploadsDir() so a
+  // concurrent POST /v1/uploads can never race with the sweep.
+  function sweepOrphanUploads() {
+    if (orphanSweepDone || disposed || !writes()) return Promise.resolve()
+    if (orphanSweepInFlight !== null) return orphanSweepInFlight
+    const op = (async () => {
+      try {
+        if (disposed || !writes()) return
+        let dirStat
+        try {
+          dirStat = await lstat(uploadsDir)
+        } catch (error) {
+          if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') orphanSweepDone = true
+          return
+        }
+        if (!dirStat.isDirectory()) {
+          orphanSweepDone = true
+          return
+        }
+        let entries
+        try {
+          entries = await readdir(uploadsDir)
+        } catch (error) {
+          if (error?.code === 'ENOENT') orphanSweepDone = true
+          return
+        }
+        if (disposed || !writes()) return
+        for (const name of entries) {
+          if (disposed || !writes()) return
+          if (uploads.has(name) || pendingUploads.has(name)) continue
+          const entryPath = join(uploadsDir, name)
+          try {
+            const entryStat = await lstat(entryPath)
+            if (!entryStat.isFile()) continue
+            if (disposed || !writes()) return
+            if (uploads.has(name) || pendingUploads.has(name)) continue
+            await rm(entryPath, { force: true })
+          } catch {
+            // Best-effort: skip unreadable, locked, or vanished entries.
+          }
+        }
+        orphanSweepDone = true
+      } catch {
+        // Best-effort: startup cleanup must never emit unhandled rejections.
+      }
+    })()
+    orphanSweepInFlight = op
+    activeUploadOps.add(op)
+    const untrack = () => {
+      activeUploadOps.delete(op)
+      if (orphanSweepInFlight === op) orphanSweepInFlight = null
+    }
+    op.then(untrack, untrack)
+    return op
+  }
+
+  const ensureUploadsDir = async () => {
+    await sweepOrphanUploads()
+    if (disposed || !writes()) return
     if (uploadsDirReady === null) {
       uploadsDirReady = mkdir(uploadsDir, { recursive: true }).catch((error) => {
         uploadsDirReady = null
@@ -536,8 +600,29 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     return uploadsDirReady
   }
 
+  const offAdopted = typeof rt.onAdopted === 'function'
+    ? rt.onAdopted(() => {
+      if (startupLoadSettled && !disposed && !orphanSweepDone && writes()) void sweepOrphanUploads()
+    })
+    : null
+
+  if (typeof rt.load === 'function') {
+    void Promise.resolve()
+      .then(() => (disposed ? undefined : rt.load()))
+      .then(() => {
+        if (disposed) return
+        startupLoadSettled = true
+        void sweepOrphanUploads()
+      }, () => {})
+  } else {
+    void sweepOrphanUploads()
+  }
+
   // Clean up expired temporary uploads periodically.
   const uploadCleaner = setInterval(() => {
+    if (startupLoadSettled && !orphanSweepDone && !disposed && writes()) {
+      void sweepOrphanUploads()
+    }
     const cutoff = Date.now() - UPLOAD_TTL_MS
     for (const [id, entry] of uploads) {
       if (entry.createdAt < cutoff && !(entry.inFlight > 0)) {
@@ -2132,6 +2217,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   async function dispose() {
     disposed = true
     clearInterval(uploadCleaner)
+    offAdopted?.()
     offFeed?.()
     globalSubscribers.clear()
     // Never return while an upload write (or its failure cleanup) is still in

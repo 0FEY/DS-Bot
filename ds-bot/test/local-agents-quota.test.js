@@ -121,5 +121,9 @@ process.on('SIGTERM', () => {})
 setInterval(() => {}, 1000)`)
   assert.deepEqual(await probeAntigravityQuota(path, { timeoutMs: 2000 }), { status: 'error', error: 'timeout' })
   const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'))
-  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' })
+  // On Windows the timeout can return while taskkill is still reaping the CLI.
+  await t.waitFor(
+    () => assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, `CLI PID ${pid} should have exited`),
+    { timeout: 5_000 },
+  )
 })

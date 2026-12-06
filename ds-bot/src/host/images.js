@@ -13,6 +13,178 @@ import { splitRef } from './text.js'
 const DEFAULT_MAX_LIVE_IMAGES = 4
 const DEFAULT_OFFLOAD_PRESSURE_RATIO = 0.5
 
+// ---------------------------------------------------------------------------
+// Offloaded-image placeholder wording (#2976).
+//
+// DSH routes project an offloaded image block through offloadedImageText(), whose
+// "image omitted to fit request image limits" reads as if the image was never
+// seen at all: on a follow-up turn the model denies having received it and
+// retracts its own accurate earlier description. The replacements below are
+// emitted here instead — before any route's projection — so the block the model
+// reads says what actually happened, and never uses the word "omitted".
+//
+// Prompt-cache contract: the wording for one image occurrence is a pure function
+// of the durable block plus whether a non-empty assistant reply followed its
+// owning message BEFORE the `image/offload` event that offloaded that occurrence.
+// Both the offload event and the assistant reply are durable in the session log,
+// so once offloaded the wording for that position never mutates on later turns —
+// including images offloaded on their very first turn via `IMAGE_OFFLOAD_REQUIRED`
+// before the model ever saw them.
+
+// Null prototype: a media type is attacker-controlled input, so the lookup
+// must never resolve prototype members like 'toString'.
+const offloadImageExtensions = Object.assign(Object.create(null), {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+})
+
+function offloadedImageIdentity(attachment) {
+  const id = String(attachment?.attachmentId ?? 'unknown')
+  return typeof attachment?.name === 'string' && attachment.name !== '' ? `${JSON.stringify(attachment.name)} (${id})` : id
+}
+
+function offloadedImageMeta(attachment) {
+  const width = attachment?.width
+  const height = attachment?.height
+  const sized = typeof width === 'number' && Number.isFinite(width) && width > 0
+    && typeof height === 'number' && Number.isFinite(height) && height > 0
+  const mediaType = typeof attachment?.mediaType === 'string' && attachment.mediaType !== '' ? attachment.mediaType : undefined
+  if (!sized || mediaType === undefined) return { detail: '', mediaType }
+  return { detail: ` (${width}x${height}px, ${mediaType})`, mediaType }
+}
+
+function offloadedImageAccessText(attachment, readonlyPath) {
+  const { detail, mediaType } = offloadedImageMeta(attachment)
+  const copy = mediaType !== undefined && offloadImageExtensions[mediaType] !== undefined
+    ? ` Copy it to a writable path ending in ${offloadImageExtensions[mediaType]} before editing.`
+    : ' Copy it to a writable path before editing.'
+  return ` A normalized copy (read-only; it may have been resized or re-encoded, so its dimensions, format, and byte size may differ from the source) is saved at ${JSON.stringify(readonlyPath)}${detail}.${copy}`
+}
+
+/**
+ * Deterministic replacement text for one offloaded image block. Never says the
+ * image was "omitted": when the conversation already contains a reply to it
+ * (`deliveredEarlier`), the text says it was delivered as an image on its own
+ * turn and was later removed from replays to save context, so earlier
+ * observations stand; otherwise it says only that this request does not include
+ * it. Both forms name the read-only normalized copy and how to inspect it when
+ * a path is available, or say to ask the user for the image again when none is.
+ * @param {object} block - the offloaded image block (never mutated).
+ * @param {{deliveredEarlier: boolean, readonlyPath?: string, inspectTool?: string}} options
+ *   `inspectTool` names how the audience reads images (the read_image tool for
+ *   Bot sessions; local agents read files with their own image tools).
+ * @returns {{type: 'text', text: string}} replacement text block.
+ */
+export function formatOffloadedImageBlock(block, { deliveredEarlier, readonlyPath, inspectTool = 'read_image' } = {}) {
+  const identity = offloadedImageIdentity(block?.attachment)
+  const path = typeof readonlyPath === 'string' && readonlyPath !== '' ? readonlyPath : undefined
+  const access = path === undefined
+    ? ' No readable copy of it is available here, so ask the user to attach the image again if it is needed.'
+    : `${offloadedImageAccessText(block?.attachment, path)} To inspect it again, read that copy with ${inspectTool}.`
+  const text = deliveredEarlier === true
+    ? `[Image ${identity} was delivered to you as an image on its original turn of this conversation — anything you already observed or answered from it was really seen and stays valid. It was later removed from the replayed history to save context, so it is not visible in this request.${access}]`
+    : `[Image ${identity} is not included in this request: it was removed to fit request image limits.${access}]`
+  return { type: 'text', text }
+}
+
+/**
+ * Positions whose messages are followed by at least one assistant message.
+ * Read the result with the message itself: `lookup.get(message) === true` means
+ * the conversation already shows a reply after it, so an offloaded image in it
+ * was part of a turn the model answered. Weak keys keep no extra references.
+ * @param {readonly object[]} messages - request history in model order.
+ * @returns {WeakMap<object, boolean>}
+ */
+export function assistantAnsweredMessages(messages) {
+  const lookup = new WeakMap()
+  let seen = false
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (message !== null && typeof message === 'object') lookup.set(message, seen)
+    if (message?.role === 'assistant') seen = true
+  }
+  return lookup
+}
+
+const isNonEmptyAssistantEvent = (event) => {
+  if (event?.type !== 'assistant/message') return false
+  const content = event.data?.message?.content ?? event.data?.content
+  return content === undefined || (Array.isArray(content) && content.length > 0)
+}
+
+/**
+ * Determine, from a session's durable event log, whether each offloaded image
+ * occurrence (`targetSeq:imageIndex`) already had a non-empty `assistant/message`
+ * after its owning message before the `image/offload` event that offloaded it.
+ *
+ * When an image is offloaded on its very first turn (before any assistant reply
+ * follows that message — e.g. an in-turn `IMAGE_OFFLOAD_REQUIRED` retry), the
+ * model never saw it inline, so even after the assistant replies from text alone
+ * on that turn, later turns must still report `false` instead of claiming the
+ * model previously saw the image.
+ *
+ * @param {object | undefined} session
+ * @returns {Map<string, boolean> | undefined}
+ */
+export function offloadedImageDeliveryHistory(session) {
+  if (typeof session?.eventAt !== 'function' || !Number.isInteger(session.seq)) return undefined
+  const baseSeq = Number.isInteger(session.baseSeq) && session.baseSeq >= 0 ? session.baseSeq : 0
+  const delivered = new Map()
+  const deliveredBySeq = new Map()
+  const originBySeq = new Map()
+  const recordDelivered = (targetSeq, imageIndex, seenBeforeOffload) => {
+    const key = `${targetSeq}:${imageIndex}`
+    if (!delivered.has(key)) delivered.set(key, seenBeforeOffload)
+    let perSeq = deliveredBySeq.get(targetSeq)
+    if (perSeq === undefined) deliveredBySeq.set(targetSeq, perSeq = new Map())
+    if (!perSeq.has(imageIndex)) perSeq.set(imageIndex, seenBeforeOffload)
+  }
+  let lastAssistantSeq = -1
+  for (let seq = baseSeq; seq < session.seq; seq += 1) {
+    const event = session.eventAt(seq)
+    if (event === undefined || event === null) continue
+    if (isNonEmptyAssistantEvent(event)) {
+      lastAssistantSeq = seq
+      continue
+    }
+    // Compaction/pruning replacement events (e.g. tool-result pruner) replace the
+    // original event's seq on the surface while preserving its offloaded image blocks.
+    // Carry forward both the original owning seq and any prior offload-delivery flags
+    // through `sourceEventSeqs` so compacted tool images keep their true delivery history.
+    if (Array.isArray(event.sourceEventSeqs) && event.sourceEventSeqs.length > 0) {
+      let earliestOrigin
+      for (const srcSeq of event.sourceEventSeqs) {
+        if (!Number.isInteger(srcSeq)) continue
+        const srcOrigin = originBySeq.get(srcSeq) ?? srcSeq
+        if (earliestOrigin === undefined || srcOrigin < earliestOrigin) earliestOrigin = srcOrigin
+        const prior = deliveredBySeq.get(srcSeq)
+        if (prior !== undefined) {
+          for (const [imageIndex, seenBeforeOffload] of prior) {
+            recordDelivered(seq, imageIndex, seenBeforeOffload)
+          }
+        }
+      }
+      if (earliestOrigin !== undefined) originBySeq.set(seq, earliestOrigin)
+    }
+    if (event.type !== 'image/offload' || !Array.isArray(event.data?.targets)) continue
+    for (const target of event.data.targets) {
+      if (!Number.isInteger(target?.seq) || !Array.isArray(target.imageIndexes)) continue
+      const ownerSeq = originBySeq.get(target.seq) ?? target.seq
+      const seenBeforeOffload = lastAssistantSeq > ownerSeq
+      for (const imageIndex of target.imageIndexes) {
+        if (!Number.isInteger(imageIndex)) continue
+        recordDelivered(target.seq, imageIndex, seenBeforeOffload)
+      }
+    }
+  }
+  return delivered
+}
+
+const hasOffloadedImage = message => Array.isArray(message?.content)
+  && message.content.some(block => block?.type === 'image' && block?.offloaded === true)
+
 export function offloadTargets(session, beforeSeq) {
   const targets = []
   for (const seq of session.surface.nodes) {
@@ -192,11 +364,19 @@ export function install(rt) {
     ? `"${attachment.name}"`
     : `sha256:${String(attachment.attachmentId).slice('sha256:'.length, 'sha256:'.length + 8)}`)
 
+  // processPathFromHostPath returns undefined when this execution world cannot
+  // read that host file (a remote or sandboxed backend): that is a refusal, not
+  // a missing hook, so the raw host path must never leak into model-facing text.
+  // Only an fs service without the hook at all falls back to the host path,
+  // because there the harness host and the execution world are the same.
   function imagePath(attachment) {
     try {
       const hostPath = ctx.get?.('attachments')?.imageHostPath?.(attachment)
       if (hostPath === undefined) return undefined
-      return ctx.get?.('fs')?.processPathFromHostPath?.(hostPath) ?? hostPath
+      const fs = ctx.get?.('fs')
+      return typeof fs?.processPathFromHostPath === 'function'
+        ? fs.processPathFromHostPath(hostPath)
+        : hostPath
     } catch {
       return undefined
     }
@@ -303,12 +483,94 @@ export function install(rt) {
       : message))
   }
 
+  // Offloaded image blocks become their deterministic placeholder text before
+  // any route's own projection can label them "omitted". Only Bot sessions are
+  // rewritten: a classic session stays upstream-pure, and its read_image tool
+  // set is not guaranteed. Local-agent routes are skipped here because their
+  // adapter projects the same blocks itself — the CLI has no read_image tool
+  // and reads files with its own tools, so it needs its audience's wording.
+  // The projection never mutates the caller's messages.
+  function withOffloadedImagesAsText(messages, session) {
+    if (!messages.some(hasOffloadedImage)) return messages
+    const answered = assistantAnsweredMessages(messages)
+    const history = offloadedImageDeliveryHistory(session)
+    let seqByMessage
+    let locByBlock
+    let surfaceMsgs
+    if (history !== undefined && history.size > 0
+      && Array.isArray(session?.surface?.nodes) && typeof session?.deriveEventMessage === 'function') {
+      seqByMessage = new WeakMap()
+      locByBlock = new WeakMap()
+      surfaceMsgs = []
+      for (const seq of session.surface.nodes) {
+        const event = session.eventAt(seq)
+        if (event === undefined || event === null) continue
+        const derived = session.deriveEventMessage(event)
+        if (derived === undefined || derived === null) continue
+        surfaceMsgs.push({ seq, message: derived })
+        if (typeof derived === 'object') seqByMessage.set(derived, seq)
+        if (hasOffloadedImage(derived)) {
+          let imageIndex = 0
+          for (const block of derived.content) {
+            if (block?.type !== 'image') continue
+            if (block.offloaded === true) locByBlock.set(block, { seq, imageIndex })
+            imageIndex += 1
+          }
+        }
+      }
+    }
+    return messages.map((message, msgIndex) => {
+      if (!hasOffloadedImage(message)) return message
+      const messageAnswered = answered.get(message) === true
+      const messageSeq = seqByMessage?.get(message)
+        ?? (surfaceMsgs !== undefined && surfaceMsgs.length === messages.length && surfaceMsgs[msgIndex]?.message?.role === message.role
+          ? surfaceMsgs[msgIndex].seq
+          : undefined)
+      let imageIndex = 0
+      return {
+        ...message,
+        content: message.content.map((block) => {
+          if (block?.type !== 'image') return block
+          const currentImageIndex = imageIndex
+          imageIndex += 1
+          if (block.offloaded !== true) return block
+          let deliveredEarlier = messageAnswered
+          if (deliveredEarlier && history !== undefined) {
+            const loc = locByBlock?.get(block)
+              ?? (messageSeq !== undefined ? { seq: messageSeq, imageIndex: currentImageIndex } : undefined)
+            if (loc !== undefined) {
+              const key = `${loc.seq}:${loc.imageIndex}`
+              if (history.has(key)) deliveredEarlier = history.get(key) === true
+            }
+          }
+          return formatOffloadedImageBlock(block, {
+            deliveredEarlier,
+            readonlyPath: imagePath(block.attachment),
+          })
+        }),
+      }
+    })
+  }
+
   ctx.on('llm/stream', (options, next) => {
     const incoming = options.messages ?? []
-    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options) || !(incoming.some(liveImages) || incoming.some(liveFiles))) return next()
+    // The synchronous fast path must not read isBotSession: session ownership is
+    // populated inside rt.load(), so on a cold start it answers false for a real
+    // Bot session and its offloaded images would fall through to the route's own
+    // "omitted" projection. isLocalAgentRef is load-independent (a pure function
+    // of the provider name), so the offloaded-image case can still be filtered
+    // here; the bot/team checks run after the load below.
+    const notLocalAgent = rt.isLocalAgentRef?.(`${options.provider}/${options.model}`) !== true
+    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || rt.ownRequest(options)
+      || !(incoming.some(liveImages) || incoming.some(liveFiles) || (notLocalAgent && incoming.some(hasOffloadedImage)))) return next()
     return (async function* imagesAsTextOrPass() {
       await rt.load()
-      const hinted = withFileHints(incoming, isTeamSession(options.sessionId))
+      const bot = notLocalAgent && isTeamSession(options.sessionId)
+      const session = bot
+        ? (ctx.get?.('agents')?.get?.(options.sessionId)?.session ?? ctx.get?.('sessions')?.get?.(options.sessionId))
+        : undefined
+      const projected = bot ? withOffloadedImagesAsText(incoming, session) : incoming
+      const hinted = withFileHints(projected, isTeamSession(options.sessionId))
       // `next` cannot take new messages, so a rewritten request starts over. Its
       // file blocks are already followed by their hints and its converted
       // images are text, so this listener lets that request through untouched.

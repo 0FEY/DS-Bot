@@ -19,6 +19,7 @@ import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { ApprovalSettings } from './approval-settings.js'
+import { BotConnectors } from './bot-connectors.js'
 import { InlineText, SettingCard as Card, SettingRow, Switch, SwitchRow } from './ui/controls.js'
 
 export { Card, InlineText, Switch, SwitchRow }
@@ -145,6 +146,14 @@ function MemoryCard({ bot, actions }) {
       h('span', { className: 'bt-mem-row-go' }, t('Manage'), h(ChevronRightIcon))))
 }
 
+// What deleting the Bot also does, as sentences; empty when nothing beyond the
+// archive happens. The host clears the admin only of groups the Bot is in.
+export function deleteConsequences(bot, roster) {
+  const orphaned = (roster?.rooms ?? []).filter(room => room.admin === bot.id && room.members?.includes(bot.id))
+  if (orphaned.length === 0) return []
+  return [t('{names} will have no admin.', { names: orphaned.map(room => room.name).join(', ') })]
+}
+
 // A Bot's settings as grouped cards: who it is (avatar, name, label), what it runs on
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
 // sidebar place, and copies.
@@ -212,6 +221,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
           value: bot.agentPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
+    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(Card, { title: t('Working folder') },
       h(WorkingFolders, {
         workDir: bot.workDir,
@@ -264,7 +274,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
       isMainBot ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row bt-bs-danger', disabled: readOnly, 'data-confirm': confirming || undefined, onClick: remove },
         h('span', { className: 'bt-set-copy' },
           h('span', { className: 'bt-bs-label' }, confirming ? t('Delete {name}?', { name: bot.name }) : t('Delete Bot')),
-          h('span', { className: 'bt-set-hint' }, confirming ? t('Click again to delete. Its chats are archived.') : t('Removes the Bot from the team.'))),
+          h('span', { className: 'bt-set-hint' }, confirming ? [t('Click again to delete. Its chats are archived.'), ...deleteConsequences(bot, roster)].join(' ') : t('Removes the Bot from the team.'))),
         h('span', { className: 'bt-chevron' }, h(ChevronRightIcon)))))
 }
 

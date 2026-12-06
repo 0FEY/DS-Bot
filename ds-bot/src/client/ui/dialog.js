@@ -9,7 +9,7 @@ import { createElement as h, useEffect, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { CloseIcon } from '../icons.js'
 import { SPRING_SHAPE, spring } from '../motion.js'
-import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from '../overlay-hooks.js'
+import { ESCAPE_PRIORITY, useCloseLayer, useEscape, useModalFocusTrap } from '../overlay-hooks.js'
 import { t } from '../i18n.js'
 
 export function Dialog({
@@ -51,6 +51,7 @@ export function Dialog({
   }
 
   useEscape(() => { onClose?.() }, open && !leaving && typeof onClose === 'function', { priority: escapePriority })
+  useCloseLayer(() => { onClose?.() }, open && !leaving && typeof onClose === 'function', { priority: escapePriority })
   useModalFocusTrap(ref, open && !leaving && focusTrap, { initialFocusRef, isolateRootRef: maskRef })
 
   useEffect(() => {

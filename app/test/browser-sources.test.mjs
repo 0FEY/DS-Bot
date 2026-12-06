@@ -1,8 +1,10 @@
 // Browser profile enumeration (Chromium user-data roots, Firefox profiles.ini), the clone
 // layout a harvest needs, and the process match for closing a running source on Windows.
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import { createCipheriv, createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -39,6 +41,7 @@ import {
   readFirefoxSqliteCookies,
   snapshotSqliteDatabase,
   userDataRoots,
+  wsCdpConnect,
 } from '../src/browser-sources.mjs'
 
 async function tempRoot() {
@@ -417,6 +420,9 @@ test('appBoundRows lists v20 rows by name and domain, and counts the rest readab
     assert.equal(census.locked[0].domain, '.example.com')
     assert.equal(census.locked[0].code, 'app-bound')
     assert.equal(appBoundRows(join(root.dir, 'nowhere')), null)
+    const bogusPath = join(root.dir, 'not-a-sqlite-db')
+    await writeFile(bogusPath, 'not a sqlite database header'.repeat(8))
+    assert.equal(appBoundRows(bogusPath), null)
   } finally { await root.remove() }
 })
 
@@ -1525,5 +1531,304 @@ test('harvestLiveChromium preserves CDP partitionKeyOpaque and string partitionK
   } finally {
     await closeWss(wss)
     await root.remove()
+  }
+})
+
+// ------------------------------------------------------------------ CDP pipe / WebSocket deadlock regressions
+
+/** Temp dirs for this section use the required Windows-safe cleanup retries. */
+async function cdpTempRoot() {
+  const dir = await mkdtemp(join(tmpdir(), 'dsb-cdp-test-'))
+  return { dir, remove: () => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) }
+}
+
+const CDP_CLONE_SOURCE = (root) => ({
+  engine: 'chromium',
+  name: 'Chromium',
+  userDataDir: root,
+  profilePath: join(root, 'Default'),
+  profileDir: 'Default',
+  cookieDb: join(root, 'Default', 'Network', 'Cookies'),
+  exe: process.platform === 'win32' ? 'C:\\fake\\chromium.exe' : '/fake/chromium',
+})
+
+async function writeCloneFixture(root) {
+  await mkdir(join(root, 'Default', 'Network'), { recursive: true })
+  await writeFile(join(root, 'Default', 'Network', 'Cookies'), 'x')
+  await writeFile(join(root, 'Local State'), '{}')
+}
+
+test('harvestChromium clone never pipes child stderr: a Chromium-style stderr flood cannot deadlock the harvest', { timeout: 10_000 }, async () => {
+  const root = await cdpTempRoot()
+  const work = await cloneWorkDir()
+  try {
+    await writeCloneFixture(root.dir)
+    // Fake browser: floods stderr with 640 KB of Chromium-style GPU/dbus noise — far beyond
+    // any OS pipe buffer (~4 KB Windows, 16-64 KB posix) — then exits. It never touches fd 3/4,
+    // so this needs no platform-specific fd handling at all. With fd 2 as an unread 'pipe'
+    // (the old bug) the child blocks inside write(2) forever and the harvest only dies in the
+    // 20 s Storage.getCookies timeout + 3 s SIGKILL path. With fd 2 ignored (the fix) the flood
+    // completes instantly, the early exit kills the CDP pipe, and the harvest fails fast.
+    const floodChild = join(root.dir, 'flood-stderr-exit.mjs')
+    await writeFile(floodChild, [
+      "import fs from 'node:fs'",
+      'for (let i = 0; i < 160; i += 1) fs.writeSync(2, ' + "'FloodChild chromium gpu vulkan egl swiftshader dbus noise '" + '.repeat(64) + ' + "'\\n'" + ')',
+      'process.exit(0)',
+      '',
+    ].join('\n'))
+
+    const spawns = []
+    const spawnImpl = (_exe, _args, opts) => {
+      spawns.push(opts)
+      // Delegate to the real spawn with a spawnable-anywhere Node child, keeping the exact
+      // stdio config harvestChromium chose — this is what makes the test cross-platform.
+      return spawn(process.execPath, [floodChild], opts)
+    }
+    const started = Date.now()
+    await assert.rejects(
+      () => harvestCookies(CDP_CLONE_SOURCE(root.dir), work.dir, { spawnImpl }),
+      (error) => error?.code === 'PIPE_CLOSED',
+    )
+    const elapsed = Date.now() - started
+    assert.ok(spawns.length > 0, 'harvestChromium must spawn the clone browser')
+    assert.deepEqual(
+      spawns[0].stdio,
+      ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+      'fd 2 (stderr) must be ignored — an unread pipe deadlocks the browser once the OS pipe buffer fills',
+    )
+    assert.equal(spawns[0].windowsHide, true)
+    assert.ok(elapsed < 5_000, `harvest must fail fast on clone exit, took ${elapsed}ms (deadlock shape is 20s timeout + 3s SIGKILL)`)
+  } finally {
+    await work.remove()
+    await root.remove()
+  }
+})
+
+test('harvestChromium reads cookies from a real fd 3/4 pipe round trip even when stderr floods', { timeout: 10_000 }, async () => {
+  const root = await cdpTempRoot()
+  const work = await cloneWorkDir()
+  try {
+    await writeCloneFixture(root.dir)
+    // Fake browser serving the real CDP pipe protocol: floods stderr first (must not deadlock),
+    // then answers every NUL-framed command on fd 4 — Storage.getCookies with one cookie,
+    // Browser.close followed by exit(0). fd 3/4 are reached as raw fds first (Windows children
+    // inherit fd 3+ through the CRT handle table libuv passes), with process.stdio as fallback.
+    const pipeChild = join(root.dir, 'fake-cdp-browser.mjs')
+    await writeFile(pipeChild, [
+      "import fs from 'node:fs'",
+      'const CHUNK = ' + "'x'" + '.repeat(4096)',
+      'for (let i = 0; i < 100; i += 1) fs.writeSync(2, CHUNK)',
+      'function openPipe(fd) {',
+      '  try {',
+      '    fs.fstatSync(fd)',
+      '    return {',
+      '      read: (buf) => { const n = fs.readSync(fd, buf, 0, buf.length, null); return n === 0 ? -1 : n },',
+      '      write: (buf) => { let off = 0; while (off < buf.length) off += fs.writeSync(fd, buf.subarray(off)) },',
+      '    }',
+      '  } catch { /* fall through to stream access */ }',
+      '  const stream = process.stdio && process.stdio[fd]',
+      '  if (!stream) throw new Error(' + "'no access to fd '" + ' + fd)',
+      '  return {',
+      '    read: (buf) => { const chunk = stream.read(); if (!chunk) return 0; chunk.copy(buf); return chunk.length },',
+      '    write: (buf) => stream.write(buf),',
+      '  }',
+      '}',
+      'const input = openPipe(3)',
+      'const output = openPipe(4)',
+      'function sendFrame(obj) { output.write(Buffer.concat([Buffer.from(JSON.stringify(obj)), Buffer.from([0])])) }',
+      'const buf = Buffer.alloc(65536)',
+      'let acc = Buffer.alloc(0)',
+      'const deadline = Date.now() + 5000',
+      'while (Date.now() < deadline) {',
+      '  const n = input.read(buf)',
+      '  if (n < 0) break // parent closed the pipe: nothing will ever arrive again',
+      '  if (!n) continue',
+      '  acc = Buffer.concat([acc, buf.subarray(0, n)])',
+      '  for (;;) {',
+      '    const idx = acc.indexOf(0)',
+      '    if (idx === -1) break',
+      '    const text = acc.subarray(0, idx).toString(' + "'utf8'" + ')',
+      '    acc = acc.subarray(idx + 1)',
+      '    if (!text) continue',
+      '    let msg',
+      '    try { msg = JSON.parse(text) } catch { continue }',
+      '    if (msg.method === ' + "'Storage.getCookies'" + ') {',
+      '      sendFrame({ id: msg.id, result: { cookies: [{ name: ' + "'pipe_sid'" + ', value: ' + "'pipe-cookie-val'" + ', domain: ' + "'.pipe.example'" + ', path: ' + "'/'" + ', secure: true, httpOnly: true, expires: 4102444800 }] } })',
+      '    } else if (msg.method === ' + "'Browser.close'" + ') {',
+      '      process.exit(0)',
+      '    }',
+      '  }',
+      '}',
+      '',
+    ].join('\n'))
+
+    const spawns = []
+    const spawnImpl = (_exe, _args, opts) => {
+      spawns.push(opts)
+      return spawn(process.execPath, [pipeChild], opts)
+    }
+    const started = Date.now()
+    const out = await harvestCookies(CDP_CLONE_SOURCE(root.dir), work.dir, { spawnImpl })
+    const elapsed = Date.now() - started
+    assert.equal(out.cookies.length, 1)
+    assert.equal(out.cookies[0].name, 'pipe_sid')
+    assert.equal(out.cookies[0].value, 'pipe-cookie-val')
+    assert.equal(out.cookies[0].domain, '.pipe.example')
+    assert.equal(out.cookies[0].expires, 4102444800)
+    assert.ok(elapsed < 5_000, `pipe harvest must complete fast even with stderr flooding, took ${elapsed}ms`)
+  } finally {
+    await work.remove()
+    await root.remove()
+  }
+})
+
+test('harvestChromium clone exiting early fails fast and later pipe sends reject instead of writing into the void', { timeout: 10_000 }, async () => {
+  const root = await cdpTempRoot()
+  const work = await cloneWorkDir()
+  try {
+    await writeCloneFixture(root.dir)
+    const spawnImpl = () => {
+      const child = new EventEmitter()
+      child.stdio = [null, null, null, new PassThrough(), new PassThrough()]
+      child.kill = () => {}
+      setTimeout(() => child.emit('spawn'), 0)
+      setTimeout(() => child.emit('exit', 1), 30)
+      return child
+    }
+    const started = Date.now()
+    await assert.rejects(
+      () => harvestCookies(CDP_CLONE_SOURCE(root.dir), work.dir, { spawnImpl }),
+      (error) => error?.code === 'PIPE_CLOSED',
+    )
+    const elapsed = Date.now() - started
+    assert.ok(elapsed < 3_000, `early clone exit must reject fast, took ${elapsed}ms`)
+  } finally {
+    await work.remove()
+    await root.remove()
+  }
+})
+
+test('harvestLiveChromium stops localStorage harvest within milliseconds when the CDP socket dies mid-attach and preserves partial results', { timeout: 10_000 }, async () => {
+  const root = await cdpTempRoot()
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  const { port } = wss.address()
+  const targetInfos = []
+  for (let i = 0; i < 10; i += 1) {
+    targetInfos.push({ targetId: 't' + i, type: 'page', url: 'https://o' + i + '.example.com/', browserContextId: 'ctx-1' })
+  }
+  wss.on('connection', (ws) => {
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString())
+      if (msg.method === 'Storage.getCookies') {
+        ws.send(JSON.stringify({ id: msg.id, result: { cookies: [
+          { name: 'sid', value: 'kept-cookie', domain: '.example.com', path: '/', secure: true, httpOnly: true, session: false, expires: 4102444800 },
+        ] } }))
+      } else if (msg.method === 'Target.getBrowserContexts') {
+        ws.send(JSON.stringify({ id: msg.id, result: { browserContextIds: [], defaultBrowserContextId: 'ctx-1' } }))
+      } else if (msg.method === 'Target.getTargets') {
+        ws.send(JSON.stringify({ id: msg.id, result: { targetInfos } }))
+      } else if (msg.method === 'Target.attachToTarget') {
+        if (msg.params.targetId === 't1') {
+          // The user closes Chrome mid-harvest: the socket dies while the attach is in flight.
+          ws.terminate()
+          return
+        }
+        ws.send(JSON.stringify({ id: msg.id, result: { sessionId: 'sess-' + msg.params.targetId } }))
+      } else if (msg.method === 'Runtime.evaluate') {
+        ws.send(JSON.stringify({ id: msg.id, result: { result: { value: JSON.stringify([{ name: 'tok0', value: 'v0' }]) } } }))
+      } else if (msg.method === 'Target.detachFromTarget') {
+        ws.send(JSON.stringify({ id: msg.id, result: {} }))
+      }
+    })
+  })
+  try {
+    const activePort = { port, wsPath: '/devtools/browser/test', wsUrl: `ws://127.0.0.1:${port}/devtools/browser/test` }
+    const source = { engine: 'chromium', userDataDir: root.dir, profilePath: join(root.dir, 'Default'), profileDir: 'Default' }
+    const started = Date.now()
+    const out = await harvestLiveChromium(source, { activePort, skipFocus: true, now: 1700000000 })
+    const elapsed = Date.now() - started
+    // Pre-fix every send after the close vanished silently: each remaining origin burned the
+    // 1.5 s attach timeout (+1 s detach) — ~15 s for 10 tabs, ~91 s at the 60-attempt cap.
+    assert.ok(elapsed < 500, `harvest must bail out fast once the socket dies, took ${elapsed}ms`)
+    assert.equal(out.cookies.length, 1, 'cookies harvested before the socket died must be preserved')
+    assert.equal(out.cookies[0].value, 'kept-cookie')
+    assert.deepEqual(out.origins, [
+      { origin: 'https://o0.example.com', localStorage: [{ name: 'tok0', value: 'v0' }] },
+    ], 'origins harvested before the socket died must be preserved')
+  } finally {
+    await closeWss(wss)
+    await root.remove()
+  }
+})
+
+test('harvestLiveChromium fails fast with devtools-denied when the socket closes right after open before Storage.getCookies answers', { timeout: 10_000 }, async () => {
+  const root = await cdpTempRoot()
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  const { port } = wss.address()
+  wss.on('connection', (ws) => {
+    ws.once('message', () => {
+      // Storage.getCookies is in flight when remote debugging is revoked; destroy the socket.
+      ws.terminate()
+    })
+  })
+  try {
+    const activePort = { port, wsPath: '/devtools/browser/test', wsUrl: `ws://127.0.0.1:${port}/devtools/browser/test` }
+    const source = { engine: 'chromium', userDataDir: root.dir, profilePath: join(root.dir, 'Default'), profileDir: 'Default' }
+    const started = Date.now()
+    await assert.rejects(
+      () => harvestLiveChromium(source, { activePort, skipFocus: true }),
+      (error) => error?.code === 'devtools-denied',
+    )
+    const elapsed = Date.now() - started
+    // Pre-fix the vanished getCookies write hung the full 60 s LIVE_CONNECT_TIMEOUT_MS and
+    // misreported devtools-timeout; the fix rejects as soon as the close event arrives.
+    assert.ok(elapsed < 2_000, `must fail fast with devtools-denied, took ${elapsed}ms`)
+  } finally {
+    await closeWss(wss)
+    await root.remove()
+  }
+})
+
+test('wsCdpConnect send() rejects immediately after close() or socket death without leaking timers', { timeout: 10_000 }, async () => {
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  const { port } = wss.address()
+  let serverSocket = null
+  // Never answer anything: every in-flight command must be failed by close handling alone.
+  wss.on('connection', (ws) => { serverSocket = ws })
+  try {
+    const url = `ws://127.0.0.1:${port}/devtools/browser/test`
+    const cdp = await wsCdpConnect(url)
+    assert.equal(cdp.isClosed(), false)
+
+    // 1. In-flight commands reject the moment close() is called (pre-fix they timed out at 2 s).
+    const inflight = cdp.send('Storage.getCookies', {}, { timeoutMs: 2_000 })
+    const started = Date.now()
+    cdp.close()
+    assert.equal(cdp.isClosed(), true)
+    await assert.rejects(inflight, (error) => error?.code === 'devtools-denied')
+    assert.ok(Date.now() - started < 500, 'in-flight command must reject on close(), not at its own timeout')
+
+    // 2. send() after close() rejects immediately — before any command timer is even created.
+    const afterClose = cdp.send('Target.getTargets', {}, { timeoutMs: 2_000 })
+    const settled = Promise.race([afterClose.then(() => 'resolved', () => 'rejected'), new Promise((r) => setTimeout(() => r('pending'), 250))])
+    assert.equal(await settled, 'rejected')
+    await assert.rejects(afterClose, (error) => error?.code === 'devtools-denied')
+
+    // 3. Server-initiated death: in-flight and later sends reject fast with devtools-denied.
+    const cdp2 = await wsCdpConnect(url)
+    const inflight2 = cdp2.send('Storage.getCookies', {}, { timeoutMs: 5_000 })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    const started2 = Date.now()
+    serverSocket.terminate()
+    await assert.rejects(inflight2, (error) => error?.code === 'devtools-denied')
+    assert.ok(Date.now() - started2 < 500, 'in-flight command must reject when the socket dies')
+    assert.equal(cdp2.isClosed(), true)
+    await assert.rejects(cdp2.send('Browser.getVersion', {}, { timeoutMs: 5_000 }), (error) => error?.code === 'devtools-denied')
+    cdp2.close()
+  } finally {
+    await closeWss(wss)
   }
 })

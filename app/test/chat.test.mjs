@@ -220,15 +220,17 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 // Mounts a Bot's chat with `prefs` in the roster, types a draft, and returns the
 // send log plus the rendered tree accessor.
-const view = (prefs, ready = true, question, { ui = {} } = {}) => {
+const view = (prefs, ready = true, question, { ui = {}, uiActions = {}, waitForSend, stageFile = async () => ({ id: 'staged-follow-up' }) } = {}) => {
   const listeners = new Set()
   const sent = []
   const answered = []
   const roster = { ready, prefs, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, questions: question ? { b1: question } : {} }
   const team = {
     actions: {
+      ...uiActions,
       noteSent() {},
-      send: async (sessionId, text) => { sent.push([sessionId, text]) },
+      stageFile,
+      send: async (sessionId, text, options) => { sent.push([sessionId, text]); await waitForSend?.(options) },
       speech: () => undefined,
       openVoice() {},
       clearQuote() {},
@@ -266,6 +268,267 @@ test('with Enter sending on, a plain Enter sends the draft and clears it', async
   assert.equal(event.prevented, true)
   assert.deepEqual(plain(sent), [['b1', 'hi']])
   assert.equal(textarea(tree()).props.value, '')
+})
+
+test('the draft remains visible and cannot be submitted twice while awaiting the Web send acknowledgment', async () => {
+  let acknowledge
+  const waitForSend = () => new Promise(resolve => { acknowledge = resolve })
+  const { sent, tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    textarea(tree()).props.onKeyDown(enter())
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(sendButton(tree()).props.disabled, true)
+    textarea(tree()).props.onKeyDown(enter())
+    await tick()
+    assert.deepEqual(plain(sent), [['b1', 'hi']])
+    acknowledge(true)
+    await tick()
+    assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
+})
+
+test('clearing an unconfirmed draft and typing the same message starts a new send', async () => {
+  const ids = []
+  const waitForSend = ({ requestId }) => {
+    ids.push(requestId)
+    if (ids.length <= 2) {
+      throw Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable', details: { requestId } })
+    }
+    return true
+  }
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(ids.length, 2)
+    assert.equal(ids[1], ids[0])
+    textarea(tree()).props.onChange({ target: { value: '' } })
+    textarea(tree()).props.onChange({ target: { value: 'hi' } })
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(ids.length, 3)
+    assert.notEqual(ids[2], ids[0])
+    assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
+})
+
+test('undoing an attachment addition keeps the unconfirmed send request ID', async () => {
+  const ids = []
+  const waitForSend = ({ requestId }) => {
+    ids.push(requestId)
+    if (ids.length <= 2) {
+      throw Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable', details: { requestId } })
+    }
+    return true
+  }
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    assert.equal(ids.length, 2)
+    const file = { name: 'extra.txt', type: 'text/plain', size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer }
+    const picker = all(tree(), n => n.type === 'input' && n.props?.type === 'file')[0]
+    picker.props.onChange({ target: { files: [file], value: '' } })
+    await tick()
+    all(tree(), n => n.props?.className === 'dsb-attach-x')[0].props.onClick()
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.deepEqual(ids, [ids[0], ids[0], ids[0]])
+    assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
+})
+
+async function checkStoredSendRetry(withAttachment) {
+  const attempts = []
+  const replies = []
+  let staged = 0
+  const waitForSend = options => {
+    attempts.push(options)
+    return new Promise((resolve, reject) => { replies.push({ resolve, reject }) })
+  }
+  const { tree, pushFrame, unmount } = view({ enterToSend: true }, true, undefined, {
+    waitForSend,
+    stageFile: async () => ({ id: `staged-${++staged}` }),
+  })
+  const pendingCount = () => all(tree(), n => n.props?.className === 'dsb-pending-meta').length
+  try {
+    await tick()
+    pushFrame({ type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false })
+    const file = { name: 'receipt.txt', type: 'text/plain', size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer }
+    const addFile = () => {
+      all(tree(), n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: [file], value: '' } })
+    }
+    if (withAttachment) {
+      addFile()
+      await tick()
+    }
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(pendingCount(), 1)
+
+    const { requestId } = attempts[0]
+    const unavailable = () => Object.assign(new Error('Not confirmed'), {
+      code: 'bot/unavailable', details: { requestId, restageAttachments: withAttachment },
+    })
+    pushFrame({ type: 'event', event: { type: 'user/message', seq: 1, time: Date.now(), data: {
+      source: { kind: 'user', rpcId: requestId },
+      content: [
+        { type: 'text', text: 'hi' },
+        ...(withAttachment ? [{ type: 'file', attachment: { attachmentId: 'stored-file', name: file.name, bytes: file.size } }] : []),
+      ],
+    } } })
+    await tick()
+    assert.equal(pendingCount(), 0)
+    replies[0].reject(unavailable())
+    await tick()
+    assert.equal(attempts.length, 2)
+    assert.equal(pendingCount(), 0, 'restaging does not add another bubble')
+    replies[1].reject(unavailable())
+    await tick()
+
+    if (!withAttachment) {
+      addFile()
+      await tick()
+      all(tree(), n => n.props?.className === 'dsb-attach-x')[0].props.onClick()
+    }
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(attempts.length, 3)
+    assert.ok(attempts.every(attempt => attempt.requestId === requestId))
+    if (withAttachment) assert.equal(new Set(attempts.map(attempt => attempt.files[0])).size, 3)
+    else assert.ok(attempts.every(attempt => attempt.files === undefined))
+    assert.equal(pendingCount(), 0, 'manual retry does not reinsert a bubble for an already stored send')
+    replies[2].resolve(true)
+    await tick()
+    assert.equal(pendingCount(), 0, 'a real ack does not leave a second bubble after the stored row')
+    assert.equal(textarea(tree()).props.value, '')
+    assert.equal(all(tree(), n => n.props?.className === 'bt-umsg').length, 1, 'the stored user row remains')
+  } finally {
+    unmount()
+  }
+}
+
+test('a stored attachment send does not regain a pending bubble when retried', () => checkStoredSendRetry(true))
+test('a stored text-only send does not regain a pending bubble after adding and removing a file', () => checkStoredSendRetry(false))
+
+test('acknowledging sent text leaves a follow-up attachment without the sent text', async () => {
+  let acknowledge
+  const waitForSend = () => new Promise(resolve => { acknowledge = resolve })
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    sendButton(tree()).props.onClick()
+    await tick()
+    const file = { name: 'follow-up.txt', type: 'text/plain', size: 1, arrayBuffer: async () => new Uint8Array([1]).buffer }
+    const picker = all(tree(), n => n.type === 'input' && n.props?.type === 'file')[0]
+    picker.props.onChange({ target: { files: [file], value: '' } })
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    acknowledge(true)
+    await tick()
+    assert.equal(textarea(tree()).props.value, '')
+    assert.equal(all(tree(), n => n.props?.className === 'dsb-attach-chip').length, 1)
+    const remove = all(tree(), n => n.props?.className === 'dsb-attach-x')[0]
+    remove.props.onClick()
+    tree()
+  } finally {
+    unmount()
+  }
+})
+
+test('DM jump reopens the session once after its initial load fails', async () => {
+  const ui = { messageJump: null }
+  const notices = []
+  const scrolled = []
+  const highlights = []
+  const fetch = sandbox.fetch
+  let opens = 0
+  sandbox.fetch = (url, ...args) => {
+    if (new URL(url, 'http://localhost').searchParams.get('id') === 'b1') opens += 1
+    return fetch(url, ...args)
+  }
+  field.querySelectorAll = () => []
+  const { tree, pushFrame, unmount } = view({}, true, undefined, {
+    ui,
+    uiActions: {
+      notice: text => notices.push(text),
+      finishMessageJump: jump => {
+        assert.equal(jump, ui.messageJump)
+        ui.messageJump = null
+      },
+    },
+  })
+  try {
+    assert.equal(opens, 1)
+    const first = sse.get('b1')
+    first.close()
+    await tick()
+    const failedTree = tree()
+    assert.ok(all(failedTree, node => node.props?.className === 'dsb-session-error').length)
+    ui.messageJump = { sessionId: 'b1', role: 'response', messageId: 'event:2' }
+    tree()
+    await tick()
+    assert.equal(opens, 2, 'the jump must reopen the failed initial session')
+    assert.notEqual(sse.get('b1'), first)
+    pushFrame({
+      type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 2, hasMore: false,
+      records: [
+        { event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+        { event: { type: 'assistant/message', seq: 2, time: 110, data: { turn: 1, step: 1, message: { content: [{ type: 'text', text: 'Recovered reply' }] } } } },
+      ],
+    })
+    await tick()
+    field.querySelectorAll = () => [{
+      getAttribute: name => ({ 'data-bt-message-session': 'b1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'event:2' })[name],
+      scrollIntoView: ({ block }) => scrolled.push(block),
+      classList: { add: name => highlights.push(name), remove() {} },
+    }]
+    assert.match(JSON.stringify(tree()), /Recovered reply/)
+    await tick()
+    await tick()
+    assert.equal(opens, 2)
+    assert.equal(ui.messageJump, null)
+    assert.deepEqual(scrolled, ['center'])
+    assert.deepEqual(highlights, ['bt-message-jump'])
+    assert.deepEqual(notices, [])
+  } finally {
+    unmount()
+    sandbox.fetch = fetch
+    delete field.querySelectorAll
+  }
+})
+
+test('DM jump reports a missing result when no earlier history remains', async () => {
+  const ui = { messageJump: null }
+  const notices = []
+  field.querySelectorAll = () => []
+  const { tree, pushFrame, unmount } = view({}, true, undefined, {
+    ui,
+    uiActions: { notice: text => notices.push(text), finishMessageJump: () => { ui.messageJump = null } },
+  })
+  try {
+    pushFrame({
+      type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 1, hasMore: false,
+      records: [{ event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } }],
+    })
+    await tick()
+    tree()
+    ui.messageJump = { sessionId: 'b1', role: 'response', messageId: 'event:2' }
+    tree()
+    assert.equal(ui.messageJump, null)
+    assert.deepEqual(notices, ['Message not found in history'])
+  } finally {
+    unmount()
+    delete field.querySelectorAll
+  }
 })
 
 test('with Enter sending off, a plain Enter is a newline and the send button sends', async () => {
@@ -495,7 +758,7 @@ test('a synthetic group message jump pages within the searched part until it fin
       cursors.push(body.cursor?.beforeSeq)
       const older = body.cursor?.beforeSeq === 10
       field.querySelectorAll = () => older && found ? [newer, otherSession, row('line:1')] : [newer, otherSession]
-      const next = body.cursor === undefined ? { part: 1, beforeSeq: 10 } : { part: 0 }
+      const next = body.cursor === undefined ? { part: 1, beforeSeq: 10 } : null
       const id = older ? 'line:1' : 'line:2'
       return { roomId: 'r1', items: older && !found ? [] : [{ id, messageId: id, sessionId: 'r1', kind: 'bot', botId: 'b1', text: snippet }], cursor: next }
     }, ui, {
@@ -517,6 +780,225 @@ test('a synthetic group message jump pages within the searched part until it fin
     }
   }
 })
+
+test('group jump crosses empty parts and finds a reply anchored to an older part', async () => {
+  const calls = []
+  const notices = []
+  const scrolled = []
+  const target = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1', sessionIds: ['r1', 'old-part'] }
+  const ui = { messageJump: target }
+  const row = {
+    getAttribute: name => ({ 'data-bt-message-session': 'old-part', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:1' })[name],
+    scrollIntoView: () => scrolled.push('line:1'),
+    classList: { add() {}, remove() {} },
+  }
+  field.querySelectorAll = () => []
+  const room = mountRoom(async (_name, body) => {
+    calls.push(body.cursor ?? null)
+    if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 2, beforeSeq: 10 } }
+    if (body.cursor.beforeSeq === 10) return { roomId: 'r1', items: [], cursor: { part: 1 } }
+    if (body.cursor.part === 1) return { roomId: 'r1', items: [], cursor: { part: 0 } }
+    field.querySelectorAll = () => [row]
+    return { roomId: 'r1', items: [{ id: '1', messageId: 'line:1', sessionId: 'old-part', kind: 'bot', botId: 'b1', text: 'Earlier' }], cursor: null }
+  }, ui, {
+    notice: text => notices.push(text),
+    finishMessageJump: jump => { assert.equal(jump, target); ui.messageJump = null },
+  })
+  try {
+    for (let i = 0; i < 12 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+    await tick()
+    await tick()
+    assert.deepEqual(plain(calls), [null, { part: 2, beforeSeq: 10 }, { part: 1 }, { part: 0 }])
+    assert.deepEqual(scrolled, ['line:1'])
+    assert.deepEqual(notices, [])
+    assert.equal(ui.messageJump, null)
+  } finally {
+    room.unmount()
+    delete field.querySelectorAll
+  }
+})
+
+test('group jump reports exhausted history, failed pages, and the 20 page limit distinctly', async () => {
+  for (const scenario of ['missing', 'failed', 'limit', 'stalled']) {
+    const calls = []
+    const notices = []
+    const target = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+    const ui = { messageJump: target }
+    field.querySelectorAll = () => []
+    const room = mountRoom(async (_name, body) => {
+      calls.push(body.cursor ?? null)
+      if (scenario === 'failed' && body.cursor) throw new Error('network')
+      const index = calls.length
+      const cursor = scenario === 'missing' ? null : scenario === 'stalled' ? { part: 0, beforeSeq: 10 } : { part: 0, beforeSeq: 1000 - index }
+      return { roomId: 'r1', items: [], cursor }
+    }, ui, { notice: text => notices.push(text), finishMessageJump: () => { ui.messageJump = null } })
+    try {
+      for (let i = 0; i < 80 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+      assert.equal(ui.messageJump, null, scenario)
+      assert.equal(notices.length, 1, scenario)
+      if (scenario === 'missing') assert.equal(notices[0], 'Message not found in history')
+      if (scenario === 'failed' || scenario === 'stalled') assert.equal(notices[0], 'Could not load earlier messages')
+      if (scenario === 'limit') {
+        assert.equal(notices[0], 'Message is further back; scroll up to load more')
+        assert.equal(calls.length, 21, 'one initial page and at most 20 automatic earlier pages')
+      }
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  }
+})
+
+test('a newer jump or leaving the chat cancels the old jump without a stale notice', async () => {
+  for (const mode of ['replace', 'leave']) {
+    const notices = []
+    const scrolled = []
+    let resolvePage
+    const first = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+    const second = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:2' }
+    const ui = { messageJump: first }
+    field.querySelectorAll = () => []
+    const room = mountRoom(async (_name, body) => {
+      if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 0, beforeSeq: 10 } }
+      return new Promise(resolve => { resolvePage = resolve })
+    }, ui, { notice: text => notices.push(text), finishMessageJump: jump => { if (ui.messageJump === jump) ui.messageJump = null } })
+    try {
+      for (let i = 0; i < 5 && !resolvePage; i += 1) { await tick(); room.rowsOf() }
+      assert.equal(typeof resolvePage, 'function')
+      ui.messageJump = mode === 'replace' ? second : null
+      room.rowsOf()
+      if (mode === 'replace') {
+        field.querySelectorAll = () => [{
+          getAttribute: name => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:2' })[name],
+          scrollIntoView: () => scrolled.push('line:2'), classList: { add() {}, remove() {} },
+        }]
+      }
+      resolvePage({ roomId: 'r1', items: [], cursor: null })
+      for (let i = 0; i < 5 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+      await tick()
+      await tick()
+      assert.deepEqual(notices, [], mode)
+      assert.deepEqual(scrolled, mode === 'replace' ? ['line:2'] : [], mode)
+      assert.equal(ui.messageJump, null)
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  }
+})
+
+test('a failed page requested by an older jump does not fail its replacement', async () => {
+  let rejectOld
+  let loads = 0
+  const notices = [], scrolled = []
+  const first = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:1' }
+  const second = { sessionId: 'r1', group: true, role: 'response', messageId: 'line:2' }
+  const ui = { messageJump: first }
+  field.querySelectorAll = () => []
+  const room = mountRoom(async (_name, body) => {
+    if (!body.cursor) return { roomId: 'r1', items: [], cursor: { part: 0, beforeSeq: 10 } }
+    loads += 1
+    if (loads === 1) return new Promise((_resolve, reject) => { rejectOld = reject })
+    field.querySelectorAll = () => [{
+      getAttribute: name => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': 'line:2' })[name],
+      scrollIntoView: () => scrolled.push('line:2'), classList: { add() {}, remove() {} },
+    }]
+    return { roomId: 'r1', items: [], cursor: null }
+  }, ui, { notice: text => notices.push(text), finishMessageJump: jump => { if (ui.messageJump === jump) ui.messageJump = null } })
+  try {
+    for (let i = 0; i < 5 && !rejectOld; i += 1) { await tick(); room.rowsOf() }
+    assert.equal(typeof rejectOld, 'function')
+    ui.messageJump = second
+    room.rowsOf()
+    rejectOld(new Error('old request failed'))
+    for (let i = 0; i < 10 && ui.messageJump; i += 1) { await tick(); room.rowsOf() }
+    await tick(); await tick()
+    assert.deepEqual(notices, [])
+    assert.deepEqual(scrolled, ['line:2'])
+    assert.equal(loads, 2)
+  } finally {
+    room.unmount()
+    delete field.querySelectorAll
+  }
+})
+
+for (const scenario of [
+  { name: 'a new jump retries after a previous jump failed', firstJump: true },
+  { name: 'a first jump retries when manual paging fails in flight', jumpDuringLoad: true },
+  { name: 'a mounted result is highlighted without a request after paging failed', mounted: true },
+]) {
+  test(scenario.name, async () => {
+    const cursor = { part: 0, beforeSeq: 10 }
+    const result = { id: '1', kind: 'bot', botId: 'b1', text: 'Result', messageId: 'line:1' }
+    const target = { sessionId: 'r1', group: true, role: 'response', messageId: result.messageId }
+    const requests = []
+    const notices = []
+    const scrolled = []
+    const highlights = []
+    let rejectPage
+    let mounted = scenario.mounted === true
+    const row = {
+      getAttribute: key => ({ 'data-bt-message-session': 'r1', 'data-bt-message-role': 'response', 'data-bt-message-id': result.messageId })[key],
+      scrollIntoView: options => scrolled.push(options.block),
+      classList: { add: value => highlights.push(value), remove() {} },
+    }
+    const ui = { messageJump: null }
+    field.querySelectorAll = () => mounted ? [row] : []
+    const room = mountRoom(async (name, body) => {
+      assert.equal(name, 'room-chat')
+      requests.push(body.cursor ?? null)
+      if (!body.cursor) return { roomId: 'r1', items: mounted ? [result] : [], cursor }
+      if (requests.length === 2) return new Promise((_resolve, reject) => { rejectPage = reject })
+      mounted = true
+      return { roomId: 'r1', items: [result], cursor: null }
+    }, ui, {
+      notice: text => notices.push(text),
+      finishMessageJump: jump => {
+        assert.equal(jump, ui.messageJump)
+        ui.messageJump = null
+      },
+    })
+    try {
+      await tick()
+      if (scenario.firstJump) ui.messageJump = { ...target }
+      const { tree } = room.rowsOf()
+      if (!scenario.firstJump) {
+        const [loadEarlier] = all(tree, node => node.type === 'button' && node.props.children.includes('Load earlier'))
+        assert.ok(loadEarlier)
+        void loadEarlier.props.onClick()
+      }
+      assert.deepEqual(plain(requests), [null, cursor])
+      if (scenario.jumpDuringLoad) {
+        ui.messageJump = { ...target }
+        room.rowsOf()
+      }
+      rejectPage(new Error('network'))
+      await tick()
+      room.rowsOf()
+      if (!scenario.jumpDuringLoad) {
+        assert.equal(ui.messageJump, null)
+        assert.deepEqual(notices, scenario.firstJump ? ['Could not load earlier messages'] : [])
+        assert.deepEqual(plain(requests), [null, cursor], 'an idle jump must stop after its own page fails')
+        room.rowsOf()
+        notices.length = 0
+        ui.messageJump = { ...target }
+        room.rowsOf()
+      }
+      await tick()
+      room.rowsOf()
+      await tick()
+      await tick()
+      assert.deepEqual(plain(requests), scenario.mounted ? [null, cursor] : [null, cursor, cursor])
+      assert.deepEqual(notices, [])
+      assert.deepEqual(scrolled, ['center'])
+      assert.deepEqual(highlights, ['bt-message-jump'])
+      assert.equal(ui.messageJump, null)
+    } finally {
+      room.unmount()
+      delete field.querySelectorAll
+    }
+  })
+}
 
 test('group chat pending dedup does not drop repeated short messages like "继续" against older history or other copies', async () => {
   let serverItems = [
@@ -580,9 +1062,11 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
   const stagedImages = []
   const stagedFiles = []
   const sentCalls = []
+  const attemptedSends = []
   const stoppedBots = []
   const stoppedRooms = []
   let failSendOnce = false
+  let restageOnRetry = false
   const statusMap = new Map([['b1', { running: true }]])
   const roster = {
     ready: true,
@@ -608,7 +1092,15 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
         return { id: `file-${stagedFiles.length}` }
       },
       send: async (...args) => {
+        attemptedSends.push(args)
         if (failSendOnce) { failSendOnce = false; throw new Error('Network dropped') }
+        if (restageOnRetry) {
+          restageOnRetry = false
+          throw Object.assign(new Error('Not stored yet'), {
+            code: 'bot/unavailable',
+            details: { requestId: 'host-id', restageAttachments: true },
+          })
+        }
         sentCalls.push(args)
       },
       stopChat: async (botId) => { stoppedBots.push(botId) },
@@ -684,6 +1176,7 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(revokedUrls.length, 0, 'failed send must not revoke restored preview URL')
 
     // Retry succeeds and reuses/stages image + file before calling actions.send.
+    restageOnRetry = true
     sendButton(tree).props.onClick()
     await tick()
     await tick()
@@ -694,6 +1187,12 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(lastSent[1], '')
     assert.equal(lastSent[2]?.images?.length, 1)
     assert.equal(lastSent[2]?.files?.length, 1)
+    const [initial, resend, restaged] = attemptedSends.slice(-3).map(args => args[2])
+    assert.ok(initial.requestId, 'the first attempt has a client request ID')
+    assert.equal(resend.requestId, initial.requestId, 'manual resend keeps the original request ID')
+    assert.equal(restaged.requestId, 'host-id', 'restaging keeps the ID returned by the host')
+    assert.notDeepEqual(restaged.images, resend.images)
+    assert.notDeepEqual(restaged.files, resend.files)
 
     // Removing a staged image revokes its preview URL immediately.
     const img2 = { name: 'two.png', type: 'image/png', size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer }

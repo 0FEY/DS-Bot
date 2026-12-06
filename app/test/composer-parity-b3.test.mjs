@@ -25,6 +25,7 @@ const { outputFiles } = await build({
         buildComposerMenuItems,
         resolveClassicCommand,
       } from './app/ui/src/composer-menus.js'
+      export { ContextMeter as LazyContextMeter } from './app/ui/src/lazy-client/classic-lazy.js'
       export { uploadAttachment } from './app/ui/src/api.js'
     `,
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
@@ -228,6 +229,7 @@ const {
   TodoDock,
   ClassicGoalDock,
   ContextMeter,
+  LazyContextMeter,
   buildComposerMenuItems,
   resolveClassicCommand,
   uploadAttachment,
@@ -844,6 +846,28 @@ test('Fix #5: TodoDock, ClassicGoalDock, and ContextMeter render and handle acti
   } finally {
     meter.unmount()
   }
+})
+
+test('ContextMeter renders the newer projected occupancy after compaction', () => {
+  const meter = mount(ContextMeter, {
+    pressure: { pressureTokens: 1700000, projectedTokens: 275500, contextWindow: 1000000 },
+  })
+  try {
+    const button = all(meter.render(), node => node.type === 'button' && node.props?.['data-context-meter'] === '')[0]
+    assert.ok(button)
+    assert.equal(button.props['aria-label'], 'Context usage: 28%')
+    assert.equal(button.props['data-tone'], 'normal')
+  } finally {
+    meter.unmount()
+  }
+})
+
+test('ContextMeter lazy wrapper respects the same projected occupancy and finite-value fallback', () => {
+  const pressure = { pressureTokens: 1700000, projectedTokens: 275500, contextWindow: 1000000 }
+  assert.equal(LazyContextMeter({ pressure, subtle: true }), null)
+  assert.ok(LazyContextMeter({ pressure: { ...pressure, projectedTokens: Number.NaN }, subtle: true }))
+  assert.ok(LazyContextMeter({ pressure: { ...pressure, projectedTokens: 700000 }, subtle: true }))
+  assert.ok(LazyContextMeter({ pressure, subtle: false }))
 })
 
 test('Fix #6: Global double-Esc to stop and document-level clipboard paste', async () => {

@@ -39,6 +39,8 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
     return inboxes.get(sessionId)
   }
   let sessions = 0
+  const liveSessions = new Map()
+  const sessionEvents = new Map()
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -61,13 +63,27 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
       selectModel: async () => {},
       prompt: async (request) => {
         const inbox = inboxOf(request.sessionId)
-        inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn'].push({ id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+        const target = request.mode === 'steer' ? 'next-step' : 'next-turn'
+        const list = inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn']
+        const start = list.length
+        const msg = { id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content }
+        list.push(msg)
+        const events = sessionEvents.get(request.sessionId) ?? []
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: events.length + 1,
+          data: { target, start, removedCount: 0, inserted: [msg] },
+        })
+        sessionEvents.set(request.sessionId, events)
+        if (!liveSessions.has(request.sessionId)) {
+          liveSessions.set(request.sessionId, { id: request.sessionId, snapshotEvents: () => [...(sessionEvents.get(request.sessionId) ?? [])] })
+        }
         return { accepted: true }
       },
       page: async () => ({ events: [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   let route
   const register = ctx.connection.fetch.register

@@ -275,7 +275,12 @@ describe('Retire per-Bot background task sub-sessions and fg-handoff (#2808)', (
     db.updateApiMeta('ex-handoff-running', { taskId: 't-handoff-run', origin: 'bot-handoff' })
     db.markDelivered('ex-handoff-running', 1)
 
+    // The rebind is durable before any scheduler pass; keep that fire-and-forget
+    // pass from racing the assertion of the intermediate queued state.
+    const kickScheduler = rt.kickScheduler
+    rt.kickScheduler = () => Promise.resolve()
     const res = await rt.reconcileTasksAfterRestart()
+    rt.kickScheduler = kickScheduler
     assert.ok(res.retiredCoordWorks >= 3)
 
     // `task:t-root` AND its child `ex-child-of-task` are both cascaded to stopped.

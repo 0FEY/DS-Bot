@@ -175,7 +175,7 @@ function userSummaryOf(event) {
     if (block?.type === 'image') images += 1
     else if (block?.type === 'file') files += 1
   }
-  return { text, images, files }
+  return { text, images, files, requestId: event?.data?.source?.rpcId }
 }
 
 function collectUserEvents(events) {
@@ -2185,18 +2185,26 @@ export function SessionTranscript({
     }
   }, [actions, loadImage])
   const visit = resolvedUseUi(state => state?.visits?.[sessionId])
-  const firstUnreadKey = useMemo(() => {
+  const committedFirstUnreadKey = useMemo(() => {
     if (classic || typeof visit?.seen !== 'number') return null
-    for (const list of [rowParts.committed, rowParts.live]) {
-      for (const row of list) {
-        if (row.kind === 'part-start' || row.kind === 'compaction' || row.kind === 'turn-tail' || row.kind === 'context') continue
-        if (row.kind === 'tool' && !hasBotToolInTree(row.block)) continue
-        if (row.kind === 'assistant' && row.texts.length === 0 && (row.images?.length ?? 0) === 0 && !(showThinking && (row.activity.length > 0 || row.reasoning !== ''))) continue
-        if (unseenSince(visit, row.time)) return row.key
-      }
+    for (const row of rowParts.committed) {
+      if (row.kind === 'part-start' || row.kind === 'compaction' || row.kind === 'turn-tail' || row.kind === 'context') continue
+      if (row.kind === 'tool' && !hasBotToolInTree(row.block)) continue
+      if (row.kind === 'assistant' && row.texts.length === 0 && (row.images?.length ?? 0) === 0 && !(showThinking && (row.activity.length > 0 || row.reasoning !== ''))) continue
+      if (unseenSince(visit, row.time)) return row.key
     }
     return null
-  }, [classic, visit?.seen, visit?.entered, rowParts.committed, rowParts.live, showThinking])
+  }, [classic, visit?.seen, visit?.entered, rowParts.committed, showThinking])
+  const firstUnreadKey = useMemo(() => {
+    if (committedFirstUnreadKey !== null || classic || typeof visit?.seen !== 'number') return committedFirstUnreadKey
+    for (const row of rowParts.live) {
+      if (row.kind === 'part-start' || row.kind === 'compaction' || row.kind === 'turn-tail' || row.kind === 'context') continue
+      if (row.kind === 'tool' && !hasBotToolInTree(row.block)) continue
+      if (row.kind === 'assistant' && row.texts.length === 0 && (row.images?.length ?? 0) === 0 && !(showThinking && (row.activity.length > 0 || row.reasoning !== ''))) continue
+      if (unseenSince(visit, row.time)) return row.key
+    }
+    return null
+  }, [committedFirstUnreadKey, classic, visit?.seen, visit?.entered, rowParts.live, showThinking])
   useEffect(() => {
     if (classic || !sessionId || typeof actions?.noteTurnTime !== 'function') return
     for (const row of rowParts.committed) {
@@ -2227,10 +2235,17 @@ export function SessionTranscript({
     parent, mode, ancestors, safeRoster, loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   }
 
-  const classicSplit = useMemo(
-    () => (classic ? splitClassicTrailingOpenTurn(visibleCommitted, rowParts.live) : null),
-    [classic, visibleCommitted, rowParts.live],
-  )
+  const classicSettledCacheRef = useRef({ source: null, len: -1, settled: null })
+  const classicSplit = useMemo(() => {
+    if (!classic) return null
+    const split = splitClassicTrailingOpenTurn(visibleCommitted, rowParts.live)
+    const cache = classicSettledCacheRef.current
+    if (cache.source === visibleCommitted && cache.len === split.settled.length && cache.settled !== null) {
+      return { settled: cache.settled, trailing: split.trailing }
+    }
+    classicSettledCacheRef.current = { source: visibleCommitted, len: split.settled.length, settled: split.settled }
+    return split
+  }, [classic, visibleCommitted, rowParts.live])
   const committedTargetRows = classic ? classicSplit.settled : visibleCommitted
 
   // Committed and live rows must be siblings in one keyed list: a live tool call that

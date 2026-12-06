@@ -412,6 +412,33 @@ test('team tools retry without a step, without registering successful tools twic
   for (const name of mainExpected) assert.equal(scopedNames(host, 'a').filter(n => n === name).length, 1)
 })
 
+// #3097: a name another scope already holds cannot be freed by waiting, so it must not keep the
+// retry timer alive. The next prompt assembly tries again once that scope lets go.
+test('a tool another scope already holds does not keep the retry timer running', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state', {})
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const agent = host.agentOf('a')
+  const register = agent.ctx.tools.register
+  let attempts = 0
+  agent.ctx.tools.register = () => {
+    attempts++
+    throw new Error('tool "list_bots" is already registered')
+  }
+  agent.ctx.effect = execute => { execute() }
+  await host.agentCreated('a')
+  const initial = attempts
+  assert.ok(initial > 0, 'the first pass tried to register')
+  for (let i = 0; i < 10; i++) t.mock.timers.tick(1000)
+  assert.equal(attempts, initial * 2, 'one retry, then the timer stays off')
+
+  // The next assembly is what picks the tool up once the other scope lets go.
+  agent.ctx.tools.register = register
+  await host.agentCreated('a')
+  assert.equal(scopedNames(host, 'a').includes('list_bots'), true, 'a later assembly registers it')
+})
+
 test('team tool retries stop at a bound and are cleaned up with their scope', async (t) => {
   const host = start()
   t.after(host.stop)

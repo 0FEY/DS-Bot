@@ -3,7 +3,8 @@ import { BotAvatar } from './mark.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
-import { ActionCard, SettledCard } from './ui/card.js'
+import { ViewCard } from './ui/card.js'
+import { AppAccessCard } from './approval-card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
@@ -20,13 +21,14 @@ export const LEVELS = [
   ['view', 'View only'],
   ['background', 'Background'],
   ['foreground', 'Foreground'],
+  ['full', 'Full access'],
 ]
 const levelId = bot => LEVELS.some(([id]) => id === bot?.computer?.level) ? bot.computer.level : 'background'
 
 export function LevelPicker({ bot, actions, run, disabled }) {
   const level = levelId(bot)
   return h(SelectMenu, {
-    className: 'bt-level-pick',
+    className: level === 'full' ? 'bt-level-pick bt-level-pick-danger' : 'bt-level-pick',
     'aria-label': t('Computer use level'),
     value: level,
     disabled,
@@ -145,33 +147,28 @@ export function ComputerView({ bot, actions, hooks }) {
 }
 
 // ---- The app-access card: "Allow {bot} to use {app}?" ----
-export function PendingAppAccess({ ask, actions, inline }) {
+export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = useState(false)
-  const busyRef = useRef(false)
   const titleId = useId()
   const keep = useDockHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
-  const answer = (choice) => {
-    if (busyRef.current) return
-    busyRef.current = true
+  const onAnswer = (choice) => {
     keep()
     setClosed(true)
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
+    return Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
       setClosed(false)
-      actions.reportError?.(error, 'computer')
-    }).finally(() => { busyRef.current = false })
+      throw error
+    })
   }
-  return h(ActionCard, {
+  return h(AppAccessCard, {
+    ask,
+    actions,
+    readOnly,
+    onAnswer,
     mode: inline ? 'inline' : 'dock',
     titleId,
     hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-    title: t('Allow {name} to use {app}?', { name: ask.botName ?? 'a Bot', app: ask.appName }),
-    buttons: [
-      { key: 'deny', label: t('Deny'), variant: 'secondary', onClick: () => answer('deny') },
-      { key: 'once', label: t('This time'), variant: 'secondary', onClick: () => answer('once') },
-      { key: 'always', label: t('Always'), variant: 'primary', onClick: () => answer('always') },
-    ],
   })
 }
 
@@ -213,7 +210,7 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
   const ask = hooks.useComputer?.(map => Object.values(map.asks ?? {}).find(item => item.callId === callId))
   if (!bot || ask === undefined || !actions.computerAppAnswer) return h(CellEmpty)
   if (heldCards?.[heldCardKey('computer-app', ask.id)] > 0) return h(CellEmpty)
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true })
+  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true, readOnly: Boolean(roster?.readOnly) })
 }
 
 // An app ask docked above the composer of the Bot's own chat: its own-chat
@@ -221,11 +218,12 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
 // island and details panel instead (#1623).
 export function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster(value => value.byId[sessionId])
+  const readOnly = useRoster(value => Boolean(value?.readOnly))
   const ask = useComputer?.(map => (bot ? Object.values(map.asks ?? {}).find(item => item.botId === bot.id && item.roomId === undefined) : undefined))
   const drawn = useCards?.(state => ask?.callId !== undefined && state[sessionId]?.[ask.callId] > 0) === true
   const held = useHeldCards?.(state => state[sessionId]?.[heldCardKey('computer-app', ask?.id)] > 0) === true
   if (!bot || ask === undefined || !actions.computerAppAnswer || (drawn && !held)) return null
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false })
+  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly })
 }
 
 // ---- The handoff card's computer variant ----
@@ -259,7 +257,7 @@ export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }
     await actions.computerTakeover(bot.id)
     actions.showDetails?.(sessionId, 'computer')
   }, false)
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: inline ? 'inline' : 'dock',
     className: 'bt-handoff',
     titleId,
@@ -302,7 +300,8 @@ export function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
   const returned = handoff.outcome === 'returned'
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other)
-  return h(SettledCard, {
+  return h(ViewCard, {
+    settled: true,
     title,
     dismissed: skipped,
     badge: skipped || returned ? h('span', { className: 'bt-q-badge' }, t(skipped ? 'Skipped' : 'Returned')) : null,
@@ -349,6 +348,7 @@ export function ComputerIndicator({ useComputer, useRoster, actions }) {
 export const COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-sel.bt-level-pick{max-width:200px}
+.bt-sel.bt-level-pick-danger{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 24%,var(--bt-line-2))}
 .bt-perm-state{font-size:13px;color:var(--bt-ink-2);margin-right:8px}
 .bt-perm-state[data-on]{color:var(--bt-green)}
 .bt-cview{display:flex;flex-direction:column;gap:12px}
