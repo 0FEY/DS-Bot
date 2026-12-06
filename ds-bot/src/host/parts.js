@@ -4149,11 +4149,14 @@ export function install(rt) {
           rt.warn('ds-bot: earlier part %s not archived: %s', agent.id, error)
         })
       // #732: the part switch itself succeeded once the fresh part exists and carries
-      // the input — even when archiving the old part failed transiently (a retry
-      // archives it later). Consumers of DSH's turn stream otherwise only see a
-      // blocked turn and an archived Session; one explicit handoff event on the
-      // external API's event stream tells them where the conversation went.
-      if (job.moved && job.kept !== true) {
+      // the input — even when archiving the old part failed transiently (the kept-part
+      // retry archives it later), which is exactly the degraded path where external
+      // consumers most need to know where the conversation went: they still see the
+      // blocked turn but the old Session may never appear archived. Consumers of DSH's
+      // turn stream otherwise only see a blocked turn and an archived Session; one
+      // explicit handoff event on the external API's event stream tells them where
+      // the conversation went.
+      if (job.moved) {
         const reason = job.overflow ? 'overflow'
           : job.contentBlocked ? 'content-blocked'
           : job.manualClean ? 'manual-clean'
@@ -4163,7 +4166,8 @@ export function install(rt) {
           : job.engine ? 'engine'
           : job.cutoff ? 'cutoff'
           : job.preset ? 'preset'
-          : job.failed !== undefined ? 'failure' : 'switch'
+          : job.failed !== undefined ? 'failure'
+          : job.hard ? 'context-full' : 'switch'
         try {
           rt.apiEmitGlobal?.('bot.part-switched', {
             ...(job.botId !== undefined ? { botId: job.botId } : {}),
