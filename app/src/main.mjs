@@ -315,8 +315,8 @@ const shell = createShell({
   openSession: (sessionId) => { deliverToMain(IPC.openSession, sessionId) },
   openSettings: () => { deliverToMain(IPC.openSettings) },
   reloadTeamView: () => {
-    if (startWindow?.reloadView()) return
-    reloadFromTray?.()
+    if (reloadFromTray) reloadFromTray()
+    else startWindow?.reloadView()
   },
   settingsAccelerator: 'CommandOrControl+,',
   createIcon: trayBotIcon,
@@ -2219,7 +2219,8 @@ function createWindow() {
     recoveryFailure = undefined
     triedRendererRecovery = false
     clearTimeout(mainRecoveryTimer)
-    // A hung page never finishes a reload; its renderer goes and the exit below reloads it.
+    // A hung page never finishes a reload; its renderer goes and the exit below reloads it
+    // (through the recovery card when that is up).
     if (unresponsive && !contents.isCrashed()) {
       stoppedHung = true
       try {
@@ -2230,6 +2231,7 @@ function createWindow() {
         console.warn(`DS Bot: the hung renderer was not stopped (${error instanceof Error ? error.message : String(error)})`)
       }
     }
+    if (startWindow.reloadView()) return
     mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
     mainRecoveryTimer.unref?.()
     reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
@@ -2263,6 +2265,7 @@ function createWindow() {
     const navigation = mainNavigation
     queueMicrotask(() => {
       if (!canRecover() || mainNavigation !== navigation || recoveryFailure !== undefined) return
+      if (asked && startWindow.reloadView()) return
       console.log('DS Bot: reloading the main renderer')
       mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
       mainRecoveryTimer.unref?.()

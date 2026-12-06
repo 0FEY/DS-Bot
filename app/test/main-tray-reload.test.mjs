@@ -83,14 +83,48 @@ test('stopping a hung view leaves the automatic recovery for a real crash', asyn
   loaded()
 })
 
-test('the tray reloads the team view from the recovery card once the automatic recovery is used up', async () => {
+const cardsShown = () => (log().match(/the team view failed to load: The team window could not recover \(another renderer exit\)/gu) ?? []).length
+const settle = async (done, ms) => {
+  for (const until = Date.now() + ms; !done() && Date.now() < until;) await new Promise(resolve => setTimeout(resolve, 20))
+  return done()
+}
+// Crashes the team renderer until the automatic recovery gives up and the recovery card shows.
+// A crash during the previous hand-off's fade gives up without a card, so it may take another.
+const showRecoveryCard = async () => {
+  const cards = cardsShown()
+  for (let crash = 0; crash < 3; crash += 1) {
+    const reloads = contents.reloads
+    contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
+    if (await settle(() => cardsShown() > cards, 1500)) return
+    if (contents.reloads > reloads) loaded()
+  }
+  assert.fail('the recovery card did not show')
+}
+const cardReloads = () => (log().match(/start window: reloading the team view/gu) ?? []).length
+
+test('the tray reloads the team view through the recovery card once the automatic recovery is used up', async () => {
+  await showRecoveryCard()
   const reloads = contents.reloads
-  contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
-  await waitFor(() => /the team view failed to load: The team window could not recover \(another renderer exit\)/u.test(log()), 'show the recovery card', 5000)
-  assert.equal(contents.reloads, reloads)
+  const viaCard = cardReloads()
   reloadItem().click()
   await waitFor(() => contents.reloads === reloads + 1, 'reload from the tray', 1500)
-  await waitFor(() => /start window: reloading the team view/u.test(log()), 'reload through the recovery card')
+  await waitFor(() => cardReloads() === viaCard + 1, 'reload through the recovery card')
+  assert.equal(contents.forcedCrashes, 1, 'a page that still answers is not stopped')
+  loaded()
+})
+
+test('a hung team view behind the recovery card is stopped before the card reloads it', async () => {
+  await showRecoveryCard()
+  const reloads = contents.reloads
+  const forced = contents.forcedCrashes
+  const viaCard = cardReloads()
+  contents.emit('unresponsive')
+  reloadItem().click()
+  assert.equal(contents.forcedCrashes, forced + 1)
+  await waitFor(() => contents.reloads === reloads + 1, 'reload the stopped renderer', 1500)
+  await waitFor(() => cardReloads() === viaCard + 1, 'reload through the recovery card')
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(contents.reloads, reloads + 1, 'one reload, not one per path')
   loaded()
 })
 
