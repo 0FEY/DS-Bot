@@ -165,6 +165,7 @@ function collectClassBranches(node, out = []) {
   }
   if (n.type === 'LogicalExpression') {
     if (n.operator === '&&') {
+      out.push('')
       collectClassBranches(n.right, out)
       return out
     }
@@ -212,10 +213,11 @@ function extractClassBranches(propsNode) {
   const branches = []
   for (const entry of raw) {
     const tokens = [...new Set(entry.split(/\s+/).filter(Boolean))].sort()
-    const key = tokens.join('.')
-    if (key && !unique.has(key)) {
+    const normalized = tokens.length > 0 ? tokens : ['<empty-class>']
+    const key = normalized.join('.')
+    if (!unique.has(key)) {
       unique.add(key)
-      branches.push(tokens)
+      branches.push(normalized)
     }
   }
   return branches
@@ -347,21 +349,38 @@ function normalizeCall(callNode) {
   return { callee, args: callNode.arguments }
 }
 
-function isCanonicalShadowDeclarator(declNode) {
+// Extract ONLY the exact two CallExpression nodes of the canonical
+// `const shadow = (name, options, component) => ctx.slots.inject(name, () => ctx.slots.register({ name, ... }, ...))`
+// definition. Walking continues into all nested expressions so any extra `ctx.slots.register/inject`
+// smuggled inside the callback or arguments is still caught.
+function collectCanonicalShadowExemptCalls(declNode, slotsAliases) {
   if (!declNode || declNode.type !== 'VariableDeclarator' || declNode.id?.type !== 'Identifier' || declNode.id.name !== 'shadow') {
-    return false
+    return []
   }
   const fn = unwrapExpr(declNode.init)
-  if (!fn || (fn.type !== 'ArrowFunctionExpression' && fn.type !== 'FunctionExpression')) return false
+  if (!fn || (fn.type !== 'ArrowFunctionExpression' && fn.type !== 'FunctionExpression')) return []
   const firstParam = fn.params[0]?.type === 'Identifier' ? fn.params[0].name : null
-  if (!firstParam) return false
-  const body = unwrapExpr(fn.body)
-  if (!body || body.type !== 'CallExpression') return false
-  const outerCallee = unwrapExpr(body.callee)
-  if (outerCallee?.type !== 'MemberExpression' || getMemberPropertyName(outerCallee) !== 'inject') return false
-  if (!isSlotsObject(outerCallee.object, new Set(['slots']))) return false
-  const injectArg0 = unwrapExpr(body.arguments[0])
-  return injectArg0?.type === 'Identifier' && injectArg0.name === firstParam
+  if (!firstParam) return []
+  const injectCall = unwrapExpr(fn.body)
+  if (!injectCall || injectCall.type !== 'CallExpression' || injectCall.arguments.length !== 2) return []
+  const outerCallee = unwrapExpr(injectCall.callee)
+  if (outerCallee?.type !== 'MemberExpression' || getMemberPropertyName(outerCallee) !== 'inject') return []
+  if (!isSlotsObject(outerCallee.object, slotsAliases)) return []
+  const injectArg0 = unwrapExpr(injectCall.arguments[0])
+  if (injectArg0?.type !== 'Identifier' || injectArg0.name !== firstParam) return []
+
+  const factory = unwrapExpr(injectCall.arguments[1])
+  if (!factory || factory.type !== 'ArrowFunctionExpression' || factory.body?.type === 'BlockStatement') return []
+  const registerCall = unwrapExpr(factory.body)
+  if (!registerCall || registerCall.type !== 'CallExpression') return []
+  const innerCallee = unwrapExpr(registerCall.callee)
+  if (innerCallee?.type !== 'MemberExpression' || getMemberPropertyName(innerCallee) !== 'register') return []
+  if (!isSlotsObject(innerCallee.object, slotsAliases)) return []
+  const regSpec = unwrapExpr(registerCall.arguments[0])
+  const regName = regSpec?.type === 'ObjectExpression' ? unwrapExpr(getObjectProp(regSpec, 'name')) : null
+  if (regName?.type !== 'Identifier' || regName.name !== firstParam) return []
+
+  return [injectCall, registerCall]
 }
 
 export function extractDshDocks(source) {
@@ -369,15 +388,12 @@ export function extractDshDocks(source) {
   const dshInputDock = {}
   const dshComposerDock = {}
 
-  // Track local aliases of `shadow` and `*.slots`, plus locate the single canonical `shadow` declarator.
+  // Track local aliases of `shadow` and `*.slots`, plus the exact 2 canonical `shadow` inner calls.
   const shadowNames = new Set(['shadow'])
   const slotsAliases = new Set(['slots'])
-  const canonicalShadowNodes = new Set()
+  const exemptSlotCalls = new Set()
   walkAst(ast, (node) => {
     if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init) {
-      if (isCanonicalShadowDeclarator(node)) {
-        canonicalShadowNodes.add(node.init)
-      }
       const init = unwrapExpr(node.init)
       if (init?.type === 'Identifier' && shadowNames.has(init.name)) {
         shadowNames.add(node.id.name)
@@ -385,13 +401,15 @@ export function extractDshDocks(source) {
       if (isSlotsObject(init, slotsAliases)) {
         slotsAliases.add(node.id.name)
       }
+      for (const callNode of collectCanonicalShadowExemptCalls(node, slotsAliases)) {
+        exemptSlotCalls.add(callNode)
+      }
     }
   })
 
   walkAst(ast, (node) => {
-    // Structurally exempt ONLY the canonical `const shadow = (name, ...) => ctx.slots.inject(name, ...)` definition.
-    if (canonicalShadowNodes.has(node)) return false
     if (node.type !== 'CallExpression') return undefined
+    if (exemptSlotCalls.has(node)) return undefined
     const { callee, args } = normalizeCall(node)
     if (!callee) return undefined
 

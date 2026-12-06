@@ -202,25 +202,31 @@ test('blocks newly invented docks, duplicate approved tags, extra classes, dead 
   const deadPropViolations = evaluateComposerSlots(allowlist, withChat(baseline, deadPropAnchor))
   assert.ok(deadPropViolations.some(v => v.includes('desktopClassicConv') && v.includes('got 0')), `expected missing classicConv anchor, got: ${deadPropViolations}`)
 
-  // 9. Dynamic template className fails closed instead of normalizing to `tag:div.dsb-composer`.
-  const dynClassSneak = extractComposerAreaSlots(`
-    export const Composer = memo(function Composer() {
-      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: \`dsb-composer \${extra}\` }))
-    })
-    export const ComposerArea = memo(function ComposerArea() {
-      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
-      return h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
-    })
-  `)
-  const dynClassViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, dynClassSneak))
-  assert.ok(dynClassViolations.some(v => v.includes('<dynamic-class>')), `expected dynamic-class violation, got: ${dynClassViolations}`)
+  // 9. Dynamic template className and conditional empty className fail closed.
+  for (const clsExpr of ["`dsb-composer ${extra}`", "cond ? 'dsb-composer-root' : ''", "cond && 'dsb-composer-root'"]) {
+    const isRootExpr = clsExpr.includes('root')
+    const sample = extractComposerAreaSlots(`
+      export const Composer = memo(function Composer() {
+        return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: ${isRootExpr ? "'dsb-composer'" : clsExpr} }))
+      })
+      export const ComposerArea = memo(function ComposerArea() {
+        const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+        return h('div', { className: ${isRootExpr ? clsExpr : "'dsb-composer-root'"} }, h(Composer, {}))
+      })
+    `)
+    const violations = evaluateComposerSlots(allowlist, withComposerArea(baseline, sample))
+    assert.ok(violations.length > 0, `expected className ${clsExpr} to fail closed, got: ${violations}`)
+  }
 })
 
-test('blocks DSH slot bypasses: direct register/inject, computed properties, dynamic slots, division vs regex, escapes, templates, aliases, optional/.call', () => {
+test('blocks DSH slot bypasses: direct register/inject, computed properties, dynamic slots, shadow callback smuggling, division vs regex, escapes, templates, aliases, optional/.call', () => {
   const allowlist = readAllowlist()
   const baseline = scanComposerSlots()
 
   const evasionSamples = [
+    // Smuggling a second ctx.slots.register inside a canonical-looking shadow definition
+    `const shadow = (name, opts, comp) => ctx.slots.inject(name, () => { ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-smuggle' }, EvilSmuggle); return ctx.slots.register({ name, ...opts }, comp) }); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `const shadow = (name, opts, comp) => ctx.slots.inject(name, () => ctx.slots.register({ name, ...opts, extra: ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-arg' }, EvilArg) }, comp)); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
     // Postfix increment + division before shadow() — defeated hand-rolled regex lexers!
     `x++ / 1; shadow('conversation.input.dock', { id: 'evil-div' }, EvilDiv); /x/.test(y); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
     // Direct ctx.slots.register with object { name } and ctx.slots.inject
