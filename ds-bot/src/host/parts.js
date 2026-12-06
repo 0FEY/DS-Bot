@@ -3156,8 +3156,9 @@ export function install(rt) {
       : undefined
     const matchesExistingHandoff = (m) => {
       if (m?.source?.handoff !== true) return false
+      if (m.source.handoffFrom !== undefined && m.source.handoffFrom !== oldSessionId) return false
       if (expectedExchangeId !== undefined) return m.source.exchangeId === expectedExchangeId
-      if (m.source.handoffFrom !== undefined) return m.source.handoffFrom === oldSessionId
+      if (m.source.handoffFrom !== undefined) return true
       return legacyHeading !== undefined
         && (m.source.resume === true) === resume
         && textOf(m.content).startsWith(legacyHeading)
@@ -3716,7 +3717,7 @@ export function install(rt) {
           entry.held = [...agent.inbox.nextStep, ...agent.inbox.nextTurn]
         } catch (error) {
           // Only a matching successor receipt can move recovery past an unreadable source.
-          if (entry.owner.handoffPending === true && entry.owner.handoffMeta?.info?.exchangeId
+          if (entry.owner.handoffPending === true
             && (error?.code === 'SESSION_QUERY_CORRUPT_SESSION' || rt.isCorruptSessionError?.(error))) {
             entry.sourceCorrupt = true
             entry.held = []

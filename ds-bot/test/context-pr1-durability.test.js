@@ -1426,6 +1426,35 @@ test('held recovery does not use an unrelated receipt for a corrupt part in a ch
   assert.equal(host.archived.some(([id]) => id === 'b'), false)
 })
 
+test('held recovery rejects a corrupt part receipt tagged for another part of the same exchange (#3349)', async (t) => {
+  const host = await makeCorruptHandoffChain(t)
+  host.agentOf('s2').session.snapshotEvents = () => [{
+    type: 'user/message',
+    data: { source: { kind: SOURCE_KIND, handoff: true, exchangeId: 'ex-corrupt', handoffFrom: 's1' } },
+  }]
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  assert.equal(host.state().switching.b?.handoffPending, true, 'a shared exchange does not identify the source part')
+  assert.equal(host.archived.some(([id]) => id === 'b'), false)
+})
+
+test('held recovery settles a corrupt idle part using its tagged receipt without a pending exchange ID (#3349)', async (t) => {
+  const host = await makeCorruptHandoffChain(t)
+  host.rt.state.switching.b.handoffMeta = { resume: false }
+  const fresh = host.agentOf('s2')
+  fresh.session.snapshotEvents = () => [{
+    type: 'user/message',
+    data: { source: { kind: SOURCE_KIND, handoff: true, exchangeId: 'generated-for-idle', handoffFrom: 'b' } },
+  }]
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  assert.equal(host.state().switching.b, undefined, 'the exact source receipt settles the idle handoff')
+  assert.deepEqual(fresh.calls, [], 'do not enqueue another handoff')
+  assert.ok(host.archived.some(([id]) => id === 'b'))
+})
+
 test('held recovery forwards newer saved input past an unconfirmed corrupt handoff (#3349)', async (t) => {
   const host = await makeCorruptHandoffChain(t)
   host.agentOf('s1').inbox.append('next-turn', createUserMessage({
