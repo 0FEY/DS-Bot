@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
+import { createServer as createTcpServer } from 'node:net'
 
 // A minimal RFC 6455 server for adapter tests: the handshake, masked frame
 // decode, unmasked send. Text only, no fragmentation beyond reassembly.
@@ -93,5 +94,135 @@ export function fakeWsServer({ onSocket, onRequest, checkUpgrade } = {}) {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => {
     const url = `ws://127.0.0.1:${server.address().port}`
     resolve({ server, url, sockets, close: () => { for (const ws of sockets) try { ws.close() } catch { /* down */ } server.closeAllConnections?.(); server.close() } })
+  }))
+}
+
+// ---- raw TCP blackhole harness -------------------------------------------
+
+const encodeFrame = (data, opcode) => {
+  const payload = Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8')
+  const length = payload.length
+  const head = length < 126 ? 2 : length < 65536 ? 4 : 10
+  const frame = Buffer.alloc(head + length)
+  frame[0] = 0x80 | opcode
+  if (length < 126) frame[1] = length
+  else if (length < 65536) { frame[1] = 126; frame.writeUInt16BE(length, 2) }
+  else { frame[1] = 127; frame.writeBigUInt64BE(BigInt(length), 2) }
+  payload.copy(frame, head)
+  return frame
+}
+
+// A raw RFC 6455 server on bare TCP, for blackhole tests: unlike fakeWsServer's
+// always-polite peer, every connection is driven by the test's own script, and
+// close frames are never answered on their own — a script that does nothing is
+// exactly a peer that blackholes the close handshake. `script(conn, index)`
+// runs once per connection right after the upgrade completes (or, for an index
+// listed in `hangUpgrade`, never runs at all: the HTTP request is left
+// unanswered, which is a peer stalled inside the WebSocket handshake). The conn
+// records `frames` (`{ opcode, payload }`, text as utf8 strings), `closeReceived`,
+// `sawUpgrade` and `closed`; the test can `conn.send(textOrBuffer)`,
+// `conn.sendClose(code)` or flip `conn.blackhole` whenever it wants. `closed`
+// flipping true is what proves the client reclaimed the transport: a client
+// that only close()s a blackholed peer leaks the TCP socket forever, while
+// terminate() destroys it and the 'close' event fires here.
+export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
+  const server = createTcpServer()
+  const connections = []
+  server.on('connection', (tcp) => {
+    const conn = {
+      index: connections.length,
+      tcp,
+      frames: [],
+      closed: false,
+      closeReceived: false,
+      upgraded: false,
+      sawUpgrade: false,
+      send(data) { if (!tcp.destroyed) tcp.write(encodeFrame(data, Buffer.isBuffer(data) ? 0x82 : 0x81)) },
+      sendClose(code = 1000) {
+        const payload = Buffer.alloc(2)
+        payload.writeUInt16BE(code, 0)
+        if (!tcp.destroyed) tcp.write(encodeFrame(payload, 0x88))
+      },
+    }
+    connections.push(conn)
+    // Node TCP sockets allow half-open connections: the client's terminate()
+    // destroys its end (a FIN arrives here as 'end'), and echoing that end is
+    // what a passively-closing server does — only then does 'close' fire. A
+    // client that merely close()s a blackholed peer never sends the FIN, so
+    // `closed` staying false is exactly the leaked-transport proof.
+    tcp.on('end', () => tcp.end())
+    tcp.on('close', () => { conn.closed = true })
+    tcp.on('error', () => {})
+    if (hangUpgrade(conn.index) === true) {
+      // Accept TCP, read nothing, answer nothing: the client stays inside the
+      // HTTP upgrade forever, or until its own deadline reclaims the socket.
+      // The data listener keeps the FIN flowing so the passive close above can
+      // complete once the client destroys its end.
+      tcp.on('data', () => {})
+      return
+    }
+    let raw = Buffer.alloc(0)
+    let upgraded = false
+    const pieces = []
+    tcp.on('data', (chunk) => {
+      raw = Buffer.concat([raw, chunk])
+      if (!upgraded) {
+        const text = raw.toString('latin1')
+        if (!text.includes('\r\n\r\n')) return
+        conn.sawUpgrade = /upgrade:\s*websocket/i.test(text)
+        const match = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(text)
+        const accept = createHash('sha1').update((match?.[1]?.trim() ?? '') + GUID).digest('base64')
+        upgraded = true
+        conn.upgraded = true
+        tcp.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n')
+        raw = Buffer.alloc(0)
+        script?.(conn, conn.index)
+        return
+      }
+      while (raw.length >= 2) {
+        const fin = (raw[0] & 0x80) !== 0
+        const opcode = raw[0] & 0x0f
+        const masked = (raw[1] & 0x80) !== 0
+        let length = raw[1] & 0x7f
+        let at = 2
+        if (length === 126) { if (raw.length < 4) break; length = raw.readUInt16BE(2); at = 4 }
+        else if (length === 127) { if (raw.length < 10) break; length = Number(raw.readBigUInt64BE(2)); at = 10 }
+        const maskAt = at
+        if (masked) at += 4
+        if (raw.length < at + length) break
+        let payload = raw.subarray(at, at + length)
+        if (masked) {
+          const mask = raw.subarray(maskAt, maskAt + 4)
+          payload = Buffer.from(payload)
+          for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
+        }
+        raw = raw.subarray(at + length)
+        if (opcode === 0 || opcode === 1 || opcode === 2) {
+          pieces.push(payload)
+          if (!fin) continue
+          const joined = Buffer.concat(pieces)
+          pieces.length = 0
+          payload = opcode === 1 ? joined.toString('utf8') : joined
+        }
+        conn.frames.push({ opcode, payload })
+        if (opcode === 8) conn.closeReceived = true
+        // onFrame fires for every frame, close frames included: whether a
+        // connection answers at all, and when it turns into a blackhole, is the
+        // script's own decision.
+        conn.onFrame?.({ opcode, payload })
+      }
+    })
+  })
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => {
+    const url = `ws://127.0.0.1:${server.address().port}`
+    resolve({
+      server,
+      url,
+      connections,
+      close: () => {
+        for (const conn of connections) { try { conn.tcp.destroy() } catch { /* down */ } }
+        server.close()
+      },
+    })
   }))
 }

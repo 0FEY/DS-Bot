@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 import discord from '../src/host/im/platforms/discord.js'
+import { rawWsServer } from './fake-ws.js'
 
 // In-memory Discord harness: a fake WebSocket class that records every constructor
 // URL, greets with an op-10 hello, and can be told to drop, refuse writes or skip
@@ -759,4 +760,157 @@ test('a fatal close detaches the socket and ignores late op 7/9/dispatch message
   assert.equal(socket.closeCalls.length, 0, 'late op 7/9 never invokes dropSocket on the detached socket')
   assert.equal(socket.sent.length, sentBefore, 'no heartbeats or identify frames fire after fatal close')
   assert.equal(messages.length, 0, 'late dispatch packets are ignored after fatal close')
+})
+
+// ---- real TCP blackhole tests ----------------------------------------------
+// These run the production socket class (`ws`, chosen automatically because no
+// fake WebSocket is injected) against a real loopback peer that blackholes
+// close frames. The server-side `closed` flag proves the client reclaimed the
+// TCP transport instead of leaking it in CLOSING forever; undici's WebSocket,
+// which the host passes in without this fix, has no terminate() and leaks.
+
+const rawDiscordEnv = (port, extraConfig = {}) => ({
+  fetch: async () => ({
+    ok: true, status: 200,
+    headers: { get: () => null },
+    json: async () => ({ url: `ws://127.0.0.1:${port}` }),
+    text: async () => JSON.stringify({ url: `ws://127.0.0.1:${port}` }),
+  }),
+  config: Object.keys(extraConfig).length > 0 ? extraConfig : undefined,
+  log: { warn() {} },
+})
+
+const discordHello = (interval = 150) => JSON.stringify({ op: 10, d: { heartbeat_interval: interval } })
+const discordReady = () => JSON.stringify({
+  op: 0, t: 'READY', s: 1,
+  d: { session_id: 'raw-s1', resume_gateway_url: 'ws://127.0.0.1:1', user: { id: '81', username: 'realbot' } },
+})
+// Script for a healthy gateway connection: hello, READY on identify, RESUMED on
+// resume, heartbeat ACKs. Used for every connection after the blackholed one.
+const healthyGateway = (conn) => {
+  conn.send(discordHello())
+  conn.onFrame = ({ payload }) => {
+    const packet = JSON.parse(payload)
+    if (packet.op === 2) conn.send(discordReady())
+    if (packet.op === 6) conn.send(JSON.stringify({ op: 0, t: 'RESUMED', s: 9, d: {} }))
+    if (packet.op === 1) conn.send(JSON.stringify({ op: 11, d: null }))
+  }
+}
+
+test('a blackholed gateway reclaims the dead TCP socket and reconnects (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello())
+      if (conn.index !== 0) healthyGateway(conn)
+      // Connection 0 blackholes after the hello: no identify reply, no heartbeat
+      // ACKs, and the close frame is read but never answered.
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.ok(first, 'the first connection reached the gateway')
+  assert.equal(await until(() => first.closeReceived, 150), true, 'the watchdog close() reached the blackholed peer')
+  assert.equal(await until(() => first.closed, 150), true, 'the blackholed TCP socket is reclaimed instead of leaked')
+  assert.equal(
+    await until(() => server.connections.length >= 2 && statuses.filter(s => s.state === 'ready').length >= 1, 150),
+    true, 'the bot reconnects on a fresh socket and reaches ready',
+  )
+  assert.equal(server.connections.length, 2, 'exactly one replacement socket — no reconnect storm')
+  await sleep(400)
+  assert.equal(server.connections.length, 2, 'the dead socket never resurrects a second reconnect')
+})
+
+test('a blackholed upgrade before hello times out, reclaims the socket and recovers', async (t) => {
+  const server = await rawWsServer({
+    hangUpgrade: index => index === 0,
+    script(conn) { healthyGateway(conn) },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port, { socketTimeoutMs: 150 }), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.ok(first, 'the first connection reached TCP')
+  assert.equal(await until(() => first.closed, 150), true, 'the stalled handshake is reclaimed instead of stranded forever')
+  assert.equal(
+    await until(() => server.connections.length >= 2 && statuses.some(s => s.state === 'ready'), 150),
+    true, 'the retry completes the upgrade and identifies',
+  )
+})
+
+test('an upgrade that completes but never delivers hello times out and recovers', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      if (conn.index !== 0) healthyGateway(conn)
+      // Connection 0 finishes the upgrade and then never speaks: no op 10 at all.
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port, { socketTimeoutMs: 150 }), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => server.connections[0])
+  assert.equal(await until(() => first.upgraded, 40), true, 'the upgrade itself completed')
+  assert.equal(await until(() => first.closed, 150), true, 'the hello-less socket is reclaimed')
+  assert.equal(
+    await until(() => server.connections.length >= 2 && statuses.some(s => s.state === 'ready'), 150),
+    true, 'the retry receives a hello and reaches ready',
+  )
+})
+
+test('a fatal 4004 close frame with blackholed FIN still reaches error on the production ws path', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(150))
+      if (conn.index !== 0) { healthyGateway(conn); return }
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady())
+          // The gateway refuses the session fatally, then the TCP peer blackholes:
+          // no close handshake answer, no FIN. The close frame itself did arrive,
+          // so 4004 must survive the bounded terminate() the watchdog needs to
+          // reclaim the transport — ws fires 'close' with the frame's real code.
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const port = server.server.address().port
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, rawDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 100), true, 'the session is ready before the fatal close')
+  const error = await until(() => statuses.find(s => s.state === 'error'), 200)
+  assert.ok(error, 'the fatal close code survives even though the FIN never comes')
+  assert.match(error.error, /4004/)
+  const first = server.connections[0]
+  assert.equal(await until(() => first.closed, 100), true, 'the fatally closed socket is still reclaimed')
+  await sleep(500)
+  assert.equal(server.connections.length, 1, 'a fatal close never reconnects, even through the watchdog')
+  assert.equal(statuses.at(-1)?.state, 'error')
 })

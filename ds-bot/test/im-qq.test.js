@@ -7,7 +7,7 @@ import { mock, test } from 'node:test'
 import { createRuntime } from '../index.js'
 import qq from '../src/host/im/platforms/qq.js'
 import { fakeContext } from './fake-ctx.js'
-import { fakeWsServer } from './fake-ws.js'
+import { fakeWsServer, rawWsServer } from './fake-ws.js'
 
 // A fake QQ open platform: /app/getAppAccessToken issues a token, /gateway the
 // fake socket URL, C2C and group @ events come from the test, and sends record
@@ -1116,4 +1116,117 @@ test('stop() during a 401 token refresh with a hung HTTP body immediately aborts
 
   assert.equal(await until(() => delivered.some(item => item.content === 'second reply'), 60), true, 'new connection delivered without waiting on old hung 401 refresh')
   assert.ok(Date.now() - handoffStarted < 3_000, 'send queue handoff unblocked immediately after stop()')
+})
+
+// ---- real TCP blackhole tests ----------------------------------------------
+// A gateway that blackholes close frames strands close() in CLOSING forever:
+// with Node's built-in WebSocket the close event never fires, QQ never
+// reconnects and every dead socket leaks its TCP transport. These tests run a
+// real loopback peer (rawWsServer) and the real production socket (`ws`); the
+// server-side `closed` flag is the proof that the client actually reclaimed
+// the socket, not just scheduled a reconnect.
+
+const blackholeEnv = (fake, extra = {}) => ({
+  ...env(fake),
+  config: { ...env(fake).config, ...extra },
+})
+
+test('a blackholed heartbeat is reclaimed server-side and the bot reconnects', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 150 } }))
+      if (conn.index === 0) {
+        // Blackhole after the hello: no identify reply, no heartbeat ACKs, and
+        // close frames are read but never answered.
+      } else {
+        conn.onFrame = ({ payload }) => {
+          const packet = JSON.parse(payload)
+          if (packet.op === 2) conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 's2', user: { id: '81', username: 'fakebot' } } }))
+          if (packet.op === 6) conn.send(JSON.stringify({ op: 0, t: 'RESUMED', s: 9, d: {} }))
+          if (packet.op === 1) conn.send(JSON.stringify({ op: 11, d: null }))
+        }
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  const statuses = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => first.sawUpgrade, 40), true, 'the first connection completed the upgrade')
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the watchdog close() reached the blackholed peer')
+  assert.equal(await until(() => first.closed, 120), true, 'the blackholed TCP socket is reclaimed instead of leaked')
+  assert.equal(await until(() => raw.connections.length >= 2 && statuses.some(status => status.state === 'ready'), 120), true, 'the bot reconnects and becomes ready again')
+  const beats = raw.connections[0].frames.filter(frame => frame.opcode === 1 && JSON.parse(frame.payload).op === 1)
+  assert.ok(beats.length >= 1, 'the dead socket was heartbeating before it blackholed')
+})
+
+test('a blackholed connect upgrade times out, reclaims the socket and recovers', async (t) => {
+  const raw = await rawWsServer({
+    hangUpgrade: index => index === 0,
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 's2', user: { id: '81', username: 'fakebot' } } }))
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  const statuses = []
+  const handle = qq.connect(FIELDS, blackholeEnv(fake, { socketTimeoutMs: 150 }), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.ok(first, 'the first connection reached TCP')
+  assert.equal(await until(() => first.closed, 120), true, 'the stalled handshake is reclaimed before the retry')
+  assert.equal(await until(() => raw.connections.length >= 2 && statuses.some(status => status.state === 'ready'), 120), true, 'the retry completes the upgrade and identifies')
+})
+
+test('a server-requested reconnect (op 7) over a blackholed close is not stranded', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+      if (conn.index === 0) {
+        conn.onFrame = ({ payload }) => {
+          const packet = JSON.parse(payload)
+          if (packet.op === 2) {
+            conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 's1', user: { id: '81', username: 'fakebot' } } }))
+            // The gateway asks for a reconnect right after READY, then blackholes:
+            // the client's close frame is read but never answered.
+            setTimeout(() => { if (!conn.tcp.destroyed) conn.send(JSON.stringify({ op: 7, d: null })) }, 30)
+            conn.onFrame = () => {}
+          }
+        }
+      } else {
+        conn.onFrame = ({ payload }) => {
+          const packet = JSON.parse(payload)
+          if (packet.op === 2) conn.send(JSON.stringify({ op: 0, t: 'READY', s: 2, d: { session_id: 's2', user: { id: '81', username: 'fakebot' } } }))
+          if (packet.op === 6) conn.send(JSON.stringify({ op: 0, t: 'RESUMED', s: 9, d: {} }))
+        }
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  const statuses = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the first socket reaches ready')
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the reconnect request is answered with a close frame')
+  assert.equal(await until(() => first.closed, 120), true, 'the blackholed close handshake does not pin the socket')
+  assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 160), true, 'the bot reconnects after the blackholed close')
 })

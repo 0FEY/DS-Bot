@@ -10,28 +10,12 @@ import {
   mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay } from './retry.js'
+import { socketClass, terminateSocket } from './socket.js'
 
-// Loaded on first socket so plugin startup skips `ws` when Slack is unused.
-// The production socket has to be `ws`, not Node's built-in WebSocket: the
-// built-in only has close(), which waits for the peer's close handshake, and a
-// gateway that accepts the upgrade, never speaks and blackholes close frames
-// leaves its TCP socket open on every reconnect forever. `ws` speaks the same
-// standard interface (constructor, addEventListener, readyState, send, close)
-// and adds terminate(), which destroys the transport at once.
-let wsModule
-const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
-// A test's own WebSocket class wins. Anything else — undefined, or Node's
-// built-in passed straight through by the host — is replaced by `ws`.
-const socketClass = (env) => env.WebSocket !== undefined && env.WebSocket !== null && env.WebSocket !== globalThis.WebSocket
-  ? Promise.resolve(env.WebSocket)
-  : loadWs()
-// Dropping a socket for good: terminate() when the implementation has it, so
-// the TCP transport dies even when the peer ignores close frames; close()
-// otherwise, which is all a standard socket (or a fake one in a test) can do.
-const teardown = (socket, code, reason) => {
-  if (typeof socket?.terminate === 'function') socket.terminate()
-  else socket?.close(code, reason)
-}
+// The production socket comes from socket.js: `ws` with terminate(), so a
+// gateway that blackholes close frames cannot leak its TCP transport on every
+// reconnect; a test's own WebSocket class still wins there.
+const teardown = terminateSocket
 
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000

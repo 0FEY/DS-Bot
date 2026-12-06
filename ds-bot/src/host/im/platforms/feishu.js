@@ -9,6 +9,7 @@
 import { chunkMarkdown } from '../format.js'
 import { createChatQueue, discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
+import { closeOrTerminate, socketClass } from './socket.js'
 
 const TEXT_LIMIT = 4000
 const SOCKET_TIMEOUT = 30_000
@@ -291,7 +292,7 @@ export default {
       pruneParts()
       const previous = socket
       socket = undefined
-      try { previous?.close(4001, 'reconnect') } catch { /* already gone */ }
+      closeOrTerminate(previous, 4001, 'reconnect')
       handlers.onStatus({ state: 'retrying', error })
       clearTimeout(reconnectTimer)
       reconnectTimer = setTimeout(() => { if (!stopped) void open() }, delay)
@@ -343,7 +344,11 @@ export default {
       try {
         const id = Number(new URL(url).searchParams.get('service_id') ?? 0)
         service = Number.isSafeInteger(id) && id >= 0 ? id : 0
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         next.binaryType = 'arraybuffer'
         socket = next
       } catch (error) {
@@ -558,7 +563,7 @@ export default {
         parts.clear()
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* not open */ }
+        closeOrTerminate(previous, 1000, 'stop')
       },
     }
   },

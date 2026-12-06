@@ -6,6 +6,7 @@
 import { chunkMarkdown } from '../format.js'
 import { discardBody, fetchTimeoutOf, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay } from './retry.js'
+import { closeOrTerminate, socketClass } from './socket.js'
 
 const API = 'https://discord.com/api/v10'
 const GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json'
@@ -14,6 +15,10 @@ const INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)
 const TEXT_LIMIT = 2000
 const CHANNEL_TITLES_MAX = 500
 const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014])
+// How long a fresh socket gets to deliver the gateway `hello` (op 10). Without
+// this deadline a server that accepts the upgrade but never speaks held the
+// connection in connecting forever: no close event, no heartbeat, no reconnect.
+const SOCKET_TIMEOUT = 30_000
 
 const apiBase = env => String(env.config?.api ?? API).replace(/\/+$/, '')
 const wsBase = env => String(env.config?.gateway ?? GATEWAY)
@@ -69,6 +74,7 @@ export default {
     const stopping = new AbortController()
     let socket
     let heartbeatTimer
+    let helloTimer
     let heartbeatAcked = true
     let sequence
     let sessionId
@@ -161,9 +167,15 @@ export default {
       // cannot strand the connection in `ready`.
       const nextGen = ++generation
       clearTimeout(heartbeatTimer)
+      clearTimeout(helloTimer)
+      helloTimer = undefined
       clearTimeout(reconnectTimer)
       socket = undefined
-      try { target.close(4000, reason) } catch { /* already gone */ }
+      // The polite close goes first so a fatal close code the peer already sent
+      // can still be delivered inside the bounded grace window; a peer that
+      // blackholes close frames gets its transport destroyed by the bounded
+      // terminate() fallback instead of leaking the socket forever.
+      closeOrTerminate(target, 4000, reason)
       handlers.onStatus({ state: 'connecting' })
       scheduleReconnect(nextGen)
     }
@@ -309,24 +321,38 @@ export default {
     const scheduleReconnect = (gen) => {
       if (stopped || generation !== gen) return
       clearTimeout(reconnectTimer)
-      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) open(sessionId !== undefined) }, retryDelay(reconnectAttempt++))
+      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open(sessionId !== undefined) }, retryDelay(reconnectAttempt++))
       reconnectTimer.unref?.()
     }
 
     let gatewayUrl
-    const open = (resume) => {
+    // A fresh socket gets a bounded window to deliver the gateway hello: a peer
+    // that accepts the upgrade (or stalls inside it) and never speaks otherwise
+    // strands the connection in connecting forever — no close event fires and
+    // no heartbeat has been scheduled yet. Past the deadline the socket is
+    // dropped like any dead one, which reclaims its transport and retries.
+    const socketTimeoutMs = Number(env.config?.socketTimeoutMs) > 0 ? Number(env.config.socketTimeoutMs) : SOCKET_TIMEOUT
+    const helloTimedOut = (gen, target) => dropSocket(gen, target, 'Hello timed out')
+    const open = async (resume) => {
       if (stopped) return
       const gen = ++generation
       clearTimeout(heartbeatTimer)
+      clearTimeout(helloTimer)
+      helloTimer = undefined
       clearTimeout(reconnectTimer)
       const previous = socket
       socket = undefined
-      try { previous?.close(1000, 'replaced') } catch { /* already gone */ }
+      closeOrTerminate(previous, 1000, 'replaced')
       const resuming = resume === true && resumeUrl !== undefined
       const url = resuming ? resumeUrl : gatewayUrl
       let next
       try {
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class; the same
+        // generation guard as every other await in this loop applies.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         socket = next
       } catch (error) {
         // A constructor that throws used to end the connection for good: no
@@ -347,6 +373,8 @@ export default {
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (Number.isSafeInteger(packet.s)) sequence = packet.s
         if (packet.op === 10) {
+          clearTimeout(helloTimer)
+          helloTimer = undefined
           const sent = send(gen, next, resume && sessionId
             ? { op: 6, d: { token, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token, intents: INTENTS, properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
@@ -390,13 +418,33 @@ export default {
         }
       })
       next.addEventListener('close', (event) => {
+        // A fatal close code means the token itself is refused, so it is honored
+        // even when it arrives on a socket the watchdog already detached: the
+        // reconnect that watchdog just scheduled would open a socket that
+        // identifies straight into the same refusal.
+        if (socket !== next) {
+          if (!stopped && FATAL_CLOSE_CODES.has(event?.code)) {
+            generation += 1
+            clearTimeout(heartbeatTimer)
+            clearTimeout(helloTimer)
+            helloTimer = undefined
+            clearTimeout(reconnectTimer)
+            sessionId = undefined
+            resumeUrl = undefined
+            sequence = undefined
+            handlers.onStatus({ state: 'error', error: `Discord closed the gateway (${event.code}${event?.reason ? `: ${event.reason}` : ''})` })
+          }
+          return
+        }
+        if (stopped || generation !== gen) return
         // The identity checks come first: a close event on a replaced socket must
         // not clear the live generation's heartbeat timer or double its reconnect.
         // Detach the socket and advance generation before branching so a fatal
         // close cannot be resurrected by a late message on the closed socket.
-        if (stopped || generation !== gen || socket !== next) return
         const nextGen = ++generation
         clearTimeout(heartbeatTimer)
+        clearTimeout(helloTimer)
+        helloTimer = undefined
         clearTimeout(reconnectTimer)
         socket = undefined
         const code = event?.code
@@ -411,6 +459,12 @@ export default {
         scheduleReconnect(nextGen)
       })
       next.addEventListener('error', () => {})
+      // The hello deadline is armed only after the socket exists: constructing
+      // it can throw, and a socket that never opens must not double with the
+      // close its refusal already produces.
+      clearTimeout(helloTimer)
+      helloTimer = setTimeout(() => helloTimedOut(gen, next), socketTimeoutMs)
+      helloTimer.unref?.()
     }
 
     handlers.onStatus({ state: 'connecting' })
@@ -423,7 +477,7 @@ export default {
       }
       if (stopped) return
       if (gatewayUrl === undefined) handlers.onStatus({ state: 'error', error: 'Discord gave no usable gateway URL' })
-      else open(false)
+      else void open(false)
     })()
 
     return {
@@ -491,11 +545,13 @@ export default {
         stopping.abort()
         generation += 1
         clearTimeout(heartbeatTimer)
+        clearTimeout(helloTimer)
+        helloTimer = undefined
         clearTimeout(reconnectTimer)
         channelTitles.clear()
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* socket may not be open */ }
+        closeOrTerminate(previous, 1000, 'stop')
       },
     }
   },

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 import feishu, { decodeFrame, encodeFrame } from '../src/host/im/platforms/feishu.js'
-import { fakeWsServer } from './fake-ws.js'
+import { fakeWsServer, rawWsServer } from './fake-ws.js'
 
 // Discovery uses the app credentials in the SDK's request shape. OpenAPI
 // calls still require the tenant token, not the tenantToken() result object.
@@ -1031,4 +1031,64 @@ test('a null or malformed frame payload is dropped with a warning, not an uncaug
   assert.equal(arrived.text, 'still here')
   assert.ok(warnings.length >= 2, 'both bad frames were logged')
   assert.ok(warnings.some(warning => /not an object/.test(warning)), 'the null payload was diagnosed')
+})
+
+// ---- real TCP blackhole tests ----------------------------------------------
+// The long connection is torn down with close() on every reconnect; a peer that
+// blackholes close frames strands the socket in CLOSING forever with Node's
+// built-in WebSocket and leaks its TCP transport on each reconnect. These run
+// the production socket (`ws`) against a real loopback peer: the server-side
+// `closed` flag is the proof the client actually reclaimed the transport.
+
+test('a server-requested reconnect over a blackholed close reclaims the socket and recovers', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      if (conn.index === 0) {
+        conn.onFrame = () => {
+          // Answer the first client ping, ask for a reconnect, then blackhole:
+          // the close frame the reconnect sends is read but never answered.
+          conn.send(encodeFrame({
+            SeqID: 1, LogID: 1, service: 100, method: 1,
+            headers: [{ key: 'type', value: 'reconnect' }],
+            payload: Buffer.from('{}'),
+          }))
+          conn.onFrame = undefined
+        }
+      }
+      // Later connections stay silent but healthy at TCP level; ready only needs open.
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeFeishu()
+  t.after(() => fake.close())
+  fake.replies['/callback/ws/endpoint'] = { result: { code: 0, msg: 'success', data: { URL: raw.url, ClientConfig: { PingInterval: 90 } } } }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the reconnect close() reached the blackholed peer')
+  assert.equal(await until(() => first.closed, 120), true, 'the blackholed TCP socket is reclaimed instead of leaked')
+  assert.equal(
+    await until(() => raw.connections.length >= 2 && statuses.filter(status => status.state === 'ready').length >= 2, 160),
+    true, 'the bot rediscovers the endpoint and reaches ready on a fresh socket',
+  )
+})
+
+test('stop() reclaims a blackholed long connection instead of leaking it', async (t) => {
+  const raw = await rawWsServer({
+    script() { /* a gateway that never speaks and never answers close frames */ },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeFeishu()
+  t.after(() => fake.close())
+  fake.replies['/callback/ws/endpoint'] = { result: { code: 0, msg: 'success', data: { URL: raw.url, ClientConfig: { PingInterval: 90 } } } }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the connection reaches ready on open')
+  handle.stop()
+  t.after(() => {})
+  assert.equal(await until(() => first.closeReceived, 60), true, 'stop() sent its close frame')
+  assert.equal(await until(() => first.closed, 120), true, 'stop() reclaims the transport even though the peer never answers')
 })
