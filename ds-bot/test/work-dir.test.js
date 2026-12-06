@@ -216,7 +216,8 @@ const approvalServices = (outcome, { policy = 'on-request', mode = 'workspace-wr
     },
   }
 }
-const notAllowed = path => `Working in ${path} was not allowed, so nothing changed. The user can make this change in the settings.`
+const FOLDER_SETTINGS_HINT = 'The user can allow it in Settings → Team → Bots → the Bot → Working folder → Browse folders…, or for the whole team in Settings → General → Team workspace.'
+const notAllowed = path => `Working in ${path} was not allowed, so nothing changed. ${FOLDER_SETTINGS_HINT}`
 
 test('DSH_HOME is read as DSH reads it', () => {
   const dsh = join(homedir(), '.dsh')
@@ -335,6 +336,20 @@ test('a folder outside the team workspace needs the user\'s approval', async (t)
   assert.equal(await third.tool('create_bot', { name: 'Builder', role: 'Build', instructions: 'Build', work_dir: third.project }, 'a'), `Created Builder, working in ${third.project}. It is greeting the user now.`)
   assert.deepEqual(third.created, [{ cwd: third.project }])
   assert.match(await third.tool('list_bots', {}, 'a'), new RegExp(`- Builder \\(Build, works in ${escapeRegExp(third.project)}\\)`))
+})
+
+// #1384: "The user can make this change in the settings" left users hunting for the entry
+// that allows a folder, so the refusal now names it.
+test('a refused folder names the settings entry that allows it (#1384)', async (t) => {
+  const { services } = approvalServices('rejected')
+  const { tool, created, state, project, stop } = await start({ services })
+  t.after(stop)
+  const refused = await tool('create_bot', { name: 'Builder', role: 'Build', instructions: 'Build', work_dir: project }, 'a')
+  assert.match(refused, /Settings → Team → Bots → the Bot → Working folder → Browse folders…/)
+  assert.match(refused, /Settings → General → Team workspace/)
+  assert.match(refused, new RegExp(`^Could not create the Bot: Working in ${escapeRegExp(project)} was not allowed, so nothing changed\\.`))
+  assert.deepEqual(created, [], 'the Bot is still not created')
+  assert.equal(Object.values(state().bots).some(bot => bot.name === 'Builder'), false, 'the refusal still refuses')
 })
 
 test('a group\'s folder holds for every member there; only the user or a Main Bot sets it', async (t) => {
@@ -958,7 +973,7 @@ test('a folder outside the workspace asks for approval, or throws when nobody ca
   const first = await start()
   t.after(first.stop)
   assert.equal(await first.tool('update_bot', { work_dir: first.project }, 'b'),
-    `Could not update the Bot: Working in ${first.project} needs the user's approval, and there is no way to ask for it here, so nothing changed. The user can make this change in the settings.`)
+    `Could not update the Bot: Working in ${first.project} needs the user's approval, and there is no way to ask for it here, so nothing changed. ${FOLDER_SETTINGS_HINT}`)
   assert.equal(first.state().bots.b.workDir, undefined)
 
   const approval = fakeApproval()
