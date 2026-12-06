@@ -4,9 +4,9 @@
 // never be consumed twice.
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, rmdirSync, unlinkSync } from 'node:fs'
-import { chmod, lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { chmod, link, lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { replaceFile, replaceFileSync, writeFileFlushed, writeFileFlushedSync } from './files.js'
+import { replaceFile, replaceFileSync, syncDir, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { decryptSecretRecord, encryptSecretRecord, isEncryptedSecretsFile } from './secrets-crypto.js'
 
 export const SECRET_REF_PREFIX = 'secret-ref:'
@@ -19,6 +19,7 @@ const SALT_BYTES = 32
 const MAX_RESTORE_BYTES = 64 * 1024
 const SF_FILE_RE = /^sf-(?:([a-z0-9_]{1,32})-)?([0-9a-f]{32})\.secret$/
 const CONSUMING_REF_RE = /\.json\.consuming-[A-Za-z0-9-]+$/
+const LINK_UNSUPPORTED = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP'])
 
 export function isSecretRef(value) {
   return typeof value === 'string' && SECRET_REF_PATTERN.test(value)
@@ -92,29 +93,50 @@ export function createSecretRefs({
     if (corruptedBytes !== null) {
       warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', corruptedBytes)
       await atomicWritePrivate(saltPath, fresh)
+      await syncDir(refsDir)
       cachedSalt = fresh
       return fresh
     }
+    const temp = `${saltPath}.${process.pid}.${randomBytes(6).toString('hex')}.partial`
     try {
-      await writeFileFlushed(saltPath, fresh, { flag: 'wx', mode: 0o600 })
-      try { await chmod(saltPath, 0o600) } catch {}
-      cachedSalt = fresh
-      return fresh
-    } catch (error) {
-      if (error?.code === 'EEXIST') {
-        const existing = await readFile(saltPath)
-        if (existing.length === SALT_BYTES) {
-          try { await chmod(saltPath, 0o600) } catch {}
-          cachedSalt = existing
-          return existing
+      await writeFileFlushed(temp, fresh, { flag: 'wx', mode: 0o600 })
+      try { await chmod(temp, 0o600) } catch {}
+      let published = false
+      try {
+        await link(temp, saltPath)
+        published = true
+      } catch (error) {
+        if (LINK_UNSUPPORTED.has(error?.code)) {
+          try {
+            await writeFileFlushed(saltPath, fresh, { flag: 'wx', mode: 0o600 })
+            published = true
+          } catch (fallbackError) {
+            if (fallbackError?.code !== 'EEXIST') throw fallbackError
+          }
+        } else if (error?.code !== 'EEXIST') {
+          throw error
         }
-        warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', existing.length)
-        await atomicWritePrivate(saltPath, fresh)
+      }
+      if (published) {
+        try { await chmod(saltPath, 0o600) } catch {}
+        await syncDir(refsDir)
         cachedSalt = fresh
         return fresh
       }
-      throw error
+    } finally {
+      await unlink(temp).catch(() => {})
     }
+    const existing = await readFile(saltPath)
+    if (existing.length === SALT_BYTES) {
+      try { await chmod(saltPath, 0o600) } catch {}
+      cachedSalt = existing
+      return existing
+    }
+    warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', existing.length)
+    await atomicWritePrivate(saltPath, fresh)
+    await syncDir(refsDir)
+    cachedSalt = fresh
+    return fresh
   }
 
   async function atomicWritePrivate(filePath, contents) {

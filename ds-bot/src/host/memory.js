@@ -27,13 +27,13 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { REPLY_KIND } from './constants.js'
 import { isActiveTask, openSessions } from './threads.js'
-import { replaceFile, replaceFileSync, writeFileFlushed, writeFileFlushedSync } from './files.js'
+import { replaceFile, replaceFileSync, syncDir, syncFile, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { stableCacheKey } from './cache-key.js'
 import { inside, pendingPath, read as readPending, readAsync as readPendingAsync, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
@@ -379,6 +379,21 @@ export function install(rt) {
     return lease
   }
 
+  function collectCreatedDirs(dirs, firstCreated, dir) {
+    if (firstCreated === undefined) return
+    const stop = resolve(firstCreated)
+    let cur = resolve(dir)
+    while (true) {
+      dirs.add(cur)
+      if (cur === stop) break
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+    const anchor = dirname(stop)
+    if (anchor !== stop) dirs.add(anchor)
+  }
+
   async function writeText(path, text, check, lease) {
     const useLease = leaseAware()
     const activeLease = lease !== undefined ? lease : captureWriteLease('memory')
@@ -387,11 +402,12 @@ export function install(rt) {
       check?.()
     }
     fence()
-    await mkdir(dirname(path), { recursive: true })
+    const dir = dirname(path)
+    const firstCreated = await mkdir(dir, { recursive: true })
     // The temporary name sits next to the file and stays short however long the
     // file's own name is: a legal name near the system's per-name limit must
     // still write, and one made of the whole path would not.
-    const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
+    const temp = join(dir, `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     try {
       await writeFileFlushed(temp, text, 'utf8')
       fence()
@@ -400,6 +416,7 @@ export function install(rt) {
       await unlink(temp).catch(() => {})
       throw error
     }
+    return firstCreated
   }
   let writing = Promise.resolve()
   const queued = (job) => {
@@ -431,32 +448,64 @@ export function install(rt) {
   // recovering an interrupted change produces the exact same bytes on disk.
   async function applySteps(steps, lease) {
     const activeLease = lease !== undefined ? lease : captureWriteLease('memory')
+    const requiredDirs = new Set()
+    const optionalDirs = new Set()
     for (const step of steps) {
       assertWriteLease(activeLease, 'memory')
       const path = inside(root, step.path)
       if (step.action === 'remove') {
         assertWriteLease(activeLease, 'memory')
         await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
+        optionalDirs.add(resolve(dirname(path)))
       } else if (step.action === 'append') {
-        await mkdir(dirname(path), { recursive: true })
+        const dir = dirname(path)
+        const firstCreated = await mkdir(dir, { recursive: true })
         const size = await statSizeAsync(path)
         if (size < step.offset) throw new Error(`Cannot append to ${step.path} at offset ${step.offset}: file size is ${size}`)
         assertWriteLease(activeLease, 'memory')
         if (size > step.offset) await truncate(path, step.offset)
         assertWriteLease(activeLease, 'memory')
         await appendFile(path, step.text, { encoding: 'utf8', flush: true })
+        requiredDirs.add(resolve(dir))
+        collectCreatedDirs(requiredDirs, firstCreated, dir)
       } else if (step.action === 'truncate') {
         if (step.offset === 0) {
           assertWriteLease(activeLease, 'memory')
           await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
+          optionalDirs.add(resolve(dirname(path)))
         } else {
-          const size = await statSizeAsync(path)
           assertWriteLease(activeLease, 'memory')
-          if (size > step.offset) await truncate(path, step.offset)
+          let fh
+          try {
+            fh = await openFile(path, 'r+')
+          } catch (error) {
+            if (error?.code !== 'ENOENT') throw error
+          }
+          if (fh !== undefined) {
+            try {
+              const { size } = await fh.stat()
+              assertWriteLease(activeLease, 'memory')
+              if (size > step.offset) await fh.truncate(step.offset)
+              await fh.sync()
+            } finally {
+              await fh.close().catch(() => {})
+            }
+          }
         }
       } else {
-        await writeText(path, step.text, undefined, activeLease)
+        const firstCreated = await writeText(path, step.text, undefined, activeLease)
+        requiredDirs.add(resolve(dirname(path)))
+        collectCreatedDirs(requiredDirs, firstCreated, dirname(path))
       }
+    }
+    for (const dir of requiredDirs) {
+      assertWriteLease(activeLease, 'memory')
+      await syncDir(dir)
+    }
+    for (const dir of optionalDirs) {
+      if (requiredDirs.has(dir)) continue
+      assertWriteLease(activeLease, 'memory')
+      await syncDir(dir).catch(error => { if (error?.code !== 'ENOENT') throw error })
     }
   }
 
@@ -540,6 +589,12 @@ export function install(rt) {
     const { path, torn } = journalFor(row.scope, row.op)
     const { start, text } = await journalTailAsync(path)
     if (journalled(text, row.id)) {
+      // A row readable from the OS page cache after an earlier fsync EIO is not
+      // durable yet; explicitly sync the journal and its directory before the WAL
+      // caller may remove pending.json.
+      assertWriteLease(activeLease, 'memory/journal')
+      await syncFile(path)
+      await syncDir(dirname(path))
       rememberRow(row)
       return false
     }
@@ -547,25 +602,25 @@ export function install(rt) {
     const half = text.slice(cut)
     const line = JSON.stringify(row)
     assertWriteLease(activeLease, 'memory/journal')
-    await mkdir(dirname(path), { recursive: true })
+    const journalDir = dirname(path)
+    const firstCreated = await mkdir(journalDir, { recursive: true })
+    const journalDirs = new Set([resolve(journalDir)])
+    collectCreatedDirs(journalDirs, firstCreated, journalDir)
     assertWriteLease(activeLease, 'memory/journal')
     if (half === '') {
       await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
-      rememberRow(row)
-      return true
-    }
-    if (whole(half)) {
+    } else if (whole(half)) {
       // A whole row that lost its newline: it is ended, and the row after it starts
       // on a line of its own.
       await appendFile(path, `\n${line}\n`, { encoding: 'utf8', flush: true })
-      rememberRow(row)
-      return true
+    } else {
+      await appendFile(torn, `${half}\n`, { encoding: 'utf8', flush: true })
+      assertWriteLease(activeLease, 'memory/journal')
+      await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
+      assertWriteLease(activeLease, 'memory/journal')
+      await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
     }
-    await appendFile(torn, `${half}\n`, { encoding: 'utf8', flush: true })
-    assertWriteLease(activeLease, 'memory/journal')
-    await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
-    assertWriteLease(activeLease, 'memory/journal')
-    await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
+    for (const dir of journalDirs) await syncDir(dir)
     rememberRow(row)
     return true
   }
@@ -1062,16 +1117,22 @@ export function install(rt) {
     // The record has to be readable back, so its size is checked before the change
     // is accepted: a record that cannot be read would stop the memory for good.
     const text = serializePending(record)
-    await writeText(pendingPath(root), text, signal === undefined ? undefined : () => {
+    const pendingFile = pendingPath(root)
+    const pendingDir = dirname(pendingFile)
+    const pendingCreated = await writeText(pendingFile, text, signal === undefined ? undefined : () => {
       signal.throwIfAborted()
       if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
     }, lease)
+    const pendingDirs = new Set([resolve(pendingDir)])
+    collectCreatedDirs(pendingDirs, pendingCreated, pendingDir)
+    for (const dir of pendingDirs) await syncDir(dir)
     try {
       await applySteps(steps, lease)
       await journalRow(record.row, lease)
       droppedCache.clear()
       assertWriteLease(lease, 'memory')
-      await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
+      await unlink(pendingFile).catch(error => { if (error?.code !== 'ENOENT') throw error })
+      await syncDir(pendingDir)
     } catch (error) {
       rt.warn('ds-bot: memory change %s is pending: %s', id, error)
       throw error
@@ -1086,12 +1147,14 @@ export function install(rt) {
     const lease = captureWriteLease('memory/recover')
     const record = await readPendingAsync(root)
     if (record === undefined) return
+    const pendingFile = pendingPath(root)
     assertWriteLease(lease, 'memory/recover')
     await applySteps(record.steps, lease)
     await journalRow(record.row, lease)
     droppedCache.clear()
     assertWriteLease(lease, 'memory/recover')
-    await unlink(pendingPath(root)).catch(error => { if (error?.code !== 'ENOENT') throw error })
+    await unlink(pendingFile).catch(error => { if (error?.code !== 'ENOENT') throw error })
+    await syncDir(dirname(pendingFile))
   }
 
   // The recovery runs in the writer's line, so it never runs beside a change that is
