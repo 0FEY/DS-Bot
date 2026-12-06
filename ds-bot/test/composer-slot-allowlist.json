@@ -1,0 +1,79 @@
+{
+  "allowed": {
+    "desktopCardDock": [
+      "dock:app-access:component:MemoAppAccessDock",
+      "dock:approval:component:MemoApprovalDock",
+      "dock:btw:component:MemoBtwDock",
+      "dock:classic-plan:component:MemoClassicPlanReviewDock",
+      "dock:classic-question:component:MemoClassicQuestionDock",
+      "dock:computer-handoff:component:MemoComputerHandoffDock",
+      "dock:connector:component:MemoConnectorDock",
+      "dock:handoff:component:MemoHandoffDock",
+      "dock:learning:component:MemoLearningDock",
+      "dock:mail:component:MemoMailDock",
+      "dock:member:component:MemoMemberDock",
+      "dock:model-choice:component:MemoModelChoiceDock",
+      "dock:question:component:MemoQuestionDock",
+      "dock:secret:component:MemoSecretDock",
+      "dock:widget:component:MemoWidgetDock",
+      "dock:work-pause:component:MemoWorkPauseDock"
+    ],
+    "desktopChatRoot": [
+      "component:ClassicSessionBar",
+      "component:ClassicStatsFooter",
+      "component:TextSelectionOverlay",
+      "ident:composer",
+      "ident:transcript",
+      "tag:div.dsb-classic-panels",
+      "tag:div.dsb-dropzone"
+    ],
+    "desktopClassicConv": [
+      "ident:composer",
+      "ident:transcript"
+    ],
+    "desktopComposerRoot": [
+      "component:CardDock",
+      "component:Composer",
+      "component:MemoSubagentReadOnlyBar",
+      "dock:queue:component:MemoDesktopQueueDock"
+    ],
+    "desktopComposerWrap": [
+      "component:ComposerMenu",
+      "component:FailedSendBar",
+      "tag:div.dsb-composer",
+      "tag:div.dsb-composer-notice",
+      "tag:p.dsb-composer-error"
+    ],
+    "dshComposerDock": [
+      "activity:Nothing",
+      "btw:BtwDock",
+      "usage:Nothing"
+    ],
+    "dshInputDock": [
+      "bot-computer-app:AppAccessDock",
+      "bot-computer-handoff:ComputerHandoffDock",
+      "bot-connector:ConnectorDock",
+      "bot-handoff:HandoffDock",
+      "bot-learning:LearningDock",
+      "bot-mail:MailDock",
+      "bot-members:MemberDock",
+      "bot-model:ModelChoiceDock",
+      "bot-paste:PasteDock",
+      "bot-question:QuestionDock",
+      "bot-secret:SecretDock",
+      "bot-view:WidgetDock",
+      "bot-work-pause:WorkPauseDock",
+      "queue:SessionQueueDock"
+    ]
+  },
+  "forbiddenLegacy": {
+    "desktopComposerRoot": {
+      "dock:classic-goal:component:ClassicGoalDock": 1,
+      "dock:todo:component:TodoDock": 1
+    },
+    "desktopComposerWrap": {
+      "component:ClassicGoalDock": 1,
+      "component:TodoDock": 1
+    }
+  }
+}

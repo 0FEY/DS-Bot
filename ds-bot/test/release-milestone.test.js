@@ -228,6 +228,118 @@ describe('release milestone gate', () => {
       milestones: openMilestones,
     })
     assert.equal(mainPrOk.ok, true)
+
+    // UI composer-slot allowlist expansion and debt increases are blocked without ui-slot-approved.
+    const baseAllowlist = {
+      allowed: { desktopComposerRoot: ['component:CardDock', 'component:Composer'] },
+      forbiddenLegacy: { desktopComposerRoot: { 'dock:todo:component:TodoDock': 1 } },
+    }
+    const expandedAllowlist = {
+      allowed: { desktopComposerRoot: ['component:CardDock', 'component:Composer', 'dock:progress:component:ProgressBar'] },
+      forbiddenLegacy: { desktopComposerRoot: { 'dock:todo:component:TodoDock': 1 } },
+    }
+    const shrunkAllowlist = {
+      allowed: { desktopComposerRoot: ['component:CardDock', 'component:Composer'] },
+      forbiddenLegacy: {},
+    }
+
+    const blockedExpand = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: [],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+        allowlistTouched: true,
+        baseAllowlist,
+        headAllowlist: expandedAllowlist,
+      },
+    })
+    assert.equal(blockedExpand.ok, false)
+    assert.equal(blockedExpand.blockedByUiGuard, true)
+    assert.match(blockedExpand.summary, /ProgressBar/)
+
+    // Shrinking forbiddenLegacy passes without extra labels.
+    const shrunkOk = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: [],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+        allowlistTouched: true,
+        baseAllowlist,
+        headAllowlist: shrunkAllowlist,
+      },
+    })
+    assert.equal(shrunkOk.ok, true)
+
+    // Explicit maintainer ui-slot-approved label unblocks an intentional slot addition.
+    const approvedExpand = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: ['ui-slot-approved'],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+        allowlistTouched: true,
+        baseAllowlist,
+        headAllowlist: expandedAllowlist,
+      },
+    })
+    assert.equal(approvedExpand.ok, true)
+
+    // Increasing UI architecture debt is blocked; lowering debt passes.
+    const baseDebt = { dialogs: { 'app/ui/src/a.js': { "role:'dialog'": 1 } } }
+    const higherDebt = { dialogs: { 'app/ui/src/a.js': { "role:'dialog'": 2 } } }
+    const lowerDebt = { dialogs: {} }
+    const blockedDebt = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: [],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/ui-architecture-debt.json'],
+        debtTouched: true,
+        baseDebt,
+        headDebt: higherDebt,
+      },
+    })
+    assert.equal(blockedDebt.ok, false)
+    assert.equal(blockedDebt.blockedByUiGuard, true)
+
+    const loweredDebtOk = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: [],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/ui-architecture-debt.json'],
+        debtTouched: true,
+        baseDebt,
+        headDebt: lowerDebt,
+      },
+    })
+    assert.equal(loweredDebtOk.ok, true)
+
+    // Editing composer-slot-guard alongside composer-area.js requires ui-slot-approved.
+    const guardTamperBlocked = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: [],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/scripts/composer-slot-guard.mjs', 'app/ui/src/composer-area.js'],
+      },
+    })
+    assert.equal(guardTamperBlocked.ok, false)
+    assert.equal(guardTamperBlocked.reasons[0].code, 'ui-guard-modified-with-composer')
   })
 
   it('verifies HTTP pagination, same-origin guard, dev-fixed issue detection, fork restricted-token fallback, and CLI exit codes', async (t) => {

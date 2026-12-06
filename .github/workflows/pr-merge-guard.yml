@@ -59,13 +59,85 @@ jobs:
             }
 
             const currentVersion = JSON.parse(fs.readFileSync(pkgPath, 'utf8')).version;
-            const { evaluatePrMergeGuard } = await import(pathToFileURL(guardPath).href);
+            const {
+              COMPOSER_SLOT_ALLOWLIST_FILE,
+              COMPOSER_SLOT_GUARD_FILES,
+              UI_ARCH_DEBT_FILE,
+              evaluatePrMergeGuard,
+            } = await import(pathToFileURL(guardPath).href);
             const openMilestones = await github.paginate(github.rest.issues.listMilestones, {
               owner,
               repo,
               state: 'open',
               per_page: 100,
             });
+
+            async function readRepoJson(targetOwner, targetRepo, filePath, ref) {
+              try {
+                const { data } = await github.rest.repos.getContent({
+                  owner: targetOwner,
+                  repo: targetRepo,
+                  path: filePath,
+                  ref,
+                });
+                if (!data || Array.isArray(data) || !data.content) return null;
+                return JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
+              } catch (err) {
+                if (err?.status === 404) return null;
+                throw err;
+              }
+            }
+
+            async function inspectPrUiGuard(pr) {
+              const prFiles = await github.paginate(github.rest.pulls.listFiles, {
+                owner,
+                repo,
+                pull_number: pr.number,
+                per_page: 100,
+              });
+              const changedFiles = prFiles.map((f) => String(f.filename || ''));
+              const allowlistTouched = changedFiles.includes(COMPOSER_SLOT_ALLOWLIST_FILE);
+              const debtTouched = changedFiles.includes(UI_ARCH_DEBT_FILE);
+              const guardScriptTouched = COMPOSER_SLOT_GUARD_FILES.some((f) => changedFiles.includes(f));
+              if (!allowlistTouched && !debtTouched && !guardScriptTouched) return null;
+
+              const baseRef = pr.base?.sha || pr.base?.ref || 'dev';
+              const headOwner = pr.head?.repo?.owner?.login || owner;
+              const headRepo = pr.head?.repo?.name || repo;
+              const headRef = pr.head?.sha;
+
+              let baseAllowlist = null;
+              let headAllowlist = null;
+              if (allowlistTouched) {
+                baseAllowlist = await readRepoJson(owner, repo, COMPOSER_SLOT_ALLOWLIST_FILE, baseRef);
+                try {
+                  headAllowlist = headRef ? await readRepoJson(headOwner, headRepo, COMPOSER_SLOT_ALLOWLIST_FILE, headRef) : null;
+                } catch {
+                  headAllowlist = null;
+                }
+              }
+
+              let baseDebt = null;
+              let headDebt = null;
+              if (debtTouched) {
+                baseDebt = await readRepoJson(owner, repo, UI_ARCH_DEBT_FILE, baseRef);
+                try {
+                  headDebt = headRef ? await readRepoJson(headOwner, headRepo, UI_ARCH_DEBT_FILE, headRef) : null;
+                } catch {
+                  headDebt = null;
+                }
+              }
+
+              return {
+                changedFiles,
+                allowlistTouched,
+                baseAllowlist,
+                headAllowlist,
+                debtTouched,
+                baseDebt,
+                headDebt,
+              };
+            }
 
             async function publishStatus(prNumber, sha, verdict) {
               if (!sha) return;
@@ -100,12 +172,14 @@ jobs:
                 `- **Current \`dev\` version**: \`v${currentVersion}\``,
               ];
               for (const pr of openDevPrs) {
+                const uiGuard = await inspectPrUiGuard(pr);
                 const verdict = evaluatePrMergeGuard({
                   baseRef: String(pr.base?.ref || 'dev'),
                   labels: Array.isArray(pr.labels) ? pr.labels : [],
                   prMilestoneTitle: pr.milestone?.title ?? null,
                   currentVersion,
                   milestones: openMilestones,
+                  uiGuard,
                 });
                 await publishStatus(pr.number, pr.head?.sha, verdict);
                 summaryLines.push(
@@ -132,12 +206,14 @@ jobs:
               return;
             }
 
+            const uiGuard = await inspectPrUiGuard(livePr);
             const verdict = evaluatePrMergeGuard({
               baseRef: String(livePr.base?.ref || ''),
               labels: Array.isArray(livePr.labels) ? livePr.labels : [],
               prMilestoneTitle: livePr.milestone?.title ?? null,
               currentVersion,
               milestones: openMilestones,
+              uiGuard,
             });
 
             await publishStatus(prNumber, livePr.head?.sha, verdict);

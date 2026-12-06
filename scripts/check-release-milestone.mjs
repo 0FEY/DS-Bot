@@ -17,6 +17,18 @@ import { fileURLToPath } from 'node:url'
 export const DEFAULT_REPO = 'Fei-Craft/DS-Bot'
 export const DEFAULT_API_BASE = 'https://api.github.com'
 export const PRODUCT_OK_LABEL = 'needs-product-ok'
+export const UI_SLOT_APPROVED_LABEL = 'ui-slot-approved'
+export const COMPOSER_SLOT_ALLOWLIST_FILE = 'ds-bot/test/composer-slot-allowlist.json'
+export const UI_ARCH_DEBT_FILE = 'ds-bot/test/ui-architecture-debt.json'
+export const COMPOSER_SLOT_GUARD_FILES = Object.freeze([
+  'ds-bot/scripts/composer-slot-guard.mjs',
+  'ds-bot/test/composer-slot-guard.test.js',
+])
+export const COMPOSER_MOUNT_FILES = Object.freeze([
+  'app/ui/src/composer-area.js',
+  'app/ui/src/chat.js',
+  'ds-bot/src/client/index.js',
+])
 export const RELEASE_BLOCKER_LABEL = 'release-blocker'
 export const P0_LABEL = 'p0'
 
@@ -655,9 +667,115 @@ export function resolveActiveDevMilestone(currentVersion, milestones = []) {
 }
 
 /**
+ * Evaluate whether a PR expands the closed composer-slot allowlist, increases UI architecture debt,
+ * or edits the composer-slot guard itself alongside composer mount files.
+ *
+ * Shrinking allowlists / lowering debt is always allowed. Any expansion requires an explicit
+ * maintainer `ui-slot-approved` label so neither an agent nor a large sweep PR can silently
+ * add a new composer dock or weaken the guard.
+ */
+export function evaluateUiGuardChanges({
+  changedFiles = [],
+  baseAllowlist = null,
+  headAllowlist = null,
+  allowlistTouched = false,
+  baseDebt = null,
+  headDebt = null,
+  debtTouched = false,
+  labels = [],
+} = {}) {
+  const normalizedLabels = labels.map(l => (typeof l === 'string' ? l : String(l?.name ?? ''))).filter(Boolean)
+  const hasUiSlotApproved = normalizedLabels.some(name => name.toLowerCase() === UI_SLOT_APPROVED_LABEL)
+  const files = new Set((changedFiles ?? []).map(f => String(f ?? '').replaceAll('\\', '/')))
+  const reasons = []
+  const expandedSlots = []
+  const increasedDebt = []
+
+  if (allowlistTouched && baseAllowlist !== null) {
+    if (!headAllowlist || typeof headAllowlist !== 'object') {
+      reasons.push({
+        code: 'ui-slot-allowlist-expansion',
+        message: `${COMPOSER_SLOT_ALLOWLIST_FILE} was deleted or is invalid JSON; restore a valid allowlist or get maintainer "${UI_SLOT_APPROVED_LABEL}" sign-off.`,
+      })
+    } else {
+      const baseAllowed = baseAllowlist.allowed ?? {}
+      const headAllowed = headAllowlist.allowed ?? {}
+      for (const [surface, headSlots] of Object.entries(headAllowed)) {
+        const baseSet = new Set(Array.isArray(baseAllowed[surface]) ? baseAllowed[surface] : [])
+        for (const slot of Array.isArray(headSlots) ? headSlots : []) {
+          if (!baseSet.has(slot)) expandedSlots.push(`${surface}:${slot}`)
+        }
+      }
+      const baseLegacy = baseAllowlist.forbiddenLegacy ?? {}
+      const headLegacy = headAllowlist.forbiddenLegacy ?? {}
+      for (const [surface, headMap] of Object.entries(headLegacy)) {
+        const baseMap = baseLegacy[surface] ?? {}
+        for (const [slot, count] of Object.entries(headMap ?? {})) {
+          if (Number(count) > Number(baseMap[slot] ?? 0)) {
+            expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (${baseMap[slot] ?? 0}->${count})`)
+          }
+        }
+      }
+      if (expandedSlots.length > 0 && !hasUiSlotApproved) {
+        reasons.push({
+          code: 'ui-slot-allowlist-expansion',
+          message: `PR expands composer-slot allowlist (${expandedSlots.join(', ')}). Persistent status belongs in DynamicIsland; adding a composer-adjacent slot requires explicit maintainer "${UI_SLOT_APPROVED_LABEL}" label.`,
+        })
+      }
+    }
+  }
+
+  if (debtTouched && baseDebt !== null) {
+    if (!headDebt || typeof headDebt !== 'object') {
+      reasons.push({
+        code: 'ui-debt-increase',
+        message: `${UI_ARCH_DEBT_FILE} was deleted or is invalid JSON; restore a valid debt baseline or get maintainer "${UI_SLOT_APPROVED_LABEL}" sign-off.`,
+      })
+    } else {
+      for (const [kind, headFiles] of Object.entries(headDebt)) {
+        const baseFiles = baseDebt[kind] ?? {}
+        for (const [file, headValues] of Object.entries(headFiles ?? {})) {
+          const baseValues = baseFiles[file] ?? {}
+          for (const [value, count] of Object.entries(headValues ?? {})) {
+            const prev = Number(baseValues[value] ?? 0)
+            const next = Number(count ?? 0)
+            if (next > prev) increasedDebt.push(`${kind}:${file}:${value} (${prev}->${next})`)
+          }
+        }
+      }
+      if (increasedDebt.length > 0 && !hasUiSlotApproved) {
+        reasons.push({
+          code: 'ui-debt-increase',
+          message: `PR increases UI architecture debt (${increasedDebt.join(', ')}). Use canonical ui/ carriers instead of raising ${UI_ARCH_DEBT_FILE} (requires "${UI_SLOT_APPROVED_LABEL}" if intentional).`,
+        })
+      }
+    }
+  }
+
+  const touchedGuardScript = COMPOSER_SLOT_GUARD_FILES.some(f => files.has(f))
+  const touchedMountFile = COMPOSER_MOUNT_FILES.some(f => files.has(f))
+  if (touchedGuardScript && touchedMountFile && !hasUiSlotApproved) {
+    reasons.push({
+      code: 'ui-guard-modified-with-composer',
+      message: `PR edits composer-slot-guard alongside composer mount files; split guard changes or obtain maintainer "${UI_SLOT_APPROVED_LABEL}" label.`,
+    })
+  }
+
+  return {
+    ok: reasons.length === 0,
+    hasUiSlotApproved,
+    expandedSlots,
+    increasedDebt,
+    reasons,
+  }
+}
+
+/**
  * Pure PR merge-guard evaluation:
  *   1. Blocks any PR carrying the `needs-product-ok` label.
  *   2. Blocks any PR targeting `dev` whose Milestone is ahead of the active `dev` release Milestone.
+ *   3. Blocks any PR expanding the composer-slot allowlist, raising UI architecture debt,
+ *      or editing composer-slot-guard alongside composer mount files without `ui-slot-approved`.
  */
 export function evaluatePrMergeGuard({
   baseRef,
@@ -665,6 +783,7 @@ export function evaluatePrMergeGuard({
   prMilestoneTitle = null,
   currentVersion,
   milestones = [],
+  uiGuard = null,
 }) {
   const normalizedLabels = labels.map(l => (typeof l === 'string' ? l : String(l?.name ?? ''))).filter(Boolean)
   const reasons = []
@@ -675,6 +794,11 @@ export function evaluatePrMergeGuard({
       code: 'needs-product-ok',
       message: `PR has the "${PRODUCT_OK_LABEL}" label and requires maintainer product sign-off before merging.`,
     })
+  }
+
+  const uiGuardVerdict = uiGuard ? evaluateUiGuardChanges({ ...uiGuard, labels: normalizedLabels }) : null
+  if (uiGuardVerdict && !uiGuardVerdict.ok) {
+    reasons.push(...uiGuardVerdict.reasons)
   }
 
   let activeMilestone = null
@@ -709,6 +833,8 @@ export function evaluatePrMergeGuard({
       ok: false,
       blockedByProductOk: hasNeedsProductOk,
       blockedByFutureMilestone: reasons.some(r => r.code === 'future-milestone'),
+      blockedByUiGuard: Boolean(uiGuardVerdict && !uiGuardVerdict.ok),
+      uiGuard: uiGuardVerdict,
       activeMilestone,
       prMilestone: prMilestoneParsed?.tag ?? prMilestoneTitle ?? null,
       reasons,
@@ -720,6 +846,8 @@ export function evaluatePrMergeGuard({
     ok: true,
     blockedByProductOk: false,
     blockedByFutureMilestone: false,
+    blockedByUiGuard: false,
+    uiGuard: uiGuardVerdict,
     activeMilestone,
     prMilestone: prMilestoneParsed?.tag ?? prMilestoneTitle ?? null,
     reasons: [],
