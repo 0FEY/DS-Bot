@@ -15,7 +15,7 @@ const log = () => readFileSync(join(paths.userData, 'logs', 'main.log'), 'utf8')
 before(async () => {
   await startApp()
   await waitFor(() => window() !== undefined, 'build the team window')
-  state.holdLoads = true
+  state.holdLoads = 'request'
   hostState.release()
   await waitFor(() => window().loaded.some(url => url.includes('token=')), 'start the first load')
   state.holdLoads = false
@@ -30,6 +30,7 @@ test('a first load that stalls without the renderer hanging is stopped and loade
   trayMenu().find(item => item.label === 'Reload team view').click()
   assert.equal(contents.forcedCrashes, 1)
   await waitFor(() => win.loaded.length > loads, 'load the team view again', 3000)
-  assert.ok(win.loaded.at(-1).startsWith('http://127.0.0.1:') && !win.loaded.at(-1).includes('token='), 'the spent launch URL is not used again')
+  assert.ok(win.loaded.at(-1).includes('token='), 'the launch URL the Host never answered is the way in')
+  assert.ok(state.cookies.some(cookie => cookie.name === 'dsh-auth'), 'signed in')
   await waitFor(() => /main renderer gone \(reason=killed/u.test(log()), 'log the stopped renderer')
 })

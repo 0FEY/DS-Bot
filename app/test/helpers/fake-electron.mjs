@@ -127,11 +127,18 @@ export class FakeWindow extends EventEmitter {
   moveAbove() {}
   getMediaSourceId() { return 'window:1:0' }
   flashFrame() {}
+  hold() {
+    return new Promise((_resolve, reject) => {
+      this.webContents.once('render-process-gone', () => { reject(Object.assign(new Error('ERR_ABORTED (-3)'), { code: 'ERR_ABORTED', errno: -3 })) })
+    })
+  }
   async loadURL(url) {
     this.url = url
     this.webContents.mainFrame.url = url
     this.loaded.push(url)
     if (state.rejectLoads || this.rejectLoads) throw new Error(`the page ${url} did not load`)
+    // 'request': the load stalls before the Host answers, so no cookie comes of it.
+    if (state.holdLoads === 'request') await this.hold()
     // The Host trades the token of the launch URL for a cookie of the browser's session.
     try {
       const parsed = new URL(url)
@@ -139,11 +146,7 @@ export class FakeWindow extends EventEmitter {
       if (token !== null) state.cookies.push({ name: 'dsh-auth', value: token, domain: parsed.hostname, path: '/' })
     } catch { /* a page without an address of its own */ }
     // A page that hangs on its first load: the load ends only when its renderer goes.
-    if (state.holdLoads) {
-      await new Promise((_resolve, reject) => {
-        this.webContents.once('render-process-gone', () => { reject(Object.assign(new Error('ERR_ABORTED (-3)'), { code: 'ERR_ABORTED', errno: -3 })) })
-      })
-    }
+    if (state.holdLoads === true) await this.hold()
     // The window is on the screen once its first page is there.
     if (!this.ready) {
       this.ready = true

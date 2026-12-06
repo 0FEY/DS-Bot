@@ -2478,7 +2478,8 @@ function reloadTeamView(win, onFailure) {
 async function connectHost(win) {
   if (hostReady) { await win.loadURL(`${origin}/`); return }
   // The first load of the Host decides how this window comes in, unless its renderer is gone.
-  if (bootstrap !== undefined && !win.webContents.isCrashed?.()) await bootstrap
+  const stopped = bootstrap !== undefined && win.webContents.isCrashed?.() === true
+  if (bootstrap !== undefined && !stopped) await bootstrap
   if (hostReady) { await win.loadURL(`${origin}/`); return }
   // The first load never came through. The cookie may be there anyway: it belongs to the
   // session of the browser, which outlives the window.
@@ -2487,8 +2488,9 @@ async function connectHost(win) {
     await win.loadURL(`${origin}/`)
     return
   }
-  // There is no cookie: the launch URL is the one way in, and only while it was not used.
-  if (launchUrl !== undefined && !tokenSpent) {
+  // There is no cookie: the launch URL is the one way in, and only while it was not used. A
+  // first load stopped before the Host set its cookie may not have reached the Host at all.
+  if (launchUrl !== undefined && (!tokenSpent || stopped)) {
     tokenSpent = true
     await win.loadURL(launchUrl)
     hostReady = true
