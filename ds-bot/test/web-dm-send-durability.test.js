@@ -14617,3 +14617,429 @@ test('PR #3128 R45 P1: stop-room-work flushes cancelled room goal resume before 
     assert.equal((await Promise.race([newResumePromise, delay(6000).then(() => assert.fail('new resume did not finish'))])).body.ok, true)
   }
 })
+
+test('PR #3128 R46 P1-1: stop retry after JSONL EIO or false flush and overlapping stop during hung room flush wait for durable inbox removal before ACK', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const assertColdResumeGone = async (diskDir, roomId, sid, goalId, chiefId, writerName, oldResumeId, oldExchangeId, label) => {
+    const cold = await createRealDshWebHost(t, { baseDir: diskDir })
+    await cold.rt.load()
+    assert.equal(cold.rt.roomOf(roomId)?.goal?.idle, true, `${label}: cold host must retain goal.idle=true`)
+
+    const { agent: coldRoomAgent } = await cold.root.sessionController.resolveAgent(sid)
+    assert.equal(
+      [...(coldRoomAgent.inbox.nextStep ?? []), ...(coldRoomAgent.inbox.nextTurn ?? [])].some(m => m.id === oldResumeId || m?.source?.exchangeId === oldExchangeId),
+      false,
+      `${label}: immediate cold restart must NOT restore cancelled goal resume in room inbox`,
+    )
+
+    const coldAdminDeliveries = []
+    const origColdDeliver = cold.rt.deliver
+    cold.rt.deliver = function (args) {
+      if (args.roomId === roomId && args.toId === chiefId && args.role === 'room') {
+        coldAdminDeliveries.push(String(args.text ?? ''))
+      }
+      return origColdDeliver.call(this, args)
+    }
+    const atNewResumeResolve = Promise.withResolvers()
+    const releaseNewResumeResolve = Promise.withResolvers()
+    const origColdResolve = cold.rt.resolveAgent
+    let armNewResume = false
+    let heldNewResume = false
+    cold.rt.resolveAgent = async function (requested, ...args) {
+      if (armNewResume && requested === sid && !heldNewResume && new Error().stack.includes('queueGoalRelay')) {
+        heldNewResume = true
+        atNewResumeResolve.resolve()
+        await releaseNewResumeResolve.promise
+      }
+      return origColdResolve.call(this, requested, ...args)
+    }
+    t.after(() => {
+      releaseNewResumeResolve.resolve()
+      cold.rt.deliver = origColdDeliver
+      cold.rt.resolveAgent = origColdResolve
+    })
+
+    assert.equal((await cold.postBot('goal-control', { roomId, goalId, action: 'pause' })).body.ok, true)
+    armNewResume = true
+    const newResumePromise = cold.postBot('goal-control', { roomId, goalId, action: 'resume' })
+    await Promise.race([atNewResumeResolve.promise, delay(6000).then(() => assert.fail(`${label}: new resume did not reach queueGoalRelay resolveAgent`))])
+
+    const freshMarker = `r46p11fresh-${randomUUID()}`
+    assert.deepEqual((await cold.postBot('send', { sessionId: roomId, requestId: randomUUID(), text: `@${writerName} ${freshMarker}` })).body, { ok: true, value: true })
+    await settle(() => (
+      coldRoomAgent.status === 'idle'
+      && !cold.rt.roomActive(roomId)
+      && coldRoomAgent.session.snapshotEvents().some(e => e.type === 'user/message' && textOf(e.data).includes(freshMarker))
+    ), 10000, `${label}: cold fresh message did not settle`)
+
+    const coldRoomEvents = coldRoomAgent.session.snapshotEvents()
+    assert.equal(
+      coldRoomEvents.filter(e => e.type === 'user/message' && (e.data?.id === oldResumeId || e.data?.source?.exchangeId === oldExchangeId)).length,
+      0,
+      `${label}: old cancelled goal resume must have 0 user/message in cold room transcript`,
+    )
+    assert.equal(
+      coldAdminDeliveries.filter(txt => txt.includes('The user resumed the goal. Take the next step now.')).length,
+      0,
+      `${label}: old cancelled goal resume must NOT wake admin in cold host`,
+    )
+    releaseNewResumeResolve.resolve()
+    assert.equal((await Promise.race([newResumePromise, delay(6000).then(() => assert.fail(`${label}: new resume did not finish`))])).body.ok, true)
+  }
+
+  for (const mode of ['eio-retry', 'false-retry', 'overlap-hang']) {
+    const atMaint = Promise.withResolvers()
+    const releaseMaint = Promise.withResolvers()
+    const host = await createRealDshWebHost(t)
+
+    const st = (await host.postBot('state', {})).body.value
+    const chief = st.bots.find(b => b.id === st.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: `WriterR46P11${mode}`, role: 'Writer' })).body.value
+    const room = (await host.postBot('create-room', { name: `R46P11Room${mode}`, members: [chief.id, writer.id], admin: chief.id })).body.value
+    const sid = host.rt.sessionOfRoom(host.rt.roomOf(room.id))
+    const liveRoom = host.rt.roomOf(room.id)
+
+    const goalTool = host.rt.teamTools.find(entry => entry.name === 'group_goal')
+    assert.ok(goalTool !== undefined)
+    assert.match(String(await goalTool.execute(
+      {
+        action: 'start',
+        group: room.name,
+        title: `Ship R46 P1-1 ${mode}`,
+        objective: 'Ensure stop retry and overlap wait for durable room inbox flush',
+        acceptance: 'done',
+        stages: [{ title: 'Work', acceptance: 'done', tasks: [{ bot: writer.name, task: 'work' }] }],
+      },
+      { agent: { id: host.rt.chatOf(chief.id) }, concludeTurn() {} },
+    )), /Started\./)
+    const goalId = liveRoom.goal.id
+    assert.equal((await host.postBot('goal-control', { roomId: room.id, goalId, action: 'pause' })).body.ok, true)
+
+    const { agent: roomAgent } = await host.root.sessionController.resolveAgent(sid)
+    await roomAgent.whenIdle()
+
+    const maint = roomAgent.runMaintenance(() => { atMaint.resolve(); return releaseMaint.promise })
+    t.after(() => releaseMaint.resolve())
+    await Promise.race([atMaint.promise, delay(5000).then(() => assert.fail(`${mode}: maintenance did not start`))])
+
+    assert.equal((await host.postBot('goal-control', { roomId: room.id, goalId, action: 'resume' })).body.ok, true)
+    const oldResume = roomAgent.inbox.nextTurn.find(m => m?.source?.role === 'goal' && m?.source?.goal === 'resume')
+    assert.ok(oldResume !== undefined, `${mode}: pre-stop resume must be queued in room inbox`)
+    const oldResumeId = oldResume.id
+    const oldExchangeId = oldResume.source.exchangeId
+
+    // Confirm oldResume is already durably on disk BEFORE stop starts.
+    assert.equal(await host.root.sessions.flush(roomAgent.session), true)
+    {
+      const preWitness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+      const { agent: preAgent } = await preWitness.root.sessionController.resolveAgent(sid)
+      assert.equal(preAgent.inbox.nextTurn.some(m => m.id === oldResumeId), true, `${mode}: pre-stop disk snapshot must contain old resume`)
+    }
+
+    if (mode === 'eio-retry') {
+      const realOpen = fsPromises.open
+      let eioCount = 0
+      fsPromises.open = async function (path, flags, ...rest) {
+        if (
+          eioCount === 0
+          && flags === 'a'
+          && typeof path === 'string'
+          && path.startsWith(host.baseDir + sep)
+          && path.includes(sid)
+          && path.includes('.jsonl')
+        ) {
+          eioCount += 1
+          throw Object.assign(new Error('R46 P1-1 single-shot room JSONL append EIO'), { code: 'EIO' })
+        }
+        return realOpen.call(this, path, flags, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        fsPromises.open = realOpen
+        syncBuiltinESMExports()
+      })
+
+      const stop1 = await host.postBot('stop-room-work', { roomId: room.id })
+      assert.equal(eioCount, 1, 'eio-retry: single-shot JSONL EIO must fire once')
+      assert.equal(stop1.body.ok, false, 'eio-retry: first stop must fail explicitly on JSONL EIO')
+
+      const stop2 = await host.postBot('stop-room-work', { roomId: room.id })
+      assert.equal(stop2.body.ok, true, 'eio-retry: retry stop must retry flush and succeed')
+      assert.equal(eioCount, 1, 'eio-retry: fault must only have fired once')
+
+      const immediateDisk = host.snapshotCrashDisk()
+      releaseMaint.resolve()
+      await maint
+      await assertColdResumeGone(immediateDisk, room.id, sid, goalId, chief.id, writer.name, oldResumeId, oldExchangeId, mode)
+    } else if (mode === 'false-retry') {
+      const origFlush = host.root.sessions.flush.bind(host.root.sessions)
+      let flushCalls = 0
+      host.root.sessions.flush = async function (session, ...args) {
+        if (session?.id === sid) {
+          flushCalls += 1
+          if (flushCalls === 1) return false
+        }
+        return origFlush(session, ...args)
+      }
+      t.after(() => { host.root.sessions.flush = origFlush })
+
+      const stop1 = await host.postBot('stop-room-work', { roomId: room.id })
+      assert.equal(stop1.body.ok, false, 'false-retry: first stop must fail when flush returns false')
+      assert.equal(flushCalls, 1)
+
+      const stop2 = await host.postBot('stop-room-work', { roomId: room.id })
+      assert.equal(stop2.body.ok, true, 'false-retry: retry stop must re-flush and succeed')
+      assert.equal(flushCalls, 2, 'false-retry: retry stop must invoke a second flush')
+
+      const immediateDisk = host.snapshotCrashDisk()
+      releaseMaint.resolve()
+      await maint
+      await assertColdResumeGone(immediateDisk, room.id, sid, goalId, chief.id, writer.name, oldResumeId, oldExchangeId, mode)
+    } else {
+      const origFlush = host.root.sessions.flush.bind(host.root.sessions)
+      const atFlush = Promise.withResolvers()
+      const releaseFlush = Promise.withResolvers()
+      let flushCalls = 0
+      host.root.sessions.flush = async function (session, ...args) {
+        if (session?.id === sid) {
+          flushCalls += 1
+          if (flushCalls === 1) {
+            atFlush.resolve()
+            await releaseFlush.promise
+          }
+        }
+        return origFlush(session, ...args)
+      }
+      t.after(() => {
+        releaseFlush.resolve()
+        host.root.sessions.flush = origFlush
+      })
+
+      const stop1Promise = host.postBot('stop-room-work', { roomId: room.id })
+      await Promise.race([atFlush.promise, delay(6000).then(() => assert.fail('overlap-hang: first stop did not reach flush'))])
+
+      let stop2Settled = false
+      const stop2Promise = host.postBot('stop-room-work', { roomId: room.id }).then((res) => {
+        stop2Settled = true
+        return res
+      })
+      await delay(200)
+      assert.equal(stop2Settled, false, 'overlap-hang: overlapping stop must wait for in-flight room inbox flush')
+      assert.equal(flushCalls, 1, 'overlap-hang: overlapping stop must join the single in-flight flush')
+
+      releaseFlush.resolve()
+      const [stop1, stop2] = await Promise.all([stop1Promise, stop2Promise])
+      assert.equal(stop1.body.ok, true, 'overlap-hang: first stop must succeed once flush completes')
+      assert.equal(stop2.body.ok, true, 'overlap-hang: overlapping stop must succeed once flush completes')
+      assert.equal(flushCalls, 1, 'overlap-hang: total room flushes must remain 1')
+
+      const immediateDisk = host.snapshotCrashDisk()
+      releaseMaint.resolve()
+      await maint
+      await assertColdResumeGone(immediateDisk, room.id, sid, goalId, chief.id, writer.name, oldResumeId, oldExchangeId, mode)
+    }
+  }
+})
+
+test('PR #3128 R46 P1-2: goal park durability tracks unconfirmed state.json saves across stop retry, overlapping stop, direct member stop, and post-stop user wake', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const verifyColdGoalParked = async (diskDir, roomId, chiefId, label) => {
+    const cold = await createRealDshWebHost(t, { baseDir: diskDir })
+    await cold.rt.load()
+    const coldRoom = cold.rt.roomOf(roomId)
+    assert.equal(coldRoom?.goal?.status, 'active', `${label}: cold goal must remain active`)
+    assert.equal(coldRoom?.goal?.idle, true, `${label}: cold goal must be durably parked (idle=true)`)
+
+    const adminChecks = []
+    const origDeliver = cold.rt.deliver
+    cold.rt.deliver = function (args) {
+      if (args.roomId === roomId && args.toId === chiefId) adminChecks.push(args)
+      return origDeliver.call(this, args)
+    }
+    t.after(() => { cold.rt.deliver = origDeliver })
+
+    await cold.rt.goalSettled(coldRoom)
+    const { agent: coldRoomAgent } = await cold.root.sessionController.resolveAgent(cold.rt.sessionOfRoom(coldRoom))
+    await coldRoomAgent.whenIdle()
+    await delay(150)
+    assert.equal(adminChecks.length, 0, `${label}: goalSettled on cold parked goal must NOT wake admin`)
+  }
+
+  for (const mode of ['state-eio-retry', 'state-overlap-hang', 'direct-member-eio-retry', 'late-stop-never-reparks']) {
+    const host = await createRealDshWebHost(t)
+    const st = (await host.postBot('state', {})).body.value
+    const chief = st.bots.find(b => b.id === st.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: `WriterR46P12${mode}`, role: 'Writer' })).body.value
+    const room = (await host.postBot('create-room', { name: `R46P12Room${mode}`, members: [chief.id, writer.id], admin: chief.id })).body.value
+    const liveRoom = host.rt.roomOf(room.id)
+
+    const goalTool = host.rt.teamTools.find(entry => entry.name === 'group_goal')
+    assert.ok(goalTool !== undefined)
+    assert.match(String(await goalTool.execute(
+      {
+        action: 'start',
+        group: room.name,
+        title: `Ship R46 P1-2 ${mode}`,
+        objective: 'Persist goal idle park durably across retry and overlap',
+        acceptance: 'done',
+        stages: [{ title: 'Work', acceptance: 'done', tasks: [{ bot: writer.name, task: 'work' }] }],
+      },
+      { agent: { id: host.rt.chatOf(chief.id) }, concludeTurn() {} },
+    )), /Started\./)
+    assert.equal(liveRoom.goal.status, 'active')
+    assert.equal(liveRoom.goal.idle, undefined)
+
+    const realWriteFile = fsPromises.writeFile
+    const isStateTmpWrite = (p) => typeof p === 'string' && p.startsWith(join(host.baseDir, 'bot-home') + sep) && p.includes('state.json')
+
+    if (mode === 'state-eio-retry' || mode === 'direct-member-eio-retry') {
+      let eioCount = 0
+      fsPromises.writeFile = async function (path, data, ...rest) {
+        if (eioCount === 0 && isStateTmpWrite(path)) {
+          eioCount += 1
+          throw Object.assign(new Error(`R46 P1-2 ${mode} single-shot state.json tmp EIO`), { code: 'EIO' })
+        }
+        return realWriteFile.call(this, path, data, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        fsPromises.writeFile = realWriteFile
+        syncBuiltinESMExports()
+      })
+
+      const callStop = () => (
+        mode === 'direct-member-eio-retry'
+          ? host.postBot('stop-member-work', { roomId: room.id, botId: writer.id })
+          : host.postBot('stop-room-work', { roomId: room.id })
+      )
+
+      const stop1 = await callStop()
+      assert.equal(eioCount, 1, `${mode}: state.json tmp EIO must fire once`)
+      assert.equal(stop1.body.ok, false, `${mode}: first stop must fail explicitly when state.json save fails`)
+
+      const stop2 = await callStop()
+      assert.equal(stop2.body.ok, true, `${mode}: retry stop must re-persist goal.idle=true and succeed`)
+      assert.equal(eioCount, 1, `${mode}: fault must only have fired once`)
+
+      await verifyColdGoalParked(host.snapshotCrashDisk(), room.id, chief.id, mode)
+    } else if (mode === 'state-overlap-hang') {
+      const atWrite = Promise.withResolvers()
+      const releaseWrite = Promise.withResolvers()
+      let writes = 0
+      fsPromises.writeFile = async function (path, data, ...rest) {
+        if (isStateTmpWrite(path)) {
+          writes += 1
+          if (writes === 1) {
+            atWrite.resolve()
+            await releaseWrite.promise
+          }
+        }
+        return realWriteFile.call(this, path, data, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        releaseWrite.resolve()
+        fsPromises.writeFile = realWriteFile
+        syncBuiltinESMExports()
+      })
+
+      const stop1Promise = host.postBot('stop-room-work', { roomId: room.id })
+      await Promise.race([atWrite.promise, delay(6000).then(() => assert.fail('state-overlap-hang: first stop did not reach state.json write'))])
+
+      let stop2Settled = false
+      const stop2Promise = host.postBot('stop-room-work', { roomId: room.id }).then((res) => {
+        stop2Settled = true
+        return res
+      })
+      await delay(200)
+      assert.equal(stop2Settled, false, 'state-overlap-hang: overlapping stop must wait for in-flight goal park save')
+      assert.equal(writes, 1, 'state-overlap-hang: overlapping stop must join the single in-flight save')
+
+      releaseWrite.resolve()
+      const [stop1, stop2] = await Promise.all([stop1Promise, stop2Promise])
+      assert.equal(stop1.body.ok, true, 'state-overlap-hang: first stop must succeed after save completes')
+      assert.equal(stop2.body.ok, true, 'state-overlap-hang: overlapping stop must succeed after save completes')
+
+      await verifyColdGoalParked(host.snapshotCrashDisk(), room.id, chief.id, mode)
+    } else {
+      // Hold Stop #1 in cancelRoomQueues after its goal park save fails with EIO, wake the goal via a
+      // fresh post-stop user message while Stop #1 is still in flight, then let Stop #1 finish and
+      // confirm it never re-parks the woken goal in memory or on disk.
+      const sid = host.rt.sessionOfRoom(liveRoom)
+      const atCancelQueues = Promise.withResolvers()
+      const releaseCancelQueues = Promise.withResolvers()
+      const origResolve = host.rt.resolveAgent
+      let heldResolve = false
+      host.rt.resolveAgent = async function (requested, ...args) {
+        if (!heldResolve && requested === sid && new Error().stack.includes('cancelRoomQueues')) {
+          heldResolve = true
+          atCancelQueues.resolve()
+          await releaseCancelQueues.promise
+        }
+        return origResolve.call(this, requested, ...args)
+      }
+      let eioCount = 0
+      fsPromises.writeFile = async function (path, data, ...rest) {
+        if (eioCount === 0 && isStateTmpWrite(path)) {
+          eioCount += 1
+          throw Object.assign(new Error('R46 P1-2 late-stop single-shot state.json tmp EIO'), { code: 'EIO' })
+        }
+        return realWriteFile.call(this, path, data, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        releaseCancelQueues.resolve()
+        host.rt.resolveAgent = origResolve
+        fsPromises.writeFile = realWriteFile
+        syncBuiltinESMExports()
+      })
+
+      // Hold Writer's post-stop turn so the room stays active and goalDrive does not auto-park after 2 synthetic replies.
+      const writerEntered = Promise.withResolvers()
+      const releaseWriter = Promise.withResolvers()
+      const offWriterStream = host.root.on('llm/stream', (options, next) => {
+        const origSid = host.rt.originalSessionId?.(options) ?? options.sessionId
+        if (origSid !== sid && origSid === liveRoom.sessions[writer.id]) {
+          return (async function* () {
+            writerEntered.resolve()
+            await releaseWriter.promise
+            yield { type: 'text-delta', text: 'writer-done' }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        }
+        return next()
+      }, { prepend: true })
+      t.after(() => {
+        releaseWriter.resolve()
+        offWriterStream()
+      })
+
+      const stop1Promise = host.postBot('stop-room-work', { roomId: room.id })
+      await Promise.race([atCancelQueues.promise, delay(6000).then(() => assert.fail('late-stop: stop1 did not reach cancelRoomQueues'))])
+      assert.equal(liveRoom.goal.idle, true, 'late-stop: stop1 must park goal synchronously')
+
+      // Post-stop user message wakes the goal while stop1 is still in flight (and its earlier park save failed).
+      const wakeMarker = `r46wake-${randomUUID()}`
+      assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: `@${writer.name} ${wakeMarker}` })).body, { ok: true, value: true })
+      await settle(() => liveRoom.goal.idle === undefined, 6000, 'late-stop: post-stop user message did not wake goal while stop1 was held')
+      await Promise.race([writerEntered.promise, delay(6000).then(() => assert.fail('late-stop: post-stop writer turn did not start'))])
+
+      releaseCancelQueues.resolve()
+      const stop1Res = await stop1Promise
+      assert.equal(stop1Res.body.ok, false, 'late-stop: stop1 must still surface its own failed state.json save')
+      await host.rt.save({ required: true })
+
+      assert.equal(liveRoom.goal.idle, undefined, 'late-stop: finishing old stop must NEVER re-park a woken goal')
+      const cold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+      await cold.rt.load()
+      assert.equal(cold.rt.roomOf(room.id)?.goal?.idle, undefined, 'late-stop: cold host must preserve woken goal')
+
+      releaseWriter.resolve()
+      await settle(() => !host.rt.roomActive(room.id), 8000, 'late-stop: room did not settle')
+    }
+  }
+})

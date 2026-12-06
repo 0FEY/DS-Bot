@@ -52,6 +52,7 @@ import {
 } from './room-message.js'
 import { createRoomReports } from './room-reports.js'
 import { redactDeep } from './secrets.js'
+import { ensureSessionInboxFlushed } from './services.js'
 import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasoning, textOf } from './text.js'
 import { foregroundAddress, roomMemberAddress } from './threads.js'
 import { GROUP_REF, output } from './tools.js'
@@ -9101,11 +9102,25 @@ export function install(rt) {
       return rt.cancelStoppedGroupSecretRequests?.(room.id, botId, { includeDirect: true }) === true
     }
     if (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
+      const liveMemberSession = sessionId !== undefined ? ctx.get?.('agents')?.get?.(sessionId)?.session : undefined
       if (!closePrivateRequests()) {
-        if (goalParkSave !== undefined) await goalParkSave.catch(() => {})
+        if (liveMemberSession !== undefined) {
+          await ensureSessionInboxFlushed(ctx, liveMemberSession, {
+            markDirty: false,
+            label: `cancelled member inbox in ${room.name}`,
+          })
+        }
+        if (goalParkSave !== undefined) await goalParkSave
         return false
       }
       await rt.save()
+      if (liveMemberSession !== undefined) {
+        await ensureSessionInboxFlushed(ctx, liveMemberSession, {
+          markDirty: false,
+          label: `cancelled member inbox in ${room.name}`,
+        })
+      }
+      if (goalParkSave !== undefined) await goalParkSave
       return true
     }
     if (!isTakenOver()) clearPresented(room.id, botId)
@@ -9206,7 +9221,7 @@ export function install(rt) {
         await rt.save()
       }
     }
-    if (goalParkSave !== undefined) await goalParkSave.catch(() => {})
+    if (goalParkSave !== undefined) await goalParkSave
     return true
   }
   rt.stopMemberWork = stopMemberWork
@@ -9252,6 +9267,9 @@ export function install(rt) {
     try {
       roomAgent = await rt.resolveAgent(rt.sessionOfRoom(room))
     } catch {}
+    if (roomAgent === undefined) {
+      roomAgent = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+    }
     let roomInboxChanged = false
     if (typeof roomAgent?.inbox?.remove === 'function') {
       for (const lane of [roomAgent.inbox.nextStep, roomAgent.inbox.nextTurn]) {
@@ -9269,12 +9287,12 @@ export function install(rt) {
       if (pruneCommittedRoomInbox(room, roomAgent) > 0) roomInboxChanged = true
     }
     const flushErrors = []
-    if (roomInboxChanged && roomAgent?.session !== undefined && typeof ctx.sessions?.flush === 'function') {
+    if (roomAgent?.session !== undefined) {
       try {
-        const flushed = await ctx.sessions.flush(roomAgent.session)
-        if (flushed === false) {
-          flushErrors.push(new Error(`flushing cancelled room relays in ${room.name} failed`))
-        }
+        await ensureSessionInboxFlushed(ctx, roomAgent.session, {
+          markDirty: roomInboxChanged,
+          label: `cancelled room relays in ${room.name}`,
+        })
       } catch (error) {
         flushErrors.push(error)
       }
@@ -9285,16 +9303,13 @@ export function install(rt) {
         for (const sid of memberSessionIdsForRoom(room, botId)) {
           const liveMember = liveAgents.get(sid)
           if (liveMember === undefined) continue
-          if (
-            pruneCancelledMemberRoomInbox(room.id, botId, liveMember) > 0
-            && liveMember.session !== undefined
-            && typeof ctx.sessions?.flush === 'function'
-          ) {
+          const prunedMember = pruneCancelledMemberRoomInbox(room.id, botId, liveMember) > 0
+          if (liveMember.session !== undefined) {
             try {
-              const flushed = await ctx.sessions.flush(liveMember.session)
-              if (flushed === false) {
-                flushErrors.push(new Error(`flushing cancelled member inbox in ${room.name} failed`))
-              }
+              await ensureSessionInboxFlushed(ctx, liveMember.session, {
+                markDirty: prunedMember,
+                label: `cancelled member inbox in ${room.name}`,
+              })
             } catch (error) {
               flushErrors.push(error)
             }
@@ -9977,11 +9992,11 @@ export function install(rt) {
     const postStopRoomAgent = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
     if (postStopRoomAgent !== undefined) {
       const pruned = pruneCommittedRoomInbox(room, postStopRoomAgent)
-      if (pruned > 0 && postStopRoomAgent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
-        await attempt(async () => {
-          const flushed = await ctx.sessions.flush(postStopRoomAgent.session)
-          if (flushed === false) throw new Error(`flushing pruned room inbox in ${room.name} failed`)
-        })
+      if (pruned > 0 && postStopRoomAgent.session !== undefined) {
+        await attempt(() => ensureSessionInboxFlushed(ctx, postStopRoomAgent.session, {
+          markDirty: true,
+          label: `pruned room inbox in ${room.name}`,
+        }))
       }
       // Reconcile ONLY the active-turn unlanded claims belonging to this stop's frozen scope:
       // durably cancelled messages stay excluded, uncancelled siblings are restored once in
@@ -10051,12 +10066,12 @@ export function install(rt) {
             if (postStopRoomAgent.status === 'running' && !oldTurnAlreadyExited) {
               postStopRoomAgent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
             }
-            if (postStopRoomAgent.session !== undefined && typeof ctx.sessions?.flush === 'function') {
+            if (postStopRoomAgent.session !== undefined) {
               try {
-                const flushed = await ctx.sessions.flush(postStopRoomAgent.session)
-                if (flushed === false) {
-                  failures.push(new Error(`restoring uncancelled room input in ${room.name} did not flush to disk`))
-                }
+                await ensureSessionInboxFlushed(ctx, postStopRoomAgent.session, {
+                  markDirty: true,
+                  label: `restored uncancelled room input in ${room.name}`,
+                })
               } catch (error) {
                 rt.warn?.('ds-bot: flushing restored room input after stop abort failed: %s', error?.message ?? error)
                 failures.push(error)

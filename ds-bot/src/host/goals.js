@@ -769,18 +769,60 @@ export function install(rt) {
     await goalDrive(room, SETTLE_ROUND)
   }
 
+  // Per-room durability state for `goalUserStopped`: distinguishes "parked in
+  // memory" from "park confirmed on disk" for a specific `(goalId, revision)`.
+  // Overlapping stops join the in-flight required save; retries after a failed
+  // save re-run `rt.save({ required: true })`; any newer revision or wake clears
+  // it without letting a late stop re-park a woken goal.
+  /** @type {Map<string, {goalId:string, revision:number, persisted:boolean, inFlight?:Promise<void>}>} */
+  const goalParkDurability = new Map()
+
+  const persistGoalPark = (roomId, goal) => {
+    if (typeof rt.save !== 'function') return undefined
+    const goalId = goal.id
+    const revision = goal.revision
+    const prev = goalParkDurability.get(roomId)
+    if (prev?.goalId === goalId && prev.revision === revision) {
+      if (prev.persisted === true) return undefined
+      if (prev.inFlight !== undefined) return prev.inFlight
+    }
+    const entry = { goalId, revision, persisted: false, inFlight: undefined }
+    goalParkDurability.set(roomId, entry)
+    let settled = false
+    const run = (async () => {
+      try {
+        await rt.save({ required: true })
+        if (goalParkDurability.get(roomId) !== entry) return
+        const current = rt.roomOf(roomId)?.goal
+        if (current?.id === goalId && current.revision === revision && current.idle === true) {
+          entry.persisted = true
+        } else {
+          goalParkDurability.delete(roomId)
+        }
+      } catch (error) {
+        if (goalParkDurability.get(roomId) === entry) entry.persisted = false
+        throw error
+      } finally {
+        settled = true
+        if (entry.inFlight === run) entry.inFlight = undefined
+      }
+    })()
+    if (!settled) entry.inFlight = run
+    void run.catch(() => {})
+    return run
+  }
+
   // The user pressed stop in the group: the goal waits for them instead of
   // waking the admin through the stop-notice round.
   const goalUserStopped = (roomId, { expectedRevision } = {}) => {
     const goal = rt.roomOf(roomId)?.goal
     if (goal?.status !== 'active') return undefined
     if (Number.isInteger(expectedRevision) && goal.revision !== expectedRevision) return undefined
-    if (goal.idle === true) return undefined
+    if (goal.idle === true) return persistGoalPark(roomId, goal)
     goal.idle = true
     goal.revision += 1
     goal.updatedAt = Date.now()
-    const saved = rt.save()
-    void saved.catch(() => {})
+    const saved = persistGoalPark(roomId, goal)
     void rt.settleRoomReports?.(roomId).catch(() => {})
     return saved
   }
@@ -788,6 +830,7 @@ export function install(rt) {
   // A user post in the room — its own message or a goal draft — brings the goal
   // out of its idle wait and resets the count of fruitless wakes.
   const goalUserMessage = (roomId) => {
+    goalParkDurability.delete(roomId)
     const goal = rt.roomOf(roomId)?.goal
     const stage = goal?.stages?.[goal.current]
     const hasReworkStreak = (stage?.reworksSinceResume ?? 0) > 0
