@@ -19,17 +19,28 @@ import { unreadableSessions } from './session-check.mjs'
 
 const MAX_FATAL_DIAGNOSTIC_CHARS = 64 * 1024
 
+// Tracks the errors the channel's transport itself delivers to a write callback — as
+// opposed to engine or business-logic errors that merely share a code with one, such as
+// an EPIPE thrown by the engine's own I/O, or a serialization failure thrown synchronously
+// out of process.send before the write ever reaches the transport. serve() reads the set
+// to decide whether a run rejection is the channel closing underneath the report. A
+// WeakSet because the errors are not ours to mutate, and identity is exactly the question
+// being asked.
+const ipcTransportErrors = new WeakSet()
+
 const send = (message) => new Promise((resolve, reject) => {
   if (!process.connected || process.send === undefined) { resolve(); return }
-  process.send(message, (error) => { if (error === null) resolve(); else reject(error) })
+  process.send(message, (error) => {
+    if (error === null) { resolve(); return }
+    // Only what this callback delivers is a transport error: the channel itself failed
+    // the write. process.send serializes the message synchronously before anything
+    // reaches the pipe, so a throwing toJSON() — even one throwing EPIPE — rejects this
+    // promise WITHOUT passing through the callback and is never tagged: a failure of the
+    // report's content can never read as the parent leaving.
+    if (typeof error === 'object' && error !== null) ipcTransportErrors.add(error)
+    reject(error)
+  })
 })
-
-// Tracks the errors thrown by the lifecycle's own IPC report writes — as opposed to engine
-// or business-logic errors that merely share a code with one, such as an EPIPE thrown by
-// the engine's own I/O. serve() reads the set to decide whether a run rejection is the
-// channel closing underneath the report. A WeakSet because the errors are not ours to
-// mutate, and identity is exactly the question being asked.
-const ipcWriteErrors = new WeakSet()
 
 // Boots the engine and returns the application promise and what the profile does once it is up.
 // Kept apart from the lifecycle in serve() so both halves run under the test's own seam.
@@ -119,42 +130,88 @@ const IPC_CLOSE_CODES = new Set(['EPIPE', 'ERR_IPC_CHANNEL_CLOSED', 'ERR_IPC_DIS
  *   shutdown(0) stays coalesced and complete(0) stands, but fatal() still arms the exit
  *   code synchronously, reports the fatal error, suppresses shutdown-complete, and
  *   re-assigns exit 1 once the shutdown promise settles — the last word the event loop
- *   reads. Only the timeout path is unrecoverable: a graceful disposal that hangs past
- *   the controller's 5s budget force-exits with the latched 0 even if a fatal error
- *   landed meanwhile. interrupt() could force-exit 1 sooner, but only by skipping the
+ *   reads. Only the force-exit paths are unrecoverable: a graceful disposal that throws
+ *   or hangs past the controller's 5s budget force-exits with the latched 0 even if a
+ *   fatal error landed meanwhile. interrupt() could force-exit 1 sooner, but only by skipping the
  *   disposal the engine needs; the Host keeps the graceful disposal and accepts the DSH
  *   boundary
  * - an IPC write error rejecting finish()'s report is the channel closing underneath
  *   the write, not a Host failure — and ONLY the report write: the boot wraps the
  *   sendMessage it hands to finish() so the tag can never stick to an engine EPIPE that
- *   merely shares the code. Because Node delivers the channel error a turn before the
- *   'disconnect' event, a written-but-dying channel can still look connected when the
- *   rejection surfaces, so the decision yields a few event-loop turns for the close to
- *   become observable before it reads as fatal
+ *   merely shares the code. The tag itself belongs to the transport alone: the default
+ *   send marks only what the channel's write callback delivers, never a synchronous
+ *   serialization throw out of process.send — a toJSON() that throws EPIPE is a failure
+ *   of the report's content and stays fatal even on a closing channel. Because Node
+ *   delivers the channel error a turn before the 'disconnect' event, a written-but-dying
+ *   channel can still look connected when the rejection surfaces, so the decision yields
+ *   a few event-loop turns for the close to become observable before it reads as fatal
  * - `shutdown-complete` belongs to a graceful stop alone; it is suppressed the moment the
  *   Host has failed, whether the failure landed before or during the stop
+ * - no IPC report write may block disposal or exit: on a backpressured channel — the
+ *   parent alive but not reading — process.send's callback never fires, so an unbounded
+ *   await would strand the fatal path before disposal even starts and the graceful path
+ *   before disconnect. The fatal and shutdown-complete reports therefore race a bounded
+ *   wait (reportTimeoutMs) and run CONCURRENTLY with disposal; when the wait wins, the
+ *   message is abandoned — the exit code, not the message, is the report the shell can
+ *   always read. disconnect() itself is safe under backpressure: Node completes the
+ *   channel's queued write callbacks and tears the channel down rather than waiting out
+ *   the flush, so the process still exits
+ * - nothing that merely LOOKS at a fatal error may keep the failure from being armed or
+ *   the engine from being disposed: console.error, the message extraction and inspect
+ *   all run a throwing util.inspect.custom or message getter if the error is malicious
+ *   enough, so fatal() arms the latch, the exit code and the coalescing promise before
+ *   any formatting, and every formatting step falls back to a plain string
  * - a Host without IPC (or with it already closed) still disposes its engine on a fatal
  *   error instead of hanging until someone kills it
  *
  * @param {(sendMessage: (message: object) => Promise<void>) => Promise<{ application: Promise<{ shutdown: { shutdown: (code: number) => Promise<void> } }>, finish: () => Promise<void> }>} boot
  *   the engine boot, given the lifecycle's own sendMessage so finish() reports through the
  *   same seam; `finish` reports `ready` or `checked` and rejects on a post-boot fatal error
- * @param {{ proc?: NodeJS.Process, sendMessage?: (message: object) => Promise<void> }} io
- *   the process and its IPC channel
+ * @param {{ proc?: NodeJS.Process, sendMessage?: (message: object) => Promise<void>, reportTimeoutMs?: number }} io
+ *   the process and its IPC channel; reportTimeoutMs bounds how long the fatal and
+ *   shutdown-complete report writes may stall on a backpressured channel before the
+ *   shutdown finishes without them (default 1s)
  * @returns {{ stop: (code?: number, options?: { notify?: boolean }) => Promise<void>, fatal: (error: unknown) => Promise<void> }}
  *   the lifecycle handles: stop never rejects, fatal never throws
  */
-export function serve(boot, { proc = process, sendMessage = send } = {}) {
+export function serve(boot, { proc = process, sendMessage = send, reportTimeoutMs = 1_000 } = {}) {
   // The boot reports through the lifecycle's own channel, wrapped so a rejection of the
-  // ready/checked report lands in the ipcWriteErrors set: only an error thrown by that
-  // write itself can then read as the channel closing. An EPIPE the engine's own logic
-  // throws — inside boot() or anywhere else in finish() — stays untracked and fatal.
+  // ready/checked report lands in the ipcTransportErrors set: only an error thrown by
+  // that write itself can then read as the channel closing. An EPIPE the engine's own
+  // logic throws — inside boot() or anywhere else in finish() — stays untracked and fatal.
   const report = async (message) => {
     try {
       await sendMessage(message)
     } catch (error) {
-      if (IPC_CLOSE_CODES.has(error?.code) && (typeof error === 'object' && error !== null)) ipcWriteErrors.add(error)
+      // The default send already tags its transport errors at the channel callback, so
+      // an error surfacing from it UNTAGGED — the message's own serialization throwing
+      // synchronously out of process.send, above all — must stay untagged: it is a
+      // failure of the report's content, not of the channel. A custom seam carries no
+      // source tagging, so there the wrapper remains the one place the write's own
+      // close-coded failure is told apart from engine logic that merely shares the code.
+      if (sendMessage !== send && IPC_CLOSE_CODES.has(error?.code) && (typeof error === 'object' && error !== null)) ipcTransportErrors.add(error)
       throw error
+    }
+  }
+  // A report write is never allowed to block a shutdown: a channel whose parent is alive
+  // but not reading backpressures the write, and process.send's callback then never
+  // fires. The write races a bounded wait and its errors are swallowed either way — the
+  // report is a courtesy, the exit code is the report the shell can always read. The
+  // abandoned write is safe: it carries its own catch, promises hold no event-loop handle,
+  // and Node completes the channel's queued write callbacks when disconnect() tears the
+  // channel down, so nothing lingers and nothing leaks a rejection.
+  const sendBounded = async (message) => {
+    let timer
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => sendMessage(message)).catch(() => undefined),
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, reportTimeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
     }
   }
   // The boot starts once here; the run and a stop share its one promise. The boot reports
@@ -187,12 +244,11 @@ export function serve(boot, { proc = process, sendMessage = send } = {}) {
       await running?.shutdown.shutdown(failed ? 1 : code)
     } catch {}
     // `failed` is read at this point, not before the awaits: a fatal error landing mid-stop
-    // — even while disposal was still running — must silence the orderly-end report.
-    if (notify && !failed) {
-      try {
-        await sendMessage({ type: 'shutdown-complete' })
-      } catch {}
-    }
+    // — even while disposal was still running — must silence the orderly-end report. The
+    // report write is bounded: a backpressured channel must not keep the stop — and with
+    // it the disconnect and the process's exit — waiting on a write callback that never
+    // fires.
+    if (notify && !failed) await sendBounded({ type: 'shutdown-complete' })
     if (proc.connected) proc.disconnect()
   })()
   proc.on('message', (message) => { if (message?.type === 'shutdown') void stop() })
@@ -206,7 +262,9 @@ export function serve(boot, { proc = process, sendMessage = send } = {}) {
   // owns the only proc it is ever attached to.
   proc.on('error', (error) => {
     if (IPC_CLOSE_CODES.has(error?.code)) return
-    console.error(error)
+    // fatal() prints the error itself — behind the same formatting fallback as the rest
+    // of its report — so nothing here touches the error object: a maliciously unprintable
+    // error must not throw inside the listener and crash past the lifecycle.
     void fatal(error).catch(() => undefined)
   })
 
@@ -215,25 +273,46 @@ export function serve(boot, { proc = process, sendMessage = send } = {}) {
     // promise first keeps a sendMessage seam that synchronously re-enters fatal() — a
     // throwing channel can call back into the lifecycle — from starting a second fatal
     // shutdown before the first one's promise exists. The latch and the exit code arm in
-    // the caller's frame, before any concurrent stop can interleave.
+    // the caller's frame, before any concurrent stop can interleave — and before ANY
+    // formatting runs: everything that reads the error object is fallible, and none of
+    // it may keep the failure from being armed or the coalescing promise from existing.
     if (fatalPromise !== undefined) return fatalPromise
     failed = true
-    console.error(error)
     // The exit code stands even if nothing below finishes: a send without an answer keeps
     // no handle open, so the process can still end naturally with the failure visible.
     proc.exitCode = 1
-    const message = error instanceof Error ? error.message : String(error)
-    const diagnostic = inspect(error, { depth: 4, maxArrayLength: 50 }).slice(0, MAX_FATAL_DIAGNOSTIC_CHARS)
     fatalPromise = Promise.resolve().then(async () => {
+      // console.error and inspect both run a throwing util.inspect.custom; the message
+      // extraction runs a throwing getter or toString. A maliciously unprintable error
+      // must not block the fatal report or the disposal, so every formatting step falls
+      // back to a plain string.
       try {
-        await sendMessage({ type: 'fatal', message, diagnostic })
+        console.error(error)
       } catch {}
+      let message
+      try {
+        message = error instanceof Error ? error.message : String(error)
+      } catch {
+        message = 'Unprintable fatal error'
+      }
+      let diagnostic
+      try {
+        diagnostic = inspect(error, { depth: 4, maxArrayLength: 50 }).slice(0, MAX_FATAL_DIAGNOSTIC_CHARS)
+      } catch {
+        diagnostic = 'Unprintable fatal error'
+      }
+      // The report write and the disposal run CONCURRENTLY: a backpressured channel keeps
+      // the write's promise pending forever, and an unbounded await ahead of the stop
+      // would keep the engine's controller — and its force-exit timeout — from ever
+      // starting. The bounded wait cuts the report loose; the stop finishes regardless.
+      const reportWrite = sendBounded({ type: 'fatal', message, diagnostic })
       await stop(1, { notify: false })
+      await reportWrite
       // An out-of-band fatal error can still land while a graceful disposal is in flight;
       // that controller is coalesced to code 0 and its complete() rewrote the exit code
       // after the assignment above. The fatal error is the real end of this Host, so
       // exit 1 has the last word the event loop can read. What it cannot undo is a
-      // process.exit(0) fired from the controller's timeout path during those same
+      // process.exit(0) fired from the controller's force-exit paths during those same
       // moments — see the module comment on the DSH boundary.
       proc.exitCode = 1
       if (proc.connected) proc.disconnect()
@@ -261,7 +340,7 @@ export function serve(boot, { proc = process, sendMessage = send } = {}) {
       return stopping !== undefined || proc.connected !== true
     }
     const decide = async () => {
-      if (IPC_CLOSE_CODES.has(error?.code) && ipcWriteErrors.has(error) && !failed && await benignIpc()) {
+      if (IPC_CLOSE_CODES.has(error?.code) && ipcTransportErrors.has(error) && !failed && await benignIpc()) {
         // The channel is closing: the write failed because the parent is leaving. If the
         // disconnect event somehow never arrives, the graceful stop still runs — a Host
         // whose channel is gone has no one left to report to and must not linger.

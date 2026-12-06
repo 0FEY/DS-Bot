@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { inspect } from 'node:util'
 import { canonical, serve } from '../src/host.mjs'
 
 // An exact behavioral port of @deepseek-ai/dsh/src/process-shutdown.ts: the package does not
@@ -116,7 +117,7 @@ const fakeProc = ({ connected = true } = {}) => {
  * controller are the test's, everything between them — ordering, coalescing, IPC — is the
  * real serve() from src/host.mjs.
  */
-const makeHost = ({ finishError, bootError, dispose, sendMessage, connected = true } = {}) => {
+const makeHost = ({ finishError, bootError, dispose, sendMessage, connected = true, reportTimeoutMs } = {}) => {
   const proc = fakeProc({ connected })
   const sent = []
   const calls = []
@@ -138,7 +139,7 @@ const makeHost = ({ finishError, bootError, dispose, sendMessage, connected = tr
     }
   }
   const sender = sendMessage ?? (async (message) => { sent.push(message) })
-  const lifecycle = serve(boot, { proc, sendMessage: sender })
+  const lifecycle = serve(boot, { proc, sendMessage: sender, ...(reportTimeoutMs === undefined ? {} : { reportTimeoutMs }) })
   return { proc, sent, calls, disposal, lifecycle }
 }
 
@@ -363,6 +364,98 @@ describe('serve lifecycle with the shutdown controller semantics of DSH', () => 
     const { proc, disposal } = makeHost({ sendMessage, finishError: new Error('fatal with a dead parent') })
     await waitFor(() => disposal.finished === 1, 'finish the fatal stop')
     await tick(20)
+    assert.equal(proc.exitCode, 1)
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('a fatal report write that never settles does not block disposal or the exit', async () => {
+    // The backpressured channel in-process: process.send's callback never fires, so the
+    // report write's promise never settles. Disposal must start and finish anyway — the
+    // write runs concurrently with the stop behind a bounded wait — and the disconnect
+    // must follow once the report's bounded wait has elapsed.
+    const sendMessage = (message) => {
+      if (message?.type === 'fatal') return new Promise(() => {})
+      return Promise.resolve()
+    }
+    const { proc, disposal } = makeHost({ sendMessage, finishError: new Error('fatal behind a backpressured channel'), reportTimeoutMs: 120 })
+    await waitFor(() => disposal.finished === 1, 'dispose past the stalled report')
+    await waitFor(() => proc.disconnects >= 1, 'disconnect once the report wait elapses')
+    await tick()
+    assert.equal(proc.exitCode, 1)
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('the fatal report write starts before disposal finishes, not after it', async () => {
+    // Concurrency, not just ordering: the report must be IN FLIGHT while disposal is still
+    // running — a sequential await of the report ahead of the stop would strand the same
+    // backpressured fatal the review reproduced, with disposal never even starting.
+    let releaseDispose
+    const disposeGate = new Promise((resolve) => { releaseDispose = resolve })
+    let fatalWriteStarted = false
+    const sendMessage = (message) => {
+      if (message?.type === 'fatal') {
+        fatalWriteStarted = true
+        return new Promise(() => {})
+      }
+      return Promise.resolve()
+    }
+    const { proc, disposal } = makeHost({ sendMessage, finishError: new Error('fatal during slow disposal'), dispose: () => disposeGate, reportTimeoutMs: 120 })
+    await waitFor(() => disposal.started === 1, 'start disposal')
+    assert.equal(fatalWriteStarted, true, 'the report write is already in flight while disposal is still running')
+    releaseDispose()
+    await waitFor(() => proc.disconnects >= 1, 'finish the fatal stop')
+    assert.equal(proc.exitCode, 1)
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('a shutdown-complete write that never settles does not block the disconnect or the exit', async () => {
+    // The graceful half of the backpressure review: disposal finishes and the stop reaches
+    // its report, whose write never answers. The bounded wait must cut it loose — the
+    // disconnect and the process end may not wait on the parent reading again.
+    const sendMessage = (message) => {
+      if (message?.type === 'shutdown-complete') return new Promise(() => {})
+      return Promise.resolve()
+    }
+    const { proc, disposal } = makeHost({ sendMessage, reportTimeoutMs: 120 })
+    await tick()
+    proc.emit('message', { type: 'shutdown' })
+    await waitFor(() => disposal.finished === 1, 'dispose')
+    await waitFor(() => proc.disconnects >= 1, 'disconnect past the stalled shutdown-complete')
+    await tick()
+    assert.equal(proc.exitCode, 0, 'the graceful end stands; only the courtesy report was abandoned')
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('an error whose inspect and message formatting throw still reports fatal, disposes, and exits 1', async () => {
+    // console.error, the message extraction and inspect all run fallible user code: a
+    // throwing util.inspect.custom or message getter used to abort fatal() before the
+    // coalescing promise existed, leaving the exit code unarmed and the engine undisposed.
+    const evil = {
+      [inspect.custom]() { throw new Error('inspect custom blows up') },
+      get message() { throw new Error('the message getter blows up') },
+    }
+    const { proc, sent, disposal } = makeHost({ finishError: evil })
+    await waitFor(() => disposal.finished === 1 && proc.disconnects >= 1, 'finish the fatal stop')
+    await tick()
+    assert.equal(proc.exitCode, 1, 'the unprintable error is still a failure')
+    const fatal = sent.find(message => message?.type === 'fatal')
+    assert.ok(fatal, 'the fatal report still goes out')
+    assert.equal(typeof fatal.message, 'string')
+    assert.equal(typeof fatal.diagnostic, 'string')
+    assert.deepEqual(leakedRejections, [])
+  })
+
+  test('a re-entrant fatal() behind an unprintable error still coalesces to one report', async () => {
+    // The formatting fallback must not weaken the arming: the coalescing promise exists
+    // before any formatting runs, so a second fatal() during the same frame joins the first.
+    const evil = { [inspect.custom]() { throw new Error('unprintable') } }
+    const { proc, sent, lifecycle } = makeHost()
+    await tick()
+    const [first, second] = [lifecycle.fatal(evil), lifecycle.fatal(new Error('second'))]
+    assert.equal(first, second)
+    await first
+    await tick()
+    assert.equal(sent.filter(message => message?.type === 'fatal').length, 1)
     assert.equal(proc.exitCode, 1)
     assert.deepEqual(leakedRejections, [])
   })
@@ -685,6 +778,7 @@ const hostUrl = pathToFileURL(join(appDir, 'src', 'host.mjs')).href
 const fixtureSource = () => `// The Host fixture: a controlled engine behind the real serve() of src/host.mjs,
 // in a real child process with a real IPC channel.
 import { writeSync } from 'node:fs'
+import { inspect } from 'node:util'
 import { serve } from ${JSON.stringify(hostUrl)}
 import { createProcessShutdown } from ${JSON.stringify(shutdownDoubleUrl)}
 
@@ -696,7 +790,7 @@ process.on('unhandledRejection', (error) => {
 })
 process.on('beforeExit', () => {
   try {
-    writeSync(1, JSON.stringify({ unhandled }) + '\\n')
+    writeSync(1, JSON.stringify({ unhandled, exitedAt: Date.now() }) + '\\n')
   } catch {}
 })
 
@@ -706,7 +800,10 @@ const realSend = (message) => new Promise((resolve, reject) => {
 })
 // The channel can close concurrently with a write; sendMessage here fails exactly the way
 // process.send then does — 'epipe' breaks the shutdown-complete report, 'ready-epipe' the
-// ready report, each through the same seam the real bootHost reports with.
+// ready report, each through the same seam the real bootHost reports with. Every other mode
+// runs the serve() default, exactly as the production entrypoint does: the real send over
+// the real channel, where a serialization failure is a synchronous throw out of
+// process.send and only what the write callback delivers is a transport error.
 const sendMessage = mode === 'epipe'
   ? async (message) => {
       if (message?.type === 'shutdown-complete') {
@@ -721,7 +818,7 @@ const sendMessage = mode === 'epipe'
         }
         return realSend(message)
       }
-    : realSend
+    : undefined
 
 let fail
 const failing = new Promise((resolve, reject) => { fail = reject })
@@ -743,11 +840,26 @@ const shutdown = createProcessShutdown(async () => {
 // must exit anyway. 'sync-spin' burns CPU inside finish(), the way engine work between the
 // boot and the ready report can block the event loop while the parent disconnects.
 // 'nonipc-epipe' throws an EPIPE of the engine's own — a failure that only shares its code
-// with the channel closing — after the parent has already disconnected.
+// with the channel closing — after the parent has already disconnected. 'tojson-epipe'
+// reports through a message whose toJSON throws a close-coded error: the serialization
+// fails synchronously inside process.send before the write ever reaches the transport,
+// the way a broken report payload does in production. 'evil-error' fails with an object
+// whose util.inspect.custom throws — an error nothing may safely even LOOK at.
 const boot = async (report) => ({
   application: Promise.resolve({ shutdown }),
   finish: async () => {
+    // The filler floods the channel ahead of the report writes: the parent stops reading
+    // (its event loop is spinning), the kernel buffer fills, and every following write
+    // backpressures — process.send's callback never fires for the reports that matter.
+    const fillBytes = Number(process.env.HOST_FIXTURE_FILL_BYTES || '0')
+    if (fillBytes > 0) process.send({ type: 'filler', pad: 'y'.repeat(fillBytes) }, () => {})
     if (mode === 'fatal') throw new Error('simulated post-boot fatal')
+    if (mode === 'evil-error') {
+      const evil = new Error('unprintable')
+      Object.defineProperty(evil, 'message', { get() { throw new Error('the message getter blows up') } })
+      Object.defineProperty(evil, inspect.custom, { value() { throw new Error('inspect custom blows up') } })
+      throw evil
+    }
     if (mode === 'race') {
       await failing
       return
@@ -774,15 +886,21 @@ const boot = async (report) => ({
     // the lifecycle's ordering. (String concatenation only: this source lives inside a
     // template literal.)
     process.stderr.write('report-attempt connected=' + String(process.connected) + '\\n')
+    const readyMessage = mode === 'tojson-epipe'
+      ? {
+          type: 'ready', url: 'http://127.0.0.1:1/', injections: [],
+          toJSON() { throw Object.assign(new Error('the payload cannot be serialized'), { code: 'EPIPE' }) },
+        }
+      : { type: 'ready', url: 'http://127.0.0.1:1/', injections: [] }
     try {
-      await report({ type: 'ready', url: 'http://127.0.0.1:1/', injections: [] })
+      await report(readyMessage)
     } catch (error) {
       process.stderr.write('report-failed code=' + String(error && error.code) + '\\n')
       throw error
     }
   },
 })
-serve(boot, { sendMessage })
+serve(boot, sendMessage === undefined ? {} : { sendMessage })
 process.send?.({ type: 'fixture-up' })
 `
 
@@ -1010,6 +1128,92 @@ describe('the Host lifecycle in real forked children', () => {
     assert.equal(code, 0, `a disconnect ahead of the ready report must exit 0 (stderr: ${stderr.slice(-500)})`)
     assert.equal(messages.some(message => message?.type === 'fatal'), false)
     assert.equal(report.unhandled, 0)
+  })
+
+  // The exact reproduction from the review: the parent is alive but stops reading the IPC
+  // channel — its event loop spins — so the kernel buffer fills and process.send's callback
+  // for the report writes NEVER fires. The child floods the channel ahead of time so even
+  // the small fatal/shutdown-complete reports are queued behind megabytes of filler. The
+  // lifecycle's bounded report wait must cut the writes loose: disposal runs concurrently
+  // with the report, and disconnect() tears the channel down — Node completes the queued
+  // write callbacks rather than waiting out the flush — so the process exits while the
+  // parent is still not reading. `spinEnd` is the parent's clock when it resumes reading;
+  // the child's beforeExit timestamp must be earlier, proving the exit did not wait for
+  // the parent.
+  const spinParent = async (ms) => {
+    const until = Date.now() + ms
+    while (Date.now() < until) {}
+    return Date.now()
+  }
+
+  test('a fatal error behind a backpressured IPC channel disposes and exits 1 before the parent reads again', async (t) => {
+    let spinEnd
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'fatal',
+      env: { HOST_FIXTURE_FILL_BYTES: String(8 * 1024 * 1024), HOST_FIXTURE_DISPOSE_MS: '50' },
+      act: async () => { spinEnd = await spinParent(2200) },
+    })
+    assert.equal(code, 1, `the backpressured fatal must still exit 1 (stderr: ${stderr.slice(-500)})`)
+    assert.equal(typeof report.exitedAt, 'number', 'the child reached its own exit')
+    assert.ok(report.exitedAt < spinEnd,
+      `the child exited at ${report.exitedAt} while the parent only resumed reading at ${spinEnd} — the exit never waited on the channel draining`)
+    assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
+    assert.equal(messages.some(message => message?.type === 'shutdown-complete'), false)
+  }, { timeout: 30_000 })
+
+  test('a graceful shutdown behind a backpressured IPC channel exits 0 before the parent reads again', async (t) => {
+    let spinEnd
+    const { code, report, stderr } = await runFixture(t, {
+      mode: 'graceful',
+      env: { HOST_FIXTURE_FILL_BYTES: String(8 * 1024 * 1024), HOST_FIXTURE_DISPOSE_MS: '50' },
+      act: async (child) => {
+        child.send({ type: 'shutdown' })
+        spinEnd = await spinParent(2200)
+      },
+    })
+    assert.equal(code, 0, `the backpressured graceful stop must still exit 0 (stderr: ${stderr.slice(-500)})`)
+    assert.equal(typeof report.exitedAt, 'number', 'the child reached its own exit')
+    assert.ok(report.exitedAt < spinEnd,
+      `the child exited at ${report.exitedAt} while the parent only resumed reading at ${spinEnd} — the disconnect never waited on the channel draining`)
+    assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
+  }, { timeout: 30_000 })
+
+  test('a serialization failure throwing EPIPE on a closing channel is fatal, never the parent leaving', async (t) => {
+    // The report payload's toJSON throws a close-coded error: process.send serializes
+    // SYNCHRONOUSLY, before the write ever reaches the transport, so the error never
+    // passes through the channel's write callback and is never tagged. The channel IS
+    // closing underneath — the parent disconnected while the child's event loop was
+    // spinning — so had the error been misread as the transport's, the benign path would
+    // have applied and the child would exit 0. Instead the failure of the report's own
+    // content is a genuine fatal error: the shell is told and the exit is 1.
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'tojson-epipe',
+      env: { HOST_FIXTURE_SYNC_SPIN_MS: '400' },
+      act: async (child) => {
+        await new Promise(resolve => { setTimeout(resolve, 100) })
+        child.disconnect()
+      },
+    })
+    assert.equal(code, 1, `a serialization failure must exit 1 even on a closing channel (stderr: ${stderr.slice(-500)})`)
+    assert.match(stderr, /report-failed code=EPIPE/u,
+      'the write path genuinely attempted the serialization that threw')
+    assert.equal(messages.some(message => message?.type === 'fatal'), false,
+      'the channel is dead, so the fatal report short-circuits; the exit code is the report')
+    assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
+  })
+
+  test('an error whose inspect.custom and message getter throw still reports fatal, disposes, and exits 1', async (t) => {
+    // A maliciously unprintable error end to end: console.error, the message extraction
+    // and inspect all throw on it. The Host must still arm the exit code, send the fatal
+    // report with the plain-string fallbacks, dispose the engine, and exit 1 — none of
+    // the formatting may abort the failure path.
+    const { code, messages, report, stderr } = await runFixture(t, { mode: 'evil-error' })
+    assert.equal(code, 1, `the unprintable fatal error must exit 1 (stderr: ${stderr.slice(-500)})`)
+    const fatal = messages.find(message => message?.type === 'fatal')
+    assert.ok(fatal, 'the fatal report goes out even though the error cannot be printed')
+    assert.equal(fatal.message, 'Unprintable fatal error', 'the message extraction fell back to a plain string')
+    assert.equal(fatal.diagnostic, 'Unprintable fatal error', 'the diagnostic fell back to a plain string')
+    assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
   })
 })
 
