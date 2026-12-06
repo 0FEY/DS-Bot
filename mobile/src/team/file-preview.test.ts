@@ -104,6 +104,8 @@ test('plain text stays literal and unsupported formats remain share-only', async
     { kind: 'text', content: '<script>plain text</script>' })
   assert.deepEqual(requests[0], { sessionId: 'current-part', attachmentId: 'file-id', offset: 0 })
   assert.equal(previewFormat('Legacy.doc'), undefined)
+  assert.equal(previewFormat('Report.pdf'), undefined)
+  assert.equal(previewFormat('Budget.xlsx'), undefined)
   assert.equal(previewFormat('md'), undefined)
 })
 

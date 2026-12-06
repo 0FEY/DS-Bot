@@ -376,9 +376,13 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     }, (failure: { code?: string; message?: string }) => setFileError(failure?.message ?? t('This file cannot be read here')))
   }, [call])
   const openFile = useCallback((file: FileRef) => {
-    if (Platform.OS !== 'android' || previewFormat(file.name) === undefined) {
+    if (Platform.OS !== 'android') {
       if (file.attachmentId === undefined) saveFile(file)
       else readLongMessage(file)
+      return
+    }
+    if (previewFormat(file.name) === undefined) {
+      saveFile(file)
       return
     }
     previewRequest.current?.abort()
