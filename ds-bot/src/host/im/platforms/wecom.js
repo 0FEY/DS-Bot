@@ -155,11 +155,15 @@ export default {
       retiredReqIds.clear()
       passiveDisabled = false
     }
-    const rememberReqId = (key, reqId) => {
+    const rememberReqId = (key, reqId, receivedAt) => {
       if (passiveDisabled || typeof reqId !== 'string' || reqId.trim() === '' || retiredReqIds.has(reqId)) return
       lastReqId.delete(key)
-      const at = Date.now()
-      lastReqId.set(key, { reqId, at, expiresAt: at + PASSIVE_REPLY_TTL_MS - PASSIVE_REPLY_MARGIN_MS })
+      // The window runs from when the frame arrived, not from when the queue got
+      // around to it: time spent behind a slow download eats the reply window.
+      const at = receivedAt ?? Date.now()
+      const expiresAt = at + PASSIVE_REPLY_TTL_MS - PASSIVE_REPLY_MARGIN_MS
+      if (expiresAt <= Date.now()) return
+      lastReqId.set(key, { reqId, at, expiresAt })
       while (lastReqId.size > LAST_REQ_ID_MAX) lastReqId.delete(lastReqId.keys().next().value)
     }
     const passiveReqId = (key) => {
@@ -271,11 +275,19 @@ export default {
       })
     }
 
-    const onCallback = async (headers, body) => {
+    const onCallback = async (headers, body, session = {}) => {
+      if (stopped) return
       const key = chatKeyOf(body)
       // Inside the serialized item, so the id replaces the previous chat's one
-      // only once the message it came with is the one being handled.
-      rememberReqId(key, headers?.req_id === undefined || headers.req_id === null ? undefined : String(headers.req_id))
+      // only once the message it came with is the one being handled. Only a
+      // frame of the live socket session counts: a callback that waited out a
+      // reconnect behind a slow download would otherwise resurrect the dead
+      // socket's req_id on the new one, and aibot_respond_msg would go nowhere.
+      // The message itself is still delivered — replies to it take the active
+      // aibot_send_msg instead.
+      if (session.isCurrentSession?.() !== false) {
+        rememberReqId(key, headers?.req_id === undefined || headers.req_id === null ? undefined : String(headers.req_id), session.receivedAt)
+      }
       const direct = body.chattype === 'single'
       // Groups only count when the bot was @-ed: the text keeps the mention.
       // A voice message carries its own transcription, which is all of the text
@@ -330,10 +342,10 @@ export default {
     }
 
     const onEvent = async (headers, body) => {
+      if (stopped) return
       if (body.event?.event_type !== 'template_card_event' && body.event_type !== 'template_card_event') return
       const card = body.event?.template_card_event ?? body.template_card_event ?? {}
       const key = chatKeyOf(body, card)
-      if (stopped) return
       await handlers.onAction({
         chat: { key, kind: body.chattype === 'single' ? 'direct' : 'group', title: '' },
         sender: { id: String(body.from?.userid ?? card.userid ?? ''), name: '' },
@@ -433,11 +445,25 @@ export default {
         }
         if (packet.cmd === 'aibot_msg_callback') {
           const body = packet.body ?? {}
-          void inboundOrder(chatKeyOf(body), () => onCallback(packet.headers, body))
+          // The session and the arrival time are pinned now: the queue can run
+          // this callback long after a reconnect replaced the socket, and only
+          // the pinned checks can tell whether its req_id is still usable and
+          // how much of the passive reply window is already gone.
+          const session = {
+            isCurrentSession: () => !stopped && generation === gen && socket === next,
+            receivedAt: Date.now(),
+          }
+          const key = chatKeyOf(body)
+          // A frame with no chat at all orders nothing, so keyless events do
+          // not wait on each other in a shared empty-key queue.
+          const task = () => onCallback(packet.headers, body, session)
+          void (key === '' ? task() : inboundOrder(key, task))
             .catch(error => env.log?.warn?.('ds-bot im: wecom message failed: %s', error?.message ?? error))
         } else if (packet.cmd === 'aibot_event_callback') {
           const body = packet.body ?? {}
-          void inboundOrder(chatKeyOf(body, body.event?.template_card_event ?? body.template_card_event ?? {}), () => onEvent(packet.headers, body))
+          const key = chatKeyOf(body, body.event?.template_card_event ?? body.template_card_event ?? {})
+          const task = () => onEvent(packet.headers, body)
+          void (key === '' ? task() : inboundOrder(key, task))
             .catch(error => env.log?.warn?.('ds-bot im: wecom event failed: %s', error?.message ?? error))
         }
       })

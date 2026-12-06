@@ -1344,3 +1344,114 @@ test('a passive reply req_id is only replaced once its own message is handled', 
   const late = await until(() => fake.packets.find(packet => packet.cmd === 'aibot_respond_msg' && packet.headers.req_id === 'req-second'))
   assert.ok(late, 'after handling, the latest req_id in order answers')
 })
+
+// A callback that waits out a reconnect behind a slow download must not bring
+// its req_id back to life on the new socket: the gateway forgot it with the old
+// session, so a reply sent through it would go nowhere. The message itself is
+// still delivered — its answer simply takes the active aibot_send_msg.
+test('a reconnect during a slow download does not resurrect the dead socket req_id', async (t) => {
+  const key = randomBytes(32)
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 8])
+  const encrypted = encryptMedia(png, key)
+  const fake = await fakeWecom()
+  const messages = []
+  const statuses = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url) === 'https://cdn.invalid/slow') {
+      downloadStarted = true
+      await gate
+      return { ok: true, headers: { get: () => null }, arrayBuffer: async () => encrypted }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus: status => statuses.push(status) })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-old-1' }, body: { msgid: 'm-old-1', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  await until(() => downloadStarted)
+  // The second callback is already queued behind the download when the socket dies.
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-old-2' }, body: { msgid: 'm-old-2', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'second' } } })
+  ws.close()
+  await until(() => fake.sockets[1])
+  await until(() => statuses.filter(status => status.state === 'ready').length >= 2)
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['m-old-1', 'm-old-2'], 'both messages still arrive in order after the reconnect')
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer' })
+  const active = await until(() => fake.packets.find(packet => packet.cmd === 'aibot_send_msg'))
+  assert.ok(active, 'the answer fell back to an active send: neither dead req_id was resurrected')
+  assert.equal(active.body.chatid, 'u1')
+  assert.equal(fake.packets.some(packet => packet.cmd === 'aibot_respond_msg'), false, 'no reply ever rode a dead socket req_id')
+})
+
+// A callback still queued when the connection stops has nothing left to do: its
+// socket is gone, so starting the CDN download would only spend a fetch on a
+// message that is never delivered.
+test('a callback still queued at stop never starts its download', async (t) => {
+  const key = randomBytes(32)
+  const encrypted = encryptMedia(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), key)
+  const fake = await fakeWecom()
+  const messages = []
+  const downloads = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).startsWith('https://cdn.invalid/')) {
+      downloads.push(String(url))
+      if (String(url) === 'https://cdn.invalid/blocking') {
+        downloadStarted = true
+        await gate
+      }
+      return { ok: true, headers: { get: () => null }, arrayBuffer: async () => encrypted }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-blocking' }, body: { msgid: 'm-blocking', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/blocking', aeskey: key.toString('base64') } } })
+  await until(() => downloadStarted)
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-queued' }, body: { msgid: 'm-queued', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/queued', aeskey: key.toString('base64') } } })
+  // The second callback is now waiting in the chat's queue. Stopping here must
+  // keep it from ever touching the network.
+  handle.stop()
+  releaseDownload()
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.equal(downloads.includes('https://cdn.invalid/queued'), false, 'the queued callback never started its download after stop')
+  assert.equal(messages.some(msg => msg.messageId === 'm-queued'), false, 'the queued message was not delivered after stop')
+})
+
+// The core's handler may answer a message the moment it arrives: send() is
+// independent of the inbound queue, so a synchronous reply inside onMessage
+// must resolve instead of waiting on the very callback it runs in.
+test('a send started synchronously inside onMessage does not deadlock', async (t) => {
+  const fake = await fakeWecom()
+  const messages = []
+  const statuses = []
+  const sends = []
+  const handle = wecom.connect(FIELDS, env(fake), {
+    onMessage: async (msg) => {
+      messages.push(msg)
+      sends.push(handle.send({ key: msg.chat.key, kind: msg.chat.kind }, { text: `re: ${msg.text}` }))
+    },
+    onAction() {},
+    onStatus: status => statuses.push(status),
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-sync' }, body: { msgid: 'm-sync', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'ping' } } })
+  await until(() => messages.length === 1)
+  assert.equal(sends.length, 1, 'the synchronous send started inside onMessage')
+  await assert.doesNotReject(sends[0], 'the reply resolves instead of deadlocking on its own callback')
+  const respond = await until(() => fake.packets.find(packet => packet.cmd === 'aibot_respond_msg'))
+  assert.ok(respond, 'the synchronous answer rode the passive callback')
+  assert.equal(respond.headers.req_id, 'req-sync')
+})

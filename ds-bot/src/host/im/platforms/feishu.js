@@ -195,7 +195,7 @@ export default {
     // the chat id, the card action the open_chat_id of where its card sits,
     // whichever shape the frame arrived in. The listener reads it before
     // queueing so only one chat serializes.
-    const inboundKey = payload => String(payload.event?.context?.open_chat_id ?? payload.event?.message?.chat_id ?? '')
+    const inboundKey = payload => String(payload?.event?.context?.open_chat_id ?? payload?.event?.message?.chat_id ?? '')
 
     const dispatch = async (type, payload) => {
       if (stopped) return
@@ -413,7 +413,17 @@ export default {
           env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error)
           return
         }
-        void inOrder(inboundKey(payload), () => dispatch(type, payload))
+        // Valid JSON is not necessarily an event object: a null or scalar
+        // payload must not throw inside the socket listener.
+        if (payload === null || typeof payload !== 'object') {
+          env.log?.warn?.('ds-bot im: feishu event failed: payload is not an object')
+          return
+        }
+        const key = inboundKey(payload)
+        // A frame with no chat at all orders nothing, so keyless events do not
+        // wait on each other in a shared empty-key queue.
+        const task = () => dispatch(type, payload)
+        void (key === '' ? task() : inOrder(key, task))
           .catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
       })
       next.addEventListener('open', () => {
