@@ -542,6 +542,22 @@ test('a long answer never sends an edit over the single-message limit and preser
   assertBalanced(patch.params.text)
 })
 
+test('an edit keeps the answer suffix when its final grapheme exceeds one message', async (t) => {
+  const api = await fakeApi()
+  api.replies.editMessageText = params => params.parse_mode === 'HTML'
+    ? { error: 400, description: "Bad Request: can't parse entities" }
+    : { result: { message_id: params.message_id } }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = 'Which branch?'
+  const answer = '— Saved ' + '👩\u200D'.repeat(2500) + '💻'
+  await handle.edit({ key: '5' }, 7, { text: card + '\n' + answer, sentLength: card.length })
+  const edits = api.calls.filter(call => call.method === 'editMessageText')
+  const expected = Array.from(answer).slice(-4096).join('')
+  assert.deepEqual(edits.map(call => call.params.parse_mode), ['HTML', undefined])
+  for (const call of edits) assert.equal(call.params.text, expected)
+})
+
 test('over-limit formatted or escaped answers emit valid HTML and non-empty plain-text fallback', async (t) => {
   const api = await fakeApi()
   const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })

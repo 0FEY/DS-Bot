@@ -452,25 +452,29 @@ function trimTelegramEnd(text) {
 function plainTailPair(tail, limit) {
   const plain = toPlain(tail)
   if (!hasVisibleTelegramText(plain)) return null
-  const sliceTail = (source) => {
-    const segments = Array.from(telegramGraphemes(source), ({ segment }) => segment)
+  const sliceTail = segments => {
     const html = []
     let htmlLen = 0
     let start = segments.length
     while (start > 0) {
-      const escaped = Array.from(segments[start - 1], escapeHtmlChar).join('')
+      const segment = segments[start - 1]
+      const escaped = Array.from(segment, escapeHtmlChar).join('')
       const escLen = points(escaped)
-      if (htmlLen + escLen > limit) break
+      if (htmlLen + escLen > limit && (htmlLen !== 0 || points(segment) > limit)) break
       html.push(escaped)
       htmlLen += escLen
       start -= 1
     }
     return { html: html.reverse().join(''), text: segments.slice(start).join('') }
   }
-  const suffix = sliceTail(plain)
+  const graphemes = source => Array.from(telegramGraphemes(source), ({ segment }) => segment)
+  const suffix = sliceTail(graphemes(plain))
   if (hasVisibleTelegramText(suffix.text)) return suffix
-  const trimmed = sliceTail(trimTelegramEnd(plain))
-  return hasVisibleTelegramText(trimmed.text) ? trimmed : null
+  const trimmed = trimTelegramEnd(plain)
+  const whole = sliceTail(graphemes(trimmed))
+  if (hasVisibleTelegramText(whole.text)) return whole
+  const partial = sliceTail(Array.from(trimmed))
+  return hasVisibleTelegramText(partial.text) ? partial : null
 }
 
 // The {html, text} pair an edit has to write. `send` spreads a long reply over several
@@ -499,7 +503,7 @@ function editedPair(text, sentLength) {
   if (tailChunks.length > 1 || points(tail.slice(trimTelegramEnd(tail).length)) >= TEXT_LIMIT) {
     // The appended tail alone exceeds one message, including padding the chunker
     // may have dropped. Keep its full visible suffix, matching Discord and Feishu.
-    return plainTailPair(tail, TEXT_LIMIT) ?? chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
+    return plainTailPair(tail, TEXT_LIMIT) ?? tailChunks.at(-1)
   }
   const tailPair = tailChunks[0]
   // The parts join with the line break the leading newline of `tail` meant, so that
