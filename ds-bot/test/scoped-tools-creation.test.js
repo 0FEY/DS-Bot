@@ -1517,7 +1517,7 @@ test('real DSH ToolsService + ReactLoopAgent contract: mail_* unmount/restore wi
   assert.equal(schemaReads, 0, 'fast path must not read ctx.tools.schemas when no connector is off')
 })
 
-test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot once, before the next task (#3000)', async (t) => {
+test('real DSH ToolsService: a tools/change burst masks a turned-off connector at once and re-masks the rest once per burst (#3000)', async (t) => {
   const host = start()
   const root = new Context()
   const lifts = []
@@ -1530,11 +1530,14 @@ test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot
   await mountAgentLoopTestDependencies(root)
   const readsBy = new Map()
   host.ctx.tools.schemas = (agent) => {
-    readsBy.set(agent.session.id, (readsBy.get(agent.session.id) ?? 0) + 1)
+    if (agent) readsBy.set(agent.session.id, (readsBy.get(agent.session.id) ?? 0) + 1)
     return root.tools.schemas(agent)
   }
+  host.ctx.tools.definitions = scope => root.tools.definitions(scope)
   let localCliNotifications = 0
   rt.notifyLocalAgentToolsChanged = () => { localCliNotifications += 1 }
+  let shellShadowRefreshes = 0
+  rt.refreshShellShadows = () => { shellShadowRefreshes += 1 }
   rt.connectorOffFor = botId => (botId === 'a' ? ['mcp__notion__'] : [])
   t.after(() => { rt.connectorOffFor = () => [] })
   let changes = 0
@@ -1561,6 +1564,7 @@ test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot
   readsBy.clear()
   changes = 0
   localCliNotifications = 0
+  shellShadowRefreshes = 0
   const agentB = await root.agentLoop.create(SessionId('b'), { provider: 'burst-test', model: 'test' })
   await created({ agent: agentB })
   await new Promise(resolve => setImmediate(resolve))
@@ -1571,12 +1575,10 @@ test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot
   readsBy.clear()
   changes = 0
   localCliNotifications = 0
-  const burstName = name => /^mcp__notion__t\d+$/.test(name)
-  let continuationMasked = null
-  const pending = Promise.resolve().then(() => {
-    rt.flushPendingToolMasks()
-    continuationMasked = root.tools.schemas(agentA).some(schema => burstName(schema.name)) === false
-  })
+  shellShadowRefreshes = 0
+  // Queue a real SystemPrompt.assemble() continuation BEFORE the burst so it
+  // runs ahead of the coalesced microtask without calling flushPendingToolMasks().
+  const pendingAssemble = Promise.resolve().then(() => root.systemPrompt.assemble({ agent: agentA, scope: agentA }))
   for (let i = 0; i < 20; i++) {
     lifts.push(root.tools.register({
       name: `mcp__notion__t${i}`,
@@ -1585,22 +1587,30 @@ test('real DSH ToolsService: a synchronous tools/change burst re-masks every Bot
       output: { schema: { type: 'string' }, render: () => [] },
       execute: async () => 'ok',
     }))
+    assert.deepEqual(
+      root.tools.schemas(agentA).filter(schema => notion(schema.name)),
+      [],
+      `Bot a never sees a tool of its off connector, not even inside the burst (tool ${i})`,
+    )
   }
-  assert.equal(readsBy.get('a') ?? 0, 0, 'no mask pass runs inside the synchronous burst')
-  assert.equal(
-    root.tools.schemas(agentA).filter(schema => burstName(schema.name)).length,
-    20,
-    'raw schemas still show the unmasked window at the sync return',
+  assert.equal(readsBy.get('a') ?? 0, 0, 'Bot a schemas are not walked inside the synchronous burst')
+  assert.equal(readsBy.get('b') ?? 0, 0, 'Bot b, with nothing off, is not walked inside the burst')
+  assert.equal(shellShadowRefreshes, 0, 'the full re-mask waits for the end of the burst')
+  const assembledInRace = await pendingAssemble
+  assert.deepEqual(
+    (assembledInRace.tools ?? []).filter(tool => notion(tool.name)),
+    [],
+    'pre-queued SystemPrompt.assemble() ahead of the coalesced microtask never sees off-connector tools',
   )
-  rt.flushPendingToolMasks()
+  await new Promise(resolve => setImmediate(resolve))
   assert.ok(changes >= 20)
-  assert.equal(readsBy.get('a'), 1, 'one mask pass for the burst, flushed at the sync-return barrier')
+  assert.equal(shellShadowRefreshes, 2, 'one full re-mask for the burst: once per Bot, not once per tools/change')
   assert.equal(localCliNotifications, 1, `local agents hear about the burst once (${localCliNotifications})`)
   assert.equal(root.tools.schemas(agentA).some(schema => notion(schema.name)), false, 'every new tool of the off connector is masked for Bot a')
   assert.equal(root.tools.schemas(agentB).filter(schema => notion(schema.name)).length, 20, 'Bot b keeps every new tool')
-  await pending
-  assert.equal(continuationMasked, true, 'pre-queued Promise continuation that hits the barrier sees masked tools')
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(readsBy.get('a'), 1, 'queued microtask does not run a second pass')
-  assert.equal(localCliNotifications, 1)
+
+  // Turning the connector back on lifts the denials made inside the burst too.
+  rt.connectorOffFor = () => []
+  rt.reapplyToolMasks()
+  assert.equal(root.tools.schemas(agentA).filter(schema => notion(schema.name)).length, 20, 'Bot a gets every tool back')
 })

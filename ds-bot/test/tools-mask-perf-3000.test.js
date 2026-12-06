@@ -270,6 +270,7 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
   host.ctx.tools = root.tools
   let realSchemasCalls = 0
   let realDefinitionsCalls = 0
+  let globalDefinitionsCalls = 0
   const toolsProto = Object.getPrototypeOf(root.tools)
   const origProtoSchemas = toolsProto.schemas
   const origProtoDefinitions = toolsProto.definitions
@@ -278,7 +279,8 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
     return origProtoSchemas.apply(this, args)
   }
   toolsProto.definitions = function (...args) {
-    realDefinitionsCalls += 1
+    if (args[0] === undefined) globalDefinitionsCalls += 1
+    else realDefinitionsCalls += 1
     return origProtoDefinitions.apply(this, args)
   }
   t.after(() => {
@@ -345,6 +347,7 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
 
   realSchemasCalls = 0
   realDefinitionsCalls = 0
+  globalDefinitionsCalls = 0
   shellRefreshCalls = 0
   notifyCalls = 0
 
@@ -353,15 +356,20 @@ test('#3000 real DSH ToolsService 50-bot startup & 50-tool burst eliminate O(N_b
   root.tools.register(makeDummyTool('danger_op'))
   for (let i = 0; i < 9; i++) root.tools.register(makeDummyTool(`other_t${i}`))
 
-  // Before microtask flush: synchronous burst must be coalesced, not fanned out 50 times!
+  // Before microtask flush: newly added denied global tools are already masked
+  // synchronously while the full reapply pass stays coalesced!
   assert.equal(shellRefreshCalls, 0, '50 synchronous tools/change events must coalesce instead of running synchronously 50 times')
   assert.equal(notifyCalls, 0, 'notifications must coalesce until microtask flush')
+  assert.equal(realDefinitionsCalls, 0, 'no per-bot definition enumeration runs inside the synchronous burst')
+  assert.equal(origProtoDefinitions.call(root.tools, agents[0]).some(d => d.name.startsWith('mcp__notion__t')), false, 'connector-off bot masks newly registered notion tools synchronously before microtask')
+  assert.equal(origProtoDefinitions.call(root.tools, agents[5]).some(d => d.name.startsWith('acme_t') || d.name === 'danger_op'), false, 'plugin-denied bot masks newly registered plugin tools synchronously before microtask')
 
   await Promise.resolve()
 
   assert.equal(realSchemasCalls, 0, 'coalesced burst reapply must never call deep-cloning ToolsService.schemas()')
   assert.equal(shellRefreshCalls, BOT_COUNT, `coalesced burst runs reapplyToolMasks exactly once across ${BOT_COUNT} bots (got ${shellRefreshCalls})`)
   assert.equal(realDefinitionsCalls, 12, `only the 12 bots with active connector/plugin/task rules enumerate tools once each (got ${realDefinitionsCalls})`)
+  assert.equal(globalDefinitionsCalls, 50, `global name diff reads once per external registration, independent of bot count (got ${globalDefinitionsCalls})`)
   assert.equal(notifyCalls, 1, `all 50 external registrations + resulting restrict() calls coalesce into 1 notification (got ${notifyCalls})`)
 
   // Verify masking correctness across all four bot classes.
@@ -896,7 +904,7 @@ test('#3000 unscope prompt context cleanup does not consume self-tool budget for
   assert.ok(notifications.includes(undefined), 're-entrant global tool must trigger broadcast notifyLocalAgentToolsChanged()')
 })
 
-test('#3000 flushPendingToolMasks closes the microtask window at the sync return and in a pre-queued Promise continuation', async (t) => {
+test('#3000 newly registered global tool is denied synchronously at sync return and in pre-queued continuations while full reapply coalesces', async (t) => {
   const host = createFakeHost(2)
   t.after(host.stop)
   await host.rt.load()
@@ -908,30 +916,34 @@ test('#3000 flushPendingToolMasks closes the microtask window at the sync return
 
   const denied = name => host.restricted.some(entry => entry.sessionId === 'b0' && entry.deny.includes(name))
   let notifyCalls = 0
+  let shellRefreshes = 0
   host.rt.notifyLocalAgentToolsChanged = () => { notifyCalls += 1 }
+  host.rt.refreshShellShadows = () => { shellRefreshes += 1 }
 
   let continuationDenied = null
   const pending = Promise.resolve().then(() => {
-    host.rt.flushPendingToolMasks()
     continuationDenied = denied('mcp__notion__burst')
   })
 
   notifyCalls = 0
+  shellRefreshes = 0
   host.ctx.tools.register({ name: 'mcp__notion__burst' })
-  assert.equal(denied('mcp__notion__burst'), false, 'raw restrict list still shows the unmasked window at the sync return')
+  assert.equal(denied('mcp__notion__burst'), true, 'connector-off global tool is denied synchronously before register() returns')
+  assert.equal(shellRefreshes, 0, 'full reapply stays coalesced until a barrier or the microtask')
   assert.equal(notifyCalls, 0, 'notifications wait for a barrier or the microtask')
 
   host.rt.flushPendingToolMasks()
-  assert.equal(denied('mcp__notion__burst'), true, 'flushPendingToolMasks at the sync return closes the window')
+  assert.equal(shellRefreshes, 2, 'flushPendingToolMasks flushes the deferred full reapply synchronously')
   assert.equal(notifyCalls, 1, 'one local CLI notification for the flushed burst')
 
   await pending
-  assert.equal(continuationDenied, true, 'pre-queued Promise continuation that hits the barrier sees the mask')
+  assert.equal(continuationDenied, true, 'pre-queued Promise continuation sees the mask without calling flushPendingToolMasks')
   await Promise.resolve()
+  assert.equal(shellRefreshes, 2, 'the cancelled microtask does not run a second pass')
   assert.equal(notifyCalls, 1, 'the cancelled microtask does not notify again')
 })
 
-test('#3000 assemble, pre-step, llm/stream, and agent/created flush pending masks before reading tools', async (t) => {
+test('#3000 assemble, pre-step, llm/stream, and agent/created flush deferred reapply barriers while denials land synchronously', async (t) => {
   const host = createFakeHost(2)
   t.after(host.stop)
   await host.rt.load()
@@ -944,6 +956,8 @@ test('#3000 assemble, pre-step, llm/stream, and agent/created flush pending mask
   await Promise.resolve()
 
   const denied = name => host.restricted.some(entry => entry.sessionId === 'b0' && entry.deny.includes(name))
+  let shellRefreshes = 0
+  host.rt.refreshShellShadows = () => { shellRefreshes += 1 }
   const assemble = host.ctx.listeners.get('system-prompt/assemble').find(fn => fn.name === 'scopeTeamTools')
   const preStep = host.ctx.listeners.get('agent/pre-step').find(fn => fn.name === 'flushToolMasks')
   const stream = host.ctx.listeners.get('llm/stream').find(fn => fn.name === 'plainConnectorSchemas')
@@ -953,25 +967,33 @@ test('#3000 assemble, pre-step, llm/stream, and agent/created flush pending mask
   assert.equal(typeof stream, 'function')
   assert.equal(typeof created, 'function')
 
+  shellRefreshes = 0
   host.ctx.tools.register({ name: 'mcp__notion__assemble' })
-  assert.equal(denied('mcp__notion__assemble'), false)
+  assert.equal(denied('mcp__notion__assemble'), true)
+  assert.equal(shellRefreshes, 0)
   await assemble({}, { agent: a1 }, async () => ({ tools: [] }))
-  assert.equal(denied('mcp__notion__assemble'), true, 'assemble flushes other Bots before next()')
+  assert.equal(shellRefreshes, 2, 'assemble flushes deferred full reapply before next()')
 
+  shellRefreshes = 0
   host.ctx.tools.register({ name: 'mcp__notion__prestep' })
-  assert.equal(denied('mcp__notion__prestep'), false)
+  assert.equal(denied('mcp__notion__prestep'), true)
+  assert.equal(shellRefreshes, 0)
   await preStep({ agent: a1 }, async () => ({ kind: 'enter' }))
-  assert.equal(denied('mcp__notion__prestep'), true, 'agent/pre-step flushes before next()')
+  assert.equal(shellRefreshes, 2, 'agent/pre-step flushes deferred full reapply before next()')
 
+  shellRefreshes = 0
   host.ctx.tools.register({ name: 'mcp__notion__stream' })
-  assert.equal(denied('mcp__notion__stream'), false)
+  assert.equal(denied('mcp__notion__stream'), true)
+  assert.equal(shellRefreshes, 0)
   stream({ tools: [{ name: 'list_bots', parameters: { type: 'object' } }] }, () => 'next')
-  assert.equal(denied('mcp__notion__stream'), true, 'llm/stream flushes before rewriting schemas')
+  assert.equal(shellRefreshes, 2, 'llm/stream flushes deferred full reapply before rewriting schemas')
 
+  shellRefreshes = 0
   host.ctx.tools.register({ name: 'mcp__notion__created' })
-  assert.equal(denied('mcp__notion__created'), false)
+  assert.equal(denied('mcp__notion__created'), true)
+  assert.equal(shellRefreshes, 0)
   await created({ agent: a1 })
-  assert.equal(denied('mcp__notion__created'), true, 'agent/created flushes before hideBotUnusedTools')
+  assert.equal(shellRefreshes, 2, 'agent/created flushes deferred full reapply before hideBotUnusedTools')
 })
 
 test('#3000 external tools/change during reapply loops until clean and notifies once', async (t) => {
