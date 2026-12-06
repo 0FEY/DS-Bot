@@ -730,7 +730,7 @@ export function install(rt) {
       ? (rt.cancelApprovals?.(sessionId), true)
       : rt.cancelApprovals?.(sessionId, turn) === true
     const closedSecrets = roomId && botId
-      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: true }) === true
+      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: parentRunning }) === true
       : false
     if (closedSecrets) await rt.save?.()
     const stopped = Boolean(parentRunning || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets)
