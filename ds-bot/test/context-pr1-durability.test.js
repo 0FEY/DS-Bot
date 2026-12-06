@@ -1442,6 +1442,48 @@ test('held recovery forwards newer saved input past an unconfirmed corrupt hando
   assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
 })
 
+test('held recovery carries readable idle context despite an unrelated handoff receipt (#3349)', async (t) => {
+  const host = await makeCorruptHandoffChain(t)
+  Object.assign(host.rt.state.switching.s1, { handoffPending: true, handoffMeta: { resume: false } })
+  const fresh = host.agentOf('s2')
+  fresh.session.snapshotEvents = () => [{
+    type: 'user/message',
+    data: { source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, exchangeId: 'ex-unrelated' } },
+  }]
+  host.ctx.sessionController.page = async ({ address }) => ({
+    records: address.sessionId === 's1' ? [{
+      kind: 'event',
+      event: { seq: 42, time: 1_700_000_000_000, type: 'user/message', data: {
+        content: [{ type: 'text', text: 'Context from the readable idle part' }],
+        source: { kind: 'user' },
+      } },
+    }] : [],
+    hasMore: false,
+  })
+  const flush = host.ctx.sessions.flush
+  let failOnce = true
+  host.ctx.sessions.flush = async (session) => {
+    if (session.id === 's2' && failOnce) {
+      failOnce = false
+      throw new Error('transient handoff flush failure')
+    }
+    return flush(session)
+  }
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  const handoffs = () => fresh.calls.filter(([kind, message]) => kind === 'followup' && message.source?.handoff)
+  assert.equal(handoffs().length, 1, 'write the idle handoff rather than accepting the unrelated receipt')
+  assert.match(handoffs()[0][1].content[0].text, /Context from the readable idle part/)
+  assert.equal(host.state().switching.s1?.handoffPending, true, 'wait for the idle handoff to flush before archiving')
+  assert.deepEqual(host.archived, [])
+
+  await host.rt.heldBack()
+  assert.equal(handoffs().length, 1, 'retry flushes the same handoff without duplicating it')
+  assert.equal(host.state().switching.b?.handoffPending, true)
+  assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
+})
+
 test('ensureHandoffDelivered still flushes fresh.session when handoff already exists in memory (inbox or deriveMessages) with no held input', async (t) => {
   // 1) Handoff sits in fresh.inbox after an initial flush failure, with ZERO held user input.
   {
@@ -1486,7 +1528,7 @@ test('ensureHandoffDelivered still flushes fresh.session when handoff already ex
     const s1 = host.agentOf('s1')
     s1.followup(createUserMessage({
       content: [{ type: 'text', text: '[Handoff · part 2]\nCarried context' }],
-      source: { kind: SOURCE_KIND, form: 'handoff', handoff: true },
+      source: { kind: SOURCE_KIND, form: 'handoff', handoff: true, handoffFrom: 'b' },
     }))
     const followupsBefore = s1.calls.filter(([kind]) => kind === 'followup').length
 

@@ -2575,11 +2575,12 @@ export function install(rt) {
   // reaches whoever asked. When unread runtime-lost input will drive the new turn,
   // omit the one-use IM origin token from the silent handoff so only the forwarded
   // request claims it.
-  const handoffSource = (job, resume, { omitOrigin = false } = {}) => {
+  const handoffSource = (job, resume, { from, omitOrigin = false }) => {
     const base = {
       ...(resume && job.info ? job.info : { kind: SOURCE_KIND, form: 'relay', role: 'handoff', senderName: 'DS Bot' }),
       exchangeId: job.info?.exchangeId ?? randomUUID(),
       handoff: true,
+      handoffFrom: from,
       ...(resume ? { resume: true } : {}),
       ...(resume && job.joined?.length ? { joined: job.joined } : {}),
     }
@@ -3134,8 +3135,9 @@ export function install(rt) {
     const expectedExchangeId = meta.info?.exchangeId
     const matchesExistingHandoff = (m) => {
       if (m?.source?.handoff !== true) return false
-      if (expectedExchangeId === undefined) return true
-      return m.source?.exchangeId === expectedExchangeId
+      return expectedExchangeId === undefined
+        ? m.source.handoffFrom === oldSessionId
+        : m.source.exchangeId === expectedExchangeId
     }
     const sourceCorrupt = entries.some(entry => entry.sourceCorrupt === true)
     const existing = inspectHandoffState(fresh, matchesExistingHandoff)
@@ -3245,7 +3247,7 @@ export function install(rt) {
     }
     followupPartInput(fresh, createUserMessage({
       content: [{ type: 'text', text }],
-      source: handoffSource(recoveredJob, resume, { omitOrigin: hasRuntimeLostUnread }),
+      source: handoffSource(recoveredJob, resume, { from: oldSessionId, omitOrigin: hasRuntimeLostUnread }),
     }))
     return confirmHandoffFlushed(fresh, matchesExistingHandoff, { justQueued: true })
   }
@@ -4769,7 +4771,7 @@ export function install(rt) {
         }
         const text = handoffPackage({ room: effectiveRoom, self: bot === undefined, segment, lines: budgeted, number: number + 1, resume: handoffResume, overflow: job.overflow, cutoff: job.cutoff === true, runtimeLost: job.runtimeLost === true, toolHistoryRepair: job.toolHistoryRepair === true, failed: job.failed, bare: job.bare, folder, engine, preset: job.preset })
         freshParts.set(freshId, estimateTokens(text))
-        const handoffSrc = handoffSource(job, handoffResume, { omitOrigin: hasRuntimeLostUnread })
+        const handoffSrc = handoffSource(job, handoffResume, { from: agent.id, omitOrigin: hasRuntimeLostUnread })
         const matchesHandoff = (m) => m?.source?.handoff === true
           && (handoffSrc.exchangeId === undefined || m.source?.exchangeId === handoffSrc.exchangeId)
         followupPartInput(fresh, createUserMessage({ content: [{ type: 'text', text }], source: handoffSrc }))
