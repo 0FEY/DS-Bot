@@ -530,6 +530,14 @@ test('Telegram falls back to escaped text when one inline link cannot fit', () =
   assert.equal(chunks.map(chunk => chunk.text).join(''), 'Open (' + url + ')')
 })
 
+test('Telegram does not send leading whitespace as a separate chunk before a limit-sized link', () => {
+  const url = 'https://example.invalid/'
+  const html = `<a href="${url}">Open</a>`
+  assert.deepEqual(chunkTelegram(` [Open](${url})`, html.length), [
+    { html, text: ` Open (${url})` },
+  ])
+})
+
 test('a split fence stays under the limit when its text HTML-escapes', () => {
   // "<" and "&" become 4 and 5 characters in the HTML payload, so a fence of them
   // is three times longer once rendered than the text it was measured on.

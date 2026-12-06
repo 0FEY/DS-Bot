@@ -259,11 +259,16 @@ function cutInlineHtml(html, text, limit) {
     const width = points(markup)
     const plainWidth = points(content)
     if (used + pending.length + width + endTags.length > limit || plainUsed + plainWidth > limit) {
-      if (plain !== '') chunks.push({ html: body + close, text: plain })
+      // Telegram rejects a standalone blank message. Keep its whitespace in the
+      // fallback when it fits alongside the next visible content.
+      const blank = plain.trim() === ''
+      if (!blank) chunks.push({ html: body + close, text: plain })
+      if (!blank || plainUsed + plainWidth > limit) {
+        plain = ''
+        plainUsed = 0
+      }
       body = tags.map(name => `<${name}>`).join('')
       used = body.length
-      plain = ''
-      plainUsed = 0
       pending = ''
       if (used + width + endTags.length > limit || plainWidth > limit) return false
     }
