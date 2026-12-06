@@ -1,7 +1,13 @@
 // Base64 plus the RPC envelope must fit in one 4 MiB secure link message.
 const MAX_DOCUMENT_BYTES = 3_000_000
+// The host only keeps 20 staged files at once.
+const MAX_DOCUMENTS = 20
 
 export interface DocumentAttachment { name: string; data: string; bytes: number }
+
+export function checkDocumentCount(count: number) {
+  if (count > MAX_DOCUMENTS) throw new Error('You can send up to 20 files per message')
+}
 
 export async function prepareDocument(name: string, file: { size: number; base64: () => Promise<string> }): Promise<DocumentAttachment> {
   const bytes = file.size
@@ -12,6 +18,7 @@ export async function prepareDocument(name: string, file: { size: number; base64
 }
 
 export async function stageDocuments(call: (endpoint: string, payload: unknown) => Promise<unknown>, documents: DocumentAttachment[]) {
+  checkDocumentCount(documents.length)
   const ids: string[] = []
   for (const { name, data } of documents) {
     ids.push(((await call('stage-file', { name, data })) as { id: string }).id)

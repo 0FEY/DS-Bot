@@ -23,3 +23,12 @@ test('oversized documents are rejected before reading them into memory', async (
     /too large to send/,
   )
 })
+
+test('staging accepts 20 documents and rejects a larger batch before uploading any', async () => {
+  const document = { name: 'Notes.txt', data: '', bytes: 0 }
+  let staged = 0
+  const call = async () => ({ id: String(++staged) })
+  assert.equal((await stageDocuments(call, Array(20).fill(document))).length, 20)
+  await assert.rejects(stageDocuments(call, Array(21).fill(document)), /up to 20 files/)
+  assert.equal(staged, 20)
+})

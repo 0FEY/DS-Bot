@@ -11,7 +11,7 @@ import { t } from '../../ui/i18n.ts'
 import { ArrowUpIcon, CloseIcon, PlusIcon, StopIcon } from '../../ui/icons.tsx'
 import { radius, shadow, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import { enterHandler, submitProps } from './composer.enter'
-import { prepareDocument, type DocumentAttachment } from './documents.ts'
+import { checkDocumentCount, prepareDocument, type DocumentAttachment } from './documents.ts'
 import { draftTextOf, keepDraftText } from './draft-text.ts'
 
 // A photo ready to send: shown from `uri`, sent as base64 JPEG.
@@ -79,9 +79,11 @@ export function Composer({ chatKey, name, running, canStop, canPickPhotos, canSt
   const pickDocuments = () => void pick(async () => {
     const result = await DocumentPicker.getDocumentAsync({ type: '*/*', multiple: true, copyToCacheDirectory: true })
     if (result.canceled) return []
+    const count = attachments.filter(attachment => 'name' in attachment).length + result.assets.length
     return await Promise.all(result.assets.map(async asset => {
       const file = new File(asset.uri)
       try {
+        checkDocumentCount(count)
         return await prepareDocument(asset.name, file)
       } finally {
         try { file.delete() } catch {}
