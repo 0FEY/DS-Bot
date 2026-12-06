@@ -6754,11 +6754,12 @@ export function install(rt) {
     startRound(room, later, resolved)
   }
   const stoppedFinishing = new Set()
-  rt.stopRoomRound = (roomId) => {
-    const round = runningRound(roomId)
+  rt.stopRoomRound = (roomId, targetRound, { hasTargetRound = false, stopFinalizing = true } = {}) => {
+    const round = hasTargetRound ? targetRound : runningRound(roomId)
     round?.abort.abort()
-    if (finalizing.has(roomId)) stoppedFinishing.add(roomId)
-    return round !== undefined || finalizing.has(roomId)
+    const markFinalizing = stopFinalizing && finalizing.has(roomId)
+    if (markFinalizing) stoppedFinishing.add(roomId)
+    return round !== undefined || markFinalizing
   }
 
   // Computes who an opening post addresses under the 3-way protocol:
@@ -7102,6 +7103,8 @@ export function install(rt) {
     rewakeAfterStrippedPreStep.clear()
     for (const roomId of [...pendingRoomLedgerRetries.keys()]) clearPendingRoomLedgerRetry(roomId)
     activeRoomLedgerRecoveries.clear()
+    activeStopGuards.clear()
+    stoppingRoomDepth.clear()
     for (const waiters of sessionTurnWaiters.values()) {
       for (const wake of [...waiters]) wake()
     }
@@ -9144,24 +9147,34 @@ export function install(rt) {
   // active/waiting slots, in-flight drains, in-flight recovered dispatches, `laterPosts`,
   // and `roomInbox` entries (unlike `pendingRoomLedgerDispatches`, which only lists items
   // currently eligible for recovery).
-  const cancelAllPendingRoomLedgerDispatches = (room, { extraRoomEvents, cancelWrites, scope } = {}) => {
+  const cancelAllPendingRoomLedgerDispatches = (
+    room,
+    { extraRoomEvents, cancelWrites, scope, excludeKeys, coldOnly = false, targetRound, hasTargetRound = false } = {},
+  ) => {
     if (room === undefined) return 0
     pendingColdRoomReconstructions.delete(room.id)
     const book = bookOf(room.id)
     const hasBook = typeof rt.ledger?.hasBook !== 'function' || rt.ledger.hasBook(book)
     const records = hasBook ? (rt.ledger?.records?.(book) ?? []) : []
-    const recordsBySeq = scope !== undefined
+    const needsSeqLookup = scope !== undefined || excludeKeys !== undefined
+    const recordsBySeq = needsSeqLookup
       ? new Map(records.filter(r => r !== null && typeof r === 'object' && r.event === undefined && Number.isInteger(r.seq)).map(r => [r.seq, r]))
       : undefined
+    const isExcludedIdentity = (identity) => (
+      excludeKeys !== undefined && roomIdentityKeysOf(identity).some(k => excludeKeys.has(k))
+    )
     const inIdentityScope = (identity) => {
+      if (isExcludedIdentity(identity)) return false
       if (scope === undefined) return true
       return roomIdentityKeysOf(identity).some(k => scope.keys.has(k))
     }
     const inSeqScope = (seq, meta) => {
+      if (meta !== undefined && isExcludedIdentity(meta)) return false
+      const rec = recordsBySeq?.get(seq)
+      if (rec !== undefined && isExcludedIdentity({ inboxId: rec.messageId, rpcId: rec.rpcId })) return false
       if (scope === undefined) return true
       if (scope.seqs.has(seq)) return true
       if (meta !== undefined && inIdentityScope(meta)) return true
-      const rec = recordsBySeq?.get(seq)
       if (rec !== undefined && inIdentityScope({ inboxId: rec.messageId, rpcId: rec.rpcId })) return true
       return false
     }
@@ -9200,10 +9213,10 @@ export function install(rt) {
       ) continue
       collectSeq(record.seq, { inboxId: record.messageId, rpcId: record.rpcId })
     }
-    const activeRound = runningRound(room.id)
+    const activeRound = hasTargetRound ? targetRound : runningRound(room.id)
     if (activeRound !== undefined && Array.isArray(activeRound.slots)) {
       for (const slot of activeRound.slots) {
-        if (slot.status === 'waiting') slot.status = 'cancelled'
+        if (scope === undefined && slot.status === 'waiting') slot.status = 'cancelled'
         if (slot.ledgerDispatchSeqs instanceof Set) {
           for (const seq of slot.ledgerDispatchSeqs) collectSeq(seq)
         }
@@ -9247,7 +9260,7 @@ export function install(rt) {
     for (const byRoom of inflightDequeuedPosts.values()) {
       for (const post of byRoom.get(room.id) ?? []) collectUserPostCancel(post)
     }
-    const liveRoomAgent = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+    const liveRoomAgent = coldOnly ? undefined : ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
     if (liveRoomAgent?.inbox !== undefined) {
       for (const laneName of ['nextStep', 'nextTurn']) {
         for (const message of Array.from(liveRoomAgent.inbox[laneName] ?? [])) {
@@ -9263,7 +9276,7 @@ export function install(rt) {
         }
       }
     }
-    const preStepSet = inFlightPreStepRoomMessages.get(room.id)
+    const preStepSet = coldOnly ? undefined : inFlightPreStepRoomMessages.get(room.id)
     if (preStepSet !== undefined) {
       for (const { inboxId, rpcId } of preStepSet) {
         const matchedSeq = findMatchingRoomLedgerDispatchRecord(room.id, { inboxId, rpcId })?.seq
@@ -9275,7 +9288,7 @@ export function install(rt) {
     // (no ledger row in `records` and no `tool/call` / `assistant/message` yet), as well as
     // any confirmed user message still pending in or already claimed from DSH's native inbox
     // before its `user/message` event lands.
-    const liveRoomSession = liveSessionOf(rt.sessionOfRoom(room))
+    const liveRoomSession = coldOnly ? undefined : liveSessionOf(rt.sessionOfRoom(room))
     const sessionEvents = typeof liveRoomSession?.snapshotEvents === 'function'
       ? liveRoomSession.snapshotEvents()
       : (Array.isArray(extraRoomEvents) ? extraRoomEvents : undefined)
@@ -9352,7 +9365,24 @@ export function install(rt) {
   }
 
   const stoppingRoomDepth = new Map()
+  const activeStopGuards = new Map()
   const isStoppingRoom = roomId => (stoppingRoomDepth.get(roomId) ?? 0) > 0
+  const isMemberActiveAtStopEntry = (room, botId) => {
+    const sessionId = rt.own(room?.sessions, botId)
+    const childIds = sessionId !== undefined ? (rt.descendantSubagentIds?.(sessionId) ?? []) : []
+    if (sessionId !== undefined && rt.live.get(sessionId)?.turn !== undefined) return true
+    if (sessionId !== undefined && (rt.hasSubagents?.(sessionId) === true || childIds.length > 0)) return true
+    if (rt.hasRoomTasks?.(room.id, botId) === true) return true
+    if (listActiveRoomWorks(room.id, { botId }).length > 0) return true
+    if (sessionId !== undefined && ((rt.runningJobs?.(sessionId)?.length ?? 0) > 0 || childIds.some(id => (rt.runningJobs?.(id)?.length ?? 0) > 0))) return true
+    if (sessionId !== undefined && (rt.waitsForApproval?.(sessionId) === true || childIds.some(id => rt.waitsForApproval?.(id) === true))) return true
+    const memberSecretRequests = rt.own(rt.state?.secretRequests, botId)
+    if (
+      Array.isArray(memberSecretRequests)
+      && memberSecretRequests.some(r => r?.roomId === room.id && (r.status === 'pending' || r.answerPending === true))
+    ) return true
+    return false
+  }
 
   const prependRoomClaimEntries = (roomAgent, entries) => {
     if (typeof roomAgent?.inbox?.prepend !== 'function' || !Array.isArray(entries) || entries.length === 0) {
@@ -9445,6 +9475,13 @@ export function install(rt) {
     const room = rt.roomOf(roomId)
     if (room === undefined) return false
     stoppingRoomDepth.set(room.id, (stoppingRoomDepth.get(room.id) ?? 0) + 1)
+    const stopGuard = { postStopKeys: new Set(), restoring: false }
+    let guards = activeStopGuards.get(room.id)
+    if (guards === undefined) {
+      guards = new Set()
+      activeStopGuards.set(room.id, guards)
+    }
+    guards.add(stopGuard)
     try {
     const failures = []
     const attempt = async (work) => {
@@ -9456,7 +9493,18 @@ export function install(rt) {
         return false
       }
     }
-    const round = rt.roomActive(room.id)
+    // Capture the exact pre-stop runtime boundary SYNCHRONOUSLY before any `await` (including
+    // cold session evidence reads) so any message, agent, round, or member work confirmed after
+    // stop entry is strictly outside this stop's cancellation and slot-abort scope.
+    const entryRound = runningRound(room.id)
+    const entryFinalizing = finalizing.has(room.id)
+    const round = entryRound !== undefined || entryFinalizing
+    const entryHadLiveSession = liveSessionOf(rt.sessionOfRoom(room)) !== undefined
+    const entryLiveRoomAgent = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+    const entryActiveMemberIds = round
+      ? [...room.members]
+      : room.members.filter(botId => isMemberActiveAtStopEntry(room, botId))
+    const entryWorkIds = new Set(listActiveRoomWorks(room.id).map(w => w.workId))
     clearPendingRoomLedgerRetry(room.id)
     bumpRoomStopGen(room.id)
     const stopEntryGen = roomStopGen.get(room.id) ?? 0
@@ -9471,32 +9519,28 @@ export function install(rt) {
         }
       }
     }
-    let coldRoomEvents
     const hadPendingColdReconstruction = pendingColdRoomReconstructions.has(room.id)
-    if (liveSessionOf(rt.sessionOfRoom(room)) === undefined && typeof rt.readSessionEvidence === 'function') {
-      const roomSid = rt.sessionOfRoom(room)
-      if (typeof roomSid === 'string' && roomSid !== '') {
-        try {
-          const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
-          if (evidence?.status === 'ok' && Array.isArray(evidence.events)) {
-            coldRoomEvents = evidence.events
-          } else if (hadPendingColdReconstruction && evidence?.status === 'error') {
-            failures.push(evidence.error instanceof Error ? evidence.error : new Error(String(evidence.error ?? 'room session evidence unreadable')))
-          }
-        } catch (error) {
-          if (hadPendingColdReconstruction) failures.push(error)
-        }
+    const cancelWrites = []
+    let cancelledDispatches = cancelAllPendingRoomLedgerDispatches(room, {
+      cancelWrites,
+      excludeKeys: stopGuard.postStopKeys,
+      coldOnly: !entryHadLiveSession,
+      hasTargetRound: true,
+      targetRound: entryRound,
+    })
+    if (round) {
+      try {
+        rt.stopRoomRound(room.id, entryRound, { hasTargetRound: true, stopFinalizing: entryFinalizing })
+      } catch (error) {
+        rt.warn('ds-bot: stopping work in %s failed: %s', room.name, error)
+        failures.push(error)
       }
     }
-    const cancelWrites = []
-    let cancelledDispatches = cancelAllPendingRoomLedgerDispatches(room, { extraRoomEvents: coldRoomEvents, cancelWrites })
-    // Establish the old-turn admission barrier AND freeze this stop's exact cancellation scope
-    // BEFORE entering any async cleanup/retry stage so a turn paused in `agent/pre-step`,
-    // `agent/request`, or `llm.prepareCall` can never resume mid-stop and write a durably
-    // cancelled message, while any fresh post-stop message confirmed after stop entry is never
-    // swept into the second cleanup pass, retried cancels, or post-stop reconciliation.
+    // Establish the old-turn admission barrier BEFORE entering any async cleanup/retry stage
+    // using the agent snapshot from stop entry (never a brand-new post-stop agent created while
+    // cold session evidence was being read).
     const claimedBeforeStop = []
-    const preStopRoomAgent = ctx.get?.('agents')?.get?.(rt.sessionOfRoom(room))
+    const preStopRoomAgent = entryLiveRoomAgent
     let abortedPreStopAgent = false
     let preStopTurnEndCount = 0
     if (
@@ -9512,10 +9556,38 @@ export function install(rt) {
         abortedPreStopAgent = true
       }
     }
+    let coldRoomEvents
+    if (!entryHadLiveSession && typeof rt.readSessionEvidence === 'function') {
+      const roomSid = rt.sessionOfRoom(room)
+      if (typeof roomSid === 'string' && roomSid !== '') {
+        try {
+          const evidence = await rt.readSessionEvidence(roomSid, AbortSignal.timeout(2_000), { preferPersisted: true })
+          if (evidence?.status === 'ok' && Array.isArray(evidence.events)) {
+            coldRoomEvents = evidence.events
+          } else if (hadPendingColdReconstruction && evidence?.status === 'error') {
+            failures.push(evidence.error instanceof Error ? evidence.error : new Error(String(evidence.error ?? 'room session evidence unreadable')))
+          }
+        } catch (error) {
+          if (hadPendingColdReconstruction) failures.push(error)
+        }
+      }
+      if (Array.isArray(coldRoomEvents) && coldRoomEvents.length > 0) {
+        cancelledDispatches += cancelAllPendingRoomLedgerDispatches(room, {
+          extraRoomEvents: coldRoomEvents,
+          cancelWrites,
+          excludeKeys: stopGuard.postStopKeys,
+          coldOnly: true,
+          hasTargetRound: true,
+          targetRound: entryRound,
+        })
+      }
+    }
     const stopScopeSeqs = new Set()
     const stopScopeKeys = new Set()
     const noteStopScopeIdentity = ({ inboxId, rpcId } = {}) => {
-      for (const k of roomIdentityKeysOf({ inboxId, rpcId })) stopScopeKeys.add(k)
+      const keys = roomIdentityKeysOf({ inboxId, rpcId })
+      if (keys.some(k => stopGuard.postStopKeys.has(k))) return
+      for (const k of keys) stopScopeKeys.add(k)
     }
     for (const entry of cancelWrites) {
       if (Number.isInteger(entry.seq)) stopScopeSeqs.add(entry.seq)
@@ -9523,30 +9595,39 @@ export function install(rt) {
     }
     for (const entry of claimedBeforeStop) noteStopScopeIdentity(entry)
     for (const item of pendingRoomLedgerDispatches(room, { includeInFlight: true })) {
+      const recKeys = roomIdentityKeysOf({ inboxId: item.record?.messageId, rpcId: item.record?.rpcId })
+      if (recKeys.some(k => stopGuard.postStopKeys.has(k))) continue
       if (Number.isInteger(item.record?.seq)) stopScopeSeqs.add(item.record.seq)
       noteStopScopeIdentity({ inboxId: item.record?.messageId, rpcId: item.record?.rpcId })
     }
     for (const drain of inFlightRoomDrains.get(room.id) ?? []) {
+      const drainKeys = roomIdentityKeysOf(drain)
+      if (drainKeys.some(k => stopGuard.postStopKeys.has(k))) continue
       if (Number.isInteger(drain?.seq)) stopScopeSeqs.add(drain.seq)
       noteStopScopeIdentity(drain)
     }
-    for (const entry of inFlightPreStepRoomMessages.get(room.id) ?? []) {
-      noteStopScopeIdentity(entry)
+    if (entryHadLiveSession) {
+      for (const entry of inFlightPreStepRoomMessages.get(room.id) ?? []) {
+        noteStopScopeIdentity(entry)
+      }
     }
     for (const list of [laterPosts.get(room.id), rt.roomInbox.get(room.id)]) {
       for (const post of list ?? []) {
+        const postKeys = post?.botId === undefined ? roomIdentityKeysOf({ inboxId: post?.messageId, rpcId: post?.rpcId }) : []
+        if (postKeys.some(k => stopGuard.postStopKeys.has(k))) continue
         if (Number.isInteger(post?.ledgerDispatchSeq)) stopScopeSeqs.add(post.ledgerDispatchSeq)
         if (post?.botId === undefined) noteStopScopeIdentity({ inboxId: post?.messageId, rpcId: post?.rpcId })
       }
     }
     for (const byRoom of inflightDequeuedPosts.values()) {
       for (const post of byRoom.get(room.id) ?? []) {
+        const postKeys = post?.botId === undefined ? roomIdentityKeysOf({ inboxId: post?.messageId, rpcId: post?.rpcId }) : []
+        if (postKeys.some(k => stopGuard.postStopKeys.has(k))) continue
         if (Number.isInteger(post?.ledgerDispatchSeq)) stopScopeSeqs.add(post.ledgerDispatchSeq)
         if (post?.botId === undefined) noteStopScopeIdentity({ inboxId: post?.messageId, rpcId: post?.rpcId })
       }
     }
-    if (round) await attempt(async () => rt.stopRoomRound(room.id))
-    const memberResults = await Promise.allSettled(room.members.map(botId => stopMemberWork(room.id, botId, { wake: false })))
+    const memberResults = await Promise.allSettled(entryActiveMemberIds.map(botId => stopMemberWork(room.id, botId, { wake: false })))
     let stopped = false
     for (const result of memberResults) {
       if (result.status === 'fulfilled') {
@@ -9557,12 +9638,15 @@ export function install(rt) {
       }
     }
     const handle = writableDb()
-    if (handle !== null) {
+    if (handle !== null && (round || entryWorkIds.size > 0)) {
+      const entryRoundSlotWorks = new Set((entryRound?.slots ?? []).map(slot => slot?.workId).filter(Boolean))
       for (const work of listActiveRoomWorks(room.id)) {
+        if (!entryWorkIds.has(work.workId) && !entryRoundSlotWorks.has(work.workId)) continue
         handle.stopWork(work.workId, { reason: 'Stopped by the user' })
         rt.cancelStoppedGroupSecretRequests?.(room.id, work.botId)
       }
-      resetRoomChainProgress(room)
+      const currentRound = runningRound(room.id)
+      if (currentRound === undefined || currentRound === entryRound) resetRoomChainProgress(room)
     }
     stopRoomReports(room.id)
     await cancelRoomQueues(room, { bumpGen: false, stopGenLimit: stopEntryGen })
@@ -9571,6 +9655,10 @@ export function install(rt) {
       extraRoomEvents: coldRoomEvents,
       cancelWrites,
       scope: { seqs: stopScopeSeqs, keys: stopScopeKeys },
+      excludeKeys: stopGuard.postStopKeys,
+      coldOnly: !entryHadLiveSession,
+      hasTargetRound: true,
+      targetRound: entryRound,
     })
     const attemptedCancelKeys = new Set(stopScopeKeys)
     const noteAttemptedCancel = ({ inboxId, rpcId } = {}) => {
@@ -9693,11 +9781,14 @@ export function install(rt) {
           }
         } else if (typeof postStopRoomAgent.inbox?.prepend === 'function') {
           let restored = false
+          stopGuard.restoring = true
           try {
             restored = prependRoomClaimEntries(postStopRoomAgent, uncancelled).restored
           } catch (error) {
             rt.warn?.('ds-bot: restoring uncancelled room input before stop abort failed: %s', error?.message ?? error)
             failures.push(error)
+          } finally {
+            stopGuard.restoring = false
           }
           if (restored) {
             // Only abort a running turn if it is STILL the stopped turn (never a fresh post-stop
@@ -9744,6 +9835,11 @@ export function install(rt) {
     if (failures.length > 0) throw failures[0]
     return round || stopped || cancelledDispatches > 0
     } finally {
+      const currentGuards = activeStopGuards.get(room.id)
+      if (currentGuards !== undefined) {
+        currentGuards.delete(stopGuard)
+        if (currentGuards.size === 0) activeStopGuards.delete(room.id)
+      }
       const next = (stoppingRoomDepth.get(room.id) ?? 1) - 1
       if (next <= 0) stoppingRoomDepth.delete(room.id)
       else stoppingRoomDepth.set(room.id, next)
@@ -10801,6 +10897,29 @@ export function install(rt) {
   ctx.on('session/event', (session, event) => {
     const sid = session?.id
     if (typeof sid !== 'string' || sid === '') return
+    if (event?.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted) && event.data.inserted.length > 0) {
+      const room = rt.roomOf(sid)
+      const guards = room !== undefined ? activeStopGuards.get(room.id) : undefined
+      if (guards !== undefined && guards.size > 0) {
+        let anyRestoring = false
+        for (const guard of guards) {
+          if (guard.restoring) {
+            anyRestoring = true
+            break
+          }
+        }
+        if (!anyRestoring) {
+          for (const msg of event.data.inserted) {
+            if (msg?.source?.kind !== 'user') continue
+            const keys = roomIdentityKeysOf({ inboxId: msg?.id, rpcId: msg?.source?.rpcId })
+            for (const guard of guards) {
+              for (const k of keys) guard.postStopKeys.add(k)
+            }
+          }
+        }
+      }
+      return
+    }
     if (event?.type === 'turn/end') {
       const room = rt.roomOf(sid)
       if (room !== undefined) {
