@@ -398,6 +398,107 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
   }
 })
 
+test('an acknowledgment while away preserves an identical replacement quote', async () => {
+  window.localStorage.clear()
+  const bot = { id: 'bot-quote-replace', name: 'Kai', parts: ['bot-quote-replace'] }
+  const insertQuoteRef = { current: undefined }
+  const sent = []
+  let acknowledge
+  const props = {
+    sessionId: bot.id,
+    insertQuoteRef,
+    onSend: async text => {
+      sent.push(text)
+      await new Promise(resolve => { acknowledge = resolve })
+    },
+    useRoster: sel => sel({ ready: true, bots: [bot], byId: { [bot.id]: bot }, roomsById: {}, agentOf: {}, prefs: {} }),
+    useUi: sel => sel({ menu: null, voice: null }),
+    actions: { speech: () => undefined, clearQuote() {}, canReferenceChat: () => false },
+  }
+  const first = mountDom(React.createElement(Composer, props))
+  try {
+    await React.act(async () => {
+      insertQuoteRef.current('Sent quote', 'Original note')
+      insertQuoteRef.current('Replace me', 'Same note')
+    })
+    await React.act(async () => { clickEl(first.host.querySelector('.dsb-send')) })
+    assert.deepEqual(sent, ['> Sent quote\n\nOriginal note\n\n> Replace me\n\nSame note'])
+  } finally {
+    first.unmount()
+  }
+
+  const returned = mountDom(React.createElement(Composer, props))
+  try {
+    assert.equal(returned.host.querySelectorAll('.dsb-quote-row').length, 2)
+    await React.act(async () => {
+      clickEl(returned.host.querySelectorAll('.dsb-quote-x')[1])
+      insertQuoteRef.current('Replace me', 'Same note')
+    })
+    assert.equal(returned.host.querySelectorAll('.dsb-quote-row').length, 2)
+  } finally {
+    returned.unmount()
+  }
+
+  await React.act(async () => { acknowledge() })
+  const afterAck = mountDom(React.createElement(Composer, props))
+  try {
+    const remaining = afterAck.host.querySelectorAll('.dsb-quote-row')
+    assert.equal(remaining.length, 1)
+    assert.match(remaining[0].textContent, /Replace me/)
+    assert.match(remaining[0].textContent, /Same note/)
+  } finally {
+    afterAck.unmount()
+  }
+})
+
+test('editing text after remount strips in-flight quotes by content and failure does not dual-retain them', async () => {
+  window.localStorage.clear()
+  const bot = { id: 'bot-quote-fail', name: 'Kai', parts: ['bot-quote-fail'] }
+  const insertQuoteRef = { current: undefined }
+  const ids = []
+  let rejectSend
+  const props = {
+    sessionId: bot.id,
+    insertQuoteRef,
+    onSend: async (text, _items, options) => {
+      ids.push(options?.request?.requestId)
+      await new Promise((_, reject) => { rejectSend = reject })
+    },
+    useRoster: sel => sel({ ready: true, bots: [bot], byId: { [bot.id]: bot }, roomsById: {}, agentOf: {}, prefs: {} }),
+    useUi: sel => sel({ menu: null, voice: null }),
+    actions: { speech: () => undefined, clearQuote() {}, canReferenceChat: () => false },
+  }
+  const first = mountDom(React.createElement(Composer, props))
+  try {
+    await React.act(async () => {
+      insertQuoteRef.current('Quoted line', 'A note')
+    })
+    await React.act(async () => { clickEl(first.host.querySelector('.dsb-send')) })
+  } finally {
+    first.unmount()
+  }
+
+  const returned = mountDom(React.createElement(Composer, props))
+  try {
+    assert.equal(returned.host.querySelectorAll('.dsb-quote-row, .dsb-quote-chip').length, 1)
+    const textarea = returned.host.querySelector('textarea')
+    await React.act(async () => {
+      reactProps(textarea).onChange({ target: { value: 'follow-up', selectionStart: 9 } })
+    })
+    assert.equal(returned.host.querySelectorAll('.dsb-quote-row, .dsb-quote-chip').length, 0, 'rehydrated in-flight quote must drop when the user edits the draft')
+    await React.act(async () => { rejectSend(new Error('network down')) })
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(returned.host.querySelector('textarea').value, 'follow-up')
+    assert.equal(returned.host.querySelectorAll('.dsb-quote-row, .dsb-quote-chip').length, 0)
+    const failed = returned.host.querySelector('[data-failed-sends]')
+    assert.ok(failed, 'FailedSendBar should hold the original quoted send')
+    assert.match(failed.textContent, /Quoted line/)
+  } finally {
+    returned.unmount()
+  }
+})
+
 test('Composer persists staged quotes across remount/restart, keeps IDs unique, preserves multiline edits, and supports parseQuotes=false', async () => {
   window.localStorage.clear()
   const roster = {

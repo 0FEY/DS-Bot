@@ -43,7 +43,7 @@ const entryCode = `
   export { matchGlobalShortcut, ShortcutsDialog } from './ui/src/shortcuts.js'
   export { extractTurnFacts, buildSessionRows } from './ui/src/session-transcript.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
-  export { Chat } from './ui/src/chat.js'
+  export { Chat, clearFailedSends } from './ui/src/chat.js'
   export { createTeam } from './ui/src/team.js'
   export { applyFrame, emptyLog } from '../ds-bot/src/client/session-log.js'
   export { forgetKeptFiles } from '../ds-bot/src/client/draft-keep.js'
@@ -207,6 +207,7 @@ const {
   buildSessionRows,
   SessionTranscript,
   Chat,
+  clearFailedSends,
   createTeam,
   applyFrame,
   emptyLog,
@@ -867,6 +868,223 @@ test('Composer persists drafts across switches, folds long pastes into PasteCard
     assert.equal(JSON.parse(storageMap.get(STORAGE.drafts)).b1.text, 'fresh draft', 'late failed send must not clobber newer draft')
   } finally {
     newer.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
+
+async function checkRemountedAcknowledgment({ followUp = false, switchAway = false } = {}) {
+  storageMap.clear()
+  forgetKeptFiles()
+  let acknowledge
+  let sends = 0
+  const roster = { ready: true, prefs: {}, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {} }
+  const team = {
+    actions: {
+      noteSent() {},
+      canReferenceChat: () => false,
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      stageFile: async () => ({ id: 'staged-file' }),
+      send: () => {
+        sends += 1
+        return new Promise(resolve => { acknowledge = resolve })
+      },
+    },
+    hooks: {
+      useRoster: select => select(roster),
+      useUi: select => select({}),
+      useSessionStatus: select => select(new Map()),
+    },
+    chat: { on: () => () => {} },
+  }
+  const original = mount(Chat, { sessionId: 'b1', team })
+  const input = tree => all(tree, n => n.type === 'textarea')[0]
+  const button = tree => all(tree, n => n.props?.className === 'dsb-send')[0]
+  const addFile = (view, name) => {
+    const picker = all(view.render(), n => n.type === 'input' && n.props?.type === 'file')[0]
+    const file = { name, size: 1, type: 'text/plain', arrayBuffer: async () => new Uint8Array([1]).buffer }
+    picker.props.onChange({ target: { files: [file], value: '' } })
+  }
+  input(original.render()).props.onChange({ target: { value: 'send only once', selectionStart: 14 } })
+  if (followUp) {
+    addFile(original, 'sent.txt')
+    await tick()
+  }
+  button(original.render()).props.onClick()
+  await tick()
+  original.unmount()
+
+  const returned = mount(Chat, { sessionId: 'b1', team })
+  try {
+    assert.equal(input(returned.render()).props.value, 'send only once')
+    assert.equal(button(returned.render()).props.disabled, true)
+    if (followUp) {
+      addFile(returned, 'follow-up.txt')
+      await tick()
+      assert.equal(all(returned.render(), n => n.props?.className === 'dsb-attach-chip').length, 2)
+    }
+    if (switchAway) returned.unmount()
+    acknowledge(true)
+    await tick()
+    const afterAck = switchAway ? mount(Chat, { sessionId: 'b1', team }) : returned
+    try {
+      assert.equal(input(afterAck.render()).props.value, '')
+      assert.equal(JSON.parse(storageMap.get(STORAGE.drafts) ?? '{}').b1, undefined)
+      assert.equal(sends, 1)
+      const remaining = all(afterAck.render(), n => n.props?.className === 'dsb-attach-chip')
+      assert.equal(remaining.length, followUp ? 1 : 0)
+      if (followUp) assert.match(JSON.stringify(remaining[0]), /follow-up\.txt/)
+    } finally {
+      if (switchAway) afterAck.unmount()
+    }
+  } finally {
+    if (!switchAway) returned.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+}
+
+test('an acknowledgment clears the same saved draft after the composer remounts', () => checkRemountedAcknowledgment())
+test('an acknowledgment clears remounted text but retains a follow-up file', () => checkRemountedAcknowledgment({ followUp: true }))
+test('an acknowledgment while away clears the saved text but retains a follow-up file', () => checkRemountedAcknowledgment({ followUp: true, switchAway: true }))
+
+function delayedSendTeam() {
+  const ids = []
+  const replies = []
+  const roster = { ready: true, prefs: { enterToSend: true }, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {} }
+  const team = {
+    actions: {
+      noteSent() {},
+      canReferenceChat: () => false,
+      speech: () => undefined,
+      openVoice() {},
+      clearQuote() {},
+      stageFile: async () => ({ id: `staged-${ids.length}` }),
+      send: (_sid, _text, options) => {
+        ids.push(options?.requestId)
+        return new Promise((resolve, reject) => { replies.push({ resolve, reject }) })
+      },
+    },
+    hooks: {
+      useRoster: select => select(roster),
+      useUi: select => select({}),
+      useSessionStatus: select => select(new Map()),
+    },
+    chat: { on: () => () => {} },
+  }
+  return { ids, replies, team }
+}
+
+const composerInput = tree => all(tree, n => n.type === 'textarea')[0]
+const composerSend = tree => all(tree, n => n.props?.className === 'dsb-send')[0]
+const attachChips = tree => all(tree, n => n.props?.className === 'dsb-attach-chip')
+const attachRemove = tree => all(tree, n => n.props?.className === 'dsb-attach-x')
+const addComposerFile = (view, name) => {
+  const picker = all(view.render(), n => n.type === 'input' && n.props?.type === 'file')[0]
+  const file = { name, size: 1, type: 'text/plain', arrayBuffer: async () => new Uint8Array([1]).buffer }
+  picker.props.onChange({ target: { files: [file], value: '' } })
+}
+
+test('a net-zero attachment edit during an in-flight send keeps the retry request ID', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  clearFailedSends()
+  const { ids, replies, team } = delayedSendTeam()
+  const view = mount(Chat, { sessionId: 'b1', team })
+  try {
+    composerInput(view.render()).props.onChange({ target: { value: 'retry me', selectionStart: 8 } })
+    composerSend(view.render()).props.onClick()
+    await tick()
+    addComposerFile(view, 'extra.txt')
+    await tick()
+    attachRemove(view.render())[0].props.onClick()
+    view.render()
+    replies[0].reject(Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable' }))
+    await tick()
+    await tick()
+    composerSend(view.render()).props.onClick()
+    await tick()
+    assert.equal(ids.length, 2)
+    assert.equal(ids[1], ids[0])
+    replies[1].resolve(true)
+    await tick()
+  } finally {
+    view.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
+
+test('a remounted net-zero attachment edit keeps the retry request ID after send failure', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  clearFailedSends()
+  const { ids, replies, team } = delayedSendTeam()
+  const original = mount(Chat, { sessionId: 'b1', team })
+  composerInput(original.render()).props.onChange({ target: { value: 'retry me', selectionStart: 8 } })
+  composerSend(original.render()).props.onClick()
+  await tick()
+  original.unmount()
+
+  const returned = mount(Chat, { sessionId: 'b1', team })
+  try {
+    assert.equal(composerInput(returned.render()).props.value, 'retry me')
+    addComposerFile(returned, 'extra.txt')
+    await tick()
+    attachRemove(returned.render())[0].props.onClick()
+    returned.render()
+    replies[0].reject(Object.assign(new Error('Not confirmed'), { code: 'bot/unavailable' }))
+    await tick()
+    await tick()
+    composerSend(returned.render()).props.onClick()
+    await tick()
+    assert.equal(ids.length, 2)
+    assert.equal(ids[1], ids[0], 'failure after a net-zero remount edit must keep the original request ID')
+    replies[1].resolve(true)
+    await tick()
+  } finally {
+    returned.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
+
+test('editing text after remount strips in-flight attachments by content and failure does not dual-retain them', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  clearFailedSends()
+  const { replies, team } = delayedSendTeam()
+  const original = mount(Chat, { sessionId: 'b1', team })
+  composerInput(original.render()).props.onChange({ target: { value: 'send with file', selectionStart: 14 } })
+  addComposerFile(original, 'sent.txt')
+  await tick()
+  composerSend(original.render()).props.onClick()
+  await tick()
+  original.unmount()
+
+  const returned = mount(Chat, { sessionId: 'b1', team })
+  try {
+    returned.render()
+    await tick()
+    assert.equal(attachChips(returned.render()).length, 1)
+    composerInput(returned.render()).props.onChange({ target: { value: 'follow-up', selectionStart: 9 } })
+    let tree = returned.render()
+    assert.equal(attachChips(tree).length, 0, 'rehydrated in-flight attachment must drop when the user edits the draft')
+    replies[0].reject(new Error('network down'))
+    await tick()
+    await tick()
+    tree = returned.render()
+    assert.equal(composerInput(tree).props.value, 'follow-up')
+    assert.equal(attachChips(tree).length, 0)
+    const failed = all(tree, n => n.props?.['data-failed-sends'] === '')[0]
+    assert.ok(failed, 'FailedSendBar should hold the original send')
+    assert.match(textOf(failed), /send with file/)
+    assert.match(textOf(failed), /1 attachment/)
+    assert.equal(all(tree, n => n.props?.className === 'dsb-attach-chip').length, 0, 'composer must not keep the submitted attachment beside the failed bar')
+  } finally {
+    returned.unmount()
     storageMap.clear()
     forgetKeptFiles()
   }

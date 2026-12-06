@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
 import { test } from 'node:test'
 import discord from '../src/host/im/platforms/discord.js'
 
@@ -31,10 +33,30 @@ const hanging = () => {
   const gate = new Promise((resolve) => { open = resolve })
   const fn = init => new Promise((resolve, reject) => {
     const signal = init?.signal
-    const abort = () => { state.aborted = true; reject(signal.reason) }
-    if (signal?.aborted) { abort(); return }
+    if (signal?.aborted) {
+      state.aborted = true
+      reject(signal.reason)
+      return
+    }
+    // In Node 22, AbortSignal.timeout() uses an unref'd timer, so an in-memory
+    // route waiting only on signal abort has no ref'd handle and causes
+    // node:test to exit early ("event loop has already resolved"). Hold a
+    // bounded ref'd timer until the request aborts or releases.
+    const keepalive = signal ? setTimeout(() => {}, 30_000) : null
+    let settled = false
+    const finish = (cb) => {
+      if (settled) return
+      settled = true
+      if (keepalive !== null) clearTimeout(keepalive)
+      signal?.removeEventListener('abort', abort)
+      cb()
+    }
+    const abort = () => finish(() => {
+      state.aborted = true
+      reject(signal.reason)
+    })
     signal?.addEventListener('abort', abort, { once: true })
-    void gate.then(value => resolve(jsonResponse(value ?? {})))
+    void gate.then(value => finish(() => resolve(jsonResponse(value ?? {}))))
   })
   return { fn, state, release: value => open(value ?? {}) }
 }
@@ -45,6 +67,7 @@ function fixture(t, {
   heartbeatInterval = 60_000,
   fetchTimeoutMs,
   failConstruct = () => false,
+  onConstruct,
 } = {}) {
   const sockets = []
   const attempts = []
@@ -64,6 +87,7 @@ function fixture(t, {
       this.closeCalls = []
       this.closed = false
       sockets.push(this)
+      onConstruct?.(this, sockets.length - 1)
       queueMicrotask(() => {
         if (!this.closed) this.receive({ op: 10, d: { heartbeat_interval: heartbeatInterval } })
       })
@@ -511,4 +535,228 @@ test('blank or boolean retry_after in body falls back to the Retry-After header'
     const err = await handle.send({ key: 'c1', kind: 'direct' }, { text: 'hi' }).then(() => null, e => e)
     assert.equal(err?.retryAfter, expected)
   }
+})
+
+test('a socket stuck in CLOSING without a close event is dropped after the bounded grace window and reconnects', async (t) => {
+  const fix = fixture(t, { heartbeatInterval: 25 })
+  const { socket, statuses } = await connectReady(t, fix)
+  const readyIndex = statuses.findIndex(s => s.state === 'ready')
+  assert.ok(readyIndex >= 0)
+  // Half-open TCP peer: socket moves to CLOSING (readyState 2) and never emits 'close'.
+  socket.close = (code, reason) => { socket.closeCalls.push({ code, reason }) }
+  socket.readyState = 2
+  const recovered = await until(() => fix.sockets[1], 400)
+  assert.ok(recovered, 'watchdog must drop the stuck CLOSING socket after the bounded grace window and open a new generation')
+  assert.ok(
+    socket.closeCalls.some(call => call.code === 4000 && call.reason === 'Heartbeat lost'),
+    'dropSocket attempts close(4000, "Heartbeat lost") on the stuck socket',
+  )
+  assert.ok(
+    statuses.slice(readyIndex + 1).some(s => s.state === 'connecting'),
+    'connection transitions out of ready to connecting',
+  )
+  await until(() => recovered.sent.some(packet => packet.op === 6))
+  recovered.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
+  await until(() => statuses.filter(s => s.state === 'ready').length === 2)
+  // A late 'close' from the detached socket must not trigger another reconnect (wait past 250 ms retry floor).
+  const countBefore = fix.sockets.length
+  const attemptsBefore = fix.attempts.length
+  socket.emitClose(1006, 'late')
+  await sleep(380)
+  assert.equal(fix.sockets.length, countBefore)
+  assert.equal(fix.attempts.length, attemptsBefore)
+})
+
+test('op 10 arriving while the socket is not open drops after bounded grace and reconnects instead of wedging', async (t) => {
+  const fix = fixture(t, {
+    heartbeatInterval: 25,
+    onConstruct: (sock, index) => {
+      if (index !== 0) return
+      // First socket enters CLOSING before op 10 arrives and never emits 'close'.
+      sock.readyState = 2
+      sock.close = (code, reason) => { sock.closeCalls.push({ code, reason }) }
+    },
+  })
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, fix.env, {
+    onMessage: () => {},
+    onAction: () => {},
+    onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+  const recovered = await until(() => fix.sockets[1], 400)
+  assert.ok(recovered, 'op 10 on a non-open socket arms bounded watchdog fallback and opens a new generation')
+  assert.equal(fix.sockets[0].sent.length, 0, 'IDENTIFY is not written to the non-open socket')
+  assert.ok(
+    fix.sockets[0].closeCalls.some(call => call.code === 4000 && call.reason === 'Heartbeat lost'),
+    'first socket is closed via dropSocket after bounded grace',
+  )
+  await until(() => recovered.sent.some(packet => packet.op === 2))
+  recovered.receive({
+    op: 0, t: 'READY', s: 1,
+    d: { session_id: 's1', resume_gateway_url: 'wss://resume.discord.example', user: { id: '81', username: 'fakebot' } },
+  })
+  await until(() => statuses.some(s => s.state === 'ready'))
+})
+
+test('a real WebSocket receiving fatal close 4004 with delayed TCP teardown stays in error even if heartbeat fires while CLOSING (with or without prior ACK)', async () => {
+  const wsFrame = (opcode, payload) => {
+    const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)
+    if (body.length < 126) return Buffer.concat([Buffer.from([0x80 | opcode, body.length]), body])
+    const hdr = Buffer.alloc(4)
+    hdr[0] = 0x80 | opcode
+    hdr[1] = 126
+    hdr.writeUInt16BE(body.length, 2)
+    return Buffer.concat([hdr, body])
+  }
+  const runCase = async ({ leaveHeartbeatUnacked }) => {
+    const openSockets = new Set()
+    const timeline = []
+    let upgrades = 0
+    let observedClosingRead = false
+    const server = createServer()
+    server.on('upgrade', (req, sock) => {
+      upgrades += 1
+      openSockets.add(sock)
+      sock.on('close', () => openSockets.delete(sock))
+      const key = req.headers['sec-websocket-key']
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      sock.write(
+        'HTTP/1.1 101 Switching Protocols\r\n'
+        + 'Upgrade: websocket\r\n'
+        + 'Connection: Upgrade\r\n'
+        + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      )
+      const interval = leaveHeartbeatUnacked ? 250 : 400
+      sock.write(wsFrame(0x1, JSON.stringify({ op: 10, d: { heartbeat_interval: interval } })))
+      let frames = 0
+      sock.on('data', () => {
+        frames += 1
+        if (frames === 1) {
+          sock.write(wsFrame(0x1, JSON.stringify({
+            op: 0, t: 'READY', s: 1,
+            d: { session_id: 'real-s1', resume_gateway_url: `ws://127.0.0.1:${server.address().port}`, user: { id: '81', username: 'realbot' } },
+          })))
+          if (!leaveHeartbeatUnacked) {
+            const closePayload = Buffer.alloc(2)
+            closePayload.writeUInt16BE(4004, 0)
+            setTimeout(() => {
+              if (sock.destroyed) return
+              timeline.push('server-4004')
+              sock.write(wsFrame(0x8, closePayload))
+              setTimeout(() => {
+                if (!sock.destroyed) {
+                  timeline.push('server-fin')
+                  sock.end()
+                }
+              }, 140)
+            }, 20)
+          }
+          return
+        }
+        // In the unacked-heartbeat case, the 2nd client frame is op:1 heartbeat;
+        // do NOT send op:11 ACK, instead send fatal close 4004 with delayed FIN so
+        // the 2nd beat fires while heartbeatAcked === false AND readyState === CLOSING.
+        if (leaveHeartbeatUnacked && frames === 2) {
+          const closePayload = Buffer.alloc(2)
+          closePayload.writeUInt16BE(4004, 0)
+          setTimeout(() => {
+            if (sock.destroyed) return
+            timeline.push('server-4004')
+            sock.write(wsFrame(0x8, closePayload))
+            setTimeout(() => {
+              if (!sock.destroyed) {
+                timeline.push('server-fin')
+                sock.end()
+              }
+            }, 160)
+          }, 180)
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = server.address().port
+    const closeServer = () => new Promise((resolve) => {
+      for (const sock of openSockets) sock.destroy()
+      server.close(() => resolve())
+    })
+    const statuses = []
+    const origRandom = Math.random
+    Math.random = () => (leaveHeartbeatUnacked ? 0.08 : 0.15)
+    // Spy on readyState reads on the real Node WebSocket to prove beat() observed CLOSING before FIN.
+    const RealWS = globalThis.WebSocket
+    class ObservedWebSocket extends RealWS {
+      get readyState() {
+        const value = super.readyState
+        if (value === 2 && !observedClosingRead) {
+          observedClosingRead = true
+          timeline.push('beat-saw-closing')
+        }
+        return value
+      }
+    }
+    const env = {
+      fetch: async () => ({
+        ok: true, status: 200,
+        headers: { get: () => null },
+        json: async () => ({ url: `ws://127.0.0.1:${port}` }),
+        text: async () => JSON.stringify({ url: `ws://127.0.0.1:${port}` }),
+      }),
+      WebSocket: ObservedWebSocket,
+      log: { warn() {} },
+      baseUrl: 'https://discord.example/api/v10',
+      gatewayUrl: `ws://127.0.0.1:${port}`,
+    }
+    const handle = discord.connect({ token: 'tok' }, env, {
+      onMessage: () => {},
+      onAction: () => {},
+      onStatus: status => statuses.push(status),
+    })
+    try {
+      await until(() => statuses.some(s => s.state === 'error'), 2500)
+      const err = statuses.find(s => s.state === 'error')
+      assert.match(err.error, /4004/)
+      assert.equal(observedClosingRead, true, `beat() must observe readyState===CLOSING before FIN (timeline=${timeline.join(' -> ')})`)
+      assert.ok(
+        timeline.indexOf('server-4004') >= 0
+          && timeline.indexOf('beat-saw-closing') > timeline.indexOf('server-4004')
+          && timeline.indexOf('server-fin') > timeline.indexOf('beat-saw-closing'),
+        `expected server-4004 -> beat-saw-closing -> server-fin order, got ${timeline.join(' -> ')}`,
+      )
+      await sleep(380)
+      assert.equal(upgrades, 1, 'fatal close 4004 must never trigger a reconnect')
+      assert.equal(statuses.at(-1)?.state, 'error')
+    } finally {
+      Math.random = origRandom
+      await handle.stop()
+      await closeServer()
+    }
+  }
+  await runCase({ leaveHeartbeatUnacked: false })
+  await runCase({ leaveHeartbeatUnacked: true })
+})
+
+test('a fatal close detaches the socket and ignores late op 7/9/dispatch messages', async (t) => {
+  const fix = fixture(t, { heartbeatInterval: 25 })
+  const { socket, statuses, messages } = await connectReady(t, fix)
+  socket.lose(4004, 'Authentication failed')
+  await until(() => statuses.some(s => s.state === 'error'))
+  const errorIndex = statuses.findIndex(s => s.state === 'error')
+  assert.match(statuses[errorIndex].error, /4004/)
+  const sentBefore = socket.sent.length
+  // Late packets arriving on the fatally closed socket must not resurrect the connection.
+  socket.receive({ op: 7, d: null })
+  socket.receive({ op: 9, d: true })
+  socket.receive({ op: 9, d: false })
+  socket.receive({ op: 10, d: { heartbeat_interval: 20 } })
+  socket.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
+  socket.receive(directMessage(99))
+  await sleep(400)
+  assert.equal(fix.sockets.length, 1, 'no reconnect socket is opened after a fatal close')
+  assert.equal(fix.attempts.length, 1, 'zero reconnect attempts after a fatal close')
+  assert.equal(statuses.length, errorIndex + 1, 'status stays in error with no further transitions')
+  assert.equal(statuses.at(-1)?.state, 'error')
+  assert.equal(socket.closeCalls.length, 0, 'late op 7/9 never invokes dropSocket on the detached socket')
+  assert.equal(socket.sent.length, sentBefore, 'no heartbeats or identify frames fire after fatal close')
+  assert.equal(messages.length, 0, 'late dispatch packets are ignored after fatal close')
 })
