@@ -839,6 +839,128 @@ describe('dsh-adapter transient turn failure retry', () => {
     })
   }
 
+  for (const replaced of [false, true]) {
+    it(`work cancellation rechecks input committed during a targeted subagent stop${replaced ? ' before an unrelated turn' : ''}`, async () => {
+      const { agent, ctx, rt } = makeHarness()
+      const { promise: subagentsStopped, resolve: releaseSubagents } = Promise.withResolvers()
+      try {
+        const sessionId = agent.id
+        const workId = 'rw_call_queued_cancel'
+        const childIds = ['owned-subagent']
+        const source = { idempotencyKey: `room-call:${workId}:one` }
+        const queued = { id: 'queued-work', source }
+        const unrelated = { id: 'unrelated-input' }
+        agent.inbox.nextTurn.push(queued, unrelated)
+        rt.coordDb.createWork({ workId, botId: 'botB', kind: 'room_work', sessionId })
+        rt.coordDb.recordDirectDeliveryAttempt({ workId, sessionId, idempotencyKey: source.idempotencyKey })
+
+        const subagentStops = []
+        rt.subagentsForWork = () => childIds
+        rt.stopSubagents = (...args) => {
+          subagentStops.push(args)
+          return subagentsStopped
+        }
+        const cancelCalls = []
+        agent.cancel = (...args) => { cancelCalls.push(args) }
+        rt.live = new Map()
+        const startTurn = (turn, turnSource) => {
+          agent.status = 'running'
+          rt.live.set(sessionId, { turn })
+          rt.notifyTurnLifecycle({ type: 'turn/started', sessionId, turn })
+          rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn, source: turnSource })
+        }
+
+        const resolved = []
+        if (!replaced) {
+          const get = ctx.get
+          ctx.get = name => name === 'agents' ? undefined : get(name)
+          rt.resolveAgent = async id => {
+            resolved.push(id)
+            return agent
+          }
+        }
+
+        const snapshot = rt.coordDb.stopWork(workId, { captureExecution: true })
+        const stopping = rt.abortWorkExecution(snapshot)
+        assert.deepEqual(subagentStops, [[sessionId, { workId, childIds }]])
+        assert.deepEqual(agent.inbox.nextTurn, [queued, unrelated])
+        assert.equal(agent.inbox.remove(queued.id), true)
+        startTurn(1, source)
+        if (replaced) startTurn(2, { idempotencyKey: 'new-native-turn' })
+        releaseSubagents()
+
+        const result = await stopping
+        assert.deepEqual(cancelCalls, replaced ? [] : [[{ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true }]])
+        assert.deepEqual(result.cancelledTurns, replaced ? [] : [{ sessionId, turn: 1 }])
+        assert.deepEqual(resolved, replaced ? [] : [sessionId])
+        assert.deepEqual(agent.inbox.nextTurn, [unrelated])
+      } finally {
+        releaseSubagents()
+        ctx.dispose()
+      }
+    })
+  }
+
+  for (const scenario of ['resolve', 'registered', 'replaced']) {
+    it(`work cancellation rechecks input committed during a cold inbox read: ${scenario}`, async () => {
+      const { agent, ctx, rt } = makeHarness()
+      try {
+        const sessionId = agent.id
+        const workId = 'rw_call_cold_commit'
+        const source = { idempotencyKey: `room-call:${workId}:one` }
+        const unrelated = { id: 'unrelated-input' }
+        agent.inbox.nextTurn.push({ id: 'queued-work', source }, unrelated)
+        rt.coordDb.createWork({ workId, botId: 'botB', kind: 'room_work', sessionId })
+        rt.coordDb.recordDirectDeliveryAttempt({ workId, sessionId, idempotencyKey: source.idempotencyKey })
+
+        let registered = false
+        const get = ctx.get
+        ctx.get = name => name === 'agents' && !registered ? undefined : get(name)
+        const resolved = []
+        rt.resolveAgent = async id => {
+          resolved.push(id)
+          return agent
+        }
+        const cancelCalls = []
+        agent.cancel = (...args) => { cancelCalls.push(args) }
+        rt.live = new Map()
+        const startTurn = (turn, turnSource) => {
+          rt.live.set(sessionId, { turn })
+          rt.notifyTurnLifecycle({ type: 'turn/started', sessionId, turn })
+          rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId, turn, source: turnSource })
+        }
+
+        const inboxReads = []
+        let consumed = false
+        rt.readSessionInbox = async (...args) => {
+          inboxReads.push(args)
+          // The cold read found no live agent or matching projection before the turn committed.
+          const inbox = { nextTurn: [unrelated] }
+          queueMicrotask(() => {
+            consumed = agent.inbox.remove('queued-work')
+            agent.status = 'running'
+            registered = scenario !== 'resolve'
+            startTurn(1, source)
+            if (scenario === 'replaced') startTurn(2, { idempotencyKey: 'new-native-turn' })
+          })
+          return inbox
+        }
+
+        const snapshot = rt.coordDb.stopWork(workId, { captureExecution: true })
+        const result = await rt.abortWorkExecution(snapshot)
+        assert.deepEqual(inboxReads, [[sessionId, { allowHydration: false }]])
+        assert.equal(consumed, true)
+        const replaced = scenario === 'replaced'
+        assert.deepEqual(cancelCalls, replaced ? [] : [[{ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true }]])
+        assert.deepEqual(result.cancelledTurns, replaced ? [] : [{ sessionId, turn: 1 }])
+        assert.deepEqual(resolved, scenario === 'resolve' ? [sessionId] : [])
+        assert.deepEqual(agent.inbox.nextTurn, [unrelated])
+      } finally {
+        ctx.dispose()
+      }
+    })
+  }
+
   it('work cancellation aborts direct children after cascading parent settlement', async () => {
     const { agent, ctx, rt } = makeHarness()
     try {

@@ -4252,8 +4252,8 @@ export function install(rt) {
         // the session's subagents; otherwise (e.g. parent turn finished and work is `waiting`
         // on its background helper), stop ONLY subagents provably owned by this work so
         // helpers belonging to another turn are never interrupted.
-        const authorized = directAuthority || ownsLiveCommittedTurn()
-        if (authorized) {
+        const preAuthorized = directAuthority || ownsLiveCommittedTurn()
+        if (preAuthorized) {
           await rt.stopSubagents?.(sessionId).catch(() => {})
         } else if (workId) {
           for (const childId of rt.subagentsForWork?.(sessionId, workId) ?? []) {
@@ -4267,26 +4267,24 @@ export function install(rt) {
           msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId
           || (directDeliveryKey !== undefined && matchesIdempotency(msg?.source, directDeliveryKey))
         )
+        const postAuthorized = directAuthority || ownsLiveCommittedTurn()
         let agent = ctx.get?.('agents')?.get?.(sessionId)
-        let hydratedForCleanup = false
-        if (agent === undefined && authorized) {
-          agent = await rt.resolveAgent?.(sessionId).catch(() => undefined)
-        } else if (agent === undefined && workId) {
+        let matchingQueuedInput = false
+        if (agent === undefined && !postAuthorized && workId) {
           // Inspect durable input without loading an unrelated cold session.
           const inbox = await rt.readSessionInbox?.(sessionId, { allowHydration: false }).catch(() => undefined)
-          agent = inbox?.agent
-          if (agent === undefined && [...(inbox?.nextStep ?? []), ...(inbox?.nextTurn ?? [])].some(matchesWorkInput)) {
-            agent = await rt.resolveAgent?.(sessionId).catch(() => undefined)
-            hydratedForCleanup = agent !== undefined
-          }
+          agent = inbox?.agent ?? ctx.get?.('agents')?.get?.(sessionId)
+          matchingQueuedInput = [...(inbox?.nextStep ?? []), ...(inbox?.nextTurn ?? [])].some(matchesWorkInput)
+        }
+        let hydrated = false
+        const hydrationAuthorized = directAuthority || ownsLiveCommittedTurn()
+        if (agent === undefined && (hydrationAuthorized || matchingQueuedInput)) {
+          agent = await rt.resolveAgent?.(sessionId).catch(() => undefined)
+          hydrated = agent !== undefined
         }
         if (agent) {
-          // `stopSubagents` yields the event loop; re-verify everything — the claim may have
-          // been released by its terminal event or a different turn may have started in the
-          // meantime. Only the exact surviving claim on the exact same open turn (with
-          // committed input) still names this work's execution; anything else means there is
-          // no owned turn to cancel and the inbox sweep alone suffices.
-          const stillOwnsExecutionOnSession = authorized && (directAuthority || ownsLiveCommittedTurn())
+          // A turn can commit or be replaced while subagents stop or the session loads.
+          const stillOwnsExecutionOnSession = directAuthority || ownsLiveCommittedTurn()
           if (stillOwnsExecutionOnSession && agent.status === 'running' && typeof agent.cancel === 'function') {
             const turn = rt.live?.get?.(sessionId)?.turn
             try {
@@ -4300,7 +4298,7 @@ export function install(rt) {
               if (!matchesWorkInput(msg)) continue
               try { removed = agent.inbox?.remove?.(msg.id) === true || removed } catch {}
             }
-            if (hydratedForCleanup && removed) await ctx.sessions?.flush?.(agent.session)
+            if (hydrated && removed) await ctx.sessions?.flush?.(agent.session)
           } catch {}
         }
       }

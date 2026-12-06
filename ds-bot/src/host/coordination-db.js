@@ -3563,7 +3563,9 @@ export function openCoordinationDb({
           if (child && !TERMINAL_WORK_STATUSES.has(child.status)) {
             const childRes = stopWork(child.work_id, { reason, by, cascadeChildren: true, notifyParents: false, captureExecution })
             if (childRes.settled) stoppedChildren.push(child.work_id, ...childRes.stoppedChildren)
-            if (captureExecution) executionSnapshots.push(...childRes.executionSnapshots)
+            if (captureExecution) {
+              executionSnapshots.push(...childRes.executionSnapshots)
+            }
           }
         }
       }
