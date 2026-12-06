@@ -3993,9 +3993,14 @@ test('PR #3128 R8 P1-2: transient EIO on member receipt evidence fails closed as
     1,
     'shouldEnqueue live-agent boundary must block duplicate enqueue even if cold pre-check missed the receipt',
   )
-  assert.equal(
-    defenseHost.rt.ledger.records(book).some(rec => rec.event === 'dispatched' && rec.targetSeq === defenseSeq && rec.botId === writer.id),
-    true,
+  await settle(
+    () => defenseHost.rt.ledger.records(book).some(rec => (
+      rec.event === 'dispatched'
+      && rec.targetSeq === defenseSeq
+      && rec.botId === writer.id
+      && defenseHost.rt.ledger.isPersisted(book, rec) === true
+    )),
+    5000,
     'shouldEnqueue live-agent dedup must backfill dispatched on disk',
   )
 })
@@ -9288,7 +9293,7 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
     const atFinalizingB = Promise.withResolvers()
     const releaseFinalizingB = Promise.withResolvers()
     let pausedFinalizing = false
-    let armedP = false
+    let armedPDepth = 0
     let pEioCount = 0
     let dAppendEioCount = 0
     let readFaultActive = false
@@ -9321,18 +9326,17 @@ test('PR #3128 R29 P1-1: temporarily unready head D (appendFile EIO or timed col
     }
     host.rt.save = async function (...args) {
       const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
-      if (pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && pEioCount === 0) {
-        armedP = true
-      }
+      const armHere = pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && pEioCount === 0
+      if (armHere) armedPDepth += 1
       try {
         return await realSave.apply(this, args)
       } finally {
-        armedP = false
+        if (armHere) armedPDepth -= 1
       }
     }
     fsPromises.writeFile = async function (path, data, ...rest) {
       if (
-        armedP
+        armedPDepth > 0
         && pEioCount === 0
         && typeof path === 'string'
         && path.startsWith(join(host.baseDir, 'bot-home') + sep)
@@ -9531,7 +9535,7 @@ test('PR #3128 R29 P1-2: stop-room-work cancels a dequeued Bot call waiting in j
   const releaseOpeningP = Promise.withResolvers()
   let pausedFinalizing = false
   let pausedOpeningP = false
-  let armedP = false
+  let armedPDepth = 0
   let pEioCount = 0
 
   host.rt.deliver = async function (args) {
@@ -9551,21 +9555,23 @@ test('PR #3128 R29 P1-2: stop-room-work cancels a dequeued Bot call waiting in j
   }
   host.rt.save = async function (...args) {
     const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+    let armHere = false
     if (pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && !pausedOpeningP) {
       pausedOpeningP = true
       atOpeningP.resolve()
       await releaseOpeningP.promise
-      armedP = true
+      armHere = true
+      armedPDepth += 1
     }
     try {
       return await realSave.apply(this, args)
     } finally {
-      armedP = false
+      if (armHere) armedPDepth -= 1
     }
   }
   fsPromises.writeFile = async function (path, data, ...rest) {
     if (
-      armedP
+      armedPDepth > 0
       && pEioCount === 0
       && typeof path === 'string'
       && path.startsWith(join(host.baseDir, 'bot-home') + sep)
@@ -9727,7 +9733,7 @@ test('PR #3128 R30 P1-1: partial delivery of multi-target head D holds laterPost
   const atFinalizingB = Promise.withResolvers()
   const releaseFinalizingB = Promise.withResolvers()
   let pausedFinalizing = false
-  let armedP = false
+  let armedPDepth = 0
   let pEioCount = 0
   let readFaultActive = false
   let readFaultTimer = null
@@ -9765,18 +9771,17 @@ test('PR #3128 R30 P1-1: partial delivery of multi-target head D holds laterPost
   }
   host.rt.save = async function (...args) {
     const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
-    if (pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && pEioCount === 0) {
-      armedP = true
-    }
+    const armHere = pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && pEioCount === 0
+    if (armHere) armedPDepth += 1
     try {
       return await realSave.apply(this, args)
     } finally {
-      armedP = false
+      if (armHere) armedPDepth -= 1
     }
   }
   fsPromises.writeFile = async function (path, data, ...rest) {
     if (
-      armedP
+      armedPDepth > 0
       && pEioCount === 0
       && typeof path === 'string'
       && path.startsWith(join(host.baseDir, 'bot-home') + sep)
@@ -9946,7 +9951,7 @@ test('PR #3128 R30 P1-2 & P1-3: stopped opening save creates zero orphan works a
     const releaseOpeningP = Promise.withResolvers()
     let pausedFinalizing = false
     let pausedOpeningP = false
-    let armedPEio = false
+    let armedPEioDepth = 0
     let pEioCount = 0
 
     host.rt.deliver = async function (args) {
@@ -9966,21 +9971,25 @@ test('PR #3128 R30 P1-2 & P1-3: stopped opening save creates zero orphan works a
     }
     host.rt.save = async function (...args) {
       const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
+      let armHere = false
       if (pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && !pausedOpeningP) {
         pausedOpeningP = true
         atOpeningP.resolve()
         await releaseOpeningP.promise
-        if (mode === 'fresh-bot-before-old-eio') armedPEio = true
+        if (mode === 'fresh-bot-before-old-eio') {
+          armHere = true
+          armedPEioDepth += 1
+        }
       }
       try {
         return await realSave.apply(this, args)
       } finally {
-        armedPEio = false
+        if (armHere) armedPEioDepth -= 1
       }
     }
     fsPromises.writeFile = async function (path, data, ...rest) {
       if (
-        armedPEio
+        armedPEioDepth > 0
         && pEioCount === 0
         && typeof path === 'string'
         && path.startsWith(join(host.baseDir, 'bot-home') + sep)
@@ -10156,7 +10165,7 @@ test('PR #3128 R31 P1-1 & P1-2: new relay/user during partial-head idle retry ne
     const releaseFinalizingB = Promise.withResolvers()
     const atDWriterDone = Promise.withResolvers()
     let pausedFinalizing = false
-    let armedP = false
+    let armedPDepth = 0
     let pEioCount = 0
     let readFaultActive = false
     let readFaultTimer = null
@@ -10197,18 +10206,17 @@ test('PR #3128 R31 P1-1 & P1-2: new relay/user during partial-head idle retry ne
     }
     host.rt.save = async function (...args) {
       const active = [...host.rt.roomProgress.values()].find(r => r.roomId === room.id)
-      if (pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && pEioCount === 0) {
-        armedP = true
-      }
+      const armHere = pausedFinalizing && active?.starting === true && active.hasReferences !== true && active.userIdentities?.size === 0 && pEioCount === 0
+      if (armHere) armedPDepth += 1
       try {
         return await realSave.apply(this, args)
       } finally {
-        armedP = false
+        if (armHere) armedPDepth -= 1
       }
     }
     fsPromises.writeFile = async function (path, data, ...rest) {
       if (
-        armedP
+        armedPDepth > 0
         && pEioCount === 0
         && typeof path === 'string'
         && path.startsWith(join(host.baseDir, 'bot-home') + sep)
@@ -12201,6 +12209,249 @@ test('PR #3128 R36 P1-2: mixed cancel aborts old turn before restore flush so B 
     host.root.sessions.flush = origFlush
 
     await settle(() => agent.status === 'idle' && !host.rt.roomActive(room.id) && usersNow(ridA) === 1, 8000, `${windowName}/${flushReturnsFalse}: restored A did not finish`)
+    assert.equal(await host.root.sessions.flush(agent.session), true)
+    const writerSid = liveRoom.sessions[writer.id]
+    const wAgent = host.root.get('agents').get(writerSid)
+    if (wAgent) { await wAgent.whenIdle(); assert.equal(await host.root.sessions.flush(wAgent.session), true) }
+
+    const witness = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk() })
+    await witness.rt.load()
+    const [coldRoom, coldWriter] = await Promise.all([
+      witness.rt.readSessionEvidence(sid, AbortSignal.timeout(5000), { preferPersisted: true }),
+      witness.rt.readSessionEvidence(writerSid, AbortSignal.timeout(5000), { preferPersisted: true }),
+    ])
+    assert.equal(coldRoom.persisted, true)
+    assert.equal(coldWriter.persisted, true)
+    assert.equal(requestsWithB.length, 0)
+    assert.equal(coldRoom.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridB).length, 0)
+    assert.equal(coldRoom.events.filter(e => e.type === 'user/message' && e.data?.source?.rpcId === ridA).length, 1)
+    assert.equal(coldWriter.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room' && textOf(e.data).includes(markerB)).length, 0)
+    assert.equal(coldWriter.events.filter(e => e.type === 'user/message' && e.data?.source?.role === 'room' && textOf(e.data).includes(markerA)).length, 1)
+  }
+})
+
+test('PR #3128 R37 P1-1: fresh Web send Q during cold native D rebuild append stays blocked behind unpersisted D and executes strictly D then Q after heal', { timeout: 35000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const first = await createRealDshWebHost(t)
+  const roster = (await first.postBot('state', {})).body.value
+  const chief = roster.bots.find(b => b.id === roster.mainBotId)
+  const writer = (await first.postBot('create-bot', { name: 'WriterR37LiveSend', role: 'Writer' })).body.value
+  const room = (await first.postBot('create-room', { name: 'R37LiveSendBarrier', members: [chief.id, writer.id] })).body.value
+  const firstRoom = first.rt.roomOf(room.id)
+  const roomSid = first.rt.sessionOfRoom(firstRoom)
+  const book = `group-${room.id}`
+  const { agent } = await first.root.sessionController.resolveAgent(roomSid)
+  await agent.whenIdle()
+
+  // Warm Chief so Chief's group session already exists before cold cut (warmer than cold Writer).
+  const warmId = randomUUID()
+  assert.deepEqual((await first.postBot('send', { sessionId: room.id, requestId: warmId, text: `@${chief.name} warm-${warmId}` })).body, { ok: true, value: true })
+  await agent.whenIdle()
+  await settle(() => !first.rt.roomActive(room.id) && first.rt.ledger.records(book).some(r => r.event === 'round' && r.userIdentities?.includes(`rpc:${warmId}`)), 6000)
+
+  const ridD = randomUUID()
+  const markerD = `r37liveD-${randomUUID()}`
+  const maintAt = Promise.withResolvers()
+  const maintGo = Promise.withResolvers()
+  const relayAt = Promise.withResolvers()
+  const relayGo = Promise.withResolvers()
+  const origAppend = fsPromises.appendFile
+  let failedOriginal = false
+  fsPromises.appendFile = async function (path, data, ...rest) {
+    if (!failedOriginal && String(path).startsWith(first.baseDir + sep) && String(data).includes(ridD) && String(data).includes('"dispatch":"pending"')) {
+      failedOriginal = true
+      throw Object.assign(new Error('R37 original write-ahead EIO'), { code: 'EIO' })
+    }
+    return origAppend.call(this, path, data, ...rest)
+  }
+  syncBuiltinESMExports()
+  const origLoad = first.rt.load
+  first.rt.load = async function (...args) {
+    if (agent.session.snapshotEvents().some(e => e.type === 'tool/call' && e.data?.name === 'group_relay')
+      && agent.session.snapshotEvents().some(e => e.type === 'user/message' && e.data?.source?.rpcId === ridD)) {
+      relayAt.resolve()
+      await relayGo.promise
+    }
+    return origLoad.apply(this, args)
+  }
+  t.after(() => {
+    maintGo.resolve()
+    relayGo.resolve()
+    fsPromises.appendFile = origAppend
+    syncBuiltinESMExports()
+    first.rt.load = origLoad
+  })
+
+  const maint = agent.runMaintenance(() => { maintAt.resolve(); return maintGo.promise })
+  await Promise.race([maintAt.promise, delay(5000).then(() => assert.fail('maintenance did not start'))])
+  assert.deepEqual((await first.postBot('send', { sessionId: room.id, requestId: ridD, text: `@${writer.name} ${markerD}` })).body, { ok: true, value: true })
+  maintGo.resolve()
+  await maint
+  await Promise.race([relayAt.promise, delay(6000).then(() => assert.fail('native relay did not pause before cut'))])
+  assert.equal(await first.root.sessions.flush(agent.session), true)
+  await first.rt.ledger.flush()
+  const diskCut = first.snapshotCrashDisk()
+  first.rt.load = origLoad
+  relayGo.resolve()
+
+  const cold = await createRealDshWebHost(t, { baseDir: diskCut })
+  await cold.rt.load()
+  const ridQ = randomUUID()
+  const markerQ = `r37liveQ-${randomUUID()}`
+  const order = []
+  let broken = true
+  let writes = 0
+  const atD = Promise.withResolvers()
+  const releaseD = Promise.withResolvers()
+  fsPromises.appendFile = async function (path, data, ...rest) {
+    if (broken && String(path).startsWith(cold.baseDir + sep) && String(path).endsWith(`${book}.jsonl`) && String(data).includes(ridD) && String(data).includes('"dispatch":"pending"')) {
+      writes += 1
+      if (writes === 1) {
+        atD.resolve()
+        await releaseD.promise
+      }
+      throw Object.assign(new Error('R37 cold rebuild EIO'), { code: 'EIO' })
+    }
+    return origAppend.call(this, path, data, ...rest)
+  }
+  syncBuiltinESMExports()
+  const origDeliver = cold.rt.deliver
+  cold.rt.deliver = async function (args) {
+    if (args.roomId === room.id) {
+      if (args.roomMessageIdentities?.includes(`rpc:${ridD}`)) order.push('D')
+      if (args.roomMessageIdentities?.includes(`rpc:${ridQ}`)) order.push('Q')
+    }
+    return origDeliver.call(this, args)
+  }
+  t.after(() => { releaseD.resolve(); cold.rt.deliver = origDeliver })
+
+  const recovering = cold.rt.recoverPendingRoomLedgerDispatches(room.id)
+  await Promise.race([atD.promise, delay(5000).then(() => assert.fail('D rebuild append did not pause'))])
+  const sending = cold.postBot('send', { sessionId: room.id, requestId: ridQ, text: `@${chief.name} ${markerQ}` })
+  const sendRes = await Promise.race([sending, delay(5000).then(() => assert.fail('live send Q did not return'))])
+  assert.deepEqual(sendRes.body, { ok: true, value: true })
+  await delay(250)
+  releaseD.resolve()
+  await Promise.race([recovering, delay(5000).then(() => assert.fail('initial recovery did not settle'))])
+  await settle(() => !cold.rt.roomActive(room.id), 5000)
+  assert.deepEqual(order, [], 'fresh Web send Q must not deliver while native D rebuild is unpersisted or failing')
+
+  broken = false
+  await cold.rt.recoverPendingRoomLedgerDispatches(room.id)
+  await settle(() => order.includes('D') && order.includes('Q') && !cold.rt.roomActive(room.id), 8000, 'D and Q did not finish after heal')
+  assert.deepEqual(order, ['D', 'Q'], 'cold-reconstructed D must deliver strictly before warmer Chief Q')
+})
+
+test('PR #3128 R37 P1-2: mixed cancel aborts old turn before cancel-write retry so durably cancelled B cannot enter transcript or LLM during A retry wait', { timeout: 45000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  for (const windowName of ['agent/request', 'llm.prepareCall']) {
+    const host = await createRealDshWebHost(t)
+    const roster = (await host.postBot('state', {})).body.value
+    const chief = roster.bots.find(b => b.id === roster.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: 'WriterR37Retry', role: 'Writer' })).body.value
+    const room = (await host.postBot('create-room', { name: `R37Retry-${windowName}`, members: [chief.id, writer.id] })).body.value
+    const liveRoom = host.rt.roomOf(room.id)
+    const sid = host.rt.sessionOfRoom(liveRoom)
+    const book = `group-${room.id}`
+    const { agent } = await host.root.sessionController.resolveAgent(sid)
+    await agent.whenIdle()
+
+    const ridA = randomUUID()
+    const ridB = randomUUID()
+    const markerA = `r37keepA-${randomUUID()}`
+    const markerB = `r37stopB-${randomUUID()}`
+    const maintAt = Promise.withResolvers()
+    const maintGo = Promise.withResolvers()
+    const paused = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const retryAt = Promise.withResolvers()
+    const retryGo = Promise.withResolvers()
+    let armed = false
+    const pause = async () => {
+      if (armed) {
+        armed = false
+        paused.resolve()
+        await release.promise
+      }
+    }
+
+    const llmProto = Object.getPrototypeOf(host.root.llm)
+    const origPrepare = llmProto.prepareCall
+    const offReq = windowName === 'agent/request'
+      ? host.root.on('agent/request', async (payload, next) => {
+          if (payload.agent?.id === sid) await pause()
+          return next()
+        }, true)
+      : () => {}
+    if (windowName === 'llm.prepareCall') {
+      llmProto.prepareCall = async function (...args) {
+        await pause()
+        return origPrepare.apply(this, args)
+      }
+    }
+
+    const requestsWithB = []
+    const offStream = host.root.on('llm/stream', (opts, next) => {
+      if (opts.sessionId === sid && opts.messages?.some(m => textOf(m).includes(markerB))) requestsWithB.push(true)
+      return next()
+    }, true)
+    const origAppend = fsPromises.appendFile
+    t.after(() => {
+      release.resolve()
+      maintGo.resolve()
+      retryGo.resolve()
+      offReq()
+      offStream()
+      llmProto.prepareCall = origPrepare
+      fsPromises.appendFile = origAppend
+      syncBuiltinESMExports()
+    })
+
+    const maint = agent.runMaintenance(() => { maintAt.resolve(); return maintGo.promise })
+    await Promise.race([maintAt.promise, delay(5000).then(() => assert.fail('maintenance did not start'))])
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridA, mode: 'steer', text: `@${writer.name} ${markerA}` })).body, { ok: true, value: true })
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: ridB, text: `@${writer.name} ${markerB}` })).body, { ok: true, value: true })
+    armed = true
+    maintGo.resolve()
+    await maint
+    await Promise.race([paused.promise, delay(6000).then(() => assert.fail(`${windowName} gate not reached`))])
+
+    let failA = 0
+    fsPromises.appendFile = async function (path, data, ...rest) {
+      if (String(path).endsWith(`${book}.jsonl`) && String(data).includes(ridA) && String(data).includes('"cancelled":true')) {
+        failA += 1
+        if (failA === 2) {
+          retryAt.resolve()
+          await retryGo.promise
+        }
+        throw Object.assign(new Error('R37 isolated cancel EIO for A only'), { code: 'EIO' })
+      }
+      return origAppend.call(this, path, data, ...rest)
+    }
+    syncBuiltinESMExports()
+
+    const stopping = host.postBot('stop-room-work', { roomId: room.id })
+    await Promise.race([retryAt.promise, delay(6000).then(() => assert.fail('A cancel retry gate not reached'))])
+    assert.equal(host.rt.ledger.records(book).filter(r => r.event === 'dispatched' && r.cancelled === true && r.rpcId === ridB && host.rt.ledger.isPersisted(book, r)).length, 1)
+
+    // Resume the paused old turn WHILE A's cancel retry write is still paused.
+    release.resolve()
+    await settle(() => agent.status === 'idle', 6000, 'aborted old turn did not exit while A cancel retry awaited')
+    const usersNow = id => agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data?.source?.rpcId === id).length
+    assert.equal(usersNow(ridB), 0, `${windowName}: B must not enter room transcript while A cancel retries`)
+    assert.equal(requestsWithB.length, 0, `${windowName}: B must not enter LLM stream while A cancel retries`)
+
+    retryGo.resolve()
+    const stopRes = await Promise.race([stopping, delay(6000).then(() => assert.fail('stop did not return'))])
+    assert.equal(stopRes.body.ok, false)
+    fsPromises.appendFile = origAppend
+    syncBuiltinESMExports()
+
+    await settle(() => agent.status === 'idle' && !host.rt.roomActive(room.id) && usersNow(ridA) === 1, 8000, `${windowName}: restored A did not finish`)
     assert.equal(await host.root.sessions.flush(agent.session), true)
     const writerSid = liveRoom.sessions[writer.id]
     const wAgent = host.root.get('agents').get(writerSid)
