@@ -10,11 +10,14 @@ export function checkDocumentCount(count: number) {
 }
 
 export async function prepareDocument(name: string, file: { size: number; base64: () => Promise<string> }): Promise<DocumentAttachment> {
-  const bytes = file.size
-  if (bytes > MAX_DOCUMENT_BYTES) throw new Error('This file is too large to send (max 3 MB)')
+  if (file.size > MAX_DOCUMENT_BYTES) throw new Error('This file is too large to send (max 3 MB)')
   const base = (name.split(/[\\/]/).pop() ?? '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 255)
   const filename = base === '' || base === '.' || base === '..' ? 'upload.bin' : base
-  return { name: filename, data: await file.base64(), bytes }
+  const data = await file.base64()
+  const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+  const bytes = data.length / 4 * 3 - padding
+  if (bytes > MAX_DOCUMENT_BYTES) throw new Error('This file is too large to send (max 3 MB)')
+  return { name: filename, data, bytes }
 }
 
 export async function stageDocuments(call: (endpoint: string, payload: unknown) => Promise<unknown>, documents: DocumentAttachment[]) {
