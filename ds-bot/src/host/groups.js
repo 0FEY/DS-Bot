@@ -9090,12 +9090,15 @@ export function install(rt) {
       || (scope !== undefined && runningRound(room.id) !== undefined && runningRound(room.id) !== scope.entryRound)
     )
     const closePrivateRequests = () => {
-      if (scope !== undefined && isTakenOver() && targetSecretRequestIds.size === 0 && targetWorkIds.size === 0) {
-        return false
+      if (isTakenOver()) {
+        if (targetSecretRequestIds.size === 0 && targetWorkIds.size === 0) return false
+        return rt.cancelStoppedGroupSecretRequests?.(room.id, botId, {
+          includeDirect: targetSecretRequestIds.size > 0,
+          requestIds: targetSecretRequestIds,
+          workIds: targetWorkIds,
+        }) === true
       }
-      return rt.cancelStoppedGroupSecretRequests?.(room.id, botId, {
-        includeDirect: (scope === undefined && !isTakenOver()) || (targetSecretRequestIds.size > 0 && !isTakenOver()),
-      }) === true
+      return rt.cancelStoppedGroupSecretRequests?.(room.id, botId, { includeDirect: true }) === true
     }
     if (!turnRunning && !subRunning && !taskRunning && !hasOpenWork && !jobsRunning && !approvalsPending) {
       if (!closePrivateRequests()) return false
@@ -9170,7 +9173,7 @@ export function install(rt) {
       rt.blockTasks?.(roomId, botId, { cause: 'stopped' })
     }
     if (wake) {
-      closePrivateRequests()
+      const closedPrivate = closePrivateRequests()
       if (!takenOverByNewTurn) {
         const { usedFirstPost } = await exitMemberRoomCalls(room, botId, {
           member,
@@ -9181,6 +9184,8 @@ export function install(rt) {
           say(room, { who: member.name, botId: member.id, kind: 'stopped', text: '' })
           await rt.save()
         }
+      } else if (closedPrivate) {
+        await rt.save()
       }
     } else {
       const handle = writableDb()
@@ -9190,9 +9195,11 @@ export function install(rt) {
           handle.stopWork(work.workId, { reason: 'Stopped in group' })
         }
       }
-      closePrivateRequests()
+      const closedPrivate = closePrivateRequests()
       if (!takenOverByNewTurn) {
         say(room, { who: member.name, botId: member.id, kind: 'stopped', text: '' })
+        await rt.save()
+      } else if (closedPrivate) {
         await rt.save()
       }
     }
@@ -9901,7 +9908,7 @@ export function install(rt) {
       for (const work of listActiveRoomWorks(room.id)) {
         if (!entryWorkIds.has(work.workId) && !entryRoundSlotWorks.has(work.workId)) continue
         handle.stopWork(work.workId, { reason: 'Stopped by the user' })
-        rt.cancelStoppedGroupSecretRequests?.(room.id, work.botId)
+        rt.cancelStoppedGroupSecretRequests?.(room.id, work.botId, { workIds: new Set([work.workId]) })
       }
       const currentRound = runningRound(room.id)
       if (currentRound === undefined || currentRound === entryRound) resetRoomChainProgress(room)

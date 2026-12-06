@@ -530,7 +530,7 @@ export function install(rt) {
     for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
       if (message?.source?.kind !== 'tool-jobs') continue
       if (jobIds !== undefined) {
-        const msgJobId = typeof message.source?.jobId === 'string' ? message.source.jobId : undefined
+        const msgJobId = extractToolJobId(message.source, message.content)
         if (msgJobId === undefined || !jobIds.has(msgJobId)) continue
       }
       if (agent.inbox.remove(message.id)) removed += 1
@@ -542,6 +542,9 @@ export function install(rt) {
     if (typeof sessionId !== 'string' || sessionId === '') return false
     const scopedJobIds = options?.jobIds instanceof Set ? options.jobIds : undefined
     if (scopedJobIds !== undefined && scopedJobIds.size === 0) return false
+    if (scopedJobIds !== undefined) {
+      for (const id of scopedJobIds) rememberStoppedJobId(sessionId, id)
+    }
     const jobs = serviceOf(ctx, 'jobs')
     const active = (rt.runningJobs?.(sessionId) ?? [])
       .filter(job => scopedJobIds === undefined || scopedJobIds.has(job.id))

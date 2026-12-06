@@ -1163,15 +1163,21 @@ export function install(rt) {
     return sessionId
   }
 
-  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false } = {}) {
+  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false, requestIds, workIds } = {}) {
     const db = existingWritableCoordDb()
+    const scopedRequestIds = requestIds instanceof Set ? requestIds : undefined
+    const scopedWorkIds = workIds instanceof Set ? workIds : undefined
     let canceled = false
     for (const request of rt.own(state.secretRequests, botId) ?? []) {
       if (request.roomId !== roomId || (request.status !== 'pending' && request.answerPending !== true)) continue
       const wait = groupAnswerWait(db, request)
       if (wait === undefined) {
         if (!includeDirect || groupSecretSession(botId, request) === undefined) continue
-      } else if (db.getWork(wait.workId)?.status !== 'stopped') continue
+        if (scopedRequestIds !== undefined && !scopedRequestIds.has(request.id)) continue
+      } else {
+        if (scopedWorkIds !== undefined && !scopedWorkIds.has(wait.workId)) continue
+        if (db.getWork(wait.workId)?.status !== 'stopped') continue
+      }
       settle(botId, request, 'canceled')
       request.closedByStop = true
       delete request.answerPending

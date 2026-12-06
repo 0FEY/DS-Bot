@@ -565,12 +565,17 @@ export function install(rt) {
   // the user's draft request, a resume after the user continues, or an idle nudge.
   async function queueGoalRelay(room, goal, text, senderName = 'You', origin) {
     const exchangeId = randomUUID()
+    const stopGen = rt.roomStopGenOf?.(room.id) ?? 0
     if (goal !== 'draft') rt.noteRoomRelayQueued?.(room.id, exchangeId)
     try {
       const agent = await rt.resolveAgent(rt.sessionOfRoom(room))
+      if (goal !== 'draft' && (rt.roomStopGenOf?.(room.id) ?? 0) > stopGen) {
+        rt.roomRelayTaken?.(room.id, exchangeId)
+        return
+      }
       agent.followup(createUserMessage({
         content: [{ type: 'text', text }],
-        source: { kind: SOURCE_KIND, form: 'relay', role: 'goal', goal, goalId: room.goal?.id, exchangeId, senderName, roomId: room.id, ...(origin?.via === undefined ? {} : { via: origin.via }) },
+        source: { kind: SOURCE_KIND, form: 'relay', role: 'goal', goal, goalId: room.goal?.id, exchangeId, stopGen, senderName, roomId: room.id, ...(origin?.via === undefined ? {} : { via: origin.via }) },
       }))
       await ctx.sessions.flush(agent.session)
     } catch (error) {
