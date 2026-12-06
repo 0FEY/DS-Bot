@@ -2327,7 +2327,7 @@ function renderCall(call, { sessionId, roster, actions, useRoster, useUi, useWor
   }
 }
 
-export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, actions }) {
+export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, actions, drawApprovals = true }) {
   const roster = useRosterPick(useRoster, TOOL_ROSTER_FIELDS)
   const heldCards = useHeldCards?.(state => state[sessionId])
   const root = node?.data?.root
@@ -2355,19 +2355,19 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   // chat at that call, like every other request card; the dock keeps only what
   // the transcript does not draw.
   const pendingKey = calls.filter(call => call.kind !== 'tool-result' && call.callId).map(call => call.callId).join('\n')
-  const approval = useWork?.(work => approvalForCalls(work?.approvals, sessionId, pendingKey)) ?? null
-  useShownCards(actions, sessionId, [
-    ...drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId),
-    ...(approval ? [approval.callId] : []),
-  ])
-  const approvalCard = approval
-    ? safeRenderCard(
-        () => h('div', { className: 'bt-q-inline' },
-          h(InlineToolApprovalCard, { approval, actions, readOnly: Boolean(roster?.readOnly), shortcuts: true })),
-        { key: `approval:${approval.id}`, name: 'approval', resetKey: `${sessionId ?? ''}:${approval.id}`, actions },
-      )
-    : null
-  if (drawn.length === 0) return approvalCard ?? h(CellEmpty)
+  const approvalIds = useWork?.(work => (drawApprovals ? approvalIdsForCalls(work?.approvals, sessionId, pendingKey) : '')) ?? ''
+  const allApprovals = useWork?.(work => (approvalIds ? work?.approvals : null))
+  const approvals = useMemo(() => {
+    if (!approvalIds || !Array.isArray(allApprovals)) return []
+    const ids = new Set(approvalIds.split('\n'))
+    return allApprovals.filter(entry => ids.has(entry?.id))
+  }, [approvalIds, allApprovals])
+  useShownCards(actions, sessionId, drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId))
+  const approvalCards = approvals.map(approval => safeRenderCard(
+    () => h(InlineToolApproval, { approval, sessionId, actions, readOnly: Boolean(roster?.readOnly) }),
+    { key: `approval:${approval.id}`, name: 'approval', resetKey: `${sessionId ?? ''}:${approval.id}`, actions },
+  ))
+  if (drawn.length === 0) return approvalCards.length > 0 ? h(Fragment, null, approvalCards) : h(CellEmpty)
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
   return h(Fragment, null, drawn.map((call, index) => {
     const key = call.callId ?? index
@@ -2376,34 +2376,42 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
       () => h(Fragment, { key }, renderCall(call, env)),
       { key, name, resetKey: `${sessionId ?? ''}:${key}:${call.kind ?? call.phase ?? ''}`, actions },
     )
-  }), approvalCard)
+  }), approvalCards)
 }
 
-// The approval card (and its zh-Hant helper) loads only when a call waits on one,
-// keeping it out of the first paint.
+// The approval card (with its zh-Hant helper) loads on demand, out of the first paint.
+// It tells the dock and the island it is drawn only once it is on screen, so until
+// then, or if loading fails, the approval stays where it was.
 let approvalCardModule = null
-function InlineToolApprovalCard(props) {
+function InlineToolApproval({ approval, sessionId, actions, readOnly }) {
   const [mod, setMod] = useState(approvalCardModule)
   useEffect(() => {
     if (mod) return undefined
     let live = true
     import('./approval-card.js')
       .then((loaded) => { approvalCardModule = loaded; if (live) setMod(loaded) })
-      .catch(error => props.actions?.reportError?.(error, 'approval'))
+      .catch(error => actions?.reportError?.(error, 'approval'))
     return () => { live = false }
   }, [mod])
-  return mod ? h(mod.ToolApprovalCard, props) : null
+  const callId = approval.callId
+  useLayoutEffect(() => {
+    if (!mod || !sessionId || !callId || typeof actions?.noteCards !== 'function') return undefined
+    actions.noteCards(sessionId, [callId], 1)
+    return () => actions.noteCards(sessionId, [callId], -1)
+  }, [mod, sessionId, callId])
+  if (!mod) return null
+  return h('div', { className: 'bt-q-inline' }, h(mod.ToolApprovalCard, { approval, actions, readOnly, shortcuts: true }))
 }
 
-// The foreground approval one of these calls waits on: same Session, not a group
-// or background-task approval (those live in the island and the task deck).
-function approvalForCalls(approvals, sessionId, callKey) {
-  if (!Array.isArray(approvals) || !sessionId || !callKey) return null
+// The foreground approvals these calls wait on, as a stable id list: same Session,
+// not a group or background-task approval (those live in the island and the task deck).
+function approvalIdsForCalls(approvals, sessionId, callKey) {
+  if (!Array.isArray(approvals) || !sessionId || !callKey) return ''
   const ids = new Set(callKey.split('\n'))
-  return approvals.find(entry => entry
+  return approvals.filter(entry => entry
     && typeof entry.callId === 'string' && ids.has(entry.callId)
     && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId)
     && !entry.taskId
     && !entry.roomId
-    && entry.answerable !== false) ?? null
+    && entry.answerable !== false).map(entry => entry.id).join('\n')
 }

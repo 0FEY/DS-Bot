@@ -91,7 +91,7 @@ function followsCleanPart(owner, parts, sessionId) {
   return index > 0 && owner.cleanParts.includes(parts[index - 1])
 }
 
-export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, todos, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
+export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useCards, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, todos, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster(value => value)
   const selectedView = useStore?.(state => state.view)
   const away = useConversationViews?.(views => views.some(view => view.id === selectedView && view.id !== 'chat')) === true
@@ -178,6 +178,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     }
     return ''
   }) ?? ''
+  // A foreground approval the chat draws inline at its call stays out of the island.
+  const drawnCards = useCards?.(state => state?.[sessionId]) ?? null
   const computerAsksKey = useComputer?.(comp => {
     if (!room || !comp?.asks) return ''
     const matched = Object.values(comp.asks).filter(ask => ask.roomId === room.id)
@@ -195,10 +197,12 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     }
     if (bot) {
       if (!workApprovalsKey) return []
-      return JSON.parse(workApprovalsKey).map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
+      return JSON.parse(workApprovalsKey)
+        .filter(entry => !(!entry.taskId && entry.callId && drawnCards?.[entry.callId] > 0))
+        .map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
     }
     return []
-  }, [room, bot, workApprovalsKey, computerAsksKey, roster])
+  }, [room, bot, workApprovalsKey, computerAsksKey, roster, drawnCards])
   const view = goal ? goalView(goal, { roster, roomWork }) : null
   const goalShown = room !== undefined && !away && goal !== undefined
   const subjectId = bot?.id ?? room?.id ?? sessionId

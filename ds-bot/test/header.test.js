@@ -460,3 +460,39 @@ test('a group chat header mounts the approval bar in the top island and answers 
   const taskCards = findAll(withBackground, node => node.props?.className === 'bt-task-focus-card')
   assert.ok(taskCards.every(card => !JSON.stringify(card).includes('ap-front')), 'the foreground request is not duplicated in the task deck')
 })
+
+test('a foreground approval the chat draws inline stays out of the island; the island keeps it otherwise', () => {
+  const expand = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return node
+    if (Array.isArray(node)) return node.map(expand)
+    if (typeof node.type === 'function') return expand(node.type({ ...node.props, children: node.children }))
+    return { ...node, children: (node.children ?? []).map(expand) }
+  }
+  const findAll = (node, match, out = []) => {
+    if (node === null || node === undefined || typeof node !== 'object') return out
+    if (Array.isArray(node)) { node.forEach(item => findAll(item, match, out)); return out }
+    if (match(node)) out.push(node)
+    for (const child of node.children ?? []) findAll(child, match, out)
+    return out
+  }
+  const work = { rooms: {}, approvals: [{ id: 'ap-fg', botId: 'a', sessionId: 'a', callId: 'c-bash', tool: 'bash', answerable: true, at: 100 }] }
+  const render = cards => expand(HeaderPill({
+    sessionId: 'a',
+    useRoster: hook(roster),
+    useSessions: hook({ byId: {} }),
+    useSessionStatus: hook(new Map()),
+    useSession: hook({}),
+    useActivity: hook({}),
+    useMemoryNews: hook({}),
+    useTurnClock: hook({}),
+    useUi: hook({ approvalOpen: null }),
+    useLive: hook({}),
+    useWork: hook(work),
+    useCards: hook(cards),
+    useComputer: hook({ asks: {} }),
+    actions: { beginVisit() {}, endVisit() {} },
+  }))
+  // Plugin and phone hosts have no composer dock: the island holds the approval until the chat draws it.
+  assert.equal(findAll(render({}), node => node.props?.className === 'bt-apv-bar').length, 1)
+  assert.equal(findAll(render({ a: { 'c-bash': 1 } }), node => node.props?.className === 'bt-apv-bar').length, 0, 'drawn inline, not twice')
+})

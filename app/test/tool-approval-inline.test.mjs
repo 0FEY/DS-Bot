@@ -8,7 +8,7 @@ import { build } from 'esbuild'
 // transcript, like every other request card, instead of only above the composer.
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { ToolCallCard } from './app/ui/src/tool-card.js'\nexport { InlineToolApproval } from './app/ui/src/lazy-client/approval-dock-lazy.js'",
+    contents: "export { ToolCallCard } from './app/ui/src/tool-card.js'\nexport { InlineToolApproval } from './app/ui/src/lazy-client/approval-dock-lazy.js'\nexport { SessionToolRow } from './app/ui/src/session-chat.js'",
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
     loader: 'js',
   },
@@ -53,7 +53,7 @@ runInNewContext(outputFiles[0].text, {
   document: { addEventListener() {}, removeEventListener() {}, querySelector: () => null },
   require: id => (id === 'react' ? react : {}),
 })
-const { ToolCallCard, InlineToolApproval } = mod.exports
+const { ToolCallCard, InlineToolApproval, SessionToolRow } = mod.exports
 
 const all = (node, pred, out = []) => {
   if (!node || typeof node !== 'object') return out
@@ -79,4 +79,12 @@ test('a tool call renders its pending approval inline, matched by call id in its
   assert.equal(InlineToolApproval({ sessionId: 's1', callId: 'call-8', useWork: pick => pick(work), actions: {} }), null)
   const group = { approvals: [{ ...work.approvals[0], roomId: 'r1' }] }
   assert.equal(InlineToolApproval({ sessionId: 's1', callId: 'call-7', useWork: pick => pick(group), actions: {} }), null)
+})
+
+test('the Agent-mode transcript row hands useWork to the tool card, so the inline approval is wired for real', () => {
+  const useWork = pick => pick({ approvals: [] })
+  const row = { kind: 'tool', key: 'r1', turn: 1, block: { kind: 'tool', callId: 'call-7', name: 'bash' } }
+  const out = SessionToolRow({ row, classic: true, sessionId: 's1', actions: {}, useWork, useRoster: pick => pick({}), useUi: pick => pick({}) })
+  assert.equal(out.type, ToolCallCard)
+  assert.equal(out.props.hooks.useWork, useWork)
 })

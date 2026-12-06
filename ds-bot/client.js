@@ -60385,7 +60385,7 @@ function renderCall(call2, { sessionId, roster, actions, useRoster, useUi, useWo
       return (0, import_react54.createElement)(CellEmpty);
   }
 }
-function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, actions }) {
+function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, actions, drawApprovals = true }) {
   const roster = useRosterPick(useRoster, TOOL_ROSTER_FIELDS);
   const heldCards = useHeldCards?.((state) => state[sessionId]);
   const root = node?.data?.root;
@@ -60400,20 +60400,19 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
   const note = running ? toolActivity(toolName(running), toolArgs(running).text, findBot, roster?.byId?.[sessionId]) : null;
   useLiveNote(actions, sessionId, `tool:${safeRoot?.callId ?? node?.key ?? ""}`, note);
   const pendingKey = calls.filter((call2) => call2.kind !== "tool-result" && call2.callId).map((call2) => call2.callId).join("\n");
-  const approval = useWork?.((work) => approvalForCalls(work?.approvals, sessionId, pendingKey)) ?? null;
-  useShownCards(actions, sessionId, [
-    ...drawn.filter((call2) => (CARDS.has(toolName(call2)) || isComputerCall(toolName(call2))) && call2.callId).map((call2) => call2.callId),
-    ...approval ? [approval.callId] : []
-  ]);
-  const approvalCard = approval ? safeRenderCard(
-    () => (0, import_react54.createElement)(
-      "div",
-      { className: "bt-q-inline" },
-      (0, import_react54.createElement)(InlineToolApprovalCard, { approval, actions, readOnly: Boolean(roster?.readOnly), shortcuts: true })
-    ),
+  const approvalIds = useWork?.((work) => drawApprovals ? approvalIdsForCalls(work?.approvals, sessionId, pendingKey) : "") ?? "";
+  const allApprovals = useWork?.((work) => approvalIds ? work?.approvals : null);
+  const approvals = (0, import_react54.useMemo)(() => {
+    if (!approvalIds || !Array.isArray(allApprovals)) return [];
+    const ids = new Set(approvalIds.split("\n"));
+    return allApprovals.filter((entry) => ids.has(entry?.id));
+  }, [approvalIds, allApprovals]);
+  useShownCards(actions, sessionId, drawn.filter((call2) => (CARDS.has(toolName(call2)) || isComputerCall(toolName(call2))) && call2.callId).map((call2) => call2.callId));
+  const approvalCards = approvals.map((approval) => safeRenderCard(
+    () => (0, import_react54.createElement)(InlineToolApproval, { approval, sessionId, actions, readOnly: Boolean(roster?.readOnly) }),
     { key: `approval:${approval.id}`, name: "approval", resetKey: `${sessionId ?? ""}:${approval.id}`, actions }
-  ) : null;
-  if (drawn.length === 0) return approvalCard ?? (0, import_react54.createElement)(CellEmpty);
+  ));
+  if (drawn.length === 0) return approvalCards.length > 0 ? (0, import_react54.createElement)(import_react54.Fragment, null, approvalCards) : (0, import_react54.createElement)(CellEmpty);
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } };
   return (0, import_react54.createElement)(import_react54.Fragment, null, drawn.map((call2, index) => {
     const key = call2.callId ?? index;
@@ -60422,10 +60421,10 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
       () => (0, import_react54.createElement)(import_react54.Fragment, { key }, renderCall(call2, env)),
       { key, name, resetKey: `${sessionId ?? ""}:${key}:${call2.kind ?? call2.phase ?? ""}`, actions }
     );
-  }), approvalCard);
+  }), approvalCards);
 }
 var approvalCardModule = null;
-function InlineToolApprovalCard(props) {
+function InlineToolApproval({ approval, sessionId, actions, readOnly }) {
   const [mod, setMod] = (0, import_react54.useState)(approvalCardModule);
   (0, import_react54.useEffect)(() => {
     if (mod) return void 0;
@@ -60433,17 +60432,24 @@ function InlineToolApprovalCard(props) {
     Promise.resolve().then(() => (init_approval_card(), approval_card_exports)).then((loaded) => {
       approvalCardModule = loaded;
       if (live) setMod(loaded);
-    }).catch((error) => props.actions?.reportError?.(error, "approval"));
+    }).catch((error) => actions?.reportError?.(error, "approval"));
     return () => {
       live = false;
     };
   }, [mod]);
-  return mod ? (0, import_react54.createElement)(mod.ToolApprovalCard, props) : null;
+  const callId = approval.callId;
+  (0, import_react54.useLayoutEffect)(() => {
+    if (!mod || !sessionId || !callId || typeof actions?.noteCards !== "function") return void 0;
+    actions.noteCards(sessionId, [callId], 1);
+    return () => actions.noteCards(sessionId, [callId], -1);
+  }, [mod, sessionId, callId]);
+  if (!mod) return null;
+  return (0, import_react54.createElement)("div", { className: "bt-q-inline" }, (0, import_react54.createElement)(mod.ToolApprovalCard, { approval, actions, readOnly, shortcuts: true }));
 }
-function approvalForCalls(approvals, sessionId, callKey) {
-  if (!Array.isArray(approvals) || !sessionId || !callKey) return null;
+function approvalIdsForCalls(approvals, sessionId, callKey) {
+  if (!Array.isArray(approvals) || !sessionId || !callKey) return "";
   const ids = new Set(callKey.split("\n"));
-  return approvals.find((entry) => entry && typeof entry.callId === "string" && ids.has(entry.callId) && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId) && !entry.taskId && !entry.roomId && entry.answerable !== false) ?? null;
+  return approvals.filter((entry) => entry && typeof entry.callId === "string" && ids.has(entry.callId) && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId) && !entry.taskId && !entry.roomId && entry.answerable !== false).map((entry) => entry.id).join("\n");
 }
 
 // src/client/activity-row.js
@@ -84383,7 +84389,7 @@ function followsCleanPart(owner, parts, sessionId) {
   const index = sessionId === owner.sessionId ? parts.length : parts.indexOf(sessionId);
   return index > 0 && owner.cleanParts.includes(parts[index - 1]);
 }
-function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive: useLive2, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning: PendingLearning2, todos, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
+function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive: useLive2, useWork, useCards, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning: PendingLearning2, todos, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster((value) => value);
   const selectedView = useStore?.((state) => state.view);
   const away = useConversationViews?.((views) => views.some((view2) => view2.id === selectedView && view2.id !== "chat")) === true && typeof selectView === "function";
@@ -84458,6 +84464,7 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     }
     return "";
   }) ?? "";
+  const drawnCards = useCards?.((state) => state?.[sessionId]) ?? null;
   const computerAsksKey = useComputer?.((comp) => {
     if (!room2 || !comp?.asks) return "";
     const matched = Object.values(comp.asks).filter((ask) => ask.roomId === room2.id);
@@ -84475,10 +84482,10 @@ function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSe
     }
     if (bot) {
       if (!workApprovalsKey) return [];
-      return JSON.parse(workApprovalsKey).map((entry) => ({ kind: "tool", id: entry.id, bot, approval: entry, at: entry.at ?? 0 }));
+      return JSON.parse(workApprovalsKey).filter((entry) => !(!entry.taskId && entry.callId && drawnCards?.[entry.callId] > 0)).map((entry) => ({ kind: "tool", id: entry.id, bot, approval: entry, at: entry.at ?? 0 }));
     }
     return [];
-  }, [room2, bot, workApprovalsKey, computerAsksKey, roster]);
+  }, [room2, bot, workApprovalsKey, computerAsksKey, roster, drawnCards]);
   const view = goal ? goalView(goal, { roster, roomWork }) : null;
   const goalShown = room2 !== void 0 && !away && goal !== void 0;
   const subjectId = bot?.id ?? room2?.id ?? sessionId;

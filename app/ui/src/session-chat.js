@@ -1379,14 +1379,14 @@ function hasBotToolInTree(block) {
 // A tool row, memoized like the message rows: the fallback closures exist only when the
 // row itself renders, so a committed tool card renders once per roster or language change
 // and never per stream chunk. `lang` rides along because the cards carry translated copy.
-const SessionToolRow = memo(function SessionToolRow({
+export const SessionToolRow = memo(function SessionToolRow({
   row, classic = false, cwd, sessionId, bot, roster, actions, registry, lang,
   loadImage, feed, readOnly, subagentCatalog, onOpenSubagent,
   useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
 }) {
   const toolHooks = useMemo(
-    () => ({ useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer }),
-    [useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer],
+    () => ({ useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer }),
+    [useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer],
   )
   // Bot DM mode delegates the full call tree (including PTC sub-calls) to DS Bot's
   // `ToolCell`, matching plugin mode: only Bot-level cards/events draw while non-Bot
@@ -1430,6 +1430,8 @@ const SessionToolRow = memo(function SessionToolRow({
           data: { root: { ...ownerProps.block, subCalls: [] } },
           location: { turn: { turn: row.turn } },
         },
+        // The tool card around it already draws this call's approval.
+        drawApprovals: false,
         sessionId,
         useRoster,
         useUi,

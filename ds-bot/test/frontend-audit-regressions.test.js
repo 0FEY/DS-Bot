@@ -1626,9 +1626,17 @@ test('a Bot tool call waiting for approval draws the approval card inline at the
   const card = findAll(tree, n => typeof n.type === 'function' && n.props?.approval?.id === 'ap-1')[0]
   assert.ok(card, 'the bash call draws its approval card in the chat')
   assert.notEqual(card.props.raised, true, 'inline, not raised above the composer')
-  assert.equal(findAll(tree, n => n.props?.className === 'bt-q-inline').length, 1)
+  // The card loads on demand; it tells the dock and island it is drawn only once on screen.
+  fake.clear()
+  assert.equal(card.type(card.props), null, 'nothing drawn and nothing claimed before the card loads')
   fake.flushEffects()
-  assert.deepEqual(noted.at(-1), ['b1', ['c-bash'], 1], 'the dock learns the transcript draws this approval')
+  assert.equal(noted.length, 0)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  fake.clear()
+  const loaded = card.type(card.props)
+  assert.equal(loaded.props.className, 'bt-q-inline')
+  fake.flushEffects()
+  assert.deepEqual(noted.at(-1), ['b1', ['c-bash'], 1], 'the dock and island learn the chat draws this approval')
 
   // Group and task approvals, or another Session's call id, stay out of this chat.
   for (const other of [{ ...approval, roomId: 'r1' }, { ...approval, taskId: 'k1' }, { ...approval, sessionId: 'b2' }]) {
