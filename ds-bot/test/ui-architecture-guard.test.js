@@ -40,12 +40,19 @@ test('centered modals compose from ui/dialog.js', () => {
   check('dialogs', 'Use Dialog from ds-bot/src/client/ui/dialog.js instead of a new hand-rolled role="dialog".')
 })
 
-test('interactive and settled cards compose from ui/card.js', () => {
-  check('cards', 'Use ActionCard or SettledCard from ds-bot/src/client/ui/card.js instead of a bare bt-q-raised/dock/settled shell.')
+test('interactive and settled cards compose from ViewCard', () => {
+  check('cards', 'Use ViewCard from ds-bot/src/client/ui/card.js (raised / settled props) instead of a bare bt-q-raised/dock/settled shell.')
+})
+
+test('DS Bot has one card component: ViewCard', () => {
+  check('cardComponents', 'Render every request card through ViewCard (ds-bot/src/client/ui/card.js; view-card.js adds show_view blueprints). Do not add ActionCard, SettledCard, deep-view WidgetCard or a second frame anywhere else; extend ViewCard instead.')
+  check('approvalCards', 'Draw tool approvals and app-access asks with ToolApprovalCard / AppAccessCard (ds-bot/src/client/approval-card.js) on every surface; do not hand-roll Allow once / Always allow / This time buttons.')
+  check('cardFrames', "Do not draw the .bt-q card frame by hand; render ViewCard (ds-bot/src/client/ui/card.js) and put your content inside it.")
 })
 
 test('top notices and banners live inside DynamicIsland', () => {
   check('topBanners', 'Mount top banners and notices as pods/notices inside DynamicIsland (ds-bot/src/client/ui/island.js).')
+  check('composerStatusDocks', 'Mount session todos and Classic goals as pods inside DynamicIsland (TodoIslandPod in ds-bot/src/client/todo-island.js; ClassicGoalIslandPod in app/ui/src/classic-goal-island.js), never as status docks above the composer.')
 })
 
 test('no new ad-hoc cubic-bezier curves outside motion.js', () => {
@@ -53,6 +60,20 @@ test('no new ad-hoc cubic-bezier curves outside motion.js', () => {
 })
 
 test('guard detectors catch disallowed patterns and allow canonical carriers', () => {
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "import { ActionCard } from './ui/card.js'"), ['ActionCard'])
+  assert.deepEqual(checks.cardComponents('app/ui/src/foo.js', "h(WidgetCard, { view })"), ['WidgetCard'])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "import { CardFrame } from './ui/card.js'"), ['CardFrame'])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/view-card.js', "import { CardFrame } from './ui/card.js'"), ['CardFrame'])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/ui/card.js', "function CardFrame() {}"), [])
+  assert.deepEqual(checks.cardComponents('ds-bot/src/client/foo.js', "h(ViewCard, { title })"), [])
+  assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-q bt-model-key' })"), ["className:'bt-q'"])
+  assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-q-list' })"), [])
+  assert.deepEqual(checks.cardFrames('ds-bot/src/client/foo.js', "h('div', { className: 'bt-mw-card' })"), ["className:'bt-mw-card'"])
+  assert.deepEqual(checks.cardFrames('app/ui/src/foo.js', "h('div', { className: 'dv-q dv-view' })"), ["className:'dv-q'"])
+  assert.deepEqual(checks.cardFrames('app/ui/src/foo.js', "h('div', { className: 'dsb-approval-dock' })"), [])
+  assert.deepEqual(checks.cardFrames('ds-bot/src/client/ui/card.js', "h('div', { className: 'bt-q' })"), [])
+  assert.deepEqual(checks.approvalCards('ds-bot/src/client/bot-tasks.js', "h('button', null, t('Allow once'))"), ['Allow once'])
+  assert.deepEqual(checks.approvalCards('ds-bot/src/client/approval-card.js', "label: t('Allow once')"), [])
   assert.deepEqual(checks.switches('ds-bot/src/client/foo.js', "h('button', { role: 'switch' })"), ["role:'switch'"])
   assert.deepEqual(checks.switches('ds-bot/src/client/ui/controls.js', "h('button', { role: 'switch' })"), [])
   assert.deepEqual(checks.sliders('ds-bot/src/client/foo.js', "h('input', { type: 'range' })"), ["type:'range'"])
@@ -70,6 +91,10 @@ test('guard detectors catch disallowed patterns and allow canonical carriers', (
   assert.deepEqual(checks.sliders('app/ui/src/foo.js', "el.closest('[role=\"slider\"]')"), [])
   assert.equal(stripComments("const url = 'https://example.com' /* inline */ + 1 // tail\n/* multi\nline */const x = 2"), "const url = 'https://example.com'   + 1 \n\n const x = 2")
   assert.deepEqual(checks.topBanners('app/ui/src/app.css', '.dsb-conn-banner{top:0}'), ['dsb-conn-banner'])
+  assert.deepEqual(checks.composerStatusDocks('app/ui/src/composer-area.js', 'h(TodoDock, { todos })'), ['TodoDock'])
+  assert.deepEqual(checks.composerStatusDocks('app/ui/src/composer-classic.css', '.dsb-todo-dock{margin:0}'), ['dsb-todo-dock'])
+  assert.deepEqual(checks.composerStatusDocks('app/ui/src/classic-controls.js', 'export function ClassicGoalDock() {}'), ['ClassicGoalDock'])
+  assert.deepEqual(checks.composerStatusDocks('ds-bot/src/client/todo-island.js', 'export function TodoIslandPod() {}'), [])
   assert.deepEqual(checks.curves('ds-bot/src/client/foo.js', 'transition:transform .2s cubic-bezier(.2,0,0,1)'), ['cubic-bezier(.2,0,0,1)'])
   assert.deepEqual(checks.curves('ds-bot/src/client/motion.js', 'cubic-bezier(.2,0,0,1)'), [])
   assert.deepEqual(

@@ -654,7 +654,6 @@ function closeChild(child, { forceKillAfterMs } = {}) {
     child.once?.('exit', finish)
     child.once?.('error', finish)
     timer = setTimeout(finish, maxWaitMs)
-    timer.unref?.()
     try {
       if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end()
     } catch {}

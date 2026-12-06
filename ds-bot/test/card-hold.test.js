@@ -76,7 +76,7 @@ runInNewContext(outputFiles[0].text, {
   URL,
 })
 const { useDockHold, PendingQuestion, SettledQuestion, SecretCard, PendingView, AnsweredReply, SettledView, AnsweredCell, HandoffCall, HandoffDock, PendingHandoff, SettledHandoff, CellEmpty } = module.exports
-const UI_CARRIERS = new Set(['ActionCard', 'SettledCard'])
+const UI_CARRIERS = new Set(['ViewCard', 'CardFrame', 'SettledFrame'])
 const expand = (node) => {
   if (Array.isArray(node)) return node.map(expand)
   if (!node || typeof node !== 'object') return node
@@ -692,8 +692,9 @@ test('settled question and settled view cards expand and collapse cleanly with l
   assert.equal(vTree.props['data-open'], '')
   const vExpand = find(vTree, node => node.props?.className?.includes('bt-q-expand'))
   assert.ok(vExpand)
-  assert.equal(childOf(vExpand).props.settled, true)
-  assert.deepEqual(plain(childOf(vExpand).props.view), viewBlueprint)
+  const viewBody = [childOf(vExpand)].flat(Infinity)[0]
+  assert.equal(viewBody.type.name, 'SettledViewBody', 'the expanded body keeps the chart menu wiring')
+  assert.deepEqual(plain(viewBody.props.view), viewBlueprint)
   find(vTree, node => node.props?.className?.includes('bt-q-fold')).props.onClick()
   vTree = vInstance.render()
   assert.equal(find(vTree, node => node.props?.className?.includes('bt-q-expand')).props['data-leaving'], '')

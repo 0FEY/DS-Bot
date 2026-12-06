@@ -62,7 +62,7 @@ function fakeLlm() {
   const routes = new Map()
   return {
     calls: 0,
-    async *stream() {
+    stream() {
       this.calls += 1
       throw new Error('a switch of run mode makes no model call')
     },
@@ -722,7 +722,7 @@ test('a model the CLI does not take fails the turn and does not count as applied
   assert.equal(records.s1?.model, undefined)
   // A model it takes works in the same Session.
   const next = await send(adapter, 's1', [message('m1', 'hello')], { model: 'fake-large' })
-  assert.match(next.text, /^ok: [^]*hello$/)
+  assert.match(next.text, /^ok: [^]*User: hello\b/)
   assert.equal(records.s1.model, 'fake-large')
 })
 
@@ -792,9 +792,10 @@ test('a fresh CLI session gets a long handoff word for word', async (t) => {
   }
   const long = `[Handoff · part 2]\n${'x'.repeat(40_000)}\nthe end`
   const old = Array.from({ length: 20 }, (_, index) => message(`o${index}`, `old ${index} ${'y'.repeat(3000)}`))
-  await send(adapter, 's1', [message('h', long, { kind: 'ds-bot', handoff: true }), ...old, message('m1', 'and now')])
+  const answer = { id: 'answered-old', role: 'assistant', content: [{ type: 'text', text: 'Earlier work completed.' }] }
+  await send(adapter, 's1', [message('h', long, { kind: 'ds-bot', handoff: true }), ...old, answer, message('m1', 'and now')])
   assert.ok(prompts[0].includes(long), 'the handoff is whole')
-  assert.ok(prompts[0].endsWith('User: and now'), 'the latest input is last')
+  assert.match(prompts[0], /User: and now\n\n\[Current input\]\n\nEarlier messages and tool actions are reference only\.[^\n]+$/, 'the latest input is the last message before the replay instructions')
   assert.ok(prompts[0].length < long.length + 30_000, 'the rest keeps its window')
 })
 

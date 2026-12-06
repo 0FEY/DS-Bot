@@ -11,6 +11,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import { VAULT_SHELL_TOOL } from './constants.js'
 import { TERMINAL_WORK_STATUSES } from './coordination-db.js'
+import { lookupExecutableTool } from './dsh-tools-compat.js'
 import { cleanPassphrase, decryptSecrets, encryptSecrets, isEncryptedSecretsFile, passphraseFromEnv } from './secrets-crypto.js'
 import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js'
 import { createDefaultProviderRegistry } from './secret-providers/registry.js'
@@ -18,6 +19,8 @@ import { createSecretResolver } from './secret-providers/resolver.js'
 import { serviceOf } from './services.js'
 import { replaceFile } from './files.js'
 import { output } from './tools.js'
+
+export const GROUP_SCHEDULE_LOCKED = 'The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.'
 
 export const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/
 export const ENV_PREFIX = 'DSH_SECRET_'
@@ -1163,11 +1166,13 @@ export function install(rt) {
     return sessionId
   }
 
-  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false } = {}) {
+  const groupRequestTurns = new WeakMap()
+  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false, sessionId, turn } = {}) {
     const db = existingWritableCoordDb()
     let canceled = false
     for (const request of rt.own(state.secretRequests, botId) ?? []) {
       if (request.roomId !== roomId || (request.status !== 'pending' && request.answerPending !== true)) continue
+      if (Number.isInteger(turn) && (request.sessionId !== sessionId || groupRequestTurns.get(request) !== turn)) continue
       const wait = groupAnswerWait(db, request)
       if (wait === undefined) {
         if (!includeDirect || groupSecretSession(botId, request) === undefined) continue
@@ -1935,7 +1940,7 @@ export function install(rt) {
       if (!args.command.trim() || !args.description.trim()) throw new Error('Provide a command and description.')
       if (args.timeoutMs !== undefined && (!Number.isFinite(args.timeoutMs) || args.timeoutMs <= 0)) throw new Error('timeoutMs must be positive.')
       const nativeTool = process.platform === 'win32' ? 'pwsh' : 'bash'
-      if (!ctx.tools.executable?.(nativeTool, exec.agent, exec.toolSet)) throw new Error('The shell is unavailable in this session.')
+      if (!lookupExecutableTool(ctx.tools, nativeTool, exec)) throw new Error('The shell is unavailable in this session.')
       const shell = serviceOf(ctx, 'shell')
       const directories = serviceOf(ctx, 'workingDirectory')
       const shellEnv = serviceOf(ctx, 'shellEnv')
@@ -1989,10 +1994,11 @@ export function install(rt) {
     },
     output,
     async execute(args, exec) {
+      const id = exec.agent?.id
+      const activityTurn = rt.live?.get(id)?.turn
       await rt.load()
       await loadSecrets()
       if (store.locked) return LOCKED
-      const id = exec.agent?.id
       const bot = rt.botOf(callerOf(exec))
       if (bot === undefined) return 'Only Bots on the team can use request_secret.'
       const roomId = rt.groupOwners.get(id)?.roomId
@@ -2050,6 +2056,7 @@ export function install(rt) {
         status: 'pending',
         askedAt: now,
       }
+      if (roomId !== undefined && Number.isInteger(activityTurn)) groupRequestTurns.set(entry, activityTurn)
       list.push(entry)
       trimRequests(list)
       openCoordSecretWait(bot.id, id, entry)
@@ -2099,6 +2106,7 @@ export function install(rt) {
     const groupId = await executionGroup(exec)
     if (groupId !== undefined) await loadSecrets()
     if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+      if (exec.name === 'group_schedule_create') throw new Error(GROUP_SCHEDULE_LOCKED)
       if (nativeJobShells.has(exec.name)) throw new Error(`Use ${VAULT_SHELL_TOOL} to run this command in the foreground while the vault is locked.`)
       if (nativeAgentLaunches.has(exec.name) || (exec.arguments?.run_in_background === true && (exec.name === 'terminal_send' || exec.name === 'workflow'))) {
         throw new Error('This tool cannot start asynchronous work in a group while the vault is locked.')
@@ -2117,6 +2125,10 @@ export function install(rt) {
     try {
       const result = await next()
       if (groupId !== undefined && (store.locked || blocked !== undefined)) {
+        if (exec.name === 'group_schedule_create') {
+          await rt.discardGroupSchedule(exec)
+          throw new Error(GROUP_SCHEDULE_LOCKED)
+        }
         const message = '[hidden until vault unlocks]'
         return { isError: true, error: { message }, content: [{ type: 'text', text: message }] }
       }

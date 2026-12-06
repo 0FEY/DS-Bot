@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  admittedToolMap,
   isModernToolRegistry,
+  lookupExecutableTool,
   resolveExecutionDefinition,
 } from '../src/host/dsh-tools-compat.js'
 import { install as installSteer } from '../src/host/steer.js'
+import { install as installSecrets } from '../src/host/secrets.js'
+import { install as installCoordDb } from '../src/host/coordination-db.js'
+import { install as installAdapter } from '../src/host/dsh-adapter.js'
+import { CodeModeExecutor } from '../src/host/code-mode.js'
+import { knownFailure } from '../src/client/diagnostics.js'
 import { createAutoSearchProvider } from '../web-search.js'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { RETRY_FALLBACK } from '../src/host/provider-schema.js'
 import { assembleLlmStream, install as installModels } from '../src/host/models.js'
 import { install as installExtraFolders } from '../src/host/extra-folders.js'
@@ -337,4 +347,196 @@ test('prompt and office skills name both document_* and office_* tools', async (
   assert.match(loaded.content, /`document_convert`/)
   assert.match(loaded.content, /`document_recalculate`/)
   assert.match(loaded.content, /`office_render`/)
+})
+
+test('lookupExecutableTool, vault_shell, and code-mode programToolSet support DSH 0.2.3 registries without tools.executable', async (t) => {
+  const agent = { id: 'g-b1', session: { id: 'g-b1' } }
+  const nativeName = process.platform === 'win32' ? 'pwsh' : 'bash'
+  const shellDef = { name: nativeName, from: 'live-shell' }
+  const readDef = { name: 'read', from: 'live-read' }
+  const shadowedDef = { name: 'grep', from: 'shadowed-grep' }
+  const nonProgramDef = { name: 'custom_non_program', from: 'custom' }
+
+  // 1. Unit checks for lookupExecutableTool across 0.2.2, 0.2.3 direct, 0.2.3 nested PTC, and throwing registries.
+  const v022 = {
+    definitions: () => [shellDef, readDef, shadowedDef],
+    executable: (name) => (name === nativeName ? shellDef : name === 'read' ? readDef : undefined),
+  }
+  assert.equal(lookupExecutableTool(v022, nativeName, { agent }), shellDef)
+  assert.equal(lookupExecutableTool(v022, 'grep', { agent }), undefined)
+
+  const v023Direct = {
+    getAll: () => [shellDef, readDef, shadowedDef, nonProgramDef],
+    get: (name) => (name === nativeName ? shellDef : name === 'read' ? readDef : name === 'custom_non_program' ? nonProgramDef : undefined),
+    registered: (name) => (name === 'grep' ? shadowedDef : undefined),
+  }
+  assert.equal(lookupExecutableTool(v023Direct, nativeName, { agent, callId: 'c1', rootCallId: 'c1' }), shellDef)
+  assert.equal(lookupExecutableTool(v023Direct, 'grep', { agent, callId: 'c2', rootCallId: 'c2' }), undefined)
+  assert.equal(lookupExecutableTool(v023Direct, 'grep', { agent, callId: 'c3', rootCallId: 'rc1', parent: { callId: 'rc1' } }), shadowedDef)
+  assert.equal(lookupExecutableTool({ get: () => { throw new Error('UNAVAILABLE') } }, nativeName, { agent }), undefined)
+
+  // 2. Unit checks for admittedToolMap across 0.2.2, 0.2.3 (getAll + get), and getAll-only mocks.
+  const map022 = admittedToolMap(v022, agent)
+  assert.deepEqual([...map022.keys()], [nativeName, 'read'])
+  const map023 = admittedToolMap(v023Direct, agent)
+  assert.deepEqual([...map023.keys()], [nativeName, 'read', 'custom_non_program'])
+  const mapGetAllOnly = admittedToolMap({ getAll: () => [shellDef] }, agent)
+  assert.deepEqual([...mapGetAllOnly.keys()], [nativeName])
+
+  // 3. End-to-end CodeModeExecutor.prototype.programToolSet when input.toolSet is omitted on 0.2.3.
+  const fakeCodeMode = { ctx: { tools: v023Direct }, filterTools: undefined }
+  const hybridSet = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode, { agent }, { hybrid: true })
+  assert.deepEqual([...hybridSet.view(agent).keys()], [nativeName, 'read'])
+  const allSet = CodeModeExecutor.prototype.programToolSet.call(fakeCodeMode, { agent }, { hybrid: false })
+  assert.deepEqual([...allSet.view(agent).keys()], [nativeName, 'read', 'custom_non_program'])
+  assert.equal(hybridSet.view({ id: 'other' }).size, 0)
+
+  // 4. End-to-end vault_shell execution on a 0.2.3 registry (no tools.executable).
+  const home = mkdtempSync(join(tmpdir(), 'dsb-023-vault-shell-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  let shellAvailable = true
+  let executedSpec
+  const ctx = fakeContext({
+    services: {
+      shell: {
+        resolve: spec => spec,
+        execute: async (spec) => {
+          executedSpec = spec
+          return { result: async () => ({ stdout: { text: 'ok-023' }, stderr: { text: '' }, timedOut: false, exitCode: 0 }) }
+        },
+      },
+      workingDirectory: { ensure: async () => home },
+      shellEnv: { collect: () => ({}) },
+    },
+  })
+  ctx.tools = {
+    getAll: () => (shellAvailable ? [shellDef] : []),
+    get: (name) => (shellAvailable && name === nativeName ? shellDef : undefined),
+  }
+  const rt = {
+    ctx,
+    home,
+    state: { bots: { b1: { id: 'b1', name: 'Worker' } }, rooms: { r1: { id: 'r1', members: ['b1'] } } },
+    teamTools: [],
+    groupOwners: new Map([['g-b1', { roomId: 'r1', botId: 'b1' }]]),
+    chatOwners: new Map(),
+    taskOwners: new Map(),
+    selfOf: id => (id === 'g-b1' ? 'b1' : id),
+    botOf: id => (id === 'b1' ? { id: 'b1', name: 'Worker' } : undefined),
+    roomOf: id => (id === 'r1' ? { id: 'r1', members: ['b1'] } : undefined),
+    isMain: () => false,
+    isBotSession: () => true,
+    isLocalAgentSession: () => false,
+    readOnly: () => undefined,
+    warn: () => {},
+    onLoad: () => {},
+    save: async () => {},
+  }
+  installSecrets(rt)
+  t.after(() => ctx.dispose())
+  const vaultShell = rt.teamTools.find(tool => tool.name === 'vault_shell')
+  assert.ok(vaultShell, 'vault_shell tool must be registered')
+  const signal = new AbortController().signal
+  const okOut = await vaultShell.execute(
+    { command: 'echo hi', description: 'Check 0.2.3 vault shell' },
+    { agent, callId: 'c-ok', rootCallId: 'c-ok', signal },
+  )
+  assert.match(okOut, /ok-023/)
+  assert.equal(executedSpec.command, 'echo hi')
+
+  shellAvailable = false
+  await assert.rejects(
+    () => vaultShell.execute(
+      { command: 'echo hi', description: 'Check masked 0.2.3 vault shell' },
+      { agent, callId: 'c-no', rootCallId: 'c-no', signal },
+    ),
+    /The shell is unavailable in this session\./,
+  )
+})
+
+test('INVALID_TOOL_ARGUMENTS aligns with MALFORMED_RESPONSE in diagnostics and dsh-adapter transient retry', async (t) => {
+  assert.equal(knownFailure('INVALID_TOOL_ARGUMENTS'), knownFailure('MALFORMED_RESPONSE'))
+  assert.ok(knownFailure('INVALID_TOOL_ARGUMENTS'))
+
+  const home = mkdtempSync(join(tmpdir(), 'dsb-023-transient-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const followups = []
+  const agent = {
+    id: 'sess-child',
+    status: 'idle',
+    session: { id: 'sess-child', snapshotEvents: () => [] },
+    inbox: { nextStep: [], nextTurn: [], remove: () => false },
+    capabilities: {},
+    followup: (msg, opts) => followups.push({ msg, opts }),
+    cancel: () => {},
+  }
+  const listeners = new Map()
+  const cleanups = []
+  const ctx = {
+    sessionController: { capabilities: {} },
+    sessions: { async flush() {} },
+    on(event, handler) {
+      const list = listeners.get(event) ?? []
+      list.push(handler)
+      listeners.set(event, list)
+      return () => {}
+    },
+    effect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') cleanups.push(cleanup)
+      return () => cleanup?.()
+    },
+    get(service) {
+      if (service === 'agents') return { get: id => (id === agent.id ? agent : undefined), list: () => [agent] }
+      return undefined
+    },
+  }
+  const rt = {
+    ctx,
+    home,
+    readOnly: () => undefined,
+    warn: () => {},
+    coordinationTransientRetryBackoffMs: 5,
+    resolveAgent: async id => (id === agent.id ? agent : undefined),
+    botOf: id => (id === 'botB' ? { id: 'botB', name: 'Builder' } : undefined),
+  }
+  installCoordDb(rt)
+  installAdapter(rt)
+  t.after(() => { while (cleanups.length > 0) cleanups.pop()(); rt.coordDb?.close?.() })
+
+  const { work } = rt.coordDb.createWork({
+    botId: 'botB',
+    kind: 'task',
+    sessionId: 'sess-child',
+    priority: 'interactive',
+  })
+  rt.coordDb.receiveMessage({
+    workId: work.workId,
+    kind: 'request',
+    bodyPreview: 'Do work',
+    payload: { text: 'Do work' },
+    wake: true,
+  })
+  await rt.kickScheduler({ workId: work.workId })
+  assert.equal(followups.length, 1)
+  rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: 'sess-child', turn: 1 })
+  rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-child', turn: 1, source: followups[0].msg.source })
+  rt.notifyTurnLifecycle({
+    type: 'turn/failed',
+    sessionId: 'sess-child',
+    turn: 1,
+    reasonKind: 'error',
+    failure: { code: 'INVALID_TOOL_ARGUMENTS', message: 'Invalid JSON arguments' },
+    text: '',
+    hadUserMessage: true,
+    toolCount: 0,
+  })
+  const paused = rt.coordDb.getWork(work.workId)
+  assert.equal(paused.status, 'paused')
+  assert.equal(paused.pauseReason, 'transient_failure_retry')
+  const deadline = Date.now() + 1500
+  while (Date.now() < deadline && followups.length < 2) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(followups.length, 2, 'INVALID_TOOL_ARGUMENTS should trigger a transient retry wakeup in dsh-adapter')
 })

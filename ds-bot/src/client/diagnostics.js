@@ -84,6 +84,7 @@ const FAILURES = {
   UNSUPPORTED_REASONING_EFFORT: 'This model does not support the chosen thinking level',
   EMPTY_RESPONSE: 'The model returned an empty reply',
   STREAM_CLOSED: 'The connection closed before the model finished',
+  INVALID_TOOL_ARGUMENTS: 'The model returned an unreadable reply',
   MALFORMED_RESPONSE: 'The model returned an unreadable reply',
   INVALID_REPLAY_STATE: 'The conversation history could not be replayed',
   INVALID_CONFIG: 'The model configuration is invalid',

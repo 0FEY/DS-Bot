@@ -775,3 +775,8 @@ test('consecutive >= 2 recoverable failures show a clean-part hint and secondary
     off()
   }
 })
+
+test('INVALID_TOOL_ARGUMENTS maps to the same user-facing reply error copy as MALFORMED_RESPONSE', () => {
+  assert.equal(failureText('INVALID_TOOL_ARGUMENTS', 'OpenAI'), failureText('MALFORMED_RESPONSE', 'OpenAI'))
+  assert.match(failureText('INVALID_TOOL_ARGUMENTS', 'OpenAI'), /unreadable reply/i)
+})

@@ -52,7 +52,7 @@ function harness({ root } = {}) {
 }
 
 function tempRoot(t) {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ds-bot-side-verify-')))
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-side-verify-')))
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
   return dir
 }

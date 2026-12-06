@@ -94,15 +94,21 @@ function importStaticKeys(raw: string): CachedKey[] {
   return importJwkList(list)
 }
 
-function importJwkList(list: unknown[]): CachedKey[] {
+function importJwkList(list: unknown[], options: { skipInvalid?: boolean } = {}): CachedKey[] {
   const keys: CachedKey[] = []
   for (const item of list) {
     if (!item || typeof item !== 'object') continue
     const jwk = item as Record<string, unknown>
     if (jwk.kty !== 'OKP' || jwk.crv !== 'Ed25519' || typeof jwk.x !== 'string') continue
     const publicOnly: JsonWebKey = { kty: 'OKP', crv: 'Ed25519', x: jwk.x }
-    const key = createPublicKey({ key: publicOnly, format: 'jwk' })
-    keys.push({ kid: typeof jwk.kid === 'string' && jwk.kid !== '' ? jwk.kid : undefined, key })
+    try {
+      const key = createPublicKey({ key: publicOnly, format: 'jwk' })
+      keys.push({ kid: typeof jwk.kid === 'string' && jwk.kid !== '' ? jwk.kid : undefined, key })
+    } catch (error) {
+      // Static keys are local misconfiguration and must fail loudly. Remote JWKS
+      // entries are untrusted input: one corrupt entry must not discard the valid keys.
+      if (!options.skipInvalid) throw error
+    }
   }
   return keys
 }
@@ -122,7 +128,8 @@ export class AccountAuthenticator {
   private cacheExpiresAt = 0
   private lastFetchAt = 0
   private readonly unknownKids = new Map<string, number>()
-  private inFlight?: Promise<CachedKey[]>
+  private lastFetchOk = false
+  private inFlight?: Promise<{ keys: CachedKey[]; ok: boolean }>
 
   constructor(config: AccountAuthConfig) {
     this.mode = config.mode
@@ -192,7 +199,10 @@ export class AccountAuthenticator {
       return { ok: false, code: 'ACCOUNT_AUTH_INVALID', message: 'Account token is invalid.' }
     }
 
-    if (!header || header.alg !== 'EdDSA' || !payload || typeof payload !== 'object') {
+    // JSON arrays are objects too: a top-level array is never a valid JWT header or payload.
+    if (!header || typeof header !== 'object' || Array.isArray(header)
+      || header.alg !== 'EdDSA'
+      || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return { ok: false, code: 'ACCOUNT_AUTH_INVALID', message: 'Account token is invalid.' }
     }
 
@@ -217,7 +227,8 @@ export class AccountAuthenticator {
     if (nowSec - this.clockSkewSec >= payload.exp) {
       return { ok: false, code: 'ACCOUNT_AUTH_EXPIRED', message: 'Account session expired. Refreshing sign-in.' }
     }
-    if (typeof payload.nbf === 'number' && nowSec + this.clockSkewSec < payload.nbf) {
+    if (payload.nbf !== undefined
+      && (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf) || nowSec + this.clockSkewSec < payload.nbf)) {
       return { ok: false, code: 'ACCOUNT_AUTH_INVALID', message: 'Account token is not valid yet.' }
     }
     if (this.issuer !== undefined && payload.iss !== this.issuer) {
@@ -270,34 +281,44 @@ export class AccountAuthenticator {
     if (!forceRefresh && cacheValid && this.isUnknownKid(kid)) {
       return { keys: [...this.staticKeys, ...this.cachedKeys], fetched: false }
     }
-    // Unconditionally throttle ALL upstream JWKS fetches (including unknown-kid misses)
-    // once at least one fetch has been attempted within the cooldown window.
-    if (this.lastFetchAt > 0 && now - this.lastFetchAt < this.jwksRefreshMinIntervalMs) {
-      if (cacheValid && !cacheHasKid) this.markUnknownKid(kid)
-      return { keys: [...this.staticKeys, ...this.cachedKeys], fetched: false }
-    }
-
+    // Concurrent callers join the single in-flight fetch BEFORE the cooldown check:
+    // lastFetchAt is stamped the moment a fetch starts, so checking the cooldown first
+    // would turn concurrent callers away with stale keys during cold start and key rotation.
     if (this.inFlight === undefined) {
+      // Unconditionally throttle ALL upstream JWKS fetches (including unknown-kid misses)
+      // once at least one fetch has been attempted within the cooldown window.
+      // Only a successful fetch proves a kid absent; a failed fetch must not negatively cache it.
+      if (this.lastFetchAt > 0 && now - this.lastFetchAt < this.jwksRefreshMinIntervalMs) {
+        if (cacheValid && !cacheHasKid && this.lastFetchOk) this.markUnknownKid(kid)
+        return { keys: [...this.staticKeys, ...this.cachedKeys], fetched: false }
+      }
       this.lastFetchAt = now
       this.inFlight = this.fetchJwks()
         .then((keys) => {
-          if (keys.length > 0) {
+          const ok = keys.length > 0
+          if (ok) {
             this.cachedKeys = keys
             this.cacheExpiresAt = Date.now() + this.jwksTtlMs
             for (const entry of keys) {
               if (entry.kid !== undefined) this.unknownKids.delete(entry.kid)
             }
           }
-          return this.cachedKeys
+          this.lastFetchOk = ok
+          return { keys: this.cachedKeys, ok }
         })
-        .catch(() => this.cachedKeys)
+        .catch(() => {
+          this.lastFetchOk = false
+          return { keys: this.cachedKeys, ok: false }
+        })
         .finally(() => { this.inFlight = undefined })
     }
-    const fetched = await this.inFlight
-    if (kid !== undefined && !fetched.some(k => k.kid === kid) && !this.staticKeys.some(k => k.kid === kid)) {
+    const result = await this.inFlight
+    if (result.ok && kid !== undefined && !result.keys.some(k => k.kid === kid) && !this.staticKeys.some(k => k.kid === kid)) {
       this.markUnknownKid(kid)
     }
-    return { keys: [...this.staticKeys, ...fetched], fetched: true }
+    // `fetched` means an upstream fetch was attempted in this call, even when it failed:
+    // verify() must not fire a duplicate retry fetch within a single request.
+    return { keys: [...this.staticKeys, ...result.keys], fetched: true }
   }
 
   private async fetchJwks(): Promise<CachedKey[]> {
@@ -308,7 +329,7 @@ export class AccountAuthenticator {
     if (!res.ok) return []
     const json = await res.json() as { keys?: unknown[] }
     if (!json || !Array.isArray(json.keys)) return []
-    return importJwkList(json.keys)
+    return importJwkList(json.keys, { skipInvalid: true })
   }
 }
 

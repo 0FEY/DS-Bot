@@ -47,3 +47,52 @@ export function resolveExecutionDefinition(tools, exec) {
   if (typeof tools?.executable === 'function') return tools.executable(name, exec.agent, exec.toolSet)
   return tools?.get?.(name, exec.agent, exec.toolSet)
 }
+
+// Check whether a named tool is currently executable for `exec.agent` across DSH 0.2.2 and 0.2.3.
+// On 0.2.2, `tools.executable(name, agent, toolSet)` honors agent masking and per-step `toolSet`.
+// On 0.2.3 (`executable` removed), top-level calls check the selected root via `tools.get(name, agent)`,
+// while nested PTC calls (`exec.parent !== undefined`) check `tools.registered(name, agent)` when
+// runtime-visible. Registry lookup errors fail closed (`undefined`).
+export function lookupExecutableTool(tools, name, exec) {
+  if (typeof name !== 'string' || name === '') return undefined
+  if (typeof tools?.executable === 'function') {
+    try {
+      return tools.executable(name, exec?.agent, exec?.toolSet)
+    } catch {
+      return undefined
+    }
+  }
+  const lookup = exec?.parent !== undefined && typeof tools?.registered === 'function'
+    ? () => tools.registered(name, exec?.agent)
+    : typeof tools?.get === 'function'
+      ? () => tools.get(name, exec?.agent)
+      : undefined
+  if (lookup === undefined) return undefined
+  try {
+    return lookup()
+  } catch {
+    return undefined
+  }
+}
+
+// Build a Map<name, definition> of tools admitted for `scope` when `input.toolSet` is absent.
+// On DSH 0.2.2, filters `tools.definitions(scope)` through `tools.executable(name, scope) === tool`.
+// On DSH 0.2.3 (`definitions` and `executable` removed), enumerates `tools.getAll(scope)` (falling
+// back to `tools.definitions(scope)` on hybrid mocks) and validates live entries via `tools.get`.
+export function admittedToolMap(tools, scope) {
+  if (typeof tools?.executable === 'function' && typeof tools?.definitions === 'function') {
+    return new Map(tools.definitions(scope)
+      .filter(tool => tools.executable(tool.name, scope) === tool)
+      .map(tool => [tool.name, tool]))
+  }
+  const list = typeof tools?.getAll === 'function'
+    ? tools.getAll(scope)
+    : typeof tools?.definitions === 'function'
+      ? tools.definitions(scope)
+      : []
+  const items = Array.isArray(list) ? list : []
+  const check = typeof tools?.get === 'function'
+    ? tool => tools.get(tool.name, scope) === tool
+    : () => true
+  return new Map(items.filter(check).map(tool => [tool.name, tool]))
+}

@@ -1,6 +1,5 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { CellEmpty } from './cell-empty.js'
-import { ChevronDownIcon } from './icons.js'
 import { t } from './i18n.js'
 import { reducedMotion, useMorph } from './motion.js'
 import { AnsweredCell, clearJustAnswered, closedLabel, keyLetter, noteJustAnswered, useAnswerMorph, useFoldCard } from './questions.js'
@@ -11,7 +10,7 @@ import { heldCardKey } from './sources.js'
 import { DEEP_VIEW_CSS } from 'deep-view/react'
 import { asText, checkShownView, choiceValue, inputDefault, resolve, viewInputs, viewScope } from 'deep-view/core'
 import { wrapCellBoundary } from './error-boundary.js'
-import { ViewCard, ViewMenuList, WidgetView } from './view-card.js'
+import { SettledViewBody, ViewCard, ViewMenuList, WidgetView } from './view-card.js'
 
 const Card = ViewCard
 export { ViewCard, ViewMenuList, WidgetView }
@@ -129,45 +128,33 @@ export function SettledView({ id, title, view, answer = null, closed }) {
   const badge = summary.badge
     ? h('span', { className: 'bt-q-badge', 'data-accent': summary.badge.accent ? '' : undefined }, summary.badge.text)
     : null
-  const head = hasDetail
-    ? h('button', {
-      type: 'button',
-      className: 'bt-q-head bt-q-fold',
-      'aria-expanded': fold.open,
-      title: fold.open ? t('Show less') : t('Show more'),
-      onClick: fold.toggle,
-    },
-    h('span', { className: 'bt-q-text' }, h('span', { className: 'bt-q-title' }, prompt)),
+  const hasSummary = summary.options.length > 0 || summary.kvRows.length > 0
+  return h(ViewCard, {
+    settled: true,
+    inline: false,
+    className: 'bt-view-settled',
+    cardRef,
+    bodyRef,
+    title: prompt || null,
+    ariaLabel: prompt,
     badge,
-    h('span', { className: 'bt-q-chevron', 'aria-hidden': true }, h(ChevronDownIcon)))
-    : h('div', { className: 'bt-q-head' },
-      h('div', { className: 'bt-q-text' }, h('p', { className: 'bt-q-title' }, prompt)),
-      badge)
-  const hasSummary = !fold.open && (summary.options.length > 0 || summary.kvRows.length > 0)
-  return h('div', {
-    ref: cardRef,
-    className: summary.answered ? 'bt-q bt-q-settled bt-q-answered bt-view-settled' : 'bt-q bt-q-settled bt-q-dismissed bt-view-settled',
-    'data-open': fold.open ? '' : undefined,
-    'data-folding': fold.leaving ? '' : undefined,
-    'data-expandable': hasDetail ? '' : undefined,
-    role: 'group',
-    'aria-label': prompt,
-    onClick: hasDetail && !fold.open ? fold.onCardClick : undefined,
-  },
-  head,
-  hasSummary ? h('div', { className: 'bt-q-list bt-q-summary', role: 'group', 'aria-label': t('Your answer') },
-    summary.options.map(({ label, at }, index) => h('div', { key: `${label}-${index}`, className: 'bt-q-opt', title: t('Selected') },
-      at >= 0 ? h('span', { className: 'bt-key', 'aria-hidden': true }, keyLetter(at)) : null,
-      h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label' }, label)))),
-    summary.kvRows.map((row, index) => h('div', { key: `${row.key}-${index}`, className: 'bt-q-kv-row' },
-      h('span', { className: 'bt-q-kv-key' }, row.key),
-      h('span', { className: 'bt-q-kv-val' }, row.value)))) : null,
-  fold.showBody ? h('div', {
-    ref: bodyRef,
-    className: 'bt-q-expand',
-    'data-leaving': fold.leaving ? '' : undefined,
-    style: fold.leaving ? { '--bt-fold-top': `${fold.foldTop}px` } : undefined,
-  }, h(Card, { title: '', view, settled: true, answer })) : null)
+    answered: summary.answered,
+    dismissed: !summary.answered,
+    expandable: hasDetail,
+    open: fold.open,
+    onToggle: fold.toggle,
+    onCardClick: fold.onCardClick,
+    showBody: fold.showBody,
+    leaving: fold.leaving,
+    foldTop: fold.foldTop,
+    summary: hasSummary ? h('div', { className: 'bt-q-list bt-q-summary', role: 'group', 'aria-label': t('Your answer') },
+      summary.options.map(({ label, at }, index) => h('div', { key: `${label}-${index}`, className: 'bt-q-opt', title: t('Selected') },
+        at >= 0 ? h('span', { className: 'bt-key', 'aria-hidden': true }, keyLetter(at)) : null,
+        h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label' }, label)))),
+      summary.kvRows.map((row, index) => h('div', { key: `${row.key}-${index}`, className: 'bt-q-kv-row' },
+        h('span', { className: 'bt-q-kv-key' }, row.key),
+        h('span', { className: 'bt-q-kv-val' }, row.value)))) : null,
+  }, h(SettledViewBody, { view, answer }))
 }
 
 // A view waiting for its answer, inline at its call or raised in the dock. Keeps its
@@ -342,30 +329,49 @@ body{
 --dv-ink-violet:var(--bt-ink-violet);--dv-ink-sky:var(--bt-ink-sky);
 --dv-ink-rose:var(--bt-ink-rose);--dv-ink-yellow:var(--bt-ink-yellow);
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
-.bt-q-inline .dv-view{margin:0;width:100%;max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px));order:0}
-.bt-q-inline .dv-q{margin:0;max-width:min(550px,86%);order:0}
-.bt-q-inline>.dv-view-bare{gap:12px;--dv-q-edge:color-mix(in srgb,var(--dv-ink) 10%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 8%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 5%,transparent);background:var(--dv-card);box-shadow:var(--bt-btn-shadow),inset 0 0 0 1px var(--dv-q-edge);border-radius:16px;padding:14px 16px;box-sizing:border-box;font-family:var(--bt-font)}
-body[data-ds-dark-theme] .bt-q-inline>.dv-view-bare{--dv-q-edge:color-mix(in srgb,var(--dv-ink) 16%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 12%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 8%,transparent)}
-@media (max-width:640px){.bt-q-inline>.dv-view-bare{padding:12px 14px}}
-body[data-bt-layout=flat] .bt-q-inline .dv-view,body[data-bt-layout=flat] .bt-q-inline .bt-view-settled{max-width:calc(var(--bt-flat-w,1) * 100%)}
-.bt-q-expand>.dv-view{padding:0;margin:0;max-width:none;background:none;box-shadow:none;border-radius:0;animation:none}
-/* A standalone settled ViewCard keeps only the chosen rows, each under its card letter
-   (a counter, since the core draws no letters on a settled card). Inside an expanded
-   SettledView card (.bt-q-expand), every option stays visible with its letter and
-   description, matching expanded SettledQuestion cards. */
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check){counter-reset:bt-opt}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt{counter-increment:bt-opt;gap:16px;align-items:center}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt:not(:has(.dv-q-check)){visibility:hidden;height:0;min-height:0;padding-block:0;overflow:hidden}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:24px;height:24px;border-radius:8px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:12px;line-height:24px;font-weight:500;text-align:center}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-label{color:var(--bt-ink)}
-.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-desc,.dv-q-settled:not(.bt-q-expand *) .dv-q-list:has(.dv-q-check) .dv-q-check{display:none}
-.bt-q-expand .dv-q-settled .dv-q-list{counter-reset:bt-opt}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt{counter-increment:bt-opt;gap:16px;padding:6px 8px;cursor:default}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:var(--dv-key,24px);height:var(--dv-key,24px);border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:12px;line-height:var(--dv-key,24px);font-weight:500;text-align:center;font-variant-numeric:tabular-nums}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt:has(.dv-q-desc)::before{margin-top:2px;border-radius:10px;font-size:13px}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt:has(.dv-q-check)::before{background:var(--bt-accent);color:var(--bt-accent-ink)}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt .dv-q-label{color:var(--bt-ink-2)}
-.bt-q-expand .dv-q-settled .dv-q-list>.dv-q-opt:has(.dv-q-check) .dv-q-label{color:var(--bt-ink)}
+/* A show_view blueprint wears the card frame (.bt-q, ui/card.js) like every other
+   request card. A view that only shows (charts, tables, a status board) reads in the
+   wider message column; in the flat layout every inline card follows the column. */
+.bt-q-inline .bt-q.bt-view-display{max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px))}
+body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) * 100%)}
+.bt-q{--dv-q-edge:var(--bt-q-edge);--dv-q-rule:var(--bt-q-rule);--dv-q-rule-2:var(--bt-q-rule-2)}
+.bt-view-card:hover .dv-view-tools,.bt-view-settled:hover .dv-view-tools{opacity:1}
+.bt-view-card>.bt-q-head>.bt-card-icon{width:22px;height:22px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2)}
+.bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
+/* Option rows in a blueprint read exactly like a question card's rows. */
+.bt-view-card:not(.bt-q-raised)>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
+.bt-view-card:not(.bt-q-raised)>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}
+.bt-view-card:not(.bt-q-raised) :is(button.dv-q-opt:hover,.dv-q-opt[aria-pressed=true]) .dv-key{background:var(--bt-card);color:var(--bt-ink)}
+.bt-q-raised.bt-view-card>.dv-view-body:has(>.dv-q-list:first-child){padding:0}
+.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-list:first-child{gap:1px;margin:0;padding:8px}
+.bt-q-raised.bt-view-card .dv-q-opt{gap:4px;padding:7px;border-radius:16px;color:var(--bt-ink-2)}
+.bt-q-raised.bt-view-card .dv-q-opt::before{display:none}
+.bt-q-raised.bt-view-card button.dv-q-opt:hover{color:var(--bt-ink)}
+.bt-q-raised.bt-view-card .dv-q-body{padding:2px 6px 0}
+.bt-q-raised.bt-view-card .dv-q-desc{color:color-mix(in srgb,var(--bt-ink) 61%,transparent)}
+.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-foot{padding:0 8px 8px}
+.bt-view-card>.bt-q-head .dv-view-tools{margin:-4px -6px -4px 0}
+.bt-q-raised.bt-view-card>.dv-view-body{padding:4px 16px 14px 20px}
+.bt-q-raised.bt-view-card>.dv-view-body:first-child{padding-top:14px}
+.bt-q-raised.bt-view-card>.dv-view-body .dv-widget-stack .dv-q-list{padding:0;margin:0 -8px}
+.bt-q-raised.bt-view-card>.bt-q-head:has(+.dv-view-body){padding-bottom:4px}
+/* A settled view keeps only the chosen rows, each under its card letter (a counter,
+   since the core draws no letters on a settled card). Inside an expanded settled
+   card (.bt-q-expand), every option stays visible with its letter and description,
+   matching expanded settled question cards. */
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check){counter-reset:bt-opt}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt{counter-increment:bt-opt;gap:16px;align-items:center}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt:not(:has(.dv-q-check)){visibility:hidden;height:0;min-height:0;padding-block:0;overflow:hidden}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:24px;height:24px;border-radius:8px;background:var(--bt-accent);color:var(--bt-accent-ink);font-size:12px;line-height:24px;font-weight:500;text-align:center}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-label{color:var(--bt-ink)}
+.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check)>.dv-q-opt .dv-q-desc,.bt-view-card.bt-q-settled .dv-q-list:has(.dv-q-check) .dv-q-check{display:none}
+.bt-q-expand .dv-view-body .dv-q-list{counter-reset:bt-opt}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt{counter-increment:bt-opt;gap:16px;padding:6px 8px;cursor:default}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt::before{content:counter(bt-opt,upper-alpha);position:static;inset:auto;opacity:1;flex:none;width:var(--dv-key,24px);height:var(--dv-key,24px);border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:12px;line-height:var(--dv-key,24px);font-weight:500;text-align:center;font-variant-numeric:tabular-nums}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt:has(.dv-q-desc)::before{margin-top:2px;border-radius:10px;font-size:13px}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt:has(.dv-q-check)::before{background:var(--bt-accent);color:var(--bt-accent-ink)}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt .dv-q-label{color:var(--bt-ink-2)}
+.bt-q-expand .dv-view-body .dv-q-list>.dv-q-opt:has(.dv-q-check) .dv-q-label{color:var(--bt-ink)}
 /* A row of segmented options is only as wide as its labels; at phone widths a
    few longer ones would spill past the card. Let them wrap and let a label wrap
    inside its own button instead. */

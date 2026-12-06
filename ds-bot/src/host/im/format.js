@@ -2,8 +2,13 @@
 // into what the platform renders (Telegram HTML) or plain text, and cuts it at the
 // platform's per-message limit without breaking inside a code fence when it can help it.
 
+import { inlineCodeRanges } from '../markdown-code.js'
+
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+// A destination may hold balanced parentheses (".../wiki/Foo_(bar)", CommonMark's own
+// rule for links without the <...> form). Stopping at the first ")" cut such a URL one
+// character short and left the real ")" in the message as stray text.
+const INLINE_LINK = /\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g
 const LINK_MARKER = '\x01'
 const LINK_ESCAPE = LINK_MARKER.repeat(2)
 const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')
@@ -11,12 +16,23 @@ const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MA
 // Inline Markdown inside one line or block: `code`, **bold**, _italic_, ~~strike~~,
 // [label](url). Code spans are pulled out first so markers inside them stay literal.
 function withCodeSpans(line, renderCode, renderInline) {
+  if (!line.includes('`')) return renderInline(line)
   const spans = []
-  const kept = line.replace(/`([^`]+)`/g, (_all, code) => {
+  let kept = ''
+  let at = 0
+  for (const [start, end] of inlineCodeRanges(line)) {
+    let bodyStart = start + 1
+    while (line[bodyStart] === '`') bodyStart += 1
+    const width = bodyStart - start
+    let code = line.slice(bodyStart, end - width)
+    // Multi-backtick spans can use one space on each side to pad literal backticks.
+    // Keep the existing treatment of spaces in single-backtick spans.
+    if (width > 1 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code)) code = code.slice(1, -1)
+    kept += line.slice(at, start) + `\x00${spans.length}\x00`
     spans.push(renderCode(code))
-    return `\x00${spans.length - 1}\x00`
-  })
-  return renderInline(kept).replace(/\u0000(\d+)\u0000/g, (_all, index) => spans[Number(index)])
+    at = end
+  }
+  return renderInline(kept + line.slice(at)).replace(/\u0000(\d+)\u0000/g, (_all, index) => spans[Number(index)])
 }
 
 // Keep link destinations out of the emphasis matches without changing their labels.
@@ -98,13 +114,19 @@ function blocks(markdown) {
   }
   while (at < lines.length) {
     const line = lines[at]
-    const fence = /^```(\S*)\s*$/.exec(line)
+    const fence = /^(`{3,})([^`]*)$/.exec(line)
     if (fence !== null) {
       flush()
-      const close = lines.slice(at + 1).findIndex(item => /^```\s*$/.test(item))
-      const body = close === -1 ? lines.slice(at + 1) : lines.slice(at + 1, at + 1 + close)
-      out.push({ kind: 'code', lang: fence[1] ?? '', lines: body, open: true })
-      at += 1 + (close === -1 ? body.length : close + 1)
+      const [, marker, info] = fence
+      let close = at + 1
+      while (close < lines.length) {
+        const ending = /^(`{3,})\s*$/.exec(lines[close])
+        if (ending !== null && ending[1].length >= marker.length) break
+        close += 1
+      }
+      // The rest of the info string is metadata, for example "js title=demo.js".
+      out.push({ kind: 'code', lang: info.trim().split(/\s+/, 1)[0], lines: lines.slice(at + 1, close), open: true })
+      at = close + 1
       continue
     }
     if (line.trim() === '') flush()
@@ -123,7 +145,7 @@ const renderPlain = block => (block.kind === 'code' ? block.lines.join('\n') : b
 const ATX_HEADING = /^ {0,3}#{1,6}[ \t]+(.+?)\s*$/
 const LIST_ITEM = /^ {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)/
 const TABLE_DELIMITER = /^:?-+:?$/
-const FENCE_LIKE = /^\s*(?:(?:[-+*]|\d+[.)])\s+|>\s*)*(?:`{3,}|~{3,})/
+const FENCE_LIKE = /^\s*(?:(?:[-+*]|\d+[.)])\s+|>\s*)*(?:`{3,}[^`]*$|~{3,})/
 
 function tableCells(line) {
   if (/^ {0,3}[\t>]|^ {4}/.test(line) || ATX_HEADING.test(line)) return undefined
@@ -438,10 +460,7 @@ export function chunkTelegram(markdown, limit = 4096) {
   }
   for (const block of blocks(markdown)) {
     let lines = []
-    if (block.kind === 'code') {
-      // A legacy opener can be an inline span or a wider fence, not an ordinary code block.
-      if (block.lang.includes('`')) formatProse = false
-    } else {
+    if (block.kind === 'text') {
       const fence = formatProse ? block.lines.findIndex(line => FENCE_LIKE.test(line)) : 0
       formatProse = fence === -1
       lines = telegramLines(block.lines, formatProse ? block.lines.length : fence, limit)

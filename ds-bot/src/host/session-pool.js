@@ -528,7 +528,7 @@ export function install(rt) {
   // Cold-safe inbox read: live Agent inbox fast-path, else durable `inbox`
   // projection via `sessionQuery.observeSession` (with post-await live re-check),
   // else synthetic test fallback.
-  async function readSessionInbox(sessionId, { includeEvents = false } = {}) {
+  async function readSessionInbox(sessionId, { includeEvents = false, allowHydration = true } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     const live = liveAgent(sessionId)
     if (live !== undefined) return liveInboxSnapshot(live)
@@ -550,7 +550,7 @@ export function install(rt) {
     const liveAfter = liveAgent(sessionId)
     if (liveAfter !== undefined) return liveInboxSnapshot(liveAfter)
     if (observed !== undefined) return observed
-    if (!hasRealAgentRegistry()) {
+    if (allowHydration && !hasRealAgentRegistry()) {
       const fallback = await rt.resolveAgent(sessionId).catch(() => undefined)
       if (fallback !== undefined) return liveInboxSnapshot(fallback)
     }
@@ -575,6 +575,9 @@ export function install(rt) {
   const sleepUnref = ms => new Promise((resolve) => {
     const timer = setTimeout(resolve, ms)
     timer.unref?.()
+  })
+  const sleepBounded = ms => new Promise((resolve) => {
+    setTimeout(resolve, ms)
   })
   const activationStuckError = sessionId => Object.assign(
     new Error(`Session activation for ${sessionId} is stuck inside session initialization; restart the host before using this Session again`),
@@ -608,7 +611,7 @@ export function install(rt) {
         rt.warn?.('ds-bot: timed out waiting for cancelled session activation %s to leave the agent registry', sessionId)
         return false
       }
-      await sleepUnref(REGISTRY_EXIT_POLL_MS)
+      await sleepBounded(REGISTRY_EXIT_POLL_MS)
     }
   }
 
@@ -637,13 +640,16 @@ export function install(rt) {
     }
     cancellation.promise = (async () => {
       const deadline = Date.now() + REGISTRY_EXIT_WAIT_TIMEOUT_MS
+      let rollbackTimer
       const settled = await Promise.race([
         entry.promise.then(
           agent => ({ agent }),
           error => ({ error }),
         ),
-        sleepUnref(Math.max(1, deadline - Date.now())).then(() => ({ timeout: true })),
-      ])
+        new Promise((resolve) => {
+          rollbackTimer = setTimeout(() => resolve({ timeout: true }), Math.max(1, deadline - Date.now()))
+        }),
+      ]).finally(() => clearTimeout(rollbackTimer))
       if (settled.timeout === true) {
         cancellation.stuck = true
         rt.warn?.('ds-bot: cancelled session activation %s did not finish rolling back within %dms', sessionId, REGISTRY_EXIT_WAIT_TIMEOUT_MS)
@@ -771,7 +777,6 @@ export function install(rt) {
               { code: 'session/activation-timeout', sessionId, timeoutMs: activationTimeoutMs },
             ))
           }, activationTimeoutMs)
-          timer.unref?.()
         }),
       ]).finally(() => clearTimeout(timer))
     }
@@ -858,7 +863,6 @@ export function install(rt) {
             }
             if (resuming.get(sessionId) === pending) resuming.delete(sessionId)
           }, Math.max(1, deadline - Date.now()))
-          pending.cancelTimer.unref?.()
         }
       }
       const agent = await waitBounded(ensureActivationWaiterPromise(pending))

@@ -80,6 +80,7 @@ export function failureText(code, { name, provider, status }) {
     case 'UNSUPPORTED_REASONING_EFFORT': return t('This model does not support the chosen thinking level.')
     case 'EMPTY_RESPONSE': return t('The model returned an empty reply. Try again.')
     case 'STREAM_CLOSED': return t('The connection closed before the model finished. Try again.')
+    case 'INVALID_TOOL_ARGUMENTS':
     case 'MALFORMED_RESPONSE': return t('The model returned an unreadable reply. Try again.')
     case 'INVALID_CONFIG': return t('The model configuration is invalid. Check model settings or pick another model.')
     case 'CLIENT_UPGRADE_REQUIRED': return t('DS Bot needs to be updated to use this model service.')

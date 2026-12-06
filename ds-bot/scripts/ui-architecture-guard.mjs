@@ -1,7 +1,9 @@
 // Guards DS Bot's canonical UI carrier architecture across `ds-bot/src/client/` and `app/ui/src/`.
 // Every product interaction family must compose from `ds-bot/src/client/ui/`:
 //   - Top surfaces / notices   -> `ui/island.js`   (DynamicIsland, IslandNotice, IslandPod, IslandPanel, IslandPager)
-//   - Interactive & tool cards -> `ui/card.js`     (ActionCard, SettledCard, CardShell, CardDock)
+//   - Every request card       -> `ui/card.js`     (ViewCard: host cards and, through `view-card.js`, show_view
+//                                                   blueprints; pending or settled, inline or raised)
+//   - Tool rows & dock stack   -> `ui/card.js`     (CardShell, CardDock)
 //   - Continuous & stepped     -> `ui/slider.js`   (Slider)
 //   - Centered modals          -> `ui/dialog.js`   (Dialog)
 //   - Anchored popovers/menus  -> `ui/popover.js`  (PopoverMenu, useAnchoredMenu, useInlineMenu, Collapse)
@@ -97,9 +99,16 @@ const SWITCH_RE = /\brole\s*:\s*['"]switch['"]|(?<!\[)\brole=["']switch["']/g
 const SLIDER_RE = /\btype\s*:\s*['"]range['"]|(?<!\[)\btype=["']range["']|\brole\s*:\s*['"]slider['"]|(?<!\[)\brole=["']slider["']/g
 const SELECT_RE = /\b(?:h|createElement)\(\s*['"]select['"]/g
 const DIALOG_RE = /\brole\s*:\s*['"](?:dialog|alertdialog)['"]|(?<!\[)\brole=["'](?:dialog|alertdialog)["']/g
-// Match JS className expressions (string literals, template literals, or ternaries) that build a bare raised/dock/settled card shell outside ui/card.js & deep-view.js.
+// Match JS className expressions (string literals, template literals, or ternaries) that build a bare raised/dock/settled card shell outside ui/card.js.
 const CARD_SHELL_RE = /\bclassName\s*:[^\n;]*\b(bt-q-raised|bt-q-dock|bt-q-settled)\b/g
+// One card: nothing outside ui/card.js reaches for the frame, a second card component, or bare
+// `.bt-q` frame markup.
+const CARD_COMPONENT_RE = /\b(ActionCard|SettledCard|WidgetCard|CardFrame|SettledFrame)\b/g
+const CARD_FRAME_CLASS_RE = /\bclassName\s*:[^\n;]*?['"`\s](bt-q|dv-q|bt-mw-card|dsb-approval)(?=['"`\s])/g
+// The answer buttons of a tool approval or app-access ask; only approval-card.js draws them.
+const APPROVAL_ANSWER_RE = /\bt\(\s*['"](Allow once|Always allow|This time)['"]\s*\)/g
 const TOP_BANNER_RE = /\bdsb-conn-banner\b|\bbt-top-banner\b/g
+const COMPOSER_STATUS_DOCK_RE = /\b(TodoDock|ClassicGoalDock|dsb-todo-dock|dsb-goal-dock|data-todo-dock|data-goal-dock)\b/g
 const CURVE_RE = /\bcubic-bezier\([^)]*\)/g
 
 export const checks = {
@@ -119,12 +128,26 @@ export const checks = {
   ),
   cards: (file, text) => {
     if (!file.endsWith('.js')) return []
-    if (file === 'ds-bot/src/client/ui/card.js' || file === 'ds-bot/src/client/deep-view.js' || file === 'ds-bot/src/client/widget-cell.js') return []
+    if (file === 'ds-bot/src/client/ui/card.js') return []
     return [...text.matchAll(CARD_SHELL_RE)].map(m => m[1])
+  },
+  cardComponents: (file, text) => {
+    if (!file.endsWith('.js')) return []
+    if (file === 'ds-bot/src/client/ui/card.js') return []
+    return [...text.matchAll(CARD_COMPONENT_RE)].map(m => m[1])
+  },
+  cardFrames: (file, text) => {
+    if (!file.endsWith('.js') || file === 'ds-bot/src/client/ui/card.js') return []
+    return [...text.matchAll(CARD_FRAME_CLASS_RE)].map(m => `className:'${m[1]}'`)
+  },
+  approvalCards: (file, text) => {
+    if (!file.endsWith('.js') || file === 'ds-bot/src/client/approval-card.js') return []
+    return [...text.matchAll(APPROVAL_ANSWER_RE)].map(m => m[1])
   },
   topBanners: (file, text) => (
     file === 'ds-bot/src/client/ui/island.js' ? [] : [...text.matchAll(TOP_BANNER_RE)].map(m => m[0])
   ),
+  composerStatusDocks: (_file, text) => [...text.matchAll(COMPOSER_STATUS_DOCK_RE)].map(m => m[1]),
   curves: (file, text) => {
     if (isUiCarrier(file) || file === 'ds-bot/src/client/motion.js' || file.startsWith('ds-bot/src/client/avatar/')) return []
     return [...text.matchAll(CURVE_RE)].map(m => m[0].replace(/\s+/g, ''))
