@@ -188,25 +188,39 @@ export default {
       }
     }
     const heartbeat = (gen, target) => send(gen, target, { op: 1, d: sequence ?? null })
-    const scheduleHeartbeat = (interval, gen, next, { initialAcked = true } = {}) => {
+    const scheduleHeartbeat = (interval, gen, next, { initialClosing = false } = {}) => {
       clearTimeout(heartbeatTimer)
-      heartbeatAcked = initialAcked
+      heartbeatAcked = true
+      let closingGraceUsed = initialClosing
       const beat = () => {
         // A timer armed by a replaced or stopped connection must not touch the
         // new generation's socket: it read the shared `socket` and closed the
         // live one for a heartbeat the dead one missed.
         if (stopped || generation !== gen || socket !== next) return
+        // Give a CLOSING/CLOSED socket one bounded grace window to deliver its
+        // real `'close'` event (including fatal codes like 4004) even if the
+        // prior heartbeat was still unacknowledged, then force-drop if stuck.
+        if (next.readyState !== 1) {
+          if (!closingGraceUsed) {
+            closingGraceUsed = true
+            heartbeatTimer = setTimeout(beat, Math.min(interval, CLOSING_GRACE_MS))
+            heartbeatTimer.unref?.()
+            return
+          }
+          dropSocket(gen, next, 'Heartbeat lost')
+          return
+        }
+        closingGraceUsed = false
         if (!heartbeatAcked) {
           dropSocket(gen, next, 'Heartbeat lost')
           return
         }
         heartbeatAcked = false
-        const sent = heartbeat(gen, next)
-        if (stopped || generation !== gen || socket !== next) return
-        heartbeatTimer = setTimeout(beat, sent ? interval : Math.min(interval, CLOSING_GRACE_MS))
+        if (!heartbeat(gen, next) || stopped || generation !== gen || socket !== next) return
+        heartbeatTimer = setTimeout(beat, interval)
         heartbeatTimer.unref?.()
       }
-      const firstDelay = initialAcked ? interval * Math.random() : Math.min(interval, CLOSING_GRACE_MS)
+      const firstDelay = initialClosing ? Math.min(interval, CLOSING_GRACE_MS) : interval * Math.random()
       heartbeatTimer = setTimeout(beat, firstDelay)
       heartbeatTimer.unref?.()
     }
@@ -337,7 +351,7 @@ export default {
             ? { op: 6, d: { token, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token, intents: INTENTS, properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
           if (!stopped && generation === gen && socket === next) {
-            scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next, { initialAcked: sent })
+            scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next, { initialClosing: !sent })
           }
           return
         }

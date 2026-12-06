@@ -579,7 +579,7 @@ test('op 10 arriving while the socket is not open drops after bounded grace and 
   await until(() => statuses.some(s => s.state === 'ready'))
 })
 
-test('a real WebSocket receiving fatal close 4004 with delayed TCP teardown stays in error even if heartbeat fires while CLOSING', async (t) => {
+test('a real WebSocket receiving fatal close 4004 with delayed TCP teardown stays in error even if heartbeat fires while CLOSING (with or without prior ACK)', async () => {
   const wsFrame = (opcode, payload) => {
     const body = Buffer.isBuffer(payload) ? payload : Buffer.from(payload)
     if (body.length < 126) return Buffer.concat([Buffer.from([0x80 | opcode, body.length]), body])
@@ -589,75 +589,131 @@ test('a real WebSocket receiving fatal close 4004 with delayed TCP teardown stay
     hdr.writeUInt16BE(body.length, 2)
     return Buffer.concat([hdr, body])
   }
-  const openSockets = new Set()
-  let upgrades = 0
-  const server = createServer()
-  server.on('upgrade', (req, sock) => {
-    upgrades += 1
-    openSockets.add(sock)
-    sock.on('close', () => openSockets.delete(sock))
-    const key = req.headers['sec-websocket-key']
-    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-    sock.write(
-      'HTTP/1.1 101 Switching Protocols\r\n'
-      + 'Upgrade: websocket\r\n'
-      + 'Connection: Upgrade\r\n'
-      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    )
-    // Send HELLO with a 400 ms heartbeat interval, then READY, then a 4004 close
-    // frame whose TCP FIN is delayed by 120 ms so the client's beat fires while CLOSING.
-    sock.write(wsFrame(0x1, JSON.stringify({ op: 10, d: { heartbeat_interval: 400 } })))
-    sock.once('data', () => {
-      sock.write(wsFrame(0x1, JSON.stringify({
-        op: 0, t: 'READY', s: 1,
-        d: { session_id: 'real-s1', resume_gateway_url: `ws://127.0.0.1:${server.address().port}`, user: { id: '81', username: 'realbot' } },
-      })))
-      const closePayload = Buffer.alloc(2)
-      closePayload.writeUInt16BE(4004, 0)
-      setTimeout(() => {
-        if (sock.destroyed) return
-        sock.write(wsFrame(0x8, closePayload))
-        setTimeout(() => { if (!sock.destroyed) sock.end() }, 120)
-      }, 20)
+  const runCase = async ({ leaveHeartbeatUnacked }) => {
+    const openSockets = new Set()
+    const timeline = []
+    let upgrades = 0
+    let observedClosingRead = false
+    const server = createServer()
+    server.on('upgrade', (req, sock) => {
+      upgrades += 1
+      openSockets.add(sock)
+      sock.on('close', () => openSockets.delete(sock))
+      const key = req.headers['sec-websocket-key']
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      sock.write(
+        'HTTP/1.1 101 Switching Protocols\r\n'
+        + 'Upgrade: websocket\r\n'
+        + 'Connection: Upgrade\r\n'
+        + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      )
+      const interval = leaveHeartbeatUnacked ? 250 : 400
+      sock.write(wsFrame(0x1, JSON.stringify({ op: 10, d: { heartbeat_interval: interval } })))
+      let frames = 0
+      sock.on('data', () => {
+        frames += 1
+        if (frames === 1) {
+          sock.write(wsFrame(0x1, JSON.stringify({
+            op: 0, t: 'READY', s: 1,
+            d: { session_id: 'real-s1', resume_gateway_url: `ws://127.0.0.1:${server.address().port}`, user: { id: '81', username: 'realbot' } },
+          })))
+          if (!leaveHeartbeatUnacked) {
+            const closePayload = Buffer.alloc(2)
+            closePayload.writeUInt16BE(4004, 0)
+            setTimeout(() => {
+              if (sock.destroyed) return
+              timeline.push('server-4004')
+              sock.write(wsFrame(0x8, closePayload))
+              setTimeout(() => {
+                if (!sock.destroyed) {
+                  timeline.push('server-fin')
+                  sock.end()
+                }
+              }, 140)
+            }, 20)
+          }
+          return
+        }
+        // In the unacked-heartbeat case, the 2nd client frame is op:1 heartbeat;
+        // do NOT send op:11 ACK, instead send fatal close 4004 with delayed FIN so
+        // the 2nd beat fires while heartbeatAcked === false AND readyState === CLOSING.
+        if (leaveHeartbeatUnacked && frames === 2) {
+          const closePayload = Buffer.alloc(2)
+          closePayload.writeUInt16BE(4004, 0)
+          setTimeout(() => {
+            if (sock.destroyed) return
+            timeline.push('server-4004')
+            sock.write(wsFrame(0x8, closePayload))
+            setTimeout(() => {
+              if (!sock.destroyed) {
+                timeline.push('server-fin')
+                sock.end()
+              }
+            }, 160)
+          }, 180)
+        }
+      })
     })
-  })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  const port = server.address().port
-  t.after(() => new Promise((resolve) => {
-    for (const sock of openSockets) sock.destroy()
-    server.close(() => resolve())
-  }))
-
-  const statuses = []
-  const origRandom = Math.random
-  // Pin the initial jittered beat so it lands directly inside the 120 ms CLOSING window.
-  Math.random = () => 0.12
-  t.after(() => { Math.random = origRandom })
-  const env = {
-    fetch: async () => ({
-      ok: true, status: 200,
-      headers: { get: () => null },
-      json: async () => ({ url: `ws://127.0.0.1:${port}` }),
-      text: async () => JSON.stringify({ url: `ws://127.0.0.1:${port}` }),
-    }),
-    WebSocket: globalThis.WebSocket,
-    log: { warn() {} },
-    baseUrl: 'https://discord.example/api/v10',
-    gatewayUrl: `ws://127.0.0.1:${port}`,
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const port = server.address().port
+    const closeServer = () => new Promise((resolve) => {
+      for (const sock of openSockets) sock.destroy()
+      server.close(() => resolve())
+    })
+    const statuses = []
+    const origRandom = Math.random
+    Math.random = () => (leaveHeartbeatUnacked ? 0.08 : 0.15)
+    // Spy on readyState reads on the real Node WebSocket to prove beat() observed CLOSING before FIN.
+    const RealWS = globalThis.WebSocket
+    class ObservedWebSocket extends RealWS {
+      get readyState() {
+        const value = super.readyState
+        if (value === 2 && !observedClosingRead) {
+          observedClosingRead = true
+          timeline.push('beat-saw-closing')
+        }
+        return value
+      }
+    }
+    const env = {
+      fetch: async () => ({
+        ok: true, status: 200,
+        headers: { get: () => null },
+        json: async () => ({ url: `ws://127.0.0.1:${port}` }),
+        text: async () => JSON.stringify({ url: `ws://127.0.0.1:${port}` }),
+      }),
+      WebSocket: ObservedWebSocket,
+      log: { warn() {} },
+      baseUrl: 'https://discord.example/api/v10',
+      gatewayUrl: `ws://127.0.0.1:${port}`,
+    }
+    const handle = discord.connect({ token: 'tok' }, env, {
+      onMessage: () => {},
+      onAction: () => {},
+      onStatus: status => statuses.push(status),
+    })
+    try {
+      await until(() => statuses.some(s => s.state === 'error'), 2500)
+      const err = statuses.find(s => s.state === 'error')
+      assert.match(err.error, /4004/)
+      assert.equal(observedClosingRead, true, `beat() must observe readyState===CLOSING before FIN (timeline=${timeline.join(' -> ')})`)
+      assert.ok(
+        timeline.indexOf('server-4004') >= 0
+          && timeline.indexOf('beat-saw-closing') > timeline.indexOf('server-4004')
+          && timeline.indexOf('server-fin') > timeline.indexOf('beat-saw-closing'),
+        `expected server-4004 -> beat-saw-closing -> server-fin order, got ${timeline.join(' -> ')}`,
+      )
+      await sleep(380)
+      assert.equal(upgrades, 1, 'fatal close 4004 must never trigger a reconnect')
+      assert.equal(statuses.at(-1)?.state, 'error')
+    } finally {
+      Math.random = origRandom
+      await handle.stop()
+      await closeServer()
+    }
   }
-  const handle = discord.connect({ token: 'tok' }, env, {
-    onMessage: () => {},
-    onAction: () => {},
-    onStatus: status => statuses.push(status),
-  })
-  t.after(() => handle.stop())
-  await until(() => statuses.some(s => s.state === 'error'), 2000)
-  const err = statuses.find(s => s.state === 'error')
-  assert.match(err.error, /4004/)
-  // Wait past the 250 ms reconnect floor to confirm zero second connection is opened.
-  await sleep(380)
-  assert.equal(upgrades, 1, 'fatal close 4004 must never be turned into a reconnect when heartbeat ticks during CLOSING')
-  assert.equal(statuses.at(-1)?.state, 'error')
+  await runCase({ leaveHeartbeatUnacked: false })
+  await runCase({ leaveHeartbeatUnacked: true })
 })
 
 test('a fatal close detaches the socket and ignores late op 7/9/dispatch messages', async (t) => {
