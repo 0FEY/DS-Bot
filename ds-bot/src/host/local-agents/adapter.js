@@ -223,6 +223,13 @@ export class LocalAgentAdapter extends LlmAdapter {
   providerRetryPolicy() { return LOCAL_RETRY_POLICY }
   imageRequestPricing() { return undefined }
 
+  // Reuses an already-running engine peer for fast zero-spawn quota reads; never starts a CLI.
+  readLiveQuota(route, options) {
+    const driver = this.engines.get(route)
+    if (driver === undefined || typeof driver.readRateLimits !== 'function') return Promise.resolve(undefined)
+    return driver.readRateLimits(options)
+  }
+
   engine(route) {
     let driver = this.engines.get(route)
     if (driver === undefined) {
@@ -2520,7 +2527,9 @@ export class LocalAgentAdapter extends LlmAdapter {
           live.autoRefused = []
           live.textAfterAutoRefusal = false
           live.readOnlyContinued = false
-          throw toLlmError(event.error, live)
+          const llmError = toLlmError(event.error, live)
+          if (llmError.code === 'LOCAL_AGENT_QUOTA') this.deps.onQuotaExhausted?.(live.route)
+          throw llmError
         }
         default: break
       }
@@ -3109,9 +3118,12 @@ export class LocalAgentAdapter extends LlmAdapter {
             ended = true
             if (!compaction) live.state = 'idle'
             break
-          case 'error':
+          case 'error': {
             live.state = 'idle'
-            throw toLlmError(event.error, live)
+            const llmError = toLlmError(event.error, live)
+            if (llmError.code === 'LOCAL_AGENT_QUOTA') this.deps.onQuotaExhausted?.(live.route)
+            throw llmError
+          }
           default: break
         }
       }
