@@ -122,6 +122,16 @@ export default {
     const retiredReqIds = new Set()
     let passiveDisabled = false
     const serializePassive = createChatQueue()
+    // Two callbacks of one chat run in arrival order: a slow encrypted download
+    // on the first must not let the second overtake it into onMessage — that
+    // would invert the conversation and clobber the passive reply req_id with
+    // one from a message the chat has not even read yet. Unrelated chats still
+    // run freely. `serializePassive` keys on req_ids instead, so they cannot share.
+    const inboundOrder = createChatQueue()
+    // The key every inbound branch hands to the core: the user id of a direct
+    // chat, the chat id of a group, falling back to where the template card sits.
+    // The socket listener reads it before queueing so only one chat serializes.
+    const chatKeyOf = (body, card = {}) => String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? card.chatid ?? '')
     const retireReqId = (reqId) => {
       if (typeof reqId !== 'string' || reqId === '') return
       if (!passiveDisabled) {
@@ -262,7 +272,9 @@ export default {
     }
 
     const onCallback = async (headers, body) => {
-      const key = String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? '')
+      const key = chatKeyOf(body)
+      // Inside the serialized item, so the id replaces the previous chat's one
+      // only once the message it came with is the one being handled.
       rememberReqId(key, headers?.req_id === undefined || headers.req_id === null ? undefined : String(headers.req_id))
       const direct = body.chattype === 'single'
       // Groups only count when the bot was @-ed: the text keeps the mention.
@@ -307,6 +319,7 @@ export default {
       const words = mixedText.length === 0 ? text : [text, ...mixedText].filter(part => part !== '').join('\n')
       // Reply frames go out with the callback's req_id; a failed reply is
       // logged but the message itself still lands in the core.
+      if (stopped) return
       await handlers.onMessage({
         chat: { key, kind: direct ? 'direct' : 'group', title: '' },
         sender: { id: String(body.from?.userid ?? ''), name: String(body.from?.name ?? body.from?.userid ?? '') },
@@ -319,7 +332,8 @@ export default {
     const onEvent = async (headers, body) => {
       if (body.event?.event_type !== 'template_card_event' && body.event_type !== 'template_card_event') return
       const card = body.event?.template_card_event ?? body.template_card_event ?? {}
-      const key = String(body.chattype === 'single' ? body.from?.userid ?? '' : body.chatid ?? card.chatid ?? '')
+      const key = chatKeyOf(body, card)
+      if (stopped) return
       await handlers.onAction({
         chat: { key, kind: body.chattype === 'single' ? 'direct' : 'group', title: '' },
         sender: { id: String(body.from?.userid ?? card.userid ?? ''), name: '' },
@@ -418,9 +432,13 @@ export default {
           return
         }
         if (packet.cmd === 'aibot_msg_callback') {
-          void onCallback(packet.headers, packet.body ?? {}).catch(error => env.log?.warn?.('ds-bot im: wecom message failed: %s', error?.message ?? error))
+          const body = packet.body ?? {}
+          void inboundOrder(chatKeyOf(body), () => onCallback(packet.headers, body))
+            .catch(error => env.log?.warn?.('ds-bot im: wecom message failed: %s', error?.message ?? error))
         } else if (packet.cmd === 'aibot_event_callback') {
-          void onEvent(packet.headers, packet.body ?? {}).catch(error => env.log?.warn?.('ds-bot im: wecom event failed: %s', error?.message ?? error))
+          const body = packet.body ?? {}
+          void inboundOrder(chatKeyOf(body, body.event?.template_card_event ?? body.template_card_event ?? {}), () => onEvent(packet.headers, body))
+            .catch(error => env.log?.warn?.('ds-bot im: wecom event failed: %s', error?.message ?? error))
         }
       })
       next.on('close', () => {

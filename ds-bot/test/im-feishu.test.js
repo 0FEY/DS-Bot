@@ -857,3 +857,103 @@ test('a CRLF card ending in a code block closes the fence again', async (t) => {
   assert.equal((keptCrlf.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
   assert.ok(keptCrlf.includes('git status'), 'the command the card asks about stays whole')
 })
+
+// A photo followed by a quick text used to overtake: each frame was dispatched
+// concurrently, so the text reached onMessage while the image was still
+// downloading and the chat read the two in reverse. One chat now runs its
+// events in arrival order, while other chats never wait on it.
+test('a slow image download cannot let a later same-chat message overtake it', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: '帮看这张图' }),
+  }), { messageId: 'fm_fast' }))
+  // The text is pure local work: if frames still raced it would arrive now.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(messages.length, 0, 'the text waits behind the image download of its own chat')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+  assert.equal(messages[0].images.length, 1)
+})
+
+test('a blocked download in one chat never holds back another chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_2', message_id: 'om_other', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_other' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_other'))
+  assert.ok(arrived, 'the other chat arrives without waiting for the blocked download')
+  assert.equal(arrived.text, 'hi')
+})
+
+test('a failing message handler does not stall the next message of the chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'om_bad') throw new Error('boom')
+      messages.push(msg)
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_bad', message_type: 'text',
+    content: JSON.stringify({ text: 'first' }),
+  }), { messageId: 'fm_bad' }))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_good', message_type: 'text',
+    content: JSON.stringify({ text: 'second' }),
+  }), { messageId: 'fm_good' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_good'))
+  assert.ok(arrived, 'the message after the failing one still arrives')
+  assert.equal(arrived.text, 'second')
+  assert.ok(warnings.some(warning => /boom/.test(warning)), 'the failure was logged')
+})

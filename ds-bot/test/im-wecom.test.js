@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createCipheriv, createHash, randomBytes } from 'node:crypto'
 import { createServer as createTcpServer } from 'node:net'
 import { test } from 'node:test'
 import { promisify } from 'node:util'
@@ -1204,4 +1204,143 @@ test('after 1000 timed-out passive req_ids on one socket session, passive reuse 
     beforePassive,
     'earliest timed-out req_id must never be reused even after >1000 timeouts in one socket session',
   )
+})
+
+// Encrypted media the way the CDN serves it: AES-256-CBC with a 32-byte pad,
+// keyed by the per-link aeskey.
+const encryptMedia = (plain, key) => {
+  const pad = 32 - (plain.length % 32)
+  const cipher = createCipheriv('aes-256-cbc', key, key.subarray(0, 16))
+  cipher.setAutoPadding(false)
+  return Buffer.concat([cipher.update(Buffer.concat([plain, Buffer.alloc(pad, pad)])), cipher.final()])
+}
+
+// An encrypted image followed by a quick text used to overtake: each callback
+// ran concurrently, so the text reached onMessage while the first download was
+// still decrypting and the chat read the two in reverse. One chat now runs its
+// callbacks in arrival order, while other chats never wait on it.
+test('a slow image download cannot let a later same-chat message overtake it', async (t) => {
+  const key = randomBytes(32)
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 8])
+  const encrypted = encryptMedia(png, key)
+  const fake = await fakeWecom()
+  const messages = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url) === 'https://cdn.invalid/slow') {
+      downloadStarted = true
+      await gate
+      return { ok: true, headers: { get: () => null }, arrayBuffer: async () => encrypted }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-slow' }, body: { msgid: 'm-slow', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  await until(() => downloadStarted)
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-fast' }, body: { msgid: 'm-fast', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: '帮看这张图' } } })
+  // The text is pure local work: if callbacks still raced it would arrive now.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(messages.length, 0, 'the text waits behind the image download of its own chat')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['m-slow', 'm-fast'])
+  assert.equal(messages[0].images.length, 1)
+  assert.equal(messages[0].images[0].mediaType, 'image/png')
+})
+
+test('a blocked download in one chat never holds back another chat', async (t) => {
+  const key = randomBytes(32)
+  const fake = await fakeWecom()
+  const messages = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url) === 'https://cdn.invalid/slow') {
+      downloadStarted = true
+      await gate
+    }
+    return base.fetch(url, init)
+  }
+  const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-slow' }, body: { msgid: 'm-slow', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  await until(() => downloadStarted)
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-other' }, body: { msgid: 'm-other', msgtype: 'text', chattype: 'single', from: { userid: 'u2' }, text: { content: 'hi' } } })
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'm-other'))
+  assert.ok(arrived, 'the other chat arrives without waiting for the blocked download')
+  assert.equal(arrived.text, 'hi')
+})
+
+test('a failing message handler does not stall the next message of the chat', async (t) => {
+  const fake = await fakeWecom()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = wecom.connect(FIELDS, { ...env(fake), log }, {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'm-bad') throw new Error('boom')
+      messages.push(msg)
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-bad' }, body: { msgid: 'm-bad', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'first' } } })
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-good' }, body: { msgid: 'm-good', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'second' } } })
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'm-good'))
+  assert.ok(arrived, 'the message after the failing one still arrives')
+  assert.equal(arrived.text, 'second')
+  assert.ok(warnings.some(warning => /boom/.test(warning)), 'the failure was logged')
+})
+
+// The passive reply req_id belongs to the message being handled: a second
+// callback's req_id must not replace it while the first is still downloading,
+// or a reply started for the first would ride the second's frame — one the
+// chat has not even read yet.
+test('a passive reply req_id is only replaced once its own message is handled', async (t) => {
+  const key = randomBytes(32)
+  const fake = await fakeWecom()
+  const messages = []
+  const statuses = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url) === 'https://cdn.invalid/slow') {
+      downloadStarted = true
+      await gate
+      return { ok: true, headers: { get: () => null }, arrayBuffer: async () => encryptMedia(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), key) }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = wecom.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus: status => statuses.push(status) })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => statuses.some(status => status.state === 'ready'))
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-first' }, body: { msgid: 'm-first', msgtype: 'image', chattype: 'single', from: { userid: 'u1' }, image: { url: 'https://cdn.invalid/slow', aeskey: key.toString('base64') } } })
+  await until(() => downloadStarted)
+  fake.push(ws, { cmd: 'aibot_msg_callback', headers: { req_id: 'req-second' }, body: { msgid: 'm-second', msgtype: 'text', chattype: 'single', from: { userid: 'u1' }, text: { content: 'second' } } })
+  // The second callback is already on the socket but not yet handled: the chat's
+  // passive id is still the first message's, because that is the one being read.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'early answer' })
+  const early = await until(() => fake.packets.find(packet => packet.cmd === 'aibot_respond_msg'))
+  assert.ok(early, 'the early answer rides the passive callback')
+  assert.equal(early.headers.req_id, 'req-first', 'the second req_id never clobbered the first before its turn')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['m-first', 'm-second'])
+  // Once both are handled the latest id is the second one's, in delivery order.
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'late answer' })
+  const late = await until(() => fake.packets.find(packet => packet.cmd === 'aibot_respond_msg' && packet.headers.req_id === 'req-second'))
+  assert.ok(late, 'after handling, the latest req_id in order answers')
 })
