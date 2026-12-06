@@ -61305,7 +61305,7 @@ function TeamSidebar(props) {
     const state = slideRef.current;
     if (state?.springs?.isRunning()) return;
     const panel = document.querySelector(".bt-leftcol");
-    const column = document.querySelector("[data-bt-center]") ?? document.querySelector('[class*="_centerCol"]');
+    const column = chatRoom.columns()[0];
     if (!panel || !column) return;
     const current2 = Number.parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0;
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current2);
@@ -61481,21 +61481,14 @@ function TeamSidebar(props) {
     const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run2) : 0;
     const observer2 = typeof ResizeObserver === "function" ? new ResizeObserver(run2) : null;
     const panel = document.querySelector(".bt-leftcol");
-    const column = document.querySelector("[data-bt-center]") ?? document.querySelector('[class*="_centerCol"]');
-    const hostSidebar = document.querySelector('[class*="_sidebarCol"]');
+    const column = chatRoom.columns()[0];
     if (observer2 && panel) observer2.observe(panel);
     if (observer2 && column) observer2.observe(column);
-    if (observer2 && hostSidebar) observer2.observe(hostSidebar);
-    const frame3 = document.querySelector('[class*="_frame"]');
-    frame3?.addEventListener?.("transitionend", run2);
-    hostSidebar?.addEventListener?.("transitionend", run2);
     window.addEventListener?.("resize", run2);
     const timers = [250, 700].map((ms) => setTimeout(run2, ms));
     return () => {
       if (raf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf);
       observer2?.disconnect();
-      frame3?.removeEventListener?.("transitionend", run2);
-      hostSidebar?.removeEventListener?.("transitionend", run2);
       window.removeEventListener?.("resize", run2);
       for (const timer3 of timers) clearTimeout(timer3);
     };

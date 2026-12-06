@@ -744,7 +744,7 @@ export function TeamSidebar(props) {
     const state = slideRef.current
     if (state?.springs?.isRunning()) return
     const panel = document.querySelector('.bt-leftcol')
-    const column = document.querySelector('[data-bt-center]') ?? document.querySelector('[class*="_centerCol"]')
+    const column = chatRoom.columns()[0]
     if (!panel || !column) return
     const current = Number.parseFloat(document.defaultView?.getComputedStyle(column).marginLeft) || 0
     const next = measuredLeftInset(panel.getBoundingClientRect().right, column.getBoundingClientRect().left, current)
@@ -941,22 +941,15 @@ export function TeamSidebar(props) {
     const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : 0
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(run) : null
     const panel = document.querySelector('.bt-leftcol')
-    const column = document.querySelector('[data-bt-center]') ?? document.querySelector('[class*="_centerCol"]')
-    // The host's own sidebar track can fold after this paint; follow its box too.
-    const hostSidebar = document.querySelector('[class*="_sidebarCol"]')
+    const column = chatRoom.columns()[0]
     if (observer && panel) observer.observe(panel)
     if (observer && column) observer.observe(column)
-    if (observer && hostSidebar) observer.observe(hostSidebar)
-    const frame = document.querySelector('[class*="_frame"]')
-    frame?.addEventListener?.('transitionend', run)
-    hostSidebar?.addEventListener?.('transitionend', run)
     window.addEventListener?.('resize', run)
+    // The host can fold its sidebar track after this paint; recheck once it settles.
     const timers = [250, 700].map(ms => setTimeout(run, ms))
     return () => {
       if (raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(raf)
       observer?.disconnect()
-      frame?.removeEventListener?.('transitionend', run)
-      hostSidebar?.removeEventListener?.('transitionend', run)
       window.removeEventListener?.('resize', run)
       for (const timer of timers) clearTimeout(timer)
     }
