@@ -90,6 +90,8 @@ const MOVE_REASONS = { drive: 'drive', nested: 'nested', workspace: 'workspace',
 const CARD_SHOWN_MS = 2000
 // Maximum wait for the renderer to acknowledge a macOS menu Cmd+W / Cmd+R before falling back.
 const MENU_ACTION_TIMEOUT_MS = 400
+// A page that has not even taken the tray's question in this long is hung, however Electron sees it.
+const TRAY_RELOAD_ANSWER_MS = 5_000
 const MAIN_RENDERER_STABLE_MS = 60_000
 const MAIN_RENDERER_READY_MS = 20_000
 const UPDATE_CHECK_WAIT_MS = 15_000
@@ -1189,8 +1191,8 @@ function handleIpc() {
     const ask = trayReloadAsk
     if (ask === undefined || payload?.id !== ask.id) return
     clearTimeout(ask.timer)
-    // The page shows its confirmation; the answer comes with the same id.
-    if (payload.verdict === 'asking') return
+    // The page shows its confirmation and answers with the same id, however long that takes.
+    if (payload.verdict === 'asking') { ask.asking = true; return }
     trayReloadAsk = undefined
     if (payload.verdict === 'go') ask.go()
   })
@@ -2242,28 +2244,33 @@ function createWindow() {
     recoveryFailure = undefined
     triedRendererRecovery = false
     clearTimeout(mainRecoveryTimer)
-    // A hung page never finishes a reload; its renderer goes and the exit below reloads it
-    // (through the recovery card when that is up).
-    if (unresponsive && !contents.isCrashed()) {
-      stoppedHung = true
-      try {
-        contents.forcefullyCrashRenderer()
-        return
-      } catch (error) {
-        stoppedHung = false
-        console.warn(`DS Bot: the hung renderer was not stopped (${error instanceof Error ? error.message : String(error)})`)
-      }
-    }
-    if (startWindow.reloadView()) return
     const reload = () => {
       if (mainWindow !== win || !canRecover()) return
       mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
       mainRecoveryTimer.unref?.()
       reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
     }
+    // A hung page never finishes a reload; its renderer goes and the exit below reloads it
+    // (through the recovery card when that is up).
+    const stopHung = () => {
+      if (contents.isCrashed()) return false
+      stoppedHung = true
+      try {
+        contents.forcefullyCrashRenderer()
+        return true
+      } catch (error) {
+        stoppedHung = false
+        console.warn(`DS Bot: the hung renderer was not stopped (${error instanceof Error ? error.message : String(error)})`)
+        return false
+      }
+    }
+    if (unresponsive && stopHung()) return
+    if (startWindow.reloadView()) return
+    // The page is still deciding on the last click, its confirmation maybe on the screen.
+    if (trayReloadAsk !== undefined) return
     // Staged attachments, images and long pastes live only in the page, which asks before they go.
     // A preview's iframe still loading leaves the page able to ask.
-    if (mainReady && !contents.isLoadingMainFrame() && askPageToReload(contents, reload)) return
+    if (mainReady && !contents.isLoadingMainFrame() && askPageToReload(contents, reload, () => { if (!stopHung()) reload() })) return
     reload()
   }
   contents.on('render-process-gone', (_event, details) => {
@@ -2506,16 +2513,17 @@ function dropTrayReloadAsk() {
   trayReloadAsk = undefined
 }
 
-// The page answers 'go' at once, or 'asking' while it confirms; a page that does not answer in
-// time is reloaded anyway.
-function askPageToReload(contents, go) {
+// The page answers 'go' at once, 'cancel', or 'asking' while it confirms and then 'go' or
+// 'cancel'. A page that does not take the question at all is hung: `silent` stops it.
+function askPageToReload(contents, go, silent) {
   dropTrayReloadAsk()
   const id = (menuActionSeq += 1)
   const timer = setTimeout(() => {
     if (trayReloadAsk?.id !== id) return
     trayReloadAsk = undefined
-    go()
-  }, MENU_ACTION_TIMEOUT_MS)
+    console.warn('DS Bot: the team view did not answer the tray; stopping it')
+    silent()
+  }, TRAY_RELOAD_ANSWER_MS)
   timer.unref?.()
   trayReloadAsk = { id, timer, go }
   if (sendToMainFrame(contents, IPC.reloadTeam, { id })) return true

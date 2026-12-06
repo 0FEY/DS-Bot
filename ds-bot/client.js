@@ -33879,7 +33879,7 @@ function performReload(reloadFn) {
   if (typeof reloadFn === "function") reloadFn();
   else globalThis.location?.reload?.();
 }
-function requestWindowReload({ reload, onBlocked } = {}) {
+function requestWindowReload({ reload, onBlocked, onCancel } = {}) {
   if (!hasUnsentReloadRisk()) {
     performReload(reload);
     return "reloaded";
@@ -33887,7 +33887,10 @@ function requestWindowReload({ reload, onBlocked } = {}) {
   const activeHost = Array.from(hostListeners).at(-1);
   if (activeHost) {
     activeHost({
-      confirm: () => performReload(reload)
+      confirm: () => performReload(reload),
+      cancel: () => {
+        onCancel?.();
+      }
     });
     return "confirming";
   }

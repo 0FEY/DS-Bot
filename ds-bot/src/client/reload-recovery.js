@@ -38,10 +38,16 @@ export function ReloadConfirmHost() {
   const cancelRef = useRef(null)
 
   useEffect(() => registerReloadConfirmHost((req) => { setPending(req) }), [])
+  const pendingRef = useRef(null)
+  pendingRef.current = pending
 
   useModalFocusTrap(dialogRef, Boolean(pending), { initialFocusRef: cancelRef })
 
-  const close = () => { setPending(null) }
+  const close = () => {
+    const cancel = pendingRef.current?.cancel
+    setPending(null)
+    cancel?.()
+  }
   useEscape(close, Boolean(pending), { priority: 40 })
 
   if (!shown) return null

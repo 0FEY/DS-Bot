@@ -59,10 +59,10 @@ function performReload(reloadFn) {
  * Flush persisted text drafts and reload the window. When any chat holds unsent
  * in-memory attachments, open the confirmation dialog first so attachments are
  * never silently discarded.
- * @param {{ reload?: () => void, onBlocked?: (reason: string) => void }} [options]
+ * @param {{ reload?: () => void, onBlocked?: (reason: string) => void, onCancel?: () => void }} [options]
  * @returns {'reloaded' | 'confirming' | 'cancelled' | 'blocked'}
  */
-export function requestWindowReload({ reload, onBlocked } = {}) {
+export function requestWindowReload({ reload, onBlocked, onCancel } = {}) {
   if (!hasUnsentReloadRisk()) {
     performReload(reload)
     return 'reloaded'
@@ -71,6 +71,7 @@ export function requestWindowReload({ reload, onBlocked } = {}) {
   if (activeHost) {
     activeHost({
       confirm: () => performReload(reload),
+      cancel: () => { onCancel?.() },
     })
     return 'confirming'
   }

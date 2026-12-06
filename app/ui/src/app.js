@@ -921,7 +921,7 @@ export function App({ initialTeam } = {}) {
     })
     const offCloseActive = bridge.onCloseActive?.(() => closeActiveRef.current())
     const offReloadActive = bridge.onReloadActive?.(({ fromBrowserView } = {}) => reloadActiveRef.current({ fromBrowserView }))
-    const offReloadTeam = bridge.onReloadTeam?.(({ go }) => requestWindowReload({ reload: go }))
+    const offReloadTeam = bridge.onReloadTeam?.(({ go, cancel }) => requestWindowReload({ reload: go, onCancel: cancel }))
     return () => {
       if (typeof offReloadTeam === 'function') offReloadTeam()
       offStore()

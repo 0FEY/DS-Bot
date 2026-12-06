@@ -106,12 +106,37 @@ test('a preview still loading in the page does not skip asking about unsent atta
   loaded()
 })
 
-test('a page that does not answer the tray in time is reloaded anyway', async () => {
+test('a slow page that answers late is still asked, not reloaded under it', async () => {
   const reloads = contents.reloads
   const asked = asks().length
   reloadItem().click()
   await waitFor(() => asks().length === asked + 1, 'ask the page')
-  await waitFor(() => contents.reloads === reloads + 1, 'reload without an answer', 1500)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  assert.equal(contents.reloads, reloads, 'no reload before the page answers')
+  answer(asks().at(-1).id, 'asking')
+  answer(asks().at(-1).id, 'go')
+  await waitFor(() => contents.reloads === reloads + 1, 'reload once the page agrees', 1500)
+  loaded()
+})
+
+test('a second click while the page confirms asks nothing more, and its cancel reaches the app', async () => {
+  const reloads = contents.reloads
+  const forced = contents.forcedCrashes
+  reloadItem().click()
+  await waitFor(() => asks().length > 0 && contents.reloads === reloads, 'ask the page')
+  const { id } = asks().at(-1)
+  const asked = asks().length
+  answer(id, 'asking')
+  reloadItem().click()
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(asks().length, asked, 'one question at a time')
+  assert.equal(contents.reloads, reloads)
+  answer(id, 'cancel')
+  reloadItem().click()
+  await waitFor(() => asks().length === asked + 1, 'ask again after the cancel')
+  answer(asks().at(-1).id, 'go')
+  await waitFor(() => contents.reloads === reloads + 1, 'reload once agreed', 1500)
+  assert.equal(contents.forcedCrashes, forced)
   loaded()
 })
 
@@ -194,4 +219,29 @@ test('a crashed team renderer names its crash dump in the log', async () => {
   await waitFor(() => log().includes(`main renderer crash dump ${file}`), 'log the crash dump', 5000)
   assert.doesNotMatch(log(), /crash dump .*gpu-3241\.dmp/u)
   loaded()
+})
+
+test('a page that does not take the question at all is stopped as hung and loaded again', async () => {
+  const reloads = contents.reloads
+  const forced = contents.forcedCrashes
+  const asked = asks().length
+  reloadItem().click()
+  await waitFor(() => asks().length === asked + 1, 'ask the page')
+  await new Promise(resolve => setTimeout(resolve, 1000))
+  assert.equal(contents.forcedCrashes, forced, 'a page gets time to answer')
+  await waitFor(() => contents.forcedCrashes === forced + 1, 'stop the silent page', 8000)
+  await waitFor(() => contents.reloads === reloads + 1, 'load it again', 3000)
+  loaded()
+})
+
+test('a renderer that crashed before its process was known names no other process\'s dump', async () => {
+  const dir = app.getPath('crashDumps')
+  contents.osPid = 0
+  contents.emit('render-process-gone', {}, { reason: 'killed', exitCode: 1 })
+  mkdirSync(join(dir, 'reports'), { recursive: true })
+  writeFileSync(join(dir, 'reports', 'gpu-early.dmp'), minidump(7777))
+  contents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: -2147483645 })
+  await waitFor(() => /went before its process was known/u.test(log()), 'say where dumps are kept', 3000)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.doesNotMatch(log(), /crash dump .*gpu-early\.dmp/u)
 })

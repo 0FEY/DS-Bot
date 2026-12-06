@@ -101,3 +101,21 @@ test('hasUnsentReloadRisk fails closed when a registered guard throws', () => {
     offClean()
   }
 })
+
+test('requestWindowReload tells the caller when the confirmation is cancelled', () => {
+  const off = registerReloadGuard(() => true)
+  let confirmReq = null
+  const offHost = registerReloadConfirmHost((req) => { confirmReq = req })
+  try {
+    let reloaded = 0
+    let cancelled = 0
+    assert.equal(requestWindowReload({ reload: () => { reloaded += 1 }, onCancel: () => { cancelled += 1 } }), 'confirming')
+    confirmReq.cancel()
+    assert.equal(cancelled, 1)
+    assert.equal(reloaded, 0)
+    assert.doesNotThrow(() => requestWindowReload({ reload: () => {} }) && confirmReq.cancel())
+  } finally {
+    offHost()
+    off()
+  }
+})

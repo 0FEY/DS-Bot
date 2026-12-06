@@ -18,6 +18,29 @@ if (startPage !== undefined) {
   }
 } else if (host !== undefined && location.origin === host) {
   let ready = false
+  // The tray's 「Reload team view」 asks the page first. A page that never mounted has nothing
+  // to lose and is reloaded at once; one that holds unsent attachments confirms first.
+  let reloadTeam
+  ipcRenderer.on('ds-bot:reload-team', (_event, payload) => {
+    const id = Number.isSafeInteger(payload?.id) ? payload.id : 0
+    if (id <= 0) return
+    let replied = false
+    const reply = (verdict) => {
+      if (replied && verdict !== 'go' && verdict !== 'cancel') return
+      replied = true
+      ipcRenderer.send('ds-bot:reload-team-reply', { id, verdict })
+    }
+    if (reloadTeam === undefined) { reply('go'); return }
+    let outcome
+    try {
+      outcome = reloadTeam({ go: () => { reply('go') }, cancel: () => { reply('cancel') } })
+    } catch {
+      outcome = undefined
+    }
+    if (outcome === 'confirming') reply('asking')
+    else if (outcome === 'cancelled' || outcome === 'blocked') reply('cancel')
+    else if (outcome !== 'reloaded') reply('go')
+  })
   contextBridge.exposeInMainWorld('dsBotApp', {
     // The team view has mounted: the start window hands over to this one. With it, where the
     // Main Bot's avatar is drawn, for the start window's whale to land on (start-window §8).
@@ -142,19 +165,8 @@ if (startPage !== undefined) {
     // The tray's reload: `run` gets `go` to call once the page may reload (requestWindowReload).
     onReloadTeam: (run) => {
       if (typeof run !== 'function') return () => {}
-      ipcRenderer.removeAllListeners('ds-bot:reload-team')
-      const handler = (_event, payload) => {
-        const id = Number.isSafeInteger(payload?.id) ? payload.id : 0
-        if (id <= 0) return
-        const reply = (verdict) => { ipcRenderer.send('ds-bot:reload-team-reply', { id, verdict }) }
-        let outcome
-        try { outcome = run({ go: () => { reply('go') } }) } catch { outcome = undefined }
-        if (outcome === 'confirming') reply('asking')
-        else if (outcome === 'cancelled' || outcome === 'blocked') reply('cancel')
-        else if (outcome !== 'reloaded') reply('go')
-      }
-      ipcRenderer.on('ds-bot:reload-team', handler)
-      return () => { ipcRenderer.removeListener('ds-bot:reload-team', handler) }
+      reloadTeam = run
+      return () => { if (reloadTeam === run) reloadTeam = undefined }
     },
     // Right-panel local integrations: open in external app, native file drag-out, image copy/save.
     openInApp: {
