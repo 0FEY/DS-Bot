@@ -51,13 +51,12 @@ export function pageTransition(doc = globalThis.document) {
     root().classList.add(PAGE_MOVING)
     root().removeAttribute(PAGE_MOVE)
     try {
-      entry.transition = doc.startViewTransition(() => {
+      // The page may render inside `update`, so the landing is ready before it runs.
+      entry.transition = doc.startViewTransition(() => new Promise((resolve) => {
+        entry.resolve = resolve
+        entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS)
         update()
-        return new Promise((resolve) => {
-          entry.resolve = resolve
-          entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS)
-        })
-      })
+      }))
     } catch {
       current = null
       root().classList.remove(PAGE_MOVING)
@@ -95,5 +94,7 @@ export function pageTransition(doc = globalThis.document) {
     land,
     // Whether a change is waiting for its page to render.
     pending: () => Boolean(current?.resolve),
+    // Whether a change has started and not yet finished.
+    busy: () => current !== null,
   }
 }

@@ -107,3 +107,17 @@ test('a newer change takes over one still waiting, and a lost landing lets go in
   assert.equal(started[1].skipped, true)
   assert.equal(moves.pending(), false)
 })
+
+test('a page that renders inside the change still lands it', async () => {
+  const { doc, root, started } = fakeDocument()
+  const moves = pageTransition(doc)
+  moves.start(() => { moves.land('down') })
+  assert.equal(moves.busy(), true)
+  const run = started[0].run()
+  assert.equal(root.getAttribute(PAGE_MOVE), 'down')
+  assert.equal(moves.pending(), false)
+  await run
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(moves.busy(), false)
+  assert.equal(started[0].skipped, false)
+})

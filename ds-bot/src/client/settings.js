@@ -575,11 +575,17 @@ export function SettingsDialog({ page, id, roster, actions: hostActions, useUpda
   const transition = useMemo(() => pageTransition(), [])
   const routeRef = useRef({ page, id })
   routeRef.current = { page, id }
+  const askedRef = useRef(null)
   const actions = useMemo(() => {
-    const openSettings = (nextPage = 'general', nextId = null) => {
-      const now = routeRef.current
-      if (tourRef.current || (now.page === nextPage && (now.id ?? null) === nextId)) return hostActions.openSettings(nextPage, nextId)
-      transition.start(() => hostActions.openSettings(nextPage, nextId))
+    const openSettings = (...route) => {
+      const [nextPage = 'general', nextId = null] = route
+      const same = asked => asked?.page === nextPage && (asked.id ?? null) === nextId
+      if (tourRef.current || same(routeRef.current)) return hostActions.openSettings(...route)
+      // A second click on the way to the same page: the change under way brings it.
+      if (transition.busy() && same(askedRef.current)) return undefined
+      askedRef.current = { page: nextPage, id: nextId }
+      transition.start(() => hostActions.openSettings(...route))
+      return undefined
     }
     return new Proxy(hostActions, { get: (target, key) => (key === 'openSettings' ? openSettings : target[key]) })
   }, [hostActions, transition])

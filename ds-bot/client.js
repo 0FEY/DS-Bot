@@ -63068,13 +63068,11 @@ function pageTransition(doc = globalThis.document) {
     root().classList.add(PAGE_MOVING);
     root().removeAttribute(PAGE_MOVE);
     try {
-      entry.transition = doc.startViewTransition(() => {
+      entry.transition = doc.startViewTransition(() => new Promise((resolve2) => {
+        entry.resolve = resolve2;
+        entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS);
         update();
-        return new Promise((resolve2) => {
-          entry.resolve = resolve2;
-          entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS);
-        });
-      });
+      }));
     } catch {
       current2 = null;
       root().classList.remove(PAGE_MOVING);
@@ -63110,7 +63108,9 @@ function pageTransition(doc = globalThis.document) {
     start,
     land,
     // Whether a change is waiting for its page to render.
-    pending: () => Boolean(current2?.resolve)
+    pending: () => Boolean(current2?.resolve),
+    // Whether a change has started and not yet finished.
+    busy: () => current2 !== null
   };
 }
 
@@ -80733,11 +80733,16 @@ function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, lea
   const transition = (0, import_react91.useMemo)(() => pageTransition(), []);
   const routeRef = (0, import_react91.useRef)({ page, id });
   routeRef.current = { page, id };
+  const askedRef = (0, import_react91.useRef)(null);
   const actions = (0, import_react91.useMemo)(() => {
-    const openSettings = (nextPage = "general", nextId = null) => {
-      const now3 = routeRef.current;
-      if (tourRef.current || now3.page === nextPage && (now3.id ?? null) === nextId) return hostActions.openSettings(nextPage, nextId);
-      transition.start(() => hostActions.openSettings(nextPage, nextId));
+    const openSettings = (...route2) => {
+      const [nextPage = "general", nextId = null] = route2;
+      const same2 = (asked) => asked?.page === nextPage && (asked.id ?? null) === nextId;
+      if (tourRef.current || same2(routeRef.current)) return hostActions.openSettings(...route2);
+      if (transition.busy() && same2(askedRef.current)) return void 0;
+      askedRef.current = { page: nextPage, id: nextId };
+      transition.start(() => hostActions.openSettings(...route2));
+      return void 0;
     };
     return new Proxy(hostActions, { get: (target, key) => key === "openSettings" ? openSettings : target[key] });
   }, [hostActions, transition]);
