@@ -3757,7 +3757,39 @@ var init_zh = __esm({
       "Sign-in failed. Please try again.": "登录失败，请重试。",
       "Sign-in timed out. Try again.": "登录超时，请重试。",
       "Could not finish signing in. Check your network and try again.": "无法完成登录，请检查网络后重试。",
-      "DS Bot account is managed on the computer": "DS Bot 账号只能在电脑端管理"
+      "DS Bot account is managed on the computer": "DS Bot 账号只能在电脑端管理",
+      "Official relay": "官方中转",
+      "Custom relay": "自定义中转",
+      "Tailscale": "Tailscale",
+      "SSH tunnel": "SSH 隧道",
+      "Connection mode": "传输模式",
+      "OpenSSH not found": "未检测到 OpenSSH",
+      "Exposes port on all interfaces; use a wss:// proxy": "会在全部网卡暴露端口，请配合 wss:// 代理使用",
+      "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.": "选择官方中转、自定义中转服务器、Tailscale 组网或 SSH 隧道。",
+      "Tailscale is not ready": "Tailscale 尚未就绪",
+      "SSH tunnel offline. Trying again…": "SSH 隧道已断开，正在重连…",
+      "Local listener offline. Trying again…": "本地监听已断开，正在重试…",
+      "Set a wss:// Public address first": "请先填写外部 wss:// 访问地址",
+      "Not configured": "未配置",
+      "Not checked": "未检测",
+      "Tailscale is not running": "Tailscale 未运行",
+      "Tailscale is not installed": "未安装 Tailscale",
+      "Tailscale is installed but not signed in": "已安装 Tailscale，但尚未登录",
+      "Could not reach the Server": "无法连接到服务器",
+      "Testing…": "测试中…",
+      "Test": "测试",
+      "Reachable ({ms} ms)": "已连通（{ms} ms）",
+      "Tailscale HTTPS": "Tailscale HTTPS",
+      "Direct IP": "直连 IP",
+      "HTTPS port": "HTTPS 端口",
+      "Local port": "本地端口",
+      "Public address": "外部访问地址",
+      "Reverse tunnel": "反向隧道",
+      "Remote bind": "远端监听地址",
+      "SSH target": "SSH 目标主机",
+      "Remote port": "远端端口",
+      "SSH port": "SSH 端口",
+      "Identity file": "私钥路径"
     };
     Object.assign(ZH, HOST_ZH);
   }
@@ -7237,6 +7269,38 @@ var init_ja = __esm({
       "Copy link": "リンクをコピー",
       "Session expired. Sign in again.": "セッションの有効期限が切れました。再度サインインしてください。",
       "Sign in required for this Relay Server": "このリレーサーバーを使用するにはサインインが必要です",
+      "Official relay": "公式リレー",
+      "Custom relay": "カスタムリレー",
+      "Tailscale": "Tailscale",
+      "SSH tunnel": "SSH トンネル",
+      "Connection mode": "接続方式",
+      "Tailscale is not ready": "Tailscale の準備ができていません",
+      "SSH tunnel offline. Trying again…": "SSH トンネルがオフラインです。再接続しています…",
+      "Local listener offline. Trying again…": "ローカルリスナーがオフラインです。再試行しています…",
+      "Set a wss:// Public address first": "先に wss:// 公開アドレスを設定してください",
+      "Not configured": "未設定",
+      "Not checked": "未確認",
+      "Tailscale is not running": "Tailscale が起動していません",
+      "Tailscale is not installed": "Tailscale がインストールされていません",
+      "Tailscale is installed but not signed in": "Tailscale はインストール済みですが未ログインです",
+      "Could not reach the Server": "サーバーに接続できませんでした",
+      "Testing…": "テスト中…",
+      "Test": "テスト",
+      "Reachable ({ms} ms)": "接続可能（{ms} ms）",
+      "Tailscale HTTPS": "Tailscale HTTPS",
+      "Direct IP": "直接 IP",
+      "HTTPS port": "HTTPS ポート",
+      "Local port": "ローカルポート",
+      "Public address": "公開アドレス",
+      "Reverse tunnel": "リバーストンネル",
+      "Remote bind": "リモートバインド",
+      "SSH target": "SSH 接続先",
+      "Remote port": "リモートポート",
+      "SSH port": "SSH ポート",
+      "Identity file": "秘密鍵ファイル",
+      "OpenSSH not found": "OpenSSH が見つかりません",
+      "Exposes port on all interfaces; use a wss:// proxy": "すべてのインターフェースにポートを公開します。wss:// プロキシと併用してください",
+      "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.": "公式リレー、カスタムリレーサーバー、Tailscale、または SSH トンネルを選択します。",
       "Your DS Bot session expired. Sign in again.": "DS Bot のセッションが切れました。再度サインインしてください。",
       "Sign-in was cancelled.": "サインインがキャンセルされました。",
       "Sign-in failed. Please try again.": "サインインに失敗しました。もう一度お試しください。",
@@ -11580,6 +11644,38 @@ var init_ko = __esm({
       "Copy link": "링크 복사",
       "Session expired. Sign in again.": "세션이 만료되었습니다. 다시 로그인하세요.",
       "Sign in required for this Relay Server": "이 릴레이 서버를 사용하려면 로그인이 필요합니다",
+      "Official relay": "공식 릴레이",
+      "Custom relay": "사용자 지정 릴레이",
+      "Tailscale": "Tailscale",
+      "SSH tunnel": "SSH 터널",
+      "Connection mode": "연결 방식",
+      "Tailscale is not ready": "Tailscale이 준비되지 않았습니다",
+      "SSH tunnel offline. Trying again…": "SSH 터널이 오프라인입니다. 다시 연결 중…",
+      "Local listener offline. Trying again…": "로컬 리스너가 오프라인입니다. 다시 시도 중…",
+      "Set a wss:// Public address first": "먼저 wss:// 외부 주소를 입력하세요",
+      "Not configured": "설정되지 않음",
+      "Not checked": "확인되지 않음",
+      "Tailscale is not running": "Tailscale이 실행 중이 아닙니다",
+      "Tailscale is not installed": "Tailscale이 설치되어 있지 않습니다",
+      "Tailscale is installed but not signed in": "Tailscale이 설치되었지만 로그인되지 않았습니다",
+      "Could not reach the Server": "서버에 연결할 수 없습니다",
+      "Testing…": "테스트 중…",
+      "Test": "테스트",
+      "Reachable ({ms} ms)": "연결 가능 ({ms} ms)",
+      "Tailscale HTTPS": "Tailscale HTTPS",
+      "Direct IP": "직접 IP",
+      "HTTPS port": "HTTPS 포트",
+      "Local port": "로컬 포트",
+      "Public address": "외부 주소",
+      "Reverse tunnel": "리버스 터널",
+      "Remote bind": "원격 바인드",
+      "SSH target": "SSH 대상",
+      "Remote port": "원격 포트",
+      "SSH port": "SSH 포트",
+      "Identity file": "키 파일 경로",
+      "OpenSSH not found": "OpenSSH를 찾을 수 없습니다",
+      "Exposes port on all interfaces; use a wss:// proxy": "모든 인터페이스에 포트가 노출됩니다. wss:// 프록시와 함께 사용하세요",
+      "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.": "공식 릴레이, 사용자 지정 릴레이 서버, Tailscale 또는 SSH 터널을 선택하세요.",
       "Your DS Bot session expired. Sign in again.": "DS Bot 세션이 만료되었습니다. 다시 로그인하세요.",
       "Sign-in was cancelled.": "로그인이 취소되었습니다.",
       "Sign-in failed. Please try again.": "로그인에 실패했습니다. 다시 시도하세요.",
@@ -15924,6 +16020,38 @@ var init_es = __esm({
       "Copy link": "Copiar enlace",
       "Session expired. Sign in again.": "La sesión caducó. Vuelve a iniciar sesión.",
       "Sign in required for this Relay Server": "Se requiere iniciar sesión para este servidor de retransmisión",
+      "Official relay": "Relé oficial",
+      "Custom relay": "Relé personalizado",
+      "Tailscale": "Tailscale",
+      "SSH tunnel": "Túnel SSH",
+      "Connection mode": "Modo de conexión",
+      "Tailscale is not ready": "Tailscale no está listo",
+      "SSH tunnel offline. Trying again…": "Túnel SSH sin conexión. Reintentando…",
+      "Local listener offline. Trying again…": "Escucha local sin conexión. Reintentando…",
+      "Set a wss:// Public address first": "Configura primero una dirección pública wss://",
+      "Not configured": "Sin configurar",
+      "Not checked": "Sin comprobar",
+      "Tailscale is not running": "Tailscale no se está ejecutando",
+      "Tailscale is not installed": "Tailscale no está instalado",
+      "Tailscale is installed but not signed in": "Tailscale está instalado pero no ha iniciado sesión",
+      "Could not reach the Server": "No se pudo conectar con el servidor",
+      "Testing…": "Probando…",
+      "Test": "Probar",
+      "Reachable ({ms} ms)": "Accesible ({ms} ms)",
+      "Tailscale HTTPS": "Tailscale HTTPS",
+      "Direct IP": "IP directa",
+      "HTTPS port": "Puerto HTTPS",
+      "Local port": "Puerto local",
+      "Public address": "Dirección pública",
+      "Reverse tunnel": "Túnel inverso",
+      "Remote bind": "Enlace remoto",
+      "SSH target": "Destino SSH",
+      "Remote port": "Puerto remoto",
+      "SSH port": "Puerto SSH",
+      "Identity file": "Archivo de clave",
+      "OpenSSH not found": "No se encontró OpenSSH",
+      "Exposes port on all interfaces; use a wss:// proxy": "Expone el puerto en todas las interfaces; usa un proxy wss://",
+      "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.": "Elige el relé oficial, un servidor de relé personalizado, Tailscale o un túnel SSH.",
       "Your DS Bot session expired. Sign in again.": "Tu sesión de DS Bot caducó. Vuelve a iniciar sesión.",
       "Sign-in was cancelled.": "Se canceló el inicio de sesión.",
       "Sign-in failed. Please try again.": "No se pudo iniciar sesión. Inténtalo de nuevo.",
@@ -20224,6 +20352,38 @@ var init_fr = __esm({
       "Copy link": "Copier le lien",
       "Session expired. Sign in again.": "Session expirée. Veuillez vous reconnecter.",
       "Sign in required for this Relay Server": "Connexion requise pour ce serveur relais",
+      "Official relay": "Relais officiel",
+      "Custom relay": "Relais personnalisé",
+      "Tailscale": "Tailscale",
+      "SSH tunnel": "Tunnel SSH",
+      "Connection mode": "Mode de connexion",
+      "Tailscale is not ready": "Tailscale n'est pas prêt",
+      "SSH tunnel offline. Trying again…": "Tunnel SSH hors ligne. Nouvelle tentative…",
+      "Local listener offline. Trying again…": "Écoute locale hors ligne. Nouvelle tentative…",
+      "Set a wss:// Public address first": "Définissez d'abord une adresse publique wss://",
+      "Not configured": "Non configuré",
+      "Not checked": "Non vérifié",
+      "Tailscale is not running": "Tailscale n'est pas en cours d'exécution",
+      "Tailscale is not installed": "Tailscale n'est pas installé",
+      "Tailscale is installed but not signed in": "Tailscale est installé mais non connecté",
+      "Could not reach the Server": "Impossible de joindre le serveur",
+      "Testing…": "Test en cours…",
+      "Test": "Tester",
+      "Reachable ({ms} ms)": "Accessible ({ms} ms)",
+      "Tailscale HTTPS": "Tailscale HTTPS",
+      "Direct IP": "IP directe",
+      "HTTPS port": "Port HTTPS",
+      "Local port": "Port local",
+      "Public address": "Adresse publique",
+      "Reverse tunnel": "Tunnel inverse",
+      "Remote bind": "Adresse d'écoute distante",
+      "SSH target": "Cible SSH",
+      "Remote port": "Port distant",
+      "SSH port": "Port SSH",
+      "Identity file": "Fichier de clé",
+      "OpenSSH not found": "OpenSSH introuvable",
+      "Exposes port on all interfaces; use a wss:// proxy": "Expose le port sur toutes les interfaces ; utilisez un proxy wss://",
+      "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.": "Choisissez le relais officiel, un serveur relais personnalisé, Tailscale ou un tunnel SSH.",
       "Your DS Bot session expired. Sign in again.": "Votre session DS Bot a expiré. Veuillez vous reconnecter.",
       "Sign-in was cancelled.": "La connexion a été annulée.",
       "Sign-in failed. Please try again.": "Échec de la connexion. Veuillez réessayer.",
@@ -24567,6 +24727,38 @@ var init_de = __esm({
       "Copy link": "Link kopieren",
       "Session expired. Sign in again.": "Sitzung abgelaufen. Bitte erneut anmelden.",
       "Sign in required for this Relay Server": "Für diesen Relay-Server ist eine Anmeldung erforderlich",
+      "Official relay": "Offizielles Relay",
+      "Custom relay": "Eigenes Relay",
+      "Tailscale": "Tailscale",
+      "SSH tunnel": "SSH-Tunnel",
+      "Connection mode": "Verbindungsmodus",
+      "Tailscale is not ready": "Tailscale ist nicht bereit",
+      "SSH tunnel offline. Trying again…": "SSH-Tunnel offline. Erneuter Versuch…",
+      "Local listener offline. Trying again…": "Lokaler Listener offline. Erneuter Versuch…",
+      "Set a wss:// Public address first": "Zuerst eine öffentliche wss://-Adresse angeben",
+      "Not configured": "Nicht konfiguriert",
+      "Not checked": "Nicht geprüft",
+      "Tailscale is not running": "Tailscale läuft nicht",
+      "Tailscale is not installed": "Tailscale ist nicht installiert",
+      "Tailscale is installed but not signed in": "Tailscale ist installiert, aber nicht angemeldet",
+      "Could not reach the Server": "Server nicht erreichbar",
+      "Testing…": "Wird getestet…",
+      "Test": "Testen",
+      "Reachable ({ms} ms)": "Erreichbar ({ms} ms)",
+      "Tailscale HTTPS": "Tailscale HTTPS",
+      "Direct IP": "Direkte IP",
+      "HTTPS port": "HTTPS-Port",
+      "Local port": "Lokaler Port",
+      "Public address": "Öffentliche Adresse",
+      "Reverse tunnel": "Reverse-Tunnel",
+      "Remote bind": "Remote-Bind-Adresse",
+      "SSH target": "SSH-Ziel",
+      "Remote port": "Remote-Port",
+      "SSH port": "SSH-Port",
+      "Identity file": "Schlüsseldatei",
+      "OpenSSH not found": "OpenSSH nicht gefunden",
+      "Exposes port on all interfaces; use a wss:// proxy": "Gibt den Port auf allen Schnittstellen frei; nutze einen wss://-Proxy",
+      "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.": "Wähle das offizielle Relay, einen eigenen Relay-Server, Tailscale oder einen SSH-Tunnel.",
       "Your DS Bot session expired. Sign in again.": "Deine DS Bot-Sitzung ist abgelaufen. Bitte erneut anmelden.",
       "Sign-in was cancelled.": "Die Anmeldung wurde abgebrochen.",
       "Sign-in failed. Please try again.": "Anmeldung fehlgeschlagen. Bitte versuche es erneut.",
@@ -35964,7 +36156,6 @@ function updateSendRequest(request2, error) {
   const details = error?.details;
   if (error?.code !== "bot/unavailable" || typeof details?.requestId !== "string" || details.requestId.trim() === "") return false;
   request2.requestId = details.requestId;
-  request2.restageAttachments = details.restageAttachments === true;
   return true;
 }
 async function sendDraft(send, draft, sessionId, text) {
@@ -36458,7 +36649,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
         try {
           return await dispatch(payload);
         } catch (error) {
-          if (!updateSendRequest(request2, error) || options.requestId || request2.restageAttachments) throw error;
+          if (!updateSendRequest(request2, error) || options.requestId) throw error;
           try {
             return await dispatch({ ...payload, requestId: request2.requestId });
           } catch (retryError) {
@@ -36560,6 +36751,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     phonePair: () => after(call2("phone-pair")),
     phonePairCancel: () => after(call2("phone-pair-cancel")),
     phoneRemove: (id) => after(call2("phone-remove", { id })),
+    phoneProbe: () => after(call2("phone-probe")),
+    phoneTest: (server) => call2("phone-test", server === void 0 ? {} : { server }),
     cloudAuthStatus: (refresh = false) => call2("cloud-auth-status", { refresh }),
     cloudAuthStart: (provider) => after(call2("cloud-auth-start", { provider })),
     cloudAuthCancel: () => after(call2("cloud-auth-cancel")),
@@ -40372,9 +40565,18 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-phone{display:flex;flex-direction:column;gap:20px}
 .bt-phone-server{gap:8px}
 .bt-set-card>.bt-set-row.bt-phone-server{border-top:0;padding-top:0}
-.bt-phone-server .bt-input{flex:1;min-width:0}
+.bt-phone-server .bt-input{flex:1;min-width:0;background:var(--bt-main)}
+.bt-set-card>.bt-set-row.bt-phone-test{border-top:0;padding-top:0}
+.bt-phone-ok .bt-set-hint{color:var(--bt-green)}
 .bt-phone-warn .bt-set-hint{color:var(--bt-danger)}
 .bt-phone-error{padding:0 4px}
+.bt-phone-fields{display:flex;flex-direction:column;gap:12px;padding:12px 16px;border-top:.5px solid var(--bt-line)}
+.bt-phone-port-url{display:grid;grid-template-columns:136px minmax(0,1fr);gap:10px}
+@media(max-width:600px){.bt-phone-port-url{grid-template-columns:1fr}}
+.bt-phone-form-foot{display:flex;justify-content:flex-end}
+.bt-phone-cmd{gap:10px;align-items:center}
+.bt-phone-code{flex:1;min-width:0;font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink-2);background:var(--bt-main);border:1px solid var(--bt-line);border-radius:8px;padding:6px 10px;overflow-x:auto;white-space:nowrap;user-select:all}
+.bt-phone-via{font-family:var(--bt-mono)}
 .bt-phone-pair{display:flex;align-items:center;gap:20px;padding:16px}
 .bt-phone-qr{flex:none;width:184px;height:184px;border-radius:8px}
 .bt-mcp{display:flex;flex-direction:column;gap:20px}
@@ -63183,7 +63385,7 @@ var SECTION_TOURS = {
   ],
   phone: [
     { target: "phone-pair", title: "Pair a phone", cue: 'Click "Turn on & pair" to show a one-time QR code, then scan it on your phone.' },
-    { target: "phone-server", title: "Server", cue: 'Click "Edit" here only if you host your own relay server.' }
+    { target: "phone-server", title: "Connection mode", cue: "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel." }
   ],
   api: [
     { target: "api-switch", title: "Enable local API server", cue: "Turn on this switch so other local agents can reach your Bots." },
@@ -69855,6 +70057,7 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
       return;
     }
     setQuery("");
+    if (list.current) list.current.scrollTop = 0;
     open();
   };
   const pick2 = (next) => {
@@ -70871,21 +71074,63 @@ function browserPairingUrl(server, browserUri) {
 // src/client/phone-page.js
 var import_react76 = require("react");
 init_i18n();
-var OFF2 = { server: "", on: false, status: "off", phones: [], pairing: null };
 var OFFICIAL_RELAY = "wss://relay.dsbot.app/v1/link";
+var DEFAULT_TS = { useServe: true, servePort: 8443, localPort: 8789, publicUrl: "" };
+var DEFAULT_SSH = {
+  managed: false,
+  target: "",
+  sshPort: 22,
+  identityFile: "",
+  remoteBind: "127.0.0.1",
+  remotePort: 8787,
+  localPort: 8789,
+  publicUrl: "",
+  commands: {
+    localForward: "ssh -N -L 8789:127.0.0.1:8789 this-computer",
+    reverseForward: "ssh -N -R 127.0.0.1:8787:127.0.0.1:8789 user@your-server"
+  }
+};
+var OFF2 = {
+  mode: "official",
+  server: OFFICIAL_RELAY,
+  customServer: "",
+  on: false,
+  status: "off",
+  webSupported: true,
+  tailscale: DEFAULT_TS,
+  ssh: DEFAULT_SSH,
+  phones: [],
+  pairing: null
+};
 var QUIET2 = 4;
-function statusText3(phone) {
-  if (phone.error) return phone.error;
+var MODES4 = [
+  ["official", "Official relay"],
+  ["custom-relay", "Custom relay"],
+  ["tailscale", "Tailscale"],
+  ["ssh", "SSH tunnel"]
+];
+function effectiveMode(phone) {
+  if (phone.mode === "official" || phone.mode === "custom-relay" || phone.mode === "tailscale" || phone.mode === "ssh") {
+    return phone.mode;
+  }
+  return phone.server && phone.server !== OFFICIAL_RELAY ? "custom-relay" : "official";
+}
+function statusText3(phone, mode) {
+  if (phone.error) return hostText(phone.error);
   if (!phone.on) return t("Off");
   if (phone.status === "online") {
     return (phone.phones ?? []).some((entry) => entry.connected) ? t("Phone online") : t("Ready");
   }
-  if (phone.status === "offline") return t("Cannot reach the Server. Trying again…");
+  if (phone.status === "offline") {
+    if (mode === "tailscale") return t("Tailscale is not ready");
+    if (mode === "ssh") return phone.ssh?.managed ? t("SSH tunnel offline. Trying again…") : t("Local listener offline. Trying again…");
+    return t("Cannot reach the Server. Trying again…");
+  }
   return t("Connecting…");
 }
 function serverHost(value) {
   const raw = String(value ?? "").trim();
-  if (raw === "") return t("Default");
+  if (raw === "") return t("Not configured");
   try {
     return new URL(raw).host || raw;
   } catch {
@@ -70912,35 +71157,96 @@ function QrCode2({ text }) {
 function minutesLeft(until) {
   return Math.max(0, Math.ceil((until - Date.now()) / 6e4));
 }
+function tailscaleHint(probe, probing) {
+  if (probing) return t("Checking…");
+  const info = probe?.tailscale;
+  if (!info) return t("Not checked");
+  if (!info.running) {
+    if (info.installed === false || info.backendState === "NotInstalled") return t("Tailscale is not installed");
+    if (info.backendState === "NeedsLogin") return t("Tailscale is installed but not signed in");
+    if (info.backendState === "Stopped" && (!info.error || info.error === "Tailscale is not running" || info.error === "Tailscale is Stopped")) {
+      return t("Tailscale is not running");
+    }
+    return info.error ? hostText(info.error) : t("Tailscale is not running");
+  }
+  const parts = [];
+  if (info.nodeName) parts.push(info.nodeName);
+  if (info.ip) parts.push(info.ip);
+  if (info.dnsName) parts.push(info.dnsName);
+  return parts.join(" · ") || t("Connected");
+}
 var APP_DOWNLOAD = "https://github.com/Fei-Craft/DS-Bot/releases/latest";
 function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
   const readOnly = Boolean(roster?.readOnly);
   const phone = roster.phone ?? OFF2;
+  const mode = effectiveMode(phone);
+  const ts = { ...DEFAULT_TS, ...phone.tailscale ?? {} };
+  const ssh = { ...DEFAULT_SSH, ...phone.ssh ?? {}, commands: { ...DEFAULT_SSH.commands, ...phone.ssh?.commands ?? {} } };
   const cloudAuth = roster.cloudAuth ?? null;
   const cloudSignedIn = Boolean(cloudAuth?.signedIn && cloudAuth?.user);
-  const isOfficialServer = !phone.server || phone.server === OFFICIAL_RELAY;
-  const showCloudRow = Boolean(actions.openSettings) && (cloudSignedIn || phone.authRequired || isOfficialServer);
-  const [server, setServer] = (0, import_react76.useState)(phone.server);
-  const [editingServer, setEditingServer] = (0, import_react76.useState)(false);
+  const showCloudRow = Boolean(actions.openSettings) && (mode === "official" || mode === "custom-relay" && (cloudSignedIn || phone.authRequired));
+  const savedCustomServer = phone.customServer ?? (phone.server && phone.server !== OFFICIAL_RELAY ? phone.server : "");
+  const [server, setServer] = (0, import_react76.useState)(savedCustomServer);
+  const [tsServePort, setTsServePort] = (0, import_react76.useState)(String(ts.servePort));
+  const [tsLocalPort, setTsLocalPort] = (0, import_react76.useState)(String(ts.localPort));
+  const [tsPublicUrl, setTsPublicUrl] = (0, import_react76.useState)(ts.publicUrl);
+  const [sshTarget, setSshTarget] = (0, import_react76.useState)(ssh.target);
+  const [sshPort, setSshPort] = (0, import_react76.useState)(String(ssh.sshPort));
+  const [sshIdentityFile, setSshIdentityFile] = (0, import_react76.useState)(ssh.identityFile);
+  const [sshRemotePort, setSshRemotePort] = (0, import_react76.useState)(String(ssh.remotePort));
+  const [sshLocalPort, setSshLocalPort] = (0, import_react76.useState)(String(ssh.localPort));
+  const [sshPublicUrl, setSshPublicUrl] = (0, import_react76.useState)(ssh.publicUrl);
   const [wantPair, setWantPair] = (0, import_react76.useState)(false);
   const wantPairRef = (0, import_react76.useRef)(false);
   const [busy, setBusy] = (0, import_react76.useState)(false);
+  const [probing, setProbing] = (0, import_react76.useState)(false);
+  const [testing, setTesting] = (0, import_react76.useState)(false);
+  const [testResult, setTestResult] = (0, import_react76.useState)(null);
+  const testGen = (0, import_react76.useRef)(0);
   const [error, setError] = (0, import_react76.useState)(null);
-  const [copied, setCopied] = (0, import_react76.useState)(false);
+  const [copiedKey, setCopiedKey] = (0, import_react76.useState)(null);
   const copyTimer = (0, import_react76.useRef)(null);
+  const probedOnce = (0, import_react76.useRef)(false);
   const prevState = (0, import_react76.useRef)({ on: phone.on, status: phone.status, error: phone.error });
   const [, tick] = (0, import_react76.useState)(0);
   (0, import_react76.useEffect)(() => {
-    setServer(phone.server);
-  }, [phone.server]);
+    setServer(savedCustomServer);
+  }, [savedCustomServer]);
+  (0, import_react76.useEffect)(() => {
+    setTsServePort(String(ts.servePort));
+    setTsLocalPort(String(ts.localPort));
+    setTsPublicUrl(ts.publicUrl);
+  }, [ts.servePort, ts.localPort, ts.publicUrl]);
+  (0, import_react76.useEffect)(() => {
+    setSshTarget(ssh.target);
+    setSshPort(String(ssh.sshPort));
+    setSshIdentityFile(ssh.identityFile);
+    setSshRemotePort(String(ssh.remotePort));
+    setSshLocalPort(String(ssh.localPort));
+    setSshPublicUrl(ssh.publicUrl);
+  }, [ssh.target, ssh.sshPort, ssh.identityFile, ssh.remotePort, ssh.localPort, ssh.publicUrl]);
   (0, import_react76.useEffect)(() => () => clearTimeout(copyTimer.current), []);
   (0, import_react76.useEffect)(() => {
-    setCopied(false);
+    setCopiedKey(null);
     clearTimeout(copyTimer.current);
     if (!phone.pairing) return void 0;
     const timer3 = setInterval(() => tick((count) => count + 1), 15e3);
     return () => clearInterval(timer3);
   }, [phone.pairing]);
+  const triggerProbe = () => {
+    if (!actions.phoneProbe || probing) return;
+    setProbing(true);
+    setError(null);
+    void Promise.resolve(actions.phoneProbe()).catch((failure) => {
+      setError(failure?.message ?? String(failure));
+    }).finally(() => setProbing(false));
+  };
+  (0, import_react76.useEffect)(() => {
+    if ((mode === "tailscale" || mode === "ssh") && !phone.probe && !probedOnce.current && actions.phoneProbe) {
+      probedOnce.current = true;
+      triggerProbe();
+    }
+  }, [mode, phone.probe]);
   const run2 = (task) => {
     setBusy(true);
     setError(null);
@@ -70972,11 +71278,64 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
       void run2(actions.phonePair());
     }
   }, [wantPair, phone.on, phone.status, phone.pairing, phone.error]);
-  const saveServer = () => {
-    if (readOnly || busy || server.trim() === phone.server) return;
-    void run2(actions.phoneSet({ server })).then((ok) => {
-      if (ok) setEditingServer(false);
+  const switchMode = (nextMode) => {
+    if (readOnly || busy || nextMode === mode) return;
+    testGen.current += 1;
+    setTesting(false);
+    setTestResult(null);
+    void run2(actions.phoneSet({ mode: nextMode }));
+  };
+  const saveCustomServer = () => {
+    if (readOnly || busy || server.trim() === savedCustomServer) return;
+    testGen.current += 1;
+    setTestResult(null);
+    void run2(actions.phoneSet({ mode: "custom-relay", server: server.trim() }));
+  };
+  const runRelayTest = () => {
+    if (!actions.phoneTest || testing) return;
+    const target = server.trim();
+    const myGen = ++testGen.current;
+    setTesting(true);
+    setTestResult(null);
+    setError(null);
+    void Promise.resolve(actions.phoneTest(target)).then((res) => {
+      if (testGen.current !== myGen) return;
+      setTestResult(res ?? { ok: false, error: t("Could not reach the Server") });
+    }).catch((failure) => {
+      if (testGen.current !== myGen) return;
+      setTestResult({ ok: false, error: failure?.message ?? String(failure) });
+    }).finally(() => {
+      if (testGen.current === myGen) setTesting(false);
     });
+  };
+  const tsDirty = ts.useServe && tsServePort.trim() !== String(ts.servePort) || tsLocalPort.trim() !== String(ts.localPort) || tsPublicUrl.trim() !== ts.publicUrl;
+  const saveTailscale = () => {
+    if (readOnly || busy || !tsDirty) return;
+    void run2(actions.phoneSet({
+      mode: "tailscale",
+      tailscale: {
+        ...ts.useServe ? { servePort: tsServePort.trim() } : {},
+        localPort: tsLocalPort.trim(),
+        publicUrl: tsPublicUrl.trim()
+      }
+    }));
+  };
+  const sshDirty = ssh.managed && (sshTarget.trim() !== ssh.target || sshPort.trim() !== String(ssh.sshPort) || sshIdentityFile.trim() !== ssh.identityFile || sshRemotePort.trim() !== String(ssh.remotePort)) || sshLocalPort.trim() !== String(ssh.localPort) || sshPublicUrl.trim() !== ssh.publicUrl;
+  const saveSsh = () => {
+    if (readOnly || busy || !sshDirty) return;
+    void run2(actions.phoneSet({
+      mode: "ssh",
+      ssh: {
+        ...ssh.managed ? {
+          target: sshTarget.trim(),
+          sshPort: sshPort.trim(),
+          identityFile: sshIdentityFile.trim(),
+          remotePort: sshRemotePort.trim()
+        } : {},
+        localPort: sshLocalPort.trim(),
+        publicUrl: sshPublicUrl.trim()
+      }
+    }));
   };
   const startPair = () => {
     if (readOnly || busy) return;
@@ -70984,6 +71343,7 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
       void run2(actions.phonePair());
       return;
     }
+    if (phone.on && phone.status === "offline") return;
     wantPairRef.current = true;
     setWantPair(true);
     if (!phone.on) {
@@ -70995,48 +71355,38 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
       });
     }
   };
-  const copyBrowserLink = (url) => {
-    const task = navigator.clipboard?.writeText(url);
+  const copyText = (key, text) => {
+    const task = navigator.clipboard?.writeText(text);
     if (task === void 0) {
       setError(t("Clipboard is not available"));
       return;
     }
     void run2(task.then(() => {
-      setCopied(true);
+      setCopiedKey(key);
       clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(false), 2e3);
+      copyTimer.current = setTimeout(() => setCopiedKey(null), 2e3);
     }));
   };
   const online = phone.on && phone.status === "online";
   let browserUrl = null;
-  if (phone.pairing?.browserUri) {
+  if (phone.pairing?.browserUri && phone.webSupported !== false) {
     try {
       browserUrl = browserPairingUrl(phone.server, phone.pairing.browserUri);
     } catch {
     }
   }
+  const sshCommand = ssh.managed ? ssh.commands.reverseForward : ssh.commands.localForward;
+  const tsProbe = phone.probe?.tailscale;
+  const tsWarn = Boolean(tsProbe && !tsProbe.running);
   return (0, import_react76.createElement)(
     "div",
     { className: "bt-phone" },
     (0, import_react76.createElement)(
       Section2,
       { title: t("Connection") },
-      showCloudRow ? (0, import_react76.createElement)(
-        Row4,
-        {
-          label: t("DS Bot"),
-          hint: cloudSignedIn ? cloudAuth.user.displayName || cloudAuth.user.email || t("Signed in") : phone.authRequired ? t("Sign in required for this Relay Server") : t("Not signed in"),
-          className: !cloudSignedIn && phone.authRequired ? "bt-phone-warn" : ""
-        },
-        (0, import_react76.createElement)("button", {
-          type: "button",
-          className: !cloudSignedIn && phone.authRequired ? "bt-send bt-soft-sm" : "bt-soft bt-soft-sm",
-          onClick: () => actions.openSettings("account")
-        }, cloudSignedIn ? t("Manage") : t("Sign in"))
-      ) : null,
       (0, import_react76.createElement)(
         Row4,
-        { label: t("Phone access"), hint: statusText3(phone), className: phone.error || phone.status === "offline" ? "bt-phone-warn" : "" },
+        { label: t("Phone access"), hint: statusText3(phone, mode), className: phone.error || phone.status === "offline" ? "bt-phone-warn" : "" },
         (0, import_react76.createElement)(Switch, {
           on: phone.on,
           label: t("Phone access"),
@@ -71053,21 +71403,408 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
       ),
       (0, import_react76.createElement)(
         Row4,
-        { label: t("Server"), hint: serverHost(phone.server), tour: "phone-server" },
-        (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: readOnly, onClick: () => {
-          if (!readOnly) setEditingServer((open) => !open);
-        } }, editingServer ? t("Hide") : t("Edit"))
+        { label: t("Connection mode"), stack: true, tour: "phone-server" },
+        (0, import_react76.createElement)(
+          Segmented,
+          { label: t("Connection mode"), value: mode },
+          MODES4.map(([id, label]) => (0, import_react76.createElement)("button", {
+            key: id,
+            type: "button",
+            "aria-pressed": mode === id,
+            disabled: busy || readOnly,
+            onClick: () => switchMode(id)
+          }, t(label)))
+        )
       ),
-      editingServer && !readOnly ? (0, import_react76.createElement)(
+      // Official relay details
+      showCloudRow ? (0, import_react76.createElement)(
+        Row4,
+        {
+          label: t("DS Bot"),
+          hint: cloudSignedIn ? cloudAuth.user.displayName || cloudAuth.user.email || t("Signed in") : phone.authRequired ? t("Sign in required for this Relay Server") : t("Not signed in"),
+          className: !cloudSignedIn && phone.authRequired ? "bt-phone-warn" : ""
+        },
+        (0, import_react76.createElement)("button", {
+          type: "button",
+          className: !cloudSignedIn && phone.authRequired ? "bt-send bt-soft-sm" : "bt-soft bt-soft-sm",
+          onClick: () => actions.openSettings("account")
+        }, cloudSignedIn ? t("Manage") : t("Sign in"))
+      ) : null,
+      mode === "official" ? (0, import_react76.createElement)(Row4, { label: t("Server"), hint: serverHost(OFFICIAL_RELAY) }) : null,
+      // Custom relay details
+      mode === "custom-relay" ? (0, import_react76.createElement)(
         "div",
         { className: "bt-set-row bt-phone-server" },
-        (0, import_react76.createElement)("input", { className: "bt-input", value: server, placeholder: "wss://relay.dsbot.app/v1/link", spellCheck: false, "aria-label": t("Server"), onChange: (event) => setServer(event.target.value), onKeyDown: (event) => {
-          if (event.key === "Enter") saveServer();
-        } }),
-        (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || readOnly || server.trim() === phone.server, onClick: saveServer }, t("Save"))
-      ) : null
+        (0, import_react76.createElement)("input", {
+          className: "bt-input bt-la-code-input",
+          value: server,
+          placeholder: "wss://relay.example.com/v1/link",
+          spellCheck: false,
+          disabled: busy || readOnly,
+          "aria-label": t("Server"),
+          onChange: (event) => {
+            testGen.current += 1;
+            setTesting(false);
+            setServer(event.target.value);
+            setTestResult(null);
+          },
+          onKeyDown: (event) => {
+            if (event.key === "Enter") saveCustomServer();
+          }
+        }),
+        actions.phoneTest ? (0, import_react76.createElement)("button", {
+          type: "button",
+          className: "bt-soft bt-soft-sm",
+          disabled: testing || !server.trim(),
+          onClick: runRelayTest
+        }, testing ? t("Testing…") : t("Test")) : null,
+        (0, import_react76.createElement)("button", {
+          type: "button",
+          className: "bt-send bt-soft-sm",
+          disabled: busy || readOnly || server.trim() === savedCustomServer,
+          onClick: saveCustomServer
+        }, t("Save"))
+      ) : null,
+      mode === "custom-relay" && testResult ? (0, import_react76.createElement)("div", {
+        className: `bt-set-row bt-phone-test ${testResult.ok ? "bt-phone-ok" : "bt-phone-warn"}`,
+        role: "status",
+        "aria-live": "polite"
+      }, (0, import_react76.createElement)("span", { className: "bt-set-hint" }, testResult.ok ? t("Reachable ({ms} ms)", { ms: testResult.latencyMs }) : testResult.error ? hostText(testResult.error) : t("Could not reach the Server"))) : null,
+      // Tailscale mesh details
+      mode === "tailscale" ? [
+        (0, import_react76.createElement)(
+          Row4,
+          {
+            key: "ts-status",
+            label: t("Tailscale"),
+            hint: tailscaleHint(phone.probe, probing),
+            className: tsWarn ? "bt-phone-warn" : ""
+          },
+          (0, import_react76.createElement)("button", {
+            type: "button",
+            className: "bt-soft bt-soft-sm",
+            disabled: probing || !actions.phoneProbe,
+            onClick: triggerProbe
+          }, probing ? t("Checking…") : t("Refresh"))
+        ),
+        (0, import_react76.createElement)(
+          Row4,
+          {
+            key: "ts-serve",
+            label: t("Tailscale HTTPS"),
+            hint: ts.useServe ? "tailscale serve" : t("Direct IP")
+          },
+          (0, import_react76.createElement)(Switch, {
+            on: ts.useServe,
+            label: t("Tailscale HTTPS"),
+            disabled: busy || readOnly,
+            onChange: (useServe) => {
+              if (readOnly) return;
+              void run2(actions.phoneSet({ mode: "tailscale", tailscale: { useServe } }));
+            }
+          })
+        ),
+        (0, import_react76.createElement)(
+          "form",
+          { key: "ts-fields", className: "bt-phone-fields", onSubmit: (e) => {
+            e.preventDefault();
+            saveTailscale();
+          } },
+          ts.useServe ? [
+            (0, import_react76.createElement)(
+              "div",
+              { key: "ts-ports", className: "bt-set-form-row" },
+              (0, import_react76.createElement)(
+                "label",
+                { className: "bt-set-field" },
+                (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("HTTPS port")),
+                (0, import_react76.createElement)("input", {
+                  className: "bt-input bt-la-code-input",
+                  value: tsServePort,
+                  placeholder: "8443",
+                  spellCheck: false,
+                  disabled: busy || readOnly,
+                  "aria-label": t("HTTPS port"),
+                  onChange: (e) => setTsServePort(e.target.value)
+                })
+              ),
+              (0, import_react76.createElement)(
+                "label",
+                { className: "bt-set-field" },
+                (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Local port")),
+                (0, import_react76.createElement)("input", {
+                  className: "bt-input bt-la-code-input",
+                  value: tsLocalPort,
+                  placeholder: "8789",
+                  spellCheck: false,
+                  disabled: busy || readOnly,
+                  "aria-label": t("Local port"),
+                  onChange: (e) => setTsLocalPort(e.target.value)
+                })
+              )
+            ),
+            (0, import_react76.createElement)(
+              "label",
+              { key: "ts-pub", className: "bt-set-field" },
+              (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Public address")),
+              (0, import_react76.createElement)("input", {
+                className: "bt-input bt-la-code-input",
+                value: tsPublicUrl,
+                placeholder: phone.server || "wss://your-node.ts.net:8443/v1/link",
+                spellCheck: false,
+                disabled: busy || readOnly,
+                "aria-label": t("Public address"),
+                onChange: (e) => setTsPublicUrl(e.target.value)
+              })
+            )
+          ] : (0, import_react76.createElement)(
+            "div",
+            { className: "bt-phone-port-url" },
+            (0, import_react76.createElement)(
+              "label",
+              { className: "bt-set-field" },
+              (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Local port")),
+              (0, import_react76.createElement)("input", {
+                className: "bt-input bt-la-code-input",
+                value: tsLocalPort,
+                placeholder: "8789",
+                spellCheck: false,
+                disabled: busy || readOnly,
+                "aria-label": t("Local port"),
+                onChange: (e) => setTsLocalPort(e.target.value)
+              })
+            ),
+            (0, import_react76.createElement)(
+              "label",
+              { className: "bt-set-field" },
+              (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Public address")),
+              (0, import_react76.createElement)("input", {
+                className: "bt-input bt-la-code-input",
+                value: tsPublicUrl,
+                placeholder: phone.server || `ws://100.x.y.z:${ts.localPort}/v1/link`,
+                spellCheck: false,
+                disabled: busy || readOnly,
+                "aria-label": t("Public address"),
+                onChange: (e) => setTsPublicUrl(e.target.value)
+              })
+            )
+          ),
+          tsDirty && !readOnly ? (0, import_react76.createElement)(
+            "div",
+            { className: "bt-phone-form-foot" },
+            (0, import_react76.createElement)("button", { type: "submit", className: "bt-send bt-soft-sm", disabled: busy }, t("Save"))
+          ) : null
+        ),
+        phone.server ? (0, import_react76.createElement)(Row4, { key: "ts-addr", label: t("Endpoint"), hint: phone.server }) : null
+      ] : null,
+      // SSH tunnel details
+      mode === "ssh" ? [
+        phone.probe?.ssh?.available === false ? (0, import_react76.createElement)(
+          Row4,
+          {
+            key: "ssh-missing",
+            label: "SSH",
+            hint: t("OpenSSH not found"),
+            className: "bt-phone-warn"
+          },
+          (0, import_react76.createElement)("button", {
+            type: "button",
+            className: "bt-soft bt-soft-sm",
+            disabled: probing || !actions.phoneProbe,
+            onClick: triggerProbe
+          }, probing ? t("Checking…") : t("Refresh"))
+        ) : null,
+        (0, import_react76.createElement)(
+          Row4,
+          {
+            key: "ssh-managed",
+            label: t("Reverse tunnel"),
+            hint: ssh.managed ? "ssh -N -R" : "127.0.0.1"
+          },
+          (0, import_react76.createElement)(Switch, {
+            on: ssh.managed,
+            label: t("Reverse tunnel"),
+            disabled: busy || readOnly,
+            onChange: (managed) => {
+              if (readOnly) return;
+              void run2(actions.phoneSet({ mode: "ssh", ssh: { managed } }));
+            }
+          })
+        ),
+        ssh.managed ? (0, import_react76.createElement)(
+          Row4,
+          {
+            key: "ssh-bind",
+            label: t("Remote bind"),
+            hint: ssh.remoteBind === "0.0.0.0" ? t("Exposes port on all interfaces; use a wss:// proxy") : null,
+            className: ssh.remoteBind === "0.0.0.0" ? "bt-phone-warn" : ""
+          },
+          (0, import_react76.createElement)(
+            Segmented,
+            { label: t("Remote bind"), value: ssh.remoteBind },
+            ["127.0.0.1", "0.0.0.0"].map((bind) => (0, import_react76.createElement)("button", {
+              key: bind,
+              type: "button",
+              "aria-pressed": ssh.remoteBind === bind,
+              disabled: busy || readOnly,
+              onClick: () => {
+                if (readOnly || busy || ssh.remoteBind === bind) return;
+                void run2(actions.phoneSet({ mode: "ssh", ssh: { remoteBind: bind } }));
+              }
+            }, bind))
+          )
+        ) : null,
+        (0, import_react76.createElement)(
+          "form",
+          { key: "ssh-fields", className: "bt-phone-fields", onSubmit: (e) => {
+            e.preventDefault();
+            saveSsh();
+          } },
+          ssh.managed ? [
+            (0, import_react76.createElement)(
+              "div",
+              { key: "ssh-row-1", className: "bt-set-form-row" },
+              (0, import_react76.createElement)(
+                "label",
+                { className: "bt-set-field" },
+                (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("SSH target")),
+                (0, import_react76.createElement)("input", {
+                  className: "bt-input bt-la-code-input",
+                  value: sshTarget,
+                  placeholder: "user@your-server",
+                  spellCheck: false,
+                  disabled: busy || readOnly,
+                  "aria-label": t("SSH target"),
+                  onChange: (e) => setSshTarget(e.target.value)
+                })
+              ),
+              (0, import_react76.createElement)(
+                "label",
+                { className: "bt-set-field" },
+                (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Remote port")),
+                (0, import_react76.createElement)("input", {
+                  className: "bt-input bt-la-code-input",
+                  value: sshRemotePort,
+                  placeholder: "8787",
+                  spellCheck: false,
+                  disabled: busy || readOnly,
+                  "aria-label": t("Remote port"),
+                  onChange: (e) => setSshRemotePort(e.target.value)
+                })
+              )
+            ),
+            (0, import_react76.createElement)(
+              "div",
+              { key: "ssh-row-2", className: "bt-set-form-row" },
+              (0, import_react76.createElement)(
+                "label",
+                { className: "bt-set-field" },
+                (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("SSH port")),
+                (0, import_react76.createElement)("input", {
+                  className: "bt-input bt-la-code-input",
+                  value: sshPort,
+                  placeholder: "22",
+                  spellCheck: false,
+                  disabled: busy || readOnly,
+                  "aria-label": t("SSH port"),
+                  onChange: (e) => setSshPort(e.target.value)
+                })
+              ),
+              (0, import_react76.createElement)(
+                "label",
+                { className: "bt-set-field" },
+                (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Local port")),
+                (0, import_react76.createElement)("input", {
+                  className: "bt-input bt-la-code-input",
+                  value: sshLocalPort,
+                  placeholder: "8789",
+                  spellCheck: false,
+                  disabled: busy || readOnly,
+                  "aria-label": t("Local port"),
+                  onChange: (e) => setSshLocalPort(e.target.value)
+                })
+              )
+            ),
+            (0, import_react76.createElement)(
+              "label",
+              { key: "ssh-key", className: "bt-set-field" },
+              (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Identity file")),
+              (0, import_react76.createElement)("input", {
+                className: "bt-input bt-la-code-input",
+                value: sshIdentityFile,
+                placeholder: "~/.ssh/id_ed25519",
+                spellCheck: false,
+                disabled: busy || readOnly,
+                "aria-label": t("Identity file"),
+                onChange: (e) => setSshIdentityFile(e.target.value)
+              })
+            ),
+            (0, import_react76.createElement)(
+              "label",
+              { key: "ssh-pub", className: "bt-set-field" },
+              (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Public address")),
+              (0, import_react76.createElement)("input", {
+                className: "bt-input bt-la-code-input",
+                value: sshPublicUrl,
+                placeholder: "wss://bot.example.com/v1/link",
+                spellCheck: false,
+                disabled: busy || readOnly,
+                "aria-label": t("Public address"),
+                onChange: (e) => setSshPublicUrl(e.target.value)
+              })
+            )
+          ] : (0, import_react76.createElement)(
+            "div",
+            { className: "bt-phone-port-url" },
+            (0, import_react76.createElement)(
+              "label",
+              { className: "bt-set-field" },
+              (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Local port")),
+              (0, import_react76.createElement)("input", {
+                className: "bt-input bt-la-code-input",
+                value: sshLocalPort,
+                placeholder: "8789",
+                spellCheck: false,
+                disabled: busy || readOnly,
+                "aria-label": t("Local port"),
+                onChange: (e) => setSshLocalPort(e.target.value)
+              })
+            ),
+            (0, import_react76.createElement)(
+              "label",
+              { className: "bt-set-field" },
+              (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("Public address")),
+              (0, import_react76.createElement)("input", {
+                className: "bt-input bt-la-code-input",
+                value: sshPublicUrl,
+                placeholder: `ws://127.0.0.1:${ssh.localPort}/v1/link`,
+                spellCheck: false,
+                disabled: busy || readOnly,
+                "aria-label": t("Public address"),
+                onChange: (e) => setSshPublicUrl(e.target.value)
+              })
+            )
+          ),
+          sshDirty && !readOnly ? (0, import_react76.createElement)(
+            "div",
+            { className: "bt-phone-form-foot" },
+            (0, import_react76.createElement)("button", { type: "submit", className: "bt-send bt-soft-sm", disabled: busy }, t("Save"))
+          ) : null
+        ),
+        (0, import_react76.createElement)(
+          "div",
+          { key: "ssh-cmd", className: "bt-set-row bt-phone-cmd" },
+          (0, import_react76.createElement)("code", { className: "bt-phone-code" }, sshCommand),
+          (0, import_react76.createElement)("button", {
+            type: "button",
+            className: "bt-soft bt-soft-sm",
+            disabled: busy,
+            onClick: () => copyText("ssh-cmd", sshCommand)
+          }, copiedKey === "ssh-cmd" ? t("Copied") : t("Copy"))
+        )
+      ] : null
     ),
-    error ? (0, import_react76.createElement)("div", { className: "bt-connector-error bt-phone-error", role: "alert" }, error) : null,
+    error ? (0, import_react76.createElement)("div", { className: "bt-connector-error bt-phone-error", role: "alert" }, hostText(error)) : null,
     (0, import_react76.createElement)(
       Section2,
       { title: t("Pair a phone"), tour: "phone-pair" },
@@ -71080,25 +71817,36 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
           { className: "bt-phone-pair-copy" },
           (0, import_react76.createElement)("span", null, t("Scan this code with the DS Bot app on your phone.")),
           (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("The code works once. It stops working in {count} min.", { count: minutesLeft(phone.pairing.expiresAt) })),
+          phone.server ? (0, import_react76.createElement)("span", { className: "bt-set-hint bt-phone-via" }, serverHost(phone.server)) : null,
           browserUrl !== null ? (0, import_react76.createElement)(
             "div",
             { className: "bt-phone-pair-actions" },
             (0, import_react76.createElement)("a", { className: "bt-soft bt-soft-sm", href: browserUrl, target: "_blank", rel: "noopener noreferrer" }, t("Open in a browser")),
-            (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: () => copyBrowserLink(browserUrl) }, copied ? t("Copied") : t("Copy browser link"))
+            (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: () => copyText("browser", browserUrl) }, copiedKey === "browser" ? t("Copied") : t("Copy browser link"))
           ) : null,
           browserUrl !== null ? (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("The browser runs the page the Server sends. Only use a Server you trust.")) : null,
           (0, import_react76.createElement)("div", null, (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy || readOnly, onClick: () => void run2(actions.phonePairCancel()) }, t("Cancel")))
         )
       ) : (0, import_react76.createElement)(
         Row4,
-        { key: "qr", label: t("Show QR code") },
+        {
+          key: "qr",
+          label: t("Show QR code"),
+          hint: mode === "ssh" && ssh.managed && ssh.remoteBind === "127.0.0.1" && !phone.server ? t("Set a wss:// Public address first") : null,
+          className: mode === "ssh" && ssh.managed && ssh.remoteBind === "127.0.0.1" && !phone.server ? "bt-phone-warn" : ""
+        },
         wantPair ? [
           (0, import_react76.createElement)("span", { key: "wait", className: "bt-set-hint" }, t("Waiting for connection…")),
           (0, import_react76.createElement)("button", { key: "cancel", type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
             wantPairRef.current = false;
             setWantPair(false);
           } }, t("Cancel"))
-        ] : (0, import_react76.createElement)("button", { type: "button", className: "bt-send bt-soft-sm", disabled: busy || readOnly, onClick: startPair }, online ? t("Show QR code") : t("Turn on & pair"))
+        ] : (0, import_react76.createElement)("button", {
+          type: "button",
+          className: "bt-send bt-soft-sm",
+          disabled: busy || readOnly || phone.on && phone.status === "offline" || online && !phone.server,
+          onClick: startPair
+        }, online ? t("Show QR code") : phone.on ? t("Connecting…") : t("Turn on & pair"))
       ),
       (0, import_react76.createElement)(
         Row4,

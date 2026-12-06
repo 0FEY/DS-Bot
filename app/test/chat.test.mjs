@@ -318,6 +318,38 @@ test('clearing an unconfirmed draft and typing the same message starts a new sen
   }
 })
 
+test('clearing and retyping an in-flight draft starts a new send after an unconfirmed reply', async () => {
+  const ids = []
+  let rejectRetry
+  const waitForSend = ({ requestId }) => {
+    ids.push(requestId)
+    const unavailable = () => Object.assign(new Error('Not confirmed'), {
+      code: 'bot/unavailable', details: { requestId },
+    })
+    if (ids.length === 1) throw unavailable()
+    if (ids.length === 2) return new Promise((_, reject) => { rejectRetry = () => reject(unavailable()) })
+    return true
+  }
+  const { tree, unmount } = view({ enterToSend: true }, true, undefined, { waitForSend })
+  try {
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.deepEqual(ids, [ids[0], ids[0]])
+    textarea(tree()).props.onChange({ target: { value: '' } })
+    textarea(tree()).props.onChange({ target: { value: 'hi' } })
+    rejectRetry()
+    await tick()
+    assert.equal(textarea(tree()).props.value, 'hi')
+    sendButton(tree()).props.onClick()
+    await tick()
+    assert.equal(ids.length, 3)
+    assert.notEqual(ids[2], ids[0])
+    assert.equal(textarea(tree()).props.value, '')
+  } finally {
+    unmount()
+  }
+})
+
 test('undoing an attachment addition keeps the unconfirmed send request ID', async () => {
   const ids = []
   const waitForSend = ({ requestId }) => {
@@ -377,7 +409,7 @@ async function checkStoredSendRetry(withAttachment) {
 
     const { requestId } = attempts[0]
     const unavailable = () => Object.assign(new Error('Not confirmed'), {
-      code: 'bot/unavailable', details: { requestId, restageAttachments: withAttachment },
+      code: 'bot/unavailable', details: { requestId },
     })
     pushFrame({ type: 'event', event: { type: 'user/message', seq: 1, time: Date.now(), data: {
       source: { kind: 'user', rpcId: requestId },
@@ -391,7 +423,7 @@ async function checkStoredSendRetry(withAttachment) {
     replies[0].reject(unavailable())
     await tick()
     assert.equal(attempts.length, 2)
-    assert.equal(pendingCount(), 0, 'restaging does not add another bubble')
+    assert.equal(pendingCount(), 0, 'retry does not add another bubble')
     replies[1].reject(unavailable())
     await tick()
 
@@ -404,7 +436,7 @@ async function checkStoredSendRetry(withAttachment) {
     await tick()
     assert.equal(attempts.length, 3)
     assert.ok(attempts.every(attempt => attempt.requestId === requestId))
-    if (withAttachment) assert.equal(new Set(attempts.map(attempt => attempt.files[0])).size, 3)
+    if (withAttachment) assert.equal(new Set(attempts.map(attempt => attempt.files[0])).size, 1)
     else assert.ok(attempts.every(attempt => attempt.files === undefined))
     assert.equal(pendingCount(), 0, 'manual retry does not reinsert a bubble for an already stored send')
     replies[2].resolve(true)
@@ -1066,7 +1098,7 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
   const stoppedBots = []
   const stoppedRooms = []
   let failSendOnce = false
-  let restageOnRetry = false
+  let unconfirmedOnRetry = false
   const statusMap = new Map([['b1', { running: true }]])
   const roster = {
     ready: true,
@@ -1094,11 +1126,11 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
       send: async (...args) => {
         attemptedSends.push(args)
         if (failSendOnce) { failSendOnce = false; throw new Error('Network dropped') }
-        if (restageOnRetry) {
-          restageOnRetry = false
+        if (unconfirmedOnRetry) {
+          unconfirmedOnRetry = false
           throw Object.assign(new Error('Not stored yet'), {
             code: 'bot/unavailable',
-            details: { requestId: 'host-id', restageAttachments: true },
+            details: { requestId: 'host-id' },
           })
         }
         sentCalls.push(args)
@@ -1176,7 +1208,7 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(revokedUrls.length, 0, 'failed send must not revoke restored preview URL')
 
     // Retry succeeds and reuses/stages image + file before calling actions.send.
-    restageOnRetry = true
+    unconfirmedOnRetry = true
     sendButton(tree).props.onClick()
     await tick()
     await tick()
@@ -1187,12 +1219,12 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     assert.equal(lastSent[1], '')
     assert.equal(lastSent[2]?.images?.length, 1)
     assert.equal(lastSent[2]?.files?.length, 1)
-    const [initial, resend, restaged] = attemptedSends.slice(-3).map(args => args[2])
+    const [initial, resend, confirmed] = attemptedSends.slice(-3).map(args => args[2])
     assert.ok(initial.requestId, 'the first attempt has a client request ID')
     assert.equal(resend.requestId, initial.requestId, 'manual resend keeps the original request ID')
-    assert.equal(restaged.requestId, 'host-id', 'restaging keeps the ID returned by the host')
-    assert.notDeepEqual(restaged.images, resend.images)
-    assert.notDeepEqual(restaged.files, resend.files)
+    assert.equal(confirmed.requestId, 'host-id', 'retry uses the ID returned by the host')
+    assert.deepEqual(confirmed.images, resend.images)
+    assert.deepEqual(confirmed.files, resend.files)
 
     // Removing a staged image revokes its preview URL immediately.
     const img2 = { name: 'two.png', type: 'image/png', size: pngBytes.length, arrayBuffer: async () => pngBytes.buffer }
