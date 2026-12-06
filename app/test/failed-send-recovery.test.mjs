@@ -3506,4 +3506,108 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
     const cold = makeIso(lsClean, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
     assert.deepEqual(Array.from(cold.exports.getFailedSends('b1', lsClean), x => x.id), ['fail-unrel-2'])
   }
+
+  // --- R55 P1-2: Disk holds persisted first draft with pendingSend -> deny writes -> edit second -> recover -> send-confirmed for first keeps second edit recoverable ---
+  {
+    const map = new Map()
+    let denyDraftWrites = false
+    const storage = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denyDraftWrites && String(k).startsWith('ds-bot:drafts')) throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const sentIds = []
+    const fetchUnavail = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        sentIds.push(body.payload.requestId)
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'Not confirmed', details: { requestId: body.payload.requestId } } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const r = makeIso(storage, fetchUnavail)
+    const team = makeTeam({ sendImpl: (sid, text, opts = {}) => r.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst = mountIso(r.exports.Chat, { sessionId: 'b1', team })
+    try {
+      let tree = inst.render(); await tick(); tree = inst.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'first on disk', selectionStart: 13 } })
+      tree = inst.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); await tick(); tree = inst.render()
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.pendingSend.requestId, sentIds[0])
+
+      // Deny draft writes and edit to second draft -> reload risk is true while disk still holds first draft!
+      denyDraftWrites = true
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'second unsaved edit', selectionStart: 19 } })
+      tree = inst.render()
+      assert.equal(r.exports.hasUnsentReloadRisk(), true)
+
+      // Restore write permission and deliver durable send-confirmed for first draft -> clears first draft on disk,
+      // MUST keep second edit flagged and flush it on reload!
+      denyDraftWrites = false
+      team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], durable: true })
+      await tick(); tree = inst.render()
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'second unsaved edit')
+      assert.equal(r.exports.hasUnsentReloadRisk(), true, 'confirming old persisted draft must keep newer unpersisted edit guarded')
+
+      assert.equal(r.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'second unsaved edit', 'reload flush must persist second edit after migrated baseline')
+    } finally {
+      inst.unmount()
+    }
+  }
+
+  // --- R55 P2-1: Persistent tombstone failure on Dismiss surfaces error & blocks silent reload until persisted ---
+  {
+    const map = new Map()
+    let denyTombstone = false
+    const storage = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denyTombstone && String(k).startsWith('ds-bot:failed-sends:del:')) throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const offlineFetch = async (url) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      throw new TypeError('Failed to fetch')
+    }
+    const r = makeIso(storage, offlineFetch, { onLine: false, platform: 'MacIntel', userAgent: 'Mozilla/5.0' })
+    const inst = mountIso(r.exports.Chat, { sessionId: 'b1', team: makeTeam({ sendImpl: (sid, text, opts = {}) => r.exports.call('send', { sessionId: sid, text, ...opts }) }) })
+    try {
+      let tree = inst.render(); await tick(); tree = inst.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'dismiss fail persist', selectionStart: 20 } })
+      tree = inst.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); tree = inst.render()
+      assert.equal(JSON.parse(map.get('ds-bot:failed-sends')).b1.length, 1)
+
+      denyTombstone = true
+      all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Dismiss failed message')[0].props.onClick()
+      await tick(); tree = inst.render()
+      assert.ok(all(tree, n => n.props?.className === 'dsb-composer-error').length > 0, 'failed tombstone Dismiss must surface visible error')
+      let blocked = null
+      assert.equal(r.exports.requestWindowReload({ reload: () => {}, onBlocked: msg => { blocked = msg } }), 'blocked', 'reload must block while pending failed-send delete has not persisted')
+      assert.ok(blocked)
+
+      // Once tombstone writes recover, reload commits pending delete and reloads cleanly without resurrecting!
+      denyTombstone = false
+      assert.equal(r.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+      const cold = makeIso(storage, offlineFetch)
+      assert.deepEqual(Array.from(cold.exports.getFailedSends('b1', storage)), [])
+    } finally {
+      inst.unmount()
+    }
+  }
 })

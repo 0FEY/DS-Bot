@@ -1669,7 +1669,7 @@ export const Composer = memo(function Composer({
     const current = getFailedSends(targetKey)
     const removed = current.find(item => item.id === entryId)
     restoredFailedSnapshotsRef.current.delete(entryId)
-    deleteFailedSend(targetKey, entryId)
+    const persistedDelete = deleteFailedSend(targetKey, entryId)
     const next = getFailedSends(targetKey)
     if (removed) {
       trackFailedUrls(removed.items, false)
@@ -1683,7 +1683,10 @@ export const Composer = memo(function Composer({
         }
       }
     }
-    if (mountedRef.current && chatKeyRef.current === targetKey) setFailedSends(next)
+    if (mountedRef.current && chatKeyRef.current === targetKey) {
+      setFailedSends(next)
+      if (!persistedDelete && revoke) setError(t('Could not save. Try again.'))
+    }
     notifyFailedSends(targetKey)
   }, [])
 
@@ -2483,34 +2486,31 @@ export const Composer = memo(function Composer({
       if (!saved) return false
       return sameSubmittedComposer(saved.text, saved.files ?? [], saved.quotes ?? [], draft)
     }
+    const stripUnmountedDraft = (reqId, requireFiles = false) => {
+      if (!originDraftId) return
+      const saved = lruGet(draftRevisions, originDraftId)
+      if (!saved || (requireFiles && !saved.files)) return
+      const prevQuotes = saved.quotes ?? []
+      applyConditionalDraftUpdate({
+        chatId: originDraftId,
+        chatKey: originChatKey,
+        part: saved.part,
+        prevText: saved.text,
+        prevQuotes,
+        nextPart: saved.part,
+        nextText: !draft.textEdited && saved.text === text ? '' : saved.text,
+        nextQuotes: withoutSentParts(prevQuotes, draft.quotes, sameDraftQuote),
+        nextFiles: withoutSentParts(saved.files ?? [], files, sameDraftFile),
+        requestId: reqId,
+        expectedRev: saved.draftRev ?? draft.draftRev ?? null,
+        fallbackDraft: draft,
+        syncQuotes: syncSavedQuotes,
+      })
+    }
     const clearSubmittedDraft = () => {
       const live = liveDraftsByChat.get(originChatKey)
-      if (live) {
-        live.acknowledge(draft)
-      } else if (originDraftId) {
-        const saved = lruGet(draftRevisions, originDraftId)
-        if (saved?.files) {
-          const prevQuotes = saved.quotes ?? []
-          const nextText = !draft.textEdited && saved.text === text ? '' : saved.text
-          const nextQuotes = withoutSentParts(prevQuotes, draft.quotes, sameDraftQuote)
-          const nextFiles = withoutSentParts(saved.files, files, sameDraftFile)
-            applyConditionalDraftUpdate({
-              chatId: originDraftId,
-              chatKey: originChatKey,
-              part: saved.part,
-              prevText: saved.text,
-              prevQuotes,
-              nextPart: saved.part,
-              nextText,
-              nextQuotes,
-              nextFiles,
-              requestId: draft.request?.requestId ?? null,
-              expectedRev: saved.draftRev ?? draft.draftRev ?? null,
-              fallbackDraft: draft,
-              syncQuotes: syncSavedQuotes,
-            })
-        }
-      }
+      if (live) live.acknowledge(draft)
+      else stripUnmountedDraft(draft.request?.requestId ?? null, true)
     }
     trackInFlightUrls(items, true)
     trackInFlightSend(originChatKey, { requestId, text: value, items, time: sentAt })
@@ -2697,29 +2697,7 @@ export const Composer = memo(function Composer({
       }
       if (isLive()) removeSentDraftParts(draft, { clearText: true })
       else if (live) live.strip(draft, { clearText: true })
-      else if (originDraftId) {
-        const saved = lruGet(draftRevisions, originDraftId)
-        if (saved) {
-          const prevQuotes = saved.quotes ?? []
-          const nextText = !draft.textEdited && saved.text === text ? '' : saved.text
-          const nextQuotes = withoutSentParts(prevQuotes, draft.quotes, sameDraftQuote)
-          const nextFiles = withoutSentParts(saved.files ?? [], files, sameDraftFile)
-          applyConditionalDraftUpdate({
-            chatId: originDraftId,
-            chatKey: originChatKey,
-            part: saved.part,
-            prevText: saved.text,
-            prevQuotes,
-            nextPart: saved.part,
-            nextText,
-            nextQuotes,
-            nextFiles,
-            requestId: effectiveRequestId,
-            fallbackDraft: draft,
-            syncQuotes: syncSavedQuotes,
-          })
-        }
-      }
+      else stripUnmountedDraft(effectiveRequestId)
     } finally {
       activeSends.delete(draft)
       trackInFlightUrls(items, false)

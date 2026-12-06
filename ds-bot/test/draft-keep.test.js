@@ -1554,9 +1554,9 @@ test('PR #3128 R53 P1-1b & P2-2: conditional draft clear/replace aborts on inter
   denyWrites = true
   assert.equal(clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'sent twice', requestId: 'req-plain-2' }, retryLs), false)
   denyWrites = false
-  retryBacking.set(STORAGE.drafts, JSON.stringify({ bee: { part: 'bee-2', text: 'newer draft from B' } }))
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: 'newer draft from B', files: [] }, retryLs)
   flushDrafts(retryLs)
-  assert.equal(JSON.parse(retryBacking.get(STORAGE.drafts)).bee.text, 'newer draft from B')
+  assert.equal(readDraftText('bee', retryLs), 'newer draft from B')
 
   // 5. replaceDraftIfMatches updates non-empty residual when matching and aborts when another window overwrote disk.
   const repLs = memoryStorage()
@@ -1725,5 +1725,167 @@ test('PR #3128 R54 P1-1, P1-3 & P2-2: post-last-read setItem race, quote-id & re
       bIntervenes ? 'newer from B' : '',
       `bIntervenes=${bIntervenes}: debounced clear retry must clean old draft but preserve B`,
     )
+  }
+
+  // 5. R55 P1-1(a): B saves ANOTHER chat (chatB) during A's clear/replace of chatA -> cold read of chatB stays intact.
+  {
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const map = new Map()
+    const rawLs = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    modA.keepDraft({ chatId: 'chat-a', part: 'pa', text: 'draft A', files: [] }, rawLs)
+    let raced = false
+    const racedLsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => {
+        if (!raced && k === STORAGE.drafts) {
+          raced = true
+          modB.keepDraft({ chatId: 'chat-b', part: 'pb', text: 'new B in other chat', files: [] }, rawLs)
+        }
+        rawLs.setItem(k, v)
+      },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    modA.clearDraftIfContentMatches({ chatId: 'chat-a', part: 'pa', text: 'draft A' }, racedLsA)
+    assert.equal(raced, true)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('chat-b', rawLs), 'new B in other chat', 'concurrent other-chat draft must survive cold read via authoritative slot')
+  }
+
+  // 6. R55 P1-1(b): Double-interleave on same chat (B-1 during clear, B-2 during repair) -> cold read sees B-2, never B-1.
+  {
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const map = new Map()
+    const rawLs = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'draft A', files: [] }, rawLs)
+    let manifestWrites = 0
+    const racedLsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => {
+        if (k === STORAGE.drafts) {
+          manifestWrites += 1
+          if (manifestWrites === 1) modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'new B-1', files: [] }, rawLs)
+          else if (manifestWrites === 2) modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'new B-2', files: [] }, rawLs)
+        }
+        rawLs.setItem(k, v)
+      },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    assert.equal(modA.clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'draft A' }, racedLsA), false)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), 'new B-2', 'double-interleave during repair must preserve latest B-2')
+  }
+
+  // 7. R55 P1-3: B saves between flushDrafts baseline check and commit -> B stays intact and A retains unpersisted risk.
+  {
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const map = new Map()
+    let blockA = true
+    let raceFlush = false
+    const rawLs = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const lsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => {
+        if (blockA) throw new Error('QuotaExceededError')
+        if (!raceFlush && k === STORAGE.drafts) {
+          raceFlush = true
+          modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'raced B during flush', files: [] }, rawLs)
+        }
+        rawLs.setItem(k, v)
+      },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'A unsaved', files: [] }, lsA, { deferMs: 300 })
+    modA.flushDrafts(lsA)
+    blockA = false
+    modA.flushDrafts(lsA)
+    assert.equal(raceFlush, true)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), 'raced B during flush')
+    assert.equal(modA.hasUnpersistedDraftTexts(), true)
+  }
+
+  // 8. R55 P1-4: B saves BEFORE debounced clear timer fires, timer write is denied, recovery flushDrafts must NOT delete B.
+  {
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const map = new Map()
+    let blockA = false
+    const rawLs = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const lsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => { if (blockA) throw new Error('QuotaExceededError'); rawLs.setItem(k, v) },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'old from A', files: [] }, lsA)
+    modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [], quotes: [] }, lsA, { deferMs: 30 })
+    // B writes BEFORE the 30ms debounce timer fires!
+    modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'new from B before timer', files: [] }, rawLs)
+    blockA = true
+    await new Promise(resolve => setTimeout(resolve, 65))
+    blockA = false
+    modA.flushDrafts(lsA)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), 'new from B before timer', 'failed debounced clear must NEVER bind to B draft saved before timer fired')
+  }
+
+  // 9. R55 P2-2: Slot-only write rejection rolls back manifest and returns false without split-brain rev.
+  {
+    const modA = await loadDraftKeep()
+    const map = new Map()
+    let denySlot = false
+    const ls = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denySlot && String(k).startsWith(`${STORAGE.drafts}:slot:`)) throw new Error('SlotQuotaError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'pending text', files: [] }, ls)
+    const revBefore = modA.readDraftRev('bee', ls)
+    denySlot = true
+    const ok = modA.setDraftPendingSend({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'pending text',
+      pendingSend: { requestId: 'req-slot-1', phase: 'delivered-unknown' },
+    }, ls)
+    assert.equal(ok, false, 'slot write failure must return false instead of split-brain success')
+    assert.equal(modA.readDraftRev('bee', ls), revBefore, 'failed slot write must not advance in-memory rev')
+    assert.equal(JSON.parse(map.get(STORAGE.drafts)).bee.pendingSend, undefined, 'manifest must roll back on slot failure')
+    denySlot = false
+    assert.equal(modA.setDraftPendingSend({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'pending text',
+      pendingSend: { requestId: 'req-slot-1', phase: 'delivered-unknown' },
+    }, ls), true)
+    assert.equal(modA.clearDraftIfMatches({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'pending text',
+      requestId: 'req-slot-1',
+      expectedRev: modA.readDraftRev('bee', ls),
+    }, ls), true)
+    assert.equal(modA.readDraftText('bee', ls), '')
   }
 })

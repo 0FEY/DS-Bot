@@ -27,6 +27,9 @@ const MAX_CONFIRMED_PER_CHAT = 256
 const FAILED_REC_PREFIX = `${STORAGE.failedSends}:rec:`
 const FAILED_DEL_PREFIX = `${STORAGE.failedSends}:del:`
 const FAILED_LAST_KEY = `${STORAGE.failedSends}:__last`
+const recKey = id => `${FAILED_REC_PREFIX}${id}`
+const delKey = id => `${FAILED_DEL_PREFIX}${id}`
+const tryRemoveKey = (storage, key) => { try { storage?.removeItem?.(key) } catch { /* best-effort */ } }
 
 export function createSendRequestId() {
   if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID()
@@ -434,24 +437,19 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
     }
 
     const rollbackCreatedRecs = () => {
-      if (typeof storage.removeItem !== 'function') return
-      for (const id of createdRecIds) {
-        try { storage.removeItem(`${FAILED_REC_PREFIX}${id}`) } catch { /* best-effort rollback */ }
-      }
+      for (const id of createdRecIds) tryRemoveKey(storage, recKey(id))
     }
     try {
       for (const id of recordDeletes) {
         let tombstoned = false
         try {
           if (typeof storage.setItem === 'function') {
-            storage.setItem(`${FAILED_DEL_PREFIX}${id}`, '1')
+            storage.setItem(delKey(id), '1')
             tombstoned = true
           }
         } catch { /* quota full; free record first then retry tombstone */ }
-        storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`)
-        if (!tombstoned && typeof storage.setItem === 'function') {
-          storage.setItem(`${FAILED_DEL_PREFIX}${id}`, '1')
-        }
+        storage.removeItem?.(recKey(id))
+        if (!tombstoned && typeof storage.setItem === 'function') storage.setItem(delKey(id), '1')
       }
       if (recordWrites.length > 0 && typeof storage.setItem !== 'function') return failCommit()
       for (const rec of recordWrites) {
@@ -459,9 +457,9 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
           droppedStaleUpdates.push({ chatKey: rec.chatKey, id: rec.id })
           continue
         }
-        storage.setItem(`${FAILED_REC_PREFIX}${rec.id}`, JSON.stringify({ chatKey: rec.chatKey, entry: rec.entry }))
+        storage.setItem(recKey(rec.id), JSON.stringify({ chatKey: rec.chatKey, entry: rec.entry }))
         if (rec.kind === 'update' && isRecordDeleted(storage, rec.id)) {
-          try { storage.removeItem?.(`${FAILED_REC_PREFIX}${rec.id}`) } catch { /* best-effort */ }
+          tryRemoveKey(storage, recKey(rec.id))
           droppedStaleUpdates.push({ chatKey: rec.chatKey, id: rec.id })
           continue
         }
@@ -783,11 +781,21 @@ export function hasUnpersistedFailedSends() {
   return false
 }
 
-// Guard full window reloads whenever failed sends hold in-memory attachments or an
-// unpersisted recovery copy, and flush ONLY this window's uncommitted delta ops on reload.
+export function hasPendingFailedDeletes() {
+  for (const ops of pendingOpsByChat.values()) {
+    for (const op of ops.values()) {
+      if (op?.kind === 'delete') return true
+    }
+  }
+  return false
+}
+
+// Guard full window reloads whenever failed sends hold in-memory attachments, an
+// unpersisted recovery copy, or an uncommitted delete/tombstone, and flush ONLY
+// this window's uncommitted delta ops on reload.
 registerReloadGuard(() => ({
   attachments: hasPendingFailedAttachments(),
-  unpersistedText: hasUnpersistedFailedSends(),
+  unpersistedText: hasUnpersistedFailedSends() || hasPendingFailedDeletes(),
 }))
 registerReloadFlush(() => { flushFailedSends() })
 
