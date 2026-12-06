@@ -3764,6 +3764,8 @@ var init_zh = __esm({
       "Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.": "选择官方中转、自定义中转服务器、Tailscale 组网或 SSH 隧道。",
       "Tailscale is not ready": "Tailscale 尚未就绪",
       "SSH tunnel offline. Trying again…": "SSH 隧道已断开，正在重连…",
+      "Local listener offline. Trying again…": "本地监听已断开，正在重试…",
+      "Set a wss:// Public address first": "请先填写外部 wss:// 访问地址",
       "Not configured": "未配置",
       "Not checked": "未检测",
       "Tailscale is not running": "Tailscale 未运行",
@@ -7264,6 +7266,8 @@ var init_ja = __esm({
       "Connection mode": "接続方式",
       "Tailscale is not ready": "Tailscale の準備ができていません",
       "SSH tunnel offline. Trying again…": "SSH トンネルがオフラインです。再接続しています…",
+      "Local listener offline. Trying again…": "ローカルリスナーがオフラインです。再試行しています…",
+      "Set a wss:// Public address first": "先に wss:// 公開アドレスを設定してください",
       "Not configured": "未設定",
       "Not checked": "未確認",
       "Tailscale is not running": "Tailscale が起動していません",
@@ -11631,6 +11635,8 @@ var init_ko = __esm({
       "Connection mode": "연결 방식",
       "Tailscale is not ready": "Tailscale이 준비되지 않았습니다",
       "SSH tunnel offline. Trying again…": "SSH 터널이 오프라인입니다. 다시 연결 중…",
+      "Local listener offline. Trying again…": "로컬 리스너가 오프라인입니다. 다시 시도 중…",
+      "Set a wss:// Public address first": "먼저 wss:// 외부 주소를 입력하세요",
       "Not configured": "설정되지 않음",
       "Not checked": "확인되지 않음",
       "Tailscale is not running": "Tailscale이 실행 중이 아닙니다",
@@ -15999,6 +16005,8 @@ var init_es = __esm({
       "Connection mode": "Modo de conexión",
       "Tailscale is not ready": "Tailscale no está listo",
       "SSH tunnel offline. Trying again…": "Túnel SSH sin conexión. Reintentando…",
+      "Local listener offline. Trying again…": "Escucha local sin conexión. Reintentando…",
+      "Set a wss:// Public address first": "Configura primero una dirección pública wss://",
       "Not configured": "Sin configurar",
       "Not checked": "Sin comprobar",
       "Tailscale is not running": "Tailscale no se está ejecutando",
@@ -20323,6 +20331,8 @@ var init_fr = __esm({
       "Connection mode": "Mode de connexion",
       "Tailscale is not ready": "Tailscale n'est pas prêt",
       "SSH tunnel offline. Trying again…": "Tunnel SSH hors ligne. Nouvelle tentative…",
+      "Local listener offline. Trying again…": "Écoute locale hors ligne. Nouvelle tentative…",
+      "Set a wss:// Public address first": "Définissez d'abord une adresse publique wss://",
       "Not configured": "Non configuré",
       "Not checked": "Non vérifié",
       "Tailscale is not running": "Tailscale n'est pas en cours d'exécution",
@@ -24690,6 +24700,8 @@ var init_de = __esm({
       "Connection mode": "Verbindungsmodus",
       "Tailscale is not ready": "Tailscale ist nicht bereit",
       "SSH tunnel offline. Trying again…": "SSH-Tunnel offline. Erneuter Versuch…",
+      "Local listener offline. Trying again…": "Lokaler Listener offline. Erneuter Versuch…",
+      "Set a wss:// Public address first": "Zuerst eine öffentliche wss://-Adresse angeben",
       "Not configured": "Nicht konfiguriert",
       "Not checked": "Nicht geprüft",
       "Tailscale is not running": "Tailscale läuft nicht",
@@ -70771,7 +70783,7 @@ function statusText3(phone, mode) {
   }
   if (phone.status === "offline") {
     if (mode === "tailscale") return t("Tailscale is not ready");
-    if (mode === "ssh") return t("SSH tunnel offline. Trying again…");
+    if (mode === "ssh") return phone.ssh?.managed ? t("SSH tunnel offline. Trying again…") : t("Local listener offline. Trying again…");
     return t("Cannot reach the Server. Trying again…");
   }
   return t("Connecting…");
@@ -71470,7 +71482,12 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
         )
       ) : (0, import_react76.createElement)(
         Row4,
-        { key: "qr", label: t("Show QR code") },
+        {
+          key: "qr",
+          label: t("Show QR code"),
+          hint: mode === "ssh" && ssh.managed && ssh.remoteBind === "127.0.0.1" && !phone.server ? t("Set a wss:// Public address first") : null,
+          className: mode === "ssh" && ssh.managed && ssh.remoteBind === "127.0.0.1" && !phone.server ? "bt-phone-warn" : ""
+        },
         wantPair ? [
           (0, import_react76.createElement)("span", { key: "wait", className: "bt-set-hint" }, t("Waiting for connection…")),
           (0, import_react76.createElement)("button", { key: "cancel", type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
@@ -71480,7 +71497,7 @@ function PhonePage({ roster, actions, Section: Section2, Row: Row4 }) {
         ] : (0, import_react76.createElement)("button", {
           type: "button",
           className: "bt-send bt-soft-sm",
-          disabled: busy || readOnly || phone.on && phone.status === "offline",
+          disabled: busy || readOnly || phone.on && phone.status === "offline" || online && !phone.server,
           onClick: startPair
         }, online ? t("Show QR code") : phone.on ? t("Connecting…") : t("Turn on & pair"))
       ),

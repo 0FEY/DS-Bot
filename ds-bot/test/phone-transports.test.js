@@ -129,12 +129,13 @@ test('probeTailscale parses CLI JSON and falls back to CGNAT interfaces when CLI
   assert.equal(fromCli.dnsName, 'studio.tail1234.ts.net')
   assert.equal(fromCli.httpsEnabled, true)
 
-  // Without CLI, non-Tailscale CGNAT interfaces (e.g. ISP en0 or generic utun) must NOT be misidentified.
+  // Without CLI, non-Tailscale CGNAT interfaces (e.g. ISP en0, generic utun, or non-exact substring names) must NOT be misidentified.
   const ignoredCgnat = await probeTailscale({
     execFileFn: async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }) },
     networkInterfacesFn: () => ({
       en0: [{ address: '100.64.10.5', family: 'IPv4', internal: false }],
       utun4: [{ address: '100.99.2.3', family: 'IPv4', internal: false }],
+      'not-tailscale-vpn': [{ address: '100.88.7.6', family: 'IPv4', internal: false }],
     }),
   })
   assert.equal(ignoredCgnat.installed, false)
@@ -369,5 +370,42 @@ test('host phone module supports SSH manual direct pairing, Tailscale Serve life
   await assert.rejects(
     () => rt.phoneEndpoint('phone-set', { mode: 'ssh', ssh: { managed: true, target: '-oProxyCommand=bad' } }),
     /leading dash/,
+  )
+
+  // Managed loopback SSH reverse tunnel without publicUrl must NOT emit an unreachable 127.0.0.1 pairing URL.
+  const managedHome = mkdtempSync(join(tmpdir(), 'dsb-phone-ssh-loopback-'))
+  const managedCtx = fakeContext()
+  const managedRt = {
+    home: managedHome,
+    ctx: managedCtx,
+    state: { revision: 1 },
+    load: async () => {},
+    readOnly: () => undefined,
+    feedTap: () => () => {},
+    notifyLive: () => {},
+  }
+  installPhone(managedRt, {
+    spawnFn: () => {
+      const child = makeFakeChild()
+      queueMicrotask(() => child.stderr.emit('data', 'debug1: remote forward success for: listen 127.0.0.1:8787\n'))
+      return child
+    },
+    sshReadyGraceMs: 50,
+  })
+  managedRt.phoneServe(async () => ({ ok: true, value: {} }))
+  t.after(async () => {
+    await managedCtx.dispose()
+    rmSync(managedHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await managedRt.phoneEndpoint('phone-set', {
+    mode: 'ssh',
+    ssh: { managed: true, target: 'alice@vps.example', remoteBind: '127.0.0.1', remotePort: 8787, localPort: 0, publicUrl: '' },
+    on: true,
+  })
+  const managedView = await until(async () => managedRt.phoneView(), v => v.status === 'online')
+  assert.equal(managedView.server, '', 'loopback managed reverse tunnel without publicUrl leaves server empty')
+  await assert.rejects(
+    () => managedRt.phoneEndpoint('phone-pair', {}),
+    /Public address/,
   )
 })

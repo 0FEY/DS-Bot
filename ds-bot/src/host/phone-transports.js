@@ -115,25 +115,21 @@ export function tailscaleCandidates(platform = process.platform) {
   return ['tailscale', '/usr/bin/tailscale', '/usr/local/bin/tailscale']
 }
 
-function findTailscaleInterfaceIp(networkInterfacesFn = nodeNetworkInterfaces, { strictNameOnly = false } = {}) {
+const TAILSCALE_IFACE_RE = /^(?:tailscale\d*|Tailscale(?: Tunnel)?)$/i
+
+function findTailscaleInterfaceIp(networkInterfacesFn = nodeNetworkInterfaces) {
   let ifaces
   try { ifaces = networkInterfacesFn() } catch { return null }
-  let utunFallback = null
   for (const [name, list] of Object.entries(ifaces ?? {})) {
-    if (!Array.isArray(list)) continue
-    const isExplicitTs = /^tailscale/i.test(name) || /tailscale/i.test(name)
-    const isUtun = /^(?:utun|ts)/i.test(name)
-    if (strictNameOnly && !isExplicitTs) continue
-    if (!isExplicitTs && !isUtun) continue
+    if (!Array.isArray(list) || !TAILSCALE_IFACE_RE.test(name)) continue
     for (const entry of list) {
       if (!entry || entry.internal) continue
       const family = typeof entry.family === 'number' ? entry.family : (entry.family === 'IPv4' ? 4 : 6)
       if (family !== 4 || !isTailscaleIp(entry.address)) continue
-      if (isExplicitTs) return entry.address
-      if (utunFallback === null) utunFallback = entry.address
+      return entry.address
     }
   }
-  return strictNameOnly ? null : utunFallback
+  return null
 }
 
 function defaultExecFile(file, args, options) {
@@ -179,7 +175,8 @@ export async function probeTailscale({
     const backendState = typeof statusJson.BackendState === 'string' ? statusJson.BackendState : 'Unknown'
     const self = statusJson.Self && typeof statusJson.Self === 'object' ? statusJson.Self : {}
     const ips = Array.isArray(self.TailscaleIPs) ? self.TailscaleIPs : []
-    const ip = ips.find(isTailscaleIp) ?? findTailscaleInterfaceIp(networkInterfacesFn)
+    // When the Tailscale CLI answered, trust only its reported TailscaleIPs.
+    const ip = ips.find(isTailscaleIp) ?? null
     const rawDns = typeof self.DNSName === 'string' ? self.DNSName.replace(/\.+$/, '') : ''
     const dnsName = rawDns !== '' && DNS_HOST_RE.test(rawDns) ? rawDns : null
     const nodeName = typeof self.HostName === 'string' && self.HostName.trim() !== ''
@@ -200,9 +197,9 @@ export async function probeTailscale({
     }
   }
 
-  // Without the Tailscale CLI, only trust explicitly named `tailscale*` interfaces so
+  // Without the Tailscale CLI, only trust standard Tailscale interface names so
   // ISP CGNAT, corporate VPNs, or macOS iCloud Private Relay `utun*` interfaces are never misbound.
-  const fallbackIp = findTailscaleInterfaceIp(networkInterfacesFn, { strictNameOnly: true })
+  const fallbackIp = findTailscaleInterfaceIp(networkInterfacesFn)
   if (fallbackIp !== null) {
     return {
       installed: true,

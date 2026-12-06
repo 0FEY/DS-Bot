@@ -13507,6 +13507,7 @@ var MAX_CALLS_PER_TUNNEL2 = 32;
 var MAX_EMIT_PENDING2 = 64;
 var HEARTBEAT_MS = 25e3;
 var HELLO_TIMEOUT_MS = 1e4;
+var CONNECT_TIMEOUT_MS = 15e3;
 var HANDSHAKE_TIMEOUT_MS2 = 15e3;
 var LIMITS = {
   maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
@@ -13870,6 +13871,14 @@ var DirectHostLink = class {
       clearTimeout(peer.helloTimer);
       peer.helloTimer = void 0;
     }
+    const connectTimeoutMs = this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
+      peer.connectTimer = setTimeout(() => {
+        peer.connectTimer = void 0;
+        if (peer.tunnel === void 0) this.gracefulClosePeer(peer, 4001, "CONNECT_TIMEOUT");
+      }, connectTimeoutMs);
+      peer.connectTimer.unref();
+    }
     this.sendControl(peer.ws, "hello.ack", {
       protocol: PROTOCOL_VERSION,
       serverVersion: SERVER_VERSION,
@@ -13916,6 +13925,10 @@ var DirectHostLink = class {
     throw new DirectError("INVALID_MESSAGE", "Unexpected frame type.");
   }
   handleConnectRequest(peer, payload) {
+    if (peer.connectTimer !== void 0) {
+      clearTimeout(peer.connectTimer);
+      peer.connectTimer = void 0;
+    }
     if (payload.hostDeviceId !== this.options.identity.deviceId) {
       this.sendControl(peer.ws, "error", { code: "HOST_OFFLINE", message: "The computer is offline.", retryable: true });
       return;
@@ -14110,6 +14123,10 @@ var DirectHostLink = class {
     if (peer.helloTimer !== void 0) {
       clearTimeout(peer.helloTimer);
       peer.helloTimer = void 0;
+    }
+    if (peer.connectTimer !== void 0) {
+      clearTimeout(peer.connectTimer);
+      peer.connectTimer = void 0;
     }
     if (peer.tunnel !== void 0) {
       const tunnel = peer.tunnel;

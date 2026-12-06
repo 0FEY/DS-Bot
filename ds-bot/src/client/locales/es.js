@@ -3380,6 +3380,8 @@ export const ES = {
   "Connection mode": "Modo de conexión",
   "Tailscale is not ready": "Tailscale no está listo",
   "SSH tunnel offline. Trying again…": "Túnel SSH sin conexión. Reintentando…",
+  "Local listener offline. Trying again…": "Escucha local sin conexión. Reintentando…",
+  "Set a wss:// Public address first": "Configura primero una dirección pública wss://",
   "Not configured": "Sin configurar",
   "Not checked": "Sin comprobar",
   "Tailscale is not running": "Tailscale no se está ejecutando",

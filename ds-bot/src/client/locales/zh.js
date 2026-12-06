@@ -3713,6 +3713,8 @@ const HOST_ZH = {
   'Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.': '选择官方中转、自定义中转服务器、Tailscale 组网或 SSH 隧道。',
   'Tailscale is not ready': 'Tailscale 尚未就绪',
   'SSH tunnel offline. Trying again…': 'SSH 隧道已断开，正在重连…',
+  'Local listener offline. Trying again…': '本地监听已断开，正在重试…',
+  'Set a wss:// Public address first': '请先填写外部 wss:// 访问地址',
   'Not configured': '未配置',
   'Not checked': '未检测',
   'Tailscale is not running': 'Tailscale 未运行',

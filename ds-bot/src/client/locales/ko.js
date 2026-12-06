@@ -3380,6 +3380,8 @@ export const KO = {
   "Connection mode": "연결 방식",
   "Tailscale is not ready": "Tailscale이 준비되지 않았습니다",
   "SSH tunnel offline. Trying again…": "SSH 터널이 오프라인입니다. 다시 연결 중…",
+  "Local listener offline. Trying again…": "로컬 리스너가 오프라인입니다. 다시 시도 중…",
+  "Set a wss:// Public address first": "먼저 wss:// 외부 주소를 입력하세요",
   "Not configured": "설정되지 않음",
   "Not checked": "확인되지 않음",
   "Tailscale is not running": "Tailscale이 실행 중이 아닙니다",

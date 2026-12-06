@@ -306,6 +306,8 @@ export function install(rt, {
   let activeKey = null
   let runGen = 0
   let stopTail = Promise.resolve()
+  let directRetryTimer = null
+  let directRetryDelayMs = 5_000
   let transportStatus = null
   let transportError
   let serve = null
@@ -533,8 +535,13 @@ export function install(rt, {
       const ssh = sshConfig()
       if (ssh.publicUrl) return ssh.publicUrl
       if (ssh.managed) {
-        const host = ssh.remoteBind === '0.0.0.0' ? (extractSshHostname(ssh.target) || '127.0.0.1') : '127.0.0.1'
-        return `ws://${host}:${ssh.remotePort}${LINK_PATH}`
+        if (ssh.remoteBind === '0.0.0.0') {
+          const host = extractSshHostname(ssh.target)
+          return host ? `ws://${host}:${ssh.remotePort}${LINK_PATH}` : ''
+        }
+        // Loopback reverse tunnel requires a TLS reverse proxy (or explicit publicUrl)
+        // to be reachable from a phone; avoid generating an unreachable 127.0.0.1 QR code.
+        return ''
       }
       const port = link?.listeningPort ?? ssh.localPort
       return `ws://127.0.0.1:${port}${LINK_PATH}`
@@ -662,9 +669,29 @@ export function install(rt, {
     return state === undefined ? result : { ...result, state: remoteState(state, { browser }) }
   }
 
+  const clearDirectRetry = () => {
+    if (directRetryTimer !== null) {
+      clearTimeout(directRetryTimer)
+      directRetryTimer = null
+    }
+  }
+  const scheduleDirectRetry = (myGen) => {
+    clearDirectRetry()
+    const wait = directRetryDelayMs
+    directRetryDelayMs = Math.min(directRetryDelayMs * 2, 30_000)
+    directRetryTimer = setTimeout(() => {
+      directRetryTimer = null
+      if (myGen !== runGen || !data?.on) return
+      activeKey = null
+      reconcile()
+    }, wait)
+    directRetryTimer.unref?.()
+  }
   const authInfoCache = new Map()
-  const stop = () => {
+  const stop = ({ resetRetry = true } = {}) => {
     runGen += 1
+    clearDirectRetry()
+    if (resetRetry) directRetryDelayMs = 5_000
     const running = link
     const runningServe = serveBridge
     const runningSsh = sshBridge
@@ -764,6 +791,7 @@ export function install(rt, {
         if (!info?.running) {
           transportStatus = 'offline'
           transportError = info?.error ?? 'Tailscale is not running on this computer'
+          scheduleDirectRetry(myGen)
           rt.notifyLive?.()
           return
         }
@@ -817,6 +845,7 @@ export function install(rt, {
           }
           serveBridge = bridge
         }
+        directRetryDelayMs = 5_000
         transportStatus = 'online'
         transportError = undefined
         rt.notifyLive?.()
@@ -828,6 +857,7 @@ export function install(rt, {
         if (serveBridge === bridge) serveBridge = null
         transportStatus = 'offline'
         transportError = error?.message ?? String(error)
+        scheduleDirectRetry(myGen)
         rt.notifyLive?.()
       }
     })
@@ -865,6 +895,7 @@ export function install(rt, {
         }
 
         if (!ssh.managed) {
+          directRetryDelayMs = 5_000
           transportStatus = 'online'
           transportError = undefined
           rt.notifyLive?.()
@@ -882,6 +913,7 @@ export function install(rt, {
           ...(sshReadyGraceMs !== undefined ? { readyGraceMs: sshReadyGraceMs } : {}),
           onStatus: (status) => {
             if (myGen !== runGen) return
+            if (status === 'online') directRetryDelayMs = 5_000
             transportStatus = status
             transportError = bridge.error
             rt.notifyLive?.()
@@ -898,6 +930,7 @@ export function install(rt, {
         if (sshBridge === bridge) sshBridge = null
         transportStatus = 'offline'
         transportError = error?.message ?? String(error)
+        scheduleDirectRetry(myGen)
         rt.notifyLive?.()
       }
     })
@@ -1075,8 +1108,9 @@ export function install(rt, {
       }
       case 'phone-probe': {
         await runProbe()
-        // If Tailscale mode was offline waiting for detection, let reconcile re-evaluate cleanly.
-        if (effectiveMode() === 'tailscale' && data.on && combinedStatus() === 'offline') {
+        // If Tailscale or SSH direct mode is offline, clear failed state so reconcile retries immediately.
+        const mode = effectiveMode()
+        if ((mode === 'tailscale' || mode === 'ssh') && data.on && combinedStatus() === 'offline') {
           void stop()
         }
         break
@@ -1091,7 +1125,13 @@ export function install(rt, {
           throw invalid(blocked ?? transportError ?? link?.error ?? 'Turn on phone access first')
         }
         const targetServer = serverUrl()
-        if (!targetServer) throw invalid('No remote address is ready yet')
+        if (!targetServer) {
+          const mode = effectiveMode()
+          if (mode === 'ssh' && sshConfig().managed && sshConfig().remoteBind === '127.0.0.1') {
+            throw invalid('Enter a wss:// Public address (e.g. behind Nginx or Caddy) before pairing')
+          }
+          throw invalid('No remote address is ready yet')
+        }
         const { code, browserCode, expiresAt } = registry.openPairing()
         const offer = { server: targetServer, hostDeviceId: data.identity.deviceId, hostKey: data.identity.publicKey, name: hostname() }
         const mode = effectiveMode()

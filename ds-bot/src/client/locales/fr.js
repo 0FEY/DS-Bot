@@ -3347,6 +3347,8 @@ export const FR = {
   "Connection mode": "Mode de connexion",
   "Tailscale is not ready": "Tailscale n'est pas prêt",
   "SSH tunnel offline. Trying again…": "Tunnel SSH hors ligne. Nouvelle tentative…",
+  "Local listener offline. Trying again…": "Écoute locale hors ligne. Nouvelle tentative…",
+  "Set a wss:// Public address first": "Définissez d'abord une adresse publique wss://",
   "Not configured": "Non configuré",
   "Not checked": "Non vérifié",
   "Tailscale is not running": "Tailscale n'est pas en cours d'exécution",

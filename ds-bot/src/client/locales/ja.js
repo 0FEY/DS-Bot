@@ -3347,6 +3347,8 @@ export const JA = {
   "Connection mode": "接続方式",
   "Tailscale is not ready": "Tailscale の準備ができていません",
   "SSH tunnel offline. Trying again…": "SSH トンネルがオフラインです。再接続しています…",
+  "Local listener offline. Trying again…": "ローカルリスナーがオフラインです。再試行しています…",
+  "Set a wss:// Public address first": "先に wss:// 公開アドレスを設定してください",
   "Not configured": "未設定",
   "Not checked": "未確認",
   "Tailscale is not running": "Tailscale が起動していません",

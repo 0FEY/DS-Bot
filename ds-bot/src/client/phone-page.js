@@ -57,7 +57,7 @@ function statusText(phone, mode) {
   }
   if (phone.status === 'offline') {
     if (mode === 'tailscale') return t('Tailscale is not ready')
-    if (mode === 'ssh') return t('SSH tunnel offline. Trying again…')
+    if (mode === 'ssh') return phone.ssh?.managed ? t('SSH tunnel offline. Trying again…') : t('Local listener offline. Trying again…')
     return t('Cannot reach the Server. Trying again…')
   }
   return t('Connecting…')
@@ -653,7 +653,14 @@ export function PhonePage({ roster, actions, Section, Row }) {
             : null,
           browserUrl !== null ? h('span', { className: 'bt-set-hint' }, t('The browser runs the page the Server sends. Only use a Server you trust.')) : null,
           h('div', null, h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || readOnly, onClick: () => void run(actions.phonePairCancel()) }, t('Cancel')))))
-      : h(Row, { key: 'qr', label: t('Show QR code') },
+      : h(Row, {
+        key: 'qr',
+        label: t('Show QR code'),
+        hint: mode === 'ssh' && ssh.managed && ssh.remoteBind === '127.0.0.1' && !phone.server
+          ? t('Set a wss:// Public address first')
+          : null,
+        className: mode === 'ssh' && ssh.managed && ssh.remoteBind === '127.0.0.1' && !phone.server ? 'bt-phone-warn' : '',
+      },
         wantPair
           ? [
               h('span', { key: 'wait', className: 'bt-set-hint' }, t('Waiting for connection…')),
@@ -662,7 +669,7 @@ export function PhonePage({ roster, actions, Section, Row }) {
           : h('button', {
             type: 'button',
             className: 'bt-send bt-soft-sm',
-            disabled: busy || readOnly || (phone.on && phone.status === 'offline'),
+            disabled: busy || readOnly || (phone.on && phone.status === 'offline') || (online && !phone.server),
             onClick: startPair,
           }, online ? t('Show QR code') : phone.on ? t('Connecting…') : t('Turn on & pair'))),
       h(Row, { key: 'app', label: t('Android beta') },

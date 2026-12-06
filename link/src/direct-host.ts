@@ -48,6 +48,7 @@ export interface DirectHostLinkOptions {
   maxTunnels?: number
   maxSocketsPerAddress?: number
   handshakeTimeoutMs?: number
+  connectTimeoutMs?: number
   onStatus?: (status: HostLinkStatus) => void
   onReadyCount?: (count: number) => void
 }
@@ -78,6 +79,7 @@ interface ClientPeer {
   lastPong: number
   nonce?: string
   helloTimer?: ReturnType<typeof setTimeout>
+  connectTimer?: ReturnType<typeof setTimeout>
   tunnel?: DirectTunnel
 }
 
@@ -87,6 +89,7 @@ const MAX_CALLS_PER_TUNNEL = 32
 const MAX_EMIT_PENDING = 64
 const HEARTBEAT_MS = 25_000
 const HELLO_TIMEOUT_MS = 10_000
+const CONNECT_TIMEOUT_MS = 15_000
 const HANDSHAKE_TIMEOUT_MS = 15_000
 const LIMITS: ControlFrameByteLimits = {
   maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
@@ -455,6 +458,14 @@ export class DirectHostLink {
       clearTimeout(peer.helloTimer)
       peer.helloTimer = undefined
     }
+    const connectTimeoutMs = this.options.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+    if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
+      peer.connectTimer = setTimeout(() => {
+        peer.connectTimer = undefined
+        if (peer.tunnel === undefined) this.gracefulClosePeer(peer, 4001, 'CONNECT_TIMEOUT')
+      }, connectTimeoutMs)
+      peer.connectTimer.unref()
+    }
     this.sendControl(peer.ws, 'hello.ack', {
       protocol: PROTOCOL_VERSION,
       serverVersion: SERVER_VERSION,
@@ -503,6 +514,10 @@ export class DirectHostLink {
   }
 
   private handleConnectRequest(peer: ClientPeer, payload: Partial<ConnectRequestPayload>): void {
+    if (peer.connectTimer !== undefined) {
+      clearTimeout(peer.connectTimer)
+      peer.connectTimer = undefined
+    }
     if (payload.hostDeviceId !== this.options.identity.deviceId) {
       this.sendControl(peer.ws, 'error', { code: 'HOST_OFFLINE', message: 'The computer is offline.', retryable: true })
       return
@@ -698,6 +713,10 @@ export class DirectHostLink {
     if (peer.helloTimer !== undefined) {
       clearTimeout(peer.helloTimer)
       peer.helloTimer = undefined
+    }
+    if (peer.connectTimer !== undefined) {
+      clearTimeout(peer.connectTimer)
+      peer.connectTimer = undefined
     }
     if (peer.tunnel !== undefined) {
       const tunnel = peer.tunnel

@@ -197,3 +197,46 @@ test('DirectHostLink does not evict an authenticated phone on unauthenticated co
   assert.deepEqual(res, { ok: 'bot' })
   assert.deepEqual(link.connectedDevices(), [legit.phone.deviceId])
 })
+
+test('DirectHostLink closes idle post-hello peers that never send connect.request', async (t) => {
+  const host = identity()
+  const stranger = identity()
+  const link = new DirectHostLink({
+    host: '127.0.0.1',
+    port: 0,
+    identity: host,
+    connectTimeoutMs: 60,
+    admits: () => false,
+    authorize: () => false,
+    handle: async () => null,
+  })
+  t.after(() => link.stop())
+  link.start()
+  await link.waitOnline()
+
+  const { WebSocket: NodeWs } = await import('ws')
+  const { createControlFrame, encodeControlFrame } = await import('../src/frames.ts')
+  const ws = new NodeWs(link.url!)
+  t.after(() => { try { ws.terminate() } catch {} })
+  await new Promise<void>((resolve, reject) => {
+    ws.once('open', () => resolve())
+    ws.once('error', reject)
+  })
+  ws.send(encodeControlFrame(createControlFrame('hello', {
+    role: 'client',
+    deviceId: stranger.deviceId,
+    identityKey: stranger.publicKey,
+    accessToken: 'idle',
+    protocols: [1],
+    capabilities: ['transport.relay'],
+  })))
+  const closed = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('idle peer was not closed in time')), 2_000)
+    ws.once('close', (code, reason) => {
+      clearTimeout(timer)
+      resolve({ code, reason: reason.toString('utf8') })
+    })
+  })
+  assert.equal(closed.code, 4001)
+  assert.equal(closed.reason, 'CONNECT_TIMEOUT')
+})
