@@ -390,6 +390,9 @@ export function install(rt) {
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
       ...(typeof request.callId === 'string' && request.callId !== '' ? { callId: request.callId } : {}),
+      // The turn of that call: some providers reuse call ids across turns, so the
+      // chat pins the card to this turn's call, never an old one with the same id.
+      ...(Number.isInteger(rt.live?.get(owner.sessionId)?.turn) ? { callTurn: rt.live.get(owner.sessionId).turn } : {}),
       tool: String(request.toolName ?? ''), reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
       ...(privacy ? { privacy: true } : {}),

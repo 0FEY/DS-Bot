@@ -247,7 +247,7 @@ export function AutoReviewDeniedCard({ callId, toolName, phase, block, useDisclo
 }
 
 function ToolCallBranch({
-  block, cwd, openFile, loadImage, registry, fallback,
+  block, turn, cwd, openFile, loadImage, registry, fallback,
   sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
 }) {
   const callId = block?.callId ?? ''
@@ -303,7 +303,7 @@ function ToolCallBranch({
   // Bot chats draw it through ds-bot's ToolCell, so only Agent-mode calls do it here.
   const approval = callId && !botId && hooks?.useWork
     ? h(CardErrorBoundary, { name: 'tool-approval', resetKey: callId, actions },
-      h(InlineToolApproval, { sessionId, callId, useWork: hooks.useWork, actions, readOnly: Boolean(readOnly) }))
+      h(InlineToolApproval, { sessionId, callId, turn, useWork: hooks.useWork, actions, readOnly: Boolean(readOnly) }))
     : null
   const anchor = {
     className: subCalls.length > 0 ? 'dsb-tool-tree' : 'dsb-tool-wrap',
@@ -318,6 +318,7 @@ function ToolCallBranch({
       subCalls.map((child, index) => h(ToolCallBranch, {
         key: child?.callId ? `call:${child.callId}` : `sub:${index}`,
         block: child,
+        turn,
         cwd,
         openFile,
         loadImage,
@@ -346,7 +347,7 @@ export function ToolCallCard({
   const target = block ?? entry?.block
   if (!target) return null
   return h(ToolCallBranch, {
-    block: target, cwd, openFile, loadImage, registry, fallback,
+    block: target, turn: entry?.turn ?? target?.turn, cwd, openFile, loadImage, registry, fallback,
     sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
   })
 }

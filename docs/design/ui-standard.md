@@ -288,7 +288,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 |---|---|---|
 | **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
 | **所有卡片（请求 / 审批 / 确认 / 表单 / 完成态）** | `ui/card.js`（`view-card.js` 接入 show_view 蓝图） | **`ViewCard`**：全产品唯一卡片。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key 都走它；`raised` 进输入框上方 Dock，`settled` 留在对话里。缺能力就扩展 `ViewCard`，不另造卡片 |
-| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都基于 `ViewCard`）：私聊和 Agent 模式里**内嵌在对话流、发起审批的那次工具调用下面**（和提问、密钥、应用授权一样）；只有对话里画不出那次调用时才退到输入框上方。群灵动岛、成员详情、收件箱、后台任务画同一张卡，不再各写按钮 |
+| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都基于 `ViewCard`）：私聊和 Agent 模式里**内嵌在对话流、发起审批的那次工具调用下面**（和提问、密钥、应用授权一样）；只有对话里画不出那次调用时才退到输入框上方。群灵动岛、成员详情、收件箱、后台任务画同一张卡，不再各写按钮。版式同密钥卡：头部是 Bot 头像 + 盾牌角标、问句标题（「允许 Chief 运行这条命令吗？」）与一句说明，分隔线下是命令和理由，再下是按钮 |
 | **工具折叠行 / Dock 容器** | `ui/card.js` | `CardShell`、`CardDock` |
 | **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
 | **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |

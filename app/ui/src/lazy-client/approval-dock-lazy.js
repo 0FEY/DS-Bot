@@ -48,11 +48,11 @@ export function ApprovalDock(props) {
 
 // The approval a tool call is waiting on, drawn under that call in the transcript.
 // The match runs here, eagerly and cheaply; the card loads only when there is one.
-export function InlineToolApproval({ sessionId, callId, useWork, actions, readOnly = false }) {
+export function InlineToolApproval({ sessionId, callId, turn, useWork, actions, readOnly = false }) {
   const approval = (useWork ?? NO_WORK)(work => {
     const approvals = work?.approvals
     if (!Array.isArray(approvals) || !sessionId || !callId) return undefined
-    return approvals.find(entry => approvalMatchesCall(entry, sessionId, callId))
+    return approvals.find(entry => approvalMatchesCall(entry, sessionId, callId, turn))
   })
   if (!approval || typeof approval !== 'object') return null
   return h(Suspense, { fallback: null }, h(LazyInlineApproval, { approval, sessionId, actions, readOnly }))

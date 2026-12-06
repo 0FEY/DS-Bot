@@ -39,9 +39,9 @@ export function foregroundApprovalsOf(approvals, botId, sessionId = null, subage
  * approval belongs to its call by call id within the viewed Session (or the
  * Session that owns it); group and background-task approvals stay in the island.
  */
-export function inlineApprovalOf(approvals, sessionId, callId) {
+export function inlineApprovalOf(approvals, sessionId, callId, turn) {
   if (!Array.isArray(approvals) || !sessionId || !callId) return undefined
-  return approvals.find(entry => approvalMatchesCall(entry, sessionId, callId))
+  return approvals.find(entry => approvalMatchesCall(entry, sessionId, callId, turn))
 }
 
 /**
@@ -64,8 +64,9 @@ export function InlineApproval({ approval, sessionId, actions, readOnly = false 
  * A foreground approval whose tool call the transcript does not draw (not loaded
  * yet, or no call id) waits above the composer, like the other request docks.
  */
-export function ApprovalDock({ botId, sessionId, subagentSessionId = null, useWork, useCards, actions, readOnly = false }) {
+export function ApprovalDock({ botId, sessionId, subagentSessionId = null, useWork, useCards, useRoster, actions, readOnly = false }) {
   const approvals = useWork?.(work => work?.approvals) ?? EMPTY_APPROVALS
+  const bot = useRoster?.(roster => (botId ? roster?.byId?.[botId] ?? null : null)) ?? null
   const cards = useCards?.(state => state) ?? null
   const pending = foregroundApprovalsOf(approvals, botId, sessionId, subagentSessionId)
     .filter(entry => !approvalDrawnInline(entry, cards))
@@ -75,6 +76,7 @@ export function ApprovalDock({ botId, sessionId, subagentSessionId = null, useWo
       key: entry.id,
       approval: entry,
       actions,
+      bot,
       readOnly,
       raised: true,
     })))

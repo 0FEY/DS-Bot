@@ -467,6 +467,10 @@ test('a tool approval draws inline under its call and the composer dock drops it
   assert.equal(inlineApprovalOf(work.approvals, 's2', 'call-7'), undefined, 'a call id from another Session never matches')
   assert.equal(inlineApprovalOf([{ ...approval, roomId: 'r1' }], 's1', 'call-7'), undefined, 'group approvals stay in the island')
   assert.equal(inlineApprovalOf([{ ...approval, taskId: 'k1' }], 's1', 'call-7'), undefined, 'task approvals stay in the task deck')
+  // Some providers reuse call ids across turns: a known turn pins the card to its own call.
+  assert.equal(inlineApprovalOf([{ ...approval, callTurn: 4 }], 's1', 'call-7', 4)?.id, 'ap-inline')
+  assert.equal(inlineApprovalOf([{ ...approval, callTurn: 4 }], 's1', 'call-7', 2), undefined, 'an old call with the same id never takes the card')
+  assert.equal(inlineApprovalOf([{ ...approval, callTurn: 4 }], 's1', 'call-7')?.id, 'ap-inline', 'an unknown turn still matches by id')
 
   let cards = {}
   const calls = []

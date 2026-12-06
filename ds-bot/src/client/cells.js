@@ -2362,7 +2362,7 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   // chat at that call, like every other request card; the dock keeps only what
   // the transcript does not draw.
   const pendingKey = calls.filter(call => call.kind !== 'tool-result' && call.callId).map(call => call.callId).join('\n')
-  const approvalIds = useWork?.(work => (drawApprovals ? approvalIdsForCalls(work?.approvals, sessionId, pendingKey) : '')) ?? ''
+  const approvalIds = useWork?.(work => (drawApprovals ? approvalIdsForCalls(work?.approvals, sessionId, pendingKey, turn) : '')) ?? ''
   const allApprovals = useWork?.(work => (approvalIds ? work?.approvals : null))
   const approvals = useMemo(() => {
     if (!approvalIds || !Array.isArray(allApprovals)) return []
@@ -2371,7 +2371,7 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   }, [approvalIds, allApprovals])
   useShownCards(actions, sessionId, drawn.filter(call => (CARDS.has(toolName(call)) || isComputerCall(toolName(call))) && call.callId).map(call => call.callId))
   const approvalCards = approvals.map(approval => safeRenderCard(
-    () => h(InlineToolApproval, { approval, sessionId, actions, readOnly: Boolean(roster?.readOnly) }),
+    () => h(InlineToolApproval, { approval, bot: approval.botId ? roster?.byId?.[approval.botId] ?? null : null, sessionId, actions, readOnly: Boolean(roster?.readOnly) }),
     { key: `approval:${approval.id}`, name: 'approval', resetKey: `${sessionId ?? ''}:${approval.id}`, actions },
   ))
   if (drawn.length === 0) return approvalCards.length > 0 ? h(Fragment, null, approvalCards) : h(CellEmpty)
@@ -2391,7 +2391,7 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
 // It tells the dock and the island it is drawn only once it is on screen, so until
 // then, or if loading fails, the approval stays where it was.
 let approvalCardModule = null
-function InlineToolApproval({ approval, sessionId, actions, readOnly }) {
+function InlineToolApproval({ approval, bot, sessionId, actions, readOnly }) {
   const [mod, setMod] = useState(approvalCardModule)
   useEffect(() => {
     if (mod) return undefined
@@ -2408,12 +2408,12 @@ function InlineToolApproval({ approval, sessionId, actions, readOnly }) {
     return () => actions.noteCards(sessionId, [callId], -1)
   }, [mod, actions, sessionId, callId])
   if (!mod) return null
-  return h('div', { className: 'bt-q-inline' }, h(mod.ToolApprovalCard, { approval, actions, readOnly, shortcuts: true }))
+  return h('div', { className: 'bt-q-inline' }, h(mod.ToolApprovalCard, { approval, actions, bot, readOnly, shortcuts: true }))
 }
 
 // The foreground approvals these calls wait on, as a stable id list (approval-match.js).
-function approvalIdsForCalls(approvals, sessionId, callKey) {
+function approvalIdsForCalls(approvals, sessionId, callKey, turn) {
   if (!Array.isArray(approvals) || !sessionId || !callKey) return ''
   const ids = new Set(callKey.split('\n'))
-  return approvals.filter(entry => approvalMatchesCall(entry, sessionId, ids)).map(entry => entry.id).join('\n')
+  return approvals.filter(entry => approvalMatchesCall(entry, sessionId, ids, turn)).map(entry => entry.id).join('\n')
 }
