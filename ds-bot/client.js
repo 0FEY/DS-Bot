@@ -31956,7 +31956,7 @@ var init_approval_card = __esm({
     init_overlay_hooks();
     init_card();
     textOf = (value) => typeof value === "string" && value.trim() !== "" ? value : "";
-    COMMAND_TOOL = /(^|[_-])(bash|shell|exec|command|terminal|run)([_-]|$)/i;
+    COMMAND_TOOL = /(^|[_-])(bash|pwsh|powershell|shell|exec|command|terminal|run)([_-]|$)/i;
     FILE_TOOL = /(write|edit|patch|replace|create_file|delete_file|move_file)/i;
     APPROVAL_CARD_CSS = `
 .bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
@@ -31966,7 +31966,7 @@ var init_approval_card = __esm({
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-approval-task{margin-left:auto;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
 .bt-approval-who{position:relative;flex:none;display:inline-flex}
-.bt-approval-shield{position:absolute;right:-4px;bottom:-3px;width:16px;height:16px;border-radius:50%;background:var(--bt-card);color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--bt-line-2);box-shadow:0 0 0 2px var(--bt-card);box-sizing:border-box}
+.bt-approval-shield{position:absolute;right:-4px;bottom:-3px;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--bt-card);color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--bt-line-2);box-shadow:0 0 0 2px var(--bt-card);box-sizing:border-box}
 .bt-approval-shield svg{width:10px;height:10px}
 .bt-approval>.bt-q-head{align-items:center;gap:10px}
 .bt-approval>.bt-q-head .bt-q-title{font-size:14px;line-height:20px;font-weight:600}

@@ -1639,8 +1639,10 @@ test('a Bot tool call waiting for approval draws the approval card inline at the
   assert.deepEqual(noted.at(-1), ['b1', ['c-bash'], 1], 'the dock and island learn the chat draws this approval')
 
   // Group and task approvals, or another Session's call id, stay out of this chat.
-  for (const other of [{ ...approval, roomId: 'r1' }, { ...approval, taskId: 'k1' }, { ...approval, sessionId: 'b2' }]) {
+  // So does an approval from a later turn that reuses this call's id.
+  for (const other of [{ ...approval, roomId: 'r1' }, { ...approval, taskId: 'k1' }, { ...approval, sessionId: 'b2' }, { ...approval, callTurn: 2 }]) {
     const none = render([other])
     assert.equal(findAll(none, n => typeof n.type === 'function' && n.props?.approval).length, 0)
   }
+  assert.equal(findAll(render([{ ...approval, callTurn: 1 }]), n => typeof n.type === 'function' && n.props?.approval?.id === 'ap-1').length, 1, 'its own turn draws it')
 })
