@@ -768,14 +768,23 @@ export default {
         const parts = []
         for (const chunkText of chunks) {
           const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
-          const answer = await call('sendmessage', {
-            msg: {
-              from_user_id: '', to_user_id: chat.key, client_id: clientId,
-              message_type: 2, message_state: 2,
-              item_list: [{ type: 1, text_item: { text: chunkText } }],
-              ...(contextToken ? { context_token: contextToken } : {}),
-            },
-          })
+          let answer
+          try {
+            answer = await call('sendmessage', {
+              msg: {
+                from_user_id: '', to_user_id: chat.key, client_id: clientId,
+                message_type: 2, message_state: 2,
+                item_list: [{ type: 1, text_item: { text: chunkText } }],
+                ...(contextToken ? { context_token: contextToken } : {}),
+              },
+            })
+          } catch (error) {
+            if (error && typeof error === 'object') {
+              if (error.timeout === true || error.afterHeaders === true) error.unknown = true
+              if (parts.length > 0 && error.parts === undefined) error.parts = parts
+            }
+            throw error
+          }
           if (Number(answer.ret) !== 0 && answer.ret !== undefined) {
             // WeChat may already have accepted earlier chunks. Hand them back on
             // the error so the host can still remember them for quoted replies:
@@ -888,7 +897,7 @@ export default {
             },
           })
         } catch (error) {
-          if (error?.timeout === true) error.unknown = true
+          if (error?.timeout === true || error?.afterHeaders === true) error.unknown = true
           throw error
         }
         const sendCode = answer?.ret ?? answer?.errcode
@@ -1060,7 +1069,7 @@ async function readCappedText(response, limit, signal) {
     if (got.overLimit) {
       throw fail(`WeChat response exceeded ${limit} byte limit`, { overLimit: true })
     }
-    return got.bytes.toString('utf8')
+    return new TextDecoder().decode(got.bytes)
   }
   if (typeof response?.text === 'function') {
     const text = await raceSignal(response.text(), signal)

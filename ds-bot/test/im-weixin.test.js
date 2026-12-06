@@ -1072,3 +1072,87 @@ test('minimal text()-only Response stubs stay compatible and still enforce the b
   }
   await assert.rejects(() => weixin.check(FIELDS, hugeEnv), error => error?.overLimit === true)
 })
+
+test('BOM-prefixed JSON relay responses parse cleanly via TextDecoder', async () => {
+  const bomPayload = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c-bom' }), 'utf8'),
+  ])
+  const bomEnv = {
+    fetch: async () => new Response(bomPayload, { status: 200, headers: { 'content-type': 'application/json' } }),
+    config: { api: 'https://ilink.invalid/' },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: () => {} },
+  }
+  const res = await weixin.check(FIELDS, bomEnv)
+  assert.equal(res.account.name, 'WeChat')
+})
+
+test('broken HTTP 200 acknowledgement on sendmessage marks unknown:true and preserves earlier parts to prevent duplicate retries', async (t) => {
+  let sendAttempts = 0
+  const server = createServer((req, res) => {
+    const url = req.url ?? '/'
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      if (url.includes('notifystart')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0 }))
+        return
+      }
+      if (url.includes('getupdates')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'b1' }))
+        return
+      }
+      if (url.includes('sendmessage')) {
+        sendAttempts += 1
+        if (sendAttempts === 1) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ret: 0, msg_id: 'srv-chunk-1' }))
+          return
+        }
+        // Chunk 2: HTTP 200 accepted by WeChat, then TCP connection resets mid-body.
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': '200' })
+        res.write('{"ret":0')
+        setTimeout(() => { res.socket?.destroy() }, 15)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => {
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  const conn = await weixin.connect(
+    { ...FIELDS, baseUrl: base },
+    {
+      fetch: globalThis.fetch,
+      config: { api: base, fetchTimeoutMs: 2_000 },
+      runtime: { get: () => ({ contextTokens: { 'u1@im.wechat': 'ctx-1' } }), set: () => {} },
+      log: { warn: () => {} },
+    },
+    { onMessage: async () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => conn.stop())
+
+  // Two-chunk reply: chunk 1 succeeds, chunk 2 resets mid-body after HTTP 200 -> unknown:true with chunk 1 in parts.
+  const longText = `${'a'.repeat(3500)}\n${'b'.repeat(1000)}`
+  let caught
+  try {
+    await conn.send({ key: 'u1@im.wechat', kind: 'dm' }, { text: longText })
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, 'expected broken ack to reject')
+  assert.equal(caught.unknown, true, 'broken HTTP 200 sendmessage ack must be marked unknown to prevent duplicate send retries')
+  assert.equal(caught.afterHeaders, true)
+  assert.equal(Array.isArray(caught.parts), true)
+  assert.equal(caught.parts.length, 1, 'earlier acknowledged chunk must be preserved in error.parts')
+  assert.ok(caught.parts[0].ids.includes('srv-chunk-1'))
+})
