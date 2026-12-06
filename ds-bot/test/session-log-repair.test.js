@@ -82,6 +82,22 @@ test('plugin CLI without the format catalog points to strict offline repair', (t
       assert.equal(repair.status, 1, repair.stderr)
       assert.ok(JSON.parse(repair.stdout).guidance.endsWith(`--in-place --json '${absolute}'`))
     }
+
+    const removedCwd = join(cwd, 'removed-cwd')
+    for (const path of [relative, absolute]) {
+      mkdirSync(removedCwd)
+      const repair = spawnSync('/bin/sh', [
+        '-c', 'cd "$1" && rmdir "$1" && shift && exec "$@"', 'sh', removedCwd,
+        process.execPath, join(plugin, 'bin', 'ds-bot-cli.mjs'), 'repair-session', '--check', path, '--json',
+      ], { encoding: 'utf8', cwd, env })
+      assert.equal(repair.status, 1, repair.stderr)
+      assert.equal(repair.stderr, '')
+      const { guidance, ...failure } = JSON.parse(repair.stdout)
+      assert.deepEqual(failure, { repaired: false, error: report.error, violations: [] })
+      assert.match(guidance, /docs\/known-issues\.md#/)
+      if (path === relative) assert.doesNotMatch(guidance, /--package=/)
+      else assert.ok(guidance.endsWith(`--check --json '${absolute}'`))
+    }
   }
 
   rmSync(join(plugin, 'bin', 'repair-session.mjs'))

@@ -156,7 +156,14 @@ function offlineRepairGuidance(error, args, positional) {
   const docs = 'https://github.com/Fei-Craft/DS-Bot/blob/main/docs/known-issues.md#a-bot-session-will-not-open-toolresult-is-outside-an-open-turn-or-out-of-step-orphan-toolresult'
   const guidance = `Quit DS Bot and any DSH instances using the same data folder. With Node.js 24 or later, open a terminal in an empty directory outside DSH and any npm project, then follow the offline npm exec instructions: ${docs}`
   if (process.platform === 'win32') return guidance
-  const cwd = process.cwd().replace(/\/$/u, '')
+  let cwd = ''
+  if (!positional.every(isAbsolute)) {
+    try {
+      cwd = process.cwd().replace(/\/$/u, '')
+    } catch {
+      return guidance
+    }
+  }
   const paths = positional.map(path => isAbsolute(path) ? path : `${cwd}/${path}`)
   if (paths.some(path => /[\p{Cc}\p{Cf}]/u.test(path))) return guidance
 
