@@ -874,6 +874,8 @@ export interface HostRuntime {
   liveAgent: any
   /** @owner src/host/turns.js */
   liveOf: any
+  /** @owner src/host/turns.js */
+  liveRoomActivityJobTurn: any
   /** @owner src/host/btw.js, src/host/side.js, src/host/store.js (legacy overwrite) */
   load: any
   /** @owner src/host/secrets.js */

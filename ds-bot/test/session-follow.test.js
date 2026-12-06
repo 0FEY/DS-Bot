@@ -125,6 +125,28 @@ test('group activity is scoped to the selected member and pins only the requeste
   assert.equal((await activity()).value.rows.at(-1).text, 'New work')
 })
 
+test('group activity pins the clicked turn when a newer turn is already in the window', async (t) => {
+  const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        event(1, 'turn/start', 1),
+        event(2, 'assistant/message', 1, { message: { content: [{ type: 'text', text: 'Clicked work' }] } }),
+        event(3, 'turn/end', 1, { reason: { kind: 'completed' } }),
+        event(4, 'turn/start', 2),
+        event(5, 'assistant/message', 2, { message: { content: [{ type: 'text', text: 'New work' }] } }),
+      ],
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1', since: 101 } })
+  assert.equal(value.status, 'done')
+  assert.equal(typeof value.handle, 'string')
+  assert.equal(value.rows.at(-1).text, 'Clicked work')
+  assert.doesNotMatch(JSON.stringify(value), /New work/)
+})
+
 test('generic history and follow refuse hidden member sessions and their subagent addresses', async (t) => {
   const { call, open, asked, stop } = start({
     team: { ...TEAM, rooms: { room: {

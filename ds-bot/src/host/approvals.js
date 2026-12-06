@@ -729,10 +729,15 @@ export function install(rt) {
     }
     throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
   }
-  const cancelApprovals = sessionId => {
+  const cancelApprovals = (sessionId, turn) => {
+    let cancelled = false
     for (const entry of pending.values()) {
-      if (entry.lineageSessionIds.includes(sessionId)) entry.cancel()
+      if (!entry.lineageSessionIds.includes(sessionId)) continue
+      if (Number.isInteger(turn) && entry.activityTurn !== undefined && entry.activityTurn !== turn) continue
+      entry.cancel()
+      cancelled = true
     }
+    return cancelled
   }
   const cancelApprovalReviews = ({ botId, roomId } = {}) => {
     for (const entry of pending.values()) {

@@ -35147,6 +35147,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
           newChatSection: null,
           exchange: null,
           inbox: false,
+          groupActivity: null,
           details: keepPanel ? state.details : null,
           ...keepPanel || state.rightPanel === void 0 ? {} : { rightPanel: null }
         };

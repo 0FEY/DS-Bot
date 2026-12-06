@@ -309,6 +309,10 @@ test('teamActions supports workspace view, preserves workspace across followPane
   assert.equal(ui.getSnapshot().details, null)
   assert.equal(ui.getSnapshot().rightPanel, null)
 
+  ui.set(state => ({ ...state, groupActivity: { roomId: 'room', botId: 'chief' }, details: 'chief', view: 'details' }))
+  actions.closeOverlay()
+  assert.equal(ui.getSnapshot().groupActivity, null)
+
   // Toggling Details closed while already on details also clears rightPanel.
   ui.set(state => ({ ...state, details: 'chief', view: 'details', rightPanel: { tabs: ['files'], tab: 'files' } }))
   actions.toggleDetails('chief')

@@ -404,6 +404,40 @@ export function install(rt) {
     if (!rt.canStopRoomActivity(selection.sessionId, selection.turn)) throw stale('This group activity is no longer active')
     return selection
   }
+  const startEventTurn = event => Number.isSafeInteger(event?.data?.turn) ? event.data.turn : undefined
+  const backgroundOnTurn = (sessionId, turn) => (
+    rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn || rt.hasRoomActivityJobs?.(sessionId, turn)
+  )
+  const clickedActivityTurn = ({ pinnedTurn, since, live, records, sessionId }) => {
+    if (Number.isSafeInteger(pinnedTurn)) return pinnedTurn
+    const lastStart = records.findLast(event => event.type === 'turn/start')
+    const liveIsNew = Number.isFinite(since) && live?.turn !== undefined && Number.isFinite(live.since) && live.since > since
+    const exactSub = rt.activeRoomSubagentTurn?.(sessionId, { since })
+    const laterSub = rt.activeRoomSubagentTurn?.(sessionId, { since, afterSince: true })
+    const laterSubTurn = laterSub !== undefined && (!liveIsNew || laterSub !== live.turn) ? laterSub : undefined
+    const jobTurn = rt.liveRoomActivityJobTurn?.(sessionId, { except: liveIsNew ? live.turn : undefined })
+    const startAtSince = Number.isFinite(since)
+      ? records.findLast(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time === since)
+      : undefined
+    if (Number.isSafeInteger(exactSub)) return exactSub
+    const started = startEventTurn(startAtSince)
+    if (started !== undefined) return started
+    if (live?.turn !== undefined && !liveIsNew && live.since === since) return live.turn
+    if (laterSubTurn !== undefined) return laterSubTurn
+    if (Number.isSafeInteger(jobTurn)) return jobTurn
+    if (live?.turn !== undefined && !liveIsNew) return live.turn
+    if (!Number.isFinite(since)) return startEventTurn(lastStart)
+    return undefined
+  }
+  const dropIdleActivityHandles = keep => {
+    for (const [id, selection] of activityHandles) {
+      if (activityHandles.size <= ACTIVITY_HANDLES) return
+      if (id === keep) continue
+      if (rt.live.get(selection.sessionId)?.turn === selection.turn) continue
+      if (backgroundOnTurn(selection.sessionId, selection.turn)) continue
+      activityHandles.delete(id)
+    }
+  }
 
   async function groupActivity({ roomId, botId, handle, since }, signal) {
     if (!SESSION_ID.test(roomId ?? '') || !SESSION_ID.test(botId ?? '')) throw invalid('A group and member are needed')
@@ -431,12 +465,8 @@ export function install(rt) {
     const records = (page.records ?? []).map(record => record.event).filter(Boolean)
     const live = rt.live.get(sessionId)
     const lastStart = records.findLast(event => event.type === 'turn/start')
-    const subagentTurn = rt.activeRoomSubagentTurn?.(sessionId, { since, turn: pinnedTurn })
-    const turn = pinnedTurn ?? subagentTurn ?? live?.turn ?? lastStart?.data?.turn
-    if (!Number.isSafeInteger(turn)
-      || (pinnedTurn === undefined && subagentTurn === undefined && live?.turn === undefined && Number.isFinite(since) && (lastStart?.time ?? 0) < since)) {
-      return { status: 'starting', rows: [] }
-    }
+    const turn = clickedActivityTurn({ pinnedTurn, since, live, records, sessionId })
+    if (!Number.isSafeInteger(turn)) return { status: 'starting', rows: [] }
     let older = page
     for (let i = 0; i < 2 && older.hasMore && !records.some(event => event.type === 'turn/start' && event.data?.turn === turn); i += 1) {
       const beforeSeq = records[0]?.seq
@@ -449,12 +479,14 @@ export function install(rt) {
     if (room.sessions?.[botId] !== sessionId || !room.members.includes(botId)) throw missing('Group member session not found')
     const redact = value => rt.redactGroupVault(sessionId, value)
     const relevant = records.filter(event => event.data?.turn === turn)
-    if (relevant.length === 0 && live?.turn !== turn) throw missing('Group work details are no longer available')
+    const backgroundRunning = backgroundOnTurn(sessionId, turn)
+    if (relevant.length === 0 && live?.turn !== turn && !backgroundRunning && pinnedTurn === undefined) {
+      throw missing('Group work details are no longer available')
+    }
     const trace = activityTrace(relevant.map(event => projectEvent(address, event)), turn)
     const { trigger, goal, workStatus } = rt.groupActivityContext?.(room, sessionId, turn) ?? {}
     const current = (live?.turn ?? rt.latestTurnOf?.(sessionId) ?? lastStart?.data?.turn) === turn
     const approvalIds = rt.live.get(sessionId)?.turn === turn ? rt.groupTurnApprovalIds?.(sessionId, turn) ?? [] : []
-    const backgroundRunning = rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn || rt.hasRoomActivityJobs?.(sessionId, turn)
     const backgroundStoppedAt = rt.stoppedRoomBackgroundAt?.(sessionId, turn)
     const status = approvalIds.length > 0 ? 'approval'
       : workStatus === 'paused' || workStatus === 'needs_verification' ? 'blocked'
@@ -467,6 +499,7 @@ export function install(rt) {
     handle ??= randomUUID()
     activityHandles.delete(handle)
     activityHandles.set(handle, { roomId, botId, sessionId, turn })
+    if (activityHandles.size > ACTIVITY_HANDLES) dropIdleActivityHandles(handle)
     if (activityHandles.size > ACTIVITY_HANDLES) activityHandles.delete(activityHandles.keys().next().value)
     return {
       ...trace, status, handle, approvalIds, canStop: rt.canStopRoomActivity?.(sessionId, turn) === true,
@@ -474,7 +507,7 @@ export function install(rt) {
         : backgroundStoppedAt === undefined ? trace.finishedAt : Math.max(backgroundStoppedAt, trace.finishedAt ?? 0),
       startedAt: trace.startedAt ?? (live?.turn === turn ? live.since : undefined),
       trigger: preview(trigger), goal: preview(redact(goal)),
-      truncated: trace.truncated || (trace.startedAt === undefined && older.hasMore === true),
+      truncated: trace.truncated || relevant.length === 0 || (trace.startedAt === undefined && older.hasMore === true),
     }
   }
 

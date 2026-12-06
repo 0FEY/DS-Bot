@@ -290,6 +290,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           newChatSection: null,
           exchange: null,
           inbox: false,
+          groupActivity: null,
           details: keepPanel ? state.details : null,
           ...(keepPanel || state.rightPanel === undefined ? {} : { rightPanel: null }),
         }

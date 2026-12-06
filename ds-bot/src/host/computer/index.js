@@ -3041,11 +3041,17 @@ export function install(rt) {
   rt.waitsForApproval = (sessionId) => baseWaits?.(sessionId) === true
     || [...pendingAsks.values()].some(ask => ask.sessionId === sessionId)
   const baseCancel = rt.cancelApprovals
-  rt.cancelApprovals = (sessionId) => {
-    baseCancel?.(sessionId)
+  rt.cancelApprovals = (sessionId, turn) => {
+    const cancelled = baseCancel?.(sessionId, turn) === true
+    if (Number.isInteger(turn)) return cancelled
+    let denied = false
     for (const ask of [...pendingAsks.values()]) {
-      if (ask.sessionId === sessionId) ask.resolve('deny', { cancelled: true })
+      if (ask.sessionId === sessionId) {
+        ask.resolve('deny', { cancelled: true })
+        denied = true
+      }
     }
+    return cancelled || denied
   }
 
   rt.isComputerBusy = (botId, sessionId) => {

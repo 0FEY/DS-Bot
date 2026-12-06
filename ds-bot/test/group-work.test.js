@@ -2410,6 +2410,103 @@ test('a pinned activity cannot stop or approve the member’s next turn', async 
   assert.equal(await secondAsk, 'cancelled')
 })
 
+test('group activity keeps the clicked parent turn when it ends before the first poll', async (t) => {
+  const interrupted = []
+  const host = await start(t, undefined, {
+    subagents: { interrupt: async (childId, opts) => { interrupted.push({ childId, opts }) } },
+  })
+  const first = host.round('c1', host.say('@Writer 派子代理跑长任务'))
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  const parentSince = rt.live.get('gb').since
+  host.emit('gb', 'tool/call', { callId: 's1', name: 'subagent', arguments: JSON.stringify({ description: 'Run long benchmark' }) })
+  host.emit('gb', 'subagent/catalog', { childId: 'sub-1', label: 'Run long benchmark', mode: 'continuable' })
+  host.emit('gb', 'tool/result', { callId: 's1' })
+  host.finish('gb', '子代理已派出，正在后台运行。')
+  await waitRound(first)
+
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { type: 'turn/end', seq: 2, time: parentSince + 40, data: { turn: 1, reason: { kind: 'completed' } } },
+      { type: 'turn/start', seq: 3, time: parentSince + 80, data: { turn: 2 } },
+      { type: 'assistant/message', seq: 4, time: parentSince + 90, data: { turn: 2, message: { content: [{ type: 'text', text: 'New work' }] } } },
+    ].map(event => ({ event })),
+  })
+  const { value: activity } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', since: parentSince } })
+  assert.equal(typeof activity.handle, 'string')
+  assert.equal(activity.status, 'running')
+  assert.equal(activity.finishedAt, undefined)
+  assert.doesNotMatch(JSON.stringify(activity), /New work/)
+  assert.equal((await host.call('session-group-activity-stop', { roomId: 'r1', botId: 'b', handle: activity.handle })).value, true)
+  assert.deepEqual(interrupted, [{ childId: 'sub-1', opts: { kind: 'user', parentSessionId: 'gb' } }])
+})
+
+test('pinned group activity stays readable after the event window drops the turn', async (t) => {
+  const running = new Set(['selected-job'])
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [...running].map(id => ({ id, status: 'running' })) : [],
+      kill: (id) => { running.delete(id); return 'requested' },
+    },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'call-1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'selected-job', toolCall: { callId: 'call-1', rootCallId: 'call-1' } })
+  host.emit('gb', 'tool/result', { turn: 1, callId: 'call-1' })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({
+    records: [{ event: { type: 'turn/start', seq: 1, time: 10, data: { turn: 1 } } }],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  assert.equal(value.status, 'running')
+  host.ctx.sessionController.events = async () => ({
+    records: Array.from({ length: 30 }, (_, index) => ({
+      event: {
+        type: 'assistant/message', seq: 80 + index, time: 1000 + index,
+        data: { turn: 2, message: { content: [{ type: 'text', text: 'Later turn' }] } },
+      },
+    })),
+    hasMore: false,
+  })
+  const again = await host.call('session-page', { groupActivity: { ...scope, handle: value.handle } })
+  assert.equal(again.ok, true, JSON.stringify(again.error))
+  assert.equal(again.value.status, 'running')
+  assert.equal(again.value.truncated, true)
+  assert.equal(again.value.canStop, true)
+  assert.doesNotMatch(JSON.stringify(again.value), /Later turn/)
+})
+
+test('stopping pinned activity cancels that turn’s approvals and group secret requests', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const records = []
+  host.ctx.sessionController.events = async () => ({ records })
+  const emit = (type, data) => {
+    records.push({ event: { type, data, seq: records.length + 1, time: Date.now() } })
+    host.emit('gb', type, data)
+  }
+  emit('turn/start', { turn: 1 })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const cancelled = []
+  const origCancel = rt.cancelApprovals
+  rt.cancelApprovals = (sessionId, turn) => {
+    cancelled.push([sessionId, turn])
+    return origCancel?.(sessionId, turn)
+  }
+  t.after(() => { rt.cancelApprovals = origCancel })
+  const secrets = []
+  const origSecrets = rt.cancelStoppedGroupSecretRequests
+  rt.cancelStoppedGroupSecretRequests = (roomId, botId, options) => {
+    secrets.push([roomId, botId, options])
+    return origSecrets?.(roomId, botId, options) ?? false
+  }
+  t.after(() => { rt.cancelStoppedGroupSecretRequests = origSecrets })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(cancelled, [['gb', undefined]])
+  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: true }]])
+})
+
 // #592: stopping only the round left a member the round moved on from working. The round
 // runs in DS Bot, not in the group's Session, so the Session has nothing to cancel.
 test('one press stops the group\'s round and every member at work there, and nothing elsewhere', async (t) => {

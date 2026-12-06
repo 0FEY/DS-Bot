@@ -3371,10 +3371,11 @@ export function install(rt) {
         resolve: finish,
         fail: failure => finish({ failure }),
         recordActivity: (turnNumber) => {
-          if (Number.isInteger(turnNumber)) {
-            activityContexts.set(`${sessionId}:${turnNumber}`, activity)
-            if (activityContexts.size > 100) activityContexts.delete(activityContexts.keys().next().value)
-          }
+          if (!Number.isInteger(turnNumber)) return
+          const key = `${sessionId}:${turnNumber}`
+          if (activityContexts.has(key)) return
+          activityContexts.set(key, activity)
+          if (activityContexts.size > 100) activityContexts.delete(activityContexts.keys().next().value)
         },
         setTurn: (turnNumber) => {
           if (Number.isInteger(turnNumber)) {

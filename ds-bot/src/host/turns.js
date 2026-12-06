@@ -423,11 +423,28 @@ export function install(rt) {
   }
 
   const hasSubagents = id => (subagentsByParent.get(id)?.size ?? 0) > 0
-  rt.activeRoomSubagentTurn = (id, { since, turn }) => {
+  rt.activeRoomSubagentTurn = (id, { since, turn, afterSince } = {}) => {
     for (const sub of subagentsByParent.get(id)?.values() ?? []) {
-      if (sub.parentTurn !== undefined && (turn === undefined ? sub.since === since : sub.parentTurn === turn)) return sub.parentTurn
+      if (sub.parentTurn === undefined) continue
+      if (turn !== undefined) {
+        if (sub.parentTurn === turn) return sub.parentTurn
+        continue
+      }
+      if (sub.since === since) return sub.parentTurn
+      if (afterSince === true && Number.isFinite(since) && sub.since >= since) return sub.parentTurn
     }
     return undefined
+  }
+  rt.liveRoomActivityJobTurn = (id, { except } = {}) => {
+    const jobTurns = roomJobTurns.get(id)
+    if (jobTurns === undefined) return undefined
+    const running = new Set((rt.runningJobs?.(id) ?? []).map(job => job.id))
+    let found
+    for (const [jobId, jobTurn] of jobTurns) {
+      if (!running.has(jobId) || jobTurn === except) continue
+      found = jobTurn
+    }
+    return found
   }
   const noteStoppedRoomBackground = (id, turn) => {
     const key = `${id}:${turn}`
@@ -693,22 +710,32 @@ export function install(rt) {
     return true
   }
 
-  rt.stopRoomActivity = async ({ sessionId, turn }, verify) => {
+  rt.stopRoomActivity = async ({ sessionId, turn, roomId, botId }, verify) => {
     const agent = live.get(sessionId)?.turn === turn
       ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId) : undefined
     verify()
     const parentRunning = live.get(sessionId)?.turn === turn
     if (parentRunning && !agent?.cancel) return false
     const children = [...(subagentsByParent.get(sessionId)?.values() ?? [])]
-      .filter(child => child.parentTurn === turn).map(child => child.childId)
+      .filter(child => child.parentTurn === turn || (child.parentTurn === undefined && parentRunning))
+      .map(child => child.childId)
     const jobIds = new Set(roomActivityJobIds(sessionId, turn))
-    if (jobIds.size > 0) noteStoppedRoomBackground(sessionId, turn)
+    if (jobIds.size > 0 || children.length > 0) noteStoppedRoomBackground(sessionId, turn)
     if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
     const [stoppedJobs, stoppedChildren] = await Promise.all([
       jobIds.size > 0 && stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }),
       children.length > 0 && stopSubagents(sessionId, { childIds: children }),
     ])
-    return parentRunning || stoppedJobs || stoppedChildren
+    const cancelledApprovals = parentRunning
+      ? (rt.cancelApprovals?.(sessionId), true)
+      : rt.cancelApprovals?.(sessionId, turn) === true
+    const closedSecrets = roomId && botId
+      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: true }) === true
+      : false
+    if (closedSecrets) await rt.save?.()
+    const stopped = Boolean(parentRunning || stoppedJobs || stoppedChildren || cancelledApprovals || closedSecrets)
+    if (!stopped) throw Object.assign(new Error('This group activity is no longer active'), { code: 'bot/stale' })
+    return true
   }
 
   // Rebuilds process-local live turn and subagent maps from currently running DSH Agents
