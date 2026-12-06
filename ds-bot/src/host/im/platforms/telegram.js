@@ -484,7 +484,14 @@ function plainTailPair(tail, limit) {
 function editedPair(text, sentLength) {
   const whole = String(text ?? '')
   if (!Number.isFinite(sentLength) || sentLength <= 0 || sentLength >= whole.length) {
-    return chunkTelegram(whole, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
+    const chunks = chunkTelegram(whole, TEXT_LIMIT)
+    const last = chunks.at(-1) ?? { html: '', text: '' }
+    if (chunks.length > 1 && sentLength !== whole.length) {
+      const plain = trimTelegramEnd(toPlain(whole))
+      const lastLine = plain.slice(plain.lastIndexOf('\n') + 1)
+      if (!trimTelegramEnd(last.text).endsWith(lastLine)) return plainTailPair(whole, TEXT_LIMIT) ?? last
+    }
+    return last
   }
   const split = telegramGraphemes(whole).containing(sentLength).index
   const sent = whole.slice(0, split)

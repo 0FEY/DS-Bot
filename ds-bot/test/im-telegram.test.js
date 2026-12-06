@@ -633,6 +633,19 @@ test('an edit budgets escaped entities by decoded code points', async (t) => {
   }
 })
 
+test('edits without a sent length keep the end of a line split across messages', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const text = 'x'.repeat(4090) + 'FINAL-MARKER'
+  for (const [id, sentLength] of [[1, undefined], [2, 0]]) {
+    await handle.edit({ key: '5' }, id, { text, sentLength })
+    const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === id)
+    assert.equal(patch.params.text.length, 4096)
+    assert.ok(patch.params.text.endsWith('FINAL-MARKER'))
+  }
+})
+
 test('edit preserves an England flag when removing over-limit padding', async (t) => {
   const api = await fakeApi()
   const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
