@@ -7,7 +7,7 @@
 // the service is optional and every endpoint reports whether it is there.
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { redactDeep } from './secrets.js'
+import { GROUP_SCHEDULE_LOCKED, redactDeep } from './secrets.js'
 import { threadCurrentOfPart, threadOfPart } from './threads.js'
 
 const MAX_TITLE = 120
@@ -305,19 +305,24 @@ export function install(rt) {
     const room = rt.roomOf(owner.roomId)
     return room?.members.includes(owner.botId) ? room : undefined
   }
-  rt.canScheduleInGroup = sessionId => hasGroupScheduleService() && groupScheduleRoomFor(sessionId) !== undefined
+  rt.canScheduleInGroup = sessionId => rt.readOnly() === undefined && hasGroupScheduleService() && groupScheduleRoomFor(sessionId) !== undefined
 
   const createdGroupSchedules = new WeakMap()
   rt.discardGroupSchedule = async (exec) => {
     const created = createdGroupSchedules.get(exec)
     if (created === undefined) return
     createdGroupSchedules.delete(exec)
-    const { schedule, id } = created
-    try {
-      const result = await schedule.edit({ id, action: 'delete' })
-      if (result?.deleted === true || result?.code === 'schedule_not_found') return
-    } catch { /* The service may have gone away while the call was pending. */ }
-    throw new Error(`The vault locked and scheduled task ${id} could not be removed. Remove it in Settings → Scheduled tasks before retrying.`)
+    const { schedule, id, scheduledAt, updatedAt } = created
+    const beforeFirstRun = Date.parse(scheduledAt) - Date.now()
+    // An admitted delivery may not have a recorded receipt if persistence failed.
+    if (beforeFirstRun > 0 && typeof updatedAt === 'string') {
+      try {
+        const signal = AbortSignal.timeout(Math.min(beforeFirstRun, 2_147_483_647))
+        const result = await schedule.edit({ id, action: 'delete', expectedUpdatedAt: updatedAt }, undefined, signal)
+        if (result?.deleted === true) return
+      } catch { /* The delete could not be confirmed. */ }
+    }
+    throw new Error(`Scheduled task ${id} was created and may already have run. Do not retry. Unlock the vault on the writable host and check Settings → Scheduled tasks.`)
   }
 
   rt.teamTools.push(defineTool({
@@ -349,6 +354,11 @@ export function install(rt) {
       const extra = Object.keys(args).find(key => !['title', 'prompt', 'rrule'].includes(key))
       if (extra !== undefined) throw invalid(`Unexpected argument "${extra}". This tool always targets your current group.`)
       await rt.load()
+      const { formatScheduleLocalTime } = await scheduleFormatters()
+      await rt.loadSecrets?.()
+      if (rt.groupVaultUnavailable?.()) throw new Error(GROUP_SCHEDULE_LOCKED)
+      const readOnly = rt.readOnly()
+      if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
       const agent = exec.agent
       const depth = Math.max(agent?.session?.header?.delegationDepth ?? 0, agent?.options?.subagentDepth ?? 0)
       const room = depth === 0 ? groupScheduleRoomFor(agent?.id) : undefined
@@ -365,8 +375,7 @@ export function install(rt) {
         timing: { kind: 'rrule', rrule: args.rrule },
         target: { kind: 'session', sessionId: rt.sessionOfRoom(room) },
       }, undefined, exec.signal)
-      createdGroupSchedules.set(exec, { schedule, id: task.id })
-      const { formatScheduleLocalTime } = await scheduleFormatters()
+      createdGroupSchedules.set(exec, { schedule, id: task.id, scheduledAt: task.scheduledAt, updatedAt: task.updatedAt })
       return {
         groupName: room.name,
         id: task.id,

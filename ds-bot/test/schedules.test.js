@@ -80,7 +80,7 @@ function hostSchedule() {
       const id = `schedule-${next++}`
       const [selector] = Object.keys(timing).filter(key => key !== 'kind')
       tasks.set(id, { record: { id, kind: timing.kind, title, prompt, scheduledAt: timing.at ?? '2030-01-01T01:00:00.000Z' }, timing: timing[selector], target, status: 'active', updatedAt: stamp() })
-      return { ...tasks.get(id).record, ...(timing.kind === 'rrule' ? { rrule: timing.rrule } : {}), target, status: 'active' }
+      return { ...tasks.get(id).record, ...(timing.kind === 'rrule' ? { rrule: timing.rrule } : {}), target, status: 'active', updatedAt: tasks.get(id).updatedAt }
     },
     async catalog() {
       return [...tasks.values()].map(task => ({ ...task.record, target: task.target, status: task.status, ...(task.updatedAt === undefined ? {} : { updatedAt: task.updatedAt }) }))
@@ -343,15 +343,13 @@ test('group_schedule_create leaves no task when the execution wrapper cannot con
   assert.equal(schedule.tasks.size, 1)
 })
 
-for (const deleteFails of [false, true]) {
-  test(`group schedule creation handles a mid-call vault lock when rollback ${deleteFails ? 'fails' : 'succeeds'}`, async (t) => {
+for (const outcome of ['unchanged', 'delete fails', 'delivered', 'due without receipt', 'lock before create']) {
+  test(`group schedule creation handles a mid-call vault lock: ${outcome}`, async (t) => {
     const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessions: { w1: 'launch-writer' } } } }
     const schedule = hostSchedule()
     const writer = setup({}, team)
-    const home = mkdtempSync(join(tmpdir(), 'dsb-schedule-lock-'))
-    writeFileSync(join(home, 'state.json'), JSON.stringify(team))
-    writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: 'writer-host' }))
-    const reader = setup({ schedule }, team, home)
+    const reader = setup({ schedule }, team)
+    const { home } = reader
     t.after(async () => {
       await reader.ctx.dispose()
       await writer.ctx.dispose()
@@ -359,20 +357,39 @@ for (const deleteFails of [false, true]) {
       rmSync(writer.home, { recursive: true, force: true, maxRetries: 5 })
     })
     await reader.rt.load()
-    assert.notEqual(reader.rt.readOnly(), undefined)
+    assert.equal(reader.rt.readOnly(), undefined)
     await reader.rt.loadSecrets()
     assert.equal(reader.rt.groupVaultUnavailable(), false)
-    const create = schedule.create
-    schedule.create = async (input) => {
-      const task = await create(input)
-      assert.equal(schedule.tasks.size, 1)
+    const lockVault = async () => {
       assert.equal((await writer.call('secret-encrypt', { passphrase: 'test-passphrase' })).ok, true)
+      writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: 'writer-host' }))
       writeFileSync(join(home, 'secrets.json'), readFileSync(join(writer.home, 'secrets.json')))
       assert.equal((await reader.call('state', {})).ok, true)
       assert.equal(reader.rt.groupVaultUnavailable(), true)
+    }
+    const load = reader.rt.load
+    if (outcome === 'lock before create') reader.rt.load = async () => {
+      reader.rt.load = load
+      await load()
+      await lockVault()
+    }
+    const create = schedule.create
+    let creates = 0
+    schedule.create = async (input) => {
+      creates++
+      const task = await create(input)
+      assert.equal(schedule.tasks.size, 1)
+      if (outcome === 'delivered') {
+        schedule.touch(task.id, { lastDelivery: { scheduledAt: task.scheduledAt } })
+      }
+      if (outcome === 'due without receipt') {
+        task.scheduledAt = new Date(Date.now() - 1000).toISOString()
+        schedule.tasks.get(task.id).record.scheduledAt = task.scheduledAt
+      }
+      if (outcome !== 'lock before create') await lockVault()
       return task
     }
-    if (deleteFails) schedule.edit = async ({ id }) => ({ id, code: 'schedule_conflict' })
+    if (outcome === 'delete fails') schedule.edit = async () => { throw new Error('private delete error') }
     const tool = reader.rt.teamTools.find(def => def.name === 'group_schedule_create')
     const args = { title: 'Private topic', prompt: 'Share private instructions', rrule: 'DTSTART:20300101T090000Z\nRRULE:FREQ=DAILY' }
     const exec = { agent: { id: 'launch-writer' }, name: tool.name, arguments: args }
@@ -380,16 +397,41 @@ for (const deleteFails of [false, true]) {
       isError: false, value: await tool.execute(args, exec),
     }))().catch(error => ({ isError: true, error: { message: error.message } }))
     assert.equal(result.isError, true)
-    if (deleteFails) {
+    assert.equal(creates, outcome === 'lock before create' ? 0 : 1, 'a locked vault must be detected before the write')
+    if (['delete fails', 'delivered', 'due without receipt'].includes(outcome)) {
       assert.equal(schedule.tasks.size, 1)
-      assert.match(result.error.message, /schedule-1.*Settings → Scheduled tasks/)
+      if (outcome === 'delivered') assert.deepEqual(schedule.tasks.get('schedule-1').lastDelivery, { scheduledAt: '2030-01-01T01:00:00.000Z' })
+      assert.match(result.error.message, /schedule-1.*was created and may already have run.*Do not retry.*Settings → Scheduled tasks/)
     } else {
       assert.equal(schedule.tasks.size, 0, 'the mid-call vault lock must not leave the schedule armed')
       assert.match(result.error.message, /vault is locked/i)
     }
-    assert.doesNotMatch(JSON.stringify(result), /Private topic|private instructions|Launch/)
+    if (outcome === 'unchanged' || outcome === 'delivered') {
+      assert.deepEqual(schedule.edits, [{ id: 'schedule-1', action: 'delete', expectedUpdatedAt: '2026-01-01T00:00:01.000Z' }])
+    }
+    assert.doesNotMatch(JSON.stringify(result), /Private topic|private instructions|Launch|private delete error/)
   })
 }
+
+test('a read-only group member cannot discover or execute group_schedule_create', async (t) => {
+  const team = { ...TEAM, rooms: { g1: { ...TEAM.rooms.g1, sessions: { w1: 'launch-writer' } } } }
+  const schedule = hostSchedule()
+  const home = mkdtempSync(join(tmpdir(), 'dsb-schedule-readonly-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: 'writer-host' }))
+  const { ctx, rt } = setup({ schedule }, team, home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  assert.notEqual(rt.readOnly(), undefined)
+  const agent = ctx.scopeAgent('launch-writer')
+  await ctx.emitAsync('agent/created', { agent })
+  const name = 'group_schedule_create'
+  assert.equal(ctx.registeredTools.has(name), false)
+  const tool = rt.teamTools.find(def => def.name === name)
+  const args = { title: 'Todos', prompt: 'Share todos', rrule: 'DTSTART:20300101T090000Z\nRRULE:FREQ=DAILY' }
+  await assert.rejects(tool.execute(args, { agent }), { code: 'bot/read-only' })
+  assert.equal(schedule.tasks.size, 0)
+})
 
 test('a due reminder reaches a group as its prompts', () => {
   const one = ['[SCHEDULE REMINDER]', 'framing', 'schedule_id_json: "s1"', 'occurrence_at: 2030-01-01T00:00:00Z', 'reminder_prompt_json: "Where are we?"'].join('\n')
