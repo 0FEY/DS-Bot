@@ -666,7 +666,7 @@ export function install(rt) {
     if (mount) {
       mount.active = false
       for (const unregister of mount.registrations) {
-        try { unregister() } catch (error) { rt.warn('ds-bot: dropping a capability registration failed: %s', error?.message ?? error) }
+        try { unregister() } catch (error) { rt.warn('ds-bot: dropping the %s registration in %s failed: %s', mount.name ?? '?', mount.sessionId ?? '?', error?.message ?? error) }
       }
     }
     if (mount?.fiber) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
@@ -703,7 +703,7 @@ export function install(rt) {
     await drop()
     if (stopped || agents.get(sessionId)?.deref() !== agent || mounts.get(agent) !== agentMounts || !desiredFor(agent, botOfSession(sessionId)).has(name)) return
     statusSet(bot.id, name, sessionId, { state: 'connecting' })
-    const mounted = { key, active: true, registrations: new Set() }
+    const mounted = { key, active: true, registrations: new Set(), name, sessionId }
     agentMounts.set(name, mounted)
     try {
       const register = create => {

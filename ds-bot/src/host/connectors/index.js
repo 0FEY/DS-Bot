@@ -1498,10 +1498,7 @@ export function install(rt) {
 
   ctx.effect(() => {
     stopped = false
-    // The whole boot chain must end in a handler: DSH ends the host process on an
-    // unhandled rejection, and a connector failure is never worth the host's life.
     void rt.load().then(() => rt.loadSecrets()).then(() => sync())
-      .catch(error => rt.warn('ds-bot: connector startup failed: %s', reason(error)))
     return () => {
       stopped = true
       const released = [...pendings.values()].map(pending => {

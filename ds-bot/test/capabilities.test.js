@@ -1223,8 +1223,10 @@ test('a throwing unregistration during detach warns and never leaks a rejection'
   for (let index = 0; index < 8; index += 1) await new Promise(resolve => setImmediate(resolve))
 
   assert.deepEqual(rejections, [], 'detach must not leak an unhandled rejection (host process dies on one)')
-  assert.ok(warnings.some(line => /dropping a capability registration failed/.test(line)),
-    'the unregistration failure is downgraded to a warning')
+  const hit = warnings.find(line => /dropping the .* registration/.test(line))
+  assert.ok(hit, 'the unregistration failure is downgraded to a warning')
+  assert.match(hit, /guide/, 'the warning names the capability')
+  assert.match(hit, /chief/, 'the warning names the session')
   skillsMap.delete = originalDelete
 
   // A healthy unregistration path disposes the mount as before.
