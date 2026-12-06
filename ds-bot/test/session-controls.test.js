@@ -430,6 +430,7 @@ function makeHarness({
     continuedAnswers,
     resolveAgentCalls,
     observeSessionCalls,
+    projectionListeners,
     attachWaitCalls,
     uploadedFiles,
     steeredMessages,
@@ -1193,6 +1194,145 @@ test('session-files scans both primary working folder and extra project folders 
     fair.body.value.files.some(entry => entry.path === `${realExtra}/api/index.ts`),
     'extra project match survives even when primary has >200 matches',
   )
+})
+
+test('ContextMeter refreshes on DSH projection batches and clears cached cold questions', async (t) => {
+  const h = makeHarness({
+    coldContinued: [{
+      callId: 'context-test-question',
+      state: 'continued',
+      at: 2000,
+      questions: [{ id: 'context-question', question: 'Continue?', options: [{ label: 'Continue' }] }],
+    }],
+  })
+  t.after(h.stop)
+  const cold = { id: 'classic-cold' }
+  const controls = (await h.call('session-controls', { sessionId: cold.id })).body.value
+  assert.equal(controls.questions.length, 1)
+  let notifications = 0
+  h.rt.notifyLive = () => { notifications += 1 }
+  const emit = (session, changes) => {
+    for (const listener of h.projectionListeners) listener(session, changes, 1)
+  }
+  emit(cold, [{ key: 'unrelated', val: null }])
+  emit({ id: 'foreign-session' }, [{ key: 'contextPressure', val: null }])
+  assert.equal(notifications, 0)
+  emit(cold, [{ key: 'contextPressure', val: { projectedTokens: 275500 } }])
+  assert.equal(notifications, 1)
+  emit(cold, [{ key: 'contextBreakdown', val: null }])
+  assert.equal(notifications, 2)
+  emit(cold, [{ key: 'contextBreakdown', val: null }, { key: 'userQuestions', val: { active: [] } }])
+  assert.equal(notifications, 3, 'one refresh per batch, even when two keys change')
+  const state = (await h.call('state', {})).body.value
+  assert.ok(!state.userQuestions.some(question => question.sessionId === cold.id))
+  emit(cold, { contextPressure: null })
+  assert.equal(notifications, 4, 'object-shaped projection stubs still refresh')
+})
+
+test('ContextMeter uses local CLI occupancy in both cold and live sessions without waking the cold Agent', async (t) => {
+  const h = makeHarness()
+  t.after(h.stop)
+  await h.rt.load()
+  const { m1: bot } = h.rt.state.bots
+  bot.model = 'local-codex-cli/gpt-5.4'
+  const reportedPressure = { pressureTokens: 1700000, projectedTokens: 1700000, contextWindow: 1000000 }
+  const contextBreakdown = { systemTokens: 4200, toolsTokens: 36300, messageTokens: 235000 }
+  const values = { contextPressure: reportedPressure, contextBreakdown }
+  h.ctx.get('sessionProjections').snapshot = () => ({ values })
+  h.ctx.get('sessionQuery').observeSession = async () => ({ projections: { values } })
+  let report = { used: 275500, size: 1000000 }
+  h.rt.localAgentContext = (id) => id === 'm1' ? report : undefined
+  const liveAgent = h.liveAgents.get('m1')
+  const read = async () => {
+    const response = await h.call('session-controls', { sessionId: 'm1' })
+    assert.equal(response.body.ok, true)
+    assert.deepEqual(response.body.value.contextBreakdown, contextBreakdown)
+    return response.body.value.contextPressure
+  }
+  for (const live of [false, true]) {
+    if (live) h.liveAgents.set('m1', liveAgent)
+    else h.liveAgents.delete('m1')
+    report = { used: 275500, size: 1000000 }
+    assert.deepEqual(await read(), { pressureTokens: 275500, projectedTokens: 275500, contextWindow: 1000000 })
+    report = { ...report, stale: true }
+    assert.equal(await read(), undefined, 'compaction hides the meter until the next CLI report')
+    report = undefined
+    assert.equal(await read(), undefined, 'cumulative projections are not a fallback for missing CLI usage')
+  }
+  assert.deepEqual(h.resolveAgentCalls, [])
+  bot.model = 'deepseek/deepseek-chat'
+  h.liveAgents.delete('m1')
+  assert.deepEqual(await read(), reportedPressure, 'model-backed cold sessions keep the DSH projection')
+})
+
+test('ContextMeter uses the cold Classic session route without waking its Agent', async (t) => {
+  const h = makeHarness()
+  t.after(h.stop)
+  const local = { provider: 'local-codex-cli', model: 'gpt-5.4' }
+  const model = { provider: 'deepseek', model: 'deepseek-chat' }
+  const projected = { pressureTokens: 1700000, projectedTokens: 1700000, contextWindow: 1000000 }
+  const breakdown = { systemTokens: 4200, toolsTokens: 36300, messageTokens: 235000 }
+  const values = { modelSelection: { lastUsed: local, next: model }, contextPressure: projected, contextBreakdown: breakdown }
+  h.ctx.get('sessionQuery').observeSession = async () => ({ projections: { values } })
+  // Without a CLI-reported window, successful lookup proves resolveWindow also gets the cold route.
+  h.ctx.llm.resolveModelInfo = async (provider, name) =>
+    provider === local.provider && name === local.model ? { context: { contextWindow: 500000 } } : undefined
+  let report = { used: 275500 }
+  h.rt.localAgentContext = id => id === 'classic-cold' ? report : undefined
+  const read = async () => {
+    const response = await h.call('session-controls', { sessionId: 'classic-cold' })
+    assert.equal(response.body.ok, true)
+    assert.deepEqual(response.body.value.contextBreakdown, breakdown)
+    return response.body.value.contextPressure
+  }
+  const occupancy = { pressureTokens: 275500, projectedTokens: 275500, contextWindow: 500000 }
+  assert.deepEqual(await read(), occupancy, 'last-used CLI route wins over a queued model change')
+  report = { ...report, stale: true }
+  assert.equal(await read(), undefined)
+  report = undefined
+  assert.equal(await read(), undefined)
+
+  report = { used: 275500 }
+  values.modelSelection = { lastUsed: model, next: local }
+  assert.deepEqual(await read(), projected, 'the last-used API model keeps its projection despite a queued CLI change')
+  values.modelSelection = { next: local }
+  assert.deepEqual(await read(), occupancy, 'a cold session with no last-used model falls back to the next route')
+
+  h.ctx.get('sessionProjections').snapshot = () => ({ values })
+  h.liveAgents.set('classic-cold', { session: { id: 'classic-cold', requestHeader: () => ({ config: model }) } })
+  assert.deepEqual(await read(), projected, 'the warm session header still determines the route')
+  assert.deepEqual(h.resolveAgentCalls, [])
+})
+
+test('ContextMeter trusts a cold group member session route over its Bot defaults', async (t) => {
+  const h = makeHarness({
+    rooms: {
+      r1: { id: 'r1', name: 'War Room', named: true, members: ['m1'], sessions: { m1: 'g-m1' }, createdAt: 1 },
+    },
+  })
+  t.after(h.stop)
+  await h.rt.load()
+  const { m1: bot } = h.rt.state.bots
+  const local = { provider: 'local-codex-cli', model: 'gpt-5.4' }
+  const model = { provider: 'deepseek', model: 'deepseek-chat' }
+  const projected = { pressureTokens: 1700000, contextWindow: 1000000 }
+  const values = { modelSelection: { lastUsed: local, next: model }, contextPressure: projected }
+  h.ctx.get('sessionQuery').observeSession = async () => ({ projections: { values } })
+  h.rt.localAgentContext = id => id === 'g-m1' ? { used: 16000, size: 128000 } : undefined
+  const read = async () => {
+    const response = await h.call('session-controls', { sessionId: 'g-m1' })
+    assert.equal(response.body.ok, true)
+    return response.body.value.contextPressure
+  }
+  const occupancy = { pressureTokens: 16000, projectedTokens: 16000, contextWindow: 128000 }
+  bot.model = 'deepseek/deepseek-chat'
+  assert.deepEqual(await read(), occupancy)
+  bot.model = 'local-codex-cli/gpt-5.4'
+  values.modelSelection = { lastUsed: model, next: local }
+  assert.deepEqual(await read(), projected, 'an old CLI report does not replace a model-backed projection')
+  delete values.modelSelection
+  assert.deepEqual(await read(), occupancy, 'missing projection still falls back to the owning Bot')
+  assert.deepEqual(h.resolveAgentCalls, [])
 })
 
 test('Batch 3 host: Chinese command aliases, todos/goal/context projections, session-feedback, and binary POST /api/bot/upload', async (t) => {

@@ -27657,14 +27657,15 @@ var normalizeDraftQuotes = (quotes) => {
     const quote = typeof item?.quote === "string" ? item.quote.trim() : "";
     if (quote === "") continue;
     const note = typeof item?.note === "string" ? item.note.trim() : "";
-    out.push({ quote, note });
+    const id = typeof item?.id === "string" && item.id !== "" ? item.id : void 0;
+    out.push({ quote, note, ...id ? { id } : {} });
   }
   return out;
 };
 var draftQuotesEqual = (a, b2) => {
   if (a.length !== b2.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i].quote !== b2[i].quote || a[i].note !== b2[i].note) return false;
+    if (a[i].id !== b2[i].id || a[i].quote !== b2[i].quote || a[i].note !== b2[i].note) return false;
   }
   return true;
 };
@@ -34841,6 +34842,46 @@ function needsIdleSample(computer, settings) {
   return Object.values(computer?.bots ?? {}).some((entry) => entry?.waitingFor === "user-idle") || Object.values(settings?.bots ?? {}).some((bot) => bot?.level === "foreground" || bot?.level === "full");
 }
 
+// src/client/send-request.js
+function newSendRequestId() {
+  return globalThis.crypto?.randomUUID?.() ?? `send-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+function updateSendRequest(request2, error) {
+  const details = error?.details;
+  if (error?.code !== "bot/unavailable" || typeof details?.requestId !== "string" || details.requestId.trim() === "") return false;
+  request2.requestId = details.requestId;
+  request2.restageAttachments = details.restageAttachments === true;
+  return true;
+}
+async function sendDraft(send, draft, sessionId, text) {
+  const previous = draft.current;
+  const request2 = previous?.sessionId === sessionId && previous.text === text ? previous : { sessionId, text, requestId: newSendRequestId() };
+  draft.current = request2;
+  await send(sessionId, text, { request: request2 });
+  if (draft.current === request2) draft.current = null;
+}
+
+// src/client/side-file-registry.js
+var sessions = /* @__PURE__ */ new Map();
+var KEY_SEP = "";
+var sessionKey = (tab) => `${tab.sessionId ?? ""}${KEY_SEP}${tab.key}`;
+function sessionAt(key) {
+  return sessions.get(key);
+}
+function rememberSession(key, session) {
+  sessions.set(key, session);
+  return session;
+}
+function dropSession(tabKey, sessionId) {
+  const own = (key) => key.endsWith(`${KEY_SEP}${tabKey}`) && (sessionId === void 0 || key.startsWith(`${sessionId}${KEY_SEP}`));
+  for (const key of [...sessions.keys()]) {
+    if (own(key)) {
+      sessions.get(key)?.stop();
+      sessions.delete(key);
+    }
+  }
+}
+
 // src/client/team-core/actions.js
 function sectionFoldWrites() {
   const saved = /* @__PURE__ */ new Map();
@@ -34986,7 +35027,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
           if (state.rightPanel !== void 0) return { ...state, details: null, view: "details", task: null, renaming: false, tab: null, side: null };
         }
         if (subjectOf(snap, state.details) === subjectOf(snap, id)) return { ...state, details: id };
-        const view = state.view === "workspace" ? state.rightPanel !== void 0 && !hasWorkspace ? "details" : "workspace" : state.view === "browser" && snap.byId[id] === void 0 ? "details" : state.view === "side" && !(snap.sideChats?.[snap.byId[id]?.id] ?? []).some((chat) => chat?.id === state.side) ? "details" : state.view === "task" ? "details" : state.view;
+        const view = state.view === "workspace" ? state.rightPanel !== void 0 && !hasWorkspace ? "details" : "workspace" : state.view === "browser" && snap.byId[id] === void 0 ? "details" : state.view === "side" && !(snap.sideChats?.[snap.byId[id]?.id] ?? []).some((chat) => chat?.id === state.side) ? "details" : state.view === "task" ? "details" : isFileApp(state.view) && !(state.fileTabs?.[subjectOf(snap, id)] ?? []).some((tab) => tab.key === state.fileTab) ? "details" : state.view;
         return { ...state, details: id, view, task: null, renaming: false, tab: null };
       });
     },
@@ -35027,9 +35068,71 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     beginAgentRename: (sessionId) => ui.set((state) => ({ ...state, renameAgent: sessionId })),
     endAgentRename: () => ui.set((state) => state.renameAgent ? { ...state, renameAgent: null } : state),
     setPanelView: (view) => {
-      if (view !== "details" && view !== "browser" && view !== "side" && view !== "task" && view !== "workspace") return;
+      if (!isSideApp(view) && view !== "workspace") return;
       ui.set((state) => state.details && state.view !== view ? { ...state, view, ...view === "details" ? { tab: null } : {}, panelYield: yieldTo(state, view) } : state);
     },
+    // The Canvas and Reader tabs of a subject. A descriptor from a card, a tool result or
+    // an unconsumed open names the file; the host proves it again on every read. `auto`
+    // opens never move the user off the conversation they are in: they only touch the
+    // panel of the subject they belong to.
+    openSideApp: async (sessionId, descriptor, { auto = false, reopen = false } = {}) => {
+      const parsed = parseDescriptor(descriptor);
+      if (parsed === void 0) throw new Error("This card has no file to open.");
+      const tab = tabFromDescriptor(parsed, sessionId);
+      if (reopen) await call2("side-app-open", reopenBody(tab));
+      const snap = roster.getSnapshot();
+      const subject = subjectOf(snap, sessionId);
+      let full2 = false;
+      let replacedSessionId = null;
+      ui.set((state) => {
+        const own = state.fileTabs?.[subject] ?? [];
+        const prev = own.find((item) => item.key === tab.key);
+        const result = openFileTab(own, tab);
+        full2 = result.full;
+        if (result.full) return state;
+        if (prev && prev.sessionId && tab.sessionId && prev.sessionId !== tab.sessionId) replacedSessionId = prev.sessionId;
+        const keep = auto && state.details && subjectOf(snap, state.details) !== subject;
+        return {
+          ...state,
+          fileTabs: { ...state.fileTabs, [subject]: result.tabs },
+          ...keep ? {} : { details: state.details && subjectOf(snap, state.details) === subject ? state.details : sessionId, view: tab.app, fileTab: tab.key, renaming: false, tab: null, panelYield: yieldTo(state, tab.app) }
+        };
+      });
+      if (replacedSessionId !== null) dropSession(tab.key, replacedSessionId);
+      if (full2) throw new Error(`Close a file tab first: a panel holds at most ${FILE_TABS_MAX}.`);
+      return tab;
+    },
+    activateSideApp: (sessionId, key) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId);
+        const found = (state.fileTabs?.[subject] ?? []).find((tab) => tab.key === key);
+        if (!found) return state;
+        return { ...state, details: sessionId, view: found.app, fileTab: key, renaming: false, tab: null, panelYield: yieldTo(state, found.app) };
+      });
+    },
+    closeSideAppTab: (sessionId, key) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId);
+        const own = state.fileTabs?.[subject] ?? [];
+        const closing = own.find((tab) => tab.key === key);
+        if (closing === void 0) return state;
+        dropSession(key, closing.sessionId);
+        const rest = closeFileTab(own, key);
+        const leaving = state.fileTab === key && isFileApp(state.view);
+        return { ...state, fileTabs: { ...state.fileTabs, [subject]: rest }, ...leaving ? { view: "details", fileTab: null } : {} };
+      });
+    },
+    setSideAppMode: (sessionId, key, mode) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId);
+        const own = state.fileTabs?.[subject] ?? [];
+        return own.some((tab) => tab.key === key && tab.mode !== mode) ? { ...state, fileTabs: { ...state.fileTabs, [subject]: setTabMode(own, key, mode) } } : state;
+      });
+    },
+    // Text for a chat's composer: the Reader's "Add to chat". Like a quote, the composer
+    // takes it once and clears it.
+    draftInsert: (sessionId, text) => ui.set((state) => ({ ...state, draft: { sessionId: partFor(sessionId), text, token: Date.now() } })),
+    clearDraftInsert: (token) => ui.set((state) => state.draft?.token === token ? { ...state, draft: null } : state),
     openTaskDeck: (targetId, taskId = null) => {
       if (!targetId) return;
       ui.set((state) => ({ ...state, taskDeck: { targetId, taskId, token: Date.now() }, approvalOpen: null, goalOpen: null, goalCompose: null, menu: null, palette: null }));
@@ -35076,7 +35179,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
       return after(call2("side-close", { chatId }));
     },
     closePanel: () => {
-      ui.set((state) => state.details || state.rightPanel ? { ...state, details: null, ...state.rightPanel !== void 0 ? { rightPanel: null } : {}, view: "details", renaming: false, tab: null, side: null, task: null } : state);
+      ui.set((state) => state.details || state.rightPanel ? { ...state, details: null, ...state.rightPanel !== void 0 ? { rightPanel: null } : {}, view: "details", renaming: false, tab: null, side: null, task: null, fileTab: null } : state);
     },
     quote: (sessionId, text) => ui.set((state) => ({ ...state, quote: { sessionId, text, token: Date.now() } })),
     // A long paste becomes a card; its text stays here until it goes back into the box.
@@ -35222,13 +35325,36 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     roomTodoCheck: (roomId, id, done) => after(call2("room-todo", { roomId, id, done })),
     roomTodoRemove: (roomId, id) => after(call2("room-todo", { roomId, id, action: "remove" })),
     roomTodoClear: (roomId) => after(call2("room-todo", { roomId, action: "clear" })),
-    send: (sessionId, text, options = {}) => after(call2("send", {
-      sessionId: partFor(sessionId),
-      text,
-      ...options.mode === "steer" || options.mode === "queue" ? { mode: options.mode } : {},
-      ...options.images?.length ? { images: options.images } : {},
-      ...options.files?.length ? { files: options.files } : {}
-    })),
+    send: (sessionId, text, options = {}) => {
+      const request2 = options.request ?? { requestId: options.requestId ?? newSendRequestId() };
+      const payload = {
+        sessionId: partFor(sessionId),
+        text,
+        requestId: request2.requestId,
+        ...options.mode === "steer" || options.mode === "queue" ? { mode: options.mode } : {},
+        ...options.images?.length ? { images: options.images } : {},
+        ...options.files?.length ? { files: options.files } : {}
+      };
+      const dispatch = async (body) => {
+        const result = await call2("send", body);
+        if (result !== true) throw new Error(t("Request failed"));
+        return result;
+      };
+      const send = async () => {
+        try {
+          return await dispatch(payload);
+        } catch (error) {
+          if (!updateSendRequest(request2, error) || options.requestId || request2.restageAttachments) throw error;
+          try {
+            return await dispatch({ ...payload, requestId: request2.requestId });
+          } catch (retryError) {
+            updateSendRequest(request2, retryError);
+            throw retryError;
+          }
+        }
+      };
+      return after(send());
+    },
     stageImage: (mediaType, data, name, signal) => call2("stage-image", { mediaType, data, ...name ? { name } : {} }, signal),
     stageFile: (name, data, mediaType, signal) => call2("stage-file", { name, data, ...mediaType ? { mediaType } : {} }, signal),
     stopChat: (botId) => after(call2("stop-chat", { botId })),
@@ -35320,6 +35446,10 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     phonePair: () => after(call2("phone-pair")),
     phonePairCancel: () => after(call2("phone-pair-cancel")),
     phoneRemove: (id) => after(call2("phone-remove", { id })),
+    cloudAuthStatus: (refresh = false) => call2("cloud-auth-status", { refresh }),
+    cloudAuthStart: (provider) => after(call2("cloud-auth-start", { provider })),
+    cloudAuthCancel: () => after(call2("cloud-auth-cancel")),
+    cloudAuthSignOut: () => after(call2("cloud-auth-signout")),
     apiSet: (settings) => after(call2("api-set", settings)),
     apiTokenCreate: (payload) => after(call2("api-token-create", payload)),
     apiTokenUpdate: (keyId, patch) => after(call2("api-token-update", { keyId, ...patch })),
@@ -35399,7 +35529,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     dismissToast: (token) => ui.set((state) => state.toast && (token === void 0 || state.toast.token === token) ? { ...state, toast: null } : state),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === void 0 || !Number.isFinite(turn) || !Number.isFinite(time)) return;
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set;
+      update((state) => {
         const turns2 = state[sessionId] ?? {};
         const entry = turns2[turn] ?? {};
         const next = key === "first" && entry.first !== void 0 ? Math.min(entry.first, time) : time;
@@ -35409,7 +35540,8 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
     },
     noteTurnPeer: (sessionId, turn, peerId) => {
       if (sessionId === void 0 || !Number.isFinite(turn)) return;
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set;
+      update((state) => {
         const turns2 = state[sessionId] ?? {};
         const entry = turns2[turn] ?? {};
         if (entry.peer === peerId) return state;
@@ -86905,6 +87037,19 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [draft, setDraft] = (0, import_react109.useState)(mode === "create" ? { name: "", fromList: false, sectionId } : null);
   const inputRef = (0, import_react109.useRef)(null);
   const messageRef = (0, import_react109.useRef)(null);
+  const pendingSend = (0, import_react109.useRef)({ current: null });
+  const pendingRoom = (0, import_react109.useRef)(null);
+  const send = async (sessionId, text, draftSend) => {
+    await sendDraft(actions.send, draftSend, sessionId, text);
+    return pendingSend.current === draftSend;
+  };
+  const roomFor = async (members, options2) => {
+    const key = JSON.stringify([members, options2]);
+    if (pendingRoom.current?.key === key) return pendingRoom.current.room;
+    const room2 = await actions.createRoom(members, options2);
+    pendingRoom.current = { key, room: room2 };
+    return room2;
+  };
   const draftText = () => `${message}${pasted?.text ?? ""}`;
   const close = () => actions.closeOverlay();
   useEscape(close);
@@ -86947,10 +87092,12 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
       pick2(bot);
       return;
     }
+    const draftSend = pendingSend.current;
+    const text = draftText().trim();
     if (bot.hidden || sectionId && bot.sectionId !== sectionId) {
       await actions.setFlags(bot.id, { ...bot.hidden ? { hidden: false } : {}, ...sectionId ? { sectionId } : {} });
     }
-    if (draftText().trim()) await actions.send(bot.id, draftText().trim());
+    if (text && !await send(bot.id, text, draftSend)) return;
     actions.openSession(bot.id);
     close();
   });
@@ -86966,14 +87113,16 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   };
   const makeGroup = async () => {
     if (admin === null || picked.length === 0) return;
+    const draftSend = pendingSend.current;
     const text = draftText().trim();
-    const room2 = await actions.createRoom([admin, ...picked], { admin, ...sectionId ? { sectionId } : {}, ...text ? {} : { greet: true } });
-    if (text) await actions.send(room2.id, text);
+    const room2 = await roomFor([admin, ...picked], { admin, ...sectionId ? { sectionId } : {}, ...text ? {} : { greet: true } });
+    if (text && !await send(room2.id, text, draftSend)) return;
     actions.openSession(room2.id);
     close();
   };
   const createGroup = () => run2(makeGroup);
   const sendMessage = () => run2(async () => {
+    const draftSend = pendingSend.current;
     const text = draftText().trim();
     if (group && admin !== null) {
       await makeGroup();
@@ -86982,13 +87131,13 @@ function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     if (text === "" || picked.length === 0) return;
     if (picked.length === 1) {
       if (sectionId) await actions.setFlags(picked[0], { sectionId });
-      await actions.send(picked[0], text);
+      if (!await send(picked[0], text, draftSend)) return;
       actions.openSession(picked[0]);
       close();
       return;
     }
-    const room2 = await actions.createRoom(picked, sectionId ? { sectionId } : {});
-    await actions.send(room2.id, text);
+    const room2 = await roomFor(picked, sectionId ? { sectionId } : {});
+    if (!await send(room2.id, text, draftSend)) return;
     actions.openSession(room2.id);
     close();
   });
@@ -87157,7 +87306,10 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
             setPasted(null);
             messageRef.current?.focus();
           },
-          onRemove: () => setPasted(null)
+          onRemove: () => {
+            if (message.trim() === "") pendingSend.current = { current: null };
+            setPasted(null);
+          }
         })),
         (0, import_react109.createElement)(
           "div",
@@ -87169,7 +87321,11 @@ ${listed}`, { axis: "y", ...QUICK_EDGES });
             value: message,
             placeholder,
             "aria-label": placeholder,
-            onChange: (event) => setMessage(event.target.value),
+            onChange: (event) => {
+              const next = event.target.value;
+              if (`${next}${pasted?.text ?? ""}`.trim() === "") pendingSend.current = { current: null };
+              setMessage(next);
+            },
             onPaste: (event) => {
               if ((event.clipboardData?.files?.length ?? 0) > 0) return;
               const kept = foldPastedText(event.clipboardData?.getData("text/plain") ?? "");
@@ -89615,27 +89771,6 @@ function openerBeforeOpen({ panel, active }) {
   if (active === null || active === void 0) return null;
   if (panel?.contains?.(active)) return null;
   return active;
-}
-
-// src/client/side-file-registry.js
-var sessions = /* @__PURE__ */ new Map();
-var KEY_SEP = "";
-var sessionKey = (tab) => `${tab.sessionId ?? ""}${KEY_SEP}${tab.key}`;
-function sessionAt(key) {
-  return sessions.get(key);
-}
-function rememberSession(key, session) {
-  sessions.set(key, session);
-  return session;
-}
-function dropSession(tabKey, sessionId) {
-  const own = (key) => key.endsWith(`${KEY_SEP}${tabKey}`) && (sessionId === void 0 || key.startsWith(`${sessionId}${KEY_SEP}`));
-  for (const key of [...sessions.keys()]) {
-    if (own(key)) {
-      sessions.get(key)?.stop();
-      sessions.delete(key);
-    }
-  }
 }
 
 // src/client/side-file-source.js
@@ -93875,6 +94010,7 @@ function TextSelectionAction({
   const [copied, setCopied] = (0, import_react127.useState)(false);
   const field = (0, import_react127.useRef)(null);
   const pending = (0, import_react127.useRef)(false);
+  const pendingSend = (0, import_react127.useRef)(null);
   const closeTimer = (0, import_react127.useRef)(null);
   const mountedRef = (0, import_react127.useRef)(true);
   (0, import_react127.useEffect)(() => {
@@ -93966,7 +94102,7 @@ function TextSelectionAction({
     pending.current = true;
     setSending(true);
     try {
-      await actions.send(sessionId, annotatedMessage(text, annotation));
+      await sendDraft(actions.send, pendingSend, sessionId, annotatedMessage(text, annotation));
       if (!mountedRef.current) return;
       close();
     } catch (error) {

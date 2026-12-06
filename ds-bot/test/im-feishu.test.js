@@ -514,12 +514,14 @@ test('images arriving together after expiry share one token refresh', async (t) 
   // Slow token replies make a second refresh overtake the first download
   // deterministically; the fake only accepts its newest token.
   fake.slowTokens(50)
-  const image = (id) => fake.dataFrame('event', message({
-    chat_type: 'p2p', chat_id: 'oc_1', message_id: id, message_type: 'image',
+  // The two images belong to different chats: only then do their downloads run
+  // concurrently, and sharing one refresh is what keeps the count at two.
+  const image = (id, chat) => fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: chat, message_id: id, message_type: 'image',
     content: JSON.stringify({ image_key: `key_${id}` }),
   }), { messageId: id })
-  fake.push(ws, image('om_1'))
-  fake.push(ws, image('om_2'))
+  fake.push(ws, image('om_1', 'oc_1'))
+  fake.push(ws, image('om_2', 'oc_2'))
   await until(() => messages.length === 2)
   assert.equal(fake.tokens.length, 2, 'two expired downloads share the one refresh')
   assert.equal(messages[0].images.length, 1)
@@ -856,4 +858,177 @@ test('a CRLF card ending in a code block closes the fence again', async (t) => {
   const keptCrlf = body.slice(0, -'\n— Yes'.length)
   assert.equal((keptCrlf.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
   assert.ok(keptCrlf.includes('git status'), 'the command the card asks about stays whole')
+})
+
+// A photo followed by a quick text used to overtake: each frame was dispatched
+// concurrently, so the text reached onMessage while the image was still
+// downloading and the chat read the two in reverse. One chat now runs its
+// events in arrival order, while other chats never wait on it.
+test('a slow image download cannot let a later same-chat message overtake it', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: '帮看这张图' }),
+  }), { messageId: 'fm_fast' }))
+  // The text is pure local work: if frames still raced it would arrive now.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(messages.length, 0, 'the text waits behind the image download of its own chat')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+  assert.equal(messages[0].images.length, 1)
+})
+
+test('a blocked download in one chat never holds back another chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_2', message_id: 'om_other', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_other' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_other'))
+  assert.ok(arrived, 'the other chat arrives without waiting for the blocked download')
+  assert.equal(arrived.text, 'hi')
+})
+
+test('a failing message handler does not stall the next message of the chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'om_bad') throw new Error('boom')
+      messages.push(msg)
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_bad', message_type: 'text',
+    content: JSON.stringify({ text: 'first' }),
+  }), { messageId: 'fm_bad' }))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_good', message_type: 'text',
+    content: JSON.stringify({ text: 'second' }),
+  }), { messageId: 'fm_good' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_good'))
+  assert.ok(arrived, 'the message after the failing one still arrives')
+  assert.equal(arrived.text, 'second')
+  assert.ok(warnings.some(warning => /boom/.test(warning)), 'the failure was logged')
+})
+
+// The ACK is protocol, not chat: it answers the frame the moment it arrives.
+// A download stalled inside the per-chat queue must never hold back the ACKs
+// of the frames that arrive behind it, or the server would retry and drop the
+// connection over a slow CDN.
+test('a frame is ACKed at once even while an earlier frame is stuck in its download', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const acked = (frameId) => fake.frames.some(({ frame }) => frame.method === 1
+    && frame.headers.some(h => h.key === 'biz_rt')
+    && frame.headers.some(h => h.key === 'message_id' && h.value === frameId))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_fast' }))
+  // The second frame's chat delivery is stuck behind the download, but its ACK
+  // is already on the wire — neither frame waits in the protocol.
+  assert.equal(await until(() => acked('fm_fast'), 20), true, 'the queued frame was ACKed without waiting for the download')
+  assert.equal(await until(() => acked('fm_slow'), 1), true, 'the downloading frame was ACKed too')
+  assert.equal(messages.length, 0, 'the chat delivery itself still waits behind the download')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+})
+
+// A data frame whose payload parses to null — or does not parse at all — is not
+// an event: reading .event off it inside the socket listener threw uncaught and
+// could tear the process down. The frame is dropped with a warning, and the
+// frames behind it still dispatch.
+test('a null or malformed frame payload is dropped with a warning, not an uncaught throw', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // JSON.stringify(null) is the string 'null': valid JSON, but no event object.
+  fake.push(ws, fake.dataFrame('event', null, { messageId: 'fm_null' }))
+  const malformed = fake.dataFrame('event', { header: { event_type: 'im.message.receive_v1' } }, { messageId: 'fm_bad' })
+  malformed.payload = Buffer.from('{not json')
+  fake.push(ws, malformed)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_alive', message_type: 'text',
+    content: JSON.stringify({ text: 'still here' }),
+  }), { messageId: 'fm_alive' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_alive'))
+  assert.ok(arrived, 'the listener survived the bad frames and still dispatches')
+  assert.equal(arrived.text, 'still here')
+  assert.ok(warnings.length >= 2, 'both bad frames were logged')
+  assert.ok(warnings.some(warning => /not an object/.test(warning)), 'the null payload was diagnosed')
 })

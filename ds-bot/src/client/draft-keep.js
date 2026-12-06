@@ -123,7 +123,8 @@ const normalizeDraftQuotes = (quotes) => {
     const quote = typeof item?.quote === 'string' ? item.quote.trim() : ''
     if (quote === '') continue
     const note = typeof item?.note === 'string' ? item.note.trim() : ''
-    out.push({ quote, note })
+    const id = typeof item?.id === 'string' && item.id !== '' ? item.id : undefined
+    out.push({ quote, note, ...(id ? { id } : {}) })
   }
   return out
 }
@@ -131,7 +132,7 @@ const normalizeDraftQuotes = (quotes) => {
 const draftQuotesEqual = (a, b) => {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i].quote !== b[i].quote || a[i].note !== b[i].note) return false
+    if (a[i].id !== b[i].id || a[i].quote !== b[i].quote || a[i].note !== b[i].note) return false
   }
   return true
 }
@@ -169,7 +170,7 @@ export function readDraftText(chatId, storage = globalThis.localStorage) {
  * Read the saved structured quote/annotation chips for `chatId` from browser storage.
  * @param {string} chatId
  * @param {Storage} [storage]
- * @returns {{ quote: string, note: string }[]}
+ * @returns {{ id?: string, quote: string, note: string }[]}
  */
 export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
   if (typeof chatId !== 'string' || chatId === '') return []
@@ -249,7 +250,7 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
 
 /**
  * Keep the draft of a chat's current part. A send or a cleared box leaves nothing.
- * @param {{ chatId: string, part: string, text: string, files: readonly { kind: string, file: File }[], quotes?: readonly { quote: string, note?: string }[] }} draft
+ * @param {{ chatId: string, part: string, text: string, files: readonly { kind: string, file: File }[], quotes?: readonly { id?: string, quote: string, note?: string }[] }} draft
  * @param {Storage} [storage]
  * @param {{ deferMs?: number }} [options]
  */
