@@ -490,8 +490,20 @@ export function install(rt) {
   const pendingRoomActivityFlushes = new Map()
   const notePendingRoomActivityFlush = (key, patch) => {
     const prev = pendingRoomActivityFlushes.get(key) ?? {}
+    const next = { ...prev, ...patch }
+    if (patch.jobSession !== undefined || prev.jobSessions !== undefined) {
+      const sessions = new Set(prev.jobSessions ?? [])
+      if (patch.jobSession !== undefined) sessions.add(patch.jobSession)
+      next.jobSessions = sessions
+      delete next.jobSession
+    }
+    if (patch.jobIds !== undefined || prev.jobIds !== undefined) {
+      const ids = new Set(prev.jobIds ?? [])
+      for (const id of patch.jobIds ?? []) ids.add(id)
+      next.jobIds = ids
+    }
     pendingRoomActivityFlushes.delete(key)
-    pendingRoomActivityFlushes.set(key, { ...prev, ...patch })
+    pendingRoomActivityFlushes.set(key, next)
     if (pendingRoomActivityFlushes.size > STOPPED_KEPT) {
       pendingRoomActivityFlushes.delete(pendingRoomActivityFlushes.keys().next().value)
     }
@@ -500,7 +512,9 @@ export function install(rt) {
     const cur = pendingRoomActivityFlushes.get(key)
     if (!cur) return
     delete cur[field]
-    if (!cur.jobSession && !cur.subagents && !cur.stateSave) pendingRoomActivityFlushes.delete(key)
+    if (!(cur.jobSessions?.size > 0) && !(cur.jobIds?.size > 0) && !cur.subagents && !cur.stateSave) {
+      pendingRoomActivityFlushes.delete(key)
+    }
   }
   rt.hasRoomActivityJobs = (id, turn) => roomActivityJobIds(id, turn).length > 0
   rt.canStopRoomActivity = (id, turn) => {
@@ -644,10 +658,11 @@ export function install(rt) {
         }
       }
     }
-    const cleared = clearQueuedToolJobNotices(sessionId, scopedJobIds, agent)
-    const liveAgent = agent ?? liveAgentInMemory(sessionId)
-    if (liveAgent?.session !== undefined) {
-      await ensureSessionInboxFlushed(ctx, liveAgent.session, {
+    const targetAgent = agent ?? liveAgentInMemory(sessionId)
+    const cleared = clearQueuedToolJobNotices(sessionId, scopedJobIds, targetAgent)
+    if (targetAgent?.session !== undefined) {
+      options?.onTargetSession?.(targetAgent.session)
+      await ensureSessionInboxFlushed(ctx, targetAgent.session, {
         markDirty: cleared > 0,
         label: `cleared tool-jobs notices for ${sessionId}`,
       })
@@ -947,7 +962,9 @@ export function install(rt) {
               markDirty: parentRemoved > 0,
               label: `cleared subagent notices for ${sessionId}`,
             })
+            clearPendingSubagentFlush(sessionId, parent.session)
           } catch (error) {
+            notePendingSubagentFlush(sessionId, parent.session)
             errors.push(error)
           }
         }
@@ -957,7 +974,9 @@ export function install(rt) {
               markDirty: false,
               label: `cleared subagent notices for ${sessionId}`,
             })
+            clearPendingSubagentFlush(sessionId, parentBefore.session)
           } catch (error) {
+            notePendingSubagentFlush(sessionId, parentBefore.session)
             errors.push(error)
           }
         }
@@ -995,20 +1014,66 @@ export function install(rt) {
       ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: true, sessionId, turn }) === true
       : false
     if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
+    const flushPendingRoomJobs = async () => {
+      const saved = pendingRoomActivityFlushes.get(flushKey)
+      if (!saved || (!(saved.jobSessions?.size > 0) && !(saved.jobIds?.size > 0))) return false
+      const sessionsToFlush = [...(saved.jobSessions ?? [])]
+      const currentAgent = liveAgentInMemory(sessionId)
+      if (currentAgent !== undefined && saved.jobIds?.size > 0) {
+        const clearedCurrent = clearQueuedToolJobNotices(sessionId, saved.jobIds, currentAgent)
+        if (clearedCurrent > 0 && currentAgent.session !== undefined) {
+          markSessionInboxDirty(currentAgent.session)
+          if (!sessionsToFlush.includes(currentAgent.session)) {
+            sessionsToFlush.push(currentAgent.session)
+            saved.jobSessions ??= new Set()
+            saved.jobSessions.add(currentAgent.session)
+          }
+        }
+      }
+      let firstErr
+      for (const targetSession of sessionsToFlush) {
+        try {
+          await ensureSessionInboxFlushed(ctx, targetSession, {
+            markDirty: false,
+            label: `cleared tool-jobs notices for ${sessionId}`,
+          })
+          saved.jobSessions?.delete(targetSession)
+        } catch (err) {
+          firstErr ??= err
+        }
+      }
+      if (firstErr !== undefined) throw firstErr
+      clearPendingRoomActivityFlush(flushKey, 'jobSessions')
+      clearPendingRoomActivityFlush(flushKey, 'jobIds')
+      return true
+    }
+    let flushedJobSession
     const jobTask = jobIds.size > 0
-      ? stopSessionJobs(sessionId, 'stopped in group', { jobIds, agent }).then(
-          (res) => { clearPendingRoomActivityFlush(flushKey, 'jobSession'); return res },
+      ? stopSessionJobs(sessionId, 'stopped in group', {
+          jobIds,
+          agent,
+          onTargetSession: (session) => { flushedJobSession = session },
+        }).then(
+          async (res) => {
+            if (pendingRoomActivityFlushes.get(flushKey)?.jobSessions?.size > 0) {
+              await flushPendingRoomJobs()
+            } else {
+              clearPendingRoomActivityFlush(flushKey, 'jobSessions')
+              clearPendingRoomActivityFlush(flushKey, 'jobIds')
+            }
+            return res
+          },
           (err) => {
-            const targetSession = (agent ?? liveAgentInMemory(sessionId))?.session
-            if (targetSession !== undefined) notePendingRoomActivityFlush(flushKey, { jobSession: targetSession })
+            const targetSession = flushedJobSession ?? (agent ?? liveAgentInMemory(sessionId))?.session
+            notePendingRoomActivityFlush(flushKey, {
+              ...(targetSession !== undefined ? { jobSession: targetSession } : {}),
+              jobIds,
+            })
             throw err
           },
         )
-      : (pendingFlush?.jobSession !== undefined
-          ? ensureSessionInboxFlushed(ctx, pendingFlush.jobSession, {
-              markDirty: false,
-              label: `cleared tool-jobs notices for ${sessionId}`,
-            }).then(() => { clearPendingRoomActivityFlush(flushKey, 'jobSession'); return true })
+      : ((pendingFlush?.jobSessions?.size > 0 || pendingFlush?.jobIds?.size > 0)
+          ? flushPendingRoomJobs()
           : Promise.resolve(false))
     const childTask = children.length > 0
       ? stopSubagents(sessionId, { childIds: children }).then(

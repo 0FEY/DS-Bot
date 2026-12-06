@@ -30,7 +30,7 @@ const { outputFiles } = await build({
       export { pendingFailedByChat, heldFailedUrls, hasPendingFailedAttachments, hasUnpersistedFailedSends, upsertFailedSend, deleteFailedSend, getFailedSends } from './ui/src/failed-send-bar.js'
       export { uploadAttachment } from './ui/src/upload.js'
       export { call } from '../ds-bot/src/client/api.js'
-      export { flushDrafts, forgetKeptFiles } from '../ds-bot/src/client/draft-keep.js'
+      export { flushDrafts, forgetKeptFiles, readDraftText, readDraftPendingSend } from '../ds-bot/src/client/draft-keep.js'
       export { requestWindowReload, hasUnsentReloadRisk } from '../ds-bot/src/client/reload-action.js'
       export { STORAGE } from '../ds-bot/src/client/storage.js'
     `,
@@ -3718,18 +3718,137 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
       assert.ok(sentIds.length >= 1)
       assert.equal(r.exports.hasUnsentReloadRisk(), true, 'failed pendingSend slot write must flag reload risk')
 
-      // Storage recovers and flushDrafts attaches pendingSend (advancing slot rev!).
+      // Storage recovers and flushDrafts attaches pendingSend (via rev-scoped sidecar).
       denySlotOnly = false
       r.exports.flushDrafts(storage)
       assert.equal(r.exports.hasUnsentReloadRisk(), false, 'flushDrafts must attach pendingSend and clear risk')
-      assert.equal(JSON.parse(map.get('ds-bot:drafts:slot:b1')).entry.pendingSend.requestId, sentIds[0])
+      const midCold = makeIso(storage, unavailFetch)
+      assert.equal(midCold.exports.readDraftPendingSend('b1', storage)?.pendingSend?.requestId, sentIds[0])
 
       // Durable send-confirmed for original request MUST clear BOTH composer UI AND persisted slot!
       team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], durable: true })
       await tick(); tree = inst.render()
       assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '')
-      assert.equal(JSON.parse(map.get('ds-bot:drafts:slot:b1')).deleted, true, 'confirmed send after flushDrafts pendingSend attach must tombstone persisted slot')
+      const afterCold = makeIso(storage, unavailFetch)
+      assert.equal(afterCold.exports.readDraftText('b1', storage), '', 'confirmed send after flushDrafts pendingSend attach must clear persisted draft')
+      assert.equal(afterCold.exports.readDraftPendingSend('b1', storage), null)
       assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1, undefined, 'confirmed send must clear manifest mirror too')
+    } finally {
+      inst.unmount()
+    }
+  }
+
+  // --- R58 P1-2(a): Stale manifest storage event after mirror failure must NEVER make an edit back to v1 look like a no-op ---
+  {
+    const map = new Map()
+    let denyMirror = false
+    const storage = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denyMirror && k === 'ds-bot:drafts') throw new Error('MirrorQuotaError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const baseFetch = async (url) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const r = makeIso(storage, baseFetch)
+    const team = makeTeam()
+    const inst = mountIso(r.exports.Chat, { sessionId: 'b1', team })
+    try {
+      let tree = inst.render(); await tick(); tree = inst.render()
+      // 1. Save v1 (slot + manifest both have v1).
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'v1 text', selectionStart: 7 } })
+      tree = inst.render()
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'v1 text')
+
+      // 2. Edit v1 -> v2 with mirror write failing (slot has v2, manifest stays stale v1).
+      denyMirror = true
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'v2 text', selectionStart: 7 } })
+      tree = inst.render()
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'v1 text', 'manifest stays stale v1')
+
+      // 3. Another chat saves and dispatches a storage event carrying stale v1 for b1!
+      denyMirror = false
+      const staleWithOther = JSON.stringify({ ...JSON.parse(map.get('ds-bot:drafts')), other: { part: 'o1', text: 'other chat' } })
+      map.set('ds-bot:drafts', staleWithOther)
+      r.dispatchStorage('ds-bot:drafts', staleWithOther)
+
+      // 4. User edits v2 BACK to v1 -> MUST commit v1 to authoritative slot (not skip as no-op)!
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'v1 text', selectionStart: 7 } })
+      tree = inst.render()
+      const cold = makeIso(storage, baseFetch)
+      assert.equal(cold.exports.readDraftText('b1', storage), 'v1 text', 'editing v2 back to v1 after stale manifest event must persist v1 to slot')
+      assert.equal(r.exports.hasUnsentReloadRisk(), false)
+    } finally {
+      inst.unmount()
+    }
+  }
+
+  // --- R58 P1-3: Durable send-confirmed BEFORE flushDrafts settles failed pendingSend attach so recovery never resurrects confirmed draft ---
+  for (const mode of ['pending-only-fault', 'total-slot-fault']) {
+    const map = new Map()
+    let faultActive = false
+    const storage = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (faultActive) {
+          if (mode === 'pending-only-fault' && (String(k).includes(':ps:') || String(v).includes('pendingSend'))) {
+            throw new Error('PendingSendQuotaError')
+          }
+          if (mode === 'total-slot-fault' && String(k).startsWith('ds-bot:drafts:slot:')) {
+            throw new Error('TotalSlotQuotaError')
+          }
+        }
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const sentIds = []
+    const unavailFetch = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        sentIds.push(body.payload.requestId)
+        faultActive = true
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'unavailable', details: { requestId: body.payload.requestId } } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const r = makeIso(storage, unavailFetch)
+    const team = makeTeam({ sendImpl: (sid, text, opts = {}) => r.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst = mountIso(r.exports.Chat, { sessionId: 'b1', team })
+    try {
+      let tree = inst.render(); await tick(); tree = inst.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: `confirm before flush ${mode}`, selectionStart: 25 } })
+      tree = inst.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); await tick(); tree = inst.render()
+      assert.ok(sentIds.length >= 1)
+      assert.equal(r.exports.hasUnsentReloadRisk(), true)
+
+      // Durable send-confirmed arrives BEFORE storage recovers / BEFORE flushDrafts()!
+      team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], durable: true })
+      await tick(); tree = inst.render()
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '')
+
+      // Now storage recovers and flushDrafts() runs -> MUST NOT re-persist pendingSend or leave old draft!
+      faultActive = false
+      r.exports.flushDrafts(storage)
+      assert.equal(r.exports.hasUnsentReloadRisk(), false)
+      const cold = makeIso(storage, unavailFetch)
+      assert.equal(cold.exports.readDraftText('b1', storage), '', `${mode}: cold read after recovery + flushDrafts must be empty`)
+      assert.equal(cold.exports.readDraftPendingSend('b1', storage), null, `${mode}: confirmed requestId must NEVER be persisted back`)
     } finally {
       inst.unmount()
     }
