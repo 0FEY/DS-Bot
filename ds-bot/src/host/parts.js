@@ -3154,16 +3154,37 @@ export function install(rt) {
       && entries.some(entry => entry.sessionId === oldSessionId && entry.agent !== undefined)
       ? `[Handoff · part ${targetPart.number}]\n`
       : undefined
+    const receiptSources = new Set([oldSessionId])
     const matchesExistingHandoff = (m) => {
       if (m?.source?.handoff !== true) return false
-      if (m.source.handoffFrom !== undefined && m.source.handoffFrom !== oldSessionId) return false
+      if (m.source.handoffFrom !== undefined && !receiptSources.has(m.source.handoffFrom)) return false
       if (expectedExchangeId !== undefined) return m.source.exchangeId === expectedExchangeId
       if (m.source.handoffFrom !== undefined) return true
       return legacyHeading !== undefined
         && (m.source.resume === true) === resume
         && textOf(m.content).startsWith(legacyHeading)
     }
-    const existing = inspectHandoffState(fresh, matchesExistingHandoff)
+    let existing = inspectHandoffState(fresh, matchesExistingHandoff)
+    if ((existing.state === 'missing' || existing.state === 'claimed') && expectedExchangeId !== undefined
+      && oldPart !== undefined && targetPart !== undefined) {
+      const intervening = parts.filter(part => part.number > oldPart.number && part.number < targetPart.number)
+      const candidates = new Set(intervening.map(part => part.sessionId))
+      if (candidates.size > 0 && inspectHandoffState(fresh, (m) => m?.source?.handoff === true
+        && m.source.exchangeId === expectedExchangeId && candidates.has(m.source.handoffFrom)).state !== 'missing') {
+        // An intervening part must have logged a receipt from the proven chain;
+        // sharing an exchange or a place in the same thread does not prove continuity.
+        for (const { sessionId } of intervening) {
+          const linkedFrom = session => session?.snapshotEvents?.(session.inheritedEventCount ?? 0)?.some((ev) => {
+            if (ev?.type !== 'user/message') return false
+            const source = ev.data?.source ?? ev.data?.message?.source
+            return source?.handoff === true && source.exchangeId === expectedExchangeId && receiptSources.has(source.handoffFrom)
+          })
+          const stored = await rt.inspectSession(sessionId, linkedFrom).catch(() => undefined)
+          if (stored?.value ?? linkedFrom((await rt.resolveLiveAgent(sessionId))?.session)) receiptSources.add(sessionId)
+        }
+        existing = inspectHandoffState(fresh, matchesExistingHandoff)
+      }
+    }
     if (existing.state === 'claimed') return false
     if (existing.state !== 'missing') {
       return confirmHandoffFlushed(fresh, matchesExistingHandoff, { requireDurable: sourceCorrupt })

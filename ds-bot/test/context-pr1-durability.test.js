@@ -1439,6 +1439,26 @@ test('held recovery rejects a corrupt part receipt tagged for another part of th
   assert.equal(host.archived.some(([id]) => id === 'b'), false)
 })
 
+for (const corrupt of [true, false]) {
+  test(`held recovery recognizes a same-exchange continuation via a logged predecessor receipt (${corrupt ? 'corrupt' : 'readable'} source, #3349)`, async (t) => {
+    const host = await makeCorruptHandoffChain(t)
+    if (!corrupt) host.ctx.sessionController.resolveAgent = async id => ({ agent: host.agentOf(id) })
+    delete host.rt.state.switching.s1
+    for (const [id, from] of [['s1', 'b'], ['s2', 's1']]) {
+      host.agentOf(id).session.snapshotEvents = () => [{
+        type: 'user/message',
+        data: { source: { kind: SOURCE_KIND, handoff: true, resume: true, exchangeId: 'ex-corrupt', handoffFrom: from } },
+      }]
+    }
+    await host.rt.save()
+    await host.rt.heldBack()
+
+    assert.deepEqual(host.agentOf('s2').calls, [], 'do not replay the original handoff on the final part')
+    assert.equal(host.state().switching.b, undefined)
+    assert.ok(host.archived.some(([id]) => id === 'b'))
+  })
+}
+
 test('held recovery settles a corrupt idle part using its tagged receipt without a pending exchange ID (#3349)', async (t) => {
   const host = await makeCorruptHandoffChain(t)
   host.rt.state.switching.b.handoffMeta = { resume: false }
