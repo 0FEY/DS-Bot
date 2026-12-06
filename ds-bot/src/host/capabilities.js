@@ -697,6 +697,17 @@ export function install(rt) {
     }
     if (mount?.fiber) await Promise.resolve().then(() => mount.fiber.dispose()).catch(() => {})
   }
+  const scopeCapabilityTools = (agent, prefixes) => {
+    for (const mount of mounts.get(agent)?.values() ?? []) {
+      for (const sync of mount.toolRegistrations ?? []) {
+        try {
+          sync(prefixes)
+        } catch (error) {
+          rt.warn('ds-bot: scoping capability tools for %s failed: %s', agent.session.id, error)
+        }
+      }
+    }
+  }
   const mountOne = async (agent, bot, agentMounts, name) => {
     const sessionId = agent.session.id
     const item = own(library(), name)
@@ -760,7 +771,37 @@ export function install(rt) {
       if (item.kind === 'mcp') {
         const tools = agent.ctx.tools
         const scopedTools = Object.create(tools ?? null)
-        scopedTools.register = (...args) => register(() => tools.register(...args))
+        const toolRegistrations = (mounted.toolRegistrations = new Set())
+        scopedTools.register = (definition, options) => register(() => {
+          let unregister
+          let visible = false
+          const sync = prefixes => {
+            const show = mounted.active && !prefixes.some(prefix => prefix && definition.name.startsWith(prefix))
+            if (visible === show) return
+            visible = show
+            if (show) {
+              try {
+                unregister = tools.register(definition, options)
+              } catch (error) {
+                visible = false
+                throw error
+              }
+            } else {
+              const remove = unregister
+              unregister = undefined
+              remove?.()
+            }
+          }
+          sync(rt.connectorOffFor?.(bot.id) ?? [])
+          toolRegistrations.add(sync)
+          return () => {
+            toolRegistrations.delete(sync)
+            const remove = unregister
+            unregister = undefined
+            visible = false
+            remove?.()
+          }
+        })
         mountContext = agent.ctx.extend({ tools: scopedTools })
       }
       const fiber = item.kind === 'skill' ? mountContext.plugin(plugin) : mountContext.plugin(plugin, config)
@@ -1180,6 +1221,7 @@ export function install(rt) {
     capabilityLibraryView: libraryView,
     capabilityStatusesView,
     reconcileCapabilities: reconcile,
+    scopeCapabilityTools,
     scheduleCapabilitiesReconcile: scheduleReconcile,
     ensureCapabilities,
     expandCapabilities: names => expandCapabilityNames(names, library()),

@@ -231,6 +231,46 @@ test('replacement Agents before disposal and delayed old agent/disposed events p
   ctx.emit('agent/disposed', { agent: newAgent })
 })
 
+test('Bot code-mode omits an agent-scoped MCP tool while its connector prefix is disabled', async t => {
+  const { ctx, agent } = await boot(t)
+  const botScope = createScope(ctx, agent)
+  agent.ctx = botScope.ctx
+  t.after(() => botScope.dispose())
+  const name = 'mcp__shared__search'
+  const register = (child, toolName) => child.tools.register(defineTool({
+    name: toolName, description: toolName, parameters: {},
+    output: { schema: { type: 'string' }, render: () => [] },
+    execute: async () => 'ok',
+  }))
+  await agent.ctx.plugin({
+    inject: ['tools'],
+    apply(child) {
+      register(child, name)
+      register(child, 'mcp__unrelated__search')
+    },
+  })
+  let prefixes = []
+  await ctx.plugin({
+    inject: codeMode.inject,
+    apply(child) {
+      const rt = {
+        ctx: child, isBotSession: id => id === agent.session.id,
+        selfOf: () => 'bot', connectorOffFor: () => prefixes, onSaved: () => () => {},
+      }
+      installBotCodeMode(rt, { ctx: child, plugin: codeMode, config: Config({}) })
+      rt.scopeCodeMode(agent)
+    },
+  })
+  const assemble = () => ctx.systemPrompt.assemble({ agent, scope: agent })
+  const sdk = prompt => prompt.sections.find(section => section.name === 'tools:code-mode').text
+  assert.match(sdk(await assemble()), /mcp__shared__search/)
+  prefixes = ['mcp__shared__']
+  const disabled = await assemble()
+  assert.match(sdk(disabled), /mcp__unrelated__search/)
+  assert.doesNotMatch(sdk(disabled), /mcp__shared__search/)
+  assert.equal(disabled.tools.some(tool => tool.name === name), false)
+})
+
 test('releaseEntry catches scope.dispose rejections, logs via rt.warn, and avoids unhandled rejections', async t => {
   const { ctx, register } = await boot(t)
   register('read')

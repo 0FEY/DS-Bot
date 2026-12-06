@@ -1678,10 +1678,26 @@ test('a prompt assembled during nested tools/change excludes the second Bot’s 
 test('an attached MCP capability sharing a disabled custom connector prefix does not abort a Bot turn', async (t) => {
   const root = new Context()
   await mountAgentLoopTestDependencies(root)
+  const name = 'mcp__shared__search'
+  const loader = { import: async () => ({
+    name: 'test-mcp-client',
+    inject: ['tools'],
+    apply(ctx, config) {
+      if (config.serverName !== 'shared') return
+      ctx.tools.register({
+        name,
+        description: 'Search the attached MCP server',
+        parameters: { type: 'object', properties: {} },
+        output: { schema: { type: 'string' }, render: () => [] },
+        execute: async () => 'ok',
+      })
+    },
+  }) }
   const host = start({
     ...TEAM,
-    connectors: { shared: { custom: { name: 'Shared', url: 'https://example.invalid/mcp' }, offFor: ['b'] } },
-  }, { systemPrompt: root.systemPrompt })
+    bots: { ...TEAM.bots, b: { ...TEAM.bots.b, capabilities: ['shared'] } },
+    capabilities: { items: { shared: { name: 'shared', kind: 'mcp', transport: 'stdio', command: 'test', approved: true } } },
+  }, { systemPrompt: root.systemPrompt, loader })
   t.after(async () => {
     await root.fiber.dispose()
     await host.stop()
@@ -1701,20 +1717,18 @@ test('an attached MCP capability sharing a disabled custom connector prefix does
   attachHostBuiltinFilters(root, host)
   root.on('llm/stream', host.ctx.listeners.get('llm/stream').find(listener => listener.name === 'plainConnectorSchemas'))
   const agent = await root.agentLoop.create(SessionId('b'), { provider: 'connector-collision-test', model: 'test' })
-  const name = 'mcp__shared__search'
-  agent.ctx.tools.register({
-    name,
-    description: 'Search the attached MCP server',
-    parameters: { type: 'object', properties: {} },
-    output: { schema: { type: 'string' }, render: () => [] },
-    execute: async () => 'ok',
-  })
-  assert.deepEqual(rt.connectorOffFor('b'), ['mcp__shared__'])
+  await host.ctx.listeners.get('agent/created').find(listener => listener.name === 'prepareCapabilities')({ agent })
   assert.ok(root.tools.definitions(agent).some(tool => tool.name === name))
+  await host.call('connector-add', { name: 'Shared', url: 'https://example.invalid/mcp' })
+  await host.call('connector-set', { id: 'shared', offFor: ['b'] })
+  assert.deepEqual(rt.connectorOffFor('b'), ['mcp__shared__'])
 
-  await assert.doesNotReject(root.systemPrompt.assemble({ agent, scope: agent }))
+  const assemble = () => root.systemPrompt.assemble({ agent, scope: agent })
+  assert.equal((await assemble()).tools.some(tool => tool.name === name), false)
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'Hello' }] }))
   await agent.whenIdle()
   assert.ok(offered?.includes('list_bots'), 'the turn reaches the model with its usual tools')
   assert.equal(offered.includes(name), false, 'the model does not receive the denied schema')
+  await host.call('connector-set', { id: 'shared', offFor: [] })
+  assert.ok((await assemble()).tools.some(tool => tool.name === name), 'switching on restores the capability tool')
 })

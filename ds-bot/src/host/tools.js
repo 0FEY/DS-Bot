@@ -2764,6 +2764,7 @@ export function install(rt) {
       const botId = rt.selfOf(agent.session?.id)
       const rawPrefixes = rt.connectorOffFor?.(botId) ?? []
       const prefixes = rawPrefixes.length === 0 ? rawPrefixes : rawPrefixes.filter(Boolean)
+      rt.scopeCapabilityTools?.(agent, prefixes)
 
       // 1. Sync Agent-scoped team tools matching off connector prefixes (e.g. mail_*).
       if ((prefixes.length > 0 || (held.connectorHiddenScoped?.size ?? 0) > 0)
@@ -3342,9 +3343,7 @@ export function install(rt) {
   })
 
   const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
-  // DSH resolves prompt variables before collecting tools. The presentation
-  // waterfall cannot remove captured tools. Scope-local registrations can't
-  // be restricted here; the stream filter also checks those schemas.
+  // The presentation waterfall runs after DSH snapshots the tool registry.
   systemPrompt?.variable?.('ds_bot_connector_scope', ({ agent, scope }) => {
     const target = scope?.session?.id !== undefined ? scope : agent
     const id = target?.session?.id ?? target?.id
@@ -3356,7 +3355,12 @@ export function install(rt) {
     const held = scoped.get(id)
     try {
       if (held?.agent === target) {
-        withToolMutation(id, () => maskConnectorTools(target, held), { notify: false })
+        withToolMutation(id, () => {
+          // A disposal can synchronously assemble another prompt before the rest
+          // of the scoped registrations are hidden.
+          rt.scopeCapabilityTools?.(target, prefixes)
+          maskConnectorTools(target, held)
+        }, { notify: false })
       } else {
         hideBotUnusedTools(target)
       }
