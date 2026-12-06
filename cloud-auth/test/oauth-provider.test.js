@@ -1448,13 +1448,20 @@ test('token exchange fails closed when admin narrows scopes, swaps redirect_uris
     assert.equal('access_token' in narrowedBody, false)
     assert.equal('id_token' in narrowedBody, false)
 
-    //    The grant is consumed atomically: replaying the same code can never mint tokens either.
+    //    The grant is consumed atomically: even if the admin restores the scope afterward,
+    //    replaying the same code can never mint tokens.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile email', 'toctou-app').run()
     const replay = await exchangeCode(revokedCode, now + 1_100)
     assert.equal(replay.status, 400)
     const replayBody = await replay.json()
     assert.equal(replayBody.error, 'invalid_grant')
     assert.equal('access_token' in replayBody, false)
     assert.equal('id_token' in replayBody, false)
+
+    //    Re-apply narrowed policy for the fresh narrowed-scope authorization check.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile', 'toctou-app').run()
 
     //    Fresh authorization for the narrowed scopes still succeeds end to end.
     const goodCode = await authorizeForCode(sessionCookie, 'openid profile', now + 1_500)
@@ -1678,6 +1685,178 @@ test('resumed authorization fails closed with invalid_scope when scopes were nar
     assert.equal(replayResume.headers.get('location'), null)
     const leftoverCodes = await env.DB.prepare('SELECT code_hash FROM oauth_codes').bind().all()
     assert.equal(leftoverCodes.results.length, 0)
+  } finally {
+    resetRateLimits()
+    env.DB.close()
+  }
+})
+
+test('token exchange re-reads client config after atomic consumption, empty allowed_scopes fails closed, and resume/consent never leak state or redirect to revoked callbacks', async () => {
+  resetRateLimits()
+  const testCredential = `toctou-r2-fixture-${'0'.repeat(14)}`
+  const secretHash = `sha256:${await sha256Hex(testCredential)}`
+  const now = Date.parse('2026-12-05T20:00:00Z')
+  const nowIso = new Date(now).toISOString()
+  const redirectUri = 'https://r2-guard.example/cb'
+  const env = await makeEnv()
+
+  try {
+    await env.DB.prepare(
+      `INSERT INTO oauth_clients (
+         client_id, client_secret_hash, name, redirect_uris, allowed_scopes,
+         token_endpoint_auth_method, auto_approve, disabled_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    ).bind(
+      'r2-guard-app',
+      secretHash,
+      'R2 Guard App',
+      JSON.stringify([redirectUri]),
+      'openid profile email',
+      'client_secret',
+      0,
+      nowIso,
+      nowIso,
+    ).run()
+
+    // 1. Explicit empty allowed_scopes string must fail closed (never expand to all scopes).
+    await env.DB.prepare(
+      `INSERT INTO oauth_clients (
+         client_id, client_secret_hash, name, redirect_uris, allowed_scopes,
+         token_endpoint_auth_method, auto_approve, disabled_at, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+    ).bind(
+      'empty-scope-app',
+      secretHash,
+      'Empty Scope App',
+      JSON.stringify([redirectUri]),
+      '',
+      'client_secret',
+      1,
+      nowIso,
+      nowIso,
+    ).run()
+    const emptyScopeRes = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=empty-scope-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=openid`,
+    ), env, { nowMs: now })
+    assert.equal(emptyScopeRes.status, 400)
+    assert.equal(emptyScopeRes.headers.get('location'), null)
+
+    // 2. Session ownership check on resume GET happens BEFORE invalid_scope delete/redirect.
+    const start1 = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=r2-guard-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile email')}&state=secret-state-1`,
+    ), env, { nowMs: now + 10 })
+    const { sessionCookie, resumeUrl } = await completeUpstreamGoogleLogin(env, await start1.text(), {
+      nowMs: now + 100,
+      profile: { sub: 'g-r2-1', name: 'R2', email: 'r2@example.com', email_verified: true },
+    })
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+      .bind('openid profile', 'r2-guard-app').run()
+
+    // Unauthenticated / wrong-session caller must get 403 invalid_session without leaking state or deleting tx.
+    const wrongSessionRes = await handleRequest(new Request(resumeUrl), env, { nowMs: now + 200 })
+    assert.equal(wrongSessionRes.status, 403)
+    assert.equal(wrongSessionRes.headers.get('location'), null)
+    const wrongBody = await wrongSessionRes.text()
+    assert.equal(wrongBody.includes('secret-state-1'), false)
+
+    // Now revoke redirect_uri simultaneously with narrowed scope -> owning session gets local 400, no Location.
+    await env.DB.prepare('UPDATE oauth_clients SET redirect_uris = ? WHERE client_id = ?')
+      .bind(JSON.stringify(['https://r2-guard.example/other-cb']), 'r2-guard-app').run()
+    const bothRevokedResume = await handleRequest(new Request(resumeUrl, {
+      headers: { cookie: `__Host-dsb_session=${sessionCookie}` },
+    }), env, { nowMs: now + 300 })
+    assert.equal(bothRevokedResume.status, 400)
+    assert.equal(bothRevokedResume.headers.get('location'), null)
+
+    // 3. Consent POST with BOTH scope narrowed AND redirect_uri revoked -> local 400, no Location.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ?, redirect_uris = ? WHERE client_id = ?')
+      .bind('openid profile email', JSON.stringify([redirectUri]), 'r2-guard-app').run()
+    const start2 = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=r2-guard-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile email')}&state=consent-both-1`,
+      { headers: { cookie: `__Host-dsb_session=${sessionCookie}` } },
+    ), env, { nowMs: now + 400 })
+    assert.equal(start2.status, 200)
+    const consentHtml = await start2.text()
+    const txId = extractInputValue(consentHtml, 'tx')
+    const csrfToken = extractInputValue(consentHtml, 'csrf_token')
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ?, redirect_uris = ? WHERE client_id = ?')
+      .bind('openid profile', JSON.stringify(['https://r2-guard.example/other-cb']), 'r2-guard-app').run()
+    const bothRevokedPost = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${sessionCookie}`,
+      },
+      body: new URLSearchParams({ tx: txId, csrf_token: csrfToken, decision: 'allow' }),
+    }), env, { nowMs: now + 500 })
+    assert.equal(bothRevokedPost.status, 400)
+    assert.equal(bothRevokedPost.headers.get('location'), null)
+
+    // 4. Mid-request revocation AFTER client auth / BEFORE post-consumption check on /oauth2/token.
+    await env.DB.prepare('UPDATE oauth_clients SET allowed_scopes = ?, redirect_uris = ? WHERE client_id = ?')
+      .bind('openid profile email', JSON.stringify([redirectUri]), 'r2-guard-app').run()
+    const start3 = await handleRequest(new Request(
+      `${ISSUER}/oauth2/authorize?response_type=code&client_id=r2-guard-app&redirect_uri=${encodeURIComponent(redirectUri)}&scope=${encodeURIComponent('openid profile email')}`,
+      { headers: { cookie: `__Host-dsb_session=${sessionCookie}` } },
+    ), env, { nowMs: now + 600 })
+    const cHtml3 = await start3.text()
+    const allow3 = await handleRequest(new Request(`${ISSUER}/oauth2/authorize`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__Host-dsb_session=${sessionCookie}`,
+      },
+      body: new URLSearchParams({
+        tx: extractInputValue(cHtml3, 'tx'),
+        csrf_token: extractInputValue(cHtml3, 'csrf_token'),
+        decision: 'allow',
+      }),
+    }), env, { nowMs: now + 700 })
+    assert.equal(allow3.status, 302)
+    const inflightCode = new URL(allow3.headers.get('location')).searchParams.get('code')
+    assert.ok(inflightCode)
+
+    const origPrepare = env.DB.prepare.bind(env.DB)
+    let injected = false
+    env.DB.prepare = (sql) => {
+      const stmt = origPrepare(sql)
+      if (!injected && sql.includes('UPDATE oauth_codes SET used_at')) {
+        const origBind = stmt.bind.bind(stmt)
+        stmt.bind = (...args) => {
+          const bound = origBind(...args)
+          const origRun = bound.run.bind(bound)
+          bound.run = async () => {
+            injected = true
+            // Admin commits scope narrowing right as the code is consumed.
+            await origPrepare('UPDATE oauth_clients SET allowed_scopes = ? WHERE client_id = ?')
+              .bind('openid profile', 'r2-guard-app').run()
+            return origRun()
+          }
+          return bound
+        }
+      }
+      return stmt
+    }
+
+    const inflightTok = await handleRequest(new Request(`${ISSUER}/oauth2/token`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        authorization: basicHeader('r2-guard-app', testCredential),
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: inflightCode,
+        redirect_uri: redirectUri,
+      }),
+    }), env, { nowMs: now + 800 })
+    env.DB.prepare = origPrepare
+    assert.equal(injected, true)
+    assert.equal(inflightTok.status, 400)
+    const inflightBody = await inflightTok.json()
+    assert.equal(inflightBody.error, 'invalid_grant')
+    assert.equal('access_token' in inflightBody, false)
+    assert.equal('id_token' in inflightBody, false)
   } finally {
     resetRateLimits()
     env.DB.close()

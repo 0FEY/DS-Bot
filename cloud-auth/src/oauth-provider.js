@@ -473,16 +473,6 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
         code: 'invalid_client',
       }), { status: 400 })
     }
-    // The client config may have narrowed since this transaction was created: never show
-    // consent for (or auto-approve) scopes that can no longer be granted (RFC 6749 §4.1.2.1).
-    if (!isScopeSubsetAllowed(row.scope, client)) {
-      await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(row.id).run()
-      return redirectWithCookies(appendRedirectParams(row.redirect_uri, {
-        error: 'invalid_scope',
-        state: row.state,
-        iss: issuer,
-      }))
-    }
     tx = row
   } else {
     // Step A (RFC 6749 §4.1.2.1): Never redirect until client_id and redirect_uri are verified.
@@ -636,9 +626,38 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
     }), { status: 403 })
   }
 
+  // Re-verify client config after async session/user lookups so revoked scopes or callbacks
+  // are never presented, auto-approved, or redirected to (RFC 6749 §4.1.2.1).
+  {
+    const freshClient = await findOAuthClient(env, tx.client_id)
+    if (!freshClient || !freshClient.redirect_uris.includes(tx.redirect_uri)) {
+      await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400 })
+    }
+    client = freshClient
+    if (!isScopeSubsetAllowed(tx.scope, client)) {
+      await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+      return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
+        error: 'invalid_scope',
+        state: tx.state,
+        iss: issuer,
+      }))
+    }
+  }
+
   if (!session || !user || hasPrompt(tx.prompt, 'login')) {
     if (hasPrompt(tx.prompt, 'none')) {
       await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+      const currentClient = await findOAuthClient(env, tx.client_id)
+      if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+        return htmlResponse(renderErrorPage({
+          message: 'The requesting application is no longer authorized.',
+          code: 'invalid_client',
+        }), { status: 400 })
+      }
       return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
         error: 'login_required',
         state: tx.state,
@@ -666,8 +685,22 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
         code: 'invalid_request',
       }), { status: 400 })
     }
+    const currentClient = await findOAuthClient(env, tx.client_id)
+    if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400 })
+    }
+    if (!isScopeSubsetAllowed(tx.scope, currentClient)) {
+      return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
+        error: 'invalid_scope',
+        state: tx.state,
+        iss: issuer,
+      }))
+    }
     const rawCode = await issueOAuthCode(env.DB, {
-      clientId: client.client_id,
+      clientId: currentClient.client_id,
       userId: user.id,
       redirectUri: tx.redirect_uri,
       scope: tx.scope,
@@ -686,6 +719,13 @@ export async function handleOAuth2AuthorizeGet(request, env, { issuer, nowMs, lo
 
   if (hasPrompt(tx.prompt, 'none')) {
     await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+    const currentClient = await findOAuthClient(env, tx.client_id)
+    if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400 })
+    }
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'consent_required',
       state: tx.state,
@@ -867,6 +907,13 @@ export async function handleOAuth2IdpCallback(request, env, {
     profile = await provider.exchangeAndFetchProfile(env, { code: upstreamCode, callbackUrl, fetchFn })
   } catch {
     await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run()
+    const currentClient = await findOAuthClient(env, tx.client_id)
+    if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400, extraHeaders: { 'set-cookie': updateLoginCookie } })
+    }
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'server_error',
       state: tx.state,
@@ -895,6 +942,13 @@ export async function handleOAuth2IdpCallback(request, env, {
     }
   } catch {
     await env.DB.prepare('DELETE FROM oauth_transactions WHERE id = ?').bind(tx.id).run().catch(() => {})
+    const currentClient = await findOAuthClient(env, tx.client_id).catch(() => null)
+    if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400, extraHeaders: { 'set-cookie': updateLoginCookie } })
+    }
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'server_error',
       state: tx.state,
@@ -989,6 +1043,13 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
         code: 'invalid_request',
       }), { status: 400 })
     }
+    const currentClient = await findOAuthClient(env, tx.client_id)
+    if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+      return htmlResponse(renderErrorPage({
+        message: 'The requesting application is no longer authorized.',
+        code: 'invalid_client',
+      }), { status: 400 })
+    }
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'access_denied',
       state: tx.state,
@@ -1030,6 +1091,13 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
   }
 
   const user = await loadUserSummary(env.DB, session.user_id)
+  const currentClient = await findOAuthClient(env, tx.client_id)
+  if (!currentClient || !currentClient.redirect_uris.includes(tx.redirect_uri)) {
+    return htmlResponse(renderErrorPage({
+      message: 'The requesting application is no longer authorized.',
+      code: 'invalid_client',
+    }), { status: 400 })
+  }
   if (!user) {
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'access_denied',
@@ -1042,7 +1110,7 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
   // allowed_scopes while consent was pending, the granted scopes no longer match what the
   // user approved. The transaction is already consumed; the client must restart authorization
   // and will be re-validated against current config (RFC 6749 §4.1.2.1).
-  if (!isScopeSubsetAllowed(tx.scope, client)) {
+  if (!isScopeSubsetAllowed(tx.scope, currentClient)) {
     return redirectWithCookies(appendRedirectParams(tx.redirect_uri, {
       error: 'invalid_scope',
       state: tx.state,
@@ -1051,7 +1119,7 @@ export async function handleOAuth2AuthorizePost(request, env, { issuer, nowMs, l
   }
 
   const rawCode = await issueOAuthCode(env.DB, {
-    clientId: client.client_id,
+    clientId: currentClient.client_id,
     userId: user.id,
     redirectUri: tx.redirect_uri,
     scope: tx.scope,
@@ -1177,16 +1245,15 @@ export async function handleOAuth2Token(request, env, { issuer, nowMs, loadUserS
     return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
   }
 
-  // The grant is now consumed and can never be replayed. Before minting any token, re-validate
-  // the authorization-time snapshot against the client's CURRENT configuration: an admin may
-  // have narrowed allowed_scopes or removed this redirect_uri between authorize and exchange.
-  // Minting row.scope unchecked would leak revoked claims (e.g. email) into the ID Token and
-  // access token even though /oauth2/userinfo already filters them live. Per RFC 6749 §5.2 the
-  // grant is invalid for this client's current configuration, so reject with invalid_grant.
-  if (!client.redirect_uris.includes(row.redirect_uri)) {
+  // The grant is now consumed and can never be replayed. Re-read the client record AFTER
+  // atomic consumption so any revocation committed before consumption (scope narrowing,
+  // redirect_uri removal, or client disabling) takes effect before minting tokens.
+  const currentClient = await findOAuthClient(env, client.client_id)
+  if (!currentClient) return invalidClient()
+  if (!currentClient.redirect_uris.includes(row.redirect_uri)) {
     return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
   }
-  if (!isScopeSubsetAllowed(row.scope, client)) {
+  if (!isScopeSubsetAllowed(row.scope, currentClient)) {
     return oauthJsonResponse({ error: 'invalid_grant' }, { status: 400 })
   }
 

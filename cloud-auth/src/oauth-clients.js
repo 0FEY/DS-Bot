@@ -55,12 +55,14 @@ function parseRedirectUris(raw) {
 }
 
 function parseAllowedScopes(raw) {
-  if (raw === undefined || raw === null || raw === '') return [...SUPPORTED_SCOPES]
+  if (raw === undefined || raw === null) return [...SUPPORTED_SCOPES]
   let tokens
   if (Array.isArray(raw)) {
     tokens = raw.map(item => (typeof item === 'string' ? item.trim() : ''))
   } else if (typeof raw === 'string') {
-    tokens = raw.trim().split(/\s+/)
+    const trimmed = raw.trim()
+    if (trimmed === '') return null
+    tokens = trimmed.split(/\s+/)
   } else {
     return null
   }
