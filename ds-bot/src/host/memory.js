@@ -27,7 +27,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink } from 'node:fs/promises'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -379,6 +379,24 @@ export function install(rt) {
     return lease
   }
 
+  const memoryRoot = resolve(root)
+  const memoryRootPrefix = memoryRoot.endsWith(sep) ? memoryRoot : `${memoryRoot}${sep}`
+
+  function collectMemoryDirs(dirs, dir) {
+    let cur = resolve(dir)
+    if (cur !== memoryRoot && !cur.startsWith(memoryRootPrefix)) {
+      dirs.add(cur)
+      return
+    }
+    while (true) {
+      dirs.add(cur)
+      if (cur === memoryRoot) break
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+  }
+
   function collectCreatedDirs(dirs, firstCreated, dir) {
     if (firstCreated === undefined) return
     const stop = resolve(firstCreated)
@@ -456,23 +474,22 @@ export function install(rt) {
       if (step.action === 'remove') {
         assertWriteLease(activeLease, 'memory')
         await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
-        optionalDirs.add(resolve(dirname(path)))
+        collectMemoryDirs(optionalDirs, dirname(path))
       } else if (step.action === 'append') {
         const dir = dirname(path)
-        const firstCreated = await mkdir(dir, { recursive: true })
+        await mkdir(dir, { recursive: true })
         const size = await statSizeAsync(path)
         if (size < step.offset) throw new Error(`Cannot append to ${step.path} at offset ${step.offset}: file size is ${size}`)
         assertWriteLease(activeLease, 'memory')
         if (size > step.offset) await truncate(path, step.offset)
         assertWriteLease(activeLease, 'memory')
         await appendFile(path, step.text, { encoding: 'utf8', flush: true })
-        requiredDirs.add(resolve(dir))
-        collectCreatedDirs(requiredDirs, firstCreated, dir)
+        collectMemoryDirs(requiredDirs, dir)
       } else if (step.action === 'truncate') {
         if (step.offset === 0) {
           assertWriteLease(activeLease, 'memory')
           await unlink(path).catch(error => { if (error?.code !== 'ENOENT') throw error })
-          optionalDirs.add(resolve(dirname(path)))
+          collectMemoryDirs(optionalDirs, dirname(path))
         } else {
           assertWriteLease(activeLease, 'memory')
           let fh
@@ -490,12 +507,12 @@ export function install(rt) {
             } finally {
               await fh.close().catch(() => {})
             }
+            collectMemoryDirs(requiredDirs, dirname(path))
           }
         }
       } else {
-        const firstCreated = await writeText(path, step.text, undefined, activeLease)
-        requiredDirs.add(resolve(dirname(path)))
-        collectCreatedDirs(requiredDirs, firstCreated, dirname(path))
+        await writeText(path, step.text, undefined, activeLease)
+        collectMemoryDirs(requiredDirs, dirname(path))
       }
     }
     for (const dir of requiredDirs) {
@@ -588,13 +605,19 @@ export function install(rt) {
     assertWriteLease(activeLease, 'memory/journal')
     const { path, torn } = journalFor(row.scope, row.op)
     const { start, text } = await journalTailAsync(path)
+    const journalDir = dirname(path)
+    const journalDirs = new Set()
+    collectMemoryDirs(journalDirs, journalDir)
     if (journalled(text, row.id)) {
       // A row readable from the OS page cache after an earlier fsync EIO is not
-      // durable yet; explicitly sync the journal and its directory before the WAL
-      // caller may remove pending.json.
+      // durable yet; explicitly sync the journal and its directory chain before
+      // the WAL caller may remove pending.json.
       assertWriteLease(activeLease, 'memory/journal')
       await syncFile(path)
-      await syncDir(dirname(path))
+      for (const dir of journalDirs) {
+        assertWriteLease(activeLease, 'memory/journal')
+        await syncDir(dir)
+      }
       rememberRow(row)
       return false
     }
@@ -602,9 +625,7 @@ export function install(rt) {
     const half = text.slice(cut)
     const line = JSON.stringify(row)
     assertWriteLease(activeLease, 'memory/journal')
-    const journalDir = dirname(path)
     const firstCreated = await mkdir(journalDir, { recursive: true })
-    const journalDirs = new Set([resolve(journalDir)])
     collectCreatedDirs(journalDirs, firstCreated, journalDir)
     assertWriteLease(activeLease, 'memory/journal')
     if (half === '') {
@@ -614,13 +635,24 @@ export function install(rt) {
       // on a line of its own.
       await appendFile(path, `\n${line}\n`, { encoding: 'utf8', flush: true })
     } else {
+      // Persist the torn line and its directory entry before truncating the original
+      // journal so a crash between truncate and commit cannot lose the torn evidence.
       await appendFile(torn, `${half}\n`, { encoding: 'utf8', flush: true })
+      const tornDirs = new Set()
+      collectMemoryDirs(tornDirs, dirname(torn))
+      for (const dir of tornDirs) {
+        assertWriteLease(activeLease, 'memory/journal')
+        await syncDir(dir)
+      }
       assertWriteLease(activeLease, 'memory/journal')
       await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
       assertWriteLease(activeLease, 'memory/journal')
       await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
     }
-    for (const dir of journalDirs) await syncDir(dir)
+    for (const dir of journalDirs) {
+      assertWriteLease(activeLease, 'memory/journal')
+      await syncDir(dir)
+    }
     rememberRow(row)
     return true
   }
@@ -1123,10 +1155,14 @@ export function install(rt) {
       signal.throwIfAborted()
       if (!reviewOn()) throw new DOMException('Automatic memory review is off', 'AbortError')
     }, lease)
-    const pendingDirs = new Set([resolve(pendingDir)])
+    const pendingDirs = new Set()
+    collectMemoryDirs(pendingDirs, pendingDir)
     collectCreatedDirs(pendingDirs, pendingCreated, pendingDir)
-    for (const dir of pendingDirs) await syncDir(dir)
     try {
+      for (const dir of pendingDirs) {
+        assertWriteLease(lease, 'memory')
+        await syncDir(dir)
+      }
       await applySteps(steps, lease)
       await journalRow(record.row, lease)
       droppedCache.clear()
@@ -1148,13 +1184,26 @@ export function install(rt) {
     const record = await readPendingAsync(root)
     if (record === undefined) return
     const pendingFile = pendingPath(root)
+    const pendingDir = resolve(dirname(pendingFile))
+    const pendingParent = dirname(pendingDir)
+    // Enforce the WAL durability barrier before replaying any mutations: a
+    // pending.json readable from page cache after an earlier publish syncDir EIO
+    // is not durable yet.
+    assertWriteLease(lease, 'memory/recover')
+    await syncFile(pendingFile)
+    assertWriteLease(lease, 'memory/recover')
+    await syncDir(pendingDir)
+    if (pendingParent !== pendingDir) {
+      assertWriteLease(lease, 'memory/recover')
+      await syncDir(pendingParent)
+    }
     assertWriteLease(lease, 'memory/recover')
     await applySteps(record.steps, lease)
     await journalRow(record.row, lease)
     droppedCache.clear()
     assertWriteLease(lease, 'memory/recover')
     await unlink(pendingFile).catch(error => { if (error?.code !== 'ENOENT') throw error })
-    await syncDir(dirname(pendingFile))
+    await syncDir(pendingDir)
   }
 
   // The recovery runs in the writer's line, so it never runs beside a change that is

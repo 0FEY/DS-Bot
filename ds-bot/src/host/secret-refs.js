@@ -5,8 +5,8 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, rmdirSync, unlinkSync } from 'node:fs'
 import { chmod, link, lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { replaceFile, replaceFileSync, syncDir, writeFileFlushed, writeFileFlushedSync } from './files.js'
+import { dirname, join, resolve } from 'node:path'
+import { replaceFile, replaceFileSync, syncDir, syncFile, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { decryptSecretRecord, encryptSecretRecord, isEncryptedSecretsFile } from './secrets-crypto.js'
 
 export const SECRET_REF_PREFIX = 'secret-ref:'
@@ -42,8 +42,9 @@ function codedError(code, message) {
 }
 
 async function ensurePrivateDir(dir) {
-  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const firstCreated = await mkdir(dir, { recursive: true, mode: 0o700 })
   try { await chmod(dir, 0o700) } catch {}
+  return firstCreated
 }
 
 function ensurePrivateDirSync(dir) {
@@ -73,15 +74,42 @@ export function createSecretRefs({
     return job
   }
 
+  const resolvedRefsDir = resolve(refsDir)
+  const resolvedRefsParent = dirname(resolvedRefsDir)
+
+  async function syncSaltDirs(firstCreated) {
+    const dirs = new Set([resolvedRefsDir])
+    if (resolvedRefsParent !== resolvedRefsDir) dirs.add(resolvedRefsParent)
+    if (firstCreated !== undefined) {
+      const stop = resolve(firstCreated)
+      let cur = resolvedRefsDir
+      while (true) {
+        dirs.add(cur)
+        if (cur === stop) break
+        const next = dirname(cur)
+        if (next === cur) break
+        cur = next
+      }
+      const anchor = dirname(stop)
+      if (anchor !== stop) dirs.add(anchor)
+    }
+    for (const dir of dirs) await syncDir(dir)
+  }
+
   let cachedSalt = null
   async function loadOrCreateSalt() {
     if (cachedSalt !== null) return cachedSalt
-    await ensurePrivateDir(refsDir)
+    const firstCreated = await ensurePrivateDir(refsDir)
     let corruptedBytes = null
     try {
       const existing = await readFile(saltPath)
       if (existing.length === SALT_BYTES) {
         try { await chmod(saltPath, 0o600) } catch {}
+        // Enforce the .salt durability barrier once per instance lifecycle even
+        // on the existing-file path so a retry after an earlier syncDir EIO never
+        // issues a ref before .salt and its directories are durable.
+        await syncFile(saltPath)
+        await syncSaltDirs(firstCreated)
         cachedSalt = existing
         return existing
       }
@@ -93,7 +121,7 @@ export function createSecretRefs({
     if (corruptedBytes !== null) {
       warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', corruptedBytes)
       await atomicWritePrivate(saltPath, fresh)
-      await syncDir(refsDir)
+      await syncSaltDirs(firstCreated)
       cachedSalt = fresh
       return fresh
     }
@@ -119,7 +147,7 @@ export function createSecretRefs({
       }
       if (published) {
         try { await chmod(saltPath, 0o600) } catch {}
-        await syncDir(refsDir)
+        await syncSaltDirs(firstCreated)
         cachedSalt = fresh
         return fresh
       }
@@ -129,12 +157,14 @@ export function createSecretRefs({
     const existing = await readFile(saltPath)
     if (existing.length === SALT_BYTES) {
       try { await chmod(saltPath, 0o600) } catch {}
+      await syncFile(saltPath)
+      await syncSaltDirs(firstCreated)
       cachedSalt = existing
       return existing
     }
     warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', existing.length)
     await atomicWritePrivate(saltPath, fresh)
-    await syncDir(refsDir)
+    await syncSaltDirs(firstCreated)
     cachedSalt = fresh
     return fresh
   }

@@ -76,20 +76,21 @@ export async function syncFile(filePath) {
   }
 }
 
-const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EISDIR', 'EPERM', 'EACCES', 'ENOTSUP', 'EROFS'])
+const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
 
 /**
  * Flushes directory-entry metadata for `dirPath` so recent creates, renames,
  * links, and unlinks in that directory survive power loss.
  *
  * Platform durability limit: on POSIX (macOS, Linux), opening a directory
- * read-only and calling `fsync(2)` persists directory entries (unsupported
- * filesystems returning EINVAL/EBADF/EISDIR/EPERM/EACCES/ENOTSUP/EROFS are
- * tolerated while real I/O errors such as EIO propagate). On Windows, Node's
- * `fs.open` cannot expose Win32 `CreateFile` directory handles for
- * `FlushFileBuffers`, so `syncDir` is a no-op and durability on Windows is
- * limited to file-data flushes (`writeFileFlushed`, `writeFileFlushedSync`,
- * `syncFile`).
+ * read-only and calling `fsync(2)` persists directory entries. Genuine
+ * unsupported-fsync codes (`EINVAL`, `EBADF`, `EROFS`, `ENOTSUP`, `EOPNOTSUPP`,
+ * `ENOSYS`) are tolerated while real permission and I/O errors (`EACCES`,
+ * `EPERM`, `EIO`, `ENOENT`, etc.) propagate. On Windows, Node's `fs.open`
+ * cannot open directories with `O_RDONLY` for `FlushFileBuffers` (failing with
+ * `EISDIR`/`EPERM`/`EACCES`), so `syncDir` returns early as a no-op and
+ * durability on Windows is limited to file-data flushes (`writeFileFlushed`,
+ * `writeFileFlushedSync`, `syncFile`).
  */
 export async function syncDir(dirPath) {
   assertFilePath(dirPath, 'syncDir')
