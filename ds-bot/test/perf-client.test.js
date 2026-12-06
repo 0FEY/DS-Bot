@@ -413,10 +413,15 @@ test('#1812 draft-keep merges cross-tab storage events and fresh snapshots witho
   const dom = new JSDOM('<!doctype html><body></body>', { url: 'http://localhost/' })
   const storage = makeStorage()
   let setCount = 0
+  let manifestSetCount = 0
   let getCount = 0
   const trackedStorage = {
     getItem: (key) => { getCount += 1; return storage.getItem(key) },
-    setItem: (key, value) => { setCount += 1; storage.setItem(key, value) },
+    setItem: (key, value) => {
+      setCount += 1
+      if (key === STORAGE.drafts) manifestSetCount += 1
+      storage.setItem(key, value)
+    },
     removeItem: (key) => { storage.removeItem(key) },
   }
   Object.defineProperty(dom.window, 'localStorage', { configurable: true, value: trackedStorage })
@@ -468,7 +473,8 @@ test('#1812 draft-keep merges cross-tab storage events and fresh snapshots witho
 
     // Tab A flushes: must merge ONLY Tab A's dirty keys (bot-a set, bot-del deleted) onto latest storage!
     exports.flushDrafts(trackedStorage)
-    assert.equal(setCount, 1)
+    assert.equal(manifestSetCount, 1, 'batched flush writes the drafts manifest once')
+    assert.equal(setCount, 2, 'batched flush writes only the manifest plus one atomic revision slot for bot-a')
 
     const finalSaved = JSON.parse(storage.getItem(STORAGE.drafts))
     assert.deepEqual(finalSaved, {

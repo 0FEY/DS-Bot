@@ -1144,3 +1144,60 @@ test('PR #3128 R3 P2-2: classic-lazy ClassicPromptTrace keeps mounted after firs
     container.remove()
   }
 })
+
+test('PR #3128 R54 P1-4: feedback-lazy renders ErrorToast synchronously without dynamic chunk load so toast errors never unmount the app', async () => {
+  const React = await import('react')
+  const { createRoot } = await import('react-dom/client')
+  const { installMiniDom } = await import('./mini-dom.mjs')
+  installMiniDom()
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+  const shimSrc = readFileSync(new URL('../ui/src/lazy-client/feedback-lazy.js', import.meta.url), 'utf8')
+  assert.doesNotMatch(shimSrc, /\bimport\s*\(/, 'feedback-lazy must keep lightweight ErrorToast inline without dynamic import')
+  assert.match(shimSrc, /error-toast\.js/, 'feedback-lazy must re-export ErrorToast from error-toast.js')
+
+  const { outputFiles } = await build({
+    stdin: {
+      contents: "export { ErrorToast } from './app/ui/src/lazy-client/feedback-lazy.js'",
+      resolveDir: repoDir,
+      loader: 'js',
+    },
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    write: false,
+    logLevel: 'silent',
+    external: ['react', 'react-dom'],
+  })
+  const mod = { exports: {} }
+  const fn = new Function('require', 'module', 'exports', outputFiles[0].text)
+  fn((id) => {
+    if (id === 'react') return React
+    throw new Error(`unexpected require: ${id}`)
+  }, mod, mod.exports)
+
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const dismissed = []
+  const opened = []
+  try {
+    await React.act(async () => {
+      root.render(React.createElement(mod.exports.ErrorToast, {
+        useUi: pick => pick({ toast: { token: 1, text: 'Action failed' } }),
+        actions: { dismissToast: id => dismissed.push(id), openSettings: tab => opened.push(tab) },
+      }))
+    })
+    const alert = container.querySelector('[role="alert"]')
+    assert.ok(alert, 'ErrorToast must render synchronously on first toast')
+    assert.match(alert.textContent, /Action failed/)
+    const detailsBtn = alert.querySelector('.bt-toast-link')
+    assert.ok(detailsBtn)
+    await React.act(async () => { clickEl(detailsBtn) })
+    assert.deepEqual(dismissed, [1])
+    assert.deepEqual(opened, ['feedback'])
+  } finally {
+    await React.act(async () => { root.unmount() })
+    container.remove()
+  }
+})

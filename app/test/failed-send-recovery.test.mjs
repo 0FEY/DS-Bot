@@ -3414,4 +3414,96 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
     const cold2 = makeIso(rawStorage, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
     assert.deepEqual(Array.from(cold2.exports.getFailedSends('b1', rawStorage), x => x.id), ['fail-new-3'], 'stale manifest from unrelated create must never resurrect row dismissed by B')
   }
+
+  // --- R54 P1-2: Stale RPC success never cancels recovery of a newer unpersisted edit (reload persists or blocks) ---
+  for (const recoverBeforeReload of [true, false]) {
+    const map = new Map()
+    let denyDraftWrites = true
+    const storage = {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denyDraftWrites && String(k).startsWith('ds-bot:drafts')) throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    let resolveFirst = null
+    const fetchFirst = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        return new Promise((resolve) => {
+          resolveFirst = () => resolve({ ok: true, status: 200, json: async () => ({ ok: true, value: { id: 'm1' } }) })
+        })
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const r = makeIso(storage, fetchFirst)
+    const team = makeTeam({ sendImpl: (sid, text, opts = {}) => r.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst = mountIso(r.exports.Chat, { sessionId: 'b1', team })
+    try {
+      let tree = inst.render(); await tick(); tree = inst.render()
+      // Type & send first draft while storage rejects writes -> RPC stays pending.
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'first sent draft', selectionStart: 16 } })
+      tree = inst.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); tree = inst.render()
+      assert.equal(typeof resolveFirst, 'function')
+
+      // Edit to second draft while storage STILL rejects writes.
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'second newer edit', selectionStart: 17 } })
+      tree = inst.render()
+      assert.equal(r.exports.hasUnsentReloadRisk(), true)
+
+      if (recoverBeforeReload) denyDraftWrites = false
+      // First RPC resolves success -> must NOT cancel second edit's pending retry or reload risk!
+      resolveFirst()
+      await tick(); await tick(); tree = inst.render()
+      assert.equal(all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'second newer edit')
+      assert.equal(r.exports.hasUnsentReloadRisk(), true, `recover=${recoverBeforeReload}: first RPC success must keep second edit flagged until persisted`)
+
+      if (recoverBeforeReload) {
+        assert.equal(r.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+        assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'second newer edit', 'reload flush must persist second newer edit once storage recovered')
+      } else {
+        let blocked = null
+        assert.equal(r.exports.requestWindowReload({ reload: () => {}, onBlocked: msg => { blocked = msg } }), 'blocked')
+        assert.match(String(blocked), /could not be saved/)
+      }
+    } finally {
+      inst.unmount()
+    }
+  }
+
+  // --- R54 P2-1: Double tombstone quota failure returns false on Dismiss, retains pending delete, and cleans up on recovery ---
+  {
+    const map = new Map()
+    let failTombstone = false
+    const makeStorage = (rejectDel) => ({
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (rejectDel() && String(k).startsWith('ds-bot:failed-sends:del:')) throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    })
+    const lsB = makeStorage(() => failTombstone)
+    const lsClean = makeStorage(() => false)
+    const rB = makeIso(lsB, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    const rA = makeIso(lsClean, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    rB.exports.upsertFailedSend('b1', { id: 'fail-tomb-1', requestId: 'req-t1', text: 'dismissed', rawText: 'dismissed', phase: 'not-delivered', transport: true, error: 'err', time: 1 }, { storage: lsClean, create: true })
+    failTombstone = true
+    const dismissOk = rB.exports.deleteFailedSend('b1', 'fail-tomb-1', { storage: lsB })
+    assert.equal(dismissOk, false, 'failed tombstone write must NOT report Dismiss as persisted')
+    // Even if A writes an unrelated record, once B recovers and flushes, fail-tomb-1 is permanently tombstoned.
+    rA.exports.upsertFailedSend('b1', { id: 'fail-unrel-2', requestId: 'req-t2', text: 'unrelated', rawText: 'unrelated', phase: 'not-delivered', transport: true, error: 'err', time: 2 }, { storage: lsClean, create: true })
+    failTombstone = false
+    assert.equal(rB.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+    const cold = makeIso(lsClean, async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }))
+    assert.deepEqual(Array.from(cold.exports.getFailedSends('b1', lsClean), x => x.id), ['fail-unrel-2'])
+  }
 })

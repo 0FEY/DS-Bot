@@ -14,6 +14,7 @@ import {
   keepDraftText,
   readDraftPendingSend,
   readDraftQuotes,
+  readDraftRev,
   readDraftText,
   replaceDraftIfMatches,
   setDraftPendingSend,
@@ -183,16 +184,21 @@ const applyConditionalDraftUpdate = ({
   nextQuotes,
   nextFiles,
   requestId = null,
+  expectedRev = null,
+  byContentQuotes = false,
   fallbackDraft = null,
   syncQuotes,
 }) => {
   keepDraftFiles({ chatId, part: nextPart, files: nextFiles })
+  const resolvedExpectedRev = expectedRev ?? lruGet(draftRevisions, chatId)?.draftRev ?? fallbackDraft?.draftRev ?? null
   let updated = replaceDraftIfMatches({
     chatId,
     part,
     expectedText: prevText,
     expectedQuotes: prevQuotes,
     expectedRequestId: requestId,
+    expectedRev: resolvedExpectedRev,
+    byContentQuotes,
     nextPart,
     nextText,
     nextQuotes,
@@ -206,6 +212,8 @@ const applyConditionalDraftUpdate = ({
         expectedText: fallbackDraft.rawText,
         expectedQuotes: fallbackQuotes,
         expectedRequestId: requestId,
+        expectedRev: fallbackDraft.draftRev ?? null,
+        byContentQuotes,
         nextPart: fallbackDraft.part,
         nextText: '',
         nextQuotes: [],
@@ -221,7 +229,7 @@ const applyConditionalDraftUpdate = ({
       lruSet(
         draftRevisions,
         chatId,
-        { chatId, part: nextPart, text: nextText, quotes: nextQuotes, files: nextFiles, revision: nextDraftRevision() },
+        { chatId, part: nextPart, text: nextText, quotes: nextQuotes, files: nextFiles, revision: nextDraftRevision(), draftRev: readDraftRev(chatId) },
         MAX_DRAFT_REVISIONS,
       )
       syncQuotes(chatKey, nextQuotes, { forceMemory: false })
@@ -241,8 +249,9 @@ const writeDraft = (entry) => {
   const next = previous?.text === entry.text && sameDraftFiles(previous.files, entry.files) && sameDraftQuotes(previous.quotes, entry.quotes ?? [])
     ? previous.revision
     : nextDraftRevision()
-  lruSet(draftRevisions, entry.chatId, { ...entry, quotes: entry.quotes ?? [], revision: next }, MAX_DRAFT_REVISIONS)
   lastDraftPersisted = keepDraft(entry) !== false
+  const draftRev = readDraftRev(entry.chatId)
+  lruSet(draftRevisions, entry.chatId, { ...entry, quotes: entry.quotes ?? [], revision: next, draftRev }, MAX_DRAFT_REVISIONS)
   return next
 }
 
@@ -558,6 +567,7 @@ registerDraftConfirmReconciler((chatKey, confirmedIds) => {
         items: [],
         request: { requestId: reqId, phase: DELIVERY_PHASE.DELIVERED_UNKNOWN },
         mode: stored.pendingSend.mode,
+        draftRev: stored.rev ?? null,
       }
     }
   }
@@ -572,6 +582,7 @@ registerDraftConfirmReconciler((chatKey, confirmedIds) => {
         text: matchedDraft.rawText,
         quotes: matchedDraft.quotes ?? [],
         requestId: reqId,
+        expectedRev: matchedDraft.draftRev ?? null,
       })
     : false
   if (clearedStorage) {
@@ -2444,7 +2455,10 @@ export const Composer = memo(function Composer({
     if (previous) draftSends.delete(originChatKey)
     activeSends.add(draft)
     updateSending(current => current + 1)
-    if (originDraftId) writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
+    if (originDraftId) {
+      writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
+      draft.draftRev = readDraftRev(originDraftId)
+    }
     const editSeq = draftEditSeqRef.current
     const isLive = () => mountedRef.current && chatKeyRef.current === originChatKey
     const liveRollover = () => {
@@ -2480,20 +2494,21 @@ export const Composer = memo(function Composer({
           const nextText = !draft.textEdited && saved.text === text ? '' : saved.text
           const nextQuotes = withoutSentParts(prevQuotes, draft.quotes, sameDraftQuote)
           const nextFiles = withoutSentParts(saved.files, files, sameDraftFile)
-          applyConditionalDraftUpdate({
-            chatId: originDraftId,
-            chatKey: originChatKey,
-            part: saved.part,
-            prevText: saved.text,
-            prevQuotes,
-            nextPart: saved.part,
-            nextText,
-            nextQuotes,
-            nextFiles,
-            requestId: draft.request?.requestId ?? null,
-            fallbackDraft: draft,
-            syncQuotes: syncSavedQuotes,
-          })
+            applyConditionalDraftUpdate({
+              chatId: originDraftId,
+              chatKey: originChatKey,
+              part: saved.part,
+              prevText: saved.text,
+              prevQuotes,
+              nextPart: saved.part,
+              nextText,
+              nextQuotes,
+              nextFiles,
+              requestId: draft.request?.requestId ?? null,
+              expectedRev: saved.draftRev ?? draft.draftRev ?? null,
+              fallbackDraft: draft,
+              syncQuotes: syncSavedQuotes,
+            })
         }
       }
     }
@@ -2547,11 +2562,12 @@ export const Composer = memo(function Composer({
       const live = liveDraftsByChat.get(originChatKey)
       const persistPendingDraftIdentity = (targetDraftId, targetPart) => {
         if (!targetDraftId || phase !== DELIVERY_PHASE.DELIVERED_UNKNOWN) return
-        setDraftPendingSend({
+        const persisted = setDraftPendingSend({
           chatId: targetDraftId,
           part: targetPart,
           text,
           quotes: stagedQuotes,
+          expectedRev: draft.draftRev ?? null,
           pendingSend: {
             requestId: effectiveRequestId,
             phase: DELIVERY_PHASE.DELIVERED_UNKNOWN,
@@ -2559,6 +2575,12 @@ export const Composer = memo(function Composer({
             ...(files.length > 0 ? { attachmentCount: files.length } : {}),
           },
         })
+        if (persisted) {
+          const updatedRev = readDraftRev(targetDraftId)
+          draft.draftRev = updatedRev
+          const prevSaved = lruGet(draftRevisions, targetDraftId)
+          if (prevSaved) lruSet(draftRevisions, targetDraftId, { ...prevSaved, draftRev: updatedRev }, MAX_DRAFT_REVISIONS)
+        }
       }
       if (!keepInFailedBar) {
         if (liveContentUnchanged()) {
@@ -2802,6 +2824,7 @@ export const Composer = memo(function Composer({
             nextQuotes,
             nextFiles: draftFilesOf(next),
             requestId: draft.request?.requestId ?? null,
+            byContentQuotes,
             fallbackDraft: draft,
             syncQuotes: syncSavedQuotes,
           })

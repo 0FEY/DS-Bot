@@ -22,6 +22,51 @@ const unpersistedTextDrafts = new Set()
 const pendingConditionalClears = new Map()
 const storageCache = new WeakMap()
 let listeningStorage = false
+let draftRevSeq = 0
+const DRAFT_SLOT_PREFIX = `${STORAGE.drafts}:slot:`
+
+const safeGet = (storage, key) => {
+  try { return storage?.getItem?.(key) ?? null } catch { return null }
+}
+const safeSet = (storage, key, val) => {
+  try { storage?.setItem?.(key, val) } catch { /* best-effort */ }
+}
+const safeDel = (storage, key) => {
+  try { storage?.removeItem?.(key) } catch { /* best-effort */ }
+}
+
+const createDraftRev = () => `${++draftRevSeq}-${typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID().slice(0, 12) : Math.random().toString(36).slice(2, 10) + Date.now().toString(36)}`
+
+const readDraftSlot = (storage, chatId) => {
+  if (!chatId) return null
+  const raw = safeGet(storage, `${DRAFT_SLOT_PREFIX}${chatId}`)
+  if (typeof raw !== 'string' || raw === '') return null
+  try {
+    const parsed = JSON.parse(raw)
+    return typeof parsed?.rev === 'string' && parsed.rev !== '' && textEntry(parsed.entry)
+      ? { rev: parsed.rev, entry: parsed.entry }
+      : null
+  } catch {
+    return null
+  }
+}
+
+const readDraftHead = (storage, chatId) => readDraftSlot(storage, chatId)?.rev ?? null
+
+const serializeDraftEntry = value => (textEntry(value) ? JSON.stringify(value) : null)
+
+const recordBaselineIfUnset = (entry, chatId) => {
+  if (entry.dirtyBaselines.has(chatId)) return
+  const existingRetry = entry.pendingRetries.get(chatId)
+  if (existingRetry) {
+    entry.dirtyBaselines.set(chatId, { baseRaw: existingRetry.baseRaw, baseRev: existingRetry.baseRev })
+    return
+  }
+  entry.dirtyBaselines.set(chatId, {
+    baseRaw: serializeDraftEntry(entry.texts[chatId]),
+    baseRev: entry.knownRev.get(chatId) ?? null,
+  })
+}
 
 const parseTexts = (raw) => {
   try {
@@ -60,20 +105,28 @@ const watchStorage = () => {
   })
 }
 
+const emptyCacheEntry = (raw = null) => ({
+  texts: parseTexts(raw),
+  raw,
+  dirtyKeys: new Set(),
+  failedKeys: new Set(),
+  pendingRetries: new Map(),
+  dirtyBaselines: new Map(),
+  knownRev: new Map(),
+  timer: 0,
+})
+
 const entryFor = (storage, { sync = false } = {}) => {
-  if (!storage || typeof storage !== 'object') return { texts: {}, raw: null, dirtyKeys: new Set(), failedKeys: new Set(), pendingRetries: new Map(), timer: 0 }
+  if (!storage || typeof storage !== 'object') return emptyCacheEntry()
   if (storage === globalThis.localStorage) watchStorage()
   let entry = storageCache.get(storage)
   if (entry === undefined) {
-    let raw = null
-    try { raw = storage.getItem(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
-    entry = { texts: parseTexts(raw), raw, dirtyKeys: new Set(), failedKeys: new Set(), pendingRetries: new Map(), timer: 0 }
+    entry = emptyCacheEntry(safeGet(storage, STORAGE.drafts))
     storageCache.set(storage, entry)
     return entry
   }
   if (sync) {
-    let raw = null
-    try { raw = storage.getItem(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
+    const raw = safeGet(storage, STORAGE.drafts)
     if (raw !== entry.raw) {
       mergeIncoming(entry, raw)
       entry.failedKeys.clear()
@@ -92,45 +145,81 @@ const writeEntry = (storage, entry) => {
   if (entry.dirtyKeys.size === 0) return true
   const dirtySnapshot = Array.from(entry.dirtyKeys)
   const pendingTexts = new Map()
+  const baselines = new Map()
   for (const key of dirtySnapshot) {
     if (hasNonEmptyDraft(entry.texts[key])) pendingTexts.set(key, entry.texts[key])
+    baselines.set(key, entry.dirtyBaselines.get(key) ?? { baseRaw: null, baseRev: readDraftHead(storage, key) })
   }
-  if (storage && typeof storage.getItem === 'function') {
-    try {
-      const latestRaw = storage.getItem(STORAGE.drafts) ?? null
-      if (latestRaw !== entry.raw) mergeIncoming(entry, latestRaw)
-    } catch { /* storage unavailable */ }
-  }
+  const latestRaw = safeGet(storage, STORAGE.drafts)
+  if (latestRaw !== entry.raw) mergeIncoming(entry, latestRaw)
   const raw = JSON.stringify(entry.texts)
+  const writtenSlots = []
+  const deletedSlots = []
   let wrote = false
   try {
     if (storage && typeof storage.setItem === 'function') {
+      for (const key of dirtySnapshot) {
+        const prevRaw = safeGet(storage, `${DRAFT_SLOT_PREFIX}${key}`)
+        if (pendingTexts.has(key)) {
+          const rev = createDraftRev()
+          storage.setItem(`${DRAFT_SLOT_PREFIX}${key}`, JSON.stringify({ rev, entry: pendingTexts.get(key) }))
+          writtenSlots.push({ key, rev, prevRaw })
+        } else if (prevRaw !== null) {
+          deletedSlots.push({ key, prevRaw })
+        }
+      }
       storage.setItem(STORAGE.drafts, raw)
       wrote = true
     }
-  } catch { /* storage unavailable or quota exceeded */ }
+  } catch {
+    for (const item of writtenSlots) {
+      if (item.prevRaw !== null) safeSet(storage, `${DRAFT_SLOT_PREFIX}${item.key}`, item.prevRaw)
+      else safeDel(storage, `${DRAFT_SLOT_PREFIX}${item.key}`)
+    }
+  }
   if (wrote) {
     entry.raw = raw
     entry.failedKeys.clear()
+    for (const item of writtenSlots) entry.knownRev.set(item.key, item.rev)
+    for (const item of deletedSlots) {
+      entry.knownRev.delete(item.key)
+      if (safeGet(storage, `${DRAFT_SLOT_PREFIX}${item.key}`) === item.prevRaw) {
+        safeDel(storage, `${DRAFT_SLOT_PREFIX}${item.key}`)
+      }
+    }
     for (const key of dirtySnapshot) {
       entry.pendingRetries.delete(key)
+      entry.dirtyBaselines.delete(key)
       unpersistedTextDrafts.delete(key)
     }
   } else {
+    const actualRaw = safeGet(storage, STORAGE.drafts)
+    const actualTexts = parseTexts(actualRaw)
     for (const key of dirtySnapshot) {
       entry.failedKeys.add(key)
+      entry.dirtyBaselines.delete(key)
       if (pendingTexts.has(key)) {
-        entry.pendingRetries.set(key, pendingTexts.get(key))
+        const base = baselines.get(key) ?? { baseRaw: serializeDraftEntry(actualTexts[key]), baseRev: readDraftHead(storage, key) }
+        entry.pendingRetries.set(key, { value: pendingTexts.get(key), baseRaw: base.baseRaw, baseRev: base.baseRev })
         unpersistedTextDrafts.add(key)
       } else {
         entry.pendingRetries.delete(key)
         unpersistedTextDrafts.delete(key)
+        const diskEntry = actualTexts[key]
+        if (textEntry(diskEntry)) {
+          pendingConditionalClears.set(key, {
+            part: diskEntry.part,
+            text: diskEntry.text,
+            quotes: normalizeDraftQuotes(diskEntry.quotes),
+            requestId: normalizePendingSend(diskEntry.pendingSend)?.requestId ?? null,
+            expectedRev: readDraftHead(storage, key),
+            requirePending: false,
+          })
+        }
       }
     }
-    let actualRaw = null
-    try { actualRaw = storage?.getItem?.(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
     entry.raw = actualRaw
-    entry.texts = parseTexts(actualRaw)
+    entry.texts = actualTexts
   }
   entry.dirtyKeys.clear()
   return wrote
@@ -151,21 +240,15 @@ const normalizeDraftQuotes = (quotes) => {
   return out
 }
 
-const draftQuotesEqual = (a, b) => {
-  if (a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i].id !== b[i].id || a[i].quote !== b[i].quote || a[i].note !== b[i].note) return false
-  }
-  return true
-}
-
-const draftQuotesContentEqual = (a, b) => {
+const draftQuotesMatch = (a, b, { byContent = false } = {}) => {
   if (a.length !== b.length) return false
   for (let i = 0; i < a.length; i += 1) {
     if (a[i].quote !== b[i].quote || a[i].note !== b[i].note) return false
+    if (!byContent && (a[i].id !== undefined || b[i].id !== undefined) && a[i].id !== b[i].id) return false
   }
   return true
 }
+const draftQuotesEqual = (a, b) => draftQuotesMatch(a, b)
 
 const normalizePendingSend = (value) => {
   if (!value || typeof value !== 'object') return null
@@ -205,9 +288,25 @@ export function flushDrafts(storage = globalThis.localStorage) {
       clearTimeout(entry.timer)
       entry.timer = 0
     }
-    for (const [key, value] of entry.pendingRetries.entries()) {
-      if (!entry.dirtyKeys.has(key)) {
-        entry.texts[key] = value
+    if (entry.pendingRetries.size > 0) {
+      let currentRaw = null
+      try { currentRaw = storage.getItem?.(STORAGE.drafts) ?? null } catch { /* storage unavailable */ }
+      const currentTexts = parseTexts(currentRaw)
+      for (const [key, retry] of Array.from(entry.pendingRetries.entries())) {
+        if (entry.dirtyKeys.has(key)) continue
+        const diskEntry = currentTexts[key]
+        const diskEntryRaw = serializeDraftEntry(diskEntry)
+        const diskHead = readDraftHead(storage, key)
+        const changedByOther = (diskHead !== null && diskHead !== retry.baseRev)
+          || diskEntryRaw !== retry.baseRaw
+        if (changedByOther) {
+          // Another window persisted a newer draft for this chat: keep disk intact and keep
+          // this window's unsaved text flagged as unpersisted rather than silently overwriting.
+          unpersistedTextDrafts.add(key)
+          continue
+        }
+        entry.dirtyBaselines.set(key, { baseRaw: retry.baseRaw, baseRev: retry.baseRev })
+        entry.texts[key] = retry.value
         entry.dirtyKeys.add(key)
       }
     }
@@ -221,12 +320,19 @@ export function flushDrafts(storage = globalThis.localStorage) {
         expectedText: spec.text,
         expectedQuotes: spec.quotes,
         expectedRequestId: spec.requestId,
+        expectedRev: spec.expectedRev ?? null,
         requirePending: spec.requirePending,
         nextText: '',
         nextQuotes: [],
       }, storage)
     }
   }
+}
+
+export function readDraftRev(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== 'string' || chatId === '') return null
+  const entry = storageCache.get(storage)
+  return entry?.knownRev?.get(chatId) ?? null
 }
 
 /**
@@ -246,58 +352,49 @@ export function hasUnpersistedDraftTexts() {
  * @param {Storage} [storage]
  * @returns {string}
  */
-export function readDraftText(chatId, storage = globalThis.localStorage) {
-  if (typeof chatId !== 'string' || chatId === '') return ''
-  const entry = entryFor(storage, { sync: true }).texts[chatId]
-  return textEntry(entry) ? entry.text : ''
-}
-
-/**
- * Read the saved structured quote/annotation chips for `chatId` from browser storage.
- * @param {string} chatId
- * @param {Storage} [storage]
- * @returns {{ id?: string, quote: string, note: string }[]}
- */
-export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
-  if (typeof chatId !== 'string' || chatId === '') return []
-  const entry = entryFor(storage, { sync: true }).texts[chatId]
-  return textEntry(entry) ? normalizeDraftQuotes(entry.quotes) : []
-}
-
-/**
- * Read any persisted unconfirmed send identity (`requestId`, `phase`, `mode`) attached
- * to the saved draft for `chatId` in browser storage.
- * @param {string} chatId
- * @param {Storage} [storage]
- * @returns {{ part: string, text: string, quotes: { id?: string, quote: string, note: string }[], pendingSend: { requestId: string, phase: string, mode?: string } } | null}
- */
-export function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
+const syncStoredDraft = (chatId, storage) => {
   if (typeof chatId !== 'string' || chatId === '') return null
-  const entry = entryFor(storage, { sync: true }).texts[chatId]
+  const cached = entryFor(storage, { sync: true })
+  const entry = cached.texts[chatId]
   if (!textEntry(entry)) return null
-  const pendingSend = normalizePendingSend(entry.pendingSend)
-  if (!pendingSend) return null
-  return {
-    part: entry.part,
-    text: entry.text,
-    quotes: normalizeDraftQuotes(entry.quotes),
-    pendingSend,
-  }
+  const rev = readDraftHead(storage, chatId)
+  if (rev !== null) cached.knownRev.set(chatId, rev)
+  return { entry, rev }
 }
 
-/**
- * Conditionally attach an unconfirmed send identity to the persisted draft for `chatId`.
- * Never overwrites a newer draft written by another window/tab whose text or quotes differ.
- * @param {{ chatId: string, part: string, text: string, quotes?: readonly { id?: string, quote: string, note?: string }[], pendingSend: { requestId: string, phase?: string, mode?: string } }} draft
- * @param {Storage} [storage]
- * @returns {boolean}
- */
+export function readDraftText(chatId, storage = globalThis.localStorage) {
+  return syncStoredDraft(chatId, storage)?.entry.text ?? ''
+}
+
+export function readDraftQuotes(chatId, storage = globalThis.localStorage) {
+  const hit = syncStoredDraft(chatId, storage)
+  return hit ? normalizeDraftQuotes(hit.entry.quotes) : []
+}
+
+export function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
+  const hit = syncStoredDraft(chatId, storage)
+  if (!hit) return null
+  const pendingSend = normalizePendingSend(hit.entry.pendingSend)
+  return pendingSend
+    ? { part: hit.entry.part, text: hit.entry.text, quotes: normalizeDraftQuotes(hit.entry.quotes), pendingSend, rev: hit.rev }
+    : null
+}
+
+const matchesExpectedDraft = (candidate, { part, expectedText, expQuotes, byContentQuotes }) => (
+  textEntry(candidate)
+  && (typeof part !== 'string' || part === '' || candidate.part === part)
+  && candidate.text === expectedText
+  && draftQuotesMatch(normalizeDraftQuotes(candidate.quotes), expQuotes, { byContent: byContentQuotes })
+)
+
 export function replaceDraftIfMatches({
   chatId,
   part,
   expectedText,
   expectedQuotes = [],
   expectedRequestId = null,
+  expectedRev = null,
+  byContentQuotes = false,
   requirePending = false,
   allowAbsent = false,
   nextPart,
@@ -318,28 +415,41 @@ export function replaceDraftIfMatches({
   for (let attempt = 0; attempt < 4; attempt += 1) {
     let rawBefore = null
     try { rawBefore = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
+    const headBefore = readDraftHead(storage, chatId)
     const freshTexts = parseTexts(rawBefore)
     const current = freshTexts[chatId]
     if (!textEntry(current)) {
       if (!allowAbsent) {
+        // Never discard a newer unpersisted local edit (pending retry or debounced dirty text)
+        // when confirming an older send whose draft is absent from disk.
+        const retry = entry.pendingRetries.get(chatId)
+        const hasOtherRetry = retry !== undefined && !matchesExpectedDraft(retry.value, { part, expectedText, expQuotes, byContentQuotes })
+        const hasOtherDirty = entry.dirtyKeys.has(chatId) && hasNonEmptyDraft(entry.texts[chatId])
+          && !matchesExpectedDraft(entry.texts[chatId], { part, expectedText, expQuotes, byContentQuotes })
+        if (!isDelete || hasOtherRetry || hasOtherDirty) return false
         pendingConditionalClears.delete(chatId)
         entry.dirtyKeys.delete(chatId)
+        entry.dirtyBaselines.delete(chatId)
         entry.failedKeys.delete(chatId)
         entry.pendingRetries.delete(chatId)
+        entry.knownRev.delete(chatId)
         if (Object.prototype.hasOwnProperty.call(entry.texts, chatId)) delete entry.texts[chatId]
         unpersistedTextDrafts.delete(chatId)
-        return !requirePending && isDelete
+        return !requirePending
       }
     } else {
+      const resolvedExpectedRev = expectedRev ?? entry.knownRev.get(chatId) ?? null
+      if (typeof resolvedExpectedRev === 'string' && resolvedExpectedRev !== '' && headBefore !== null && headBefore !== resolvedExpectedRev) {
+        pendingConditionalClears.delete(chatId)
+        return false
+      }
       const currentPending = normalizePendingSend(current.pendingSend)
       const pendingMatches = currentPending !== null && reqId !== '' && currentPending.requestId === reqId
       if (requirePending ? !pendingMatches : (currentPending !== null && reqId !== '' && !pendingMatches)) {
         pendingConditionalClears.delete(chatId)
         return false
       }
-      if ((typeof part === 'string' && part !== '' && current.part !== part)
-        || current.text !== expectedText
-        || !draftQuotesContentEqual(normalizeDraftQuotes(current.quotes), expQuotes)) {
+      if (!matchesExpectedDraft(current, { part, expectedText, expQuotes, byContentQuotes })) {
         pendingConditionalClears.delete(chatId)
         return false
       }
@@ -348,21 +458,23 @@ export function replaceDraftIfMatches({
     const resolvedPart = typeof nextPart === 'string' && nextPart !== ''
       ? nextPart
       : (textEntry(current) ? current.part : part)
+    let nextEntry = null
     if (isDelete) {
       delete freshTexts[chatId]
     } else {
-      freshTexts[chatId] = {
+      nextEntry = {
         part: resolvedPart,
         text: nextText,
         ...(cleanNextQuotes.length > 0 ? { quotes: cleanNextQuotes } : {}),
         ...(cleanNextPending ? { pendingSend: cleanNextPending } : {}),
       }
+      freshTexts[chatId] = nextEntry
     }
     const nextRaw = JSON.stringify(freshTexts)
 
     let verifyRaw = null
     try { verifyRaw = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
-    if (verifyRaw !== rawBefore) continue
+    if (verifyRaw !== rawBefore || readDraftHead(storage, chatId) !== headBefore) continue
 
     let wrote = false
     try {
@@ -372,7 +484,38 @@ export function replaceDraftIfMatches({
       }
     } catch { /* storage unavailable or quota exceeded */ }
     if (wrote) {
+      const slotAfter = readDraftSlot(storage, chatId)
+      const headAfter = slotAfter?.rev ?? null
+      if (headAfter !== headBefore) {
+        const repaired = parseTexts(nextRaw)
+        if (slotAfter) {
+          repaired[chatId] = slotAfter.entry
+          entry.knownRev.set(chatId, headAfter)
+        } else {
+          delete repaired[chatId]
+          entry.knownRev.delete(chatId)
+        }
+        const repairedRaw = JSON.stringify(repaired)
+        safeSet(storage, STORAGE.drafts, repairedRaw)
+        if (entry.dirtyKeys.size === 0) {
+          entry.raw = repairedRaw
+          entry.texts = repaired
+        } else {
+          mergeIncoming(entry, repairedRaw)
+        }
+        pendingConditionalClears.delete(chatId)
+        return false
+      }
+      if (isDelete) {
+        if (headBefore !== null) safeDel(storage, `${DRAFT_SLOT_PREFIX}${chatId}`)
+        entry.knownRev.delete(chatId)
+      } else {
+        const nextRev = createDraftRev()
+        safeSet(storage, `${DRAFT_SLOT_PREFIX}${chatId}`, JSON.stringify({ rev: nextRev, entry: nextEntry }))
+        entry.knownRev.set(chatId, nextRev)
+      }
       entry.dirtyKeys.delete(chatId)
+      entry.dirtyBaselines.delete(chatId)
       entry.failedKeys.delete(chatId)
       entry.pendingRetries.delete(chatId)
       if (entry.dirtyKeys.size === 0) {
@@ -391,6 +534,7 @@ export function replaceDraftIfMatches({
         text: current.text,
         quotes: normalizeDraftQuotes(current.quotes),
         requestId: reqId || null,
+        expectedRev: headBefore,
         requirePending,
       })
     } else if (!isDelete) {
@@ -401,7 +545,7 @@ export function replaceDraftIfMatches({
   return false
 }
 
-export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend }, storage = globalThis.localStorage) {
+export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend, expectedRev = null }, storage = globalThis.localStorage) {
   const cleanPending = normalizePendingSend(pendingSend)
   if (!cleanPending) return false
   const nextQuotes = normalizeDraftQuotes(quotes)
@@ -411,6 +555,7 @@ export function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSe
     part,
     expectedText: text,
     expectedQuotes: nextQuotes,
+    expectedRev,
     allowAbsent: true,
     nextPart: part,
     nextText: text,
@@ -424,26 +569,30 @@ const syncUnpersisted = (chatId, ok) => {
   else unpersistedTextDrafts.add(chatId)
 }
 
-export function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId = null }, storage = globalThis.localStorage) {
+export function clearDraftIfMatches({ chatId, part, text, quotes = [], requestId = null, expectedRev = null, byContentQuotes = false }, storage = globalThis.localStorage) {
   return replaceDraftIfMatches({
     chatId,
     part,
     expectedText: text,
     expectedQuotes: quotes,
     expectedRequestId: requestId,
+    expectedRev,
+    byContentQuotes,
     requirePending: true,
     nextText: '',
     nextQuotes: [],
   }, storage)
 }
 
-export function clearDraftIfContentMatches({ chatId, part, text, quotes = [], requestId = null }, storage = globalThis.localStorage) {
+export function clearDraftIfContentMatches({ chatId, part, text, quotes = [], requestId = null, expectedRev = null, byContentQuotes = false }, storage = globalThis.localStorage) {
   return replaceDraftIfMatches({
     chatId,
     part,
     expectedText: text,
     expectedQuotes: quotes,
     expectedRequestId: requestId,
+    expectedRev,
+    byContentQuotes,
     requirePending: false,
     nextText: '',
     nextQuotes: [],
@@ -507,10 +656,12 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
   let changed = false
   if (text === '' && existingQuotes.length === 0) {
     if (before !== undefined) {
+      recordBaselineIfUnset(entry, chatId)
       delete texts[chatId]
       changed = true
     }
   } else if (before?.part !== part || before?.text !== text) {
+    recordBaselineIfUnset(entry, chatId)
     texts[chatId] = existingQuotes.length > 0 ? { part, text, quotes: existingQuotes } : { part, text }
     changed = true
   }
@@ -524,6 +675,7 @@ export function keepDraftText({ chatId, part, text }, storage = globalThis.local
     else unpersistedTextDrafts.add(chatId)
   } else if (text === '' && existingQuotes.length === 0) {
     entry.pendingRetries.delete(chatId)
+    entry.dirtyBaselines.delete(chatId)
     unpersistedTextDrafts.delete(chatId)
   }
 }
@@ -551,10 +703,12 @@ export function keepDraft({ chatId, part, text, files, quotes, pendingSend }, st
   let changed = false
   if (text === '' && nextQuotes.length === 0) {
     if (before !== undefined) {
+      recordBaselineIfUnset(entry, chatId)
       delete texts[chatId]
       changed = true
     }
   } else if (before?.part !== part || before?.text !== text || !draftQuotesEqual(prevQuotes, nextQuotes) || !pendingSendEqual(prevPending, nextPending)) {
+    recordBaselineIfUnset(entry, chatId)
     texts[chatId] = {
       part,
       text,
@@ -601,6 +755,7 @@ export function dropPartDraft({ chatId, part }, storage = globalThis.localStorag
   pendingConditionalClears.delete(chatId)
   const entry = entryFor(storage, { sync: true })
   entry.pendingRetries.delete(chatId)
+  entry.dirtyBaselines.delete(chatId)
   if (entry.texts[chatId]?.part !== part) return
   delete entry.texts[chatId]
   entry.dirtyKeys.add(chatId)
@@ -965,7 +1120,10 @@ export function pruneDrafts(gone, storage = globalThis.localStorage) {
     for (const key of sentTexts.keys()) if (key.startsWith(prefix)) sentTexts.delete(key)
   }
   const entry = entryFor(storage, { sync: true })
-  for (const chatId of gone) entry.pendingRetries.delete(chatId)
+  for (const chatId of gone) {
+    entry.pendingRetries.delete(chatId)
+    entry.dirtyBaselines.delete(chatId)
+  }
   const texts = entry.texts
   const listed = gone.filter(chatId => texts[chatId] !== undefined)
   if (listed.length === 0) return

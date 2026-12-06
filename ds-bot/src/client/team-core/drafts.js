@@ -449,8 +449,8 @@ function commitFailedSendOps(chatKeys = null, storage = globalThis.localStorage)
           }
         } catch { /* quota full; free record first then retry tombstone */ }
         storage.removeItem?.(`${FAILED_REC_PREFIX}${id}`)
-        if (!tombstoned) {
-          try { storage.setItem?.(`${FAILED_DEL_PREFIX}${id}`, '1') } catch { /* best-effort */ }
+        if (!tombstoned && typeof storage.setItem === 'function') {
+          storage.setItem(`${FAILED_DEL_PREFIX}${id}`, '1')
         }
       }
       if (recordWrites.length > 0 && typeof storage.setItem !== 'function') return failCommit()
