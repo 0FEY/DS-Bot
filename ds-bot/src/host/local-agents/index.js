@@ -400,6 +400,9 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
     ptcRuntime: () => serviceOf(ctx, 'ptcRuntime') ?? ctx.get?.('ptcRuntime'),
     toolsFor: (options, sessionId = options?.sessionId) => {
+      // Close the coalesced tools/change mask window before reading live schemas
+      // so a tools/list during a burst cannot leak connector-off tools (#3000).
+      rt.flushPendingToolMasks?.()
       // DS Bot's own team tools cross the bridge; the CLI keeps its own. DSH's
       // schedule tools ride along too: they are not team tools (they belong to the
       // harness preset), but without them the CLI finds no scheduling tool in the
