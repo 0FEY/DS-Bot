@@ -8,7 +8,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { HeaderPill } from './src/client/header.js'
-      export { TodoIslandPod, ClassicGoalIslandPod, hasActiveTodos } from './src/client/todo-island.js'
+      export { TodoIslandPod, hasActiveTodos } from './src/client/todo-island.js'
     `,
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
     loader: 'js',
@@ -235,41 +235,6 @@ test('HeaderPill suppresses session projection fallback when todos is explicitly
     children: [],
   })
   assert.equal(findAll(tree, n => n.props?.['data-todo-island'] !== undefined).length, 0)
-})
-
-test('ClassicGoalIslandPod drops stale async controls when session switches mid-request', async () => {
-  const { exports: { ClassicGoalIslandPod }, expand, findAll } = createRenderer()
-  let resolveA
-  const updates = []
-  const actions = {
-    runSessionCommand: () => new Promise((resolve) => { resolveA = resolve }),
-  }
-  const propsA = {
-    sessionId: 'classic-A',
-    goal: { objective: 'Goal A', phase: 'active', roundsStarted: 1 },
-    disabled: false,
-    actions,
-    onUpdated: controls => updates.push(controls),
-  }
-  const treeA = expand({ type: ClassicGoalIslandPod, props: propsA, children: [] })
-  const pauseBtn = findAll(treeA, n => n.type === 'button' && n.props?.['aria-label'] === 'Pause goal')[0]
-  assert.ok(pauseBtn)
-  pauseBtn.props.onClick()
-
-  // Switch to session B before session A's /goal pause resolves.
-  const propsB = {
-    sessionId: 'classic-B',
-    goal: { objective: 'Goal B', phase: 'active', roundsStarted: 3 },
-    disabled: false,
-    actions,
-    onUpdated: controls => updates.push(controls),
-  }
-  expand({ type: ClassicGoalIslandPod, props: propsB, children: [] })
-
-  // Now resolve A's stale request; it must NOT overwrite B's controls.
-  resolveA({ matched: true, controls: { sessionId: 'classic-A', goal: { objective: 'Goal A', phase: 'paused' } } })
-  await new Promise(resolve => setImmediate(resolve))
-  assert.deepEqual(updates, [], 'stale session A goal controls must not bleed into session B')
 })
 
 test('hasActiveTodos filters malformed entries and hides all-completed lists', () => {

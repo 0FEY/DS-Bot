@@ -21,8 +21,10 @@ const { outputFiles } = await build({
       } from './app/ui/src/classic-controls.js'
       export {
         TodoIslandPod,
-        ClassicGoalIslandPod,
       } from './ds-bot/src/client/todo-island.js'
+      export {
+        ClassicGoalIslandPod,
+      } from './app/ui/src/classic-goal-island.js'
       export {
         buildComposerMenuItems,
         resolveClassicCommand,

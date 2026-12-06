@@ -52,7 +52,7 @@ test('DS Bot has one card component: ViewCard', () => {
 
 test('top notices and banners live inside DynamicIsland', () => {
   check('topBanners', 'Mount top banners and notices as pods/notices inside DynamicIsland (ds-bot/src/client/ui/island.js).')
-  check('composerStatusDocks', 'Mount session todos and Classic goals as pods inside DynamicIsland (TodoIslandPod / ClassicGoalIslandPod in ds-bot/src/client/todo-island.js), never as status docks above the composer.')
+  check('composerStatusDocks', 'Mount session todos and Classic goals as pods inside DynamicIsland (TodoIslandPod in ds-bot/src/client/todo-island.js; ClassicGoalIslandPod in app/ui/src/classic-goal-island.js), never as status docks above the composer.')
 })
 
 test('no new ad-hoc cubic-bezier curves outside motion.js', () => {
