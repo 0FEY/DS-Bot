@@ -120,7 +120,7 @@ export function install(rt) {
       try { listener(kind, data) } catch (error) { rt.warn('ds-bot: approval listener failed: %s', error) }
     }
   }
-  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, privacy: _, ...entry }) => {
+  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, activityTurn: _activityTurn, privacy: _, ...entry }) => {
     const taskSessionId = rt.taskOwners?.has(entry.sessionId) ? entry.sessionId : ownerSessionId ?? entry.sessionId
     const liveTask = entry.taskId === undefined ? rt.taskOwners?.get(taskSessionId) : undefined
     const liveEntry = liveTask === undefined ? undefined : rt.taskBySession?.(taskSessionId)?.task
@@ -385,6 +385,7 @@ export function install(rt) {
     if (privacy) rememberPrivacyId(id)
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
+      activityTurn: owner.sessionId === owner.ownerSessionId ? rt.live?.get(owner.sessionId)?.turn : undefined,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
@@ -618,6 +619,9 @@ export function install(rt) {
     return live
   }
   const approvalById = id => pending.get(String(id ?? ''))
+  rt.groupTurnApprovalIds = (sessionId, turn) => [...pending.values()]
+    .filter(entry => entry.sessionId === sessionId && entry.activityTurn === turn && entry.answer && !entry.privacy)
+    .map(entry => entry.id)
   const approvalReviewsView = () => rt.state.approvalReviews ?? []
   const waitsForApproval = (sessionId) => {
     if ([...pending.values()].some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))) return true
@@ -726,10 +730,15 @@ export function install(rt) {
     }
     throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
   }
-  const cancelApprovals = sessionId => {
+  const cancelApprovals = (sessionId, turn) => {
+    let cancelled = false
     for (const entry of pending.values()) {
-      if (entry.lineageSessionIds.includes(sessionId)) entry.cancel()
+      if (!entry.lineageSessionIds.includes(sessionId)) continue
+      if (Number.isInteger(turn) && (entry.sessionId !== sessionId || entry.activityTurn !== turn)) continue
+      entry.cancel()
+      cancelled = true
     }
+    return cancelled
   }
   const cancelApprovalReviews = ({ botId, roomId } = {}) => {
     for (const entry of pending.values()) {
