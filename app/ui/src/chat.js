@@ -704,7 +704,7 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
 
   const onContinueFailure = useMemo(() => {
     if (readOnly || isRoom) return null
-    if (botId && typeof actions.resume === 'function') return () => actions.resume(botId)
+    if (botId && typeof actions.resume === 'function') return () => actions.resume(botId, { sessionId: activeSessionId })
     if (isAgent) return () => send(t('Continue'))
     return null
   }, [readOnly, isRoom, botId, isAgent, actions, send])

@@ -398,7 +398,10 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     saveProvider: body => after(call('provider-save', body)),
     removeProvider: provider => after(call('provider-remove', { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
-    resume: botId => after(call('resume', { botId })),
+    resume: (botId, target) => {
+      const sessionId = typeof target === 'string' ? target : target?.sessionId
+      return after(call('resume', { botId, ...(sessionId === undefined ? {} : { sessionId }), ...(target?.roomId === undefined ? {} : { roomId: target.roomId }) }))
+    },
     // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
     newPart: (botId, sessionId, options) => after(call('new-part', {
       botId,

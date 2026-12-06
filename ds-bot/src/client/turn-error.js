@@ -211,12 +211,20 @@ export function TechnicalDetails({ facts }) {
     h('button', { type: 'button', className: 'bt-mini bt-fail-copy', onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon), copied ? t('Copied') : t('Copy')))
 }
 
-const FAILURE_ROSTER_FIELDS = ['byId', 'models', 'defaultModel', 'exchangeTurns']
+const FAILURE_ROSTER_FIELDS = ['byId', 'bots', 'models', 'defaultModel', 'exchangeTurns']
+
+export function blockedForFailure(bot, code, sessionId) {
+  const blocked = bot?.blocked
+  return blocked != null && blocked.code === code && (blocked.sessionId === undefined || blocked.sessionId === sessionId)
+    ? blocked : undefined
+}
 
 export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
   const roster = useRosterPick(useRoster, FAILURE_ROSTER_FIELDS)
   const failRow = node?.data ?? {}
-  const bot = roster.byId?.[sessionId]
+  const chatBot = roster.byId?.[sessionId]
+  const groupBot = chatBot === undefined ? roster.bots?.find(bot => bot.blocked?.roomId !== undefined && bot.blocked.sessionId === sessionId) : undefined
+  const bot = chatBot ?? groupBot
   // The host corrects a failure DSH classified from the status alone (a 403 content
   // audit arrives as AUTH) and keeps the upstream message and request id. Its record
   // for this part and turn wins over the row's for the copy and Technical details.
@@ -233,13 +241,13 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   const [error, setError] = useState('')
   // A sign-in started here to leave a failing key route, with the model the Bot was on.
   const [joining, setJoining] = useState(null)
-  const blocked = bot?.blocked?.code === data.code ? bot.blocked : undefined
+  const blocked = blockedForFailure(bot, data.code, sessionId)
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster)
   const status = data.status ?? blocked?.status
   const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status })
   const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : ''
   const facts = failureFacts(data, blocked)
-  const current = bot !== undefined && currentPart(bot) === sessionId && !later
+  const current = bot !== undefined && (currentPart(bot) === sessionId || groupBot === bot) && !later
   // The key route never takes the account's credential, so a sign-in alone leaves the Bot
   // failing; it moves onto the account route. With no account model listed yet, the
   // user picks one.
@@ -308,7 +316,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   const resume = () => {
     setRetry('busy')
     setError('')
-    void Promise.resolve(actions.resume(bot.id))
+    void Promise.resolve(actions.resume(bot.id, { sessionId, roomId: groupBot?.blocked.roomId }))
       .then(() => setRetry('sent'), (failure) => { setRetry('idle'); setError(hostText(failure?.message ?? String(failure))) })
   }
   const button = (fix, primary) => {

@@ -2300,6 +2300,31 @@ export function install(rt) {
     return false
   }
 
+  // A user retry starts a fresh turn in the member's group Session. The failed
+  // work and its waiter have already settled, so do not reuse their exchange.
+  const retryingRoomSessions = new Set()
+  async function retryRoomMember(room, member, sessionId) {
+    const canRetry = () => rt.roomOf(room.id) === room && !rt.deletingRooms?.has(room.id)
+      && room.members.includes(member.id) && room.sessions?.[member.id] === sessionId
+      && !activeInRoom(room, member.id) && rt.isSwitchingPart?.(sessionId) !== true
+    if (retryingRoomSessions.has(sessionId) || !canRetry()) return
+    retryingRoomSessions.add(sessionId)
+    try {
+      rt.clearRunawayGuard?.(sessionId)
+      rt.clearAutoSwitchChain?.(sessionId)
+      rt.clearToolHistoryRecovery?.(sessionId)
+      await rt.deliver({
+        toId: member.id, sessionId, roomId: room.id, role: 'room', userOriginated: true,
+        note: 'the user retried your failed turn',
+        text: 'Continue from the group conversation.',
+        shouldEnqueue: canRetry,
+      })
+    } finally {
+      retryingRoomSessions.delete(sessionId)
+    }
+  }
+  rt.retryRoomMember = retryRoomMember
+
   const unreadCount = (room, botId) => unseenLines(room, botId).length
   const minutesSince = at => Math.max(1, Math.round((Date.now() - at) / 60000))
   const nextRoomSeq = room => (typeof room?.seq === 'number' ? room.seq + 1 : 1)

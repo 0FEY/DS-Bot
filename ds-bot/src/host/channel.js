@@ -1223,7 +1223,10 @@ export function install(rt) {
           await rt.load()
           const bot = rt.botOf(String(body.botId ?? ''))
           if (bot === undefined) return fail('Unknown Bot', 'bot/not-found')
-          await rt.resumeBot(bot)
+          await rt.resumeBot(bot, {
+            sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+            roomId: typeof body.roomId === 'string' ? body.roomId : undefined,
+          })
           return ok(true)
         }
         // Start a fresh part: recovery after overflow/block/repeated failures, or manual `/new-part`.
