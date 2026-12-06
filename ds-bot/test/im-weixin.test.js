@@ -1011,6 +1011,10 @@ test('QR loginStart and loginWait enforce deadline and body cap on stalled and o
     runtime: { get: () => ({}), set: () => {} },
     log: { warn: () => {} },
   }
+  const qrOversizeEnv = {
+    ...qrEnv,
+    config: { ...qrEnv.config, fetchTimeoutMs: 5_000 },
+  }
 
   // loginStart: stalled body times out cleanly instead of hanging or swallowing into {}.
   qrMode = 'stall'
@@ -1020,7 +1024,7 @@ test('QR loginStart and loginWait enforce deadline and body cap on stalled and o
 
   // loginStart: oversized response rejects cleanly with overLimit.
   qrMode = 'oversize'
-  await assert.rejects(() => weixin.loginStart(qrEnv), error => error?.overLimit === true)
+  await assert.rejects(() => weixin.loginStart(qrOversizeEnv), error => error?.overLimit === true)
 
   // Create a valid loginId for loginWait checks.
   qrMode = 'ok'
@@ -1039,7 +1043,7 @@ test('QR loginStart and loginWait enforce deadline and body cap on stalled and o
 
   // loginWait: oversized stream rejects with overLimit (never OOMs or loops silently).
   waitMode = 'oversize-stream'
-  await assert.rejects(() => weixin.loginWait(loginId, qrEnv), error => error?.overLimit === true)
+  await assert.rejects(() => weixin.loginWait(loginId, qrOversizeEnv), error => error?.overLimit === true)
 })
 
 test('minimal text()-only Response stubs stay compatible and still enforce the byte cap', async () => {
