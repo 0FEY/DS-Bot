@@ -282,27 +282,54 @@ function proxyTargetsMatch(a, b) {
  * conflict regardless of which host key holds it.
  */
 function analyzeServePort(config, port, ownTarget) {
-  const state = { tcpForwarding: false, nonHttpsWeb: false, slashHandlers: [] }
+  const state = {
+    tcpForwarding: false,
+    nonHttpsWeb: false,
+    funnelEnabled: false,
+    foregroundOccupied: false,
+    foreignSlash: false,
+    slashHandlers: [],
+  }
   if (!config || typeof config !== 'object') return state
-  const tcp = config.TCP && typeof config.TCP === 'object' ? config.TCP : {}
-  let tcpEntry = null
-  for (const [key, value] of Object.entries(tcp)) {
-    if (Number(key) === port && value && typeof value === 'object') tcpEntry = value
-  }
-  if (tcpEntry !== null) {
-    if (tcpEntry.HTTPS !== true && tcpEntry.HTTP !== true) state.tcpForwarding = true
-    if (tcpEntry.HTTP === true) state.nonHttpsWeb = true
-  }
-  const web = config.Web && typeof config.Web === 'object' ? config.Web : {}
-  for (const [hostKey, serverConfig] of Object.entries(web)) {
-    if (!hostPortMatches(hostKey, port)) continue
-    const handlers = serverConfig && typeof serverConfig === 'object' ? serverConfig.Handlers : null
-    if (!handlers || typeof handlers !== 'object') continue
-    for (const [mount, handler] of Object.entries(handlers)) {
-      if (mount !== '/') continue
-      const proxy = handler && typeof handler === 'object' && typeof handler.Proxy === 'string' ? handler.Proxy : ''
-      state.slashHandlers.push({ hostKey, proxy, ours: proxy !== '' && proxyTargetsMatch(proxy, ownTarget) })
+  const inspectLayer = (layer, isForeground) => {
+    if (!layer || typeof layer !== 'object') return
+    const tcp = layer.TCP && typeof layer.TCP === 'object' ? layer.TCP : {}
+    let tcpEntry = null
+    for (const [key, value] of Object.entries(tcp)) {
+      if (Number(key) === port && value && typeof value === 'object') tcpEntry = value
     }
+    if (tcpEntry !== null) {
+      if (isForeground) state.foregroundOccupied = true
+      if (tcpEntry.HTTPS !== true && tcpEntry.HTTP !== true) state.tcpForwarding = true
+      if (tcpEntry.HTTP === true) state.nonHttpsWeb = true
+    }
+    const funnel = layer.AllowFunnel && typeof layer.AllowFunnel === 'object' ? layer.AllowFunnel : {}
+    for (const [hostKey, enabled] of Object.entries(funnel)) {
+      if (enabled === true && hostPortMatches(hostKey, port)) {
+        state.funnelEnabled = true
+        if (isForeground) state.foregroundOccupied = true
+      }
+    }
+    const web = layer.Web && typeof layer.Web === 'object' ? layer.Web : {}
+    for (const [hostKey, serverConfig] of Object.entries(web)) {
+      if (!hostPortMatches(hostKey, port)) continue
+      const handlers = serverConfig && typeof serverConfig === 'object' ? serverConfig.Handlers : null
+      if (!handlers || typeof handlers !== 'object') continue
+      for (const [mount, handler] of Object.entries(handlers)) {
+        if (isForeground) {
+          state.foregroundOccupied = true
+          continue
+        }
+        if (mount !== '/') continue
+        const proxy = handler && typeof handler === 'object' && typeof handler.Proxy === 'string' ? handler.Proxy : ''
+        state.slashHandlers.push({ hostKey, proxy, ours: proxy !== '' && proxyTargetsMatch(proxy, ownTarget) })
+      }
+    }
+  }
+  inspectLayer(config, false)
+  const foreground = config.Foreground && typeof config.Foreground === 'object' ? config.Foreground : {}
+  for (const sessionConfig of Object.values(foreground)) {
+    inspectLayer(sessionConfig, true)
   }
   state.foreignSlash = state.slashHandlers.some(entry => !entry.ours)
   return state
@@ -336,6 +363,7 @@ export class TailscaleServeBridge {
     this.execFileFn = execFileFn
     this.active = false
     this.owned = false
+    this.stopped = false
   }
 
   ownTarget() {
@@ -352,6 +380,7 @@ export class TailscaleServeBridge {
 
   async start() {
     if (!this.cliPath) throw new Error('Tailscale CLI not found')
+    this.stopped = false
     let config = null
     try {
       config = await this.readServeConfig()
@@ -362,6 +391,12 @@ export class TailscaleServeBridge {
         : 'Could not verify existing Tailscale Serve routes, leaving them untouched')
     }
     const state = analyzeServePort(config, this.servePort, this.ownTarget())
+    if (state.funnelEnabled) {
+      throw new Error(`Tailscale Funnel is enabled on port ${this.servePort}; pick a different port or disable Funnel on that port first`)
+    }
+    if (state.foregroundOccupied) {
+      throw new Error(`Tailscale Serve port ${this.servePort} is currently in use by a foreground serve session; pick a different port or stop that session first`)
+    }
     if (state.tcpForwarding) {
       throw new Error(`Tailscale Serve port ${this.servePort} already forwards TCP for another app; pick a different port or remove that route first`)
     }
@@ -371,32 +406,51 @@ export class TailscaleServeBridge {
     if (state.foreignSlash) {
       throw new Error(`Tailscale Serve port ${this.servePort} already serves another app at /; pick a different port or remove that route first`)
     }
+    if (this.stopped) return
     const args = ['serve', '--bg', `--https=${this.servePort}`, '--set-path=/', this.ownTarget()]
+    // Mark ownership attempt before invoking the write command so a timeout after
+    // tailscaled persisted the route (or a concurrent stop()) still verifies and
+    // cleans up our exact ownTarget() mount rather than leaking it permanently.
+    this.owned = true
     try {
       await this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS })
+      if (this.stopped) {
+        await this.teardownOwnedRoute()
+        return
+      }
       this.active = true
-      this.owned = true
     } catch (error) {
       const detail = firstLine(error?.stderr || error?.stdout || error?.message || String(error))
       throw new Error(detail ? `Tailscale Serve failed: ${detail}` : 'Tailscale Serve failed')
     }
   }
 
-  async stop() {
-    if (!this.active || !this.cliPath) return
-    this.active = false
-    const owned = this.owned
-    this.owned = false
-    if (!owned) return
+  async teardownOwnedRoute() {
+    if (!this.cliPath) return
     try {
       const config = await this.readServeConfig()
       const state = analyzeServePort(config, this.servePort, this.ownTarget())
-      // Remove only when `/` is still exclusively ours; never delete a route the
-      // user swapped in, and never run `off` without `--set-path` (that would wipe
-      // every mount on the port, including the user's sibling routes).
-      if (state.slashHandlers.length === 0 || state.foreignSlash) return
+      // Remove only when `/` is still exclusively ours on a clean HTTPS Serve port;
+      // never delete a route the user swapped in, never touch TCP/HTTP/Funnel ports,
+      // and never run `off` without `--set-path`.
+      if (
+        state.slashHandlers.length === 0
+        || state.foreignSlash
+        || state.tcpForwarding
+        || state.nonHttpsWeb
+        || state.funnelEnabled
+      ) return
       await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, '--set-path=/', 'off'], { timeout: SERVE_TIMEOUT_MS })
     } catch { /* best-effort teardown: fail closed, never delete unverified routes */ }
+  }
+
+  async stop() {
+    this.stopped = true
+    this.active = false
+    const owned = this.owned
+    this.owned = false
+    if (!owned || !this.cliPath) return
+    await this.teardownOwnedRoute()
   }
 }
 

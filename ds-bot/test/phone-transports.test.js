@@ -217,6 +217,11 @@ function makeFakeTailscale({ config = null, hostKey = 'desk.tail99.ts.net', fail
     const mount = setPath ? setPath.slice('--set-path='.length) : '/'
     const target = args[args.length - 1]
     if (state.config === null) state.config = {}
+    // Real Tailscale v1.92.5 `serve` clears AllowFunnel on that port (applyFunnel false).
+    if (state.config.AllowFunnel) {
+      delete state.config.AllowFunnel[key]
+      if (Object.keys(state.config.AllowFunnel).length === 0) delete state.config.AllowFunnel
+    }
     state.config.TCP = state.config.TCP ?? {}
     state.config.TCP[String(port)] = { HTTPS: true }
     state.config.Web = state.config.Web ?? {}
@@ -598,6 +603,27 @@ test('host phone module supports SSH manual direct pairing, Tailscale Serve life
   assert.deepEqual(serveCalls[3][1], ['serve', '--https=8443', '--set-path=/', 'off'])
   assert.equal(fakeTailscale.state.config.Web, undefined, 'teardown removed the owned mount')
 
+  // If another app has Funnel enabled on port 8443 (even with only `/app`), phone-set fails cleanly
+  // into offline with a clear error, never touches Funnel or `/app`, and leaves no listener behind.
+  fakeTailscale.state.config = {
+    TCP: { '8443': { HTTPS: true } },
+    AllowFunnel: { 'desk.tail99.ts.net:8443': true },
+    Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/app': { Proxy: 'http://127.0.0.1:3000' } } } },
+  }
+  const callsBeforeFunnel = serveCalls.length
+  await rt.phoneEndpoint('phone-set', {
+    mode: 'tailscale',
+    tailscale: { useServe: true, servePort: 8443, localPort: 0 },
+    on: true,
+  })
+  const funnelView = await until(async () => rt.phoneView(), v => v.status === 'offline' && typeof v.error === 'string' && v.error.length > 0)
+  assert.match(funnelView.error, /Funnel/i)
+  assert.equal(funnelView.listening, undefined, 'failed tailscale serve must not leave a listening port')
+  assert.equal(serveCalls.slice(callsBeforeFunnel).some(([, args]) => args.includes('--bg') || args.includes('off')), false)
+  assert.equal(fakeTailscale.state.config.AllowFunnel['desk.tail99.ts.net:8443'], true, 'Funnel stays enabled')
+  assert.deepEqual(fakeTailscale.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/app'], { Proxy: 'http://127.0.0.1:3000' })
+  await rt.phoneEndpoint('phone-set', { on: false })
+
   // Turning back on with invalid SSH target rejects cleanly via phone-set validation.
   await assert.rejects(
     () => rt.phoneEndpoint('phone-set', { mode: 'ssh', ssh: { managed: true, target: '-oProxyCommand=bad' } }),
@@ -640,4 +666,92 @@ test('host phone module supports SSH manual direct pairing, Tailscale Serve life
     () => managedRt.phoneEndpoint('phone-pair', {}),
     /Public address/,
   )
+})
+
+test('TailscaleServeBridge refuses Funnel and Foreground ports, cleans up after partial timeout, and handles concurrent stop', async () => {
+  // 1. Funnel enabled on port 8443 with only sibling `/app`: must refuse without clearing AllowFunnel.
+  const funnelFake = makeFakeTailscale({
+    config: {
+      TCP: { '8443': { HTTPS: true } },
+      AllowFunnel: { 'desk.tail99.ts.net:8443': true },
+      Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/app': { Proxy: 'http://127.0.0.1:3000' } } } },
+    },
+  })
+  const funnelBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn: funnelFake.execFileFn,
+  })
+  await assert.rejects(() => funnelBridge.start(), /Funnel/i)
+  await funnelBridge.stop()
+  assert.deepEqual(serveCallsOnly(funnelFake.state), [['serve', 'status', '--json']])
+  assert.equal(funnelFake.state.config.AllowFunnel['desk.tail99.ts.net:8443'], true)
+
+  // 2. Foreground serve session on port 8443: must refuse before calling `serve --bg`.
+  const fgFake = makeFakeTailscale({
+    config: {
+      Foreground: {
+        'sess-1': {
+          TCP: { '8443': { HTTPS: true } },
+          Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/dev': { Proxy: 'http://127.0.0.1:5173' } } } },
+        },
+      },
+    },
+  })
+  const fgBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn: fgFake.execFileFn,
+  })
+  await assert.rejects(() => fgBridge.start(), /foreground/i)
+  await fgBridge.stop()
+  assert.deepEqual(serveCallsOnly(fgFake.state), [['serve', 'status', '--json']])
+
+  // 3. Partial timeout: tailscaled persists our `/` route before the CLI times out; stop() still cleans it up.
+  const partialFake = makeFakeTailscale()
+  const partialBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8791,
+    execFileFn: async (bin, args) => {
+      const result = await partialFake.execFileFn(bin, args)
+      if (args.includes('--bg')) throw new Error('ETIMEDOUT waiting for tailscale CLI')
+      return result
+    },
+  })
+  await assert.rejects(() => partialBridge.start(), /ETIMEDOUT/)
+  assert.deepEqual(
+    partialFake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'],
+    { Proxy: 'http://127.0.0.1:8791' },
+  )
+  await partialBridge.stop()
+  assert.equal(partialFake.state.config.Web, undefined, 'stop() cleaned up our partial-timeout route')
+
+  // 4. Concurrent stop() during in-flight start() write tears down the route once write settles.
+  const concFake = makeFakeTailscale()
+  let releaseWrite
+  const writeStarted = new Promise(resolve => {
+    const orig = concFake.execFileFn
+    concFake.execFileFn = async (bin, args) => {
+      if (args.includes('--bg')) {
+        resolve()
+        await new Promise(r => { releaseWrite = r })
+      }
+      return orig(bin, args)
+    }
+  })
+  const concBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8792,
+    execFileFn: (...a) => concFake.execFileFn(...a),
+  })
+  const starting = concBridge.start()
+  await writeStarted
+  const stopping = concBridge.stop()
+  releaseWrite()
+  await Promise.all([starting, stopping])
+  assert.equal(concFake.state.config.Web, undefined, 'concurrent stop() left no leaked route')
 })
