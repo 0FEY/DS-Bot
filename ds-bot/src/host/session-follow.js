@@ -17,7 +17,7 @@ import { randomUUID } from 'node:crypto'
 import { errorCode } from './errors.js'
 import { redactDeep, streamVaultText } from './secrets.js'
 import { CLASSIC_STATS_KEYS, classicStatsValue, requireClassicSession } from './classic-session.js'
-import { ROUTE, VAULT_SHELL_TOOL } from './constants.js'
+import { HANDOFF_ACK, ROUTE, VAULT_SHELL_TOOL } from './constants.js'
 import { serviceOf } from './services.js'
 
 export const SESSION_ROUTE = `${ROUTE}/session`
@@ -408,6 +408,11 @@ export function install(rt) {
   const backgroundOnTurn = (sessionId, turn) => (
     rt.activeRoomSubagentTurn?.(sessionId, { turn }) === turn || rt.hasRoomActivityJobs?.(sessionId, turn)
   )
+  const isHandoffAckTurn = (records, turn) => {
+    const texts = records.filter(event => event.type === 'assistant/message' && event.data?.turn === turn)
+      .flatMap(event => event.data?.message?.content ?? []).filter(block => block?.type === 'text').map(block => block.text)
+    return texts.length > 0 && texts.every(text => text === HANDOFF_ACK)
+  }
   // Clicks made during a part switch carry the switch time; the turn the Bot resumes with starts after it.
   const switchClicks = new Set()
   const clickedActivityTurn = ({ pinnedTurn, since, live, records, sessionId }) => {
@@ -422,9 +427,14 @@ export function install(rt) {
       return undefined
     }
     if (switchClicks.has(switchKey)) {
-      const resumed = live?.turn !== undefined && live.since >= since ? live.turn
-        : startEventTurn(records.find(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time >= since))
+      const after = records.filter(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time >= since).map(startEventTurn)
+      const resumed = after.find(turn => !isHandoffAckTurn(records, turn))
+        ?? (live?.turn !== undefined && live.since >= since && !after.includes(live.turn) ? live.turn : undefined)
       if (resumed !== undefined) switchClicks.delete(switchKey)
+      else if (after.length > 0 && live?.turn === undefined) {
+        switchClicks.delete(switchKey)
+        throw missing('The Bot had no group work to resume after switching')
+      }
       return resumed
     }
     const liveIsNew = Number.isFinite(since) && live?.turn !== undefined && Number.isFinite(live.since) && live.since > since

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
-import { LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
+import { HANDOFF_ACK, LONG_HEAD, MESSAGE_INLINE_MAX, ROOM_STEP_GAP_MS, ROOM_WORK_GRACE_MS, SOURCE_KIND } from '../src/host/constants.js'
 import { lineWriteKeyOf } from '../src/host/groups.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { promisesWork } from '../src/host/turns.js'
@@ -2439,6 +2439,48 @@ test('group activity clicked while the member is switching parts waits for and p
   const resumed = (await host.call('session-page', { groupActivity: { ...scope, since: 200 } })).value
   assert.equal(resumed.status, 'running')
   assert.equal(typeof resumed.handle, 'string')
+})
+
+test('a switch click pins the resumed turn, not a newer one, and ignores the handoff acknowledgment', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const turnEvents = (turn, time, text) => [
+    { event: { type: 'turn/start', seq: turn * 10, time, data: { turn } } },
+    { event: { type: 'assistant/message', seq: turn * 10 + 1, time: time + 1, data: { turn, message: { content: [{ type: 'text', text }] } } } },
+    { event: { type: 'turn/end', seq: turn * 10 + 2, time: time + 2, data: { turn, reason: { kind: 'completed' } } } },
+  ]
+  const records = []
+  host.ctx.sessionController.events = async () => ({ records })
+  const origSwitches = rt.switchJobs
+  rt.switchJobs = () => [{ roomId: 'r1', botId: 'b', since: 200 }]
+  t.after(() => { rt.switchJobs = origSwitches })
+  assert.equal((await host.call('session-page', { groupActivity: { ...scope, since: 200 } })).value.status, 'starting')
+  rt.switchJobs = () => []
+  records.push(...turnEvents(1, 300, HANDOFF_ACK), ...turnEvents(2, 400, 'Resumed work'))
+  host.emit('gb', 'turn/start', { turn: 3 })
+  const { value } = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  assert.equal(value.status, 'done')
+  assert.equal(value.rows.at(-1).text, 'Resumed work')
+})
+
+test('a switch click on an idle member reports no group work once only the acknowledgment ran', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  const records = []
+  host.ctx.sessionController.events = async () => ({ records })
+  const origSwitches = rt.switchJobs
+  rt.switchJobs = () => [{ roomId: 'r1', botId: 'b', since: 200 }]
+  t.after(() => { rt.switchJobs = origSwitches })
+  await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  rt.switchJobs = () => []
+  records.push(
+    { event: { type: 'turn/start', seq: 1, time: 300, data: { turn: 1 } } },
+    { event: { type: 'assistant/message', seq: 2, time: 301, data: { turn: 1, message: { content: [{ type: 'text', text: HANDOFF_ACK }] } } } },
+    { event: { type: 'turn/end', seq: 3, time: 302, data: { turn: 1, reason: { kind: 'completed' } } } },
+  )
+  const result = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  assert.equal(result.value, undefined)
+  assert.match(JSON.stringify(result), /no group work to resume/)
 })
 
 test('a pinned activity cannot stop or approve the member’s next turn', async (t) => {
