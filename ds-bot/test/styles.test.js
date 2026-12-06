@@ -520,68 +520,89 @@ test('Windows frameless right panel compacts drawer top and subhead below the ca
   assert.equal(mac.drawerTop.paddingTop, '11px')
 })
 
-test('lively alert question badge stays inside sidebar tile, row, and rail highlight bounds across its bounce', () => {
+test('lively alert question badge stays inside sidebar tile, row, and rail highlight bounds across standard and compact density', async () => {
+  const { appearanceCss } = await import('../src/client/appearance.js')
   const { module } = bench([])
   const css = module.exports.SHELL_CSS
-  const { window } = new JSDOM(`<!doctype html><html><head></head><body data-bt-motion="lively">
-    <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="tile-whale-q">?</span></span></div>
-    <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="tile-q">?</span></span></div>
-    <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="row-q">?</span></span></div>
-    <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="row-whale-q">?</span></span></div>
-    <div class="bt-side bt-rail"><div class="bt-row"><span class="bt-mark" style="--bt-size:44px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="rail-q">?</span></span></div></div>
-  </body></html>`)
-  const style = window.document.createElement('style')
-  style.textContent = css
-  window.document.head.appendChild(style)
+  const runCase = (extraCss = '') => {
+    const { window } = new JSDOM(`<!doctype html><html><head></head><body data-bt-motion="lively">
+      <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="tile-whale-q">?</span></span></div>
+      <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="tile-q">?</span></span></div>
+      <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="row-q">?</span></span></div>
+      <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="row-whale-q">?</span></span></div>
+      <div class="bt-side bt-rail"><div class="bt-row"><span class="bt-mark" style="--bt-size:44px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="rail-q">?</span></span></div></div>
+    </body></html>`)
+    const style = window.document.createElement('style')
+    style.textContent = css
+    window.document.head.appendChild(style)
+    if (extraCss) {
+      const extra = window.document.createElement('style')
+      extra.textContent = extraCss
+      window.document.head.appendChild(extra)
+    }
+    return window
+  }
 
   const hopMatch = /@keyframes bt-q-ride\{[^\n]*20%\{transform:translateY\(var\(--bt-q-hop,(-?\d+(?:\.\d+)?)px\)\)\}/.exec(css)
   assert.ok(hopMatch, 'bt-q-ride defines a bounded pixel hop rather than an unbounded --bt-size fraction')
   const baseHop = Number(hopMatch[1])
   assert.ok(baseHop < 0 && baseHop >= -4, `bt-q-ride base hop (${baseHop}px) stays a subtle upward bounce`)
 
-  const ringPx = 1.5
-  const propPxOf = (id, prop, fallback) => {
-    const cs = window.getComputedStyle(window.document.getElementById(id))
-    const raw = cs.getPropertyValue(prop).trim()
-    return raw ? Number.parseFloat(raw) : fallback
-  }
   const baseTopMatch = /body\[data-bt-motion=lively\] \.bt-badge-alert\{[^}]*top:var\(--bt-q-top,(-?\d+(?:\.\d+)?)px\)/.exec(css)
   assert.ok(baseTopMatch, 'lively .bt-badge-alert reads --bt-q-top with pixel fallback')
   const baseTop = Number(baseTopMatch[1])
 
-  // Derive each card's top clearance directly from computed CSS geometry so sidebar sizing changes stay verified:
-  // .bt-tile uses padding-top; .bt-rail .bt-row and .bt-row vertically center their 44px / 36px .bt-mark.
-  const tileEl = window.document.querySelector('.bt-tile')
-  const rowEl = window.document.querySelector('body > .bt-row')
-  const railRowEl = window.document.querySelector('.bt-rail .bt-row')
-  const tileClearance = Number.parseFloat(window.getComputedStyle(tileEl).paddingTop)
-  const railClearance = (Number.parseFloat(window.getComputedStyle(railRowEl).height) - 44) / 2
-  const rowClearance = (Number.parseFloat(window.getComputedStyle(rowEl).minHeight) - 36) / 2
-  assert.equal(tileClearance, 6)
+  const ringPx = 1.5
+  const propPxOf = (window, id, prop, fallback) => {
+    const cs = window.getComputedStyle(window.document.getElementById(id))
+    const raw = cs.getPropertyValue(prop).trim()
+    return raw ? Number.parseFloat(raw) : fallback
+  }
+
+  // Standard density
+  const std = runCase()
+  const tileClearance = Number.parseFloat(std.getComputedStyle(std.document.querySelector('.bt-tile')).paddingTop)
+  const railClearance = (Number.parseFloat(std.getComputedStyle(std.document.querySelector('.bt-rail .bt-row')).height) - 44) / 2
+  const rowClearance = (Number.parseFloat(std.getComputedStyle(std.document.querySelector('body > .bt-row')).minHeight) - 36) / 2
+  assert.equal(tileClearance, 10)
   assert.equal(railClearance, 6)
   assert.equal(rowClearance, 9)
 
-  // Whale head crown sits right of center (tail on left), while centered shapes keep 50%.
-  assert.equal(window.getComputedStyle(window.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
-  assert.equal(window.getComputedStyle(window.document.getElementById('row-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
-  assert.equal(window.getComputedStyle(window.document.getElementById('rail-q')).getPropertyValue('--bt-q-x').trim(), '66%')
-  assert.equal(window.getComputedStyle(window.document.getElementById('tile-q')).getPropertyValue('--bt-q-x').trim(), '')
-  assert.equal(window.getComputedStyle(window.document.getElementById('row-q')).getPropertyValue('--bt-q-x').trim(), '')
+  // Whale head crown sits right of center (tail on left) and whale tile seats snugly on crown.
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-top').trim(), '2px')
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-hop').trim(), '-4px')
+  assert.equal(std.getComputedStyle(std.document.getElementById('row-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(std.getComputedStyle(std.document.getElementById('rail-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-q')).getPropertyValue('--bt-q-x').trim(), '')
+  assert.equal(std.getComputedStyle(std.document.getElementById('row-q')).getPropertyValue('--bt-q-x').trim(), '')
 
-  const cases = [
+  for (const [id, clearance] of [
     ['tile-whale-q', tileClearance],
     ['tile-q', tileClearance],
     ['rail-q', railClearance],
     ['row-q', rowClearance],
     ['row-whale-q', rowClearance],
-  ]
-  for (const [id, clearance] of cases) {
-    const restTop = propPxOf(id, '--bt-q-top', baseTop)
-    const hopPx = propPxOf(id, '--bt-q-hop', baseHop)
-    assert.ok(hopPx < 0 && hopPx >= -4, `${id}: hop (${hopPx}px) stays bounded`)
+  ]) {
+    const restTop = propPxOf(std, id, '--bt-q-top', baseTop)
+    const hopPx = propPxOf(std, id, '--bt-q-hop', baseHop)
+    assert.ok(hopPx < 0 && hopPx >= -4, `standard ${id}: hop (${hopPx}px) stays bounded`)
     const restClearance = clearance + restTop - ringPx
     const peakClearance = clearance + restTop + hopPx - ringPx
-    assert.ok(restClearance >= 4, `${id}: rest badge clears highlight top edge by ${restClearance.toFixed(1)}px`)
-    assert.ok(peakClearance >= 2, `${id}: bounced badge stays inside highlight top edge by ${peakClearance.toFixed(1)}px`)
+    assert.ok(restClearance >= 4, `standard ${id}: rest badge clears highlight top edge by ${restClearance.toFixed(1)}px`)
+    assert.ok(peakClearance >= 2, `standard ${id}: bounced badge stays inside highlight top edge by ${peakClearance.toFixed(1)}px`)
+  }
+
+  // Compact density tightens row/rail badge tokens via container inheritance so badges still stay inside highlights.
+  const compact = runCase(appearanceCss({ appearance: { density: 'compact' } }))
+  const cRailClearance = (Number.parseFloat(compact.getComputedStyle(compact.document.querySelector('.bt-rail .bt-row')).height) - 44) / 2
+  const cRowClearance = (Number.parseFloat(compact.getComputedStyle(compact.document.querySelector('body > .bt-row')).minHeight) - 36) / 2
+  assert.equal(cRailClearance, 2)
+  assert.equal(cRowClearance, 4)
+  for (const [id, clearance] of [['rail-q', cRailClearance], ['row-q', cRowClearance], ['row-whale-q', cRowClearance]]) {
+    const restTop = propPxOf(compact, id, '--bt-q-top', baseTop)
+    const hopPx = propPxOf(compact, id, '--bt-q-hop', baseHop)
+    const peakClearance = clearance + restTop + hopPx - ringPx
+    assert.ok(peakClearance >= 0.5, `compact ${id}: bounced badge stays inside highlight top edge by ${peakClearance.toFixed(1)}px`)
   }
 })

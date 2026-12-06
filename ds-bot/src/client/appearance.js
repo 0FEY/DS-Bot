@@ -12,8 +12,8 @@ import { lruGet, lruSet } from './lru.js'
 import { mountUserStylesheet } from './theme-css.js'
 
 const DENSITY = {
-  compact: `.bt-row{min-height:44px;padding:5px 8px}
-.bt-rail .bt-row{width:48px;height:48px;min-height:48px}
+  compact: `.bt-row{min-height:44px;padding:5px 8px;--bt-q-top:1px;--bt-q-hop:-2px}
+.bt-rail .bt-row{width:48px;height:48px;min-height:48px;--bt-q-top:2px;--bt-q-hop:-2px}
 .bt-set-row{min-height:40px;padding:8px 16px}
 .bt-msg-line{gap:6px}`,
   roomy: `.bt-row{min-height:62px;padding:11px 10px}
