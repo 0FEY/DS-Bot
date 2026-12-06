@@ -3010,7 +3010,7 @@ test('a Session whose creation fails mid-way is archived, never orphaned', async
 // and a host crash anywhere in that window lost the record while the Session was
 // already on disk: the exact orphan state the issue found after its host exits.
 test('the Bot record is queued for saving before the first post-create await resolves, so a crash cannot orphan it', async (t) => {
-  const { stop } = start(undefined, { models: ['deepseek-v4-flash'] })
+  const { stop, ctx } = start(undefined, { models: ['deepseek-v4-flash'] })
   t.after(stop)
   await rt.load()
   await rt.bootstrap()
