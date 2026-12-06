@@ -288,6 +288,12 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
   const style = box ? { left: `${box.left}px`, top: `${box.top}px` } : { left: `${Math.max(12, Math.round(selection.rect.left))}px`, top: `${Math.max(12, Math.round(selection.rect.top - 44))}px`, visibility: 'hidden' }
   return createPortal(
     h('div', { ref: hostRef, className: 'dsb-selection-host', style },
+      h(ChatErrorBoundary, {
+        name: 'text-selection',
+        variant: 'compact',
+        resetKey: selection.key,
+        onRetry: () => TextSelectionAction.reset?.(),
+      },
       h(TextSelectionAction, {
         key: selection.key,
         sessionId,
@@ -302,7 +308,7 @@ export const TextSelectionOverlay = memo(function TextSelectionOverlay({ session
         t: selectionHostT,
         onCopy: copySelectedText,
         canQuote: Boolean(canQuote && selection.quotable !== false),
-      })),
+      }))),
     document.body,
   )
 })

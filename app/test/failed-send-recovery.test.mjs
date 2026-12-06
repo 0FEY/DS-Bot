@@ -3610,4 +3610,72 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
       inst.unmount()
     }
   }
+
+  // --- R56 P1-2: Editing first -> middle -> back to identical first during write denial must NOT be swallowed by old send-confirmed ---
+  {
+    const map = new Map()
+    let denyDraftWrites = false
+    const storage = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denyDraftWrites && String(k).startsWith('ds-bot:drafts')) throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => {
+        if (denyDraftWrites && String(k).startsWith('ds-bot:drafts')) throw new Error('QuotaExceededError')
+        map.delete(k)
+      },
+    }
+    const sentIds = []
+    const unavailFetch = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        sentIds.push(body.payload.requestId)
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'unavailable', details: { requestId: body.payload.requestId } } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const r = makeIso(storage, unavailFetch)
+    const team = makeTeam({ sendImpl: (sid, text, opts = {}) => r.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const inst = mountIso(r.exports.Chat, { sessionId: 'b1', team })
+    try {
+      let tree = inst.render(); await tick(); tree = inst.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'first same text', selectionStart: 15 } })
+      tree = inst.render()
+      all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); await tick(); await tick(); tree = inst.render()
+      assert.ok(sentIds.length >= 1)
+
+      // Deny draft writes, edit to middle text, then edit BACK to identical first text (unsent!).
+      denyDraftWrites = true
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'middle text', selectionStart: 11 } })
+      tree = inst.render()
+      all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'first same text', selectionStart: 15 } })
+      tree = inst.render()
+      assert.equal(r.exports.hasUnsentReloadRisk(), true)
+      assert.equal(r.exports.requestWindowReload({ reload: () => {} }), 'blocked', 'still-denied same-text re-edit must block silent reload')
+
+      // Recover storage and deliver durable send-confirmed for original first send!
+      denyDraftWrites = false
+      team.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentIds[0], durable: true })
+      await tick(); tree = inst.render()
+      assert.equal(
+        all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value,
+        'first same text',
+        'old send-confirmed must NEVER clear re-edited identical composer text',
+      )
+      assert.equal(r.exports.hasUnsentReloadRisk(), true, 're-edited identical text must remain guarded until flushed')
+
+      assert.equal(r.exports.requestWindowReload({ reload: () => {} }), 'reloaded')
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.text, 'first same text', 'reload must persist latest text, NOT stale middle text or empty')
+      assert.equal(JSON.parse(map.get('ds-bot:drafts')).b1.pendingSend, undefined, 're-edited text must not keep old pendingSend')
+    } finally {
+      inst.unmount()
+    }
+  }
 })

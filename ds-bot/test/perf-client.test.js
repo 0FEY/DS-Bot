@@ -474,7 +474,7 @@ test('#1812 draft-keep merges cross-tab storage events and fresh snapshots witho
     // Tab A flushes: must merge ONLY Tab A's dirty keys (bot-a set, bot-del deleted) onto latest storage!
     exports.flushDrafts(trackedStorage)
     assert.equal(manifestSetCount, 1, 'batched flush writes the drafts manifest once')
-    assert.equal(setCount, 2, 'batched flush writes only the manifest plus one atomic revision slot for bot-a')
+    assert.equal(setCount, 3, 'batched flush writes only the manifest plus one atomic revision slot per dirty chat')
 
     const finalSaved = JSON.parse(storage.getItem(STORAGE.drafts))
     assert.deepEqual(finalSaved, {

@@ -12,6 +12,7 @@ import {
   keepDraft,
   keepDraftFiles,
   keepDraftText,
+  readDraftLocalEditId,
   readDraftPendingSend,
   readDraftQuotes,
   readDraftRev,
@@ -185,12 +186,14 @@ const applyConditionalDraftUpdate = ({
   nextFiles,
   requestId = null,
   expectedRev = null,
+  expectedEditId = null,
   byContentQuotes = false,
   fallbackDraft = null,
   syncQuotes,
 }) => {
   keepDraftFiles({ chatId, part: nextPart, files: nextFiles })
   const resolvedExpectedRev = expectedRev ?? lruGet(draftRevisions, chatId)?.draftRev ?? fallbackDraft?.draftRev ?? null
+  const resolvedExpectedEditId = expectedEditId ?? fallbackDraft?.localEditId ?? null
   let updated = replaceDraftIfMatches({
     chatId,
     part,
@@ -198,6 +201,7 @@ const applyConditionalDraftUpdate = ({
     expectedQuotes: prevQuotes,
     expectedRequestId: requestId,
     expectedRev: resolvedExpectedRev,
+    expectedEditId: resolvedExpectedEditId,
     byContentQuotes,
     nextPart,
     nextText,
@@ -213,6 +217,7 @@ const applyConditionalDraftUpdate = ({
         expectedQuotes: fallbackQuotes,
         expectedRequestId: requestId,
         expectedRev: fallbackDraft.draftRev ?? null,
+        expectedEditId: fallbackDraft.localEditId ?? null,
         byContentQuotes,
         nextPart: fallbackDraft.part,
         nextText: '',
@@ -583,6 +588,7 @@ registerDraftConfirmReconciler((chatKey, confirmedIds) => {
         quotes: matchedDraft.quotes ?? [],
         requestId: reqId,
         expectedRev: matchedDraft.draftRev ?? null,
+        expectedEditId: matchedDraft.localEditId ?? null,
       })
     : false
   if (clearedStorage) {
@@ -941,6 +947,8 @@ export const Composer = memo(function Composer({
   const seqRef = useRef(0)
   const fileQuerySeq = useRef(0)
   const draftEditSeqRef = useRef(0)
+  const textEditSeqRef = useRef(0)
+  const hydratedTextEditSeqRef = useRef(0)
   const steeringRef = useRef(false)
   const submittingSideRef = useRef(false)
   const uploadPromisesRef = useRef(undefined)
@@ -999,9 +1007,12 @@ export const Composer = memo(function Composer({
   textRef.current = text
   const noteTextEdit = useCallback(() => {
     draftEditSeqRef.current += 1
+    textEditSeqRef.current += 1
     for (const draft of activeSends) {
       if (draft.chatKey === chatKeyRef.current) draft.textEdited = true
     }
+    const pending = draftSends.get(chatKeyRef.current)
+    if (pending) pending.textEdited = true
   }, [])
   const inputActions = useInput(field, textRef, setText, setCaret, noteTextEdit)
   const syncSavedQuotes = useCallback((targetKey, list, { forceMemory = false } = {}) => {
@@ -1042,6 +1053,7 @@ export const Composer = memo(function Composer({
   }, [syncSavedQuotes])
   const removeQuote = useCallback((id) => {
     draftEditSeqRef.current += 1
+    textEditSeqRef.current += 1
     const next = (quotesRef.current ?? []).filter(item => item.id !== id)
     quotesRef.current = next
     persistCurrentQuotes(next)
@@ -1049,6 +1061,7 @@ export const Composer = memo(function Composer({
   }, [persistCurrentQuotes])
   const updateQuoteNote = useCallback((id, note) => {
     draftEditSeqRef.current += 1
+    textEditSeqRef.current += 1
     const next = (quotesRef.current ?? []).map(item => (item.id === id ? { ...item, note } : item))
     quotesRef.current = next
     persistCurrentQuotes(next)
@@ -1061,6 +1074,7 @@ export const Composer = memo(function Composer({
       if (excerpt === '') return false
       const note = String(annotation ?? '').trim()
       draftEditSeqRef.current += 1
+      textEditSeqRef.current += 1
       const entry = { id: nextQuoteId(), quote: excerpt, note }
       const next = [...(quotesRef.current ?? []), entry]
       quotesRef.current = next
@@ -1399,6 +1413,7 @@ export const Composer = memo(function Composer({
     if (!draftScopeId || hydratedChatRef.current === draftScopeId) return
     const switching = hydratedChatRef.current !== null
     hydratedChatRef.current = draftScopeId
+    hydratedTextEditSeqRef.current = textEditSeqRef.current
     const savedText = readSavedDraftText(draftScopeId)
     const savedQuotes = readSavedDraftQuotes(draftScopeId, chatKeyRef.current)
     if (switching) {
@@ -1902,6 +1917,9 @@ export const Composer = memo(function Composer({
               chatKey: targetKey,
               draftScopeId: scopeId,
               part: sessionIdRef.current,
+              view: draftViewRef.current,
+              editSeq: textEditSeqRef.current,
+              localEditId: scopeId ? readDraftLocalEditId(scopeId) : null,
               text: entry.text,
               rawText: hasStructuredQuotes ? (entry.rawText ?? '') : (entry.text ?? ''),
               textEdited: false,
@@ -1979,6 +1997,9 @@ export const Composer = memo(function Composer({
         chatKey: targetKey,
         draftScopeId: scopeId,
         part: sessionIdRef.current,
+        view: draftViewRef.current,
+        editSeq: textEditSeqRef.current,
+        localEditId: scopeId ? readDraftLocalEditId(scopeId) : null,
         text: entry.text,
         rawText: hasStructuredQuotes ? (entry.rawText ?? '') : (entry.text ?? ''),
         textEdited: false,
@@ -2454,15 +2475,16 @@ export const Composer = memo(function Composer({
       mode = options?.mode
     }
     const requestId = request.requestId
-    const draft = { chatKey: originChatKey, draftScopeId: originDraftId, part: originSessionId, view: draftViewRef.current, text: value, rawText: text, textEdited: false, files, request, mode, items, quotes: stagedQuotes }
+    const editSeq = draftEditSeqRef.current
+    const draft = { chatKey: originChatKey, draftScopeId: originDraftId, part: originSessionId, view: draftViewRef.current, editSeq: textEditSeqRef.current, text: value, rawText: text, textEdited: false, files, request, mode, items, quotes: stagedQuotes }
     if (previous) draftSends.delete(originChatKey)
     activeSends.add(draft)
     updateSending(current => current + 1)
     if (originDraftId) {
       writeDraft({ chatId: originDraftId, part: originSessionId, text, quotes: stagedQuotes, files })
       draft.draftRev = readDraftRev(originDraftId)
+      draft.localEditId = readDraftLocalEditId(originDraftId)
     }
-    const editSeq = draftEditSeqRef.current
     const isLive = () => mountedRef.current && chatKeyRef.current === originChatKey
     const liveRollover = () => {
       if (!mountedRef.current || draft.textEdited || draftEditSeqRef.current !== editSeq || textRef.current !== '') return false
@@ -2618,7 +2640,15 @@ export const Composer = memo(function Composer({
             }
           }
           persistPendingDraftIdentity(nextDraftId, sessionIdRef.current)
-          lruSet(draftSends, nextChatKey, { ...draft, chatKey: nextChatKey, draftScopeId: nextDraftId, part: sessionIdRef.current }, MAX_DRAFT_REVISIONS)
+          lruSet(draftSends, nextChatKey, {
+            ...draft,
+            chatKey: nextChatKey,
+            draftScopeId: nextDraftId,
+            part: sessionIdRef.current,
+            view: draftViewRef.current,
+            editSeq: textEditSeqRef.current,
+            localEditId: nextDraftId ? readDraftLocalEditId(nextDraftId) : null,
+          }, MAX_DRAFT_REVISIONS)
           setError(errMsg)
           return
         }
@@ -2811,13 +2841,18 @@ export const Composer = memo(function Composer({
         }
       },
       strip: (submitted, options) => stripSentRef.current(submitted, options),
-      matches: (submitted, options) => sameSubmittedComposer(
-        textRef.current,
-        draftFilesOf(attachmentsRef.current ?? []),
-        quotesRef.current ?? [],
-        submitted,
-        options,
-      ),
+      matches: (submitted, options) => {
+        const seqOk = submitted.view === draftViewRef.current && submitted.editSeq !== undefined
+          ? textEditSeqRef.current === submitted.editSeq
+          : textEditSeqRef.current === hydratedTextEditSeqRef.current
+        return seqOk && sameSubmittedComposer(
+          textRef.current,
+          draftFilesOf(attachmentsRef.current ?? []),
+          quotesRef.current ?? [],
+          submitted,
+          options,
+        )
+      },
       noteError: message => setError(message),
       syncFailed: () => setFailedSends(getFailedSends(chatKey)),
       refresh: () => updateSending(current => current + 1),

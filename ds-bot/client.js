@@ -27791,6 +27791,7 @@ var pendingConditionalClears = /* @__PURE__ */ new Map();
 var storageCache = /* @__PURE__ */ new WeakMap();
 var listeningStorage = false;
 var draftRevSeq = 0;
+var localEditSeq = 0;
 var DRAFT_SLOT_PREFIX = `${STORAGE.drafts}:slot:`;
 var safeGet = (storage, key) => {
   try {
@@ -27816,6 +27817,7 @@ var slotKey = (chatId) => `${DRAFT_SLOT_PREFIX}${chatId}`;
 var clearLocalDraftState = (entry, chatId, { clearRev = false } = {}) => {
   entry.dirtyKeys.delete(chatId);
   entry.dirtyBaselines.delete(chatId);
+  entry.dirtyEditId.delete(chatId);
   entry.failedKeys.delete(chatId);
   entry.pendingRetries.delete(chatId);
   if (clearRev) entry.knownRev.delete(chatId);
@@ -27832,7 +27834,10 @@ var parseDraftSlot = (raw) => {
   if (typeof raw !== "string" || raw === "") return null;
   try {
     const parsed = JSON.parse(raw);
-    return typeof parsed?.rev === "string" && parsed.rev !== "" && textEntry(parsed.entry) ? { rev: parsed.rev, entry: parsed.entry } : null;
+    if (typeof parsed?.rev !== "string" || parsed.rev === "") return null;
+    const rejectedRevs = Array.isArray(parsed.rejectedRevs) ? parsed.rejectedRevs : null;
+    if (parsed.deleted === true) return { rev: parsed.rev, deleted: true, entry: null, rejectedRevs };
+    return textEntry(parsed.entry) ? { rev: parsed.rev, deleted: false, entry: parsed.entry, rejectedRevs } : null;
   } catch {
     return null;
   }
@@ -27856,9 +27861,10 @@ var recordBaselineIfUnset = (entry, chatId) => {
     entry.dirtyBaselines.set(chatId, { baseRaw: existingRetry.baseRaw, baseRev: existingRetry.baseRev });
     return;
   }
+  const pendingClear = pendingConditionalClears.get(chatId);
   entry.dirtyBaselines.set(chatId, {
     baseRaw: serializeDraftEntry(entry.texts[chatId]),
-    baseRev: entry.knownRev.get(chatId) ?? null
+    baseRev: pendingClear?.expectedRev ?? entry.knownRev.get(chatId) ?? null
   });
 };
 var parseTexts = (raw) => {
@@ -27902,6 +27908,8 @@ var emptyCacheEntry = (raw = null) => ({
   failedKeys: /* @__PURE__ */ new Set(),
   pendingRetries: /* @__PURE__ */ new Map(),
   dirtyBaselines: /* @__PURE__ */ new Map(),
+  dirtyEditId: /* @__PURE__ */ new Map(),
+  localEditId: /* @__PURE__ */ new Map(),
   knownRev: /* @__PURE__ */ new Map(),
   timer: 0
 });
@@ -27924,7 +27932,47 @@ var entryFor = (storage, { sync: sync2 = false } = {}) => {
   return entry;
 };
 var hasNonEmptyDraft = (value) => textEntry(value) && (value.text !== "" || normalizeDraftQuotes(value.quotes).length > 0);
-var writeEntry = (storage, entry) => {
+var applySlotToTexts = (entry, key, slot) => {
+  if (slot && !slot.deleted) {
+    entry.texts[key] = slot.entry;
+    entry.knownRev.set(key, slot.rev);
+  } else {
+    delete entry.texts[key];
+    if (slot) entry.knownRev.set(key, slot.rev);
+    else entry.knownRev.delete(key);
+  }
+};
+var finishSkippedWrite = (entry, keys) => {
+  for (const key of keys) {
+    entry.dirtyBaselines.delete(key);
+    entry.dirtyEditId.delete(key);
+    entry.pendingRetries.delete(key);
+    unpersistedTextDrafts.delete(key);
+  }
+  entry.dirtyKeys.clear();
+  return true;
+};
+var markLocalEdit = (entry, chatId) => {
+  const editId = ++localEditSeq;
+  entry.localEditId.set(chatId, editId);
+  entry.dirtyEditId.set(chatId, editId);
+  pendingConditionalClears.delete(chatId);
+  entry.pendingRetries.delete(chatId);
+  entry.dirtyKeys.add(chatId);
+};
+var queueFailedClear = (key, entryObj, rev, reqId = null, requirePending = false) => {
+  if (!textEntry(entryObj)) return;
+  pendingConditionalClears.set(key, {
+    part: entryObj.part,
+    text: entryObj.text,
+    quotes: normalizeDraftQuotes(entryObj.quotes),
+    requestId: reqId ?? normalizePendingSend(entryObj.pendingSend)?.requestId ?? null,
+    expectedRev: rev ?? null,
+    requireNoSlot: (rev ?? null) === null,
+    requirePending
+  });
+};
+var writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = false } = {}) => {
   if (entry.timer && typeof clearTimeout === "function") {
     clearTimeout(entry.timer);
     entry.timer = 0;
@@ -27933,56 +27981,63 @@ var writeEntry = (storage, entry) => {
   const dirtySnapshot = Array.from(entry.dirtyKeys);
   const pendingTexts = /* @__PURE__ */ new Map();
   const baselines = /* @__PURE__ */ new Map();
+  const dirtyEditIds = /* @__PURE__ */ new Map();
   for (const key of dirtySnapshot) {
     if (hasNonEmptyDraft(entry.texts[key])) pendingTexts.set(key, entry.texts[key]);
-    baselines.set(key, entry.dirtyBaselines.get(key) ?? { baseRaw: null, baseRev: readDraftHead(storage, key) });
+    baselines.set(key, entry.dirtyBaselines.get(key) ?? { baseRaw: null, baseRev: entry.knownRev.get(key) ?? null });
+    if (entry.dirtyEditId.has(key)) dirtyEditIds.set(key, entry.dirtyEditId.get(key));
   }
   const latestRaw = safeGet(storage, STORAGE.drafts);
   if (latestRaw !== entry.raw) mergeIncoming(entry, latestRaw);
   const latestTexts = parseTexts(latestRaw);
   const skippedDeletes = /* @__PURE__ */ new Set();
+  const deleteExpectedSlots = /* @__PURE__ */ new Map();
   for (const key of dirtySnapshot) {
     if (pendingTexts.has(key)) continue;
-    const base = baselines.get(key);
-    const baseEntry = parseSingleDraftEntry(base?.baseRaw);
-    if (!baseEntry) continue;
-    const diskSlot = readDraftSlot(storage, key);
-    const diskEntry = diskSlot ? diskSlot.entry : latestTexts[key];
+    const diskSlotRaw = safeGet(storage, slotKey(key));
+    const diskSlot = parseDraftSlot(diskSlotRaw);
+    const diskEntry = diskSlot ? diskSlot.deleted ? null : diskSlot.entry : latestTexts[key];
     const diskRev = diskSlot?.rev ?? null;
-    const revMismatch = base.baseRev !== null && diskRev !== null && diskRev !== base.baseRev;
-    const contentMismatch = !textEntry(diskEntry) || diskEntry.part !== baseEntry.part || diskEntry.text !== baseEntry.text || !draftQuotesMatch(normalizeDraftQuotes(diskEntry.quotes), normalizeDraftQuotes(baseEntry.quotes));
-    if (revMismatch || contentMismatch) {
+    if (!skipDeleteCheck) {
+      const base = baselines.get(key);
+      const baseEntry = parseSingleDraftEntry(base?.baseRaw);
+      if (baseEntry) {
+        const revMismatch = diskRev !== null && base.baseRev !== diskRev;
+        const contentMismatch = !textEntry(diskEntry) || diskEntry.part !== baseEntry.part || diskEntry.text !== baseEntry.text || !draftQuotesMatch(normalizeDraftQuotes(diskEntry.quotes), normalizeDraftQuotes(baseEntry.quotes));
+        if (revMismatch || contentMismatch) {
+          skippedDeletes.add(key);
+          if (textEntry(diskEntry)) entry.texts[key] = diskEntry;
+          else delete entry.texts[key];
+          if (diskRev !== null) entry.knownRev.set(key, diskRev);
+          continue;
+        }
+      }
+    }
+    deleteExpectedSlots.set(key, { expectedRaw: diskSlotRaw, expectedRev: diskRev, prevEntry: diskEntry });
+  }
+  if (skippedDeletes.size === dirtySnapshot.length) return finishSkippedWrite(entry, dirtySnapshot);
+  for (const [key, info] of Array.from(deleteExpectedSlots.entries())) {
+    const nowRaw = safeGet(storage, slotKey(key));
+    if (nowRaw !== info.expectedRaw) {
+      deleteExpectedSlots.delete(key);
       skippedDeletes.add(key);
-      if (textEntry(diskEntry)) entry.texts[key] = diskEntry;
-      else delete entry.texts[key];
+      applySlotToTexts(entry, key, parseDraftSlot(nowRaw));
     }
   }
-  if (skippedDeletes.size === dirtySnapshot.length) {
-    for (const key of dirtySnapshot) {
-      entry.dirtyBaselines.delete(key);
-      entry.pendingRetries.delete(key);
-      unpersistedTextDrafts.delete(key);
-    }
-    entry.dirtyKeys.clear();
-    return true;
-  }
+  if (skippedDeletes.size === dirtySnapshot.length) return finishSkippedWrite(entry, dirtySnapshot);
   const raw = JSON.stringify(entry.texts);
   const writtenSlots = [];
-  const deletedSlots = [];
   let wrote = false;
   try {
     if (storage && typeof storage.setItem === "function") {
       for (const key of dirtySnapshot) {
-        if (skippedDeletes.has(key)) continue;
+        if (skippedDeletes.has(key) || !pendingTexts.has(key)) continue;
         const sk = slotKey(key);
         const prevRaw = safeGet(storage, sk);
-        if (pendingTexts.has(key)) {
-          const rev = createDraftRev();
-          storage.setItem(sk, JSON.stringify({ rev, entry: pendingTexts.get(key) }));
-          writtenSlots.push({ key, rev, prevRaw });
-        } else if (prevRaw !== null) {
-          deletedSlots.push({ key, prevRaw });
-        }
+        const rev = createDraftRev();
+        const writtenRaw = JSON.stringify({ rev, entry: pendingTexts.get(key) });
+        storage.setItem(sk, writtenRaw);
+        writtenSlots.push({ key, rev, prevRaw, writtenRaw });
       }
       storage.setItem(STORAGE.drafts, raw);
       wrote = true;
@@ -27990,61 +28045,115 @@ var writeEntry = (storage, entry) => {
   } catch {
     for (const item of writtenSlots) {
       const sk = slotKey(item.key);
+      if (safeGet(storage, sk) !== item.writtenRaw) continue;
       if (item.prevRaw !== null) safeSet(storage, sk, item.prevRaw);
       else safeDel(storage, sk);
     }
   }
   if (wrote) {
-    entry.raw = raw;
+    let manifestRaw = raw;
+    let manifestDirty = false;
+    const failedDeletes = /* @__PURE__ */ new Set();
     entry.failedKeys.clear();
-    for (const item of writtenSlots) entry.knownRev.set(item.key, item.rev);
-    for (const item of deletedSlots) {
-      const sk = slotKey(item.key);
-      const nowRaw = safeGet(storage, sk);
-      if (nowRaw === item.prevRaw) {
-        entry.knownRev.delete(item.key);
-        safeDel(storage, sk);
+    for (const item of writtenSlots) {
+      const nowRaw = safeGet(storage, slotKey(item.key));
+      if (nowRaw === item.writtenRaw) {
+        entry.knownRev.set(item.key, item.rev);
       } else {
-        const otherSlot = parseDraftSlot(nowRaw);
-        if (otherSlot) {
-          entry.texts[item.key] = otherSlot.entry;
-          entry.knownRev.set(item.key, otherSlot.rev);
-          entry.raw = JSON.stringify(entry.texts);
-          safeSet(storage, STORAGE.drafts, entry.raw);
-        }
+        applySlotToTexts(entry, item.key, parseDraftSlot(nowRaw));
+        manifestDirty = true;
       }
     }
-    for (const key of dirtySnapshot) {
-      entry.pendingRetries.delete(key);
-      entry.dirtyBaselines.delete(key);
-      unpersistedTextDrafts.delete(key);
+    for (const [key, info] of deleteExpectedSlots.entries()) {
+      const sk = slotKey(key);
+      const nowRaw = safeGet(storage, sk);
+      if (nowRaw !== info.expectedRaw) {
+        const otherSlot = parseDraftSlot(nowRaw);
+        applySlotToTexts(entry, key, otherSlot);
+        if (otherSlot && !otherSlot.deleted) manifestDirty = true;
+        continue;
+      }
+      if (purgeSlots) {
+        entry.knownRev.delete(key);
+        safeDel(storage, sk);
+        continue;
+      }
+      if (info.expectedRaw === null && !textEntry(info.prevEntry)) continue;
+      const tombRev = createDraftRev();
+      let tombWrote = false;
+      try {
+        storage.setItem(sk, JSON.stringify({ rev: tombRev, deleted: true }));
+        tombWrote = true;
+      } catch {
+        failedDeletes.add(key);
+        if (textEntry(info.prevEntry)) {
+          entry.texts[key] = info.prevEntry;
+          manifestDirty = true;
+        }
+      }
+      if (tombWrote) {
+        const mAfter = safeGet(storage, STORAGE.drafts);
+        if (mAfter !== manifestRaw) {
+          const otherEntry = parseTexts(mAfter)[key];
+          if (textEntry(otherEntry)) {
+            const otherRev = createDraftRev();
+            const rejectedRevs = [info.expectedRev, tombRev].filter(Boolean);
+            safeSet(storage, sk, JSON.stringify({ rev: otherRev, entry: otherEntry, ...rejectedRevs.length > 0 ? { rejectedRevs } : {} }));
+            entry.texts[key] = otherEntry;
+            entry.knownRev.set(key, otherRev);
+            manifestRaw = mAfter;
+            continue;
+          }
+        }
+        entry.knownRev.set(key, tombRev);
+      }
     }
+    if (manifestDirty) {
+      const latestAfter = parseTexts(safeGet(storage, STORAGE.drafts));
+      for (const key of dirtySnapshot) {
+        if (Object.prototype.hasOwnProperty.call(entry.texts, key)) latestAfter[key] = entry.texts[key];
+        else delete latestAfter[key];
+      }
+      manifestRaw = JSON.stringify(latestAfter);
+      entry.texts = latestAfter;
+      safeSet(storage, STORAGE.drafts, manifestRaw);
+    }
+    entry.raw = manifestRaw;
+    for (const key of dirtySnapshot) {
+      entry.dirtyBaselines.delete(key);
+      entry.dirtyEditId.delete(key);
+      if (failedDeletes.has(key)) {
+        entry.failedKeys.add(key);
+        const base = baselines.get(key);
+        queueFailedClear(key, parseSingleDraftEntry(base?.baseRaw), base?.baseRev);
+      } else {
+        entry.pendingRetries.delete(key);
+        unpersistedTextDrafts.delete(key);
+      }
+    }
+    if (failedDeletes.size > 0) wrote = false;
   } else {
     const actualRaw = safeGet(storage, STORAGE.drafts);
     const actualTexts = parseTexts(actualRaw);
     for (const key of dirtySnapshot) {
       entry.failedKeys.add(key);
       entry.dirtyBaselines.delete(key);
+      entry.dirtyEditId.delete(key);
       if (skippedDeletes.has(key)) continue;
       if (pendingTexts.has(key)) {
         const base = baselines.get(key) ?? { baseRaw: serializeDraftEntry(actualTexts[key]), baseRev: readDraftHead(storage, key) };
-        entry.pendingRetries.set(key, { value: pendingTexts.get(key), baseRaw: base.baseRaw, baseRev: base.baseRev });
+        entry.pendingRetries.set(key, {
+          value: pendingTexts.get(key),
+          baseRaw: base.baseRaw,
+          baseRev: base.baseRev,
+          editId: dirtyEditIds.get(key) ?? ++localEditSeq
+        });
         unpersistedTextDrafts.add(key);
       } else {
         entry.pendingRetries.delete(key);
         unpersistedTextDrafts.delete(key);
         const base = baselines.get(key);
-        const baseEntry = parseSingleDraftEntry(base?.baseRaw);
-        if (baseEntry) {
-          pendingConditionalClears.set(key, {
-            part: baseEntry.part,
-            text: baseEntry.text,
-            quotes: normalizeDraftQuotes(baseEntry.quotes),
-            requestId: normalizePendingSend(baseEntry.pendingSend)?.requestId ?? null,
-            expectedRev: base.baseRev ?? null,
-            requirePending: false
-          });
-        }
+        queueFailedClear(key, parseSingleDraftEntry(base?.baseRaw), base?.baseRev);
       }
     }
     entry.raw = actualRaw;
@@ -28114,13 +28223,15 @@ function flushDrafts(storage = globalThis.localStorage) {
           expectedQuotes: baseEntry?.quotes ?? [],
           expectedRequestId: normalizePendingSend(baseEntry?.pendingSend)?.requestId ?? null,
           expectedRev: retry.baseRev ?? null,
+          sourceEditId: retry.editId ?? null,
+          isPendingSendAttach: retry.isPendingSendAttach === true,
           requireAbsent: baseEntry === null,
           nextPart: retry.value.part,
           nextText: retry.value.text,
           nextQuotes: retry.value.quotes ?? [],
           nextPendingSend: retry.value.pendingSend ?? null
         }, storage);
-        if (!ok) unpersistedTextDrafts.add(key);
+        if (!ok && entry.pendingRetries.has(key)) unpersistedTextDrafts.add(key);
       }
     }
   }
@@ -28133,6 +28244,7 @@ function flushDrafts(storage = globalThis.localStorage) {
         expectedQuotes: spec.quotes,
         expectedRequestId: spec.requestId,
         expectedRev: spec.expectedRev ?? null,
+        requireNoSlot: spec.requireNoSlot === true,
         requirePending: spec.requirePending,
         nextText: "",
         nextQuotes: []
@@ -28145,6 +28257,10 @@ function readDraftRev(chatId, storage = globalThis.localStorage) {
   const entry = storageCache.get(storage);
   return entry?.knownRev?.get(chatId) ?? null;
 }
+function readDraftLocalEditId(chatId, storage = globalThis.localStorage) {
+  if (typeof chatId !== "string" || chatId === "") return null;
+  return storageCache.get(storage)?.localEditId?.get(chatId) ?? null;
+}
 function hasUnpersistedDraftTexts() {
   return unpersistedTextDrafts.size > 0;
 }
@@ -28155,6 +28271,10 @@ var syncStoredDraft = (chatId, storage) => {
   if (slot !== null) {
     cached.knownRev.set(chatId, slot.rev);
     if (!cached.dirtyKeys.has(chatId)) {
+      if (slot.deleted) {
+        delete cached.texts[chatId];
+        return null;
+      }
       cached.texts[chatId] = slot.entry;
       return { entry: slot.entry, rev: slot.rev };
     }
@@ -28177,6 +28297,19 @@ function readDraftPendingSend(chatId, storage = globalThis.localStorage) {
 }
 var isOtherLocalDraft = (candidate, expected2, nextRaw) => hasNonEmptyDraft(candidate) && !matchesExpectedDraft(candidate, expected2) && (nextRaw === void 0 || serializeDraftEntry(candidate) !== nextRaw);
 var matchesExpectedDraft = (candidate, { part, expectedText, expQuotes, byContentQuotes }) => textEntry(candidate) && (typeof part !== "string" || part === "" || candidate.part === part) && candidate.text === expectedText && draftQuotesMatch(normalizeDraftQuotes(candidate.quotes), expQuotes, { byContent: byContentQuotes });
+var shouldKeepLocalDraft = (candidate, editId, isPendingSendAttach, opts) => {
+  if (!hasNonEmptyDraft(candidate)) return false;
+  if (opts.nextEntryRaw !== void 0 && serializeDraftEntry(candidate) === opts.nextEntryRaw) return false;
+  if (opts.sourceEditId !== null && editId === opts.sourceEditId) return false;
+  if (isPendingSendAttach) {
+    if (opts.isDelete && opts.reqId !== "" && normalizePendingSend(candidate.pendingSend)?.requestId === opts.reqId) return false;
+    return true;
+  }
+  if (opts.expectedEditId !== null) return editId !== opts.expectedEditId;
+  if (opts.currentExisted) return true;
+  if (isOtherLocalDraft(candidate, opts.expectedCheck, opts.nextEntryRaw)) return true;
+  return opts.requirePending && normalizePendingSend(candidate.pendingSend)?.requestId !== opts.reqId;
+};
 function replaceDraftIfMatches({
   chatId,
   part,
@@ -28184,6 +28317,10 @@ function replaceDraftIfMatches({
   expectedQuotes = [],
   expectedRequestId = null,
   expectedRev = null,
+  expectedEditId = null,
+  sourceEditId = null,
+  isPendingSendAttach = false,
+  requireNoSlot = false,
   byContentQuotes = false,
   requirePending = false,
   allowAbsent = false,
@@ -28214,34 +28351,51 @@ function replaceDraftIfMatches({
     const slotBefore = parseDraftSlot(slotBeforeRaw);
     const headBefore = slotBefore?.rev ?? null;
     const freshTexts = parseTexts(rawBefore);
-    const current2 = slotBefore ? slotBefore.entry : freshTexts[chatId];
+    const current2 = slotBefore ? slotBefore.deleted ? null : slotBefore.entry : freshTexts[chatId];
+    const currentExisted = textEntry(current2);
     const expectedCheck = { part, expectedText, expQuotes, byContentQuotes };
+    const keepOpts = { currentExisted, expectedCheck, expectedEditId, sourceEditId, requirePending, reqId, isDelete };
+    const dropObsoleteAttach = () => {
+      if (sourceEditId !== null && isPendingSendAttach) {
+        entry.pendingRetries.delete(chatId);
+        unpersistedTextDrafts.delete(chatId);
+      }
+    };
     if (requireAbsent) {
-      if (textEntry(current2) || headBefore !== null) return false;
-    } else if (!textEntry(current2)) {
+      if (currentExisted || typeof expectedRev === "string" && expectedRev !== "" && headBefore !== null && headBefore !== expectedRev) {
+        dropObsoleteAttach();
+        return false;
+      }
+    } else if (!currentExisted) {
       if (!allowAbsent) {
         const retry = entry.pendingRetries.get(chatId);
-        const hasOtherRetry = retry !== void 0 && isOtherLocalDraft(retry.value, expectedCheck);
-        const hasOtherDirty = entry.dirtyKeys.has(chatId) && isOtherLocalDraft(entry.texts[chatId], expectedCheck);
-        if (!isDelete || hasOtherRetry || hasOtherDirty) return false;
+        const hasOtherRetry = retry !== void 0 && shouldKeepLocalDraft(retry.value, retry.editId ?? null, retry.isPendingSendAttach === true, keepOpts);
+        const hasOtherDirty = entry.dirtyKeys.has(chatId) && shouldKeepLocalDraft(entry.texts[chatId], entry.dirtyEditId.get(chatId) ?? null, false, keepOpts);
+        if (!isDelete || hasOtherRetry || hasOtherDirty) {
+          if (!hasOtherRetry && !hasOtherDirty) dropObsoleteAttach();
+          return false;
+        }
         pendingConditionalClears.delete(chatId);
-        clearLocalDraftState(entry, chatId, { clearRev: true });
+        clearLocalDraftState(entry, chatId);
+        if (headBefore !== null) entry.knownRev.set(chatId, headBefore);
+        else entry.knownRev.delete(chatId);
         delete entry.texts[chatId];
         unpersistedTextDrafts.delete(chatId);
         return !requirePending;
       }
     } else {
       const resolvedExpectedRev = expectedRev ?? entry.knownRev.get(chatId) ?? null;
-      const revBad = typeof resolvedExpectedRev === "string" && resolvedExpectedRev !== "" && headBefore !== null && headBefore !== resolvedExpectedRev;
+      const revBad = requireNoSlot && headBefore !== null || typeof resolvedExpectedRev === "string" && resolvedExpectedRev !== "" && headBefore !== null && (slotBefore?.rejectedRevs ? slotBefore.rejectedRevs.includes(resolvedExpectedRev) : headBefore !== resolvedExpectedRev);
       const currentPending = normalizePendingSend(current2.pendingSend);
       const pendingMatches = currentPending !== null && reqId !== "" && currentPending.requestId === reqId;
       const pendingBad = requirePending ? !pendingMatches : currentPending !== null && reqId !== "" && !pendingMatches;
       if (revBad || pendingBad || !matchesExpectedDraft(current2, expectedCheck)) {
         if (isDelete) pendingConditionalClears.delete(chatId);
+        dropObsoleteAttach();
         return false;
       }
     }
-    const resolvedPart = typeof nextPart === "string" && nextPart !== "" ? nextPart : textEntry(current2) ? current2.part : part;
+    const resolvedPart = typeof nextPart === "string" && nextPart !== "" ? nextPart : currentExisted ? current2.part : part;
     let nextEntry = null;
     if (isDelete) {
       delete freshTexts[chatId];
@@ -28276,12 +28430,13 @@ function replaceDraftIfMatches({
         for (let repair = 0; repair < 4; repair += 1) {
           const latestSlot = parseDraftSlot(slotAfterRaw);
           const latestManifest = parseTexts(safeGet(storage, STORAGE.drafts));
-          if (latestSlot) {
+          if (latestSlot && !latestSlot.deleted) {
             latestManifest[chatId] = latestSlot.entry;
             entry.knownRev.set(chatId, latestSlot.rev);
           } else {
             delete latestManifest[chatId];
-            entry.knownRev.delete(chatId);
+            if (latestSlot) entry.knownRev.set(chatId, latestSlot.rev);
+            else entry.knownRev.delete(chatId);
           }
           const repairedRaw = JSON.stringify(latestManifest);
           safeSet(storage, STORAGE.drafts, repairedRaw);
@@ -28295,19 +28450,25 @@ function replaceDraftIfMatches({
         if (isDelete) pendingConditionalClears.delete(chatId);
         return false;
       }
-      let nextRev = null;
+      const nextRev = createDraftRev();
+      const nextSlotRaw = isDelete ? JSON.stringify({ rev: nextRev, deleted: true }) : JSON.stringify({ rev: nextRev, entry: nextEntry });
       let slotCommitted = true;
       try {
-        if (isDelete) {
-          if (slotBeforeRaw !== null && typeof storage.removeItem === "function") storage.removeItem(sk);
-        } else {
-          nextRev = createDraftRev();
-          storage.setItem(sk, JSON.stringify({ rev: nextRev, entry: nextEntry }));
-        }
+        storage.setItem(sk, nextSlotRaw);
       } catch {
         slotCommitted = false;
-        if (rawBefore !== null) safeSet(storage, STORAGE.drafts, rawBefore);
-        else safeDel(storage, STORAGE.drafts);
+        const curRaw = safeGet(storage, STORAGE.drafts);
+        if (curRaw === nextRaw) {
+          if (rawBefore !== null) safeSet(storage, STORAGE.drafts, rawBefore);
+          else safeDel(storage, STORAGE.drafts);
+        } else {
+          const curTexts = parseTexts(curRaw);
+          if (serializeDraftEntry(curTexts[chatId]) === serializeDraftEntry(nextEntry)) {
+            if (currentExisted) curTexts[chatId] = current2;
+            else delete curTexts[chatId];
+            safeSet(storage, STORAGE.drafts, JSON.stringify(curTexts));
+          }
+        }
       }
       if (slotCommitted) {
         const manifestAfter = safeGet(storage, STORAGE.drafts);
@@ -28316,28 +28477,25 @@ function replaceDraftIfMatches({
           const otherEntry = afterTexts[chatId];
           const nextEntryRawCheck = serializeDraftEntry(nextEntry);
           if (serializeDraftEntry(otherEntry) !== nextEntryRawCheck) {
-            if (textEntry(otherEntry)) {
-              const otherRev = createDraftRev();
-              safeSet(storage, sk, JSON.stringify({ rev: otherRev, entry: otherEntry }));
-              entry.knownRev.set(chatId, otherRev);
-            } else {
-              safeDel(storage, sk);
-              entry.knownRev.delete(chatId);
-            }
+            const otherRev = createDraftRev();
+            const rejectedRevs = [...slotBefore?.rejectedRevs ?? [], headBefore, nextRev].filter(Boolean);
+            const repairedSlot = textEntry(otherEntry) ? { rev: otherRev, entry: otherEntry, ...rejectedRevs.length > 0 ? { rejectedRevs } : {} } : { rev: otherRev, deleted: true, ...rejectedRevs.length > 0 ? { rejectedRevs } : {} };
+            safeSet(storage, sk, JSON.stringify(repairedSlot));
+            entry.knownRev.set(chatId, otherRev);
             syncEntryRaw(entry, manifestAfter, afterTexts);
             if (isDelete) pendingConditionalClears.delete(chatId);
             return false;
           }
         }
-        if (isDelete) entry.knownRev.delete(chatId);
-        else entry.knownRev.set(chatId, nextRev);
+        entry.knownRev.set(chatId, nextRev);
         const retry = entry.pendingRetries.get(chatId);
         const nextEntryRaw = serializeDraftEntry(nextEntry);
-        const keepOtherRetry = retry !== void 0 && isOtherLocalDraft(retry.value, expectedCheck, nextEntryRaw);
-        const keepOtherDirty = entry.dirtyKeys.has(chatId) && isOtherLocalDraft(entry.texts[chatId], expectedCheck, nextEntryRaw);
+        const postOpts = { ...keepOpts, nextEntryRaw };
+        const keepOtherRetry = retry !== void 0 && shouldKeepLocalDraft(retry.value, retry.editId ?? null, retry.isPendingSendAttach === true, postOpts);
+        const keepOtherDirty = entry.dirtyKeys.has(chatId) && shouldKeepLocalDraft(entry.texts[chatId], entry.dirtyEditId.get(chatId) ?? null, false, postOpts);
         const migratedBase = { baseRaw: nextEntryRaw, baseRev: nextRev };
         if (keepOtherRetry) {
-          entry.pendingRetries.set(chatId, { value: retry.value, ...migratedBase });
+          entry.pendingRetries.set(chatId, { ...retry, ...migratedBase });
           unpersistedTextDrafts.add(chatId);
         } else {
           entry.pendingRetries.delete(chatId);
@@ -28347,24 +28505,27 @@ function replaceDraftIfMatches({
         } else {
           entry.dirtyKeys.delete(chatId);
           entry.dirtyBaselines.delete(chatId);
+          entry.dirtyEditId.delete(chatId);
           entry.failedKeys.delete(chatId);
         }
-        syncEntryRaw(entry, nextRaw, freshTexts);
+        syncEntryRaw(entry, manifestAfter ?? nextRaw, manifestAfter === nextRaw ? freshTexts : parseTexts(manifestAfter));
         pendingConditionalClears.delete(chatId);
         if (!keepOtherRetry && !keepOtherDirty) unpersistedTextDrafts.delete(chatId);
         return true;
       }
     }
-    if (isDelete && textEntry(current2)) {
-      pendingConditionalClears.set(chatId, {
-        part: current2.part,
-        text: current2.text,
-        quotes: normalizeDraftQuotes(current2.quotes),
-        requestId: reqId || null,
-        expectedRev: headBefore,
-        requirePending
-      });
-    } else if (!isDelete) {
+    if (isDelete && currentExisted) {
+      queueFailedClear(chatId, current2, headBefore, reqId || null, requirePending);
+    } else if (!isDelete && nextEntry) {
+      if (!entry.pendingRetries.has(chatId)) {
+        entry.pendingRetries.set(chatId, {
+          value: nextEntry,
+          baseRaw: serializeDraftEntry(current2),
+          baseRev: headBefore,
+          editId: sourceEditId ?? ++localEditSeq,
+          ...isPendingSendAttach ? { isPendingSendAttach: true } : {}
+        });
+      }
       unpersistedTextDrafts.add(chatId);
     }
     return false;
@@ -28382,6 +28543,7 @@ function setDraftPendingSend({ chatId, part, text, quotes = [], pendingSend, exp
     expectedText: text,
     expectedQuotes: nextQuotes,
     expectedRev,
+    isPendingSendAttach: true,
     allowAbsent: true,
     nextPart: part,
     nextText: text,
@@ -28400,6 +28562,7 @@ var clearDraftMode = (opts, requirePending, storage) => replaceDraftIfMatches({
   expectedQuotes: opts.quotes ?? [],
   expectedRequestId: opts.requestId ?? null,
   expectedRev: opts.expectedRev ?? null,
+  expectedEditId: opts.expectedEditId ?? null,
   byContentQuotes: opts.byContentQuotes ?? false,
   requirePending,
   nextText: "",
@@ -28437,7 +28600,9 @@ function hasKeptDraftFiles() {
 function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage) {
   const entry = entryFor(storage, { sync: true });
   const texts2 = entry.texts;
-  const before = texts2[chatId];
+  const existingRetry = entry.pendingRetries.get(chatId);
+  const pendingClear = pendingConditionalClears.get(chatId);
+  const before = existingRetry ? existingRetry.value : pendingClear ? void 0 : texts2[chatId];
   const existingQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
   let changed = false;
   if (text === "" && existingQuotes.length === 0) {
@@ -28450,11 +28615,13 @@ function keepDraftText({ chatId, part, text }, storage = globalThis.localStorage
     recordBaselineIfUnset(entry, chatId);
     texts2[chatId] = existingQuotes.length > 0 ? { part, text, quotes: existingQuotes } : { part, text };
     changed = true;
+  } else if (existingRetry !== void 0) {
+    recordBaselineIfUnset(entry, chatId);
+    texts2[chatId] = existingRetry.value;
+    changed = true;
   }
   if (changed) {
-    pendingConditionalClears.delete(chatId);
-    entry.pendingRetries.delete(chatId);
-    entry.dirtyKeys.add(chatId);
+    markLocalEdit(entry, chatId);
     const wrote = writeEntry(storage, entry);
     if (text === "" && existingQuotes.length === 0) unpersistedTextDrafts.delete(chatId);
     else if (wrote) unpersistedTextDrafts.delete(chatId);
@@ -28469,7 +28636,9 @@ function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage =
   keepDraftFiles({ chatId, part, files });
   const entry = entryFor(storage);
   const texts2 = entry.texts;
-  const before = texts2[chatId];
+  const existingRetry = entry.pendingRetries.get(chatId);
+  const pendingClear = pendingConditionalClears.get(chatId);
+  const before = existingRetry ? existingRetry.value : pendingClear ? void 0 : texts2[chatId];
   const prevQuotes = textEntry(before) ? normalizeDraftQuotes(before.quotes) : [];
   const prevPending = textEntry(before) ? normalizePendingSend(before.pendingSend) : null;
   const nextQuotes = quotes === void 0 ? prevQuotes : normalizeDraftQuotes(quotes);
@@ -28491,6 +28660,10 @@ function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage =
       ...nextPending ? { pendingSend: nextPending } : {}
     };
     changed = true;
+  } else if (existingRetry !== void 0 && deferMs <= 0) {
+    recordBaselineIfUnset(entry, chatId);
+    texts2[chatId] = existingRetry.value;
+    changed = true;
   }
   const isEmpty = text === "" && nextQuotes.length === 0;
   if (isEmpty) entry.pendingRetries.delete(chatId);
@@ -28499,9 +28672,7 @@ function keepDraft({ chatId, part, text, files, quotes, pendingSend }, storage =
     syncUnpersisted(chatId, isEmpty || ok);
     return ok;
   }
-  pendingConditionalClears.delete(chatId);
-  entry.pendingRetries.delete(chatId);
-  entry.dirtyKeys.add(chatId);
+  markLocalEdit(entry, chatId);
   if (deferMs > 0 && typeof setTimeout === "function" && typeof clearTimeout === "function") {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
@@ -28518,13 +28689,15 @@ function dropPartDraft({ chatId, part }, storage = globalThis.localStorage) {
   if (keptFiles.get(chatId)?.part === part) keptFiles.delete(chatId);
   unpersistedTextDrafts.delete(chatId);
   pendingConditionalClears.delete(chatId);
-  const entry = entryFor(storage, { sync: true });
+  syncStoredDraft(chatId, storage);
+  const entry = entryFor(storage);
   entry.pendingRetries.delete(chatId);
   entry.dirtyBaselines.delete(chatId);
+  entry.dirtyEditId.delete(chatId);
   if (entry.texts[chatId]?.part !== part) return;
   delete entry.texts[chatId];
   entry.dirtyKeys.add(chatId);
-  writeEntry(storage, entry);
+  writeEntry(storage, entry, { skipDeleteCheck: true });
 }
 function hasLivePartDraft({ chatId, part }, storage = globalThis.localStorage) {
   const entry = syncStoredDraft(chatId, storage)?.entry;
@@ -28778,6 +28951,7 @@ function pruneDrafts(gone, storage = globalThis.localStorage) {
   for (const chatId of gone) {
     entry.pendingRetries.delete(chatId);
     entry.dirtyBaselines.delete(chatId);
+    entry.dirtyEditId.delete(chatId);
   }
   const texts2 = entry.texts;
   const listed = gone.filter((chatId) => texts2[chatId] !== void 0 || readDraftSlot(storage, chatId) !== null);
@@ -28786,7 +28960,7 @@ function pruneDrafts(gone, storage = globalThis.localStorage) {
     delete texts2[chatId];
     entry.dirtyKeys.add(chatId);
   }
-  writeEntry(storage, entry);
+  writeEntry(storage, entry, { skipDeleteCheck: true, purgeSlots: true });
 }
 function forgetKeptFiles() {
   keptFiles.clear();
