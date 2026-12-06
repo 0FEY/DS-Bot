@@ -34772,7 +34772,6 @@ function updateSendRequest(request2, error) {
   const details = error?.details;
   if (error?.code !== "bot/unavailable" || typeof details?.requestId !== "string" || details.requestId.trim() === "") return false;
   request2.requestId = details.requestId;
-  request2.restageAttachments = details.restageAttachments === true;
   return true;
 }
 async function sendDraft(send, draft, sessionId, text) {
@@ -35265,7 +35264,7 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
         try {
           return await dispatch(payload);
         } catch (error) {
-          if (!updateSendRequest(request2, error) || options.requestId || request2.restageAttachments) throw error;
+          if (!updateSendRequest(request2, error) || options.requestId) throw error;
           try {
             return await dispatch({ ...payload, requestId: request2.requestId });
           } catch (retryError) {

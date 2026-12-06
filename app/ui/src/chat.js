@@ -554,10 +554,10 @@ export function Chat({ sessionId, team, registry, classic = false, onViewingSuba
     }
     try {
       try {
-        await dispatchSend(request.restageAttachments === true)
+        await dispatchSend(false)
       } catch (firstError) {
         if (updateSendRequest(request, firstError) || (firstError?.code === 'bot/stale' && staged?.hadPreStaged)) {
-          await dispatchSend(request.restageAttachments === true || firstError.code === 'bot/stale')
+          await dispatchSend(firstError.code === 'bot/stale')
         } else {
           throw firstError
         }
