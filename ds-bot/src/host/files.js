@@ -1,6 +1,34 @@
-import { renameSync } from 'node:fs'
-import { rename } from 'node:fs/promises'
+import { renameSync, writeFileSync } from 'node:fs'
+import { rename, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
+
+/**
+ * Writes `data` to `path` and flushes the file descriptor to disk before closing.
+ * Pair with `replaceFile` so a crash or power loss after rename cannot leave a
+ * zero-length file behind (#2238).
+ */
+export async function writeFileFlushed(path, data, options) {
+  const opts = typeof options === 'string'
+    ? { encoding: options }
+    : (options && typeof options === 'object' ? { ...options } : {})
+  opts.flush = true
+  return await writeFile(path, data, opts)
+}
+
+/**
+ * Synchronously writes `data` to `path` and flushes the file descriptor to disk before
+ * closing. Strings are converted to a Buffer first because Node 22/24's UTF-8 string
+ * fast path (`binding.writeFileUtf8`) skips `fsyncSync` even when `flush: true`.
+ */
+export function writeFileFlushedSync(path, data, options) {
+  const opts = typeof options === 'string'
+    ? { encoding: options }
+    : (options && typeof options === 'object' ? { ...options } : {})
+  const encoding = opts.encoding ?? 'utf8'
+  const payload = typeof data === 'string' ? Buffer.from(data, encoding) : data
+  opts.flush = true
+  return writeFileSync(path, payload, opts)
+}
 
 // On Windows a file cannot be replaced while another program has it open: another DSH
 // reading the team's state, the search indexer, a virus scanner, a sync client. Those

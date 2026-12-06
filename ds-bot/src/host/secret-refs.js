@@ -3,10 +3,10 @@
 // `secrets.json` and are deleted before their value is returned so a single handle can
 // never be consumed twice.
 import { createHash, createHmac, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, rmdirSync, unlinkSync } from 'node:fs'
 import { chmod, lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { replaceFile } from './files.js'
+import { replaceFile, replaceFileSync, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { decryptSecretRecord, encryptSecretRecord, isEncryptedSecretsFile } from './secrets-crypto.js'
 
 export const SECRET_REF_PREFIX = 'secret-ref:'
@@ -96,7 +96,7 @@ export function createSecretRefs({
       return fresh
     }
     try {
-      await writeFile(saltPath, fresh, { flag: 'wx', mode: 0o600 })
+      await writeFileFlushed(saltPath, fresh, { flag: 'wx', mode: 0o600 })
       try { await chmod(saltPath, 0o600) } catch {}
       cachedSalt = fresh
       return fresh
@@ -123,7 +123,7 @@ export function createSecretRefs({
       const opts = typeof contents === 'string'
         ? { encoding: 'utf8', flag: 'wx', mode: 0o600 }
         : { flag: 'wx', mode: 0o600 }
-      await writeFile(partial, contents, opts)
+      await writeFileFlushed(partial, contents, opts)
       try { await chmod(partial, 0o600) } catch {}
       await replaceFile(partial, filePath)
       try { await chmod(filePath, 0o600) } catch {}
@@ -136,9 +136,9 @@ export function createSecretRefs({
   function atomicWritePrivateSync(filePath, contents) {
     const partial = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.partial`
     try {
-      writeFileSync(partial, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      writeFileFlushedSync(partial, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
       try { chmodSync(partial, 0o600) } catch {}
-      renameSync(partial, filePath)
+      replaceFileSync(partial, filePath)
       try { chmodSync(filePath, 0o600) } catch {}
     } catch (error) {
       try { unlinkSync(partial) } catch {}

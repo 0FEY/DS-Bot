@@ -25,15 +25,15 @@
 // provider's prefix cache holds; a fresh part, or a checkpoint (which breaks the cache
 // anyway), freezes it anew.
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
-import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink, writeFile } from 'node:fs/promises'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { appendFile, mkdir, open as openFile, readdir, readFile, rename, stat, truncate, unlink } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { setImmediate as yieldToLoop } from 'node:timers/promises'
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { REPLY_KIND } from './constants.js'
 import { isActiveTask, openSessions } from './threads.js'
-import { replaceFile, replaceFileSync } from './files.js'
+import { replaceFile, replaceFileSync, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { assembleLlmStream } from './models.js'
 import { stableCacheKey } from './cache-key.js'
 import { inside, pendingPath, read as readPending, readAsync as readPendingAsync, record as pendingRecord, relativePath, serialize as serializePending } from './memory-pending.js'
@@ -393,7 +393,7 @@ export function install(rt) {
     // still write, and one made of the whole path would not.
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     try {
-      await writeFile(temp, text, 'utf8')
+      await writeFileFlushed(temp, text, 'utf8')
       fence()
       await replaceFile(temp, path, fence, { sync: useLease })
     } catch (error) {
@@ -444,7 +444,7 @@ export function install(rt) {
         assertWriteLease(activeLease, 'memory')
         if (size > step.offset) await truncate(path, step.offset)
         assertWriteLease(activeLease, 'memory')
-        await appendFile(path, step.text, 'utf8')
+        await appendFile(path, step.text, { encoding: 'utf8', flush: true })
       } else if (step.action === 'truncate') {
         if (step.offset === 0) {
           assertWriteLease(activeLease, 'memory')
@@ -550,22 +550,22 @@ export function install(rt) {
     await mkdir(dirname(path), { recursive: true })
     assertWriteLease(activeLease, 'memory/journal')
     if (half === '') {
-      await appendFile(path, `${line}\n`, 'utf8')
+      await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
       rememberRow(row)
       return true
     }
     if (whole(half)) {
       // A whole row that lost its newline: it is ended, and the row after it starts
       // on a line of its own.
-      await appendFile(path, `\n${line}\n`, 'utf8')
+      await appendFile(path, `\n${line}\n`, { encoding: 'utf8', flush: true })
       rememberRow(row)
       return true
     }
-    await appendFile(torn, `${half}\n`, 'utf8')
+    await appendFile(torn, `${half}\n`, { encoding: 'utf8', flush: true })
     assertWriteLease(activeLease, 'memory/journal')
     await truncate(path, start + Buffer.byteLength(text.slice(0, cut), 'utf8'))
     assertWriteLease(activeLease, 'memory/journal')
-    await appendFile(path, `${line}\n`, 'utf8')
+    await appendFile(path, `${line}\n`, { encoding: 'utf8', flush: true })
     rememberRow(row)
     return true
   }
@@ -1837,7 +1837,7 @@ export function install(rt) {
     mkdirSync(dirname(path), { recursive: true })
     const temp = join(dirname(path), `.${basename(path).slice(0, 32)}.${process.pid}.${randomUUID()}.tmp`)
     try {
-      writeFileSync(temp, text, 'utf8')
+      writeFileFlushedSync(temp, text, 'utf8')
       assertWriteLease(lease, 'memory/snapshot')
       replaceFileSync(temp, path)
     } catch (error) {
