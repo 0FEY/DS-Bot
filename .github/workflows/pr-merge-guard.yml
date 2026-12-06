@@ -66,12 +66,15 @@ jobs:
               collectPrTouchedPaths,
               evaluatePrMergeGuard,
             } = await import(pathToFileURL(guardPath).href);
-            const openMilestones = await github.paginate(github.rest.issues.listMilestones, {
-              owner,
-              repo,
-              state: 'open',
-              per_page: 100,
-            });
+
+            async function fetchOpenMilestones() {
+              return github.paginate(github.rest.issues.listMilestones, {
+                owner,
+                repo,
+                state: 'open',
+                per_page: 100,
+              });
+            }
 
             async function readRepoJson(targetOwner, targetRepo, filePath, ref) {
               try {
@@ -165,6 +168,7 @@ jobs:
             }
 
             if (context.eventName === 'milestone') {
+              const openMilestones = await fetchOpenMilestones();
               const openDevPrs = await github.paginate(github.rest.pulls.list, {
                 owner,
                 repo,
@@ -234,18 +238,20 @@ jobs:
             const prNumber = context.payload.pull_request?.number;
             if (!prNumber) return;
 
-            const { data: livePr } = await github.rest.pulls.get({
-              owner,
-              repo,
-              pull_number: prNumber,
-            });
-            if (!livePr || livePr.state !== 'open') {
-              core.info(`PR #${prNumber} is no longer open; skipping merge guard.`);
-              return;
-            }
-
+            const fallbackSha = context.payload.pull_request?.head?.sha || '';
+            let livePr = null;
             let verdict;
             try {
+              const [openMilestones, prRes] = await Promise.all([
+                fetchOpenMilestones(),
+                github.rest.pulls.get({ owner, repo, pull_number: prNumber }),
+              ]);
+              livePr = prRes.data;
+              if (!livePr || livePr.state !== 'open') {
+                core.info(`PR #${prNumber} is no longer open; skipping merge guard.`);
+                return;
+              }
+
               const uiGuard = await inspectPrUiGuard(livePr);
               verdict = evaluatePrMergeGuard({
                 baseRef: String(livePr.base?.ref || ''),
@@ -260,17 +266,18 @@ jobs:
               verdict = {
                 ok: false,
                 activeMilestone: null,
-                prMilestone: livePr.milestone?.title ?? null,
+                prMilestone: livePr?.milestone?.title ?? context.payload.pull_request?.milestone?.title ?? null,
                 reasons: [{ code: 'ui-guard-error', message: msg }],
                 summary: msg,
               };
             }
 
-            await publishStatus(prNumber, livePr.head?.sha, verdict, { strict: true });
+            const targetSha = livePr?.head?.sha || fallbackSha;
+            await publishStatus(prNumber, targetSha, verdict, { strict: true });
 
             const summaryLines = [
               `### PR #${prNumber} merge guard`,
-              `- **Base branch**: \`${livePr.base?.ref || ''}\``,
+              `- **Base branch**: \`${livePr?.base?.ref || context.payload.pull_request?.base?.ref || ''}\``,
               `- **Current \`dev\` version**: \`v${currentVersion}\``,
               `- **Active \`dev\` Milestone**: ${verdict.activeMilestone ? `\`${verdict.activeMilestone}\`` : '_none_'}`,
               `- **PR Milestone**: ${verdict.prMilestone ? `\`${verdict.prMilestone}\`` : '_none_'}`,

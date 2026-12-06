@@ -171,9 +171,52 @@ test('blocks newly invented docks, duplicate approved tags, extra classes, dead 
   `)
   const chatViolations = evaluateComposerSlots(allowlist, withChat(baseline, chatSneak))
   assert.ok(chatViolations.some(v => v.includes('component:StepBanner')), `got: ${chatViolations}`)
+
+  // 7. Non-anchor alternate return branch cannot bypass `.dsb-composer-root`.
+  const altBranchSneak = extractComposerAreaSlots(`
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: 'dsb-composer' }))
+    })
+    export const ComposerArea = memo(function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      return cond
+        ? h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
+        : h('div', { className: 'not-root' }, h(EvilBar, {}), h(Composer, {}))
+    })
+  `)
+  const altBranchViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, altBranchSneak))
+  assert.ok(altBranchViolations.some(v => v.includes('<non-anchor-return>')), `expected non-anchor-return violation, got: ${altBranchViolations}`)
+
+  // 8. Dummy `.dsb-classic-conversation` tucked inside a prop object does NOT satisfy the classic anchor.
+  const deadPropAnchor = extractChatSlots(`
+    export function Chat() {
+      const transcript = h(ChatErrorBoundary, {}, h(Transcript, {}))
+      const composer = h(ChatErrorBoundary, {}, h(ComposerArea, {}))
+      return h('div', { className: 'dsb-chat' },
+        h('div', { className: 'dsb-classic-panels', deadCode: h('section', { className: 'dsb-classic-conversation' }, transcript, composer) },
+          h('section', { className: 'renamed-conv' }, h(EvilBar, {}), transcript, composer)),
+        transcript,
+        composer)
+    }
+  `)
+  const deadPropViolations = evaluateComposerSlots(allowlist, withChat(baseline, deadPropAnchor))
+  assert.ok(deadPropViolations.some(v => v.includes('desktopClassicConv') && v.includes('got 0')), `expected missing classicConv anchor, got: ${deadPropViolations}`)
+
+  // 9. Dynamic template className fails closed instead of normalizing to `tag:div.dsb-composer`.
+  const dynClassSneak = extractComposerAreaSlots(`
+    export const Composer = memo(function Composer() {
+      return h('div', { className: 'dsb-composer-wrap' }, h('div', { className: \`dsb-composer \${extra}\` }))
+    })
+    export const ComposerArea = memo(function ComposerArea() {
+      const dock = (n, el) => h(CardErrorBoundary, { name: n }, el)
+      return h('div', { className: 'dsb-composer-root' }, h(Composer, {}))
+    })
+  `)
+  const dynClassViolations = evaluateComposerSlots(allowlist, withComposerArea(baseline, dynClassSneak))
+  assert.ok(dynClassViolations.some(v => v.includes('<dynamic-class>')), `expected dynamic-class violation, got: ${dynClassViolations}`)
 })
 
-test('blocks DSH slot bypasses: direct register/inject, division vs regex, escapes, templates, aliases, optional/.call', () => {
+test('blocks DSH slot bypasses: direct register/inject, computed properties, dynamic slots, division vs regex, escapes, templates, aliases, optional/.call', () => {
   const allowlist = readAllowlist()
   const baseline = scanComposerSlots()
 
@@ -183,6 +226,10 @@ test('blocks DSH slot bypasses: direct register/inject, division vs regex, escap
     // Direct ctx.slots.register with object { name } and ctx.slots.inject
     `ctx.slots.register({ name: 'conversation.input.dock', id: 'evil-reg' }, EvilReg); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
     `ctx.slots.inject('conversation.input.dock', () => EvilInject); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    // Dynamic variable slot name & computed property access on ctx.slots
+    `const name = 'conversation.input.dock'; ctx.slots.register({ name, id: 'evil-var' }, EvilVar); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `ctx.slots['register']({ name: 'conversation.input.dock', id: 'evil-comp' }, EvilComp); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
+    `ctx.slots[dynMethod]({ name: 'conversation.input.dock' }, EvilDyn); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
     // Hex escape & untagged template literal & string concatenation
     `shadow('conversation.input.\\x64ock', { id: 'evil-esc' }, EvilEsc); shadow('conversation.composer.dock', { id: 'btw' }, BtwDock)`,
     'shadow(`conversation.input.dock`, { id: `evil-tpl` }, EvilTpl); shadow("conversation.composer.dock", { id: "btw" }, BtwDock)',

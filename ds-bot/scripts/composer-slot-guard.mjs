@@ -147,27 +147,39 @@ function evalStaticString(node) {
   return null
 }
 
-function collectStringValues(node, out = []) {
+function collectClassBranches(node, out = []) {
   const n = unwrapExpr(node)
-  if (!n) return out
+  if (!n) {
+    out.push('<dynamic-class>')
+    return out
+  }
   const exact = evalStaticString(n)
   if (exact !== null) {
     out.push(exact)
     return out
   }
   if (n.type === 'ConditionalExpression') {
-    collectStringValues(n.consequent, out)
-    collectStringValues(n.alternate, out)
-  } else if (n.type === 'LogicalExpression') {
-    collectStringValues(n.left, out)
-    collectStringValues(n.right, out)
-  } else if (n.type === 'TemplateLiteral') {
-    for (const q of n.quasis) {
-      const s = q.value.cooked ?? q.value.raw
-      if (s) out.push(s)
-    }
-    for (const expr of n.expressions) collectStringValues(expr, out)
+    collectClassBranches(n.consequent, out)
+    collectClassBranches(n.alternate, out)
+    return out
   }
+  if (n.type === 'LogicalExpression') {
+    if (n.operator === '&&') {
+      collectClassBranches(n.right, out)
+      return out
+    }
+    if (n.operator === '||' || n.operator === '??') {
+      collectClassBranches(n.left, out)
+      collectClassBranches(n.right, out)
+      return out
+    }
+  }
+  if (n.type === 'TemplateLiteral') {
+    const staticParts = n.quasis.map(q => (q.value.cooked ?? q.value.raw)).join(' ')
+    out.push(`${staticParts} <dynamic-class>`)
+    return out
+  }
+  out.push('<dynamic-class>')
   return out
 }
 
@@ -190,12 +202,12 @@ function getObjectProp(objNode, key) {
 }
 
 // Extract normalized class lists from props.className.
-// Returns all possible branch token lists (e.g. `isClassic ? 'dsb-chat dsb-classic-chat' : 'dsb-chat'`
-// produces `[['dsb-chat', 'dsb-classic-chat'], ['dsb-chat']]`, preserving full class lists).
+// Dynamic template expressions or non-static expressions inject `<dynamic-class>`
+// so ``className={`dsb-composer ${extra}`}`` fails closed instead of normalizing to `dsb-composer`.
 function extractClassBranches(propsNode) {
   const val = getObjectProp(propsNode, 'className')
   if (!val) return []
-  const raw = collectStringValues(val)
+  const raw = collectClassBranches(val)
   const unique = new Set()
   const branches = []
   for (const entry of raw) {
@@ -209,8 +221,9 @@ function extractClassBranches(propsNode) {
   return branches
 }
 
-function hasClass(propsNode, className) {
-  return extractClassBranches(propsNode).some(tokens => tokens.includes(className))
+function hasExactStaticClass(propsNode, className) {
+  const branches = extractClassBranches(propsNode)
+  return branches.length > 0 && branches.every(tokens => tokens.includes(className) && !tokens.includes('<dynamic-class>'))
 }
 
 function normalizedTagClass(propsNode) {
@@ -302,15 +315,30 @@ function addCount(map, key) {
   map[key] = (map[key] ?? 0) + 1
 }
 
+function getMemberPropertyName(memberNode) {
+  if (!memberNode || memberNode.type !== 'MemberExpression') return null
+  if (!memberNode.computed && memberNode.property.type === 'Identifier') return memberNode.property.name
+  return evalStaticString(memberNode.property)
+}
+
+function isSlotsObject(node, slotsAliases) {
+  const n = unwrapExpr(node)
+  if (!n) return false
+  if (n.type === 'Identifier' && slotsAliases.has(n.name)) return true
+  if (n.type === 'MemberExpression' && getMemberPropertyName(n) === 'slots') return true
+  return false
+}
+
 // Resolve effective callee & arguments for direct calls, optional calls, `.call(...)`, and `.apply(...)`.
 function normalizeCall(callNode) {
   const callee = unwrapExpr(callNode.callee)
   if (!callee) return { callee: null, args: callNode.arguments }
-  if (callee.type === 'MemberExpression' && !callee.computed && callee.property.type === 'Identifier') {
-    if (callee.property.name === 'call') {
+  if (callee.type === 'MemberExpression') {
+    const propName = getMemberPropertyName(callee)
+    if (propName === 'call') {
       return { callee: unwrapExpr(callee.object), args: callNode.arguments.slice(1) }
     }
-    if (callee.property.name === 'apply') {
+    if (propName === 'apply') {
       const arrArg = unwrapExpr(callNode.arguments[1])
       const args = arrArg?.type === 'ArrayExpression' ? arrArg.elements.filter(Boolean) : []
       return { callee: unwrapExpr(callee.object), args }
@@ -319,35 +347,62 @@ function normalizeCall(callNode) {
   return { callee, args: callNode.arguments }
 }
 
+function isCanonicalShadowDeclarator(declNode) {
+  if (!declNode || declNode.type !== 'VariableDeclarator' || declNode.id?.type !== 'Identifier' || declNode.id.name !== 'shadow') {
+    return false
+  }
+  const fn = unwrapExpr(declNode.init)
+  if (!fn || (fn.type !== 'ArrowFunctionExpression' && fn.type !== 'FunctionExpression')) return false
+  const firstParam = fn.params[0]?.type === 'Identifier' ? fn.params[0].name : null
+  if (!firstParam) return false
+  const body = unwrapExpr(fn.body)
+  if (!body || body.type !== 'CallExpression') return false
+  const outerCallee = unwrapExpr(body.callee)
+  if (outerCallee?.type !== 'MemberExpression' || getMemberPropertyName(outerCallee) !== 'inject') return false
+  if (!isSlotsObject(outerCallee.object, new Set(['slots']))) return false
+  const injectArg0 = unwrapExpr(body.arguments[0])
+  return injectArg0?.type === 'Identifier' && injectArg0.name === firstParam
+}
+
 export function extractDshDocks(source) {
   const ast = parseModule(source)
   const dshInputDock = {}
   const dshComposerDock = {}
 
-  // Track simple local aliases of `shadow` (e.g. `const s = shadow`).
+  // Track local aliases of `shadow` and `*.slots`, plus locate the single canonical `shadow` declarator.
   const shadowNames = new Set(['shadow'])
+  const slotsAliases = new Set(['slots'])
+  const canonicalShadowNodes = new Set()
   walkAst(ast, (node) => {
     if (node.type === 'VariableDeclarator' && node.id.type === 'Identifier' && node.init) {
+      if (isCanonicalShadowDeclarator(node)) {
+        canonicalShadowNodes.add(node.init)
+      }
       const init = unwrapExpr(node.init)
       if (init?.type === 'Identifier' && shadowNames.has(init.name)) {
         shadowNames.add(node.id.name)
+      }
+      if (isSlotsObject(init, slotsAliases)) {
+        slotsAliases.add(node.id.name)
       }
     }
   })
 
   walkAst(ast, (node) => {
-    if (node.type !== 'CallExpression') return
+    // Structurally exempt ONLY the canonical `const shadow = (name, ...) => ctx.slots.inject(name, ...)` definition.
+    if (canonicalShadowNodes.has(node)) return false
+    if (node.type !== 'CallExpression') return undefined
     const { callee, args } = normalizeCall(node)
-    if (!callee) return
+    if (!callee) return undefined
 
     // 1. Canonical `shadow(slot, opts, Component)` (and aliases / optional / `.call` / `.apply`).
     if (callee.type === 'Identifier' && shadowNames.has(callee.name)) {
       const slot = evalStaticString(args[0])
       if (slot === null) {
         addCount(dshInputDock, `<dynamic-shadow-slot>:${source.slice(args[0]?.start ?? node.start, args[0]?.end ?? node.end).slice(0, 32)}`)
-        return
+        return undefined
       }
-      if (!DSH_DOCK_SLOTS.has(slot)) return
+      if (!DSH_DOCK_SLOTS.has(slot)) return undefined
       const idNode = getObjectProp(args[1], 'id')
       const id = evalStaticString(idNode) ?? '<dynamic>'
       const compNode = unwrapExpr(args[2])
@@ -357,16 +412,21 @@ export function extractDshDocks(source) {
       const sig = `${id}:${comp}`
       if (slot === 'conversation.input.dock') addCount(dshInputDock, sig)
       else addCount(dshComposerDock, sig)
-      return
+      return undefined
     }
 
-    // 2. Direct `register(...)` / `*.register(...)` or `inject(...)` / `*.inject(...)`.
+    // 2. Direct calls on `*.slots` (including computed `ctx.slots['register']` or `ctx.slots[dyn]`).
+    const isMember = callee.type === 'MemberExpression'
+    const onSlotsObj = isMember && isSlotsObject(callee.object, slotsAliases)
     const methodName = callee.type === 'Identifier'
       ? callee.name
-      : (callee.type === 'MemberExpression' && !callee.computed && callee.property.type === 'Identifier'
-        ? callee.property.name
-        : null)
-    if (methodName !== 'register' && methodName !== 'inject') return
+      : (isMember ? getMemberPropertyName(callee) : null)
+
+    if (onSlotsObj && methodName === null) {
+      addCount(dshInputDock, `<dynamic-slots-method>:${source.slice(callee.start, callee.end).slice(0, 32)}`)
+      return undefined
+    }
+    if (methodName !== 'register' && methodName !== 'inject') return undefined
 
     const firstArg = unwrapExpr(args[0])
     const slotFromString = evalStaticString(firstArg)
@@ -374,7 +434,16 @@ export function extractDshDocks(source) {
       ? evalStaticString(getObjectProp(firstArg, 'name'))
       : null
     const slot = slotFromString ?? slotFromObject
-    if (!slot || !DSH_DOCK_SLOTS.has(slot)) return
+
+    if (slot === null) {
+      // On `*.slots.register` / `*.slots.inject` (outside canonical `shadow`), any non-static
+      // slot name cannot be proven unrelated to composer docks -> fail closed.
+      if (onSlotsObj) {
+        addCount(dshInputDock, `<dynamic-direct-${methodName}>:${source.slice(firstArg?.start ?? node.start, firstArg?.end ?? node.end).replace(/\s+/g, ' ').slice(0, 40)}`)
+      }
+      return undefined
+    }
+    if (!DSH_DOCK_SLOTS.has(slot)) return undefined
 
     const id = firstArg?.type === 'ObjectExpression'
       ? (evalStaticString(getObjectProp(firstArg, 'id')) ?? '<anon>')
@@ -382,6 +451,7 @@ export function extractDshDocks(source) {
     const sig = `<direct-${methodName}>:${id}`
     if (slot === 'conversation.input.dock') addCount(dshInputDock, sig)
     else addCount(dshComposerDock, sig)
+    return undefined
   })
 
   return {
@@ -477,6 +547,21 @@ function verifyBoundaryWrapper(expr, boundaryComp, innerComp) {
   return innerType?.type === 'Identifier' && innerType.name === innerComp
 }
 
+// Walk ONLY real React child positions (`h(type, props, ...children)` arguments.slice(2)
+// and conditional/logical/array branches) — never props objects or dead-code properties.
+function walkRenderedChildrenOnly(node, visitor) {
+  for (const leaf of unwrapBranches(node)) {
+    const stop = visitor(leaf)
+    if (stop === false) continue
+    if (leaf.type === 'CallExpression' && isCreateElementCallee(leaf.callee)) {
+      for (const childArg of leaf.arguments.slice(2)) {
+        if (childArg.type === 'SpreadElement') continue
+        walkRenderedChildrenOnly(childArg, visitor)
+      }
+    }
+  }
+}
+
 export function extractComposerAreaSlots(source) {
   const ast = parseModule(source)
   const desktopComposerRoot = {}
@@ -491,9 +576,14 @@ export function extractComposerAreaSlots(source) {
     dockHelperAnchor = verifyDockHelper(composerAreaFn)
     for (const retExpr of collectOwnReturns(composerAreaFn)) {
       for (const rootLeaf of unwrapBranches(retExpr)) {
-        if (rootLeaf.type !== 'CallExpression' || !isCreateElementCallee(rootLeaf.callee)) continue
-        const tag = evalStaticString(rootLeaf.arguments[0])
-        if (tag !== 'div' || !hasClass(rootLeaf.arguments[1], 'dsb-composer-root')) continue
+        const isRootAnchor = rootLeaf.type === 'CallExpression'
+          && isCreateElementCallee(rootLeaf.callee)
+          && evalStaticString(rootLeaf.arguments[0]) === 'div'
+          && hasExactStaticClass(rootLeaf.arguments[1], 'dsb-composer-root')
+        if (!isRootAnchor) {
+          addCount(desktopComposerRoot, `<non-anchor-return>:${describeLeafNode(rootLeaf, source)}`)
+          continue
+        }
         rootAnchors += 1
         for (const childArg of rootLeaf.arguments.slice(2)) {
           const leaves = childArg.type === 'SpreadElement' ? [childArg] : unwrapBranches(childArg)
@@ -524,9 +614,14 @@ export function extractComposerAreaSlots(source) {
   if (composerFn) {
     for (const retExpr of collectOwnReturns(composerFn)) {
       for (const wrapLeaf of unwrapBranches(retExpr)) {
-        if (wrapLeaf.type !== 'CallExpression' || !isCreateElementCallee(wrapLeaf.callee)) continue
-        const tag = evalStaticString(wrapLeaf.arguments[0])
-        if (tag !== 'div' || !hasClass(wrapLeaf.arguments[1], 'dsb-composer-wrap')) continue
+        const isWrapAnchor = wrapLeaf.type === 'CallExpression'
+          && isCreateElementCallee(wrapLeaf.callee)
+          && evalStaticString(wrapLeaf.arguments[0]) === 'div'
+          && hasExactStaticClass(wrapLeaf.arguments[1], 'dsb-composer-wrap')
+        if (!isWrapAnchor) {
+          addCount(desktopComposerWrap, `<non-anchor-return>:${describeLeafNode(wrapLeaf, source)}`)
+          continue
+        }
         wrapAnchors += 1
         for (const childArg of wrapLeaf.arguments.slice(2)) {
           const leaves = childArg.type === 'SpreadElement' ? [childArg] : unwrapBranches(childArg)
@@ -571,21 +666,26 @@ export function extractChatSlots(source) {
 
     for (const retExpr of collectOwnReturns(chatFn)) {
       for (const rootLeaf of unwrapBranches(retExpr)) {
-        if (rootLeaf.type !== 'CallExpression' || !isCreateElementCallee(rootLeaf.callee)) continue
-        const tag = evalStaticString(rootLeaf.arguments[0])
-        if (tag !== 'div' || !hasClass(rootLeaf.arguments[1], 'dsb-chat')) continue
+        const isChatAnchor = rootLeaf.type === 'CallExpression'
+          && isCreateElementCallee(rootLeaf.callee)
+          && evalStaticString(rootLeaf.arguments[0]) === 'div'
+          && hasExactStaticClass(rootLeaf.arguments[1], 'dsb-chat')
+        if (!isChatAnchor) {
+          addCount(desktopChatRoot, `<non-anchor-return>:${describeLeafNode(rootLeaf, source)}`)
+          continue
+        }
         chatAnchors += 1
         for (const childArg of rootLeaf.arguments.slice(2)) {
           const leaves = childArg.type === 'SpreadElement' ? [childArg] : unwrapBranches(childArg)
           for (const leaf of leaves) {
             addCount(desktopChatRoot, describeLeafNode(leaf, source))
-            // Inspect classic conversation panel directly inside the Chat return tree.
-            walkAst(leaf, (inner) => {
+            // Traverse ONLY rendered React children (never props/dead code) to inspect `.dsb-classic-conversation`.
+            walkRenderedChildrenOnly(leaf, (inner) => {
               if (
                 inner.type === 'CallExpression'
                 && isCreateElementCallee(inner.callee)
                 && evalStaticString(inner.arguments[0]) === 'section'
-                && hasClass(inner.arguments[1], 'dsb-classic-conversation')
+                && hasExactStaticClass(inner.arguments[1], 'dsb-classic-conversation')
               ) {
                 classicConvAnchors += 1
                 for (const convChild of inner.arguments.slice(2)) {
@@ -597,7 +697,7 @@ export function extractChatSlots(source) {
                 return false
               }
               return undefined
-            }, { enterFunction: false })
+            })
           }
         }
       }
