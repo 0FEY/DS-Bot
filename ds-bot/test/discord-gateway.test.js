@@ -45,6 +45,7 @@ function fixture(t, {
   heartbeatInterval = 60_000,
   fetchTimeoutMs,
   failConstruct = () => false,
+  onConstruct,
 } = {}) {
   const sockets = []
   const attempts = []
@@ -64,6 +65,7 @@ function fixture(t, {
       this.closeCalls = []
       this.closed = false
       sockets.push(this)
+      onConstruct?.(this, sockets.length - 1)
       queueMicrotask(() => {
         if (!this.closed) this.receive({ op: 10, d: { heartbeat_interval: heartbeatInterval } })
       })
@@ -511,4 +513,89 @@ test('blank or boolean retry_after in body falls back to the Retry-After header'
     const err = await handle.send({ key: 'c1', kind: 'direct' }, { text: 'hi' }).then(() => null, e => e)
     assert.equal(err?.retryAfter, expected)
   }
+})
+
+test('a socket stuck in CLOSING without a close event is dropped on the next heartbeat and reconnects', async (t) => {
+  const fix = fixture(t, { heartbeatInterval: 25 })
+  const { socket, statuses } = await connectReady(t, fix)
+  const readyIndex = statuses.findIndex(s => s.state === 'ready')
+  assert.ok(readyIndex >= 0)
+  // Half-open TCP peer: socket moves to CLOSING (readyState 2) and never emits 'close'.
+  socket.close = (code, reason) => { socket.closeCalls.push({ code, reason }) }
+  socket.readyState = 2
+  const recovered = await until(() => fix.sockets[1], 150)
+  assert.ok(recovered, 'next heartbeat tick must drop the CLOSING socket and open a new generation')
+  assert.ok(
+    socket.closeCalls.some(call => call.code === 4000 && call.reason === 'Socket not open'),
+    'dropSocket attempts close(4000, "Socket not open") on the stuck socket',
+  )
+  assert.ok(
+    statuses.slice(readyIndex + 1).some(s => s.state === 'connecting'),
+    'connection transitions out of ready to connecting',
+  )
+  await until(() => recovered.sent.some(packet => packet.op === 6))
+  recovered.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
+  await until(() => statuses.filter(s => s.state === 'ready').length === 2)
+  // A late 'close' from the detached socket must not trigger another reconnect.
+  const countBefore = fix.sockets.length
+  socket.emitClose(1006, 'late')
+  await sleep(60)
+  assert.equal(fix.sockets.length, countBefore)
+})
+
+test('op 10 arriving while the socket is not open drops and reconnects instead of wedging', async (t) => {
+  const fix = fixture(t, {
+    heartbeatInterval: 25,
+    onConstruct: (sock, index) => {
+      if (index !== 0) return
+      // First socket enters CLOSING before op 10 arrives and never emits 'close'.
+      sock.readyState = 2
+      sock.close = (code, reason) => { sock.closeCalls.push({ code, reason }) }
+    },
+  })
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, fix.env, {
+    onMessage: () => {},
+    onAction: () => {},
+    onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+  const recovered = await until(() => fix.sockets[1], 150)
+  assert.ok(recovered, 'op 10 on a non-open socket triggers dropSocket and opens a new generation')
+  assert.equal(fix.sockets[0].sent.length, 0, 'IDENTIFY is not written to the non-open socket')
+  assert.ok(
+    fix.sockets[0].closeCalls.some(call => call.code === 4000 && call.reason === 'Socket not open'),
+    'first socket is closed via dropSocket',
+  )
+  await until(() => recovered.sent.some(packet => packet.op === 2))
+  recovered.receive({
+    op: 0, t: 'READY', s: 1,
+    d: { session_id: 's1', resume_gateway_url: 'wss://resume.discord.example', user: { id: '81', username: 'fakebot' } },
+  })
+  await until(() => statuses.some(s => s.state === 'ready'))
+})
+
+test('a fatal close detaches the socket and ignores late op 7/9/dispatch messages', async (t) => {
+  const fix = fixture(t, { heartbeatInterval: 25 })
+  const { socket, statuses, messages } = await connectReady(t, fix)
+  socket.lose(4004, 'Authentication failed')
+  await until(() => statuses.some(s => s.state === 'error'))
+  const errorIndex = statuses.findIndex(s => s.state === 'error')
+  assert.match(statuses[errorIndex].error, /4004/)
+  const sentBefore = socket.sent.length
+  // Late packets arriving on the fatally closed socket must not resurrect the connection.
+  socket.receive({ op: 7, d: null })
+  socket.receive({ op: 9, d: true })
+  socket.receive({ op: 9, d: false })
+  socket.receive({ op: 10, d: { heartbeat_interval: 20 } })
+  socket.receive({ op: 0, t: 'RESUMED', s: 9, d: {} })
+  socket.receive(directMessage(99))
+  await sleep(400)
+  assert.equal(fix.sockets.length, 1, 'no reconnect socket is opened after a fatal close')
+  assert.equal(fix.attempts.length, 1, 'zero reconnect attempts after a fatal close')
+  assert.equal(statuses.length, errorIndex + 1, 'status stays in error with no further transitions')
+  assert.equal(statuses.at(-1)?.state, 'error')
+  assert.equal(socket.closeCalls.length, 0, 'late op 7/9 never invokes dropSocket on the detached socket')
+  assert.equal(socket.sent.length, sentBefore, 'no heartbeats or identify frames fire after fatal close')
+  assert.equal(messages.length, 0, 'late dispatch packets are ignored after fatal close')
 })
