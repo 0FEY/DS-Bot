@@ -52,7 +52,7 @@ import {
 } from './room-message.js'
 import { createRoomReports } from './room-reports.js'
 import { redactDeep } from './secrets.js'
-import { ensureSessionInboxFlushed } from './services.js'
+import { ensureSessionInboxFlushed, markSessionInboxDirty } from './services.js'
 import { escapeRegExp, excerpt, headOf, reminderPrompts, splitRef, stripReasoning, textOf } from './text.js'
 import { foregroundAddress, roomMemberAddress } from './threads.js'
 import { GROUP_REF, output } from './tools.js'
@@ -9143,7 +9143,12 @@ export function install(rt) {
             ) {
               writableDb()?.stopWork(info.coordWorkId, { reason: 'Stopped in group' })
             }
+            const inboxBefore = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
             agent.cancel({ kind: 'user' })
+            const inboxAfter = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
+            if (inboxBefore > 0 && inboxAfter < inboxBefore) {
+              markSessionInboxDirty(agent.session)
+            }
             if (wake && info?.role === 'ask_back') await abortRoomClarification(sessionId, info)
           }
         } catch (error) {
@@ -9221,12 +9226,19 @@ export function install(rt) {
         await rt.save()
       }
     }
+    const liveMemberSession = sessionId !== undefined ? ctx.get?.('agents')?.get?.(sessionId)?.session : undefined
+    if (liveMemberSession !== undefined) {
+      await ensureSessionInboxFlushed(ctx, liveMemberSession, {
+        markDirty: false,
+        label: `cancelled member inbox in ${room.name}`,
+      })
+    }
     if (goalParkSave !== undefined) await goalParkSave
     return true
   }
   rt.stopMemberWork = stopMemberWork
 
-  async function cancelRoomQueues(room, { bumpGen = true, stopGenLimit } = {}) {
+  async function cancelRoomQueues(room, { bumpGen = true, stopGenLimit, skipMemberFlushIds } = {}) {
     if (bumpGen) bumpRoomStopGen(room.id)
     const isFreshPostStopBotPost = (post) => (
       Number.isInteger(stopGenLimit)
@@ -9304,7 +9316,7 @@ export function install(rt) {
           const liveMember = liveAgents.get(sid)
           if (liveMember === undefined) continue
           const prunedMember = pruneCancelledMemberRoomInbox(room.id, botId, liveMember) > 0
-          if (liveMember.session !== undefined) {
+          if (liveMember.session !== undefined && (prunedMember || !skipMemberFlushIds?.has(botId))) {
             try {
               await ensureSessionInboxFlushed(ctx, liveMember.session, {
                 markDirty: prunedMember,
@@ -9942,10 +9954,13 @@ export function install(rt) {
       entryMemberTargets.map(({ botId, scope }) => stopMemberWork(room.id, botId, { wake: false, scope })),
     )
     let stopped = false
-    for (const result of memberResults) {
+    const failedMemberIds = new Set()
+    for (let i = 0; i < memberResults.length; i += 1) {
+      const result = memberResults[i]
       if (result.status === 'fulfilled') {
         if (result.value === true) stopped = true
       } else {
+        failedMemberIds.add(entryMemberTargets[i].botId)
         rt.warn('ds-bot: stopping work in %s failed: %s', room.name, result.reason)
         failures.push(result.reason)
       }
@@ -9961,7 +9976,11 @@ export function install(rt) {
       const currentRound = runningRound(room.id)
       if (currentRound === undefined || currentRound === entryRound) resetRoomChainProgress(room)
     }
-    await attempt(() => cancelRoomQueues(room, { bumpGen: false, stopGenLimit: stopEntryGen }))
+    await attempt(() => cancelRoomQueues(room, {
+      bumpGen: false,
+      stopGenLimit: stopEntryGen,
+      ...(failedMemberIds.size > 0 ? { skipMemberFlushIds: failedMemberIds } : {}),
+    }))
     clearPendingRoomLedgerRetry(room.id)
     const pass2ExcludeKeys = failedColdCancelKeys.size > 0
       ? new Set([...stopGuard.postStopKeys, ...failedColdCancelKeys])

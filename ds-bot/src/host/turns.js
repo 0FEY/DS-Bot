@@ -15,7 +15,7 @@ import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
 import { httpStatusOfError, INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf, REQUEST_TOO_LARGE } from './overload.js'
-import { ensureSessionInboxFlushed, serviceOf } from './services.js'
+import { ensureSessionInboxFlushed, markSessionInboxDirty, serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
 // until it is fixed (`bot.blocked`, for the repair card). Temporary overload codes
@@ -658,22 +658,35 @@ export function install(rt) {
       subagentParent.delete(childId)
       subagentJobParents.delete(childId)
       rememberStopped(stoppedSubagents, childId)
+      const childAgentBefore = liveAgentInMemory(childId)
+      const childInboxBefore = (childAgentBefore?.inbox?.nextStep?.length ?? 0) + (childAgentBefore?.inbox?.nextTurn?.length ?? 0)
       try { await serviceOf(ctx, 'subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: parentId }) } catch {}
-      const childAgent = liveAgentInMemory(childId)
+      const childAgent = liveAgentInMemory(childId) ?? childAgentBefore
       if (childAgent !== undefined) {
         try { childAgent.cancel?.({ kind: 'user' }) } catch {}
+        const childInboxAfter = (childAgent.inbox?.nextStep?.length ?? 0) + (childAgent.inbox?.nextTurn?.length ?? 0)
+        if (childInboxBefore > 0 && childInboxAfter < childInboxBefore) {
+          markSessionInboxDirty(childAgent.session)
+        }
       }
       await stopSessionJobs(childId, 'stopped in group')
       rt.cancelApprovals?.(childId)
     }
     const parent = liveAgentInMemory(sessionId)
       ?? (serviceOf(ctx, 'agents') === undefined ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined) : undefined)
+    let parentRemoved = 0
     for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
       const senderId = message?.source?.senderSessionId
       const shouldRemove = scoped
         ? (typeof senderId === 'string' && stoppedSet.has(senderId))
         : (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(senderId))
-      if (shouldRemove) parent.inbox.remove(message.id)
+      if (shouldRemove && parent.inbox.remove(message.id) !== false) parentRemoved += 1
+    }
+    if (parent?.session !== undefined && parentRemoved > 0) {
+      await ensureSessionInboxFlushed(ctx, parent.session, {
+        markDirty: true,
+        label: `cleared subagent notices for ${sessionId}`,
+      })
     }
     return true
   }
@@ -804,12 +817,22 @@ export function install(rt) {
     if (agent === undefined) return
     const entry = live.get(sessionId)
     if (entry?.turn !== undefined && entry.info?.exchangeId === exchangeId) {
+      const inboxBefore = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
       agent.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
+      const inboxAfter = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
+      if (inboxBefore > 0 && inboxAfter < inboxBefore) {
+        markSessionInboxDirty(agent.session)
+      }
       return
     }
+    let removedAny = false
     for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-      if (message.source?.exchangeId === exchangeId && agent.inbox.remove(message.id)) stoppedRoomTurns.delete(exchangeId)
+      if (message.source?.exchangeId === exchangeId && agent.inbox.remove(message.id)) {
+        stoppedRoomTurns.delete(exchangeId)
+        removedAny = true
+      }
     }
+    if (removedAny) markSessionInboxDirty(agent.session)
   }
 
   // Per DSH Agent, the turn one of its Sessions is running, for the phone.
@@ -859,6 +882,7 @@ export function install(rt) {
     }
     if (!ownedRoot || !matchedClaim) return false
     let stopped = false
+    const inboxBefore = (liveAgent?.inbox?.nextStep?.length ?? 0) + (liveAgent?.inbox?.nextTurn?.length ?? 0)
     try {
       const interrupted = await serviceOf(ctx, 'subagents')?.interrupt?.(childSessionId, { kind: 'user', parentSessionId: knownParent })
       if (interrupted) stopped = true
@@ -868,6 +892,13 @@ export function install(rt) {
         liveAgent.cancel({ kind: 'user' })
         stopped = true
       } catch { /* ignore */ }
+    }
+    const inboxAfter = (liveAgent?.inbox?.nextStep?.length ?? 0) + (liveAgent?.inbox?.nextTurn?.length ?? 0)
+    if (liveAgent?.session !== undefined) {
+      await ensureSessionInboxFlushed(ctx, liveAgent.session, {
+        markDirty: inboxBefore > 0 && inboxAfter < inboxBefore,
+        label: `cancelled subagent inbox for ${childSessionId}`,
+      })
     }
     return stopped
   }
@@ -881,9 +912,29 @@ export function install(rt) {
       ? (owned.includes(sessionId) ? [sessionId] : [])
       : owned
     const running = scope.filter(id => live.get(id)?.turn !== undefined)
+    const runningSet = new Set(running)
     for (const sid of running) {
       const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
-      agent?.cancel?.({ kind: 'user' })
+      if (agent === undefined) continue
+      const inboxBefore = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
+      agent.cancel?.({ kind: 'user' })
+      const inboxAfter = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
+      if (agent.session !== undefined) {
+        await ensureSessionInboxFlushed(ctx, agent.session, {
+          markDirty: inboxBefore > 0 && inboxAfter < inboxBefore,
+          label: `cancelled agent inbox for ${sid}`,
+        })
+      }
+    }
+    for (const sid of scope) {
+      if (runningSet.has(sid)) continue
+      const liveAgent = liveAgentInMemory(sid)
+      if (liveAgent?.session !== undefined) {
+        await ensureSessionInboxFlushed(ctx, liveAgent.session, {
+          markDirty: false,
+          label: `cancelled agent inbox for ${sid}`,
+        })
+      }
     }
     return running.length > 0
   }
@@ -895,11 +946,30 @@ export function install(rt) {
     if (sessionId === undefined) return false
     const turnRunning = live.get(sessionId)?.turn !== undefined
     const subRunning = hasSubagents?.(sessionId) === true
-    if (!turnRunning && !subRunning) return false
+    if (!turnRunning && !subRunning) {
+      const liveAgent = liveAgentInMemory(sessionId)
+      if (liveAgent?.session !== undefined) {
+        await ensureSessionInboxFlushed(ctx, liveAgent.session, {
+          markDirty: false,
+          label: `cancelled chat inbox for ${sessionId}`,
+        })
+      }
+      return false
+    }
     await stopSubagents(sessionId)
     if (turnRunning) {
       const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
-      agent?.cancel?.({ kind: 'user' })
+      if (agent !== undefined) {
+        const inboxBefore = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
+        agent.cancel?.({ kind: 'user' })
+        const inboxAfter = (agent.inbox?.nextStep?.length ?? 0) + (agent.inbox?.nextTurn?.length ?? 0)
+        if (agent.session !== undefined) {
+          await ensureSessionInboxFlushed(ctx, agent.session, {
+            markDirty: inboxBefore > 0 && inboxAfter < inboxBefore,
+            label: `cancelled chat inbox for ${sessionId}`,
+          })
+        }
+      }
     }
     return true
   }

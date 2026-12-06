@@ -789,7 +789,8 @@ export function install(rt) {
     const entry = { goalId, revision, persisted: false, inFlight: undefined }
     goalParkDurability.set(roomId, entry)
     let settled = false
-    const run = (async () => {
+    let run
+    run = (async () => {
       try {
         await rt.save({ required: true })
         if (goalParkDurability.get(roomId) !== entry) return
@@ -804,7 +805,7 @@ export function install(rt) {
         throw error
       } finally {
         settled = true
-        if (entry.inFlight === run) entry.inFlight = undefined
+        if (run !== undefined && entry.inFlight === run) entry.inFlight = undefined
       }
     })()
     if (!settled) entry.inFlight = run

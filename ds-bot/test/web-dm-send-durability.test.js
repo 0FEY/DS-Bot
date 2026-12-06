@@ -15043,3 +15043,245 @@ test('PR #3128 R46 P1-2: goal park durability tracks unconfirmed state.json save
     }
   }
 })
+
+test('PR #3128 R47 P1: active member native cancel marks inbox dirty so room/member stop, retry, and overlap flush cleared tool-jobs notices before ACK', { timeout: 60000 }, async (t) => {
+  clearFailedSends()
+  t.after(() => clearFailedSends())
+
+  const { LocalJobRegistry } = await import('@deepseek-ai/dsh-jobs-local')
+  assert.ok(LocalJobRegistry)
+
+  for (const mode of ['room-stop-hang', 'member-stop-hang', 'room-stop-eio-retry', 'member-stop-overlap']) {
+    const host = await createRealDshWebHost(t, { withJobs: true })
+    const st = (await host.postBot('state', {})).body.value
+    const chief = st.bots.find(b => b.id === st.mainBotId)
+    const writer = (await host.postBot('create-bot', { name: `WriterR47${mode}`, role: 'Writer' })).body.value
+    const room = (await host.postBot('create-room', { name: `R47MemberCancel${mode}`, members: [chief.id, writer.id], admin: chief.id })).body.value
+    const liveRoom = host.rt.roomOf(room.id)
+    const roomSid = host.rt.sessionOfRoom(liveRoom)
+
+    const writerTurnEntered = Promise.withResolvers()
+    const releaseWriterTurn = Promise.withResolvers()
+    let holdWriterOnce = true
+    const offStream = host.root.on('llm/stream', (options, next) => {
+      const origSid = host.rt.originalSessionId?.(options) ?? options.sessionId
+      if (holdWriterOnce && origSid !== roomSid && origSid === liveRoom.sessions[writer.id]) {
+        holdWriterOnce = false
+        return (async function* () {
+          writerTurnEntered.resolve()
+          await releaseWriterTurn.promise
+          yield { type: 'text-delta', text: 'aborted' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })()
+      }
+      return next()
+    }, { prepend: true })
+    t.after(() => {
+      releaseWriterTurn.resolve()
+      offStream()
+    })
+
+    // Start a real group turn on Writer and pause mid-turn.
+    assert.deepEqual((await host.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: `@${writer.name} start work ${mode}` })).body, { ok: true, value: true })
+    await Promise.race([writerTurnEntered.promise, delay(8000).then(() => assert.fail(`${mode}: writer turn did not start`))])
+    const writerSid = liveRoom.sessions[writer.id]
+    assert.ok(writerSid)
+    const writerAgent = host.root.get('agents').get(writerSid)
+    assert.ok(writerAgent && writerAgent.status === 'running')
+
+    // Complete a real in-memory job on writerSid so @deepseek-ai/dsh-tool-jobs enqueues a real
+    // `tool-jobs` notice into writerAgent.inbox while Writer is still mid-turn!
+    const jobs = host.root.get('jobs')
+    const jobMarker = `r47job-${mode}-${randomUUID()}`
+    const jobDone = Promise.withResolvers()
+    jobs.start({
+      owner: writerSid,
+      kind: 'bash',
+      label: jobMarker,
+      run: () => ({ done: jobDone.promise, cancel: () => jobDone.resolve({ status: 'killed' }) }),
+    })
+    jobDone.resolve({ status: 'completed', summary: `Finished ${jobMarker}` })
+
+    await settle(() => (
+      [...(writerAgent.inbox.nextStep ?? []), ...(writerAgent.inbox.nextTurn ?? [])].some(m => m?.source?.kind === 'tool-jobs' && textOf(m).includes(jobMarker))
+    ), 5000, `${mode}: real tool-jobs notice was not enqueued on running member`)
+
+    // Flush before stop and verify via an independent cold Host that the notice is durably on disk.
+    assert.equal(await host.root.sessions.flush(writerAgent.session), true)
+    {
+      const preCold = await createRealDshWebHost(t, { baseDir: host.snapshotCrashDisk(), withJobs: true })
+      const { agent: preWriter } = await preCold.root.sessionController.resolveAgent(writerSid)
+      const preHits = [...(preWriter.inbox.nextStep ?? []), ...(preWriter.inbox.nextTurn ?? [])]
+        .filter(m => m?.source?.kind === 'tool-jobs' && textOf(m).includes(jobMarker))
+      assert.equal(preHits.length, 1, `${mode}: pre-stop disk snapshot must have exactly 1 tool-jobs notice`)
+    }
+
+    const realOpen = fsPromises.open
+    const isWriterJsonlAppend = (p, flags) => (
+      flags === 'a'
+      && typeof p === 'string'
+      && p.startsWith(host.baseDir + sep)
+      && p.includes(writerSid)
+      && p.includes('.jsonl')
+    )
+
+    if (mode === 'room-stop-hang' || mode === 'member-stop-hang' || mode === 'member-stop-overlap') {
+      const atAppend = Promise.withResolvers()
+      const releaseAppend = Promise.withResolvers()
+      let appendHits = 0
+      fsPromises.open = async function (path, flags, ...rest) {
+        if (isWriterJsonlAppend(path, flags)) {
+          appendHits += 1
+          if (appendHits === 1) {
+            atAppend.resolve()
+            await releaseAppend.promise
+          }
+        }
+        return realOpen.call(this, path, flags, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        releaseAppend.resolve()
+        fsPromises.open = realOpen
+        syncBuiltinESMExports()
+      })
+
+      let stop1Settled = false
+      const stop1Promise = (
+        mode === 'room-stop-hang'
+          ? host.postBot('stop-room-work', { roomId: room.id })
+          : host.postBot('stop-member-work', { roomId: room.id, botId: writer.id })
+      ).then((res) => {
+        stop1Settled = true
+        return res
+      })
+
+      await Promise.race([atAppend.promise, delay(6000).then(() => assert.fail(`${mode}: member JSONL append did not start`))])
+      await delay(150)
+      assert.equal(stop1Settled, false, `${mode}: stop must NOT ACK while member inbox clear JSONL append is hung`)
+
+      let stop2Promise
+      let stop2Settled = false
+      if (mode === 'member-stop-overlap') {
+        stop2Promise = host.postBot('stop-member-work', { roomId: room.id, botId: writer.id }).then((res) => {
+          stop2Settled = true
+          return res
+        })
+        await delay(150)
+        assert.equal(stop2Settled, false, `${mode}: overlapping stop-member-work must wait for hung member inbox flush`)
+      }
+
+      releaseAppend.resolve()
+      const stop1 = await stop1Promise
+      assert.equal(stop1.body.ok, true, `${mode}: stop1 must succeed after member JSONL append completes`)
+      if (stop2Promise !== undefined) {
+        const stop2 = await stop2Promise
+        assert.equal(stop2.body.ok, true, `${mode}: overlapping stop2 must succeed after member JSONL append completes`)
+      }
+    } else {
+      // room-stop-eio-retry: single-shot EIO on member JSONL append -> stop1 fails, stop2 retries flush and succeeds.
+      let eioCount = 0
+      fsPromises.open = async function (path, flags, ...rest) {
+        if (eioCount === 0 && isWriterJsonlAppend(path, flags)) {
+          eioCount += 1
+          throw Object.assign(new Error('R47 P1 single-shot member JSONL append EIO'), { code: 'EIO' })
+        }
+        return realOpen.call(this, path, flags, ...rest)
+      }
+      syncBuiltinESMExports()
+      t.after(() => {
+        fsPromises.open = realOpen
+        syncBuiltinESMExports()
+      })
+
+      const stop1 = await host.postBot('stop-room-work', { roomId: room.id })
+      assert.equal(eioCount, 1, 'room-stop-eio-retry: member JSONL EIO must fire once')
+      assert.equal(stop1.body.ok, false, 'room-stop-eio-retry: first stop must fail on member JSONL EIO')
+
+      const stop2 = await host.postBot('stop-room-work', { roomId: room.id })
+      assert.equal(stop2.body.ok, true, 'room-stop-eio-retry: retry stop must flush member inbox and succeed')
+      assert.equal(eioCount, 1, 'room-stop-eio-retry: fault must only have fired once')
+    }
+
+    // IMMEDIATELY snapshot crash disk BEFORE releasing old model turn or calling any extra flush.
+    const immediateDisk = host.snapshotCrashDisk()
+    const cold = await createRealDshWebHost(t, { baseDir: immediateDisk, withJobs: true })
+    await cold.rt.load()
+    const { agent: coldWriter } = await cold.root.sessionController.resolveAgent(writerSid)
+    const coldInboxHits = [...(coldWriter.inbox.nextStep ?? []), ...(coldWriter.inbox.nextTurn ?? [])]
+      .filter(m => m?.source?.kind === 'tool-jobs' && textOf(m).includes(jobMarker))
+    assert.equal(coldInboxHits.length, 0, `${mode}: immediate cold restart must have 0 stale tool-jobs notice in member inbox`)
+
+    // Wake the same member in cold host with a fresh normal group message; stale job notice must NEVER enter user/message!
+    const freshMarker = `r47fresh-${mode}-${randomUUID()}`
+    assert.deepEqual((await cold.postBot('send', { sessionId: room.id, requestId: randomUUID(), text: `@${writer.name} ${freshMarker}` })).body, { ok: true, value: true })
+    await settle(() => (
+      !cold.rt.roomActive(room.id)
+      && coldWriter.status === 'idle'
+      && coldWriter.session.snapshotEvents().some(e => e.type === 'user/message' && textOf(e.data).includes(freshMarker))
+    ), 10000, `${mode}: cold fresh wake on member did not settle`)
+    const coldJobUserMsgs = coldWriter.session.snapshotEvents()
+      .filter(e => e.type === 'user/message' && (e.data?.source?.kind === 'tool-jobs' || textOf(e.data).includes(jobMarker)))
+    assert.equal(coldJobUserMsgs.length, 0, `${mode}: stale tool-jobs notice must enter member user/message 0 times after cold wake`)
+
+    releaseWriterTurn.resolve()
+    await writerAgent.whenIdle()
+  }
+})
+
+test('PR #3128 R47 P2: synchronous throws from sessions.flush and rt.save preserve original error without TDZ ReferenceError and recover on retry', async () => {
+  const { ensureSessionInboxFlushed } = await import('../src/host/services.js')
+  const { install: installGoals } = await import('../src/host/goals.js')
+
+  // 1. ensureSessionInboxFlushed with synchronous throw from sessions.flush
+  const session = { id: 'sync-throw-sess' }
+  let flushCalls = 0
+  const syncFlushErr = Object.assign(new Error('R47 P2 sync flush EIO'), { code: 'EIO' })
+  const fakeCtx = {
+    get(name) {
+      if (name !== 'sessions') return undefined
+      return {
+        flush() {
+          flushCalls += 1
+          if (flushCalls === 1) throw syncFlushErr
+          return Promise.resolve(true)
+        },
+      }
+    },
+  }
+  await assert.rejects(
+    () => ensureSessionInboxFlushed(fakeCtx, session, { markDirty: true, label: 'sync test' }),
+    (err) => err === syncFlushErr && err.code === 'EIO' && !(err instanceof ReferenceError),
+    'synchronous throw from sessions.flush must surface original EIO error without TDZ ReferenceError',
+  )
+  assert.equal(await ensureSessionInboxFlushed(fakeCtx, session, { markDirty: false, label: 'sync test' }), true)
+  assert.equal(flushCalls, 2)
+
+  // 2. goalUserStopped with synchronous throw from rt.save
+  let saveCalls = 0
+  const syncSaveErr = Object.assign(new Error('R47 P2 sync save EIO'), { code: 'EIO' })
+  const room = { id: 'r-sync', name: 'SyncRoom', members: ['b1'], goal: { id: 'g1', status: 'active', revision: 1 } }
+  const fakeRt = {
+    ctx: { get: () => undefined },
+    teamTools: [],
+    roomOf: id => (id === room.id ? room : undefined),
+    save() {
+      saveCalls += 1
+      if (saveCalls === 1) throw syncSaveErr
+      return Promise.resolve()
+    },
+  }
+  installGoals(fakeRt)
+  const p1 = fakeRt.goalUserStopped(room.id)
+  assert.ok(p1 !== undefined)
+  await assert.rejects(
+    () => p1,
+    (err) => err === syncSaveErr && err.code === 'EIO' && !(err instanceof ReferenceError),
+    'synchronous throw from rt.save must surface original EIO error without TDZ ReferenceError',
+  )
+  const p2 = fakeRt.goalUserStopped(room.id)
+  assert.ok(p2 !== undefined, 'retry after failed sync save must re-attempt persistence')
+  await p2
+  assert.equal(saveCalls, 2)
+  assert.equal(fakeRt.goalUserStopped(room.id), undefined, 'once persisted, same goal revision is a no-op')
+})
