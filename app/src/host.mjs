@@ -103,6 +103,13 @@ async function bootHost(sendMessage = send) {
 // an 'error' event on the process: the write broke because the channel did, and the channel
 // closing is the disconnect the lifecycle already handles.
 const IPC_CLOSE_CODES = new Set(['EPIPE', 'ERR_IPC_CHANNEL_CLOSED', 'ERR_IPC_DISCONNECTED'])
+const isIpcCloseError = (error) => {
+  try {
+    return IPC_CLOSE_CODES.has(error?.code)
+  } catch {
+    return false
+  }
+}
 
 /**
  * Own the Host's lifetime: the shell's shutdown request and a boot failure both end the
@@ -221,6 +228,7 @@ export function serve(boot, { proc = process, sendMessage = send, reportTimeoutM
   // `fatalPromise` coalesces re-entrant calls to the one fatal shutdown in flight.
   let failed = false
   let fatalPromise
+  let fatalReportWrite
   let stopping
   // Flipped by the run's handlers the moment they run, so stop() can tell a failure that
   // has already propagated to the run (the handler has armed `failed`) from one that is
@@ -249,6 +257,7 @@ export function serve(boot, { proc = process, sendMessage = send, reportTimeoutM
     // it the disconnect and the process's exit — waiting on a write callback that never
     // fires.
     if (notify && !failed) await sendBounded({ type: 'shutdown-complete' })
+    if (fatalReportWrite !== undefined) await fatalReportWrite
     if (proc.connected) proc.disconnect()
   })()
   proc.on('message', (message) => { if (message?.type === 'shutdown') void stop() })
@@ -261,7 +270,7 @@ export function serve(boot, { proc = process, sendMessage = send, reportTimeoutM
   // for the process's life — these errors are likeliest during teardown — and the lifecycle
   // owns the only proc it is ever attached to.
   proc.on('error', (error) => {
-    if (IPC_CLOSE_CODES.has(error?.code)) return
+    if (isIpcCloseError(error)) return
     // fatal() prints the error itself — behind the same formatting fallback as the rest
     // of its report — so nothing here touches the error object: a maliciously unprintable
     // error must not throw inside the listener and crash past the lifecycle.
@@ -281,6 +290,10 @@ export function serve(boot, { proc = process, sendMessage = send, reportTimeoutM
     // The exit code stands even if nothing below finishes: a send without an answer keeps
     // no handle open, so the process can still end naturally with the failure visible.
     proc.exitCode = 1
+    // Arm the report gate synchronously before stop() can reach disconnect(), so fast
+    // disposal cannot sever IPC before the bounded fatal report write finishes flushing.
+    let releaseFatalReport
+    fatalReportWrite = new Promise((resolve) => { releaseFatalReport = resolve })
     fatalPromise = Promise.resolve().then(async () => {
       // console.error and inspect both run a throwing util.inspect.custom; the message
       // extraction runs a throwing getter or toString. A maliciously unprintable error
@@ -304,8 +317,10 @@ export function serve(boot, { proc = process, sendMessage = send, reportTimeoutM
       // The report write and the disposal run CONCURRENTLY: a backpressured channel keeps
       // the write's promise pending forever, and an unbounded await ahead of the stop
       // would keep the engine's controller — and its force-exit timeout — from ever
-      // starting. The bounded wait cuts the report loose; the stop finishes regardless.
+      // starting. The bounded wait cuts the report loose; stop() awaits the same bounded
+      // gate before disconnecting so fast disposal never truncates a deliverable report.
       const reportWrite = sendBounded({ type: 'fatal', message, diagnostic })
+      reportWrite.then(releaseFatalReport, releaseFatalReport)
       await stop(1, { notify: false })
       await reportWrite
       // An out-of-band fatal error can still land while a graceful disposal is in flight;
@@ -340,7 +355,7 @@ export function serve(boot, { proc = process, sendMessage = send, reportTimeoutM
       return stopping !== undefined || proc.connected !== true
     }
     const decide = async () => {
-      if (IPC_CLOSE_CODES.has(error?.code) && ipcTransportErrors.has(error) && !failed && await benignIpc()) {
+      if (!failed && ipcTransportErrors.has(error) && isIpcCloseError(error) && await benignIpc()) {
         // The channel is closing: the write failed because the parent is leaving. If the
         // disconnect event somehow never arrives, the graceful stop still runs — a Host
         // whose channel is gone has no one left to report to and must not linger.

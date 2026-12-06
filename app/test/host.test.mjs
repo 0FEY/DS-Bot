@@ -860,6 +860,14 @@ const boot = async (report) => ({
       Object.defineProperty(evil, inspect.custom, { value() { throw new Error('inspect custom blows up') } })
       throw evil
     }
+    if (mode === 'evil-code-getter') {
+      const evil = new Error('throwing code getter')
+      Object.defineProperty(evil, 'code', { get() { throw new Error('the code getter blows up') } })
+      throw evil
+    }
+    if (mode === 'large-fatal') {
+      throw new Error('x'.repeat(64 * 1024))
+    }
     if (mode === 'race') {
       await failing
       return
@@ -1213,6 +1221,27 @@ describe('the Host lifecycle in real forked children', () => {
     assert.ok(fatal, 'the fatal report goes out even though the error cannot be printed')
     assert.equal(fatal.message, 'Unprintable fatal error', 'the message extraction fell back to a plain string')
     assert.equal(fatal.diagnostic, 'Unprintable fatal error', 'the diagnostic fell back to a plain string')
+    assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
+  })
+
+  test('an error whose code getter throws still reports fatal, disposes, and exits 1', async (t) => {
+    const { code, messages, report, stderr } = await runFixture(t, { mode: 'evil-code-getter' })
+    assert.equal(code, 1, `throwing code getter must not swallow fatal handling (stderr: ${stderr.slice(-500)})`)
+    const fatal = messages.find(message => message?.type === 'fatal')
+    assert.ok(fatal, 'the fatal report goes out even when reading error.code throws')
+    assert.equal(fatal.message, 'throwing code getter')
+    assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
+  })
+
+  test('fast disposal does not disconnect IPC before a 64 KiB fatal report flushes', async (t) => {
+    const { code, messages, report, stderr } = await runFixture(t, {
+      mode: 'large-fatal',
+      env: { HOST_FIXTURE_DISPOSE_MS: '0' },
+    })
+    assert.equal(code, 1, `large fatal error must exit 1 (stderr: ${stderr.slice(-500)})`)
+    const fatal = messages.find(message => message?.type === 'fatal')
+    assert.ok(fatal, 'the shell must receive the 64 KiB fatal report even when disposal finishes immediately')
+    assert.equal(fatal.message.length, 64 * 1024)
     assert.equal(report.unhandled, 0, `no unhandled rejection (stderr: ${stderr.slice(-500)})`)
   })
 })
