@@ -244,7 +244,10 @@ const unescapeHtml = text => text.replace(/&(?:amp|lt|gt|quot);/g, entity => HTM
 
 // TDLib treats format controls, Braille blank, object replacement and supplementary
 // tags as empty even where JS trim() would leave them.
-export const hasVisibleTelegramText = text => /[^\p{White_Space}\p{Cc}\p{Cf}\u2800\uFFFC\u{E0000}-\u{E007F}]/u.test(text)
+// Prepended_Concatenation_Mark characters are visible despite their Cf category.
+const PREPENDED_MARK = /[\u0600-\u0605\u06DD\u070F\u0890-\u0891\u08E2\u{110BD}\u{110CD}]/u
+export const hasVisibleTelegramText = text =>
+  /[^\p{White_Space}\p{Cc}\p{Cf}\u2800\uFFFC\u{E0000}-\u{E007F}]/u.test(text) || PREPENDED_MARK.test(text)
 
 function cutInlineHtml(html, text, limit) {
   const chunks = []

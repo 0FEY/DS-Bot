@@ -344,6 +344,16 @@ test('send reaches the next paragraph when an oversized bold line ends in zero-w
   ])
 })
 
+test('send delivers a standalone Arabic end-of-ayah mark', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const text = '\u06DD'
+  await handle.send({ key: '5' }, { text })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.deepEqual(sends.map(call => call.params.text), [text])
+})
+
 test('send retries every chunk of an oversized formatted line with matching plain text', async (t) => {
   const api = await fakeApi()
   api.replies.sendMessage = params => params.parse_mode === 'HTML'
