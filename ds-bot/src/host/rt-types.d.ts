@@ -802,6 +802,8 @@ export interface HostRuntime {
   isProtectedData: any
   /** @owner src/host/store.js */
   isRetiring: any
+  /** @owner src/host/groups.js */
+  isRoomIdentityCancelled: any
   /** @owner src/host/session-pool.js */
   isSessionDisposing: any
   /** @owner src/host/bot-tasks.js */
