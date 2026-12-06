@@ -509,10 +509,21 @@ export function install(rt) {
     const known = usable ? await ctx.workspaceRegistry.resolveByPath(dir) : undefined
     const place = known !== undefined ? { workspaceId: known.id } : usable ? { cwd: dir } : { workspaceId: await ensureWorkspace() }
     const { sessionId } = await (rt.createManagedSession ?? ctx.sessionController.create.bind(ctx.sessionController))({ ...place, ...preset })
-    await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
-      const agent = await rt.resolveAgent(sessionId)
-      await ctx.sessionTitle.rename(agent.session, title)
-    })
+    try {
+      await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
+        const agent = await rt.resolveAgent(sessionId)
+        await ctx.sessionTitle.rename(agent.session, title)
+      })
+    } catch (error) {
+      // The Session is already on disk, but this create never returns its id, so the
+      // callers' failure cleanup (buildBot/buildRoom archive when the build fails after
+      // the id is known) cannot see it. Archive it here instead of leaving an orphan:
+      // a session directory with nothing but a header that no Bot, room, or sidebar
+      // entry ever knows about (#1095).
+      await ctx.workspaceRegistry.archiveSession(sessionId, { stopActivity: true })
+        .catch(archiveError => rt.warn('ds-bot: archiving the half-made Session for %s failed: %s', title, archiveError))
+      throw error
+    }
     return sessionId
   }
 
