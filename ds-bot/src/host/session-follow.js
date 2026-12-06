@@ -427,7 +427,8 @@ export function install(rt) {
     if (Number.isSafeInteger(jobTurn)) return jobTurn
     if (live?.turn !== undefined && !liveIsNew) return live.turn
     if (!Number.isFinite(since)) return startEventTurn(lastStart)
-    return undefined
+    // Work that ended before the first poll still belongs to the turn that was running at `since`.
+    return startEventTurn(records.findLast(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time <= since))
   }
   const dropIdleActivityHandles = keep => {
     for (const [id, selection] of activityHandles) {

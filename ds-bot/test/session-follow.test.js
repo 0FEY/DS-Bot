@@ -147,6 +147,25 @@ test('group activity pins the clicked turn when a newer turn is already in the w
   assert.doesNotMatch(JSON.stringify(value), /New work/)
 })
 
+test('group activity pins the turn running at since when its work ended before the first poll', async (t) => {
+  const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({
+      records: [
+        event(1, 'turn/start', 1),
+        event(2, 'assistant/message', 1, { message: { content: [{ type: 'text', text: 'Helper work' }] } }),
+        event(3, 'turn/end', 1, { reason: { kind: 'completed' } }),
+      ],
+    }),
+  })
+  t.after(stop)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1', since: 102 } })
+  assert.equal(value.status, 'done')
+  assert.equal(typeof value.handle, 'string')
+  assert.equal(value.rows.at(-1).text, 'Helper work')
+})
+
 test('generic history and follow refuse hidden member sessions and their subagent addresses', async (t) => {
   const { call, open, asked, stop } = start({
     team: { ...TEAM, rooms: { room: {
