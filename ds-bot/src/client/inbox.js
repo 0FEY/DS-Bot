@@ -7,7 +7,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { useOptionKeys } from 'deep-view/react'
 import { BotAvatar, RoomAvatar } from './mark.js'
 import { Segmented } from './motion.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { CheckIcon, ChevronRightIcon, CloseIcon } from './icons.js'
 import { Elapsed } from './cells.js'
 import { ApprovalCard, ComputerAppApprovalCard } from './member-status.js'
@@ -90,11 +90,16 @@ function ItemAvatar({ item, bot, room, roster, size = 20 }) {
 function ItemBody({ item, bot, summary, roster, actions, hooks }) {
   const [busy, setBusy] = useState(false)
   const inFlightRef = useRef(null)
-  const run = (make) => {
+  // An approval answer rethrows so its card frees the buttons and shows the error;
+  // other actions report it.
+  const run = (make, { rethrow = false } = {}) => {
     if (inFlightRef.current) return inFlightRef.current
     setBusy(true)
     const pending = Promise.resolve().then(make)
-      .catch(error => actions.reportError?.(error, 'inbox'))
+      .catch((error) => {
+        if (rethrow) throw error
+        actions.reportError?.(error, 'inbox')
+      })
       .finally(() => { inFlightRef.current = null; setBusy(false) })
     inFlightRef.current = pending
     return pending
@@ -108,8 +113,8 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
   // takeover dismisses the inbox pane (z 44) before revealing the right panel (z 40).
   const guardedActions = {
     ...actions,
-    answerApproval: (id, choice) => run(() => actions.answerApproval(id, choice)),
-    computerAppAnswer: (id, choice) => run(() => actions.computerAppAnswer(id, choice)),
+    answerApproval: (id, choice) => run(() => actions.answerApproval(id, choice), { rethrow: true }),
+    computerAppAnswer: (id, choice) => run(() => actions.computerAppAnswer(id, choice), { rethrow: true }),
     ...(bot ? {
       openBrowser: (id) => {
         actions.openSession?.(bot.id)
@@ -133,7 +138,7 @@ function ItemBody({ item, bot, summary, roster, actions, hooks }) {
     case 'computer': {
       const ask = hooks.asks[item.ref]
       return ask && bot
-        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions })
+        ? h(ComputerAppApprovalCard, { ask, bot, actions: guardedActions, readOnly: Boolean(roster?.readOnly) })
         : compact('Open in chat', open)
     }
     case 'question': {
@@ -311,6 +316,7 @@ export function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWo
   const nameOf = id => roster.byId?.[id]?.name ?? roster.roomsById?.[id]?.name ?? ''
   useEffect(() => { if (who !== 'all' && !sources.includes(who)) setWho('all') }, [sources.join('|')])
   useEscape(() => actions.closeInbox?.())
+  useCloseLayer(() => actions.closeInbox?.())
 
   // Conversations with replies not read yet: a Bot's own chat, or a group chat. A Bot's
   // chat reads the window's completions (bot-completions.js leaves out exchanges the user
@@ -490,8 +496,8 @@ export const INBOX_CSS = `
 .bt-ib-link{flex:none;display:inline-flex;align-items:center;gap:2px;height:24px;padding:0 6px;border:0;border-radius:6px;background:transparent;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background-color .12s ease,color .12s ease}
 .bt-ib-link:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-ib-detail{padding:14px 16px}
-.bt-ib-page .bt-ib-detail .bt-q-inline,.bt-ib-page .bt-ib-detail .bt-q-inline:has(>.dv-view-bare){margin:0;max-width:none;width:100%;order:0}
-.bt-ib-page .bt-ib-detail .bt-q,.bt-ib-page .bt-ib-detail .bt-q-inline .bt-q,.bt-ib-page .bt-ib-detail .bt-mw-card,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-view,.bt-ib-page .bt-ib-detail .bt-q-inline .dv-q,.bt-ib-page .bt-ib-detail .dv-view,.bt-ib-page .bt-ib-detail .dv-q{margin:0;max-width:none;width:100%;order:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;animation:none}
+.bt-ib-page .bt-ib-detail .bt-q-inline{margin:0;max-width:none;width:100%;order:0}
+.bt-ib-page .bt-ib-detail .bt-q{margin:0;max-width:none;width:100%;order:0;padding:0;border:0;border-radius:0;background:none;box-shadow:none;animation:none}
 .bt-ib-page .bt-ib-detail .bt-q-submit,.bt-ib-page .bt-ib-detail .dv-q-submit{animation:none}
 .bt-ib-compact{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .bt-ib-compact-text{min-width:0;font-size:14px;line-height:20px;font-weight:500;color:var(--bt-ink)}

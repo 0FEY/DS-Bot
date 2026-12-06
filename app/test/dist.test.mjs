@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-import { dist, gatewayFailure } from '../scripts/dist.mjs'
+import { dist, gatewayFailure, publishChannelArgs } from '../scripts/dist.mjs'
 
 // Lines from failed CI package jobs (Test runs 42574687266, 42571945674 and 42462758816).
 const ELECTRON_BUILDER_504 = [
@@ -91,4 +91,13 @@ test('a build that fails on its own or is stopped ends at once', async () => {
 test('npm run dist goes through the retrying script', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.scripts.dist, 'node scripts/dist.mjs')
+})
+
+test('publishChannelArgs selects alpha/beta channel automatically for prerelease versions', () => {
+  assert.deepEqual(publishChannelArgs('0.4.6'), [])
+  assert.deepEqual(publishChannelArgs('0.4.7-rc.1'), [])
+  assert.deepEqual(publishChannelArgs('0.4.7-alpha.1'), ['-c.publish.channel=alpha'])
+  assert.deepEqual(publishChannelArgs('0.4.7-beta.2'), ['-c.publish.channel=beta'])
+  assert.deepEqual(publishChannelArgs('0.4.7-alpha.1', ['-c.publish.channel=custom']), [])
+  assert.deepEqual(publishChannelArgs('0.4.7-alpha.1', ['--config.publish.channel=latest']), [])
 })

@@ -717,20 +717,28 @@ export async function cloneWorkDir() {
 // ------------------------------------------------------------------ Strategy 1: Live DevToolsActivePort CDP
 
 /** Minimal CDP client over a loopback WebSocket (no HTTP probe — Chrome 144+ is WS-only). */
-function wsCdpConnect(wsUrl, { connectTimeoutMs = LIVE_CONNECT_TIMEOUT_MS, WebSocketImpl = WebSocket, signal } = {}) {
+export function wsCdpConnect(wsUrl, { connectTimeoutMs = LIVE_CONNECT_TIMEOUT_MS, WebSocketImpl = WebSocket, signal } = {}) {
   if (signal?.aborted) return Promise.reject(abortError())
   return new Promise((resolve, reject) => {
     const ws = new WebSocketImpl(wsUrl)
     const pending = new Map()
     let nextId = 1
     let settled = false
+    // The one terminal error for this connection, recorded the moment the socket closes,
+    // errors, aborts, or close() is called. send() rejects with it immediately instead of
+    // writing into a dead socket — ws drops such writes silently when no callback is given,
+    // which used to stall every later command behind its own timeout (~91s across 60 tabs).
+    let closedError = null
 
-    const failPending = (reason, code = 'WS_CLOSED') => {
-      for (const p of pending.values()) {
-        const err = code === 'import-cancelled' ? abortError() : new Error(`CDP connection closed (${reason})`)
-        if (code !== 'import-cancelled') err.code = code
-        p.reject(err)
-      }
+    const markClosed = (reason, code = 'devtools-denied') => {
+      if (closedError) return closedError
+      closedError = code === 'import-cancelled' ? abortError() : new Error(`CDP connection closed (${reason})`)
+      if (code !== 'import-cancelled') closedError.code = code
+      return closedError
+    }
+
+    const failPending = () => {
+      for (const p of pending.values()) p.reject(closedError)
       pending.clear()
     }
 
@@ -741,7 +749,8 @@ function wsCdpConnect(wsUrl, { connectTimeoutMs = LIVE_CONNECT_TIMEOUT_MS, WebSo
         settled = true
         reject(abortError())
       } else {
-        failPending('cancelled', 'import-cancelled')
+        markClosed('cancelled', 'import-cancelled')
+        failPending()
       }
     }
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -763,6 +772,13 @@ function wsCdpConnect(wsUrl, { connectTimeoutMs = LIVE_CONNECT_TIMEOUT_MS, WebSo
       resolve({
         send(method, params = {}, { sessionId, timeoutMs = connectTimeoutMs } = {}) {
           if (signal?.aborted) return Promise.reject(abortError())
+          // Fast-fail on a dead or dying socket: ws.send() on a CLOSING/CLOSED socket without
+          // a callback neither throws nor emits 'error' — the write would vanish and the command
+          // would hang until its timeout for every remaining tab.
+          if (closedError) return Promise.reject(closedError)
+          if (typeof ws.readyState === 'number' && ws.readyState !== 1) {
+            return Promise.reject(markClosed('socket not open'))
+          }
           const id = nextId++
           return new Promise((res, rej) => {
             const cmdTimer = setTimeout(() => {
@@ -771,18 +787,33 @@ function wsCdpConnect(wsUrl, { connectTimeoutMs = LIVE_CONNECT_TIMEOUT_MS, WebSo
               err.code = 'devtools-timeout'
               rej(err)
             }, timeoutMs)
+            cmdTimer.unref?.()
+            const failSend = (err) => {
+              if (!pending.delete(id)) return
+              clearTimeout(cmdTimer)
+              // Any transport write failure means the connection is dying; reject with the
+              // recorded terminal error when one exists so callers classify it uniformly.
+              rej(closedError ?? err)
+            }
             pending.set(id, {
               resolve: (value) => { clearTimeout(cmdTimer); res(value) },
               reject: (error) => { clearTimeout(cmdTimer); rej(error) },
             })
             const msg = sessionId ? { id, method, params, sessionId } : { id, method, params }
-            try { ws.send(JSON.stringify(msg)) } catch (err) { pending.delete(id); clearTimeout(cmdTimer); rej(err) }
+            try {
+              ws.send(JSON.stringify(msg), (err) => { if (err) failSend(markClosed(err?.message ?? 'write failed')) })
+            } catch (err) {
+              failSend(markClosed(err?.message ?? 'write failed'))
+            }
           })
         },
         close() {
           signal?.removeEventListener('abort', onAbort)
+          markClosed('client close')
+          failPending()
           try { ws.close() } catch { /* already closed */ }
         },
+        isClosed: () => closedError !== null || (typeof ws.readyState === 'number' && ws.readyState !== 1),
       })
     })
 
@@ -808,7 +839,8 @@ function wsCdpConnect(wsUrl, { connectTimeoutMs = LIVE_CONNECT_TIMEOUT_MS, WebSo
         wrapped.code = code
         reject(wrapped)
       } else {
-        failPending(error?.message ?? 'socket error', 'devtools-denied')
+        markClosed(error?.message ?? 'socket error')
+        failPending()
       }
     })
 
@@ -821,7 +853,8 @@ function wsCdpConnect(wsUrl, { connectTimeoutMs = LIVE_CONNECT_TIMEOUT_MS, WebSo
         err.code = 'devtools-denied'
         reject(err)
       } else {
-        failPending(`close ${code}`, 'devtools-denied')
+        markClosed(`close ${code}`)
+        failPending()
       }
     })
   })
@@ -891,6 +924,9 @@ async function harvestOpenTabLocalStorage(cdp, defaultBrowserContextId, { signal
     if (origins.length >= MAX_STORAGE_ORIGINS || attempts >= MAX_STORAGE_ATTEMPTS) break
     for (const targetId of targetIds) {
       throwIfAborted(signal)
+      // The browser is gone (or revoked debugging): stop immediately and keep whatever
+      // origins were already harvested instead of timing out every remaining tab.
+      if (cdp.isClosed?.()) return origins
       if (attempts >= MAX_STORAGE_ATTEMPTS) break
       attempts += 1
       let sessionId = null
@@ -909,9 +945,11 @@ async function harvestOpenTabLocalStorage(cdp, defaultBrowserContextId, { signal
         }
       } catch (error) {
         if (error?.code === 'import-cancelled' || signal?.aborted) throw abortError()
+        if (cdp.isClosed?.() || error?.code === 'devtools-denied') return origins // dead socket: keep partial harvest
         // Frozen/suspended or restricted tab: try the next open tab for this origin.
       } finally {
-        if (sessionId) await cdp.send('Target.detachFromTarget', { sessionId }, { timeoutMs: 1_000 }).catch(() => {})
+        // On a dead socket the detach can never reach the browser — skip it so it cannot stall.
+        if (sessionId && !cdp.isClosed?.()) await cdp.send('Target.detachFromTarget', { sessionId }, { timeoutMs: 1_000 }).catch(() => {})
       }
     }
   }
@@ -1460,6 +1498,9 @@ function pipeConnection(child) {
   const pending = new Map()
   let nextId = 1
   let chunks = []
+  // Terminal pipe failure: once the child exits or either stream dies, every later send()
+  // must reject immediately instead of buffering a write into the void with no error event.
+  let deadError = null
   reader.on('data', (buf) => {
     let start = 0
     for (;;) {
@@ -1482,7 +1523,8 @@ function pipeConnection(child) {
     }
   })
   const die = (reason) => {
-    for (const p of pending.values()) { const e = new Error(`CDP pipe closed (${reason})`); e.code = 'PIPE_CLOSED'; p.reject(e) }
+    if (!deadError) { deadError = new Error(`CDP pipe closed (${reason})`); deadError.code = 'PIPE_CLOSED' }
+    for (const p of pending.values()) p.reject(deadError)
     pending.clear()
   }
   reader.on('error', (err) => die(err?.message ?? 'pipe read error'))
@@ -1491,15 +1533,20 @@ function pipeConnection(child) {
   child.once('exit', (code) => die(`exit ${code}`))
   return {
     send(method, params = {}) {
+      if (deadError) return Promise.reject(deadError)
       const id = nextId++
       return new Promise((resolve, reject) => {
+        const failSend = (err) => {
+          if (!pending.delete(id)) return
+          reject(deadError ?? err)
+        }
         pending.set(id, { resolve, reject })
-        // Chrome's pipe transport frames messages with a trailing NUL.
+        // Chrome's pipe transport frames messages with a trailing NUL. The write callback
+        // catches async pipe errors a plain write() would only surface as a stream 'error'.
         try {
-          writer.write(`${JSON.stringify({ id, method, params })}\0`)
+          writer.write(`${JSON.stringify({ id, method, params })}\0`, (err) => { if (err) failSend(err) })
         } catch (err) {
-          pending.delete(id)
-          reject(err)
+          failSend(err)
         }
       })
     },
@@ -1516,11 +1563,14 @@ export function chromiumCloneArgs(source, workDir) {
 }
 
 /** Harvest a Chromium clone: the source's own exe decrypts its cookies for us. */
-async function harvestChromium(source, workDir, { signal } = {}) {
+async function harvestChromium(source, workDir, { signal, spawnImpl = spawn } = {}) {
   throwIfAborted(signal)
   if (!source.exe) throw new Error(`${source.name ?? 'This browser'} executable was not found`)
-  const child = spawn(source.exe, chromiumCloneArgs(source, workDir),
-    { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true })
+  // fd 2 must be 'ignore', never 'pipe': pipeConnection only reads fds 3/4, so unread stderr
+  // fills the OS pipe buffer (~4 KB Windows, 16–64 KB elsewhere) with Chromium's GPU/dbus
+  // noise and deadlocks the browser in write(2) before it can answer Storage.getCookies.
+  const child = spawnImpl(source.exe, chromiumCloneArgs(source, workDir),
+    { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'], windowsHide: true })
   await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
   const browser = pipeConnection(child)
   const exited = new Promise((resolve) => child.once('exit', resolve))
@@ -1675,8 +1725,8 @@ function sleepMs(ms, signal) {
  */
 export function appBoundRows(dbPath) {
   let db
-  try { db = new DatabaseSync(dbPath, { readOnly: true }) } catch { return null }
   try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
     if (!hasTable(db, 'cookies')) return { locked: [], readable: 0 }
     const rows = db.prepare('SELECT name, host_key AS domain, hex(substr(encrypted_value, 1, 3)) AS prefix FROM cookies').all()
     const locked = []
@@ -1687,10 +1737,15 @@ export function appBoundRows(dbPath) {
       } else readable += 1
     })
     return { locked, readable }
-  } finally { db.close() }
+  } catch {
+    return null
+  } finally {
+    db?.close()
+  }
 }
 
-async function harvestCloned(source, workDir, { signal } = {}) {
+async function harvestCloned(source, workDir, opts = {}) {
+  const { signal } = opts
   throwIfAborted(signal)
   if (source.engine === 'firefox') return harvestFirefox(workDir)
   const { relCookieDir } = resolveSourceLayout(source)
@@ -1702,7 +1757,7 @@ async function harvestCloned(source, workDir, { signal } = {}) {
     error.lockedCount = census.locked.length
     throw error
   }
-  return { cookies: await harvestChromium(source, workDir, { signal }), origins: [], skipped: census?.locked ?? [] }
+  return { cookies: await harvestChromium(source, workDir, opts), origins: [], skipped: census?.locked ?? [] }
 }
 
 /**

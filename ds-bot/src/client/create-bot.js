@@ -4,7 +4,7 @@ import { CharacterGrid } from './bot-settings.js'
 import { AvatarLibraryPanel, avatarImage } from './avatar-library.js'
 import { DEFAULT_SHAPES, DEFAULT_COLORS } from './characters.js'
 import { ChevronLeftIcon, CloseIcon } from './icons.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { createPayload, freshBotName, startModel } from './bot-draft.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
 import { defaultPreset, presetState } from './agent-preset.js'
@@ -34,8 +34,11 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [ownLook, setOwnLook] = useState(false)
   const [effort, setEffort] = useState(undefined)
   const [agentEffort, setAgentEffort] = useState(undefined)
-  const [agentPreset, setAgentPreset] = useState(null)
+  const [pickedPreset, setPickedPreset] = useState(undefined)
   const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
+  const inheritedPreset = presetState(roster.prefs?.defaultBotPreset, presets, dsBotDefault)
+  const usableInheritedPreset = !inheritedPreset.pending && !inheritedPreset.missing && inheritedPreset.broken === undefined
+  const agentPreset = pickedPreset === undefined ? (usableInheritedPreset ? inheritedPreset.id : null) : pickedPreset
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef(null)
@@ -43,10 +46,13 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const portalRef = inline ? undefined : dialogRef
   const localAgents = useLocalAgents(mode === 'local')
   const [reading, readModels] = useAgentModels(actions)
+  const [role, setRole] = useState('')
+  const [instructions, setInstructions] = useState('')
   const local = mode === 'local'
   const chosen = local ? agentModel : model
   const chosenEffort = local ? agentEffort : effort
   useEscape(onBack)
+  useCloseLayer(onBack)
   const fallbackName = freshBotName(roster, t('New Bot'))
   const finalName = name.trim() || fallbackName
   const clash = roster.bots.some(bot => bot.name.toLowerCase() === finalName.toLowerCase())
@@ -57,13 +63,14 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
     setError('')
     setBusy(true)
     try {
-      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, agentPreset: local ? undefined : agentPreset, ownLook, sectionId: start?.sectionId }))
+      const bot = await actions.createBot(createPayload({ name: finalName, look, image, model: chosen, effort: chosenEffort, brief, role: inline ? role : undefined, instructions: inline ? instructions : undefined, agentPreset: local ? undefined : pickedPreset, ownLook, sectionId: start?.sectionId }))
       onCreated(bot)
     } catch (failure) {
       setError(failure?.message ?? String(failure))
       setBusy(false)
     }
   }
+  const createOnEnter = (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void create() } }
   const upload = (file) => {
     if (!file) return
     setError('')
@@ -81,11 +88,13 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const createPresetError = Boolean(presetError) || (agentPreset === null && defaultInfo.error)
   const createPresetNote = presetError
     ? t('The preset list could not be loaded.')
-    : agentPreset
-      ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
-      : (defaultInfo.fallback || defaultInfo.error)
-        ? defaultInfo.description
-        : t('The Bot runs on the default agent preset.')
+    : pickedPreset === undefined && inheritedPreset.pending
+      ? t('Loading…')
+      : agentPreset
+        ? t('The Bot runs on the {name} agent preset.', { name: presetState(agentPreset, presets, dsBotDefault).name })
+        : (defaultInfo.fallback || defaultInfo.error)
+          ? defaultInfo.description
+          : t('The Bot runs on the default agent preset.')
   const worn = local && chosen !== '' && !ownLook ? agentAvatar(routeOf(chosen))?.image : undefined
   const previewLook = image ? { ...look, image } : worn ? { ...look, image: worn } : look
   const card = h('div', { className: 'bt-create-card' },
@@ -115,10 +124,17 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       h('input', {
         className: 'bt-input', autoFocus: !inline, value: name, placeholder: fallbackName, maxLength: 40, 'aria-label': t('Name'),
         onChange: event => setName(event.target.value),
-        onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); void create() } },
+        onKeyDown: createOnEnter,
       }),
       problem ? h('span', { className: 'bt-note bt-danger' }, hostText(problem))
         : clash ? h('span', { className: 'bt-note bt-danger' }, t('A Bot named {name} already exists', { name: finalName })) : null),
+    // Only the Settings entry asks what the Bot does; New chat keeps its short form.
+    inline ? h('label', { className: 'bt-field' },
+      h('span', { className: 'bt-field-label' }, t('Label')),
+      h('input', { className: 'bt-input', value: role, placeholder: t('Research, admin…'), maxLength: 24, 'aria-label': t('Label'), onChange: event => setRole(event.target.value), onKeyDown: createOnEnter })) : null,
+    inline ? h('label', { className: 'bt-field' },
+      h('span', { className: 'bt-field-label' }, t('Instructions')),
+      h('textarea', { className: 'bt-input bt-input-area', value: instructions, placeholder: t('What this Bot is responsible for…'), 'aria-label': t('Instructions'), onChange: event => setInstructions(event.target.value) })) : null,
     local ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Local agent')),
       h(CliList, { ...localAgents, selected: routeOf(chosen), onPick: pickAgent, actions })) : null,
@@ -132,7 +148,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
           : t('Add a provider and a model in DeepSeek Harness first, or pick one in the Bot\'s chat later.'))) : null,
     !local ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Agent preset')),
-      h(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
+      h(AgentPresetMenu, { value: agentPreset, presets, dsBotDefault, error: presetError, onPick: setPickedPreset, onRefresh: refreshPresets, allowReselect: true, wide: true, portalRef }),
       h('span', { className: createPresetError ? 'bt-note bt-danger' : 'bt-note', role: createPresetError ? 'alert' : undefined }, createPresetNote)) : null,
     error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : null,
     h('div', { className: 'bt-create-foot' },

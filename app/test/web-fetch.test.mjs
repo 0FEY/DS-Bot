@@ -68,6 +68,17 @@ function createFakeElectron({ onLoad } = {}) {
 
 const publicLookup = async () => [{ address: '93.184.216.34', family: 4 }]
 
+// Rejects fast if the awaited promise never settles, so a regressed slot leak fails
+// deterministically instead of hanging the whole test run.
+function withDeadline(promise, label, ms = 3000) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`deadline exceeded: ${label}`)), ms)
+    timer.unref?.()
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
 describe('createWebFetchBridge', () => {
   test('renders page in bounded non-persistent partition pool, hardens window, and unbinds/clears on release', async () => {
     const electron = createFakeElectron({
@@ -414,6 +425,203 @@ describe('createWebFetchBridge', () => {
     assert.equal(seenPartitions[0], 'web-fetch-slot-0')
     assert.notEqual(seenPartitions[1], 'web-fetch-slot-0', 'dirty partition must never be reused')
     assert.equal(seenPartitions[2], seenPartitions[1], 'clean replacement partition is recycled normally')
+    bridge.close()
+  })
+
+  test('hung configureSession aborted or timed out unwinds, retires the tainted partition, and never deadlocks the slot', async () => {
+    const seen = []
+    let configureCalls = 0
+    const electron = createFakeElectron({
+      async onLoad({ win, wc, ses, url }) {
+        ses.completedHandler?.({ resourceType: 'mainFrame', statusCode: 200, responseHeaders: { 'content-type': ['text/html'] } })
+        win._eval = () => ({ url, contentType: 'text/html', html: '<h1>Configured</h1>', text: 'Configured' })
+        queueMicrotask(() => wc.emit('did-finish-load'))
+      },
+    })
+    const configureSession = (ses) => {
+      seen.push(ses.name)
+      configureCalls += 1
+      // configureSession runs before the window exists, so win.destroy() can never wake a
+      // stalled setProxy IPC: the first two calls hang forever, the third resolves normally.
+      return configureCalls <= 2 ? new Promise(() => {}) : Promise.resolve()
+    }
+    const bridge = createWebFetchBridge({
+      BrowserWindow: electron.BrowserWindow,
+      session: electron.session,
+      configureSession,
+      lookup: publicLookup,
+      maxConcurrent: 1,
+      settlePollMs: 5,
+      maxSettleWaitMs: 20,
+      cleanupTimeoutMs: 200,
+    })
+
+    // 1. Aborted mid-configure: resolves immediately with WEB_ABORTED.
+    const pAbort = new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'cfg-abort', url: 'https://example.com/a', timeoutMs: 10000 }, resolve))
+    await new Promise(r => setTimeout(r, 15))
+    bridge.handle({ type: 'ds-bot:web-fetch-abort', id: 'cfg-abort' }, () => {})
+    const rAbort = await withDeadline(pAbort, 'aborting a hung configureSession')
+    assert.equal(rAbort.code, 'WEB_ABORTED')
+
+    // 2. Timed out mid-configure: resolves near timeoutMs, not never.
+    const pTimeout = new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'cfg-timeout', url: 'https://example.com/b', timeoutMs: 1000 }, resolve))
+    const rTimeout = await withDeadline(pTimeout, 'timing out a hung configureSession')
+    assert.equal(rTimeout.code, 'WEB_FETCH_TIMEOUT')
+
+    // 3. The single slot was released each time and tainted partitions were retired:
+    // a fresh partition serves the recovery request, which succeeds immediately.
+    const r3 = await withDeadline(
+      new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'cfg-ok', url: 'https://example.com/c', timeoutMs: 5000 }, resolve)),
+      'recovery fetch after hung configureSession',
+    )
+    assert.equal(r3.result.statusCode, 200)
+    assert.match(r3.result.body.content, /Configured/)
+
+    assert.equal(seen[0], 'web-fetch-slot-0')
+    assert.equal(seen[1], 'web-fetch-slot-1', 'aborted-during-configure partition must be retired')
+    assert.equal(seen[2], 'web-fetch-slot-2', 'timed-out-during-configure partition must be retired')
+    assert.equal(electron.windows.length, 1, 'a hung configureSession must never construct a BrowserWindow')
+    await new Promise(r => setImmediate(r))
+    for (const ses of electron.partitionMap.values()) {
+      assert.ok(ses.clearStorageCount > 0, 'every touched partition still gets its cleanup attempt')
+    }
+    bridge.close()
+  })
+
+  test('hung executeJavaScript in the settle loop releases the slot and recycles the cleaned partition', async () => {
+    const seen = []
+    let hangEval = true
+    const electron = createFakeElectron({
+      async onLoad({ win, wc, ses, url }) {
+        seen.push(ses.name)
+        ses.completedHandler?.({ resourceType: 'mainFrame', statusCode: 200, responseHeaders: { 'content-type': ['text/html'] } })
+        win._eval = (script) => {
+          if (hangEval && script.includes('trim().length')) return new Promise(() => {})
+          if (script.includes('trim().length')) return 420
+          return { url, contentType: 'text/html', html: '<h1>Settled</h1>', text: 'Settled' }
+        }
+        queueMicrotask(() => wc.emit('did-finish-load'))
+      },
+    })
+    const bridge = createWebFetchBridge({
+      BrowserWindow: electron.BrowserWindow,
+      session: electron.session,
+      lookup: publicLookup,
+      maxConcurrent: 1,
+      settlePollMs: 5,
+      maxSettleWaitMs: 50,
+      cleanupTimeoutMs: 200,
+    })
+
+    // 1. Aborted while the settle-loop TEXT_LEN probe never settles.
+    const pAbort = new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'settle-abort', url: 'https://example.com/a', timeoutMs: 10000 }, resolve))
+    await new Promise(r => setTimeout(r, 30))
+    bridge.handle({ type: 'ds-bot:web-fetch-abort', id: 'settle-abort' }, () => {})
+    const rAbort = await withDeadline(pAbort, 'aborting a hung settle-loop probe')
+    assert.equal(rAbort.code, 'WEB_ABORTED')
+
+    // 2. Timed out while the probe never settles (timeoutMs must exceed the 1.5s settle budget reserve).
+    const pTimeout = new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'settle-timeout', url: 'https://example.com/b', timeoutMs: 2000 }, resolve))
+    const rTimeout = await withDeadline(pTimeout, 'timing out a hung settle-loop probe')
+    assert.equal(rTimeout.code, 'WEB_FETCH_TIMEOUT')
+
+    // 3. Slot released; the partition was cleaned normally (no configureSession taint) and is recycled.
+    hangEval = false
+    const r3 = await withDeadline(
+      new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'settle-ok', url: 'https://example.com/c', timeoutMs: 5000 }, resolve)),
+      'recovery fetch after hung settle-loop probe',
+    )
+    assert.equal(r3.result.statusCode, 200)
+    assert.match(r3.result.body.content, /Settled/)
+    assert.equal(seen[0], 'web-fetch-slot-0')
+    assert.equal(seen[1], 'web-fetch-slot-0', 'cleaned partition is recycled, not retired')
+    assert.equal(seen[2], 'web-fetch-slot-0')
+    const first = electron.partitionMap.get('web-fetch-slot-0')
+    assert.ok(first.clearStorageCount >= 3 && first.clearCacheCount >= 3 && first.clearAuthCacheCount >= 3,
+      'partition storage/cache/auth-cache is cleared on every release')
+    bridge.close()
+  })
+
+  test('hung executeJavaScript during extraction unwinds on abort and timeout without leaking the slot', async () => {
+    let hangEval = true
+    const electron = createFakeElectron({
+      async onLoad({ win, wc, ses, url }) {
+        ses.completedHandler?.({ resourceType: 'mainFrame', statusCode: 200, responseHeaders: { 'content-type': ['application/json'] } })
+        win._eval = () => {
+          if (hangEval) return new Promise(() => {})
+          return { url, contentType: 'application/json', html: '', text: '{"ok":true}' }
+        }
+        queueMicrotask(() => wc.emit('did-finish-load'))
+      },
+    })
+    const bridge = createWebFetchBridge({
+      BrowserWindow: electron.BrowserWindow,
+      session: electron.session,
+      lookup: publicLookup,
+      maxConcurrent: 1,
+      settlePollMs: 5,
+      maxSettleWaitMs: 0,
+      cleanupTimeoutMs: 200,
+    })
+
+    const pAbort = new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'extract-abort', url: 'https://example.com/a', timeoutMs: 10000 }, resolve))
+    await new Promise(r => setTimeout(r, 30))
+    bridge.handle({ type: 'ds-bot:web-fetch-abort', id: 'extract-abort' }, () => {})
+    const rAbort = await withDeadline(pAbort, 'aborting a hung extraction')
+    assert.equal(rAbort.code, 'WEB_ABORTED')
+
+    const pTimeout = new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'extract-timeout', url: 'https://example.com/b', timeoutMs: 1000 }, resolve))
+    const rTimeout = await withDeadline(pTimeout, 'timing out a hung extraction')
+    assert.equal(rTimeout.code, 'WEB_FETCH_TIMEOUT')
+
+    hangEval = false
+    const r3 = await withDeadline(
+      new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'extract-ok', url: 'https://example.com/c', timeoutMs: 5000 }, resolve)),
+      'recovery fetch after hung extraction',
+    )
+    assert.equal(r3.result.statusCode, 200)
+    assert.equal(r3.result.body.content, '{"ok":true}')
+    bridge.close()
+  })
+
+  test('hung storage cleanup is bounded by cleanupTimeoutMs and retires the partition instead of leaking the slot', async () => {
+    const seen = []
+    let hangCleanupOnce = true
+    const electron = createFakeElectron({
+      async onLoad({ win, wc, ses, url }) {
+        seen.push(ses.name)
+        if (hangCleanupOnce) {
+          hangCleanupOnce = false
+          ses.clearStorageData = () => new Promise(() => {})
+        }
+        ses.completedHandler?.({ resourceType: 'mainFrame', statusCode: 200, responseHeaders: { 'content-type': ['text/html'] } })
+        win._eval = () => ({ url, contentType: 'text/html', html: '<h1>OK</h1>', text: 'OK' })
+        queueMicrotask(() => wc.emit('did-finish-load'))
+      },
+    })
+    const bridge = createWebFetchBridge({
+      BrowserWindow: electron.BrowserWindow,
+      session: electron.session,
+      lookup: publicLookup,
+      maxConcurrent: 1,
+      settlePollMs: 5,
+      maxSettleWaitMs: 20,
+      cleanupTimeoutMs: 150,
+    })
+
+    const r1 = await withDeadline(
+      new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'hc-1', url: 'https://example.com/1', timeoutMs: 5000 }, resolve)),
+      'fetch whose storage cleanup hangs',
+      4000,
+    )
+    assert.equal(r1.result.statusCode, 200)
+    const r2 = await withDeadline(
+      new Promise(resolve => bridge.handle({ type: 'ds-bot:web-fetch', id: 'hc-2', url: 'https://example.com/2', timeoutMs: 5000 }, resolve)),
+      'recovery fetch after hung cleanup',
+    )
+    assert.equal(r2.result.statusCode, 200)
+    assert.equal(seen[0], 'web-fetch-slot-0')
+    assert.notEqual(seen[1], 'web-fetch-slot-0', 'partition with unconfirmed storage wipe must be retired')
     bridge.close()
   })
 })

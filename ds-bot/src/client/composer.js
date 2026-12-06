@@ -309,14 +309,8 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     setMissingModel(false)
     actions.openSettings?.('deepseek-services')
   }
-  // Reply from a message's hover toolbar quotes it into this composer.
-  const quote = useUi(state => (state.quote?.sessionId === sessionId ? state.quote : null))
-  useEffect(() => {
-    if (!quote || !inputActions) return
-    actions.clearQuote(quote.token)
-    const excerpt = quote.text.replace(/\s+/g, ' ').trim()
-    const line = `> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}\n\n`
-    inputActions.insertText(line, inputActions.captureInsertion())
+  const insertIntoComposer = (text) => {
+    inputActions.insertText(text, inputActions.captureInsertion())
     syncHostAncestors(composerRoot.current)
     const box = composerRoot.current?.closest?.('[data-bt-composer]')?.querySelector?.('[data-bt-composer-input]')
       ?? document.querySelector('[data-bt-composer] [data-bt-composer-input]')
@@ -331,7 +325,23 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
         selection?.collapseToEnd()
       }
     }
+  }
+  // Reply from a message's hover toolbar quotes it into this composer.
+  const quote = useUi(state => (state.quote?.sessionId === sessionId ? state.quote : null))
+  useEffect(() => {
+    if (!quote || !inputActions) return
+    actions.clearQuote(quote.token)
+    const excerpt = quote.text.replace(/\s+/g, ' ').trim()
+    insertIntoComposer(`> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}\n\n`)
   }, [quote?.token])
+  // The Reader's "Add to chat": text for this composer, put in once and kept beside what
+  // the user already typed.
+  const draft = useUi(state => (state.draft?.sessionId === sessionId ? state.draft : null))
+  useEffect(() => {
+    if (!draft || !inputActions) return
+    actions.clearDraftInsert(draft.token)
+    insertIntoComposer(`${draft.text}\n\n`)
+  }, [draft?.token])
   if (sessionId === undefined) return null
   // With DSH Web's Voice Input UI plugin on, its own microphone sits in this composer.
   // DS Bot's own desktop window provides no separate DSH UI mic, so it keeps this button

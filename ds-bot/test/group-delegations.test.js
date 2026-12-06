@@ -164,6 +164,30 @@ test('roomDelegationsView projects only room-visible active and recent settled c
     meta: { kind: 'room_call', callerBotId: 'a' },
   })
 
+  // Visibility private on its own (no privacyScoped) — must be excluded too.
+  db.createWork({
+    workId: 'priv-visibility-only',
+    kind: 'room_work',
+    botId: 'b',
+    roomId: 'r1',
+    originKind: 'group',
+    visibility: 'private',
+    status: 'running',
+    meta: { kind: 'room_call', callerBotId: 'a' },
+  })
+
+  // A private Bot's own work — must be excluded.
+  db.createWork({
+    workId: 'priv-bot-own',
+    kind: 'room_work',
+    botId: 'p',
+    roomId: 'r1',
+    originKind: 'group',
+    visibility: 'room',
+    status: 'running',
+    meta: { kind: 'room_call', callerBotId: 'a' },
+  })
+
   // Dedup work — must be excluded.
   db.createWork({
     workId: 'dedup-1',
@@ -272,6 +296,12 @@ test('roomDelegationsView projects only room-visible active and recent settled c
 
   assert.equal(byId['call-done-wrong-bot'].status, 'done')
   assert.equal('resultSeq' in byId['call-done-wrong-bot'], false)
+
+  // The private cases are hidden by the visibility and private-Bot checks alone; the removed
+  // `rt.privacy?.isPrivacyScopedWork` branch never decided anything here.
+  assert.equal(byId['priv-scope'], undefined, 'a private, privacy-scoped work stays out')
+  assert.equal(byId['priv-visibility-only'], undefined, 'visibility private alone keeps it out')
+  assert.equal(byId['priv-bot-own'], undefined, "a private Bot's own work stays out")
 })
 
 test('roomDelegationsView caps recent settled rows at 12 per room', async (t) => {
@@ -374,4 +404,37 @@ test('GroupDelegations renders read-only rows, jumps to visible results, and tog
   const toggleBtn = all(expanded, node => node.props?.className === 'bt-more')[0]
   assert.equal(textOf(toggleBtn), 'Show less')
   harness.unmount()
+})
+
+test('View result closes the covering panel while keeping wide and DSH layouts intact', async (t) => {
+  const { harness, GroupDelegations } = await loadDelegationsComponent()
+  const original = globalThis.document
+  t.after(() => {
+    if (original === undefined) delete globalThis.document
+    else globalThis.document = original
+    harness.unmount()
+  })
+  const room = { id: 'r1', sessionId: 'r1-current', ownParts: ['r1-old'] }
+  const roster = { byId: { b: { id: 'b', name: 'Writer', color: 'blue' } } }
+  const entries = [{ id: 'work', botId: 'b', status: 'done', resultSeq: 42 }]
+  for (const scenario of [
+    { name: 'desktop overlay', selectors: ['.bt-panel[data-overlay]'], expected: ['open', 'panel'] },
+    { name: 'wide desktop', selectors: ['.bt-panel'], expected: ['open'] },
+    { name: 'DSH fullscreen', selectors: ['[data-rightbar-fullscreen]'], expected: ['open', 'overlay'] },
+  ]) {
+    globalThis.document = { querySelector: selector => scenario.selectors.includes(selector) ? {} : null }
+    const calls = []
+    const actions = {
+      openSession: () => calls.push('open'),
+      closePanel: () => calls.push('panel'),
+      closeOverlay: () => calls.push('overlay'),
+    }
+    const tree = harness.render(harness.React.createElement(GroupDelegations, {
+      room, roster, actions, useWork: select => select({ delegations: { r1: entries } }),
+    }))
+    const [button] = all(tree, node => node.type === 'button' && textOf(node) === 'View result')
+    assert.ok(button, scenario.name)
+    button.props.onClick()
+    assert.deepEqual(calls, scenario.expected, scenario.name)
+  }
 })

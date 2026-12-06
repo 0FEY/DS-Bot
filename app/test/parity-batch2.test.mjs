@@ -606,6 +606,12 @@ test('Markdown keeps #anchors & mailto: in-page, adds target=_blank only for htt
 // ---------------------------------------------------------------------------
 // 6. ImageLightbox Copy + Save, Context Menu, & DeliverablesRow collapse-past-4
 
+test('the desktop clipboard can fetch image blobs without allowing remote connections', () => {
+  const html = readFileSync(new URL('../ui/index.html', import.meta.url), 'utf8')
+  const sources = html.match(/\bconnect-src\s+([^;"]+)/)?.[1].trim().split(/\s+/)
+  assert.deepEqual(new Set(sources), new Set(["'self'", 'blob:']))
+})
+
 test('ImageLightbox always enables Copy + Save, supports native and browser clipboard fallback, and right-click context menu', async () => {
   assert.equal(defaultImageFilename('data:image/jpeg;base64,AA==', 'Screenshot'), 'image.jpg')
   assert.equal(defaultImageFilename('https://x.test/a/chart.webp?v=1', ''), 'chart.webp')

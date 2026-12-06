@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { AppState, PermissionsAndroid, Platform, ScrollView, Switch } from 'react-native'
 import { useTeam } from '../team/context.tsx'
 import { useAppUpdate } from '../team/app-update-store.ts'
+import { loadCloudSession, onCloudAuthChange, type StoredCloudSession } from '../team/cloud-auth.ts'
 import { androidNotificationStatus, readNotifyPrefsFromRecord } from '../team/notifications.ts'
 import { areSystemNotificationsEnabled } from '../team/notifications-native'
 import { t, getLang, setLang } from '../ui/i18n.ts'
@@ -12,9 +13,10 @@ import { SettingsChoice as Choice, SettingsRow as Row, SettingsSection as Sectio
 
 export function Settings({ navigation }: { navigation?: any }) {
   const { p } = useTheme()
-  const { computer } = useTeam()
+  const { computer, authError } = useTeam()
   const appUpdate = useAppUpdate()
   const [prefs, setPrefs] = useState<Record<string, string>>({})
+  const [cloudSession, setCloudSession] = useState<StoredCloudSession | null>(null)
   const [, bump] = useState(0)
   const androidSdk = Platform.OS === 'android' ? Number(Platform.Version) : 0
   const [notifAllowed, setNotifAllowed] = useState<boolean | undefined>(undefined)
@@ -30,13 +32,16 @@ export function Settings({ navigation }: { navigation?: any }) {
   }, [androidSdk])
   useEffect(() => {
     const load = () => void readPrefs().then(setPrefs)
+    const loadAccount = () => void loadCloudSession().then(setCloudSession)
     load()
+    loadAccount()
     refreshNotif()
     const offPrefs = onPrefsChange(load)
-    const offFocus = typeof navigation?.addListener === 'function' ? navigation.addListener('focus', refreshNotif) : undefined
-    if (Platform.OS !== 'android') return () => { offPrefs(); offFocus?.() }
+    const offAccount = onCloudAuthChange(loadAccount)
+    const offFocus = typeof navigation?.addListener === 'function' ? navigation.addListener('focus', () => { refreshNotif(); loadAccount() }) : undefined
+    if (Platform.OS !== 'android') return () => { offPrefs(); offAccount(); offFocus?.() }
     const sub = AppState.addEventListener('change', next => { if (next === 'active') refreshNotif() })
-    return () => { offPrefs(); offFocus?.(); sub.remove() }
+    return () => { offPrefs(); offAccount(); offFocus?.(); sub.remove() }
   }, [navigation, refreshNotif])
   const set = (key: string, value: string) => { const next = { ...prefs, [key]: value }; setPrefs(next); void writePrefs({ [key]: value }) }
   const theme = prefs.theme ?? 'system'
@@ -62,10 +67,19 @@ export function Settings({ navigation }: { navigation?: any }) {
     if (appUpdate.hasUpdate && appUpdate.release) return t('{version} available', { version: appUpdate.release.version })
     return `v${appUpdate.currentVersion}`
   })()
+  const accountSummary = cloudSession
+    ? (cloudSession.user?.displayName || cloudSession.user?.email || t('Signed in'))
+    : (authError ? t('Sign in required') : t('Sign in'))
   return (
     <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
       <Section label={t('Phone')}>
         <Row label={t('Computers')} value={computer?.name ?? ''} onPress={() => navigation?.navigate('Computers')} />
+        <Row
+          label={t('DS Bot')}
+          value={accountSummary}
+          valueColor={!cloudSession && authError ? p.danger : undefined}
+          onPress={() => navigation?.navigate('Account')}
+        />
         <Choice label={t('Appearance')} value={theme as 'system' | 'light' | 'dark'} onPick={next => set('theme', next)}
           options={[{ id: 'system', label: t('System') }, { id: 'light', label: t('Light') }, { id: 'dark', label: t('Dark') }]} />
         <Choice label={t('Language')} value={lang as 'system' | 'zh' | 'en'} onPick={next => { set('lang', next); setLang(next); bump(v => v + 1) }}

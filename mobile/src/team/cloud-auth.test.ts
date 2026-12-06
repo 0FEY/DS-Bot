@@ -1,0 +1,372 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { generateSigningJwk } from '../../../cloud-auth/src/crypto.js'
+import { handleRequest as handleCloudAuth } from '../../../cloud-auth/src/index.js'
+import {
+  canSendCloudTokenToRelay,
+  createCloudAuthClient,
+  isAccountAuthError,
+  normalizeCloudAuthIssuer,
+  parseMobileAuthCallbackUrl,
+  relayAuthInfoUrl,
+  takeWebAuthCallbackParams,
+} from './cloud-auth-core.ts'
+
+const SCHEMA = readFileSync(new URL('../../../cloud-auth/schema.sql', import.meta.url), 'utf8')
+const ISSUER = 'https://auth.dsbot.app'
+
+function createMemoryD1() {
+  const sqlite = new DatabaseSync(':memory:')
+  sqlite.exec('PRAGMA foreign_keys = ON;')
+  sqlite.exec(SCHEMA)
+  return {
+    prepare(sql: string) {
+      const stmt = sqlite.prepare(sql)
+      return {
+        bind(...args: unknown[]) {
+          return {
+            async run() {
+              const info = stmt.run(...(args as never[]))
+              return { success: true, meta: { changes: Number(info.changes ?? 0) } }
+            },
+            async first() { return stmt.get(...(args as never[])) ?? null },
+            async all() { return { results: stmt.all(...(args as never[])) } },
+          }
+        },
+      }
+    },
+    close() { sqlite.close() },
+  }
+}
+
+function memoryStore() {
+  const bag = new Map<string, string>()
+  return {
+    bag,
+    async getItemAsync(key: string) { return bag.get(key) ?? null },
+    async setItemAsync(key: string, value: string) { bag.set(key, value) },
+    async deleteItemAsync(key: string) { bag.delete(key) },
+  }
+}
+
+test('relayAuthInfoUrl and transport guards fail closed on non-loopback plaintext URLs', () => {
+  assert.equal(relayAuthInfoUrl('wss://relay.dsbot.app/v1/link'), 'https://relay.dsbot.app/v1/auth-info')
+  assert.equal(relayAuthInfoUrl('ws://127.0.0.1:8787/v1/link'), 'http://127.0.0.1:8787/v1/auth-info')
+  assert.equal(relayAuthInfoUrl('wss://example.com/prefix/v1/link'), 'https://example.com/prefix/v1/auth-info')
+  assert.equal(relayAuthInfoUrl('ws://relay.example.com/v1/link'), null)
+  assert.equal(relayAuthInfoUrl('https://not-ws.example'), null)
+
+  assert.equal(canSendCloudTokenToRelay('wss://relay.dsbot.app/v1/link'), true)
+  assert.equal(canSendCloudTokenToRelay('ws://127.0.0.1:8787/v1/link'), true)
+  assert.equal(canSendCloudTokenToRelay('ws://relay.example.com/v1/link'), false)
+
+  assert.equal(normalizeCloudAuthIssuer('https://auth.dsbot.app'), 'https://auth.dsbot.app')
+  assert.equal(normalizeCloudAuthIssuer('http://127.0.0.1:8787'), 'http://127.0.0.1:8787')
+  assert.equal(normalizeCloudAuthIssuer('http://auth.example.com'), null)
+  assert.equal(normalizeCloudAuthIssuer('javascript:alert(1)'), null)
+})
+
+test('takeWebAuthCallbackParams strips code/state from URL and parseMobileAuthCallbackUrl validates deep link', () => {
+  let replaced = ''
+  const parsed = takeWebAuthCallbackParams(
+    { pathname: '/web/', search: '?code=abc&state=xyz&keep=1', hash: '#pair=foo' },
+    { replaceState: (_d, _u, url) => { replaced = url } },
+  )
+  assert.deepEqual(parsed, { code: 'abc', error: undefined, state: 'xyz' })
+  assert.equal(replaced, '/web/?keep=1#pair=foo')
+
+  assert.deepEqual(
+    parseMobileAuthCallbackUrl('dsbot://auth/callback?code=c1&state=s1'),
+    { code: 'c1', error: undefined, state: 's1' },
+  )
+  assert.equal(parseMobileAuthCallbackUrl('https://evil.example/callback?code=c1&state=s1'), null)
+  assert.equal(isAccountAuthError({ code: 'ACCOUNT_AUTH_REQUIRED' }), true)
+  assert.equal(isAccountAuthError({ code: 'HOST_OFFLINE' }), false)
+})
+
+test('web and mobile cloud auth client completes PKCE sign-in, preserves pendingOffer, refreshes single-flight, and signs out', async () => {
+  const db = createMemoryD1()
+  const jwk = await generateSigningJwk()
+  const env = {
+    DB: db,
+    AUTH_ISSUER: ISSUER,
+    AUTH_AUDIENCE: 'dsbot-cloud',
+    AUTH_JWT_PRIVATE_JWK: JSON.stringify(jwk),
+    ALLOWED_WEB_ORIGINS: 'https://relay.dsbot.app',
+    GITHUB_CLIENT_ID: 'gh-cid',
+    GITHUB_CLIENT_SECRET: 'gh-sec',
+  }
+  const upstreamFetch: typeof fetch = async (url) => {
+    const key = String(url)
+    if (key === 'https://github.com/login/oauth/access_token') {
+      return new Response(JSON.stringify({ access_token: 'gh-tok' }), { status: 200 })
+    }
+    if (key === 'https://api.github.com/user') {
+      return new Response(JSON.stringify({ id: 77, login: 'mobiledev', name: 'Mobile Dev' }), { status: 200 })
+    }
+    if (key === 'https://api.github.com/user/emails') {
+      return new Response(JSON.stringify([{ email: 'dev@example.com', primary: true, verified: true }]), { status: 200 })
+    }
+    return new Response(null, { status: 404 })
+  }
+  const workerFetch: typeof fetch = async (input, init) => {
+    const req = input instanceof Request ? input : new Request(String(input), init)
+    return handleCloudAuth(req, env, { fetchFn: upstreamFetch })
+  }
+
+  const store = memoryStore()
+  const sessionBag = new Map<string, string>()
+  const client = createCloudAuthClient({
+    store,
+    getSessionStorage: () => ({
+      getItem: k => sessionBag.get(k) ?? null,
+      setItem: (k, v) => { sessionBag.set(k, v) },
+      removeItem: k => { sessionBag.delete(k) },
+    }),
+    fetchFn: workerFetch,
+  })
+
+  try {
+    const startUrl = await client.beginCloudSignIn({
+      provider: 'github',
+      issuer: ISSUER,
+      isWeb: true,
+      webRedirectUri: 'https://relay.dsbot.app/web/',
+      pendingOffer: 'dsbot://pair?server=wss%3A%2F%2Frelay.dsbot.app%2Fv1%2Flink&device=browser',
+    })
+    const startRes = await workerFetch(startUrl)
+    assert.equal(startRes.status, 302)
+    const ghState = new URL(startRes.headers.get('location')!).searchParams.get('state')!
+
+    const cbRes = await workerFetch(`${ISSUER}/oauth/github/callback?code=ghcode&state=${encodeURIComponent(ghState)}`)
+    assert.equal(cbRes.status, 302)
+    const webBack = new URL(cbRes.headers.get('location')!)
+    const cb = takeWebAuthCallbackParams(
+      { pathname: webBack.pathname, search: webBack.search, hash: '' },
+      { replaceState: () => {} },
+    )
+    assert.ok(cb)
+
+    // A spoofed callback with wrong state must fail WITHOUT clearing the legitimate pending flow
+    const spoofed = await client.completeCloudSignIn({ code: 'evil', state: 'wrong-state' }, { isWeb: true })
+    assert.equal(spoofed.ok, false)
+
+    // Plaintext non-loopback issuer must be rejected fail-closed
+    await assert.rejects(() => client.beginCloudSignIn({
+      provider: 'github',
+      issuer: 'http://evil.example.com',
+      isWeb: false,
+    }), /https:\/\//)
+
+    const completed = await client.completeCloudSignIn(cb, { isWeb: true })
+    assert.equal(completed.ok, true)
+    if (!completed.ok) return
+    assert.equal(completed.session.user?.displayName, 'Mobile Dev')
+    assert.equal(completed.pendingOffer, 'dsbot://pair?server=wss%3A%2F%2Frelay.dsbot.app%2Fv1%2Flink&device=browser')
+
+    // Concurrent forceRefresh calls share a single in-flight refresh so token rotation never triggers false replay revocation
+    const [t1, t2] = await Promise.all([
+      client.getCloudAccessToken({ forceRefresh: true }),
+      client.getCloudAccessToken({ forceRefresh: true }),
+    ])
+    assert.ok(t1)
+    assert.equal(t1, t2)
+
+    // Mismatched expected issuer must never receive the stored account token
+    assert.equal(await client.getCloudAccessToken({ issuer: 'https://other-auth.example.com' }), undefined)
+    assert.equal(await client.getCloudAccessToken({ issuer: ISSUER }), t1)
+
+    await client.signOutCloudAuth()
+    assert.equal(await client.loadCloudSession(), null)
+  } finally {
+    db.close()
+  }
+})
+
+// A client with a stored session and a token endpoint the test answers by hand.
+async function heldSessionClient() {
+  const held: { body: Record<string, string>; answer: (status: number, json: unknown) => void }[] = []
+  const fetchFn: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname
+    if (path === '/v1/logout') return new Response('{}', { status: 200 })
+    if (path !== '/v1/token') return new Response('{}', { status: 404 })
+    const body = JSON.parse(String(init?.body))
+    return await new Promise<Response>(resolve => held.push({ body, answer: (status, json) => resolve(new Response(JSON.stringify(json), { status })) }))
+  }
+  const store = memoryStore()
+  store.bag.set('dsbot.cloudAuth', JSON.stringify({ issuer: ISSUER, refreshToken: 'old-refresh', user: null, updatedAt: 1 }))
+  const client = createCloudAuthClient({ store, fetchFn })
+  assert.equal((await client.loadCloudSession())?.refreshToken, 'old-refresh')
+  const waitHeld = async (count: number) => {
+    for (let i = 0; i < 200 && held.length < count; i++) await new Promise(resolve => setTimeout(resolve, 5))
+    assert.equal(held.length, count)
+  }
+  return { client, held, waitHeld }
+}
+
+test('a refresh answered after sign-out does not restore the session', async () => {
+  const { client, held, waitHeld } = await heldSessionClient()
+  const token = client.getCloudAccessToken({ forceRefresh: true })
+  await waitHeld(1)
+  await client.signOutCloudAuth()
+  held[0].answer(200, { access_token: 'new-access', refresh_token: 'new-refresh', expires_in: 900 })
+  assert.equal(await token, undefined)
+  assert.equal(await client.loadCloudSession(), null)
+  assert.equal(await client.getCloudAccessToken(), undefined)
+})
+
+test('a stale refresh rejected after a new sign-in does not clear the new session', async () => {
+  const { client, held, waitHeld } = await heldSessionClient()
+  const token = client.getCloudAccessToken({ forceRefresh: true })
+  await waitHeld(1)
+  const startUrl = await client.beginCloudSignIn({ provider: 'github', issuer: ISSUER, isWeb: false })
+  const state = new URL(startUrl).searchParams.get('client_state')!
+  const completing = client.completeCloudSignIn({ code: 'c1', state }, { isWeb: false })
+  await waitHeld(2)
+  assert.equal(held[1].body.grant_type, 'authorization_code')
+  held[1].answer(200, { access_token: 'signed-in-access', refresh_token: 'signed-in-refresh', expires_in: 900 })
+  assert.equal((await completing).ok, true)
+
+  // The old refresh token was rotated away by the sign-in, so the server rejects it.
+  held[0].answer(401, { error: 'invalid_grant' })
+  assert.equal(await token, undefined)
+  assert.equal((await client.loadCloudSession())?.refreshToken, 'signed-in-refresh')
+  assert.equal(await client.getCloudAccessToken(), 'signed-in-access')
+})
+
+test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party relays, and respects explicit off mode', async () => {
+  const client = createCloudAuthClient({ store: memoryStore() })
+
+  // Third-party relay with authMode=off -> never send token
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://selfhosted.example.com/v1/link', {
+      fetchFn: async () => new Response(JSON.stringify({ authMode: 'off', authIssuer: ISSUER }), { status: 200 }),
+    }),
+    null,
+  )
+
+  // Third-party relay with 404 or network failure -> fail closed
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://evil.example.com/v1/link', {
+      fetchFn: async () => new Response(null, { status: 404 }),
+    }),
+    null,
+  )
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://evil.example.com/v1/link', {
+      fetchFn: async () => { throw new Error('offline') },
+    }),
+    null,
+  )
+
+  // Malicious third-party relay spoofing official authIssuer MUST still fail closed!
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://evil-spoof.example.com/v1/link', {
+      fetchFn: async (url) => {
+        if (String(url) === 'https://evil-spoof.example.com/v1/auth-info') {
+          return new Response(JSON.stringify({ authMode: 'required', authIssuer: ISSUER }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ providers: [] }), { status: 200 })
+      },
+    }),
+    null,
+  )
+
+  // Same-origin self-hosted relay + issuer is trusted and cached
+  let hits = 0
+  const reqFetch: typeof fetch = async () => {
+    hits += 1
+    return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://custom.example.com/' }), { status: 200 })
+  }
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
+    'https://custom.example.com',
+  )
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
+    'https://custom.example.com',
+  )
+  assert.equal(hits, 1)
+
+  // Invalidating cache forces a fresh probe
+  client.invalidateRelayAuthInfo('wss://custom.example.com/v1/link')
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://custom.example.com/v1/link', { fetchFn: reqFetch }),
+    'https://custom.example.com',
+  )
+  assert.equal(hits, 2)
+
+  // Split-domain self-hosted relay is trusted only when the issuer's /v1/providers lists its origin
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://relay.corp.example/v1/link', {
+      fetchFn: async (url) => {
+        if (String(url) === 'https://relay.corp.example/v1/auth-info') {
+          return new Response(JSON.stringify({ authMode: 'required', authIssuer: 'https://auth.corp.example' }), { status: 200 })
+        }
+        if (String(url) === 'https://auth.corp.example/v1/providers') {
+          return new Response(JSON.stringify({ providers: [], trustedRelays: ['https://relay.corp.example'] }), { status: 200 })
+        }
+        return new Response(null, { status: 404 })
+      },
+    }),
+    'https://auth.corp.example',
+  )
+
+  // Hanging /v1/auth-info fetch (both headers AND slow/stalled body over real HTTP) must time out and fail closed
+  const fastTimeoutClient = createCloudAuthClient({ store: memoryStore(), authInfoTimeoutMs: 40 })
+  const started = Date.now()
+  const timedOut = await fastTimeoutClient.resolveRelayTokenIssuer('wss://hanging-relay.example.com/v1/link', {
+    fetchFn: (_url, init) => new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    }),
+  })
+  assert.equal(timedOut, null)
+  assert.ok(Date.now() - started < 1_000, 'auth-info header probe must time out quickly')
+
+  const openSockets = new Set<import('node:net').Socket>()
+  const stalledBodyServer = createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"authMode":"required"')
+    // Intentionally never end the response body to simulate a stalled slow-drip server
+  })
+  stalledBodyServer.on('connection', (sock) => {
+    openSockets.add(sock)
+    sock.on('close', () => { openSockets.delete(sock) })
+  })
+  await new Promise<void>(resolve => stalledBodyServer.listen(0, '127.0.0.1', resolve))
+  const stalledPort = (stalledBodyServer.address() as { port: number }).port
+  try {
+    const bodyStart = Date.now()
+    const bodyTimedOut = await fastTimeoutClient.resolveRelayTokenIssuer(`ws://127.0.0.1:${stalledPort}/v1/link`)
+    assert.equal(bodyTimedOut, null)
+    assert.ok(Date.now() - bodyStart < 1_000, 'stalled /v1/auth-info body read must time out quickly')
+  } finally {
+    for (const sock of openSockets) sock.destroy()
+    await new Promise<void>(resolve => stalledBodyServer.close(() => resolve()))
+  }
+
+  // Official relay falls back to DEFAULT_CLOUD_AUTH_ISSUER on 404, but respects explicit authMode=off
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', {
+      fetchFn: async () => new Response(null, { status: 404 }),
+    }),
+    ISSUER,
+  )
+  assert.equal(
+    await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', {
+      bypassCache: true,
+      fetchFn: async () => new Response(JSON.stringify({ authMode: 'off' }), { status: 200 }),
+    }),
+    null,
+  )
+
+  // fetchCloudAuthProviders returns configured list (including empty) when reachable, fallback when offline
+  const emptyRes = await client.fetchCloudAuthProviders(ISSUER, async () => new Response(JSON.stringify({ providers: [] }), { status: 200 }))
+  assert.deepEqual(emptyRes, { providers: [], reachable: true })
+  const offlineRes = await client.fetchCloudAuthProviders(ISSUER, async () => { throw new Error('offline') })
+  assert.equal(offlineRes.reachable, false)
+  assert.deepEqual(offlineRes.providers.map(p => p.id), ['google', 'github', 'zhihu'])
+})

@@ -1062,6 +1062,9 @@ function oversizedConsentMessage(hashError) {
   // Synchronously mount a built-in plugin into a slot during startup so callers/tests
   // that inspect `rt.teamTools` immediately after `createRuntime()` see the tools at once.
   function mountBuiltinSlotSync(slot, targetId) {
+    // A read-only host, or a state still loading, must not mount synchronously: the saved target is
+    // not known yet, and the async paths all check the same two things before they mount.
+    if (isReadOnly() || rt.hasLoaded?.() === false) return false
     const desc = builtinPlugins.get(targetId)
     if (!desc) return false
     const mountKey = `slot:${slot}`
@@ -1865,10 +1868,23 @@ function oversizedConsentMessage(hashError) {
 
   function reconcileSlot(slot) {
     return enqueueReconcile(async () => {
+      // A reconcile that leaves the slot without what it asked for used to fail silently: the panel
+      // then reads `getActive()`'s default and shows a read-only browser as if it were in use. One
+      // line naming the three values answers "did it land?"; it stays quiet when nothing moved.
+      const mountKey = `slot:${slot}`
+      const wanted = desiredSlotTarget(slot) ?? null
+      const before = activeMounts.get(mountKey)?.slotTargetId ?? null
       await reconcileSlotInner(slot)
       // Slot-only reconciles still enforce bundle alignment: a blocked slot target's
       // bundle must not keep running in the profile just because no full pass ran.
       await enforceBundleGateAlignment()
+      const after = activeMounts.get(mountKey)?.slotTargetId ?? null
+      // Only a slot that ended without what it wanted deserves a line. A successful mount, a normal
+      // engine switch and a read-only host all leave `wanted === after` (or mount nothing on
+      // purpose); warning about those buries the one signature that means something broke.
+      if (!stopped && !isReadOnly() && wanted !== after) {
+        rt.warn?.('ds-bot: plugin slot %s reconciled: wanted %s, before %s, after %s', slot, wanted, before, after)
+      }
     })
   }
 

@@ -69,6 +69,16 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'connector-import',
   // Claims the computer's own post-upgrade release notes notice; phones track their own app version locally.
   'release-notes-claim',
+  // Side Apps act on this computer alone: `open` moves a window on it, and
+  // read/diff/preview/opened/bytes all read files out of the computer's own working
+  // folders. No phone authorization surface exists for them yet, so a paired phone
+  // stays refused rather than widening by default.
+  'side-app-open',
+  'side-app-read',
+  'side-app-diff',
+  'side-app-preview',
+  'side-app-opened',
+  'side-app-bytes',
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
   'local-agent-quota',
@@ -86,6 +96,7 @@ export const TEAM_COMPUTER_PREFIX_EXCEPTIONS = new Set(['computer-stop', 'comput
 // itself stays in charge of that control.
 export const COMPUTER_ONLY_PREFIXES = Object.freeze([
   'phone-',
+  'cloud-auth-',
   'session-',
   'job-',
   'api-',
@@ -116,6 +127,7 @@ export function isClassifiedEndpoint(endpoint) {
 export function computerOnlyError(endpoint) {
   if (!isComputerOnlyEndpoint(endpoint)) return undefined
   if (endpoint.startsWith('phone-')) return { code: 'bot/refused', message: 'Phones are paired and removed on the computer', details: {} }
+  if (endpoint.startsWith('cloud-auth-')) return { code: 'bot/refused', message: 'DS Bot account is managed on the computer', details: {} }
   if (endpoint.startsWith('session-')) return { code: 'bot/refused', message: 'Session logs are read on the computer', details: {} }
   if (endpoint.startsWith('job-')) return { code: 'bot/refused', message: 'Background jobs are available on the computer', details: {} }
   if (endpoint.startsWith('api-')) return { code: 'bot/refused', message: 'External API settings and tokens are managed on the computer', details: {} }

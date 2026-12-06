@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 
 const appDir = fileURLToPath(new URL('..', import.meta.url))
-const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+const approvalCardCss = readFileSync(new URL('../../ds-bot/src/client/approval-card.js', import.meta.url), 'utf8')
 
 const { outputFiles } = await build({
   stdin: {
@@ -577,9 +577,9 @@ test('Classic approvals stay visible while viewing a subagent, unfocused Approva
   const h = createHarness()
   const { foregroundApprovalsOf, ComposerArea, SubagentLineageBar } = h.exports
 
-  // 1. CSS hides .dsb-approval-kbd unless focused within approval card.
-  assert.match(appCss, /\.dsb-approval-kbd\{display:none;/)
-  assert.match(appCss, /\.dsb-approval:focus-within \.dsb-approval-kbd/)
+  // 1. The approval card CSS hides its <kbd> unless focus is within the card.
+  assert.match(approvalCardCss, /\.bt-approval \.bt-card-kbd\{display:none\}/)
+  assert.match(approvalCardCss, /\.bt-approval:focus-within \.bt-card-kbd\{display:inline-flex\}/)
 
   // 2. foregroundApprovalsOf matches BOTH parent sessionId and viewed subagentSessionId in Classic mode.
   const approvals = [

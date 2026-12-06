@@ -195,14 +195,14 @@ describe('CI workflow separation and path classification', () => {
     const fullLabelWf = loadWorkflow('full-package.yml')
     const triageWf = loadWorkflow('pr-triage-labels.yml')
     const mergeGuardWf = loadWorkflow('pr-merge-guard.yml')
-    const nightlyWf = loadWorkflow('nightly-release.yml')
+    const alphaWf = loadWorkflow('alpha-release.yml')
     const cutReleaseWf = loadWorkflow('cut-release.yml')
 
     assert.equal(testWf.name, 'Test')
     assert.equal(pkgWf.name, 'Package & Native')
     assert.equal(fullLabelWf.name, 'Full Package (on label)')
     assert.equal(mergeGuardWf.name, 'PR Merge Guard')
-    assert.equal(nightlyWf.name, 'Nightly Release')
+    assert.equal(alphaWf.name, 'Alpha Release')
     assert.equal(cutReleaseWf.name, 'Cut Release')
     assert.equal(triageWf.permissions.contents, 'read')
     assert.ok(pkgWf.on.workflow_call?.inputs?.force_full)
@@ -355,24 +355,36 @@ describe('CI workflow separation and path classification', () => {
     const pkgJobs = Object.keys(pkgWf.jobs).filter((k) => k !== 'result')
     assert.deepEqual([...pkgWf.jobs.result.needs].sort(), [...pkgJobs].sort())
 
-    // Nightly release workflow contract: minimal top-level permissions, daily 20:00 UTC cron, pre-release only, no npm publish, APK checksum consistency.
-    assert.equal(nightlyWf.permissions.contents, 'read')
-    assert.equal(nightlyWf.jobs['publish-nightly'].permissions?.contents, 'write')
-    assert.deepEqual(nightlyWf.on.schedule, [{ cron: '0 20 * * *' }])
-    const nightlyAllRuns = Object.values(nightlyWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
-    assert.doesNotMatch(nightlyAllRuns, /npm publish/u, 'nightly-release.yml must never publish to npm')
-    assert.match(nightlyAllRuns, /--prerelease/u)
-    assert.match(nightlyAllRuns, /--latest=false/u)
-    assert.match(nightlyAllRuns, /Release Readiness/u)
-    assert.match(nightlyAllRuns, /needs-product-ok/u)
-    assert.match(nightlyAllRuns, /delete-asset nightly DS-Bot-nightly-android\.apk/u)
+    // Alpha release workflow contract: minimal top-level permissions, twice-daily CST schedule (10:00 & 18:30 -> 02:00 & 10:30 UTC),
+    // pre-release only, never Latest, no inline ${{ }} in run:, alpha update metadata, and detached tag without pushing to dev/main.
+    assert.equal(alphaWf.permissions.contents, 'read')
+    assert.equal(alphaWf.jobs.publish.permissions?.contents, 'write')
+    assert.equal(alphaWf.jobs['publish-npm'].permissions?.['id-token'], 'write')
+    assert.equal(alphaWf.jobs['publish-macos-x64'].permissions?.contents, 'write')
+    assert.deepEqual(alphaWf.on.schedule, [{ cron: '0 2 * * *' }, { cron: '30 10 * * *' }])
+    for (const [jobName, job] of Object.entries(alphaWf.jobs)) {
+      for (const step of job.steps || []) {
+        if (typeof step.run === 'string') {
+          assert.doesNotMatch(step.run, /\$\{\{/u, `alpha-release.yml ${jobName} step "${step.name}" must pass expressions via env:, not inline in run:`)
+        }
+      }
+    }
+    const alphaAllRuns = Object.values(alphaWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
+    assert.match(alphaAllRuns, /npm publish "\$tgz" --provenance --access public --tag alpha/u)
+    assert.match(alphaAllRuns, /--prerelease/u)
+    assert.match(alphaAllRuns, /--latest=false/u)
+    assert.match(alphaAllRuns, /alpha\.yml/u)
+    assert.match(alphaAllRuns, /alpha-linux\.yml/u)
+    assert.match(alphaAllRuns, /scripts\/alpha-version\.mjs/u)
+    assert.match(alphaAllRuns, /!rel\.prerelease/u, 'alpha APK reuse must only consider prior Alpha prereleases')
 
     // Cut release workflow contract: no shell interpolation of ${{ ... }} in run:, fail-fast without RELEASE_BOT_TOKEN on auto_publish,
-    // supports fix/hot-*, fetches tags --force, avoids self-lock via --ignore-pr, idempotently writes <!-- auto-fixes --> Fixes #N, polls checks before --watch.
+    // supports fix/hot-*, optional source_ref for Alpha promotion, fetches tags --force, avoids self-lock via --ignore-pr, idempotently writes <!-- auto-fixes --> Fixes #N, polls checks before --watch.
     const cutInputs = cutReleaseWf.on.workflow_dispatch.inputs
     assert.equal(cutInputs.version.required, true)
     assert.deepEqual(cutInputs.mode.options, ['stable', 'daily', 'hotfix'])
     assert.equal(cutInputs.auto_publish.default, false)
+    assert.equal(cutInputs.source_ref.required, false)
     for (const step of cutReleaseWf.jobs['cut-release'].steps) {
       if (typeof step.run === 'string') {
         assert.doesNotMatch(step.run, /\$\{\{/u, `cut-release.yml step "${step.name}" must pass expressions via env:, not inline in run:`)
@@ -546,13 +558,13 @@ describe('CI workflow separation and path classification', () => {
     }
   })
 
-  it('covers every ds-bot file statically imported by mobile/src across test.yml, release.yml, and nightly-release.yml while excluding generated release-notes metadata from Android APK rebuilds', () => {
+  it('covers every ds-bot file statically imported by mobile/src across test.yml, release.yml, and alpha-release.yml while excluding generated release-notes metadata from Android APK rebuilds', () => {
     const { runtimeDsBot, testOnlyDsBot } = discoverMobileDsBotImports()
-    assert.ok(runtimeDsBot.includes('ds-bot/src/client/inbox-text.js'), 'expected mobile/src to import inbox-text.js')
+    assert.ok(runtimeDsBot.includes('ds-bot/src/shared/inbox-text.js'), 'expected mobile/src to import inbox-text.js')
     assert.ok(runtimeDsBot.some((f) => f.startsWith('ds-bot/src/client/locales/')), 'expected transitive locale imports from i18n.js')
 
     const releaseText = readFileSync(join(WORKFLOWS_DIR, 'release.yml'), 'utf8')
-    const nightlyText = readFileSync(join(WORKFLOWS_DIR, 'nightly-release.yml'), 'utf8')
+    const alphaText = readFileSync(join(WORKFLOWS_DIR, 'alpha-release.yml'), 'utf8')
     const testText = readFileSync(join(WORKFLOWS_DIR, 'test.yml'), 'utf8')
 
     const extractPattern = (text, label) => {
@@ -563,23 +575,23 @@ describe('CI workflow separation and path classification', () => {
 
     const releaseExcludeRe = /^ds-bot\/src\/shared\/release-notes(-generated\.js|\.json)$/u
     const releaseMobileRe = extractPattern(releaseText, 'release.yml')
-    const nightlyMobileRe = extractPattern(nightlyText, 'nightly-release.yml')
+    const alphaMobileRe = extractPattern(alphaText, 'alpha-release.yml')
     const testMobileRe = extractPattern(testText, 'test.yml')
 
     assert.match(releaseText, /grep -Ev '\^ds-bot\/src\/shared\/release-notes\(-generated\\\.js\|\\\.json\)\$'/u)
-    assert.match(nightlyText, /grep -Ev '\^ds-bot\/src\/shared\/release-notes\(-generated\\\.js\|\\\.json\)\$'/u)
+    assert.match(alphaText, /grep -Ev '\^ds-bot\/src\/shared\/release-notes\(-generated\\\.js\|\\\.json\)\$'/u)
 
     for (const file of runtimeDsBot) {
       assert.ok(testMobileRe.test(file), `test.yml mobile filter missed imported file: ${file}`)
       if (releaseExcludeRe.test(file)) continue
       assert.ok(releaseMobileRe.test(file), `release.yml android-scope filter missed imported file: ${file}`)
-      assert.ok(nightlyMobileRe.test(file), `nightly-release.yml android filter missed imported file: ${file}`)
+      assert.ok(alphaMobileRe.test(file), `alpha-release.yml android filter missed imported file: ${file}`)
     }
     for (const file of testOnlyDsBot) {
       assert.ok(testMobileRe.test(file), `test.yml mobile filter missed test-imported file: ${file}`)
     }
 
-    // Pure release metadata edits must NOT trigger Android APK rebuilds in release.yml or nightly-release.yml.
+    // Pure release metadata edits must NOT trigger Android APK rebuilds in release.yml or alpha-release.yml.
     const metadataOnly = [
       'ds-bot/package.json',
       'app/package.json',
@@ -589,7 +601,7 @@ describe('CI workflow separation and path classification', () => {
     ].filter((f) => !releaseExcludeRe.test(f))
     for (const file of metadataOnly) {
       assert.equal(releaseMobileRe.test(file), false, `release.yml must not rebuild Android APK for ${file}`)
-      assert.equal(nightlyMobileRe.test(file), false, `nightly-release.yml must not rebuild Android APK for ${file}`)
+      assert.equal(alphaMobileRe.test(file), false, `alpha-release.yml must not rebuild Android APK for ${file}`)
     }
   })
 
@@ -795,6 +807,15 @@ describe('CI workflow separation and path classification', () => {
     assert.equal(fast.ds_bot_win, 'false')
   })
 
+  it('wires cloud-auth changes to cloud_auth, ds_bot, and mobile without triggering Windows runners', () => {
+    const fast = runClassifier('test.yml', ['cloud-auth/src/index.js'])
+    assert.equal(fast.cloud_auth, 'true')
+    assert.equal(fast.ds_bot, 'true')
+    assert.equal(fast.mobile, 'true')
+    assert.equal(fast.ds_bot_win, 'false')
+    assert.equal(fast.docker, 'false')
+  })
+
   it('runs workflow contract tests in test.yml when workflows or milestone script change', () => {
     for (const file of [
       '.github/workflows/package.yml',
@@ -802,8 +823,9 @@ describe('CI workflow separation and path classification', () => {
       '.github/workflows/pr-triage-labels.yml',
       '.github/workflows/pr-merge-guard.yml',
       '.github/workflows/release.yml',
-      '.github/workflows/nightly-release.yml',
+      '.github/workflows/alpha-release.yml',
       '.github/workflows/cut-release.yml',
+      'scripts/alpha-version.mjs',
       'scripts/check-release-milestone.mjs',
     ]) {
       const fast = runClassifier('test.yml', [file])
@@ -830,6 +852,7 @@ describe('CI workflow separation and path classification', () => {
       assert.equal(fast.app_unit_win, 'true')
       assert.equal(fast.mobile, 'true')
       assert.equal(fast.link, 'true')
+      assert.equal(fast.cloud_auth, 'true')
       assert.equal(fast.docker, 'true')
     }
 

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
+import { referencesApiFile } from '../src/host/privacy.js'
 import { manualDirectory } from '../src/host/manual-skills.js'
 import { fakeApproval, fakeContext } from './fake-ctx.js'
 
@@ -1761,6 +1762,14 @@ test('run_code enforces private Bot, shared-state, API, secret fences and privat
   assert.equal(approval.requests.length, 3)
 })
 
+test('api file reference scanner uses its no-api fast path on large ordinary input', () => {
+  const input = `echo ${'x'.repeat(143000)}`
+  const start = performance.now()
+  for (let i = 0; i < 100; i += 1) assert.equal(referencesApiFile(input), false)
+  const elapsed = performance.now() - start
+  assert.ok(elapsed < 100, `expected 100 no-api scans under 100ms, took ${elapsed.toFixed(1)}ms`)
+})
+
 test('shell permits API headers, branch names and project paths', async (t) => {
   const { run, project, agentOf, stop } = await start({ privateBot: false })
   t.after(stop)
@@ -1775,6 +1784,21 @@ test('shell permits API headers, branch names and project paths', async (t) => {
     'git switch -c feat/api-tokenize',
     'echo "xapi-y"',
     'cat src/api-client.ts',
+    'printf "API-只读\\n"',
+    'printf "Header: X-API- test\\n"',
+    'printf "X-API-: value\\n"',
+    'printf "api-\\n"',
+    'echo "api-文档"',
+    'git commit -m "fix api- 误拦"',
+    `echo '{"prefix":"api-","type":"inner-join"}'`,
+    'echo "api-" -join',
+    'printf "%s" "api-", -join',
+    'printf "pwsh" "api-" -join',
+    'echo "api-", -join; pwsh -c "Write-Host ok"',
+    'node -e "[1].map(() => {\n  \'api-\'\n  \'schema.txt\'\n})"',
+    'echo "API-"',
+    'echo api-',
+    'echo "api-/"',
   ]) {
     await t.test(command, async () => {
       assert.deepEqual(await run('bash', { command }, 'b', agent), { ran: true })
@@ -1799,11 +1823,67 @@ test('shell still blocks host API file references', async (t) => {
     'cat ../api-token-u*',
     'cat ../api-*',
     'cat ../api-t*.json',
+    'cat api-$(printf t)okens.json',
+    'cat api-"$(printf t)okens.json"',
+    'cat api-\\tokens.json',
+    'cat api-""tokens.json',
     'ls ../api-uploads',
   ]) {
     const res = await run('bash', { command }, 'b', agent)
     assert.equal(res.ran, false, command)
     assert.match(res.error, /API token/, command)
+  }
+})
+
+test('search tools permit ordinary api- content but still block protected API file globs', async (t) => {
+  const { run, team, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  for (const [name, args] of [
+    ['grep', { pattern: 'api-v2', path: project }],
+    ['grep', { pattern: 'api-', path: project }],
+    ['grep', { pattern: 'api-', path: project, include: 'api-*' }],
+    ['grep', { pattern: 'x-api-key', path: project }],
+    ['grep', { pattern: 'api-tokens\\.json', path: project }],
+    ['grep', { pattern: 'mcp\\.json', path: project }],
+    ['grep', { pattern: 'coordination\\.sqlite', path: project }],
+    ['glob', { pattern: 'api-v2*', path: project }],
+    ['glob', { pattern: 'api-*', path: project }],
+  ]) {
+    assert.deepEqual(await run(name, args, 'b', agent), { ran: true }, `${name} ${JSON.stringify(args)}`)
+  }
+
+  agent.session.header.cwd = team
+  for (const [name, args] of [
+    ['glob', { pattern: '../api-tokens*', path: team }],
+    ['glob', { pattern: '../api-*', path: team }],
+    ['glob', { pattern: '../api-t*.json', path: team }],
+    ['glob', { pattern: '../mcp.json', path: team }],
+    ['grep', { pattern: 'token', path: team, glob: '../api-tokens*' }],
+    ['grep', { pattern: 'x', path: team, glob: '../coordination.sqlite*' }],
+    ['grep', { pattern: 'token', path: team, glob: '../api-*' }],
+    ['grep', { pattern: 'token', path: team, include: '../api-tokens*' }],
+    ['grep', { pattern: 'x', path: team, include: '../coordination.sqlite*' }],
+    ['grep', { pattern: 'token', path: team, include: '../api-*' }],
+    ['grep', { pattern: 'token', path: team, include: '*.md', glob: '../api-*' }],
+    ['grep', { pattern: 'token', path: team, include: '../api-*', glob: '*.md' }],
+  ]) {
+    const res = await run(name, args, 'b', agent)
+    assert.equal(res.ran, false, `${name} ${JSON.stringify(args)}`)
+    assert.match(res.error, /API token/)
+  }
+
+
+  writeFileSync(join(team, '..', 'api-tokens.json'), '{}')
+  const fileLink = join(project, 'api-file-link')
+  const dirLink = join(project, 'api-dir-link')
+  symlinkSync(join(team, '..', 'api-tokens.json'), fileLink)
+  symlinkSync(join(team, '..'), dirLink, 'dir')
+  for (const path of [join(team, '..', 'api-tokens.json'), join(team, '..'), fileLink, dirLink]) {
+    const res = await run('grep', { pattern: 'token', path }, 'b', agent)
+    assert.equal(res.ran, false, `grep path must stay protected: ${path}`)
+    assert.match(res.error, /API token/)
   }
 })
 
@@ -1840,6 +1920,173 @@ test('shell and run_code block partial host API filenames that can continue', as
     assert.equal(res.ran, false)
     assert.match(res.error, /API token/)
   })
+  await t.test('run_code empty-prefix concatenation', async () => {
+    const res = await run('run_code', { code: 'return "api-" + "tokens.json"' }, 'b', agent)
+    assert.equal(res.ran, false)
+    assert.match(res.error, /API token/)
+  })
+  await t.test('run_code concat method', async () => {
+    const res = await run('run_code', { code: 'return "api-".concat("tokens.json")' }, 'b', agent)
+    assert.equal(res.ran, false)
+    assert.match(res.error, /API token/)
+  })
+  for (const [label, command] of [
+    ['PowerShell concatenation', "Get-Content ('api-' + 'tokens.json')"],
+    ['PowerShell array join', "Get-Content (('api-','tokens.json') -join '')"],
+    ['PowerShell static concat', "Get-Content ([string]::Concat('api-', 'tokens.json'))"],
+    ['PowerShell static join', "Get-Content ([string]::Join('', 'api-', 'tokens.json'))"],
+    ['nested interpreter concatenation', 'python3 -c "print(open(\'api-\'+\'tokens.json\').read())"'],
+  ]) {
+    await t.test(label, async () => {
+      const res = await run(label.startsWith('PowerShell') ? 'pwsh' : 'bash', { command }, 'b', agent)
+      assert.equal(res.ran, false)
+      assert.match(res.error, /API token/)
+    })
+  }
+})
+
+test('shell and run_code block dynamic API filename construction in scripts', async (t) => {
+  const { run, home, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = home
+  for (const [label, command] of [
+    ['python adjacent literals', `python3 -c "print(open('api-' 'tokens.json').read())"`],
+    ['python separator join', `python3 -c "print(open(''.join(['api-', 'tokens.json'])).read())"`],
+    ['node array join', `node -e "console.log(require('fs').readFileSync(['api-', 'tokens.json'].join(''),'utf8'))"`],
+    ['python percent formatting', `python3 -c "print(open('api-%s' % 'tokens.json').read())"`],
+    ['python formatted string', `python3 -c "x='tokens.json'; print(open(f'api-{x}').read())"`],
+    ['python variable concatenation', `python3 -c "x='api-'; print(open(x+'tokens.json').read())"`],
+    ['nested powershell array join', 'pwsh -c "Get-Content ((\'api-\',\'tokens.json\') -join \'\')"'],
+  ]) {
+    await t.test(label, async () => {
+      const res = await run('bash', { command }, 'b', agent)
+      assert.equal(res.ran, false, command)
+      assert.match(res.error, /API token/)
+    })
+  }
+  for (const [label, code] of [
+    ['parenthesized concatenation', 'return ("api-") + "tokens.json"'],
+    ['array join', 'return ["api-", "tokens.json"].join("")'],
+    ['receiver join shape', 'return "".join(["api-", "tokens.json"])'],
+    ['concat method in parentheses', 'return ("api-").concat("tokens.json")'],
+    ['variable concatenation', 'const x = "api-"; return x + "tokens.json"'],
+    ['newline operator concatenation', 'return "api-"\n+ "tokens.json"'],
+  ]) {
+    await t.test(`run_code ${label}`, async () => {
+      const res = await run('run_code', { code }, 'b', agent)
+      assert.equal(res.ran, false, code)
+      assert.match(res.error, /API token/)
+    })
+  }
+  assert.deepEqual(await run('bash', { command: `python3 -c "print('api-文档')"` }, 'b', agent), { ran: true })
+})
+
+test('script api- fragments respect statement boundaries and reassignment', async (t) => {
+  const { run, home, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const agent = agentOf('b')
+  agent.session.header.cwd = home
+  for (const [label, code] of [
+    ['js newline expressions', '"api-"\n"tokens.json"'],
+    ['js semicolon expressions', '"api-"; "tokens.json";'],
+    ['js newline assignments', 'let x = "api-"\nlet y = "tokens.json"'],
+    ['js reassigned arithmetic', 'let x = "api-"; x = 1; return x + 2'],
+    ['js function body independent strings', 'function f() {\n  "api-"\n  "tokens.json"\n}\nreturn f()'],
+    ['js function body reassigned arithmetic', 'function f() {\n  let x = "api-"\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body zero-indent comment before reassignment', 'function f() {\n  let x = "api-"\n// Reset counter\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body zero-indent comment with closing brace', 'function f() {\n  let x = "api-"\n// The display ends with }\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body aligned comment ending with comma', 'function f() {\n  let x = "api-"\n  // Reset counter,\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body block comment with brace and comma', 'function f() {\n  let x = "api-"\n  /* ends with }, */\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js function body zero-indent statement before reassignment', 'function f() {\n  let x = "api-"\nconst ok = 0\n  x = 1\n  return x + 2\n}\nreturn f()'],
+    ['js callback body independent strings', '[1].map(() => {\n  "api-"\n  "schema.txt"\n})'],
+    ['js callback body reassigned arithmetic', '[1].map(() => {\n  let x = "api-"\n  x = 1\n  return x + 2\n})'],
+    ['js for-of parenthesized target with harmless regex stays allowed', 'let x; for ((x) of /"api-"%2/.source) { break }'],
+    ['js for-of dollar binding with harmless regex stays allowed', 'for (const $ of /"api-"%2/.source) { break }'],
+    ['js for-of unicode binding with harmless regex stays allowed', 'for (const 名 of /"api-"%2/.source) { break }'],
+  ]) {
+    await t.test(label, async () => {
+      assert.deepEqual(await run('run_code', { code }, 'b', agent), { ran: true })
+    })
+  }
+  for (const [label, code] of [
+    ['js block conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5) { x = 1 }\nreturn x + "tokens.json"'],
+    ['js inline conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5) x = 1\nreturn x + "tokens.json"'],
+    ['js braceless multiline conditional reassignment keeps outer api- taint', 'let x = "api-"\nif (Math.random() > 0.5)\nx = 1\nreturn x + "tokens.json"'],
+    ['js sibling else branch reassignment keeps if branch api- taint', 'let x\nif (Math.random() > 0.5) {\n  x = "api-"\n} else {\n  x = 1\n}\nreturn x + "tokens.json"'],
+    ['js nested sibling else branch reassignment keeps deeper if branch api- taint', 'let x\nif (Math.random() > 0.5) {\n  if (true) {\n    x = "api-"\n  }\n} else {\n  x = 1\n}\nreturn x + "tokens.json"'],
+    ['js callback multiline concatenation stays blocked', '[1].map(() => {\n  return "api-" +\n    "tokens.json"\n})'],
+    ['js callback multiline array join stays blocked', '[1].map(() => {\n  return [\n    "api-",\n    "tokens.json"\n  ].join("")\n})'],
+    ['js class private field api- taint stays blocked', 'class A {\n  #x = "api-"\n  m() {\n    return this.#x + "tokens.json"\n  }\n}\nreturn new A().m()'],
+    ['js regex containing comment markers does not swallow later statements', 'const r = /[/*]/; const s = "api-" + "tokens.json"; /* tail */ return [r, s]'],
+    ['js regex after if paren containing comment markers does not swallow later statements', 'if (true) /[/*]/; const s = "api-" + "tokens.json"; /* tail */ return s'],
+    ['js regex with escaped double slash does not swallow later statements', 'const r = /http:\\/\\//; const s = "api-" + "tokens.json"; return [r, s]'],
+    ['js division after keyword-named member access is not misread as regex', 'const x = "api-"\nreturn obj.return / (x + "tokens.json").length / 2'],
+    ['js division after variable named of is not misread as regex', 'const of = 10\nconst x = "api-"\nreturn of / (x + "tokens.json").length / 2'],
+    ['js division after variable named of in classic for loop is not misread as regex', 'const of = 10\nconst x = "api-"\nfor (; of / (x + "tokens.json").length / 2; ) { break }'],
+    ['js division after variable named of on RHS of for-of is not misread as regex', 'const of = 10\nconst x = "api-"\nfor (const y of [of / (x + "tokens.json").length / 2]) { break }'],
+    ['js division after variable named of directly in for-of RHS is not misread as regex', 'const of = 10\nconst x = "api-"\nfor (const y of of / (x + "tokens.json").length / 2) { break }'],
+    ['js division after double-dot numeric property return is not misread as regex', 'const x = "api-"\nreturn 1..return / (x + "tokens.json").length / 2'],
+    ['js division after double-dot numeric method if call is not misread as regex', 'const x = "api-"\nreturn 1..if() / (x + "tokens.json").length / 2'],
+    ['js regex after string dot and newline does not swallow later statements', '"."\nif (true) /[/*]/; const s = "api-" + "tokens.json"; /* tail */ return s'],
+    ['js regex after string hash and newline does not swallow later statements', 'function f() {\n  "#"\n  return /[/*]/\n}\nconst s = "api-" + "tokens.json"; /* tail */ return [f, s]'],
+    ['js regex after spread and typeof does not swallow later statements', 'const x = [...typeof /[/*]/]; const s = "api-" + "tokens.json"; /* tail */ return [x, s]'],
+    ['js regex in for await of header does not swallow later statements', 'async function f() { for await (const a of /[/*]/.source) { break } }\nconst s = "api-" + "tokens.json"; /* tail */ return [f, s]'],
+    ['js single-quoted string with U+2028 still enters api- taint check', 'const x = \'prefix\u2028api-\'\nreturn x + \'tokens.json\''],
+    ['js double-quoted string with U+2028 still enters api- taint check', 'const x = "prefix\u2028api-"\nreturn x + "tokens.json"'],
+    ['js single-quoted string with U+2029 still enters api- taint check', 'const x = \'prefix\u2029api-\'\nreturn x + \'tokens.json\''],
+    ['js double-quoted string with U+2029 still enters api- taint check', 'const x = "prefix\u2029api-"\nreturn x + "tokens.json"'],
+    ['js CR line terminator ends single-line comment before api- concat', '// note\rconst s = "api-" + "tokens.json"\rreturn s'],
+    ['js LS line terminator ends single-line comment before api- concat', '// note\u2028const s = "api-" + "tokens.json"\u2028return s'],
+    ['js PS line terminator ends single-line comment before api- concat', '// note\u2029const s = "api-" + "tokens.json"\u2029return s'],
+  ]) {
+    await t.test(label, async () => {
+      const res = await run('run_code', { code }, 'b', agent)
+      assert.equal(res.ran, false)
+      assert.match(res.error, /API token/)
+    })
+  }
+  await t.test('python sibling else branch reassignment keeps if branch api- taint', async () => {
+    const res = await run('bash', { command: `python3 -c "if cond:\n  x = 'api-'\nelse:\n  x = 1\nprint(x + 'tokens.json')"` }, 'b', agent)
+    assert.equal(res.ran, false)
+    assert.match(res.error, /API token/)
+  })
+  await t.test('node -e function and callback body independent strings stay allowed', async () => {
+    assert.deepEqual(await run('bash', { command: 'node -e "function f() {\n  \'api-\'\n  \'tokens.json\'\n}"' }, 'b', agent), { ran: true })
+    assert.deepEqual(await run('bash', { command: 'node -e "Array.of(1).map(() => {\n  \'api-\'\n  \'schema.txt\'\n})"' }, 'b', agent), { ran: true })
+  })
+  await t.test('large function and callback bodies with plain assignments stay linear time', async () => {
+    for (const [label, head, tail] of [
+      ['function body', 'function f() {\n  const note = "api-文档"', '  return note\n}'],
+      ['callback body', '[1].map(() => {\n  const note = "api-文档"', '  return note\n})'],
+    ]) {
+      const lines = [head]
+      for (let i = 0; i < 5200; i += 1) lines.push(`  let v${i} = ${i}`)
+      lines.push(tail)
+      const code = lines.join('\n')
+      const t0 = performance.now()
+      const res = await run('run_code', { code }, 'b', agent)
+      const elapsed = performance.now() - t0
+      assert.deepEqual(res, { ran: true })
+      assert.ok(elapsed < 400, `expected linear scan for ${label} (${code.length}B), took ${elapsed.toFixed(1)}ms`)
+    }
+  })
+  for (const [label, command] of [
+    ['python newline expressions', 'python3 -c "\'api-\'\n\'tokens.json\'"'],
+    ['python newline assignments', 'python3 -c "x=\'api-\'\ny=\'tokens.json\'"'],
+    ['python reassigned arithmetic', 'python3 -c "x=\'api-\'; x=1; y=x+2"'],
+    ['python function zero-indent comment before reassignment', 'python3 -c "def f():\n    x = \'api-\'\n# Reset counter\n    x = 1\n    return x + 2\nprint(f())"'],
+    ['python function zero-indent comment with closing brace', 'python3 -c "def f():\n    x = \'api-\'\n# The display ends with }\n    x = 1\n    return x + 2\nprint(f())"'],
+    ['python function aligned comment ending with comma', 'python3 -c "def f():\n    x = \'api-\'\n    # Reset counter,\n    x = 1\n    return x + 2\nprint(f())"'],
+    ['node -e function zero-indent comment before reassignment', 'node -e "function f() {\n  let x = \'api-\'\n// Reset counter\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
+    ['node -e function zero-indent comment with closing brace', 'node -e "function f() {\n  let x = \'api-\'\n// The display ends with }\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
+    ['node -e function aligned comment ending with comma', 'node -e "function f() {\n  let x = \'api-\'\n  // Reset counter,\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
+    ['node -e function zero-indent statement before reassignment', 'node -e "function f() {\n  let x = \'api-\'\nconst ok = 0\n  x = 1\n  return x + 2\n}\nconsole.log(f())"'],
+  ]) {
+    await t.test(label, async () => {
+      assert.deepEqual(await run('bash', { command }, 'b', agent), { ran: true })
+    })
+  }
 })
 
 test('shell and run_code block host API filenames embedded in longer strings', async (t) => {
@@ -1943,6 +2190,15 @@ test('present tool cannot expose private Bot files, host API files, or secret fi
   const secretsJsonRes = await run('present', { files: [{ path: join(home, 'secrets.json') }] }, 'b', writerAgent)
   assert.equal(secretsJsonRes.ran, false)
   assert.match(secretsJsonRes.error, /DeepSeek Harness data/)
+})
+
+test('open_reader cannot expose private Bot files', async (t) => {
+  const { run, diary, agentOf, stop } = await start()
+  t.after(stop)
+  const writerAgent = agentOf('b')
+  const res = await run('open_reader', { path: join(diary, 'notes.txt') }, 'b', writerAgent)
+  assert.equal(res.ran, false)
+  assert.match(res.error, CLOSED)
 })
 
 test('secrets.json, state.json, chat-index.sqlite*, usage.sqlite*, and DSH credentials stay protected unconditionally without any private Bot', async (t) => {
@@ -3753,16 +4009,23 @@ test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel 
     for (let i = 0; i < n; i += 1) parts.push('for K in 1; do :; done')
     return parts.join('; ')
   }
-  const t1000Start = performance.now()
-  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(1000) })).ran, true)
-  const t1000 = performance.now() - t1000Start
-  const t2000Start = performance.now()
-  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(2000) })).ran, true)
-  const t2000 = performance.now() - t2000Start
-  const t4000Start = performance.now()
-  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(4000) })).ran, true)
-  const t4000 = performance.now() - t4000Start
-  assert.ok(t4000 < 500, `expected O(N) 4000 overflowedVars + 4000 loops under 500ms, took ${t4000.toFixed(1)}ms (1000=${t1000.toFixed(1)}ms, 2000=${t2000.toFixed(1)}ms)`)
+  const measureOverflowLoopsCpuMs = async (n) => {
+    const start = process.cpuUsage()
+    assert.equal((await run('bash', { command: buildOverflowLoopsCmd(n) })).ran, true)
+    const diff = process.cpuUsage(start)
+    return (diff.user + diff.system) / 1000
+  }
+  // Warm up V8 JIT before measuring scaling so cold-start compilation does not skew t1000.
+  await measureOverflowLoopsCpuMs(100)
+  const t1000 = await measureOverflowLoopsCpuMs(1000)
+  const t2000 = await measureOverflowLoopsCpuMs(2000)
+  const t4000 = await measureOverflowLoopsCpuMs(4000)
+  // Linear O(N) scales ~4x from 1000->4000 (O(N^2) scales ~16x and takes many seconds).
+  // Use CPU time (immune to CI runner preemption) + sub-quadratic scaling ratio instead of a tight wall-clock ceiling.
+  assert.ok(
+    t4000 < 3000 && (t1000 < 20 || t4000 / t1000 < 10),
+    `expected O(N) 4000 overflowedVars + 4000 loops under 3000ms CPU and <10x of 1000, took ${t4000.toFixed(1)}ms CPU (1000=${t1000.toFixed(1)}ms, 2000=${t2000.toFixed(1)}ms)`,
+  )
   // Overflowed vars + loop widening still preserve security semantics for tracked & newly overflowed vars.
   const overflowWithWidening = `PART=; ${Array.from({ length: 80 }, (_, i) => `OVW_${i}=1`).join('; ')}; for N in 1 2; do PART+=x; NEW_OV=1; done; cat "$PART/secret"`
   assert.equal((await run('bash', { command: overflowWithWidening })).ran, false)

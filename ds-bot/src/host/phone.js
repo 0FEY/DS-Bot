@@ -24,17 +24,92 @@ import {
   sealPushEnvelope,
 } from '../../link.js'
 import { BROWSER_ALLOWED } from '../shared/browser-endpoints.js'
+import {
+  DEFAULT_CLOUD_AUTH_ISSUER,
+  canSendCloudTokenToRelay,
+  isOfficialRelayUrl,
+  isRelayTrustedForIssuer,
+  normalizeStrictIssuer,
+  relayAuthInfoUrl,
+} from '../shared/cloud-auth-issuer.js'
 import { computerOnlyError, unclassifiedRemoteError } from '../shared/remote-endpoints.js'
 
 const FILE = 'phone.json'
 const SERVER = /^wss?:\/\/[^\s/?#@]+(\/[^\s?#]*)?$/i
+const AUTH_INFO_CACHE_MS = 30_000
+const AUTH_INFO_TIMEOUT_MS = 5_000
 const MAX_PUSH_QUEUE = 16
 const PUSH_TIMEOUT_MS = 5_000
 const PUSH_TEXT_MAX_BYTES = 600
 const PUSH_NAME_MAX_BYTES = 120
 const PUSH_HOST_MAX_BYTES = 80
 export const DEFAULT_SERVER = `wss://relay.dsbot.app${LINK_PATH}`
-export { BROWSER_ALLOWED }
+export { BROWSER_ALLOWED, canSendCloudTokenToRelay, isRelayTrustedForIssuer, relayAuthInfoUrl }
+
+async function fetchIssuerTrustedRelays(authIssuer, { fetchFn = fetch, cache, now = () => Date.now() } = {}) {
+  const key = `trusted:${authIssuer}`
+  if (cache) {
+    const cached = cache.get(key)
+    if (cached && now() - cached.at < AUTH_INFO_CACHE_MS) return cached.relays
+  }
+  try {
+    const res = await fetchFn(`${authIssuer}/v1/providers`, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(AUTH_INFO_TIMEOUT_MS),
+    })
+    if (res.ok) {
+      const json = await res.json().catch(() => null)
+      const relays = Array.isArray(json?.trustedRelays)
+        ? json.trustedRelays.map(entry => normalizeStrictIssuer(entry)).filter(Boolean)
+        : []
+      cache?.set(key, { at: now(), relays })
+      return relays
+    }
+  } catch { /* fail closed: no extra trusted relays */ }
+  return []
+}
+
+export async function resolveRelayCloudIssuer(rawUrl, { fetchFn = fetch, bypassCache = false, cache, now = () => Date.now(), sessionIssuer } = {}) {
+  const infoUrl = relayAuthInfoUrl(rawUrl)
+  if (!infoUrl) return null
+  const normalizedSession = sessionIssuer !== undefined ? normalizeStrictIssuer(sessionIssuer) : null
+  if (sessionIssuer !== undefined && normalizedSession === null) return null
+  const cacheKey = normalizedSession ? `${infoUrl}|${normalizedSession}` : infoUrl
+  if (!bypassCache && cache) {
+    const cached = cache.get(cacheKey)
+    if (cached && now() - cached.at < AUTH_INFO_CACHE_MS) return cached.issuer
+  }
+  try {
+    const res = await fetchFn(infoUrl, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(AUTH_INFO_TIMEOUT_MS),
+    })
+    if (res.ok) {
+      const json = await res.json().catch(() => null)
+      const mode = json?.authMode === 'required' || json?.authMode === 'optional' ? json.authMode : 'off'
+      const advertisedIssuer = mode === 'off' ? null : normalizeStrictIssuer(json?.authIssuer)
+      let trustedIssuer = null
+      if (advertisedIssuer !== null && (normalizedSession === null || advertisedIssuer === normalizedSession)) {
+        if (isRelayTrustedForIssuer(rawUrl, advertisedIssuer)) {
+          trustedIssuer = advertisedIssuer
+        } else {
+          // Relay claims an issuer on a different origin/host: verify directly with the
+          // authoritative issuer's /v1/providers trustedRelays list before trusting it.
+          const relays = await fetchIssuerTrustedRelays(advertisedIssuer, { fetchFn, cache, now })
+          if (isRelayTrustedForIssuer(rawUrl, advertisedIssuer, relays)) {
+            trustedIssuer = advertisedIssuer
+          }
+        }
+      }
+      cache?.set(cacheKey, { at: now(), issuer: trustedIssuer })
+      return trustedIssuer
+    }
+  } catch { /* fall through to fail-closed / official-relay fallback */ }
+  if (isOfficialRelayUrl(rawUrl) && (normalizedSession === null || normalizedSession === DEFAULT_CLOUD_AUTH_ISSUER)) {
+    return DEFAULT_CLOUD_AUTH_ISSUER
+  }
+  return null
+}
 
 function trimUtf8(value, maxBytes) {
   const str = String(value ?? '')
@@ -134,10 +209,11 @@ const invalid = message => Object.assign(new Error(message), { code: 'bot/invali
 export function remoteState(state, { browser = false } = {}) {
   if (!state || typeof state !== 'object') return state
   let next = state
-  if (Object.hasOwn(next, 'userQuestions') || Object.hasOwn(next, 'sessionQueues')) {
+  if (Object.hasOwn(next, 'userQuestions') || Object.hasOwn(next, 'sessionQueues') || Object.hasOwn(next, 'cloudAuth')) {
     next = { ...next }
     delete next.userQuestions
     delete next.sessionQueues
+    delete next.cloudAuth
   }
   if (next.phone && Object.hasOwn(next.phone, 'pairing')) {
     const phone = { ...next.phone }
@@ -174,7 +250,7 @@ function remoteFolders(value) {
   return copy
 }
 
-export function install(rt) {
+export function install(rt, { fetchFn } = {}) {
   const path = join(rt.home, FILE)
   let data
   let registry
@@ -188,6 +264,21 @@ export function install(rt) {
   const pushQueues = new Map()
   const pushDraining = new Set()
   let pushAbort = new AbortController()
+  // In-memory version of each device's push registration, deviceId → { version, endpoint }.
+  // A push delivery to a rotated-away endpoint can finish after the phone registered its
+  // new one, so a 404/410 only evicts when the live registration still is the version the
+  // request went out with. Kept out of phone.json: a registration loaded from disk lazily
+  // gets the next version on first use, which is fine because nothing older is in flight.
+  const pushRegistrations = new Map()
+  let pushVersionCounter = 0
+
+  const pushVersionFor = (device) => {
+    const known = pushRegistrations.get(device.deviceId)
+    if (known !== undefined && known.endpoint === device.push.endpoint) return known
+    const fresh = { version: ++pushVersionCounter, endpoint: device.push.endpoint }
+    pushRegistrations.set(device.deviceId, fresh)
+    return fresh
+  }
 
   const hasPushDevices = () => registry?.list().some(entry => entry.kind === 'phone' && entry.push !== undefined) === true
 
@@ -196,6 +287,8 @@ export function install(rt) {
   }
 
   const deliverPush = async (device, notice, urgency, signal) => {
+    const registration = device.push
+    const sentWith = registration === undefined ? undefined : pushVersionFor(device)
     const hostIdentity = identity()
     const boot = rt.noticeCursor?.()?.boot
     const compactNotice = {
@@ -209,11 +302,11 @@ export function install(rt) {
       ...(typeof boot === 'string' ? { boot } : {}),
       notice: compactNotice,
     })
-    if (device.push.kind === 'unifiedpush') {
+    if (registration?.kind === 'unifiedpush') {
       const bodyText = JSON.stringify(envelope)
       let status = 0
       if (typeof rt.pushFetch === 'function') {
-        const response = await rt.pushFetch(device.push.endpoint, {
+        const response = await rt.pushFetch(registration.endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json', ttl: '86400', urgency },
           body: bodyText,
@@ -224,7 +317,7 @@ export function install(rt) {
         await response.body?.cancel?.().catch(() => {})
       } else {
         const res = await postUnifiedPush(
-          device.push.endpoint,
+          registration.endpoint,
           bodyText,
           urgency,
           signal,
@@ -234,9 +327,18 @@ export function install(rt) {
         status = res.status
       }
       if (status === 404 || status === 410) {
-        registry?.setPush(device.deviceId, undefined)
-        clearPushQueue(device.deviceId)
-        reconcileFeed()
+        // The endpoint answered Gone, but this delivery may have started before the phone
+        // rotated or dropped its subscription: a newer registration must survive the late
+        // answer. Evict only when the live registration still is the version and endpoint
+        // this request went out with, and leave the queue alone when it is not.
+        const current = registry?.list().find(entry => entry.deviceId === device.deviceId)
+        const live = current?.push === undefined ? undefined : pushRegistrations.get(device.deviceId)
+        if (live !== undefined && live.version === sentWith.version && live.endpoint === sentWith.endpoint && current.push.endpoint === sentWith.endpoint) {
+          registry?.setPush(device.deviceId, undefined)
+          pushRegistrations.delete(device.deviceId)
+          clearPushQueue(device.deviceId)
+          reconcileFeed()
+        }
       }
     }
   }
@@ -361,6 +463,9 @@ export function install(rt) {
     if (endpoint === 'approval-answer' && payload?.choice === 'always') {
       return { code: 'bot/refused', message: 'Always allow is available on the computer', details: {} }
     }
+    if (endpoint === 'computer-app-answer' && payload?.answer === 'full') {
+      return { code: 'bot/refused', message: 'Full access is available on the computer', details: {} }
+    }
     if (endpoint === 'image' && hasParentArg(payload)) {
       return device.kind !== 'phone'
         ? BROWSER_DENIED
@@ -394,11 +499,16 @@ export function install(rt) {
         return { ok: false, error: { code: 'bot/invalid', message: 'Push endpoint must be a valid https:// URL', details: {} } }
       }
       registry.setPush(device.deviceId, { kind: 'unifiedpush', endpoint: payload.endpoint, updatedAt: Date.now() })
+      pushRegistrations.set(device.deviceId, { version: ++pushVersionCounter, endpoint: payload.endpoint })
       reconcileFeed()
+      // Notices queued before this registration may have been waiting on a delivery that
+      // the old endpoint never finished; the new endpoint can carry them now.
+      drainPushQueue(device.deviceId)
       return { ok: true, value: { registered: true, kind: 'unifiedpush' } }
     }
     if (endpoint === 'push-unregister') {
       registry.setPush(device.deviceId, undefined)
+      pushRegistrations.delete(device.deviceId)
       clearPushQueue(device.deviceId)
       reconcileFeed()
       return { ok: true, value: { registered: false } }
@@ -416,6 +526,7 @@ export function install(rt) {
     return state === undefined ? result : { ...result, state: remoteState(state, { browser }) }
   }
 
+  const authInfoCache = new Map()
   const stop = () => {
     const running = link
     link = null
@@ -436,10 +547,30 @@ export function install(rt) {
     const want = data.on === true && serve !== null && blocked === undefined
     if (link !== null && (!want || linkServer !== serverUrl())) void stop()
     if (!want || link !== null) return
+    const targetServer = serverUrl()
+    const allowCloudToken = canSendCloudTokenToRelay(targetServer)
     link = new HostLink({
-      url: serverUrl(),
+      url: targetServer,
       identity: identity(),
       accessToken: data.accessToken,
+      ...(allowCloudToken ? {
+        getAccountToken: async (opts) => {
+          const view = rt.cloudAuthView?.()
+          if (!view?.signedIn || !view.issuer) return undefined
+          const expectedIssuer = await resolveRelayCloudIssuer(targetServer, {
+            fetchFn: fetchFn ?? fetch,
+            bypassCache: opts?.forceRefresh === true,
+            cache: authInfoCache,
+            sessionIssuer: view.issuer,
+          })
+          if (!expectedIssuer || expectedIssuer !== view.issuer) return undefined
+          return rt.cloudAuthToken?.({ ...opts, issuer: expectedIssuer })
+        },
+      } : {}),
+      onAuthError: () => {
+        authInfoCache.clear()
+        rt.notifyLive?.()
+      },
       name: hostname(),
       admits: (deviceId, key) => registry.admits(deviceId, key),
       authorize: (deviceId, key, hello) => registry.authorize(deviceId, key, hello),
@@ -450,21 +581,35 @@ export function install(rt) {
         readyCount = count
         reconcileFeed()
       },
+      onStatus: () => { rt.notifyLive?.() },
     })
     linkServer = serverUrl()
     link.start()
     reconcileFeed()
   }
 
+  rt.phoneOnCloudAuthChanged = () => {
+    authInfoCache.clear()
+    if (link === null) return
+    // Tear down and immediately reconnect whether signing in, switching accounts,
+    // or signing out so optional-mode sessions upgrade/downgrade and mid-handshake
+    // attempts never stall behind backoff.
+    link.reconnectNow()
+  }
+
   rt.phoneView = () => {
     reconcile()
     if (pairing !== null && !registry.pairingOpen()) pairing = null
     const connected = new Set(link?.connectedDevices() ?? [])
+    const authError = link?.authError
+    const authRequired = authError === 'ACCOUNT_AUTH_REQUIRED' || authError === 'ACCOUNT_AUTH_INVALID'
     const reason = blocked ?? link?.error
     return {
       server: serverUrl(),
       on: data.on === true,
       status: link?.status ?? 'off',
+      ...(authRequired ? { authRequired: true } : {}),
+      ...(authError ? { authError } : {}),
       ...(reason === undefined ? {} : { error: reason }),
       phones: registry.list().map(({ deviceId, name, pairedAt, kind, push }) => ({
         id: deviceId,
@@ -511,6 +656,7 @@ export function install(rt) {
       case 'phone-remove': {
         const id = String(body.id ?? '')
         if (!registry.revoke(id)) throw invalid('This phone is not paired')
+        pushRegistrations.delete(id)
         clearPushQueue(id)
         link?.disconnect(id)
         reconcileFeed()
