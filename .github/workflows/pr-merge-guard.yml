@@ -92,7 +92,8 @@ jobs:
                 repo,
                 username: lastActor,
               });
-              return perm?.permission === 'admin' || perm?.permission === 'maintain';
+              const role = String(perm?.role_name || '').toLowerCase();
+              return perm?.permission === 'admin' || role === 'admin' || role === 'maintain';
             }
 
             async function fetchOpenMilestones() {

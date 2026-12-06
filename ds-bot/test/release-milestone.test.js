@@ -412,26 +412,46 @@ describe('release milestone gate', () => {
     })
     assert.equal(unverifiedLabelBlocked.ok, false)
 
-    // Non-integer / invalid counts in allowlist or debt fail closed even with ui-slot-approved.
-    const invalidCountBlocked = evaluatePrMergeGuard({
+    // Non-integer / negative / array-surface / invalid counts in allowlist or debt fail closed even with ui-slot-approved.
+    for (const badHead of [
+      { allowed: { desktopComposerRoot: { 'component:CardDock': '2' } }, forbiddenLegacy: {} },
+      { allowed: { desktopComposerRoot: { 'component:CardDock': -1 } }, forbiddenLegacy: {} },
+      { allowed: { desktopComposerRoot: ['component:CardDock'] }, forbiddenLegacy: {} },
+    ]) {
+      const invalidCountBlocked = evaluatePrMergeGuard({
+        baseRef: 'dev',
+        labels: ['ui-slot-approved'],
+        prMilestoneTitle: 'v0.4.2',
+        currentVersion: '0.4.1',
+        milestones: openMilestones,
+        uiGuard: {
+          changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+          allowlistTouched: true,
+          baseAllowlist,
+          headAllowlist: badHead,
+          uiSlotApprovedVerified: true,
+        },
+      })
+      assert.equal(invalidCountBlocked.ok, false)
+      assert.match(invalidCountBlocked.summary, /invalid counts/)
+    }
+
+    const invalidDebtBlocked = evaluatePrMergeGuard({
       baseRef: 'dev',
       labels: ['ui-slot-approved'],
       prMilestoneTitle: 'v0.4.2',
       currentVersion: '0.4.1',
       milestones: openMilestones,
       uiGuard: {
-        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
-        allowlistTouched: true,
-        baseAllowlist,
-        headAllowlist: {
-          allowed: { desktopComposerRoot: { 'component:CardDock': '2' } },
-          forbiddenLegacy: {},
-        },
+        changedFiles: ['ds-bot/test/ui-architecture-debt.json'],
+        debtTouched: true,
+        baseDebt,
+        headDebt: { dialogs: { 'app/ui/src/a.js': { "role:'dialog'": -2 } } },
         uiSlotApprovedVerified: true,
       },
     })
-    assert.equal(invalidCountBlocked.ok, false)
-    assert.match(invalidCountBlocked.summary, /invalid counts/)
+    assert.equal(invalidDebtBlocked.ok, false)
+    assert.match(invalidDebtBlocked.summary, /invalid counts/)
   })
 
   it('verifies HTTP pagination, same-origin guard, dev-fixed issue detection, fork restricted-token fallback, and CLI exit codes', async (t) => {

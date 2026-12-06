@@ -664,8 +664,9 @@ export function resolveActiveDevMilestone(currentVersion, milestones = []) {
   return candidates[0] ?? null
 }
 
-function normalizeAllowedCounts(entry) {
+function normalizeAllowedCounts(entry, { allowArray = false } = {}) {
   if (Array.isArray(entry)) {
+    if (!allowArray) return { map: {}, invalid: true }
     const map = {}
     for (const slot of entry) map[String(slot)] = 1
     return { map, invalid: false }
@@ -758,8 +759,8 @@ export function evaluateUiGuardChanges({
       const headAllowed = headAllowlist.allowed
       let invalidCount = false
       for (const [surface, headEntry] of Object.entries(headAllowed)) {
-        const baseNorm = normalizeAllowedCounts(baseAllowed[surface])
-        const headNorm = normalizeAllowedCounts(headEntry)
+        const baseNorm = normalizeAllowedCounts(baseAllowed[surface], { allowArray: true })
+        const headNorm = normalizeAllowedCounts(headEntry, { allowArray: false })
         if (headNorm.invalid) {
           invalidCount = true
           expandedSlots.push(`${surface}:<invalid-schema>`)
