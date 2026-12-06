@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { ES } from '../src/client/locales/es.js'
 
 // The tool cells and the card docks, bundled once and rendered with a minimal React:
 // components run as plain functions, effects are collected and run on demand.
@@ -14,6 +15,8 @@ const { outputFiles } = await build({
       "export { QuestionDock, SettledQuestion } from './src/client/questions.js'",
       "export { SecretDock } from './src/client/secret-card.js'",
       "export { countCards } from './src/client/sources.js'",
+      "export { DetailsDrawer } from './src/client/details-drawer.js'",
+      "export { installLocale } from './src/client/i18n.js'",
       "export { ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } from './src/client/widget-cell.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -71,6 +74,7 @@ runInNewContext(outputFiles[0].text, {
   },
 })
 const { ToolCell, TriggerCell, ProfileUpdateCell, ChatRows, callTree, stackReplies, CellEmpty, Bubbles, QuestionDock, SettledQuestion, SecretDock, countCards, ViewMenuList, WidgetView, WidgetDock, SettledView, AnsweredView, ClosedView } = module.exports
+const { DetailsDrawer, installLocale } = module.exports
 
 // Runs the effects collected since the last render; returns the cleanups.
 const mount = () => {
@@ -912,6 +916,27 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
   const switching = GroupReplies({ ...relay.props, useWork: select => select({ rooms: { room: [{ botId: chief.id, since: 43, switching: true }] } }) })
   find(switching, node => node.type === 'button' && node.props.className?.includes('bt-activity-open')).props.onClick()
   assert.deepEqual(opened.at(-1), ['room', 'chief', 43, true])
+
+  const uninstall = installLocale({
+    register() {},
+    bind: () => (key, params) => (ES[key] ?? key).replace(/\{(\w+)\}/g, (match, name) => params?.[name] ?? match),
+  })
+  t.after(uninstall)
+  const useWork = select => select({ rooms: { room: [{ botId: chief.id, since: 42 }] } })
+  const typing = find(GroupReplies({ ...relay.props, useWork }), node => node.props.className?.includes('bt-activity-open'))
+  const drawer = DetailsDrawer({
+    sessionId: 'room', roster: team(), actions, useWork,
+    useSessions: select => select({ byId: {} }), useSessionStatus: select => select(new Map()),
+    useActivity: select => select({}),
+  })
+  const overview = find(drawer, node => node.type?.name === 'GroupOverview')
+  const member = find(overview.type(overview.props), node => node.type?.name === 'MemberRow' && node.props.member.id === chief.id)
+  const memberButton = find(member.type(member.props), node => node.props.className === 'bt-member-open')
+  assert.deepEqual([typing.props.title, typing.props['aria-label'], memberButton.props.title], [
+    'Ver la actividad de grupo de Chief',
+    'Chief está escribiendo… · Ver la actividad de grupo de Chief',
+    'Ver la actividad de grupo de Chief',
+  ])
 })
 
 // #105: the secret and question cards of a PTC program showed nowhere.

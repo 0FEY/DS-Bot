@@ -60354,7 +60354,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       const [tool, phrase, since, switching] = doing[at2] ?? [];
       const text = phrase ? `${bot.name} · ${phrase}…` : t("{name} is typing…", { name: bot.name });
       const canOpen = room2 && actions.openGroupActivity;
-      const label = `View ${bot.name}’s group activity`;
+      const label = t("View {name}’s group activity", { name: bot.name });
       return (0, import_react54.createElement)(
         canOpen ? "button" : "div",
         {
@@ -90303,7 +90303,7 @@ var markOf = (entry) => entry?.state === "ask" ? "alert" : entry?.state === "wor
 function MemberRow({ member, entry, room: room2, roster, actions }) {
   const activeHere = entry?.here === true || entry?.approvals.some((item) => item.roomId === room2.id) || entry?.computerAsks.length > 0;
   const activity = activeHere && actions.openGroupActivity;
-  const label = activity ? `View ${member.name}’s group activity` : t("Open {name}'s chat", { name: member.name });
+  const label = activity ? t("View {name}’s group activity", { name: member.name }) : t("Open {name}'s chat", { name: member.name });
   return (0, import_react117.createElement)(
     "div",
     { role: "listitem", className: "bt-member" },

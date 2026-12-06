@@ -170,7 +170,7 @@ const markOf = entry => (entry?.state === 'ask' ? 'alert' : entry?.state === 'wo
 function MemberRow({ member, entry, room, roster, actions }) {
   const activeHere = entry?.here === true || entry?.approvals.some(item => item.roomId === room.id) || entry?.computerAsks.length > 0
   const activity = activeHere && actions.openGroupActivity
-  const label = activity ? `View ${member.name}’s group activity` : t("Open {name}'s chat", { name: member.name })
+  const label = activity ? t('View {name}’s group activity', { name: member.name }) : t("Open {name}'s chat", { name: member.name })
   return h('div', { role: 'listitem', className: 'bt-member' },
     h('div', { className: 'bt-member-row' },
       h('button', { type: 'button', className: 'bt-member-open', title: label, onClick: () => {

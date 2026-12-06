@@ -2161,7 +2161,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
       const [tool, phrase, since, switching] = doing[at] ?? []
       const text = phrase ? `${bot.name} · ${phrase}…` : t('{name} is typing…', { name: bot.name })
       const canOpen = room && actions.openGroupActivity
-      const label = `View ${bot.name}’s group activity`
+      const label = t('View {name}’s group activity', { name: bot.name })
       return h(canOpen ? 'button' : 'div', {
         key: `pending-${id}`, className: canOpen ? 'bt-activity bt-activity-open' : 'bt-activity',
         ...(canOpen ? { type: 'button', title: label, 'aria-label': `${text} · ${label}`, onClick: () => actions.openGroupActivity(room.id, id, since, switching) } : {}),
