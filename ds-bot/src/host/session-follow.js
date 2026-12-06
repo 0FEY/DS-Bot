@@ -31,7 +31,7 @@ const ACTIVITY_ROWS = 24
 const ACTIVITY_HANDLES = 1000
 const preview = value => typeof value === 'string' ? value.trim().slice(0, 1200) : ''
 
-function activityTrace(events, turn) {
+function activityTrace(events, turn, redact) {
   const rows = []
   const calls = new Map()
   let startedAt
@@ -64,7 +64,7 @@ function activityTrace(events, turn) {
       const raw = Array.isArray(content)
         ? content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('')
         : typeof content === 'string' ? content : ''
-      const text = preview(stripReasoning(raw))
+      const text = preview(redact(stripReasoning(raw)))
       if (text) rows.push({ seq, kind: 'output', text, step: data.step ?? step })
     }
   }
@@ -511,7 +511,7 @@ export function install(rt) {
     if (relevant.length === 0 && live?.turn !== turn && !backgroundRunning && pinnedTurn === undefined) {
       throw missing('Group work details are no longer available')
     }
-    const trace = activityTrace(relevant.map(event => projectEvent(address, event)), turn)
+    const trace = activityTrace(relevant.map(event => projectEvent(address, event)), turn, redact)
     const { trigger, goal, workStatus } = rt.groupActivityContext?.(room, sessionId, turn) ?? {}
     const current = (live?.turn ?? rt.latestTurnOf?.(sessionId) ?? lastStart?.data?.turn) === turn
     const approvalIds = rt.live.get(sessionId)?.turn === turn ? rt.groupTurnApprovalIds?.(sessionId, turn) ?? [] : []

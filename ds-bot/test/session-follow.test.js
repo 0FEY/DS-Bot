@@ -129,6 +129,24 @@ test('group activity is scoped to the selected member and pins only the requeste
   assert.equal((await activity()).value.rows.at(-1).text, 'New work')
 })
 
+test('group activity masks a vault value split across assistant text blocks', async (t) => {
+  const records = [
+    { event: { type: 'turn/start', seq: 1, time: 101, data: { turn: 1 } } },
+    { event: { type: 'assistant/message', seq: 2, time: 102, data: { turn: 1, message: { content: [
+      { type: 'text', text: 'Public text: synthetic vau' },
+      { type: 'text', text: 'lt value.' },
+    ] } } } },
+  ]
+  const { call, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => ({ records }),
+  })
+  t.after(stop)
+  assert.equal((await call('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value' })).ok, true)
+  const { value } = await call('session-page', { groupActivity: { roomId: 'room', botId: 'm1' } })
+  assert.equal(value.rows.at(-1)?.text, 'Public text: [secret].')
+})
+
 test('group activity pins the clicked turn when a newer turn is already in the window', async (t) => {
   const event = (seq, type, turn, data = {}) => ({ type: 'event', event: { seq, type, time: 100 + seq, data: { turn, ...data } } })
   const { call, stop } = start({
