@@ -427,6 +427,8 @@ export function install(rt) {
     if (Number.isSafeInteger(jobTurn)) return jobTurn
     if (live?.turn !== undefined && !liveIsNew) return live.turn
     if (!Number.isFinite(since)) return startEventTurn(lastStart)
+    const owner = rt.groupOwners.get(sessionId)
+    if ([...(rt.switchJobs?.() ?? [])].some(job => job.roomId === owner?.roomId && job.botId === owner?.botId && job.since === since)) return undefined
     // Work that ended before the first poll still belongs to the turn that was running at `since`.
     return startEventTurn(records.findLast(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time <= since))
   }

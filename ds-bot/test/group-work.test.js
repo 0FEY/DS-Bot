@@ -2390,6 +2390,52 @@ test('stopping pinned activity kills only the parent jobs launched by that turn'
   assert.deepEqual(agent.inbox.nextTurn, [notice('older-job')])
 })
 
+test('stopping only a finished turn’s background work keeps the Bot’s direct key requests', async (t) => {
+  const running = new Set(['bg-job'])
+  const host = await start(t, undefined, {
+    jobs: {
+      list: id => id === 'gb' ? [...running].map(id => ({ id, status: 'running' })) : [],
+      kill: (id) => { running.delete(id); return 'requested' },
+    },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'c1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'bg-job', toolCall: { callId: 'c1', rootCallId: 'c1' } })
+  host.emit('gb', 'tool/result', { turn: 1, callId: 'c1' })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }] })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  const secrets = []
+  const origSecrets = rt.cancelStoppedGroupSecretRequests
+  rt.cancelStoppedGroupSecretRequests = (roomId, botId, options) => {
+    secrets.push([roomId, botId, options])
+    return origSecrets?.(roomId, botId, options) ?? false
+  }
+  t.after(() => { rt.cancelStoppedGroupSecretRequests = origSecrets })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: false }]])
+})
+
+test('group activity clicked while the member is switching parts waits for the new turn', async (t) => {
+  const host = await start(t)
+  const scope = { roomId: 'r1', botId: 'b' }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+      { event: { type: 'turn/end', seq: 2, time: 110, data: { turn: 1, reason: { kind: 'completed' } } } },
+    ],
+  })
+  const origSwitches = rt.switchJobs
+  rt.switchJobs = () => [{ roomId: 'r1', botId: 'b', since: 200 }]
+  t.after(() => { rt.switchJobs = origSwitches })
+  const { value } = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
+  assert.equal(value.status, 'starting')
+  assert.equal(value.handle, undefined)
+})
+
 test('a pinned activity cannot stop or approve the member’s next turn', async (t) => {
   const host = await start(t)
   const scope = { roomId: 'r1', botId: 'b' }
