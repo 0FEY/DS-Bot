@@ -3549,19 +3549,21 @@ export function openCoordinationDb({
     })
   }
 
-  function stopWork(workId, { reason = 'Stopped', by, cascadeChildren = false, summary, resultMeta, notifyParents = true, suppressParentBotId } = {}) {
+  function stopWork(workId, { reason = 'Stopped', by, cascadeChildren = false, summary, resultMeta, notifyParents = true, suppressParentBotId, captureExecution = false } = {}) {
     nonEmptyString(workId, 'workId')
     return transaction(() => {
       const work = stmt.getWork.get(workId)
       if (!work) throw new CoordinationError('coordination/not_found', `Work ${workId} not found`)
       const stoppedChildren = []
+      const executionSnapshots = []
       if (cascadeChildren) {
         const outgoing = stmt.openCallsForParent.all(workId)
         for (const call of outgoing) {
           const child = stmt.getWork.get(call.child_work_id)
           if (child && !TERMINAL_WORK_STATUSES.has(child.status)) {
-            const childRes = stopWork(child.work_id, { reason, by, cascadeChildren: true, notifyParents: false })
+            const childRes = stopWork(child.work_id, { reason, by, cascadeChildren: true, notifyParents: false, captureExecution })
             if (childRes.settled) stoppedChildren.push(child.work_id, ...childRes.stoppedChildren)
+            if (captureExecution) executionSnapshots.push(...childRes.executionSnapshots)
           }
         }
       }
@@ -3575,7 +3577,8 @@ export function openCoordinationDb({
         ...(suppressParentBotId !== undefined ? { suppressParentBotId } : {}),
         error: { code: 'work/stopped', message: reason, ...(by ? { by } : {}) },
       })
-      return { ...res, stoppedChildren }
+      if (captureExecution && res.settled) executionSnapshots.unshift(mapWork(work))
+      return { ...res, stoppedChildren, ...(captureExecution ? { executionSnapshots } : {}) }
     })
   }
 

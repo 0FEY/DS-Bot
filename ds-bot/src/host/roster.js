@@ -116,10 +116,11 @@ export function install(rt) {
           const senderName = rt.botOf?.(current.botId)?.name ?? 'The other Bot'
           const tag = current.workRef ? ` #${current.workRef}` : ''
           const summaryText = reason || `${senderName} was stopped.`
-          const res = db.stopWork(workId, {
+          const { executionSnapshots, ...res } = db.stopWork(workId, {
             reason: summaryText,
             by,
             cascadeChildren: true,
+            captureExecution: true,
             summary: summaryText,
             resultMeta: {
               role: 'reply',
@@ -136,7 +137,7 @@ export function install(rt) {
           })
           if (res.settled) {
             stoppedWorkIds.add(workId)
-            settledEvents.push(res)
+            settledEvents.push({ res, executionSnapshots })
             for (const childId of res.stoppedChildren ?? []) stoppedWorkIds.add(childId)
             for (const parentId of res.wokenParents ?? []) wokenWorkIds.add(parentId)
             for (const askerId of res.wokenAskers ?? []) wokenWorkIds.add(askerId)
@@ -145,15 +146,16 @@ export function install(rt) {
       })
     } catch (error) {
       rt.warn?.('ds-bot: stopping coordination works failed: %s', error?.message ?? error)
+      return { stoppedWorkIds: [], wokenWorkIds: [] }
     }
 
-    for (const settled of settledEvents) {
-      rt.emitWorkSettled?.({ outcome: 'stopped', ...settled })
+    for (const { res } of settledEvents) {
+      rt.emitWorkSettled?.({ outcome: 'stopped', ...res })
     }
 
-    if (stoppedWorkIds.size > 0 && typeof rt.abortWorkExecution === 'function') {
-      await Promise.allSettled([...stoppedWorkIds].map(workId =>
-        Promise.resolve(rt.abortWorkExecution(workId, { reason, by, cascadeChildren: false })).catch(() => {})))
+    if (typeof rt.abortWorkExecution === 'function') {
+      await Promise.allSettled(settledEvents.map(({ executionSnapshots }) =>
+        rt.abortWorkExecution({ executionSnapshots }, { reason, by })))
     }
     if (wokenWorkIds.size > 0) {
       void Promise.resolve(rt.kickScheduler?.()).catch(() => {})

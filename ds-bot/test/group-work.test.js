@@ -366,6 +366,81 @@ test('same-room post_to_group points the Bot to delegate_work, which calls the m
   assert.deepEqual([host.agentOf('b').calls, host.agentOf('gc').calls], [[], []])
 })
 
+for (const entry of ['cancel_work', 'cancelWorkByUser', 'abandonWork', 'stop_bot', 'deleteBot']) {
+  test(`work cancellation stops a committed direct group delegation via ${entry}`, async (t) => {
+    const host = await start(t)
+    const first = host.round('c1', host.say('@Chief Ask Writer to check the docs'))
+    await settle(() => host.agentOf('ga').calls.length === 1)
+    host.begin('ga')
+    await host.tool('delegate_work', { to: 'Writer', goal: 'Check the docs' }, 'ga')
+    host.finish('ga', '[PASS]')
+    const writer = host.agentOf('gb')
+    await settle(() => writer.calls.length === 1)
+    const message = host.begin('gb')
+    writer.status = 'running'
+    const key = message.source.idempotencyKey
+    const workId = /^room-call:(rw_call_[^:]+):/.exec(key)?.[1]
+    assert.ok(workId)
+    assert.equal(rt.coordDb.getWork(workId).claimToken, null)
+    assert.equal(rt.coordDb.getWork(workId).activeDeliveryKey, key)
+    const cancel = writer.cancel
+    writer.cancel = cause => {
+      cancel(cause)
+      writer.status = 'idle'
+      host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'aborted', reason: cause } })
+    }
+    assert.equal(rt.hasActiveWorkClaim(workId), false)
+    if (entry === 'cancel_work') await host.tool('cancel_work', { target: workId, reason: 'No longer needed' }, 'a')
+    if (entry === 'cancelWorkByUser') assert.equal(await rt.cancelWorkByUser(workId), true)
+    if (entry === 'abandonWork') assert.equal(rt.abandonWork(workId), true)
+    if (entry === 'stop_bot') await host.tool('stop_bot', { bot: 'Writer' }, 'a')
+    if (entry === 'deleteBot') await rt.deleteBot('b')
+    await settle(() => writer.cancelled.length !== 0)
+    assert.equal(rt.hasActiveWorkClaim(workId), false)
+    assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+    assert.equal(rt.coordDb.getWork(workId).activeDeliveryKey, null)
+    assert.deepEqual(writer.cancelled, [{ kind: 'hook', reason: 'ds-bot/stopped' }])
+    first.cancel()
+  })
+}
+
+test('stop_bot stops the original native turn after clearing a queued group delivery', async (t) => {
+  for (const replaceTurn of [false, true]) {
+    await t.test(replaceTurn ? 'replacement turn stays running' : 'original turn stops', async (subtest) => {
+      let host
+      host = await start(subtest, {}, { agents: { get: id => host?.agentOf(id) } })
+      const writer = host.agentOf('gb')
+      writer.status = 'running'
+      host.emit('gb', 'turn/start', { turn: 1 })
+      host.emit('gb', 'user/message', host.say('An unrelated native turn'))
+      const { workId } = rt.openRoomCall(rt.roomOf('r1'), 'a', [rt.botOf('b')]).children[0].work
+      const key = `room-call:${workId}:queued`
+      rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+      const unrelated = { id: 'keep-me', source: { idempotencyKey: 'another-message' } }
+      writer.inbox.nextTurn.push({ id: 'stop-me', source: { idempotencyKey: key } }, unrelated)
+      const remove = writer.inbox.remove.bind(writer.inbox)
+      writer.inbox.remove = id => {
+        const removed = remove(id)
+        if (removed && id === 'stop-me' && replaceTurn) {
+          host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+          host.emit('gb', 'turn/start', { turn: 2 })
+          host.emit('gb', 'user/message', host.say('A replacement native turn'))
+        }
+        return removed
+      }
+      const cancelledTurns = []
+      writer.cancel = (_cause, options) => {
+        if (!options?.keepInbox) writer.inbox.nextTurn.length = 0
+        cancelledTurns.push(rt.live.get('gb')?.turn)
+      }
+      await host.tool('stop_bot', { bot: 'Writer' }, 'a')
+      assert.equal(rt.coordDb.getWork(workId).status, 'stopped')
+      assert.deepEqual(writer.inbox.nextTurn, [unrelated])
+      assert.deepEqual(cancelledTurns, replaceTurn ? [] : [1])
+    })
+  }
+})
+
 for (const fastAnswer of [false, true]) test(`a delegated group member asking back wakes the caller without another user message (${fastAnswer ? 'answer before yield' : 'answer after yield'})`, async (t) => {
   const host = await start(t)
   host.round('c1', host.say('Please verify the docs.'))
@@ -902,6 +977,29 @@ for (const [outcome, end] of [['completed'], ['yielded'], ['running', 'completed
   assert.match(text(host.begin('gb')), /Check the setup guide\./)
   host.finish('gb', 'The setup guide is correct.')
   await settle(() => rt.coordDb.getWork(workId)?.status === 'done')
+})
+
+test('cancel recovery stops a committed group turn adopted from persisted events', async (t) => {
+  let host
+  host = await start(t, {}, { agents: { get: id => host?.agentOf(id) } })
+  const room = rt.roomOf('r1')
+  const { workId } = rt.openRoomCall(room, 'a', [rt.botOf('b')]).children[0].work
+  const key = `room-call:${workId}:live`
+  rt.coordDb.recordDirectDeliveryAttempt({ workId, idempotencyKey: key, sessionId: 'gb' })
+  const worker = host.agentOf('gb')
+  worker.status = 'running'
+  worker.session.snapshotEvents = () => [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', data: { source: { idempotencyKey: key } } },
+  ]
+  const delivery = await rt.queryDeliveryStatus('gb', { idempotencyKey: key })
+  assert.equal(delivery.status, 'running')
+  assert.equal(delivery.consumed, true)
+  await rt.settleRoomBatches()
+  assert.equal(rt.hasActiveWorkClaim(workId), false)
+  await host.tool('cancel_work', { target: workId }, 'a')
+  assert.deepEqual(worker.cancelled, [{ kind: 'hook', reason: 'ds-bot/stopped' }])
+  assert.equal(rt.hasActiveWorkClaim(workId), false)
 })
 
 test('startup does not replay a completed group clarification answer missing its inbox acknowledgement', async (t) => {

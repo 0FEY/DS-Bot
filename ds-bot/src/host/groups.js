@@ -2925,6 +2925,7 @@ export function install(rt) {
       }
       if (await applyRoomDeliveryStatus(room, member, work, sessionId, rechecked) || !currentRoomDelivery(handle, work)) return
       if (rechecked?.status === 'running' && agent.status === 'running') {
+        rt.seedAdoptedLiveTurnEvidence?.(sessionId, key, rechecked)
         watchAdoptedRoomTurn(room, member, work, sessionId, key, rechecked.turn)
         return
       }
@@ -2938,6 +2939,7 @@ export function install(rt) {
 
     if (deliveryStatus?.status === 'running') {
       if (agent.status === 'running') {
+        rt.seedAdoptedLiveTurnEvidence?.(sessionId, work.activeDeliveryKey, deliveryStatus)
         watchAdoptedRoomTurn(room, member, work, sessionId, work.activeDeliveryKey, deliveryStatus.turn)
         return
       }

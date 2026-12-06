@@ -1452,6 +1452,8 @@ export interface HostRuntime {
   secretsView: any
   /** @owner src/host/secrets.js */
   secretValue: any
+  /** @owner src/host/dsh-adapter.js */
+  seedAdoptedLiveTurnEvidence: any
   /** @owner src/host/models.js */
   selectRoomSession: any
   /** @owner src/host/models.js */

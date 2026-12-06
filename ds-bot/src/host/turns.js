@@ -1076,14 +1076,16 @@ export function install(rt) {
     }
     // Stop all non-terminal SQLite works owned by this deleted Bot so parent callers wake immediately.
     const existingDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
+    const ownedExecutions = []
     if (existingDb && !existingDb.readonly && !existingDb.isClosed()) {
       for (const work of existingDb.listWorks({ botId })) {
         if (['done', 'failed', 'stopped'].includes(work.status)) continue
         const tag = work.workRef ? ` #${work.workRef}` : ''
-        const res = existingDb.stopWork(work.workId, {
+        const { executionSnapshots, ...res } = existingDb.stopWork(work.workId, {
           reason: cancelReason,
           by: 'system',
           cascadeChildren: true,
+          captureExecution: true,
           summary: text,
           resultMeta: {
             role: 'reply',
@@ -1098,7 +1100,10 @@ export function install(rt) {
             },
           },
         })
-        if (res.settled) rt.emitWorkSettled?.({ outcome: 'stopped', ...res })
+        if (res.settled) {
+          rt.emitWorkSettled?.({ outcome: 'stopped', ...res })
+          ownedExecutions.push(...executionSnapshots)
+        }
       }
       queueMicrotask(() => void rt.kickScheduler?.())
     }
@@ -1107,6 +1112,9 @@ export function install(rt) {
       if (!waiting.has(source.exchangeId)) waiting.set(source.exchangeId, [rt.chatOf(botId), source])
     }
     for (const [id, source] of waiting.values()) tellSender(id, source, text)
+    if (ownedExecutions.length > 0) {
+      await rt.abortWorkExecution?.({ executionSnapshots: ownedExecutions }, { reason: cancelReason, by: 'system' }).catch(() => {})
+    }
     for (const snapshot of outgoing) {
       await rt.abortWorkExecution?.(snapshot, { sender: deletedBot, reason: cancelReason }).catch(() => {})
     }
