@@ -2264,7 +2264,8 @@ function createWindow() {
         return false
       }
     }
-    if (unresponsive && stopHung()) return
+    // A first load that never came through holds nothing unsent and may never end on its own.
+    if ((unresponsive || (!hostReady && !mainHadRenderer)) && stopHung()) return
     if (startWindow.reloadView()) return
     // The page is still deciding on the last click, its confirmation maybe on the screen.
     if (trayReloadAsk !== undefined) return
