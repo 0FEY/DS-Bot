@@ -490,9 +490,8 @@ function editedPair(text, sentLength) {
     return chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   }
   if (tailChunks.length > 1) {
-    // The appended tail alone exceeds one message (where `chunkTelegram` force-cuts HTML and
-    // plain text independently, risking unclosed tags, broken entities, or an empty plain-text
-    // slice). Keep the full trailing suffix of the answer, matching Discord and Feishu.
+    // The appended tail alone exceeds one message. Keep the full trailing suffix of the
+    // answer, matching Discord and Feishu.
     return plainTailPair(tail, TEXT_LIMIT) ?? chunkTelegram(sent, TEXT_LIMIT).at(-1) ?? { html: '', text: '' }
   }
   const tailPair = tailChunks[0]

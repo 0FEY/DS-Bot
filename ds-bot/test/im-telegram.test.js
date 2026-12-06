@@ -303,6 +303,24 @@ test('a chunk Telegram cannot parse goes again as plain text', async () => {
   } finally { await api.close() }
 })
 
+test('send retries every chunk of an oversized formatted line with matching plain text', async (t) => {
+  const api = await fakeApi()
+  api.replies.sendMessage = params => params.parse_mode === 'HTML'
+    ? { error: 400, description: "Bad Request: can't parse entities" }
+    : { result: { message_id: 7 } }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const content = 'x'.repeat(5000)
+  await handle.send({ key: '5' }, { text: '**' + content + '**' })
+  const sends = api.calls.filter(call => call.method === 'sendMessage').map(call => call.params)
+  assert.deepEqual(sends.map(params => [params.parse_mode, params.text]), [
+    ['HTML', '<b>' + content.slice(0, 4089) + '</b>'],
+    [undefined, content.slice(0, 4089)],
+    ['HTML', '<b>' + content.slice(4089) + '</b>'],
+    [undefined, content.slice(4089)],
+  ])
+})
+
 const pointCount = text => Array.from(text).length
 
 // Every opened element in the rendered HTML is closed again by the time the string ends.

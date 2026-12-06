@@ -354,11 +354,11 @@ test('Telegram leaves an empty ATX heading as literal text', () => {
   assert.deepEqual(chunkTelegram('### ###'), [{ html: '### ###', text: '### ###' }])
 })
 
-test('an oversized Telegram heading keeps legacy chunks with its inline code intact', () => {
+test('an oversized Telegram heading stays literal with its inline code intact', () => {
   const markdown = '# Run `**keep**` ' + 'x'.repeat(4096)
   assert.deepEqual(chunkTelegram(markdown), [
-    { html: '# Run <code>**keep**</code> ' + 'x'.repeat(4068), text: '# Run **keep** ' + 'x'.repeat(4081) },
-    { html: 'x'.repeat(28), text: 'x'.repeat(15) },
+    { html: '# Run <code>**keep**</code> ' + 'x'.repeat(4068), text: '# Run **keep** ' + 'x'.repeat(4068) },
+    { html: 'x'.repeat(28), text: 'x'.repeat(28) },
   ])
 })
 
@@ -448,27 +448,29 @@ test('IM does not open a code span at an escaped backtick', () => {
   assert.equal(toPlain(markdown), text)
 })
 
-test('long Telegram table cells use legacy HTML and plain-text cuts', () => {
+test('long Telegram table cells stay literal and cut at whole entities and code points', () => {
   const value = '😀 & < '.repeat(500).trim()
   const header = 'Bot | Status\n--- | ---'
   const line = 'Alpha | ' + value
-  const html = Array.from(line.replaceAll('&', '&amp;').replaceAll('<', '&lt;'))
+  const first = 'Alpha | ' + '😀 & < '.repeat(314) + '😀 '
+  const second = line.slice(first.length)
+  const escape = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   assert.deepEqual(chunkTelegram('## Results\n' + header + '\n' + line), [
     { html: '<b>Results</b>\n' + header, text: 'Results\n' + header },
-    { html: html.slice(0, 4096).join(''), text: line },
-    { html: html.slice(4096).join(''), text: '' },
+    { html: escape(first), text: first },
+    { html: escape(second), text: second },
   ])
 })
 
-test('Telegram preserves legacy chunks for an oversized table cell with inline code', () => {
+test('Telegram closes and reopens inline code in an oversized table cell', () => {
   const value = 'cat *.log *.txt ' + 'x'.repeat(4200)
   const header = 'Command | Output\n--- | ---'
-  const html = 'Run | <code>' + value + '</code>'
-  const text = 'Run | ' + value
+  const first = value.slice(0, 4077)
+  const second = value.slice(4077)
   assert.deepEqual(chunkTelegram(header + '\nRun | `' + value + '`'), [
     { html: header, text: header },
-    { html: html.slice(0, 4096), text: text.slice(0, 4096) },
-    { html: html.slice(4096), text: text.slice(4096) },
+    { html: 'Run | <code>' + first + '</code>', text: 'Run | ' + first },
+    { html: '<code>' + second + '</code>', text: second },
   ])
 })
 
@@ -498,6 +500,36 @@ test('chunks stay under the limit and keep whole fences', () => {
   assert.ok(fits[0].html.includes('<pre><code>'))
 })
 
+test('Telegram gives each chunk of an oversized formatted line its own plain-text fallback', () => {
+  const markdown = '- **Priority 1**: fix the reconnect loop in the relay when the phone sleeps. '.repeat(55).trim()
+  const chunks = chunkTelegram(markdown)
+  assert.equal(chunks.length, 2)
+  for (const { html, text } of chunks) {
+    assert.ok(text.length > 0)
+    assert.ok(html.length <= 4096)
+    assert.equal(html.replace(/<\/?b>/g, ''), text)
+  }
+  assert.equal(chunks.map(chunk => chunk.text).join(''), toPlain(markdown))
+})
+
+test('Telegram keeps a formatted link and its plain-text destination together across a cut', () => {
+  const url = 'https://example.invalid/?a=1&b=2'
+  const prefix = 'x'.repeat(80)
+  const link = '[**Open**](' + url + ')'
+  assert.deepEqual(chunkTelegram(prefix + ' ' + link + ' & done', 80), [
+    { html: prefix, text: prefix },
+    { html: ' <a href="https://example.invalid/?a=1&amp;b=2"><b>Open</b></a> &amp; done', text: ' Open (' + url + ') & done' },
+  ])
+})
+
+test('Telegram falls back to escaped text when one inline link cannot fit', () => {
+  const url = 'https://example.invalid/?id=' + 'x'.repeat(70) + '&done'
+  const markdown = '[Open](' + url + ')'
+  const chunks = chunkTelegram(markdown, 45)
+  assert.ok(chunks.every(({ html, text }) => text !== '' && html.length <= 45 && html === text.replaceAll('&', '&amp;')))
+  assert.equal(chunks.map(chunk => chunk.text).join(''), 'Open (' + url + ')')
+})
+
 test('a split fence stays under the limit when its text HTML-escapes', () => {
   // "<" and "&" become 4 and 5 characters in the HTML payload, so a fence of them
   // is three times longer once rendered than the text it was measured on.
@@ -515,12 +547,12 @@ test('an oversized line is hard cut and stays under the limit', () => {
   for (const chunk of chunks) assert.ok(chunk.html.length <= 4096)
 })
 
-test('an oversized unconverted line preserves the legacy HTML and plain chunk cuts', () => {
+test('an oversized line in a tilde fence preserves literal fences and aligned chunks', () => {
   const markdown = '~~~sh\necho `**keep**` ' + 'x'.repeat(4096) + '\n~~~'
   assert.deepEqual(chunkTelegram(markdown), [
     { html: '~~~sh', text: '~~~sh' },
-    { html: 'echo <code>**keep**</code> ' + 'x'.repeat(4069), text: 'echo **keep** ' + 'x'.repeat(4082) },
-    { html: 'x'.repeat(27) + '\n~~~', text: 'x'.repeat(14) + '\n~~~' },
+    { html: 'echo <code>**keep**</code> ' + 'x'.repeat(4069), text: 'echo **keep** ' + 'x'.repeat(4069) },
+    { html: 'x'.repeat(27) + '\n~~~', text: 'x'.repeat(27) + '\n~~~' },
   ])
 })
 

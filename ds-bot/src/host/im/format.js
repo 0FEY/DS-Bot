@@ -239,6 +239,96 @@ export function toPlain(markdown) {
 
 const points = text => Array.from(text).length
 
+const HTML_ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"' }
+const unescapeHtml = text => text.replace(/&(?:amp|lt|gt|quot);/g, entity => HTML_ENTITIES[entity])
+
+function cutInlineHtml(html, text, limit) {
+  const chunks = []
+  const tags = []
+  let pending = ''
+  let body = ''
+  let plain = ''
+  let used = 0
+  let plainUsed = 0
+  let matched = 0
+  let close = ''
+  let link
+  const append = (markup, content) => {
+    if (!text.startsWith(content, matched)) return false
+    const endTags = tags.slice().reverse().map(name => `</${name}>`).join('')
+    const width = points(markup)
+    const plainWidth = points(content)
+    if (used + pending.length + width + endTags.length > limit || plainUsed + plainWidth > limit) {
+      if (plain !== '') chunks.push({ html: body + close, text: plain })
+      body = tags.map(name => `<${name}>`).join('')
+      used = body.length
+      plain = ''
+      plainUsed = 0
+      pending = ''
+      if (used + width + endTags.length > limit || plainWidth > limit) return false
+    }
+    body += pending + markup
+    used += pending.length + width
+    plain += content
+    plainUsed += plainWidth
+    matched += content.length
+    pending = ''
+    close = endTags
+    return true
+  }
+
+  for (const match of html.matchAll(/<a href="([^"]*)">|<\/(a)>|<(\/?)(b|i|s|code)>|&(?:amp|lt|gt|quot);|./gsu)) {
+    const [token, href, endLink, closing, tag] = match
+    if (href !== undefined) {
+      if (link !== undefined) return undefined
+      link = { start: match.index, url: unescapeHtml(href), depth: tags.length, label: '' }
+    } else if (endLink !== undefined) {
+      if (link === undefined || tags.length !== link.depth || link.label === '') return undefined
+      // Keep the label and its plain-text destination in the same chunk.
+      const content = link.label === link.url ? link.url : `${link.label} (${link.url})`
+      if (!append(html.slice(link.start, match.index + token.length), content)) return undefined
+      link = undefined
+    } else if (tag !== undefined) {
+      if (closing) {
+        if (tags.length === link?.depth || tags.pop() !== tag) return undefined
+      } else tags.push(tag)
+      if (link === undefined) pending += token
+    } else {
+      if (token === '<' || token === '&') return undefined
+      const content = HTML_ENTITIES[token] ?? token
+      if (link !== undefined) link.label += content
+      else if (!append(token, content)) return undefined
+    }
+  }
+  if (link !== undefined || tags.length !== 0 || matched !== text.length) return undefined
+  if (plain !== '') chunks.push({ html: body + close, text: plain })
+  return chunks
+}
+
+function cutInlineLine(html, text, limit) {
+  const formatted = cutInlineHtml(html, text, limit)
+  if (formatted !== undefined) return formatted
+  // An indivisible link or formatting wrapper can exceed the budget by itself.
+  // In that case keep all the fallback text and send it escaped rather than emit broken HTML.
+  const chunks = []
+  let part = { html: '', text: '' }
+  let used = 0
+  for (const char of text) {
+    const escaped = escapeHtml(char)
+    const width = points(escaped)
+    if (used > 0 && used + width > limit) {
+      chunks.push(part)
+      part = { html: '', text: '' }
+      used = 0
+    }
+    part.html += escaped
+    part.text += char
+    used += width
+  }
+  if (part.text !== '') chunks.push(part)
+  return chunks
+}
+
 // Split oversized blocks at line boundaries and code fences into several fenced blocks.
 function forceCut(block, limit, lines) {
   if (block.kind !== 'code') {
@@ -264,19 +354,10 @@ function forceCut(block, limit, lines) {
         text = lineText
         continue
       }
-      const htmlChars = Array.from(lineHtml)
-      const textChars = Array.from(lineText)
-      const width = Math.max(1, Math.trunc(limit))
-      let at = 0
-      while (htmlChars.length - at > limit) {
-        chunks.push({
-          html: htmlChars.slice(at, at + width).join(''),
-          text: textChars.slice(at, at + width).join(''),
-        })
-        at += width
-      }
-      html = htmlChars.slice(at).join('')
-      text = textChars.slice(at).join('')
+      const parts = cutInlineLine(lineHtml, lineText, limit)
+      const last = parts.pop()
+      for (const part of parts) chunks.push(part)
+      if (last !== undefined) ({ html, text } = last)
     }
     flush()
     return chunks
