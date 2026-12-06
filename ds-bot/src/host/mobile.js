@@ -355,12 +355,13 @@ export function install(rt) {
     const offered = Array.isArray(body.api) ? body.api.filter(Number.isInteger) : [API_VERSION]
     const common = offered.filter(version => version >= API_MIN && version <= API_VERSION)
     const rpc = rt.remoteRpc?.()
+    const canStageFile = typeof ctx.get?.('fileUploads')?.uploadStream === 'function'
     return {
       api: common.length > 0 ? Math.max(...common) : null,
       apiMin: API_MIN,
       apiMax: API_VERSION,
       plugin: { name: PKG.name, version: PKG.version },
-      capabilities: rpc ? [...CAPABILITIES, 'rpc'] : CAPABILITIES,
+      capabilities: [...CAPABILITIES, ...(canStageFile ? ['stage-file'] : []), ...(rpc ? ['rpc'] : [])],
       boot,
       seq,
       revision: state.revision,

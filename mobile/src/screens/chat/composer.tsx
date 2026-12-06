@@ -32,8 +32,8 @@ async function prepare(asset: ImagePicker.ImagePickerAsset): Promise<Photo> {
 // The composer card: min height 44, radius 22 (18 when multi-line), level-1
 // shadow; send is a 36px accent circle. While the Bot runs and the draft is
 // empty a stop button shows instead of send.
-export function Composer({ chatKey, name, running, canStop, canAttach, sends, onSend, onStop, p }: {
-  chatKey: string; name: string; running: boolean; canStop: boolean; canAttach: boolean
+export function Composer({ chatKey, name, running, canStop, canPickPhotos, canStageDocuments, sends, onSend, onStop, p }: {
+  chatKey: string; name: string; running: boolean; canStop: boolean; canPickPhotos: boolean; canStageDocuments: boolean
   sends: boolean
   onSend: (text: string, photos: Photo[], documents: DocumentAttachment[]) => Promise<void>; onStop: () => void; p: Palette
 }) {
@@ -88,9 +88,11 @@ export function Composer({ chatKey, name, running, canStop, canAttach, sends, on
       }
     }))
   })
-  const canPickDocuments = Platform.OS === 'android'
+  const canPickDocuments = Platform.OS === 'android' && canStageDocuments
+  const canAttach = canPickPhotos || canPickDocuments
   const openPicker = () => {
     if (!canPickDocuments) { pickPhotos(); return }
+    if (!canPickPhotos) { pickDocuments(); return }
     Alert.alert(t('Add attachments'), undefined, [
       { text: t('Cancel'), style: 'cancel' },
       { text: t('Photos'), onPress: pickPhotos },

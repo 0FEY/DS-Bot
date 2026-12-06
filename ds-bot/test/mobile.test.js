@@ -583,6 +583,7 @@ test('stage-file validates inputs, uploads via fileUploads after handoffForegrou
   const payload = Buffer.from('hello world\n', 'utf8').toString('base64')
 
   // Without fileUploads service, stage-file fails closed with bot/refused.
+  assert.equal((await call('hello', {})).value.capabilities.includes('stage-file'), false)
   assert.equal((await call('stage-file', { name: 'notes.txt', data: payload })).error.code, 'bot/refused')
 
   const uploads = []
@@ -598,6 +599,7 @@ test('stage-file validates inputs, uploads via fileUploads after handoffForegrou
       },
     }
     : prevGet(name))
+  assert.equal((await call('hello', {})).value.capabilities.includes('stage-file'), true)
 
   // Invalid names and oversized payloads are refused.
   assert.equal((await call('stage-file', { name: '..', data: payload })).error.code, 'bot/invalid')
