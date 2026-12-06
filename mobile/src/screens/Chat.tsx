@@ -6,6 +6,7 @@ import * as Haptics from 'expo-haptics'
 import { downloadFile } from '../team/file-download'
 import { PreviewError, attachmentOpenMode, fileTarget, readFilePreview, type FilePreview, type FileRef } from '../team/file-preview.ts'
 import { shareFile } from '../team/share-file'
+import { acquireTransferHold } from '../team/transfer-hold.ts'
 import type { Agent, Approval, Bot, Question, Room } from '../connection.ts'
 import { createChatCache, createChatHistory, refreshChatHistory, roomHeadPart } from '../team/chat-cache.ts'
 import { connectorCanConnectOnMobile } from '../team/connectors.ts'
@@ -25,6 +26,7 @@ import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-v
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type Photo } from './chat/composer.tsx'
 import { stageDocuments, type DocumentAttachment } from './chat/documents.ts'
+import { queueStagedSend } from './chat/staged-send.ts'
 import { createOutboxHistory, keysOf, outboxWindow, reconcileOutbox, sendBaseline, type Outgoing } from './chat/rows.ts'
 import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
@@ -468,7 +470,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     const localId = entry.item.localId!
     const mark = (local: ChatItem['local']) => setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, item: { ...o.item, local } } : o))
     mark('sending')
-    try {
+    const sendMessage = async () => {
       const images: string[] = []
       for (const photo of entry.photos) images.push(((await call('stage-image', { mediaType: photo.mediaType, data: photo.data })) as { id: string }).id)
       const files = await stageDocuments(call, entry.documents ?? [])
@@ -484,12 +486,23 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       if (saved === true) setOutbox(key, list => list.map(o => o.item.localId === localId ? { ...o, confirmedAfter: lastRead } : o))
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
       if (key === latestKey.current) void latest.current(generation.current)
+    }
+    try {
+      if (entry.photos.length > 0 || (entry.documents?.length ?? 0) > 0) {
+        await queueStagedSend(hostId, async () => {
+          if (!outboxOf(key).some(o => o.item.localId === localId)) return
+          const release = acquireTransferHold()
+          try { await sendMessage() } finally { release() }
+        })
+      } else {
+        await sendMessage()
+      }
     } catch (failure) {
       if (!outboxOf(key).some(o => o.item.localId === localId)) return
       mark('failed')
       if (key === latestKey.current) setLoadError(failure instanceof Error ? failure.message : String(failure))
     }
-  }, [call, kind, id])
+  }, [call, hostId, kind, id])
   const latestKey = useRef(chatKey)
   latestKey.current = chatKey
   const send = async (text: string, photos: Photo[], documents: DocumentAttachment[]) => {

@@ -239,6 +239,8 @@ test('switching to a computer with a lower revision clears the old team and acce
     assert.equal(onB.team?.revision, 2)
     assert.equal(onB.team?.bots[0].name, 'Beta')
 
+    await assert.rejects(onA.call('stage-file', { name: 'notes.txt', data: '' }))
+    assert.equal(sent.some(entry => entry.endpoint === 'stage-file'), false)
     await onB.call('update-bot', { id: 'b1', name: 'Beta 2' })
     const writeCall = sent.findLast(entry => entry.endpoint === 'update-bot')
     assert.equal(writeCall?.host, 'host-b')
