@@ -1010,13 +1010,14 @@ test('a Session keeps its static system prompt across memory changes and freezes
 })
 
 for (const privateBot of [false, true]) test(`a ${privateBot ? 'private' : 'regular'} Bot drops a legacy frozen snapshot whose memory tool rules are outdated`, async (t) => {
-  const first = start()
+  // The private Bot is written into state.json before the runtime starts. Editing
+  // the file under the running host instead would be an outside edit the host
+  // adopts asynchronously — mid-write it invalidates the memory write lease and
+  // fails bot_remember with ELOCKLOST, a race the test cannot afford.
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({ ...TEAM, bots: { ...TEAM.bots, b2: { ...TEAM.bots.b2, ...(privateBot ? { private: true } : {}) } } }))
+  const first = start({ home })
   t.after(() => first.stop())
-  if (privateBot) {
-    const team = JSON.parse(readFileSync(join(first.home, 'state.json'), 'utf8'))
-    team.bots.b2.private = true
-    writeFileSync(join(first.home, 'state.json'), JSON.stringify(team))
-  }
   await first.tool('bot_remember', { text: 'Likes tea' }, 'b2')
   const current = first.section('b2')
   const legacy = `${current}\n\n## Your memory (MEMORY.md)\n- Likes tea`.replace(/\bbot_(remember|forget|recall)\b/g, '$1')
@@ -3033,17 +3034,33 @@ test('what is said after a member leaves is still reviewed, for the group', asyn
 
 test('a group deleted while its review writes keeps no more of it, and its folder stays gone', async (t) => {
   const many = Array.from({ length: 8 }, (_, at) => ({ op: 'add', text: `The group likes thing ${at + 1}` }))
-  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0 } })
+  // The write loop parks after the first entry landed and before the second
+  // write begins, so the deletion is guaranteed to interrupt the writes mid-loop
+  // however fast or slow the machine runs them — no wall-clock race.
+  let writeHeld
+  let releaseWrite
+  const held = new Promise(resolve => { writeHeld = resolve })
+  const gate = new Promise(resolve => { releaseWrite = resolve })
+  const beforeWrite = async (change) => {
+    if (change?.op === 'add' && change.text === 'The group likes thing 2') {
+      writeHeld()
+      await gate
+    }
+  }
+  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0, memoryReviewBeforeWrite: beforeWrite } })
   t.after(() => stop())
   await call('state', {})
   ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
-  const folder = join(home, 'memory', 'groups', 'r1')
-  while (!existsSync(join(folder, 'MEMORY.md'))) await new Promise(resolve => setImmediate(resolve))
+  // The first entry is durable in the group's memory and the loop waits on the second.
+  await held
   assert.equal((await call('delete-room', { id: 'r1' })).ok, true)
+  releaseWrite()
   await reviewed(call)
+  const folder = join(home, 'memory', 'groups', 'r1')
   assert.equal(existsSync(folder), false)
   const [archived] = readdirSync(join(home, 'memory', 'archive'))
-  assert.ok(parseMemory(readFileSync(join(home, 'memory', 'archive', archived, 'MEMORY.md'), 'utf8')).entries.length < 8)
+  const entries = parseMemory(readFileSync(join(home, 'memory', 'archive', archived, 'MEMORY.md'), 'utf8')).entries
+  assert.deepEqual(entries.map(entry => entry.text), ['The group likes thing 1'])
   assert.equal(existsSync(join(home, 'memory', 'team', 'MEMORY.md')), false)
 })
 
@@ -3091,15 +3108,32 @@ test('a keeper out of the group during the review keeps the place, and the next 
 
 test('a Bot deleted while its review writes keeps no more of it, and its folder stays gone', async (t) => {
   const many = Array.from({ length: 8 }, (_, at) => ({ op: 'add', text: `The user likes thing ${at + 1}` }))
-  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0 } })
+  // Same deterministic interruption as the group's deletion: the write loop
+  // parks after the first entry landed and before the second write begins.
+  let writeHeld
+  let releaseWrite
+  const held = new Promise(resolve => { writeHeld = resolve })
+  const gate = new Promise(resolve => { releaseWrite = resolve })
+  const beforeWrite = async (change) => {
+    if (change?.op === 'add' && change.text === 'The user likes thing 2') {
+      writeHeld()
+      await gate
+    }
+  }
+  const { ctx, home, call, stop } = start({ replies: [JSON.stringify({ changes: many })], config: { memoryReviewDelayMs: 0, memoryReviewBeforeWrite: beforeWrite } })
   t.after(() => stop())
   await call('state', {})
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
-  const folder = join(home, 'memory', 'bots', 'b2')
-  while (!existsSync(join(folder, 'MEMORY.md'))) await new Promise(resolve => setImmediate(resolve))
+  // The first entry is durable in the Bot's memory and the loop waits on the second.
+  await held
   assert.equal((await call('delete-bot', { id: 'b2' })).ok, true)
+  releaseWrite()
   await reviewed(call)
+  const folder = join(home, 'memory', 'bots', 'b2')
   assert.equal(existsSync(folder), false)
+  const [archived] = readdirSync(join(home, 'memory', 'archive'))
+  const entries = parseMemory(readFileSync(join(home, 'memory', 'archive', archived, 'MEMORY.md'), 'utf8')).entries
+  assert.deepEqual(entries.map(entry => entry.text), ['The user likes thing 1'])
 })
 
 test('a long user message keeps both ends for the review', async (t) => {
