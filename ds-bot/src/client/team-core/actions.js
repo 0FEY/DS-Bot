@@ -451,7 +451,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
         try {
           return await dispatch(payload)
         } catch (error) {
-          if (!updateSendRequest(request, error) || options.requestId || request.restageAttachments) throw error
+          if (!updateSendRequest(request, error) || options.requestId) throw error
           try {
             return await dispatch({ ...payload, requestId: request.requestId })
           } catch (retryError) {
