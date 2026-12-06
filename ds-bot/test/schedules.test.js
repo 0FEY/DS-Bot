@@ -99,21 +99,25 @@ function hostSchedule() {
       if ((target !== undefined || timing !== undefined || active === true) && effectiveTarget.kind === 'session' && archived.has(effectiveTarget.sessionId)) {
         throw new ScheduleInputError('invalid_rule', `target Session "${effectiveTarget.sessionId}" is archived.`)
       }
-      if (active === true) {
+      if (timing?.kind === 'at') task.record = { ...task.record, kind: 'at', scheduledAt: timing.at }
+      if (target !== undefined) {
+        task.involvedSessionIds = [...new Set([...(task.involvedSessionIds ?? [task.target.sessionId]), target.sessionId])]
+        task.target = target
+      }
+      if (title !== undefined) task.record.title = title
+      if (prompt !== undefined) task.record.prompt = prompt
+      // DSH restores an ended task when its rule changes, unless the caller sends
+      // an explicit `active: false`.
+      const restoringEnded = timing !== undefined && task.status === 'ended' && active !== false
+      if (active === true || restoringEnded) {
         const once = task.record.kind === 'at' || task.record.kind === 'after'
         if (once && Date.parse(task.record.scheduledAt) <= Date.now()) {
           throw new ScheduleInputError('not_future', 'This task has no future occurrence. Set a future schedule before resuming it.')
         }
         // updateScheduleRecord recomputes a recurrence from now on every resume.
-        if (!once) task.record = { ...task.record, scheduledAt: new Date(Date.now() + 3600_000).toISOString() }
+        if (!once && active === true) task.record = { ...task.record, scheduledAt: new Date(Date.now() + 3600_000).toISOString() }
       }
-      if (target !== undefined) {
-        task.involvedSessionIds = [...new Set([...(task.involvedSessionIds ?? [task.target.sessionId]), target.sessionId])]
-        task.target = target
-      }
-      if (timing?.kind === 'at') task.record = { ...task.record, kind: 'at', scheduledAt: timing.at }
-      if (title !== undefined) task.record.title = title
-      if (prompt !== undefined) task.record.prompt = prompt
+      if (restoringEnded) task.status = 'active'
       if (active !== undefined) task.status = active ? 'active' : 'paused'
       task.updatedAt = stamp()
       return { ...task.record, target: task.target, status: task.status, updatedAt: task.updatedAt }
@@ -206,6 +210,81 @@ test('schedule-edit preserves a group member Session unless explicitly retargete
     assert.deepEqual(schedule.edits.at(-1).patch, { title: 'Updated report', ...(target === undefined ? {} : { target: destination }) })
     assert.deepEqual(schedule.tasks.get(id).target, destination)
   }
+})
+
+test('schedule-edit restores an ended task when its time moves to the future', async (t) => {
+  const schedule = hostSchedule()
+  const { ctx, home, call } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const at = '2099-06-01T12:00:00.000Z'
+  schedule.tasks.set('schedule-ended', {
+    record: { id: 'schedule-ended', kind: 'at', title: 'Once', prompt: 'Ping', scheduledAt: '2020-01-01T00:00:00.000Z' },
+    target: { kind: 'session', sessionId: 'w2' },
+    status: 'ended',
+    updatedAt: '2026-01-01T00:00:01.000Z',
+  })
+  const resumed = await call('schedule-edit', {
+    id: 'schedule-ended', sessionId: 'w2', expectedUpdatedAt: '2026-01-01T00:00:01.000Z',
+    when: { kind: 'at', at },
+  })
+  assert.equal(resumed.ok, true, JSON.stringify(resumed.error))
+  assert.equal(schedule.tasks.get('schedule-ended').status, 'active')
+  assert.equal(resumed.value.tasks.find(task => task.id === 'schedule-ended').status, 'active')
+  assert.deepEqual(schedule.edits.at(-1).patch, { timing: { kind: 'at', at } })
+
+  const paused = await call('schedule-edit', {
+    id: 'schedule-ended', sessionId: 'w2',
+    expectedUpdatedAt: schedule.tasks.get('schedule-ended').updatedAt,
+    when: { kind: 'at', at: '2099-07-01T12:00:00.000Z' },
+    active: false,
+  })
+  assert.equal(paused.ok, true, JSON.stringify(paused.error))
+  assert.equal(schedule.tasks.get('schedule-ended').status, 'paused')
+})
+
+test('schedule-edit translates not_future and archived-session errors', async (t) => {
+  const schedule = hostSchedule()
+  const { ctx, home, call } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  schedule.tasks.set('schedule-late', {
+    record: { id: 'schedule-late', kind: 'at', title: 'Late', prompt: 'x', scheduledAt: '2020-01-01T00:00:00.000Z' },
+    target: { kind: 'session', sessionId: 'w2' },
+    status: 'paused',
+    updatedAt: '2026-01-01T00:00:01.000Z',
+  })
+  const late = await call('schedule-edit', {
+    id: 'schedule-late', sessionId: 'w2', expectedUpdatedAt: '2026-01-01T00:00:01.000Z', active: true,
+  })
+  assert.match(late.error.message, /Pick a time in the future/)
+  assert.doesNotMatch(late.error.message, /no future occurrence/)
+
+  schedule.archived.add('w2')
+  schedule.tasks.set('schedule-arch', {
+    record: { id: 'schedule-arch', kind: 'daily', title: 'Arch', prompt: 'x', scheduledAt: '2030-01-01T00:00:00.000Z' },
+    target: { kind: 'session', sessionId: 'w2' },
+    status: 'paused',
+    updatedAt: '2026-01-01T00:00:01.000Z',
+  })
+  const archived = await call('schedule-edit', {
+    id: 'schedule-arch', sessionId: 'w2', expectedUpdatedAt: '2026-01-01T00:00:01.000Z', active: true,
+  })
+  assert.match(archived.error.message, /chat has ended/)
+  assert.doesNotMatch(archived.error.message, /is archived/)
+  assert.doesNotMatch(archived.error.message, /schedule-arch|"w2"/)
+})
+
+test('schedule-edit rejects empty cron, rrule, and out-of-range every values', async (t) => {
+  const schedule = hostSchedule()
+  const { ctx, home, call } = setup({ schedule })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  const created = await call('schedule-create', { target: 'w1', title: 'Morning report', prompt: 'Summarize', when: { kind: 'daily', time: '09:00', timeZone: 'UTC' } })
+  assert.equal(created.ok, true, JSON.stringify(created.error))
+  const [task] = created.value.tasks
+  const base = { id: task.id, sessionId: task.sessionId, expectedUpdatedAt: task.updatedAt }
+  assert.match((await call('schedule-edit', { ...base, when: { kind: 'cron', expression: '  ', timeZone: 'UTC' } })).error.message, /Pick when it runs/)
+  assert.match((await call('schedule-edit', { ...base, when: { kind: 'rrule', rrule: '' } })).error.message, /Pick when it runs/)
+  assert.match((await call('schedule-edit', { ...base, when: { kind: 'every', seconds: 30 } })).error.message, /Repeat every 1 minute to 7 days/)
+  assert.deepEqual(schedule.edits, [])
 })
 
 test('schedule-edit cannot move a group schedule whose details are masked', async (t) => {

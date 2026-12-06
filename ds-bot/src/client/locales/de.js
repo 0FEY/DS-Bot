@@ -1952,6 +1952,7 @@ export const DE = {
   'Time zone': 'Zeitzone',
   'Task editing is not available in this installation.': 'Diese Installation unterstützt das Bearbeiten von Aufgaben nicht.',
   'This task changed while you were editing. Reopen it and try again.': 'Die Aufgabe wurde während der Bearbeitung geändert. Öffne sie erneut und versuche es noch einmal.',
+  'This task cannot be edited across private Bot chats. Create a separate task in the destination chat.': 'Diese Aufgabe kann nicht über private Bot-Chats hinweg bearbeitet werden. Erstelle eine eigene Aufgabe im Zielchat.',
   'Pick a task status': 'Wähle einen Aufgabenstatus',
   'Turn on Automation tasks in DSH': '„Automatisierungsaufgaben“ in DSH aktivieren',
   'Switch on Automation tasks on the Plugins page in Settings.': 'Aktiviere „Automatisierungsaufgaben“ auf der Seite „Plugins“ in den Einstellungen.',

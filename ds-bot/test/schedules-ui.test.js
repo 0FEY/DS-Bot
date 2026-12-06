@@ -251,6 +251,110 @@ test('SchedulesPage distinguishes a Bot’s group task from direct and shared gr
   assert.deepEqual(calls, [request, { ...request, target: 'g1' }, { ...request, target: 'b1' }])
 })
 
+test('SchedulesPage resumes an ended task when only its time moves to the future', async (t) => {
+  const globals = { window: globalThis.window, requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame }
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) }
+  globalThis.requestAnimationFrame = () => 0
+  globalThis.cancelAnimationFrame = () => {}
+  const code = await loadSchedulesModule()
+  const harness = makeReact()
+  t.after(() => {
+    try { harness.unmount() } finally {
+      for (const [key, value] of Object.entries(globals)) {
+        if (value === undefined) delete globalThis[key]
+        else globalThis[key] = value
+      }
+    }
+  })
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+    id === 'react-dom' ? { createPortal: el => el } : harness.React
+  ))
+  const { SchedulesPage } = mod.exports
+  const task = {
+    id: 'schedule-1', botId: 'b1', sessionId: 'chat-1', title: 'Morning report',
+    prompt: 'Report yesterday’s activity', kind: 'at', scheduledAt: '2020-01-01T00:00:00.000Z',
+    status: 'ended', updatedAt: '2026-12-01T00:00:00Z',
+  }
+  const view = { available: true, canPause: true, tasks: [task] }
+  const calls = []
+  const actions = {
+    schedules: async () => view,
+    scheduleEdit: async edit => { calls.push(edit); return view },
+  }
+  const render = () => harness.render(harness.React.createElement(SchedulesPage, { roster: ROSTER, actions }))
+  render()
+  await tick()
+  findAll(render(), n => n.type === 'button' && n.props['aria-label'] === 'Edit task')[0].props.onClick()
+  const form = () => findAll(render(), n => n.type === 'form')[0]
+  const at = findAll(form(), n => n.type === 'input' && n.props['aria-label'] === 'Date and time')[0]
+  const enabled = findAll(form(), n => n.props?.role === 'switch' && n.props['aria-label'] === 'Enabled')[0]
+  assert.equal(enabled.props['aria-checked'], true, 'ended tasks default to Enabled so a reschedule resumes')
+  at.props.onChange({ target: { value: '2099-06-01T12:00' } })
+  form().props.onSubmit({ preventDefault() {} })
+  await tick()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].active, true)
+  assert.deepEqual(calls[0].when, { kind: 'at', at: new Date('2099-06-01T12:00').toISOString() })
+  assert.equal(calls[0].id, task.id)
+})
+
+test('SchedulesPage refreshes the task list after a conflict so a reopen uses the new snapshot', async (t) => {
+  const globals = { window: globalThis.window, requestAnimationFrame: globalThis.requestAnimationFrame, cancelAnimationFrame: globalThis.cancelAnimationFrame }
+  globalThis.window = { addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) }
+  globalThis.requestAnimationFrame = () => 0
+  globalThis.cancelAnimationFrame = () => {}
+  const code = await loadSchedulesModule()
+  const harness = makeReact()
+  t.after(() => {
+    try { harness.unmount() } finally {
+      for (const [key, value] of Object.entries(globals)) {
+        if (value === undefined) delete globalThis[key]
+        else globalThis[key] = value
+      }
+    }
+  })
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+    id === 'react-dom' ? { createPortal: el => el } : harness.React
+  ))
+  const { SchedulesPage } = mod.exports
+  const task = {
+    id: 'schedule-1', botId: 'b1', sessionId: 'chat-1', title: 'Morning report',
+    prompt: 'Report yesterday’s activity', kind: 'daily', time: '09:00', timeZone: 'UTC',
+    status: 'active', updatedAt: 'v1', scheduledAt: '2099-01-01T01:00:00Z',
+  }
+  let view = { available: true, canPause: true, tasks: [task] }
+  let schedulesCalls = 0
+  const actions = {
+    schedules: async () => {
+      schedulesCalls += 1
+      return view
+    },
+    scheduleEdit: async () => {
+      view = {
+        available: true, canPause: true,
+        tasks: [{ ...task, title: 'Changed elsewhere', updatedAt: 'v2' }],
+      }
+      throw new Error('This task changed while you were editing. Reopen it and try again.')
+    },
+  }
+  const render = () => harness.render(harness.React.createElement(SchedulesPage, { roster: ROSTER, actions }))
+  render()
+  await tick()
+  const before = schedulesCalls
+  findAll(render(), n => n.type === 'button' && n.props['aria-label'] === 'Edit task')[0].props.onClick()
+  const name = findAll(render(), n => n.type === 'input' && n.props.value === 'Morning report')[0]
+  name.props.onChange({ target: { value: 'Evening report' } })
+  findAll(render(), n => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await tick()
+  await tick()
+  assert.ok(schedulesCalls > before, 'a conflict must refresh the schedule snapshot')
+  const tree = render()
+  assert.match(textOf(tree), /This task changed while you were editing/)
+  assert.match(textOf(tree), /Changed elsewhere/)
+})
+
 test('SchedulesPage surfaces load errors with Retry instead of hanging on Loading…', async (t) => {
   const code = await loadSchedulesModule()
   const harness = makeReact()

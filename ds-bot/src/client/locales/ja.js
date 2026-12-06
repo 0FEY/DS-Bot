@@ -1921,6 +1921,7 @@ export const JA = {
   "Time zone": "タイムゾーン",
   "Task editing is not available in this installation.": "このインストール環境ではタスクの編集を利用できません。",
   "This task changed while you were editing. Reopen it and try again.": "編集中にタスクが変更されました。開き直して再試行してください。",
+  "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "このタスクを他のプライベート Bot の会話に移して編集することはできません。移動先の会話で別のタスクを作成してください。",
   "Pick a task status": "タスクの状態を選択してください",
   "Turn on Automation tasks in DSH": "DSH で「自動化タスク」をオンにしてください",
   "Switch on Automation tasks on the Plugins page in Settings.": "設定のプラグインページで「自動化タスク」を有効にしてください。",

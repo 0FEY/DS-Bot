@@ -1952,6 +1952,7 @@ export const KO = {
   'Time zone': '시간대',
   'Task editing is not available in this installation.': '이 설치 환경에서는 작업을 편집할 수 없습니다.',
   'This task changed while you were editing. Reopen it and try again.': '편집하는 동안 이 작업이 변경되었습니다. 다시 열고 시도하세요.',
+  'This task cannot be edited across private Bot chats. Create a separate task in the destination chat.': '이 작업은 다른 비공개 Bot 대화로 옮겨 편집할 수 없습니다. 대상 대화에서 새 작업을 만드세요.',
   'Pick a task status': '작업 상태를 선택하세요',
   'Turn on Automation tasks in DSH': 'DSH에서 "자동화 작업" 켜기',
   'Switch on Automation tasks on the Plugins page in Settings.': '설정의 플러그인 페이지에서 "자동화 작업"을 활성화하세요.',

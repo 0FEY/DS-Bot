@@ -1921,6 +1921,7 @@ export const FR = {
   "Time zone": "Fuseau horaire",
   "Task editing is not available in this installation.": "La modification des tâches n’est pas disponible dans cette installation.",
   "This task changed while you were editing. Reopen it and try again.": "La tâche a changé pendant la modification. Rouvrez-la et réessayez.",
+  "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "Cette tâche ne peut pas être modifiée d’un chat privé de Bot à un autre. Créez une tâche distincte dans le chat de destination.",
   "Pick a task status": "Choisissez un état pour la tâche",
   "Turn on Automation tasks in DSH": "Activer les « Tâches d’automatisation » dans DSH",
   "Switch on Automation tasks on the Plugins page in Settings.": "Activez « Tâches d’automatisation » sur la page Extensions dans les Paramètres.",

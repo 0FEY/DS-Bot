@@ -215,13 +215,25 @@ const UNITS = [['minutes', 60, 'minutes'], ['hours', 3600, 'hours'], ['days', 86
 const EDIT_UNITS = [['seconds', 1, 'seconds'], ...UNITS]
 const GROUP_MEMBER_TARGET = Symbol('group member')
 
+// DSH restores an ended task when its rule changes, unless the caller sends
+// `active: false`. The Enabled switch starts on for ended tasks so a reschedule
+// resumes by default; only turning it off keeps the task paused.
+function editActivePatch(task, active, changedTiming) {
+  if (task.status === 'ended') {
+    if (active === false) return { active: false }
+    if (changedTiming) return { active: true }
+    return {}
+  }
+  return active !== (task.status === 'active') ? { active } : {}
+}
+
 function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
   const groupMemberTarget = task?.roomId !== undefined && task?.botId !== undefined
   const originalTarget = groupMemberTarget ? GROUP_MEMBER_TARGET : task?.botId ?? task?.roomId
   const [target, setTarget] = useState(originalTarget ?? start ?? roster.bots[0]?.id ?? '')
   const [title, setTitle] = useState(task?.title ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
-  const [active, setActive] = useState(task?.status === 'active')
+  const [active, setActive] = useState(task?.status === 'active' || task?.status === 'ended')
   const [timeZone, setTimeZone] = useState(task?.timeZone ?? localZone())
   const [expression, setExpression] = useState(task?.expression ?? '')
   const [rrule, setRrule] = useState(task?.rrule ?? '')
@@ -286,11 +298,17 @@ function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
       ...(target === originalTarget ? {} : { target }),
       ...(title.trim() === task.title ? {} : { title }),
       ...(prompt.trim() === task.prompt ? {} : { prompt }),
-      ...(active !== (task.status === 'active') || (changedTiming && task.status === 'ended') ? { active } : {}),
+      ...editActivePatch(task, active, changedTiming),
       ...(changedTiming ? { when } : {}),
     } : null
     const saving = edit ? actions.scheduleEdit(edit) : actions.scheduleCreate({ target, title, prompt, when })
-    void saving.then(next => onDone(next, edit?.target), (failure) => { setError(hostText(failure?.message ?? String(failure))); setBusy(false) })
+    void saving.then(next => onDone(next, edit?.target), (failure) => {
+      setError(hostText(failure?.message ?? String(failure)))
+      setBusy(false)
+      if (/changed while you were editing/i.test(failure?.message ?? '')) {
+        void Promise.resolve(actions.schedules?.()).then((next) => { if (next !== undefined) publish(next) }, () => {})
+      }
+    })
   }
   const toggleDay = day => setWeekdays(days => (days.includes(day) ? days.filter(item => item !== day) : [...days, day].sort()))
   return h('form', { ref: formRef, className: 'bt-set-card bt-task-form', onSubmit: submit },

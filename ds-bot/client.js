@@ -2082,6 +2082,7 @@ var init_zh = __esm({
       "Time zone": "时区",
       "Task editing is not available in this installation.": "当前安装不支持编辑任务。",
       "This task changed while you were editing. Reopen it and try again.": "此任务在编辑期间已更改。请重新打开后再试。",
+      "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "无法把任务改到其他私密 Bot 对话。请在目标对话里另建一个任务。",
       "Pick a task status": "请选择任务状态",
       "Turn on Automation tasks in DSH": "在 DSH 里打开「自动化任务」",
       "Switch on Automation tasks on the Plugins page in Settings.": "在设置的插件页启用「自动化任务」。",
@@ -5828,6 +5829,7 @@ var init_ja = __esm({
       "Time zone": "タイムゾーン",
       "Task editing is not available in this installation.": "このインストール環境ではタスクの編集を利用できません。",
       "This task changed while you were editing. Reopen it and try again.": "編集中にタスクが変更されました。開き直して再試行してください。",
+      "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "このタスクを他のプライベート Bot の会話に移して編集することはできません。移動先の会話で別のタスクを作成してください。",
       "Pick a task status": "タスクの状態を選択してください",
       "Turn on Automation tasks in DSH": "DSH で「自動化タスク」をオンにしてください",
       "Switch on Automation tasks on the Plugins page in Settings.": "設定のプラグインページで「自動化タスク」を有効にしてください。",
@@ -10181,6 +10183,7 @@ var init_ko = __esm({
       "Time zone": "시간대",
       "Task editing is not available in this installation.": "이 설치 환경에서는 작업을 편집할 수 없습니다.",
       "This task changed while you were editing. Reopen it and try again.": "편집하는 동안 이 작업이 변경되었습니다. 다시 열고 시도하세요.",
+      "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "이 작업은 다른 비공개 Bot 대화로 옮겨 편집할 수 없습니다. 대상 대화에서 새 작업을 만드세요.",
       "Pick a task status": "작업 상태를 선택하세요",
       "Turn on Automation tasks in DSH": 'DSH에서 "자동화 작업" 켜기',
       "Switch on Automation tasks on the Plugins page in Settings.": '설정의 플러그인 페이지에서 "자동화 작업"을 활성화하세요.',
@@ -14537,6 +14540,7 @@ var init_es = __esm({
       "Time zone": "Zona horaria",
       "Task editing is not available in this installation.": "Esta instalación no permite editar tareas.",
       "This task changed while you were editing. Reopen it and try again.": "La tarea cambió mientras la editabas. Vuelve a abrirla e inténtalo de nuevo.",
+      "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "Esta tarea no se puede editar entre chats privados de Bot. Crea una tarea aparte en el chat de destino.",
       "Pick a task status": "Elige un estado para la tarea",
       "Turn on Automation tasks in DSH": "Activa las Tareas de automatización en DSH",
       "Switch on Automation tasks on the Plugins page in Settings.": "Activa las Tareas de automatización en la página de Plugins en Ajustes.",
@@ -18851,6 +18855,7 @@ var init_fr = __esm({
       "Time zone": "Fuseau horaire",
       "Task editing is not available in this installation.": "La modification des tâches n’est pas disponible dans cette installation.",
       "This task changed while you were editing. Reopen it and try again.": "La tâche a changé pendant la modification. Rouvrez-la et réessayez.",
+      "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "Cette tâche ne peut pas être modifiée d’un chat privé de Bot à un autre. Créez une tâche distincte dans le chat de destination.",
       "Pick a task status": "Choisissez un état pour la tâche",
       "Turn on Automation tasks in DSH": "Activer les « Tâches d’automatisation » dans DSH",
       "Switch on Automation tasks on the Plugins page in Settings.": "Activez « Tâches d’automatisation » sur la page Extensions dans les Paramètres.",
@@ -23204,6 +23209,7 @@ var init_de = __esm({
       "Time zone": "Zeitzone",
       "Task editing is not available in this installation.": "Diese Installation unterstützt das Bearbeiten von Aufgaben nicht.",
       "This task changed while you were editing. Reopen it and try again.": "Die Aufgabe wurde während der Bearbeitung geändert. Öffne sie erneut und versuche es noch einmal.",
+      "This task cannot be edited across private Bot chats. Create a separate task in the destination chat.": "Diese Aufgabe kann nicht über private Bot-Chats hinweg bearbeitet werden. Erstelle eine eigene Aufgabe im Zielchat.",
       "Pick a task status": "Wähle einen Aufgabenstatus",
       "Turn on Automation tasks in DSH": "„Automatisierungsaufgaben“ in DSH aktivieren",
       "Switch on Automation tasks on the Plugins page in Settings.": "Aktiviere „Automatisierungsaufgaben“ auf der Seite „Plugins“ in den Einstellungen.",
@@ -51692,13 +51698,21 @@ var EDIT_KINDS = [...KINDS, ["cron", "Cron"], ["rrule", "Custom schedule"]];
 var UNITS = [["minutes", 60, "minutes"], ["hours", 3600, "hours"], ["days", 86400, "days"]];
 var EDIT_UNITS = [["seconds", 1, "seconds"], ...UNITS];
 var GROUP_MEMBER_TARGET = /* @__PURE__ */ Symbol("group member");
+function editActivePatch(task, active, changedTiming) {
+  if (task.status === "ended") {
+    if (active === false) return { active: false };
+    if (changedTiming) return { active: true };
+    return {};
+  }
+  return active !== (task.status === "active") ? { active } : {};
+}
 function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
   const groupMemberTarget = task?.roomId !== void 0 && task?.botId !== void 0;
   const originalTarget = groupMemberTarget ? GROUP_MEMBER_TARGET : task?.botId ?? task?.roomId;
   const [target, setTarget] = (0, import_react38.useState)(originalTarget ?? start ?? roster.bots[0]?.id ?? "");
   const [title, setTitle] = (0, import_react38.useState)(task?.title ?? "");
   const [prompt, setPrompt] = (0, import_react38.useState)(task?.prompt ?? "");
-  const [active, setActive] = (0, import_react38.useState)(task?.status === "active");
+  const [active, setActive] = (0, import_react38.useState)(task?.status === "active" || task?.status === "ended");
   const [timeZone, setTimeZone] = (0, import_react38.useState)(task?.timeZone ?? localZone());
   const [expression, setExpression] = (0, import_react38.useState)(task?.expression ?? "");
   const [rrule, setRrule] = (0, import_react38.useState)(task?.rrule ?? "");
@@ -51776,13 +51790,19 @@ function TaskForm({ roster, actions, start, task, onDone, onCancel }) {
       ...target === originalTarget ? {} : { target },
       ...title.trim() === task.title ? {} : { title },
       ...prompt.trim() === task.prompt ? {} : { prompt },
-      ...active !== (task.status === "active") || changedTiming && task.status === "ended" ? { active } : {},
+      ...editActivePatch(task, active, changedTiming),
       ...changedTiming ? { when: when3 } : {}
     } : null;
     const saving = edit ? actions.scheduleEdit(edit) : actions.scheduleCreate({ target, title, prompt, when: when3 });
     void saving.then((next) => onDone(next, edit?.target), (failure) => {
       setError(hostText(failure?.message ?? String(failure)));
       setBusy(false);
+      if (/changed while you were editing/i.test(failure?.message ?? "")) {
+        void Promise.resolve(actions.schedules?.()).then((next) => {
+          if (next !== void 0) publish(next);
+        }, () => {
+        });
+      }
     });
   };
   const toggleDay = (day) => setWeekdays((days) => days.includes(day) ? days.filter((item) => item !== day) : [...days, day].sort());

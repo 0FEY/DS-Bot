@@ -78,6 +78,11 @@ const withSeconds = time => (time.length === 5 ? `${time}:00` : time)
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const refused = message => Object.assign(new Error(message), { code: 'bot/refused' })
+function serviceError(error) {
+  if (error?.code === 'not_future' || error?.details?.code === 'not_future' || /no future occurrence/i.test(error?.message ?? '')) throw invalid('Pick a time in the future')
+  if (/is archived/i.test(error?.message ?? '')) throw invalid('This task’s chat has ended. Delete the task and make it again.')
+  throw error
+}
 
 const SCHEDULE_PLUGIN_MODULE = '@deepseek-ai/dsh-schedule'
 const SCHEDULE_PATCH_ID = 'schedule'
@@ -175,9 +180,22 @@ function selectorOf(when) {
 }
 
 function editTiming(when) {
-  if (when?.kind === 'cron') return { kind: 'cron', cron: { expression: when.expression, time_zone: when.timeZone } }
-  if (when?.kind === 'rrule') return { kind: 'rrule', rrule: when.rrule }
-  if (when?.kind === 'every') return { kind: 'every', every_seconds: when.seconds }
+  if (when?.kind === 'cron') {
+    const expression = String(when.expression ?? '').trim()
+    const timeZone = String(when.timeZone ?? '').trim()
+    if (expression === '' || timeZone === '') throw invalid('Pick when it runs')
+    return { kind: 'cron', cron: { expression, time_zone: timeZone } }
+  }
+  if (when?.kind === 'rrule') {
+    const rrule = String(when.rrule ?? '').trim()
+    if (rrule === '') throw invalid('Pick when it runs')
+    return { kind: 'rrule', rrule }
+  }
+  if (when?.kind === 'every') {
+    const seconds = Number(when.seconds)
+    if (!Number.isInteger(seconds) || seconds < 60 || seconds > 7 * 24 * 60 * 60) throw invalid('Repeat every 1 minute to 7 days')
+    return { kind: 'every', every_seconds: seconds }
+  }
   return timingOf(selectorOf(when))
 }
 
@@ -563,14 +581,22 @@ export function install(rt) {
       if (entry.status === 'active' && patch.active === false && patch.timing === undefined && (entry.kind === 'at' || entry.kind === 'after')
         && Date.parse(entry.scheduledAt) <= Date.now()) throw invalid('This task is due now and can’t be paused.')
       if (Object.keys(patch).length === 0) return schedulesView()
-      // DSH includes the task title in notices to every past destination.
+      // DSH fans `[SCHEDULE CHANGE]` notices, including the title, to every involved
+      // Session. Crossing a private Bot boundary — or editing a private Bot's task that
+      // still lists a foreign historical Session — would leak that title, so the host
+      // refuses and the user creates a separate task in the destination chat.
       const sourcePrivate = rt.botOf(owner?.botId)?.private === true
       const destinationPrivate = rt.botOf(destination?.botId)?.private === true
       if (((sourcePrivate || destinationPrivate) && !sameOwner(owner, destination))
         || (destinationPrivate && entry.involvedSessionIds?.some(id => !sameOwner(ownerOf(id), destination)))) {
         throw refused('This task cannot be edited across private Bot chats. Create a separate task in the destination chat.')
       }
-      const result = await service.edit({ id: body.id, action: 'update', patch, expectedUpdatedAt: version })
+      let result
+      try {
+        result = await service.edit({ id: body.id, action: 'update', patch, expectedUpdatedAt: version })
+      } catch (error) {
+        serviceError(error)
+      }
       if (result?.code === 'schedule_conflict') throw conflict()
       if (result?.code === 'schedule_not_found') throw invalid('No such task')
       return schedulesView()
@@ -610,10 +636,7 @@ export function install(rt) {
         try {
           result = await service.edit({ id: body.id, action: 'update', patch, expectedUpdatedAt: entry.updatedAt ?? null })
         } catch (error) {
-          // A one-time task whose time has passed has nothing left to resume to.
-          if (error?.code === 'not_future' || error?.details?.code === 'not_future' || /no future occurrence/i.test(error?.message ?? '')) throw invalid('Pick a time in the future')
-          if (/is archived/i.test(error?.message ?? '')) throw invalid('This task’s chat has ended. Delete the task and make it again.')
-          throw error
+          serviceError(error)
         }
         if (result?.code === 'schedule_conflict') continue
         if (result?.code === 'schedule_not_found') throw invalid('No such task')

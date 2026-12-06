@@ -2026,6 +2026,7 @@ export const ZH = {
   'Time zone': '时区',
   'Task editing is not available in this installation.': '当前安装不支持编辑任务。',
   'This task changed while you were editing. Reopen it and try again.': '此任务在编辑期间已更改。请重新打开后再试。',
+  'This task cannot be edited across private Bot chats. Create a separate task in the destination chat.': '无法把任务改到其他私密 Bot 对话。请在目标对话里另建一个任务。',
   'Pick a task status': '请选择任务状态',
   'Turn on Automation tasks in DSH': '在 DSH 里打开「自动化任务」',
   'Switch on Automation tasks on the Plugins page in Settings.': '在设置的插件页启用「自动化任务」。',
