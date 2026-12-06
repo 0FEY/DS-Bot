@@ -3853,4 +3853,199 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
       inst.unmount()
     }
   }
+
+  // --- R59 P1-2: Two real Chat/Composer instances — unrelated manifest storage event after B's mirror-failed save must NOT let A clear unseen B ---
+  {
+    const map = new Map()
+    let denyMirrorB = false
+    const makeLs = (rejectMirror) => ({
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (rejectMirror() && k === 'ds-bot:drafts') throw new Error('MirrorQuota')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    })
+    const lsA = makeLs(() => false)
+    const lsB = makeLs(() => denyMirrorB)
+    const baseFetch = async (url) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const rA = makeIso(lsA, baseFetch)
+    const rB = makeIso(lsB, baseFetch)
+    const instA = mountIso(rA.exports.Chat, { sessionId: 'b1', team: makeTeam() })
+    const instB = mountIso(rB.exports.Chat, { sessionId: 'b1', team: makeTeam() })
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'draft from A', selectionStart: 12 } })
+      treeA = instA.render()
+
+      denyMirrorB = true
+      all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'draft from B', selectionStart: 12 } })
+      treeB = instB.render()
+      denyMirrorB = false
+
+      const staleManifest = JSON.stringify({ ...JSON.parse(map.get('ds-bot:drafts')), other: { part: 'o1', text: 'other' } })
+      map.set('ds-bot:drafts', staleManifest)
+      rA.dispatchStorage('ds-bot:drafts', staleManifest)
+
+      // User clears what A displays ('draft from A') -> B's unseen draft MUST survive!
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: '', selectionStart: 0 } })
+      treeA = instA.render()
+      const cold = makeIso(lsA, baseFetch)
+      assert.equal(cold.exports.readDraftText('b1', lsA), 'draft from B', 'clearing A after unrelated manifest event must never delete unseen B')
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
+
+  // --- R59 P1-3: Two real Chat/Composer instances share draft rev; A fails :ps: for reqA, B persists :ps: for reqB -> A's send-confirmed(reqA) must NOT erase B's reqB ---
+  {
+    const map = new Map()
+    let denyPsA = false
+    const lsA = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (denyPsA && String(k).includes(':ps:')) throw new Error('PsQuotaA')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const lsB = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    const sentA = []
+    const sentB = []
+    const makeFetch = (bucket, onSend) => async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        bucket.push(body.payload.requestId)
+        onSend?.()
+        return { ok: true, status: 200, json: async () => ({ ok: false, error: { code: 'bot/unavailable', message: 'unavailable', details: { requestId: body.payload.requestId } } }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const rA = makeIso(lsA, makeFetch(sentA, () => { denyPsA = true }))
+    const rB = makeIso(lsB, makeFetch(sentB))
+    const teamA = makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const teamB = makeTeam({ sendImpl: (sid, text, opts = {}) => rB.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const instA = mountIso(rA.exports.Chat, { sessionId: 'b1', team: teamA })
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'shared rev text', selectionStart: 15 } })
+      treeA = instA.render()
+
+      const instB = mountIso(rB.exports.Chat, { sessionId: 'b1', team: teamB })
+      try {
+        let treeB = instB.render(); await tick(); treeB = instB.render()
+        assert.equal(all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, 'shared rev text')
+
+        // Both A and B send -> bot/unavailable with distinct requestIds; A fails :ps:, B persists :ps: on same rev!
+        all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+        await tick(); await tick(); await tick(); treeA = instA.render()
+        all(treeB, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+        await tick(); await tick(); await tick(); treeB = instB.render()
+        assert.ok(sentA[0] && sentB[0] && sentA[0] !== sentB[0])
+
+        // Only A receives durable send-confirmed for reqA -> A clears its UI, but B's reqB + text MUST survive on disk!
+        denyPsA = false
+        teamA.emitFeed('send-confirmed', { sessionId: 'b1', requestId: sentA[0], durable: true })
+        await tick(); treeA = instA.render()
+        assert.equal(all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.value, '')
+        rA.exports.flushDrafts(lsA)
+
+        const cold = makeIso(lsB, makeFetch([]))
+        assert.equal(cold.exports.readDraftText('b1', lsB), 'shared rev text')
+        assert.equal(cold.exports.readDraftPendingSend('b1', lsB)?.pendingSend?.requestId, sentB[0], 'B pendingSend must survive A receipt')
+      } finally {
+        instB.unmount()
+      }
+    } finally {
+      instA.unmount()
+    }
+  }
+})
+
+test('PR #3128 R59 P2: speech-lazy caches recovered chunk module across subsequent calls and preserves requestPreparation false contract on load failure', async () => {
+  const { readFileSync } = await import('node:fs')
+  const { fileURLToPath: toPath } = await import('node:url')
+  const speechLazySrc = readFileSync(toPath(new URL('../ui/src/lazy-client/speech-lazy.js', import.meta.url)), 'utf8')
+  let loadCalls = 0
+  const seenAttempts = []
+  let failOnce = true
+  let failAlways = false
+  const stubbed = speechLazySrc
+    .replace(/import \{ createChunkLoader \} from '\.\.\/retryable-lazy\.js'\s*/, '')
+    .replace(/const baseLoadSpeech = createChunkLoader\([\s\S]*?\n\)\s*/, `
+      const baseLoadSpeech = async (att = 0) => {
+        loadCalls += 1
+        seenAttempts.push(att)
+        if (failAlways || (failOnce && att === 0)) {
+          throw new Error('ChunkLoadError: poisoned original URL')
+        }
+        return {
+          speechCatalog: async () => ({ usable: true, catalog: {} }),
+          requestPreparation: async () => true,
+          openCapture: async () => ({ stop() {} }),
+          transcribeWave: async () => 'hello',
+        }
+      }
+    `)
+  const bundled = await build({
+    stdin: { contents: stubbed, loader: 'js' },
+    bundle: false,
+    format: 'cjs',
+    write: false,
+    logLevel: 'silent',
+  })
+  const modObj = { exports: {} }
+  const ctx = {
+    module: modObj,
+    exports: modObj.exports,
+    Promise,
+    Error,
+    get loadCalls() { return loadCalls },
+    set loadCalls(v) { loadCalls = v },
+    seenAttempts,
+    get failOnce() { return failOnce },
+    set failOnce(v) { failOnce = v },
+    get failAlways() { return failAlways },
+    set failAlways(v) { failAlways = v },
+  }
+  runInNewContext(bundled.outputFiles[0].text, ctx)
+  const api = modObj.exports
+
+  // 1. Initial call fails on poisoned attempt=0 URL; retry succeeds at attempt=1 and caches loaded module!
+  await assert.rejects(() => api.speechCatalog({}), /ChunkLoadError/)
+  assert.deepEqual(seenAttempts, [0])
+  assert.equal((await api.speechCatalog({})).usable, true)
+  assert.deepEqual(seenAttempts, [0, 1])
+
+  // 2. Subsequent calls MUST reuse cached module and NEVER revert to poisoned attempt=0 URL!
+  assert.equal(await api.requestPreparation({}, 'p1'), true)
+  assert.ok(await api.openCapture())
+  assert.equal(await api.transcribeWave(), 'hello')
+  assert.equal(loadCalls, 2, 'subsequent calls after recovery must reuse cached module without re-importing poisoned URL')
+
+  // 3. Fresh module where chunk loading fails: requestPreparation MUST resolve false (matching speech.js contract), never reject!
+  const modObj2 = { exports: {} }
+  failAlways = true
+  runInNewContext(bundled.outputFiles[0].text, { ...ctx, module: modObj2, exports: modObj2.exports })
+  assert.equal(await modObj2.exports.requestPreparation({}, 'p1'), false, 'requestPreparation must resolve false on chunk load failure')
 })

@@ -3029,6 +3029,142 @@ test('PR #3128 R58 P1-4: session-group-activity-stop retries exact failed Sessio
   assert.equal(after.error.code, 'bot/stale')
 })
 
+test('PR #3128 R59 P1-4: real SessionStore detaching old Session mid-flush retires old handle once replacement Session cleans and flushes without touching turn 2', async (t) => {
+  const { default: SessionStore } = await import('@deepseek-ai/dsh-session')
+  const { Context } = await import('@deepseek-ai/cordis')
+  const dshCtx = new Context()
+  await dshCtx.plugin(SessionStore)
+  const store = dshCtx.sessions
+
+  let running = [{ id: 'job-1', owner: 'gb', status: 'running' }]
+  const killed = []
+  let activeGbAgent
+  let s1
+  let s2
+  let detach1
+  let detach2
+  let failS2Flush = true
+  let swapOnFirstFlush = true
+  const persistedBySession = new Map()
+  const host = await start(t, undefined, {
+    jobs: {
+      list: owner => running.filter(j => !owner || j.owner === owner),
+      kill: async (id) => { killed.push(id); running = running.filter(j => j.id !== id); return 'killed' },
+    },
+    agents: {
+      list: () => (activeGbAgent ? [activeGbAgent] : []),
+      get: id => (id === 'gb' ? activeGbAgent : undefined),
+    },
+  })
+
+  s1 = store.prepare('gb', { cwd: '/tmp' })
+  detach1 = store.enter(s1)
+  store.announce(s1)
+
+  const agent1 = host.agentOf('gb')
+  agent1.session = s1
+  agent1.inbox = {
+    nextStep: [{ id: 'notice-1', source: { kind: 'tool-jobs', jobId: 'job-1' }, content: [{ type: 'text', text: 'job-1 done' }] }],
+    nextTurn: [],
+    remove: (id) => {
+      const idx = agent1.inbox.nextStep.findIndex(m => m.id === id)
+      if (idx >= 0) { agent1.inbox.nextStep.splice(idx, 1); return true }
+      return false
+    },
+  }
+  activeGbAgent = agent1
+
+  const agent2Cancelled = []
+  const agent2 = {
+    id: 'gb',
+    session: null,
+    cancel: (r) => { agent2Cancelled.push(r) },
+    inbox: {
+      nextStep: [
+        { id: 'notice-1', source: { kind: 'tool-jobs', jobId: 'job-1' }, content: [{ type: 'text', text: 'stale job-1' }] },
+        { id: 'notice-2', source: { kind: 'tool-jobs', jobId: 'job-2' }, content: [{ type: 'text', text: 'live turn-2 job-2' }] },
+      ],
+      nextTurn: [],
+      remove: (id) => {
+        const idx = agent2.inbox.nextStep.findIndex(m => m.id === id)
+        if (idx >= 0) { agent2.inbox.nextStep.splice(idx, 1); return true }
+        return false
+      },
+    },
+  }
+
+  dshCtx.on('session/flush', async (session) => {
+    if (session === s1 && swapOnFirstFlush) {
+      swapOnFirstFlush = false
+      // Real SessionStore detaches S1 during S1's first flush and rejects!
+      detach1()
+      throw new Error('disk EIO on S1 flush')
+    }
+    if (session === s2) {
+      if (failS2Flush) throw new Error('disk EIO on S2 flush')
+      persistedBySession.set(s2, agent2.inbox.nextStep.map(m => m.id))
+    }
+  })
+  host.ctx.sessions = store
+
+  const scope = { roomId: 'r1', botId: 'b', sessionId: 'gb', since: 100 }
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'tool/call', { turn: 1, name: 'bash', callId: 'call-1' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'job-1', toolCall: { callId: 'call-1' } })
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { event: { type: 'turn/start', seq: 1, time: 100, data: { turn: 1 } } },
+      { event: { type: 'turn/end', seq: 2, time: 120, data: { turn: 1, reason: { kind: 'completed' } } } },
+    ],
+  })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+
+  // 1. First stop kills job-1, removes notice-1 from agent1, S1 detaches & flush rejects -> bot/refused!
+  const first = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(first.ok, false)
+  assert.equal(first.error.code, 'bot/refused')
+
+  // 2. While NO replacement live session exists in real SessionStore, retry MUST stay bot/refused (never falsely confirm!).
+  activeGbAgent = undefined
+  const noReplacement = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(noReplacement.ok, false)
+  assert.equal(noReplacement.error.code, 'bot/refused')
+
+  // 3. Enter replacement S2 into real SessionStore with agent2 + start newer turn 2 with job-2.
+  s2 = store.prepare('gb', { cwd: '/tmp' })
+  detach2 = store.enter(s2)
+  store.announce(s2)
+  agent2.session = s2
+  activeGbAgent = agent2
+  running.push({ id: 'job-2', owner: 'gb', status: 'running' })
+  host.emit('gb', 'turn/start', { turn: 2 })
+  host.emit('gb', 'tool/call', { turn: 2, name: 'bash', callId: 'call-2' })
+  host.emit('gb', 'job/registered', { owner: 'gb', jobId: 'job-2', toolCall: { callId: 'call-2' } })
+
+  // 4. While S2's flush listener still rejects -> retry cleans notice-1 from agent2, keeps notice-2, and MUST still fail bot/refused!
+  const s2Fail = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(s2Fail.ok, false)
+  assert.equal(s2Fail.error.code, 'bot/refused')
+  assert.deepEqual(agent2.inbox.nextStep.map(m => m.id), ['notice-2'])
+
+  // 5. Once S2's flush listener succeeds -> retry durably flushes S2, retires detached S1, returns true, leaves turn 2 untouched, and next call is bot/stale!
+  failS2Flush = false
+  const recovered = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(recovered.ok, true)
+  assert.equal(recovered.value, true)
+  assert.deepEqual(persistedBySession.get(s2), ['notice-2'])
+  assert.deepEqual(killed, ['job-1'])
+  assert.deepEqual(agent2Cancelled, [])
+
+  const after = await host.call('session-group-activity-stop', { ...scope, handle: value.handle })
+  assert.equal(after.ok, false)
+  assert.equal(after.error.code, 'bot/stale')
+
+  detach2()
+  await dshCtx.scope?.dispose?.()
+})
+
 // #592: stopping only the round left a member the round moved on from working. The round
 // runs in DS Bot, not in the group's Session, so the Session has nothing to cancel.
 test('one press stops the group\'s round and every member at work there, and nothing elsewhere', async (t) => {

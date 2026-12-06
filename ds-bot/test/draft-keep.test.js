@@ -2500,3 +2500,272 @@ test('PR #3128 R58 P1-1, P1-2(b), P2: rev-scoped conditional commits never overw
     assert.equal(modA.hasUnpersistedDraftTexts(), false, 'clearing the only failed chat must clear reload risk without falsely blaming chatA')
   }
 })
+
+test('PR #3128 R59 P1-1..P1-3: commit-locked conditional writes, chain-preserving cleanup, background storage event isolation, and multi-request pendingSend protection', async () => {
+  const draftKeepUrl = new URL('../src/client/draft-keep.js', import.meta.url).href
+  let seq = 0
+  const loadDraftKeep = () => import(`${draftKeepUrl}?r59=${Date.now()}-${++seq}`)
+
+  const makeRawLs = () => {
+    const map = new Map()
+    return {
+      map,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+  }
+
+  // 1a. R59 P1-1(1): Two conditional flushDrafts() text retries racing on the same rep:<rev> key.
+  // Whichever wins commits cleanly; the other backs off without overwriting and keeps reload risk true.
+  {
+    const modInit = await loadDraftKeep()
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const rawLs = makeRawLs()
+    modInit.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'base', files: [] }, rawLs)
+
+    let denyA = false
+    let denyB = false
+    let injectedOnRep = false
+    let armRepHook = false
+    const lsB = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => { if (denyB) throw new Error('Quota'); rawLs.setItem(k, v) },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    const lsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => {
+        if (denyA) throw new Error('Quota')
+        if (armRepHook && !injectedOnRep && String(k).includes(':rep:')) {
+          injectedOnRep = true
+          // B runs while A already holds the per-chat commit lock -> B must yield, NOT falsely succeed!
+          modB.flushDrafts(lsB)
+        }
+        rawLs.setItem(k, v)
+      },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    modA.readDraftText('bee', lsA)
+    modB.readDraftText('bee', lsB)
+    denyA = true
+    denyB = true
+    assert.equal(modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'A retry', files: [] }, lsA), false)
+    assert.equal(modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'B retry', files: [] }, lsB), false)
+    denyA = false
+    denyB = false
+    armRepHook = true
+    modA.flushDrafts(lsA)
+    assert.equal(injectedOnRep, true)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), 'A retry', 'lock-holder A commits cleanly')
+    assert.equal(modA.hasUnpersistedDraftTexts(), false)
+    assert.equal(modB.hasUnpersistedDraftTexts(), true, 'yielded B must retain reload risk and never falsely claim success')
+
+    // Reverse injection point: B runs BEFORE A acquires lock (on A's lock setItem) -> B wins and A does NOT overwrite B!
+    const rawLs2 = makeRawLs()
+    const modInit2 = await loadDraftKeep()
+    const modA2 = await loadDraftKeep()
+    const modB2 = await loadDraftKeep()
+    modInit2.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'base2', files: [] }, rawLs2)
+    let denyA2 = false
+    let denyB2 = false
+    let armLockHook = false
+    let injectedOnLock = false
+    const lsB2 = {
+      getItem: k => rawLs2.getItem(k),
+      setItem: (k, v) => { if (denyB2) throw new Error('Quota'); rawLs2.setItem(k, v) },
+      removeItem: k => rawLs2.removeItem(k),
+    }
+    const lsA2 = {
+      getItem: k => rawLs2.getItem(k),
+      setItem: (k, v) => {
+        if (denyA2) throw new Error('Quota')
+        if (armLockHook && !injectedOnLock && String(k).endsWith(':lock')) {
+          injectedOnLock = true
+          modB2.flushDrafts(lsB2)
+        }
+        rawLs2.setItem(k, v)
+      },
+      removeItem: k => rawLs2.removeItem(k),
+    }
+    modA2.readDraftText('bee', lsA2)
+    modB2.readDraftText('bee', lsB2)
+    denyA2 = true
+    denyB2 = true
+    assert.equal(modA2.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'A retry 2', files: [] }, lsA2), false)
+    assert.equal(modB2.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'B retry 2', files: [] }, lsB2), false)
+    denyA2 = false
+    denyB2 = false
+    armLockHook = true
+    modA2.flushDrafts(lsA2)
+    assert.equal(injectedOnLock, true)
+    const cold2 = await loadDraftKeep()
+    assert.equal(cold2.readDraftText('bee', rawLs2), 'B retry 2', 'B committed before A lock must NEVER be overwritten by A')
+    assert.equal(modB2.hasUnpersistedDraftTexts(), false)
+    assert.equal(modA2.hasUnpersistedDraftTexts(), true, 'losing A must keep reload risk true')
+  }
+
+  // 1b. R59 P1-1(2): Conditional clear on rev0 vs concurrent flushDrafts() live replacement on rev0 -> tombstone NEVER bypassed!
+  {
+    const modInit = await loadDraftKeep()
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const rawLs = makeRawLs()
+    modInit.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'base', files: [] }, rawLs)
+    modB.readDraftText('bee', rawLs)
+    const rev0 = modB.readDraftRev('bee', rawLs)
+
+    let denyA = false
+    let armClearHook = false
+    let clearedByB = false
+    const lsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => {
+        if (denyA) throw new Error('Quota')
+        if (armClearHook && !clearedByB && String(k).endsWith(':lock')) {
+          clearedByB = true
+          assert.equal(modB.clearDraftIfContentMatches({ chatId: 'bee', part: 'bee-2', text: 'base', expectedRev: rev0 }, rawLs), true)
+        }
+        rawLs.setItem(k, v)
+      },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    modA.readDraftText('bee', lsA)
+    denyA = true
+    assert.equal(modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'A stale retry', files: [] }, lsA), false)
+    denyA = false
+    armClearHook = true
+    modA.flushDrafts(lsA)
+    assert.equal(clearedByB, true)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), '', 'conditional retry must NEVER resurrect a committed tombstone')
+    assert.equal(modA.hasUnpersistedDraftTexts(), true)
+  }
+
+  // 1c. R59 P1-1(3): A commits intermediate rep edge revMid, then B builds successor revB on top of revMid during mirror -> A must NEVER delete revMid edge!
+  {
+    const modInit = await loadDraftKeep()
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const rawLs = makeRawLs()
+    modInit.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'base', files: [] }, rawLs)
+    let denyA = false
+    let armMirrorHook = false
+    let bSucceeded = false
+    const lsA = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => {
+        if (denyA) throw new Error('Quota')
+        rawLs.setItem(k, v)
+        if (armMirrorHook && !bSucceeded && k === STORAGE.drafts) {
+          bSucceeded = true
+          // B reads A's committed mid text and attaches a successor replacement on top of revMid!
+          assert.equal(modB.readDraftText('bee', rawLs), 'mid text')
+          const midRev = modB.readDraftRev('bee', rawLs)
+          assert.equal(modB.replaceDraftIfMatches({
+            chatId: 'bee',
+            part: 'bee-2',
+            expectedText: 'mid text',
+            expectedRev: midRev,
+            nextPart: 'bee-2',
+            nextText: 'successor B',
+          }, rawLs), true)
+        }
+      },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    modA.readDraftText('bee', lsA)
+    denyA = true
+    assert.equal(modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'mid text', files: [] }, lsA), false)
+    denyA = false
+    armMirrorHook = true
+    modA.flushDrafts(lsA)
+    assert.equal(bSucceeded, true)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), 'successor B', 'A must NEVER sever an intermediate edge required by committed successor B')
+  }
+
+  // 2. R59 P1-2: Unrelated manifest storage event after B saved with mirror failure must NEVER promote B into A's clear baseline.
+  {
+    const rawLs = makeRawLs()
+    const listenersA = []
+    const prevWin = globalThis.window
+    const prevLs = globalThis.localStorage
+    try {
+      globalThis.window = {
+        addEventListener: (type, fn) => { if (type === 'storage') listenersA.push(fn) },
+        removeEventListener: () => {},
+      }
+      globalThis.localStorage = rawLs
+      const modA = await loadDraftKeep()
+      const modB = await loadDraftKeep()
+      assert.equal(modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'A visible', files: [] }, rawLs), true)
+      const lsBNoMirror = {
+        getItem: k => rawLs.getItem(k),
+        setItem: (k, v) => { if (k === STORAGE.drafts) throw new Error('MirrorQuota'); rawLs.setItem(k, v) },
+        removeItem: k => rawLs.removeItem(k),
+      }
+      assert.equal(modB.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'B unseen', files: [] }, lsBNoMirror), true)
+      const revB = modB.readDraftRev('bee', lsBNoMirror)
+      const staleWithOther = JSON.stringify({ ...JSON.parse(rawLs.getItem(STORAGE.drafts)), other: { part: 'o1', text: 'other' } })
+      rawLs.setItem(STORAGE.drafts, staleWithOther)
+      for (const fn of listenersA) fn({ key: STORAGE.drafts, newValue: staleWithOther })
+
+      // User in A clears what A displays ('A visible') -> MUST NOT delete unseen B!
+      modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [] }, rawLs)
+      const cold = await loadDraftKeep()
+      assert.equal(cold.readDraftText('bee', rawLs), 'B unseen', 'background manifest event must NEVER promote unseen B into A clear baseline')
+      assert.equal(cold.readDraftRev('bee', rawLs), revB)
+    } finally {
+      globalThis.window = prevWin
+      globalThis.localStorage = prevLs
+    }
+  }
+
+  // 3. R59 P1-3: Two windows share rev0; A fails :ps: for reqA, B succeeds :ps: for reqB -> A's clearDraftIfMatches(reqA) MUST reject & preserve B's reqB!
+  {
+    const modA = await loadDraftKeep()
+    const modB = await loadDraftKeep()
+    const rawLs = makeRawLs()
+    modA.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'shared draft', files: [] }, rawLs)
+    const rev0 = modA.readDraftRev('bee', rawLs)
+    modB.readDraftText('bee', rawLs)
+
+    const lsADenyPs = {
+      getItem: k => rawLs.getItem(k),
+      setItem: (k, v) => { if (String(k).includes(':ps:')) throw new Error('PsQuota'); rawLs.setItem(k, v) },
+      removeItem: k => rawLs.removeItem(k),
+    }
+    assert.equal(modA.setDraftPendingSend({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'shared draft',
+      expectedRev: rev0,
+      pendingSend: { requestId: 'req-A', phase: 'delivered-unknown' },
+    }, lsADenyPs), false)
+    assert.equal(modB.setDraftPendingSend({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'shared draft',
+      expectedRev: rev0,
+      pendingSend: { requestId: 'req-B', phase: 'delivered-unknown' },
+    }, rawLs), true)
+
+    // Durable receipt for req-A arrives in A -> MUST NOT delete B's req-B or text!
+    assert.equal(modA.clearDraftIfMatches({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'shared draft',
+      requestId: 'req-A',
+      expectedRev: rev0,
+    }, rawLs), false, 'req-A receipt must NEVER clear B req-B on same draft rev')
+
+    // Even after A flushes later, A must NOT overwrite B's req-B!
+    modA.flushDrafts(rawLs)
+    const cold = await loadDraftKeep()
+    assert.equal(cold.readDraftText('bee', rawLs), 'shared draft')
+    assert.equal(cold.readDraftPendingSend('bee', rawLs)?.pendingSend?.requestId, 'req-B')
+  }
+})

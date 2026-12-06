@@ -43,6 +43,7 @@ const EAGER_IMPORTERS = new Set([
   'ds-bot/src/client/composer.js',
   'ds-bot/src/client/turn-error.js',
   'ds-bot/src/client/error-boundary.js',
+  'app/ui/src/api.js',
   'app/ui/src/app.js',
   'app/ui/src/chat.js',
   'app/ui/src/classic-feedback.js',
@@ -92,6 +93,7 @@ const UI_LAZY_ALIASES = new Map([
   ['image-lightbox.js', resolve(lazyClientDir, 'image-lightbox-lazy.js')],
   ['queue-dock.js', resolve(lazyClientDir, 'queue-dock-lazy.js')],
   ['shortcuts.js', resolve(lazyClientDir, 'shortcuts-lazy.js')],
+  ['upload.js', resolve(lazyClientDir, 'upload-lazy.js')],
 ])
 
 const isEagerImporter = (importer) => {

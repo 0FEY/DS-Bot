@@ -1017,10 +1017,18 @@ export function install(rt) {
     const flushPendingRoomJobs = async () => {
       const saved = pendingRoomActivityFlushes.get(flushKey)
       if (!saved || (!(saved.jobSessions?.size > 0) && !(saved.jobIds?.size > 0))) return false
-      const sessionsToFlush = [...(saved.jobSessions ?? [])]
+      const sessionsSvc = serviceOf(ctx, 'sessions')
+      const hasStoreLookup = typeof sessionsSvc?.get === 'function'
+      const liveStoreSession = hasStoreLookup ? sessionsSvc.get(sessionId) : undefined
       const currentAgent = liveAgentInMemory(sessionId)
+      const replacementLive = hasStoreLookup
+        && liveStoreSession !== undefined
+        && currentAgent !== undefined
+        && currentAgent.session === liveStoreSession
+      const sessionsToFlush = [...(saved.jobSessions ?? [])]
+      let clearedCurrent = 0
       if (currentAgent !== undefined && saved.jobIds?.size > 0) {
-        const clearedCurrent = clearQueuedToolJobNotices(sessionId, saved.jobIds, currentAgent)
+        clearedCurrent = clearQueuedToolJobNotices(sessionId, saved.jobIds, currentAgent)
         if (clearedCurrent > 0 && currentAgent.session !== undefined) {
           markSessionInboxDirty(currentAgent.session)
           if (!sessionsToFlush.includes(currentAgent.session)) {
@@ -1031,13 +1039,40 @@ export function install(rt) {
         }
       }
       let firstErr
+      let replacementVerified = false
       for (const targetSession of sessionsToFlush) {
+        const isDetachedFromStore = hasStoreLookup && liveStoreSession !== targetSession
+        if (isDetachedFromStore) {
+          // Real DSH SessionStore rejects `flush()` on detached/unloaded Session objects.
+          // Only retire a detached session after proving the live replacement Agent+Session
+          // has had the stopped job notices removed AND durably flushed; never falsely
+          // confirm success if no live replacement exists or its flush fails.
+          if (!replacementLive) {
+            firstErr ??= new Error(`flushing cleared tool-jobs notices for ${sessionId} failed: session detached`)
+            continue
+          }
+          try {
+            if (!replacementVerified) {
+              await ensureSessionInboxFlushed(ctx, liveStoreSession, {
+                markDirty: true,
+                label: `cleared tool-jobs notices for ${sessionId}`,
+              })
+              replacementVerified = true
+            }
+            saved.jobSessions?.delete(targetSession)
+            saved.jobSessions?.delete(liveStoreSession)
+          } catch (err) {
+            firstErr ??= err
+          }
+          continue
+        }
         try {
           await ensureSessionInboxFlushed(ctx, targetSession, {
             markDirty: false,
             label: `cleared tool-jobs notices for ${sessionId}`,
           })
           saved.jobSessions?.delete(targetSession)
+          if (targetSession === liveStoreSession) replacementVerified = true
         } catch (err) {
           firstErr ??= err
         }

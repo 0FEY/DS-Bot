@@ -36,9 +36,46 @@ const safeDel = (storage, key) => {
 const createDraftRev = () => `${++draftRevSeq}-${typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID().slice(0, 12) : Math.random().toString(36).slice(2, 10) + Date.now().toString(36)}`
 
 const slotKey = chatId => `${DRAFT_SLOT_PREFIX}${chatId}`
-const delKey = (chatId, rev) => `${DRAFT_SLOT_PREFIX}${chatId}:del:${rev}`
+const delKey = (chatId, rev, reqId = null) => (
+  reqId ? `${DRAFT_SLOT_PREFIX}${chatId}:del:${rev}:req:${reqId}` : `${DRAFT_SLOT_PREFIX}${chatId}:del:${rev}`
+)
 const psKey = (chatId, rev) => `${DRAFT_SLOT_PREFIX}${chatId}:ps:${rev}`
 const repKey = (chatId, base) => `${DRAFT_SLOT_PREFIX}${chatId}:rep:${base}`
+const lockKey = chatId => `${DRAFT_SLOT_PREFIX}${chatId}:lock`
+const COMMIT_LOCK_TTL_MS = 5000
+
+const parseCommitLock = (raw) => {
+  if (typeof raw !== 'string' || raw === '') return null
+  try {
+    const parsed = JSON.parse(raw)
+    return typeof parsed?.owner === 'string' && parsed.owner !== '' && Number.isFinite(parsed?.ts) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+const acquireCommitLock = (storage, chatId) => {
+  if (!storage || typeof storage.setItem !== 'function') return null
+  const lk = lockKey(chatId)
+  const now = Date.now()
+  const existing = parseCommitLock(safeGet(storage, lk))
+  if (existing !== null && now - existing.ts < COMMIT_LOCK_TTL_MS && existing.ts <= now + COMMIT_LOCK_TTL_MS) {
+    return null
+  }
+  const lockVal = JSON.stringify({ owner: createDraftRev(), ts: now })
+  try {
+    storage.setItem(lk, lockVal)
+  } catch {
+    return null
+  }
+  if (safeGet(storage, lk) !== lockVal) return null
+  return { key: lk, val: lockVal }
+}
+
+const releaseCommitLock = (storage, lock) => {
+  if (!lock) return
+  if (safeGet(storage, lock.key) === lock.val) safeDel(storage, lock.key)
+}
 
 const clearLocalDraftState = (entry, chatId, { clearRev = false } = {}) => {
   entry.dirtyKeys.delete(chatId)
@@ -47,10 +84,11 @@ const clearLocalDraftState = (entry, chatId, { clearRev = false } = {}) => {
   entry.failedKeys.delete(chatId)
   entry.pendingRetries.delete(chatId)
   entry.pendingAttachRev.delete(chatId)
+  entry.unobservedKeys.delete(chatId)
   if (clearRev) entry.knownRev.delete(chatId)
 }
 const syncEntryRaw = (entry, raw, parsed, storage) => {
-  if (entry.dirtyKeys.size === 0 && entry.knownRev.size === 0) {
+  if (entry.dirtyKeys.size === 0 && entry.knownRev.size === 0 && entry.unobservedKeys.size === 0) {
     entry.raw = raw
     entry.texts = parsed ?? parseTexts(raw)
   } else {
@@ -76,7 +114,7 @@ const parsePendingSendRaw = (raw) => {
 }
 
 const resolveSlotWithChain = (storage, chatId) => {
-  if (!chatId) return { slot: null, revs: [], fromEmpty: false }
+  if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false }
   const base = parseDraftSlot(safeGet(storage, slotKey(chatId)))
   let fromEmpty = false
   let cur = base
@@ -84,24 +122,50 @@ const resolveSlotWithChain = (storage, chatId) => {
     cur = parseDraftSlot(safeGet(storage, repKey(chatId, 'empty')))
     if (cur !== null) fromEmpty = true
   }
-  if (cur === null) return { slot: null, revs: [], fromEmpty: false }
+  if (cur === null) return { slot: null, revs: [], reqIds: [], fromEmpty: false }
   const revs = []
+  const reqIds = []
   const seen = new Set()
   while (cur !== null && !seen.has(cur.rev)) {
     seen.add(cur.rev)
     revs.push(cur.rev)
-    const next = parseDraftSlot(safeGet(storage, repKey(chatId, cur.rev)))
-    if (next === null) break
+    let curDeleted = cur.deleted === true
+    let curEntry = curDeleted ? null : cur.entry
+    if (!curDeleted) {
+      const ps = parsePendingSendRaw(safeGet(storage, psKey(chatId, cur.rev)))
+      const effectivePending = ps ?? normalizePendingSend(curEntry.pendingSend)
+      const effectiveReqId = effectivePending?.requestId ?? null
+      if (effectiveReqId !== null) reqIds.push([cur.rev, effectiveReqId])
+      if (ps !== null && !pendingSendEqual(normalizePendingSend(curEntry.pendingSend), ps)) {
+        curEntry = { ...curEntry, pendingSend: ps }
+      }
+      const delHit = effectiveReqId !== null
+        ? safeGet(storage, delKey(chatId, cur.rev, effectiveReqId)) !== null
+        : safeGet(storage, delKey(chatId, cur.rev)) !== null
+      if (delHit) {
+        curDeleted = true
+        curEntry = null
+      }
+    }
+    // Live revisions advance only along `rep:<rev>`; deleted revisions advance only along
+    // `rep:<rev>:del` so a concurrent live-replacement retry can never bypass a tombstone.
+    const next = parseDraftSlot(safeGet(storage, repKey(chatId, curDeleted ? `${cur.rev}:del` : cur.rev)))
+    if (next === null) {
+      return {
+        slot: curDeleted ? { rev: cur.rev, deleted: true, entry: null } : { rev: cur.rev, deleted: false, entry: curEntry },
+        revs,
+        reqIds,
+        fromEmpty,
+      }
+    }
     cur = next
   }
-  if (cur.deleted || safeGet(storage, delKey(chatId, cur.rev)) !== null) {
-    return { slot: { rev: cur.rev, deleted: true, entry: null }, revs, fromEmpty }
+  return {
+    slot: cur.deleted ? { rev: cur.rev, deleted: true, entry: null } : cur,
+    revs,
+    reqIds,
+    fromEmpty,
   }
-  const ps = parsePendingSendRaw(safeGet(storage, psKey(chatId, cur.rev)))
-  if (ps !== null && !pendingSendEqual(normalizePendingSend(cur.entry.pendingSend), ps)) {
-    return { slot: { rev: cur.rev, deleted: false, entry: { ...cur.entry, pendingSend: ps } }, revs, fromEmpty }
-  }
-  return { slot: cur, revs, fromEmpty }
 }
 
 const readDraftSlot = (storage, chatId) => resolveSlotWithChain(storage, chatId).slot
@@ -114,11 +178,15 @@ const slotSignature = (slot) => (
     : (slot.deleted ? `D:${slot.rev}` : `L:${slot.rev}:${JSON.stringify(normalizePendingSend(slot.entry.pendingSend))}`)
 )
 
-const cleanupSidecars = (storage, chatId, { revs = [], fromEmpty = false }, keepRev = null) => {
+const cleanupSidecars = (storage, chatId, { revs = [], reqIds = [], fromEmpty = false }, keepRev = null) => {
   if (fromEmpty) safeDel(storage, repKey(chatId, 'empty'))
+  for (const [rev, reqId] of reqIds) {
+    if (rev !== keepRev) safeDel(storage, delKey(chatId, rev, reqId))
+  }
   for (const rev of revs) {
     if (rev === keepRev) continue
     safeDel(storage, repKey(chatId, rev))
+    safeDel(storage, repKey(chatId, `${rev}:del`))
     safeDel(storage, delKey(chatId, rev))
     safeDel(storage, psKey(chatId, rev))
   }
@@ -159,6 +227,10 @@ const recordBaselineIfUnset = (storage, entry, chatId) => {
     })
     return
   }
+  if (entry.unobservedKeys.has(chatId)) {
+    entry.dirtyBaselines.set(chatId, { baseRaw: null, baseRev: null })
+    return
+  }
   const baseEntry = entry.texts[chatId]
   let baseRev = entry.knownRev.get(chatId) ?? null
   if (!entry.knownRev.has(chatId) && textEntry(baseEntry)) {
@@ -183,26 +255,37 @@ const parseTexts = (raw) => {
   }
 }
 
-const mergeIncoming = (entry, raw, storage) => {
+const mergeIncoming = (entry, raw, storage, { fromEvent = false } = {}) => {
   const incoming = parseTexts(raw)
-  if (entry.dirtyKeys.size === 0 && entry.knownRev.size === 0) {
+  if (!fromEvent && entry.dirtyKeys.size === 0 && entry.knownRev.size === 0 && entry.unobservedKeys.size === 0) {
     entry.raw = raw
     entry.texts = incoming
     return
   }
   const merged = { ...incoming }
+  if (fromEvent) {
+    for (const key of Object.keys(incoming)) {
+      if (entry.dirtyKeys.has(key) || entry.knownRev.has(key)) continue
+      if (serializeDraftEntry(incoming[key]) !== serializeDraftEntry(entry.texts[key])) {
+        entry.unobservedKeys.add(key)
+      }
+    }
+  }
+  // Never let a background manifest event silently upgrade a UI-observed chat's
+  // cached text or `knownRev` to a newer undisplayed revision written by another window.
   for (const key of Array.from(entry.knownRev.keys())) {
     if (entry.dirtyKeys.has(key)) continue
     if (storage) {
       const slot = readDraftSlot(storage, key)
-      if (slot !== null) {
-        entry.knownRev.set(key, slot.rev)
+      if (slot === null) {
+        entry.knownRev.delete(key)
+        continue
+      }
+      if (slot.rev === entry.knownRev.get(key)) {
         if (!slot.deleted) merged[key] = slot.entry
         else delete merged[key]
-      } else {
-        entry.knownRev.delete(key)
+        continue
       }
-      continue
     }
     if (Object.prototype.hasOwnProperty.call(entry.texts, key)) merged[key] = entry.texts[key]
     else delete merged[key]
@@ -223,7 +306,7 @@ const watchStorage = () => {
     const local = globalThis.localStorage
     if (!local) return
     const entry = storageCache.get(local)
-    if (entry !== undefined) mergeIncoming(entry, event.newValue ?? null, local)
+    if (entry !== undefined) mergeIncoming(entry, event.newValue ?? null, local, { fromEvent: true })
   })
 }
 
@@ -238,6 +321,7 @@ const emptyCacheEntry = (raw = null) => ({
   dirtyEditId: new Map(),
   localEditId: new Map(),
   knownRev: new Map(),
+  unobservedKeys: new Set(),
   timer: 0,
 })
 
@@ -323,6 +407,7 @@ const markLocalEdit = (entry, chatId) => {
   entry.localEditId.set(chatId, editId)
   entry.dirtyEditId.set(chatId, editId)
   entry.pendingAttachRev.delete(chatId)
+  entry.unobservedKeys.delete(chatId)
   pendingConditionalClears.delete(chatId)
   entry.pendingRetries.delete(chatId)
   entry.dirtyKeys.add(chatId)
@@ -446,25 +531,46 @@ const writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = fals
         failedDeletes.add(key)
         continue
       }
-      // Scoped conditional tombstone: never overwrite `slot:<chatId>` so a concurrent
-      // unconditional save by another window can never be clobbered between read and write.
-      const tombRev = info.expectedRev ?? createDraftRev()
-      const targetKey = info.expectedRev !== null ? delKey(key, info.expectedRev) : repKey(key, 'empty')
-      const targetVal = info.expectedRev !== null ? '1' : JSON.stringify({ rev: tombRev, deleted: true })
-      try {
-        storage.setItem(targetKey, targetVal)
-      } catch {
+      // Scoped conditional tombstone under per-chat commit lock: never overwrite `slot:<chatId>`
+      // and serialize against concurrent conditional updates on the same revision.
+      const delLock = acquireCommitLock(storage, key)
+      if (delLock === null) {
         failedDeletes.add(key)
         continue
       }
-      const afterDel = readDraftSlot(storage, key)
-      if (!afterDel?.deleted || afterDel.rev !== tombRev) {
-        safeDel(storage, targetKey)
-        skippedDeletes.add(key)
-        applySlotToTexts(entry, key, afterDel)
-        continue
+      let committedTombRev = null
+      try {
+        const lockedSlot = readDraftSlot(storage, key)
+        if (slotSignature(lockedSlot) !== info.expectedSig) {
+          skippedDeletes.add(key)
+          applySlotToTexts(entry, key, lockedSlot)
+          continue
+        }
+        const delReqId = normalizePendingSend(info.prevEntry?.pendingSend)?.requestId ?? null
+        const tombRev = info.expectedRev ?? createDraftRev()
+        const targetKey = info.expectedRev !== null ? delKey(key, info.expectedRev, delReqId) : repKey(key, 'empty')
+        const targetVal = info.expectedRev !== null ? '1' : JSON.stringify({ rev: tombRev, deleted: true })
+        try {
+          storage.setItem(targetKey, targetVal)
+        } catch {
+          failedDeletes.add(key)
+          continue
+        }
+        const afterChain = resolveSlotWithChain(storage, key)
+        const afterDel = afterChain.slot
+        if (!afterDel?.deleted || afterDel.rev !== tombRev) {
+          if (!afterChain.revs.includes(tombRev) && safeGet(storage, targetKey) === targetVal) {
+            safeDel(storage, targetKey)
+          }
+          skippedDeletes.add(key)
+          applySlotToTexts(entry, key, afterDel)
+          continue
+        }
+        committedTombRev = tombRev
+      } finally {
+        releaseCommitLock(storage, delLock)
       }
-      entry.knownRev.set(key, tombRev)
+      entry.knownRev.set(key, committedTombRev)
       entry.pendingAttachRev.delete(key)
       mirrorKeys.push(key)
     }
@@ -668,6 +774,7 @@ export function hasUnpersistedDraftTexts() {
 const syncStoredDraft = (chatId, storage) => {
   if (typeof chatId !== 'string' || chatId === '') return null
   const cached = entryFor(storage, { sync: true })
+  cached.unobservedKeys.delete(chatId)
   const slot = readDraftSlot(storage, chatId)
   if (slot !== null) {
     cached.knownRev.set(chatId, slot.rev)
@@ -760,230 +867,278 @@ export function replaceDraftIfMatches({
   const entry = entryFor(storage)
 
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    let rawBefore = null
-    try { rawBefore = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
-    const slotBefore = readDraftSlot(storage, chatId)
-    const sigBefore = slotSignature(slotBefore)
-    const headBefore = slotBefore?.rev ?? null
-    const freshTexts = parseTexts(rawBefore)
-    const current = slotBefore ? (slotBefore.deleted ? null : slotBefore.entry) : freshTexts[chatId]
-    const currentExisted = textEntry(current)
-
-    const expectedCheck = { part, expectedText, expQuotes, byContentQuotes }
-    const keepOpts = { currentExisted, expectedCheck, expectedEditId, sourceEditId, requirePending, reqId, isDelete }
-    const retryBefore = entry.pendingRetries.get(chatId)
-    const pendingAttachMatches = isDelete
-      && requirePending
-      && reqId !== ''
-      && retryBefore !== undefined
-      && retryBefore.isPendingSendAttach === true
-      && (retryBefore.baseRev ?? null) === headBefore
-      && normalizePendingSend(retryBefore.value?.pendingSend)?.requestId === reqId
-      && matchesExpectedDraft(retryBefore.value, expectedCheck)
-    const dropObsoleteAttach = () => {
-      if (sourceEditId !== null && isPendingSendAttach) {
-        entry.pendingRetries.delete(chatId)
-        unpersistedTextDrafts.delete(chatId)
-      }
-    }
-    if (requireAbsent) {
-      if (currentExisted || (typeof expectedRev === 'string' && expectedRev !== '' && headBefore !== null && headBefore !== expectedRev)) {
-        dropObsoleteAttach()
-        return false
-      }
-    } else if (!currentExisted) {
-      if (!allowAbsent) {
-        const hasOtherRetry = retryBefore !== undefined && shouldKeepLocalDraft(retryBefore.value, retryBefore.editId ?? null, retryBefore.isPendingSendAttach === true, keepOpts)
-        const hasOtherDirty = entry.dirtyKeys.has(chatId) && shouldKeepLocalDraft(entry.texts[chatId], entry.dirtyEditId.get(chatId) ?? null, false, keepOpts)
-        if (!isDelete || hasOtherRetry || hasOtherDirty) {
-          if (!hasOtherRetry && !hasOtherDirty) dropObsoleteAttach()
-          return false
-        }
-        pendingConditionalClears.delete(chatId)
-        clearLocalDraftState(entry, chatId)
-        if (headBefore !== null) entry.knownRev.set(chatId, headBefore)
-        else entry.knownRev.delete(chatId)
-        delete entry.texts[chatId]
-        unpersistedTextDrafts.delete(chatId)
-        return !requirePending || pendingAttachMatches
-      }
-    } else {
-      const resolvedExpectedRev = expectedRev ?? entry.knownRev.get(chatId) ?? null
-      const attached = requirePending && reqId !== '' ? entry.pendingAttachRev.get(chatId) : undefined
-      const effectiveExpectedRev = attached
-        && attached.requestId === reqId
-        && resolvedExpectedRev === attached.fromRev
-        && headBefore === attached.toRev
-        ? attached.toRev
-        : resolvedExpectedRev
-      const revBad = (requireNoSlot && headBefore !== null)
-        || (typeof effectiveExpectedRev === 'string' && effectiveExpectedRev !== '' && headBefore !== null && headBefore !== effectiveExpectedRev)
-      const currentPending = normalizePendingSend(current.pendingSend)
-      const pendingMatches = (currentPending !== null && reqId !== '' && currentPending.requestId === reqId)
-        || pendingAttachMatches
-      const pendingBad = requirePending ? !pendingMatches : (currentPending !== null && reqId !== '' && !pendingMatches)
-      if (revBad || pendingBad || !matchesExpectedDraft(current, expectedCheck)) {
-        if (isDelete) pendingConditionalClears.delete(chatId)
-        dropObsoleteAttach()
-        return false
-      }
-    }
-
-    const resolvedPart = typeof nextPart === 'string' && nextPart !== ''
-      ? nextPart
-      : (currentExisted ? current.part : part)
-    let nextEntry = null
-    if (!isDelete) {
-      nextEntry = {
-        part: resolvedPart,
-        text: nextText,
-        ...(cleanNextQuotes.length > 0 ? { quotes: cleanNextQuotes } : {}),
-        ...(cleanNextPending ? { pendingSend: cleanNextPending } : {}),
-      }
-    }
-
-    let verifyRaw = null
-    try { verifyRaw = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
-    if (slotSignature(readDraftSlot(storage, chatId)) !== sigBefore || (slotBefore === null && verifyRaw !== rawBefore)) continue
-
-    // Scoped-revision commit boundary: conditional deletes, pendingSend attachments, and
-    // conditional replacements write exclusively to rev-scoped sidecar keys (never the
-    // mutable `slot:<chatId>` key). If another window commits a newer draft to `slot:<chatId>`
-    // before `setItem` lands, our sidecar key is unreachable from the new head and cannot
-    // overwrite or re-sign that draft.
-    const isScopedPsAttach = !isDelete && isPendingSendAttach && headBefore !== null && currentExisted && cleanNextPending !== null
-    let targetRev
-    let targetKey
-    let targetVal
-    if (isDelete) {
-      targetRev = headBefore ?? createDraftRev()
-      targetKey = headBefore !== null ? delKey(chatId, headBefore) : repKey(chatId, 'empty')
-      targetVal = headBefore !== null ? '1' : JSON.stringify({ rev: targetRev, deleted: true })
-    } else if (isScopedPsAttach) {
-      targetRev = headBefore
-      targetKey = psKey(chatId, headBefore)
-      targetVal = JSON.stringify(cleanNextPending)
-    } else {
-      targetRev = createDraftRev()
-      targetKey = repKey(chatId, headBefore ?? 'empty')
-      targetVal = JSON.stringify({ rev: targetRev, entry: nextEntry })
-    }
-    const matchesTarget = (slot) => {
-      if (slot === null || slot.rev !== targetRev) return false
-      if (isDelete) return slot.deleted === true
-      if (slot.deleted) return false
-      if (isScopedPsAttach) return pendingSendEqual(normalizePendingSend(slot.entry?.pendingSend), cleanNextPending)
-      return true
-    }
-
-    let slotCommitted = false
+    const lock = acquireCommitLock(storage, chatId)
+    let shouldRetryLoop = false
+    let commitOutcome = null
     try {
-      if (typeof storage.setItem === 'function') {
-        storage.setItem(targetKey, targetVal)
-        slotCommitted = true
-      }
-    } catch { /* storage unavailable or quota exceeded */ }
+      let rawBefore = null
+      try { rawBefore = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
+      const slotBefore = readDraftSlot(storage, chatId)
+      const sigBefore = slotSignature(slotBefore)
+      const headBefore = slotBefore?.rev ?? null
+      const freshTexts = parseTexts(rawBefore)
+      const current = slotBefore ? (slotBefore.deleted ? null : slotBefore.entry) : freshTexts[chatId]
+      const currentExisted = textEntry(current)
+      const currentPending = currentExisted ? normalizePendingSend(current.pendingSend) : null
 
-    if (slotCommitted) {
-      const afterCommit = readDraftSlot(storage, chatId)
-      if (!matchesTarget(afterCommit)) {
-        safeDel(storage, targetKey)
-        applySlotToTexts(entry, chatId, afterCommit)
-        if (!isDelete && nextEntry) {
-          if (!entry.pendingRetries.has(chatId)) {
-            entry.pendingRetries.set(chatId, {
-              value: nextEntry,
-              baseRaw: serializeDraftEntry(current),
-              baseRev: headBefore,
-              editId: sourceEditId ?? ++localEditSeq,
-              ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
-            })
-          }
-          unpersistedTextDrafts.add(chatId)
-          return false
-        }
-        pendingConditionalClears.delete(chatId)
-        return false
-      }
-
-      mirrorSlotsToManifest(storage, entry, [chatId])
-      const afterMirror = readDraftSlot(storage, chatId)
-      if (!matchesTarget(afterMirror)) {
-        applySlotToTexts(entry, chatId, afterMirror)
-        if (!isDelete && nextEntry) {
-          if (!entry.pendingRetries.has(chatId)) {
-            entry.pendingRetries.set(chatId, {
-              value: nextEntry,
-              baseRaw: serializeDraftEntry(current),
-              baseRev: headBefore,
-              editId: sourceEditId ?? ++localEditSeq,
-              ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
-            })
-          }
-          unpersistedTextDrafts.add(chatId)
-          return false
-        }
-        // For deletes, our tombstone committed before B wrote a newer draft; finish local cleanup without touching B.
-        pendingConditionalClears.delete(chatId)
-        const retryAfter = entry.pendingRetries.get(chatId)
-        if (retryAfter !== undefined && !shouldKeepLocalDraft(retryAfter.value, retryAfter.editId ?? null, retryAfter.isPendingSendAttach === true, { ...keepOpts, nextEntryRaw: null })) {
+      const expectedCheck = { part, expectedText, expQuotes, byContentQuotes }
+      const keepOpts = { currentExisted, expectedCheck, expectedEditId, sourceEditId, requirePending, reqId, isDelete }
+      const retryBefore = entry.pendingRetries.get(chatId)
+      // A local pendingSend attach retry may only satisfy `requirePending` when disk has NO
+      // persisted pendingSend yet; a different persisted requestId on disk belongs to another
+      // send attempt and must never be erased by this receipt.
+      const pendingAttachMatches = isDelete
+        && requirePending
+        && currentPending === null
+        && reqId !== ''
+        && retryBefore !== undefined
+        && retryBefore.isPendingSendAttach === true
+        && (retryBefore.baseRev ?? null) === headBefore
+        && normalizePendingSend(retryBefore.value?.pendingSend)?.requestId === reqId
+        && matchesExpectedDraft(retryBefore.value, expectedCheck)
+      const dropObsoleteAttach = () => {
+        if (sourceEditId !== null && isPendingSendAttach) {
           entry.pendingRetries.delete(chatId)
-          if (!entry.dirtyKeys.has(chatId)) unpersistedTextDrafts.delete(chatId)
+          unpersistedTextDrafts.delete(chatId)
         }
+      }
+      if (requireAbsent) {
+        if (currentExisted || (typeof expectedRev === 'string' && expectedRev !== '' && headBefore !== null && headBefore !== expectedRev)) {
+          dropObsoleteAttach()
+          return false
+        }
+      } else if (!currentExisted) {
+        if (!allowAbsent) {
+          const hasOtherRetry = retryBefore !== undefined && shouldKeepLocalDraft(retryBefore.value, retryBefore.editId ?? null, retryBefore.isPendingSendAttach === true, keepOpts)
+          const hasOtherDirty = entry.dirtyKeys.has(chatId) && shouldKeepLocalDraft(entry.texts[chatId], entry.dirtyEditId.get(chatId) ?? null, false, keepOpts)
+          if (!isDelete || hasOtherRetry || hasOtherDirty) {
+            if (!hasOtherRetry && !hasOtherDirty) dropObsoleteAttach()
+            return false
+          }
+          pendingConditionalClears.delete(chatId)
+          clearLocalDraftState(entry, chatId)
+          if (headBefore !== null) entry.knownRev.set(chatId, headBefore)
+          else entry.knownRev.delete(chatId)
+          delete entry.texts[chatId]
+          unpersistedTextDrafts.delete(chatId)
+          return !requirePending || pendingAttachMatches
+        }
+      } else {
+        const resolvedExpectedRev = expectedRev ?? entry.knownRev.get(chatId) ?? null
+        const attached = requirePending && reqId !== '' ? entry.pendingAttachRev.get(chatId) : undefined
+        const effectiveExpectedRev = attached
+          && attached.requestId === reqId
+          && resolvedExpectedRev === attached.fromRev
+          && headBefore === attached.toRev
+          ? attached.toRev
+          : resolvedExpectedRev
+        const revBad = (requireNoSlot && headBefore !== null)
+          || (typeof effectiveExpectedRev === 'string' && effectiveExpectedRev !== '' && headBefore !== null && headBefore !== effectiveExpectedRev)
+        const pendingMatches = (currentPending !== null && reqId !== '' && currentPending.requestId === reqId)
+          || pendingAttachMatches
+        const pendingBad = requirePending
+          ? !pendingMatches
+          : (currentPending !== null && reqId !== '' && !pendingMatches)
+        const attachConflict = !isDelete
+          && isPendingSendAttach
+          && currentPending !== null
+          && cleanNextPending !== null
+          && currentPending.requestId !== cleanNextPending.requestId
+        if (revBad || pendingBad || attachConflict || !matchesExpectedDraft(current, expectedCheck)) {
+          if (isDelete) {
+            pendingConditionalClears.delete(chatId)
+            // If disk now holds a different window's pendingSend, still retire our own confirmed
+            // local attach retry so a later flushDrafts() never overwrites that other request.
+            if (requirePending && reqId !== '' && retryBefore?.isPendingSendAttach === true
+              && normalizePendingSend(retryBefore.value?.pendingSend)?.requestId === reqId) {
+              entry.pendingRetries.delete(chatId)
+              if (!entry.dirtyKeys.has(chatId)) unpersistedTextDrafts.delete(chatId)
+            }
+          }
+          if (!attachConflict && !isPendingSendAttach) dropObsoleteAttach()
+          return false
+        }
+      }
+
+      const resolvedPart = typeof nextPart === 'string' && nextPart !== ''
+        ? nextPart
+        : (currentExisted ? current.part : part)
+      let nextEntry = null
+      if (!isDelete) {
+        nextEntry = {
+          part: resolvedPart,
+          text: nextText,
+          ...(cleanNextQuotes.length > 0 ? { quotes: cleanNextQuotes } : {}),
+          ...(cleanNextPending ? { pendingSend: cleanNextPending } : {}),
+        }
+      }
+
+      let verifyRaw = null
+      try { verifyRaw = storage.getItem(STORAGE.drafts) ?? null } catch { return false }
+      if (slotSignature(readDraftSlot(storage, chatId)) !== sigBefore || (slotBefore === null && verifyRaw !== rawBefore)) {
+        shouldRetryLoop = true
+        continue
+      }
+
+      // Scoped-revision commit boundary under per-chat commit lock: conditional deletes,
+      // pendingSend attachments, and replacements write only to rev-scoped sidecars (never
+      // the mutable `slot:<chatId>` key) and never delete a sidecar still on the live chain.
+      const isScopedPsAttach = !isDelete && isPendingSendAttach && headBefore !== null && currentExisted && cleanNextPending !== null
+      let targetRev
+      let targetKey
+      let targetVal
+      if (isDelete) {
+        targetRev = headBefore ?? createDraftRev()
+        targetKey = headBefore !== null ? delKey(chatId, headBefore, currentPending?.requestId ?? null) : repKey(chatId, 'empty')
+        targetVal = headBefore !== null ? '1' : JSON.stringify({ rev: targetRev, deleted: true })
+      } else if (isScopedPsAttach) {
+        targetRev = headBefore
+        targetKey = psKey(chatId, headBefore)
+        targetVal = JSON.stringify(cleanNextPending)
+      } else {
+        targetRev = createDraftRev()
+        const repBase = headBefore === null ? 'empty' : (slotBefore?.deleted ? `${headBefore}:del` : headBefore)
+        targetKey = repKey(chatId, repBase)
+        targetVal = JSON.stringify({ rev: targetRev, entry: nextEntry })
+      }
+      const matchesTarget = (slot) => {
+        if (slot === null || slot.rev !== targetRev) return false
+        if (isDelete) return slot.deleted === true
+        if (slot.deleted) return false
+        if (isScopedPsAttach) return pendingSendEqual(normalizePendingSend(slot.entry?.pendingSend), cleanNextPending)
         return true
       }
 
-      applySlotToTexts(entry, chatId, afterMirror)
-      if (isPendingSendAttach && cleanNextPending && headBefore !== targetRev) {
-        entry.pendingAttachRev.set(chatId, { requestId: cleanNextPending.requestId, fromRev: headBefore, toRev: targetRev })
-      } else if (!isPendingSendAttach) {
-        entry.pendingAttachRev.delete(chatId)
+      let slotCommitted = false
+      if (lock !== null && typeof storage.setItem === 'function') {
+        try {
+          storage.setItem(targetKey, targetVal)
+          slotCommitted = true
+        } catch { /* storage unavailable or quota exceeded */ }
       }
 
-      const retry = entry.pendingRetries.get(chatId)
-      const nextEntryRaw = serializeDraftEntry(nextEntry)
-      const postOpts = { ...keepOpts, nextEntryRaw }
-      const keepOtherRetry = retry !== undefined && shouldKeepLocalDraft(retry.value, retry.editId ?? null, retry.isPendingSendAttach === true, postOpts)
-      const keepOtherDirty = entry.dirtyKeys.has(chatId) && shouldKeepLocalDraft(entry.texts[chatId], entry.dirtyEditId.get(chatId) ?? null, false, postOpts)
-      const migratedBase = { baseRaw: nextEntryRaw, baseRev: targetRev }
-      if (keepOtherRetry) {
-        entry.pendingRetries.set(chatId, { ...retry, ...migratedBase })
+      if (slotCommitted) {
+        const afterChain = resolveSlotWithChain(storage, chatId)
+        const afterCommit = afterChain.slot
+        if (!matchesTarget(afterCommit)) {
+          if (!afterChain.revs.includes(targetRev) && safeGet(storage, targetKey) === targetVal) {
+            safeDel(storage, targetKey)
+          }
+          applySlotToTexts(entry, chatId, afterCommit)
+          if (!isDelete && nextEntry) {
+            if (afterChain.revs.includes(targetRev)) {
+              entry.pendingRetries.delete(chatId)
+              unpersistedTextDrafts.delete(chatId)
+              return true
+            }
+            if (!entry.pendingRetries.has(chatId)) {
+              entry.pendingRetries.set(chatId, {
+                value: nextEntry,
+                baseRaw: serializeDraftEntry(current),
+                baseRev: headBefore,
+                editId: sourceEditId ?? ++localEditSeq,
+                ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
+              })
+            }
+            unpersistedTextDrafts.add(chatId)
+            return false
+          }
+          pendingConditionalClears.delete(chatId)
+          return false
+        }
+        commitOutcome = { headBefore, current, nextEntry, targetRev, matchesTarget, keepOpts }
+      } else {
+        if (isDelete && currentExisted) {
+          if (pendingAttachMatches) {
+            entry.pendingRetries.delete(chatId)
+            unpersistedTextDrafts.delete(chatId)
+          }
+          queueFailedClear(chatId, current, headBefore, reqId || null, requirePending && !pendingAttachMatches)
+        } else if (!isDelete && nextEntry) {
+          if (!entry.pendingRetries.has(chatId)) {
+            entry.pendingRetries.set(chatId, {
+              value: nextEntry,
+              baseRaw: serializeDraftEntry(current),
+              baseRev: headBefore,
+              editId: sourceEditId ?? ++localEditSeq,
+              ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
+            })
+          }
+          unpersistedTextDrafts.add(chatId)
+        }
+        return false
+      }
+    } finally {
+      releaseCommitLock(storage, lock)
+    }
+
+    if (shouldRetryLoop) continue
+    if (commitOutcome === null) return false
+
+    const { headBefore, nextEntry, targetRev, matchesTarget, keepOpts } = commitOutcome
+    mirrorSlotsToManifest(storage, entry, [chatId])
+    const afterMirrorChain = resolveSlotWithChain(storage, chatId)
+    const afterMirror = afterMirrorChain.slot
+    if (!matchesTarget(afterMirror)) {
+      applySlotToTexts(entry, chatId, afterMirror)
+      if (!isDelete && nextEntry) {
+        if (afterMirrorChain.revs.includes(targetRev)) {
+          entry.pendingRetries.delete(chatId)
+          unpersistedTextDrafts.delete(chatId)
+          return true
+        }
+        if (!entry.pendingRetries.has(chatId)) {
+          entry.pendingRetries.set(chatId, {
+            value: nextEntry,
+            baseRaw: serializeDraftEntry(commitOutcome.current),
+            baseRev: headBefore,
+            editId: sourceEditId ?? ++localEditSeq,
+            ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
+          })
+        }
         unpersistedTextDrafts.add(chatId)
-      } else {
-        entry.pendingRetries.delete(chatId)
+        return false
       }
-      if (keepOtherDirty) {
-        entry.dirtyBaselines.set(chatId, migratedBase)
-      } else {
-        entry.dirtyKeys.delete(chatId)
-        entry.dirtyBaselines.delete(chatId)
-        entry.dirtyEditId.delete(chatId)
-        entry.failedKeys.delete(chatId)
-      }
+      // For deletes, our tombstone committed before B wrote a newer draft; finish local cleanup without touching B.
       pendingConditionalClears.delete(chatId)
-      if (!keepOtherRetry && !keepOtherDirty) unpersistedTextDrafts.delete(chatId)
+      const retryAfter = entry.pendingRetries.get(chatId)
+      if (retryAfter !== undefined && !shouldKeepLocalDraft(retryAfter.value, retryAfter.editId ?? null, retryAfter.isPendingSendAttach === true, { ...keepOpts, nextEntryRaw: null })) {
+        entry.pendingRetries.delete(chatId)
+        if (!entry.dirtyKeys.has(chatId)) unpersistedTextDrafts.delete(chatId)
+      }
       return true
     }
 
-    if (isDelete && currentExisted) {
-      if (pendingAttachMatches) {
-        entry.pendingRetries.delete(chatId)
-        unpersistedTextDrafts.delete(chatId)
-      }
-      queueFailedClear(chatId, current, headBefore, reqId || null, requirePending && !pendingAttachMatches)
-    } else if (!isDelete && nextEntry) {
-      if (!entry.pendingRetries.has(chatId)) {
-        entry.pendingRetries.set(chatId, {
-          value: nextEntry,
-          baseRaw: serializeDraftEntry(current),
-          baseRev: headBefore,
-          editId: sourceEditId ?? ++localEditSeq,
-          ...(isPendingSendAttach ? { isPendingSendAttach: true } : {}),
-        })
-      }
-      unpersistedTextDrafts.add(chatId)
+    applySlotToTexts(entry, chatId, afterMirror)
+    if (isPendingSendAttach && cleanNextPending && headBefore !== targetRev) {
+      entry.pendingAttachRev.set(chatId, { requestId: cleanNextPending.requestId, fromRev: headBefore, toRev: targetRev })
+    } else if (!isPendingSendAttach) {
+      entry.pendingAttachRev.delete(chatId)
     }
-    return false
+
+    const retry = entry.pendingRetries.get(chatId)
+    const nextEntryRaw = serializeDraftEntry(nextEntry)
+    const postOpts = { ...keepOpts, nextEntryRaw }
+    const keepOtherRetry = retry !== undefined && shouldKeepLocalDraft(retry.value, retry.editId ?? null, retry.isPendingSendAttach === true, postOpts)
+    const keepOtherDirty = entry.dirtyKeys.has(chatId) && shouldKeepLocalDraft(entry.texts[chatId], entry.dirtyEditId.get(chatId) ?? null, false, postOpts)
+    const migratedBase = { baseRaw: nextEntryRaw, baseRev: targetRev }
+    if (keepOtherRetry) {
+      entry.pendingRetries.set(chatId, { ...retry, ...migratedBase })
+      unpersistedTextDrafts.add(chatId)
+    } else {
+      entry.pendingRetries.delete(chatId)
+    }
+    if (keepOtherDirty) {
+      entry.dirtyBaselines.set(chatId, migratedBase)
+    } else {
+      entry.dirtyKeys.delete(chatId)
+      entry.dirtyBaselines.delete(chatId)
+      entry.dirtyEditId.delete(chatId)
+      entry.failedKeys.delete(chatId)
+    }
+    pendingConditionalClears.delete(chatId)
+    if (!keepOtherRetry && !keepOtherDirty) unpersistedTextDrafts.delete(chatId)
+    return true
   }
   return false
 }
