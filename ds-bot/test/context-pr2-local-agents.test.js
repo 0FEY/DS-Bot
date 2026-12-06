@@ -215,10 +215,15 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
 // ---------------------------------------------------------------------------
 
 test('R1: isContextOnlyMessage classifies clocks, memory snapshots/updates/recalls, snapshots, and silent notices', () => {
-  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
+  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'agent-instructions', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
     assert.equal(isContextOnlyMessage(user('u', 'ctx', { kind })), true, kind)
   }
-  assert.equal(isContextOnlyMessage(user('u', 'snap', { kind: 'custom', form: 'snapshot' })), true)
+  for (const form of ['snapshot', 'instructions', 'catalog', 'recall']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), true, form)
+  }
+  for (const form of ['notice', 'relay']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), false, form)
+  }
   for (const role of ['note', 'cancelled', 'stopped', 'update']) {
     assert.equal(isContextOnlyMessage(user('u', 'notice', { kind: 'bot', role })), true, role)
   }
