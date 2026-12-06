@@ -394,6 +394,44 @@ describe('release milestone gate', () => {
     })
     assert.equal(truncatedBlocked.ok, false)
     assert.equal(truncatedBlocked.reasons[0].code, 'ui-guard-file-list-truncated')
+
+    // Non-maintainer (unverified) ui-slot-approved label does not bypass the guard.
+    const unverifiedLabelBlocked = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: ['ui-slot-approved'],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+        allowlistTouched: true,
+        baseAllowlist,
+        headAllowlist: expandedAllowlist,
+        uiSlotApprovedVerified: false,
+      },
+    })
+    assert.equal(unverifiedLabelBlocked.ok, false)
+
+    // Non-integer / invalid counts in allowlist or debt fail closed even with ui-slot-approved.
+    const invalidCountBlocked = evaluatePrMergeGuard({
+      baseRef: 'dev',
+      labels: ['ui-slot-approved'],
+      prMilestoneTitle: 'v0.4.2',
+      currentVersion: '0.4.1',
+      milestones: openMilestones,
+      uiGuard: {
+        changedFiles: ['ds-bot/test/composer-slot-allowlist.json'],
+        allowlistTouched: true,
+        baseAllowlist,
+        headAllowlist: {
+          allowed: { desktopComposerRoot: { 'component:CardDock': '2' } },
+          forbiddenLegacy: {},
+        },
+        uiSlotApprovedVerified: true,
+      },
+    })
+    assert.equal(invalidCountBlocked.ok, false)
+    assert.match(invalidCountBlocked.summary, /invalid counts/)
   })
 
   it('verifies HTTP pagination, same-origin guard, dev-fixed issue detection, fork restricted-token fallback, and CLI exit codes', async (t) => {

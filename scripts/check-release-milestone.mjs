@@ -668,10 +668,14 @@ function normalizeAllowedCounts(entry) {
   if (Array.isArray(entry)) {
     const map = {}
     for (const slot of entry) map[String(slot)] = 1
-    return map
+    return { map, invalid: false }
   }
-  if (entry && typeof entry === 'object') return entry
-  return {}
+  if (entry && typeof entry === 'object') return { map: entry, invalid: false }
+  return { map: {}, invalid: entry !== undefined }
+}
+
+function isNonNegativeInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
 }
 
 /**
@@ -711,10 +715,14 @@ export function evaluateUiGuardChanges({
   baseDebtError = false,
   headDebt = null,
   debtTouched = false,
+  uiSlotApprovedVerified = null,
   labels = [],
 } = {}) {
   const normalizedLabels = labels.map(l => (typeof l === 'string' ? l : String(l?.name ?? ''))).filter(Boolean)
-  const hasUiSlotApproved = normalizedLabels.some(name => name.toLowerCase() === UI_SLOT_APPROVED_LABEL)
+  const hasUiSlotLabel = normalizedLabels.some(name => name.toLowerCase() === UI_SLOT_APPROVED_LABEL)
+  // When the workflow verifies label actor permissions (`uiSlotApprovedVerified` is boolean),
+  // only an admin/maintain/owner actor can satisfy `ui-slot-approved`.
+  const hasUiSlotApproved = hasUiSlotLabel && uiSlotApprovedVerified !== false
   const files = new Set(collectPrTouchedPaths(changedFiles))
   const reasons = []
   const expandedSlots = []
@@ -733,41 +741,73 @@ export function evaluateUiGuardChanges({
         code: 'ui-guard-read-error',
         message: `Failed to read base ${COMPOSER_SLOT_ALLOWLIST_FILE}; refusing fail-open merge.`,
       })
-    } else if (!headAllowlist || typeof headAllowlist !== 'object') {
+    } else if (
+      !headAllowlist
+      || typeof headAllowlist !== 'object'
+      || Array.isArray(headAllowlist)
+      || !headAllowlist.allowed
+      || typeof headAllowlist.allowed !== 'object'
+      || Array.isArray(headAllowlist.allowed)
+    ) {
       reasons.push({
         code: 'ui-slot-allowlist-expansion',
-        message: `${COMPOSER_SLOT_ALLOWLIST_FILE} was deleted or is invalid JSON; restore a valid allowlist or get maintainer "${UI_SLOT_APPROVED_LABEL}" sign-off.`,
+        message: `${COMPOSER_SLOT_ALLOWLIST_FILE} was deleted or has an invalid schema; restore a valid allowlist.`,
       })
     } else {
       const baseAllowed = baseAllowlist?.allowed ?? {}
-      const headAllowed = headAllowlist.allowed ?? {}
+      const headAllowed = headAllowlist.allowed
+      let invalidCount = false
       for (const [surface, headEntry] of Object.entries(headAllowed)) {
-        const baseMap = normalizeAllowedCounts(baseAllowed[surface])
-        const headMap = normalizeAllowedCounts(headEntry)
-        for (const [slot, count] of Object.entries(headMap)) {
-          const prev = Number(baseMap[slot] ?? 0)
-          const next = Number(count ?? 0)
-          if (!Number.isFinite(next) || next > prev) {
-            expandedSlots.push(`${surface}:${slot} (${prev}->${next})`)
+        const baseNorm = normalizeAllowedCounts(baseAllowed[surface])
+        const headNorm = normalizeAllowedCounts(headEntry)
+        if (headNorm.invalid) {
+          invalidCount = true
+          expandedSlots.push(`${surface}:<invalid-schema>`)
+          continue
+        }
+        for (const [slot, count] of Object.entries(headNorm.map)) {
+          const prev = Number(baseNorm.map[slot] ?? 0)
+          if (!isNonNegativeInt(count)) {
+            invalidCount = true
+            expandedSlots.push(`${surface}:${slot} (<invalid:${String(count)}>)`)
+          } else if (count > prev) {
+            expandedSlots.push(`${surface}:${slot} (${prev}->${count})`)
           }
         }
       }
       const baseLegacy = baseAllowlist?.forbiddenLegacy ?? {}
       const headLegacy = headAllowlist.forbiddenLegacy ?? {}
-      for (const [surface, headMap] of Object.entries(headLegacy)) {
-        const baseMap = baseLegacy[surface] ?? {}
-        for (const [slot, count] of Object.entries(headMap ?? {})) {
-          const prev = Number(baseMap[slot] ?? 0)
-          const next = Number(count ?? 0)
-          if (!Number.isFinite(next) || next > prev) {
-            expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (${prev}->${next})`)
+      if (headLegacy !== null && (typeof headLegacy !== 'object' || Array.isArray(headLegacy))) {
+        invalidCount = true
+        expandedSlots.push('forbiddenLegacy:<invalid-schema>')
+      } else {
+        for (const [surface, headMap] of Object.entries(headLegacy ?? {})) {
+          if (!headMap || typeof headMap !== 'object' || Array.isArray(headMap)) {
+            invalidCount = true
+            expandedSlots.push(`forbiddenLegacy:${surface}:<invalid-schema>`)
+            continue
+          }
+          const baseMap = baseLegacy[surface] ?? {}
+          for (const [slot, count] of Object.entries(headMap)) {
+            const prev = Number(baseMap[slot] ?? 0)
+            if (!isNonNegativeInt(count)) {
+              invalidCount = true
+              expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (<invalid:${String(count)}>)`)
+            } else if (count > prev) {
+              expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (${prev}->${count})`)
+            }
           }
         }
       }
-      if (expandedSlots.length > 0 && !hasUiSlotApproved) {
+      if (invalidCount) {
         reasons.push({
           code: 'ui-slot-allowlist-expansion',
-          message: `PR expands composer-slot allowlist (${expandedSlots.join(', ')}). Persistent status belongs in DynamicIsland; adding a composer-adjacent slot requires explicit maintainer "${UI_SLOT_APPROVED_LABEL}" label.`,
+          message: `${COMPOSER_SLOT_ALLOWLIST_FILE} contains non-integer or invalid counts (${expandedSlots.join(', ')}); fix the schema before merging.`,
+        })
+      } else if (expandedSlots.length > 0 && !hasUiSlotApproved) {
+        reasons.push({
+          code: 'ui-slot-allowlist-expansion',
+          message: `PR expands composer-slot allowlist (${expandedSlots.join(', ')}). Persistent status belongs in DynamicIsland; adding a composer-adjacent slot requires maintainer-verified "${UI_SLOT_APPROVED_LABEL}" label.`,
         })
       }
     }
@@ -779,29 +819,47 @@ export function evaluateUiGuardChanges({
         code: 'ui-guard-read-error',
         message: `Failed to read base ${UI_ARCH_DEBT_FILE}; refusing fail-open merge.`,
       })
-    } else if (!headDebt || typeof headDebt !== 'object') {
+    } else if (!headDebt || typeof headDebt !== 'object' || Array.isArray(headDebt)) {
       reasons.push({
         code: 'ui-debt-increase',
-        message: `${UI_ARCH_DEBT_FILE} was deleted or is invalid JSON; restore a valid debt baseline or get maintainer "${UI_SLOT_APPROVED_LABEL}" sign-off.`,
+        message: `${UI_ARCH_DEBT_FILE} was deleted or is invalid JSON; restore a valid debt baseline.`,
       })
     } else {
+      let invalidDebtCount = false
       for (const [kind, headFiles] of Object.entries(headDebt)) {
+        if (!headFiles || typeof headFiles !== 'object' || Array.isArray(headFiles)) {
+          invalidDebtCount = true
+          increasedDebt.push(`${kind}:<invalid-schema>`)
+          continue
+        }
         const baseFiles = baseDebt?.[kind] ?? {}
-        for (const [file, headValues] of Object.entries(headFiles ?? {})) {
+        for (const [file, headValues] of Object.entries(headFiles)) {
+          if (!headValues || typeof headValues !== 'object' || Array.isArray(headValues)) {
+            invalidDebtCount = true
+            increasedDebt.push(`${kind}:${file}:<invalid-schema>`)
+            continue
+          }
           const baseValues = baseFiles[file] ?? {}
-          for (const [value, count] of Object.entries(headValues ?? {})) {
+          for (const [value, count] of Object.entries(headValues)) {
             const prev = Number(baseValues[value] ?? 0)
-            const next = Number(count ?? 0)
-            if (!Number.isFinite(next) || next > prev) {
-              increasedDebt.push(`${kind}:${file}:${value} (${prev}->${next})`)
+            if (!isNonNegativeInt(count)) {
+              invalidDebtCount = true
+              increasedDebt.push(`${kind}:${file}:${value} (<invalid:${String(count)}>)`)
+            } else if (count > prev) {
+              increasedDebt.push(`${kind}:${file}:${value} (${prev}->${count})`)
             }
           }
         }
       }
-      if (increasedDebt.length > 0 && !hasUiSlotApproved) {
+      if (invalidDebtCount) {
         reasons.push({
           code: 'ui-debt-increase',
-          message: `PR increases UI architecture debt (${increasedDebt.join(', ')}). Use canonical ui/ carriers instead of raising ${UI_ARCH_DEBT_FILE} (requires "${UI_SLOT_APPROVED_LABEL}" if intentional).`,
+          message: `${UI_ARCH_DEBT_FILE} contains non-integer or invalid counts (${increasedDebt.join(', ')}); fix the schema before merging.`,
+        })
+      } else if (increasedDebt.length > 0 && !hasUiSlotApproved) {
+        reasons.push({
+          code: 'ui-debt-increase',
+          message: `PR increases UI architecture debt (${increasedDebt.join(', ')}). Use canonical ui/ carriers instead of raising ${UI_ARCH_DEBT_FILE} (requires maintainer-verified "${UI_SLOT_APPROVED_LABEL}" if intentional).`,
         })
       }
     }
@@ -811,7 +869,7 @@ export function evaluateUiGuardChanges({
   if (touchedEnforcement.length > 0 && !hasUiSlotApproved) {
     reasons.push({
       code: 'ui-guard-enforcement-modified',
-      message: `PR modifies UI guard enforcement files (${touchedEnforcement.join(', ')}) and requires explicit maintainer "${UI_SLOT_APPROVED_LABEL}" label.`,
+      message: `PR modifies UI guard enforcement files (${touchedEnforcement.join(', ')}) and requires maintainer-verified "${UI_SLOT_APPROVED_LABEL}" label.`,
     })
   }
 
