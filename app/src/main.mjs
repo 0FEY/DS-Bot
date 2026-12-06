@@ -6,7 +6,8 @@
 // what the start window and the tray need is imported up front; the rest loads once the start
 // window is up (docs/plans/2026-10-26-start-window.md §11).
 import './install-socket-tos-guard.mjs'
-import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import { app, BrowserWindow, clipboard, crashReporter, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, session, shell as electronShell, systemPreferences, Tray, WebContentsView } from 'electron'
+import { startCrashDumps } from './crash-dumps.mjs'
 import { createChatGPTSignIn } from './chatgpt-signin.mjs'
 import { createChatGPTRelay } from './chatgpt-relay.mjs'
 import { createChatGPTBridge } from './chatgpt-bridge.mjs'
@@ -257,6 +258,10 @@ let bootAbort = new AbortController()
 let hostReady = false
 // Stops the active did-fail-load listener attached by onReload() on the team window.
 let stopReloadWatch
+// The tray's 「Reload team view」 for the current team window.
+let reloadFromTray
+// Where Crashpad keeps the minidumps of crashed processes; set before the app is ready.
+let crashDumps = { dir: undefined, waitFor: async () => undefined }
 // The Host's launch URL: the first window trades it for the Host's cookie.
 let launchUrl
 // The first load of the Host, which mints that cookie. It ends when the first load came
@@ -309,6 +314,10 @@ const shell = createShell({
   computer: (kind, botId) => { mainWindow?.webContents.send(IPC.computerAction, { kind, botId }) },
   openSession: (sessionId) => { deliverToMain(IPC.openSession, sessionId) },
   openSettings: () => { deliverToMain(IPC.openSettings) },
+  reloadTeamView: () => {
+    if (startWindow?.reloadView()) return
+    reloadFromTray?.()
+  },
   settingsAccelerator: 'CommandOrControl+,',
   createIcon: trayBotIcon,
   busy: () => copying !== undefined,
@@ -345,6 +354,7 @@ if (canonical !== undefined) {
   logs = new LogFile({ dir: join(app.getPath('userData'), 'logs') })
   rawOutput = captureStdio(logs)
   console.log(`DS Bot ${app.getVersion()} (${process.platform} ${process.arch}), Electron ${process.versions.electron}`)
+  crashDumps = startCrashDumps({ crashReporter, app })
   const bannerAt = Date.now()
   startWindow = new StartWindow({
     electron: { BrowserWindow, ipcMain, screen, shell: electronShell, clipboard, nativeTheme, systemPreferences },
@@ -2193,9 +2203,37 @@ function createWindow() {
   contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
     if (mainWindow === win && isMainFrame && code !== -3) console.warn(`DS Bot: main renderer load failed (code=${String(code)})`)
   })
+  let unresponsive = false
+  // The tray stopped a hung renderer: its exit reloads the page without using up the one recovery.
+  let stoppedHung = false
   contents.on('unresponsive', () => {
-    if (mainWindow === win) console.warn('DS Bot: main renderer became unresponsive')
+    if (mainWindow !== win) return
+    unresponsive = true
+    console.warn('DS Bot: main renderer became unresponsive')
   })
+  contents.on('responsive', () => { unresponsive = false })
+  // The Host, its sessions and running work stay; only the page loads again.
+  reloadFromTray = () => {
+    if (mainWindow !== win || !canRecover()) return
+    console.log('DS Bot: reloading the team view from the tray')
+    recoveryFailure = undefined
+    triedRendererRecovery = false
+    clearTimeout(mainRecoveryTimer)
+    // A hung page never finishes a reload; its renderer goes and the exit below reloads it.
+    if (unresponsive && !contents.isCrashed()) {
+      stoppedHung = true
+      try {
+        contents.forcefullyCrashRenderer()
+        return
+      } catch (error) {
+        stoppedHung = false
+        console.warn(`DS Bot: the hung renderer was not stopped (${error instanceof Error ? error.message : String(error)})`)
+      }
+    }
+    mainRecoveryTimer = setTimeout(() => recoveryFailed('the team view did not become ready'), MAIN_RENDERER_READY_MS)
+    mainRecoveryTimer.unref?.()
+    reloadTeamView(win, () => recoveryFailed('the team view failed to reload'))
+  }
   contents.on('render-process-gone', (_event, details) => {
     if (mainWindow !== win) return
     const stable = stableRenderer()
@@ -2206,12 +2244,22 @@ function createWindow() {
     clearTimeout(mainRecoveryTimer)
     clearPendingMenuActions(win)
     stopReloadWatch?.()
+    unresponsive = false
+    const asked = stoppedHung
+    stoppedHung = false
     const { reason, exitCode } = details ?? {}
     if (reason === 'clean-exit') return
     console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'})`)
+    if (reason !== 'killed') {
+      const goneAt = Date.now()
+      void crashDumps.waitFor(goneAt).then((file) => {
+        if (file !== undefined) console.warn(`DS Bot: main renderer crash dump ${file}`)
+        else if (crashDumps.dir !== undefined) console.warn('DS Bot: main renderer left no crash dump')
+      })
+    }
     if (!mainHadRenderer || !canRecover()) return
-    if (triedRendererRecovery && !stable) { recoveryFailed('another renderer exit'); return }
-    triedRendererRecovery = true
+    if (triedRendererRecovery && !stable && !asked) { recoveryFailed('another renderer exit'); return }
+    if (!asked) triedRendererRecovery = true
     const navigation = mainNavigation
     queueMicrotask(() => {
       if (!canRecover() || mainNavigation !== navigation || recoveryFailure !== undefined) return

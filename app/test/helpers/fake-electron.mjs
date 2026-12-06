@@ -188,6 +188,14 @@ class FakeWebContents extends EventEmitter {
     this.loadURL = async url => { await this.win.loadURL(url) }
     this.reloads = 0
     this.reload = () => { this.reloads += 1 }
+    this.crashed = false
+    this.isCrashed = () => this.crashed
+    this.forcedCrashes = 0
+    this.forcefullyCrashRenderer = () => {
+      this.forcedCrashes += 1
+      this.crashed = true
+      setImmediate(() => { this.emit('render-process-gone', {}, { reason: 'killed', exitCode: 1 }) })
+    }
     this.drags = []
     this.startDrag = (item) => { this.drags.push(item) }
   }
@@ -254,6 +262,11 @@ export const WebContentsView = class {
   constructor(options) { this.options = options; this.webContents = new FakeWebContents({ destroyed: false, url: '' }) }
   setBounds() {}
   setVisible() {}
+}
+
+// Crashpad's options; the minidumps would go into app.getPath('crashDumps').
+export const crashReporter = {
+  start: (options) => { state.crashReporter = options },
 }
 
 export const Menu = {

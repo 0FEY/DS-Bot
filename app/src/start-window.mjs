@@ -464,6 +464,13 @@ export class StartWindow {
     this.#update({ shown: true })
   }
 
+  /** The tray's reload while the recovery card is up: the same as the card's button. */
+  reloadView() {
+    if (!this.#open() || this.#revealed || this.#state.view !== 'viewFailed') return false
+    this.#reload()
+    return true
+  }
+
   /** Brings the start window back while it is the one showing. */
   focus() {
     if (!this.#open() || this.#revealed) return false

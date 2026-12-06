@@ -1,0 +1,64 @@
+// Crash dumps: Crashpad stays local and the log can name the newest minidump.
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { dumpSince, startCrashDumps, waitForDump } from '../src/crash-dumps.mjs'
+
+const folder = () => mkdtempSync(join(tmpdir(), 'ds-bot-dumps-'))
+const dump = (dir, name, at) => {
+  const path = join(dir, name)
+  mkdirSync(join(path, '..'), { recursive: true })
+  writeFileSync(path, 'MDMP')
+  utimesSync(path, at / 1000, at / 1000)
+  return path
+}
+
+test('crash dumps start locally, never uploaded', () => {
+  const started = []
+  const lines = []
+  const dumps = startCrashDumps({
+    crashReporter: { start: (options) => { started.push(options) } },
+    app: { getPath: name => `/data/${name}` },
+    log: { log: line => lines.push(line), warn: line => lines.push(line) },
+  })
+  assert.deepEqual(started, [{ uploadToServer: false }])
+  assert.equal(dumps.dir, '/data/crashDumps')
+  assert.match(lines.join('\n'), /crash dumps are kept in \/data\/crashDumps/u)
+})
+
+test('a crash reporter that cannot start leaves the app running without dumps', async () => {
+  const lines = []
+  const dumps = startCrashDumps({
+    crashReporter: { start: () => { throw new Error('no crashpad') } },
+    app: { getPath: () => '/nowhere' },
+    log: { log: line => lines.push(line), warn: line => lines.push(line) },
+  })
+  assert.equal(dumps.dir, undefined)
+  assert.equal(await dumps.waitFor(Date.now()), undefined)
+  assert.match(lines.join('\n'), /crash dumps are off \(no crashpad\)/u)
+})
+
+test('the newest minidump after the exit is found in Crashpad\'s folders, older ones are not', () => {
+  const dir = folder()
+  try {
+    const now = Date.now()
+    dump(dir, join('reports', 'old.dmp'), now - 60_000)
+    dump(dir, join('reports', 'notes.txt'), now)
+    assert.equal(dumpSince(dir, now), undefined)
+    dump(dir, join('pending', 'first.dmp'), now + 100)
+    const newest = dump(dir, join('completed', 'second.dmp'), now + 200)
+    assert.equal(dumpSince(dir, now), newest)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('waiting for a dump sees one Crashpad writes a moment later and gives up after its time', async () => {
+  const dir = folder()
+  try {
+    const since = Date.now()
+    assert.equal(await waitForDump(dir, since, { timeoutMs: 30, intervalMs: 10 }), undefined)
+    setTimeout(() => { dump(dir, join('new', 'late.dmp'), Date.now()) }, 30)
+    assert.equal(await waitForDump(dir, since, { timeoutMs: 2_000, intervalMs: 10 }), join(dir, 'new', 'late.dmp'))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
