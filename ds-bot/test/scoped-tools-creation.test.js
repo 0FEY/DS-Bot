@@ -739,6 +739,13 @@ test('a connector tool schema reaches the model without unions, and other tools 
   // The same schema next step is served from the cache, unchanged.
   const again = listener(assembly, () => assembly)
   assert.equal(again.tools[0].parameters, connector.parameters)
+
+  rt.connectorOffFor = botId => botId === 'a' ? ['mcp__drupal__'] : []
+  const request = sessionId => ({ ...assembly, sessionId })
+  const forA = request('a')
+  assert.deepEqual(listener(forA, () => forA).tools, [assembly.tools[1]], 'the request drops a tool captured before its connector was disabled')
+  const forB = request('b')
+  assert.deepEqual(listener(forB, () => forB).tools, assembled.tools, 'another Bot still gets the enabled connector')
 })
 
 // #826: after a DSH restart the creation path can miss a live Agent and nothing
@@ -1614,4 +1621,56 @@ test('real DSH ToolsService: a tools/change burst masks a turned-off connector a
   rt.connectorOffFor = () => []
   rt.reapplyToolMasks()
   assert.equal(root.tools.schemas(agentA).filter(schema => notion(schema.name)).length, 20, 'Bot a gets every tool back')
+})
+
+test('a prompt assembled during nested tools/change excludes the second Bot’s disabled connector', async (t) => {
+  const root = new Context()
+  await mountAgentLoopTestDependencies(root)
+  const host = start(TEAM, { systemPrompt: root.systemPrompt })
+  t.after(async () => {
+    await root.fiber.dispose()
+    await host.stop()
+  })
+  await host.call('state', {})
+  host.ctx.tools.schemas = scope => root.tools.schemas(scope)
+  host.ctx.tools.definitions = scope => root.tools.definitions(scope)
+  rt.connectorOffFor = () => ['mcp__notion__']
+  root.on('tools/change', () => {
+    for (const fn of host.ctx.listeners.get('tools/change') ?? []) fn()
+  })
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100_000 } } }
+  }
+  root.llm.registerAdapter(['nested-mask-test'], new Adapter())
+  await mountAgentLoopTestHarness(root)
+  attachHostBuiltinFilters(root, host)
+  const created = host.ctx.listeners.get('agent/created').find(listener => String(listener).includes('hideBotUnusedTools(agent)'))
+  const agentA = await root.agentLoop.create(SessionId('a'), { provider: 'nested-mask-test', model: 'test' })
+  await created({ agent: agentA })
+  const agentB = await root.agentLoop.create(SessionId('b'), { provider: 'nested-mask-test', model: 'test' })
+  await created({ agent: agentB })
+  await new Promise(resolve => setImmediate(resolve))
+
+  const name = 'mcp__notion__search'
+  const seesConnector = agent => root.tools.definitions(agent).some(tool => tool.name === name)
+  let pending
+  const stopListening = root.on('tools/change', () => {
+    // The first Bot's restrict() emits synchronously before the second is masked.
+    if (pending === undefined && !seesConnector(agentA) && seesConnector(agentB)) {
+      pending = root.systemPrompt.assemble({ agent: agentB, scope: agentB })
+    }
+  })
+  root.tools.register({
+    name,
+    description: 'Search Notion',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: () => [] },
+    execute: async () => 'ok',
+  })
+  stopListening()
+  assert.ok(pending, 'assembled while only the first Bot had its new scope restriction')
+  assert.equal(seesConnector(agentB), false, 'register finishes masking the second Bot')
+  const assembled = await pending
+  assert.deepEqual(assembled.tools.filter(tool => tool.name === name).map(tool => tool.name), [],
+    'the second Bot’s prompt must exclude its disabled connector during nested tools/change')
 })

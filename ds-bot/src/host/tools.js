@@ -2684,11 +2684,10 @@ export function install(rt) {
     })
   }
 
-  const isConnectorDeniedTool = (botId, name) => {
-    if (!botId) return false
-    const prefixes = rt.connectorOffFor?.(botId) ?? []
-    return prefixes.some(prefix => prefix && name.startsWith(prefix))
-  }
+  const connectorPrefixesFor = botId => botId ? (rt.connectorOffFor?.(botId) ?? []) : []
+  const matchesConnectorPrefix = (name, prefixes) =>
+    typeof name === 'string' && prefixes.some(prefix => prefix && name.startsWith(prefix))
+  const isConnectorDeniedTool = (botId, name) => matchesConnectorPrefix(name, connectorPrefixesFor(botId))
 
   // Tools joined after the first scoping (mail tools appear when the first
   // account is added) register into every held Agent and are offered once.
@@ -3342,6 +3341,29 @@ export function install(rt) {
     return next()
   })
 
+  const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
+  // DSH resolves prompt variables before collecting tools. The presentation
+  // waterfall runs after the schema snapshot and cannot remove captured tools.
+  systemPrompt?.variable?.('ds_bot_connector_scope', ({ agent, scope }) => {
+    const target = scope?.session?.id !== undefined ? scope : agent
+    const id = target?.session?.id ?? target?.id
+    if (!rt.isBotSession(id)) return
+    const prefixes = connectorPrefixesFor(rt.selfOf(id))
+    if (!prefixes.some(Boolean)) return
+    const hasDisabledTool = () => [...(toolNamesOf(ctx, scope) ?? [])]
+      .some(name => matchesConnectorPrefix(name, prefixes))
+    if (!hasDisabledTool()) return
+    const held = scoped.get(id)
+    if (scope === target && !isAgentInactive(target)) {
+      if (held?.agent === target) {
+        withToolMutation(id, () => maskConnectorTools(target, held), { notify: false })
+      } else {
+        hideBotUnusedTools(target)
+      }
+    }
+    if (hasDisabledTool()) throw new Error('Cannot assemble a Bot prompt while its disabled connector tools are visible.')
+  })
+
   const filterAssembled = (agent, id, assembled) => {
     if (!rt.isBotSession(id) || assembled === undefined || assembled === null) return assembled
     const hidden = new Set([...HIDDEN_TOOLS, ...hiddenSessionTools(id)])
@@ -3427,8 +3449,11 @@ export function install(rt) {
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
     flushPendingToolMasks()
     if (rt.isCacheAffinityRewritten?.(options) || !Array.isArray(options.tools)) return next()
-    let changed = false
-    const tools = options.tools.map((tool) => {
+    // A connector can be switched off after the Agent captured its tools.
+    const prefixes = rt.isBotSession(options.sessionId) ? connectorPrefixesFor(rt.selfOf(options.sessionId)) : []
+    const enabled = prefixes.some(Boolean) ? options.tools.filter(tool => !matchesConnectorPrefix(tool?.name, prefixes)) : options.tools
+    let changed = enabled.length !== options.tools.length
+    const tools = enabled.map((tool) => {
       if (tool === null || typeof tool !== 'object' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
       const connector = tool.name?.startsWith('mcp__') === true
       const cache = connector ? plainSchemas : resolvedSchemas
