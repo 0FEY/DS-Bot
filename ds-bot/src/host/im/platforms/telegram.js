@@ -446,35 +446,42 @@ function trimTelegramEnd(text) {
   return text.slice(0, end)
 }
 
-// Longest trailing suffix of plain text whose plain and HTML-escaped forms both fit in `limit`
-// code points. Used when the appended tail itself exceeds a single Telegram message so we never
-// emit broken tags/entities or drop the answer on plain-text fallback.
+// Keep the trailing answer within Telegram's message limit without breaking entities.
 function plainTailPair(tail, limit) {
   const plain = toPlain(tail)
   if (!hasVisibleTelegramText(plain)) return null
-  const sliceTail = segments => {
+  const sliceTail = source => {
+    const segments = Array.from(telegramGraphemes(source), ({ segment }) => segment)
     const html = []
+    const text = []
     let htmlLen = 0
-    let start = segments.length
-    while (start > 0) {
-      const segment = segments[start - 1]
+    const prepend = segment => {
       const escaped = Array.from(segment, escapeHtmlChar).join('')
       const escLen = points(escaped)
-      if (htmlLen + escLen > limit && (htmlLen !== 0 || points(segment) > limit)) break
+      // One indivisible segment can use Telegram's post-entity budget.
+      if (htmlLen !== 0 && htmlLen + escLen > limit) return false
       html.push(escaped)
+      text.push(segment)
       htmlLen += escLen
-      start -= 1
+      return true
     }
-    return { html: html.reverse().join(''), text: segments.slice(start).join('') }
+    for (let i = segments.length - 1; i >= 0; i -= 1) {
+      const segment = segments[i]
+      if (points(segment) > limit) {
+        const chars = Array.from(segment)
+        for (let j = chars.length - 1; j >= 0; j -= 1) {
+          if (!prepend(chars[j])) break
+        }
+        break
+      }
+      if (!prepend(segment)) break
+    }
+    return { html: html.reverse().join(''), text: text.reverse().join('') }
   }
-  const graphemes = source => Array.from(telegramGraphemes(source), ({ segment }) => segment)
-  const suffix = sliceTail(graphemes(plain))
+  const suffix = sliceTail(plain)
   if (hasVisibleTelegramText(suffix.text)) return suffix
-  const trimmed = trimTelegramEnd(plain)
-  const whole = sliceTail(graphemes(trimmed))
-  if (hasVisibleTelegramText(whole.text)) return whole
-  const partial = sliceTail(Array.from(trimmed))
-  return hasVisibleTelegramText(partial.text) ? partial : null
+  const trimmed = sliceTail(trimTelegramEnd(plain))
+  return hasVisibleTelegramText(trimmed.text) ? trimmed : null
 }
 
 // The {html, text} pair an edit has to write. `send` spreads a long reply over several
