@@ -21,6 +21,7 @@ const TIMEOUT_ERROR = /timed out|timeout/i
 // budget, so a single slow answer cannot starve the models behind it (#2564).
 const MODEL_EFFORT_PROBE_REQUEST_MS = 5_000
 const MODEL_EFFORT_PROBE_BUDGET_MS = 20_000
+const MODEL_EFFORT_PROBE_INTERNAL_ERRORS = 3
 const CANCEL_ACK_TIMEOUT_MS = 3_000
 const STDERR_KEEP_CHARS = 4_000
 const STDERR_SUMMARY_LINES = 5
@@ -2277,7 +2278,7 @@ export class AcpEngine {
   // as evidence for every model, so it walks the model select once on its
   // temporary session and records what each target actually offers — pinned
   // onto the catalog entries themselves, the shape non-scoped parses read.
-  async probeModelEffortEvidence(peer, reply) {
+  async probeModelEffortEvidence(peer, reply, target) {
     const configOptions = reply?.configOptions ?? []
     const modelOption = configOptionsOf(configOptions, 'model')
     const thought = configOptionsOf(configOptions, 'thought_level')
@@ -2298,7 +2299,10 @@ export class AcpEngine {
     // default that must not be pinned on this model (#2564).
     const currentModelId = scalarValueOf(modelOption?.currentValue)
     const currentEfforts = effortEvidenceOf(thought?.options ?? [])
+    const targetIndex = candidates.findIndex(candidate => candidate.id === target && target !== currentModelId)
+    if (targetIndex > 0) candidates.unshift(...candidates.splice(targetIndex, 1))
     let supported = false
+    let internalErrors = 0
 
     const evidence = []
     const deadline = Date.now() + MODEL_EFFORT_PROBE_BUDGET_MS
@@ -2312,15 +2316,16 @@ export class AcpEngine {
           configId: modelOption?.id ?? 'model',
           value: candidate.id,
         }, { timeout: Math.min(MODEL_EFFORT_PROBE_REQUEST_MS, remaining) })
+        internalErrors = 0
         if (!Array.isArray(switched?.configOptions)) {
           // A bare acknowledgement carries no per-model state: model switching
           // cannot be observed this way, so the walk stops after one request.
           break
         }
-        supported = true
         const switchedOptions = switched.configOptions
         const switchedModel = configOptionsOf(switchedOptions, 'model')
         if (scalarValueOf(switchedModel?.currentValue) !== candidate.id) continue
+        supported = true
         evidence.push({ modelId: candidate.id, name: candidate.name, efforts: effortEvidenceOf(configOptionsOf(switchedOptions, 'thought_level')?.options ?? []) })
       } catch (error) {
         if (this.peer !== peer) break
@@ -2331,7 +2336,10 @@ export class AcpEngine {
         // still applying, so the walk ends here rather than recording what a
         // state it cannot trust (#2564).
         if (TIMEOUT_ERROR.test(String(error?.message ?? ''))) break
-        continue
+        // Some peers fail every switch with the same internal error. Give an
+        // isolated failure room to recover without scanning the whole catalog.
+        internalErrors = error?.code === -32603 ? internalErrors + 1 : 0
+        if (internalErrors >= MODEL_EFFORT_PROBE_INTERNAL_ERRORS) break
       }
     }
 
@@ -2376,7 +2384,7 @@ export class AcpEngine {
         if (this.engine.modelScopedThoughtLevels) {
           evidence.modelThoughtOptions = await this.probeThoughtOptions(peer, evidence, { target, previousThoughtOptions })
         } else {
-          evidence = await this.probeModelEffortEvidence(peer, evidence).catch(() => evidence)
+          evidence = await this.probeModelEffortEvidence(peer, evidence, target).catch(() => evidence)
         }
       } finally {
         this.commands.delete(reply.sessionId)
@@ -2419,8 +2427,8 @@ export class AcpEngine {
       if (live !== undefined) {
         live.inFlight += 1
         try {
-          const target = live.engine.spawnCwd && existsSync(live.engine.spawnCwd) ? live.engine.spawnCwd : cwd
-          const models = await live.listModels({ cwd: target, mcp })
+          const liveCwd = live.engine.spawnCwd && existsSync(live.engine.spawnCwd) ? live.engine.spawnCwd : cwd
+          const models = await live.listModels({ cwd: liveCwd, mcp, target })
           if (this.catalogEpochMatches(epoch)) {
             this.caps.image = live.caps.image
             if (live.catalog !== this.catalog) {
@@ -2442,7 +2450,7 @@ export class AcpEngine {
       const temp = this.spawnWorker(cwd, { isolated: true })
       this.probeWorkers.add(temp)
       try {
-        const reply = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
+        const reply = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target })
         const models = this.modelsFromListing(reply)
         if (this.catalogEpochMatches(epoch)) {
           this.caps.image = temp.caps.image
@@ -2466,7 +2474,7 @@ export class AcpEngine {
     // Reuse a live peer unless the probe switches models. Without a live peer,
     // isolate probeEnv so a concurrent session never inherits MISE_OFFLINE=1.
     if (!this.engine.modelScopedThoughtLevels && (this.peer !== undefined || this.starting !== undefined)) {
-      const probe = await this.probeOnOwnPeer({ cwd, mcp, probe: false })
+      const probe = await this.probeOnOwnPeer({ cwd, mcp, probe: false, target })
       this.remember(probe, { epoch })
       // The merged catalog the probe's evidence just enriched is what the
       // adapter caches; a stale epoch falls back to the probe's own parse.
@@ -2498,7 +2506,7 @@ export class AcpEngine {
         }
         return models
       }
-      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
+      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target })
       const stale = !this.catalogEpochMatches(epoch)
       this.remember(probe, { epoch })
       if (!stale) this.caps.image = temp.caps.image

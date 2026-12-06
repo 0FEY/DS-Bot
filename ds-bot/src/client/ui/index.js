@@ -2,7 +2,7 @@
 //
 // Product-level carriers:
 // - DynamicIsland (`island.js`): the ONE top floating morphing surface for all top notices, pods & dropdown panels
-// - ActionCard / SettledCard / CardShell / CardDock (`card.js`): the ONE card family for all interactive & tool cards
+// - ViewCard / CardShell / CardDock (`card.js`): the ONE card for every request card (`../view-card.js` adds show_view blueprints), tool rows, the composer dock stack
 // - Slider (`slider.js`): the ONE continuous + discrete-stop slider
 // - Dialog (`dialog.js`): the ONE centered modal dialog (with automatic frameless top drag band & Escape stack)
 // - PopoverMenu / useAnchoredMenu / useInlineMenu / Collapse (`popover.js`): the ONE anchored popover & menu layer
@@ -15,7 +15,7 @@ import { ISLAND_CSS } from './island.js'
 import { SLIDER_CSS } from './slider.js'
 
 export { DynamicIsland, IslandNotice, IslandPager, IslandPanel, IslandPod, ISLAND_CSS } from './island.js'
-export { ActionCard, CardDock, CardShell, SettledCard, CARD_CSS } from './card.js'
+export { CardDock, CardShell, ViewCard, CARD_CSS } from './card.js'
 export { Slider, SLIDER_CSS } from './slider.js'
 export { Dialog, DIALOG_CSS } from './dialog.js'
 export { Collapse, MENU_EXIT_MS, PopoverMenu, useAnchoredMenu, useInlineMenu } from './popover.js'

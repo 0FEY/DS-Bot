@@ -38,6 +38,7 @@ import { ComposerPlus, ComposerVoice, DraftKeeper, menuIcons } from './composer.
 import { CHATS_SOURCE, atSources } from './at-menu.js'
 import { BtwDock, BtwTurnTail } from './btw.js'
 import { SIDE_CSS, sideSource } from './side-chat.js'
+import { SIDE_APP_CSS } from './side-app-styles.js'
 import { VOICE_BUNDLE, closingReplyText, requestPreparation } from './speech.js'
 import { QuestionCard, QuestionDock } from './questions.js'
 import { AnsweredReply, WidgetDock, WIDGET_CSS } from './widget-cell.js'
@@ -46,7 +47,7 @@ import { HandoffDock, HANDOFF_CSS } from './handoff-card.js'
 import { WorkPauseDock } from './work-pause-card.js'
 import { AppAccessDock, ComputerHandoffDock, ComputerIndicator, COMPUTER_CSS } from './computer.js'
 import { installHeaderNavigation } from './header-navigation.js'
-import { AssistantCell, TriggerCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell } from './cells.js'
+import { AssistantCell, TriggerCell, ProfileUpdateCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell } from './cells.js'
 import { SaveFileAction } from './file-save.js'
 import { fileMentionSource } from './mention-source.js'
 import { FailureCell, TURN_ERROR_CSS } from './turn-error.js'
@@ -84,6 +85,7 @@ import { PRIVACY_CSS } from './privacy-page.js'
 import { ABOUT_CSS } from './about.js'
 import { INBOX_CSS } from './inbox.js'
 import { MEMBER_CSS, MemberDock } from './member-status.js'
+import { APPROVAL_CARD_CSS } from './approval-card.js'
 import { TASK_CSS } from './task-board.js'
 import { DELEGATIONS_CSS } from './group-delegations.js'
 import { GROUP_ACTIVITY_CSS } from './group-activity.js'
@@ -108,7 +110,7 @@ import { callServiceMethod, createSessionStatusSource, hasContextProperty, readS
 
 export const inject = ['sessions', 'uiWorkspace', 'uiConversation', 'uiSession', 'slots', 'theme', 'layout']
 
-const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || /^Win/u.test(globalThis.navigator?.platform ?? '')
+const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || String(globalThis.navigator?.platform ?? '').startsWith('Win')
 
 export function apply(ctx) {
   ctx.effect(() => installTitle(document), 'ds-bot: window title')
@@ -1159,6 +1161,7 @@ export function apply(ctx) {
     [PRIVACY_CSS, 'privacy'],
     [ABOUT_CSS, 'about'],
     [MEMBER_CSS, 'members'],
+    [APPROVAL_CARD_CSS, 'approvals'],
     [TASK_CSS, 'tasks'],
     [DELEGATIONS_CSS, 'delegations'],
     [GROUP_ACTIVITY_CSS, 'group-activity'],
@@ -1172,6 +1175,7 @@ export function apply(ctx) {
     [HANDOFF_CSS, 'handoff'],
     [SIDE_CSS, 'side'],
     [BROWSER_CSS, 'browser'],
+    [SIDE_APP_CSS, 'side-apps'],
   ]
   // Settings outside Bot mode (Agent mode) brings DS Bot's own rules and colors while it
   // shows; the shell overrides and DSH's tokens stay as Agent mode has them.
@@ -1263,9 +1267,8 @@ export function apply(ctx) {
     // every message.
     () => shadow('conversation.chat.node', { key: 'question-reply', priority: BOT_PRIORITY, locale: 'chat' }, AnsweredReply),
     () => shadow('conversation.chat.node', { key: 'compaction', priority: BOT_PRIORITY, locale: 'chat' }, CellEmpty),
-    // A Bot chat leaves DSH's context lines (tool updates, injected context) out; a Bot
-    // message spliced in mid-turn gets an event line from the step that reads it instead.
-    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat' }, CellEmpty),
+    // A profile update is a chat event even when it arrives as a non-waking note.
+    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat' }, ProfileUpdateCell),
     ...(canDrawUserMessages(hostDrawsUserText) ? [() => installUserBubble(ctx.slots, () => {
       const offs = ['user', 'steering'].map(key => shadow('conversation.chat.node', { key, priority: BOT_PRIORITY, locale: 'chat', inject: face }, UserMessageCell))
       return () => { for (const off of offs) off() }

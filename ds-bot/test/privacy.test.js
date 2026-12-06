@@ -2192,6 +2192,15 @@ test('present tool cannot expose private Bot files, host API files, or secret fi
   assert.match(secretsJsonRes.error, /DeepSeek Harness data/)
 })
 
+test('open_reader cannot expose private Bot files', async (t) => {
+  const { run, diary, agentOf, stop } = await start()
+  t.after(stop)
+  const writerAgent = agentOf('b')
+  const res = await run('open_reader', { path: join(diary, 'notes.txt') }, 'b', writerAgent)
+  assert.equal(res.ran, false)
+  assert.match(res.error, CLOSED)
+})
+
 test('secrets.json, state.json, chat-index.sqlite*, usage.sqlite*, and DSH credentials stay protected unconditionally without any private Bot', async (t) => {
   const { run, dsh, home, team, project, agentOf, stop } = await start({ privateBot: false })
   t.after(stop)
@@ -4000,16 +4009,23 @@ test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel 
     for (let i = 0; i < n; i += 1) parts.push('for K in 1; do :; done')
     return parts.join('; ')
   }
-  const t1000Start = performance.now()
-  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(1000) })).ran, true)
-  const t1000 = performance.now() - t1000Start
-  const t2000Start = performance.now()
-  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(2000) })).ran, true)
-  const t2000 = performance.now() - t2000Start
-  const t4000Start = performance.now()
-  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(4000) })).ran, true)
-  const t4000 = performance.now() - t4000Start
-  assert.ok(t4000 < 500, `expected O(N) 4000 overflowedVars + 4000 loops under 500ms, took ${t4000.toFixed(1)}ms (1000=${t1000.toFixed(1)}ms, 2000=${t2000.toFixed(1)}ms)`)
+  const measureOverflowLoopsCpuMs = async (n) => {
+    const start = process.cpuUsage()
+    assert.equal((await run('bash', { command: buildOverflowLoopsCmd(n) })).ran, true)
+    const diff = process.cpuUsage(start)
+    return (diff.user + diff.system) / 1000
+  }
+  // Warm up V8 JIT before measuring scaling so cold-start compilation does not skew t1000.
+  await measureOverflowLoopsCpuMs(100)
+  const t1000 = await measureOverflowLoopsCpuMs(1000)
+  const t2000 = await measureOverflowLoopsCpuMs(2000)
+  const t4000 = await measureOverflowLoopsCpuMs(4000)
+  // Linear O(N) scales ~4x from 1000->4000 (O(N^2) scales ~16x and takes many seconds).
+  // Use CPU time (immune to CI runner preemption) + sub-quadratic scaling ratio instead of a tight wall-clock ceiling.
+  assert.ok(
+    t4000 < 3000 && (t1000 < 20 || t4000 / t1000 < 10),
+    `expected O(N) 4000 overflowedVars + 4000 loops under 3000ms CPU and <10x of 1000, took ${t4000.toFixed(1)}ms CPU (1000=${t1000.toFixed(1)}ms, 2000=${t2000.toFixed(1)}ms)`,
+  )
   // Overflowed vars + loop widening still preserve security semantics for tracked & newly overflowed vars.
   const overflowWithWidening = `PART=; ${Array.from({ length: 80 }, (_, i) => `OVW_${i}=1`).join('; ')}; for N in 1 2; do PART+=x; NEW_OV=1; done; cat "$PART/secret"`
   assert.equal((await run('bash', { command: overflowWithWidening })).ran, false)

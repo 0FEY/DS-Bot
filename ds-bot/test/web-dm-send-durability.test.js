@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { after, test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
@@ -35,6 +36,139 @@ const settle = async (check, ms = 5000, label = 'condition not reached') => {
   const until = Date.now() + ms
   while (!check() && Date.now() < until) await delay(15)
   assert.ok(check(), typeof label === 'function' ? label() : label)
+}
+
+// Atomic writers stage every durable file under a throwaway name and then rename or
+// hardlink it into place. Nothing durable ever lives at a staging name, so a crash
+// snapshot may freely drop one that vanishes mid-copy: it was either never committed
+// or its committed replacement is copied at the target name instead.
+//   ds-bot store/ledger/home-lock/phone: `<target>.<pid>.<random>.tmp`
+//   ds-bot home-lock staging:            `<target>.tmp.<pid>.<uuid>`
+//   ds-bot kill-list cache staging:      `<cachePath>.tmp-<pid>`
+//   dsh session-persistence-jsonl:       `<finalPath>.<hex>.tmp`, `session.migration.<token>.jsonl.tmp`
+//   dsh storage-json:                    `.<uuid>.tmp`, batch delete `<key>.json.deleting`
+//   dsh mkdir staging (win32):           `.dsh-mkdir-XXXXXX` directories
+const isTransientStagingName = name =>
+  name.endsWith('.tmp') ||
+  name.includes('.tmp.') ||
+  name.includes('.tmp-') ||
+  name.endsWith('.deleting') ||
+  name.startsWith('.dsh-mkdir-')
+
+// How long a copy retries a NON-staging entry that vanishes or locks mid-operation.
+// ENOENT: POSIX renames atomically replace their target, so a durable file never
+// disappears through replacement; a short window still bridges delete-plus-recreate
+// or unlink-then-rename sequences before concluding the file was truly deleted.
+// EPERM/EBUSY: Windows transiently locks entries mid-rename, so allow real disk time.
+const SNAPSHOT_ENOENT_RETRY_MS = 150
+const SNAPSHOT_BUSY_RETRY_MS = 2000
+// Brief blocking backoff between retries. `Atomics.wait` parks ONLY this thread: it
+// never runs this host's microtasks, libuv callbacks, or timers (notably the jsonl
+// persistence LIVE_WRITE_BATCH_MAX_DELAY_MS flush), so no in-memory event can commit
+// mid-copy, while libuv C++ worker threads and child processes still finish their
+// in-flight syscalls — exactly what a real SIGKILL interrupts. Same pattern as
+// ds-bot/src/host/files.js's synchronous rename retry.
+const SYNC_WAIT = new Int32Array(new SharedArrayBuffer(4))
+// Windows lock errors a rename-in-progress or indexer can raise transiently. EACCES
+// only counts as a lock error on Windows: on POSIX it is a real permission failure
+// that must surface loudly instead of being retried.
+const isSnapshotBusyError = code =>
+  code === 'EPERM' || code === 'EBUSY' || (process.platform === 'win32' && code === 'EACCES')
+
+// Recursive crash-snapshot copy of a LIVE tree whose background writers keep staging,
+// renaming, and deleting entries while the copy runs. Unlike `fs.cpSync` — which fails
+// the whole copy when any entry disappears between its readdir and stat/copy steps —
+// entries that vanish or sit mid-rename are retried or skipped exactly as a real
+// SIGKILL snapshot would capture them:
+// - staging files (`*.tmp*`/`.dsh-mkdir-*`/`*.deleting`) carry no committed state and
+//   are skipped the instant they vanish or lock, since their content either never
+//   committed or already landed at the rename target, which is copied on its own;
+// - durable files deleted outright are skipped only after a short retry window, so an
+//   entry caught inside a delete-plus-recreate or unlink-then-rename gap is still
+//   captured instead of silently dropped;
+// - durable files that stay locked past the busy window make the copy fail loudly
+//   rather than silently corrupt the snapshot.
+// No graceful shutdown or write quiescing ever happens: the copy races live writers
+// exactly like an immediate SIGKILL, and per-file timing smears are crash-consistent
+// states the host must survive anyway. EVERY step is synchronous on purpose —
+// yielding to the event loop even once would let un-awaited flush timers commit
+// in-memory events mid-copy and invalidate the instantaneous-crash guarantee.
+// Returns `{ copied, skipped }` entry counts. `fsOps` can inject alternate fs
+// primitives so tests script exact fault sequences.
+const copyCrashSnapshotTree = (srcRoot, destRoot, {
+  fsOps = {},
+  now = Date.now,
+  wait = ms => Atomics.wait(SYNC_WAIT, 0, 0, ms),
+} = {}) => {
+  const ops = {
+    lstatSync: fsOps.lstatSync ?? lstatSync,
+    readdirSync: fsOps.readdirSync ?? readdirSync,
+    mkdirSync: fsOps.mkdirSync ?? mkdirSync,
+    readlinkSync: fsOps.readlinkSync ?? readlinkSync,
+    symlinkSync: fsOps.symlinkSync ?? symlinkSync,
+    copyFileSync: fsOps.copyFileSync ?? copyFileSync,
+  }
+  const stats = { copied: 0, skipped: 0 }
+  const copyEntry = (src, dest, name, inTransient) => {
+    // Entries inside a transient staging tree are themselves transient: when their
+    // `.dsh-mkdir-*` parent vanishes they all vanish together, and none of them may
+    // burn the durable-entry retry window on their way out.
+    const transient = inTransient || isTransientStagingName(name)
+    const enoentDeadline = now() + SNAPSHOT_ENOENT_RETRY_MS
+    const busyDeadline = now() + SNAPSHOT_BUSY_RETRY_MS
+    for (;;) {
+      let children
+      try {
+        const st = ops.lstatSync(src)
+        if (st.isDirectory()) {
+          // Read before creating: when the whole transient directory vanishes between
+          // the parent's readdir and this step, copying it must skip WITHOUT leaving
+          // an empty ghost directory behind in the snapshot.
+          const entries = ops.readdirSync(src)
+          ops.mkdirSync(dest, { recursive: true })
+          children = entries.map(entry => [join(src, entry), join(dest, entry), entry])
+        } else if (st.isSymbolicLink()) {
+          // Verbatim, matching fs.cpSync's default handling of symlinks.
+          ops.symlinkSync(ops.readlinkSync(src), dest)
+        } else if (st.isFile()) {
+          ops.copyFileSync(src, dest)
+        } else {
+          // Sockets/FIFOs/devices carry no durable state a crash snapshot could use.
+          stats.skipped += 1
+          return
+        }
+      } catch (error) {
+        const code = error?.code
+        if (code === 'ENOENT') {
+          if (transient || now() >= enoentDeadline) {
+            stats.skipped += 1
+            return
+          }
+        } else if (isSnapshotBusyError(code)) {
+          if (transient) {
+            stats.skipped += 1
+            return
+          }
+          if (now() >= busyDeadline) throw error
+        } else {
+          throw error
+        }
+        wait(5)
+        continue
+      }
+      stats.copied += 1
+      // Recurse outside this directory's retry try/catch: a child entry's failure is
+      // never misread as a reason to retry the parent directory itself.
+      if (children) {
+        for (const [childSrc, childDest, entry] of children) copyEntry(childSrc, childDest, entry, transient)
+      }
+      return
+    }
+  }
+  for (const entry of ops.readdirSync(srcRoot)) {
+    copyEntry(join(srcRoot, entry), join(destRoot, entry), entry, false)
+  }
+  return stats
 }
 
 async function createRealDshWebHost(t, {
@@ -214,7 +348,7 @@ async function createRealDshWebHost(t, {
   const snapshotCrashDisk = () => {
     const crashDir = mkdtempSync(join(tmpdir(), 'ds-bot-3035-crash-'))
     tempDirs.push(crashDir)
-    cpSync(baseDir, crashDir, { recursive: true })
+    copyCrashSnapshotTree(baseDir, crashDir)
     rmSync(join(crashDir, 'bot-home', 'state.lock'), { force: true })
     return crashDir
   }
@@ -256,6 +390,448 @@ async function readAllHistoryEvents(host, sessionId) {
   }
   return events
 }
+
+// Scripts exact fs fault sequences for the deterministic #3202 tests: every listed
+// operation throws the injected error on the first `times` calls (default: forever)
+// whose source path matches, then falls through to the real fs. Call counts per
+// op+path expose retry behavior directly, so nothing here depends on timing.
+const realSnapshotFsOps = { lstatSync, readdirSync, mkdirSync, readlinkSync, symlinkSync, copyFileSync }
+
+const makeFaultySnapshotFs = faults => {
+  const counts = new Map()
+  const scripted = faults.map(fault => ({ ...fault, remaining: fault.times ?? Infinity }))
+  const wrap = (op, real) => (...args) => {
+    const key = `${op}:${String(args[0])}`
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+    for (const fault of scripted) {
+      if (fault.op === op && fault.remaining > 0 && args[0] === fault.path) {
+        fault.remaining -= 1
+        throw Object.assign(new Error(`${fault.code} (injected)`), { code: fault.code })
+      }
+    }
+    return real(...args)
+  }
+  const fsOps = {}
+  for (const [op, real] of Object.entries(realSnapshotFsOps)) {
+    if (faults.some(fault => fault.op === op)) fsOps[op] = wrap(op, real)
+  }
+  return { fsOps, counts }
+}
+
+test('Issue #3202: crash snapshot copy retries and skips deterministic injected fs faults exactly as scripted', async (t) => {
+  const makeTree = files => {
+    const src = mkdtempSync(join(tmpdir(), 'ds-bot-3202-unit-'))
+    tempDirs.push(src)
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = join(src, rel)
+      mkdirSync(dirname(abs), { recursive: true })
+      writeFileSync(abs, content)
+    }
+    return src
+  }
+  const makeDest = () => {
+    const dest = mkdtempSync(join(tmpdir(), 'ds-bot-3202-unit-crash-'))
+    tempDirs.push(dest)
+    return dest
+  }
+  const copyWith = (src, dest, faults) => {
+    const { fsOps, counts } = makeFaultySnapshotFs(faults)
+    let fakeNow = 0
+    const stats = copyCrashSnapshotTree(src, dest, {
+      fsOps,
+      now: () => fakeNow,
+      wait: ms => { fakeNow += ms },
+    })
+    return { stats, counts }
+  }
+  const countOf = (counts, op, path) => counts.get(`${op}:${String(path)}`) ?? 0
+
+  await t.test('staging entries that vanish mid-copy are skipped instantly without retries', () => {
+    const src = makeTree({
+      'bot-home/durable.json': '{"durable":true}\n',
+      'bot-home/state.json.123.w1.tmp': 'aborted write',
+      'bot-home/state.json.456.w2.tmp': 'aborted write',
+    })
+    const dest = makeDest()
+    const lstatVictim = join(src, 'bot-home', 'state.json.123.w1.tmp')
+    const copyVictim = join(src, 'bot-home', 'state.json.456.w2.tmp')
+    // Vanishing between the parent's readdir and the copy's lstat or copyFile step.
+    const { stats, counts } = copyWith(src, dest, [
+      { op: 'lstatSync', path: lstatVictim, code: 'ENOENT', times: 1 },
+      { op: 'copyFileSync', path: copyVictim, code: 'ENOENT', times: 1 },
+    ])
+    assert.equal(stats.skipped, 2)
+    // Transient entries never burn retry budget: exactly one attempt each.
+    assert.equal(countOf(counts, 'lstatSync', lstatVictim), 1)
+    assert.equal(countOf(counts, 'copyFileSync', copyVictim), 1)
+    assert.equal(existsSync(join(dest, 'bot-home', 'state.json.123.w1.tmp')), false)
+    assert.equal(existsSync(join(dest, 'bot-home', 'state.json.456.w2.tmp')), false)
+    assert.equal(readFileSync(join(dest, 'bot-home', 'durable.json'), 'utf8'), '{"durable":true}\n')
+  })
+
+  await t.test('non-staging entries inside a vanishing staging directory inherit its transience', () => {
+    const src = makeTree({
+      'bot-home/durable.json': '{"durable":true}\n',
+      '.dsh-mkdir-x1y2/payload.txt': 'mid-flight payload',
+    })
+    const dest = makeDest()
+    const payload = join(src, '.dsh-mkdir-x1y2', 'payload.txt')
+    const { stats, counts } = copyWith(src, dest, [
+      { op: 'lstatSync', path: payload, code: 'ENOENT', times: Infinity },
+    ])
+    assert.equal(stats.skipped, 1)
+    // payload.txt is not itself a staging name; only the propagated transience of its
+    // `.dsh-mkdir-*` parent keeps it from burning the 150ms ENOENT retry window, so a
+    // single lstat must settle it. Without propagation it would retry ~30 times.
+    assert.equal(countOf(counts, 'lstatSync', payload), 1)
+    assert.equal(existsSync(join(dest, '.dsh-mkdir-x1y2', 'payload.txt')), false)
+    assert.equal(readFileSync(join(dest, 'bot-home', 'durable.json'), 'utf8'), '{"durable":true}\n')
+  })
+
+  await t.test('a durable file vanishing transiently is retried and still copied intact', () => {
+    const src = makeTree({ 'bot-home/durable.json': '{"durable":true}\n' })
+    const dest = makeDest()
+    const durable = join(src, 'bot-home', 'durable.json')
+    // A delete-plus-recreate or unlink-then-rename gap: ENOENT on two stat attempts,
+    // then the file is back, and its copy step hits one last ENOENT before succeeding.
+    const { stats, counts } = copyWith(src, dest, [
+      { op: 'lstatSync', path: durable, code: 'ENOENT', times: 2 },
+      { op: 'copyFileSync', path: durable, code: 'ENOENT', times: 1 },
+    ])
+    assert.equal(stats.skipped, 0)
+    // copyFile failing once restarts the whole entry chain with a fresh lstat — the
+    // recreated file may differ from what the first stat saw — so lstat runs 4 times.
+    assert.equal(countOf(counts, 'lstatSync', durable), 4)
+    assert.equal(countOf(counts, 'copyFileSync', durable), 2)
+    assert.equal(readFileSync(join(dest, 'bot-home', 'durable.json'), 'utf8'), '{"durable":true}\n')
+  })
+
+  await t.test('a durable file deleted for good is skipped after the retry window instead of throwing', () => {
+    const src = makeTree({ 'bot-home/gone.json': '{"gone":true}\n' })
+    const dest = makeDest()
+    const gone = join(src, 'bot-home', 'gone.json')
+    const { stats } = copyWith(src, dest, [
+      { op: 'lstatSync', path: gone, code: 'ENOENT', times: Infinity },
+    ])
+    assert.equal(stats.skipped, 1)
+    assert.equal(existsSync(join(dest, 'bot-home', 'gone.json')), false)
+  })
+
+  await t.test('transient EPERM/EBUSY locks on durable files recover on retry', () => {
+    const src = makeTree({
+      'bot-home/eperm.json': '{"lock":"eperm"}\n',
+      'bot-home/ebusy.json': '{"lock":"ebusy"}\n',
+    })
+    const dest = makeDest()
+    const eperm = join(src, 'bot-home', 'eperm.json')
+    const ebusy = join(src, 'bot-home', 'ebusy.json')
+    const { stats, counts } = copyWith(src, dest, [
+      { op: 'copyFileSync', path: eperm, code: 'EPERM', times: 2 },
+      { op: 'copyFileSync', path: ebusy, code: 'EBUSY', times: 1 },
+    ])
+    assert.equal(stats.skipped, 0)
+    assert.equal(countOf(counts, 'copyFileSync', eperm), 3)
+    assert.equal(countOf(counts, 'copyFileSync', ebusy), 2)
+    assert.equal(readFileSync(join(dest, 'bot-home', 'eperm.json'), 'utf8'), '{"lock":"eperm"}\n')
+    assert.equal(readFileSync(join(dest, 'bot-home', 'ebusy.json'), 'utf8'), '{"lock":"ebusy"}\n')
+  })
+
+  await t.test('EACCES is a transient lock error only on Windows; on POSIX it fails loudly', () => {
+    const src = makeTree({ 'bot-home/eacces.json': '{"lock":"eacces"}\n' })
+    const dest = makeDest()
+    const target = join(src, 'bot-home', 'eacces.json')
+    if (process.platform === 'win32') {
+      const { stats, counts } = copyWith(src, dest, [
+        { op: 'copyFileSync', path: target, code: 'EACCES', times: 2 },
+      ])
+      assert.equal(stats.skipped, 0)
+      assert.equal(countOf(counts, 'copyFileSync', target), 3)
+      assert.equal(readFileSync(join(dest, 'bot-home', 'eacces.json'), 'utf8'), '{"lock":"eacces"}\n')
+    } else {
+      assert.throws(
+        () => copyWith(src, dest, [{ op: 'copyFileSync', path: target, code: 'EACCES', times: Infinity }]),
+        error => error?.code === 'EACCES',
+      )
+    }
+  })
+
+  await t.test('a durable file locked past the busy deadline fails loudly instead of corrupting the snapshot', () => {
+    const src = makeTree({ 'bot-home/stuck.json': '{"stuck":true}\n' })
+    const dest = makeDest()
+    const stuck = join(src, 'bot-home', 'stuck.json')
+    assert.throws(
+      () => copyWith(src, dest, [{ op: 'copyFileSync', path: stuck, code: 'EBUSY', times: Infinity }]),
+      error => error?.code === 'EBUSY',
+    )
+  })
+
+  await t.test('a transient staging directory vanishing before readdir leaves no empty ghost directory', () => {
+    const src = makeTree({
+      'bot-home/durable.json': '{"durable":true}\n',
+      '.dsh-mkdir-zz99/payload.txt': 'mid-flight payload',
+    })
+    const dest = makeDest()
+    const stagingDir = join(src, '.dsh-mkdir-zz99')
+    // The whole `.dsh-mkdir-*` tree is removed between the parent's readdir and the
+    // copy's own readdir: it must skip WITHOUT leaving an empty ghost directory behind.
+    const { stats, counts } = copyWith(src, dest, [
+      { op: 'readdirSync', path: stagingDir, code: 'ENOENT', times: Infinity },
+    ])
+    assert.equal(stats.skipped, 1)
+    // The transient directory never burns retry budget either: exactly one readdir.
+    assert.equal(countOf(counts, 'readdirSync', stagingDir), 1)
+    assert.equal(existsSync(join(dest, '.dsh-mkdir-zz99')), false)
+    assert.equal(readFileSync(join(dest, 'bot-home', 'durable.json'), 'utf8'), '{"durable":true}\n')
+  })
+})
+
+// Churn-worker source for the live #3202 stress test. Runs inside a real worker
+// thread with synchronous file operations hammering the tree WHILE the main thread's
+// synchronous copy passes run — the same parallelism a SIGKILL snapshot faces in
+// production, where libuv worker threads and child processes finish in-flight
+// syscalls with no regard for the copying thread. Plain string concatenation so no
+// nested template literals are needed. Errors that are inherent to racing a live
+// tree (ENOENT everywhere, plus Windows file locks) are tolerated and retried on the
+// next iteration; anything else ends the worker with a nonzero exit code after
+// reporting it.
+const churnWorkerSource = String.raw`
+const { parentPort, workerData } = require('node:worker_threads')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const stop = new Int32Array(workerData.stopBuffer)
+const tolerated = (code) =>
+  code === 'ENOENT' || (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES' || code === 'ENOTEMPTY'))
+const forceUnlink = (p) => {
+  try { fs.unlinkSync(p) } catch (error) { if (!tolerated(error?.code)) throw error }
+}
+const forceRm = (p) => {
+  try { fs.rmSync(p, { recursive: true, force: true }) } catch (error) { if (!tolerated(error?.code)) throw error }
+}
+const { role, src, index } = workerData
+const tag = 'w' + index + '-'
+let counter = 0
+
+try {
+  parentPort.postMessage({ type: 'ready' })
+  while (Atomics.load(stop, 0) === 0) {
+    counter += 1
+    const n = String(counter)
+    try {
+      if (role === 'abort-stage') {
+        // Aborted write: stage a temp file, then delete it without ever committing.
+        const tmp = path.join(src, 'bot-home', 'state.json.' + process.pid + '.' + tag + n + '.tmp')
+        fs.writeFileSync(tmp, 'never committed')
+        forceUnlink(tmp)
+      } else if (role === 'atomic-churn') {
+        // store.js/ledger.js pattern: a generation whose beginning matches its end is
+        // staged under a unique temp name and atomically renamed into place.
+        const generation = '{"version":' + n + ',"pad":"' + 'x'.repeat(40) + '","end":' + n + '}'
+        const tmp = path.join(src, 'bot-home', 'churned-state.json.' + process.pid + '.' + tag + n + '.tmp')
+        fs.writeFileSync(tmp, generation)
+        try { fs.renameSync(tmp, path.join(src, 'bot-home', 'churned-state.json')) } catch (error) {
+          if (!tolerated(error?.code)) throw error
+          forceUnlink(tmp)
+        }
+      } else if (role === 'gap-churn') {
+        // unlink-then-rename replacement gap on a durable file.
+        const tmp = path.join(src, 'bot-home', 'gap-state.json.' + process.pid + '.' + tag + n + '.tmp')
+        fs.writeFileSync(tmp, workerData.gapContent)
+        forceUnlink(path.join(src, 'bot-home', 'gap-state.json'))
+        try { fs.renameSync(tmp, path.join(src, 'bot-home', 'gap-state.json')) } catch (error) {
+          if (!tolerated(error?.code)) throw error
+          forceUnlink(tmp)
+        }
+      } else if (role === 'jsonl-stage') {
+        // dsh-session-persistence-jsonl materialization staging inside a session dir.
+        const dir = path.join(src, 'dsh', 'sessions', 'proj')
+        const tmp = path.join(dir, 'sess-0.jsonl.' + tag + n + '.tmp')
+        fs.writeFileSync(tmp, '{"type":"header"}' + '\n')
+        forceUnlink(tmp)
+      } else if (role === 'staging-dir') {
+        // Staging-directory churn, then SQLite sidecar deletion as a checkpoint ends.
+        const dir = path.join(src, 'dsh', 'coordination')
+        const staging = path.join(dir, '.dsh-mkdir-' + tag + n)
+        try { fs.mkdirSync(staging) } catch (error) { if (!tolerated(error?.code)) throw error }
+        try { fs.writeFileSync(path.join(staging, 'payload.bin'), 'partial') } catch (error) { if (!tolerated(error?.code)) throw error }
+        forceRm(staging)
+        const wal = path.join(dir, 'team-' + tag + '.db-wal')
+        try { fs.writeFileSync(wal, Buffer.alloc(128, 7)) } catch (error) { if (!tolerated(error?.code)) throw error }
+        forceUnlink(wal)
+      } else if (role === 'kill-list-cache') {
+        // kill-list.js pattern: the cache is staged as a .tmp-<pid> file and atomically replaced.
+        const tmp = path.join(src, 'bot-home', 'kill-cache.json.tmp-' + process.pid + '-' + tag + n)
+        fs.writeFileSync(tmp, workerData.killCacheContent)
+        try { fs.renameSync(tmp, path.join(src, 'bot-home', 'kill-cache.json')) } catch (error) {
+          if (!tolerated(error?.code)) throw error
+          forceUnlink(tmp)
+        }
+      } else if (role === 'batch-delete') {
+        // dsh-storage-json batch delete: the victim is renamed to a .deleting file and unlinked.
+        const victim = path.join(src, 'dsh', 'coordination', 'victim-' + tag + n + '.json')
+        fs.writeFileSync(victim, '{"victim":' + n + '}')
+        const deleting = victim + '.deleting'
+        try { fs.renameSync(victim, deleting) } catch (error) { if (!tolerated(error?.code)) throw error }
+        forceUnlink(deleting)
+        forceUnlink(victim)
+      } else {
+        throw new Error('unknown churn role: ' + role)
+      }
+    } catch (error) {
+      if (!tolerated(error?.code)) throw error
+    }
+  }
+} catch (error) {
+  process.exitCode = 1
+  parentPort.postMessage({ type: 'error', message: role + ': ' + String(error?.stack ?? error) })
+}
+`
+
+test('Issue #3202: crash snapshot copy survives real worker-thread file churn and preserves committed files', async () => {
+  // Seeds a bot-home-shaped tree, then copies it in several fully synchronous passes
+  // while REAL worker threads hammer it with the exact atomic-write patterns
+  // store.js/ledger.js/kill-list.js/dsh use: temp files staged, renamed into place,
+  // or unlinked mid-flight, `.deleting` batch deletes, staging directories churned,
+  // and one durable file constantly replaced through an unlink-then-rename gap.
+  // Every copy pass must finish without throwing, every committed file must survive
+  // byte-for-byte, and atomically replaced files must always decode as one complete
+  // generation. Nothing here asserts a single-pass skip count: whether any given pass
+  // catches an entry mid-flight is inherently nondeterministic, while correctness is not.
+  const src = mkdtempSync(join(tmpdir(), 'ds-bot-3202-live-'))
+  tempDirs.push(src)
+  const committed = new Map()
+  const seed = (rel, content) => {
+    const abs = join(src, rel)
+    mkdirSync(dirname(abs), { recursive: true })
+    writeFileSync(abs, content)
+    committed.set(rel, content)
+  }
+  seed('bot-home/state.json', JSON.stringify({ version: 1, bots: [{ id: 'main' }] }) + '\n')
+  for (let i = 0; i < 40; i += 1) seed(`bot-home/notes/seg-${i}.md`, `note ${i} ${'n'.repeat(200)}\n`)
+  for (let i = 0; i < 3; i += 1) {
+    const lines = Array.from({ length: 30 }, (_, k) => JSON.stringify({ seq: k, type: 'user/message', text: `s${i}-${k} ` + 'x'.repeat(60) })).join('\n') + '\n'
+    seed(`dsh/sessions/proj/sess-${i}.jsonl`, lines)
+  }
+  seed('team/readme.md', 'team workspace\n')
+  mkdirSync(join(src, 'dsh', 'coordination'), { recursive: true })
+
+  // Atomically replaced every iteration: any captured version must be complete and
+  // self-consistent (never missing, never truncated, never half of two versions).
+  const churnedRel = 'bot-home/churned-state.json'
+  const churnedContent = version => `{"version":${version},"pad":"${'x'.repeat(40)}","end":${version}}`
+  writeFileSync(join(src, churnedRel), '{"version":0,"pad":"' + 'x'.repeat(40) + '","end":0}')
+
+  // Replaced through a non-atomic unlink-then-rename gap: a snapshot either captures
+  // one complete generation or legitimately misses the file mid-gap (crash-consistent),
+  // but it must never throw and never capture a partial file.
+  const gapRel = 'bot-home/gap-state.json'
+  const gapContent = JSON.stringify({ durable: true, payload: 'g'.repeat(200) })
+  writeFileSync(join(src, gapRel), gapContent)
+
+  // Atomically replaced kill-list cache with constant content: every capture of it
+  // must be exact, proving copies never return partial or interleaved bytes.
+  const killCacheRel = 'bot-home/kill-cache.json'
+  const killCacheContent = JSON.stringify({ source: 'test', rules: ['a', 'b'], pad: 'k'.repeat(120) })
+  writeFileSync(join(src, killCacheRel), killCacheContent)
+
+  const roles = ['abort-stage', 'atomic-churn', 'gap-churn', 'jsonl-stage', 'staging-dir', 'kill-list-cache', 'batch-delete', 'abort-stage', 'staging-dir']
+  const stopBuffer = new SharedArrayBuffer(4)
+  const stopFlag = new Int32Array(stopBuffer)
+  const workers = []
+  const exits = []
+  const workerErrors = []
+  const stopWorkers = async () => {
+    Atomics.store(stopFlag, 0, 1)
+    let timer
+    const allExited = Promise.all(exits)
+    const timedOut = await Promise.race([
+      allExited.then(() => false),
+      new Promise(resolve => { timer = setTimeout(() => resolve(true), 5000) }),
+    ])
+    clearTimeout(timer)
+    if (timedOut) {
+      await Promise.allSettled(workers.map(w => w.terminate()))
+    }
+    return { codes: await allExited, timedOut }
+  }
+
+  let stopResult
+  try {
+    const readiness = []
+    roles.forEach((role, index) => {
+      const worker = new Worker(churnWorkerSource, {
+        eval: true,
+        workerData: { role, src, index, stopBuffer, gapContent, killCacheContent },
+      })
+      workers.push(worker)
+      exits.push(new Promise(resolve => worker.once('exit', resolve)))
+      worker.on('error', error => workerErrors.push(`${role}: ${error?.message ?? error}`))
+      worker.on('message', message => { if (message?.type === 'error') workerErrors.push(message.message) })
+      readiness.push(new Promise((resolve, reject) => {
+        const cleanup = () => {
+          worker.off('message', onMessage)
+          worker.off('error', onError)
+          worker.off('exit', onExit)
+        }
+        const onMessage = message => {
+          if (message?.type === 'ready') {
+            cleanup()
+            resolve()
+          }
+        }
+        const onError = error => {
+          cleanup()
+          reject(new Error(`churn worker ${role} errored before ready: ${error?.message ?? error}`))
+        }
+        const onExit = code => {
+          cleanup()
+          reject(new Error(`churn worker ${role} exited before ready (code ${code})`))
+        }
+        worker.on('message', onMessage)
+        worker.on('error', onError)
+        worker.on('exit', onExit)
+      }))
+    })
+    // Copy passes only count once the churn is actually running in every thread.
+    await Promise.all(readiness)
+
+    for (let pass = 0; pass < 5; pass += 1) {
+      const crashDir = mkdtempSync(join(tmpdir(), 'ds-bot-3202-crash-'))
+      tempDirs.push(crashDir)
+      copyCrashSnapshotTree(src, crashDir)
+
+      // Every committed file survives this pass byte-for-byte.
+      for (const [rel, content] of committed) {
+        assert.equal(
+          readFileSync(join(crashDir, rel), 'utf8'),
+          content,
+          `pass ${pass}: committed file ${rel} must survive the churned crash snapshot byte-for-byte`,
+        )
+      }
+      // The atomically replaced file is present and decodes as one complete generation.
+      const churnedRaw = readFileSync(join(crashDir, churnedRel), 'utf8')
+      const churnedSnap = JSON.parse(churnedRaw)
+      assert.equal(typeof churnedSnap.version, 'number')
+      assert.equal(churnedSnap.end, churnedSnap.version, `pass ${pass}: atomically replaced file must decode as one complete generation`)
+      assert.equal(churnedRaw, churnedContent(churnedSnap.version), `pass ${pass}: atomically replaced file must be one exact generation, byte-for-byte`)
+      // The kill-list cache replacement is atomic over constant content: exact bytes.
+      assert.equal(readFileSync(join(crashDir, killCacheRel), 'utf8'), killCacheContent, `pass ${pass}: atomically replaced constant file must match exactly`)
+      // The gap-replaced file is either absent (captured inside its unlink-rename gap,
+      // exactly what a real SIGKILL could persist) or holds one complete generation.
+      try {
+        assert.equal(readFileSync(join(crashDir, gapRel), 'utf8'), gapContent)
+      } catch (error) {
+        assert.equal(error?.code, 'ENOENT', `pass ${pass}: gap-replaced file may only be absent, never partial or corrupt`)
+      }
+    }
+    stopResult = await stopWorkers()
+  } finally {
+    if (!stopResult) await stopWorkers()
+  }
+  assert.deepEqual(workerErrors, [], `churn workers must not fail: ${workerErrors.join('; ')}`)
+  assert.equal(stopResult.timedOut, false, `churn workers timed out on shutdown: ${stopResult.codes.join(',')}`)
+  assert.deepEqual(stopResult.codes, stopResult.codes.map(() => 0), `churn workers must exit cleanly: ${stopResult.codes.join(',')}`)
+})
 
 test('Issue #3035: confirmed normal Web DM send survives immediate crash right after HTTP 200 and deduplicates retry', async (t) => {
   const uniqueBody = `NORMAL-DM-${randomUUID()}-` + 'x'.repeat(1830)

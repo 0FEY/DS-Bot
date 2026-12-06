@@ -836,6 +836,47 @@ test('createTeam wires host speech service, switches back from Classic mode on B
   assert.doesNotMatch(appSrc, /\bNotificationWatcher\b/)
 })
 
+test('a desktop renderer reload reopens the selected chat on its current part', async () => {
+  const { sandbox, exports, readHook } = createHarness()
+  const selection = new Map()
+  sandbox.sessionStorage = {
+    getItem: key => selection.get(key) ?? null,
+    setItem: (key, value) => selection.set(key, value),
+    removeItem: key => selection.delete(key),
+  }
+  const main = { id: 'chief', name: 'Chief' }
+  let worker = { id: 'worker', name: 'Worker', sessionId: 'worker-first' }
+  sandbox.__testCall = async endpoint => endpoint === 'state' ? {
+    revision: 1, modelsKey: 'm1', mainBotId: main.id,
+    bots: worker ? [main, worker] : [main], rooms: [], agents: [],
+  } : {}
+
+  const first = exports.createTeam()
+  const stopFirst = first.start()
+  try {
+    await tick()
+    assert.equal(readHook(first.hooks.useShown), 'chief')
+    first.actions.openSession('worker')
+    assert.equal(readHook(first.hooks.useShown), 'worker-first')
+  } finally { stopFirst() }
+
+  worker = { ...worker, sessionId: 'worker-current' }
+  const reloaded = exports.createTeam()
+  const stopReloaded = reloaded.start()
+  try {
+    await tick()
+    assert.equal(readHook(reloaded.hooks.useShown), 'worker-current')
+  } finally { stopReloaded() }
+
+  worker = undefined
+  const afterRemoval = exports.createTeam()
+  const stopAfterRemoval = afterRemoval.start()
+  try {
+    await tick()
+    assert.equal(readHook(afterRemoval.hooks.useShown), 'chief')
+  } finally { stopAfterRemoval() }
+})
+
 test('sidebar toggles cleanly between shown and 0px hidden, persists width, and keeps single-column Bot layout and macOS rail toggle rules', () => {
   const { sandbox, exports, readHook } = createHarness()
   const team = exports.createTeam()
@@ -907,6 +948,43 @@ test('sidebar toggles cleanly between shown and 0px hidden, persists width, and 
   assert.match(appCss, /body\[data-bt-os=macos\] \.bt-leftcol\[data-left=rail\] \.bt-rail-top>\.bt-side-collapse\{display:inline-flex!important/)
   assert.match(materialCss, /\.bt-leftcol:not\(\[data-left="drawer"\]\)/)
   assert.doesNotMatch(macosCss, /\.bt-title-toggle|\.bt-leftcol/)
+})
+
+test('createTeam carries side-app opens on an unchanged state answer and persists file tabs', async () => {
+  const { sandbox, exports, readHook, storageMap } = createHarness()
+  let stateCalls = 0
+  const open = { openId: 'open-1', v: 1, app: 'canvas', sessionId: 's1', workspaceTag: 'tag', displayPath: 'draft.html' }
+  sandbox.__testCall = async (endpoint) => {
+    if (endpoint === 'state') {
+      stateCalls += 1
+      if (stateCalls === 1) {
+        return {
+          revision: 1, modelsKey: 'm1', browser: false, mainBotId: 'b1',
+          bots: [{ id: 'b1', name: 'Alpha', sessions: ['s1'] }], rooms: [], agents: [],
+        }
+      }
+      return { revision: 1, modelsKey: 'm1', unchanged: true, sideAppOpens: { s1: open } }
+    }
+    if (endpoint === 'update-check') return { available: false, phase: 'idle' }
+    return {}
+  }
+  const team = exports.createTeam()
+  const stop = team.start()
+  try {
+    await tick(); await tick()
+    assert.equal(readHook(team.hooks.useRoster).ready, true)
+    assert.deepEqual(plain(readHook(team.hooks.useUi).fileTabs), {})
+    await team.actions.refreshLocale()
+    await tick()
+    assert.deepEqual(plain(readHook(team.hooks.useRoster).sideAppOpens), { s1: open })
+    await team.actions.openSideApp('b1', { v: 1, app: 'reader', sessionId: 's1', workspaceTag: 'tag', displayPath: 'docs/a.md' })
+    const ui = readHook(team.hooks.useUi)
+    assert.equal(ui.view, 'reader')
+    assert.equal(ui.fileTab !== null, true)
+    assert.equal((storageMap.get('ds-bot:side-apps') ?? '').includes('docs/a.md'), true)
+  } finally {
+    stop()
+  }
 })
 
 test('App unmounts .dsb-mobile-menu while narrow drawer is open and restores focus only on dismiss', async () => {

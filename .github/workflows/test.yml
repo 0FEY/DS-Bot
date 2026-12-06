@@ -49,6 +49,7 @@ jobs:
       app_unit_win: ${{ steps.filter.outputs.app_unit_win }}
       mobile: ${{ steps.filter.outputs.mobile }}
       link: ${{ steps.filter.outputs.link }}
+      cloud_auth: ${{ steps.filter.outputs.cloud_auth }}
       docker: ${{ steps.filter.outputs.docker }}
     steps:
       - uses: actions/checkout@v4
@@ -134,6 +135,7 @@ jobs:
             app_unit_win=true
             mobile=true
             link=true
+            cloud_auth=true
             docker=true
           elif [ "$main_push" = "true" ]; then
             ds_bot=true
@@ -144,6 +146,7 @@ jobs:
             app_unit_win=false
             mobile=true
             link=true
+            cloud_auth=true
             docker=true
           else
             ds_bot=false
@@ -154,12 +157,14 @@ jobs:
             app_unit_win=false
             mobile=false
             link=false
+            cloud_auth=false
             docker=false
-            if has '^(ds-bot/|link/|start\.ps1$|CHANGELOG\.md$|scripts/(alpha-version|check-pure-base-sync|check-release-milestone)\.mjs$|\.github/workflows/(package|full-package|pr-triage-labels|pr-merge-guard|release|alpha-release|cut-release)\.yml$)'; then ds_bot=true; fi
+            if has '^(ds-bot/|link/|cloud-auth/|start\.ps1$|CHANGELOG\.md$|scripts/(alpha-version|check-pure-base-sync|check-release-milestone)\.mjs$|\.github/workflows/(package|full-package|pr-triage-labels|pr-merge-guard|release|alpha-release|cut-release)\.yml$)'; then ds_bot=true; fi
             if has '^(ds-bot/(src/client/|src/host/browser/|src/host/fonts\.js$|src/shared/|assets/|test/(browser/|harness-resolve\.mjs$)|scripts/|dev/harness/|package\.json$|package-lock\.json$)|app/ui/src/html-preview\.js$)'; then ds_bot_browser=true; fi
             if has '^(app/|ds-bot/|link/|README\.md$|README\.zh\.md$|scripts/check-desktop-selectors\.mjs$|\.github/workflows/release\.yml$)'; then app_unit=true; fi
-            if has '^(mobile/|link/|CHANGELOG\.md$|ds-bot/(package\.json|link\.js)$|ds-bot/src/shared/|ds-bot/src/host/phone\.js$|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)'; then mobile=true; fi
+            if has '^(mobile/|link/|cloud-auth/|CHANGELOG\.md$|ds-bot/(package\.json|link\.js)$|ds-bot/src/shared/|ds-bot/src/host/phone\.js$|ds-bot/src/client/(i18n|themes|sources|inks|characters|usage-data|lru|learning-card-model|mark-states|motion-rest|inbox-text|effects|provider-logo-data|agent-logos)\.js$|ds-bot/src/client/(avatar|locales)/)'; then mobile=true; fi
             if has '^link/'; then link=true; fi
+            if has '^cloud-auth/'; then cloud_auth=true; fi
             if has '^(docker/|docker-compose.*\.yml$|\.dockerignore$)'; then docker=true; fi
             # Hotfix PRs targeting main still run the fast 4-shard Windows unit suites (~5m)
             # whenever plugin or desktop code changes so main never loses Windows test coverage.
@@ -197,6 +202,7 @@ jobs:
             echo "app_unit_win=$app_unit_win"
             echo "mobile=$mobile"
             echo "link=$link"
+            echo "cloud_auth=$cloud_auth"
             echo "docker=$docker"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -516,6 +522,8 @@ jobs:
       - run: npm ci --no-fund --no-audit
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - name: Build desktop UI bundle
+        run: npm run build
       - run: npm test
 
   mobile:
@@ -567,6 +575,25 @@ jobs:
           cache-dependency-path: link/package-lock.json
       - run: npm ci --no-fund --no-audit
       - run: npm run typecheck
+      - run: npm test
+
+  cloud-auth:
+    name: Cloud Auth Worker
+    needs: changes
+    if: needs.changes.outputs.cloud_auth == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+        working-directory: cloud-auth
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.checkout_ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - run: npm test
 
   docker:
@@ -648,7 +675,7 @@ jobs:
   # pr-merge-guard.yml via the independent "PR merge guard" commit status.
   result:
     name: Test result
-    needs: [changes, test, test-browser, test-windows, test-node22, release-milestone, scan, app, app-windows, mobile, link, docker]
+    needs: [changes, test, test-browser, test-windows, test-node22, release-milestone, scan, app, app-windows, mobile, link, cloud-auth, docker]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -674,6 +701,8 @@ jobs:
           MOBILE_RESULT: ${{ needs.mobile.result }}
           RUN_LINK: ${{ needs.changes.outputs.link }}
           LINK_RESULT: ${{ needs.link.result }}
+          RUN_CLOUD_AUTH: ${{ needs.changes.outputs.cloud_auth }}
+          CLOUD_AUTH_RESULT: ${{ needs.cloud-auth.result }}
           RUN_DOCKER: ${{ needs.changes.outputs.docker }}
           DOCKER_RESULT: ${{ needs.docker.result }}
         run: |
@@ -707,6 +736,7 @@ jobs:
           check "app-windows" "$RUN_APP_UNIT_WIN" "$APP_WIN_UNIT_RESULT"
           check "mobile" "$RUN_MOBILE" "$MOBILE_RESULT"
           check "link" "$RUN_LINK" "$LINK_RESULT"
+          check "cloud-auth" "$RUN_CLOUD_AUTH" "$CLOUD_AUTH_RESULT"
           check "docker" "$RUN_DOCKER" "$DOCKER_RESULT"
           exit "$fail"
 

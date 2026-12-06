@@ -172,6 +172,7 @@ export function install(rt) {
   const apiRunsPath = join(home, 'api-runs.json')
   /** @type {{ promise: Promise<void>, skipped: boolean } | null} */
   let adopting = null
+  let startupRecovery = null
   let migratedLegacy = false
   let disposed = false
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
@@ -684,6 +685,14 @@ export function install(rt) {
       return current.promise.then(() => (current.skipped ? adoptLiveWork({ lazy: false }) : undefined))
     }
     const run = { promise: null, skipped: false }
+    const recovery = {
+      legacyTaskWorkMatcher: undefined,
+      legacyTasksRecovered: false,
+      roomRelayRecovered: false,
+      pendingBindsRecovered: false,
+    }
+    run.recovery = recovery
+    startupRecovery = recovery
     adopting = run
     run.promise = (async () => {
       await rt.load()
@@ -810,62 +819,29 @@ export function install(rt) {
         if (agent?.status === 'running') liveTaskSessions.add(sid)
       }
 
-      const interrupted = coordDb.listInterruptedWorks()
-      for (const work of interrupted) {
-        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-        // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
-        // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
-        if (work.kind === 'room_work' && work.originKind === 'group') continue
-        // Works already owned by an active in-process `dsh-adapter` claim are live dispatches
-        // from this process, not interrupted leftovers from a previous process.
-        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
-          const liveSid = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
-          if (liveSid) liveTaskSessions.add(liveSid)
-          continue
-        }
-        const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
-        if (!sessionId) {
-          if (work.kind !== 'foreground') {
-            if (emptyWorkShell(coordDb, work)) {
-              dropEmptyShell(coordDb, work)
-              continue
-            }
-            const settled = coordDb.settleWork({
-              workId: work.workId,
-              outcome: 'failed',
-              force: true,
-              error: { code: 'coordination/session_missing', message: `Session for ${work.logicalAddress} is gone after restart` },
-            })
-            if (settled.settled) rt.emitWorkSettled?.({ outcome: 'failed', ...settled })
-          }
-          continue
-        }
-
-        const query = work.activeDeliveryKey
-          ? { idempotencyKey: work.activeDeliveryKey }
-          : (Number.isInteger(work.activeTurn) ? { turn: work.activeTurn } : undefined)
-
-        if (!query) {
-          // Direct-dispatched `task` works without a durable delivery key or unread inbox messages
-          // (e.g. legacy `state.json` left-over tasks) cannot be replayed via `kickScheduler`; let
-          // `reconcileTasksAfterRestart` inspect and settle them as `interrupted`.
-          if (work.kind === 'task' && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
-            if (emptyWorkShell(coordDb, work)) dropEmptyShell(coordDb, work)
-            continue
-          }
-          if (emptyWorkShell(coordDb, work)) {
-            // A contentless shell has nothing a re-delivery could redo: it never wakes
-            // the target with a ghost turn and never announces a restart failure upstream.
-            dropEmptyShell(coordDb, work)
-            continue
-          }
-          coordDb.requeueInterruptedWork(work.workId, { reason: 'restart_no_delivery_key' })
-          continue
-        }
-
+      const deliveryStatusTimeoutMs = () => Math.max(1, Number(rt.dispatchActivationTimeoutMs) || 30_000)
+      const queryStartupDeliveryStatus = async (sessionId, query) => {
+        const timeoutMs = deliveryStatusTimeoutMs()
+        const controller = new AbortController()
+        let timer
+        return Promise.race([
+          rt.queryDeliveryStatus(sessionId, query, { signal: controller.signal }),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              const error = Object.assign(
+                new Error(`Delivery status check for ${sessionId} did not finish within ${timeoutMs}ms`),
+                { code: 'coordination/dispatch-timeout', sessionId, timeoutMs },
+              )
+              controller.abort(error)
+              reject(error)
+            }, timeoutMs)
+          }),
+        ]).finally(() => clearTimeout(timer))
+      }
+      const reconcileInterruptedDelivery = async (work, sessionId, query) => {
         let deliveryStatus
         try {
-          deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
+          deliveryStatus = await queryStartupDeliveryStatus(sessionId, query)
         } catch (error) {
           if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
           const corrupt = rt.isCorruptSessionError?.(error)
@@ -893,28 +869,40 @@ export function install(rt) {
               },
             })
           })
-          continue
+          return
         }
         if (deliveryStatus?.status === 'not_found' && !deliveryStatus.truncated) {
-          // The original may still be parked in an earlier part for its switch retry. Checking
-          // earlier parts or handing them on is not a failed status read of this session, so a
-          // failure there falls back to the ordinary recovery instead of pausing the work.
-          let held = false
+          // The original may still be parked in an earlier part for its switch retry. A failed
+          // or timed-out earlier-part read is unknown, never proof that the original is absent.
+          let held = 'unknown'
           try {
-            held = await rt.hasHeldPartDelivery?.(sessionId, work) === true
+            held = await rt.hasHeldPartDelivery?.(sessionId, work) ?? 'unknown'
           } catch (error) {
             rt.warn?.('ds-bot: checking earlier parts for %s failed: %s', work.workId, error?.message ?? error)
           }
           // A concurrent part retry may already have moved the original claim
           // since the status query. Let that delivery finish with its original key.
-          if (held || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          if (held === 'found' || rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
             liveTaskSessions.add(sessionId)
-            if (held) {
-              await rt.heldBack().catch(error => {
+            if (held === 'found') {
+              rt.noteHeldPartDeliveryRecovery?.(work, sessionId)
+              // The physical earlier-part handoff has its own activation budget and keeps
+              // ownership of the original key. Startup must only establish that ownership;
+              // waiting for a cold source Session here would hold unrelated binding, group,
+              // and scheduler recovery hostage behind one stuck part.
+              void rt.heldBack().catch(error => {
                 rt.warn?.('ds-bot: handing on input kept in earlier parts failed: %s', error?.message ?? error)
               })
             }
-            continue
+            return
+          }
+          // An unreadable earlier part is not evidence that the original is gone:
+          // keep its exact key under recovery ownership until a bounded re-check
+          // proves it absent or the part handoff reattaches that delivery.
+          if (held === 'unknown') {
+            liveTaskSessions.add(sessionId)
+            rt.noteHeldPartDeliveryRecovery?.(work, sessionId)
+            return
           }
         }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
@@ -1003,17 +991,25 @@ export function install(rt) {
         // requeue would be a contentless ghost turn, so it is dropped silently instead; a
         // genuinely completed shell still settles through `autoSettle` above with its
         // recovered D2 reply text.
-        if (reconciled.action === 'stale_snapshot') continue
+        if (reconciled.action === 'stale_snapshot') return
         const hadDeliveryEvidence = deliveryStatus?.consumed === true
           || (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '')
           || Number.isInteger(work.activeTurn)
         if (reconciled.action === 'requeue' && !hadDeliveryEvidence && emptyWorkShell(coordDb, reconciled.work ?? work)) {
           dropEmptyShell(coordDb, reconciled.work ?? work)
-          continue
+          return
         }
         if (reconciled.action === 'adopt_live') {
           liveTaskSessions.add(sessionId)
-          await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+          // Reconciliation tasks are already parallel, so their first D2 reads cannot
+          // starve one another. Await the adoption itself here as well: `adoptLiveWork`
+          // must not finish while the Session claim or parked wake is still unattached.
+          try {
+            const adoption = await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
+            if (adoption?.retrying === true) liveTaskSessions.add(sessionId)
+          } catch (error) {
+            rt.warn?.('ds-bot: adopting active delivery for %s failed: %s', work.workId, error?.message ?? error)
+          }
         } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
           if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
             rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
@@ -1029,6 +1025,97 @@ export function install(rt) {
         }
       }
 
+      const interrupted = coordDb.listInterruptedWorks()
+      const interruptedWorkIds = new Set(interrupted.map(work => work.workId))
+      const queuedBeforeInterruptedRecovery = coordDb.listWorks({ statuses: ['queued'], limit: null })
+      const isStartupLegacyTaskWork = rt.startupLegacyTaskWorkMatcher?.() ?? (work => rt.isStartupLegacyTaskWork?.(work) === true)
+      recovery.legacyTaskWorkMatcher = isStartupLegacyTaskWork
+      const startupLegacyWorkIds = new Set(
+        queuedBeforeInterruptedRecovery
+          .filter(work => isStartupLegacyTaskWork(work) === true)
+          .map(work => work.workId),
+      )
+      const readyBeforeInterruptedRecovery = queuedBeforeInterruptedRecovery
+        .filter(work => !interruptedWorkIds.has(work.workId)
+          && startupLegacyWorkIds.has(work.workId) !== true
+          && work.meta?.pendingSessionBind !== true
+          && typeof work.sessionId === 'string'
+          && work.sessionId !== ''
+          && !(work.kind === 'room_work' && (work.originKind === 'group' || work.originKind === 'group_report')))
+        .map(work => work.workId)
+      const deliveryReconciliations = []
+      for (const work of interrupted) {
+        if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+        // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
+        // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
+        if (work.kind === 'room_work' && work.originKind === 'group') continue
+        // Works already owned by an active in-process `dsh-adapter` claim are live dispatches
+        // from this process, not interrupted leftovers from a previous process.
+        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          const liveSid = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+          if (liveSid) liveTaskSessions.add(liveSid)
+          continue
+        }
+        const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+        if (!sessionId) {
+          if (work.kind !== 'foreground') {
+            if (emptyWorkShell(coordDb, work)) {
+              dropEmptyShell(coordDb, work)
+              continue
+            }
+            const settled = coordDb.settleWork({
+              workId: work.workId,
+              outcome: 'failed',
+              force: true,
+              error: { code: 'coordination/session_missing', message: `Session for ${work.logicalAddress} is gone after restart` },
+            })
+            if (settled.settled) rt.emitWorkSettled?.({ outcome: 'failed', ...settled })
+          }
+          continue
+        }
+
+        const query = work.activeDeliveryKey
+          ? { idempotencyKey: work.activeDeliveryKey }
+          : (Number.isInteger(work.activeTurn) ? { turn: work.activeTurn } : undefined)
+
+        if (!query) {
+          // Direct-dispatched `task` works without a durable delivery key or unread inbox messages
+          // (e.g. legacy `state.json` left-over tasks) cannot be replayed via `kickScheduler`; let
+          // `reconcileTasksAfterRestart` inspect and settle them as `interrupted`.
+          if (work.kind === 'task' && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            if (emptyWorkShell(coordDb, work)) dropEmptyShell(coordDb, work)
+            continue
+          }
+          if (emptyWorkShell(coordDb, work)) {
+            // A contentless shell has nothing a re-delivery could redo: it never wakes
+            // the target with a ghost turn and never announces a restart failure upstream.
+            dropEmptyShell(coordDb, work)
+            continue
+          }
+          coordDb.requeueInterruptedWork(work.workId, { reason: 'restart_no_delivery_key' })
+          continue
+        }
+
+        // Task retirement must never archive a Session while its interrupted delivery is
+        // still being identified for adoption. Marking it before the first awaited D2 read
+        // is deliberately conservative: a non-live outcome only delays archival to a later
+        // restart, while a missing mark can retire the Session underneath its resumed turn.
+        liveTaskSessions.add(sessionId)
+        const task = reconcileInterruptedDelivery(work, sessionId, query)
+          .catch(error => rt.warn?.('ds-bot: reconciling interrupted delivery for %s failed: %s', work.workId, error?.message ?? error))
+        deliveryReconciliations.push(task)
+      }
+
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Give work that was already ready before interrupted recovery an immediate
+      // scheduler pass before waiting for the slowest D2 probe. Rows requeued or
+      // retired by startup recovery itself stay behind reconciliation: dispatching
+      // them here can settle a legacy task before its upgrade migration runs.
+      if (readyBeforeInterruptedRecovery.length > 0) {
+        void Promise.all(readyBeforeInterruptedRecovery.map(workId => rt.kickScheduler?.({ workId })))
+          .catch(error => rt.warn?.('ds-bot: early startup dispatch failed: %s', error?.message ?? error))
+      }
+      await Promise.allSettled(deliveryReconciliations)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       const foreground = await foregroundRecoveries(coordDb)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
@@ -1064,8 +1151,10 @@ export function install(rt) {
         })
       }
       await rt.reconcileTasksAfterRestart?.(liveTaskSessions)
+      recovery.legacyTasksRecovered = true
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.()
+      recovery.roomRelayRecovered = true
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileApiRuns?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
@@ -1085,6 +1174,7 @@ export function install(rt) {
       } catch (error) {
         rt.warn?.('ds-bot: recovering unbound delegations on startup failed: %s', error?.message ?? error)
       }
+      recovery.pendingBindsRecovered = true
       // Invariant sweep, always last before the scheduler wakes: no live work may sit in
       // `waiting` with zero open required waits. Every wait-closing path repairs its waiter
       // atomically now, but a database recovered from a crash before those repairs existed
@@ -1109,6 +1199,7 @@ export function install(rt) {
       }
       await rt.kickScheduler?.()
     })().finally(() => {
+      if (startupRecovery === recovery) startupRecovery = null
       if (adopting === run) adopting = null
     })
     return run.promise
@@ -1207,9 +1298,24 @@ export function install(rt) {
     return out
   }
 
+  const startupDispatchHoldReason = (work) => {
+    const recovery = startupRecovery
+    if (recovery === null || work === undefined || work === null) return undefined
+    if (work.meta?.pendingSessionBind === true && !recovery.pendingBindsRecovered) return 'startup_pending_session_bind'
+    if (work.kind === 'room_work'
+      && (work.originKind === 'group' || work.originKind === 'group_report')
+      && !recovery.roomRelayRecovered) return 'startup_group_relay_recovery'
+    if (!recovery.legacyTasksRecovered) {
+      if (recovery.legacyTaskWorkMatcher === undefined) return 'startup_recovery_classifier_pending'
+      if (recovery.legacyTaskWorkMatcher(work) === true) return 'startup_legacy_task_recovery'
+    }
+    return undefined
+  }
+
   Object.assign(rt, {
     adoptLiveWork,
     isAdoptingLiveWork: () => adopting !== null,
+    startupDispatchHoldReason,
     migrateLegacyToCoordDb,
     hasPendingRecovery,
     hasPendingTaskReport,

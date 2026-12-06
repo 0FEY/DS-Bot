@@ -66,6 +66,8 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['goal.js', resolve(lazyClientDir, 'goal-lazy.js')],
   ['member-status.js', resolve(lazyClientDir, 'member-status-lazy.js')],
   ['model-menu.js', resolve(lazyClientDir, 'model-menu-lazy.js')],
+  ['side-app-card.js', resolve(lazyClientDir, 'side-app-card-lazy.js')],
+  ['reload-recovery.js', resolve(lazyClientDir, 'reload-recovery-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
@@ -121,6 +123,7 @@ const EAGER_CSS_SPECS = [
   ['browser-pane.js', ['BROWSER_CSS']],
   ['computer.js', ['COMPUTER_CSS']],
   ['side-chat.js', ['SIDE_CSS']],
+  ['side-app-styles.js', ['SIDE_APP_CSS']],
   ['goal.js', ['GOAL_CSS']],
   ['task-board.js', ['TASK_CSS']],
   ['group-delegations.js', ['DELEGATIONS_CSS']],
@@ -131,6 +134,7 @@ const EAGER_CSS_SPECS = [
   ['privacy-page.js', ['PRIVACY_CSS']],
   ['member-status.js', ['MEMBER_CSS']],
   ['group-activity.js', ['GROUP_ACTIVITY_CSS']],
+  ['approval-card.js', ['APPROVAL_CARD_CSS']],
 ]
 
 const VIRTUAL_EAGER_CSS_ID = 'virtual:ds-bot-eager.css'
@@ -265,8 +269,13 @@ export default defineConfig({
             { name: 'vendor-deep-view', test: /node_modules[\\/]deep-view[\\/]/, priority: 23 },
             {
               name: 'ds-bot-core',
-              test: /ds-bot[\\/]src[\\/](?:client[\\/](?:api|sources|storage|enter-key|draft-keep|open-window|diagnostics|i18n|text|icons|inks|motion|effects|overlay-hooks|popup-ownership|shortcuts-model|sidebar-order|style-install|css-scale|frame-layout|chat-room|cell-empty|memo|lru|reaction-key|message-jump|fold|reading|turn-reasoning|session-mentions|select-menu|characters|mark-states|mark|avatar[\\/]stage)|shared[\\/](?:mentions|assistant-text|conversation-order|appearance|secret-mask|group-replies|meta-tools))\.js$/,
+              test: /ds-bot[\\/]src[\\/](?:client[\\/](?:api|sources|storage|enter-key|draft-keep|open-window|diagnostics|i18n|text|icons|inks|motion|effects|overlay-hooks|popup-ownership|shortcuts-model|sidebar-order|style-install|css-scale|frame-layout|chat-room|cell-empty|memo|lru|reaction-key|message-jump|fold|reading|turn-reasoning|session-mentions|select-menu|characters|mark-states|mark|reload-action|image-cache|card-hold|ui[\\/](?:card|dialog|index)|avatar[\\/]stage)|shared[\\/](?:mentions|assistant-text|conversation-order|appearance|secret-mask|group-replies|meta-tools|inks|lru|characters|mark-states))\.js$/,
               priority: 15,
+            },
+            {
+              name: 'ui-primitives',
+              test: /app[\\/]ui[\\/]src[\\/](?:primitives|json-block|retryable-lazy)\.js$/,
+              priority: 14,
             },
           ],
         },

@@ -6,7 +6,8 @@ import { pendingCountOf } from '../nav/pending.ts'
 
 let hooks: ReturnType<typeof registerHooks> | undefined
 let useTeamLinkFn: any
-let reconnectDelayMsFn: (hadLink: boolean, failStreak: number) => number
+let reconnectDelayMsFn: (hadLink: boolean, failStreak: number, authError?: boolean) => number
+let authRetryMs = 30_000
 let bgDisconnectMs = 4_000
 
 before(async () => {
@@ -61,6 +62,7 @@ before(async () => {
   const mod = await import('./link.ts')
   useTeamLinkFn = mod.useTeamLink
   reconnectDelayMsFn = mod.reconnectDelayMs
+  authRetryMs = mod.AUTH_RETRY_MS
   bgDisconnectMs = mod.BACKGROUND_DISCONNECT_MS
 })
 
@@ -641,4 +643,76 @@ test('useTeamLink holds background disconnect until an active file-download fini
   assert.equal(closes, 1)
   assert.equal(h.render().online, false)
   assert.equal(h.render().error, null)
+})
+
+test('useTeamLink backs off on ACCOUNT_AUTH_REQUIRED and reconnects immediately when cloud auth changes', async (t) => {
+  assert.equal(reconnectDelayMsFn(true, 0, true), authRetryMs)
+  assert.equal(reconnectDelayMsFn(false, 0, true), authRetryMs)
+
+  const scheduled: { id: number; ms: number; run: () => void }[] = []
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const timers = new Map<number, { cleared: boolean }>()
+  let nextTimerId = 1
+  ;(globalThis as any).setTimeout = (fn: () => void, ms: number = 0) => {
+    if (ms >= 1_000) {
+      const id = nextTimerId++
+      timers.set(id, { cleared: false })
+      scheduled.push({ id, ms, run: () => { if (!timers.get(id)?.cleared) fn() } })
+      return id as unknown as ReturnType<typeof setTimeout>
+    }
+    return origSetTimeout(fn, ms)
+  }
+  ;(globalThis as any).clearTimeout = (id: any) => {
+    const entry = timers.get(id)
+    if (entry) entry.cleared = true
+    else origClearTimeout(id)
+  }
+  t.after(() => {
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+  })
+
+  let signedIn = false
+  let authListener: (() => void) | undefined
+  let openAttempts = 0
+  const h = mountUseTeamLink({
+    async onOpen() {
+      openAttempts += 1
+      if (!signedIn) {
+        throw Object.assign(new Error('Sign in required'), { code: 'ACCOUNT_AUTH_REQUIRED' })
+      }
+    },
+    async onStateCall() {
+      return { revision: 1, liveKey: 'ok', bots: [], questions: {} }
+    },
+    linkHooks: {
+      subscribeCloudAuth: (fn: () => void) => {
+        authListener = fn
+        return () => { authListener = undefined }
+      },
+    },
+  })
+  t.after(h.cleanup)
+
+  h.render()
+  await new Promise(resolve => origSetTimeout(resolve, 20))
+
+  // First attempt fails with ACCOUNT_AUTH_REQUIRED and schedules long backoff (30s)
+  const failed = h.render()
+  assert.equal(failed.online, false)
+  assert.equal(failed.authError, 'ACCOUNT_AUTH_REQUIRED')
+  assert.equal(openAttempts, 1)
+  assert.ok(scheduled.some(entry => entry.ms === authRetryMs && !timers.get(entry.id)?.cleared), 'expected 30s auth backoff timer')
+
+  // Completing sign-in triggers subscribeCloudAuth -> cancels backoff and reconnects immediately
+  signedIn = true
+  authListener?.()
+  await new Promise(resolve => origSetTimeout(resolve, 30))
+
+  const recovered = h.render()
+  assert.equal(openAttempts, 2)
+  assert.equal(recovered.online, true)
+  assert.equal(recovered.authError, null)
+  assert.equal(recovered.error, null)
 })

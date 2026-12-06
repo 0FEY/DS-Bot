@@ -9,6 +9,7 @@ import { hostText, t } from './i18n.js'
 import { isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
 import { lruGet, lruSet } from './memo.js'
 import { Slider } from './ui/slider.js'
+import { ViewCard } from './ui/card.js'
 import { Collapse, useAnchoredMenu, useInlineMenu } from './ui/popover.js'
 
 export { Collapse, useAnchoredMenu, useInlineMenu }
@@ -565,16 +566,22 @@ export function ModelKeyCard({ model, actions, onSaved }) {
       .finally(() => setBusy(false))
   }
   const official = model.provider === 'deepseek-official'
-  return h('div', { className: 'bt-q bt-model-key', role: 'group', 'aria-label': label },
-    h('div', { className: 'bt-model-key-title' }, h(KeyIcon), label),
-    h('label', { className: 'bt-q-field bt-secret-field' }, h(MaskedInput, { value, onChange: setValue, onEnter: save, label, autoFocus: true })),
-    official ? h('div', { className: 'bt-model-key-help' },
-      h('a', { className: 'bt-model-key-link', href: DEEPSEEK_KEYS_URL, target: '_blank', rel: 'noopener noreferrer' }, t('Create a key on the DeepSeek platform ↗')),
-      h('span', { className: 'bt-model-key-note' }, t('The API is billed by usage; the account needs a balance first.'))) : null,
-    error ? h('div', { className: 'bt-secret-error', role: 'alert' }, error) : null,
-    h('div', { className: 'bt-q-foot' },
+  return h(ViewCard, {
+    wrap: false,
+    className: 'bt-model-key',
+    ariaLabel: label,
+    busy,
+    icon: h(KeyIcon),
+    title: label,
+    error,
+    footer: h('div', { className: 'bt-q-foot' },
       actions.openModels ? h('button', { type: 'button', className: 'bt-q-btn bt-model-key-other', onClick: actions.openModels }, t('Another provider')) : null,
-      h('button', { type: 'button', className: 'bt-q-submit', disabled: !ready, onClick: save }, busy ? t('Saving…') : t('Save'))))
+      h('button', { type: 'button', className: 'bt-q-submit', disabled: !ready, onClick: save }, busy ? t('Saving…') : t('Save'))),
+  },
+  h('label', { className: 'bt-q-field bt-secret-field' }, h(MaskedInput, { value, onChange: setValue, onEnter: save, label, autoFocus: true })),
+  official ? h('div', { className: 'bt-model-key-help' },
+    h('a', { className: 'bt-model-key-link', href: DEEPSEEK_KEYS_URL, target: '_blank', rel: 'noopener noreferrer' }, t('Create a key on the DeepSeek platform ↗')),
+    h('span', { className: 'bt-model-key-note' }, t('The API is billed by usage; the account needs a balance first.'))) : null)
 }
 
 // Where the providers are set up: the Models page of Settings.
@@ -724,8 +731,7 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 .bt-model-chip:disabled:not([aria-busy]){opacity:.5}
 .bt-model-error{margin-left:30px}
 .bt-q.bt-model-key{margin:0 0 0 30px;width:min(480px,calc(100% - 30px));gap:10px}
-.bt-model-key-title{display:flex;align-items:center;gap:6px;font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink-2)}
-.bt-model-key-title svg{flex:none;width:16px;height:16px}
+.bt-model-key .bt-card-icon svg{width:16px;height:16px}
 .bt-model-key .bt-q-foot{margin-top:2px}
 .bt-model-key-help{display:flex;flex-direction:column;gap:2px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
 .bt-model-key-link{align-self:flex-start;color:var(--bt-ink);text-decoration:underline;text-decoration-color:var(--bt-line-2);text-underline-offset:2px}

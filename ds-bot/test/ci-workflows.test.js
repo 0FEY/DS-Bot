@@ -560,7 +560,7 @@ describe('CI workflow separation and path classification', () => {
 
   it('covers every ds-bot file statically imported by mobile/src across test.yml, release.yml, and alpha-release.yml while excluding generated release-notes metadata from Android APK rebuilds', () => {
     const { runtimeDsBot, testOnlyDsBot } = discoverMobileDsBotImports()
-    assert.ok(runtimeDsBot.includes('ds-bot/src/client/inbox-text.js'), 'expected mobile/src to import inbox-text.js')
+    assert.ok(runtimeDsBot.includes('ds-bot/src/shared/inbox-text.js'), 'expected mobile/src to import inbox-text.js')
     assert.ok(runtimeDsBot.some((f) => f.startsWith('ds-bot/src/client/locales/')), 'expected transitive locale imports from i18n.js')
 
     const releaseText = readFileSync(join(WORKFLOWS_DIR, 'release.yml'), 'utf8')
@@ -807,6 +807,15 @@ describe('CI workflow separation and path classification', () => {
     assert.equal(fast.ds_bot_win, 'false')
   })
 
+  it('wires cloud-auth changes to cloud_auth, ds_bot, and mobile without triggering Windows runners', () => {
+    const fast = runClassifier('test.yml', ['cloud-auth/src/index.js'])
+    assert.equal(fast.cloud_auth, 'true')
+    assert.equal(fast.ds_bot, 'true')
+    assert.equal(fast.mobile, 'true')
+    assert.equal(fast.ds_bot_win, 'false')
+    assert.equal(fast.docker, 'false')
+  })
+
   it('runs workflow contract tests in test.yml when workflows or milestone script change', () => {
     for (const file of [
       '.github/workflows/package.yml',
@@ -843,6 +852,7 @@ describe('CI workflow separation and path classification', () => {
       assert.equal(fast.app_unit_win, 'true')
       assert.equal(fast.mobile, 'true')
       assert.equal(fast.link, 'true')
+      assert.equal(fast.cloud_auth, 'true')
       assert.equal(fast.docker, 'true')
     }
 

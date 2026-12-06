@@ -1,6 +1,6 @@
-import { DAY_MS, RANGES, dayKey, hourMs, mondayOf, summarize, tokensOf } from '../../../ds-bot/src/client/usage-data.js'
+import { DAY_MS, RANGES, dayKey, hourMs, mondayOf, summarize, tokensOf } from '../../../ds-bot/src/shared/usage-data.js'
 
-export { compact, percent } from '../../../ds-bot/src/client/usage-data.js'
+export { compact, percent } from '../../../ds-bot/src/shared/usage-data.js'
 
 export type UsageRow = [string, number, number, number, number, number, number, number, number]
 export interface UsageView {
