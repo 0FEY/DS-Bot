@@ -1667,6 +1667,72 @@ test('a stopped notice during a round closing drain still logs into the draining
   assert.equal(sent.filter(entry => entry.sessionId === room.id && entry.message.source.role === 'post').length, 0)
 })
 
+test('a local input refusal starts a clean group part without replaying the old group lines', async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, ctx, rt } = start()
+  t.after(stop)
+  ctx.sessionController.page = async () => ({ records: [], hasMore: false, events: [] })
+  const room = await team(call, sent)
+  const live = rt.roomOf(room.id)
+  const writer = Object.values(rt.state.bots).find(bot => bot.name === 'Writer')
+  const oldText = 'earlier group input marker'
+  await emit(room.id, userMessage(`@Writer ${oldText}`))
+  const initial = relay(room.id, 'refused-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+  assert.match(first.message.content[0].text, new RegExp(oldText))
+  const failure = { code: 'LOCAL_AGENT_ERROR', message: 'Your prompt was blocked by the safety system.' }
+  const end = { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: failure } } }
+  await emit(first.sessionId, { type: 'turn/start', data: { turn: 1 } })
+  await emit(first.sessionId, { type: 'user/message', data: first.message })
+  await emit(first.sessionId, end)
+  await initial
+  assert.equal(writer.blocked, undefined)
+  assert.equal(writer.failures[first.sessionId]?.code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(writer.failures[first.sessionId]?.consecutive, 1)
+  assert.ok(live.memoryReviewBlockedThrough >= live.log.find(line => line.text?.includes(oldText)).seq)
+
+  const resolveAgent = ctx.sessionController.resolveAgent
+  ctx.sessionController.resolveAgent = async id => {
+    const result = await resolveAgent(id)
+    if (id === first.sessionId) {
+      Object.assign(result.agent, { id, status: 'idle', whenIdle: async () => {}, runMaintenance: fn => fn(new AbortController().signal), inbox: { nextStep: [], nextTurn: [] } })
+      Object.assign(result.agent.session, { header: {}, seq: 2, eventAt: seq => (seq === 1 ? end : undefined), deriveMessages: () => [], snapshotEvents: () => [end] })
+    }
+    return result
+  }
+  live.seen[writer.id] = 0
+  const save = rt.save
+  let stagedSeen
+  rt.save = async opts => {
+    if (!opts?.stage) return save(opts)
+    return save({ ...opts, stage() {
+      const undo = opts.stage()
+      stagedSeen = live.seen[writer.id]
+      undo?.()
+      throw new Error('Injected group move save failure')
+    } })
+  }
+  await assert.rejects(rt.recoverNewPart(writer.id, first.sessionId), /Could not start a new part/)
+  rt.save = save
+  assert.equal(stagedSeen, live.seq)
+  assert.equal(live.seen[writer.id], 0)
+  assert.equal(live.sessions[writer.id], first.sessionId)
+
+  delete live.seen[writer.id]
+  const recovered = await rt.recoverNewPart(writer.id, first.sessionId)
+  assert.notEqual(recovered.sessionId, first.sessionId)
+  assert.equal(live.seen[writer.id], live.seq)
+  await emit(room.id, userMessage('@Writer new group input marker'))
+  const nextRound = relay(room.id, 'clean-round')
+  const next = await turnFor(sent, first)
+  assert.ok(next)
+  assert.equal(next.sessionId, recovered.sessionId)
+  assert.match(next.message.content[0].text, /new group input marker/)
+  assert.doesNotMatch(next.message.content[0].text, /earlier group input marker/)
+  await answer(next.sessionId, next.message.source.exchangeId, 'Done.', 1)
+  await nextRound
+})
+
 test('roomPrompt explicitly tells a member how many earlier unread group messages were omitted', async (t) => {
   const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
   t.after(stop)

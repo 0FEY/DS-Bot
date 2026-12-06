@@ -4423,6 +4423,11 @@ export function install(rt) {
         room.segments ??= {}
         ;(room.segments[bot.id] ??= []).push(segment)
         room.sessions[bot.id] = freshId
+        if (job.contentBlocked === true && Number.isSafeInteger(room.seq)) {
+          // The provider did not identify which earlier group line it rejected.
+          room.seen ??= {}
+          room.seen[bot.id] = Math.max(room.seen[bot.id] ?? 0, room.seq)
+        }
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
         // Read the thread again: a part the user opened meanwhile turned this one into a
@@ -4473,6 +4478,10 @@ export function install(rt) {
         snap(room, 'segments')
         snap(room.sessions, bot.id)
         snap(room, 'sessions')
+        if (job.contentBlocked === true) {
+          snap(room.seen, bot.id)
+          snap(room, 'seen')
+        }
       } else if (!foregroundRecovery) {
         // Re-resolve live thread here: an earlier await may have moved foreground
         // to a background task or shifted task indexes since `moveOn` started.
@@ -6599,12 +6608,12 @@ export function install(rt) {
     if (!isAgentIdle(agent)) throw new Error('Wait for the current turn to finish before starting a new part')
     const end = lastTurnEnd(agent)
     const reason = end?.data?.reason
-    const lastFailure = reason?.kind === 'error' ? reason.error : undefined
+    const lastFailure = reason?.kind === 'error' ? (reason.error ?? reason.failure) : undefined
     const recorded = bot.failures?.[targetId]
     const normalizedLast = lastFailure === undefined ? undefined : normalizeFailureCode(lastFailure)
     const canUseRecorded = end === undefined || reason?.kind === 'error'
     const contentBlocked = normalizedLast === INPUT_CONTENT_BLOCKED
-      || (end === undefined && recorded?.code === INPUT_CONTENT_BLOCKED)
+      || (end === undefined && normalizeFailureCode(recorded) === INPUT_CONTENT_BLOCKED)
     const overflow = !contentBlocked
       && ((canUseRecorded && (recorded?.code === OVERFLOW || recorded?.code === REQUEST_TOO_LARGE)) || await overflowed(agent, lastFailure))
     const toolHistoryBroken = !contentBlocked && !overflow && (

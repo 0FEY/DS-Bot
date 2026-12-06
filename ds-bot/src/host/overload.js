@@ -18,6 +18,26 @@ const INPUT_CONTENT_BLOCKED_CODES = new Set([
   'sensitive_words_detected',
   'input_content_blocked',
 ])
+const LOCAL_AGENT_INPUT_BLOCK_CODES = new Set([...INPUT_CONTENT_BLOCKED_CODES, 'usage_policy_violation', 'safety_violation'])
+export const isLocalAgentInputBlockCode = code => typeof code === 'string'
+  && LOCAL_AGENT_INPUT_BLOCK_CODES.has(code.trim().toLowerCase().replace(/-/g, '_'))
+
+const LOCAL_REFUSAL_PREFIX = String.raw`^(?:(?:api\s+)?error:\s*)?`
+const LOCAL_INPUT_SUBJECT = String.raw`(?:(?:this|the|your)\s+)?(?:content|input|prompt|message|request)\s+`
+const LOCAL_INPUT_REJECTION = String.raw`(?:${LOCAL_INPUT_SUBJECT}(?:(?:was|is|has been)\s+)?)?(?:blocked|rejected|refused)\s+`
+const LOCAL_POLICY_OWNER = String.raw`(?:(?:the|our|its|an|[\w-]+['’]s)\s+)?(?:automated\s+)?`
+const LOCAL_NAMED_CONTENT_POLICY = String.raw`(?:safety|content|usage|acceptable\s+use)\s+polic(?:y|ies)`
+const LOCAL_CONTENT_POLICY = String.raw`(?:${LOCAL_NAMED_CONTENT_POLICY}|safety\s+system|content\s+(?:filter|moderation(?:\s+(?:system|policy))?))`
+const LOCAL_INPUT_REFUSALS = [
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_SUBJECT}(?:(?:was|is|has been)\\s+)?flagged for possible\\s+(?:[a-z-]+\\s+){0,4}(?:risks?|violations?)\\b`, 'im'),
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_REJECTION}(?:by|as a result of|due to)\\s+${LOCAL_POLICY_OWNER}${LOCAL_CONTENT_POLICY}\\b`, 'im'),
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_REJECTION}due to (?:a )?violation of\\s+${LOCAL_POLICY_OWNER}${LOCAL_NAMED_CONTENT_POLICY}\\b`, 'im'),
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}${LOCAL_INPUT_SUBJECT}(?:violates|violated)\\s+${LOCAL_POLICY_OWNER}${LOCAL_CONTENT_POLICY}\\b`, 'im'),
+  // Claude Code's current refusal includes its Usage Policy link. Older versions name the policy in the refusal itself.
+  /^API Error:[ \t]+[^\r\n]+? can['’]t help with this\. Start a new session to continue\.\s*[^\r\n]*?\bhttps:\/\/(?:www\.)?anthropic\.com\/legal\/aup(?=$|[\s)\]?#]|[.,](?=\s|$))/im,
+  new RegExp(`${LOCAL_REFUSAL_PREFIX}(?:Claude Code is )?unable to respond to this request, which appears to violate\\s+${LOCAL_POLICY_OWNER}${LOCAL_NAMED_CONTENT_POLICY}\\b`, 'im'),
+  /^(?:该|这条|您的)?(?:输入|内容|提示词|消息|请求)(?:因|由于)(?:触发|违反)?(?:内容(?:安全|审核|审计)(?:策略)?|内容策略|安全策略|使用政策)(?:而)?(?:被)?(?:拒绝|拦截|阻止)/m,
+]
 const CONTENT_MODERATION_CODES = new Set([
   INPUT_CONTENT_BLOCKED,
   'CONTENT_POLICY',
@@ -163,6 +183,17 @@ function inputContentBlocked(error, message) {
   return false
 }
 
+function localAgentContentBlocked(error, raw) {
+  const status = httpStatusOfError(error, raw)
+  const inMessage = httpStatusOfError(undefined, raw) ?? statusFromHead(raw).status
+  if ((status !== undefined && status !== 400) || (inMessage !== undefined && inMessage !== 400)
+    || isContextOverflowMessage(raw) || isRequestTooLargeMessage(error, raw)) return false
+  const body = parseEmbeddedJsonObject(raw)
+  const detail = body?.error ?? body
+  return [error.providerCode, error.errorCode, error.type, error.error?.code, error.error?.type, detail?.code, detail?.type].some(isLocalAgentInputBlockCode)
+    || LOCAL_INPUT_REFUSALS.some(pattern => pattern.test(raw))
+}
+
 const TOOL_HISTORY_PATTERNS = [
   /\btool_use\b[^.\n]{0,80}\bwithout\b[^.\n]{0,40}\btool_result\b/i,
   /\btool_result\b[^.\n]{0,80}\bwithout\b[^.\n]{0,40}\btool_use\b/i,
@@ -294,7 +325,10 @@ export function normalizeFailureCode(error) {
   if ((rawCode === 'CONTEXT_WINDOW_EXCEEDED' || GENERIC_REQUEST_CODES.has(rawCode) || rawCode === 'HTTP_400')
     && isImageUrlRejection(error, raw)) return 'INVALID_REQUEST'
   if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
-  if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
+  if (rawCode === 'LOCAL_AGENT_ERROR') {
+    if (isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
+    if (localAgentContentBlocked(error, raw)) return INPUT_CONTENT_BLOCKED
+  }
   if (GENERIC_REQUEST_CODES.has(rawCode) || GENERIC_HTTP_REQUEST_CODE.test(rawCode)) {
     if (isToolHistoryInvalidMessage(raw)) return TOOL_HISTORY_INVALID
     if (isContextOverflowMessage(raw)) return 'CONTEXT_WINDOW_EXCEEDED'
@@ -316,6 +350,7 @@ export function isContentModerationFailure(error) {
   if (error == null || typeof error !== 'object') return false
   if (error.code === 'CONTEXT_WINDOW_EXCEEDED') return false
   if (CONTENT_MODERATION_CODES.has(normalizeFailureCode(error))) return true
+  if (error.code === 'LOCAL_AGENT_ERROR' || error.code === 'LOCAL_AGENT_BUSY') return false
   const raw = typeof error.message === 'string' ? error.message.trim() : ''
   if (raw === '') return false
   const { status: inferred, bodyStart } = statusFromHead(raw)
