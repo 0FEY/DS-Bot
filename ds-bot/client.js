@@ -69602,6 +69602,7 @@ function TargetMenu({ value, roster, rooms = false, label, onPick, disabled = fa
       return;
     }
     setQuery("");
+    if (list.current) list.current.scrollTop = 0;
     open();
   };
   const pick2 = (next) => {
