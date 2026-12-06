@@ -174,7 +174,7 @@ function MemberRow({ member, entry, room, roster, actions }) {
   return h('div', { role: 'listitem', className: 'bt-member' },
     h('div', { className: 'bt-member-row' },
       h('button', { type: 'button', className: 'bt-member-open', title: label, onClick: () => {
-        if (activity) activity(room.id, member.id, entry.doing?.since)
+        if (activity) activity(room.id, member.id, entry.doing?.since, entry.doing?.switching === true)
         else actions.openSession(member.id)
       } },
         h(BotMark, { bot: member, size: 32, state: markOf(entry) }),

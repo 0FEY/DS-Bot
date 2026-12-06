@@ -94,7 +94,7 @@ function dockModel(sessionId, roster, work, computer) {
     return {
       open: hasRoomApproval ? { approval: room.id, details: room.id } : { details: room.id },
       activity: !hasRoomApproval && busy.length === 1 && busy[0].here
-        ? { roomId: room.id, botId: busy[0].bot.id, since: busy[0].doing?.since } : undefined,
+        ? { roomId: room.id, botId: busy[0].bot.id, since: busy[0].doing?.since, switching: busy[0].doing?.switching === true } : undefined,
       faces: busy.slice(0, FACES_MAX).map(entry => ({ id: entry.id, ask: entry.state === 'ask', state: workState(entry.doing) })),
       waiting, doing,
     }
@@ -140,7 +140,7 @@ export function MemberDock({ sessionId, useRoster, useWork, useComputer, actions
   const faces = model.faces.map(face => ({ ...face, bot: roster.byId[face.id] })).filter(face => face.bot)
   const label = [model.waiting, model.doing].filter(Boolean).join(' · ')
   const open = () => (
-    model.activity && actions.openGroupActivity ? actions.openGroupActivity(model.activity.roomId, model.activity.botId, model.activity.since)
+    model.activity && actions.openGroupActivity ? actions.openGroupActivity(model.activity.roomId, model.activity.botId, model.activity.since, model.activity.switching)
       : model.open.approval && typeof actions.openApproval === 'function' ? actions.openApproval(model.open.approval)
         : model.open.details ? actions.showDetails(model.open.details)
           : actions.openSession(model.open.session)

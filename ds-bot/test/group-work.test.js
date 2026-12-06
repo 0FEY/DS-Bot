@@ -2461,6 +2461,25 @@ test('a switch click pins the resumed turn, not a newer one, and ignores the han
   const { value } = await host.call('session-page', { groupActivity: { ...scope, since: 200 } })
   assert.equal(value.status, 'done')
   assert.equal(value.rows.at(-1).text, 'Resumed work')
+  const duplicate = (await host.call('session-page', { groupActivity: { ...scope, since: 200 } })).value
+  assert.equal(duplicate.rows.at(-1)?.text, 'Resumed work')
+})
+
+test('a late first poll of a switch click selects resumed work in the new part', async (t) => {
+  const host = await start(t)
+  host.ctx.sessionController.events = async () => ({
+    records: [
+      { event: { type: 'turn/start', seq: 1, time: 300, data: { turn: 1 } } },
+      { event: { type: 'assistant/message', seq: 2, time: 301, data: { turn: 1, message: { content: [{ type: 'text', text: HANDOFF_ACK }] } } } },
+      { event: { type: 'turn/end', seq: 3, time: 302, data: { turn: 1, reason: { kind: 'completed' } } } },
+      { event: { type: 'turn/start', seq: 4, time: 400, data: { turn: 2 } } },
+      { event: { type: 'assistant/message', seq: 5, time: 401, data: { turn: 2, message: { content: [{ type: 'text', text: 'Resumed work' }] } } } },
+      { event: { type: 'turn/end', seq: 6, time: 402, data: { turn: 2, reason: { kind: 'completed' } } } },
+    ],
+  })
+  const { value } = await host.call('session-page', { groupActivity: { roomId: 'r1', botId: 'b', since: 200, switching: true } })
+  assert.equal(value.status, 'done')
+  assert.equal(value.rows.at(-1)?.text, 'Resumed work')
 })
 
 test('a switch click on an idle member reports no group work once only the acknowledgment ran', async (t) => {

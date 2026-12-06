@@ -418,7 +418,7 @@ export function install(rt) {
   }
   // Clicks made during a part switch carry the switch time; the turn the Bot resumes with starts after it.
   const switchClicks = new Set()
-  const clickedActivityTurn = ({ pinnedTurn, since, live, records, sessionId }) => {
+  const clickedActivityTurn = ({ pinnedTurn, since, switching, live, records, sessionId }) => {
     if (Number.isSafeInteger(pinnedTurn)) return pinnedTurn
     const lastStart = records.findLast(event => event.type === 'turn/start')
     const owner = rt.groupOwners.get(sessionId)
@@ -429,13 +429,11 @@ export function install(rt) {
       if (switchClicks.size > ACTIVITY_HANDLES) switchClicks.delete(switchClicks.values().next().value)
       return undefined
     }
-    if (switchClicks.has(switchKey)) {
+    if (Number.isFinite(since) && (switching === true || switchClicks.has(switchKey))) {
       const after = records.filter(event => event.type === 'turn/start' && startEventTurn(event) !== undefined && event.time >= since).map(startEventTurn)
       const resumed = after.find(turn => !isHandoffAckTurn(records, turn))
         ?? (live?.turn !== undefined && live.since >= since && !after.includes(live.turn) ? live.turn : undefined)
-      if (resumed !== undefined) switchClicks.delete(switchKey)
-      else if (after.length > 0 && live?.turn === undefined) {
-        switchClicks.delete(switchKey)
+      if (resumed === undefined && after.length > 0 && live?.turn === undefined) {
         throw missing('The Bot had no group work to resume after switching')
       }
       return resumed
@@ -469,7 +467,7 @@ export function install(rt) {
     }
   }
 
-  async function groupActivity({ roomId, botId, handle, since }, signal) {
+  async function groupActivity({ roomId, botId, handle, since, switching }, signal) {
     if (!SESSION_ID.test(roomId ?? '') || !SESSION_ID.test(botId ?? '')) throw invalid('A group and member are needed')
     await rt.load()
     const room = rt.roomOf(roomId)
@@ -495,7 +493,7 @@ export function install(rt) {
     const records = (page.records ?? []).map(record => record.event).filter(Boolean)
     const live = rt.live.get(sessionId)
     const lastStart = records.findLast(event => event.type === 'turn/start')
-    const turn = clickedActivityTurn({ pinnedTurn, since, live, records, sessionId })
+    const turn = clickedActivityTurn({ pinnedTurn, since, switching, live, records, sessionId })
     if (!Number.isSafeInteger(turn)) return { status: 'starting', rows: [] }
     let older = page
     for (let i = 0; i < 2 && older.hasMore && !records.some(event => event.type === 'turn/start' && event.data?.turn === turn); i += 1) {

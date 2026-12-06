@@ -23,7 +23,7 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
   const [snapshot, setSnapshot] = useState(null)
   const [error, setError] = useState(null)
   const { entries } = useMemberWork(room, useWork, useComputer)
-  const { roomId, botId, since } = selection
+  const { roomId, botId, since, switching } = selection
   const entry = entries.find(item => item.id === botId)
   useEffect(() => {
     const controller = new AbortController()
@@ -31,7 +31,7 @@ export function GroupActivityDialog({ selection, room, bot, actions, useWork, us
     let handle
     const load = async () => {
       try {
-        const next = await call('session-page', { groupActivity: { roomId, botId, since, handle } }, controller.signal)
+        const next = await call('session-page', { groupActivity: { roomId, botId, since, switching, handle } }, controller.signal)
         if (controller.signal.aborted) return
         handle = next.handle
         setSnapshot(next)

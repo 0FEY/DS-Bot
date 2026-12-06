@@ -908,7 +908,10 @@ test('a PTC group relay shows its replies from the sub-call, live and after relo
   const button = find(out, node => node.type === 'button' && node.props.className?.includes('bt-activity-open'))
   assert.match(button.props['aria-label'], /Chief is typing.*group activity/)
   button.props.onClick()
-  assert.deepEqual(opened, [['room', 'chief', 42]])
+  assert.deepEqual(opened, [['room', 'chief', 42, false]])
+  const switching = GroupReplies({ ...relay.props, useWork: select => select({ rooms: { room: [{ botId: chief.id, since: 43, switching: true }] } }) })
+  find(switching, node => node.type === 'button' && node.props.className?.includes('bt-activity-open')).props.onClick()
+  assert.deepEqual(opened.at(-1), ['room', 'chief', 43, true])
 })
 
 // #105: the secret and question cards of a PTC program showed nowhere.

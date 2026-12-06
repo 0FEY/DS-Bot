@@ -652,9 +652,9 @@ export function createTeam() {
     ...nav.actions,
     ...updateCtrl.actions,
     ...browserCtrl.actions,
-    openGroupActivity: (roomId, botId, since) => {
+    openGroupActivity: (roomId, botId, since, switching) => {
       if (!roster.getSnapshot().roomsById[roomId]?.members.includes(botId)) return
-      ui.set(state => ({ ...state, groupActivity: { roomId, botId, since } }))
+      ui.set(state => ({ ...state, groupActivity: { roomId, botId, since, switching } }))
     },
     closeGroupActivity: () => ui.set(state => (state.groupActivity ? { ...state, groupActivity: null } : state)),
     draftFiles: draftFilesCtrl.draftFiles,

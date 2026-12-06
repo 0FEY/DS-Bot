@@ -60090,7 +60090,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   const pending = range !== void 0 ? view?.open ? view.speaking ?? [] : [] : done ? [] : live.speaking;
   const doing = JSON.parse(useWork?.((work) => JSON.stringify(pending.map((id) => {
     const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find((item) => item.botId === id);
-    return entry ? [entry.tool, entry.tool ? workPhrase(entry) : "", entry.since] : [];
+    return entry ? [entry.tool, entry.tool ? workPhrase(entry) : "", entry.since, entry.switching === true] : [];
   }))) ?? "[]");
   if (replies.length === 0 && pending.length === 0) {
     return broken ? (0, import_react54.createElement)("div", { className: "bt-group-replies" }, (0, import_react54.createElement)("div", { className: "bt-event" }, t("The group replies could not be shown"))) : (0, import_react54.createElement)(CellEmpty);
@@ -60149,7 +60149,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     pending.map((id, at2) => {
       const bot = roster.byId[id];
       if (!bot) return null;
-      const [tool, phrase, since] = doing[at2] ?? [];
+      const [tool, phrase, since, switching] = doing[at2] ?? [];
       const text = phrase ? `${bot.name} · ${phrase}…` : t("{name} is typing…", { name: bot.name });
       const canOpen = room2 && actions.openGroupActivity;
       const label = `View ${bot.name}’s group activity`;
@@ -60158,7 +60158,7 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
         {
           key: `pending-${id}`,
           className: canOpen ? "bt-activity bt-activity-open" : "bt-activity",
-          ...canOpen ? { type: "button", title: label, "aria-label": `${text} · ${label}`, onClick: () => actions.openGroupActivity(room2.id, id, since) } : {}
+          ...canOpen ? { type: "button", title: label, "aria-label": `${text} · ${label}`, onClick: () => actions.openGroupActivity(room2.id, id, since, switching) } : {}
         },
         (0, import_react54.createElement)(BotMark, { bot, size: 22, state: tool ? toolState(tool) : "thinking" }),
         (0, import_react54.createElement)(Shimmer, null, text)
@@ -83788,7 +83788,7 @@ function dockModel(sessionId, roster, work, computer) {
     const hasRoomApproval = roomApprovals(room2, work, computer, roster).length > 0;
     return {
       open: hasRoomApproval ? { approval: room2.id, details: room2.id } : { details: room2.id },
-      activity: !hasRoomApproval && busy.length === 1 && busy[0].here ? { roomId: room2.id, botId: busy[0].bot.id, since: busy[0].doing?.since } : void 0,
+      activity: !hasRoomApproval && busy.length === 1 && busy[0].here ? { roomId: room2.id, botId: busy[0].bot.id, since: busy[0].doing?.since, switching: busy[0].doing?.switching === true } : void 0,
       faces: busy.slice(0, FACES_MAX2).map((entry) => ({ id: entry.id, ask: entry.state === "ask", state: workState(entry.doing) })),
       waiting,
       doing
@@ -83832,7 +83832,7 @@ function MemberDock({ sessionId, useRoster, useWork, useComputer, actions }) {
   if (!model) return null;
   const faces = model.faces.map((face) => ({ ...face, bot: roster.byId[face.id] })).filter((face) => face.bot);
   const label = [model.waiting, model.doing].filter(Boolean).join(" · ");
-  const open = () => model.activity && actions.openGroupActivity ? actions.openGroupActivity(model.activity.roomId, model.activity.botId, model.activity.since) : model.open.approval && typeof actions.openApproval === "function" ? actions.openApproval(model.open.approval) : model.open.details ? actions.showDetails(model.open.details) : actions.openSession(model.open.session);
+  const open = () => model.activity && actions.openGroupActivity ? actions.openGroupActivity(model.activity.roomId, model.activity.botId, model.activity.since, model.activity.switching) : model.open.approval && typeof actions.openApproval === "function" ? actions.openApproval(model.open.approval) : model.open.details ? actions.showDetails(model.open.details) : actions.openSession(model.open.session);
   return (0, import_react99.createElement)(
     "div",
     { className: "bt-mw-dock", "data-leaving": leaving || void 0 },
@@ -86950,7 +86950,7 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
   const [snapshot, setSnapshot] = (0, import_react108.useState)(null);
   const [error, setError] = (0, import_react108.useState)(null);
   const { entries: entries2 } = useMemberWork(room2, useWork, useComputer);
-  const { roomId, botId, since } = selection;
+  const { roomId, botId, since, switching } = selection;
   const entry = entries2.find((item) => item.id === botId);
   (0, import_react108.useEffect)(() => {
     const controller = new AbortController();
@@ -86958,7 +86958,7 @@ function GroupActivityDialog({ selection, room: room2, bot, actions, useWork, us
     let handle;
     const load = async () => {
       try {
-        const next = await call("session-page", { groupActivity: { roomId, botId, since, handle } }, controller.signal);
+        const next = await call("session-page", { groupActivity: { roomId, botId, since, switching, handle } }, controller.signal);
         if (controller.signal.aborted) return;
         handle = next.handle;
         setSnapshot(next);
@@ -89565,7 +89565,7 @@ function MemberRow({ member, entry, room: room2, roster, actions }) {
       (0, import_react117.createElement)(
         "button",
         { type: "button", className: "bt-member-open", title: label, onClick: () => {
-          if (activity) activity(room2.id, member.id, entry.doing?.since);
+          if (activity) activity(room2.id, member.id, entry.doing?.since, entry.doing?.switching === true);
           else actions.openSession(member.id);
         } },
         (0, import_react117.createElement)(BotMark, { bot: member, size: 32, state: markOf(entry) }),
@@ -95076,9 +95076,9 @@ ${rules.join("\n")}` : rules.join("\n");
     ...nav.actions,
     ...updateCtrl.actions,
     ...browserCtrl.actions,
-    openGroupActivity: (roomId, botId, since) => {
+    openGroupActivity: (roomId, botId, since, switching) => {
       if (!roster.getSnapshot().roomsById[roomId]?.members.includes(botId)) return;
-      ui.set((state) => ({ ...state, groupActivity: { roomId, botId, since } }));
+      ui.set((state) => ({ ...state, groupActivity: { roomId, botId, since, switching } }));
     },
     closeGroupActivity: () => ui.set((state) => state.groupActivity ? { ...state, groupActivity: null } : state),
     // The files a group row names open DSH's own review tab for that turn. The tab reads

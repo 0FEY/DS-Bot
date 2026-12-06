@@ -648,9 +648,9 @@ export function apply(ctx) {
     ...nav.actions,
     ...updateCtrl.actions,
     ...browserCtrl.actions,
-    openGroupActivity: (roomId, botId, since) => {
+    openGroupActivity: (roomId, botId, since, switching) => {
       if (!roster.getSnapshot().roomsById[roomId]?.members.includes(botId)) return
-      ui.set(state => ({ ...state, groupActivity: { roomId, botId, since } }))
+      ui.set(state => ({ ...state, groupActivity: { roomId, botId, since, switching } }))
     },
     closeGroupActivity: () => ui.set(state => (state.groupActivity ? { ...state, groupActivity: null } : state)),
     // The files a group row names open DSH's own review tab for that turn. The tab reads
