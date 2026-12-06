@@ -47,7 +47,7 @@ import { HandoffDock, HANDOFF_CSS } from './handoff-card.js'
 import { WorkPauseDock } from './work-pause-card.js'
 import { AppAccessDock, ComputerHandoffDock, ComputerIndicator, COMPUTER_CSS } from './computer.js'
 import { installHeaderNavigation } from './header-navigation.js'
-import { AssistantCell, TriggerCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell } from './cells.js'
+import { AssistantCell, TriggerCell, ProfileUpdateCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell } from './cells.js'
 import { SaveFileAction } from './file-save.js'
 import { fileMentionSource } from './mention-source.js'
 import { FailureCell, TURN_ERROR_CSS } from './turn-error.js'
@@ -85,6 +85,7 @@ import { PRIVACY_CSS } from './privacy-page.js'
 import { ABOUT_CSS } from './about.js'
 import { INBOX_CSS } from './inbox.js'
 import { MEMBER_CSS, MemberDock } from './member-status.js'
+import { APPROVAL_CARD_CSS } from './approval-card.js'
 import { TASK_CSS } from './task-board.js'
 import { DELEGATIONS_CSS } from './group-delegations.js'
 import { IM_CSS } from './im-page.js'
@@ -108,7 +109,7 @@ import { callServiceMethod, createSessionStatusSource, hasContextProperty, readS
 
 export const inject = ['sessions', 'uiWorkspace', 'uiConversation', 'uiSession', 'slots', 'theme', 'layout']
 
-const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || /^Win/u.test(globalThis.navigator?.platform ?? '')
+const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || String(globalThis.navigator?.platform ?? '').startsWith('Win')
 
 export function apply(ctx) {
   ctx.effect(() => installTitle(document), 'ds-bot: window title')
@@ -1154,6 +1155,7 @@ export function apply(ctx) {
     [PRIVACY_CSS, 'privacy'],
     [ABOUT_CSS, 'about'],
     [MEMBER_CSS, 'members'],
+    [APPROVAL_CARD_CSS, 'approvals'],
     [TASK_CSS, 'tasks'],
     [DELEGATIONS_CSS, 'delegations'],
     [PASTE_CSS + DSH_PASTE_CSS, 'paste'],
@@ -1258,9 +1260,8 @@ export function apply(ctx) {
     // every message.
     () => shadow('conversation.chat.node', { key: 'question-reply', priority: BOT_PRIORITY, locale: 'chat' }, AnsweredReply),
     () => shadow('conversation.chat.node', { key: 'compaction', priority: BOT_PRIORITY, locale: 'chat' }, CellEmpty),
-    // A Bot chat leaves DSH's context lines (tool updates, injected context) out; a Bot
-    // message spliced in mid-turn gets an event line from the step that reads it instead.
-    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat' }, CellEmpty),
+    // A profile update is a chat event even when it arrives as a non-waking note.
+    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat' }, ProfileUpdateCell),
     ...(canDrawUserMessages(hostDrawsUserText) ? [() => installUserBubble(ctx.slots, () => {
       const offs = ['user', 'steering'].map(key => shadow('conversation.chat.node', { key, priority: BOT_PRIORITY, locale: 'chat', inject: face }, UserMessageCell))
       return () => { for (const off of offs) off() }

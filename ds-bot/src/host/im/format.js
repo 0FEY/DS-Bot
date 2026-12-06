@@ -3,7 +3,10 @@
 // platform's per-message limit without breaking inside a code fence when it can help it.
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+// A destination may hold balanced parentheses (".../wiki/Foo_(bar)", CommonMark's own
+// rule for links without the <...> form). Stopping at the first ")" cut such a URL one
+// character short and left the real ")" in the message as stray text.
+const INLINE_LINK = /\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)\)/g
 const LINK_MARKER = '\x01'
 const LINK_ESCAPE = LINK_MARKER.repeat(2)
 const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')
@@ -98,12 +101,17 @@ function blocks(markdown) {
   }
   while (at < lines.length) {
     const line = lines[at]
-    const fence = /^```(\S*)\s*$/.exec(line)
+    const fence = /^```\s*(.*?)\s*$/.exec(line)
     if (fence !== null) {
       flush()
       const close = lines.slice(at + 1).findIndex(item => /^```\s*$/.test(item))
       const body = close === -1 ? lines.slice(at + 1) : lines.slice(at + 1, at + 1 + close)
-      out.push({ kind: 'code', lang: fence[1] ?? '', lines: body, open: true })
+      // The info string is free text after the fence ("js title=demo.js"), and only its
+      // first word names the language: the rest is metadata a renderer may show, not a
+      // CSS class. Reading the whole line as the language also meant a fence with a space
+      // was not a fence at all, so its body was formatted as prose (emphasis applied to
+      // code) and its closing ``` opened a new block around what followed.
+      out.push({ kind: 'code', lang: (fence[1] ?? '').split(/\s+/)[0], lines: body, open: true })
       at += 1 + (close === -1 ? body.length : close + 1)
       continue
     }

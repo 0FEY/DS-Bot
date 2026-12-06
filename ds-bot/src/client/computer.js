@@ -3,7 +3,8 @@ import { BotAvatar } from './mark.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
-import { ActionCard, SettledCard } from './ui/card.js'
+import { ViewCard } from './ui/card.js'
+import { AppAccessCard } from './approval-card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
@@ -148,40 +149,26 @@ export function ComputerView({ bot, actions, hooks }) {
 // ---- The app-access card: "Allow {bot} to use {app}?" ----
 export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = useState(false)
-  const busyRef = useRef(false)
   const titleId = useId()
   const keep = useDockHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
-  const answer = (choice) => {
-    if (busyRef.current || readOnly) return
-    busyRef.current = true
+  const onAnswer = (choice) => {
     keep()
     setClosed(true)
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
+    return Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
       setClosed(false)
-      actions.reportError?.(error, 'computer')
-    }).finally(() => { busyRef.current = false })
+      throw error
+    })
   }
-  const botName = ask.botName ?? t('a Bot')
-  return h(ActionCard, {
+  return h(AppAccessCard, {
+    ask,
+    actions,
+    readOnly,
+    onAnswer,
     mode: inline ? 'inline' : 'dock',
     titleId,
     hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-    title: t('Allow {name} to use {app}?', { name: botName, app: ask.appName }),
-    buttons: [
-      { key: 'deny', label: t('Deny'), variant: 'secondary', disabled: readOnly, onClick: () => answer('deny') },
-      { key: 'once', label: t('This time'), variant: 'secondary', disabled: readOnly, onClick: () => answer('once') },
-      { key: 'always', label: t('Always'), variant: 'primary', disabled: readOnly, onClick: () => answer('always') },
-      {
-        key: 'full',
-        label: t('Full access'),
-        variant: 'danger',
-        disabled: readOnly,
-        title: t('Allow {name} to use all apps without asking', { name: botName }),
-        onClick: () => answer('full'),
-      },
-    ],
   })
 }
 
@@ -270,7 +257,7 @@ export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }
     await actions.computerTakeover(bot.id)
     actions.showDetails?.(sessionId, 'computer')
   }, false)
-  return h(ActionCard, {
+  return h(ViewCard, {
     mode: inline ? 'inline' : 'dock',
     className: 'bt-handoff',
     titleId,
@@ -313,7 +300,8 @@ export function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
   const returned = handoff.outcome === 'returned'
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other)
-  return h(SettledCard, {
+  return h(ViewCard, {
+    settled: true,
     title,
     dismissed: skipped,
     badge: skipped || returned ? h('span', { className: 'bt-q-badge' }, t(skipped ? 'Skipped' : 'Returned')) : null,

@@ -1433,8 +1433,20 @@ test('R2 P1-3: live queue projection while Bot is busy never preempts bot/unavai
     if (body.endpoint === 'send') {
       attempt += 1
       sentPayloads.push(body.payload)
-      if (attempt === 1) {
-        return await new Promise(resolve => { resolveFirstSend = resolve })
+      if (attempt <= 2) {
+        if (attempt === 1) return await new Promise(resolve => { resolveFirstSend = resolve })
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: false,
+            error: {
+              code: 'bot/unavailable',
+              message: 'The message could not be confirmed saved to disk. Retry with the same requestId.',
+              details: { requestId: body.payload.requestId },
+            },
+          }),
+        }
       }
       return { ok: true, status: 200, json: async () => ({ ok: true, value: true }) }
     }
@@ -1458,6 +1470,11 @@ test('R2 P1-3: live queue projection while Bot is busy never preempts bot/unavai
     assert.equal(sentPayloads.length, 1)
     const reqId = sentPayloads[0].requestId
     assert.ok(reqId)
+
+    // User begins drafting a follow-up while the first send is in flight, so a failed first send
+    // moves into FailedSendBar instead of colliding with the live composer draft.
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'follow-up draft', selectionStart: 15 } })
+    tree = inst.render()
 
     // Before disk flush finishes, live agent.inbox projection pushes the queued row carrying reqId.
     sessionQueues.b1 = [{
@@ -1507,8 +1524,9 @@ test('R2 P1-3: live queue projection while Bot is busy never preempts bot/unavai
     await tick()
     await tick()
     tree = inst.render()
-    assert.equal(sentPayloads.length, 2)
+    assert.equal(sentPayloads.length, 3)
     assert.equal(sentPayloads[1].requestId, reqId)
+    assert.equal(sentPayloads[2].requestId, reqId)
     assert.equal(all(tree, n => n.props?.['data-failed-sends'] === '').length, 0)
   } finally {
     inst.unmount()
@@ -1612,6 +1630,9 @@ test('R3 P1-1: bot/unavailable processed first followed by late live SSE user/me
     all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'flush failed', selectionStart: 12 } })
     tree = inst.render()
     all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+    // User starts typing a follow-up while the send is in flight so the failed send lands in FailedSendBar.
+    all(tree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'next draft', selectionStart: 10 } })
+    await tick()
     await tick()
     await tick()
     tree = inst.render()

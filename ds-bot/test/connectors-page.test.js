@@ -195,11 +195,11 @@ test('the mail send card is an editable show_view form card with the approval ru
       openConnectors: () => { opened = true },
     },
   })
-  const card = collect(n => String(n.props?.className ?? '').split(' ').includes('dv-view'))[0]
+  const card = collect(n => String(n.props?.className ?? '').split(' ').includes('bt-view-card'))[0]
   assert.ok(card, 'view card root')
-  assert.ok(card.props.className.split(' ').includes('dv-q'), 'framed like the show_view answer cards')
-  assert.equal( flatten(collect(n => n.props?.className === 'dv-view-title')[0]).join(''), 'Mail')
-  assert.ok(collect(n => n.props?.className === 'dv-view-icon')[0], 'mail icon in header')
+  assert.ok(card.props.className.split(' ').includes('bt-q'), 'framed like every other request card')
+  assert.equal(flatten(collect(n => n.props?.className === 'bt-q-title')[0]).join(''), 'Mail')
+  assert.ok(collect(n => n.props?.className === 'bt-card-icon')[0], 'mail icon in header')
   // Prefilled fields: subject, readOnly from, editable to, editable cc, multiline body.
   const subjectInput = collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Subject')[0]
   const fromInput = collect(n => n.type === 'input' && n.props?.['aria-label'] === 'From')[0]

@@ -817,9 +817,11 @@ export function install(rt) {
       runningAgents.delete(agent)
     }
   })
-  ctx.on('agent/created', async ({ agent }) => {
+  ctx.on('agent/created', async ({ agent, signal }) => {
     try {
+      signal?.throwIfAborted?.()
       await rt.load()
+      signal?.throwIfAborted?.()
       applyComputer(agent)
     } catch (error) {
       rt.warn('ds-bot: computer-use masking on agent/created failed: %s', error)

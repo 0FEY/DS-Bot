@@ -65,23 +65,6 @@ export interface ChatItem {
   localId?: string
 }
 
-// Row keys that stay the same when older pages load above or new rows arrive below,
-// so the list moves rows instead of rebuilding them. A row is named by its sequence
-// number or time; rows that share one are told apart by their order.
-export function keysOf(items: ChatItem[]): string[] {
-  const seen = new Map<string, number>()
-  return items.map(item => {
-    const base = item.localId !== undefined
-      ? `local-${item.localId}`
-      : item.kind === 'view' && (item.id !== undefined || item.callId !== undefined)
-        ? `view-${item.id ?? item.callId}`
-        : `${item.kind}-${item.seq ?? item.time ?? (item.kind === 'steps' ? `t${item.turn ?? ''}` : '')}`
-    const count = seen.get(base) ?? 0
-    seen.set(base, count + 1)
-    return count === 0 ? base : `${base}#${count}`
-  })
-}
-
 // Session data URIs, kept only in memory so nothing touches disk. The chat shows
 // previews; an original is fetched when its photo is opened, and only the last few stay.
 const imageCache = new Map<string, string>()

@@ -195,28 +195,42 @@ test('the registered canvas route answers GET and HEAD, rejects writes and expir
   const descriptor = await openWithTool(rt, root, 'site/index.html')
   const preview = await rt.sideAppEndpoint('side-app-preview', fileBody(descriptor))
   const url = new URL(preview.frameUrl)
+  const ticketId = url.pathname.split('/')[3]
   const get = await answer('GET', url.pathname)
   assert.equal(get.status, 200)
-  assert.match(get.body.toString('utf8'), /<iframe src="http:\/\/unit\.test\/api\/bot-canvas\/[^"]+\/index\.html\?__canvas_doc=1" sandbox="allow-scripts" referrerpolicy="no-referrer"><\/iframe>/)
+  assert.match(get.body.toString('utf8'), /<iframe src="http:\/\/unit\.test\/api\/bot-canvas\/doc\/[^"]+\/index\.html" sandbox="allow-scripts" referrerpolicy="no-referrer"><\/iframe>/)
   assert.match(get.headers['content-security-policy'] ?? '', /script-src 'none'/)
-  assert.match(get.headers['content-security-policy'] ?? '', /frame-src http:\/\/unit\.test\/api\/bot-canvas\/[^;]+\//)
-  const innerGet = await answer('GET', `${url.pathname}?__canvas_doc=1`)
+  assert.match(get.headers['content-security-policy'] ?? '', new RegExp(`frame-src http:\\/\\/unit\\.test\\/api\\/bot-canvas\\/doc\\/${ticketId}\\/`))
+  const innerGet = await answer('GET', `/api/bot-canvas/doc/${ticketId}/index.html`)
   assert.equal(innerGet.status, 200)
   assert.match(innerGet.body.toString('utf8'), /Draft counter/)
+  assert.doesNotMatch(innerGet.body.toString('utf8'), /<iframe/, 'the inner document route never wraps the asset into another shell')
+  assert.match(innerGet.headers['content-security-policy'] ?? '', /connect-src 'none'/, 'the inner document keeps the untrusted-asset CSP')
+  assert.match(innerGet.headers['content-security-policy'] ?? '', /sandbox allow-scripts/, 'the inner document keeps its own sandbox directive')
+  assert.equal(innerGet.headers['referrer-policy'], 'no-referrer')
+  assert.equal(innerGet.headers['x-content-type-options'], 'nosniff')
   // Sibling HTML files are also wrapped when opened directly so shared links/new tabs keep frame-src protection.
   write(root, 'site/other.html', '<!doctype html><meta http-equiv="refresh" content="0;url=https://attacker.example/">')
   const siblingPath = url.pathname.replace(/index\.html$/, 'other.html')
   const siblingGet = await answer('GET', siblingPath)
   assert.equal(siblingGet.status, 200)
   assert.match(siblingGet.headers['content-security-policy'] ?? '', /script-src 'none'/)
-  assert.match(siblingGet.body.toString('utf8'), /<iframe src="http:\/\/unit\.test\/api\/bot-canvas\/[^"]+\/other\.html\?__canvas_doc=1" sandbox="allow-scripts" referrerpolicy="no-referrer"><\/iframe>/)
-  const siblingInner = await answer('GET', `${siblingPath}?__canvas_doc=1`)
+  assert.match(siblingGet.body.toString('utf8'), /<iframe src="http:\/\/unit\.test\/api\/bot-canvas\/doc\/[^"]+\/other\.html" sandbox="allow-scripts" referrerpolicy="no-referrer"><\/iframe>/)
+  const siblingInner = await answer('GET', `/api/bot-canvas/doc/${ticketId}/other.html`)
   assert.equal(siblingInner.status, 200)
   assert.match(siblingInner.body.toString('utf8'), /attacker\.example/)
   // Non-HTML assets bypass the HTML wrapper.
   const cssGet = await answer('GET', url.pathname.replace(/index\.html$/, 'style.css'))
   assert.equal(cssGet.status, 200)
   assert.doesNotMatch(cssGet.body.toString('utf8'), /<iframe/)
+  // Percent-encoded path separators in asset segments are rejected before decoding on both layers.
+  write(root, 'site/nested/extra.js', 'console.log(1)')
+  assert.equal((await answer('GET', `/api/bot-canvas/${ticketId}/nested/extra.js`)).status, 200)
+  assert.equal((await answer('GET', `/api/bot-canvas/doc/${ticketId}/nested/extra.js`)).status, 200)
+  for (const encoded of ['nested%2fextra.js', 'nested%2Fextra.js', 'nested%5cextra.js', 'nested%5Cextra.js']) {
+    assert.equal((await answer('GET', `/api/bot-canvas/${ticketId}/${encoded}`)).status, 404, `wrapper ${encoded}`)
+    assert.equal((await answer('GET', `/api/bot-canvas/doc/${ticketId}/${encoded}`)).status, 404, `doc ${encoded}`)
+  }
   const head = await answer('HEAD', url.pathname)
   assert.equal(head.status, 200)
   assert.equal(head.body.length, 0)
@@ -231,6 +245,88 @@ test('the registered canvas route answers GET and HEAD, rejects writes and expir
   ticket.expiresAt = Date.now() - 1
   const expired = await answer('GET', url.pathname)
   assert.equal(expired.status, 404)
+})
+
+test('relative links inside the canvas document resolve inside the inner /doc/ route and never re-wrap', async (t) => {
+  const { root } = copyFixture(t, 'canvas-basic', 'site')
+  write(root, 'site/page1.html', '<!doctype html><a href="page2.html">next</a><a href="../up.html">up</a><a href="sub/deep.html">deep</a>')
+  write(root, 'site/page2.html', '<!doctype html><h1>page two</h1>')
+  write(root, 'site/sub/deep.html', '<!doctype html><h1>deep</h1><link rel="stylesheet" href="deep.css">')
+  write(root, 'site/sub/deep.css', 'h1{color:green}')
+  let handler
+  const webServer = {
+    register(route) { handler = route.handler; return () => {} },
+    getOrigin: () => 'http://unit.test',
+  }
+  const { rt } = harness({ root, webServer })
+  const answer = (method, pathname) => new Promise((resolvePromise, reject) => {
+    const chunks = []
+    const res = {
+      writeHead(status, headers) { this.status = status; this.headers = headers },
+      end(body) {
+        if (body !== undefined) chunks.push(Buffer.isBuffer(body) ? body : Buffer.from(body))
+        resolvePromise({ status: this.status, headers: this.headers ?? {}, body: Buffer.concat(chunks) })
+      },
+    }
+    Promise.resolve(handler({ method, url: pathname }, res)).catch(reject)
+  })
+  const descriptor = await openWithTool(rt, root, 'site/page1.html')
+  const preview = await rt.sideAppEndpoint('side-app-preview', fileBody(descriptor))
+  const framePath = preview.frameUrl.startsWith('/') ? preview.frameUrl : new URL(preview.frameUrl).pathname
+  const ticketId = framePath.split('/')[3]
+
+  // The wrapper points its iframe at the /doc/ twin of the same asset path, query carried over.
+  const wrapperGet = await answer('GET', `${framePath}?r=rev1`)
+  assert.equal(wrapperGet.status, 200)
+  assert.match(wrapperGet.body.toString('utf8'), new RegExp(`<iframe src="http:\\/\\/unit\\.test\\/api\\/bot-canvas\\/doc\\/${ticketId}\\/page1\\.html\\?r=rev1"`))
+
+  // The relative hrefs of page1.html resolve to these absolute paths in any browser:
+  // href="page2.html" → /api/bot-canvas/doc/<ticket>/page2.html,
+  // href="../up.html" → /api/bot-canvas/doc/<ticket>/up.html (a 404 here, but crucially NOT re-wrapped),
+  // href="sub/deep.html" → /api/bot-canvas/doc/<ticket>/sub/deep.html.
+  const docUrl = `/api/bot-canvas/doc/${ticketId}/page1.html`
+  const resolved = new URL('page2.html', `http://unit.test${docUrl}`)
+  assert.equal(resolved.pathname, `/api/bot-canvas/doc/${ticketId}/page2.html`, 'the browser keeps relative links inside the /doc/ route')
+  const page2 = await answer('GET', resolved.pathname)
+  assert.equal(page2.status, 200)
+  assert.match(page2.body.toString('utf8'), /page two/, 'the linked page serves its own bytes')
+  assert.doesNotMatch(page2.body.toString('utf8'), /<iframe/, 'following the relative link never nests another wrapper')
+  const deep = await answer('GET', new URL('sub/deep.html', `http://unit.test${docUrl}`).pathname)
+  assert.equal(deep.status, 200)
+  assert.doesNotMatch(deep.body.toString('utf8'), /<iframe/, 'deeper relative links stay raw too')
+  const deepCss = await answer('GET', new URL('deep.css', `http://unit.test/api/bot-canvas/doc/${ticketId}/sub/deep.html`).pathname)
+  assert.equal(deepCss.status, 200)
+  assert.equal(deepCss.headers['content-type'], 'text/css; charset=utf-8', 'relative subresources resolve inside /doc/ as well')
+
+  // The wrapper route still wraps HTML afresh when it is opened directly: no way back
+  // into the wrapper from inside /doc/, because no /doc/ URL ever returns a shell.
+  for (const path of [
+    `/api/bot-canvas/doc/${ticketId}/page1.html`,
+    `/api/bot-canvas/doc/${ticketId}/page2.html`,
+    `/api/bot-canvas/doc/${ticketId}/sub/deep.html`,
+  ]) {
+    const direct = await answer('GET', path)
+    assert.equal(direct.status, 200)
+    assert.equal(direct.headers['content-type'], 'text/html; charset=utf-8')
+    assert.doesNotMatch(direct.body.toString('utf8'), /<iframe/, `${path} is never re-wrapped`)
+  }
+
+  // parseCanvasRoute is the single parser the handler and the tests share.
+  const parse = rt.sideAppInternals.parseCanvasRoute
+  assert.deepEqual(parse(`/api/bot-canvas/${ticketId}/page1.html`), { layer: 'wrapper', ticketId, assetRest: 'page1.html' })
+  assert.deepEqual(parse(`/api/bot-canvas/doc/${ticketId}/sub/deep.html`), { layer: 'doc', ticketId, assetRest: 'sub/deep.html' })
+  for (const malformed of [
+    '/api/bot-canvas',
+    '/api/bot-canvas/',
+    `/api/bot-canvas/${ticketId}`,
+    `/api/bot-canvas/${ticketId}/`,
+    `/api/bot-canvas/doc/${ticketId}`,
+    `/api/bot-canvas/doc/${ticketId}/`,
+    '/api/bot-canvas/doc/',
+    '/api/bot/other',
+  ]) {
+    assert.equal(parse(malformed), undefined, malformed)
+  }
 })
 
 test('text and HTML size boundaries follow the V1 contract', async (t) => {
