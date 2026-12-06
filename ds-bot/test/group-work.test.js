@@ -2390,7 +2390,7 @@ test('stopping pinned activity kills only the parent jobs launched by that turn'
   assert.deepEqual(agent.inbox.nextTurn, [notice('older-job')])
 })
 
-test('stopping only a finished turn’s background work keeps the Bot’s direct key requests', async (t) => {
+test('stopping a finished turn’s background jobs scopes secret cleanup to that turn', async (t) => {
   const running = new Set(['bg-job'])
   const host = await start(t, undefined, {
     jobs: {
@@ -2414,7 +2414,7 @@ test('stopping only a finished turn’s background work keeps the Bot’s direct
   }
   t.after(() => { rt.cancelStoppedGroupSecretRequests = origSecrets })
   assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
-  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: false, sessionId: 'gb', turn: 1 }]])
+  assert.deepEqual(secrets, [['r1', 'b', { includeDirect: true, sessionId: 'gb', turn: 1 }]])
 })
 
 test('group activity clicked while the member is switching parts waits for and pins the resumed turn', async (t) => {
@@ -2675,6 +2675,29 @@ test('pinned Stop preserves an earlier turn’s child approval and direct secret
   ])
   rt.cancelApprovals('gb')
   assert.equal(await olderApproval, 'cancelled')
+})
+
+test('pinned Stop closes the yielded parent’s secret request while stopping its child', async (t) => {
+  const interrupted = []
+  const host = await start(t, undefined, {
+    subagents: { interrupt: async id => { interrupted.push(id) } },
+  })
+  const scope = { roomId: 'r1', botId: 'b' }
+  await host.tool('request_secret', { name: 'UNOWNED_KEY', purpose: 'No live turn' }, 'gb')
+  host.emit('gb', 'turn/start', { turn: 1 })
+  host.emit('gb', 'subagent/catalog', { childId: 'selected-child', mode: 'continuable' })
+  await host.tool('request_secret', { name: 'SELECTED_KEY', purpose: 'Selected work' }, 'gb')
+  const [unowned, selected] = rt.state.secretRequests.b
+  host.emit('gb', 'turn/end', { turn: 1, reason: { kind: 'yielded', reason: 'waiting_secret' } })
+  assert.equal(rt.live.get('gb')?.turn, undefined)
+  assert.equal(rt.actionableGroupSecretSession('b', selected), 'gb')
+  host.ctx.sessionController.events = async () => ({ records: [{ event: { type: 'turn/start', seq: 1, data: { turn: 1 } } }] })
+  const { value } = await host.call('session-page', { groupActivity: scope })
+  assert.equal((await host.call('session-group-activity-stop', { ...scope, handle: value.handle })).value, true)
+  assert.deepEqual(interrupted, ['selected-child'])
+  assert.equal(selected.status, 'canceled')
+  assert.equal(rt.actionableGroupSecretSession('b', selected), undefined)
+  assert.equal(rt.actionableGroupSecretSession('b', unowned), 'gb')
 })
 
 test('pinned Stop leaves requests from a turn that starts during job cleanup alone', async (t) => {

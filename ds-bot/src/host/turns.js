@@ -723,7 +723,7 @@ export function install(rt) {
     if (jobIds.size > 0 || children.length > 0) noteStoppedRoomBackground(sessionId, turn)
     const cancelledApprovals = rt.cancelApprovals?.(sessionId, turn) === true
     const closedSecrets = roomId && botId
-      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: parentRunning, sessionId, turn }) === true
+      ? rt.cancelStoppedGroupSecretRequests?.(roomId, botId, { includeDirect: true, sessionId, turn }) === true
       : false
     if (parentRunning) agent.cancel({ kind: 'user' }, { keepInbox: true })
     const [stoppedJobs, stoppedChildren] = await Promise.all([
