@@ -167,7 +167,7 @@ const cutOff = (host, sessionId, turn) => {
 const cutOffServices = { ...services, tokenMeter: { measure: () => ({ totalTokens: 129_000 }) } }
 const cutOffModelInfo = { context: { contextWindow: 256_000 } }
 
-async function runCutOffSwitch(host, sessionId, moved, modelServices = cutOffServices) {
+async function runCutOffSwitch(host, sessionId, moved) {
   const agent = host.agentOf(sessionId)
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
