@@ -575,7 +575,7 @@ var init_zh = __esm({
       "Unsent attachments will be removed.": "未发送的附件将会被移除。",
       "Unsent messages and attachments could not be saved and will be removed.": "未发送的消息和附件未能保存，重载后将会丢失。",
       "Unsent messages could not be saved and will be lost if you reload. Cancel to keep or copy them first.": "未发送的消息未能保存，重载后将会丢失。可先取消以保留或复制内容。",
-      "Could not save draft — kept in failed sends.": "草稿未能保存，已保留在发送失败列表中。",
+      "Could not save draft — kept in failed sends.": "输入内容未能保存，已保留在发送失败列表中。",
       "Attachments are unavailable here — restore to re-attach before sending": "此处无法获取原附件，请先恢复到输入框并重新添加附件后再发送",
       "Retrying…": "正在重试…",
       "Continuing…": "正在继续…",
