@@ -39030,6 +39030,37 @@ body[data-ds-dark-theme] .bt-scrim{background:rgba(0,0,0,.5)}
 }
 @keyframes bt-page-in{from{transform:translateX(12px)}}
 @keyframes bt-page-out{from{transform:translateX(-12px)}}
+/* A page change as a view transition (page-transition.js): only the title, the back button,
+   the head actions and guide, the tab row and the page are captured, while the rail, the dialog and
+   everything behind it stay live. The old page holds the screen until the new one renders.
+   Boxes move on the shape spring; the pictures only fade, and the page shifts the way it went. */
+:root.bt-page-move{view-transition-name:none}
+:root.bt-page-move::view-transition{pointer-events:none}
+:root.bt-page-move .bt-settings-head h2{view-transition-name:bt-set-title}
+:root.bt-page-move .bt-settings-head>.bt-icon-btn{view-transition-name:bt-set-back}
+:root.bt-page-move .bt-settings-head .bt-settings-actions{view-transition-name:bt-set-actions}
+:root.bt-page-move .bt-settings-head .bt-tour-trigger{view-transition-name:bt-set-guide}
+:root.bt-page-move .bt-settings-anchors{view-transition-name:bt-set-tabs}
+:root.bt-page-move :is(.bt-settings-main>.bt-settings-page,.bt-settings-usage:not([data-off])){view-transition-name:bt-set-page}
+:root.bt-page-move::view-transition-group(*){animation-duration:${SPRING_SHAPE.duration}ms;animation-timing-function:${SPRING_SHAPE.easing}}
+:root.bt-page-move::view-transition-group(bt-set-page){overflow:clip}
+:root.bt-page-move::view-transition-old(bt-set-title),:root.bt-page-move::view-transition-new(bt-set-title),:root.bt-page-move::view-transition-old(bt-set-actions),:root.bt-page-move::view-transition-new(bt-set-actions){width:auto;height:100%;object-fit:none}
+:root.bt-page-move::view-transition-old(bt-set-actions),:root.bt-page-move::view-transition-new(bt-set-actions){left:auto;right:0}
+:root.bt-page-move::view-transition-old(*),:root.bt-page-move::view-transition-new(*){mix-blend-mode:plus-lighter;animation-duration:.2s;animation-timing-function:ease;animation-fill-mode:both}
+:root.bt-page-move::view-transition-old(*){animation-name:bt-vt-out}
+:root.bt-page-move::view-transition-new(*){animation-name:bt-fade}
+:root.bt-page-move::view-transition-old(bt-set-page){animation:bt-vt-out .14s ease-out both}
+:root.bt-page-move::view-transition-new(bt-set-page){animation:bt-fade .22s ease-out both,bt-vt-from ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both}
+:root.bt-page-move:is([data-bt-page-move=in],[data-bt-page-move=out])::view-transition-old(bt-set-page){animation:bt-vt-out .16s ease-out both,bt-vt-to ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} both}
+:root.bt-page-move[data-bt-page-move=in]::view-transition-image-pair(bt-set-page){--bt-vt-from:24px 0;--bt-vt-to:-24px 0}
+:root.bt-page-move[data-bt-page-move=out]::view-transition-image-pair(bt-set-page){--bt-vt-from:-24px 0;--bt-vt-to:24px 0}
+:root.bt-page-move[data-bt-page-move=down]::view-transition-image-pair(bt-set-page){--bt-vt-from:0 10px}
+:root.bt-page-move[data-bt-page-move=up]::view-transition-image-pair(bt-set-page){--bt-vt-from:0 -10px}
+:root.bt-page-move[data-bt-page-move=right]::view-transition-image-pair(bt-set-page){--bt-vt-from:16px 0}
+:root.bt-page-move[data-bt-page-move=left]::view-transition-image-pair(bt-set-page){--bt-vt-from:-16px 0}
+@keyframes bt-vt-out{to{opacity:0}}
+@keyframes bt-vt-from{from{translate:var(--bt-vt-from,0 0)}}
+@keyframes bt-vt-to{to{translate:var(--bt-vt-to,0 0)}}
 .bt-settings-close{position:absolute;top:20px;right:20px;width:32px;height:32px;border-radius:50%;border:0;background:var(--bt-hover);color:var(--bt-ink-2);display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0}
 .bt-settings-close:hover{background:var(--bt-active);color:var(--bt-ink)}
 .bt-settings-form{display:flex;flex-direction:column;gap:20px}
@@ -60249,9 +60280,9 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   }, [sessionId, preview]);
   const rowsKey = range === void 0 ? void 0 : `${sessionId}:${range.from}:${range.to ?? ""}:${range.anchor ?? ""}`;
   const [view, setView] = (0, import_react54.useState)(() => rowsKey === void 0 ? null : lruGet(settledRows, rowsKey) ?? null);
-  const quiet = view?.open === true && view.active !== true;
-  const quietRevision = useRoster?.((value) => quiet ? value.revision : void 0);
-  const quietKey = quiet ? quietRevision ?? roster.revision : void 0;
+  const quiet2 = view?.open === true && view.active !== true;
+  const quietRevision = useRoster?.((value) => quiet2 ? value.revision : void 0);
+  const quietKey = quiet2 ? quietRevision ?? roster.revision : void 0;
   (0, import_react54.useEffect)(() => {
     if (rowsKey === void 0) return void 0;
     const known = lruGet(settledRows, rowsKey);
@@ -61984,11 +62015,11 @@ function TeamSidebar(props) {
     window.addEventListener("resize", onResize2);
     return () => window.removeEventListener("resize", onResize2);
   }, []);
-  const quiet = (on) => {
+  const quiet2 = (on) => {
     if (on) document.documentElement.setAttribute("data-bt-collapsing", "");
     else document.documentElement.removeAttribute("data-bt-collapsing");
   };
-  (0, import_react58.useEffect)(() => () => quiet(false), []);
+  (0, import_react58.useEffect)(() => () => quiet2(false), []);
   (0, import_react58.useLayoutEffect)(() => {
     if (typeof document === "undefined" || typeof actions.toggleSidebar !== "function") return void 0;
     const scope = retryScope.current;
@@ -62010,18 +62041,18 @@ function TeamSidebar(props) {
       clearTimeout(requestLapse.current);
       requested.current = false;
       collapseRetries.current = 0;
-      quiet(false);
+      quiet2(false);
       return void 0;
     }
     if (requested.current || collapseRetries.current >= MAX_COLLAPSE_RETRIES) return void 0;
     collapseRetries.current += 1;
     requested.current = true;
-    quiet(true);
+    quiet2(true);
     actions.toggleSidebar();
     clearTimeout(requestLapse.current);
     requestLapse.current = setTimeout(() => {
       requested.current = false;
-      quiet(false);
+      quiet2(false);
       setLapsed((value) => value + 1);
     }, 300);
     return void 0;
@@ -62996,6 +63027,92 @@ var BOT_MODELS_CSS = `
 .bt-bm-out[data-state=failed]{color:var(--bt-danger)}
 .bt-bm-summary .bt-set-copy>span{font-size:12px;line-height:16px;color:var(--bt-ink-2)}
 `;
+
+// src/client/page-transition.js
+var PAGE_MOVING = "bt-page-move";
+var PAGE_MOVE = "data-bt-page-move";
+var PAGE_LOADING = "data-page-loading";
+var LAND_MS = 300;
+var quiet = (promise) => {
+  promise?.catch?.(() => {
+  });
+};
+function pageMove(from, to) {
+  if (!from || !to || from.key === to.key) return null;
+  if (from.nav !== to.nav) return to.navIndex >= from.navIndex ? "down" : "up";
+  if (to.depth !== from.depth) return to.depth > from.depth ? "in" : "out";
+  if (from.tab >= 0 && to.tab >= 0 && from.tab !== to.tab) return to.tab > from.tab ? "right" : "left";
+  return "swap";
+}
+function pageTransition(doc = globalThis.document) {
+  let current2 = null;
+  const root = () => doc.documentElement;
+  const settle = (entry, move) => {
+    if (!entry?.resolve) return;
+    clearTimeout(entry.timer);
+    entry.watch?.disconnect();
+    const resolve2 = entry.resolve;
+    entry.resolve = null;
+    if (move && current2 === entry) root().setAttribute(PAGE_MOVE, move);
+    else entry.transition?.skipTransition?.();
+    resolve2();
+  };
+  const start = (update) => {
+    if (typeof doc?.startViewTransition !== "function" || reducedMotion()) {
+      update();
+      return;
+    }
+    settle(current2, null);
+    const entry = { transition: null, resolve: null, timer: 0, move: null, watch: null };
+    current2 = entry;
+    root().classList.add(PAGE_MOVING);
+    root().removeAttribute(PAGE_MOVE);
+    try {
+      entry.transition = doc.startViewTransition(() => {
+        update();
+        return new Promise((resolve2) => {
+          entry.resolve = resolve2;
+          entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS);
+        });
+      });
+    } catch {
+      current2 = null;
+      root().classList.remove(PAGE_MOVING);
+      update();
+      return;
+    }
+    quiet(entry.transition.ready);
+    quiet(entry.transition.updateCallbackDone);
+    const done = () => {
+      if (current2 !== entry) return;
+      current2 = null;
+      root().classList.remove(PAGE_MOVING);
+      root().removeAttribute(PAGE_MOVE);
+    };
+    entry.transition.finished.then(done, done);
+  };
+  const land = (move, box) => {
+    const entry = current2;
+    if (!entry?.resolve) return;
+    const loading = () => box?.querySelector?.(`[${PAGE_LOADING}]`) != null;
+    if (!move || !loading() || typeof MutationObserver !== "function") {
+      settle(entry, move);
+      return;
+    }
+    entry.move = move;
+    entry.watch?.disconnect();
+    entry.watch = new MutationObserver(() => {
+      if (!loading()) settle(entry, move);
+    });
+    entry.watch.observe(box, { childList: true, subtree: true });
+  };
+  return {
+    start,
+    land,
+    // Whether a change is waiting for its page to render.
+    pending: () => Boolean(current2?.resolve)
+  };
+}
 
 // src/client/feedback.js
 var import_react60 = require("react");
@@ -80601,7 +80718,7 @@ function partAt(box) {
 var SCROLL_KEYS = /* @__PURE__ */ new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
 var reducedMotion2 = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
 var OWN_HEAD_PARTS = /* @__PURE__ */ new Set(["groups", "schedules", "capabilities", "feedback"]);
-function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false, dsh }) {
+function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh }) {
   const [error, setError] = (0, import_react91.useState)("");
   const [palette, setPalette] = (0, import_react91.useState)(false);
   const [paletteFailures, setPaletteFailures] = (0, import_react91.useState)(0);
@@ -80613,6 +80730,17 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
   const tourNonceRef = (0, import_react91.useRef)(1);
   const tourRef = (0, import_react91.useRef)(tour);
   tourRef.current = tour;
+  const transition = (0, import_react91.useMemo)(() => pageTransition(), []);
+  const routeRef = (0, import_react91.useRef)({ page, id });
+  routeRef.current = { page, id };
+  const actions = (0, import_react91.useMemo)(() => {
+    const openSettings = (nextPage = "general", nextId = null) => {
+      const now3 = routeRef.current;
+      if (tourRef.current || now3.page === nextPage && (now3.id ?? null) === nextId) return hostActions.openSettings(nextPage, nextId);
+      transition.start(() => hostActions.openSettings(nextPage, nextId));
+    };
+    return new Proxy(hostActions, { get: (target, key) => key === "openSettings" ? openSettings : target[key] });
+  }, [hostActions, transition]);
   const update = useUpdate?.((value) => value) ?? {};
   const close = (0, import_react91.useCallback)(() => {
     if (tourRef.current?.mode === "full") markTourSeen();
@@ -80960,7 +81088,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     scrollToPart(key, true);
     if (key !== shown) {
       anchored.current = key;
-      actions.openSettings(key);
+      hostActions.openSettings(key);
     }
   };
   const onAnchorKeyDown = (event) => {
@@ -80978,10 +81106,24 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
     goPart(nextKey);
     anchors.box.current?.querySelector?.(`#bt-anchor-${nextKey}`)?.focus?.({ preventScroll: true });
   };
-  const depthRef = (0, import_react91.useRef)({ key: pageKey, depth, move: "up" });
-  if (depthRef.current.key !== pageKey) {
-    depthRef.current = { key: pageKey, depth, move: depth > depthRef.current.depth ? "in" : depth < depthRef.current.depth ? "out" : "up" };
+  const railOrder = [
+    ...groups.filter((group) => group.section !== "last").map((group) => group.id),
+    ...extra.map((row) => `dsh:${row.id}`),
+    ...groups.filter((group) => group.section === "last").map((group) => group.id)
+  ];
+  const place = { key: pageKey, nav: navKey, navIndex: railOrder.indexOf(navKey), depth, tab: tabbed ? partKeys.indexOf(shown) : -1 };
+  const moveRef = (0, import_react91.useRef)({ place, move: null, held: false });
+  if (moveRef.current.place.key !== pageKey) {
+    moveRef.current = { place, move: pageMove(moveRef.current.place, place), held: transition.pending() };
   }
+  const dataMove = moveRef.current.held ? void 0 : moveRef.current.move ?? void 0;
+  const landed = (0, import_react91.useRef)(pageKey);
+  (0, import_react91.useLayoutEffect)(() => {
+    const moved = landed.current !== pageKey;
+    landed.current = pageKey;
+    transition.land(moved ? moveRef.current.move ?? "swap" : null, dialogRef.current?.querySelector(".bt-settings-main"));
+  }, [page, id, pageKey, transition]);
+  (0, import_react91.useEffect)(() => () => transition.land(null), [transition]);
   const [usageOpened, setUsageOpened] = (0, import_react91.useState)(shown === "usage");
   if (shown === "usage" && !usageOpened) setUsageOpened(true);
   const errorLine = error ? (0, import_react91.createElement)(
@@ -81112,7 +81254,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
           key: pageKey,
           ref: scrollRef,
           className: "bt-settings-scroll bt-settings-page bt-settings-parts",
-          "data-move": depthRef.current.move,
+          "data-move": dataMove,
           "data-page": shown,
           onScroll: onPartsScroll,
           onWheel: takeOver,
@@ -81152,7 +81294,7 @@ function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false,
         id: tabbed ? `bt-tabpanel-${shown}` : void 0,
         "aria-labelledby": tabbed ? `bt-anchor-${shown}` : void 0,
         className: tabbed ? "bt-settings-scroll bt-settings-page bt-settings-parts" : "bt-settings-scroll bt-settings-page",
-        "data-move": depthRef.current.move,
+        "data-move": dataMove,
         "data-page": shown,
         onWheel: takeOver,
         onTouchMove: takeOver,
@@ -85577,7 +85719,7 @@ function closingReplyText(chat, turn) {
   if (closing === null) return "";
   return (closing.blocks ?? []).filter((block) => block.kind === "text" && block.text.trim() !== "").map((block) => block.text).join("\n\n");
 }
-function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
+function turnDetector({ loud = 0.12, quiet: quiet2 = 0.06, quietMs = 1200 } = {}) {
   let spokeAt = 0;
   let quietSince = 0;
   return (level, now3) => {
@@ -85587,7 +85729,7 @@ function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
       return "speech";
     }
     if (!spokeAt) return "waiting";
-    if (level < quiet) quietSince ||= now3;
+    if (level < quiet2) quietSince ||= now3;
     return quietSince && now3 - quietSince >= quietMs ? "done" : "speech";
   };
 }

@@ -1,4 +1,4 @@
-import { Component, createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, createElement as h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { isMainOf } from './sources.js'
 import { ApiIcon, BlocksIcon, CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ClockIcon, CloseIcon, CompassIcon, ConnectorIcon, GlobeIcon, InfoIcon, KeyboardIcon, LayersIcon, MonitorIcon, OverviewIcon, PaletteIcon, PersonIcon, PhoneIcon, PlusIcon, PuzzleIcon, SearchIcon, SendIcon, ShieldIcon, SlidersIcon, TerminalIcon, WaveIcon, SETTINGS_ICONS } from './icons.js'
 import { IconAgentPresetOutlineMedium, IconArchiveOutlineMedium, IconSettingsOutlineMedium, IconUserOutlineMedium } from './dsh-primitives.js'
@@ -9,6 +9,7 @@ import { settingsOwnsKeyboard, useCloseLayer, useEscape } from './overlay-hooks.
 export { settingsOwnsKeyboard }
 import { Choice, Segmented, SelectMenu, SettingRow as SetRow, SettingSection as SetSection, Switch } from './ui/controls.js'
 import { useGlide } from './motion.js'
+import { pageMove, pageTransition } from './page-transition.js'
 import { KeyIcon } from './secret-card.js'
 import { FeedbackIcon } from './feedback.js'
 import { SettingsTour, canAutoStartTour, hasSectionTour, markTourSeen } from './settings-tour.js'
@@ -556,7 +557,7 @@ const reducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.
 const OWN_HEAD_PARTS = new Set(['groups', 'schedules', 'capabilities', 'feedback'])
 
 // While `leaving`, the dialog plays its exit and takes no input.
-export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving = false, dsh }) {
+export function SettingsDialog({ page, id, roster, actions: hostActions, useUpdate, leaving = false, dsh }) {
   const [error, setError] = useState('')
   const [palette, setPalette] = useState(false)
   const [paletteFailures, setPaletteFailures] = useState(0)
@@ -568,6 +569,20 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const tourNonceRef = useRef(1)
   const tourRef = useRef(tour)
   tourRef.current = tour
+  // Every move to another page, from the rail or from a page, runs as one view transition
+  // (page-transition.js). A walkthrough moves the page under its own spotlight, so its
+  // steps change in place.
+  const transition = useMemo(() => pageTransition(), [])
+  const routeRef = useRef({ page, id })
+  routeRef.current = { page, id }
+  const actions = useMemo(() => {
+    const openSettings = (nextPage = 'general', nextId = null) => {
+      const now = routeRef.current
+      if (tourRef.current || (now.page === nextPage && (now.id ?? null) === nextId)) return hostActions.openSettings(nextPage, nextId)
+      transition.start(() => hostActions.openSettings(nextPage, nextId))
+    }
+    return new Proxy(hostActions, { get: (target, key) => (key === 'openSettings' ? openSettings : target[key]) })
+  }, [hostActions, transition])
   const update = useUpdate?.(value => value) ?? {}
   const close = useCallback(() => {
     if (tourRef.current?.mode === 'full') markTourSeen()
@@ -944,7 +959,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     scrollToPart(key, true)
     if (key !== shown) {
       anchored.current = key
-      actions.openSettings(key)
+      hostActions.openSettings(key)
     }
   }
   const onAnchorKeyDown = (event) => {
@@ -963,10 +978,27 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
     anchors.box.current?.querySelector?.(`#bt-anchor-${nextKey}`)?.focus?.({ preventScroll: true })
   }
 
-  const depthRef = useRef({ key: pageKey, depth, move: 'up' })
-  if (depthRef.current.key !== pageKey) {
-    depthRef.current = { key: pageKey, depth, move: depth > depthRef.current.depth ? 'in' : depth < depthRef.current.depth ? 'out' : 'up' }
+  // Where the page sits: its rail entry, its level and its tab. A change of page takes
+  // the way from the last place; a page that mounts inside a view transition leaves the
+  // motion to it, so its own entrance below does not play twice.
+  const railOrder = [
+    ...groups.filter(group => group.section !== 'last').map(group => group.id),
+    ...extra.map(row => `dsh:${row.id}`),
+    ...groups.filter(group => group.section === 'last').map(group => group.id),
+  ]
+  const place = { key: pageKey, nav: navKey, navIndex: railOrder.indexOf(navKey), depth, tab: tabbed ? partKeys.indexOf(shown) : -1 }
+  const moveRef = useRef({ place, move: null, held: false })
+  if (moveRef.current.place.key !== pageKey) {
+    moveRef.current = { place, move: pageMove(moveRef.current.place, place), held: transition.pending() }
   }
+  const dataMove = moveRef.current.held ? undefined : moveRef.current.move ?? undefined
+  const landed = useRef(pageKey)
+  useLayoutEffect(() => {
+    const moved = landed.current !== pageKey
+    landed.current = pageKey
+    transition.land(moved ? moveRef.current.move ?? 'swap' : null, dialogRef.current?.querySelector('.bt-settings-main'))
+  }, [page, id, pageKey, transition])
+  useEffect(() => () => transition.land(null), [transition])
   // Usage stays mounted from its first visit until Settings closes: coming back to it
   // shows the same page at once instead of loading it again. Meanwhile it keeps its
   // rendered state off screen (content-visibility).
@@ -1073,7 +1105,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         key: pageKey,
         ref: scrollRef,
         className: 'bt-settings-scroll bt-settings-page bt-settings-parts',
-        'data-move': depthRef.current.move,
+        'data-move': dataMove,
         'data-page': shown,
         onScroll: onPartsScroll,
         onWheel: takeOver,
@@ -1103,7 +1135,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
       id: tabbed ? `bt-tabpanel-${shown}` : undefined,
       'aria-labelledby': tabbed ? `bt-anchor-${shown}` : undefined,
       className: tabbed ? 'bt-settings-scroll bt-settings-page bt-settings-parts' : 'bt-settings-scroll bt-settings-page',
-      'data-move': depthRef.current.move,
+      'data-move': dataMove,
       'data-page': shown,
       onWheel: takeOver,
       onTouchMove: takeOver,

@@ -271,6 +271,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 
 - 共用原语：`useGlide`、`Segmented`、`useFlip`、`useMorph`、`useLinger`、`stepMenuFocus`、`bt-veil-in`。
 - 入退场：`bt-pop-drop` / `bt-pop-lift` → `bt-pop-out`（菜单与下拉）；`bt-dialog-rise` → `bt-dialog-sink`（对话框）。关键帧仅操作独立 `translate` / `scale`，不覆盖 `transform`。
+- 设置页切换（`page-transition.js`）：换页走 View Transition，旧页留在屏上直到新页渲染完（含懒加载代码块，最多等 300ms），不出现空白或「Loading…」占位。标题、返回键、页头操作、标签栏、页面各自从旧位置变形到新位置（弹簧 `SPRING_SHAPE`），画面只做透明度交叉淡化；页面按去向位移：进下一级从右推入、返回从左，沿侧栏上下 10px，沿标签左右 16px。只命名这几个元素，侧栏与对话框保持实时；减少动态效果时直接切换。
 
 ### 9.4 性能与减少动态效果
 

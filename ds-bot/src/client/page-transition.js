@@ -1,0 +1,99 @@
+import { reducedMotion } from './effects.js'
+
+// A Settings page change runs as a view transition. The browser keeps the old page on
+// screen until the new one has rendered, so a slow mount never shows an empty pane (#2618),
+// and the title, the tab row and the page each move from where they were to where they
+// land. The root's class names those elements only while a change runs, and its attribute
+// says which way the change goes (styles.js).
+export const PAGE_MOVING = 'bt-page-move'
+export const PAGE_MOVE = 'data-bt-page-move'
+// A page whose code is still loading marks its placeholder with this attribute; the old
+// page waits for it, so the change lands on the page and not on the placeholder.
+export const PAGE_LOADING = 'data-page-loading'
+// The longest the old page holds the screen while the new one mounts.
+const LAND_MS = 300
+
+const quiet = promise => { promise?.catch?.(() => {}) }
+
+// Which way a page change goes: one level in or back out, along the rail, or along the
+// tab row of one domain. `null` when the page stays.
+export function pageMove(from, to) {
+  if (!from || !to || from.key === to.key) return null
+  if (from.nav !== to.nav) return to.navIndex >= from.navIndex ? 'down' : 'up'
+  if (to.depth !== from.depth) return to.depth > from.depth ? 'in' : 'out'
+  if (from.tab >= 0 && to.tab >= 0 && from.tab !== to.tab) return to.tab > from.tab ? 'right' : 'left'
+  return 'swap'
+}
+
+export function pageTransition(doc = globalThis.document) {
+  let current = null
+  const root = () => doc.documentElement
+  // Lets the transition go on with the new page, or drops it when nothing moved.
+  const settle = (entry, move) => {
+    if (!entry?.resolve) return
+    clearTimeout(entry.timer)
+    entry.watch?.disconnect()
+    const resolve = entry.resolve
+    entry.resolve = null
+    if (move && current === entry) root().setAttribute(PAGE_MOVE, move)
+    else entry.transition?.skipTransition?.()
+    resolve()
+  }
+  const start = (update) => {
+    if (typeof doc?.startViewTransition !== 'function' || reducedMotion()) {
+      update()
+      return
+    }
+    // A newer change takes over: the browser skips the older transition.
+    settle(current, null)
+    const entry = { transition: null, resolve: null, timer: 0, move: null, watch: null }
+    current = entry
+    root().classList.add(PAGE_MOVING)
+    root().removeAttribute(PAGE_MOVE)
+    try {
+      entry.transition = doc.startViewTransition(() => {
+        update()
+        return new Promise((resolve) => {
+          entry.resolve = resolve
+          entry.timer = setTimeout(() => settle(entry, entry.move), LAND_MS)
+        })
+      })
+    } catch {
+      current = null
+      root().classList.remove(PAGE_MOVING)
+      update()
+      return
+    }
+    quiet(entry.transition.ready)
+    quiet(entry.transition.updateCallbackDone)
+    const done = () => {
+      if (current !== entry) return
+      current = null
+      root().classList.remove(PAGE_MOVING)
+      root().removeAttribute(PAGE_MOVE)
+    }
+    entry.transition.finished.then(done, done)
+  }
+  // The new route has rendered in `box`; `move` names the way the page went, null if it
+  // stayed. A page still loading its code keeps the old one up until it is in, or until
+  // the change has waited LAND_MS in all.
+  const land = (move, box) => {
+    const entry = current
+    if (!entry?.resolve) return
+    const loading = () => box?.querySelector?.(`[${PAGE_LOADING}]`) != null
+    if (!move || !loading() || typeof MutationObserver !== 'function') {
+      settle(entry, move)
+      return
+    }
+    entry.move = move
+    entry.watch?.disconnect()
+    entry.watch = new MutationObserver(() => { if (!loading()) settle(entry, move) })
+    entry.watch.observe(box, { childList: true, subtree: true })
+  }
+  return {
+    start,
+    land,
+    // Whether a change is waiting for its page to render.
+    pending: () => Boolean(current?.resolve),
+  }
+}

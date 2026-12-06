@@ -115,6 +115,10 @@ export function SettingsDialog(props) {
         mod.BotModelsPage?.preload?.()
         mod.ProvidersPage?.preload?.()
         mod.ShortcutsPage?.preload?.()
+        // One level into Team: a Bot's or a group's page, and New Bot.
+        mod.BotSettingsForm?.preload?.()
+        mod.GroupSettingsForm?.preload?.()
+        mod.CreateBot?.preload?.()
       })
       .catch(() => {})
   }, 120, 400), [])
