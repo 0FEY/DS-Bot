@@ -57,6 +57,7 @@ export const state = {
   packaged: false,
   // No page of the browser comes through.
   rejectLoads: false,
+  holdLoads: false,
   // The cookies of the browser: the Host's address keeps one after the launch URL was used.
   cookies: [],
   paths: {},
@@ -137,6 +138,12 @@ export class FakeWindow extends EventEmitter {
       const token = parsed.searchParams.get('token')
       if (token !== null) state.cookies.push({ name: 'dsh-auth', value: token, domain: parsed.hostname, path: '/' })
     } catch { /* a page without an address of its own */ }
+    // A page that hangs on its first load: the load ends only when its renderer goes.
+    if (state.holdLoads) {
+      await new Promise((_resolve, reject) => {
+        this.webContents.once('render-process-gone', () => { reject(Object.assign(new Error('ERR_ABORTED (-3)'), { code: 'ERR_ABORTED', errno: -3 })) })
+      })
+    }
     // The window is on the screen once its first page is there.
     if (!this.ready) {
       this.ready = true

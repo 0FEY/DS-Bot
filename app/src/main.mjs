@@ -2168,8 +2168,9 @@ function createWindow() {
   let mainNavigation = 0
   let triedRendererRecovery = false
   let recoveryFailure
+  // The first load of the Host's page counts too: a page can hang before it comes through.
   const canRecover = () => mainWindow === win && !win.isDestroyed() && !contents.isDestroyed()
-    && hostReady && !failed && !stopping && !relaunching && copying === undefined && !shell.isQuitting() && !shell.isSessionEnding()
+    && (hostReady || bootstrap !== undefined) && !failed && !stopping && !relaunching && copying === undefined && !shell.isQuitting() && !shell.isSessionEnding()
   const stableRenderer = () => mainReadySince !== undefined && performance.now() - mainReadySince >= MAIN_RENDERER_STABLE_MS
   const showRecoveryFailure = () => {
     if (recoveryFailure === undefined || mainReady || !canRecover() || !windowShown() || !startWindow.revealed) return
@@ -2468,8 +2469,8 @@ function reloadTeamView(win, onFailure) {
 // used again only when no browser carried it at all, so that a token is never spent twice.
 async function connectHost(win) {
   if (hostReady) { await win.loadURL(`${origin}/`); return }
-  // The first load of the Host decides how this window comes in.
-  if (bootstrap !== undefined) await bootstrap
+  // The first load of the Host decides how this window comes in, unless its renderer is gone.
+  if (bootstrap !== undefined && !win.webContents.isCrashed?.()) await bootstrap
   if (hostReady) { await win.loadURL(`${origin}/`); return }
   // The first load never came through. The cookie may be there anyway: it belongs to the
   // session of the browser, which outlives the window.
