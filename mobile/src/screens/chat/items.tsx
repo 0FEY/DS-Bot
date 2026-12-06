@@ -81,7 +81,7 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
   const rowSessionId = item.sessionId ?? sessionId
   const authorBotId = item.botId ?? author?.id
   const wholeFile = item.file?.attachmentId !== undefined ? item.file : item.whole?.file?.attachmentId !== undefined ? item.whole.file : undefined
-  const chips = (item.fileRefs ?? item.files ?? []).map((file, index) => {
+  const chips = [...(item.fileRefs ?? []), ...(item.files ?? [])].map((file, index) => {
     const extMeta = [(file.name.split('.').pop() ?? '').toUpperCase(), file.bytes !== undefined ? `${Math.max(1, Math.round(file.bytes / 1024))} KB` : ''].filter(Boolean).join(' · ')
     const subMeta = file.description && file.description !== '' ? file.description : extMeta
     const canAct = file.attachmentId !== undefined || file.seq !== undefined
