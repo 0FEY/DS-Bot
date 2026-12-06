@@ -3721,7 +3721,7 @@ export function install(rt) {
       if (blockedIdx !== -1 && group.slice(0, blockedIdx).some(entry => !entry.active && entry.error === undefined)) {
         retryNeeded = true
       }
-      const ready = group.slice(blockedIdx + 1)
+      let ready = group.slice(blockedIdx + 1)
       if (ready.length === 0) continue
 
       // Re-verify destination after async source resolution: if the destination started
@@ -3735,7 +3735,8 @@ export function install(rt) {
         continue
       }
 
-      for (const entry of ready) activeHeldSources.add(entry.sessionId)
+      const locked = ready
+      for (const entry of locked) activeHeldSources.add(entry.sessionId)
       try {
         // Re-arm tool-history recovery on `target` before delivering handoffs or held
         // input so a retry after new-part init failure or host restart keeps the 1-attempt
@@ -3755,7 +3756,6 @@ export function install(rt) {
         // Distinct interrupted primary requests stay separate handoffs (preserving full
         // source transcripts and reply routing); trailing non-resuming hops consolidate.
         if (pendingHandoffs.length > 0) {
-          let handoffDeferred = false
           for (const { entries, newest, resumedEntry, mergedMeta } of planPendingHandoffs(pendingHandoffs)) {
             const delivered = await ensureHandoffDelivered(newest.sessionId, newest.owner, target, {
               metaOverride: mergedMeta,
@@ -3764,7 +3764,12 @@ export function install(rt) {
             })
             if (!delivered) {
               retryNeeded = true
-              handoffDeferred = true
+              if (newest.sourceCorrupt === true) {
+                // Keep the unreadable part pending without blocking the newer suffix.
+                ready = ready.slice(ready.indexOf(newest) + 1)
+                continue
+              }
+              ready = []
               break
             }
             for (const entry of entries) {
@@ -3780,7 +3785,7 @@ export function install(rt) {
             }
             await rt.save()
           }
-          if (handoffDeferred) continue
+          if (ready.length === 0) continue
         }
 
         // Resolve competing copies across successive source parts so a newer merged
@@ -3833,7 +3838,7 @@ export function install(rt) {
         rt.warn('ds-bot: input kept in parts targeting %s was not handed on: %s', target, error)
         continue
       } finally {
-        for (const entry of ready) activeHeldSources.delete(entry.sessionId)
+        for (const entry of locked) activeHeldSources.delete(entry.sessionId)
       }
 
       for (const { sessionId, owner } of ready) {

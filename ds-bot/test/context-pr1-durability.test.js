@@ -1426,6 +1426,22 @@ test('held recovery does not use an unrelated receipt for a corrupt part in a ch
   assert.equal(host.archived.some(([id]) => id === 'b'), false)
 })
 
+test('held recovery forwards newer saved input past an unconfirmed corrupt handoff (#3349)', async (t) => {
+  const host = await makeCorruptHandoffChain(t)
+  host.agentOf('s1').inbox.append('next-turn', createUserMessage({
+    content: [{ type: 'text', text: 'newer saved request' }],
+    source: { kind: 'user', transferId: 'newer-request' },
+  }))
+  await host.rt.save()
+  await host.rt.heldBack()
+  await host.rt.heldBack()
+
+  assert.deepEqual(host.agentOf('s2').inbox.nextTurn.map(message => message.content[0].text), ['newer saved request'])
+  assert.deepEqual(host.agentOf('s1').inbox.nextTurn, [])
+  assert.equal(host.state().switching.b?.handoffPending, true)
+  assert.deepEqual(host.archived.map(([id]) => id), ['s1'])
+})
+
 test('ensureHandoffDelivered still flushes fresh.session when handoff already exists in memory (inbox or deriveMessages) with no held input', async (t) => {
   // 1) Handoff sits in fresh.inbox after an initial flush failure, with ZERO held user input.
   {
