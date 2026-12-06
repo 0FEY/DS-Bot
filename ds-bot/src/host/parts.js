@@ -4123,6 +4123,15 @@ export function install(rt) {
         }
         throw error
       }
+      // #732: register the outgoing part's owner before archiving it. indexSessions
+      // rebuilds pastOwners from the state's segments alone, so any save between the
+      // move commit and the archive could otherwise leave a lookup without an owner
+      // for the archived part — exactly the window an external gateway hits when it
+      // resolves the old Session after seeing it archived.
+      rt.pastOwners?.set?.(agent.id, {
+        ...(job.botId !== undefined ? { botId: job.botId } : {}),
+        ...(job.roomId !== undefined ? { roomId: job.roomId } : {}),
+      })
       await ctx.workspaceRegistry.archiveSession(agent.id, { stopActivity: true })
         .then(() => {
           finishMove?.()
@@ -4139,6 +4148,33 @@ export function install(rt) {
           job.kept = true
           rt.warn('ds-bot: earlier part %s not archived: %s', agent.id, error)
         })
+      // #732: the part switch itself succeeded once the fresh part exists and carries
+      // the input — even when archiving the old part failed transiently (a retry
+      // archives it later). Consumers of DSH's turn stream otherwise only see a
+      // blocked turn and an archived Session; one explicit handoff event on the
+      // external API's event stream tells them where the conversation went.
+      if (job.moved && job.kept !== true) {
+        const reason = job.overflow ? 'overflow'
+          : job.contentBlocked ? 'content-blocked'
+          : job.manualClean ? 'manual-clean'
+          : job.runtimeLost ? 'runtime-lost'
+          : job.toolHistoryRepair ? 'tool-history-repair'
+          : job.folder ? 'folder'
+          : job.engine ? 'engine'
+          : job.cutoff ? 'cutoff'
+          : job.preset ? 'preset'
+          : job.failed !== undefined ? 'failure' : 'switch'
+        try {
+          rt.apiEmitGlobal?.('bot.part-switched', {
+            ...(job.botId !== undefined ? { botId: job.botId } : {}),
+            ...(job.roomId !== undefined ? { roomId: job.roomId } : {}),
+            fromSessionId: agent.id,
+            toSessionId: job.next ?? currentOf(job),
+            ...(job.partNumber !== undefined ? { part: job.partNumber } : {}),
+            reason,
+          })
+        } catch { /* event emission never aborts a switch */ }
+      }
     }
   }
 
@@ -4233,6 +4269,7 @@ export function install(rt) {
     const parts = bot === undefined ? partsOf(undefined, room.id)
       : room !== undefined ? partsOf(bot.id, room.id) : partsOfThread(bot.id, agent.id)
     const number = parts.length
+    job.partNumber = number + 1
     const taskEntry = rt.taskBySession?.(agent.id)?.task
     const taskRoom = taskEntry?.roomId !== undefined ? rt.roomOf(taskEntry.roomId) : undefined
     const effectiveRoom = room ?? taskRoom
