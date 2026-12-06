@@ -1,6 +1,19 @@
 // Simplified Chinese (zh) localization for DS Bot client and host messages.
 
 export const ZH = {
+  'Starting': '正在启动',
+  'Ended': '已结束',
+  'View {name}’s group activity': '查看 {name} 的群活动',
+  'Activity for {name}': '{name} 的活动',
+  'Group message': '群消息',
+  'Assignment': '任务',
+  'Recent error': '最近错误',
+  'Execution': '执行过程',
+  'Execution · Step {step}': '执行过程 · 第 {step} 步',
+  'Showing recent activity only.': '仅显示最近的活动。',
+  'Bot output': 'Bot 输出',
+  'Step {step}': '第 {step} 步',
+  'No execution steps recorded yet.': '尚未记录执行步骤。',
   'Could not load earlier messages': '无法加载更早的消息',
   'Message is further back; scroll up to load more': '消息在更早的历史中，向上滚动可继续加载',
   'Message not found in history': '历史记录中未找到该消息',

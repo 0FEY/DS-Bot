@@ -921,7 +921,7 @@ export function install(rt) {
     if (resolved === undefined) return false
     const snapshot = rt.cancelWork?.(resolved.id, { by: 'user', reason, cascadeChildren: true })
     if (snapshot === undefined) return false
-    await rt.abortWorkExecution?.(resolved.id, { reason, by: 'user', cascadeChildren: true }).catch(() => {})
+    await rt.abortWorkExecution?.(snapshot, { reason, by: 'user' }).catch(() => {})
     if (snapshot.to && rt.botOf(snapshot.to) !== undefined && snapshot.state !== 'paused') {
       await sendSilentNote({
         senderName: 'The user',
@@ -1310,7 +1310,7 @@ export function install(rt) {
         const snapshot = rt.cancelWork?.(item.id, { by: sender.id, reason, cascadeChildren: true })
         if (snapshot === undefined) continue
         cancelledRefs.push(snapshot.ref ? `#${snapshot.ref}` : snapshot.id)
-        await rt.abortWorkExecution?.(item.id, { reason, by: sender.id, sender, cascadeChildren: true }).catch(() => {})
+        await rt.abortWorkExecution?.(snapshot, { reason, by: sender.id }).catch(() => {})
         if (snapshot.to && rt.botOf(snapshot.to) !== undefined && snapshot.state !== 'paused') {
           const note = reason || `Work ${snapshot.ref ? `#${snapshot.ref} ` : ''}was cancelled.`
           await sendSilentNote({
@@ -1392,19 +1392,28 @@ export function install(rt) {
         refuse(`${target.name} is not running right now, so there is nothing to stop. Use delegate_work to assign work.`)
       }
       const nonTaskRunning = running.filter(sessionId => !rt.taskOwners?.has(sessionId))
+      const originalTurns = new Map(nonTaskRunning.map(sessionId => [sessionId, rt.live.get(sessionId)?.turn]))
       const why = String(args.reason ?? '').trim() || `Stopped by ${sender.name}; previous turn was ended on purpose.`
       for (const work of openWorks) {
-        rt.cancelWork?.(work.workId, { by: sender.id, reason: why, cascadeChildren: true })
-        await rt.abortWorkExecution?.(work.workId, { reason: why, by: sender.id, sender, cascadeChildren: true }).catch(() => {})
+        const snapshot = rt.cancelWork?.(work.workId, { by: sender.id, reason: why, cascadeChildren: true })
+        if (snapshot === undefined) continue
+        const result = await rt.abortWorkExecution?.(snapshot, { reason: why, by: sender.id }).catch(() => {})
+        for (const { sessionId, turn } of result?.cancelledTurns ?? []) {
+          if (originalTurns.get(sessionId) === turn) originalTurns.delete(sessionId)
+        }
       }
       const places = nonTaskRunning.map(whereOf)
       if (activeTasks.length > 0) {
         await rt.stopAllTasksOfBot?.(target, why, { tasks: activeTasks })
         places.push(`${activeTasks.length} background task${activeTasks.length === 1 ? '' : 's'}`)
       }
-      for (const sessionId of nonTaskRunning) {
+      for (const [sessionId, turn] of originalTurns) {
+        // The work stop may have removed a queued delivery while the original turn kept running.
+        if (rt.live.get(sessionId)?.turn !== turn) continue
         const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
-        agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })
+        if (rt.live.get(sessionId)?.turn === turn) {
+          agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
+        }
       }
       if (places.length === 0 && openWorks.length > 0) {
         places.push(`${openWorks.length} open work${openWorks.length === 1 ? '' : 's'}`)

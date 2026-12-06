@@ -1,6 +1,19 @@
 // French (fr) localization for DS Bot client and DSH settings namespaces.
 
 export const FR = {
+  'Starting': 'Démarrage',
+  'Ended': 'Terminé',
+  'View {name}’s group activity': 'Voir l’activité de groupe de {name}',
+  'Activity for {name}': 'Activité de {name}',
+  'Group message': 'Message du groupe',
+  'Assignment': 'Mission',
+  'Recent error': 'Erreur récente',
+  'Execution': 'Exécution',
+  'Execution · Step {step}': 'Exécution · Étape {step}',
+  'Showing recent activity only.': 'Seule l’activité récente est affichée.',
+  'Bot output': 'Sortie du Bot',
+  'Step {step}': 'Étape {step}',
+  'No execution steps recorded yet.': 'Aucune étape d’exécution n’est encore enregistrée.',
   'Could not load earlier messages': 'Impossible de charger les messages précédents',
   'Message is further back; scroll up to load more': 'Le message est plus ancien ; faites défiler vers le haut pour en charger plus',
   'Message not found in history': 'Message introuvable dans l’historique',

@@ -3822,8 +3822,9 @@ export function install(rt) {
     // re-seed stale evidence that could cancel the newer turn.
     const latest = latestObservedTurn.get(sessionId)
     if (latest !== undefined && (latest.turn !== turn || !latest.active)) return
-    recordTurnDeliveryEvidence(sessionId, turn, { idempotencyKey: deliveryKey })
     const liveEntry = rt.live?.get?.(sessionId)
+    if (Number.isInteger(liveEntry?.turn) && liveEntry.turn >= 0 && liveEntry.turn !== turn) return
+    recordTurnDeliveryEvidence(sessionId, turn, { idempotencyKey: deliveryKey })
     if (liveEntry !== undefined && liveEntry.turn === -1) liveEntry.turn = turn
   }
 
@@ -4140,11 +4141,22 @@ export function install(rt) {
     }
   }
 
-  // Unified work cancellation: atomically stops SQLite work + cancels active DSH agent turn/subagents.
   async function abortWorkExecution(workOrId, { reason = 'Stopped', by, cascadeChildren = false } = {}) {
+    if (Array.isArray(workOrId?.executionSnapshots)) {
+      const results = await Promise.allSettled(workOrId.executionSnapshots.map(work => abortWorkExecution(work, { reason, by })))
+      const completed = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      return {
+        stopped: completed.some(result => result.stopped),
+        work: results[0]?.value?.work,
+        cancelledTurns: completed.flatMap(result => result.cancelledTurns),
+      }
+    }
     const workId = typeof workOrId === 'string' ? workOrId : (workOrId?.workId ?? workOrId?.id)
-    let sessionId = typeof workOrId === 'object' ? (workOrId?.sessionId ?? workOrId?.toSession) : undefined
+    const executionSnapshot = typeof workOrId?.status === 'string' ? workOrId : undefined
+    let sessionId = workOrId?.sessionId ?? workOrId?.toSession
     let settledResult
+    let childExecutions = []
+    const cancelledTurns = []
     if (workId) clearTransientRetryTimer(workId)
 
     const coordDb = typeof rt.existingCoordDb === 'function' ? rt.existingCoordDb() : rt.coordDb
@@ -4153,6 +4165,7 @@ export function install(rt) {
     let ownsExecutionOnSession = workId === undefined
     let legacyDirectCancel = false
     let claimSnapshot
+    let directDeliveryKey
     const ownedSubagentChildIds = new Set()
     const collectCoordSubagentChildren = (targetWorkId) => {
       if (!targetWorkId || !coordDb || coordDb.isClosed?.()) return
@@ -4174,75 +4187,73 @@ export function install(rt) {
         hookCoordDbTimerCleanup(coordDb)
         const existing = coordDb.getWork(workId)
         if (existing) {
-          sessionId ??= rt.resolveLogicalSession?.(existing.logicalAddress) ?? existing.sessionId
+          const execution = existing.status === 'stopped' ? executionSnapshot ?? existing : existing
+          sessionId ??= execution.sessionId ?? rt.resolveLogicalSession?.(execution.logicalAddress)
           collectCoordSubagentChildren(workId)
           let memoryClaim = sessionId ? activeClaims.get(sessionId) : undefined
           const memoryOwnsTurn = memoryClaim?.workId === workId
-          const durableOwnsTurn = existing.status === 'running'
-            && existing.sessionId === sessionId
-            && typeof existing.claimToken === 'string'
-            && typeof existing.activeDeliveryKey === 'string'
-            && Number.isInteger(existing.activeTurn)
+            && (execution.claimToken == null || memoryClaim.claimToken === execution.claimToken)
+            && (execution.activeDeliveryKey == null || memoryClaim.deliveryKey === execution.activeDeliveryKey)
+          // A nested group synthesis can own a ready-queue token without being a scheduler claim.
+          const groupDispatch = execution.kind === 'room_work' && execution.claimOwner === 'groups:round'
+          if ((execution.status === 'running' || execution.status === 'waiting')
+            && sessionId === execution.sessionId
+            && (execution.claimToken == null || groupDispatch)
+            && execution.meta?.activeDelivery?.idempotencyKey === execution.activeDeliveryKey
+            && typeof execution.activeDeliveryKey === 'string' && execution.activeDeliveryKey !== '') {
+            directDeliveryKey = execution.activeDeliveryKey
+          }
+          const durableOwnsTurn = execution.status === 'running'
+            && execution.sessionId === sessionId
+            && !groupDispatch
+            && typeof execution.claimToken === 'string'
+            && typeof execution.activeDeliveryKey === 'string'
+            && Number.isInteger(execution.activeTurn)
           ownsExecutionOnSession = memoryClaim !== undefined ? memoryOwnsTurn : durableOwnsTurn
-          if (!memoryClaim && durableOwnsTurn) {
+          if (!memoryClaim && durableOwnsTurn && hasOpenTurnDeliveryEvidence(sessionId, execution.activeDeliveryKey)) {
             memoryClaim = {
               workId,
-              claimToken: existing.claimToken,
-              claimedRevision: existing.claimedRevision ?? existing.revision,
-              claimedInboxSeq: existing.claimedInboxSeq ?? existing.lastDeliveredSeq ?? 0,
-              deliveryKey: existing.activeDeliveryKey,
-              throughSeq: existing.lastDeliveredSeq ?? existing.claimedInboxSeq ?? 0,
-              logicalAddress: existing.logicalAddress,
+              claimToken: execution.claimToken,
+              claimedRevision: execution.claimedRevision ?? execution.revision,
+              claimedInboxSeq: execution.claimedInboxSeq ?? execution.lastDeliveredSeq ?? 0,
+              deliveryKey: execution.activeDeliveryKey,
+              throughSeq: execution.lastDeliveredSeq ?? execution.claimedInboxSeq ?? 0,
+              logicalAddress: execution.logicalAddress,
             }
             activeClaims.set(sessionId, memoryClaim)
             activeWorkClaims.set(workId, sessionId)
           }
           claimSnapshot = ownsExecutionOnSession && memoryClaim !== undefined
-            ? {
-                memoryClaim,
-                activeTurn: existing.activeTurn,
-                // Cancellation authority requires proof the input was actually committed
-                // (`turn/user-message` evidence). Evidence rows live exactly as long as their
-                // turn is open, so a hit means a turn currently carrying this work's input is
-                // still running. Neither an integer `active_turn` alone (a turn merely STARTED)
-                // nor the work row's surviving fields can prove that — and once the work is
-                // settled first (the `cancelWork` path does), those fields are NULLed, so only
-                // the live evidence can still name the running turn's input.
-                committedInput: hasOpenTurnDeliveryEvidence(sessionId, memoryClaim.deliveryKey),
-              }
+            ? memoryClaim
             : undefined
-          settledResult = coordDb.stopWork(workId, { reason, by, cascadeChildren })
-          for (const childWorkId of settledResult.stoppedChildren ?? []) {
-            clearTransientRetryTimer(childWorkId)
-            collectCoordSubagentChildren(childWorkId)
-          }
-          if (settledResult.settled) emitWorkSettled({ outcome: 'stopped', ...settledResult })
+          const { executionSnapshots, ...result } = coordDb.stopWork(workId, {
+            reason, by, cascadeChildren, captureExecution: cascadeChildren,
+          })
+          settledResult = result
+          childExecutions = executionSnapshots?.filter(child => child.workId !== workId) ?? []
+          if (result.settled) emitWorkSettled({ outcome: 'stopped', ...result })
         } else {
-          // Legacy pre-coordination snapshots carry no SQLite row; preserve their direct cancel path.
-          ownsExecutionOnSession = true
-          legacyDirectCancel = true
+          // Legacy pre-coordination snapshots carry no SQLite row.
+          legacyDirectCancel = executionSnapshot === undefined
         }
       }
 
       if (typeof sessionId === 'string' && sessionId !== '') {
-        // Cancellation authority over the LIVE session requires proof that a turn carrying
-        // this work's committed input is still open: the exact surviving in-memory claim plus
-        // open-turn delivery evidence. Anything less — a durable row alone, a claim released
-        // by a pre-commit terminal event, or a stale steer-cut remnant — means whatever turn
-        // and subagents are running on this session belong to someone else entirely.
+        // An open turn must prove the exact delivery; a durable row only records the attempt.
         const directAuthority = workId === undefined || legacyDirectCancel
-        const ownsLiveCommittedTurn = () => Boolean(
-          ownsExecutionOnSession
-          && claimSnapshot?.memoryClaim !== undefined
-          && claimSnapshot.committedInput === true
-          && activeClaims.get(sessionId) === claimSnapshot.memoryClaim
-          && hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.memoryClaim.deliveryKey),
-        )
+        const ownsLiveCommittedTurn = () => {
+          const claim = activeClaims.get(sessionId)
+          if (claimSnapshot !== undefined && claim === claimSnapshot) {
+            return hasOpenTurnDeliveryEvidence(sessionId, claimSnapshot.deliveryKey)
+          }
+          return claim === undefined && hasOpenTurnDeliveryEvidence(sessionId, directDeliveryKey)
+        }
         // Verify ownership BEFORE touching subagents: when this work owns the live turn, stop
         // the session's subagents; otherwise (e.g. parent turn finished and work is `waiting`
         // on its background helper), stop ONLY subagents provably owned by this work so
         // helpers belonging to another turn are never interrupted.
-        if (directAuthority || ownsLiveCommittedTurn()) {
+        const preAuthorized = directAuthority || ownsLiveCommittedTurn()
+        if (preAuthorized) {
           await rt.stopSubagents?.(sessionId).catch(() => {})
         } else if (workId) {
           for (const childId of rt.subagentsForWork?.(sessionId, workId) ?? []) {
@@ -4252,23 +4263,42 @@ export function install(rt) {
             await rt.stopSubagents?.(sessionId, { workId, childIds: [...ownedSubagentChildIds] }).catch(() => {})
           }
         }
-        const agent = ctx.get?.('agents')?.get?.(sessionId) ?? await rt.resolveAgent?.(sessionId).catch(() => undefined)
+        const matchesWorkInput = msg => workId && (
+          msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId
+          || (directDeliveryKey !== undefined && matchesIdempotency(msg?.source, directDeliveryKey))
+        )
+        const postAuthorized = directAuthority || ownsLiveCommittedTurn()
+        let agent = ctx.get?.('agents')?.get?.(sessionId)
+        let matchingQueuedInput = false
+        if (agent === undefined && !postAuthorized && workId) {
+          // Inspect durable input without loading an unrelated cold session.
+          const inbox = await rt.readSessionInbox?.(sessionId, { allowHydration: false }).catch(() => undefined)
+          agent = inbox?.agent ?? ctx.get?.('agents')?.get?.(sessionId)
+          matchingQueuedInput = [...(inbox?.nextStep ?? []), ...(inbox?.nextTurn ?? [])].some(matchesWorkInput)
+        }
+        let hydrated = false
+        const hydrationAuthorized = directAuthority || ownsLiveCommittedTurn()
+        if (agent === undefined && (hydrationAuthorized || matchingQueuedInput)) {
+          agent = await rt.resolveAgent?.(sessionId).catch(() => undefined)
+          hydrated = agent !== undefined
+        }
         if (agent) {
-          // `stopSubagents` yields the event loop; re-verify everything — the claim may have
-          // been released by its terminal event or a different turn may have started in the
-          // meantime. Only the exact surviving claim on the exact same open turn (with
-          // committed input) still names this work's execution; anything else means there is
-          // no owned turn to cancel and the inbox sweep alone suffices.
+          // A turn can commit or be replaced while subagents stop or the session loads.
           const stillOwnsExecutionOnSession = directAuthority || ownsLiveCommittedTurn()
-          if (stillOwnsExecutionOnSession && agent.status === 'running') {
-            try { agent.cancel?.({ kind: 'hook', reason: 'ds-bot/stopped' }) } catch {}
+          if (stillOwnsExecutionOnSession && agent.status === 'running' && typeof agent.cancel === 'function') {
+            const turn = rt.live?.get?.(sessionId)?.turn
+            try {
+              agent.cancel({ kind: 'hook', reason: 'ds-bot/stopped' }, { keepInbox: true })
+              if (Number.isInteger(turn)) cancelledTurns.push({ sessionId, turn })
+            } catch {}
           }
           try {
+            let removed = false
             for (const msg of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
-              if (workId && (msg?.source?.coordWorkId === workId || msg?.source?.exchangeId === workId)) {
-                try { agent.inbox?.remove?.(msg.id) } catch {}
-              }
+              if (!matchesWorkInput(msg)) continue
+              try { removed = agent.inbox?.remove?.(msg.id) === true || removed } catch {}
             }
+            if (hydrated && removed) await ctx.sessions?.flush?.(agent.session)
           } catch {}
         }
       }
@@ -4290,7 +4320,11 @@ export function install(rt) {
       queueMicrotask(() => void kickScheduler())
     }
 
-    return { stopped: Boolean(settledResult?.settled || sessionId), work: settledResult?.work }
+    if (childExecutions.length > 0) {
+      const children = await abortWorkExecution({ executionSnapshots: childExecutions }, { reason, by })
+      cancelledTurns.push(...children.cancelledTurns)
+    }
+    return { stopped: Boolean(settledResult?.settled || sessionId), work: settledResult?.work, cancelledTurns }
   }
 
   ctx.effect?.(() => () => {
@@ -4549,6 +4583,7 @@ export function install(rt) {
       return pruneStaleActiveClaim(sessionId) !== undefined
     },
     adoptActiveDelivery,
+    seedAdoptedLiveTurnEvidence,
     adoptDirectContinuation,
     rotateCoordRetryDelivery,
     sendDirectContinuation,

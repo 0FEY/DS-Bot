@@ -528,7 +528,7 @@ export function install(rt) {
   // Cold-safe inbox read: live Agent inbox fast-path, else durable `inbox`
   // projection via `sessionQuery.observeSession` (with post-await live re-check),
   // else synthetic test fallback.
-  async function readSessionInbox(sessionId, { includeEvents = false } = {}) {
+  async function readSessionInbox(sessionId, { includeEvents = false, allowHydration = true } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return undefined
     const live = liveAgent(sessionId)
     if (live !== undefined) return liveInboxSnapshot(live)
@@ -550,7 +550,7 @@ export function install(rt) {
     const liveAfter = liveAgent(sessionId)
     if (liveAfter !== undefined) return liveInboxSnapshot(liveAfter)
     if (observed !== undefined) return observed
-    if (!hasRealAgentRegistry()) {
+    if (allowHydration && !hasRealAgentRegistry()) {
       const fallback = await rt.resolveAgent(sessionId).catch(() => undefined)
       if (fallback !== undefined) return liveInboxSnapshot(fallback)
     }

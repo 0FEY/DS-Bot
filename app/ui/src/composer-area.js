@@ -38,7 +38,6 @@ import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
 import { DELIVERY_PHASE, classifyRpcFailure } from '../../../ds-bot/src/client/rpc-error.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
 import { newSendRequestId } from '../../../ds-bot/src/client/send-request.js'
-import { matchSideEnter, parseSideLine, submitSide } from '../../../ds-bot/src/client/side-model.js'
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { composeQuotedMessage, quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
 import { WidgetDock } from '../../../ds-bot/src/client/widget-cell.js'
@@ -2267,45 +2266,46 @@ export const Composer = memo(function Composer({
     // In Bot DM & group chats, intercept `/side` (with or without arguments) via side-model:
     // refuses cleanly in group chats, with attachments, or when empty; asks `side-ask` with
     // `recent: true` and opens the side chat instead of leaking `/side ...` to the main thread.
-    if (!isAgentChat && stagedQuotes.length === 0) {
-      const parsedSide = parseSideLine(rawValue)
-      if (parsedSide !== null) {
-        if (submittingSideRef.current) return
-        submittingSideRef.current = true
-        const submitEditSeq = draftEditSeqRef.current
-        const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
-        try {
-          const claim = await matchSideEnter(rosterRef.current, originSessionId, rawValue, { attachments: items.length })
-          if (claim !== undefined) {
-            await submitSide({
-              call: actions?.sideCall ?? call,
-              roster: rosterRef.current,
-              sessionId: originSessionId,
-              args: parsedSide.args,
-              attachments: items,
-              open: sideChatId => actions?.openSideChat?.(originSessionId, sideChatId),
-            })
-            const untouchedLive = mountedRef.current
-              && chatKeyRef.current === originChatKey
-              && draftEditSeqRef.current === submitEditSeq
-            if (untouchedLive) {
-              textRef.current = ''
-              setText('')
-              setCaret(0)
-              if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-            } else if (originChatId && (draftRevision(originChatId) ?? 0) === startDraftRev) {
-              writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
-            }
-            return
-          }
-        } catch (failure) {
-          if (mountedRef.current && chatKeyRef.current === originChatKey) {
-            setError(hostText(failure?.message ?? String(failure)))
+    if (!isAgentChat && stagedQuotes.length === 0 && /^\/side(?:\s|$)/u.test(rawValue)) {
+      if (submittingSideRef.current) return
+      submittingSideRef.current = true
+      const submitEditSeq = draftEditSeqRef.current
+      const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
+      try {
+        const { matchSideEnter, parseSideLine, submitSide } = await import('../../../ds-bot/src/client/side-model.js')
+        const parsedSide = parseSideLine(rawValue)
+        const claim = parsedSide !== null
+          ? await matchSideEnter(rosterRef.current, originSessionId, rawValue, { attachments: items.length })
+          : undefined
+        if (claim !== undefined) {
+          await submitSide({
+            call: actions?.sideCall ?? call,
+            roster: rosterRef.current,
+            sessionId: originSessionId,
+            args: parsedSide.args,
+            attachments: items,
+            open: sideChatId => actions?.openSideChat?.(originSessionId, sideChatId),
+          })
+          const untouchedLive = mountedRef.current
+            && chatKeyRef.current === originChatKey
+            && draftEditSeqRef.current === submitEditSeq
+          if (untouchedLive) {
+            textRef.current = ''
+            setText('')
+            setCaret(0)
+            if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
+          } else if (originChatId && (draftRevision(originChatId) ?? 0) === startDraftRev) {
+            writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
           }
           return
-        } finally {
-          submittingSideRef.current = false
         }
+      } catch (failure) {
+        if (mountedRef.current && chatKeyRef.current === originChatKey) {
+          setError(hostText(failure?.message ?? String(failure)))
+        }
+        return
+      } finally {
+        submittingSideRef.current = false
       }
     }
     // In Bot & group chats, submitting a bare local slash command (e.g. `/goal`,
