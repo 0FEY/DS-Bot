@@ -42676,6 +42676,12 @@ function PopoverMenu({
 var UI_CSS = ISLAND_CSS + CARD_CSS + SLIDER_CSS + DIALOG_CSS + CONTROLS_CSS;
 
 // src/client/styles-dsh.js
+var SHELL_FRAME = ':is([class*="_frame"],.dshDesktopFrame)';
+var DESKTOP_SIDEBAR_ANCHOR = ':is([data-pane="sidebar"],[class*="_sidebarCol"])';
+var SHELL_SIDEBAR = `:has(>[class*="_sidebarCol"],>.dshDesktopSidebarSurface ${DESKTOP_SIDEBAR_ANCHOR})`;
+var SHELL_CENTER = ':is([class*="_centerCol"],.dshDesktopConversationSurface)';
+var COLLAPSED_SHELL = `${SHELL_FRAME}[data-sidebar-collapsed][data-rightbar-collapsed]`;
+var COLLAPSED_BOT_SHELL = `${COLLAPSED_SHELL}:has(>${SHELL_CENTER} .bt-head)`;
 var DSH_SHELL_CSS = `
 :root{--bt-chrome-top:var(--dsh-frame-chrome-top,0px);--bt-top-clearance:var(--dsh-frame-top-clearance,var(--dsh-windows-titlebar-height,0px));--bt-overlay-top:var(--dsh-frame-overlay-top,32px);--bt-titlebar-h:var(--dsh-windows-titlebar-height,0px);--bt-reply-font-default:var(--dsh-font-family-text-default,sans-serif)}
 html body{--bt-content-fs:var(--dsh-content-font-size,14px);--bt-reply-font:var(--dsh-font-family-text);--bt-mono:var(--dsh-font-family-code,var(--dsh-font-mono,ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace))}
@@ -42683,14 +42689,20 @@ html body{--bt-content-fs:var(--dsh-content-font-size,14px);--bt-reply-font:var(
 [class*="_composerStack"]{--bt-composer-gap:var(--dsh-composer-stack-gap,8px)}
 [data-chat-flow],[data-chat-flow]>*,[data-chat-group-key]{--bt-flow-gap:var(--dsh-chat-flow-gap,12px)}
 @media (prefers-reduced-motion:reduce){[class*="_centerCol"]{transition:none}}
+/* Leave width to the host while its right column is open. In a zero-width
+   desktop track, remove the border and the inner macOS rail's fixed width. */
 @media (min-width:${DSH_NARROW}px){
-[class*="_frame"][data-sidebar-collapsed][data-rightbar-collapsed]:has(>[class*="_sidebarCol"]){grid-template-columns:0px minmax(0,1fr) 0px!important}
+${COLLAPSED_SHELL}${SHELL_SIDEBAR}{grid-template-columns:0px minmax(0,1fr) 0px!important}
+${COLLAPSED_SHELL}${SHELL_SIDEBAR}>.dshDesktopSidebarSurface{border-right-width:0}
+${COLLAPSED_SHELL}${SHELL_SIDEBAR}>.dshDesktopSidebarSurface>${DESKTOP_SIDEBAR_ANCHOR}{width:0!important;margin:0!important}
 }
 @media (max-width:${DSH_NARROW - 1}px){
-[class*="_frame"][data-sidebar-collapsed][data-rightbar-collapsed]:has(>[class*="_centerCol"] .bt-head){grid-template-columns:0px minmax(0,1fr) 0px!important}
-[class*="_frame"][data-sidebar-collapsed][data-rightbar-collapsed]:has(>[class*="_centerCol"] .bt-head)>[class*="_centerCol"]{grid-column:2!important;width:auto!important}
+${COLLAPSED_BOT_SHELL}{grid-template-columns:0px minmax(0,1fr) 0px!important}
+${COLLAPSED_BOT_SHELL}>${SHELL_CENTER}{grid-column:2!important;width:auto!important}
+${COLLAPSED_BOT_SHELL}>.dshDesktopSidebarSurface{border-right-width:0}
+${COLLAPSED_BOT_SHELL}>.dshDesktopSidebarSurface>${DESKTOP_SIDEBAR_ANCHOR}{width:0!important;margin:0!important}
 }
-html[data-bt-collapsing] [class*="_frame"]:has(>[class*="_sidebarCol"]){transition:none!important}
+html[data-bt-collapsing] ${SHELL_FRAME}${SHELL_SIDEBAR}{transition:none!important}
 .bt-bubble [class*="_markdown"]>*+*{margin-top:10px}
 .bt-bubble [class*="_markdown"]{color:inherit!important;font-size:inherit!important;line-height:inherit!important}
 .bt-bubble [class*="_markdown"] li+li{margin-top:6px}
@@ -42728,6 +42740,9 @@ html:not([data-windows-titlebar]) [class*="_footArea"],:not([class*="_collapsed"
 [class*="_footArea"]>[class*="_footerActions"]>div>.bt-foot-account{grid-column:1;order:1;display:inline-flex}
 [class*="_footArea"]:has(.bt-foot-account)>[class*="_settingsArea"]{grid-column:3}
 [class*="_footArea"]:has(.bt-foot-account)>[class*="_settingsArea"] button[class*="_trigger"] [class*="_label"]{display:none!important}
+/* Keep each plugin's own row when an open right column leaves the collapsed sidebar visible. */
+[class*="_collapsed"]>[class*="_footArea"]{grid-template-columns:minmax(0,1fr);justify-items:center;column-gap:0;padding-inline:0!important}
+[class*="_collapsed"]>[class*="_footArea"]>[class*="_settingsArea"]{grid-column:1}
 [class*="_widthHandle"]{display:none!important}
 body[data-bt-os=windows] :is([data-composer-card],[class*="_toBottomSlot"]>button){-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 body[data-bt-effects=off] [class*="_centerCol"]{transition:none!important}
@@ -42918,8 +42933,9 @@ var MIRROR_ATTRS = [
   ["data-slot", "data-bt-slot"]
 ];
 var MIRROR_BY_SOURCE = new Map(MIRROR_ATTRS);
+var CENTER_SELECTORS = ['[class*="_centerCol"]', ".dshDesktopConversationSurface"];
 var FLAG_RULES = [
-  ["data-bt-center", ['[class*="_centerCol"]']],
+  ["data-bt-center", CENTER_SELECTORS],
   ["data-bt-scroll", ["[data-conversation-scroll]"]],
   ["data-bt-to-bottom", ['[class*="_toBottomSlot"] > button']],
   ["data-bt-flow", ["[data-chat-flow]"]],
@@ -43045,8 +43061,7 @@ function installDshAdapter(doc = document, subscribeCovered) {
         const name = record.attributeName;
         if (name === "class") {
           const cls = typeof target2.className === "string" ? target2.className : "";
-          if (cls.includes("_centerCol")) setAttrIfChanged(target2, "data-bt-center", "");
-          else if (target2.hasAttribute("data-bt-center")) removeAttrIfPresent(target2, "data-bt-center");
+          syncFlag(target2, "data-bt-center", CENTER_SELECTORS);
           const isSlot = cls.includes("_toBottomSlot");
           const hadSlotBtn = !isSlot && target2.querySelector?.(":scope > button[data-bt-to-bottom]") !== null;
           if (isSlot || hadSlotBtn) {
@@ -83793,18 +83808,20 @@ var SETTINGS_SHELL_CSS = `
 `;
 
 // src/client/frame-watch.js
+var DESKTOP_SIDEBAR_SURFACE = ".dshDesktopSidebarSurface";
 var sidebarTrackWidth = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (!column) return null;
-  const position = typeof getComputedStyle === "function" ? getComputedStyle(column).position : "";
+  const track = column.closest?.(DESKTOP_SIDEBAR_SURFACE) ?? column;
+  const position = typeof getComputedStyle === "function" ? getComputedStyle(track).position : "";
   if (position === "absolute" || position === "fixed") return 0;
-  return trackRoom(column.getBoundingClientRect());
+  return trackRoom(track.getBoundingClientRect());
 };
 var dshCollapsed2 = (column = typeof document === "undefined" ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (typeof document === "undefined") return null;
   return column ? column.closest("[data-sidebar-collapsed]") !== null : null;
 };
 var collapsedTrackWidth = () => document.documentElement.hasAttribute("data-windows-titlebar") || document.documentElement.dataset.platform === "darwin" ? 0 : 56;
-var COLUMNS = '[class*="_sidebarCol"],[class*="_centerCol"]';
+var COLUMNS = `[class*="_sidebarCol"],[class*="_centerCol"],${DESKTOP_SIDEBAR_SURFACE}`;
 function installFrameWatch(frame3) {
   const offCollapsed = registerHostCollapsed(() => dshCollapsed2());
   let collapsedWidth = collapsedTrackWidth();
