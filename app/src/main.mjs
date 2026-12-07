@@ -2323,7 +2323,8 @@ function createWindow() {
   contents.on('responsive', () => { unresponsive = false })
   // The Host, its sessions and running work stay; only the page loads again.
   reloadFromTray = () => {
-    if (mainWindow !== win || !canRecover()) return
+    // A renderer the tray already stopped reloads once it is gone.
+    if (mainWindow !== win || stoppedHung || !canRecover()) return
     console.log('DS Bot: reloading the team view from the tray')
     recoveryFailure = undefined
     triedRendererRecovery = false

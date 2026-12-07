@@ -49,6 +49,8 @@ export function dumpProcessId(path) {
     if (directory === undefined) return undefined
     for (let index = 0; index < streams; index += 1) {
       if (directory.readUInt32LE(index * 12) !== MISC_INFO_STREAM) continue
+      // Size of the info, its flags and the process id.
+      if (directory.readUInt32LE(index * 12 + 4) < 12) return undefined
       const info = readAt(fd, 12, directory.readUInt32LE(index * 12 + 8))
       if (info === undefined || (info.readUInt32LE(4) & MISC1_PROCESS_ID) === 0) return undefined
       return info.readUInt32LE(8)

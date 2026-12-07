@@ -145,6 +145,7 @@ test('a hung team view is stopped first, then reloaded once from the tray', asyn
   const reloads = contents.reloads
   contents.emit('unresponsive')
   reloadItem().click()
+  reloadItem().click()
   assert.equal(contents.forcedCrashes, 1)
   await waitFor(() => contents.reloads === reloads + 1, 'reload the stopped renderer', 1500)
   await new Promise(resolve => setTimeout(resolve, 50))

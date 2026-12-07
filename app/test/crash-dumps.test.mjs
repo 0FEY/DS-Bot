@@ -77,6 +77,9 @@ test('a minidump names the process it was written for', () => {
   try {
     assert.equal(dumpProcessId(dumpOf(dir, 'a.dmp', 4242, Date.now())), 4242)
     assert.equal(dumpProcessId(dump(dir, 'short.dmp', Date.now())), undefined)
+    const small = join(dir, 'small-info.dmp')
+    writeFileSync(small, minidump(4242, 8))
+    assert.equal(dumpProcessId(small), undefined, 'an info stream too small for a process id has none')
     assert.equal(dumpProcessId(join(dir, 'missing.dmp')), undefined)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
