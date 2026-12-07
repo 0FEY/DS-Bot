@@ -2527,10 +2527,12 @@ test('held recovery clears missing source sessions (byTarget and samePart) witho
   host.rt.warn = (...args) => warnings.push(args)
   let movedSilentNotes = 0
   let movedSchedules = 0
-  let released = []
+  const released = []
+  const forgotten = []
   host.rt.moveSilentNotes = async () => { movedSilentNotes += 1 }
   host.rt.moveSchedules = async () => { movedSchedules += 1 }
   host.rt.releaseSession = (sid, info) => released.push([sid, info])
+  host.rt.forgetLocalAgentSession = sid => forgotten.push(sid)
 
   // 1. byTarget: old part 'b' has moved to 's1', but 'b' no longer exists in DSH.
   host.rt.state.bots.b.sessionId = 's1'
@@ -2550,7 +2552,9 @@ test('held recovery clears missing source sessions (byTarget and samePart) witho
   assert.equal(movedSilentNotes, 1)
   assert.equal(movedSchedules, 1)
   assert.deepEqual(released, [['b', { reason: 'part-switched' }]])
-  assert.equal(warnings.length, 0, 'missing source must not emit repeated handOnHeld warnings')
+  assert.deepEqual(forgotten, ['b'])
+  assert.equal(warnings.length, 1, 'missing byTarget source should emit a single non-Error warning')
+  assert.equal(warnings[0].some(arg => arg instanceof Error), false)
 
   // 2. samePart: switching entry points to itself, and that session is already gone.
   host.rt.state.bots.ghost = { id: 'ghost', name: 'Ghost', sessionId: 'ghost-same', segments: [{ number: 1, sessionId: 'ghost-same' }] }
@@ -2559,5 +2563,120 @@ test('held recovery clears missing source sessions (byTarget and samePart) witho
   await host.rt.heldBack()
 
   assert.equal(host.state().switching['ghost-same'], undefined, 'missing samePart source should clear state.switching')
-  assert.equal(warnings.length, 0, 'missing samePart source must not emit repeated handOnHeld warnings')
+  assert.deepEqual(released, [['b', { reason: 'part-switched' }], ['ghost-same', { reason: 'part-switched' }]])
+  assert.deepEqual(forgotten, ['b', 'ghost-same'])
+  assert.equal(warnings.length, 2, 'missing samePart source should emit a single non-Error warning')
+  assert.equal(warnings[1].some(arg => arg instanceof Error), false)
+})
+
+test('held recovery cold-reads archived sources to forward queued inbox deliveries and runtimeLost unread prompts', async (t) => {
+  const host = makeSwitchFixture()
+  t.after(host.stop)
+  await host.rt.load()
+
+  const released = []
+  host.rt.releaseSession = (sid, info) => released.push([sid, info])
+  host.rt.state.bots.b.sessionId = 's1'
+  host.rt.state.bots.b.segments = [{ number: 1, sessionId: 'b', note: 'Archived note.' }, { number: 2, sessionId: 's1' }]
+  host.rt.state.switching.b = {
+    botId: 'b',
+    handoffPending: true,
+    handoffMeta: { resume: false, runtimeLost: true, runtimeLostHasUnread: true },
+    runtimeLost: true,
+    runtimeLostContext: { info: { kind: 'user', exchangeId: 'ex-archived-rl' } },
+  }
+
+  const origResolve = host.rt.resolveAgent
+  host.rt.resolveAgent = async (sid, opts) => {
+    if (sid === 'b') {
+      throw Object.assign(new Error('session "b" is no longer resumable'), { code: 'session/not-found', archived: true })
+    }
+    return origResolve(sid, opts)
+  }
+  const queuedCoordMsg = createUserMessage({
+    content: [{ type: 'text', text: 'Queued coord delivery on archived part' }],
+    source: { kind: SOURCE_KIND, coordWorkId: 'work-42', idempotencyKey: 'idem-42', transferId: 'tr-coord-42' },
+  })
+  host.rt.readSessionInbox = async (sid, opts) => {
+    if (sid !== 'b') return undefined
+    assert.equal(opts?.allowHydration, false, 'cold read must never recursively hydrate the archived agent')
+    return { live: false, inboxPresent: true, nextStep: [], nextTurn: [queuedCoordMsg] }
+  }
+  host.rt.inspectSession = async (sid, read) => {
+    if (sid !== 'b') return undefined
+    return {
+      ok: true,
+      value: read({
+        deriveMessages: () => [{
+          id: 'u-archived-shot',
+          role: 'user',
+          content: [
+            { type: 'text', text: 'Inspect archived screenshot' },
+            { type: 'image', attachment: { attachmentId: 'att-arch-1', mimeType: 'image/png' } },
+          ],
+          source: { kind: 'user', exchangeId: 'ex-archived-rl' },
+        }],
+      }),
+    }
+  }
+
+  await host.rt.save()
+  await host.rt.heldBack()
+
+  const forwarded = host.agentOf('s1').calls
+    .filter(([kind, msg]) => kind === 'followup' && msg?.source?.handoff !== true)
+    .map(([, msg]) => msg)
+  assert.equal(forwarded.length, 2, 'must recover both runtimeLost unread prompt and queued inbox delivery')
+  const unread = forwarded.find(msg => msg.content[0]?.text === 'Inspect archived screenshot')
+  const coord = forwarded.find(msg => msg.content[0]?.text === 'Queued coord delivery on archived part')
+  assert.ok(unread, 'runtimeLost unread prompt with attachment must be forwarded')
+  assert.equal(unread.content[1]?.attachment?.attachmentId, 'att-arch-1')
+  assert.equal(unread.source?.exchangeId, 'ex-archived-rl')
+  assert.ok(coord, 'queued coordWorkId inbox delivery must be forwarded')
+  assert.equal(coord.source?.coordWorkId, 'work-42')
+  assert.equal(coord.source?.idempotencyKey, 'idem-42')
+  assert.equal(host.state().switching.b, undefined, 'switching record clears only after cold-read deliveries land')
+  assert.deepEqual(released, [['b', { reason: 'part-switched' }]])
+})
+
+test('held recovery migrates group relay schedules when an earlier room-only relay session is missing', async (t) => {
+  const host = makeSwitchFixture()
+  t.after(host.stop)
+  await host.rt.load()
+
+  host.rt.state.rooms.room1 = {
+    id: 'room1',
+    name: 'Group 1',
+    sessionId: 'relay-2',
+    parts: [{ number: 1, sessionId: 'relay-1' }, { number: 2, sessionId: 'relay-2' }],
+    members: ['b'],
+    sessions: {},
+  }
+  host.rt.state.switching['relay-1'] = { roomId: 'room1' }
+  const origResolve = host.rt.resolveAgent
+  host.rt.resolveAgent = async (sid, opts) => {
+    if (sid === 'relay-1') {
+      throw Object.assign(new Error('session "relay-1" not found'), { code: 'session/not-found' })
+    }
+    return origResolve(sid, opts)
+  }
+
+  let scheduleAttempts = 0
+  const moved = []
+  host.rt.moveSchedules = async (fromId, toId) => {
+    scheduleAttempts += 1
+    if (scheduleAttempts === 1) {
+      throw Object.assign(new Error('schedules still attaching'), { code: 'schedule/pending' })
+    }
+    moved.push([fromId, toId])
+  }
+
+  await host.rt.save()
+  await host.rt.heldBack()
+  assert.notEqual(host.state().switching['relay-1'], undefined, 'must retain switching record while schedule migration is pending')
+  assert.deepEqual(moved, [])
+
+  await host.rt.heldBack()
+  assert.deepEqual(moved, [['relay-1', 'relay-2']], 'group relay schedules must migrate from missing relay-1 to relay-2')
+  assert.equal(host.state().switching['relay-1'], undefined, 'switching record clears after group schedule migration succeeds')
 })

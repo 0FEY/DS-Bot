@@ -3280,8 +3280,12 @@ export function install(rt) {
     for (const entry of entries) {
       if (entry.sessionId === oldSessionId && entry.agent?.session !== undefined) sourceSession = entry.agent.session
       if (Array.isArray(entry.held)) recoveredHeld.push(...entry.held)
-      if (entry.owner?.runtimeLost === true && entry.agent?.session !== undefined) {
-        recoveredUnread.push(...unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false }))
+      if (entry.owner?.runtimeLost === true) {
+        if (entry.agent?.session !== undefined) {
+          recoveredUnread.push(...unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false }))
+        } else if (Array.isArray(entry.coldRuntimeLostUnread)) {
+          recoveredUnread.push(...entry.coldRuntimeLostUnread)
+        }
       }
     }
     const budgetSession = sourceSession ?? fresh.session
@@ -3744,17 +3748,22 @@ export function install(rt) {
         const orphanPending = await retireOrphanFresh(sessionId, owner)
         if (orphanPending) retryNeeded = true
         let wokeNow = false
+        let sourceMissing = false
         if (owner.contentBlocked !== true && owner.woken !== true && owner.missing !== true) {
           let agent
-          let sourceMissing = false
+          let sourceArchived = false
           try {
             agent = await rt.resolveAgent(sessionId, partActivationOptions())
           } catch (error) {
-            if (isMissingSessionError(error)) sourceMissing = true
-            else throw error
+            if (isMissingSessionError(error)) {
+              sourceMissing = true
+              sourceArchived = error?.archived === true
+            } else {
+              throw error
+            }
           }
           if (sourceMissing) {
-            noteInfo('ds-bot: retiring missing switching part %s without wake', sessionId)
+            rt.warn('ds-bot: retiring %s switching part %s without wake', sourceArchived ? 'archived' : 'missing', sessionId)
             if (orphanPending) {
               owner.missing = true
               owner.woken = true
@@ -3780,6 +3789,10 @@ export function install(rt) {
           }
         }
         if (!orphanPending) {
+          if (owner.missing === true || sourceMissing) {
+            rt.forgetLocalAgentSession?.(sessionId)
+            rt.releaseSession?.(sessionId, { reason: 'part-switched' })
+          }
           delete state.switching[sessionId]
           await rt.save()
         } else if ((hadFresh && owner.freshId === undefined) || wokeNow) {
@@ -3825,12 +3838,81 @@ export function install(rt) {
             entry.held = []
             continue
           }
-          // A source session that no longer exists in the engine cannot be opened or archived
-          // on retries; treat it as missing so handoff/cleanup finishes instead of looping forever.
+          // `resumeOwnedAgent` reports `session/not-found` for both genuinely absent sessions and
+          // already-archived sessions whose persisted inbox/events are still readable. Cold-read
+          // first so archived sources never silently drop queued messages or runtimeLost prompts.
           if (isMissingSessionError(error)) {
-            entry.sourceMissing = true
-            entry.held = []
-            continue
+            let coldInbox
+            let coldFailed = false
+            if (typeof rt.readSessionInbox === 'function') {
+              const coldTimeoutMs = Math.max(1, Number(partActivationOptions().activationTimeoutMs) || 30_000)
+              let timer
+              try {
+                coldInbox = await Promise.race([
+                  rt.readSessionInbox(entry.sessionId, { allowHydration: false }),
+                  new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(Object.assign(
+                      new Error(`Cold inbox read for ${entry.sessionId} did not finish within ${coldTimeoutMs}ms`),
+                      { code: 'session/activation-timeout', sessionId: entry.sessionId, timeoutMs: coldTimeoutMs },
+                    )), coldTimeoutMs)
+                  }),
+                ])
+              } catch {
+                coldFailed = true
+              } finally {
+                clearTimeout(timer)
+              }
+            }
+            if (!coldFailed && coldInbox !== undefined) {
+              if (coldInbox.live === true && coldInbox.agent !== undefined) {
+                if (switches.has(entry.sessionId)) {
+                  entry.active = true
+                  blockedIdx = i
+                  continue
+                }
+                entry.agent = coldInbox.agent
+                entry.held = [...coldInbox.nextStep, ...coldInbox.nextTurn]
+                continue
+              }
+              if (coldInbox.inboxPresent === true) {
+                let coldUnread
+                let runtimeLostUnreadable = false
+                if (entry.owner.runtimeLost === true) {
+                  if (typeof coldInbox.session?.deriveMessages === 'function') {
+                    coldUnread = unreadRequestsForRuntimeLost(coldInbox.session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false })
+                  } else if (typeof rt.inspectSession === 'function') {
+                    try {
+                      const inspected = await rt.inspectSession(
+                        entry.sessionId,
+                        session => unreadRequestsForRuntimeLost(session, entry.sessionId, entry.owner.runtimeLostContext ?? {}, { markOriginSent: false }),
+                        AbortSignal.timeout(Math.max(1, Number(partActivationOptions().activationTimeoutMs) || 30_000)),
+                      )
+                      if (inspected?.ok === true) coldUnread = inspected.value
+                      else runtimeLostUnreadable = true
+                    } catch {
+                      runtimeLostUnreadable = true
+                    }
+                  } else {
+                    runtimeLostUnreadable = true
+                  }
+                }
+                if (!runtimeLostUnreadable) {
+                  if (switches.has(entry.sessionId)) {
+                    entry.active = true
+                    blockedIdx = i
+                    continue
+                  }
+                  entry.sourceArchived = true
+                  entry.held = [...(coldInbox.nextStep ?? []), ...(coldInbox.nextTurn ?? [])]
+                  if (coldUnread !== undefined) entry.coldRuntimeLostUnread = coldUnread
+                  continue
+                }
+              }
+            } else if (!coldFailed && error?.archived !== true) {
+              entry.sourceMissing = true
+              entry.held = []
+              continue
+            }
           }
           entry.error = error
           blockedIdx = i
@@ -3929,8 +4011,11 @@ export function install(rt) {
         const heldOrigins = new Map()
         for (let i = 0; i < ready.length; i += 1) {
           const entry = ready[i]
-          if (entry.owner.runtimeLost === true && entry.agent?.session !== undefined) {
-            for (const unread of unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {})) {
+          if (entry.owner.runtimeLost === true) {
+            const unreadList = entry.agent?.session !== undefined
+              ? unreadRequestsForRuntimeLost(entry.agent.session, entry.sessionId, entry.owner.runtimeLostContext ?? {})
+              : (entry.coldRuntimeLostUnread ?? [])
+            for (const unread of unreadList) {
               toForward.push(unread)
             }
           }
@@ -3964,7 +4049,7 @@ export function install(rt) {
         for (const entry of locked) activeHeldSources.delete(entry.sessionId)
       }
 
-      for (const { sessionId, owner, sourceMissing } of ready) {
+      for (const { sessionId, owner, sourceMissing, sourceArchived } of ready) {
         try {
           // If the destination switched or started switching while handoff/forward ran,
           // defer silent-note/schedule migration and archive rather than moving reminders
@@ -3974,15 +4059,19 @@ export function install(rt) {
             retryNeeded = true
             continue
           }
-          if (owner.missing === true || sourceMissing === true) {
-            if (sourceMissing === true && owner.missing !== true) {
-              noteInfo('ds-bot: settled switching part %s whose source session is missing; moved to %s', sessionId, target)
-            }
-            if (target !== undefined && rt.botOf(owner.botId) !== undefined) {
+          if (owner.missing === true || sourceMissing === true || sourceArchived === true) {
+            const hasBotOwner = rt.botOf(owner.botId) !== undefined
+            const hasRoomRelayOwner = owner.botId === undefined && owner.roomId !== undefined && rt.roomOf?.(owner.roomId) !== undefined
+            if (target !== undefined && hasBotOwner) {
               await rt.moveSilentNotes?.(sessionId, target, { awaitFlush: true, rethrow: true })
+            }
+            if (target !== undefined && (hasBotOwner || hasRoomRelayOwner)) {
               await rt.moveSchedules?.(sessionId, target, {
                 resolveTarget: () => threadTargetOf(sessionId, owner),
               })
+            }
+            if (sourceMissing === true && owner.missing !== true) {
+              rt.warn('ds-bot: settled switching part %s whose source session is missing; moved to %s', sessionId, target)
             }
             rt.forgetLocalAgentSession?.(sessionId)
             rt.releaseSession?.(sessionId, { reason: 'part-switched' })

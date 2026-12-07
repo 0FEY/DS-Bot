@@ -1953,3 +1953,99 @@ test('real DSH cold startup: heldBack automatically hands off to the new foregro
   assert.equal(count(taskTarget), 0, 'retired task target must never receive a copy')
   assert.equal(calls(), 1, 'forwarded input must reach the model strictly once')
 })
+
+test('real DSH SessionPool distinguishes archived sessions (archived: true), retries transient disposal, and cold-recovers archived held input', async (t) => {
+  const { root, rt, teamDir, baseDir, home, seenPrompts } = await createRealDshHost(t, {
+    idleUnloadMs: 60_000,
+    beforeMount: host => host.provide('schedule', { catalog: async () => [], list: async () => [] }),
+  })
+  await rt.load()
+
+  const { sessionId: archivedSid } = await rt.createManagedSession({ cwd: teamDir })
+  await root.workspaceRegistry.archiveSession(archivedSid, { stopActivity: true })
+  await settle(() => root.agents.get(archivedSid) === undefined, 5_000, 'archived session unloaded')
+
+  await assert.rejects(
+    rt.resolveAgent(archivedSid),
+    err => err?.code === 'session/not-found' && err?.archived === true,
+    'archived session must reject with session/not-found and archived: true',
+  )
+  const coldInbox = await rt.readSessionInbox(archivedSid, { allowHydration: false })
+  assert.equal(coldInbox?.inboxPresent, true, 'archived session remains cold-readable via readSessionInbox')
+
+  // Real DSH transient disposal race: hold teardown inside awaitSessionRelease so
+  // resolveAgent collides with an in-flight dispose and must wait + recover instead of
+  // failing with session/not-found.
+  const { sessionId: racingSid } = await rt.createManagedSession({ cwd: teamDir })
+  const releaseGate = Promise.withResolvers()
+  const releaseEntered = Promise.withResolvers()
+  const origAwaitRelease = rt.awaitSessionRelease
+  rt.awaitSessionRelease = async (id) => {
+    if (id === racingSid) {
+      releaseEntered.resolve()
+      await releaseGate.promise
+    }
+    return origAwaitRelease?.(id)
+  }
+  const evictPromise = rt.evictIdleSessions({ idleUnloadMs: 0 })
+  let resolvePromise
+  try {
+    await releaseEntered.promise
+    assert.equal(rt.isSessionDisposing(racingSid), true)
+    resolvePromise = rt.resolveAgent(racingSid, { activationTimeoutMs: 5_000 })
+  } finally {
+    rt.awaitSessionRelease = origAwaitRelease
+    releaseGate.resolve()
+  }
+  await evictPromise
+  const recovered = await resolvePromise
+  assert.equal(recovered.id, racingSid, 'transient disposing race must wait and re-activate instead of failing as session/not-found')
+
+  // Real DSH end-to-end archived held recovery across cold restart: queue a message on an old part,
+  // restart cold so it sits unread on disk, archive it before handOnHeld runs, and verify cold-read
+  // recovery forwards the message to the successor without waking the archived source.
+  const bot = await rt.createBot({ name: 'ArchRecover', role: 'Tester', model: 'pool-test/m1' })
+  const oldPartId = rt.chatOf(bot.id)
+  await waitKickoffs(root, rt, seenPrompts, [oldPartId])
+  const { sessionId: newPartId } = await rt.createManagedSession({ cwd: teamDir })
+  const oldAgent = await rt.resolveAgent(oldPartId)
+  oldAgent.send(createUserMessage({
+    content: [{ type: 'text', text: 'Archived part cold recovery message' }],
+    source: { kind: 'user', transferId: 'tr-real-arch-1' },
+  }), 'next-turn', false)
+  await root.sessions.flush(oldAgent.session)
+  rt.state.bots[bot.id].sessionId = newPartId
+  rt.state.bots[bot.id].segments = [{ number: 1, sessionId: oldPartId }, { number: 2, sessionId: newPartId }]
+  rt.state.switching[oldPartId] = { botId: bot.id }
+  await rt.save()
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'dsb-cold-arch-recover-'))
+  t.after(() => rmSync(snapshotDir, { recursive: true, force: true }))
+  cpSync(join(baseDir, 'dsh'), join(snapshotDir, 'dsh'), { recursive: true })
+  const snapshotHome = join(snapshotDir, 'bot-home')
+  cpSync(home, snapshotHome, { recursive: true, filter: excludeHomeLock })
+  await root.fiber.dispose()
+
+  const reopened = await createRealDshHost(t, {
+    existingHome: snapshotHome,
+    existingRootDir: snapshotDir,
+    beforeMount: host => host.provide('schedule', { catalog: async () => [], list: async () => [] }),
+  })
+  await reopened.root.workspaceRegistry.archiveSession(oldPartId)
+  assert.equal(reopened.root.agents.get(oldPartId), undefined)
+  const archivedCold = await reopened.rt.readSessionInbox(oldPartId, { allowHydration: false })
+  assert.equal(archivedCold?.nextTurn?.length, 1, 'persisted inbox remains on disk after cold archive')
+
+  await reopened.rt.heldBack()
+  assert.equal(reopened.rt.state.switching[oldPartId], undefined, 'archived source switching record must settle after cold forward')
+  const newAgent = await reopened.rt.resolveAgent(newPartId)
+  await settle(
+    () => [...(newAgent.session.snapshotEvents() ?? [])].some(
+      ev => ev.type === 'user/message' && ev.data?.source?.transferId === 'tr-real-arch-1',
+    ) || [...newAgent.inbox.nextTurn, ...newAgent.inbox.nextStep].some(
+      msg => msg?.source?.transferId === 'tr-real-arch-1',
+    ),
+    5_000,
+    'queued input from archived source must be cold-read and forwarded to successor',
+  )
+})
