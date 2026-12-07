@@ -9,7 +9,7 @@ import { DeepView, setBlueprintCard } from './ui/deep-view.js'
 // show_view blueprints in DS Bot's one card. DeepView itself lives in `ui/deep-view.js`;
 // this module plugs in the blueprint renderer (deep-view's WidgetView inside the
 // same frame every host card wears) and re-exports DeepView, so
-// `h(DeepView, { title, view, onSubmit, onDismiss, raised })` draws a show_view card
+// `h(DeepView, { title, view, onSubmit, onDismiss })` draws a show_view card
 // that is the same card as a question or an approval, with different content.
 
 // The core components draw with the host's labels: the submit keeps ds-bot's
@@ -83,7 +83,7 @@ export function SettledViewBody({ view, answer = null }) {
 
 // A show_view blueprint in the card frame. A view that only shows (a chart, a table,
 // a status board) still sits in a card, and gets the wider reading column.
-function BlueprintCard({ title, icon, footStart, view, onSubmit, onDismiss, busy = false, raised = false, settled = false, answer = null, className = '' }) {
+function BlueprintCard({ title, icon, footStart, view, onSubmit, onDismiss, busy = false, settled = false, answer = null, className = '' }) {
   const { charts, registerChart, refreshCharts } = useChartHandles()
   const display = !viewHasControls(view)
   const classes = ['bt-view-card', display ? 'bt-view-display' : '', className].filter(Boolean).join(' ')
@@ -95,7 +95,6 @@ function BlueprintCard({ title, icon, footStart, view, onSubmit, onDismiss, busy
   }
   return h(DeepView, {
     wrap: false,
-    raised,
     className: classes,
     busy,
     title: title || null,

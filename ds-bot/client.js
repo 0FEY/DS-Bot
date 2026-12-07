@@ -38774,15 +38774,14 @@ body[data-ds-dark-theme] .bt-q{--bt-q-edge:rgba(255,255,255,.16);--bt-q-rule:rgb
 .bt-q-x:focus-visible,.bt-q-opt:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-q-list{display:flex;flex-direction:column;gap:1px;min-width:0;box-sizing:border-box;margin:0 -8px}
 .bt-q-opt{position:relative;display:flex;align-items:flex-start;gap:16px;width:100%;min-width:0;box-sizing:border-box;margin:0;border:0;border-radius:12px;background:transparent;padding:10px 8px;font:inherit;color:var(--bt-ink);text-align:start;cursor:pointer;transition:background-color .12s ease}
-.bt-q:not(.bt-q-raised)>.bt-q-head:has(+.bt-q-list){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
-.bt-q:not(.bt-q-raised)>.bt-q-head+.bt-q-list{margin-top:-6px}
+.bt-q>.bt-q-head:has(+.bt-q-list){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
+.bt-q>.bt-q-head+.bt-q-list{margin-top:-6px}
 .bt-q-opt+.bt-q-opt::before{content:"";position:absolute;left:calc(var(--bt-key,24px) + 24px);right:8px;top:-1px;height:1px;background:var(--bt-q-rule-2);transition:opacity .12s ease;pointer-events:none}
 button.bt-q-opt:hover::before,button.bt-q-opt:hover+.bt-q-opt::before,.bt-q-opt[aria-pressed=true]::before,.bt-q-opt[aria-pressed=true]+.bt-q-opt::before{opacity:0}
-.bt-q-raised .bt-q-opt::before{display:none}
 button.bt-q-opt:hover{background:var(--bt-hover)}
 button.bt-q-opt:active{background:var(--bt-active)}
 .bt-q-opt[aria-pressed=true]{background:var(--bt-active)}
-.bt-q:not(.bt-q-raised) :is(button.bt-q-opt:hover,.bt-q-opt[aria-pressed=true]) .bt-key{background:var(--bt-card);color:var(--bt-ink)}
+.bt-q :is(button.bt-q-opt:hover,.bt-q-opt[aria-pressed=true]) .bt-key{background:var(--bt-card);color:var(--bt-ink)}
 .bt-key{flex:none;box-sizing:border-box;width:var(--bt-key,24px);height:var(--bt-key,24px);border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:12px;line-height:var(--bt-key,24px);font-weight:500;text-align:center;font-variant-numeric:tabular-nums;transition:background-color .12s ease,color .12s ease}
 .bt-q-body{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px;padding-top:2px}
 /* With a description the key spans the two text lines less 2px above and below. */
@@ -38835,7 +38834,6 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-settled .bt-q-opt{padding:4px 8px}
 .bt-q-badge{flex:none;height:20px;padding:0 7px;border-radius:999px;border:1px dotted var(--bt-line-2);color:var(--bt-ink-2);font-size:12px;line-height:18px;box-sizing:border-box}
 .bt-q-badge[data-accent]{border-style:solid;border-color:color-mix(in srgb,var(--bt-accent) 28%,transparent);background:color-mix(in srgb,var(--bt-accent) 10%,transparent);color:var(--bt-ink);font-weight:500}
-.bt-q-custom{display:flex;align-items:flex-start;gap:8px;width:100%;min-width:0}
 .bt-q-field{flex:1 1 0;min-width:0;display:flex;box-sizing:border-box;min-height:32px;padding:5px 11px;border-radius:8px;border:.5px solid var(--bt-line-2);background:none;cursor:text;transition:border-color .12s ease}
 .bt-q-field:focus-within{border-color:color-mix(in srgb,var(--bt-ink) 30%,transparent)}
 .bt-q-input{flex:1;width:100%;min-width:0;max-height:120px;margin:0;padding:0;border:0;outline:none;background:transparent;color:var(--bt-ink);font:inherit;font-size:14px;line-height:20px;resize:none;overflow-y:hidden;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -38850,21 +38848,10 @@ body[data-ds-dark-theme] .bt-q.bt-q-settled[data-expandable]:not([data-open]):ho
 .bt-q-btn:hover:not(:disabled){background:var(--bt-active)}
 .bt-q-submit:focus-visible,.bt-q-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-q-foot{display:flex;justify-content:flex-end;gap:8px}
-.bt-q-raised{width:calc(var(--bt-chat-w,748px) - 32px);max-width:calc(100% - 32px);gap:0;padding:0;box-shadow:0 2px 8px rgba(20,20,20,.035),inset 0 0 0 .5px color-mix(in srgb,var(--bt-ink) 5%,transparent)}
-.bt-q-raised .bt-q-head{padding:14px 16px 4px 20px}
-.bt-q-raised .bt-q-head:last-child{padding-bottom:16px}
-.bt-q-raised .bt-q-list{gap:1px;margin:0;padding:8px}
-.bt-q-raised .bt-q-opt{gap:4px;padding:7px;border-radius:16px;color:var(--bt-ink-2)}
-.bt-q-raised button.bt-q-opt:hover{color:var(--bt-ink)}
-.bt-q-raised .bt-q-opt[aria-pressed=true]{background:transparent;color:var(--bt-ink)}
-.bt-q-raised .bt-q-opt[aria-pressed=true]:hover{background:var(--bt-hover)}
-.bt-q-raised .bt-q-opt[aria-pressed=true] .bt-key,.bt-q-ownrow:focus-within .bt-key,.bt-q-ownrow[data-filled] .bt-key{background:var(--bt-user);color:var(--bt-user-ink)}
-.bt-q-raised .bt-q-body{padding:2px 6px 0}
-.bt-q-raised .bt-q-desc{color:color-mix(in srgb,var(--bt-ink) 61%,transparent)}
+.bt-q-ownrow:focus-within .bt-key,.bt-q-ownrow[data-filled] .bt-key{background:var(--bt-user);color:var(--bt-user-ink)}
 .bt-q-ownrow{cursor:text}
 .bt-q-ownrow .bt-q-input{color:var(--bt-ink)}
-.bt-q-raised .bt-q-foot{padding:0 8px 8px}
-@media (prefers-reduced-motion:reduce){.bt-q{animation:bt-fade .12s ease-out backwards}.bt-q-settled,.bt-q-submit,.bt-q-expand,.bt-q.bt-q-settled[data-folding]>.bt-q-summary,.bt-q-dock[data-leaving]{animation:none}.bt-q-chevron{transition:none}}
+@media (prefers-reduced-motion:reduce){.bt-q{animation:bt-fade .12s ease-out backwards}.bt-q-settled,.bt-q-submit,.bt-q-expand,.bt-q.bt-q-settled[data-folding]>.bt-q-summary,.bt-q-inline[data-leaving]{animation:none}.bt-q-chevron{transition:none}}
 
 .bt-newchat{flex:1;display:flex;flex-direction:column;min-width:0;position:relative;animation:bt-veil-in .18s ease-out}
 .bt-to-wrap{position:relative;flex:none}
@@ -40458,9 +40445,7 @@ body[data-bt-layout=flat] .bt-think{max-width:calc(var(--bt-flat-w) * 100%)}
 .bt-dialog-log .bt-q-inline{margin:8px 0 4px}
 .bt-dialog-log .bt-q-inline .bt-work-pause{width:100%;max-width:100%}
 .bt-work-pause-goal{margin-top:6px;padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink);font-size:13px;line-height:18px;word-break:break-word}
-.bt-q-dock{width:100%;display:flex;justify-content:center}
-.bt-q-dock .bt-q{margin:0 auto 8px}
-.bt-q-dock[data-leaving]{pointer-events:none;animation:bt-dock-out .15s ease-out forwards}
+.bt-q-inline[data-leaving]{pointer-events:none;animation:bt-dock-out .15s ease-out forwards}
 @keyframes bt-dock-out{to{opacity:0;transform:translateY(6px) scale(.985)}}
 [data-bt-flow] :is(pre,table){max-width:100%;overflow-x:auto}
 /* Phones: the conversation flow gets the whole screen instead of the desktop
@@ -40833,8 +40818,6 @@ function renderActionButton(item, index) {
   }, ...content);
 }
 function CardFrame({
-  mode = "inline",
-  raised = false,
   as = "section",
   icon: icon3 = null,
   dotTone = null,
@@ -40877,8 +40860,7 @@ function CardFrame({
 }) {
   const autoTitleId = (0, import_react4.useId)();
   const titleId = givenTitleId ?? (title ? autoTitleId : void 0);
-  const dock = mode === "dock" || raised === true;
-  const cardClasses = ["bt-q", dock ? "bt-q-raised" : "", className].filter(Boolean).join(" ");
+  const cardClasses = ["bt-q", className].filter(Boolean).join(" ");
   const hasHead = Boolean(icon3 || dotTone || title || detail || headMeta || badge || onDismiss);
   const footNode = footer !== null && footer !== void 0 ? footer : Array.isArray(buttons) && buttons.some(Boolean) ? (0, import_react4.createElement)(
     "div",
@@ -40935,7 +40917,7 @@ function CardFrame({
     footNode
   );
   if (!wrap2) return card;
-  const wrapClasses = [dock ? "bt-q-dock" : "bt-q-inline", wrapperClassName].filter(Boolean).join(" ");
+  const wrapClasses = ["bt-q-inline", wrapperClassName].filter(Boolean).join(" ");
   return (0, import_react4.createElement)("div", {
     className: wrapClasses,
     style: hidden ? { display: "none" } : void 0,
@@ -41087,12 +41069,7 @@ function DeepViewRow({
     expanded && hasBody ? (0, import_react4.createElement)("div", { className: "dsb-tool-body" }, children) : null
   );
 }
-function CardDock({ className = "", children }) {
-  return (0, import_react4.createElement)("div", { className: className ? `bt-card-dock ${className}` : "bt-card-dock" }, children);
-}
 var CARD_CSS = `
-:where(.bt-card-dock){display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;min-width:0}
-:where(.bt-card-dock:empty){display:none}
 :where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:22px}
 :where(.bt-card-dot){flex:none;width:8px;height:8px;margin-top:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
 :where(.bt-card-dot[data-tone=star]){background:var(--bt-star)}
@@ -41103,8 +41080,7 @@ var CARD_CSS = `
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
 .bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
 .bt-q-submit .bt-card-kbd{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 44%,transparent);font-weight:600;opacity:1}
-.bt-q:not(.bt-q-raised)>.bt-card-error{margin:0}
-.bt-q-raised>.bt-card-error{margin:0 16px 8px 20px}
+.bt-q>.bt-card-error{margin:0}
 .bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}
@@ -46958,7 +46934,7 @@ function SettledViewBody({ view, answer = null }) {
   if (!viewHasCharts(view)) return body;
   return (0, import_react23.createElement)(import_react23.Fragment, null, (0, import_react23.createElement)("div", { className: "bt-view-expand-tools" }, (0, import_react23.createElement)(ChartMenu, { charts })), body);
 }
-function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismiss, busy = false, raised = false, settled = false, answer = null, className = "" }) {
+function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismiss, busy = false, settled = false, answer = null, className = "" }) {
   const { charts, registerChart, refreshCharts } = useChartHandles2();
   const display = !viewHasControls(view);
   const classes = ["bt-view-card", display ? "bt-view-display" : "", className].filter(Boolean).join(" ");
@@ -46970,7 +46946,6 @@ function BlueprintCard({ title, icon: icon3, footStart, view, onSubmit, onDismis
   }
   return (0, import_react23.createElement)(DeepView, {
     wrap: false,
-    raised,
     className: classes,
     busy,
     title: title || null,
@@ -47016,7 +46991,6 @@ function renderCardErrorFallback({
   actionLabel,
   onAction,
   onRetry,
-  raised = false,
   className
 } = {}) {
   const action = typeof onAction === "function" ? onAction : typeof onRetry === "function" ? onRetry : null;
@@ -47029,11 +47003,10 @@ function renderCardErrorFallback({
       ...action ? [{ type: "submit", id: "retry", label }] : []
     ]
   };
-  const wrapClass = [raised ? "bt-q-dock" : "bt-q-inline", "bt-card-error", className].filter(Boolean).join(" ");
+  const wrapClass = ["bt-q-inline", "bt-card-error", className].filter(Boolean).join(" ");
   const card = (0, import_react25.createElement)(DeepView, {
     title: title || t("View"),
     view,
-    raised,
     onSubmit: action ? () => action() : void 0
   });
   const minimalFallback = () => (0, import_react25.createElement)(
@@ -47107,20 +47080,19 @@ var CellErrorBoundary = class extends BaseComponent {
       name: this.props?.name || "card",
       title: this.props?.title,
       message: this.props?.message,
-      onRetry: this.retry,
-      raised: this.props?.raised === true
+      onRetry: this.retry
     });
   }
 };
-function safeRenderCard(render, { key, name = "card", title, resetKey, raised = false, actions } = {}) {
+function safeRenderCard(render, { key, name = "card", title, resetKey, actions } = {}) {
   try {
-    return wrapCellBoundary(render(), { key, name, title, resetKey, raised, actions });
+    return wrapCellBoundary(render(), { key, name, title, resetKey, actions });
   } catch (error) {
     reportCardError(name, error, actions);
-    return renderCardErrorFallback({ key, name, title, raised });
+    return renderCardErrorFallback({ key, name, title });
   }
 }
-function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, actions } = {}) {
+function wrapCellBoundary(node, { key, name, title, resetKey, actions } = {}) {
   if (node === null || node === void 0) return node;
   if (!HAS_COMPONENT) return node;
   return (0, import_react25.createElement)(CellErrorBoundary, {
@@ -47128,7 +47100,6 @@ function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, ac
     name,
     title,
     resetKey,
-    raised,
     actions
   }, node);
 }
@@ -47136,7 +47107,7 @@ function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, ac
 // src/client/questions.js
 var import_react26 = require("react");
 var optionsOf2 = (question) => (question?.options ?? []).map((option) => typeof option === "string" ? { label: option } : option);
-function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, initialOwn = "", busy = false, ownAnswer = false, raised = false, enterToSend = true }) {
+function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, initialOwn = "", busy = false, ownAnswer = false, enterToSend = true }) {
   const [own, setOwn] = (0, import_react26.useState)(initialOwn);
   const [picked, setPicked] = (0, import_react26.useState)([]);
   const ownRef = (0, import_react26.useRef)(null);
@@ -47208,10 +47179,10 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
         (0, import_react26.createElement)("span", { className: "bt-q-label" }, option.label),
         option.description ? (0, import_react26.createElement)("span", { className: "bt-q-desc" }, option.description) : null
       ),
-      selected && (!raised || !hints) ? (0, import_react26.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react26.createElement)(CheckIcon)) : null
+      selected ? (0, import_react26.createElement)("span", { className: "bt-q-check", title: t("Selected") }, (0, import_react26.createElement)(CheckIcon)) : null
     );
   });
-  if (raised && field) {
+  if (field && options.length > 0) {
     rows2.push((0, import_react26.createElement)(
       "label",
       { key: "own", className: "bt-q-opt bt-q-ownrow", "data-filled": custom !== "" ? "" : void 0 },
@@ -47219,25 +47190,14 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
       (0, import_react26.createElement)("span", { className: "bt-q-body" }, field)
     ));
   }
-  let foot = null;
-  if (raised && multi) {
-    foot = (0, import_react26.createElement)(
-      "div",
-      { className: "bt-q-foot" },
-      (0, import_react26.createElement)("button", { type: "button", className: "bt-q-btn", onClick: onDismiss, disabled: busy }, t("Skip")),
-      (0, import_react26.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: !canSubmit || busy }, t("Submit"))
-    );
-  } else if ((raised || multi) && canSubmit) {
-    foot = (0, import_react26.createElement)("div", { className: "bt-q-foot" }, (0, import_react26.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: busy }, t("Submit")));
-  }
+  const foot = canSubmit ? (0, import_react26.createElement)("div", { className: "bt-q-foot" }, (0, import_react26.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: busy }, t("Submit"))) : null;
   const headMeta = [
     withheld ? (0, import_react26.createElement)("div", { key: "im", className: "bt-q-detail" }, t("This question wasn't sent to {platform}; answer it here.", { platform: platform ? t(platform) : "IM" })) : null,
-    raised && multi ? (0, import_react26.createElement)("div", { key: "multi", className: "bt-q-detail" }, t("Choose all that apply")) : null
+    multi ? (0, import_react26.createElement)("div", { key: "multi", className: "bt-q-detail" }, t("Choose all that apply")) : null
   ].filter(Boolean);
   return (0, import_react26.createElement)(
     DeepView,
     {
-      mode: raised ? "dock" : "inline",
       as: "form",
       wrap: false,
       titleId,
@@ -47258,12 +47218,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
       }
     },
     rows2.length > 0 ? (0, import_react26.createElement)("div", { className: "bt-q-list", role: "group" }, rows2) : null,
-    field && !raised ? (0, import_react26.createElement)(
-      "div",
-      { className: "bt-q-custom" },
-      (0, import_react26.createElement)("label", { className: "bt-q-field" }, field),
-      !multi && canSubmit ? (0, import_react26.createElement)("button", { type: "submit", className: "bt-q-submit", disabled: busy }, t("Submit")) : null
-    ) : null
+    field && options.length === 0 ? (0, import_react26.createElement)("label", { className: "bt-q-field" }, field) : null
   );
 }
 var closedLabel = (closed) => t(closed === "replied" ? "Answered by message" : "Dismissed");
@@ -47477,7 +47432,7 @@ function QuestionCard({ sessionId, matched, actions }) {
     runSettle("answered", () => pending.answer({ answers: next }));
   };
   const onDismiss = () => runSettle("dismissed", () => pending.dismiss());
-  return (0, import_react26.createElement)(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true, raised: true });
+  return (0, import_react26.createElement)(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true });
 }
 function PendingQuestion({ sessionId, question, actions, inline, enterToSend = true, bare: bare2 = false }) {
   const [answered, setAnswered] = (0, import_react26.useState)(null);
@@ -47522,8 +47477,8 @@ function PendingQuestion({ sessionId, question, actions, inline, enterToSend = t
   const onDismiss = () => run2(() => actions.dismissQuestion(sessionId), { outcome: "dismissed" });
   return (0, import_react26.createElement)(
     "div",
-    { ref: boxRef, className: bare2 ? "bt-q-hold" : inline ? "bt-q-inline" : "bt-q-dock" },
-    (0, import_react26.createElement)(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, raised: !inline, enterToSend })
+    { ref: boxRef, className: bare2 ? "bt-q-hold" : "bt-q-inline" },
+    (0, import_react26.createElement)(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, enterToSend })
   );
 }
 function AskUserCell({ sessionId, callId, arg, argValue, roster, actions, heldCards }) {
@@ -47576,10 +47531,10 @@ function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions })
       return wrapCellBoundary(
         (0, import_react26.createElement)(
           "div",
-          { className: "bt-q-dock", "data-leaving": "" },
-          (0, import_react26.createElement)(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend })
+          { className: "bt-q-inline", "data-leaving": "" },
+          (0, import_react26.createElement)(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, enterToSend })
         ),
-        { name: "ask_user", resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions }
+        { name: "ask_user", resetKey: `${sessionId}:${exiting.id}:leaving`, actions }
       );
     }
     return null;
@@ -47587,7 +47542,7 @@ function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions })
   const key = JSON.stringify([sessionId, question.id]);
   return wrapCellBoundary(
     (0, import_react26.createElement)(PendingQuestion, { key, sessionId, question, actions, inline: false, enterToSend }),
-    { name: "ask_user", resetKey: key, raised: true, actions }
+    { name: "ask_user", resetKey: key, actions }
   );
 }
 function AnsweredCell({ node }) {
@@ -47662,7 +47617,6 @@ function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline }) {
     actions.openBrowser?.(bot.id);
   }, false);
   return (0, import_react28.createElement)(DeepView, {
-    mode: inline ? "inline" : "dock",
     className: "bt-handoff",
     titleId,
     hidden: closed,
@@ -47729,7 +47683,6 @@ var HANDOFF_CSS = `
 .bt-handoff-site span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-handoff-state{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
 .bt-handoff-dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-green)}
-.bt-handoff.bt-q-raised .bt-q-head{padding-bottom:12px}
 .bt-handoff .bt-q-foot{flex-wrap:wrap}
 `;
 
@@ -47882,8 +47835,7 @@ function ToolApprovalCard({
   botName = "",
   actions,
   readOnly = false,
-  raised = false,
-  shortcuts = null,
+  shortcuts = false,
   title = null,
   icon: icon3 = null,
   headMeta = null,
@@ -47897,7 +47849,7 @@ function ToolApprovalCard({
   const compositionEndedRef = (0, import_react29.useRef)(false);
   const canAlways = Boolean(approval.alwaysAllow) && !readOnly;
   const answerable = approval.answerable !== false;
-  const allowShortcuts = (shortcuts ?? raised) && !readOnly && answerable;
+  const allowShortcuts = shortcuts && !readOnly && answerable;
   const send = (0, import_react29.useCallback)((choice) => {
     if (choice === "always" && !canAlways) return void 0;
     return actions?.answerApproval?.(approval.id, choice);
@@ -47927,13 +47879,12 @@ function ToolApprovalCard({
   return (0, import_react29.createElement)(
     DeepView,
     {
-      raised,
       as: "div",
       wrap: false,
       cardRef,
       className: ["bt-approval", className].filter(Boolean).join(" "),
       dataAttrs: { "data-approval-card": "" },
-      role: raised ? "region" : "group",
+      role: "group",
       tabIndex: allowShortcuts ? 0 : void 0,
       icon: icon3,
       title: shownTitle,
@@ -47999,7 +47950,6 @@ function InlineToolApprovals({
       botName,
       actions,
       readOnly,
-      raised: false,
       shortcuts: !readOnly
     })
   ));
@@ -48044,16 +47994,13 @@ var APPROVAL_CARD_CSS = `
 .bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
 /* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
 .bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
-.dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-approval-code{margin:0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main));font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-approval-review{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-3);overflow-wrap:anywhere}
 .bt-approval-scope{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised){gap:10px}
-.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:2px}
-.bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
-.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
+.bt-q.bt-approval{gap:10px}
+.bt-q.bt-approval>.bt-q-foot{margin-top:2px}
 .bt-approval .bt-card-kbd{display:none}
 .bt-approval:focus-within .bt-card-kbd{display:inline-flex}
 .bt-approval .bt-q-btn:disabled,.bt-approval .bt-q-submit:disabled{opacity:.5;cursor:default}
@@ -48254,7 +48201,6 @@ function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     actions,
     readOnly,
     onAnswer,
-    mode: inline ? "inline" : "dock",
     titleId,
     hidden: closed,
     onFocusCapture: keep,
@@ -48351,7 +48297,6 @@ function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }) {
     actions.showDetails?.(sessionId, "computer");
   }, false);
   return (0, import_react30.createElement)(DeepView, {
-    mode: inline ? "inline" : "dock",
     className: "bt-handoff",
     titleId,
     hidden: closed,
@@ -48782,8 +48727,8 @@ function PendingView({ sessionId, view, actions, inline, bare: bare2 = false }) 
   const onDismiss = () => run2(() => actions.dismissView(sessionId));
   return (0, import_react31.createElement)(
     "div",
-    { ref: boxRef, className: bare2 ? "bt-q-hold" : inline ? "bt-q-inline" : "bt-q-dock", onFocusCapture: hold, onPointerDownCapture: hold },
-    (0, import_react31.createElement)(Card, { key: view.id, title: view.title ?? "", view: view.view, onSubmit, onDismiss, busy, raised: !inline })
+    { ref: boxRef, className: bare2 ? "bt-q-hold" : "bt-q-inline", onFocusCapture: hold, onPointerDownCapture: hold },
+    (0, import_react31.createElement)(Card, { key: view.id, title: view.title ?? "", view: view.view, onSubmit, onDismiss, busy })
   );
 }
 function WidgetCell({ sessionId, callId, args, done, isError, roster, actions, heldCards }) {
@@ -48849,10 +48794,10 @@ function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
       return wrapCellBoundary(
         (0, import_react31.createElement)(
           "div",
-          { className: "bt-q-dock", "data-leaving": "" },
-          (0, import_react31.createElement)(Card, { key: exiting.id, title: exiting.title ?? "", view: exiting.view, busy: true, raised: true })
+          { className: "bt-q-inline", "data-leaving": "" },
+          (0, import_react31.createElement)(Card, { key: exiting.id, title: exiting.title ?? "", view: exiting.view, busy: true })
         ),
-        { name: "show_view", resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions }
+        { name: "show_view", resetKey: `${sessionId}:${exiting.id}:leaving`, actions }
       );
     }
     return null;
@@ -48860,7 +48805,7 @@ function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const key = JSON.stringify([sessionId, view.id]);
   return wrapCellBoundary(
     (0, import_react31.createElement)(PendingView, { key, sessionId, view, actions, inline: false }),
-    { name: "show_view", resetKey: key, raised: true, actions }
+    { name: "show_view", resetKey: key, actions }
   );
 }
 function AnsweredView2({ node }) {
@@ -48923,22 +48868,10 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 .bt-view-card>.bt-q-head>.bt-card-icon{width:22px;height:22px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
 /* Option rows in a blueprint read exactly like a question card's rows. */
-.bt-view-card:not(.bt-q-raised)>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
-.bt-view-card:not(.bt-q-raised)>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}
-.bt-view-card:not(.bt-q-raised) :is(button.dv-q-opt:hover,.dv-q-opt[aria-pressed=true]) .dv-key{background:var(--bt-card);color:var(--bt-ink)}
-.bt-q-raised.bt-view-card>.dv-view-body:has(>.dv-q-list:first-child){padding:0}
-.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-list:first-child{gap:1px;margin:0;padding:8px}
-.bt-q-raised.bt-view-card .dv-q-opt{gap:4px;padding:7px;border-radius:16px;color:var(--bt-ink-2)}
-.bt-q-raised.bt-view-card .dv-q-opt::before{display:none}
-.bt-q-raised.bt-view-card button.dv-q-opt:hover{color:var(--bt-ink)}
-.bt-q-raised.bt-view-card .dv-q-body{padding:2px 6px 0}
-.bt-q-raised.bt-view-card .dv-q-desc{color:color-mix(in srgb,var(--bt-ink) 61%,transparent)}
-.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-foot{padding:0 8px 8px}
+.bt-view-card>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
+.bt-view-card>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}
+.bt-view-card :is(button.dv-q-opt:hover,.dv-q-opt[aria-pressed=true]) .dv-key{background:var(--bt-card);color:var(--bt-ink)}
 .bt-view-card>.bt-q-head .dv-view-tools{margin:-4px -6px -4px 0}
-.bt-q-raised.bt-view-card>.dv-view-body{padding:4px 16px 14px 20px}
-.bt-q-raised.bt-view-card>.dv-view-body:first-child{padding-top:14px}
-.bt-q-raised.bt-view-card>.dv-view-body .dv-widget-stack .dv-q-list{padding:0;margin:0 -8px}
-.bt-q-raised.bt-view-card>.bt-q-head:has(+.dv-view-body){padding-bottom:4px}
 /* A settled view keeps only the chosen rows, each under its card letter (a counter,
    since the core draws no letters on a settled card). Inside an expanded settled
    card (.bt-q-expand), every option stays visible with its letter and description,
@@ -49287,7 +49220,7 @@ function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const drawn = (entry) => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey("secret", entry.id)] > 0);
   const waiting = (roster.secretRequests?.[bot.id] ?? []).filter((entry) => entry.roomId === void 0 && entry.status === "pending" && !drawn(entry));
   if (waiting.length === 0) return null;
-  return (0, import_react33.createElement)("div", { className: "bt-q-dock bt-secret-dock" }, waiting.map((request2) => (0, import_react33.createElement)(SecretCard, { key: JSON.stringify([sessionId, request2.id, request2.kind]), sessionId, bot, request: request2, roster, actions })));
+  return (0, import_react33.createElement)("div", null, waiting.map((request2) => (0, import_react33.createElement)("div", { key: JSON.stringify([sessionId, request2.id, request2.kind]), className: "bt-q-inline" }, (0, import_react33.createElement)(SecretCard, { sessionId, bot, request: request2, roster, actions }))));
 }
 function ScopeEditor({ secret, roster, onSave, disabled = false }) {
   const [mode, setMode] = (0, import_react33.useState)(secret.scope === "all" ? "all" : "some");
@@ -49816,8 +49749,6 @@ var SECRET_CSS = `
 @keyframes bt-secret-pop{from{opacity:0;transform:scale(.4)}}
 @keyframes bt-secret-settle{from{opacity:.4;transform:scale(.985)}}
 .bt-secret-event{display:inline-flex;align-items:center;gap:5px}
-.bt-secret-dock{flex-direction:column;align-items:center}
-.bt-secret-dock .bt-q{max-width:min(550px,calc(100% - 32px))}
 .bt-secret-title{display:flex;align-items:center;gap:6px;min-width:0;color:var(--bt-ink)}
 .bt-secret-title svg{flex:none;color:var(--bt-ink-2)}
 .bt-secret-purpose{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-2)}
@@ -56219,7 +56150,6 @@ function RequestView2({ sessionId, kind, request: request2, actions, inline, tit
       footStart,
       view,
       busy,
-      raised: !inline,
       onSubmit: (_, values) => {
         hold();
         onAnswer(values);
@@ -56284,7 +56214,7 @@ function ConnectorDock({ sessionId, useRoster, useCards, useHeldCards, actions }
   const drawn = (entry) => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey("connector", entry.id)] > 0);
   const waiting = (roster.connectorRequests?.[bot.id] ?? []).filter((entry) => entry.status === "pending" && !drawn(entry));
   if (waiting.length === 0) return null;
-  return (0, import_react47.createElement)("div", { className: "bt-q-dock bt-secret-dock" }, waiting.map((request2) => (0, import_react47.createElement)(ConnectorCard, { key: request2.id, sessionId, bot, request: request2, actions })));
+  return (0, import_react47.createElement)("div", null, waiting.map((request2) => (0, import_react47.createElement)("div", { key: request2.id, className: "bt-q-inline" }, (0, import_react47.createElement)(ConnectorCard, { sessionId, bot, request: request2, actions }))));
 }
 var RULE_LABELS = {
   "allow-recipient": "Allow recipient",
@@ -56440,7 +56370,7 @@ function MailDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const drawn = (entry) => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey("mail", entry.id)] > 0);
   const waiting = (roster.mailRequests?.[bot.id] ?? []).filter((entry) => entry.status === "pending" && !drawn(entry));
   if (waiting.length === 0) return null;
-  return (0, import_react47.createElement)("div", { className: "bt-q-dock bt-secret-dock" }, waiting.map((request2) => (0, import_react47.createElement)(MailSendCard, { key: request2.id, sessionId, bot, request: request2, roster, actions })));
+  return (0, import_react47.createElement)("div", null, waiting.map((request2) => (0, import_react47.createElement)("div", { key: request2.id, className: "bt-q-inline" }, (0, import_react47.createElement)(MailSendCard, { sessionId, bot, request: request2, roster, actions }))));
 }
 var CONNECTOR_CSS = `
 .bt-connector-mark{--bt-mark-ink:var(--bt-ink)}
@@ -89023,7 +88953,6 @@ function WorkPauseCard({ work, roster, actions, inline = false, showViewChat = f
     });
   };
   return (0, import_react111.createElement)(DeepView, {
-    mode: inline ? "inline" : "dock",
     className: "bt-work-pause",
     titleId,
     hidden: closed,

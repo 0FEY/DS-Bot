@@ -62,7 +62,6 @@ export function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline })
     actions.openBrowser?.(bot.id)
   }, false)
   return h(DeepView, {
-    mode: inline ? 'inline' : 'dock',
     className: 'bt-handoff',
     titleId,
     hidden: closed,
@@ -131,6 +130,5 @@ export const HANDOFF_CSS = `
 .bt-handoff-site span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-handoff-state{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
 .bt-handoff-dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-green)}
-.bt-handoff.bt-q-raised .bt-q-head{padding-bottom:12px}
 .bt-handoff .bt-q-foot{flex-wrap:wrap}
 `

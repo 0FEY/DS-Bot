@@ -1,5 +1,5 @@
 // Classic Agent DSH `ask_user_question` and `exit_plan_mode` review docks above the composer.
-// Reuses DS Bot's `.bt-q` / `.bt-q-raised` / `.bt-key` card language so Bot and Classic
+// Reuses DS Bot's `.bt-q` / `.bt-key` card language so Bot and Classic
 // interactive prompts look and feel like one cohesive interface.
 import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
@@ -374,8 +374,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
 
   if (minimized) {
     return h(DeepView, {
-      mode: 'dock',
-      wrap: false,
+        wrap: false,
       as: 'div',
       className: 'dsb-cq-mini',
       dataAttrs: { 'data-classic-question': '' },
@@ -402,7 +401,6 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   }
 
   return h(DeepView, {
-    mode: 'dock',
     wrap: false,
     as: 'form',
     cardRef: formRef,
@@ -689,7 +687,6 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
   }
 
   return h(DeepView, {
-    mode: 'dock',
     wrap: false,
     className: 'dsb-plan-review',
     titleId,

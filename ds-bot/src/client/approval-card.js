@@ -133,15 +133,14 @@ export function approvalQuestionTitle(approval, botName = '') {
 /**
  * A pending tool approval rendered in the exact same DeepView + button-row style
  * as Computer Use's AppAccessCard. Supports inline transcript placement (at its
- * tool call), fallback dock, group island, member details, Inbox, and task deck.
+ * tool call), end of the transcript, group island, member details, Inbox, and task deck.
  */
 export function ToolApprovalCard({
   approval,
   botName = '',
   actions,
   readOnly = false,
-  raised = false,
-  shortcuts = null,
+  shortcuts = false,
   title = null,
   icon = null,
   headMeta = null,
@@ -155,7 +154,7 @@ export function ToolApprovalCard({
   const compositionEndedRef = useRef(false)
   const canAlways = Boolean(approval.alwaysAllow) && !readOnly
   const answerable = approval.answerable !== false
-  const allowShortcuts = (shortcuts ?? raised) && !readOnly && answerable
+  const allowShortcuts = shortcuts && !readOnly && answerable
   const send = useCallback((choice) => {
     if (choice === 'always' && !canAlways) return undefined
     return actions?.answerApproval?.(approval.id, choice)
@@ -188,13 +187,12 @@ export function ToolApprovalCard({
   const off = busy || readOnly
 
   return h(DeepView, {
-    raised,
     as: 'div',
     wrap: false,
     cardRef,
     className: ['bt-approval', className].filter(Boolean).join(' '),
     dataAttrs: { 'data-approval-card': '' },
-    role: raised ? 'region' : 'group',
+    role: 'group',
     tabIndex: allowShortcuts ? 0 : undefined,
     icon,
     title: shownTitle,
@@ -251,7 +249,6 @@ export function InlineToolApprovals({
       botName,
       actions,
       readOnly,
-      raised: false,
       shortcuts: !readOnly,
     })))
 }
@@ -293,16 +290,13 @@ export const APPROVAL_CARD_CSS = `
 .bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
 /* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
 .bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
-.dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-approval-code{margin:0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main));font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
 .bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-approval-review{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-3);overflow-wrap:anywhere}
 .bt-approval-scope{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised){gap:10px}
-.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:2px}
-.bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
-.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
+.bt-q.bt-approval{gap:10px}
+.bt-q.bt-approval>.bt-q-foot{margin-top:2px}
 .bt-approval .bt-card-kbd{display:none}
 .bt-approval:focus-within .bt-card-kbd{display:inline-flex}
 .bt-approval .bt-q-btn:disabled,.bt-approval .bt-q-submit:disabled{opacity:.5;cursor:default}

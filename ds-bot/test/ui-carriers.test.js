@@ -42,7 +42,7 @@ function textOf(node) {
 test('UI_CSS bundles all canonical carrier stylesheets', () => {
   const { ui } = loadUi()
   assert.match(ui.UI_CSS, /\.bt-island-pod-bar/)
-  assert.match(ui.UI_CSS, /\.bt-card-dock/)
+  assert.match(ui.UI_CSS, /\.bt-card-kbd/)
   assert.match(ui.UI_CSS, /\.bt-slider-row/)
   assert.match(ui.UI_CSS, /\.bt-ui-dialog-mask/)
   assert.match(ui.UI_CSS, /\.bt-ui-search/)
@@ -53,7 +53,6 @@ test('DeepView renders one card anatomy for host cards, settled cards and show_v
   const clicks = []
   let dismissed = 0
   const tree = render(ui.DeepView, {
-    raised: true,
     title: 'Confirm action',
     detail: 'Runs a command',
     error: 'Failed once',
@@ -63,8 +62,7 @@ test('DeepView renders one card anatomy for host cards, settled cards and show_v
       { label: 'Allow', variant: 'primary', onClick: () => clicks.push('allow') },
     ],
   })
-  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-q-dock')).length, 1)
-  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-q-raised')).length, 1)
+  assert.equal(findAll(tree, n => String(n.props?.className ?? '').includes('bt-q-inline')).length, 1)
   assert.equal(textOf(findAll(tree, n => n.props?.className === 'bt-q-title')[0]), 'Confirm action')
   assert.equal(textOf(findAll(tree, n => n.props?.className === 'bt-card-error')[0]), 'Failed once')
   const dismissBtn = findAll(tree, n => n.props?.className === 'bt-q-x')[0]
@@ -83,17 +81,15 @@ test('DeepView renders one card anatomy for host cards, settled cards and show_v
   assert.equal(findAll(settled, n => String(n.props?.className ?? '').includes('bt-q-settled')).length, 1)
   assert.equal(findAll(settled, n => n.props?.className === 'bt-q-check').length, 1)
 
-  // A show_view blueprint wears the very same frame: same title, same dismiss, raised the same way.
+  // A show_view blueprint wears the very same frame: same title, same dismiss.
   let viewDismissed = 0
   const blueprint = render(ui.DeepView, {
-    raised: true,
     title: 'Pick a lane',
     view: { type: 'options', id: 'lane', options: ['Fast', 'Careful'] },
     onDismiss: () => { viewDismissed += 1 },
   })
   const frame = findAll(blueprint, n => /(^| )bt-q( |$)/.test(String(n.props?.className ?? '')))
   assert.equal(frame.length, 1)
-  assert.match(frame[0].props.className, /bt-q-raised/)
   assert.match(frame[0].props.className, /bt-view-card/)
   assert.equal(textOf(findAll(blueprint, n => n.props?.className === 'bt-q-title')[0]), 'Pick a lane')
   assert.equal(findAll(blueprint, n => /(^| )dv-q( |$)/.test(String(n.props?.className ?? ''))).length, 0, 'no second card frame inside')

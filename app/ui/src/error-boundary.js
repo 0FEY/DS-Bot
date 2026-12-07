@@ -172,7 +172,6 @@ export class CardErrorBoundary extends ChatErrorBoundary {
       message: this.state.reloadNotice ?? this.props?.message,
       actionLabel: needsReload ? t('Reload window') : t('Retry'),
       onAction: needsReload ? this.reload : this.retry,
-      raised: this.props?.raised === true,
       className: 'dsb-card-error',
     })
   }

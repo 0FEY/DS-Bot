@@ -493,12 +493,12 @@ const MailIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', f
   h('rect', { x: 2.5, y: 4.5, width: 15, height: 11, rx: 2 }),
   h('path', { d: 'M3 5.5l7 5 7-5' }))
 
-// A view card that holds the dock while the user works in it.
+// A view card that stays put while the user works in it.
 function RequestView({ sessionId, kind, request, actions, inline, title, icon, footStart, view, onAnswer, busy = false }) {
   const hold = useDockHold(sessionId, kind, request.id, actions, inline)
   return h('div', { style: { display: 'contents' }, onFocusCapture: hold, onPointerDownCapture: hold },
     h(DeepView, {
-      title, icon, footStart, view, busy, raised: !inline,
+      title, icon, footStart, view, busy,
       onSubmit: (_, values) => { hold(); onAnswer(values) },
       onDismiss: () => { hold(); onAnswer({ canceled: true }) },
     }))
@@ -557,7 +557,7 @@ export function ConnectorDock({ sessionId, useRoster, useCards, useHeldCards, ac
   const drawn = entry => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey('connector', entry.id)] > 0)
   const waiting = (roster.connectorRequests?.[bot.id] ?? []).filter(entry => entry.status === 'pending' && !drawn(entry))
   if (waiting.length === 0) return null
-  return h('div', { className: 'bt-q-dock bt-secret-dock' }, waiting.map(request => h(ConnectorCard, { key: request.id, sessionId, bot, request, actions })))
+  return h('div', null, waiting.map(request => h('div', { key: request.id, className: 'bt-q-inline' }, h(ConnectorCard, { sessionId, bot, request, actions }))))
 }
 
 const RULE_LABELS = {
@@ -699,7 +699,7 @@ export function MailDock({ sessionId, useRoster, useCards, useHeldCards, actions
   const drawn = entry => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey('mail', entry.id)] > 0)
   const waiting = (roster.mailRequests?.[bot.id] ?? []).filter(entry => entry.status === 'pending' && !drawn(entry))
   if (waiting.length === 0) return null
-  return h('div', { className: 'bt-q-dock bt-secret-dock' }, waiting.map(request => h(MailSendCard, { key: request.id, sessionId, bot, request, roster, actions })))
+  return h('div', null, waiting.map(request => h('div', { key: request.id, className: 'bt-q-inline' }, h(MailSendCard, { sessionId, bot, request, roster, actions }))))
 }
 
 export const CONNECTOR_CSS = `

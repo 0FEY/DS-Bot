@@ -22,9 +22,8 @@ import { wrapCellBoundary } from './error-boundary.js'
 export { keyLetter, useOptionKeys }
 const optionsOf = question => (question?.options ?? []).map(option => (typeof option === 'string' ? { label: option } : option))
 
-// A question shows two ways: as a bubble in the transcript, and raised when it
-// sits in the dock above the composer.
-function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, initialOwn = '', busy = false, ownAnswer = false, raised = false, enterToSend = true }) {
+// One look, at its call or at the end of the transcript.
+function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, initialOwn = '', busy = false, ownAnswer = false, enterToSend = true }) {
   const [own, setOwn] = useState(initialOwn)
   const [picked, setPicked] = useState([])
   const ownRef = useRef(null)
@@ -81,28 +80,22 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
     h('span', { className: 'bt-q-body' },
       h('span', { className: 'bt-q-label' }, option.label),
       option.description ? h('span', { className: 'bt-q-desc' }, option.description) : null),
-    selected && (!raised || !hints) ? h('span', { className: 'bt-q-check', title: t('Selected') }, h(CheckIcon)) : null)
+    selected ? h('span', { className: 'bt-q-check', title: t('Selected') }, h(CheckIcon)) : null)
   })
-  // Raised cards keep the custom answer as one more keyed row; bubbles put it below the list.
-  if (raised && field) {
+  // The own answer is one more keyed row of the list; with no options it is a plain field.
+  if (field && options.length > 0) {
     rows.push(h('label', { key: 'own', className: 'bt-q-opt bt-q-ownrow', 'data-filled': custom !== '' ? '' : undefined },
       hints && ownLetter ? h('span', { className: 'bt-key', 'aria-hidden': true }, ownLetter) : null,
       h('span', { className: 'bt-q-body' }, field)))
   }
-  let foot = null
-  if (raised && multi) {
-    foot = h('div', { className: 'bt-q-foot' },
-      h('button', { type: 'button', className: 'bt-q-btn', onClick: onDismiss, disabled: busy }, t('Skip')),
-      h('button', { type: 'submit', className: 'bt-q-submit', disabled: !canSubmit || busy }, t('Submit')))
-  } else if ((raised || multi) && canSubmit) {
-    foot = h('div', { className: 'bt-q-foot' }, h('button', { type: 'submit', className: 'bt-q-submit', disabled: busy }, t('Submit')))
-  }
+  const foot = canSubmit
+    ? h('div', { className: 'bt-q-foot' }, h('button', { type: 'submit', className: 'bt-q-submit', disabled: busy }, t('Submit')))
+    : null
   const headMeta = [
     withheld ? h('div', { key: 'im', className: 'bt-q-detail' }, t("This question wasn't sent to {platform}; answer it here.", { platform: platform ? t(platform) : 'IM' })) : null,
-    raised && multi ? h('div', { key: 'multi', className: 'bt-q-detail' }, t('Choose all that apply')) : null,
+    multi ? h('div', { key: 'multi', className: 'bt-q-detail' }, t('Choose all that apply')) : null,
   ].filter(Boolean)
   return h(DeepView, {
-    mode: raised ? 'dock' : 'inline',
     as: 'form',
     wrap: false,
     titleId,
@@ -120,9 +113,7 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
     onSubmit: (event) => { event.preventDefault(); submit() },
   },
   rows.length > 0 ? h('div', { className: 'bt-q-list', role: 'group' }, rows) : null,
-  field && !raised ? h('div', { className: 'bt-q-custom' },
-    h('label', { className: 'bt-q-field' }, field),
-    !multi && canSubmit ? h('button', { type: 'submit', className: 'bt-q-submit', disabled: busy }, t('Submit')) : null) : null)
+  field && options.length === 0 ? h('label', { className: 'bt-q-field' }, field) : null)
 }
 
 // How a card closed without an answer on it reads on its badge.
@@ -342,7 +333,7 @@ export function QuestionCard({ sessionId, matched, actions }) {
     runSettle('answered', () => pending.answer({ answers: next }))
   }
   const onDismiss = () => runSettle('dismissed', () => pending.dismiss())
-  return h(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true, raised: true })
+  return h(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true })
 }
 
 export function PendingQuestion({ sessionId, question, actions, inline, enterToSend = true, bare = false }) {
@@ -389,8 +380,8 @@ export function PendingQuestion({ sessionId, question, actions, inline, enterToS
     })
   }
   const onDismiss = () => run(() => actions.dismissQuestion(sessionId), { outcome: 'dismissed' })
-  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : (inline ? 'bt-q-inline' : 'bt-q-dock') },
-    h(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, raised: !inline, enterToSend }))
+  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : 'bt-q-inline' },
+    h(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, enterToSend }))
 }
 
 // Inline ask_user call in the transcript: keeps a single wrapper across pending and
@@ -444,9 +435,9 @@ export function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, act
   if (!visible) {
     if (question === undefined && exiting) {
       return wrapCellBoundary(
-        h('div', { className: 'bt-q-dock', 'data-leaving': '' },
-          h(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend })),
-        { name: 'ask_user', resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions },
+        h('div', { className: 'bt-q-inline', 'data-leaving': '' },
+          h(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, enterToSend })),
+        { name: 'ask_user', resetKey: `${sessionId}:${exiting.id}:leaving`, actions },
       )
     }
     return null
@@ -454,7 +445,7 @@ export function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, act
   const key = JSON.stringify([sessionId, question.id])
   return wrapCellBoundary(
     h(PendingQuestion, { key, sessionId, question, actions, inline: false, enterToSend }),
-    { name: 'ask_user', resetKey: key, raised: true, actions },
+    { name: 'ask_user', resetKey: key, actions },
   )
 }
 

@@ -794,7 +794,7 @@ test('ClassicQuestionDock handles multi-question batches, Recommended badges, mu
     // Minimize & Expand preserves selections.
     all(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Minimize')[0].props.onClick()
     tree = inst.render()
-    assert.equal(all(tree, n => n.props?.className === 'bt-q bt-q-raised dsb-cq-mini').length, 1)
+    assert.equal(all(tree, n => n.props?.className === 'bt-q dsb-cq-mini').length, 1)
     all(tree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsb-cq-mini-btn'))[0].props.onClick()
     tree = inst.render()
 

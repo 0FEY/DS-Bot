@@ -314,7 +314,7 @@ export function SecretToolCell({ sessionId, callId, name, done, content, roster,
 }
 
 // A card whose call the transcript does not draw (an earlier part of the chat, a
-// hidden turn, a call outside the loaded history) waits above the composer instead.
+// hidden turn, a call outside the loaded history) waits at the end of the transcript.
 // Once editing starts it keeps that component until completion or cancellation.
 export function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const roster = useRoster(value => value)
@@ -325,7 +325,7 @@ export function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actio
   const drawn = entry => entry.callId && entry.sessionId === sessionId && shown[entry.callId] > 0 && !(held[heldCardKey('secret', entry.id)] > 0)
   const waiting = (roster.secretRequests?.[bot.id] ?? []).filter(entry => entry.roomId === undefined && entry.status === 'pending' && !drawn(entry))
   if (waiting.length === 0) return null
-  return h('div', { className: 'bt-q-dock bt-secret-dock' }, waiting.map(request => h(SecretCard, { key: JSON.stringify([sessionId, request.id, request.kind]), sessionId, bot, request, roster, actions })))
+  return h('div', null, waiting.map(request => h('div', { key: JSON.stringify([sessionId, request.id, request.kind]), className: 'bt-q-inline' }, h(SecretCard, { sessionId, bot, request, roster, actions }))))
 }
 
 // -------------------------------------------------------------------------
@@ -696,8 +696,6 @@ export const SECRET_CSS = `
 @keyframes bt-secret-pop{from{opacity:0;transform:scale(.4)}}
 @keyframes bt-secret-settle{from{opacity:.4;transform:scale(.985)}}
 .bt-secret-event{display:inline-flex;align-items:center;gap:5px}
-.bt-secret-dock{flex-direction:column;align-items:center}
-.bt-secret-dock .bt-q{max-width:min(550px,calc(100% - 32px))}
 .bt-secret-title{display:flex;align-items:center;gap:6px;min-width:0;color:var(--bt-ink)}
 .bt-secret-title svg{flex:none;color:var(--bt-ink-2)}
 .bt-secret-purpose{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--bt-ink-2)}

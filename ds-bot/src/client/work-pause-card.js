@@ -49,7 +49,6 @@ export function WorkPauseCard({ work, roster, actions, inline = false, showViewC
   }
 
   return h(DeepView, {
-    mode: inline ? 'inline' : 'dock',
     className: 'bt-work-pause',
     titleId,
     hidden: closed,

@@ -52,12 +52,11 @@ export function ApprovalDock({ botId, botName = '', sessionId, subagentSessionId
     })
   if (pending.length === 0) return null
   return h('div', { className: 'dsb-approval-dock', 'data-approval-dock': '' },
-    pending.map(entry => h(ToolApprovalCard, {
-      key: entry.id,
+    pending.map(entry => h('div', { key: entry.id, className: 'bt-q-inline' }, h(ToolApprovalCard, {
       approval: entry,
       botName,
       actions,
       readOnly,
-      raised: true,
-    })))
+      shortcuts: !readOnly,
+    }))))
 }

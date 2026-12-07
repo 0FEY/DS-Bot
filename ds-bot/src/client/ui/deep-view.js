@@ -1,19 +1,19 @@
-// DeepView: DS Bot's ONE card, plus `DeepViewRow` (collapsible tool/status row) and
-// `CardDock` (the stack above the composer).
+// DeepView: DS Bot's ONE card, plus `DeepViewRow` (collapsible tool/status row).
 //
 // Every request card renders through DeepView — a show_view blueprint and every host
 // card (ask_user, approvals, secrets, connectors, handoffs, app access, work-pause,
 // learning proposals, classic plan/questions, the model key card) alike — pending or
-// settled, inline in the transcript or raised in the composer dock:
+// settled. It has one look and lives in the transcript, at its tool call or at the end
+// (`../transcript-tail.js`). Nothing is drawn above the composer:
 //
-//   h(DeepView, { title, buttons, raised }, body)                // a host card
+//   h(DeepView, { title, buttons }, body)                        // a host card
 //   h(DeepView, { settled: true, title, badge, ... }, detail)    // its settled form
-//   h(DeepView, { title, view, onSubmit, onDismiss, raised })    // a show_view blueprint
+//   h(DeepView, { title, view, onSubmit, onDismiss })            // a show_view blueprint
 //
 // A blueprint draws its body with deep-view inside this same frame; `../deep-view-blueprint.js`
 // plugs that renderer in (and re-exports DeepView), so a host-only card never loads
 // deep-view. Never build a card container of your own (`.bt-q` markup, a private
-// `*-card` shell, a new composer dock): extend DeepView. ui-architecture-guard enforces it.
+// `*-card` shell, anything above the composer): extend DeepView. ui-architecture-guard enforces it.
 import { createElement as h, useId } from 'react'
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon } from '../icons.js'
 import { t } from '../i18n.js'
@@ -46,10 +46,8 @@ function renderActionButton(item, index) {
   }, ...content)
 }
 
-// The pending frame, inline in the transcript or raised in the composer dock.
+// The pending frame.
 function CardFrame({
-  mode = 'inline',
-  raised = false,
   as = 'section',
   icon = null,
   dotTone = null,
@@ -92,8 +90,7 @@ function CardFrame({
 }) {
   const autoTitleId = useId()
   const titleId = givenTitleId ?? (title ? autoTitleId : undefined)
-  const dock = mode === 'dock' || raised === true
-  const cardClasses = ['bt-q', dock ? 'bt-q-raised' : '', className].filter(Boolean).join(' ')
+  const cardClasses = ['bt-q', className].filter(Boolean).join(' ')
   const hasHead = Boolean(icon || dotTone || title || detail || headMeta || badge || onDismiss)
   const footNode = footer !== null && footer !== undefined
     ? footer
@@ -146,7 +143,7 @@ function CardFrame({
   footNode)
 
   if (!wrap) return card
-  const wrapClasses = [dock ? 'bt-q-dock' : 'bt-q-inline', wrapperClassName].filter(Boolean).join(' ')
+  const wrapClasses = ['bt-q-inline', wrapperClassName].filter(Boolean).join(' ')
   return h('div', {
     className: wrapClasses,
     style: hidden ? { display: 'none' } : undefined,
@@ -295,13 +292,7 @@ export function DeepViewRow({
 }
 
 // Unified stack container for composer-top interactive cards.
-export function CardDock({ className = '', children }) {
-  return h('div', { className: className ? `bt-card-dock ${className}` : 'bt-card-dock' }, children)
-}
-
 export const CARD_CSS = `
-:where(.bt-card-dock){display:flex;flex-direction:column;align-items:center;gap:6px;width:100%;min-width:0}
-:where(.bt-card-dock:empty){display:none}
 :where(.bt-card-icon){flex:none;display:inline-flex;align-items:center;justify-content:center;min-height:22px}
 :where(.bt-card-dot){flex:none;width:8px;height:8px;margin-top:5px;border-radius:50%;corner-shape:round;background:var(--bt-accent)}
 :where(.bt-card-dot[data-tone=star]){background:var(--bt-star)}
@@ -312,8 +303,7 @@ export const CARD_CSS = `
 :where(.bt-card-kbd){display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;margin-left:5px;border-radius:4px;background:color-mix(in srgb,currentColor 14%,transparent);font:500 10px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;opacity:.8}
 .bt-q-btn.bt-card-btn-danger{color:var(--bt-danger)}
 .bt-q-submit .bt-card-kbd{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 44%,transparent);font-weight:600;opacity:1}
-.bt-q:not(.bt-q-raised)>.bt-card-error{margin:0}
-.bt-q-raised>.bt-card-error{margin:0 16px 8px 20px}
+.bt-q>.bt-card-error{margin:0}
 .bt-q-btn.bt-card-btn-danger:hover:not(:disabled){background:color-mix(in srgb,var(--bt-danger) 10%,transparent)}
 :where(.bt-q-foot){flex-wrap:wrap}
 :where(.bt-q-foot>button){display:inline-flex;align-items:center;justify-content:center;gap:4px}

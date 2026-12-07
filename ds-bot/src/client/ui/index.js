@@ -2,7 +2,7 @@
 //
 // Product-level carriers:
 // - DynamicIsland (`island.js`): the ONE top floating morphing surface for all top notices, pods & dropdown panels
-// - DeepView / DeepViewRow / CardDock (`card.js`): the ONE card for every request card (`../deep-view-blueprint.js` adds show_view blueprints), tool rows, the composer dock stack
+// - DeepView / DeepViewRow (`deep-view.js`): the ONE card for every request card (`../deep-view-blueprint.js` adds show_view blueprints), tool rows, the composer dock stack
 // - Slider (`slider.js`): the ONE continuous + discrete-stop slider
 // - Dialog (`dialog.js`): the ONE centered modal dialog (with automatic frameless top drag band & Escape stack)
 // - PopoverMenu / useAnchoredMenu / useInlineMenu / Collapse (`popover.js`): the ONE anchored popover & menu layer
@@ -15,7 +15,7 @@ import { ISLAND_CSS } from './island.js'
 import { SLIDER_CSS } from './slider.js'
 
 export { DynamicIsland, IslandNotice, IslandPager, IslandPanel, IslandPod, ISLAND_CSS } from './island.js'
-export { CardDock, DeepViewRow, DeepView, CARD_CSS } from './deep-view.js'
+export { DeepViewRow, DeepView, CARD_CSS } from './deep-view.js'
 export { Slider, SLIDER_CSS } from './slider.js'
 export { Dialog, DIALOG_CSS } from './dialog.js'
 export { Collapse, MENU_EXIT_MS, PopoverMenu, useAnchoredMenu, useInlineMenu } from './popover.js'

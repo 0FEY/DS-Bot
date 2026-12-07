@@ -1,18 +1,9 @@
 {
-  "cards": {
-    "ds-bot/src/client/connectors.js": {
-      "bt-q-dock": 2
-    },
-    "ds-bot/src/client/questions.js": {
-      "bt-q-dock": 2
-    },
-    "ds-bot/src/client/secret-card.js": {
-      "bt-q-dock": 1
-    },
-    "ds-bot/src/client/widget-cell.js": {
-      "bt-q-dock": 2
-    }
-  },
+  "approvalCards": {},
+  "cardComponents": {},
+  "cardFrames": {},
+  "cards": {},
+  "composerStatusDocks": {},
   "curves": {
     "app/ui/src/app.css": {
       "cubic-bezier(.2,0,0,1)": 2,

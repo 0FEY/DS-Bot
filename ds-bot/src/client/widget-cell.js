@@ -157,7 +157,7 @@ export function SettledView({ id, title, view, answer = null, closed }) {
   }, h(SettledViewBody, { view, answer }))
 }
 
-// A view waiting for its answer, inline at its call or raised in the dock. Keeps its
+// A view waiting for its answer, at its call or at the end of the transcript. Keeps its
 // content mounted while a request is in flight so a failure returns what was entered,
 // and an inline settle morphs directly into the folded card.
 export function PendingView({ sessionId, view, actions, inline, bare = false }) {
@@ -192,8 +192,8 @@ export function PendingView({ sessionId, view, actions, inline, bare = false }) 
     })
   }
   const onDismiss = () => run(() => actions.dismissView(sessionId))
-  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : (inline ? 'bt-q-inline' : 'bt-q-dock'), onFocusCapture: hold, onPointerDownCapture: hold },
-    h(Card, { key: view.id, title: view.title ?? '', view: view.view, onSubmit, onDismiss, busy, raised: !inline }))
+  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : 'bt-q-inline', onFocusCapture: hold, onPointerDownCapture: hold },
+    h(Card, { key: view.id, title: view.title ?? '', view: view.view, onSubmit, onDismiss, busy }))
 }
 
 // The show_view call in the transcript.
@@ -265,9 +265,9 @@ export function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actio
   if (!visible) {
     if (view === undefined && exiting) {
       return wrapCellBoundary(
-        h('div', { className: 'bt-q-dock', 'data-leaving': '' },
-          h(Card, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true, raised: true })),
-        { name: 'show_view', resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions },
+        h('div', { className: 'bt-q-inline', 'data-leaving': '' },
+          h(Card, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true })),
+        { name: 'show_view', resetKey: `${sessionId}:${exiting.id}:leaving`, actions },
       )
     }
     return null
@@ -275,7 +275,7 @@ export function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actio
   const key = JSON.stringify([sessionId, view.id])
   return wrapCellBoundary(
     h(PendingView, { key, sessionId, view, actions, inline: false }),
-    { name: 'show_view', resetKey: key, raised: true, actions },
+    { name: 'show_view', resetKey: key, actions },
   )
 }
 
@@ -339,22 +339,10 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 .bt-view-card>.bt-q-head>.bt-card-icon{width:22px;height:22px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
 /* Option rows in a blueprint read exactly like a question card's rows. */
-.bt-view-card:not(.bt-q-raised)>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
-.bt-view-card:not(.bt-q-raised)>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}
-.bt-view-card:not(.bt-q-raised) :is(button.dv-q-opt:hover,.dv-q-opt[aria-pressed=true]) .dv-key{background:var(--bt-card);color:var(--bt-ink)}
-.bt-q-raised.bt-view-card>.dv-view-body:has(>.dv-q-list:first-child){padding:0}
-.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-list:first-child{gap:1px;margin:0;padding:8px}
-.bt-q-raised.bt-view-card .dv-q-opt{gap:4px;padding:7px;border-radius:16px;color:var(--bt-ink-2)}
-.bt-q-raised.bt-view-card .dv-q-opt::before{display:none}
-.bt-q-raised.bt-view-card button.dv-q-opt:hover{color:var(--bt-ink)}
-.bt-q-raised.bt-view-card .dv-q-body{padding:2px 6px 0}
-.bt-q-raised.bt-view-card .dv-q-desc{color:color-mix(in srgb,var(--bt-ink) 61%,transparent)}
-.bt-q-raised.bt-view-card>.dv-view-body>.dv-q-foot{padding:0 8px 8px}
+.bt-view-card>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
+.bt-view-card>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}
+.bt-view-card :is(button.dv-q-opt:hover,.dv-q-opt[aria-pressed=true]) .dv-key{background:var(--bt-card);color:var(--bt-ink)}
 .bt-view-card>.bt-q-head .dv-view-tools{margin:-4px -6px -4px 0}
-.bt-q-raised.bt-view-card>.dv-view-body{padding:4px 16px 14px 20px}
-.bt-q-raised.bt-view-card>.dv-view-body:first-child{padding-top:14px}
-.bt-q-raised.bt-view-card>.dv-view-body .dv-widget-stack .dv-q-list{padding:0;margin:0 -8px}
-.bt-q-raised.bt-view-card>.bt-q-head:has(+.dv-view-body){padding-bottom:4px}
 /* A settled view keeps only the chosen rows, each under its card letter (a counter,
    since the core draws no letters on a settled card). Inside an expanded settled
    card (.bt-q-expand), every option stays visible with its letter and description,

@@ -39,7 +39,6 @@ export function renderCardErrorFallback({
   actionLabel,
   onAction,
   onRetry,
-  raised = false,
   className,
 } = {}) {
   const action = typeof onAction === 'function'
@@ -54,11 +53,10 @@ export function renderCardErrorFallback({
       ...(action ? [{ type: 'submit', id: 'retry', label }] : []),
     ],
   }
-  const wrapClass = [raised ? 'bt-q-dock' : 'bt-q-inline', 'bt-card-error', className].filter(Boolean).join(' ')
+  const wrapClass = ['bt-q-inline', 'bt-card-error', className].filter(Boolean).join(' ')
   const card = h(DeepView, {
     title: title || t('View'),
     view,
-    raised,
     onSubmit: action ? () => action() : undefined,
   })
   const minimalFallback = () => h('div', { className: 'bt-card-error-min' },
@@ -140,21 +138,20 @@ export class CellErrorBoundary extends BaseComponent {
       title: this.props?.title,
       message: this.props?.message,
       onRetry: this.retry,
-      raised: this.props?.raised === true,
     })
   }
 }
 
-export function safeRenderCard(render, { key, name = 'card', title, resetKey, raised = false, actions } = {}) {
+export function safeRenderCard(render, { key, name = 'card', title, resetKey, actions } = {}) {
   try {
-    return wrapCellBoundary(render(), { key, name, title, resetKey, raised, actions })
+    return wrapCellBoundary(render(), { key, name, title, resetKey, actions })
   } catch (error) {
     reportCardError(name, error, actions)
-    return renderCardErrorFallback({ key, name, title, raised })
+    return renderCardErrorFallback({ key, name, title })
   }
 }
 
-export function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, actions } = {}) {
+export function wrapCellBoundary(node, { key, name, title, resetKey, actions } = {}) {
   if (node === null || node === undefined) return node
   if (!HAS_COMPONENT) return node
   return h(CellErrorBoundary, {
@@ -162,7 +159,6 @@ export function wrapCellBoundary(node, { key, name, title, resetKey, raised = fa
     name,
     title,
     resetKey,
-    raised,
     actions,
   }, node)
 }

@@ -164,7 +164,6 @@ export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
     actions,
     readOnly,
     onAnswer,
-    mode: inline ? 'inline' : 'dock',
     titleId,
     hidden: closed,
     onFocusCapture: keep,
@@ -258,7 +257,6 @@ export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }
     actions.showDetails?.(sessionId, 'computer')
   }, false)
   return h(DeepView, {
-    mode: inline ? 'inline' : 'dock',
     className: 'bt-handoff',
     titleId,
     hidden: closed,
