@@ -1755,7 +1755,7 @@ test('custom named Ego Lite entry resolves consistently to browser slot and stic
       plugins: {
         slots: { browser: 'builtin:refs' },
         enabled: {},
-        offFor: {},
+        offFor: { 'dsh:dsh-ego-browser': ['bot-1'] },
         custom: {
           'dsh:dsh-ego-browser': {
             id: 'dsh:dsh-ego-browser',
@@ -1765,7 +1765,7 @@ test('custom named Ego Lite entry resolves consistently to browser slot and stic
             slot: null,
             kind: 'dsh',
             packageName: 'dsh-ego-browser',
-            toolPrefixes: [],
+            toolPrefixes: ['ego_'],
             install: { spec: 'dsh-ego-browser', packageName: 'dsh-ego-browser' },
           },
         },
@@ -1788,13 +1788,17 @@ test('custom named Ego Lite entry resolves consistently to browser slot and stic
   assert.equal(item.name, 'My Ego')
   assert.equal(item.slot, 'browser')
   assert.equal(item.category, 'browser')
-  assert.deepEqual(item.toolPrefixes, ['ego_', 'ego-'])
+  assert.equal(item.supportsPerBot, false)
+  assert.deepEqual(item.toolPrefixes, ['ego_'])
 
-  // Toggling on activates the browser slot and stays enabled after reconciliation.
+  // Toggling on activates the browser slot, stays enabled after reconciliation,
+  // and ignores legacy general-plugin `offFor` denials for the team-wide browser slot.
   const enabled = await call('plugins-toggle', { id: 'dsh:dsh-ego-browser', enabled: true })
   assert.equal(enabled.ok, true)
   assert.equal(bundles[0].enabled, true)
   assert.equal(enabled.value.slots.browser.active, 'dsh:dsh-ego-browser')
+  assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'ego_open'), false)
+  assert.equal(rt.pluginDeniedRules('bot-1').prefixes.includes('ego_'), false)
   await rt.reconcilePlugins()
   assert.equal(bundles[0].enabled, true)
 

@@ -63,6 +63,22 @@ function findRetiredSlotBundle(packageName) {
   return RETIRED_CATALOG_SLOT_BUNDLES.find(entry => bundleMatchesCatalog(packageName, entry)) ?? null
 }
 
+function normalizeRetiredSlotEntry(entry) {
+  if (!entry || entry.kind !== 'dsh') return entry
+  const pkg = entry.install?.packageName ?? entry.packageName ?? (typeof entry.id === 'string' && entry.id.startsWith('dsh:') ? entry.id.slice('dsh:'.length) : null)
+  const retired = findRetiredSlotBundle(pkg)
+  if (!retired) return entry
+  const slot = entry.slot ?? retired.slot
+  const toolPrefixes = entry.toolPrefixes?.length ? entry.toolPrefixes : retired.toolPrefixes
+  if (slot === entry.slot && toolPrefixes === entry.toolPrefixes) return entry
+  return {
+    ...entry,
+    slot,
+    category: slot === 'browser' ? 'browser' : (entry.category ?? retired.category),
+    toolPrefixes,
+  }
+}
+
 const DEFAULT_TOOL_OUTPUT = {
   schema: { type: 'string' },
   render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
@@ -1129,7 +1145,8 @@ function oversizedConsentMessage(hashError) {
   }
 
   function findKnownEntry(id, catalogEntries = peekCatalog().entries) {
-    return findCustomEntry(id) ?? findCatalogEntry(id, catalogEntries) ?? findSnapshotEntry(id)
+    const entry = findCustomEntry(id) ?? findCatalogEntry(id, catalogEntries) ?? findSnapshotEntry(id)
+    return normalizeRetiredSlotEntry(entry)
   }
 
   // Persist a clean launch snapshot for catalog-installed plugins so startup reconciliation
@@ -2183,7 +2200,7 @@ function oversizedConsentMessage(hashError) {
       for (const [pluginId, offBots] of Object.entries(store.offFor)) {
         if (!Array.isArray(offBots) || !offBots.includes(botId)) continue
         const entry = findKnownEntry(pluginId, catalogEntries) ?? nativePlugins.get(pluginId)
-        if (entry?.slot) continue
+        if (entry?.slot || (!entry && pluginId.startsWith('dsh:') && findRetiredSlotBundle(pluginId.slice('dsh:'.length))?.slot)) continue
         disabledPluginIds.add(pluginId)
         // For native plugins whose tools are registered in Agent scope, record exact owned tool names.
         const nativeMount = activeMounts.get(`plugin:${pluginId}`)
@@ -2388,16 +2405,10 @@ function oversizedConsentMessage(hashError) {
     const catalogById = new Map(catalogSnapshot.entries.map(e => [e.id, e]))
     const mergedCustom = Object.values(store.custom).map((custom) => {
       const cat = catalogById.get(custom.id)
-      const retired = !cat && custom.kind === 'dsh'
-        ? findRetiredSlotBundle(custom.install?.packageName ?? custom.packageName ?? custom.id.replace(/^dsh:/, ''))
-        : null
-      const base = cat ?? retired
-      if (!base) return { ...custom, custom: true }
-      const slot = custom.slot ?? base.slot ?? null
-      const toolPrefixes = custom.toolPrefixes?.length ? custom.toolPrefixes : base.toolPrefixes
-      return cat
-        ? { ...cat, ...custom, slot, install: custom.install ?? cat.install, toolPrefixes, custom: true }
-        : { ...custom, slot, category: slot === 'browser' ? 'browser' : (custom.category ?? base.category), toolPrefixes, custom: true }
+      const merged = cat
+        ? { ...cat, ...custom, slot: custom.slot ?? cat.slot ?? null, install: custom.install ?? cat.install, toolPrefixes: custom.toolPrefixes?.length ? custom.toolPrefixes : cat.toolPrefixes, custom: true }
+        : { ...custom, custom: true }
+      return normalizeRetiredSlotEntry(merged)
     })
     const combinedEntries = [
       ...mergedCustom,
