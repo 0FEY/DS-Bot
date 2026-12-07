@@ -808,7 +808,10 @@ test('calibratedRetainTokens caps large-window retained tail and scales via usag
     session: accurateSession,
     meter,
   })
-  assert.equal(accurateRetain, Math.floor(196_608 * 0.08), 'fixed system+tools overhead must not shrink accurate retainTokens')
+  assert.equal(accurateRetain, 16_000, 'fixed system+tools overhead must not shrink accurate retainTokens below the 16k cap')
+
+  // Small/medium windows (100k) keep the ~16% verbatim tail without over-shrinking.
+  assert.equal(calibratedRetainTokens({ usable: 96_000, check: 76_800 }), Math.floor(96_000 * 0.16))
 
   // 2) Dense tokenizer (2x real tokens per heuristic token):
   //    deltaReal = 135k - 55k = 80k, deltaHeuristic = 40k -> scale = 0.5 -> ~7,864 heuristic tokens (~15.7k real).

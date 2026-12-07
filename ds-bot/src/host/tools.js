@@ -2543,10 +2543,18 @@ export function install(rt) {
       }
     })
   }
+  const systemPromptPinner = createSystemPromptPinner({
+    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
+  })
+  const toolCatalogPinner = createToolCatalogPinner({
+    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
+  })
   ctx.effect(() => () => {
     disposed = true
     reapplyScheduled = false
     externalToolsChanged = false
+    systemPromptPinner.clear()
+    toolCatalogPinner.clear()
     withToolMutation(undefined, () => {
       for (const id of Array.from(scoped.keys())) unscope(id)
     }, { notify: false })
@@ -3402,30 +3410,6 @@ export function install(rt) {
     }
   }
 
-  const systemPromptPinner = createSystemPromptPinner({
-    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
-  })
-  const toolCatalogPinner = createToolCatalogPinner({
-    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
-  })
-  ctx.on('agent/disposed', ({ agent }) => {
-    const id = agent?.session?.id ?? agent?.id
-    if (typeof id === 'string') {
-      systemPromptPinner.forget(id)
-      toolCatalogPinner.forget(id)
-    }
-  })
-  rt.onSessionReleased?.((id) => {
-    if (typeof id === 'string') {
-      systemPromptPinner.forget(id)
-      toolCatalogPinner.forget(id)
-    }
-  })
-  ctx.effect(() => () => {
-    systemPromptPinner.clear()
-    toolCatalogPinner.clear()
-  }, 'ds-bot: system prompt and tool prefix pinners')
-
   ctx.on('system-prompt/assemble', async function scopeTeamTools(_assembly, context, next) {
     flushPendingToolMasks()
     const agent = context?.agent
@@ -3581,6 +3565,15 @@ export function install(rt) {
   })
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id ?? agent?.session?.id
+    const sessionId = agent?.session?.id
+    if (typeof sessionId === 'string') {
+      systemPromptPinner.forget(sessionId)
+      toolCatalogPinner.forget(sessionId)
+    }
+    if (typeof id === 'string' && id !== sessionId) {
+      systemPromptPinner.forget(id)
+      toolCatalogPinner.forget(id)
+    }
     if (id === undefined) return
     liveRoomPartTurns.delete(id)
     if (scoped.get(id)?.agent === agent) unscope(id)
@@ -3588,6 +3581,10 @@ export function install(rt) {
     keptUp.delete(id)
   })
   rt.onSessionReleased?.((id) => {
+    if (typeof id === 'string') {
+      systemPromptPinner.forget(id)
+      toolCatalogPinner.forget(id)
+    }
     liveRoomPartTurns.delete(id)
     unscope(id)
     calledInPosts.delete(id)

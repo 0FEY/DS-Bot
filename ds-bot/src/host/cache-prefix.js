@@ -234,7 +234,7 @@ export function calibratedRetainTokens({
   maxRetainTokens = DEFAULT_MAX_RETAIN_TOKENS,
   minRetainTokens = DEFAULT_MIN_RETAIN_TOKENS,
 } = {}) {
-  const usableBudget = Number.isFinite(usable) && usable > 0 ? Math.floor(usable * 0.08) : maxRetainTokens
+  const usableBudget = Number.isFinite(usable) && usable > 0 ? Math.floor(usable * 0.16) : maxRetainTokens
   const checkBudget = Number.isFinite(check) && check > 0 ? Math.floor(check * 0.2) : maxRetainTokens
   const targetReal = Math.min(usableBudget, checkBudget, maxRetainTokens)
   if (targetReal <= 0) return 0
