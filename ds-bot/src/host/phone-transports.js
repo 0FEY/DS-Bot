@@ -561,7 +561,9 @@ export class TailscaleServeBridge {
 
 /**
  * Maintains an outbound `ssh -N -R` reverse tunnel pointing to the host's local DirectHostLink.
- * Uses `BatchMode=yes` and `ExitOnForwardFailure=yes` so auth or bind failures surface immediately.
+ * Uses `BatchMode=yes` and `ExitOnForwardFailure=yes` so auth or bind failures surface immediately,
+ * and disables OpenSSH connection multiplexing and background forking so the tunnel stays bound to
+ * this child process lifecycle.
  */
 export class SshTunnelBridge {
   constructor({
@@ -594,10 +596,14 @@ export class SshTunnelBridge {
     this.status = 'stopped'
     this.error = undefined
     this.child = null
+    this.probeChild = null
     this.readyTimer = null
     this.retryTimer = null
     this.killTimer = null
+    this.exitDrainTimer = null
+    this.probeCancel = null
     this.delay = retryMs[0]
+    this.disableForkOption = true
   }
 
   buildArgs() {
@@ -605,6 +611,12 @@ export class SshTunnelBridge {
       '-N', '-T',
       '-o', 'BatchMode=yes',
       '-o', 'ExitOnForwardFailure=yes',
+      // Prevent `~/.ssh/config` ControlMaster/ControlPersist or ForkAfterAuthentication
+      // from detaching the reverse forward outside this child process lifecycle.
+      '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none',
+      '-o', 'ControlPersist=no',
+      ...(this.disableForkOption ? ['-o', 'ForkAfterAuthentication=no'] : []),
       '-o', 'ServerAliveInterval=30',
       '-o', 'ServerAliveCountMax=3',
       '-o', `ConnectTimeout=${DEFAULT_SSH_CONNECT_TIMEOUT_SEC}`,
@@ -626,6 +638,14 @@ export class SshTunnelBridge {
   async stop() {
     this.running = false
     this.clearTimers()
+    const cancelProbe = this.probeCancel
+    this.probeCancel = null
+    cancelProbe?.()
+    const probe = this.probeChild
+    this.probeChild = null
+    if (probe && probe.exitCode === null && !probe.killed) {
+      try { probe.kill('SIGKILL') } catch {}
+    }
     const child = this.child
     this.child = null
     if (child && child.exitCode === null && !child.killed) {
@@ -661,6 +681,73 @@ export class SshTunnelBridge {
     if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null }
     if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null }
+    if (this.exitDrainTimer) { clearTimeout(this.exitDrainTimer); this.exitDrainTimer = null }
+  }
+
+  probeForkOptionUnsupported(onDone) {
+    this.probeCancel?.()
+    this.probeCancel = null
+    let probe
+    try {
+      probe = this.spawnFn('ssh', ['-G', '-F', 'none', '-o', 'ForkAfterAuthentication=no', 'localhost'], {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      })
+    } catch {
+      onDone(false)
+      return
+    }
+    this.probeChild = probe
+    let probeStderr = ''
+    let settled = false
+    let probeDrainTimer = null
+    const probeTimeout = setTimeout(() => {
+      try { probe.kill('SIGKILL') } catch {}
+      finish(false)
+    }, 2_000)
+    probeTimeout.unref?.()
+    const clearProbeTimers = () => {
+      clearTimeout(probeTimeout)
+      if (probeDrainTimer) { clearTimeout(probeDrainTimer); probeDrainTimer = null }
+    }
+    const finish = (unsupported) => {
+      if (settled) return
+      settled = true
+      clearProbeTimers()
+      const isCurrent = this.probeChild === probe
+      if (isCurrent) {
+        this.probeChild = null
+        this.probeCancel = null
+      }
+      if (!isCurrent) return
+      onDone(unsupported)
+    }
+    this.probeCancel = () => {
+      clearProbeTimers()
+      if (this.probeChild === probe) this.probeChild = null
+      if (probe.exitCode === null && !probe.killed) {
+        try { probe.kill('SIGKILL') } catch {}
+      }
+      settled = true
+    }
+    probe.stderr?.on('data', (chunk) => {
+      probeStderr = `${probeStderr}${String(chunk)}`.slice(-4096)
+    })
+    probe.once('error', () => finish(false))
+    probe.once('close', (code) => {
+      finish(code !== 0 && /bad configuration option:\s*forkafterauthentication\b/i.test(probeStderr))
+    })
+    probe.once('exit', (code) => {
+      if (probe.stderr && typeof probe.stderr.readableEnded === 'boolean' && !probe.stderr.readableEnded) {
+        probeDrainTimer = setTimeout(() => {
+          finish(code !== 0 && /bad configuration option:\s*forkafterauthentication\b/i.test(probeStderr))
+        }, 250)
+        probeDrainTimer.unref?.()
+        return
+      }
+      finish(code !== 0 && /bad configuration option:\s*forkafterauthentication\b/i.test(probeStderr))
+    })
   }
 
   launch() {
@@ -668,6 +755,7 @@ export class SshTunnelBridge {
     this.clearTimers()
     this.setStatus('connecting')
     let stderrBuf = ''
+    const usedDisableForkOption = this.disableForkOption
     let child
     try {
       child = this.spawnFn('ssh', this.buildArgs(), {
@@ -683,9 +771,10 @@ export class SshTunnelBridge {
     }
     this.child = child
     let establishedAt = 0
+    let exited = false
 
     const markOnline = () => {
-      if (!this.running || this.child !== child || child.exitCode !== null || establishedAt > 0) return
+      if (!this.running || this.child !== child || exited || child.exitCode !== null || child.signalCode != null || establishedAt > 0) return
       if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
       establishedAt = Date.now()
       this.error = undefined
@@ -705,10 +794,7 @@ export class SshTunnelBridge {
     this.readyTimer = setTimeout(markOnline, this.readyGraceMs)
     this.readyTimer.unref?.()
 
-    const onEnd = (code, signal, err) => {
-      if (this.child !== child) return
-      this.child = null
-      if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
+    const finalizeOffline = (code, signal, err) => {
       if (!this.running) {
         this.setStatus('stopped')
         return
@@ -724,8 +810,62 @@ export class SshTunnelBridge {
       this.scheduleRetry()
     }
 
+    let settled = false
+    let drainTimer = null
+    const onEnd = (code, signal, err) => {
+      if (settled) return
+      settled = true
+      exited = true
+      if (drainTimer) {
+        clearTimeout(drainTimer)
+        if (this.exitDrainTimer === drainTimer) this.exitDrainTimer = null
+        drainTimer = null
+      }
+      if (this.child !== child) return
+      this.child = null
+      if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
+      if (!this.running) {
+        this.setStatus('stopped')
+        return
+      }
+      // OpenSSH < 8.7 predates ForkAfterAuthentication; verify locally via an
+      // isolated `ssh -G -F none` probe so remote banners or proxy stderr cannot
+      // disable foreground protection on newer clients.
+      if (!err && code !== 0 && establishedAt === 0 && usedDisableForkOption
+        && /bad configuration option:\s*forkafterauthentication\b/i.test(stderrBuf)) {
+        this.probeForkOptionUnsupported((unsupported) => {
+          if (!this.running || this.child !== null) return
+          if (unsupported) {
+            this.disableForkOption = false
+            this.launch()
+            return
+          }
+          finalizeOffline(code, signal, err)
+        })
+        return
+      }
+      finalizeOffline(code, signal, err)
+    }
+
     child.once('error', err => onEnd(null, null, err))
-    child.once('exit', (code, signal) => onEnd(code, signal, null))
+    child.once('close', (code, signal) => onEnd(code, signal, null))
+    child.once('exit', (code, signal) => {
+      exited = true
+      if (this.child === child && this.readyTimer) {
+        clearTimeout(this.readyTimer)
+        this.readyTimer = null
+      }
+      // Wait briefly for `close` when stderr is an open Node Readable so late
+      // stderr chunks are captured, but bound the wait so a ProxyCommand child
+      // keeping stderr open can never stall reconnects.
+      if (child.stderr && typeof child.stderr.readableEnded === 'boolean' && !child.stderr.readableEnded) {
+        drainTimer = setTimeout(() => onEnd(code, signal, null), 250)
+        drainTimer.unref?.()
+        this.exitDrainTimer = drainTimer
+        return
+      }
+      onEnd(code, signal, null)
+    })
   }
 
   scheduleRetry() {
