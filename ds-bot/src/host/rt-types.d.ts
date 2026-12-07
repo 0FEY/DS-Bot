@@ -1018,6 +1018,8 @@ export interface HostRuntime {
   nudgeRoom: any
   /** @owner src/host/session-pool.js */
   observeSession: any
+  /** @owner src/host/images.js */
+  offloadColdImages: any
   /** @owner src/host/store.js */
   onAdopted: any
   /** @owner src/host/api/runs.js */
