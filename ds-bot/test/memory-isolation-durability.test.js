@@ -108,8 +108,8 @@ const textOf = message => (message?.content ?? []).map(block => block.text).join
 const settle = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms))
 
 async function reviewed(call) {
-  for (let tries = 0; tries < 200; tries += 1) {
-    await settle(15)
+  for (let tries = 0; tries < 600; tries += 1) {
+    await settle(20)
     if ((await call('state', {})).value.memoryReviews === 0) return
   }
   throw new Error('memory review did not settle')

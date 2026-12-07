@@ -52,6 +52,12 @@ export function httpStatusOfError(error, message = typeof error?.message === 'st
   }
   return undefined
 }
+
+export function isImageUrlRejection(error, message = error?.message) {
+  return typeof message === 'string' && /'url' field must be a base64[- ]encoded image\b/i.test(message)
+    && httpStatusOfError(error, message) === 400
+}
+
 const HTTP_STATUS_IN_HEAD = /\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:[\s_-]*code)?\s*[:=(]?\s*|api\s+error\s*\(\s*)(\d{3})(?=$|[\s:),\]])/i
 
 const MAX_JSON_SCAN_STEPS = 65_536
@@ -285,6 +291,8 @@ export function normalizeFailureCode(error) {
   if ((rawCode === 'INVALID_REQUEST' || rawCode === 'BAD_REQUEST' || rawCode === 'HTTP_400') && inputContentBlocked(error, raw)) {
     return INPUT_CONTENT_BLOCKED
   }
+  if ((rawCode === 'CONTEXT_WINDOW_EXCEEDED' || GENERIC_REQUEST_CODES.has(rawCode) || rawCode === 'HTTP_400')
+    && isImageUrlRejection(error, raw)) return 'INVALID_REQUEST'
   if (rawCode === 'PI_AI_ERROR' && isOverloadFailure(error)) return 'SERVER'
   if (rawCode === 'LOCAL_AGENT_ERROR' && isOverloadFailure(error)) return 'LOCAL_AGENT_BUSY'
   if (GENERIC_REQUEST_CODES.has(rawCode) || GENERIC_HTTP_REQUEST_CODE.test(rawCode)) {

@@ -243,37 +243,319 @@ export async function probeSsh({ execFileFn = defaultExecFile } = {}) {
   }
 }
 
+// `tailscale serve status --json` prints the raw ServeConfig:
+//   { TCP: { "443": { HTTPS: true } },
+//     Web: { "<host>:<port>": { Handlers: { "/": { Proxy: "http://127.0.0.1:8789" } } } } }
+// or the literal `null` when nothing is configured.
+function parseServeStatusJson(stdout) {
+  const text = String(stdout ?? '').trim()
+  if (text === '') throw new Error('empty serve status output')
+  const parsed = JSON.parse(text) // invalid JSON must throw so callers fail closed
+  if (parsed === null) return null
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('unexpected serve status output')
+  return parsed
+}
+
+function hostPortMatches(key, port) {
+  if (typeof key !== 'string') return false
+  const at = key.lastIndexOf(':')
+  if (at < 0) return false
+  const digits = key.slice(at + 1)
+  return /^\d+$/.test(digits) && Number(digits) === port
+}
+
+function trimTrailingSlashes(text) {
+  return String(text ?? '').replace(/\/+$/, '')
+}
+
+function proxyTargetsMatch(a, b) {
+  // Tailscale stores the proxy target exactly as passed (normalizing only the port),
+  // so compare literal targets after stripping trailing slashes; a user's
+  // `http://localhost:<port>` variant is deliberately NOT treated as ours.
+  return trimTrailingSlashes(a) === trimTrailingSlashes(b)
+}
+
+export function isOwnLoopbackTarget(value) {
+  if (typeof value !== 'string') return false
+  const match = /^http:\/\/127\.0\.0\.1:(\d+)$/.exec(value.trim())
+  if (!match) return false
+  const port = Number(match[1])
+  return Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
 /**
- * Manages a private `tailscale serve --bg --https=<port> http://127.0.0.1:<localPort>` route.
+ * Inspects a parsed ServeConfig for everything occupying `port` in the node-level
+ * (non-service) config. Host keys are not matched to the current node name because
+ * the bridge cannot know it reliably; any non-owned `/` handler on the port is a
+ * conflict regardless of which host key holds it.
+ * `previousTargets` are loopback proxies this same bridge owned in earlier runs
+ * (for example an ephemeral port leaked by an unclean exit): a `/` handler pointing
+ * at one of them counts as ours too, so it may be replaced instead of blocking.
+ */
+function analyzeServePort(config, port, ownTarget, previousTargets = []) {
+  const state = {
+    tcpForwarding: false,
+    nonHttpsWeb: false,
+    funnelEnabled: false,
+    foregroundOccupied: false,
+    foreignSlash: false,
+    slashHandlers: [],
+  }
+  if (!config || typeof config !== 'object') return state
+  const inspectLayer = (layer, isForeground) => {
+    if (!layer || typeof layer !== 'object') return
+    const tcp = layer.TCP && typeof layer.TCP === 'object' ? layer.TCP : {}
+    let tcpEntry = null
+    for (const [key, value] of Object.entries(tcp)) {
+      if (Number(key) === port && value && typeof value === 'object') tcpEntry = value
+    }
+    if (tcpEntry !== null) {
+      if (isForeground) state.foregroundOccupied = true
+      if (tcpEntry.HTTPS !== true && tcpEntry.HTTP !== true) state.tcpForwarding = true
+      if (tcpEntry.HTTP === true) state.nonHttpsWeb = true
+    }
+    const funnel = layer.AllowFunnel && typeof layer.AllowFunnel === 'object' ? layer.AllowFunnel : {}
+    for (const [hostKey, enabled] of Object.entries(funnel)) {
+      if (enabled === true && hostPortMatches(hostKey, port)) {
+        state.funnelEnabled = true
+        if (isForeground) state.foregroundOccupied = true
+      }
+    }
+    const web = layer.Web && typeof layer.Web === 'object' ? layer.Web : {}
+    for (const [hostKey, serverConfig] of Object.entries(web)) {
+      if (!hostPortMatches(hostKey, port)) continue
+      const handlers = serverConfig && typeof serverConfig === 'object' ? serverConfig.Handlers : null
+      if (!handlers || typeof handlers !== 'object') continue
+      for (const [mount, handler] of Object.entries(handlers)) {
+        if (isForeground) {
+          state.foregroundOccupied = true
+          continue
+        }
+        if (mount !== '/') continue
+        const proxy = handler && typeof handler === 'object' && typeof handler.Proxy === 'string' ? handler.Proxy : ''
+        const matchesCurrent = proxy !== '' && proxyTargetsMatch(proxy, ownTarget)
+        const ours = matchesCurrent || (proxy !== '' && previousTargets.some(prev => isOwnLoopbackTarget(prev) && proxyTargetsMatch(proxy, prev)))
+        state.slashHandlers.push({ hostKey, proxy, matchesCurrent, ours })
+      }
+    }
+  }
+  inspectLayer(config, false)
+  const foreground = config.Foreground && typeof config.Foreground === 'object' ? config.Foreground : {}
+  for (const sessionConfig of Object.values(foreground)) {
+    inspectLayer(sessionConfig, true)
+  }
+  state.foreignSlash = state.slashHandlers.some(entry => !entry.ours)
+  return state
+}
+
+/**
+ * Manages a private `tailscale serve --bg --https=<port> --set-path=/ http://127.0.0.1:<localPort>` route.
  * Never invokes `tailscale funnel`: access stays strictly inside the user's own Tailnet.
+ *
+ * Ownership discipline (Tailscale's SetWebHandler silently overwrites an existing
+ * same-mount handler, and `serve off` without `--set-path` deletes EVERY mount on
+ * the port, so blind setup/teardown would destroy the user's own routes):
+ *   - start() first reads `serve status --json` and refuses (without touching
+ *     anything) when the port already forwards TCP, serves plain HTTP, or has a
+ *     `/` mount that does not point at this bridge's own loopback proxy; when the
+ *     status cannot be read it fails closed for the same reason.
+ *   - A `/` mount pointing at one of `previousTargets` (loopback proxies this same
+ *     bridge owned in earlier runs, e.g. an ephemeral port leaked by an unclean
+ *     exit) counts as ours: start() replaces it with the current target instead
+ *     of refusing, and a rejected write leaves the stale route untouched for a
+ *     later retry.
+ *   - Ownership is claimed BEFORE the write only when `/` did not already point at
+ *     this exact target, so a write that times out after tailscaled persisted the
+ *     route is still cleaned up, while a rejected write never deletes a matching
+ *     route the bridge did not create.
+ *   - The mount is always scoped with `--set-path=/` so sibling mounts such as a
+ *     user's `/app` are never overwritten or deleted.
+ *   - stop() re-reads the status and only removes `/` when every `/` handler on
+ *     the port still points at this bridge's CURRENT proxy, so a route the user
+ *     swapped in — or an untouched previous-generation target — is never deleted.
+ * The check-then-set sequence is best-effort across separate CLI invocations:
+ * `tailscale serve` reads its own config ETag inside each write command rather
+ * than accepting a caller ETag, so an external edit landing between `status`
+ * and `serve` cannot be prevented atomically from outside the CLI.
+ *
+ * Optional lifecycle hooks let the host persist which targets it owned so a
+ * restart after an unclean exit can adopt its own stale route: `onBeforeWrite`
+ * fires immediately before the write command (a throwing hook aborts the write
+ * before anything was sent), `onWriteSucceeded` right after it resolves, and
+ * `onRouteRemoved` when teardown confirms the route is gone from the port.
+ * `onWriteSucceeded`/`onRouteRemoved` are best-effort: their errors never turn a
+ * succeeded write into a failure and never interrupt teardown.
  */
 export class TailscaleServeBridge {
-  constructor({ cliPath, servePort = DEFAULT_TAILSCALE_SERVE_PORT, localPort, execFileFn = defaultExecFile }) {
+  constructor({
+    cliPath,
+    servePort = DEFAULT_TAILSCALE_SERVE_PORT,
+    localPort,
+    execFileFn = defaultExecFile,
+    previousTargets = [],
+    onBeforeWrite,
+    onWriteSucceeded,
+    onRouteRemoved,
+  }) {
     this.cliPath = cliPath
     this.servePort = normalizePort(servePort, DEFAULT_TAILSCALE_SERVE_PORT)
     this.localPort = normalizePort(localPort, DEFAULT_DIRECT_PORT)
     this.execFileFn = execFileFn
+    this.previousTargets = Array.isArray(previousTargets)
+      ? previousTargets.map(target => (typeof target === 'string' ? target.trim() : '')).filter(isOwnLoopbackTarget)
+      : []
+    this.onBeforeWrite = typeof onBeforeWrite === 'function' ? onBeforeWrite : null
+    this.onWriteSucceeded = typeof onWriteSucceeded === 'function' ? onWriteSucceeded : null
+    this.onRouteRemoved = typeof onRouteRemoved === 'function' ? onRouteRemoved : null
     this.active = false
+    this.owned = false
+    this.stopped = false
+    this.writeInFlight = false
+    this.writePromise = null
+  }
+
+  ownTarget() {
+    return `http://127.0.0.1:${this.localPort}`
+  }
+
+  async readServeConfig() {
+    const { stdout } = await this.execFileFn(this.cliPath, ['serve', 'status', '--json'], {
+      timeout: SERVE_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+    })
+    return parseServeStatusJson(stdout)
   }
 
   async start() {
     if (!this.cliPath) throw new Error('Tailscale CLI not found')
-    const args = ['serve', '--bg', `--https=${this.servePort}`, `http://127.0.0.1:${this.localPort}`]
+    this.stopped = false
+    let config = null
     try {
-      await this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS })
+      config = await this.readServeConfig()
+    } catch (error) {
+      const detail = firstLine(error?.stderr || error?.message || String(error))
+      throw new Error(detail
+        ? `Could not verify existing Tailscale Serve routes, leaving them untouched: ${detail}`
+        : 'Could not verify existing Tailscale Serve routes, leaving them untouched')
+    }
+    const state = analyzeServePort(config, this.servePort, this.ownTarget(), this.previousTargets)
+    if (state.funnelEnabled) {
+      throw new Error(`Tailscale Funnel is enabled on port ${this.servePort}; pick a different port or disable Funnel on that port first`)
+    }
+    if (state.foregroundOccupied) {
+      throw new Error(`Tailscale Serve port ${this.servePort} is currently in use by a foreground serve session; pick a different port or stop that session first`)
+    }
+    if (state.tcpForwarding) {
+      throw new Error(`Tailscale Serve port ${this.servePort} already forwards TCP for another app; pick a different port or remove that route first`)
+    }
+    if (state.nonHttpsWeb) {
+      throw new Error(`Tailscale Serve port ${this.servePort} already serves plain HTTP; pick a different port or remove that route first`)
+    }
+    if (state.foreignSlash) {
+      throw new Error(`Tailscale Serve port ${this.servePort} already serves another app at /; pick a different port or remove that route first`)
+    }
+    if (this.stopped) return
+    const args = ['serve', '--bg', `--https=${this.servePort}`, '--set-path=/', this.ownTarget()]
+    // Ownership timing depends on what `/` held BEFORE the write:
+    //   - `/` already pointed at this exact target (a pre-existing matching route,
+    //     possibly configured by the operator): ownership is claimed only after the
+    //     write succeeds, so a rejected or timed-out write never lets stop() delete
+    //     a route this start did not create.
+    //   - `/` was empty or pointed at one of our stale previousTargets (which this
+    //     write replaces): ownership is claimed BEFORE invoking the write command,
+    //     so a timeout after tailscaled persisted the route (or a concurrent stop())
+    //     still verifies and cleans up our exact ownTarget() mount rather than
+    //     leaking it — while a write that never landed leaves the stale route in
+    //     place because teardown only removes mounts matching the current target.
+    const hadPreexistingOwnTarget = state.slashHandlers.some(entry => entry.matchesCurrent)
+    if (!hadPreexistingOwnTarget) {
+      this.owned = true
+      // The hook runs before the write is sent only when we are creating/replacing
+      // a route; never record ownership for a pre-existing matching route before
+      // the write actually succeeds.
+      if (this.onBeforeWrite !== null) await this.onBeforeWrite(this.ownTarget())
+    }
+    if (this.stopped) return
+    this.writeInFlight = true
+    const pendingWrite = Promise.resolve().then(() => this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS }))
+    this.writePromise = pendingWrite
+    try {
+      await pendingWrite
+      // The write settled, so post-write verification snapshots are accurate again
+      // (the flag only guards snapshots that may predate an in-flight write).
+      this.writeInFlight = false
+      this.writePromise = null
+      this.owned = true
+      try { if (this.onWriteSucceeded !== null) await this.onWriteSucceeded(this.ownTarget()) } catch { /* best-effort hook */ }
+      if (this.stopped) {
+        const shouldTeardown = this.owned
+        this.owned = false
+        if (shouldTeardown) await this.teardownOwnedRoute()
+        return
+      }
       this.active = true
     } catch (error) {
       const detail = firstLine(error?.stderr || error?.stdout || error?.message || String(error))
       throw new Error(detail ? `Tailscale Serve failed: ${detail}` : 'Tailscale Serve failed')
+    } finally {
+      this.writeInFlight = false
+      if (this.writePromise === pendingWrite) this.writePromise = null
     }
   }
 
-  async stop() {
-    if (!this.active || !this.cliPath) return
-    this.active = false
+  async teardownOwnedRoute() {
+    if (!this.cliPath) return
     try {
-      await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, 'off'], { timeout: SERVE_TIMEOUT_MS })
-    } catch { /* best-effort teardown */ }
+      const config = await this.readServeConfig()
+      // Deliberately analyzed WITHOUT previousTargets: teardown may only remove `/`
+      // when it still points exclusively at this bridge's CURRENT target. An
+      // untouched previous-generation target is not this run's to delete — it stays
+      // in place (and in the host's persisted record) so a later retry can adopt it.
+      const state = analyzeServePort(config, this.servePort, this.ownTarget())
+      // Remove only when `/` is still exclusively ours on a clean HTTPS Serve port;
+      // never delete a route the user swapped in, never touch TCP/HTTP/Funnel ports,
+      // and never run `off` without `--set-path`.
+      if (
+        state.tcpForwarding
+        || state.nonHttpsWeb
+        || state.funnelEnabled
+        || state.foregroundOccupied
+      ) return
+      if (state.slashHandlers.length > 0) {
+        if (state.foreignSlash) {
+          // Nothing pointing at the current target or any recorded previous target
+          // remains on the port: the route is confirmed gone (someone else owns `/`
+          // now), so the host may drop its ownership record. Snapshots taken while
+          // our own write may still be in flight say nothing about the final state.
+          if (!this.writeInFlight && !state.slashHandlers.some(entry => entry.matchesCurrent || this.previousTargets.some(prev => proxyTargetsMatch(entry.proxy, prev)))) {
+            try { if (this.onRouteRemoved !== null) await this.onRouteRemoved() } catch { /* best-effort hook */ }
+          }
+          return
+        }
+        await this.execFileFn(this.cliPath, ['serve', `--https=${this.servePort}`, '--set-path=/', 'off'], { timeout: SERVE_TIMEOUT_MS })
+        try { if (this.onRouteRemoved !== null) await this.onRouteRemoved() } catch { /* best-effort hook */ }
+        return
+      }
+      // `/` is gone from the port entirely (the user removed it, or a write was
+      // rejected before anything landed): the ownership record is confirmed moot.
+      // Not while our own write is in flight though — the snapshot may predate it.
+      if (!this.writeInFlight) {
+        try { if (this.onRouteRemoved !== null) await this.onRouteRemoved() } catch { /* best-effort hook */ }
+      }
+    } catch { /* best-effort teardown: fail closed, never delete unverified routes */ }
+  }
+
+  async stop() {
+    this.stopped = true
+    this.active = false
+    const pendingWrite = this.writePromise
+    if (pendingWrite !== null) {
+      try { await pendingWrite } catch { /* wait for in-flight write to settle before verifying and cleaning up */ }
+    }
+    const owned = this.owned
+    this.owned = false
+    if (!owned || !this.cliPath) return
+    await this.teardownOwnedRoute()
   }
 }
 

@@ -1140,3 +1140,40 @@ test('deferred teamViewFailed transitions to viewFailed after card closes withou
   assert.ok(logged.some(line => line.includes('the team view failed to load')), 'load failure should be logged once')
   assert.equal(logged.some(line => line.includes('did not call ready() within 20 s')), false, 'must not log misleading 20 s timeout after teamViewFailed')
 })
+
+test('handoffShow still reveals when sending TEAM_HANDOFF hits a disposed main frame', (t) => {
+  const s = startWindow(t)
+  s.start.open('later')
+  s.start.done('data')
+  s.start.done('engine')
+  s.start.ready({ viewportWidth: 1200, avatar: { left: 20, top: 80, width: 32, height: 32 } })
+  assert.equal(s.state().view, 'handoff')
+  const origSend = s.main.webContents.send
+  s.main.webContents.send = () => { throw new Error('Render frame was disposed before WebFrameMain could be accessed') }
+  try {
+    assert.doesNotThrow(() => s.act('handoffShow', { whale: { left: 300, top: 200, width: 64, height: 64 } }))
+  } finally {
+    s.main.webContents.send = origSend
+  }
+  assert.equal(s.start.revealed, true, 'must fall through to reveal instead of deadlocking in handoff')
+})
+
+test('teamViewFailed during pre-reveal handoff cancels handoff, unlays mainWindow, and enters viewFailed', (t) => {
+  const s = startWindow(t)
+  s.start.open('later')
+  s.start.done('data')
+  s.start.done('engine')
+  s.start.ready()
+  assert.equal(s.state().view, 'handoff')
+  assert.equal(s.start.revealed, false)
+  assert.equal(s.main.visible, true)
+  const reloadsBefore = s.win().webContents.reloads
+  const handled = s.start.teamViewFailed(new Error('renderer crashed during handoff'))
+  assert.equal(handled, true)
+  assert.equal(s.state().view, 'viewFailed')
+  assert.equal(s.start.revealed, false)
+  assert.equal(s.main.visible, false, 'dead underlaid main window is hidden')
+  assert.equal(s.main.opacity, 1, 'main window opacity is restored')
+  assert.deepEqual(s.main.calls.slice(-3), ['hide', 'opacity 1', 'skipTaskbar false'], 'main window unlays cleanly')
+  assert.equal(s.win().webContents.reloads, reloadsBefore + 1, 'emptied handoff page reloads to draw viewFailed')
+})
