@@ -383,9 +383,14 @@ export function install(rt) {
     const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
     const privacy = request.privacy === true || explicit?.kind === 'privacy'
     if (privacy) rememberPrivacyId(id)
+    const callId = typeof request.callId === 'string' && request.callId !== '' ? request.callId : undefined
+    const activityTurn = owner.sessionId === owner.ownerSessionId ? rt.live?.get(owner.sessionId)?.turn : undefined
+    const callTurn = typeof activityTurn === 'number' && Number.isInteger(activityTurn) ? activityTurn : undefined
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
-      activityTurn: owner.sessionId === owner.ownerSessionId ? rt.live?.get(owner.sessionId)?.turn : undefined,
+      activityTurn,
+      ...(callId !== undefined ? { callId } : {}),
+      ...(callTurn !== undefined ? { callTurn } : {}),
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),

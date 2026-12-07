@@ -280,11 +280,12 @@ test('ApprovalDock keeps Allow once primary, scopes shortcuts to card focus with
     assert.match(text, /Allow once/)
     assert.match(text, /Always allow/)
 
-    // Reject (secondary), Allow once (primary), Always allow (secondary, NO keycap!).
+    // Unified ViewCard button bar (matching AppAccessCard): Reject (secondary), Allow once (primary), Always allow (secondary, NO keycap!).
     const buttons = all(tree, n => n.type === 'button')
-    assert.equal(buttons[0].props.className, 'bt-q-btn')
-    assert.equal(buttons[1].props.className, 'bt-q-submit')
-    assert.equal(buttons[2].props.className, 'bt-q-btn')
+    assert.deepEqual(buttons.map(b => b.props.className), ['bt-q-btn', 'bt-q-submit', 'bt-q-btn'])
+    assert.match(textOf(buttons[0]), /Reject/)
+    assert.match(textOf(buttons[1]), /Allow once/)
+    assert.match(textOf(buttons[2]), /Always allow/)
     assert.equal(all(buttons[2], n => n.type === 'kbd').length, 0, 'Always allow must not carry a keyboard shortcut keycap')
 
     // Zero global window keydown listeners registered by ApprovalDock.
@@ -370,9 +371,10 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
   assert.match(cardText, /Save design notes outside group workspace/)
   assert.match(cardText, /Always allow this group to edit files in \/tmp\/design/)
   const cardBtns = all(cardTree, n => n.type === 'button')
-  assert.equal(cardBtns[0].props.className, 'bt-q-btn')
-  assert.equal(cardBtns[1].props.className, 'bt-q-submit')
-  assert.equal(cardBtns[2].props.className, 'bt-q-btn')
+  assert.deepEqual(cardBtns.map(b => b.props.className), ['bt-q-btn', 'bt-q-submit', 'bt-q-btn'])
+  assert.match(textOf(cardBtns[0]), /Reject/)
+  assert.match(textOf(cardBtns[1]), /Allow once/)
+  assert.match(textOf(cardBtns[2]), /Always allow/)
   card.unmount()
 
   // Read-only group ApprovalCard hides Always allow and disables buttons.
@@ -393,8 +395,8 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
   })
   const panelTree = panel.render()
   assert.match(textOf(panelTree), /Always allow this group to edit files in \/tmp\/design/)
-  const allowBtn = all(panelTree, n => n.type === 'button' && textOf(n).trim() === 'Allow once')[0]
-  const alwaysBtn = all(panelTree, n => n.type === 'button' && textOf(n).trim() === 'Always allow')[0]
+  const allowBtn = all(panelTree, n => n.type === 'button' && textOf(n).includes('Allow once'))[0]
+  const alwaysBtn = all(panelTree, n => n.type === 'button' && textOf(n).includes('Always allow'))[0]
   assert.equal(allowBtn.props.className, 'bt-q-submit', 'the task deck draws the one approval card')
   assert.equal(alwaysBtn.props.className, 'bt-q-btn')
   panel.unmount()

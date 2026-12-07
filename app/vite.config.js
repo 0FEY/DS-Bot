@@ -48,6 +48,7 @@ const EAGER_IMPORTERS = new Set([
   'app/ui/src/composer-area.js',
   'app/ui/src/composer-menus.js',
   'app/ui/src/session-chat.js',
+  'app/ui/src/tool-card.js',
   'app/ui/src/chat-transcript.js',
   'app/ui/src/delivered-image.js',
   'app/ui/src/markdown-image.js',
@@ -68,6 +69,7 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['model-menu.js', resolve(lazyClientDir, 'model-menu-lazy.js')],
   ['side-app-card.js', resolve(lazyClientDir, 'side-app-card-lazy.js')],
   ['reload-recovery.js', resolve(lazyClientDir, 'reload-recovery-lazy.js')],
+  ['approval-card.js', resolve(lazyClientDir, 'approval-card-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
   ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],

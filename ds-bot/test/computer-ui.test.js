@@ -82,8 +82,7 @@ test('the app-access card orders its buttons Deny, This time, Always, Full acces
   }
   const rendered = findButtons(tree)
   assert.deepEqual(rendered.map(btn => texts(btn.props?.children).join('')), ['Deny', 'This time', 'Always', 'Full access'])
-  const fullBtn = rendered.find(btn => texts(btn.props?.children).join('') === 'Full access')
-  assert.ok(fullBtn)
+  const fullBtn = rendered[3]
   assert.match(fullBtn.props.className, /bt-card-btn-danger/)
   fullBtn.props.onClick()
   assert.deepEqual(answered, [['a1', 'full']])

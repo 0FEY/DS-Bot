@@ -355,8 +355,14 @@ test('a group chat header mounts the approval bar in the top island and answers 
   const opened = renderRoom({ approvalOpen: 'r1' })
   const panels = findAll(opened, node => node.props?.className === 'bt-apv-panel')
   assert.equal(panels.length, 1)
+  const btnText = (node) => {
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(btnText).join('')
+    return btnText(node.children ?? node.props?.children)
+  }
   const btns = findAll(panels[0], node => node.type === 'button')
-  const byLabel = text => btns.find(btn => (btn.children ?? []).join('') === text)
+  const byLabel = text => btns.find(btn => btnText(btn) === text)
   byLabel('Allow once').props.onClick()
   byLabel('This time').props.onClick()
   assert.deepEqual(calls, [
@@ -426,10 +432,10 @@ test('a group chat header mounts the approval bar in the top island and answers 
   const botPanels = findAll(botOpened, node => node.props?.className === 'bt-apv-panel')
   assert.equal(botPanels.length, 1)
   const botBtns = findAll(botPanels[0], node => node.type === 'button')
-  botBtns.find(btn => (btn.children ?? []).join('') === 'Allow once').props.onClick()
+  botBtns.find(btn => btnText(btn) === 'Allow once').props.onClick()
   // One answer at a time per card: a fresh card answers the next choice.
   const againBtns = findAll(findAll(renderBot({ approvalOpen: 'a' }), node => node.props?.className === 'bt-apv-panel')[0], node => node.type === 'button')
-  againBtns.find(btn => (btn.children ?? []).join('') === 'Reject').props.onClick()
+  againBtns.find(btn => btnText(btn) === 'Reject').props.onClick()
   assert.deepEqual(calls, [
     ['answerApproval', 'ap-task', 'allow'],
     ['answerApproval', 'ap-task', 'reject'],
@@ -446,7 +452,36 @@ test('a group chat header mounts the approval bar in the top island and answers 
   assert.equal(foregroundPanels.length, 1)
   assert.equal(findAll(foregroundPanels[0], node => String(node.props?.className ?? '').split(' ').includes('bt-approval')).length, 1, 'the group request stays out of the direct chat')
   const foregroundButtons = findAll(foregroundPanels[0], node => node.type === 'button')
-  assert.ok(foregroundButtons.some(btn => (btn.children ?? []).join('') === 'Allow once'))
+  assert.ok(foregroundButtons.some(btn => btnText(btn) === 'Allow once'))
+
+  // When a foreground approval is already drawn inline in the transcript (including under
+  // a rolled-over currentPart(bot)), HeaderPill stays quiet so plugin/mobile mode never
+  // shows the same approval twice.
+  const rolledRoster = {
+    ...groupRoster,
+    byId: {
+      ...groupRoster.byId,
+      a: { ...groupRoster.byId.a, sessionId: 'a-part-2' },
+    },
+  }
+  const inlineHidden = expand(HeaderPill({
+    sessionId: 'a',
+    useRoster: hook(rolledRoster),
+    useSessions: hook({ byId: {} }),
+    useSessionStatus: hook(new Map()),
+    useSession: hook({}),
+    useActivity: hook({}),
+    useMemoryNews: hook({}),
+    useTurnClock: hook({}),
+    useUi: hook({ approvalOpen: 'a' }),
+    useLive: hook({}),
+    useWork: hook(taskWork),
+    useCards: hook({ 'a-part-2': { 'approval:ap-front': 1 } }),
+    useBrowserHolds: hook({}),
+    useComputer: hook(emptyComputer),
+    actions,
+  }))
+  assert.equal(findAll(inlineHidden, node => node.props?.className === 'bt-apv-panel').length, 0)
 
   groupRoster.byId.a.tasks = [{ id: 'k_1', sessionId: 'task-a', title: 'Deploy check', status: 'running' }]
   taskWork.approvals.push({ id: 'ap-task', botId: 'a', taskId: 'k_1', taskTitle: 'Deploy check', tool: 'bash', answerable: true, at: 100 })
@@ -454,7 +489,7 @@ test('a group chat header mounts the approval bar in the top island and answers 
   assert.equal(findAll(withBackground, node => node.props?.className === 'bt-apv-bar').length, 1)
   const withBackgroundPanels = findAll(withBackground, node => node.props?.className === 'bt-apv-panel')
   assert.equal(withBackgroundPanels.length, 1)
-  const labels = findAll(withBackgroundPanels[0], node => node.type === 'button').map(btn => (btn.children ?? []).join(''))
+  const labels = findAll(withBackgroundPanels[0], node => node.type === 'button').map(btn => btnText(btn))
   assert.ok(labels.includes('Allow once'))
   assert.ok(labels.includes('Reject'))
   const taskCards = findAll(withBackground, node => node.props?.className === 'bt-task-focus-card')

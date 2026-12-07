@@ -431,15 +431,16 @@ test('ApprovalDock shows only foreground DM approvals and dispatches allow/rejec
   const inst = mount(ApprovalDock, { botId: 'b1', useWork: s => s(work), actions, readOnly: false })
   try {
     let tree = inst.render()
-    assert.match(textOf(tree), /Waiting for approval/)
+    assert.match(textOf(tree), /Allow running this command\?/)
     assert.match(textOf(tree), /npm run deploy/)
     assert.match(textOf(tree), /Run deploy/)
 
     // Failed answer surfaces inline alert and unlocks buttons.
     failOnce = true
     const btns = all(tree, n => n.type === 'button')
-    assert.equal(btns[0].props.className, 'bt-q-btn')
-    assert.equal(btns[1].props.className, 'bt-q-submit')
+    assert.deepEqual(btns.map(b => b.props.className), ['bt-q-btn', 'bt-q-submit'])
+    assert.match(textOf(btns[0]), /Reject/)
+    assert.match(textOf(btns[1]), /Allow once/)
     btns[1].props.onClick() // Allow once
     await tick()
     tree = inst.render()
@@ -448,7 +449,7 @@ test('ApprovalDock shows only foreground DM approvals and dispatches allow/rejec
 
     // Synchronous double-click fires answerApproval exactly once.
     const liveBtns = all(tree, n => n.type === 'button')
-    liveBtns[0].props.onClick()
+    liveBtns[0].props.onClick() // Reject
     liveBtns[1].props.onClick()
     await tick()
     assert.deepEqual(decisions, [['a-fg', 'reject']])
