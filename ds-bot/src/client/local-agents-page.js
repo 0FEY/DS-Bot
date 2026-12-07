@@ -2,12 +2,12 @@
 // profiles for built-in CLIs, and custom ACP agents the user added. A Bot runs
 // on one of these when the user chooses it: on the Create Bot form, or later
 // under Runs on in the Bot's settings.
-import { createElement as h, useEffect, useId, useRef, useState } from 'react'
+import { createElement as h, useEffect, useRef, useState } from 'react'
 import { AgentLogo, shortVersion } from './agent-cards.js'
 import { PlusIcon, TrashIcon } from './icons.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
-import { QuotaStrip } from './quota-strip.js'
+import { QuotaHoverRow } from './quota-strip.js'
 import { SelectMenu } from './ui/controls.js'
 
 
@@ -130,73 +130,7 @@ export function AgentSignInRow({ agent, quotaAction }) {
       quotaAction) : null)
 }
 
-// Quota stays collapsed by default in Settings → Models so the agent/account list
-// stays compact; clicking "View quota" expands the clean QuotaStrip on demand and
-// seeds immediately from any cached host snapshot.
-function QuotaRow({ route, initialQuota = null, render }) {
-  const id = useId()
-  const [open, setOpen] = useState(false)
-  const [result, setResult] = useState(initialQuota)
-  const [loading, setLoading] = useState(false)
-  const pending = useRef(false)
-  const mounted = useRef(true)
-
-  useEffect(() => {
-    mounted.current = true
-    return () => { mounted.current = false }
-  }, [])
-
-  useEffect(() => {
-    if (initialQuota === null || initialQuota === undefined) return
-    setResult((prev) => {
-      if (prev === null || prev === undefined || ((initialQuota.fetchedAt ?? 0) > (prev.fetchedAt ?? 0))) {
-        return initialQuota
-      }
-      return prev
-    })
-  }, [initialQuota])
-
-  const check = async (refresh = false) => {
-    if (pending.current) return
-    pending.current = true
-    setLoading(true)
-    try {
-      const next = await call('local-agent-quota', { route, ...(refresh ? { refresh: true } : {}) })
-      if (mounted.current) setResult(next)
-    } catch {
-      if (mounted.current) {
-        setResult((prev) => (prev?.status === 'ok'
-          ? { ...prev, stale: true, staleError: 'probe-failed' }
-          : { status: 'error', fetchedAt: null, groups: [], unsupportedReason: null, error: 'probe-failed' }))
-      }
-    } finally {
-      pending.current = false
-      if (mounted.current) setLoading(false)
-    }
-  }
-
-  const toggle = () => {
-    if (open) {
-      setOpen(false)
-      return
-    }
-    setOpen(true)
-    void check(false)
-  }
-
-  return h('div', { className: 'bt-la-item' },
-    render(h('button', {
-      type: 'button',
-      className: 'bt-soft bt-soft-sm',
-      disabled: loading && !open,
-      'aria-controls': id,
-      'aria-expanded': open,
-      onClick: toggle,
-    }, open ? t('Hide quota') : t('View quota'))),
-    open ? h('div', { id }, h(QuotaStrip, { result, loading, onRefresh: () => void check(true) })) : null)
-}
-
-function ProfileRow({ profile, armed, disabled = false, quotaAction = null, onEdit, onRemove, onBlurRemove }) {
+function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlurRemove }) {
   const { copy, message } = useCopySignIn(profile.signIn)
   const version = shortVersion(profile.version)
   const canSignIn = profile.available !== false && Boolean(profile.signIn) && profile.signedIn !== true
@@ -215,7 +149,6 @@ function ProfileRow({ profile, armed, disabled = false, quotaAction = null, onEd
       status !== null ? h('span', { className: 'bt-la-state', 'data-state': String(profile.available === false ? false : profile.signedIn) },
         h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), status) : null,
       canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null,
-      quotaAction,
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onEdit }, t('Edit')),
       h('button', {
         type: 'button',
@@ -263,12 +196,11 @@ export function LocalAgentsPage({ run, readOnly = false }) {
       h('div', { className: 'bt-set-card' },
         view.detected.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found'))) : null,
         view.detected.map(agent => (agent.supportsQuota === true && agent.signedIn !== false
-          ? h(QuotaRow, {
+          ? h(QuotaHoverRow, {
             key: agent.route,
             route: agent.route,
             initialQuota: agent.quota ?? null,
-            render: quotaAction => h(AgentSignInRow, { agent, quotaAction }),
-          })
+          }, h(AgentSignInRow, { agent }))
           : h(AgentSignInRow, { key: agent.route, agent }))))),
     canAddProfile || profiles.length > 0 ? h('section', { key: 'profiles', className: 'bt-set-section' },
       h('div', { className: 'bt-la-sec-head' },
@@ -290,12 +222,11 @@ export function LocalAgentsPage({ run, readOnly = false }) {
               submit: payload => call('local-agent-profile-update', payload).then(() => load('local-agents')),
             })
           }
-          const renderProfile = quotaAction => h(ProfileRow, {
+          const row = h(ProfileRow, {
             key: profile.route,
             profile,
             disabled: readOnly,
             armed: armedRemove === `profile:${profile.route}`,
-            quotaAction,
             onEdit: () => { if (!readOnly) { setArmedRemove(null); setEditing(`profile:${profile.route}`) } },
             onRemove: () => {
               if (readOnly) return
@@ -307,8 +238,8 @@ export function LocalAgentsPage({ run, readOnly = false }) {
             onBlurRemove: () => { if (armedRemove === `profile:${profile.route}`) setArmedRemove(null) },
           })
           return profile.available !== false && profile.supportsQuota === true && profile.signedIn !== false
-            ? h(QuotaRow, { key: profile.route, route: profile.route, initialQuota: profile.quota ?? null, render: renderProfile })
-            : renderProfile(null)
+            ? h(QuotaHoverRow, { key: profile.route, route: profile.route, initialQuota: profile.quota ?? null }, row)
+            : row
         }),
         editing === 'profile:new' && !readOnly
           ? h(ProfileForm, {

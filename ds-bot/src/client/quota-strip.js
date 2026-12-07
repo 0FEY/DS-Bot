@@ -6,7 +6,8 @@
 // - Focus/visibility-gated periodic refresh while open, zero polling when hidden/closed.
 // - Keep-last-good presentation during refreshes and transient failures (no jarring clears).
 // - Compact progress bar + tabular remaining % + relative reset countdown (exact time on hover).
-import { createElement as h, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { AgentLogo } from './agent-cards.js'
 import { call } from './api.js'
 import { dateLocale, t } from './i18n.js'
@@ -361,6 +362,171 @@ export function collectQuotaTargets(view, accountsView = null) {
   }
   for (const profile of profiles) pushProfile(profile)
   return items
+}
+
+const HOVER_OPEN_MS = 150
+const HOVER_CLOSE_MS = 160
+const POPOVER_MAX_WIDTH = 360
+
+function computePopoverPlace(rect) {
+  if (!rect || (rect.width === 0 && rect.height === 0)) return { right: 16, top: 16 }
+  const vw = typeof window === 'undefined' ? 1280 : window.innerWidth
+  const vh = typeof window === 'undefined' ? 800 : window.innerHeight
+  const width = Math.min(POPOVER_MAX_WIDTH, vw - 24)
+  const desiredLeft = rect.right - width - 16
+  const left = Math.max(12, Math.min(desiredLeft, vw - width - 12))
+  const below = vh - rect.bottom
+  return below >= 132 || below >= rect.top
+    ? { left, top: rect.bottom + 6 }
+    : { left, bottom: vh - rect.top + 6 }
+}
+
+// Wraps a Local agents row so hovering over it opens a compact floating quota
+// popover without adding any button to the row's action bar (never crowding Edit).
+// Portaled to document.body so .bt-set-card's overflow:clip never cuts it off.
+export function QuotaHoverRow({ route, initialQuota = null, children }) {
+  const popId = useId()
+  const anchorRef = useRef(null)
+  const popRef = useRef(null)
+  const openTimer = useRef(null)
+  const closeTimer = useRef(null)
+  const pending = useRef(false)
+  const mounted = useRef(true)
+  const [place, setPlace] = useState(null)
+  const [result, setResult] = useState(initialQuota)
+  const [loading, setLoading] = useState(false)
+  const open = place !== null
+
+  const clearTimers = () => {
+    if (openTimer.current !== null) { clearTimeout(openTimer.current); openTimer.current = null }
+    if (closeTimer.current !== null) { clearTimeout(closeTimer.current); closeTimer.current = null }
+  }
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      clearTimers()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (initialQuota === null || initialQuota === undefined) return
+    setResult((prev) => (prev === null || prev === undefined || ((initialQuota.fetchedAt ?? 0) > (prev.fetchedAt ?? 0)) ? initialQuota : prev))
+  }, [initialQuota])
+
+  const check = useCallback(async (refresh = false) => {
+    if (pending.current) return
+    pending.current = true
+    setLoading(true)
+    try {
+      const next = await call('local-agent-quota', { route, ...(refresh ? { refresh: true } : {}) })
+      if (mounted.current) setResult(next)
+    } catch {
+      if (mounted.current) {
+        setResult((prev) => (prev?.status === 'ok'
+          ? { ...prev, stale: true, staleError: 'probe-failed' }
+          : { status: 'error', fetchedAt: null, groups: [], unsupportedReason: null, error: 'probe-failed' }))
+      }
+    } finally {
+      pending.current = false
+      if (mounted.current) setLoading(false)
+    }
+  }, [route])
+
+  const openNow = useCallback(() => {
+    clearTimers()
+    const rect = anchorRef.current?.getBoundingClientRect?.()
+    setPlace(computePopoverPlace(rect))
+    void check(false)
+  }, [check])
+
+  const isRowButton = (event) => {
+    const target = event?.target
+    if (!target || typeof target.closest !== 'function') return false
+    if (popRef.current && typeof popRef.current.contains === 'function' && popRef.current.contains(target)) return false
+    return Boolean(target.closest('button'))
+  }
+
+  const scheduleOpen = (event) => {
+    // Don't pop up while the user is directly targeting an action button like Edit / Remove.
+    if (isRowButton(event)) return
+    if (closeTimer.current !== null) { clearTimeout(closeTimer.current); closeTimer.current = null }
+    if (open) return
+    if (openTimer.current !== null) return
+    openTimer.current = setTimeout(() => {
+      openTimer.current = null
+      if (mounted.current) openNow()
+    }, HOVER_OPEN_MS)
+  }
+
+  const scheduleClose = () => {
+    if (openTimer.current !== null) { clearTimeout(openTimer.current); openTimer.current = null }
+    if (!open || closeTimer.current !== null) return
+    closeTimer.current = setTimeout(() => {
+      closeTimer.current = null
+      if (mounted.current) setPlace(null)
+    }, HOVER_CLOSE_MS)
+  }
+
+  const cancelClose = () => {
+    if (closeTimer.current !== null) { clearTimeout(closeTimer.current); closeTimer.current = null }
+  }
+
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return undefined
+    const onScroll = (event) => {
+      if (popRef.current && typeof Node !== 'undefined' && event.target instanceof Node && popRef.current.contains(event.target)) return
+      clearTimers()
+      setPlace(null)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        clearTimers()
+        setPlace(null)
+      }
+    }
+    window.addEventListener('scroll', onScroll, true)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('scroll', onScroll, true)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  const popNode = open
+    ? h('div', {
+      ref: popRef,
+      id: popId,
+      className: 'bt-la-q-pop',
+      role: 'region',
+      'aria-label': t('Quotas'),
+      style: place,
+      onMouseEnter: (event) => { event?.stopPropagation?.(); cancelClose() },
+      onMouseMove: (event) => { event?.stopPropagation?.() },
+      onMouseLeave: (event) => { event?.stopPropagation?.(); scheduleClose() },
+    }, h(QuotaStrip, { result, loading, onRefresh: () => void check(true), compact: true }))
+    : null
+
+  const portal = popNode === null
+    ? null
+    : (typeof document !== 'undefined' && document.body ? createPortal(popNode, document.body) : popNode)
+
+  return h('div', {
+    ref: anchorRef,
+    className: 'bt-la-item bt-la-hover-quota',
+    'aria-describedby': open ? popId : undefined,
+    onMouseEnter: scheduleOpen,
+    onMouseMove: (event) => {
+      if (isRowButton(event)) {
+        if (openTimer.current !== null) { clearTimeout(openTimer.current); openTimer.current = null }
+        if (open) scheduleClose()
+        return
+      }
+      if (!open && openTimer.current === null) scheduleOpen(event)
+    },
+    onMouseLeave: scheduleClose,
+  }, children, portal)
 }
 
 // Top-level Quotas overview card for Settings → Usage (mirrors T3 Code's Usage → Limits).

@@ -745,8 +745,16 @@ export function parseGrokUsagePayload(stdout) {
   }
 }
 
+function hasInvalidPathChars(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code === 0 || code === 10 || code === 13) return true
+  }
+  return false
+}
+
 function prepareGrokSocketPath(socketDir) {
-  if (typeof socketDir !== 'string' || socketDir.trim() === '' || /[\0\r\n]/.test(socketDir)) {
+  if (typeof socketDir !== 'string' || socketDir.trim() === '' || hasInvalidPathChars(socketDir)) {
     return null
   }
   let stat
@@ -791,7 +799,8 @@ export async function probeGrokQuota(path, { signal, timeoutMs = GROK_TIMEOUT_MS
   if (!result.ok) {
     if (result.timedOut) return { status: 'error', error: 'timeout' }
     if (looksLikeUnknownCommand(result.stderr)) {
-      latchedUnsupportedGrok.add(path)
+      // Only latch process-wide when probing the default global CLI without profile flags.
+      if (socketDir === undefined || socketDir === null) latchedUnsupportedGrok.add(path)
       return { status: 'unsupported', unsupportedReason: 'version' }
     }
     if (looksLikeSignInError(result.stderr)) return { status: 'unsupported', unsupportedReason: 'not-signed-in' }

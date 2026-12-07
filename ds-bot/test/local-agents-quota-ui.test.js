@@ -10,7 +10,7 @@ function findAll(nodes, match) {
   return [...(match(nodes) ? [nodes] : []), ...findAll(nodes.children, match)]
 }
 
-test('LocalAgentsPage keeps quota collapsed by default and expands clean QuotaStrip on demand', async () => {
+test('LocalAgentsPage never adds a View quota button and shows a floating quota popover on hover', async () => {
   const code = await loadClientBundle("export { LocalAgentsPage } from './src/client/local-agents-page.js'")
   const harness = makeStatefulReact()
   const module = { exports: {} }
@@ -18,8 +18,8 @@ test('LocalAgentsPage keeps quota collapsed by default and expands clean QuotaSt
   const resolvers = new Map()
   const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
   runInNewContext(code, {
-    module, exports: module.exports, btoa,
-    require: name => name === 'react' ? harness.React : {},
+    module, exports: module.exports, btoa, setTimeout, clearTimeout,
+    require: name => (name === 'react' ? harness.React : name === 'react-dom' ? { createPortal: node => node } : {}),
     fetch: async (_url, init) => {
       const request = JSON.parse(init.body)
       requests.push(request)
@@ -50,7 +50,7 @@ test('LocalAgentsPage keeps quota collapsed by default and expands clean QuotaSt
     fn(result)
   }
   const hasText = (tree, label) => findAll(tree, node => text(node) === label).length > 0
-  const settle = () => new Promise(resolve => setImmediate(resolve))
+  const settle = (ms = 0) => new Promise(resolve => (ms > 0 ? setTimeout(resolve, ms) : setImmediate(resolve)))
   const quotaCalls = () => requests.filter(request => request.endpoint === 'local-agent-quota').map(request => request.payload)
 
   draw()
@@ -59,16 +59,24 @@ test('LocalAgentsPage keeps quota collapsed by default and expands clean QuotaSt
   await settle()
   tree = draw()
 
-  // Collapsed by default: zero automatic quota calls on mount, View quota buttons only on eligible signed-in rows.
+  // Zero View quota buttons (Edit slot untouched), zero automatic quota fetches on mount.
   assert.equal(quotaCalls().length, 0)
-  const viewBtns = findAll(tree, node => node.type === 'button' && text(node) === 'View quota')
-  assert.equal(viewBtns.length, 2)
+  assert.equal(findAll(tree, node => node.type === 'button' && text(node) === 'View quota').length, 0)
   assert.equal(findAll(tree, node => node.props.role === 'progressbar').length, 0)
 
-  // Expand both eligible rows (Antigravity global + Codex Work profile).
-  viewBtns[0].props.onClick()
-  viewBtns[1].props.onClick()
-  await settle()
+  const hoverRows = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-hover-quota'))
+  assert.equal(hoverRows.length, 2)
+
+  // Hovering directly on an action button (e.g. Edit) must NOT open the quota popover.
+  hoverRows[1].props.onMouseEnter({ target: { closest: sel => sel === 'button' } })
+  await settle(200)
+  tree = draw()
+  assert.equal(quotaCalls().length, 0)
+
+  // Hovering the row body opens the floating popover and fetches quota on demand.
+  hoverRows[0].props.onMouseEnter({ target: { closest: () => null } })
+  hoverRows[1].props.onMouseEnter({ target: { closest: () => null } })
+  await settle(200)
   tree = draw()
 
   assert.deepEqual(quotaCalls().map(c => c.route).sort(), ['local-antigravity', 'local-codex-cli@work'])
@@ -119,7 +127,7 @@ test('LocalAgentsPage keeps quota collapsed by default and expands clean QuotaSt
   assert.ok(hasText(tree, 'Team'))
   assert.ok(hasText(tree, '72%'))
 
-  // Refreshing a single route keeps last good bars visible if the refresh returns stale.
+  // Refreshing inside the floating popover keeps last good bars visible if stale.
   const refreshBtns = findAll(tree, node => node.type === 'button' && node.props['aria-label'] === 'Refresh quota')
   assert.equal(refreshBtns.length, 2)
   refreshBtns[0].props.onClick()
@@ -136,12 +144,11 @@ test('LocalAgentsPage keeps quota collapsed by default and expands clean QuotaSt
   assert.ok(hasText(tree, 'Cached'))
   assert.ok(hasText(tree, '84%'))
 
-  // Clicking Hide quota collapses the strip again.
-  const hideBtns = findAll(tree, node => node.type === 'button' && text(node) === 'Hide quota')
-  assert.equal(hideBtns.length, 2)
-  hideBtns[0].props.onClick()
-  hideBtns[1].props.onClick()
-  await settle()
+  // Leaving the rows closes the floating popovers cleanly.
+  const openHoverRows = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-hover-quota'))
+  openHoverRows[0].props.onMouseLeave()
+  openHoverRows[1].props.onMouseLeave()
+  await settle(210)
   tree = draw()
   assert.equal(findAll(tree, node => node.props.role === 'progressbar').length, 0)
 })
