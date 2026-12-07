@@ -27894,16 +27894,29 @@ var repKey = (chatId, base, fence = 0) => slotSub(chatId, `rep:${base}${fenceSuf
 var fenceEpochKey = (chatId, n) => slotSub(chatId, `fe:${n}`);
 var lockXKey = (chatId) => slotSub(chatId, "lx");
 var lockYKey = (chatId) => slotSub(chatId, "ly");
+var lockHolderKey = (chatId) => slotSub(chatId, "lh");
+var lockSeenKey = (chatId) => slotSub(chatId, "ls");
 var lockDoneKey = (chatId, owner) => slotSub(chatId, `ld:${owner}`);
 var lockAbortKey = (chatId, owner) => slotSub(chatId, `la:${owner}`);
 var lockRelKey = (chatId, owner) => slotSub(chatId, `lr:${owner}`);
-var lockSeenKey = (chatId, owner) => slotSub(chatId, `ls:${owner}`);
 var COMMIT_LOCK_TTL_MS = 5e3;
-var safeSetBestEffort = (storage, key, val) => {
+var safeSetBestEffort = (storage, key, val = "1") => {
   try {
     storage.setItem(key, val);
   } catch {
   }
+};
+var parseJsonObj = (raw) => {
+  if (typeof raw !== "string" || raw === "") return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+};
+var parseLockSeen = (raw) => {
+  const p = parseJsonObj(raw);
+  return typeof p?.x === "string" && p.x !== "" && typeof p?.y === "string" && p.y !== "" ? p : null;
 };
 var readFenceEpoch = (storage, chatId) => {
   let n = 0;
@@ -27911,27 +27924,25 @@ var readFenceEpoch = (storage, chatId) => {
   return n;
 };
 var parseCommitLock = (raw) => {
-  if (typeof raw !== "string" || raw === "") return null;
-  try {
-    const parsed = JSON.parse(raw);
-    return typeof parsed?.owner === "string" && parsed.owner !== "" && Number.isFinite(parsed?.ts) ? parsed : null;
-  } catch {
-    return null;
-  }
+  const p = parseJsonObj(raw);
+  return typeof p?.owner === "string" && p.owner !== "" && Number.isFinite(p?.ts) ? p : null;
 };
 var isLockExpired = (storage, chatId, parsedY, now3) => parsedY !== null && safeGet(storage, lockDoneKey(chatId, parsedY.owner)) === null && (now3 - parsedY.ts >= COMMIT_LOCK_TTL_MS || parsedY.ts > now3 + COMMIT_LOCK_TTL_MS);
 var isLockHeld = (storage, chatId, parsedY, now3) => parsedY !== null && now3 - parsedY.ts < COMMIT_LOCK_TTL_MS && parsedY.ts <= now3 + COMMIT_LOCK_TTL_MS && safeGet(storage, lockDoneKey(chatId, parsedY.owner)) === null;
-var isLockOwnerDone = (storage, chatId, startOwner) => {
-  const visited = /* @__PURE__ */ new Set();
-  let cur = startOwner;
-  while (typeof cur === "string" && cur !== "" && !visited.has(cur) && visited.size < 8) {
-    visited.add(cur);
-    if (safeGet(storage, lockDoneKey(chatId, cur)) === "1") return true;
-    const next = safeGet(storage, lockSeenKey(chatId, cur));
-    if (typeof next !== "string" || next === "") return false;
-    cur = next;
+var releaseAbortedY = (storage, chatId, owner, setRel = true) => {
+  const curY = parseCommitLock(safeGet(storage, lockYKey(chatId)));
+  if (curY !== null && curY.owner !== owner) {
+    if (setRel) safeSetBestEffort(storage, lockRelKey(chatId, curY.owner), "1");
+    if (safeGet(storage, lockAbortKey(chatId, curY.owner)) === "1") {
+      safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), "1");
+    }
   }
-  return false;
+};
+var isXContenderDone = (storage, chatId, xOwner) => {
+  if (typeof xOwner !== "string" || xOwner === "") return false;
+  if (safeGet(storage, lockDoneKey(chatId, xOwner)) === "1") return true;
+  const seen = parseLockSeen(safeGet(storage, lockSeenKey(chatId)));
+  return seen !== null && seen.x === xOwner && safeGet(storage, lockDoneKey(chatId, seen.y)) === "1";
 };
 var acquireCommitLock = (storage, chatId) => {
   if (!storage || typeof storage.setItem !== "function") return null;
@@ -27947,12 +27958,9 @@ var acquireCommitLock = (storage, chatId) => {
   }
   const prevY = parseCommitLock(safeGet(storage, yk));
   if (isLockHeld(storage, chatId, prevY, now3)) {
-    safeSetBestEffort(storage, lockSeenKey(chatId, owner), prevY.owner);
-    if (isLockOwnerDone(storage, chatId, prevY.owner)) {
-      const curY = parseCommitLock(safeGet(storage, yk));
-      if (curY !== null && curY.owner !== prevY.owner && safeGet(storage, lockAbortKey(chatId, curY.owner)) === "1" && safeGet(storage, xk) === val) {
-        safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), "1");
-      }
+    safeSetBestEffort(storage, lockSeenKey(chatId), JSON.stringify({ x: owner, y: prevY.owner }));
+    if (safeGet(storage, lockDoneKey(chatId, prevY.owner)) === "1" && safeGet(storage, xk) === val) {
+      releaseAbortedY(storage, chatId, prevY.owner, false);
     }
     return null;
   }
@@ -27966,7 +27974,7 @@ var acquireCommitLock = (storage, chatId) => {
   if (rawX !== val) {
     safeSetBestEffort(storage, lockAbortKey(chatId, owner), "1");
     const winner = parseCommitLock(rawX);
-    const winnerDone = winner !== null && isLockOwnerDone(storage, chatId, winner.owner) && safeGet(storage, xk) === rawX;
+    const winnerDone = winner !== null && isXContenderDone(storage, chatId, winner.owner) && safeGet(storage, xk) === rawX;
     if (winnerDone || safeGet(storage, lockRelKey(chatId, owner)) === "1") {
       safeSetBestEffort(storage, lockDoneKey(chatId, owner), "1");
     }
@@ -27978,35 +27986,67 @@ var acquireCommitLock = (storage, chatId) => {
     try {
       storage.setItem(fenceEpochKey(chatId, fence), owner);
     } catch {
-      releaseCommitLock(storage, { chatId, owner, val, fence: fence - 1 });
+      safeSetBestEffort(storage, lockDoneKey(chatId, owner), "1");
       return null;
     }
   }
-  if (safeGet(storage, yk) !== val || tookOverExpired && safeGet(storage, fenceEpochKey(chatId, fence)) !== owner) {
-    releaseCommitLock(storage, { chatId, owner, val, fence });
+  const abortOwnedLock = () => {
+    safeSetBestEffort(storage, lockDoneKey(chatId, owner), "1");
+    if (readFenceEpoch(storage, chatId) === fence && safeGet(storage, xk) === val) {
+      releaseAbortedY(storage, chatId, owner);
+    }
     return null;
+  };
+  if (safeGet(storage, yk) !== val) return abortOwnedLock();
+  safeSetBestEffort(storage, lockHolderKey(chatId), owner);
+  if (safeGet(storage, yk) !== val || tookOverExpired && safeGet(storage, fenceEpochKey(chatId, fence)) !== owner) {
+    return abortOwnedLock();
   }
   if (prevY !== null && prevY.owner !== owner) {
     safeDel(storage, lockDoneKey(chatId, prevY.owner));
     safeDel(storage, lockAbortKey(chatId, prevY.owner));
     safeDel(storage, lockRelKey(chatId, prevY.owner));
-    safeDel(storage, lockSeenKey(chatId, prevY.owner));
   }
   return { chatId, owner, val, fence };
 };
 var releaseCommitLock = (storage, lock) => {
   if (!lock) return;
-  const { chatId, owner } = lock;
+  const { chatId, owner, fence } = lock;
   safeSetBestEffort(storage, lockDoneKey(chatId, owner), "1");
-  const curY = parseCommitLock(safeGet(storage, lockYKey(chatId)));
-  if (curY !== null && curY.owner !== owner) {
-    const curX = parseCommitLock(safeGet(storage, lockXKey(chatId)));
-    if (curX !== null && isLockOwnerDone(storage, chatId, curX.owner)) {
-      safeSetBestEffort(storage, lockRelKey(chatId, curY.owner), "1");
-      if (safeGet(storage, lockAbortKey(chatId, curY.owner)) === "1") {
-        safeSetBestEffort(storage, lockDoneKey(chatId, curY.owner), "1");
+  if (readFenceEpoch(storage, chatId) !== fence) return;
+  if (safeGet(storage, lockHolderKey(chatId)) !== owner) return;
+  releaseAbortedY(storage, chatId, owner);
+};
+var purgeLockMeta = (storage, chatId) => {
+  if (!storage || !chatId) return;
+  const maxFence = readFenceEpoch(storage, chatId);
+  const seen = parseLockSeen(safeGet(storage, lockSeenKey(chatId)));
+  const owners2 = /* @__PURE__ */ new Set([
+    parseCommitLock(safeGet(storage, lockXKey(chatId)))?.owner,
+    parseCommitLock(safeGet(storage, lockYKey(chatId)))?.owner,
+    safeGet(storage, lockHolderKey(chatId)),
+    seen?.x,
+    seen?.y
+  ]);
+  for (const k of [lockXKey(chatId), lockYKey(chatId), lockHolderKey(chatId), lockSeenKey(chatId)]) safeDel(storage, k);
+  for (const owner of owners2) {
+    if (typeof owner !== "string" || owner === "") continue;
+    safeDel(storage, lockDoneKey(chatId, owner));
+    safeDel(storage, lockAbortKey(chatId, owner));
+    safeDel(storage, lockRelKey(chatId, owner));
+  }
+  for (let f = 1; f <= maxFence; f += 1) safeDel(storage, fenceEpochKey(chatId, f));
+  if (typeof storage.key === "function" && Number.isFinite(storage.length)) {
+    const subPrefix = `${DRAFT_SLOT_PREFIX}${chatId}:`;
+    const stray = [];
+    try {
+      for (let i = 0; i < storage.length; i += 1) {
+        const k = storage.key(i);
+        if (typeof k === "string" && k.startsWith(subPrefix)) stray.push(k);
       }
+    } catch {
     }
+    for (const k of stray) safeDel(storage, k);
   }
 };
 var clearLocalDraftState = (entry, chatId, { clearRev = false } = {}) => {
@@ -28028,24 +28068,12 @@ var syncEntryRaw = (entry, raw, parsed, storage) => {
   }
 };
 var parseDraftSlot = (raw) => {
-  if (typeof raw !== "string" || raw === "") return null;
-  try {
-    const parsed = JSON.parse(raw);
-    if (typeof parsed?.rev !== "string" || parsed.rev === "") return null;
-    if (parsed.deleted === true) return { rev: parsed.rev, deleted: true, entry: null };
-    return textEntry(parsed.entry) ? { rev: parsed.rev, deleted: false, entry: parsed.entry } : null;
-  } catch {
-    return null;
-  }
+  const parsed = parseJsonObj(raw);
+  if (typeof parsed?.rev !== "string" || parsed.rev === "") return null;
+  if (parsed.deleted === true) return { rev: parsed.rev, deleted: true, entry: null };
+  return textEntry(parsed.entry) ? { rev: parsed.rev, deleted: false, entry: parsed.entry } : null;
 };
-var parsePendingSendRaw = (raw) => {
-  if (typeof raw !== "string" || raw === "") return null;
-  try {
-    return normalizePendingSend(JSON.parse(raw));
-  } catch {
-    return null;
-  }
-};
+var parsePendingSendRaw = (raw) => normalizePendingSend(parseJsonObj(raw));
 var resolveSlotWithChain = (storage, chatId) => {
   const usedKeys = /* @__PURE__ */ new Set();
   if (!chatId) return { slot: null, revs: [], reqIds: [], fromEmpty: false, maxFence: 0, usedKeys };
@@ -28087,49 +28115,56 @@ var resolveSlotWithChain = (storage, chatId) => {
       }
     } else {
       const baseReqId = normalizePendingSend(curEntry.pendingSend)?.requestId ?? null;
-      let ps = null;
-      let psFence = -1;
-      let psHitKey = null;
+      const psEntries = [];
       for (let f = maxFence; f >= 0; f -= 1) {
         const k = psKey(chatId, cur.rev, f);
         const hit = parsePendingSendRaw(safeGet(storage, k));
-        if (hit !== null) {
-          ps = hit;
-          psFence = f;
-          psHitKey = k;
-          break;
+        if (hit !== null) psEntries.push({ f, ps: hit, reqId: hit.requestId, key: k });
+      }
+      const topPs = psEntries[0] ?? null;
+      const psFence = topPs ? topPs.f : -1;
+      const seenReqIds = /* @__PURE__ */ new Set();
+      if (baseReqId !== null) {
+        seenReqIds.add(baseReqId);
+        reqIds.push([cur.rev, baseReqId]);
+      }
+      for (const item of psEntries) {
+        if (!seenReqIds.has(item.reqId)) {
+          seenReqIds.add(item.reqId);
+          reqIds.push([cur.rev, item.reqId]);
         }
       }
-      const psReqId = ps?.requestId ?? null;
-      if (baseReqId !== null) reqIds.push([cur.rev, baseReqId]);
-      if (psReqId !== null && psReqId !== baseReqId) reqIds.push([cur.rev, psReqId]);
       const minFloor = psFence >= 0 ? psFence : 0;
       let resolvedByDelOrRep = false;
       for (let f = maxFence; f >= minFloor; f -= 1) {
         let matchedDelKey = null;
-        let usedPsForDel = false;
+        let matchedPsKey = null;
+        const checkedReqs = /* @__PURE__ */ new Set();
         if (f > psFence) {
-          if (psReqId !== null) {
-            const kPsDel = delKey(chatId, cur.rev, psReqId, f);
+          for (const item of psEntries) {
+            if (item.f > f || checkedReqs.has(item.reqId)) continue;
+            checkedReqs.add(item.reqId);
+            const kPsDel = delKey(chatId, cur.rev, item.reqId, f);
             if (safeGet(storage, kPsDel) !== null) {
               matchedDelKey = kPsDel;
-              usedPsForDel = true;
+              matchedPsKey = item.key;
+              break;
             }
           }
-          if (matchedDelKey === null) {
+          if (matchedDelKey === null && !checkedReqs.has(baseReqId)) {
             const kBaseDel = delKey(chatId, cur.rev, baseReqId, f);
             if (safeGet(storage, kBaseDel) !== null) matchedDelKey = kBaseDel;
           }
         } else {
-          const effReqId = psReqId ?? baseReqId;
+          const effReqId = topPs?.reqId ?? baseReqId;
           const kSameDel = delKey(chatId, cur.rev, effReqId, f);
           if (safeGet(storage, kSameDel) !== null) {
             matchedDelKey = kSameDel;
-            usedPsForDel = psHitKey !== null && psReqId !== null;
+            matchedPsKey = topPs?.key ?? null;
           }
         }
         if (matchedDelKey !== null) {
-          if (usedPsForDel && psHitKey !== null) usedKeys.add(psHitKey);
+          if (matchedPsKey !== null) usedKeys.add(matchedPsKey);
           usedKeys.add(matchedDelKey);
           curDeleted = true;
           curEntry = null;
@@ -28154,10 +28189,10 @@ var resolveSlotWithChain = (storage, chatId) => {
           break;
         }
       }
-      if (!resolvedByDelOrRep && ps !== null) {
-        if (psHitKey !== null) usedKeys.add(psHitKey);
-        if (!pendingSendEqual(normalizePendingSend(curEntry.pendingSend), ps)) {
-          curEntry = { ...curEntry, pendingSend: ps };
+      if (!resolvedByDelOrRep && topPs !== null) {
+        usedKeys.add(topPs.key);
+        if (!pendingSendEqual(normalizePendingSend(curEntry.pendingSend), topPs.ps)) {
+          curEntry = { ...curEntry, pendingSend: topPs.ps };
         }
       }
     }
@@ -28502,6 +28537,7 @@ var writeEntry = (storage, entry, { skipDeleteCheck = false, purgeSlots = false 
         entry.knownRev.delete(key);
         safeDel(storage, sk);
         cleanupSidecars(storage, key, prevChain);
+        purgeLockMeta(storage, key);
         mirrorKeys.push(key);
         continue;
       }
@@ -29486,6 +29522,9 @@ function pruneDrafts(gone, storage = globalThis.localStorage) {
   }
   const texts2 = entry.texts;
   const listed = gone.filter((chatId) => texts2[chatId] !== void 0 || readDraftSlot(storage, chatId) !== null);
+  for (const chatId of gone) {
+    if (!listed.includes(chatId)) purgeLockMeta(storage, chatId);
+  }
   if (listed.length === 0) return;
   for (const chatId of listed) {
     delete texts2[chatId];

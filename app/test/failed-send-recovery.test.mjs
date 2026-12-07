@@ -4307,6 +4307,129 @@ test('PR #3128 R52 P1-1..P1-5 + P2-1..P2-2: snapshot restore & next keystroke, i
       instB.unmount()
     }
   }
+
+  // (28) PR #3128 R63 P1-2: TOCTOU race — B writes 'B new draft' AFTER A reads a matching snapshot under quota failure;
+  // A must NEVER retire its in-memory failed send or drop reload protection because the mutable draft slot is not an independent failed-send store.
+  {
+    const map = new Map()
+    let denyFailedSendsA = false
+    let injectBWriteAfterSnapshot = false
+    let bInjected = false
+    let triggerBWrite = null
+    const lsA = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: (k) => {
+        const res = map.has(k) ? map.get(k) : null
+        // Right after A reads its matching draft snapshot under quota denial, B overwrites b1!
+        if (injectBWriteAfterSnapshot && !bInjected && k === 'ds-bot:drafts:slot:b1') {
+          bInjected = true
+          triggerBWrite?.()
+        }
+        return res
+      },
+      setItem: (k, v) => {
+        if (denyFailedSendsA && String(k).startsWith('ds-bot:failed-sends')) throw new Error('QuotaExceededError')
+        map.set(k, String(v))
+      },
+      removeItem: k => { map.delete(k) },
+    }
+    const lsB = {
+      get length() { return map.size },
+      key: i => Array.from(map.keys())[i] ?? null,
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => { map.set(k, String(v)) },
+      removeItem: k => { map.delete(k) },
+    }
+    let failSendA = null
+    const fetchA = async (url, init) => {
+      if (String(url).startsWith('api/bot/session')) {
+        return { ok: true, status: 200, body: sseStream([['frame', { type: 'snapshot', header: { id: 'b1', cwd: '/tmp' }, cursor: 0, records: [], hasMore: false }]]) }
+      }
+      const body = JSON.parse(init.body)
+      if (body.endpoint === 'send') {
+        await new Promise((resolve) => { failSendA = resolve })
+        throw new TypeError('Failed to fetch')
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true, value: {} }) }
+    }
+    const fetchB = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: {} }) })
+    const rA = makeIso(lsA, fetchA)
+    const rB = makeIso(lsB, fetchB)
+    const teamA = makeTeam({ sendImpl: (sid, text, opts = {}) => rA.exports.call('send', { sessionId: sid, text, ...opts }) })
+    const teamB = makeTeam()
+    const insertQuoteRefA = { current: null }
+    const insertQuoteRefB = { current: null }
+    const composerProps = (team, insertQuoteRef, onSend) => ({
+      activeSessionId: 'b1',
+      viewedSessionId: 'b1',
+      botId: 'b1',
+      isRoom: false,
+      isClassic: false,
+      name: 'Bot',
+      locked: false,
+      waitingForModel: false,
+      readOnly: false,
+      viewingSubagent: false,
+      dmWriting: false,
+      pendingQueue: [],
+      insertQuoteRef,
+      runningRef: { current: false },
+      onSend,
+      actions: team.actions,
+      hooks: team.hooks,
+      feed: team.feed,
+    })
+    const instA = mountIso(rA.exports.ComposerArea, composerProps(teamA, insertQuoteRefA, (text, _items, opts) => teamA.actions.send('b1', text, opts)))
+    const instB = mountIso(rB.exports.ComposerArea, composerProps(teamB, insertQuoteRefB, async () => ({})))
+    try {
+      let treeA = instA.render(); await tick(); treeA = instA.render()
+      let treeB = instB.render(); await tick(); treeB = instB.render()
+      triggerBWrite = () => {
+        all(treeB, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'B new draft', selectionStart: 11 } })
+        treeB = instB.render()
+      }
+
+      // A enters body + quote, sends (RPC hangs), and unmounts (switched away).
+      all(treeA, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '')[0].props.onChange({ target: { value: 'A unsent body', selectionStart: 13 } })
+      treeA = instA.render()
+      assert.equal(insertQuoteRefA.current('A unsent quote', ''), true)
+      await tick(); treeA = instA.render()
+      all(treeA, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
+      await tick(); treeA = instA.render()
+      assert.equal(typeof failSendA, 'function')
+      instA.unmount()
+
+      // Deny failed-sends write AND let B overwrite b1 right after A probes snapshot!
+      denyFailedSendsA = true
+      injectBWriteAfterSnapshot = true
+      failSendA()
+      await tick(); await tick(); await tick()
+
+      // A must keep its in-memory failed send and block reload while storage is denied!
+      assert.equal(rA.exports.hasUnpersistedFailedSends(), true, 'unpersisted failed send must never be retired on quota error')
+      let reloadedDenied = false
+      const outcomeDenied = rA.exports.requestWindowReload({ reload: () => { reloadedDenied = true } })
+      assert.equal(reloadedDenied, false)
+      assert.notEqual(outcomeDenied, 'reloaded')
+
+      // Even if B overwrote b1 AFTER A's failure handler returned, recovering quota + reload MUST preserve BOTH A's failed send and B's draft!
+      if (!bInjected) triggerBWrite()
+      denyFailedSendsA = false
+      let reloadedOk = false
+      rA.exports.requestWindowReload({ reload: () => { reloadedOk = true } })
+      assert.equal(reloadedOk, true)
+      const cold = makeIso(lsB, fetchB)
+      assert.equal(cold.exports.readDraftText('b1', lsB), 'B new draft')
+      const recovered = cold.exports.getFailedSends('b1')
+      assert.equal(recovered.length, 1, 'cold renderer must recover A failed send even after B overwrote b1 draft')
+      assert.ok(recovered[0].text.includes('A unsent body'))
+      assert.equal(recovered[0].quotes[0]?.quote, 'A unsent quote')
+    } finally {
+      instA.unmount()
+      instB.unmount()
+    }
+  }
 })
 
 test('PR #3128 R61 P2-2: todo-island-lazy isolates chunk load failure in local compact boundary and Retry resets lazy loader to re-import', async () => {

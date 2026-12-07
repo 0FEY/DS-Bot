@@ -2711,6 +2711,9 @@ export const Composer = memo(function Composer({
       const hasSerializableCopy = value.trim() !== '' || rawValue.trim() !== '' || stagedQuotes.length > 0
       const persistedFailed = pushFailedSend(originChatKey, failedEntry)
       if (!persistedFailed && hasSerializableCopy) {
+        // Never retire the in-memory failed-send entry or reload guard when `ds-bot:failed-sends`
+        // failed to persist: the per-chat draft slot is mutable across windows and cannot serve
+        // as an independent recovery copy. Only keep the untouched live composer draft in place.
         const persistedSnapshot = originDraftId && draft.persistedAtSubmit
           ? readDraftSnapshot(originDraftId)
           : null
@@ -2722,24 +2725,10 @@ export const Composer = memo(function Composer({
           && persistedSnapshot.rev === (draft.draftRev ?? null)
           && (!persistedSnapshot.pendingSend || persistedSnapshot.pendingSend.requestId === effectiveRequestId),
         )
-        if (durableDraftExists && liveContentUnchanged()) {
-          removeFailedSend(failedEntry.id, { revoke: false, keepOwned: true, targetKey: originChatKey })
+        if (durableDraftExists && isLive() && liveContentUnchanged()) {
           lruSet(draftSends, originChatKey, draft, MAX_DRAFT_REVISIONS)
           persistPendingDraftIdentity(originDraftId, originSessionId)
-          if (isLive()) setError(errMsg)
-          else live?.noteError?.(errMsg)
-          return
-        }
-        if (durableDraftExists && !isLive() && savedContentUnchanged()) {
-          removeFailedSend(failedEntry.id, { revoke: false, targetKey: originChatKey })
-          lruSet(draftSends, originChatKey, draft, MAX_DRAFT_REVISIONS)
-          persistPendingDraftIdentity(originDraftId, originSessionId)
-          for (const item of items) {
-            if (item.previewUrl) {
-              ownedUrlsRef.current.delete(item.previewUrl)
-              if (!heldFailedUrls.has(item.previewUrl)) revokeUrl(item.previewUrl)
-            }
-          }
+          setError(errMsg)
           return
         }
       }

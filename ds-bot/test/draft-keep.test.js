@@ -3461,3 +3461,300 @@ test('PR #3128 R62 P1-1 & P2-1: pause-before-fence same-epoch guard, cross-op ps
     Date.now = realNow
   }
 })
+
+test('PR #3128 R63 P1-1, P2-1 & P2-2: 3-window f0/f1/f2 request-scoped delete non-resurrection, 4-participant Y=B/X=D release, and constant-space lock metadata + pruneDrafts cleanup', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const draftKeepUrl = new URL('../src/client/draft-keep.js', import.meta.url).href
+
+  const workerCode = `
+    const { workerData, parentPort } = require('node:worker_threads')
+    const { sab, draftKeepUrl, workerId, op, nowMs, seedRev } = workerData
+    const ctrl = new Int32Array(sab, 0, 4)
+    const buf = new Uint8Array(sab, 16)
+    const call = (req) => {
+      const encoded = Buffer.from(JSON.stringify(req), 'utf8')
+      Atomics.store(ctrl, 1, encoded.length)
+      buf.set(encoded, 0)
+      Atomics.store(ctrl, 0, 1)
+      Atomics.notify(ctrl, 0)
+      while (Atomics.load(ctrl, 0) === 1) Atomics.wait(ctrl, 0, 1)
+      const len = Atomics.load(ctrl, 2)
+      const resp = JSON.parse(Buffer.from(buf.subarray(0, len)).toString('utf8'))
+      if (resp.throw) throw new Error(resp.throw)
+      return resp.val
+    }
+    const ls = {
+      getItem: k => call({ op: 'get', k, w: workerId }),
+      setItem: (k, v) => call({ op: 'set', k, v: String(v), w: workerId }),
+      removeItem: k => call({ op: 'del', k, w: workerId }),
+    }
+    Date.now = () => nowMs
+    ;(async () => {
+      const mod = await import(draftKeepUrl + '?r63w=' + workerId + '-' + Math.random())
+      let ok = null
+      if (op === 'ps-A' || op === 'ps-B' || op === 'ps-D') {
+        const reqId = op === 'ps-A' ? 'req-A' : (op === 'ps-B' ? 'req-B' : 'req-D')
+        ok = mod.setDraftPendingSend({
+          chatId: 'bee',
+          part: 'bee-2',
+          text: 'seed',
+          expectedRev: seedRev,
+          pendingSend: { requestId: reqId, phase: 'delivered-unknown' },
+        }, ls)
+      } else if (op === 'clear-req-A') {
+        ok = mod.clearDraftIfMatches({
+          chatId: 'bee',
+          part: 'bee-2',
+          text: 'seed',
+          requestId: 'req-A',
+          expectedRev: seedRev,
+        }, ls)
+      } else if (op === 'rep-A') {
+        ok = mod.replaceDraftIfMatches({
+          chatId: 'bee',
+          part: 'bee-2',
+          expectedText: 'seed',
+          expectedRev: seedRev,
+          nextPart: 'bee-2',
+          nextText: 'A-replaced',
+        }, ls)
+      }
+      parentPort.postMessage({ workerId, ok, risk: mod.hasUnpersistedDraftTexts() })
+    })().catch(err => parentPort.postMessage({ workerId, error: String(err?.stack ?? err) }))
+  `
+
+  const runSchedule = async ({ workerSpecs, onReq }) => {
+    const store = new Map()
+    const rawSeedLs = {
+      get length() { return store.size },
+      key: i => Array.from(store.keys())[i] ?? null,
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)) },
+      removeItem: k => { store.delete(k) },
+    }
+    const seedMod = await import(`${draftKeepUrl}?r63seed=${Date.now()}-${Math.random()}`)
+    seedMod.keepDraft({ chatId: 'bee', part: 'bee-2', text: 'seed', files: [] }, rawSeedLs)
+    const seedRev = seedMod.readDraftRev('bee', rawSeedLs)
+
+    const workers = new Map()
+    const results = new Map()
+    const paused = new Map()
+    const execReq = (req) => {
+      let val = null
+      if (req.op === 'get') val = store.has(req.k) ? store.get(req.k) : null
+      else if (req.op === 'set') store.set(req.k, req.v)
+      else if (req.op === 'del') store.delete(req.k)
+      return { val }
+    }
+    const reply = (w, resp) => {
+      const { ctrl, buf } = workers.get(w)
+      const encoded = Buffer.from(JSON.stringify(resp), 'utf8')
+      buf.set(encoded, 0)
+      Atomics.store(ctrl, 2, encoded.length)
+      Atomics.store(ctrl, 0, 2)
+      Atomics.notify(ctrl, 0)
+    }
+    const resume = (w) => {
+      const req = paused.get(w)
+      if (!req) return false
+      paused.delete(w)
+      reply(w, execReq(req))
+      return true
+    }
+
+    const donePromises = []
+    for (const spec of workerSpecs) {
+      const sab = new SharedArrayBuffer(65536)
+      const ctrl = new Int32Array(sab, 0, 4)
+      const buf = new Uint8Array(sab, 16)
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: { sab, draftKeepUrl, workerId: spec.id, op: spec.op, nowMs: spec.nowMs, seedRev },
+      })
+      workers.set(spec.id, { worker, ctrl, buf, done: false })
+      donePromises.push(new Promise((resolve, reject) => {
+        worker.on('message', (msg) => {
+          workers.get(spec.id).done = true
+          if (msg.error) reject(new Error(msg.error))
+          else { results.set(spec.id, msg); resolve(msg) }
+        })
+        worker.on('error', reject)
+      }))
+    }
+
+    const activeIds = new Set(workerSpecs.filter(s => s.startImmediate !== false).map(s => s.id))
+    const allDone = Promise.all(donePromises)
+    while (results.size < workerSpecs.length) {
+      let progressed = false
+      for (const [id, entry] of workers) {
+        if (entry.done || !activeIds.has(id) || paused.has(id)) continue
+        if (Atomics.load(entry.ctrl, 0) === 1) {
+          progressed = true
+          const len = Atomics.load(entry.ctrl, 1)
+          const req = JSON.parse(Buffer.from(entry.buf.subarray(0, len)).toString('utf8'))
+          const action = onReq({ req, id, store, paused, activeIds, results, resume, rawSeedLs, seedRev })
+          if (action === 'pause') {
+            paused.set(id, req)
+          } else {
+            reply(id, execReq(req))
+          }
+        }
+      }
+      onReq({ req: null, id: null, store, paused, activeIds, results, resume, rawSeedLs, seedRev })
+      if (!progressed) await new Promise(r => setTimeout(r, 2))
+    }
+    await allDone
+    return { results, rawSeedLs, store, seedRev }
+  }
+
+  // 1. R63 P1-1: 3-window f0/f1/f2 schedule — A (f0) writes ps:R(req-A) after B (f1) pauses before ps:R:f1(req-B);
+  // C (f2) confirms delete by req-A & R (del:R:req:req-A:f2); B wakes up and writes ps:R:f1(req-B).
+  // B must NOT resurrect the deleted draft; cold read must stay empty!
+  {
+    let step = 0
+    const { results, rawSeedLs, store } = await runSchedule({
+      workerSpecs: [
+        { id: 'A', op: 'ps-A', nowMs: 10000, startImmediate: true },
+        { id: 'B', op: 'ps-B', nowMs: 15001, startImmediate: false },
+        { id: 'C', op: 'clear-req-A', nowMs: 20002, startImmediate: false },
+      ],
+      onReq({ req, id, paused, activeIds, results, resume }) {
+        if (req && id === 'A' && step === 0 && req.op === 'set' && req.k.includes(':ps:')) {
+          step = 1
+          activeIds.add('B')
+          return 'pause'
+        }
+        if (req && id === 'B' && step === 1 && req.op === 'set' && req.k.includes(':ps:')) {
+          step = 2
+          resume('A')
+          return 'pause'
+        }
+        if (step === 2 && results.has('A')) {
+          step = 3
+          activeIds.add('C')
+        }
+        if (step === 3 && results.has('C') && paused.has('B')) {
+          step = 4
+          resume('B')
+        }
+      },
+    })
+    assert.equal(results.get('A').ok, false)
+    assert.equal(results.get('C').ok, true, 'C (f2) must commit confirmed delete for req-A')
+    assert.equal(results.get('B').ok, false, 'stale B (f1) waking up after C (f2) delete must return false')
+    assert.equal(results.get('B').risk, true, 'B must keep reload risk')
+    const cold = await import(`${draftKeepUrl}?r63c1=${Date.now()}`)
+    assert.equal(cold.readDraftSnapshot('bee', rawSeedLs), null, 'deleted draft must NEVER resurrect from stale intermediate-epoch ps')
+    assert.equal(cold.readDraftText('bee', rawSeedLs), '')
+    assert.equal(cold.readDraftPendingSend('bee', rawSeedLs), null)
+    const f1PsKeys = Array.from(store.keys()).filter(k => k.includes(':ps:') && k.endsWith(':f1'))
+    assert.equal(f1PsKeys.length, 0, 'B must clean up its shadowed ps:R:f1 key')
+  }
+
+  // 2. R63 P2-1: 4-participant schedule — B reads empty Y & pauses -> A enters CS -> B writes Y=B & pauses BEFORE reading X ->
+  // D writes X=D, sees Y=B held, exits -> A commits & releases (writes lr:B via :lh === A!) -> B reads X=D & aborts (sees lr:B -> sets ld:B!) ->
+  // C clears A's new rev immediately at t=10000 without 5s TTL stall!
+  const realNow = Date.now
+  try {
+    let step = 0
+    const { results, rawSeedLs } = await runSchedule({
+      workerSpecs: [
+        { id: 'B', op: 'ps-B', nowMs: 10000, startImmediate: true },
+        { id: 'A', op: 'rep-A', nowMs: 10000, startImmediate: false },
+        { id: 'D', op: 'ps-D', nowMs: 10000, startImmediate: false },
+      ],
+      onReq({ req, id, paused, activeIds, results, resume }) {
+        if (req && id === 'B' && step === 0 && req.op === 'set' && req.k.endsWith(':ly')) {
+          step = 1
+          activeIds.add('A')
+          return 'pause'
+        }
+        if (req && id === 'A' && step === 1 && req.op === 'set' && req.k.includes(':rep:')) {
+          step = 2
+          resume('B')
+          return 'pause'
+        }
+        if (req && id === 'B' && step === 2 && req.op === 'get' && req.k.endsWith(':lx')) {
+          step = 3
+          activeIds.add('D')
+          return 'pause'
+        }
+        if (step === 3 && results.has('D') && paused.has('A')) {
+          step = 4
+          resume('A')
+        }
+        if (step === 4 && results.has('A') && paused.has('B')) {
+          step = 5
+          resume('B')
+        }
+      },
+    })
+    assert.equal(results.get('A').ok, true)
+    assert.equal(results.get('D').ok, false)
+    assert.equal(results.get('B').ok, false)
+    Date.now = () => 10000
+    const modC = await import(`${draftKeepUrl}?r63c2=${Date.now()}`)
+    const revAfterA = modC.readDraftRev('bee', rawSeedLs)
+    assert.equal(modC.clearDraftIfContentMatches({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'A-replaced',
+      expectedRev: revAfterA,
+    }, rawSeedLs), true, 'C must acquire immediately at t=10000 even when D saw un-aborted Y=B')
+    assert.equal(modC.readDraftText('bee', rawSeedLs), '')
+  } finally {
+    Date.now = realNow
+  }
+
+  // 3. R63 P2-2: 100 failed contenders while A holds lock must NOT leak per-attempt :ls: keys,
+  // and pruneDrafts(['bee']) after clearing must reclaim ALL per-chat lock & sidecar metadata.
+  {
+    let step = 0
+    let failedCount = 0
+    const modContender = await import(`${draftKeepUrl}?r63contend=${Date.now()}`)
+    const { results, rawSeedLs, store } = await runSchedule({
+      workerSpecs: [{ id: 'A', op: 'rep-A', nowMs: 10000, startImmediate: true }],
+      onReq({ req, id, paused, resume, rawSeedLs: ls, seedRev }) {
+        if (req && id === 'A' && step === 0 && req.op === 'set' && req.k.includes(':rep:')) {
+          step = 1
+          const savedNow = Date.now
+          Date.now = () => 10000
+          try {
+            for (let i = 0; i < 100; i += 1) {
+              const ok = modContender.clearDraftIfContentMatches({
+                chatId: 'bee',
+                part: 'bee-2',
+                text: 'seed',
+                expectedRev: seedRev,
+              }, ls)
+              if (!ok) failedCount += 1
+            }
+          } finally {
+            Date.now = savedNow
+          }
+          return 'pause'
+        }
+        if (step === 1 && paused.has('A')) {
+          step = 2
+          resume('A')
+        }
+      },
+    })
+    assert.equal(results.get('A').ok, true)
+    assert.equal(failedCount, 100)
+    const lsKeysBeforePrune = Array.from(store.keys()).filter(k => k.includes(':ls'))
+    assert.ok(lsKeysBeforePrune.length <= 1, `expected constant-space <=1 :ls key after 100 failed attempts, got ${lsKeysBeforePrune.length}`)
+
+    const modPrune = await import(`${draftKeepUrl}?r63prune=${Date.now()}`)
+    const revAfterA = modPrune.readDraftRev('bee', rawSeedLs)
+    assert.equal(modPrune.clearDraftIfContentMatches({
+      chatId: 'bee',
+      part: 'bee-2',
+      text: 'A-replaced',
+      expectedRev: revAfterA,
+    }, rawSeedLs), true)
+    modPrune.pruneDrafts(['bee'], rawSeedLs)
+    const leftover = Array.from(store.keys()).filter(k => k.startsWith('ds-bot:drafts:slot:bee'))
+    assert.deepEqual(leftover, [], 'pruneDrafts must remove all per-chat lock & sidecar keys even after draft was already cleared')
+  }
+})
