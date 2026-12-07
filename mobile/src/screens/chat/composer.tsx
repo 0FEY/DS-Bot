@@ -72,8 +72,8 @@ export function Composer({ chatKey, name, running, canStop, canAttach, sends, on
   const multi = text.includes('\n') || text.length > 80 || photos.length > 0
   return (
     <View style={{ marginBottom: bottom }}>
-      {pickError !== null ? <Text style={[typeScale.small, { color: p.danger, textAlign: 'center', marginBottom: 4 }]}>{pickError}</Text> : null}
       <View style={[styles.card, { backgroundColor: p.card, borderRadius: multi ? radius.composerLong : radius.composer, borderColor: p.line2 }]}>
+        {pickError !== null ? <Text style={[typeScale.small, { color: p.danger, paddingHorizontal: 14, paddingTop: 8 }]}>{pickError}</Text> : null}
         {photos.length > 0 || preparing ? (
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={styles.photos} keyboardShouldPersistTaps="handled">
             {photos.map(photo => (
