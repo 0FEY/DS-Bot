@@ -100,6 +100,7 @@ export class CodeModeExecutor {
     this.ctx = ctx
     this.config = Config(config)
     this.filterTools = typeof options.filterTools === 'function' ? options.filterTools : undefined
+    this.filterConnectorTools = options.filterConnectorTools
     if (ctx.ptcRuntime.language !== 'typescript') throw new Error('DS Bot code-mode requires a TypeScript PTC runtime')
     this.native = new NativeToolExecutor(ctx)
     this.program = new PtcExecutor(ctx)
@@ -123,7 +124,7 @@ export class CodeModeExecutor {
     }))
     const programNames = program.knownNames ?? programSchemas.map(schema => schema.name)
     if (this.config.mode === 'code-only') return { schemas: programSchemas, knownNames: programNames }
-    const native = this.native.describe(tools)
+    const native = this.native.describe(this.filterConnectorTools?.(tools) ?? tools)
     return {
       schemas: [...native.schemas, ...programSchemas],
       ...(native.knownNames === undefined ? {} : { knownNames: [...new Set([...native.knownNames, ...programNames])] }),

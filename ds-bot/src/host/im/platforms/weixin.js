@@ -13,8 +13,8 @@
 // Protocol ported from dsh-im (MIT, see NOTICE).
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
 import {
-  detectImageMediaType, discardBody, FILE_LIMIT, IMAGE_LIMIT,
-  isHttpUrl, mediaSignal, readCappedBytes,
+  detectImageMediaType, discardBody, fetchTimeoutOf, fetchWithDeadline,
+  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, MEDIA_TIMEOUT_MS, readCappedBytes,
 } from './media.js'
 import { retryDelay } from './retry.js'
 
@@ -27,6 +27,11 @@ const CDN_HOSTS = new Set([
 const BOT_TYPE = '3'
 const TEXT_LIMIT = 1800
 const POLL_TIMEOUT_MS = 35_000
+const LOGIN_TIMEOUT_MS = 15_000
+// Cap JSON control-plane responses (QR login, getupdates, sends) well above
+// any realistic batch while preventing a broken or hostile relay from OOMing
+// the host; binary media is downloaded separately under IMAGE_LIMIT/FILE_LIMIT.
+const CONTROL_BODY_LIMIT = 4 * 1024 * 1024
 const CONTEXT_TOKENS_MAX = 500
 const ILINK_APP_ID = 'bot'
 // The iLink client version, packed as 0x00MMNNPP: 2.4.6 is what the reference
@@ -142,13 +147,23 @@ export default {
 
   // ---- QR login (im-login-start / im-login-wait drive these) --------------
   async loginStart(env) {
-    const response = await env.fetch(`${qrBase(env)}ilink/bot/get_bot_qrcode?bot_type=${BOT_TYPE}`, {
-      method: 'POST',
-      headers: { ...clientHeaders(), 'content-type': 'application/json' },
-      body: JSON.stringify({ local_token_list: [] }),
-      redirect: 'error',
-    })
-    const body = await response.json().catch(() => ({}))
+    const body = await fetchWithDeadline(
+      env.fetch,
+      `${qrBase(env)}ilink/bot/get_bot_qrcode?bot_type=${BOT_TYPE}`,
+      {
+        method: 'POST',
+        headers: { ...clientHeaders(), 'content-type': 'application/json' },
+        body: JSON.stringify({ local_token_list: [] }),
+        redirect: 'error',
+      },
+      async (response, deadlineSignal) => {
+        const text = await readCappedText(response, CONTROL_BODY_LIMIT, deadlineSignal)
+        let parsed
+        try { parsed = text === '' ? {} : JSON.parse(text) } catch { parsed = undefined }
+        return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+      },
+      fetchTimeoutOf(env, LOGIN_TIMEOUT_MS),
+    )
     if (body.qrcode === undefined) throw fail(body.errmsg ?? 'WeChat did not return a code', { permanent: false })
     const loginId = `wx_${randomBytes(8).toString('hex')}`
     const expiresAt = Date.now() + 5 * 60_000
@@ -161,12 +176,38 @@ export default {
     const held = logins.get(String(loginId))
     if (held === undefined) return { status: 'expired' }
     if (held.expiresAt < Date.now()) { logins.delete(String(loginId)); return { status: 'expired' } }
-    const response = await env.fetch(`${qrBase(env)}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(held.qrcode)}`, {
-      headers: clientHeaders(),
-      redirect: 'error',
-      signal: AbortSignal.timeout?.(POLL_TIMEOUT_MS) ?? undefined,
-    }).catch(() => undefined)
-    const body = await response?.json().catch(() => ({})) ?? {}
+    let headersReceived = false
+    let body
+    try {
+      body = await fetchWithDeadline(
+        env.fetch,
+        `${qrBase(env)}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(held.qrcode)}`,
+        {
+          headers: clientHeaders(),
+          redirect: 'error',
+        },
+        async (response, deadlineSignal) => {
+          headersReceived = true
+          const text = await readCappedText(response, CONTROL_BODY_LIMIT, deadlineSignal)
+          let parsed
+          try { parsed = text === '' ? {} : JSON.parse(text) } catch { parsed = undefined }
+          return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+        },
+        fetchTimeoutOf(env, POLL_TIMEOUT_MS),
+      )
+    } catch (error) {
+      // Only a pre-header timeout means an idle QR long poll while waiting for
+      // the user to scan. Mid-body stalls, oversized bodies, redirects, and
+      // transport errors must fail cleanly instead of looping silently.
+      if (!headersReceived && isAbortOrTimeout(error)) {
+        if (logins.get(String(loginId)) !== held || held.expiresAt < Date.now()) {
+          if (logins.get(String(loginId)) === held) logins.delete(String(loginId))
+          return { status: 'expired' }
+        }
+        return { status: 'waiting' }
+      }
+      throw error
+    }
     // Re-check that this loginId was not invalidated or consumed by another
     // concurrent poll while our status request was in flight.
     if (logins.get(String(loginId)) !== held) return { status: 'expired' }
@@ -525,9 +566,10 @@ export default {
             answer = await call('getupdates', { get_updates_buf: runtime().cursor ?? '' }, POLL_TIMEOUT_MS + 15_000, { requireJson: true })
           } catch (error) {
             if (stopped || generation !== gen) return
-            // Only treat a timeout as a normal idle long-poll re-poll after an actual
-            // long-poll wait; fast aborts/timeouts must back off instead of spinning.
-            if (error?.timeout === true && Date.now() - startedAt >= POLL_TIMEOUT_MS / 2) {
+            // Only treat a pre-header timeout as a normal idle long-poll re-poll after
+            // an actual long-poll wait; fast aborts and mid-body stalls must surface
+            // and back off instead of spinning or staying falsely ready.
+            if (error?.timeout === true && error?.afterHeaders !== true && Date.now() - startedAt >= POLL_TIMEOUT_MS / 2) {
               pollAttempt = 0
               continue
             }
@@ -726,14 +768,23 @@ export default {
         const parts = []
         for (const chunkText of chunks) {
           const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
-          const answer = await call('sendmessage', {
-            msg: {
-              from_user_id: '', to_user_id: chat.key, client_id: clientId,
-              message_type: 2, message_state: 2,
-              item_list: [{ type: 1, text_item: { text: chunkText } }],
-              ...(contextToken ? { context_token: contextToken } : {}),
-            },
-          })
+          let answer
+          try {
+            answer = await call('sendmessage', {
+              msg: {
+                from_user_id: '', to_user_id: chat.key, client_id: clientId,
+                message_type: 2, message_state: 2,
+                item_list: [{ type: 1, text_item: { text: chunkText } }],
+                ...(contextToken ? { context_token: contextToken } : {}),
+              },
+            })
+          } catch (error) {
+            if (error && typeof error === 'object') {
+              if (error.timeout === true || error.afterHeaders === true || error.overLimit === true) error.unknown = true
+              if (parts.length > 0 && error.parts === undefined) error.parts = parts
+            }
+            throw error
+          }
           if (Number(answer.ret) !== 0 && answer.ret !== undefined) {
             // WeChat may already have accepted earlier chunks. Hand them back on
             // the error so the host can still remember them for quoted replies:
@@ -797,29 +848,31 @@ export default {
         }
         const cipher = createCipheriv('aes-128-ecb', aesKey, null)
         const encrypted = Buffer.concat([cipher.update(bytes), cipher.final()])
-        const response = await env.fetch(url, {
-          method: 'POST',
-          headers: { 'content-type': 'application/octet-stream', 'content-length': String(encrypted.byteLength) },
-          body: encrypted,
-          redirect: 'error',
-          signal: AbortSignal.any([stopping.signal, AbortSignal.timeout(30_000)]),
-        })
-        let downloadParam
-        try {
-          if (!response.ok) {
-            const error = fail(`WeChat image upload failed (HTTP ${response.status})`)
-            error.status = response.status
-            if (response.status === 429) {
-              const retryAfter = parseRetryAfter(response.headers)
-              if (retryAfter !== undefined) error.retryAfter = retryAfter
+        const downloadParam = await fetchWithDeadline(
+          env.fetch,
+          url,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/octet-stream', 'content-length': String(encrypted.byteLength) },
+            body: encrypted,
+            redirect: 'error',
+            signal: stopping.signal,
+          },
+          (response) => {
+            if (!response.ok) {
+              const error = fail(`WeChat image upload failed (HTTP ${response.status})`)
+              error.status = response.status
+              if (response.status === 429) {
+                const retryAfter = parseRetryAfter(response.headers)
+                if (retryAfter !== undefined) error.retryAfter = retryAfter
+              }
+              error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+              throw error
             }
-            error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
-            throw error
-          }
-          downloadParam = response.headers.get('x-encrypted-param')
-        } finally {
-          await discardBody(response)
-        }
+            return response.headers.get('x-encrypted-param')
+          },
+          fetchTimeoutOf(env, 30_000),
+        )
         if (!downloadParam) throw fail('WeChat upload returned no download parameter', { permanent: true })
         const clientId = `ds-bot-${randomBytes(8).toString('hex')}`
         const contextToken = contextTokens()[chat.key]
@@ -844,7 +897,7 @@ export default {
             },
           })
         } catch (error) {
-          if (error?.timeout === true) error.unknown = true
+          if (error?.timeout === true || error?.afterHeaders === true || error?.overLimit === true) error.unknown = true
           throw error
         }
         const sendCode = answer?.ret ?? answer?.errcode
@@ -970,64 +1023,152 @@ async function notifyStart(env, baseUrl, token, signal) {
   throw fail(reason, { permanent: true })
 }
 
-async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIMEOUT_MS, { requireJson = false, signal } = {}) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs)
-  timer.unref?.()
-  // A connection that stops aborts every request it still has in flight: the
-  // getupdates long poll otherwise outlives it by up to 50 s and keeps the host
-  // process alive after a quit.
-  const aborted = signal === undefined ? controller.signal : AbortSignal.any([controller.signal, signal])
-  let response
-  try {
-    response = await env.fetch(`${baseUrl}ilink/bot/${endpoint}`, {
-      method: 'POST',
-      headers: {
-        ...clientHeaders(),
-        'content-type': 'application/json',
-        'X-WECHAT-UIN': randomUin(),
-        ...(token ? { authorization: `Bearer ${token}`, AuthorizationType: 'ilink_bot_token' } : {}),
+const raceSignal = (promise, signal) => {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
       },
-      body: JSON.stringify({ ...body, base_info: baseInfo() }),
-      // A compromised or malicious relay must never bounce host requests — the
-      // long poll and getuploadurl alike — onto an internal or metadata address
-      // with a redirect. Redirects are refused outright, exactly like the media
-      // download and upload POST paths already do.
-      redirect: 'error',
-      signal: aborted,
-    })
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(signal.aborted ? signal.reason : error)
+      },
+    )
+  })
+}
+
+const isAbortOrTimeout = (error, deadlineSignal, callerSignal) => {
+  if (callerSignal?.aborted) return false
+  if (deadlineSignal?.aborted) return true
+  return error?.name === 'AbortError'
+    || error?.name === 'TimeoutError'
+    || /timed?\s*out|aborted/i.test(String(error?.message ?? ''))
+}
+
+async function readCappedText(response, limit, signal) {
+  const declared = Number(response?.headers?.get?.('content-length'))
+  if (Number.isFinite(declared) && declared > limit) {
+    await discardBody(response)
+    throw fail(`WeChat response exceeded ${limit} byte limit`, { overLimit: true })
+  }
+  // Real fetch Responses expose a ReadableStream body (or arrayBuffer for empty
+  // bodies); reuse readCappedBytes so oversize streams are cancelled immediately
+  // without buffering the whole payload. Minimal test stubs that only implement
+  // text() or json() still enforce the byte cap and abort deadline.
+  if ((response?.body && typeof response.body.getReader === 'function') || typeof response?.arrayBuffer === 'function') {
+    const got = await raceSignal(readCappedBytes(response, limit), signal)
+    if (signal?.aborted) throw signal.reason
+    if (got.overLimit) {
+      throw fail(`WeChat response exceeded ${limit} byte limit`, { overLimit: true })
+    }
+    return new TextDecoder().decode(got.bytes)
+  }
+  if (typeof response?.text === 'function') {
+    const text = await raceSignal(response.text(), signal)
+    if (signal?.aborted) throw signal.reason
+    if (Buffer.byteLength(text, 'utf8') > limit) {
+      throw fail(`WeChat response exceeded ${limit} byte limit`, { overLimit: true })
+    }
+    return text
+  }
+  if (typeof response?.json === 'function') {
+    const value = await raceSignal(response.json(), signal)
+    if (signal?.aborted) throw signal.reason
+    const text = JSON.stringify(value ?? {})
+    if (Buffer.byteLength(text, 'utf8') > limit) {
+      throw fail(`WeChat response exceeded ${limit} byte limit`, { overLimit: true })
+    }
+    return text
+  }
+  return ''
+}
+
+async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIMEOUT_MS, { requireJson = false, signal } = {}) {
+  // Keep the deadline armed across BOTH headers and body consumption via
+  // fetchWithDeadline, and cancel any unconsumed body in finally. A connection
+  // that stops passes `signal` so in-flight long polls end immediately.
+  const effectiveTimeoutMs = fetchTimeoutOf(env, timeoutMs)
+  let headersReceived = false
+  try {
+    return await fetchWithDeadline(
+      env.fetch,
+      `${baseUrl}ilink/bot/${endpoint}`,
+      {
+        method: 'POST',
+        headers: {
+          ...clientHeaders(),
+          'content-type': 'application/json',
+          'X-WECHAT-UIN': randomUin(),
+          ...(token ? { authorization: `Bearer ${token}`, AuthorizationType: 'ilink_bot_token' } : {}),
+        },
+        body: JSON.stringify({ ...body, base_info: baseInfo() }),
+        // A compromised or malicious relay must never bounce host requests — the
+        // long poll and getuploadurl alike — onto an internal or metadata address
+        // with a redirect. Redirects are refused outright, exactly like the media
+        // download and upload POST paths already do.
+        redirect: 'error',
+        ...(signal !== undefined ? { signal } : {}),
+      },
+      async (response, deadlineSignal) => {
+        headersReceived = true
+        if (response.status === 429) {
+          const retryAfter = parseRetryAfter(response.headers)
+          throw fail('WeChat rate limited the request', retryAfter !== undefined ? { retryAfter } : {})
+        }
+        if (response.status === 401 || response.status === 403) {
+          throw fail('WeChat refused the token', { permanent: true })
+        }
+        if (!response.ok) {
+          throw fail(`WeChat answered ${response.status}`)
+        }
+        let text
+        try {
+          text = await readCappedText(response, CONTROL_BODY_LIMIT, deadlineSignal)
+        } catch (error) {
+          if (error?.overLimit === true) {
+            error.afterHeaders = true
+            throw error
+          }
+          const timedOut = isAbortOrTimeout(error, deadlineSignal, signal)
+          const cause = error?.cause?.code ?? error?.cause?.message
+          throw Object.assign(
+            new Error(timedOut ? 'timeout' : String(cause ?? error?.message ?? error), { cause: error }),
+            { timeout: timedOut, afterHeaders: true },
+          )
+        }
+        let parsed
+        try { parsed = text === '' ? {} : JSON.parse(text) } catch { parsed = undefined }
+        const json = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+        if (json?.ret === 429) {
+          const retryAfter = parseRetryAfter(response.headers)
+          throw fail('WeChat rate limited the request', retryAfter !== undefined ? { retryAfter } : {})
+        }
+        // A caller that reads fields from the answer (getupdates) needs a real JSON
+        // object; anyone else keeps the old empty answer on a malformed body.
+        if (json === undefined) {
+          if (requireJson) throw fail('WeChat answered an unreadable response', { status: response.status })
+          return {}
+        }
+        return json
+      },
+      effectiveTimeoutMs,
+    )
   } catch (error) {
-    const timedOut = error?.name === 'AbortError' || /timeout|aborted/i.test(String(error?.message))
+    if (headersReceived) throw error
+    const timedOut = isAbortOrTimeout(error, undefined, signal)
     // fetch reports "fetch failed" and hides ENOTFOUND, ECONNRESET and the like in
     // cause; surface it in the message and keep the chain for diagnosis.
     const cause = error?.cause?.code ?? error?.cause?.message
     throw Object.assign(new Error(timedOut ? 'timeout' : String(cause ?? error?.message ?? error), { cause: error }), { timeout: timedOut })
-  } finally {
-    clearTimeout(timer)
   }
-  let text
-  try {
-    text = await response.text()
-  } catch (error) {
-    if (aborted.aborted) throw Object.assign(new Error('timeout', { cause: error }), { timeout: true })
-    text = ''
-  }
-  let parsed
-  try { parsed = text === '' ? {} : JSON.parse(text) } catch { parsed = undefined }
-  const json = parsed !== null && typeof parsed === 'object' ? parsed : undefined
-  if (response.status === 429 || json?.ret === 429) {
-    const retryAfter = parseRetryAfter(response.headers)
-    throw fail('WeChat rate limited the request', retryAfter !== undefined ? { retryAfter } : {})
-  }
-  if (response.status === 401 || response.status === 403) throw fail('WeChat refused the token', { permanent: true })
-  if (!response.ok) throw fail(`WeChat answered ${response.status}`)
-  // A caller that reads fields from the answer (getupdates) needs a real JSON
-  // object; anyone else keeps the old empty answer on a malformed body.
-  if (json === undefined) {
-    if (requireJson) throw fail('WeChat answered an unreadable response', { status: response.status })
-    return {}
-  }
-  return json
 }
 
 // Inbound media: the CDN URL plus an optional AES-128 key (ECB, PKCS7), carried
@@ -1084,10 +1225,37 @@ async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases)
     env.log?.warn?.('ds-bot im: weixin media missing valid AES key, skipped')
     return undefined
   }
-  let response
+  let headersReceived = false
+  let got
   try {
-    response = await env.fetch(parsed, { redirect: 'error', signal: mediaSignal(signal) })
+    got = await fetchWithDeadline(
+      env.fetch,
+      parsed,
+      { redirect: 'error', ...(signal !== undefined ? { signal } : {}) },
+      async (response, deadlineSignal) => {
+        headersReceived = true
+        if (!response.ok) {
+          // 4xx means this copy of the media is gone for good; 429/5xx can succeed on
+          // a retry, so they fail the batch instead of stripping the media.
+          if (response.status === 429 || response.status >= 500) {
+            throw Object.assign(new Error(`weixin media download answered ${response.status}`), { status: response.status, transientMedia: true })
+          }
+          env.log?.warn?.('ds-bot im: weixin media download answered %s', response.status)
+          return undefined
+        }
+        try {
+          const result = await raceSignal(readCappedBytes(response, limit), deadlineSignal)
+          if (deadlineSignal.aborted) throw deadlineSignal.reason
+          return result
+        } catch (error) {
+          if (signal?.aborted) throw error
+          throw Object.assign(new Error(`weixin media download broke off: ${error?.message ?? error}`), { cause: error, transientMedia: true })
+        }
+      },
+      fetchTimeoutOf(env, MEDIA_TIMEOUT_MS),
+    )
   } catch (error) {
+    if (headersReceived) throw error
     if (signal?.aborted) throw error
     // Redirects are refused outright by policy: a redirect refusal is not a
     // transient failure — retrying can never succeed — so the media is dropped
@@ -1100,23 +1268,7 @@ async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases)
     // than deliver the message permanently stripped of its media.
     throw Object.assign(new Error(`weixin media download failed: ${error?.cause?.code ?? error?.cause?.message ?? error?.message ?? error}`), { cause: error, transientMedia: true })
   }
-  if (!response.ok) {
-    await discardBody(response)
-    // 4xx means this copy of the media is gone for good; 429/5xx can succeed on
-    // a retry, so they fail the batch instead of stripping the media.
-    if (response.status === 429 || response.status >= 500) {
-      throw Object.assign(new Error(`weixin media download answered ${response.status}`), { status: response.status, transientMedia: true })
-    }
-    env.log?.warn?.('ds-bot im: weixin media download answered %s', response.status)
-    return undefined
-  }
-  let got
-  try {
-    got = await readCappedBytes(response, limit)
-  } catch (error) {
-    if (signal?.aborted) throw error
-    throw Object.assign(new Error(`weixin media download broke off: ${error?.message ?? error}`), { cause: error, transientMedia: true })
-  }
+  if (got === undefined) return undefined
   if (got.overLimit) {
     env.log?.warn?.('ds-bot im: weixin media over %d byte cap, skipped', limit)
     return undefined

@@ -33,6 +33,7 @@ import {
   TailscaleServeBridge,
   buildSshCommands,
   extractSshHostname,
+  isOwnLoopbackTarget,
   normalizePort,
   normalizeWsServerUrl,
   probeSsh,
@@ -831,11 +832,77 @@ export function install(rt, {
         }
 
         if (ts.useServe) {
+          // phone.json remembers which loopback proxies this computer's bridge owned
+          // per serve port. After an unclean exit the persisted `--bg` route stays
+          // in tailscaled; the targets recorded here let the next run recognize that
+          // stale route as its own (instead of blocking on it as a foreign app) and
+          // replace it — an ephemeral `localPort: 0` changes every run, so without
+          // this record the phone link could never recover on its own.
+          const readOwnedByPort = () => {
+            const raw = data.tailscaleServeOwned
+            const map = {}
+            if (raw === null || typeof raw !== 'object') return map
+            const addEntry = (portKey, targets) => {
+              const p = Number(portKey)
+              if (!Number.isInteger(p) || p < 1 || p > 65535 || !Array.isArray(targets)) return
+              const clean = [...new Set(targets.map(t => (typeof t === 'string' ? t.trim() : '')).filter(isOwnLoopbackTarget))]
+              if (clean.length > 0) map[String(p)] = clean
+            }
+            if (raw.byPort !== null && typeof raw.byPort === 'object') {
+              for (const [portKey, targets] of Object.entries(raw.byPort)) addEntry(portKey, targets)
+            } else {
+              // Legacy single-port shape `{ servePort, targets }`.
+              addEntry(raw.servePort, raw.targets)
+            }
+            return map
+          }
+          const portKey = String(ts.servePort)
+          const previousTargets = readOwnedByPort()[portKey] ?? []
+          // The record is crash recovery data, never a reason to fail the phone
+          // link: a failing write (or a read-only home) just loses the recovery.
+          const persistServeOwnedForPort = (targets) => {
+            try {
+              const nextMap = readOwnedByPort()
+              const clean = Array.isArray(targets)
+                ? [...new Set(targets.map(t => (typeof t === 'string' ? t.trim() : '')).filter(isOwnLoopbackTarget))]
+                : []
+              if (clean.length === 0) {
+                if (!(portKey in nextMap) && data.tailscaleServeOwned === undefined) return
+                delete nextMap[portKey]
+                if (Object.keys(nextMap).length === 0) {
+                  delete data.tailscaleServeOwned
+                } else {
+                  data.tailscaleServeOwned = { byPort: nextMap }
+                }
+                write()
+              } else {
+                nextMap[portKey] = clean
+                data.tailscaleServeOwned = { byPort: nextMap }
+                write()
+              }
+            } catch { /* best-effort: losing the record only costs crash recovery */ }
+          }
           bridge = new TailscaleServeBridge({
             cliPath: info.cliPath,
             servePort: ts.servePort,
             localPort: direct.listeningPort ?? ts.localPort,
             ...(execFileFn ? { execFileFn } : {}),
+            previousTargets,
+            onBeforeWrite: (target) => {
+              // Record BOTH the still-valid previous targets and the new one before
+              // the write is sent: no matter when a crash hits — before, during, or
+              // right after the write — some recorded target always matches what
+              // tailscaled actually holds.
+              persistServeOwnedForPort([...previousTargets, target])
+            },
+            onWriteSucceeded: (target) => {
+              // Write confirmed: tailscaled now points at exactly this target, so
+              // the older entries are gone from this port and no longer need recording.
+              persistServeOwnedForPort([target])
+            },
+            onRouteRemoved: () => {
+              persistServeOwnedForPort([])
+            },
           })
           await bridge.start()
           if (myGen !== runGen) {

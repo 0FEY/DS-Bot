@@ -144,6 +144,8 @@ let mainReady = false
 let mainReadySince
 let mainHadRenderer = false
 let mainRecoveryTimer
+let showPendingRecoveryFailure
+let clearRecoveryState
 let pendingMainAction
 // Settles once the hidden team window exists.
 let mainCreated
@@ -309,6 +311,7 @@ const shell = createShell({
   build: () => rebuildWindow(),
   reveal: (target) => {
     if (startWindow?.focus() || failed) return
+    if (showPendingRecoveryFailure?.(target)) return
     // macOS: the application menu's Hide hides the app itself, so it comes back first.
     if (process.platform === 'darwin') app.show()
     target.show()
@@ -316,7 +319,7 @@ const shell = createShell({
   },
   quit: () => { app.quit() },
   // A tray entry's Stop (or Stop all) goes back to the page, which owns the actions.
-  computer: (kind, botId) => { mainWindow?.webContents.send(IPC.computerAction, { kind, botId }) },
+  computer: (kind, botId) => { sendToMainFrame(mainWindow?.webContents, IPC.computerAction, { kind, botId }) },
   openSession: (sessionId) => { deliverToMain(IPC.openSession, sessionId) },
   openSettings: () => { deliverToMain(IPC.openSettings) },
   reloadTeamView: () => {
@@ -398,12 +401,26 @@ if (canonical !== undefined) {
   // native). Until the team window shows, the failure page says it; after that it is logged, and
   // the team goes on.
   process.on('uncaughtException', (error) => {
-    if (startWindow.revealed) {
+    if (startWindow.revealed || mainHadRenderer) {
       console.error(error)
       logs.flush()
     } else {
       void fail(error)
     }
+  })
+  app.on('child-process-gone', (_event, details) => {
+    const { type, reason, exitCode } = details ?? {}
+    if (reason === 'clean-exit') return
+    console.warn(`DS Bot: child process gone (type=${type ?? 'unknown'} reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'})`)
+    if (type !== 'GPU') return
+    const win = mainWindow
+    if (win === undefined || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return
+    // A restarted GPU process on macOS can drop the transparent vibrancy compositor layer.
+    if (material === 'vibrancy') {
+      win.setVibrancy?.('sidebar')
+      win.setBackgroundColor?.('#00000000')
+    }
+    if (!win.webContents.isDestroyed()) win.webContents.invalidate?.()
   })
   let quitStop
   let quitLogs
@@ -587,24 +604,23 @@ async function loadModules() {
   botViews = new BotViews({
     window: () => mainWindow, WebContentsView, guests: browserGuests, origin: () => origin, devTools: !app.isPackaged,
     statePath: join(app.getPath('userData'), 'bot-views.json'),
-    onChange: state => mainWindow?.webContents.send(IPC.browserViewChanged, state),
+    onChange: state => { sendToMainFrame(mainWindow?.webContents, IPC.browserViewChanged, state) },
     onProxyLogin: resolveProxyLogin,
     onInputShortcut: (input) => {
       const id = matchForwardedShortcut(input, activeShortcuts, process.platform)
       if (id) {
         // Return keyboard focus from the child Bot WebContentsView to the app window so
         // opened palettes, settings, or the composer accept typing immediately.
-        mainWindow?.webContents.focus()
-        mainWindow?.webContents.send(IPC.shortcut, id)
+        if (sendToMainFrame(mainWindow?.webContents, IPC.shortcut, id)) mainWindow?.webContents.focus?.()
         return true
       }
       const surfaceAction = matchBrowserViewSurfaceAction(input, process.platform)
       if (surfaceAction === 'close-active') {
-        mainWindow?.webContents.send(IPC.closeActive, { id: 0, fromBrowserView: true })
+        sendToMainFrame(mainWindow?.webContents, IPC.closeActive, { id: 0, fromBrowserView: true })
         return true
       }
       if (surfaceAction === 'reload-active') {
-        mainWindow?.webContents.send(IPC.reloadActive, { id: 0, fromBrowserView: true })
+        sendToMainFrame(mainWindow?.webContents, IPC.reloadActive, { id: 0, fromBrowserView: true })
         return true
       }
       return false
@@ -643,6 +659,7 @@ async function retry() {
 // load against a Host that is stopped, nor take its cookie for the new one's.
 function forgetHost() {
   clearTimeout(mainRecoveryTimer)
+  clearRecoveryState?.()
   stopReloadWatch?.()
   stopReloadWatch = undefined
   hostReady = false
@@ -925,7 +942,7 @@ async function startEngine(mine) {
   if (!updatesStarted) {
     updatesStarted = true
     updates = startUpdates()
-    updates?.subscribe((state) => { mainWindow?.webContents.send(IPC.appUpdateChanged, state) })
+    updates?.subscribe((state) => { sendToMainFrame(mainWindow?.webContents, IPC.appUpdateChanged, state) })
 
   }
   // Before a new Host, which reads the Sessions; the engine warmed on an import that was not
@@ -1079,7 +1096,7 @@ function handleIpc() {
   const computerIndicator = createComputerIndicator({
     BrowserWindow, screen, html: indicatorHtml, ipcMain,
     preload: join(here, 'computer-indicator-preload.cjs'),
-    onAction: (kind, botId) => { mainWindow?.webContents.send(IPC.computerAction, { kind, botId }) },
+    onAction: (kind, botId) => { sendToMainFrame(mainWindow?.webContents, IPC.computerAction, { kind, botId }) },
     log: logs,
   })
   ipcMain.on(IPC.computer, (event, entries) => {
@@ -1151,8 +1168,11 @@ function handleIpc() {
     if (!mainReady) mainReadySince = performance.now()
     mainReady = true
     mainHadRenderer = true
-    clearTimeout(mainRecoveryTimer)
+    clearRecoveryState?.()
     startWindow.ready(report)
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+      botViews?.setWindowHidden(false)
+    }
     flushPendingMainAction()
   })
   // It has drawn the whale the start window hands over: the windows cross-fade.
@@ -2030,7 +2050,7 @@ function askInWindow(card, { front = false } = {}) {
     botViews?.cover(true)
     contents.once('did-start-loading', away)
     contents.once('destroyed', away)
-    contents.send(IPC.card, { id, ...card })
+    if (!sendToMainFrame(contents, IPC.card, { id, ...card })) settle(undefined)
   })
 }
 
@@ -2096,6 +2116,28 @@ async function flushDeferredUpdate() {
   await downloadPrompt.flush()
 }
 
+function hideWindowSafely(win, shouldStillHide) {
+  if (!win || win.isDestroyed()) return
+  if (process.platform === 'darwin' && win.isFullScreen?.()) {
+    win.once('leave-full-screen', () => {
+      if (!win.isDestroyed() && shouldStillHide()) win.hide()
+    })
+    win.setFullScreen(false)
+    return
+  }
+  win.hide()
+}
+
+function safeUrlPath(rawUrl) {
+  if (typeof rawUrl !== 'string' || rawUrl === '') return 'unknown'
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.pathname : parsed.protocol
+  } catch {
+    return 'unknown'
+  }
+}
+
 // Hidden, on the rect the start window grows into; the start window shows it at the hand-off.
 function createWindow() {
   const rebuilt = startWindow.revealed
@@ -2130,10 +2172,14 @@ function createWindow() {
   if (!rebuilt) startWindow.placeMain(win)
   else win.setBounds(initialBounds)
   let rebuiltReady = !(rebuilt && savedBounds?.maximized === true)
+  let everBoundsReady = false
   const boundsWatcher = watchWindowBounds(win, {
     file: windowBoundsFile,
     initial: savedBounds,
-    ready: () => (rebuilt ? rebuiltReady : startWindow.boundsReady),
+    ready: () => {
+      if (rebuilt ? rebuiltReady : startWindow.boundsReady) everBoundsReady = true
+      return everBoundsReady
+    },
     onSave: (next) => { cachedSavedBounds = next },
   })
   const flushBounds = () => { boundsWatcher.flush() }
@@ -2156,6 +2202,8 @@ function createWindow() {
     mainReadySince = undefined
     mainHadRenderer = false
     clearTimeout(mainRecoveryTimer)
+    showPendingRecoveryFailure = undefined
+    clearRecoveryState = undefined
     stopReloadWatch?.()
     // The Bot browsers' tabs belonged to this window; they wait for the next one.
     botViews.release()
@@ -2170,26 +2218,59 @@ function createWindow() {
   let mainNavigation = 0
   let triedRendererRecovery = false
   let recoveryFailure
+  let recoveringInStart = false
   // The first load of the Host's page counts too: a page can hang before it comes through.
   const canRecover = () => mainWindow === win && !win.isDestroyed() && !contents.isDestroyed()
     && (hostReady || bootstrap !== undefined) && !failed && !stopping && !relaunching && copying === undefined && !shell.isQuitting() && !shell.isSessionEnding()
   const stableRenderer = () => mainReadySince !== undefined && performance.now() - mainReadySince >= MAIN_RENDERER_STABLE_MS
-  const showRecoveryFailure = () => {
-    if (recoveryFailure === undefined || mainReady || !canRecover() || !windowShown() || !startWindow.revealed) return
+  const showRecoveryFailure = ({ force = false } = {}) => {
+    if (recoveryFailure === undefined || mainReady || !canRecover()) return false
+    if (recoveringInStart) {
+      const error = recoveryFailure
+      recoveryFailure = undefined
+      startWindow.teamViewFailed(error)
+      return true
+    }
+    if (!startWindow.revealed) {
+      if (!mainHadRenderer) return false
+      // If a recovery hand-off is still pre-reveal (even while minimized), abort it
+      // directly into viewFailed instead of revealing a dead blank window.
+      if (startWindow.teamViewFailed(recoveryFailure)) {
+        recoveryFailure = undefined
+        recoveringInStart = true
+        if (force && process.platform === 'darwin') app.show()
+        return true
+      }
+      if (!force && !windowShown()) return false
+      clearTimeout(mainRecoveryTimer)
+      mainRecoveryTimer = setTimeout(() => { showRecoveryFailure({ force }) }, 250)
+      mainRecoveryTimer.unref?.()
+      return true
+    }
+    if (!force && !windowShown()) return false
     const error = recoveryFailure
     startWindow.open('later')
     // The original start window may still be fading out after the first hand-off.
     if (startWindow.revealed) {
       clearTimeout(mainRecoveryTimer)
-      mainRecoveryTimer = setTimeout(showRecoveryFailure, 500)
+      mainRecoveryTimer = setTimeout(() => { showRecoveryFailure({ force }) }, 250)
       mainRecoveryTimer.unref?.()
-      return
+      return true
     }
     recoveryFailure = undefined
+    recoveringInStart = true
     startWindow.done('data')
     startWindow.done('engine')
     startWindow.teamViewFailed(error)
-    win.hide()
+    hideWindowSafely(win, () => mainWindow === win && !mainReady)
+    if (force && process.platform === 'darwin') app.show()
+    return true
+  }
+  showPendingRecoveryFailure = target => (target === win ? showRecoveryFailure({ force: true }) : false)
+  clearRecoveryState = () => {
+    clearTimeout(mainRecoveryTimer)
+    recoveryFailure = undefined
+    recoveringInStart = false
   }
   const recoveryFailed = (reason) => {
     clearTimeout(mainRecoveryTimer)
@@ -2215,7 +2296,10 @@ function createWindow() {
     mainReadySince = undefined
     clearPendingMenuActions(win)
     dropTrayReloadAsk()
-    if (mainHadRenderer) console.log('DS Bot: main renderer navigation started')
+    if (mainHadRenderer) {
+      botViews?.setWindowHidden(true)
+      console.log('DS Bot: main renderer navigation started')
+    }
   })
   contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
     if (mainWindow === win && isMainFrame && code !== -3) console.warn(`DS Bot: main renderer load failed (code=${String(code)})`)
@@ -2234,7 +2318,7 @@ function createWindow() {
     if (mainWindow !== win) return
     notePid()
     unresponsive = true
-    console.warn('DS Bot: main renderer became unresponsive')
+    console.warn(`DS Bot: main renderer became unresponsive (ready=${String(mainReady)} path=${safeUrlPath(contents.getURL())})`)
   })
   contents.on('responsive', () => { unresponsive = false })
   // The Host, its sessions and running work stay; only the page loads again.
@@ -2276,6 +2360,7 @@ function createWindow() {
   }
   contents.on('render-process-gone', (_event, details) => {
     if (mainWindow !== win) return
+    const wasReady = mainReady
     const stable = stableRenderer()
     if (mainReady) recoveryFailure = undefined
     mainFrameLoaded = false
@@ -2290,7 +2375,8 @@ function createWindow() {
     stoppedHung = false
     const { reason, exitCode } = details ?? {}
     if (reason === 'clean-exit') return
-    console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'})`)
+    botViews?.setWindowHidden(true)
+    console.warn(`DS Bot: main renderer gone (reason=${reason ?? 'unknown'} exitCode=${exitCode ?? 'unknown'} ready=${String(wasReady)} path=${safeUrlPath(contents.getURL())})`)
     if (reason !== 'killed' && rendererPid === 0 && crashDumps.dir !== undefined) {
       console.warn(`DS Bot: main renderer went before its process was known; its crash dump, if any, is in ${crashDumps.dir}`)
     } else if (reason !== 'killed') {
@@ -2303,7 +2389,7 @@ function createWindow() {
     rendererPid = 0
     // A page that hung on its first load never became ready, yet the tray stopped it to reload it.
     if ((!mainHadRenderer && !asked) || !canRecover()) return
-    if (triedRendererRecovery && !stable && !asked) { recoveryFailed('another renderer exit'); return }
+    if (!asked && (recoveringInStart || (triedRendererRecovery && !stable))) { recoveryFailed('another renderer exit'); return }
     if (!asked) triedRendererRecovery = true
     const navigation = mainNavigation
     queueMicrotask(() => {
@@ -2338,7 +2424,7 @@ function createWindow() {
   if (frameless) {
     // Fullscreen hides the window controls, and the page drops its band meanwhile. A reload
     // registers the page's listener again, so the state goes out after every load too.
-    const sendFullscreen = () => { if (mainWindow !== undefined) contents.send(IPC.fullscreen, win.isFullScreen()) }
+    const sendFullscreen = () => { if (mainWindow === win) sendToMainFrame(contents, IPC.fullscreen, win.isFullScreen()) }
     win.on('enter-full-screen', sendFullscreen)
     win.on('leave-full-screen', sendFullscreen)
     contents.on('did-finish-load', sendFullscreen)
@@ -2421,12 +2507,12 @@ function createWindow() {
   // The window that is shown again asks for the update that waited for it. A window that was
   // minimized asks for it when it comes back.
   win.on('show', () => {
-    botViews?.setWindowHidden(false)
+    if (mainReady) botViews?.setWindowHidden(false)
     showRecoveryFailure()
     void flushDeferredUpdate().catch((error) => { console.error(error) })
   })
   win.on('restore', () => {
-    botViews?.setWindowHidden(false)
+    if (mainReady) botViews?.setWindowHidden(false)
     showRecoveryFailure()
     void flushDeferredUpdate().catch((error) => { console.error(error) })
   })
@@ -2535,7 +2621,7 @@ function askPageToReload(contents, go, silent) {
 }
 
 function sendToMainFrame(contents, channel, ...args) {
-  if (contents.isDestroyed() || contents.isCrashed?.()) return false
+  if (!contents || contents.isDestroyed() || contents.isCrashed?.()) return false
   try {
     contents.send(channel, ...args)
     return true
@@ -2637,7 +2723,11 @@ function dispatchMenuAction(channel, map, focusedWindow, fallback) {
   }, MENU_ACTION_TIMEOUT_MS)
   timer.unref?.()
   map.set(id, { timer, target, fallback })
-  target.webContents.send(channel, { id, fromBrowserView })
+  if (!sendToMainFrame(target.webContents, channel, { id, fromBrowserView })) {
+    clearTimeout(timer)
+    map.delete(id)
+    if (target === mainWindow && !target.isDestroyed()) fallback(target)
+  }
 }
 
 function handleMenuClose(focusedWindow) {
@@ -2648,7 +2738,13 @@ function handleMenuClose(focusedWindow) {
 
 function handleMenuReload(focusedWindow) {
   dispatchMenuAction(IPC.reloadActive, pendingReloadActions, focusedWindow, (win) => {
-    if (!win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.reload()
+    if (win === mainWindow) {
+      reloadTeamView(win, (error) => {
+        console.warn(`DS Bot: manual team reload failed: ${error instanceof Error ? error.message : String(error)}`)
+      })
+    } else if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.reload()
+    }
   })
 }
 
