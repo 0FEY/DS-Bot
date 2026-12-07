@@ -47,6 +47,10 @@ export interface HostLinkOptions {
   handle(method: string, params: unknown, request: HostRequest): Promise<unknown>
   createSocket?: (url: string) => WebSocket
   maxTunnels?: number
+  /** Half-open Noise handshakes across the Relay control channel; a full pool evicts the oldest. */
+  maxPendingTunnels?: number
+  /** Half-open Noise handshakes claiming one device; a full bucket evicts the oldest. */
+  maxPendingTunnelsPerDevice?: number
   handshakeTimeoutMs?: number
   retryMs?: readonly [number, number]
   onStatus?: (status: HostLinkStatus) => void
@@ -81,6 +85,8 @@ const HOST_WATCHDOG_INTERVAL_MS = 10_000
 const HOST_PROBE_SILENCE_MS = 35_000
 const HOST_PROBE_TIMEOUT_MS = 15_000
 const HANDSHAKE_TIMEOUT_MS = 15_000
+const DEFAULT_MAX_PENDING_TUNNELS = 32
+const DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE = 4
 
 class TunnelError extends Error {
   readonly code: string
@@ -97,7 +103,8 @@ class TunnelError extends Error {
  */
 export class HostLink {
   private readonly options: HostLinkOptions
-  private readonly tunnels = new Map<string, Tunnel>()
+  private readonly pendingTunnels = new Map<string, Tunnel>()
+  private readonly readyTunnels = new Map<string, Tunnel>()
   private socket?: WebSocket
   private limits: ControlFrameByteLimits = {}
   private running = false
@@ -176,19 +183,20 @@ export class HostLink {
 
   /** Phones with a finished handshake. */
   connectedDevices(): string[] {
-    return [...this.tunnels.values()].filter(tunnel => tunnel.stage === 'ready').map(tunnel => tunnel.deviceId)
+    return [...new Set([...this.readyTunnels.values()].map(tunnel => tunnel.deviceId))]
   }
 
   /** Ends every link of a device, for example when the user removes it. */
   disconnect(deviceId: string): void {
-    for (const tunnel of [...this.tunnels.values()]) if (tunnel.deviceId === deviceId) this.dropTunnel(tunnel, 'DEVICE_REVOKED')
+    for (const tunnel of [...this.pendingTunnels.values(), ...this.readyTunnels.values()]) {
+      if (tunnel.deviceId === deviceId) this.dropTunnel(tunnel, 'DEVICE_REVOKED')
+    }
   }
 
   /** Tells every connected phone that something changed. */
   emit(event: string, data: unknown, forDevice?: (deviceId: string) => unknown): void {
     let shared: Uint8Array | undefined
-    for (const tunnel of this.tunnels.values()) {
-      if (tunnel.stage !== 'ready') continue
+    for (const tunnel of this.readyTunnels.values()) {
       if ((tunnel.emitPending ?? 0) >= MAX_EMIT_PENDING) {
         this.dropTunnel(tunnel, 'SEND_FAILED')
         continue
@@ -200,6 +208,28 @@ export class HostLink {
       void this.sendSecure(tunnel, message)
         .catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
         .finally(() => { if (tunnel.emitPending !== undefined) tunnel.emitPending -= 1 })
+    }
+  }
+
+  private tunnelFor(connectionId: string): Tunnel | undefined {
+    return this.pendingTunnels.get(connectionId) ?? this.readyTunnels.get(connectionId)
+  }
+
+  private readyDeviceCount(): number {
+    return new Set([...this.readyTunnels.values()].map(tunnel => tunnel.deviceId)).size
+  }
+
+  private makePendingRoom(deviceId: string): void {
+    const perDevice = positiveLimit(this.options.maxPendingTunnelsPerDevice, DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE)
+    const sameDevice = [...this.pendingTunnels.values()].filter(tunnel => tunnel.deviceId === deviceId)
+    for (let index = 0; index <= sameDevice.length - perDevice; index += 1) {
+      this.dropTunnel(sameDevice[index]!, 'PENDING_EVICTED')
+    }
+    const maxPending = positiveLimit(this.options.maxPendingTunnels, DEFAULT_MAX_PENDING_TUNNELS)
+    while (this.pendingTunnels.size >= maxPending) {
+      const oldest = this.pendingTunnels.values().next().value
+      if (oldest === undefined) break
+      this.dropTunnel(oldest, 'PENDING_EVICTED')
     }
   }
 
@@ -424,12 +454,12 @@ export class HostLink {
     if (frame.type === 'ping') { this.sendControl('pong', payload); return }
     if (frame.type === 'connect.incoming') { this.incoming(payload as Partial<ConnectIncomingPayload>); return }
     if (frame.type === 'error') {
-      const tunnel = typeof payload.connectionId === 'string' ? this.tunnels.get(payload.connectionId) : undefined
+      const tunnel = typeof payload.connectionId === 'string' ? this.tunnelFor(payload.connectionId) : undefined
       if (tunnel !== undefined) this.dropTunnel(tunnel, undefined)
       return
     }
     if (frame.type !== 'secure.handshake' && frame.type !== 'relay') return
-    const tunnel = typeof payload.connectionId === 'string' ? this.tunnels.get(payload.connectionId) : undefined
+    const tunnel = typeof payload.connectionId === 'string' ? this.tunnelFor(payload.connectionId) : undefined
     if (tunnel === undefined) return
     try {
       if (payload.targetDeviceId !== this.options.identity.deviceId) throw new TunnelError('INVALID_MESSAGE', 'Frame for another device.')
@@ -446,9 +476,9 @@ export class HostLink {
     const reject = (code: string) => this.sendControl('connect.rejected', { connectionId, code, message: code })
     let validKey = false
     try { validKey = typeof clientIdentityKey === 'string' && deviceIdFor(clientIdentityKey) === clientDeviceId } catch {}
-    if (!validKey || this.tunnels.has(connectionId)) { reject('INVALID_MESSAGE'); return }
-    if (this.tunnels.size >= (this.options.maxTunnels ?? 16)) { reject('HOST_BUSY'); return }
+    if (!validKey || this.tunnelFor(connectionId) !== undefined) { reject('INVALID_MESSAGE'); return }
     if (!this.options.admits(clientDeviceId!, clientIdentityKey!)) { reject('NOT_PAIRED'); return }
+    this.makePendingRoom(clientDeviceId!)
     const { identity } = this.options
     const tunnel: Tunnel = {
       connectionId,
@@ -477,7 +507,7 @@ export class HostLink {
       }, handshakeTimeoutMs)
       ;(tunnel.handshakeTimer as { unref?: () => void }).unref?.()
     }
-    this.tunnels.set(connectionId, tunnel)
+    this.pendingTunnels.set(connectionId, tunnel)
     this.sendControl('connect.accepted', { connectionId })
   }
 
@@ -489,14 +519,24 @@ export class HostLink {
       tunnel.stage = 'handshake'
       const hello = decodeHandshakeHello(tunnel.noise.readHandshake(fromBase64Url(payload.data)))
       const allowed = await this.options.authorize(tunnel.deviceId, tunnel.identityKey, hello)
-      if (this.tunnels.get(tunnel.connectionId) !== tunnel) return
+      if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return
       if (!allowed) throw new TunnelError('NOT_PAIRED', 'The phone is not paired.')
       const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(this.options.name === undefined ? {} : { name: this.options.name }))
       if (tunnel.handshakeTimer !== undefined) {
         clearTimeout(tunnel.handshakeTimer)
         tunnel.handshakeTimer = undefined
       }
+      // Only a device that proved its private key may occupy a ready slot. A proven
+      // reconnect replaces its own older tunnel even when the ready pool is full.
+      const replacing = [...this.readyTunnels.values()].filter(existing => existing.deviceId === tunnel.deviceId)
+      if (replacing.length === 0 && this.readyDeviceCount() >= (this.options.maxTunnels ?? 16)) {
+        this.dropTunnel(tunnel, 'HOST_BUSY')
+        return
+      }
+      this.pendingTunnels.delete(tunnel.connectionId)
+      for (const existing of replacing) this.dropTunnel(existing, 'CONNECTION_REPLACED')
       tunnel.stage = 'ready'
+      this.readyTunnels.set(tunnel.connectionId, tunnel)
       this.options.onReadyCount?.(this.connectedDevices().length)
       this.sendControl('secure.handshake', {
         connectionId: tunnel.connectionId,
@@ -543,7 +583,7 @@ export class HostLink {
       }
       if (controller.signal.aborted) return
     }
-    if (this.tunnels.get(tunnel.connectionId) !== tunnel) return
+    if (this.tunnelFor(tunnel.connectionId) !== tunnel) return
     await this.sendSecure(tunnel, encodeMessage(reply)).catch(() => this.dropTunnel(tunnel, 'SEND_FAILED'))
   }
 
@@ -551,7 +591,7 @@ export class HostLink {
   private sendSecure(tunnel: Tunnel, data: Uint8Array): Promise<void> {
     const run = tunnel.sendTail.then(async () => {
       for (const plaintext of tunnel.outgoing.encode(data)) {
-        if (this.tunnels.get(tunnel.connectionId) !== tunnel || this.socket === undefined) throw new Error('The tunnel closed.')
+        if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket === undefined) throw new Error('The tunnel closed.')
         const ciphertext = tunnel.noise.encrypt(plaintext)
         const socket = this.socket
         const frame = encodeControlFrame(createControlFrame('relay', {
@@ -561,7 +601,7 @@ export class HostLink {
           ciphertext: toBase64Url(ciphertext),
         } satisfies RelayPayload), this.limits)
         await waitForRelayCapacity(socket, utf8ByteLength(frame))
-        if (this.tunnels.get(tunnel.connectionId) !== tunnel || this.socket !== socket || socket.readyState !== 1) {
+        if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket !== socket || socket.readyState !== 1) {
           throw new Error('The tunnel closed.')
         }
         socket.send(frame)
@@ -573,13 +613,16 @@ export class HostLink {
   }
 
   private dropTunnel(tunnel: Tunnel, code: string | undefined): void {
-    if (this.tunnels.get(tunnel.connectionId) !== tunnel) return
+    const wasPending = this.pendingTunnels.get(tunnel.connectionId) === tunnel
+    const wasReady = this.readyTunnels.get(tunnel.connectionId) === tunnel
+    if (!wasPending && !wasReady) return
     if (tunnel.handshakeTimer !== undefined) {
       clearTimeout(tunnel.handshakeTimer)
       tunnel.handshakeTimer = undefined
     }
-    this.tunnels.delete(tunnel.connectionId)
-    if (tunnel.stage === 'ready') this.options.onReadyCount?.(this.connectedDevices().length)
+    if (wasPending) this.pendingTunnels.delete(tunnel.connectionId)
+    if (wasReady) this.readyTunnels.delete(tunnel.connectionId)
+    if (wasReady) this.options.onReadyCount?.(this.connectedDevices().length)
     for (const controller of tunnel.calls.values()) controller.abort(new Error('The phone link closed.'))
     tunnel.calls.clear()
     tunnel.noise.destroy()
@@ -591,11 +634,15 @@ export class HostLink {
   }
 
   private dropAll(): void {
-    for (const tunnel of [...this.tunnels.values()]) this.dropTunnel(tunnel, undefined)
+    for (const tunnel of [...this.pendingTunnels.values(), ...this.readyTunnels.values()]) this.dropTunnel(tunnel, undefined)
   }
 
   private sendControl(type: ControlFrameType, payload: unknown): void {
     if (this.socket?.readyState !== 1) throw new Error('The Server connection is not open.')
     this.socket.send(encodeControlFrame(createControlFrame(type, payload), this.limits))
   }
+}
+
+function positiveLimit(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : fallback
 }

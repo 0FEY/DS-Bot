@@ -11465,6 +11465,8 @@ var HOST_WATCHDOG_INTERVAL_MS = 1e4;
 var HOST_PROBE_SILENCE_MS = 35e3;
 var HOST_PROBE_TIMEOUT_MS = 15e3;
 var HANDSHAKE_TIMEOUT_MS = 15e3;
+var DEFAULT_MAX_PENDING_TUNNELS = 32;
+var DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE = 4;
 var TunnelError = class extends Error {
   code;
   constructor(code, message) {
@@ -11474,7 +11476,8 @@ var TunnelError = class extends Error {
 };
 var HostLink = class {
   options;
-  tunnels = /* @__PURE__ */ new Map();
+  pendingTunnels = /* @__PURE__ */ new Map();
+  readyTunnels = /* @__PURE__ */ new Map();
   socket;
   limits = {};
   running = false;
@@ -11548,17 +11551,18 @@ var HostLink = class {
   }
   /** Phones with a finished handshake. */
   connectedDevices() {
-    return [...this.tunnels.values()].filter((tunnel) => tunnel.stage === "ready").map((tunnel) => tunnel.deviceId);
+    return [...new Set([...this.readyTunnels.values()].map((tunnel) => tunnel.deviceId))];
   }
   /** Ends every link of a device, for example when the user removes it. */
   disconnect(deviceId) {
-    for (const tunnel of [...this.tunnels.values()]) if (tunnel.deviceId === deviceId) this.dropTunnel(tunnel, "DEVICE_REVOKED");
+    for (const tunnel of [...this.pendingTunnels.values(), ...this.readyTunnels.values()]) {
+      if (tunnel.deviceId === deviceId) this.dropTunnel(tunnel, "DEVICE_REVOKED");
+    }
   }
   /** Tells every connected phone that something changed. */
   emit(event, data, forDevice) {
     let shared;
-    for (const tunnel of this.tunnels.values()) {
-      if (tunnel.stage !== "ready") continue;
+    for (const tunnel of this.readyTunnels.values()) {
       if ((tunnel.emitPending ?? 0) >= MAX_EMIT_PENDING) {
         this.dropTunnel(tunnel, "SEND_FAILED");
         continue;
@@ -11568,6 +11572,25 @@ var HostLink = class {
       void this.sendSecure(tunnel, message).catch(() => this.dropTunnel(tunnel, "SEND_FAILED")).finally(() => {
         if (tunnel.emitPending !== void 0) tunnel.emitPending -= 1;
       });
+    }
+  }
+  tunnelFor(connectionId) {
+    return this.pendingTunnels.get(connectionId) ?? this.readyTunnels.get(connectionId);
+  }
+  readyDeviceCount() {
+    return new Set([...this.readyTunnels.values()].map((tunnel) => tunnel.deviceId)).size;
+  }
+  makePendingRoom(deviceId) {
+    const perDevice = positiveLimit(this.options.maxPendingTunnelsPerDevice, DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE);
+    const sameDevice = [...this.pendingTunnels.values()].filter((tunnel) => tunnel.deviceId === deviceId);
+    for (let index = 0; index <= sameDevice.length - perDevice; index += 1) {
+      this.dropTunnel(sameDevice[index], "PENDING_EVICTED");
+    }
+    const maxPending = positiveLimit(this.options.maxPendingTunnels, DEFAULT_MAX_PENDING_TUNNELS);
+    while (this.pendingTunnels.size >= maxPending) {
+      const oldest = this.pendingTunnels.values().next().value;
+      if (oldest === void 0) break;
+      this.dropTunnel(oldest, "PENDING_EVICTED");
     }
   }
   setStatus(status) {
@@ -11785,12 +11808,12 @@ var HostLink = class {
       return;
     }
     if (frame.type === "error") {
-      const tunnel2 = typeof payload.connectionId === "string" ? this.tunnels.get(payload.connectionId) : void 0;
+      const tunnel2 = typeof payload.connectionId === "string" ? this.tunnelFor(payload.connectionId) : void 0;
       if (tunnel2 !== void 0) this.dropTunnel(tunnel2, void 0);
       return;
     }
     if (frame.type !== "secure.handshake" && frame.type !== "relay") return;
-    const tunnel = typeof payload.connectionId === "string" ? this.tunnels.get(payload.connectionId) : void 0;
+    const tunnel = typeof payload.connectionId === "string" ? this.tunnelFor(payload.connectionId) : void 0;
     if (tunnel === void 0) return;
     try {
       if (payload.targetDeviceId !== this.options.identity.deviceId) throw new TunnelError("INVALID_MESSAGE", "Frame for another device.");
@@ -11809,18 +11832,15 @@ var HostLink = class {
       validKey = typeof clientIdentityKey === "string" && deviceIdFor(clientIdentityKey) === clientDeviceId;
     } catch {
     }
-    if (!validKey || this.tunnels.has(connectionId)) {
+    if (!validKey || this.tunnelFor(connectionId) !== void 0) {
       reject("INVALID_MESSAGE");
-      return;
-    }
-    if (this.tunnels.size >= (this.options.maxTunnels ?? 16)) {
-      reject("HOST_BUSY");
       return;
     }
     if (!this.options.admits(clientDeviceId, clientIdentityKey)) {
       reject("NOT_PAIRED");
       return;
     }
+    this.makePendingRoom(clientDeviceId);
     const { identity } = this.options;
     const tunnel = {
       connectionId,
@@ -11849,7 +11869,7 @@ var HostLink = class {
       }, handshakeTimeoutMs);
       tunnel.handshakeTimer.unref?.();
     }
-    this.tunnels.set(connectionId, tunnel);
+    this.pendingTunnels.set(connectionId, tunnel);
     this.sendControl("connect.accepted", { connectionId });
   }
   async handshake(tunnel, payload) {
@@ -11860,14 +11880,22 @@ var HostLink = class {
       tunnel.stage = "handshake";
       const hello = decodeHandshakeHello(tunnel.noise.readHandshake(fromBase64Url(payload.data)));
       const allowed = await this.options.authorize(tunnel.deviceId, tunnel.identityKey, hello);
-      if (this.tunnels.get(tunnel.connectionId) !== tunnel) return;
+      if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return;
       if (!allowed) throw new TunnelError("NOT_PAIRED", "The phone is not paired.");
       const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(this.options.name === void 0 ? {} : { name: this.options.name }));
       if (tunnel.handshakeTimer !== void 0) {
         clearTimeout(tunnel.handshakeTimer);
         tunnel.handshakeTimer = void 0;
       }
+      const replacing = [...this.readyTunnels.values()].filter((existing) => existing.deviceId === tunnel.deviceId);
+      if (replacing.length === 0 && this.readyDeviceCount() >= (this.options.maxTunnels ?? 16)) {
+        this.dropTunnel(tunnel, "HOST_BUSY");
+        return;
+      }
+      this.pendingTunnels.delete(tunnel.connectionId);
+      for (const existing of replacing) this.dropTunnel(existing, "CONNECTION_REPLACED");
       tunnel.stage = "ready";
+      this.readyTunnels.set(tunnel.connectionId, tunnel);
       this.options.onReadyCount?.(this.connectedDevices().length);
       this.sendControl("secure.handshake", {
         connectionId: tunnel.connectionId,
@@ -11911,14 +11939,14 @@ var HostLink = class {
       }
       if (controller.signal.aborted) return;
     }
-    if (this.tunnels.get(tunnel.connectionId) !== tunnel) return;
+    if (this.tunnelFor(tunnel.connectionId) !== tunnel) return;
     await this.sendSecure(tunnel, encodeMessage(reply)).catch(() => this.dropTunnel(tunnel, "SEND_FAILED"));
   }
   /** Noise counters are not re-entrant, so each tunnel sends one message at a time. */
   sendSecure(tunnel, data) {
     const run = tunnel.sendTail.then(async () => {
       for (const plaintext of tunnel.outgoing.encode(data)) {
-        if (this.tunnels.get(tunnel.connectionId) !== tunnel || this.socket === void 0) throw new Error("The tunnel closed.");
+        if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket === void 0) throw new Error("The tunnel closed.");
         const ciphertext = tunnel.noise.encrypt(plaintext);
         const socket = this.socket;
         const frame = encodeControlFrame(createControlFrame("relay", {
@@ -11928,7 +11956,7 @@ var HostLink = class {
           ciphertext: toBase64Url(ciphertext)
         }), this.limits);
         await waitForRelayCapacity(socket, utf8ByteLength(frame));
-        if (this.tunnels.get(tunnel.connectionId) !== tunnel || this.socket !== socket || socket.readyState !== 1) {
+        if (this.tunnelFor(tunnel.connectionId) !== tunnel || this.socket !== socket || socket.readyState !== 1) {
           throw new Error("The tunnel closed.");
         }
         socket.send(frame);
@@ -11939,13 +11967,16 @@ var HostLink = class {
     return run;
   }
   dropTunnel(tunnel, code) {
-    if (this.tunnels.get(tunnel.connectionId) !== tunnel) return;
+    const wasPending = this.pendingTunnels.get(tunnel.connectionId) === tunnel;
+    const wasReady = this.readyTunnels.get(tunnel.connectionId) === tunnel;
+    if (!wasPending && !wasReady) return;
     if (tunnel.handshakeTimer !== void 0) {
       clearTimeout(tunnel.handshakeTimer);
       tunnel.handshakeTimer = void 0;
     }
-    this.tunnels.delete(tunnel.connectionId);
-    if (tunnel.stage === "ready") this.options.onReadyCount?.(this.connectedDevices().length);
+    if (wasPending) this.pendingTunnels.delete(tunnel.connectionId);
+    if (wasReady) this.readyTunnels.delete(tunnel.connectionId);
+    if (wasReady) this.options.onReadyCount?.(this.connectedDevices().length);
     for (const controller of tunnel.calls.values()) controller.abort(new Error("The phone link closed."));
     tunnel.calls.clear();
     tunnel.noise.destroy();
@@ -11959,13 +11990,16 @@ var HostLink = class {
     }
   }
   dropAll() {
-    for (const tunnel of [...this.tunnels.values()]) this.dropTunnel(tunnel, void 0);
+    for (const tunnel of [...this.pendingTunnels.values(), ...this.readyTunnels.values()]) this.dropTunnel(tunnel, void 0);
   }
   sendControl(type, payload) {
     if (this.socket?.readyState !== 1) throw new Error("The Server connection is not open.");
     this.socket.send(encodeControlFrame(createControlFrame(type, payload), this.limits));
   }
 };
+function positiveLimit(value, fallback) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
 
 // node_modules/@noble/ciphers/esm/_arx.js
 var _utf8ToBytes = (str) => Uint8Array.from(str.split("").map((c) => c.charCodeAt(0)));
@@ -13616,6 +13650,8 @@ var HEARTBEAT_MS = 25e3;
 var HELLO_TIMEOUT_MS = 1e4;
 var CONNECT_TIMEOUT_MS = 15e3;
 var HANDSHAKE_TIMEOUT_MS2 = 15e3;
+var DEFAULT_MAX_PENDING_TUNNELS2 = 32;
+var DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE2 = 4;
 var LIMITS = {
   maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
   maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES
@@ -13633,7 +13669,8 @@ var DirectHostLink = class {
   wss;
   heartbeat;
   peers = /* @__PURE__ */ new Set();
-  tunnels = /* @__PURE__ */ new Map();
+  pendingTunnels = /* @__PURE__ */ new Map();
+  readyTunnels = /* @__PURE__ */ new Map();
   socketsByAddr = /* @__PURE__ */ new Map();
   running = false;
   currentStatus = "stopped";
@@ -13766,17 +13803,16 @@ var DirectHostLink = class {
     this.boundPort = void 0;
   }
   connectedDevices() {
-    return [...this.tunnels.values()].filter((tunnel) => tunnel.stage === "ready").map((tunnel) => tunnel.deviceId);
+    return [...new Set([...this.readyTunnels.values()].map((tunnel) => tunnel.deviceId))];
   }
   disconnect(deviceId) {
-    for (const tunnel of [...this.tunnels.values()]) {
+    for (const tunnel of [...this.pendingTunnels.values(), ...this.readyTunnels.values()]) {
       if (tunnel.deviceId === deviceId) this.dropTunnel(tunnel, "DEVICE_REVOKED");
     }
   }
   emit(event, data, forDevice) {
     let shared;
-    for (const tunnel of this.tunnels.values()) {
-      if (tunnel.stage !== "ready") continue;
+    for (const tunnel of this.readyTunnels.values()) {
       if ((tunnel.emitPending ?? 0) >= MAX_EMIT_PENDING2) {
         this.dropTunnel(tunnel, "SEND_FAILED");
         continue;
@@ -13786,6 +13822,25 @@ var DirectHostLink = class {
       void this.sendSecure(tunnel, message).catch(() => this.dropTunnel(tunnel, "SEND_FAILED")).finally(() => {
         if (tunnel.emitPending !== void 0) tunnel.emitPending -= 1;
       });
+    }
+  }
+  tunnelFor(connectionId) {
+    return this.pendingTunnels.get(connectionId) ?? this.readyTunnels.get(connectionId);
+  }
+  readyDeviceCount() {
+    return new Set([...this.readyTunnels.values()].map((tunnel) => tunnel.deviceId)).size;
+  }
+  makePendingRoom(deviceId) {
+    const perDevice = positiveLimit2(this.options.maxPendingTunnelsPerDevice, DEFAULT_MAX_PENDING_TUNNELS_PER_DEVICE2);
+    const sameDevice = [...this.pendingTunnels.values()].filter((tunnel) => tunnel.deviceId === deviceId);
+    for (let index = 0; index <= sameDevice.length - perDevice; index += 1) {
+      this.dropTunnel(sameDevice[index], "PENDING_EVICTED");
+    }
+    const maxPending = positiveLimit2(this.options.maxPendingTunnels, DEFAULT_MAX_PENDING_TUNNELS2);
+    while (this.pendingTunnels.size >= maxPending) {
+      const oldest = this.pendingTunnels.values().next().value;
+      if (oldest === void 0) break;
+      this.dropTunnel(oldest, "PENDING_EVICTED");
     }
   }
   setStatus(status) {
@@ -14039,14 +14094,10 @@ var DirectHostLink = class {
     const clientDeviceId = peer.deviceId;
     const clientIdentityKey = peer.identityKey;
     if (peer.tunnel !== void 0) {
-      this.dropTunnel(peer.tunnel, "CONNECTION_REPLACED");
-      peer.tunnel = void 0;
-    }
-    const connectionId = randomUUID();
-    if (this.tunnels.size >= (this.options.maxTunnels ?? 16)) {
-      this.sendControl(peer.ws, "connect.rejected", { connectionId, code: "HOST_BUSY", message: "HOST_BUSY" });
+      this.dropTunnel(peer.tunnel, "INVALID_MESSAGE");
       return;
     }
+    const connectionId = randomUUID();
     if (!this.options.admits(clientDeviceId, clientIdentityKey)) {
       this.sendControl(peer.ws, "connect.rejected", { connectionId, code: "NOT_PAIRED", message: "NOT_PAIRED" });
       return;
@@ -14055,6 +14106,7 @@ var DirectHostLink = class {
       clearTimeout(peer.connectTimer);
       peer.connectTimer = void 0;
     }
+    this.makePendingRoom(clientDeviceId);
     const { identity } = this.options;
     const tunnel = {
       connectionId,
@@ -14085,7 +14137,7 @@ var DirectHostLink = class {
       tunnel.handshakeTimer.unref();
     }
     peer.tunnel = tunnel;
-    this.tunnels.set(connectionId, tunnel);
+    this.pendingTunnels.set(connectionId, tunnel);
     this.sendControl(peer.ws, "connect.accepted", { connectionId });
   }
   async handleHandshake(tunnel, payload) {
@@ -14096,19 +14148,22 @@ var DirectHostLink = class {
       tunnel.stage = "handshake";
       const hello = decodeHandshakeHello(tunnel.noise.readHandshake(fromBase64Url(payload.data)));
       const allowed = await this.options.authorize(tunnel.deviceId, tunnel.identityKey, hello);
-      if (this.tunnels.get(tunnel.connectionId) !== tunnel) return;
+      if (this.pendingTunnels.get(tunnel.connectionId) !== tunnel) return;
       if (!allowed) throw new DirectError("NOT_PAIRED", "The phone is not paired.");
       const reply = tunnel.noise.writeHandshake(encodeHandshakeHello(this.options.name === void 0 ? {} : { name: this.options.name }));
       if (tunnel.handshakeTimer !== void 0) {
         clearTimeout(tunnel.handshakeTimer);
         tunnel.handshakeTimer = void 0;
       }
-      for (const existing of [...this.tunnels.values()]) {
-        if (existing !== tunnel && existing.deviceId === tunnel.deviceId) {
-          this.dropTunnel(existing, "CONNECTION_REPLACED");
-        }
+      const replacing = [...this.readyTunnels.values()].filter((existing) => existing.deviceId === tunnel.deviceId);
+      if (replacing.length === 0 && this.readyDeviceCount() >= (this.options.maxTunnels ?? 16)) {
+        this.dropTunnel(tunnel, "HOST_BUSY");
+        return;
       }
+      this.pendingTunnels.delete(tunnel.connectionId);
+      for (const existing of replacing) this.dropTunnel(existing, "CONNECTION_REPLACED");
       tunnel.stage = "ready";
+      this.readyTunnels.set(tunnel.connectionId, tunnel);
       this.options.onReadyCount?.(this.connectedDevices().length);
       this.sendControl(tunnel.ws, "secure.handshake", {
         connectionId: tunnel.connectionId,
@@ -14152,13 +14207,13 @@ var DirectHostLink = class {
       }
       if (controller.signal.aborted) return;
     }
-    if (this.tunnels.get(tunnel.connectionId) !== tunnel) return;
+    if (this.tunnelFor(tunnel.connectionId) !== tunnel) return;
     await this.sendSecure(tunnel, encodeMessage(reply)).catch(() => this.dropTunnel(tunnel, "SEND_FAILED"));
   }
   sendSecure(tunnel, data) {
     const run = tunnel.sendTail.then(async () => {
       for (const plaintext of tunnel.outgoing.encode(data)) {
-        if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== import_websocket.default.OPEN) {
+        if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== import_websocket.default.OPEN) {
           throw new Error("The tunnel closed.");
         }
         const ciphertext = tunnel.noise.encrypt(plaintext);
@@ -14169,7 +14224,7 @@ var DirectHostLink = class {
           ciphertext: toBase64Url(ciphertext)
         }), LIMITS);
         await waitForRelayCapacity(tunnel.ws, utf8ByteLength(frame));
-        if (this.tunnels.get(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== import_websocket.default.OPEN) {
+        if (this.tunnelFor(tunnel.connectionId) !== tunnel || tunnel.ws.readyState !== import_websocket.default.OPEN) {
           throw new Error("The tunnel closed.");
         }
         tunnel.ws.send(frame);
@@ -14180,16 +14235,19 @@ var DirectHostLink = class {
     return run;
   }
   dropTunnel(tunnel, code) {
-    if (this.tunnels.get(tunnel.connectionId) !== tunnel) return;
+    const wasPending = this.pendingTunnels.get(tunnel.connectionId) === tunnel;
+    const wasReady = this.readyTunnels.get(tunnel.connectionId) === tunnel;
+    if (!wasPending && !wasReady) return;
     if (tunnel.handshakeTimer !== void 0) {
       clearTimeout(tunnel.handshakeTimer);
       tunnel.handshakeTimer = void 0;
     }
-    this.tunnels.delete(tunnel.connectionId);
+    if (wasPending) this.pendingTunnels.delete(tunnel.connectionId);
+    if (wasReady) this.readyTunnels.delete(tunnel.connectionId);
     for (const peer of this.peers) {
       if (peer.tunnel === tunnel) peer.tunnel = void 0;
     }
-    if (tunnel.stage === "ready") this.options.onReadyCount?.(this.connectedDevices().length);
+    if (wasReady) this.options.onReadyCount?.(this.connectedDevices().length);
     for (const controller of tunnel.calls.values()) controller.abort(new Error("The phone link closed."));
     tunnel.calls.clear();
     tunnel.noise.destroy();
@@ -14201,7 +14259,7 @@ var DirectHostLink = class {
       } catch {
       }
     }
-    if (code === "DEVICE_REVOKED" || code === "SEND_FAILED" || code === "CONNECTION_REPLACED") {
+    if (code !== void 0) {
       const owningPeer = [...this.peers].find((peer) => peer.ws === tunnel.ws);
       if (owningPeer !== void 0) this.gracefulClosePeer(owningPeer, 4001, code);
     }
@@ -14253,6 +14311,9 @@ var DirectHostLink = class {
     ws.send(encodeControlFrame(createControlFrame(type, payload), LIMITS));
   }
 };
+function positiveLimit2(value, fallback) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
 export {
   BaseTransport,
   DeviceRegistry,
