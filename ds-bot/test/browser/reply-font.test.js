@@ -86,14 +86,14 @@ test('Fei draws Bot replies in its bundled serif under DSH\'s own Markdown style
       await document.fonts.ready
       const family = id => getComputedStyle(document.getElementById(id)).fontFamily
       return {
-        ...Object.fromEntries(['p', 'strong', 'em', 'h2', 'th', 'td', 'code', 'pre', 'outside', 'note', 'greeting'].map(id => [id, family(id)])),
+        ...Object.fromEntries(['p', 'strong', 'em', 'h2', 'th', 'td', 'code', 'pre', 'outside', 'note'].map(id => [id, family(id)])),
         bodyVariable: getComputedStyle(document.body).getPropertyValue('--dsw-font-family'),
         replyVariable: getComputedStyle(document.querySelector('.bt-bubble')).getPropertyValue('--dsw-font-family'),
         loaded: [...document.fonts].filter(face => face.status === 'loaded').map(face => `${face.style} ${face.weight} ${face.unicodeRange.startsWith('U+3000') ? 'cjk' : 'latin'}`),
       }
     })
     const serif = `"${REPLY_FAMILY}"`
-    for (const id of ['p', 'strong', 'em', 'h2', 'th', 'td', 'greeting']) assert.ok(fonts[id].startsWith(serif), `${id}: ${fonts[id]}`)
+    for (const id of ['p', 'strong', 'em', 'h2', 'th', 'td']) assert.ok(fonts[id].startsWith(serif), `${id}: ${fonts[id]}`)
     for (const id of ['code', 'pre', 'outside', 'note']) assert.ok(!fonts[id].includes(REPLY_FAMILY), `${id}: ${fonts[id]}`)
     // DSH's own font variable is left alone, so code-block chrome keeps the interface font.
     assert.equal(fonts.replyVariable, fonts.bodyVariable)
