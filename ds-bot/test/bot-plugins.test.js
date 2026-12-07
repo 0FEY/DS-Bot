@@ -2056,4 +2056,30 @@ test('bundle-backed native slot provider disables its DSH bundle on switch-away 
   assert.equal(switched.ok, true)
   assert.equal(bundles.find(b => b.name === 'native-broken-pkg').enabled, false)
   assert.ok(disables.some(([name, on]) => name === 'native-broken-pkg' && on === false))
+  assert.equal(rt.state.plugins.snapshots['dsh:native-idle-pkg']?.slot, 'browser')
+  assert.equal(rt.state.plugins.snapshots['dsh:native-broken-pkg']?.slot, 'browser')
+
+  // Simulate restart: the disabled bundle does not run to register its native descriptor,
+  // yet the persisted snapshot keeps its Browser Plugins picker entry and Use action working.
+  const persistedState = structuredClone(rt.state)
+  const restarted = startRuntime({
+    state: persistedState,
+    services: { pluginManager: fakePm },
+  })
+  t.after(restarted.stop)
+  await restarted.rt.load()
+  await restarted.rt.reconcilePlugins()
+
+  const listedAfterRestart = await restarted.call('plugins-list', {})
+  assert.equal(listedAfterRestart.ok, true)
+  const idleAfterRestart = listedAfterRestart.value.plugins.find(p => p.id === 'dsh:native-idle-pkg')
+  assert.ok(idleAfterRestart, 'disabled standalone native browser provider must keep its picker entry after restart')
+  assert.equal(idleAfterRestart.slot, 'browser')
+  assert.equal(idleAfterRestart.category, 'browser')
+  assert.equal(idleAfterRestart.name, 'Idle Native Browser')
+
+  const reselected = await restarted.call('plugins-slot-set', { slot: 'browser', id: 'dsh:native-idle-pkg' })
+  assert.equal(reselected.ok, true)
+  assert.equal(bundles.find(b => b.name === 'native-idle-pkg').enabled, true)
+  assert.equal(reselected.value.slots.browser.active, 'dsh:native-idle-pkg')
 })

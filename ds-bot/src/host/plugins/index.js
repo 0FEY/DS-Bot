@@ -1988,6 +1988,33 @@ function oversizedConsentMessage(hashError) {
         rt.warn?.('ds-bot: disabled inactive slot plugin bundle %s in the profile.', pkgName)
       }
       let mutatedStore = false
+      // If a bundle-backed native slot provider has no catalog/custom/snapshot/retired record,
+      // persist a snapshot under `dsh:<pkgName>` before the disabled bundle stops registering
+      // on the next restart, so Browser Plugins keeps its picker entry and Use action.
+      const backingNative = findNativeForPackage(pkgName)
+      const hasPersistedOrCatalogRecord = Boolean(retired)
+        || catalogEntries.some(e => bundleMatchesCatalog(pkgName, e))
+        || Object.values(store.custom).some(e => bundleMatchesCatalog(pkgName, e))
+        || Object.values(store.snapshots).some(e => bundleMatchesCatalog(pkgName, e))
+      if (backingNative?.slot && !hasPersistedOrCatalogRecord) {
+        savePluginSnapshot(store, {
+          id: `dsh:${pkgName}`,
+          name: backingNative.name,
+          description: backingNative.description ?? '',
+          author: backingNative.author ?? undefined,
+          category: backingNative.category ?? (backingNative.slot === 'browser' ? 'browser' : 'tools'),
+          slot: backingNative.slot,
+          kind: 'dsh',
+          toolPrefixes: cleanPrefixes(backingNative.toolPrefixes),
+          install: { packageName: pkgName, spec: pkgName },
+          execution: backingNative.execution,
+          capabilities: backingNative.capabilities,
+          replaces: backingNative.replaces,
+          homepage: backingNative.homepage ?? undefined,
+          locales: backingNative.locales ?? undefined,
+        })
+        mutatedStore = true
+      }
       if (res?.application === 'restart-required') {
         pendingRestartPackages.set(pkgName, { action: 'disable', reason: res.restartReason ?? 'no-hmr' })
         if (prefixes.length > 0) {
