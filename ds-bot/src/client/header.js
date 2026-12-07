@@ -163,7 +163,9 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     return list && list.length > 0 ? JSON.stringify(list) : ''
   }) ?? ''
   const roomWork = useMemo(() => (room && roomWorkKey ? JSON.parse(roomWorkKey) : []), [room, roomWorkKey])
-  const shownCards = useCards?.(state => state?.[sessionId])
+  const activePartId = bot ? currentPart(bot) : sessionId
+  const shownCardsSession = useCards?.(state => state?.[sessionId])
+  const shownCardsPart = useCards?.(state => (activePartId && activePartId !== sessionId ? state?.[activePartId] : undefined))
   const workApprovalsKey = useWork?.(work => {
     const list = work.approvals
     if (!list || list.length === 0) return ''
@@ -175,8 +177,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
       const matched = list.filter(entry => entry.botId === bot.id
         && !entry.roomId
         && entry.answerable !== false
-        && (!dockOwnsForegroundApprovals || Boolean(entry.taskId))
-        && (Boolean(entry.taskId) || !(shownCards?.[approvalCardKey(entry.id)] > 0)))
+        && (!dockOwnsForegroundApprovals || Boolean(entry.taskId)))
       return matched.length > 0 ? JSON.stringify(matched) : ''
     }
     return ''
@@ -198,10 +199,16 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     }
     if (bot) {
       if (!workApprovalsKey) return []
-      return JSON.parse(workApprovalsKey).map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
+      return JSON.parse(workApprovalsKey)
+        .filter((entry) => {
+          if (entry.taskId) return true
+          const key = approvalCardKey(entry.id)
+          return !(shownCardsSession?.[key] > 0 || shownCardsPart?.[key] > 0)
+        })
+        .map(entry => ({ kind: 'tool', id: entry.id, bot, approval: entry, at: entry.at ?? 0 }))
     }
     return []
-  }, [room, bot, workApprovalsKey, computerAsksKey, roster])
+  }, [room, bot, workApprovalsKey, computerAsksKey, roster, shownCardsSession, shownCardsPart])
   const view = goal ? goalView(goal, { roster, roomWork }) : null
   const goalShown = room !== undefined && !away && goal !== undefined
   const subjectId = bot?.id ?? room?.id ?? sessionId

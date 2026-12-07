@@ -5,13 +5,12 @@
 export const approvalCardKey = id => `approval:${id}`
 
 export function matchCallApprovals(approvals, { sessionId = null, botId = null, callId = null, turn = undefined } = {}) {
-  if (!Array.isArray(approvals) || approvals.length === 0 || !callId) return []
+  if (!Array.isArray(approvals) || approvals.length === 0 || !callId || !sessionId) return []
   return approvals.filter((entry) => {
     if (!entry || entry.answerable === false || entry.roomId || entry.taskId) return false
     if (entry.callId !== callId) return false
-    const belongs = botId
-      ? entry.botId === botId
-      : Boolean(sessionId && (entry.sessionId === sessionId || entry.ownerSessionId === sessionId) && !entry.botId)
+    if (entry.sessionId !== sessionId) return false
+    const belongs = botId ? entry.botId === botId : !entry.botId
     if (!belongs) return false
     if (typeof entry.callTurn === 'number' && typeof turn === 'number' && entry.callTurn !== turn) return false
     return true

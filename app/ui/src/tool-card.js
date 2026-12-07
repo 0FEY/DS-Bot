@@ -254,8 +254,9 @@ function ToolCallBranch({
   const callId = block?.callId ?? ''
   const toolName = block?.name || block?.call?.name || ''
   const phase = phaseOf(block)
-  const effectiveTurn = typeof turn === 'number' ? turn : block?.turn
+  const effectiveTurn = typeof block?.turn === 'number' ? block.turn : turn
   const matchedApprovalsKey = hooks?.useWork?.((work) => {
+    if (phase === 'result') return ''
     const matched = matchCallApprovals(work?.approvals, { sessionId, botId, callId, turn: effectiveTurn })
     return matched.length > 0 ? JSON.stringify(matched) : ''
   }) ?? ''

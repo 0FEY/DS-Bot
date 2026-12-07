@@ -454,11 +454,19 @@ test('a group chat header mounts the approval bar in the top island and answers 
   const foregroundButtons = findAll(foregroundPanels[0], node => node.type === 'button')
   assert.ok(foregroundButtons.some(btn => btnText(btn) === 'Allow once'))
 
-  // When a foreground approval is already drawn inline in the transcript, HeaderPill
-  // stays quiet so plugin/mobile mode never shows the same approval twice.
+  // When a foreground approval is already drawn inline in the transcript (including under
+  // a rolled-over currentPart(bot)), HeaderPill stays quiet so plugin/mobile mode never
+  // shows the same approval twice.
+  const rolledRoster = {
+    ...groupRoster,
+    byId: {
+      ...groupRoster.byId,
+      a: { ...groupRoster.byId.a, sessionId: 'a-part-2' },
+    },
+  }
   const inlineHidden = expand(HeaderPill({
     sessionId: 'a',
-    useRoster: hook(groupRoster),
+    useRoster: hook(rolledRoster),
     useSessions: hook({ byId: {} }),
     useSessionStatus: hook(new Map()),
     useSession: hook({}),
@@ -468,7 +476,7 @@ test('a group chat header mounts the approval bar in the top island and answers 
     useUi: hook({ approvalOpen: 'a' }),
     useLive: hook({}),
     useWork: hook(taskWork),
-    useCards: hook({ a: { 'approval:ap-front': 1 } }),
+    useCards: hook({ 'a-part-2': { 'approval:ap-front': 1 } }),
     useBrowserHolds: hook({}),
     useComputer: hook(emptyComputer),
     actions,

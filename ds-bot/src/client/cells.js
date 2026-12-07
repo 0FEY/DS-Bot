@@ -2356,18 +2356,17 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   const drawn = calls.filter(call => DRAWN.has(toolName(call)) || isComputerCall(toolName(call)))
   const bot = roster?.byId?.[sessionId]
   const readOnly = Boolean(roster?.readOnly)
-  const callIdsKey = !hidden ? calls.map(call => call.callId).filter(Boolean).join('\0') : ''
+  const isSettledCall = call => call?.kind === 'tool-result' || call?.phase === 'result'
+  const liveCallIds = !hidden ? calls.filter(call => !isSettledCall(call) && call.callId).map(call => call.callId) : []
+  const callIdsKey = liveCallIds.join('\0')
   const inlineApprovalsKey = useWork?.((work) => {
     if (hidden || !bot || !callIdsKey || !Array.isArray(work?.approvals) || work.approvals.length === 0) return ''
-    const ids = new Set(callIdsKey.split('\0'))
-    const matched = work.approvals.filter(entry =>
-      entry
-      && entry.botId === bot.id
-      && !entry.roomId
-      && !entry.taskId
-      && entry.answerable !== false
-      && ids.has(entry.callId)
-      && !(typeof entry.callTurn === 'number' && typeof turn === 'number' && entry.callTurn !== turn))
+    const matched = []
+    for (const cid of callIdsKey.split('\0')) {
+      for (const entry of matchCallApprovals(work.approvals, { sessionId, botId: bot.id, callId: cid, turn })) {
+        matched.push(entry)
+      }
+    }
     return matched.length > 0 ? JSON.stringify(matched) : ''
   }) ?? ''
   const inlineApprovals = useMemo(() => (inlineApprovalsKey ? JSON.parse(inlineApprovalsKey) : []), [inlineApprovalsKey])
@@ -2380,14 +2379,14 @@ export function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork,
   const visibleCalls = inlineApprovals.length === 0
     ? drawn
     : calls.filter(call => DRAWN.has(toolName(call)) || isComputerCall(toolName(call))
-      || matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn }).length > 0)
+      || (!isSettledCall(call) && matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn }).length > 0))
   if (visibleCalls.length === 0) return h(CellEmpty)
   const env = { sessionId, roster, actions, useRoster, useUi, useWork, findBot, heldCards, openFile, hooks: { useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer } }
   return h(Fragment, null, visibleCalls.map((call, index) => {
     const key = call.callId ?? index
     const name = toolName(call) || 'tool'
     const isDrawn = DRAWN.has(name) || isComputerCall(name)
-    const callApprovals = inlineApprovals.length > 0
+    const callApprovals = inlineApprovals.length > 0 && !isSettledCall(call)
       ? matchCallApprovals(inlineApprovals, { sessionId, botId: bot?.id, callId: call.callId, turn })
       : []
     return safeRenderCard(

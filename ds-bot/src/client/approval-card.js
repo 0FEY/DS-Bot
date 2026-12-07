@@ -3,7 +3,7 @@
 // composer dock, the group island, member details, Inbox, and the background task
 // deck — renders through ViewCard with the same option-row grammar as ask_user and
 // show_view, so every request card in DS Bot shares one unified visual language.
-import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
 import { approvalCardKey } from './approval-match.js'
 import { isImeComposing } from './enter-key.js'
@@ -320,7 +320,7 @@ export function InlineToolApprovals({
 }) {
   const list = Array.isArray(approvals) ? approvals : []
   const idsKey = list.map(entry => entry.id).join('\0')
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!sessionId || !idsKey || typeof actions?.noteCards !== 'function') return undefined
     const keys = idsKey.split('\0').map(approvalCardKey)
     actions.noteCards(sessionId, keys, 1)
