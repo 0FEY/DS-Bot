@@ -1,11 +1,12 @@
 // The earlier `/btw` aside cards. Their contents are read-only; the user can
 // delete a card when it is no longer wanted.
-import { createElement as h, useEffect, useMemo, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useMemo, useState } from 'react'
 import { MarkdownText } from './dsh-primitives.js'
 import { hostText, mdLabels, t } from './i18n.js'
-import { CloseIcon } from './icons.js'
+import { ChevronDownIcon, CloseIcon } from './icons.js'
 import { messageClock } from './text.js'
 import { dockCards, tailCards } from './btw-model.js'
+import { DeepView } from './ui/deep-view.js'
 
 const EMPTY_TURN_FACTS = { turns: undefined, openTurn: undefined }
 const EMPTY_CARDS = []
@@ -45,31 +46,34 @@ export function BtwCardView({ card, compact = false, sessionId, actions, onDelet
     }
   }
   const mediaSessionId = card.partId ?? sessionId
-  return h('div', {
-    className: compact ? 'bt-btw bt-btw-compact' : 'bt-btw',
-    'data-open': open || undefined,
-    'data-status': card.status,
+  const note = h('p', { className: 'bt-btw-note' }, t('Answered from progress so far; nothing was run'))
+  return h(DeepView, {
+    settled: true,
     role: 'region',
-    'aria-label': t('Side chat'),
-  },
-  h('div', { className: 'bt-btw-head' },
-    h('button', {
+    ariaLabel: t('Side chat'),
+    className: compact ? 'bt-btw bt-btw-compact' : 'bt-btw',
+    open,
+    showBody: open,
+    dataAttrs: { 'data-status': card.status },
+    title: h('button', {
       type: 'button', className: 'bt-btw-toggle', 'aria-expanded': open,
       onClick: () => setOpen(value => !value),
     },
-    h('span', { className: 'bt-btw-chevron', 'aria-hidden': true }),
+    h('span', { className: 'bt-q-chevron bt-btw-chevron', 'aria-hidden': true }, h(ChevronDownIcon)),
     h('span', { className: 'bt-btw-q' }, question)),
-    when !== undefined ? h('time', { className: 'bt-btw-time', dateTime: new Date(when).toISOString() }, messageClock(when)) : null,
-    answering ? h('span', { className: 'bt-shimmer' }, t('Answering…')) : null,
-    card.status === 'cancelled' ? h('span', { className: 'bt-btw-status' }, t('Cancelled')) : null,
-    h('button', {
-      type: 'button', className: 'bt-icon-btn bt-btw-delete', disabled: deleting,
-      'aria-label': t('Delete side chat'), title: t('Delete side chat'), onClick: () => { void remove() },
-    }, h(CloseIcon))),
-  h('p', { className: 'bt-btw-note' }, t('Answered from progress so far; nothing was run')),
-  open ? h('div', { className: 'bt-btw-body' },
-    card.status === 'failed' ? h('p', { className: 'bt-btw-fail' }, failureText(card)) : null,
-    answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact', ...(mediaSessionId ? { sessionId: mediaSessionId } : {}) })) : null) : null)
+    badge: h(Fragment, null,
+      when !== undefined ? h('time', { className: 'bt-btw-time', dateTime: new Date(when).toISOString() }, messageClock(when)) : null,
+      answering ? h('span', { className: 'bt-shimmer' }, t('Answering…')) : null,
+      card.status === 'cancelled' ? h('span', { className: 'bt-btw-status' }, t('Cancelled')) : null,
+      h('button', {
+        type: 'button', className: 'bt-icon-btn bt-btw-delete', disabled: deleting,
+        'aria-label': t('Delete side chat'), title: t('Delete side chat'), onClick: () => { void remove() },
+      }, h(CloseIcon))),
+    summary: note,
+  },
+  note,
+  card.status === 'failed' ? h('p', { className: 'bt-btw-fail' }, failureText(card)) : null,
+  answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact', ...(mediaSessionId ? { sessionId: mediaSessionId } : {}) })) : null)
 }
 
 export function useTurnFacts(sessionId, actions, active = true) {

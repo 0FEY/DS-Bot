@@ -63,6 +63,14 @@ const findIn = (node, match, out = []) => {
   return out
 }
 
+const renderNode = (node) => {
+  if (Array.isArray(node)) return node.flatMap(renderNode)
+  if (node !== null && typeof node === 'object' && typeof node.type === 'function') {
+    return renderNode(node.type({ ...node.props, children: node.children }))
+  }
+  return node
+}
+
 test('a group, an attachment, and an empty /side claim-and-refuse', async () => {
   const group = sessionFor('g')
   await assert.rejects(enter(groupRoster, group, '/side what happened'), /private chat/)
@@ -326,10 +334,12 @@ test('an open-turn card renders a delete action in the dock', async () => {
   // The card component sits in the tree as a vnode; render it to see the card.
   const [cardNode] = findIn(tree, node => typeof node.type === 'function' && node.props?.card?.id === 'c1')
   const view = cardNode.type({ ...cardNode.props, onDeleted: id => removed.push(id) })
-  assert.equal(view.props.className, 'bt-btw bt-btw-compact')
-  assert.equal(view.props['aria-label'], 'Side chat')
-  assert.equal(findIn(view, node => node.props?.className === 'bt-btw-cancel').length, 0)
-  const [button] = findIn(view, node => node.props?.className === 'bt-icon-btn bt-btw-delete')
+  const rendered = findIn(renderNode(view), node => String(node.props?.className ?? '').split(' ').includes('bt-btw'))[0]
+  assert.match(rendered.props.className, /(^| )bt-btw( |$)/)
+  assert.match(rendered.props.className, /bt-btw-compact/)
+  assert.equal(rendered.props['aria-label'], 'Side chat')
+  assert.equal(findIn(rendered, node => node.props?.className === 'bt-btw-cancel').length, 0)
+  const [button] = findIn(rendered, node => node.props?.className === 'bt-icon-btn bt-btw-delete')
   assert.ok(button)
   assert.equal(button.props['aria-label'], 'Delete side chat')
   button.props.onClick()
@@ -339,7 +349,7 @@ test('an open-turn card renders a delete action in the dock', async () => {
 
   actions.deleteBtw = () => Promise.resolve({ deleted: false })
   const staleView = cardNode.type({ ...cardNode.props, onDeleted: id => removed.push(id) })
-  const [staleButton] = findIn(staleView, node => node.props?.className === 'bt-icon-btn bt-btw-delete')
+  const [staleButton] = findIn(renderNode(staleView), node => node.props?.className === 'bt-icon-btn bt-btw-delete')
   staleButton.props.onClick()
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(removed, ['c1'])

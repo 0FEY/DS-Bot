@@ -2,6 +2,7 @@ import { Component, Fragment, createElement as h } from 'react'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { renderCardErrorFallback } from '../../../ds-bot/src/client/error-boundary.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
+import { DeepView } from '../../../ds-bot/src/client/ui/deep-view.js'
 import { reloadWindowSafely } from './retryable-lazy.js'
 
 /**
@@ -142,15 +143,16 @@ export class ChatErrorBoundary extends Component {
       role: 'alert',
       'data-boundary': this.props?.name || 'chat',
     },
-    h('div', { className: 'dsb-chat-error-card' },
-      h('div', { className: 'dsb-chat-error-head' },
-        h('span', { className: 'dsb-card-error-dot', 'aria-hidden': true }),
-        h('span', { className: 'dsb-chat-error-text' }, message)),
-      h('div', { className: 'dsb-chat-error-actions' },
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.retry }, t('Retry')),
-        needsReload
-          ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: this.reload }, t('Reload window'))
-          : null)))
+    h(DeepView, {
+      wrap: false,
+      className: 'dsb-chat-error-card',
+      dotTone: 'danger',
+      title: message,
+      buttons: [
+        { key: 'retry', label: t('Retry'), onClick: this.retry },
+        needsReload ? { key: 'reload', label: t('Reload window'), onClick: this.reload } : null,
+      ],
+    }))
   }
 }
 
