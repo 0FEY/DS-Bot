@@ -140,10 +140,13 @@ export function writingBlocks(log) {
   let node = writing.tail
   for (let count = writing.count; count > shared.count && node !== null; count -= 1, node = node.before) ahead.push(node.chunk)
   if (node === shared.tail) {
-    for (const chunk of ahead.reverse()) shared.assembler.push(chunk)
-    shared.tail = writing.tail
-    shared.count = writing.count
-    return shared.assembler.blocks()
+    if (ahead.length > 0 || shared.cachedBlocks === undefined) {
+      for (const chunk of ahead.reverse()) shared.assembler.push(chunk)
+      shared.tail = writing.tail
+      shared.count = writing.count
+      shared.cachedBlocks = shared.assembler.blocks()
+    }
+    return shared.cachedBlocks
   }
   // An older log, or another branch: its own chunks from the start.
   const own = []

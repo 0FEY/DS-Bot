@@ -2064,6 +2064,8 @@ export function SessionTranscript({
     && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
 
   const measureFlowRowsRef = useRef(null)
+  const isLiveFollowingRef = useRef(false)
+  isLiveFollowingRef.current = following && rowParts.live.length > 0
   useEffect(() => {
     if (!canVirtualize) return undefined
     const scroller = scrollerRef?.current
@@ -2073,7 +2075,7 @@ export function SessionTranscript({
     const sync = () => {
       rafId = 0
       const nextHeight = scroller.clientHeight || 0
-      const nextTop = scroller.scrollTop || 0
+      const nextTop = following ? 0 : (scroller.scrollTop || 0)
       const nextFlowTop = flow ? flow.offsetTop : 0
       if (!following) anchorRef.current = captureViewportAnchor(scroller, flow)
       setViewportMetrics((prev) => (
@@ -2090,7 +2092,9 @@ export function SessionTranscript({
       rafId = requestAnimationFrame(sync)
     }
     const onFlowResize = () => {
-      measureFlowRowsRef.current?.()
+      // Avoid forcing layout reads on all mounted committed rows every time a live
+      // streaming tail wraps a new line while pinned to the bottom.
+      if (!isLiveFollowingRef.current) measureFlowRowsRef.current?.()
       schedule()
     }
     sync()

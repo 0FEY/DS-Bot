@@ -5411,7 +5411,9 @@ export function install(rt) {
 
     // Pure `visible` (zero-wake) post when no round is running and the room already has an
     // anchor: write directly to the group ledger without waking the group Session.
-    const hasAnchor = rt.ledger.records(bookOf(room.id)).some(record => record.event === 'anchor')
+    const hasAnchor = typeof rt.ledger.hasAnchor === 'function'
+      ? rt.ledger.hasAnchor(bookOf(room.id))
+      : rt.ledger.records(bookOf(room.id)).some(record => record.event === 'anchor')
     if (hasAnchor && isVisibleRoute(postExtra.route) && postExtra.reportBack !== true && postExtra.late !== true && !noticeOnly && postExtra.done !== true && postExtra.stopped !== true && postExtra.failed === undefined) {
       const line = [text, ...files.map(fileLine)].filter(Boolean).join('\n')
       // Nobody waits on this path, so the line is drawn only once the book has it; a refusal

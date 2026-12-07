@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { install as installInbox } from '../src/host/inbox.js'
+import { normalizeFileLinks } from '../src/client/text.js'
 
 test('coordination-db idle reconcileRuntimeInvariants skips write tx when clean and heals immediately when dirty', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-perf100x-coord-'))
@@ -85,4 +86,10 @@ test('inboxView reuses precomputed subviews without double-calling live view pro
   assert.equal(pausedCalls, 1, 'pausedWorksView not called again')
   assert.equal(learningCalls, 1, 'learningView not called again')
   assert.equal(computerCalls, 1, 'computerLive not called again')
+})
+
+test('normalizeFileLinks fast-paths non-Windows text and still normalizes drive-letter links', () => {
+  const latex = 'See [docs](https://example.com) and $\\frac{a}{b}$ with \\n escape'
+  assert.equal(normalizeFileLinks(latex), latex)
+  assert.equal(normalizeFileLinks('[report.md](C:\\work\\.dsh\\report.md)'), '[report.md](C:/work/.dsh/report.md)')
 })

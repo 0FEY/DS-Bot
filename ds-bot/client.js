@@ -27388,8 +27388,9 @@ function skipOptionalTitleAndClose(text, from) {
   }
   return -1;
 }
+var WINDOWS_DRIVE_LINK_RE = /[A-Za-z]:\\/;
 function normalizeFileLinks(text) {
-  if (typeof text !== "string" || !text.includes("](") || !text.includes("\\")) return text;
+  if (typeof text !== "string" || !text.includes("](") || !WINDOWS_DRIVE_LINK_RE.test(text)) return text;
   let out = "";
   let cursor = 0;
   let i = 0;
@@ -58637,11 +58638,24 @@ function useThinkingMs({ sessionId, turn, settledSteps, skip }) {
   return ms;
 }
 function thinkingPreviewLine(text) {
-  if (typeof text !== "string" || text.trim() === "") return "";
-  const paragraphs = text.split(/\r?\n[ \t]*\r?\n/).map((part) => part.trim()).filter(Boolean);
-  const latest = paragraphs.at(-1) ?? "";
-  const firstLine = latest.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? "";
-  return firstLine.replace(/^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "").replace(/\*\*|__|~~|`/g, "").replace(/\s+/g, " ").trim();
+  if (typeof text !== "string" || text.length === 0) return "";
+  let end = text.length;
+  let candidate = "";
+  while (end > 0) {
+    const nl = text.lastIndexOf("\n", end - 1);
+    const rawLine = text.slice(nl + 1, end);
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    const isBlankSep = /^[ \t]*$/.test(line);
+    if (isBlankSep) {
+      if (candidate !== "") break;
+    } else {
+      const trimmed2 = line.trim();
+      if (trimmed2 !== "") candidate = trimmed2;
+    }
+    end = nl;
+  }
+  if (candidate === "") return "";
+  return candidate.replace(/^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, "").replace(/\*\*|__|~~|`/g, "").replace(/\s+/g, " ").trim();
 }
 var MAX_ROW_VIEWS = 200;
 var rowViews = /* @__PURE__ */ new Map();
@@ -58937,7 +58951,7 @@ function claimLines(claims) {
   for (const path2 of claims.missingFiles ?? []) lines.push({ kind: "file", text: t("File not found: {path}", { path: path2 }) });
   return lines;
 }
-function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole: whole2, time, duration, claims, changes, anchorSessionId, turn, messageId, messageIds, mentionRefs, mentionRefsByText, mentionTimesByText }) {
+function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile, room: room2, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole: whole2, time, duration, claims, changes, locale, anchorSessionId, turn, messageId, messageIds, mentionRefs, mentionRefsByText, mentionTimesByText }) {
   const safeBot = bot && typeof bot === "object" ? bot : { id: "", name: t("a Bot"), color: "gray" };
   const ref = (0, import_react54.useRef)(null);
   (0, import_react54.useLayoutEffect)(() => {
@@ -58949,10 +58963,13 @@ function GroupMessage({ bot, text, texts: texts2 = [text], files = [], openFile,
     scheduleGroupChains(flow);
     return () => scheduleGroupChains(flow);
   }, [safeBot.id]);
-  const lead = (0, import_react54.createElement)(
-    "button",
-    { type: "button", className: "bt-lead", "aria-label": t("Open {name}'s chat", { name: safeBot.name }), onClick: () => safeBot.id && actions.openSession(safeBot.id) },
-    (0, import_react54.createElement)(BotMark, { bot: safeBot, size: 22 })
+  const lead = (0, import_react54.useMemo)(
+    () => (0, import_react54.createElement)(
+      "button",
+      { type: "button", className: "bt-lead", "aria-label": t("Open {name}'s chat", { name: safeBot.name }), onClick: () => safeBot.id && actions.openSession(safeBot.id) },
+      (0, import_react54.createElement)(BotMark, { bot: safeBot, size: 22 })
+    ),
+    [safeBot.id, safeBot.name, safeBot.color, safeBot.avatar?.shape, safeBot.avatar?.color, safeBot.avatar?.image, actions, locale]
   );
   const flat = layoutOf(roster?.prefs) === "flat";
   const took = Number.isFinite(duration) && duration >= 1e3 ? elapsedLabel(duration) : void 0;
@@ -59307,8 +59324,15 @@ function stableChatRowBaseKey(row) {
       return `${seg}${kind}:${safeKeyPart(row.seq) || safeKeyPart(row.time)}`;
   }
 }
+var sameLegacyKeyList = (a, b2) => {
+  if (a === b2) return true;
+  if (!Array.isArray(a) || !Array.isArray(b2) || a.length !== b2.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b2[i]) return false;
+  return true;
+};
+var sameGroupMessageProps = (a, b2) => a.bot === b2.bot && a.text === b2.text && a.texts === b2.texts && a.files === b2.files && a.openFile === b2.openFile && a.room === b2.room && a.sessionId === b2.sessionId && a.actions === b2.actions && a.msgKey === b2.msgKey && sameLegacyKeyList(a.legacyMsgKeys, b2.legacyMsgKeys) && a.time === b2.time && a.duration === b2.duration && a.claims === b2.claims && a.changes === b2.changes && a.useUi === b2.useUi && a.whole === b2.whole && a.locale === b2.locale && a.anchorSessionId === b2.anchorSessionId && a.turn === b2.turn && a.messageId === b2.messageId && a.messageIds === b2.messageIds && a.mentionRefs === b2.mentionRefs && a.mentionRefsByText === b2.mentionRefsByText && a.mentionTimesByText === b2.mentionTimesByText && layoutOf(a.roster?.prefs) === layoutOf(b2.roster?.prefs) && sameMentionBots(a.roster?.bots, b2.roster?.bots);
 var MemoEarlierUser = memo(EarlierUser, void 0, "EarlierUser");
-var MemoGroupMessage = memo(GroupMessage, void 0, "GroupMessage");
+var MemoGroupMessage = memo(GroupMessage, sameGroupMessageProps, "GroupMessage");
 var MemoGroupPostRow = memo(function GroupPostRow({ row, sessionId, roster, actions, useUi, hasUi, claimedPostKeys, openFile, locale }) {
   const partSessionId = row.sessionId ?? sessionId;
   const poster = roster?.byId?.[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t("a Bot"), row.color ?? "gray");
@@ -59630,7 +59654,8 @@ function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, clock: c
     if (Number.isFinite(row.end ?? row.time)) before = row.end ?? row.time;
     const showSpeaker = row.kind !== "bot" || pause || prevBotRun === null || (row.sessionId ?? null) !== prevBotRun.sessionId || row.turn !== void 0 && prevBotRun.turn !== void 0 && row.turn !== prevBotRun.turn;
     prevBotRun = row.kind === "bot" ? { sessionId: row.sessionId ?? null, turn: row.turn } : null;
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale });
+    const rowClaimedKeys = row.sessionId !== void 0 && row.sessionId !== sessionId ? claimedPostKeys : void 0;
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys: rowClaimedKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale });
     const showNew = clock5 && !newShown && unseenSince(visit, row.time);
     if (showNew) newShown = true;
     const out = [];
@@ -60640,18 +60665,36 @@ function useRunningHost(active) {
     let frame3 = 0;
     let currentHost = null;
     let currentSlot = null;
+    let narrowMode = false;
+    const attachSubtree = () => {
+      narrowMode = false;
+      observer2.disconnect();
+      observer2.observe(document.querySelector("[data-bt-scroll]") ?? document.body, { childList: true, subtree: true });
+    };
+    const attachNarrow = (node) => {
+      narrowMode = true;
+      observer2.disconnect();
+      observer2.observe(node, { childList: true });
+      if (node.parentElement) observer2.observe(node.parentElement, { childList: true });
+    };
     const find = () => {
       frame3 = 0;
       const node = findHost();
       currentHost = node;
       currentSlot = node && runningSlot?.host === node ? runningSlot.slot : null;
+      if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute("data-bt-running") && currentHost.contains(currentSlot)) {
+        if (!narrowMode) attachNarrow(currentHost);
+      } else if (narrowMode) {
+        attachSubtree();
+      }
       setHost((prev) => prev === node ? prev : node);
     };
     const observer2 = new MutationObserver(() => {
       if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute("data-bt-running") && currentHost.contains(currentSlot)) return;
+      if (narrowMode) attachSubtree();
       if (!frame3) frame3 = requestAnimationFrame(find);
     });
-    observer2.observe(document.querySelector("[data-bt-scroll]") ?? document.body, { childList: true, subtree: true });
+    attachSubtree();
     find();
     return () => {
       cancelAnimationFrame(frame3);
@@ -60740,7 +60783,6 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
   const runAt = (0, import_react55.useRef)(0);
   if (!running) runAt.current = 0;
   else if (runAt.current === 0) runAt.current = Date.now();
-  const liveKey = useLive2((state) => JSON.stringify(state[sessionId] ?? {}));
   const steeredAt = useWork?.((work) => work.steered?.[sessionId]);
   const pendingInput = useSession((snapshot) => freshInputAt(snapshot?.pendingSubmissions, steeredAt));
   const bot = roster.byId[sessionId];
@@ -60765,11 +60807,22 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
     const parsed = JSON.parse(localWorkKey);
     return localActivityNote(parsed.note, parsed.tool);
   }, [localWorkKey]);
+  const waitingLocal = localNote?.waiting === true;
+  const liveKey = useLive2((state) => {
+    const bucket = state[sessionId];
+    if (!bucket) return "{}";
+    if (waitingLocal) return JSON.stringify(bucket);
+    const compact2 = {};
+    for (const key of Object.keys(bucket)) {
+      const entry = bucket[key];
+      compact2[key] = entry?.text ? { text: true } : entry;
+    }
+    return JSON.stringify(compact2);
+  });
   const entries2 = (0, import_react55.useMemo)(() => Object.values(JSON.parse(liveKey)), [liveKey]);
   const textEntries = entries2.filter((entry) => entry.text);
   const streaming = textEntries.length > 0;
   const textProgressKey = textEntries.map((entry) => `${entry.at ?? 0}:${entry.len ?? 0}`).join("|");
-  const waitingLocal = localNote?.waiting === true;
   const [pausedKey, setPausedKey] = (0, import_react55.useState)(null);
   const waitKey = running && streaming && waitingLocal ? `${sessionId}:${textProgressKey}` : null;
   const streamPaused = waitKey !== null && pausedKey === waitKey;

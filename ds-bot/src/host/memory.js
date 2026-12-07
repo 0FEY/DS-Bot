@@ -2001,6 +2001,7 @@ export function install(rt) {
     const kept = frozen.get(sessionId)
     if (kept !== undefined && (kept.includes(OWN_HEADING) || kept.includes(GROUP_HEADING)) && holds(kept)) return kept
     const path = snapshotPath(sessionId)
+    if (isKnownMissingSnapshot(path)) return memoryRulesSection(bot)
     const genBefore = renewGen.get(sessionId) ?? 0
     // Coordinate with `snapshotOps` / `activeSnapshotWrites` so a re-activated session
     // reusing an old `.md` waits for any in-flight `pruneSnapshotsAsync` op on its sid
@@ -2011,16 +2012,21 @@ export function install(rt) {
       const cached = frozen.get(sessionId)
       if (cached !== undefined && (cached.includes(OWN_HEADING) || cached.includes(GROUP_HEADING)) && holds(cached)) return cached
       if (await existsAsync(path)) {
+        missingSnapshots.delete(path)
         const snap = await sectionReadAsync(path)
         if ((renewGen.get(sessionId) ?? 0) !== genBefore) return memoryRulesSection(bot)
         if (snap.text !== '' && (snap.text.includes(OWN_HEADING) || snap.text.includes(GROUP_HEADING)) && holds(snap.text)) {
           if (snap.failed === undefined) frozen.set(sessionId, snap.text)
           return snap.text
         }
+      } else {
+        markMissingSnapshot(path)
       }
       return memoryRulesSection(bot)
     })
   }
+  const noChangeMemoryUpdates = new Map()
+  const MAX_NO_CHANGE_UPDATES = 512
   // The Session's next render freezes the memory as it is then.
   function renewMemory(sessionId) {
     if (sessionId === undefined) return
@@ -2028,6 +2034,7 @@ export function install(rt) {
     frozen.delete(sessionId)
     ownSnapshots.delete(sessionId)
     seenTimes.delete(sessionId)
+    noChangeMemoryUpdates.delete(sessionId)
     seenAtIds.delete(sessionId)
     groupSeen.delete(sessionId)
     try { unlinkSync(snapshotPath(sessionId)) } catch { /* none saved */ }
@@ -2228,9 +2235,13 @@ export function install(rt) {
       return derivedHistory
     }
     const front = []
-    const ownSnap = await ownSnapshotAsync(agent, bot, decision, historyOf)
+    const [ownSnap, snapshot] = member
+      ? await Promise.all([
+          ownSnapshotAsync(agent, bot, decision, historyOf),
+          groupSnapshotAsync(agent, roomId, bot, decision, historyOf),
+        ])
+      : [await ownSnapshotAsync(agent, bot, decision, historyOf), undefined]
     if (ownSnap !== undefined) front.push(ownSnap)
-    const snapshot = member ? await groupSnapshotAsync(agent, roomId, bot, decision, historyOf) : undefined
     if (snapshot !== undefined) front.push(snapshot)
     const ownUnavailable = ownSnap?.source?.pending === true || ownSnap?.source?.failed === true
     const update = ownUnavailable
@@ -2592,6 +2603,12 @@ export function install(rt) {
       }
     }
     const earliestNeeded = gCursor !== undefined && gCursor.time < baseCursor.time ? gCursor.time : baseCursor.time
+    const journalStamp = paths.map((p) => {
+      const t = tailsRead.get(p)
+      return t ? `${p}:${t.ino}:${t.size}:${t.mtimeNs}` : `${p}:-`
+    }).join('\x00')
+    const noChangeKey = `${journalStamp}\x01${earliestNeeded}\x01${groupRefreshed ? 1 : 0}\x01${roomId ?? ''}`
+    if (noChangeMemoryUpdates.get(sessionId) === noChangeKey) return undefined
     const rows = needsFullScan(paths, earliestNeeded)
       ? await allRowsFromAsync(paths)
       : recentRows
@@ -2604,7 +2621,15 @@ export function install(rt) {
       return rowAfter(row, baseCursor)
     })
     const changes = matched.flatMap(updateChanges)
-    if (changes.length === 0) return undefined
+    if (changes.length === 0) {
+      if (noChangeMemoryUpdates.size >= MAX_NO_CHANGE_UPDATES) {
+        const oldest = noChangeMemoryUpdates.keys().next().value
+        if (oldest !== undefined) noChangeMemoryUpdates.delete(oldest)
+      }
+      noChangeMemoryUpdates.set(sessionId, noChangeKey)
+      return undefined
+    }
+    noChangeMemoryUpdates.delete(sessionId)
     const ownTeamMatched = matched.filter(row => !row.scope.startsWith('group:'))
     const groupMatched = matched.filter(row => row.scope.startsWith('group:'))
     const nextGroup = groupMatched.length > 0 && gCursor !== undefined ? advanceCursor(gCursor, groupMatched) : undefined

@@ -135,13 +135,12 @@ function sanitizeHast(tree, urlTransform) {
       parent.children[index] = { type: 'text', value: node.value }
       return index
     }
-    if (node.type === 'element') {
-      for (const key in urlAttributes) {
-        if (Object.hasOwn(urlAttributes, key) && Object.hasOwn(node.properties, key)) {
-          const test = urlAttributes[key]
-          if (test === null || test.includes(node.tagName)) {
-            node.properties[key] = urlTransform(String(node.properties[key] || ''), key, node)
-          }
+    if (node.type === 'element' && node.properties) {
+      for (const key in node.properties) {
+        if (!Object.hasOwn(urlAttributes, key)) continue
+        const test = urlAttributes[key]
+        if (test === null || test.includes(node.tagName)) {
+          node.properties[key] = urlTransform(String(node.properties[key] || ''), key, node)
         }
       }
     }
@@ -396,6 +395,7 @@ function CodeBlock({ children, labels, startLine }) {
   const isUnclosedFence = tailState !== null && tailState.unclosedFenceLine !== null && startLine === tailState.unclosedFenceLine
   const isUnclosedMath = isMath && (isUnclosedFence || (tailState !== null && tailState.unclosedMathLine !== null && startLine === tailState.unclosedMathLine))
   const highlighted = useHighlightedCode(isMath || isUnclosedFence ? '' : codeText, isMath || isUnclosedFence ? '' : rawLang)
+  const highlightedNodes = useMemo(() => (highlighted !== null ? renderHighlightedBlock(highlighted) : null), [highlighted])
 
   if (isMath) {
     if (isUnclosedMath) {
@@ -429,8 +429,8 @@ function CodeBlock({ children, labels, startLine }) {
         h('button', { type: 'button', className: 'md-copy', onClick: copy }, copied ? (labels?.code?.copiedLabel ?? t('Copied')) : (labels?.code?.copyLabel ?? t('Copy'))))),
     h(InPreContext.Provider, { value: true },
       h('pre', { ref: block },
-        highlighted !== null
-          ? h('code', { className: className ? `${className} hljs` : 'hljs' }, renderHighlightedBlock(highlighted))
+        highlightedNodes !== null
+          ? h('code', { className: className ? `${className} hljs` : 'hljs' }, highlightedNodes)
           : children)))
 }
 
@@ -589,16 +589,21 @@ function selectRemarkPlugins(text, linkFiles) {
   return needsFileRefs ? FAST_LINKED_PLUGINS : FAST_BASE_PLUGINS
 }
 
-// A closed block of a streaming reply. Once the splitter has closed it, later chunks
-// cannot change what it means, so the memo holds for the rest of the stream and the
-// block never re-parses (including math delimiter normalization and currency guarding).
-// The Fragment keeps the block's elements flat inside the one outer `.md_markdown`
-// wrapper: the DOM a settled full parse would produce is the same, so nothing jumps
-// when streaming completes.
-const StaticMarkdownBlock = memo(function StaticMarkdownBlock({ text, components, linkFiles, urlTransform }) {
-  const source = useMemo(() => preprocessMarkdown(text), [text])
-  const remarkPlugins = useMemo(() => selectRemarkPlugins(source, linkFiles), [source, linkFiles])
-  return h(Fragment, null, h(FastMarkdown, { remarkPlugins, components, urlTransform, cacheable: true }, source))
+// Unified block renderer for both settled and live-streaming tail blocks: keeping one
+// component type across block-close and `streaming: true -> false` prevents React from
+// unmounting/remounting DOM subtrees (CodeBlock, MathExpression, WorkspaceImage) when a
+// paragraph or code fence closes or finishes streaming.
+const MarkdownBlock = memo(function MarkdownBlock({ text, components, linkFiles, urlTransform, streaming = false }) {
+  const tailState = useMemo(() => {
+    const processed = preprocessMarkdown(text)
+    return streaming ? inspectStreamingTail(processed) : { source: processed, unclosedFenceLine: null, unclosedMathLine: null }
+  }, [text, streaming])
+  const remarkPlugins = useMemo(
+    () => selectRemarkPlugins(tailState.source, linkFiles),
+    [tailState.source, linkFiles],
+  )
+  return h(StreamingTailContext.Provider, { value: streaming ? tailState : null },
+    h(FastMarkdown, { remarkPlugins, components, urlTransform, cacheable: !streaming }, tailState.source))
 })
 
 // Short replies cost little enough that splitting them is not worth the extra elements.
@@ -711,33 +716,19 @@ export const MarkdownText = memo(function MarkdownText({ text, labels, variant, 
     return nextBlocks
   }, [isPlainParagraph, streaming, raw])
   const split = blocks !== null && blocks.length >= 2
-  const tailRaw = split ? blocks.at(-1) : raw
-  const tailState = useMemo(() => {
-    if (isPlainParagraph) return { source: raw, unclosedFenceLine: null, unclosedMathLine: null }
-    const processed = preprocessMarkdown(tailRaw)
-    return streaming ? inspectStreamingTail(processed) : { source: processed, unclosedFenceLine: null, unclosedMathLine: null }
-  }, [isPlainParagraph, raw, tailRaw, streaming])
-  const tailRemarkPlugins = useMemo(
-    () => (isPlainParagraph ? FAST_BASE_PLUGINS : selectRemarkPlugins(tailState.source, linkFiles)),
-    [isPlainParagraph, tailState.source, linkFiles],
-  )
-  const tailKey = split ? blocks.length - 1 : 'tail'
-  const tailNode = isPlainParagraph
-    ? h('p', null, raw.trim())
-    : streaming
-      ? h(StreamingTailContext.Provider, { key: tailKey, value: tailState },
-        h(FastMarkdown, { remarkPlugins: tailRemarkPlugins, components, urlTransform, cacheable: false }, tailState.source))
-      : (split
-        ? h(StaticMarkdownBlock, { key: tailKey, text: tailRaw, components, linkFiles, urlTransform })
-        : h(FastMarkdown, { remarkPlugins: tailRemarkPlugins, components, urlTransform, cacheable: true }, tailState.source))
-
   const content = h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
-    split
-      ? [
-        ...blocks.slice(0, -1).map((block, index) => h(StaticMarkdownBlock, { key: index, text: block, components, linkFiles, urlTransform })),
-        tailNode,
-      ]
-      : tailNode)
+    isPlainParagraph
+      ? h('p', null, raw.trim())
+      : split
+        ? blocks.map((block, index) => h(MarkdownBlock, {
+          key: index,
+          text: block,
+          components,
+          linkFiles,
+          urlTransform,
+          streaming: streaming && index === blocks.length - 1,
+        }))
+        : h(MarkdownBlock, { key: 0, text: raw, components, linkFiles, urlTransform, streaming }))
 
   const needsProvider = imageCtx !== null && (
     outerImageCtx?.sessionId !== imageCtx.sessionId

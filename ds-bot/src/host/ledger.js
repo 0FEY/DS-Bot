@@ -275,6 +275,7 @@ export const parseBook = (text) => {
 
 export function install(rt) {
   const dir = join(rt.home, 'ledger')
+  let dirEnsured = false
   const pathOf = book => join(dir, bookFile(book))
   const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
   const writes = () => rt.readOnly?.() === undefined && (!leaseAware() || rt.teamWriteLease() !== undefined)
@@ -863,6 +864,7 @@ export function install(rt) {
       assertWriteLease(lease, `ledger:${book}`)
       if (entry.pendingImport !== undefined) {
         await mkdir(dir, { recursive: true })
+        dirEnsured = true
         const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport, () => assertWriteLease(lease, `ledger:${book}`))
         if (outcome === 'contended') {
           const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
@@ -880,7 +882,10 @@ export function install(rt) {
         }
         entry.pendingImport = undefined
       }
-      await mkdir(dir, { recursive: true })
+      if (!dirEnsured) {
+        await mkdir(dir, { recursive: true })
+        dirEnsured = true
+      }
       assertWriteLease(lease, `ledger:${book}`)
       // Construct the line inside the serialized queue so if a prior write failed
       // and set `entry.torn = true`, this write prepends `\n` instead of fusing lines.
@@ -891,7 +896,18 @@ export function install(rt) {
       entry.bytes += addedBytes
       if (books.get(book) === entry) totalBytes += addedBytes
       touchedDisk = true
-      await appendFile(pathOf(book), line, 'utf8')
+      try {
+        await appendFile(pathOf(book), line, 'utf8')
+      } catch (err) {
+        if (err?.code === 'ENOENT') {
+          dirEnsured = false
+          await mkdir(dir, { recursive: true })
+          dirEnsured = true
+          await appendFile(pathOf(book), line, 'utf8')
+        } else {
+          throw err
+        }
+      }
     })
     const current = run.catch((error) => {
       rt.warn('ds-bot: a record of %s was not written: %s', book, error?.message ?? error)
@@ -1349,6 +1365,7 @@ export function install(rt) {
       const last = viewOf(open(book)).last
       return last > 0 ? last : 0
     },
+    hasAnchor: book => viewOf(open(book)).anchorEntries.length > 0,
     // Newest first: every word has to be in the record's text. Accepts either a `pick`
     // function or `{ pick, filter, limit }`; checks `filter` before lowercasing and stops
     // as soon as `limit` hits are collected from the tail.

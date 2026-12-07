@@ -62,6 +62,7 @@ export function install(rt) {
   let feedSeq = 0
   let droppedBeforeSeq = 0
   let historyBytes = 0
+  let historyHead = 0
   /** @type {{ seq: number, chunk: Uint8Array, bytes: number }[]} */
   const history = []
   let lastLocalLeftAt = 0
@@ -75,6 +76,7 @@ export function install(rt) {
   const invalidateReplay = () => {
     feedSeq += 1
     history.length = 0
+    historyHead = 0
     historyBytes = 0
     droppedBeforeSeq = feedSeq
   }
@@ -125,15 +127,22 @@ export function install(rt) {
     const bytes = chunk.byteLength
     if (bytes > REPLAY_MAX_BYTES) {
       history.length = 0
+      historyHead = 0
       historyBytes = 0
       droppedBeforeSeq = seq
     } else {
       history.push({ seq, chunk, bytes })
       historyBytes += bytes
-      while (history.length > REPLAY_LIMIT || historyBytes > REPLAY_MAX_BYTES) {
-        const evicted = history.shift()
+      while (history.length - historyHead > REPLAY_LIMIT || historyBytes > REPLAY_MAX_BYTES) {
+        const evicted = history[historyHead]
+        history[historyHead] = undefined
+        historyHead += 1
         historyBytes -= evicted.bytes
         if (evicted.seq > droppedBeforeSeq) droppedBeforeSeq = evicted.seq
+      }
+      if (historyHead >= 256 || historyHead >= history.length) {
+        history.splice(0, historyHead)
+        historyHead = 0
       }
     }
     for (const client of clients) send(client, chunk)
@@ -376,7 +385,8 @@ export function install(rt) {
               chunk: formatSse('hello', feedHello({ resumed: true, feedSeq: cursor.after }), formatFeedId(currentBoot, cursor.after)),
               live: false,
             })
-            for (const entry of history) {
+            for (let i = historyHead; i < history.length; i += 1) {
+              const entry = history[i]
               if (entry.seq > cursor.after) client.pending.push({ chunk: entry.chunk, live: false })
             }
           } else {
@@ -431,6 +441,7 @@ export function install(rt) {
       rotateGraceUntil = 0
       lastLocalLeftAt = 0
       history.length = 0
+      historyHead = 0
       historyBytes = 0
       localConnected = false
       offSaved()

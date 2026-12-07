@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { BotBrowserGuests } from '../src/bot-browser.mjs'
+import { renderHighlightedBlock } from '../ui/src/code-highlight.js'
 
 const appDir = fileURLToPath(new URL('..', import.meta.url))
 
@@ -65,4 +66,12 @@ test('SessionTranscript wires 1:1 dsb-vrow virtualization, docTop anchoring, and
   assert.match(src, /wrapVirtualRow:\s*virtualActive \? 'live' : null/)
   assert.match(src, /docTop:\s*scrollTop \+ \(rect\.top - scrollerTop\)/)
   assert.match(css, /\.dsb-vrow:empty\{display:none\}/)
+})
+
+test('renderHighlightedBlock caches parsed React token arrays for identical highlight HTML', () => {
+  const html = '<span class="hljs-keyword">const</span> x = <span class="hljs-number">42</span>\nreturn x'
+  const first = renderHighlightedBlock(html)
+  const second = renderHighlightedBlock(html)
+  assert.equal(first, second, 'repeated renderHighlightedBlock must return cached array reference')
+  assert.ok(Array.isArray(first) && first.length > 0)
 })

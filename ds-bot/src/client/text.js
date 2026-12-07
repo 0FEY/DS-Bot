@@ -121,8 +121,9 @@ function skipOptionalTitleAndClose(text, from) {
 // slashes before Markdown parses them, while leaving code blocks, code spans, link
 // titles, UNC paths (`\\server`), and already-forward-slash destinations (`C:/...`
 // that may contain valid Markdown escapes like `\[`) untouched.
+const WINDOWS_DRIVE_LINK_RE = /[A-Za-z]:\\/
 export function normalizeFileLinks(text) {
-  if (typeof text !== 'string' || !text.includes('](') || !text.includes('\\')) return text
+  if (typeof text !== 'string' || !text.includes('](') || !WINDOWS_DRIVE_LINK_RE.test(text)) return text
   let out = ''
   let cursor = 0
   let i = 0

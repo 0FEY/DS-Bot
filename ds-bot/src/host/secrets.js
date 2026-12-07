@@ -1846,6 +1846,8 @@ export function install(rt) {
     || rt.taskOwners?.get(id)?.roomId !== undefined || rt.pastOwners?.get(id)?.roomId !== undefined
   const executionIds = exec => [exec?.agent?.id, exec?.agent?.session?.header?.id, exec?.agent?.session?.id]
   const isGroupExecution = exec => executionIds(exec).some(isGroupSession)
+  const MAX_PARENT_SESSION_CACHE = 512
+  const parentSessionCache = new Map()
   async function executionGroup(exec) {
     const direct = executionIds(exec).find(isGroupSession)
     if (direct !== undefined) return direct
@@ -1854,7 +1856,17 @@ export function install(rt) {
     while (parent !== undefined && !seen.has(parent)) {
       if (isGroupSession(parent)) return parent
       seen.add(parent)
-      parent = (await rt.readSessionHeader?.(parent).catch(() => undefined))?.parentSession
+      if (parentSessionCache.has(parent)) {
+        parent = parentSessionCache.get(parent)
+      } else {
+        const nextParent = (await rt.readSessionHeader?.(parent).catch(() => undefined))?.parentSession
+        if (parentSessionCache.size >= MAX_PARENT_SESSION_CACHE) {
+          const oldest = parentSessionCache.keys().next().value
+          if (oldest !== undefined) parentSessionCache.delete(oldest)
+        }
+        parentSessionCache.set(parent, nextParent)
+        parent = nextParent
+      }
     }
   }
   const nativeJobShells = new Set(['bash', 'pwsh'])
@@ -2117,8 +2129,11 @@ export function install(rt) {
       const names = botId === undefined ? [] : referencedExternalNames(botId, exec.arguments.command, caseInsensitive)
       if (names.length > 0) await resolveUncachedExternalForBot(botId, undefined, names)
     }
-    const metadata = groupId === undefined ? [] : groupVaultMetadata(rt.selfOf(groupId))
+    const groupBotId = groupId === undefined ? undefined : rt.selfOf(groupId)
     const startedWith = redactionEntries
+    const startedTombstones = groupTombstones
+    const startedReqSig = groupId === undefined ? '' : secretRequestsSignature(groupBotId)
+    const metadata = groupId === undefined ? [] : groupVaultMetadata(groupBotId)
     const active = shell ? new Map(startedWith.map(entry => [entry.value, entry])) : undefined
     if (active !== undefined) activeShellRedactions.add(active)
     try {
@@ -2133,7 +2148,13 @@ export function install(rt) {
       }
       if (result === null || typeof result !== 'object') return result
       const rotated = active !== undefined && startedWith !== redactionEntries
-      const mask = groupId !== undefined ? groupVaultMask(groupId, rotated ? active.values() : redactionEntries, metadata, { storage: true })
+      const metaUnchanged = groupId !== undefined
+        && !rotated
+        && startedWith === redactionEntries
+        && startedTombstones === groupTombstones
+        && startedReqSig === secretRequestsSignature(groupBotId)
+      const mask = groupId !== undefined
+        ? groupVaultMask(groupId, rotated ? active.values() : redactionEntries, metaUnchanged ? [] : metadata, { storage: true })
         : rotated ? redactor(active.values()) : redact
       return redactDeep(result, mask ?? redactAnonymous)
     } finally {
@@ -2206,7 +2227,39 @@ export function install(rt) {
     const id = rt.originalSessionId?.(options) ?? options.sessionId
     const stream = llmInput(options, next)
     if (!isGroupSession(id)) return stream
-    const project = streamVaultText(() => groupVaultMask(id, undefined, undefined, { storage: true }))
+    const botId = rt.selfOf(id)
+    let lastEntries = null
+    let lastTombstones = null
+    let lastReqList = null
+    let lastReqLen = -1
+    let lastRev = -1
+    let lastLocked = null
+    let lastBlocked = null
+    let lastMask
+    const getStreamMask = () => {
+      const reqList = botId === undefined ? state.secretRequests : state.secretRequests?.[botId]
+      const reqLen = Array.isArray(reqList) ? reqList.length : -1
+      const rev = state.revision ?? 0
+      if (
+        lastEntries === redactionEntries
+        && lastTombstones === groupTombstones
+        && lastReqList === reqList
+        && lastReqLen === reqLen
+        && lastRev === rev
+        && lastLocked === store.locked
+        && lastBlocked === blocked
+      ) return lastMask
+      lastEntries = redactionEntries
+      lastTombstones = groupTombstones
+      lastReqList = reqList
+      lastReqLen = reqLen
+      lastRev = rev
+      lastLocked = store.locked
+      lastBlocked = blocked
+      lastMask = groupVaultMask(id, undefined, undefined, { storage: true })
+      return lastMask
+    }
+    const project = streamVaultText(getStreamMask)
     return (async function* () {
       for await (const chunk of stream) yield project(chunk)
     })()

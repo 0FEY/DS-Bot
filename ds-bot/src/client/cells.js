@@ -390,13 +390,27 @@ function useThinkingMs({ sessionId, turn, settledSteps, skip }) {
 // the settled steps too); settled, it shows the turn's exact thinking time if known.
 // A live turn's row moves to the step that reasons now, so whether the reader opened it
 // and where they scrolled is kept per turn (`viewKey`), not per row.
-// Extracts the first visible line of the latest reasoning paragraph for the collapsed summary preview.
+// Extracts the first visible line of the latest reasoning paragraph in O(|last paragraph|)
+// by scanning lines backwards instead of splitting the entire chain-of-thought on every token.
 export function thinkingPreviewLine(text) {
-  if (typeof text !== 'string' || text.trim() === '') return ''
-  const paragraphs = text.split(/\r?\n[ \t]*\r?\n/).map(part => part.trim()).filter(Boolean)
-  const latest = paragraphs.at(-1) ?? ''
-  const firstLine = latest.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? ''
-  return firstLine
+  if (typeof text !== 'string' || text.length === 0) return ''
+  let end = text.length
+  let candidate = ''
+  while (end > 0) {
+    const nl = text.lastIndexOf('\n', end - 1)
+    const rawLine = text.slice(nl + 1, end)
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    const isBlankSep = /^[ \t]*$/.test(line)
+    if (isBlankSep) {
+      if (candidate !== '') break
+    } else {
+      const trimmed = line.trim()
+      if (trimmed !== '') candidate = trimmed
+    }
+    end = nl
+  }
+  if (candidate === '') return ''
+  return candidate
     .replace(/^(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, '')
     .replace(/\*\*|__|~~|`/g, '')
     .replace(/\s+/g, ' ')
@@ -691,7 +705,7 @@ export function claimLines(claims) {
   return lines
 }
 
-export function GroupMessage({ bot, text, texts = [text], files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, anchorSessionId, turn, messageId, messageIds, mentionRefs, mentionRefsByText, mentionTimesByText }) {
+export function GroupMessage({ bot, text, texts = [text], files = [], openFile, room, sessionId, roster, actions, msgKey, legacyMsgKeys, useUi, whole, time, duration, claims, changes, locale, anchorSessionId, turn, messageId, messageIds, mentionRefs, mentionRefsByText, mentionTimesByText }) {
   const safeBot = bot && typeof bot === 'object' ? bot : { id: '', name: t('a Bot'), color: 'gray' }
   const ref = useRef(null)
   useLayoutEffect(() => {
@@ -703,8 +717,11 @@ export function GroupMessage({ bot, text, texts = [text], files = [], openFile, 
     scheduleGroupChains(flow)
     return () => scheduleGroupChains(flow)
   }, [safeBot.id])
-  const lead = h('button', { type: 'button', className: 'bt-lead', 'aria-label': t("Open {name}'s chat", { name: safeBot.name }), onClick: () => safeBot.id && actions.openSession(safeBot.id) },
-    h(BotMark, { bot: safeBot, size: 22 }))
+  const lead = useMemo(
+    () => h('button', { type: 'button', className: 'bt-lead', 'aria-label': t("Open {name}'s chat", { name: safeBot.name }), onClick: () => safeBot.id && actions.openSession(safeBot.id) },
+      h(BotMark, { bot: safeBot, size: 22 })),
+    [safeBot.id, safeBot.name, safeBot.color, safeBot.avatar?.shape, safeBot.avatar?.color, safeBot.avatar?.image, actions, locale],
+  )
   const flat = layoutOf(roster?.prefs) === 'flat'
   const took = Number.isFinite(duration) && duration >= 1000 ? elapsedLabel(duration) : undefined
   // The Reply tool quotes into the composer of the chat on screen: a group that has split
@@ -1066,8 +1083,40 @@ function stableChatRowBaseKey(row) {
   }
 }
 
+const sameLegacyKeyList = (a, b) => {
+  if (a === b) return true
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false
+  return true
+}
+const sameGroupMessageProps = (a, b) => a.bot === b.bot
+  && a.text === b.text
+  && a.texts === b.texts
+  && a.files === b.files
+  && a.openFile === b.openFile
+  && a.room === b.room
+  && a.sessionId === b.sessionId
+  && a.actions === b.actions
+  && a.msgKey === b.msgKey
+  && sameLegacyKeyList(a.legacyMsgKeys, b.legacyMsgKeys)
+  && a.time === b.time
+  && a.duration === b.duration
+  && a.claims === b.claims
+  && a.changes === b.changes
+  && a.useUi === b.useUi
+  && a.whole === b.whole
+  && a.locale === b.locale
+  && a.anchorSessionId === b.anchorSessionId
+  && a.turn === b.turn
+  && a.messageId === b.messageId
+  && a.messageIds === b.messageIds
+  && a.mentionRefs === b.mentionRefs
+  && a.mentionRefsByText === b.mentionRefsByText
+  && a.mentionTimesByText === b.mentionTimesByText
+  && layoutOf(a.roster?.prefs) === layoutOf(b.roster?.prefs)
+  && sameMentionBots(a.roster?.bots, b.roster?.bots)
 const MemoEarlierUser = memo(EarlierUser, undefined, 'EarlierUser')
-const MemoGroupMessage = memo(GroupMessage, undefined, 'GroupMessage')
+const MemoGroupMessage = memo(GroupMessage, sameGroupMessageProps, 'GroupMessage')
 const MemoGroupPostRow = memo(function GroupPostRow({ row, sessionId, roster, actions, useUi, hasUi, claimedPostKeys, openFile, locale }) {
   const partSessionId = row.sessionId ?? sessionId
   const poster = roster?.byId?.[row.botId] ?? stableFallbackBot(row, row.botId, row.name ?? t('a Bot'), row.color ?? 'gray')
@@ -1426,7 +1475,10 @@ export function ChatRows({ items, sessionId, roster, actions, useUi = NOOP_UI, c
       || (row.sessionId ?? null) !== prevBotRun.sessionId
       || (row.turn !== undefined && prevBotRun.turn !== undefined && row.turn !== prevBotRun.turn)
     prevBotRun = row.kind === 'bot' ? { sessionId: row.sessionId ?? null, turn: row.turn } : null
-    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale })
+    // `claimedPostKeys` is only consulted for earlier-part rows (see reaction-key.js);
+    // omitting it on current-part rows preserves `MemoGroupPostRow` memoization on appends.
+    const rowClaimedKeys = row.sessionId !== undefined && row.sessionId !== sessionId ? claimedPostKeys : undefined
+    const shown = chatRow(row, key, { sessionId, selfId, roster, actions, useUi, hasUi, claimedPostKeys: rowClaimedKeys, showSpeaker, openFile, onBtwDelete, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply, locale })
     const showNew = clock && !newShown && unseenSince(visit, row.time)
     if (showNew) newShown = true
     const out = []

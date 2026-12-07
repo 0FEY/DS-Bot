@@ -666,8 +666,12 @@ export function install(rt) {
   }
 
   // ---- Masking: who sees the tools ----
-  const denyNames = agent => (typeof ctx.tools?.schemas === 'function' ? ctx.tools.schemas(agent) : [])
-    .map(schema => schema.name).filter(name => isComputerTool(name))
+  const denyNames = (agent) => {
+    const names = typeof ctx.tools?.names === 'function'
+      ? ctx.tools.names(agent)
+      : (typeof ctx.tools?.schemas === 'function' ? ctx.tools.schemas(agent).map(schema => schema.name) : [])
+    return names.filter(name => isComputerTool(name))
+  }
   const maskable = agent => {
     const id = agent?.session?.id ?? agent?.id
     if (enabled() !== true || providerStatus.state !== 'ready') return false

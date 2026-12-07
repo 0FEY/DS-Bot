@@ -86,18 +86,36 @@ function useRunningHost(active) {
     let frame = 0
     let currentHost = null
     let currentSlot = null
+    let narrowMode = false
+    const attachSubtree = () => {
+      narrowMode = false
+      observer.disconnect()
+      observer.observe(document.querySelector('[data-bt-scroll]') ?? document.body, { childList: true, subtree: true })
+    }
+    const attachNarrow = (node) => {
+      narrowMode = true
+      observer.disconnect()
+      observer.observe(node, { childList: true })
+      if (node.parentElement) observer.observe(node.parentElement, { childList: true })
+    }
     const find = () => {
       frame = 0
       const node = findHost()
       currentHost = node
       currentSlot = node && runningSlot?.host === node ? runningSlot.slot : null
+      if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute('data-bt-running') && currentHost.contains(currentSlot)) {
+        if (!narrowMode) attachNarrow(currentHost)
+      } else if (narrowMode) {
+        attachSubtree()
+      }
       setHost(prev => (prev === node ? prev : node))
     }
     const observer = new MutationObserver(() => {
       if (currentHost?.isConnected && currentSlot?.isConnected && currentSlot.hasAttribute('data-bt-running') && currentHost.contains(currentSlot)) return
+      if (narrowMode) attachSubtree()
       if (!frame) frame = requestAnimationFrame(find)
     })
-    observer.observe(document.querySelector('[data-bt-scroll]') ?? document.body, { childList: true, subtree: true })
+    attachSubtree()
     find()
     return () => { cancelAnimationFrame(frame); observer.disconnect(); releaseHost() }
   }, [active])
@@ -183,7 +201,6 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
   const runAt = useRef(0)
   if (!running) runAt.current = 0
   else if (runAt.current === 0) runAt.current = Date.now()
-  const liveKey = useLive(state => JSON.stringify(state[sessionId] ?? {}))
   const steeredAt = useWork?.(work => work.steered?.[sessionId])
   const pendingInput = useSession(snapshot => freshInputAt(snapshot?.pendingSubmissions, steeredAt))
   const bot = roster.byId[sessionId]
@@ -213,11 +230,24 @@ export function ActivityIndicator({ sessionId, away = false, useRoster, useSessi
     const parsed = JSON.parse(localWorkKey)
     return localActivityNote(parsed.note, parsed.tool)
   }, [localWorkKey])
+  const waitingLocal = localNote?.waiting === true
+  const liveKey = useLive((state) => {
+    const bucket = state[sessionId]
+    if (!bucket) return '{}'
+    if (waitingLocal) return JSON.stringify(bucket)
+    // Outside local-agent subagent wait, `len` is unused — ignore growing char counts
+    // so streaming tokens do not trigger 60 extra React commits/sec in ActivityIndicator.
+    const compact = {}
+    for (const key of Object.keys(bucket)) {
+      const entry = bucket[key]
+      compact[key] = entry?.text ? { text: true } : entry
+    }
+    return JSON.stringify(compact)
+  })
   const entries = useMemo(() => Object.values(JSON.parse(liveKey)), [liveKey])
   const textEntries = entries.filter(entry => entry.text)
   const streaming = textEntries.length > 0
   const textProgressKey = textEntries.map(entry => `${entry.at ?? 0}:${entry.len ?? 0}`).join('|')
-  const waitingLocal = localNote?.waiting === true
   const [pausedKey, setPausedKey] = useState(null)
   const waitKey = running && streaming && waitingLocal ? `${sessionId}:${textProgressKey}` : null
   const streamPaused = waitKey !== null && pausedKey === waitKey

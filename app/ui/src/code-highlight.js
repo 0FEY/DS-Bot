@@ -277,10 +277,16 @@ export function renderTokenList(tokens, keyPrefix = 't') {
     : tok.text))
 }
 
+const MAX_RENDERED_HIGHLIGHT = 256
+const renderedHighlightCache = new Map()
+
 /**
  * Renders highlighted tokens across newlines as flat React children for a fenced code block.
  */
 export function renderHighlightedBlock(html) {
+  if (typeof html !== 'string') return []
+  const cached = renderedHighlightCache.get(html)
+  if (cached !== undefined) return cached
   const lines = parseHighlightedTokensByLine(html)
   const out = []
   for (let i = 0; i < lines.length; i += 1) {
@@ -293,6 +299,11 @@ export function renderHighlightedBlock(html) {
         : tok.text)
     }
   }
+  if (renderedHighlightCache.size >= MAX_RENDERED_HIGHLIGHT) {
+    const oldest = renderedHighlightCache.keys().next().value
+    if (oldest !== undefined) renderedHighlightCache.delete(oldest)
+  }
+  renderedHighlightCache.set(html, out)
   return out
 }
 
