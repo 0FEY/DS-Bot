@@ -363,3 +363,36 @@ test('HostLink.reconnectNow() immediately tears down an online optional socket t
     await server.close()
   }
 })
+
+test('HostLink resolves getAccountToken before creating the socket and stop() aborts pending token fetch', async () => {
+  const events: string[] = []
+  let resolveToken!: (token: string | undefined) => void
+  const hostId = makeIdentity()
+  const host = new HostLink({
+    url: 'ws://127.0.0.1:1/v1/link',
+    identity: hostId,
+    accessToken: randomToken(),
+    getAccountToken: () => {
+      events.push('token:start')
+      return new Promise<string | undefined>(resolve => { resolveToken = resolve })
+    },
+    createSocket: () => {
+      events.push('socket:create')
+      throw new Error('should not open socket before token resolves or after stop')
+    },
+    admits: () => false,
+    authorize: () => false,
+    handle: async () => null,
+  })
+  host.start()
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.deepEqual(events, ['token:start'], 'socket must not be created while getAccountToken is pending')
+  const stopping = host.stop()
+  await Promise.race([
+    stopping,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('host.stop() hung on pending getAccountToken')), 1_000)),
+  ])
+  resolveToken('late-token')
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.deepEqual(events, ['token:start'], 'stopped HostLink must never open a socket when late token resolves')
+})

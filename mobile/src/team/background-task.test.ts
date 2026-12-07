@@ -475,3 +475,81 @@ test('keepalive does not drain buffered live notices past a failed notices catch
   assert.deepEqual(mocks.delivered.map(d => d.notice.seq), [2, 3, 4])
   assert.equal(mocks.savedCursor?.seq, 4)
 })
+
+test('periodic sync yields and closes its socket when stopBackgroundSync runs or foreground resumes mid-flight', async () => {
+  resetMocks()
+  let opened = 0
+  let closed = 0
+  let resolveOpen!: () => void
+  mocks.openImpl = async () => {
+    opened += 1
+    await new Promise<void>(resolve => { resolveOpen = resolve })
+    return {
+      onClose: () => () => {},
+      onEvent: () => () => {},
+      close: async () => { closed += 1 },
+    }
+  }
+  let helloCalls = 0
+  mocks.callBotImpl = async (_client, endpoint) => {
+    if (endpoint === 'hello') helloCalls += 1
+    return { api: 1, boot: 'b1', seq: 1 }
+  }
+
+  const syncPromise = bgMod.runBackgroundTask({ kind: 'sync' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(opened, 1)
+
+  // User brings app back to foreground while sync's openLink is still in flight.
+  mocks.appState = 'active'
+  bgMod.stopBackgroundSync()
+  resolveOpen()
+  await syncPromise
+
+  assert.equal(closed, 1, 'aborted sync must immediately close its socket without running RPCs')
+  assert.equal(helloCalls, 0)
+})
+
+test('periodic sync keeps socket open until catch-up batch finishes delivering and drains live notices emitted mid-batch', async () => {
+  resetMocks()
+  mocks.savedCursor = { boot: 'boot-1', seq: 40 }
+  const order: string[] = []
+  let eventHandler: ((ev: { event: string; data: unknown }) => void) | undefined
+  mocks.openImpl = async () => ({
+    onClose: () => () => {},
+    onEvent(fn: (ev: { event: string; data: unknown }) => void) {
+      eventHandler = fn
+      return () => { eventHandler = undefined }
+    },
+    close: async () => { order.push('close') },
+  })
+  mocks.callBotImpl = async (_client, endpoint) => {
+    if (endpoint === 'hello') return { api: 1, boot: 'boot-1', seq: 42 }
+    if (endpoint === 'notices') {
+      // Duplicate live notice already covered by the snapshot must not be delivered twice.
+      eventHandler?.({ event: 'notice', data: { seq: 42, kind: 'message', botId: 'b1', name: 'Chief', text: 'Second' } })
+      return {
+        boot: 'boot-1',
+        seq: 42,
+        reset: false,
+        notices: [
+          { seq: 41, kind: 'message', botId: 'b1', name: 'Chief', text: 'First' },
+          { seq: 42, kind: 'message', botId: 'b1', name: 'Chief', text: 'Second' },
+        ],
+      }
+    }
+    return {}
+  }
+  mocks.deliverImpl = async (notice) => {
+    order.push(`deliver:${notice.seq}`)
+    if (notice.seq === 41) {
+      // Host emits a new live notice while the sync tunnel is open and posting the fetched batch.
+      eventHandler?.({ event: 'notice', data: { seq: 43, kind: 'approval', botId: 'b1', name: 'Chief', text: 'Approve live' } })
+    }
+    return true
+  }
+
+  await bgMod.runBackgroundTask({ kind: 'sync' })
+  assert.deepEqual(order, ['deliver:41', 'deliver:42', 'deliver:43', 'close'])
+  assert.equal(mocks.savedCursor?.seq, 42)
+})
