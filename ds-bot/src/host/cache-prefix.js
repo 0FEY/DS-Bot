@@ -163,18 +163,30 @@ export function shouldPruneForCache({
   return true
 }
 
-const DENSITY_BOUNDARY_EVENTS = new Set([
-  'request/header',
-  'surface/replace',
-  'compaction/checkpoint',
+// Real DSH session event types and surfaceOp markers that mutate history or
+// shift fixed request overhead between two usage snapshots.
+const HISTORY_MUTATION_EVENTS = new Set([
+  'compaction/prune',
+  'compaction/summary',
   'image/offload',
-  'tool-result/prune',
+  'system/message',
 ])
+
+function isHistoryMutationEvent(event) {
+  if (event === undefined || event === null) return false
+  if (HISTORY_MUTATION_EVENTS.has(event.type)) return true
+  const op = event.surfaceOp?.op
+  return op === 'replace' || op === 'remove'
+}
+
+function isCalibrationBoundaryEvent(event) {
+  return isHistoryMutationEvent(event) || event?.type === 'request/header' || event?.type === 'model/selection'
+}
 
 // Measures heuristic-vs-provider tokenizer density using the delta between two
 // comparable assistant usage records on the current surface (with no intervening
-// model/tool header shift or history rewrite) so fixed system+tools overhead
-// cancels out cleanly without misattributing route or schema changes to density.
+// model/tool header shift or history rewrite, and no post-usage history mutation)
+// so fixed system+tools overhead cancels out cleanly.
 function measureDensityScale(session, { meter, fallbackMessageTokens } = {}) {
   if (typeof session?.eventAt !== 'function') return 1
   const nodes = session?.surface?.nodes
@@ -199,11 +211,19 @@ function measureDensityScale(session, { meter, fallbackMessageTokens } = {}) {
   if (lastIndex <= 0) return 1
   const lastSeq = nodes[lastIndex]
   const earliestSeq = nodes[0]
+  if (Number.isInteger(lastSeq)) {
+    // Reject calibration if a history rewrite (e.g. compaction/prune, compaction/summary,
+    // image/offload, or surfaceOp replace) occurred AFTER the latest usage record:
+    // the current surface messages no longer match what `lastPrompt` measured.
+    const upperSeq = Number.isInteger(session.seq) && session.seq > lastSeq ? session.seq - 1 : lastSeq
+    for (let seq = upperSeq; seq > lastSeq; seq -= 1) {
+      if (isHistoryMutationEvent(session.eventAt(seq))) return 1
+    }
+  }
   let minComparableSeq = earliestSeq
   if (Number.isInteger(lastSeq) && Number.isInteger(earliestSeq)) {
     for (let seq = lastSeq - 1; seq > earliestSeq; seq -= 1) {
-      const event = session.eventAt(seq)
-      if (event !== undefined && DENSITY_BOUNDARY_EVENTS.has(event.type)) {
+      if (isCalibrationBoundaryEvent(session.eventAt(seq))) {
         minComparableSeq = seq + 1
         break
       }
@@ -274,35 +294,25 @@ export function calibratedRetainTokens({
   return targetReal
 }
 
-// Sections owned by DS Bot / DSH core or carrying permission/security/enable-disable
-// instructions where mid-session updates MUST reach surface node 0 immediately.
-const CORE_MUTABLE_SECTIONS = new Set([
-  'harness-identity',
-  'deployment:persona-prefix',
-  'deployment:persona-suffix',
-  'bot-team-rules',
-  'bot-identity',
-  'bot-memory',
-  'bot-extra-folders',
-  'feature-packs',
-  'plan-mode',
-  'team-policy',
-  'ptc-only',
-  'computer-use:ds-bot',
+// Strict allowlist of external volatile prompt-section namespaces (MCP server
+// instructions, MCP resource listings, and third-party/browser plugin rules).
+// Every DSH / DS Bot core, security, plan-mode (`plan:policy`), team (`team:policy`),
+// computer-use (`computer-use:*`), tool, and future harness section is core-mutable
+// by default and ALWAYS updates surface node 0 immediately.
+const VOLATILE_PINNABLE_SECTIONS = new Set([
+  'mcp-resource-servers',
 ])
 
-const CORE_MUTABLE_PREFIXES = [
-  'tool:',
-  'computer-use:',
-  'approval:',
-  'security:',
-  'permission:',
-  'policy:',
+const VOLATILE_PINNABLE_PREFIXES = [
+  'mcp:',
+  'plugin:',
+  'ds-bot-browser-slot:',
 ]
 
 export function isCoreMutablePromptSection(name) {
   if (typeof name !== 'string' || name === '') return true
-  return CORE_MUTABLE_SECTIONS.has(name) || CORE_MUTABLE_PREFIXES.some(prefix => name.startsWith(prefix))
+  if (VOLATILE_PINNABLE_SECTIONS.has(name)) return false
+  return !VOLATILE_PINNABLE_PREFIXES.some(prefix => name.startsWith(prefix))
 }
 
 // Only literal sections (either interpolate: false, or containing no `{{` template

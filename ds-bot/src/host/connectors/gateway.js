@@ -111,7 +111,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
   const reinitializeSession = (id, session, initialEntry) => {
     if (session.reinitPromise !== undefined) return session.reinitPromise
     const task = (async () => {
-      if (session.init === undefined || sessions.get(id) !== session) return false
+      if (session.closing === true || session.init === undefined || sessions.get(id) !== session) return false
       const controller = new AbortController()
       session.reinitAbort = controller
       active.add(controller)
@@ -137,10 +137,18 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
         if (initRes === undefined) return false
         let initBody
         try { initBody = await awaitWithinSignal(readAll(initRes), initSignal) } catch { initRes.destroy(); return false }
-        if (sessions.get(id) !== session) return false
+        if (session.closing === true || sessions.get(id) !== session) return false
         if (initRes.statusCode !== 200) return false
         const initRpc = parseJsonRpcPayload(initBody, initRes.headers['content-type'])
-        if (initRpc === undefined || initRpc.error !== undefined || initRpc.result === null || typeof initRpc.result !== 'object') {
+        if (
+          initRpc === undefined
+          || initRpc.jsonrpc !== '2.0'
+          || (session.init.rpcId !== undefined && initRpc.id !== session.init.rpcId)
+          || initRpc.error !== undefined
+          || initRpc.result === null
+          || typeof initRpc.result !== 'object'
+          || Array.isArray(initRpc.result)
+        ) {
           return false
         }
         const expectedVersion = session.protocolVersion ?? session.init.protocolVersion
@@ -148,9 +156,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
         if (
           typeof expectedVersion === 'string'
           && expectedVersion !== ''
-          && typeof negotiatedVersion === 'string'
-          && negotiatedVersion !== ''
-          && negotiatedVersion !== expectedVersion
+          && (typeof negotiatedVersion !== 'string' || negotiatedVersion !== expectedVersion)
         ) {
           return false
         }
@@ -173,7 +179,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
           try { await awaitWithinSignal(readAll(notifRes), initSignal) } catch { notifRes.destroy(); return false }
           if (notifRes.statusCode < 200 || notifRes.statusCode >= 300) return false
         }
-        if (sessions.get(id) !== session) return false
+        if (session.closing === true || sessions.get(id) !== session) return false
         // Atomic commit: publish the initialized upstream session only after full handshake success.
         session.upstreamId = nextUpstreamId
         session.needsReinit = false
@@ -319,27 +325,37 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       return heads
     }
     const send = async (target) => {
-      // DELETE cancels any in-flight re-handshake and never creates a new upstream session.
+      // DELETE immediately marks the session closing, aborts any in-flight re-handshake,
+      // and detaches local state so concurrent POSTs cannot start a new re-handshake
+      // while the upstream DELETE is still in flight.
       if (req.method === 'DELETE' && matchesSession) {
+        session.closing = true
         session.reinitAbort?.abort()
-      } else if (matchesSession && (session.needsReinit === true || session.reinitPromise !== undefined) && session.init !== undefined) {
+        if (sessions.get(id) === session) sessions.delete(id)
+      } else if (matchesSession && !session.closing && (session.needsReinit === true || session.reinitPromise !== undefined) && session.init !== undefined) {
         // If a previous request observed an expired upstream session (404), transparently
         // re-run the saved initialize handshake before forwarding this new request so the
         // mounted MCP client keeps its tools registered without busting prompt caches.
         const ok = await reinitializeSession(id, session, target)
-        if (!ok && recover !== undefined) {
-          res.once('finish', () => recover(() => sessions.get(id) === session))
+        if (!ok) {
+          // Handshake failed or timed out: fail this request immediately and trigger
+          // sessionRecovery instead of falling back to the dead session or re-entering
+          // an unbounded OAuth refresh wait inside sendWithRefresh.
+          if (recover !== undefined) {
+            if (abort.signal.aborted || res.writableEnded) recover(() => sessions.get(id) === session)
+            else res.once('finish', () => recover(() => sessions.get(id) === session))
+          }
+          if (!abort.signal.aborted && !res.headersSent) {
+            res.writeHead(404, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'connector session expired' }))
+          }
+          return undefined
         }
       }
       const effectiveTarget = credential(id) ?? target
       const sentUpstreamId = matchesSession ? session.upstreamId : undefined
       const upstream = await sendUpstream(id, effectiveTarget, req.method, path, buildOutgoingHeaders(), body, abort.signal)
-      if (req.method === 'DELETE' && matchesSession && (upstream.statusCode < 300 || upstream.statusCode === 404 || upstream.statusCode === 405)) {
-        if (sessions.get(id) === session) {
-          session.reinitAbort?.abort()
-          sessions.delete(id)
-        }
-      } else if (upstream.statusCode === 404 && matchesSession && session.upstreamId === sentUpstreamId) {
+      if (req.method !== 'DELETE' && upstream.statusCode === 404 && matchesSession && !session.closing && session.upstreamId === sentUpstreamId) {
         if (session.init !== undefined) {
           // Never replay the failed call itself; mark the session for transparent
           // re-initialization on the next request instead of disposing the client fiber.
@@ -352,10 +368,10 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       return upstream
     }
     // One refresh + retry when the answer is still unsent. Returning undefined
-    // means the client went away while the refresh was in flight.
+    // means the client went away or failed re-init already ended the response.
     const sendWithRefresh = async (target) => {
       let upstream = await send(target)
-      if (upstream.statusCode !== 401) return upstream
+      if (upstream === undefined || upstream.statusCode !== 401) return upstream
       let retried = false
       try {
         retried = await onUnauthorized(id) === true
@@ -366,6 +382,7 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       if (retried) {
         upstream.resume()
         upstream = await send(credential(id) ?? target)
+        if (upstream === undefined) return undefined
       } else if (abort.signal.aborted) {
         upstream.destroy()
         return undefined
@@ -450,7 +467,8 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
           id: idHeader,
           upstreamId: idHeader,
           protocolVersion: headerProtocolVersion,
-          init: body !== undefined ? { path, headers: snapshotForwardHeaders(req.headers), body, protocolVersion: initProtocolVersion } : undefined,
+          closing: false,
+          init: body !== undefined ? { path, headers: snapshotForwardHeaders(req.headers), body, protocolVersion: initProtocolVersion, rpcId: rpc?.id } : undefined,
           initialized: undefined,
           needsReinit: false,
           reinitPromise: undefined,

@@ -369,11 +369,13 @@ test('gateway ignores straggler 404s from already-replaced sessions, bounds hung
 test('gateway commits re-init only after notifications/initialized succeeds, rejects invalid init, skips re-init on DELETE, and uses refreshed credentials', async (t) => {
   let initCount = 0
   let notifMode = 'ok' // 'ok' | 'reject-delayed'
-  let initMode = 'ok' // 'ok' | 'jsonrpc-error' | 'version-mismatch'
+  let initMode = 'ok' // 'ok' | 'jsonrpc-error' | 'version-mismatch' | 'missing-version' | 'array-result' | 'wrong-id'
   let requireToken = 'tok-1'
   let currentToken = 'tok-1'
   const seenCalls = []
   let releaseDelayedNotif
+  let holdDelete = false
+  let releaseDelete
 
   const upstream = createServer((req, res) => {
     const chunks = []
@@ -385,6 +387,10 @@ test('gateway commits re-init only after notifications/initialized succeeds, rej
       }
       if (req.method === 'DELETE') {
         seenCalls.push({ method: 'DELETE', sid: req.headers['mcp-session-id'] })
+        if (holdDelete) {
+          releaseDelete = () => res.writeHead(200).end()
+          return
+        }
         res.writeHead(200).end()
         return
       }
@@ -400,6 +406,21 @@ test('gateway commits re-init only after notifications/initialized succeeds, rej
         if (initMode === 'version-mismatch') {
           res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `mismatch-${initCount}` })
           res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '1999-01-01' } }))
+          return
+        }
+        if (initMode === 'missing-version') {
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `nover-${initCount}` })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: {} }))
+          return
+        }
+        if (initMode === 'array-result') {
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `arr-${initCount}` })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: [] }))
+          return
+        }
+        if (initMode === 'wrong-id') {
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `wrongid-${initCount}` })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: 9999, result: { protocolVersion: '2025-03-26' } }))
           return
         }
         res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `s-${initCount}` })
@@ -479,24 +500,38 @@ test('gateway commits re-init only after notifications/initialized succeeds, rej
   await new Promise(r => setTimeout(r, 25))
   assert.equal(seenCalls.filter(c => c.name === 'a' || c.name === 'b').length, 0, 'no caller may bypass pending notifications/initialized')
 
-  // Reject notifications/initialized: uncommitted s-2 MUST NOT be published, and sessionRecovery MUST fire!
+  // Reject notifications/initialized: uncommitted s-2 MUST NOT be published, dead upstream is not called,
+  // and sessionRecovery MUST fire!
   releaseDelayedNotif()
   releaseDelayedNotif = undefined
   const [resA, resB] = await Promise.all([reqA, reqB])
   assert.equal(resA.status, 404)
   assert.equal(resB.status, 404)
   await Promise.all([resA.text(), resB.text()])
-  assert.ok(seenCalls.filter(c => c.name === 'a' || c.name === 'b').every(c => c.sid === 's-1'), 'failed notifications/initialized must not publish s-2')
+  assert.equal(seenCalls.filter(c => c.name === 'a' || c.name === 'b').length, 0, 'failed re-init must end immediately without forwarding to dead upstream or uncommitted s-2')
   assert.ok(recoveries >= 1, 'failed notifications/initialized must trigger sessionRecovery fallback')
 
-  // 3. DELETE on a needsReinit session MUST NOT trigger a new initialize handshake!
+  // 3. DELETE on a needsReinit session MUST immediately block concurrent POSTs from re-initializing while DELETE is in flight!
   const beforeDelInit = initCount
-  const delRes = await fetch(gw.urlFor('svc'), { method: 'DELETE', headers: h1 })
+  holdDelete = true
+  const delPromise = fetch(gw.urlFor('svc'), { method: 'DELETE', headers: h1 })
+  while (releaseDelete === undefined) await new Promise(r => setTimeout(r, 10))
+  const concurrentPost = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 40, method: 'tools/call', params: { name: 'during-delete' } }),
+  })
+  assert.equal(concurrentPost.status, 404)
+  await concurrentPost.text()
+  assert.equal(initCount, beforeDelInit, 'concurrent POST during in-flight DELETE must never trigger re-initialize')
+  releaseDelete()
+  releaseDelete = undefined
+  holdDelete = false
+  const delRes = await delPromise
   assert.equal(delRes.status, 200)
   await delRes.text()
   assert.equal(initCount, beforeDelInit, 'DELETE must never trigger re-initialize')
 
-  // 4. Fresh session s-3 -> expires -> OAuth token rotates -> re-init refreshes token -> next call uses tok-2!
+  // 4. Fresh session s-3 -> expires -> verify strict initialize response validation & OAuth rotation.
   notifMode = 'ok'
   recoveries = 0
   const init3 = await fetch(gw.urlFor('svc'), {
@@ -513,15 +548,19 @@ test('gateway commits re-init only after notifications/initialized succeeds, rej
   assert.equal(exp3.status, 404)
   await exp3.text()
 
-  // First test JSON-RPC error in HTTP 200 initialize -> rejected, triggers recovery!
-  initMode = 'jsonrpc-error'
-  const badInitCall = await fetch(gw.urlFor('svc'), {
-    method: 'POST', headers: h3,
-    body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'bad-init' } }),
-  })
-  assert.equal(badInitCall.status, 404)
-  await badInitCall.text()
-  assert.equal(recoveries, 1, 'JSON-RPC error inside HTTP 200 initialize must reject re-init and trigger recovery')
+  // Every malformed initialize answer (JSON-RPC error, missing protocolVersion, version mismatch, array result, wrong id)
+  // MUST be rejected and trigger sessionRecovery without publishing the bad session id.
+  for (const mode of ['jsonrpc-error', 'missing-version', 'version-mismatch', 'array-result', 'wrong-id']) {
+    const prevRecoveries = recoveries
+    initMode = mode
+    const badRes = await fetch(gw.urlFor('svc'), {
+      method: 'POST', headers: h3,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: `bad-${mode}` } }),
+    })
+    assert.equal(badRes.status, 404, `re-init mode ${mode} must fail with 404`)
+    await badRes.text()
+    assert.equal(recoveries, prevRecoveries + 1, `re-init mode ${mode} must reject handshake and trigger recovery`)
+  }
 
   // Next test OAuth rotation during valid re-init -> refreshed tok-2 is immediately used by the forwarded request.
   initMode = 'ok'
@@ -533,4 +572,73 @@ test('gateway commits re-init only after notifications/initialized succeeds, rej
   assert.equal(refreshedCall.status, 200)
   const refreshedJson = await refreshedCall.json()
   assert.equal(refreshedJson.result.auth, 'Bearer tok-2')
+})
+
+test('gateway bounds OAuth refresh timeout during re-init and triggers recovery without falling into sendWithRefresh', async (t) => {
+  let token = 'tok-1'
+  let authRefreshCalls = 0
+  const upstream = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      if (req.headers.authorization !== `Bearer ${token}`) {
+        res.writeHead(401).end('unauthorized')
+        return
+      }
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      if (rpc.method === 'initialize') {
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'o-1' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26' } }))
+        return
+      }
+      res.writeHead(404).end('expired')
+    })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections?.(); upstream.close() })
+
+  let recoveries = 0
+  let releaseRefresh
+  const gw = createGateway({
+    credential: () => ({ url: `http://127.0.0.1:${upstream.address().port}/mcp`, headers: { authorization: 'Bearer tok-1' } }),
+    readOnly: () => false,
+    onUnauthorized: () => {
+      authRefreshCalls += 1
+      return new Promise(resolve => { releaseRefresh = () => resolve(false) })
+    },
+    sessionRecovery: () => isCurrent => { if (isCurrent()) recoveries += 1 },
+    reinitTimeoutMs: 60,
+  })
+  await gw.listen()
+  t.after(() => { releaseRefresh?.(); gw.close() })
+  const baseHeaders = { ...gw.headers(), 'content-type': 'application/json' }
+
+  const init = await fetch(gw.urlFor('oa'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+  })
+  const sid = init.headers.get('mcp-session-id')
+  const h = { ...baseHeaders, 'mcp-session-id': sid }
+  const exp = await fetch(gw.urlFor('oa'), {
+    method: 'POST', headers: h,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'expire' } }),
+  })
+  assert.equal(exp.status, 404)
+  await exp.text()
+
+  // Upstream now returns 401 and OAuth refresh hangs past reinitTimeoutMs (60ms):
+  // request MUST finish promptly with 404 (not hang waiting on sendWithRefresh!) and fire sessionRecovery.
+  token = 'tok-2'
+  const startedAt = Date.now()
+  const timedOut = await fetch(gw.urlFor('oa'), {
+    method: 'POST', headers: h,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'call' } }),
+    signal: AbortSignal.timeout(400),
+  })
+  const elapsed = Date.now() - startedAt
+  assert.equal(timedOut.status, 404)
+  await timedOut.text()
+  assert.equal(authRefreshCalls, 1, 'failed re-init must not re-enter sendWithRefresh for a second OAuth wait')
+  assert.equal(recoveries, 1, 'OAuth-timed-out re-init must immediately trigger sessionRecovery')
+  assert.ok(elapsed < 300, `expected prompt timeout near 60ms, took ${elapsed}ms`)
 })

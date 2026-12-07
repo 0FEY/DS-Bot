@@ -634,7 +634,7 @@ test('createSystemPromptPinner keeps node-0 byte-identical across mid-session pl
   const step1 = pinner.stabilize(agent, 's1', {
     sections: [
       { name: 'deployment:persona-prefix', text: 'Model A' },
-      { name: 'mcp-resources', text: '## MCP resource servers\ngithub' },
+      { name: 'mcp-resource-servers', text: '## MCP resource servers\ngithub' },
       { name: 'mcp:github', text: '### MCP server: github\nGuidance' },
       { name: 'plugin:ego-browser:rules', text: '' },
       { name: 'bot-identity', text: 'You are Bot A.' },
@@ -662,7 +662,7 @@ test('createSystemPromptPinner keeps node-0 byte-identical across mid-session pl
     step68.sections.map(s => [s.name, s.text]),
     [
       ['deployment:persona-prefix', 'Model A'],
-      ['mcp-resources', '## MCP resource servers\ngithub'],
+      ['mcp-resource-servers', '## MCP resource servers\ngithub'],
       ['mcp:github', '### MCP server: github\nGuidance'],
       ['plugin:ego-browser:rules', ''],
       ['bot-identity', 'You are Bot A.'],
@@ -992,6 +992,9 @@ test('createSystemPromptPinner never pins security/computer-use sections, explic
     sections: [
       { name: 'deployment:persona-prefix', text: 'Model A' },
       { name: 'computer-use:ds-bot', text: '' },
+      // Entering Plan Mode adds DSH's real `plan:policy` section mid-session:
+      // MUST enter surface node 0 directly (never deferred to runtime-context!).
+      { name: 'plan:policy', text: 'Plan mode active: read-only, do not execute commands or modify files.' },
       // Unloading templated plugin removes its section AND variables: MUST NOT be re-inserted!
       // Explicitly clearing literal plugin (`text: ''`) MUST clear node 0 immediately!
       { name: 'plugin:literal', text: '', interpolate: false },
@@ -999,26 +1002,51 @@ test('createSystemPromptPinner never pins security/computer-use sections, explic
     contexts: [],
   })
   assert.equal(turnedOff.sections.find(s => s.name === 'computer-use:ds-bot').text, '')
+  assert.equal(
+    turnedOff.sections.find(s => s.name === 'plan:policy')?.text,
+    'Plan mode active: read-only, do not execute commands or modify files.',
+    'plan:policy must reach node 0 directly on entering Plan Mode',
+  )
+  assert.equal(turnedOff.contexts.some(c => c.name === 'deferred-section:plan:policy'), false)
   assert.equal(turnedOff.sections.find(s => s.name === 'plugin:templated'), undefined, 'templated {{var}} section must never be re-inserted after plugin unload')
   assert.equal(turnedOff.sections.find(s => s.name === 'plugin:literal').text, '', 'explicit empty clear must retire pinned literal section immediately')
 })
 
-test('calibratedRetainTokens ignores usage spans crossed by request/header route or tool shifts', () => {
+test('calibratedRetainTokens ignores usage spans crossed or followed by real DSH header/prune/summary mutations', () => {
   const meter = { estimateMessage: m => Math.ceil((m.content?.[0]?.text?.length ?? 0) / 4) }
-  // Usage jumps from 55k to 135k (+80k), but a `request/header` sits in between (e.g. model switch
-  // or tool schema growth), so the two usage endpoints are NOT comparable -> scale stays 1.0!
-  const events = [
+
+  // 1) Intervening request/header between two usage snapshots -> not comparable -> stays 16k.
+  const headerEvents = [
     { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
     { seq: 1, type: 'request/header', data: { reason: 'model-switch' } },
     { seq: 2, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: '中'.repeat(160_000) }] } } },
     { seq: 3, type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 134_000 } } },
   ]
-  const session = {
-    seq: events.length,
+  const headerSession = {
+    seq: headerEvents.length,
     surface: { nodes: [0, 2, 3] },
-    eventAt: seq => events[seq],
+    eventAt: seq => headerEvents[seq],
     deriveEventMessage: ev => ev.data.message,
   }
-  const retain = calibratedRetainTokens({ usable: 196_608, check: 157_286, session, meter })
-  assert.equal(retain, 16_000, 'request/header boundary must prevent misattributing overhead jumps to text density')
+  assert.equal(calibratedRetainTokens({ usable: 196_608, check: 157_286, session: headerSession, meter }), 16_000)
+
+  // 2) Real DSH `compaction/prune` (`surfaceOp: { op: 'replace' }`) occurring AFTER the latest usage
+  //    record shrinks the surface messages below what `lastPrompt` measured -> MUST fall back to 16k!
+  const postPruneEvents = [
+    { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
+    { seq: 1, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: 'X'.repeat(160_000) }] } } },
+    { seq: 2, type: 'assistant/message', time: Date.now() - 5_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 134_000 } } },
+    { seq: 3, type: 'compaction/prune', surfaceOp: { op: 'replace' }, data: {} },
+  ]
+  const postPruneSession = {
+    seq: postPruneEvents.length,
+    surface: { nodes: [0, 1, 2] },
+    eventAt: seq => postPruneEvents[seq],
+    deriveEventMessage: ev => ev.data.message,
+  }
+  assert.equal(
+    calibratedRetainTokens({ usable: 196_608, check: 157_286, session: postPruneSession, meter }),
+    16_000,
+    'post-usage compaction/prune must invalidate density calibration and keep 16k budget',
+  )
 })
