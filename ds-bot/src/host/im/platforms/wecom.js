@@ -12,10 +12,12 @@ import { createDecipheriv } from 'node:crypto'
 import { chunkMarkdown } from '../format.js'
 import { createChatQueue, discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay } from './retry.js'
-
-// Loaded on first WeCom check or connect so plugin startup skips `ws` when unused.
-let wsModule
-const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
+// `ws` is unconditional here even in tests: the gateway matches Connection /
+// Upgrade case-sensitively and Node's built-in WebSocket lowercases them, so
+// there is no injected-socket path to preserve. `ws` also carries terminate(),
+// without which a blackholed gateway's close frame never finishes and every
+// reconnect would leave one more TCP socket open forever.
+import { loadWs, terminateSocket } from './socket.js'
 
 const WSS = 'wss://openws.work.weixin.qq.com'
 const TEXT_LIMIT = 4000
@@ -211,12 +213,6 @@ export default {
         for (const held of list) held.reject(error)
       }
       pending.clear()
-    }
-    const terminateSocket = (target, code, reason) => {
-      try {
-        if (typeof target?.terminate === 'function') target.terminate()
-        else target?.close?.(code, reason)
-      } catch { /* already gone */ }
     }
     const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
 

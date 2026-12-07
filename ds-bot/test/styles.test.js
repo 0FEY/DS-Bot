@@ -276,6 +276,19 @@ test('the panel strip and strip-less drawer top rows carry the shell window drag
   assert.match(drawer, /className: 'bt-subhead'[^}]*'data-window-drag': !hasStrip \|\| undefined/)
 })
 
+test('DSH Go drawer reserves the host chrome around Settings, the sidebar and the chat header', async () => {
+  const { module } = bench([])
+  const { botOwnCss, SHELL_CSS } = module.exports
+  const { DSH_SHELL_CSS, DSH_CONVERSATION_CSS } = await import('../src/client/styles-dsh.js')
+  for (const css of [SHELL_CSS, botOwnCss(SHELL_CSS)]) {
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-settings-layer\{top:max\(var\(--bt-chrome-top,0px\),var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\);bottom:max\(var\(--dsh-app-inset-bottom,0px\),env\(safe-area-inset-bottom,0px\)\)\}/)
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-settings\{width:100%;height:100%\}/)
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-ov-search\{flex-shrink:0\}/)
+  }
+  assert.match(DSH_SHELL_CSS, /:root\[data-dsh-app-layout="drawer"\] \.bt-leftcol\{--bt-lc-clear:max\(var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(DSH_CONVERSATION_CSS, /:root\[data-dsh-app-layout="drawer"\] header\[class\*="_header"\]:has\(\.bt-head\)\{padding-left:max\(0px,calc\(var\(--dsh-app-lead,0px\) - var\(--bt-chat-left,0px\)\)\)!important\}/)
+})
+
 test('dsh-mobile conversation header is opaque and catches hits without altering desktop', async () => {
   const { window, module } = bench([])
   const { botOwnCss, installCompiledStyles } = module.exports

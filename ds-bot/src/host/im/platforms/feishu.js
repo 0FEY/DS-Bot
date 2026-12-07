@@ -7,8 +7,9 @@
 // by PATCH. The tiny protobuf codec below implements only this frame shape.
 // Protocol ported from @larksuiteoapi/node-sdk (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { createChatQueue, discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import { createChatQueue, discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes, readJson } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
+import { closeOrTerminate, socketClass } from './socket.js'
 
 const TEXT_LIMIT = 4000
 const SOCKET_TIMEOUT = 30_000
@@ -279,6 +280,16 @@ export default {
     }
     let openFailures = 0
     let gatewayRefusals = 0
+    // The gateway endpoint lookup of one generation, aborted the moment that
+    // generation ends: without it stop() (or a superseding retry) left an
+    // unanswered fetch hanging until the server or the OS gave up on it, and
+    // its late answer could still steer a connection that no longer existed.
+    let endpointAbort
+    const supersedeEndpoint = () => {
+      endpointAbort?.abort()
+      endpointAbort = new AbortController()
+      return endpointAbort
+    }
     const pruneParts = (now = Date.now()) => {
       for (const [id, entry] of parts) {
         if (now - entry.at > PARTS_TTL_MS) parts.delete(id)
@@ -287,11 +298,12 @@ export default {
     const retry = (gen, error, delay = retryDelay(openFailures)) => {
       if (stopped || generation !== gen) return
       generation += 1
+      supersedeEndpoint()
       clearSocketTimers()
       pruneParts()
       const previous = socket
       socket = undefined
-      try { previous?.close(4001, 'reconnect') } catch { /* already gone */ }
+      closeOrTerminate(previous, 4001, 'reconnect')
       handlers.onStatus({ state: 'retrying', error })
       clearTimeout(reconnectTimer)
       reconnectTimer = setTimeout(() => { if (!stopped) void open() }, delay)
@@ -301,16 +313,70 @@ export default {
     const open = async () => {
       if (stopped) return
       const gen = ++generation
+      const endpoint = supersedeEndpoint()
       let url
       let pingEvery = 90_000
       try {
-        const answer = await postAppCredentials(env, `${apiBase(env, fields)}/callback/ws/endpoint`,
-          { AppID: appId, AppSecret: appSecret }, { locale: 'zh', 'user-agent': 'DS-Bot' })
-        const body = await answer.json().catch(() => ({}))
+        // The endpoint lookup is bounded end to end: both stop() and a
+        // superseding generation abort it through the parent signals, while
+        // fetchWithDeadline's own timer covers the response headers AND the
+        // body read — a bare stopping signal used to bypass the timeout
+        // entirely, so a server that accepted the request and stalled (even
+        // after flushing headers and a partial JSON body) hung the connection
+        // in connecting until stop().
+        const endpointAnswer = await fetchWithDeadline(
+          env.fetch,
+          `${apiBase(env, fields)}/callback/ws/endpoint`,
+          {
+            method: 'POST',
+            redirect: 'manual',
+            headers: { 'content-type': 'application/json', locale: 'zh', 'user-agent': 'DS-Bot' },
+            body: JSON.stringify({ AppID: appId, AppSecret: appSecret }),
+            signal: AbortSignal.any([stopping.signal, endpoint.signal]),
+          },
+          async (answer, deadlineSignal) => {
+            // An unexpected redirect means the credentials were forwarded to
+            // a stranger: refused permanently, like postAppCredentials.
+            if (answer.status >= 300 && answer.status < 400) {
+              const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
+              error.status = answer.status
+              error.permanent = true
+              throw error
+            }
+            // A permanent refusal is decided by the status line alone: when
+            // the body read itself fails or is truncated, the 4xx must not
+            // fall back to the generic retry path — re-authenticating against
+            // a definitive rejection only stalls the connection in retrying
+            // forever. The same permanent error the parsed path raises below
+            // is rethrown here, without the message the body never delivered.
+            let parsed
+            try {
+              parsed = await readJson(answer, { allowInvalid: true, signal: deadlineSignal })
+            } catch (error) {
+              if (answer.status >= 400 && answer.status < 500 && answer.status !== 429) {
+                const refused = new Error(`Feishu answered ${answer.status}`)
+                refused.status = answer.status
+                refused.permanent = true
+                throw refused
+              }
+              throw error
+            }
+            if (answer.ok && !parsed.ok) {
+              throw new Error(`Feishu returned an invalid JSON endpoint response (HTTP ${answer.status})`)
+            }
+            return {
+              ok: answer.ok,
+              status: answer.status,
+              body: parsed.value && typeof parsed.value === 'object' ? parsed.value : {},
+            }
+          },
+          fetchTimeoutOf(env),
+        )
+        const { ok, status, body } = endpointAnswer
         url = body.data?.URL
-        if (!answer.ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
+        if (!ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
           const deniedByPolicy = isPolicyDenial(body.msg)
-          if (deniedByPolicy && answer.status === 200 && body.code === undefined) {
+          if (deniedByPolicy && status === 200 && body.code === undefined) {
             const delay = GATEWAY_RETRY_DELAYS[gatewayRefusals]
             if (delay !== undefined) {
               if (stopped || generation !== gen) return
@@ -319,10 +385,10 @@ export default {
               return
             }
           }
-          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${answer.status}`)
+          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${status}`)
           const error = new Error(deniedByPolicy || body.code === undefined ? reason : `${reason} (code ${body.code})`)
-          error.status = answer.status
-          error.permanent = answer.ok || (answer.status >= 400 && answer.status < 500 && answer.status !== 429)
+          error.status = status
+          error.permanent = ok || (status >= 400 && status < 500 && status !== 429)
           throw error
         }
         pingEvery = pingInterval(body.data?.ClientConfig?.PingInterval) ?? pingEvery
@@ -343,7 +409,11 @@ export default {
       try {
         const id = Number(new URL(url).searchParams.get('service_id') ?? 0)
         service = Number.isSafeInteger(id) && id >= 0 ? id : 0
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         next.binaryType = 'arraybuffer'
         socket = next
       } catch (error) {
@@ -558,7 +628,7 @@ export default {
         parts.clear()
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* not open */ }
+        closeOrTerminate(previous, 1000, 'stop')
       },
     }
   },
@@ -630,12 +700,13 @@ function imageMediaType(bytes) {
   throw new Error('Feishu returned an unsupported image format')
 }
 
-async function postAppCredentials(env, url, payload, headers = {}) {
+async function postAppCredentials(env, url, payload, headers = {}, { signal } = {}) {
   const response = await env.fetch(url, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(payload),
+    ...(signal !== undefined ? { signal } : {}),
   })
   if (response.status >= 300 && response.status < 400) {
     void response.body?.cancel().catch(() => {})

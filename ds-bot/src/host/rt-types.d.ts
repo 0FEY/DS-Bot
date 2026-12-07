@@ -540,6 +540,8 @@ export interface HostRuntime {
   findRooms: any
   /** @owner src/host/groups.js */
   finishLateRoomExchange: any
+  /** @owner src/host/tools.js */
+  flushPendingToolMasks: any
   /** @owner src/host/folders.js */
   folderAt: any
   /** @owner src/host/folders.js */
@@ -1258,6 +1260,8 @@ export interface HostRuntime {
   redactGroupVaultArgument: any
   /** @owner src/host/secrets.js */
   redactSecrets: any
+  /** @owner src/host/parts.js */
+  redriveInbox: any
   /** @owner src/host/btw.js, src/host/side.js, src/host/store.js (legacy overwrite) */
   refresh: any
   /** @owner src/host/computer/index.js */

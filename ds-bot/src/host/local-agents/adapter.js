@@ -176,6 +176,7 @@ const EXIT_RETRIED = Symbol('exit retried')
 const EXIT_ORPHANED = Symbol('exit orphaned')
 const positiveInt = value => (Number.isSafeInteger(value) && value > 0 ? value : undefined)
 const nonNegativeInt = value => (Number.isSafeInteger(value) && value >= 0 ? value : undefined)
+const nonNegativeMs = value => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined)
 
 export class LocalAgentAdapter extends LlmAdapter {
   // deps: {rt, findExecutable, spawnEngine(kind,route,engine), record(sessionId),
@@ -635,6 +636,16 @@ export class LocalAgentAdapter extends LlmAdapter {
     }
     const idleCloseMs = this.deps.idleCloseMs ?? IDLE_CLOSE_MS
     const activeToolCloseMs = Math.max(idleCloseMs, this.deps.activeToolCloseMs ?? ACTIVE_TOOL_CLOSE_MS)
+    // An engine whose CLI retries a dead model stream quietly (Antigravity waits
+    // out its own ten-minute timeout, then backs off and retries without an ACP
+    // update) gets turnIdleGraceMs past the idle deadline for a running prompt
+    // with no active tool; the idle session close and the active-tool deadline
+    // stay as they are. An injected idleCloseMs scales the whole timeline for a
+    // test, so the spec grace applies only at the production idle deadline unless
+    // the test injects turnIdleGraceMs itself.
+    const depGrace = nonNegativeMs(this.deps.turnIdleGraceMs)
+    const graceMs = depGrace ?? (this.deps.idleCloseMs === undefined ? nonNegativeMs(live.spec?.turnIdleGraceMs) ?? 0 : 0)
+    const turnIdleMs = idleCloseMs + graceMs
     let quietMs = 0
     let toolWasRunning = false
     const arm = (ms) => {
@@ -655,6 +666,10 @@ export class LocalAgentAdapter extends LlmAdapter {
         }
         if (running && !toolRunning && toolWasRunning) {
           live.scheduleIdle()
+          return
+        }
+        if (running && !toolRunning && quietMs < turnIdleMs) {
+          arm(Math.min(idleCloseMs, turnIdleMs - quietMs))
           return
         }
         const error = running

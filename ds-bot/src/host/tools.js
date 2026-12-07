@@ -2316,10 +2316,104 @@ export function install(rt) {
     }
   }
 
-  const flushScheduledReapply = () => {
+  const burstConnectorOff = new Map()
+  const burstPluginRules = new Map()
+  let knownGlobalTools
+
+  const clearBurstRuleCaches = () => {
+    burstConnectorOff.clear()
+    burstPluginRules.clear()
+  }
+
+  const addIncrementalDenials = (agent, names, lifts, denied) => {
+    if (names.length === 0) return
+    try {
+      const lift = runSelfToolOp(() => agent.ctx.tools.restrict({ deny: names }))
+      if (typeof lift === 'function') lifts.push(lift)
+      for (const name of names) denied.add(name)
+    } catch {
+      for (const name of names) {
+        try {
+          const lift = runSelfToolOp(() => agent.ctx.tools.restrict({ deny: [name] }))
+          if (typeof lift === 'function') lifts.push(lift)
+          denied.add(name)
+        } catch { /* a scoped name cannot be restricted via inherited deny */ }
+      }
+    }
+  }
+
+  // Synchronously deny newly added global tools on each scoped Bot whose
+  // connector, plugin, or task rules cover them, without walking any Bot's
+  // schemas. Keeps the full reapply pass coalesced per burst while ensuring
+  // turned-off connector or denied plugin tools are never visible in scoped
+  // schema reads or pre-queued SystemPrompt.assemble() calls (#3000).
+  const syncMaskAddedGlobalTools = () => {
+    const current = toolNamesOf(ctx, undefined)
+    if (current === undefined) {
+      knownGlobalTools = undefined
+      return
+    }
+    const before = knownGlobalTools
+    knownGlobalTools = current
+    const added = before === undefined
+      ? [...current]
+      : [...current].filter(name => !before.has(name))
+    if (added.length === 0) return
+    withToolMutation(undefined, () => {
+      for (const [id, held] of scoped.entries()) {
+        const agent = held.agent
+        if (agent === undefined || isAgentInactive(agent) || typeof agent.ctx?.tools?.restrict !== 'function') continue
+        const fresh = added.filter(name => !held.added?.has(name))
+        if (fresh.length === 0) continue
+        const botId = rt.selfOf(id)
+        try {
+          if (!burstConnectorOff.has(botId)) {
+            const raw = rt.connectorOffFor?.(botId) ?? []
+            burstConnectorOff.set(botId, raw.length === 0 ? raw : raw.filter(Boolean))
+          }
+          const prefixes = burstConnectorOff.get(botId)
+          if (prefixes.length > 0 && !maskingConnectors.has(agent)) {
+            const denied = (held.connectorDenied ??= new Set())
+            const toDeny = fresh.filter(name => !denied.has(name) && prefixes.some(prefix => name.startsWith(prefix)))
+            addIncrementalDenials(agent, toDeny, (held.connectorLifts ??= []), denied)
+          }
+          if (!burstPluginRules.has(botId)) {
+            const rules = rt.pluginDeniedRules?.(botId)
+            const rawPrefixes = rules?.prefixes ?? []
+            const pluginPrefixes = rawPrefixes.length === 0 ? rawPrefixes : rawPrefixes.filter(Boolean)
+            const exact = new Set(rules?.exact ?? [])
+            const protectedTools = rules?.protectedTools ?? new Set()
+            burstPluginRules.set(botId, { prefixes: pluginPrefixes, exact, protectedTools })
+          }
+          const { prefixes: pluginPrefixes, exact, protectedTools } = burstPluginRules.get(botId)
+          if ((pluginPrefixes.length > 0 || exact.size > 0) && !maskingPlugins.has(agent)) {
+            const denied = (held.pluginDenied ??= new Set())
+            const toDeny = fresh.filter(name => !denied.has(name) && (exact.has(name)
+              || (!protectedTools.has(name) && pluginPrefixes.some(prefix => name.startsWith(prefix)))))
+            addIncrementalDenials(agent, toDeny, (held.pluginLifts ??= []), denied)
+          }
+          if (isTaskGlobalMasked(id) && !maskingTaskGlobals.has(agent)) {
+            const denied = (held.taskGlobalDenied ??= new Set())
+            const toDeny = fresh.filter(name => !denied.has(name) && TASK_HIDDEN_GLOBAL_TOOLS.includes(name))
+            addIncrementalDenials(agent, toDeny, (held.taskGlobalLifts ??= []), denied)
+          }
+        } catch (error) {
+          rt.warn('ds-bot: new tool mask failed: %s', error)
+        }
+      }
+    }, { notify: false })
+  }
+
+  // Drop the scheduled flag before the pass so tools/change during it can re-arm
+  // a follow-up. An external change while `reapplying` sets `reapplyQueued`
+  // instead, and that pass loops until clean rather than waiting for this
+  // microtask. Read/assemble entry points call this synchronously so callers
+  // never observe the unmasked window between the burst and the microtask.
+  const flushPendingToolMasks = () => {
     if (!reapplyScheduled) return
     reapplyScheduled = false
     if (isContextDisposing()) {
+      clearBurstRuleCaches()
       externalToolsChanged = false
       return
     }
@@ -2330,7 +2424,7 @@ export function install(rt) {
     externalToolsChanged = true
     if (reapplyScheduled) return
     reapplyScheduled = true
-    queueMicrotask(flushScheduledReapply)
+    queueMicrotask(flushPendingToolMasks)
   }
 
   const createServedReader = (agent) => {
@@ -2590,11 +2684,10 @@ export function install(rt) {
     })
   }
 
-  const isConnectorDeniedTool = (botId, name) => {
-    if (!botId) return false
-    const prefixes = rt.connectorOffFor?.(botId) ?? []
-    return prefixes.some(prefix => prefix && name.startsWith(prefix))
-  }
+  const connectorPrefixesFor = botId => botId ? (rt.connectorOffFor?.(botId) ?? []) : []
+  const matchesConnectorPrefix = (name, prefixes) =>
+    typeof name === 'string' && prefixes.some(prefix => prefix && name.startsWith(prefix))
+  const isConnectorDeniedTool = (botId, name) => matchesConnectorPrefix(name, connectorPrefixesFor(botId))
 
   // Tools joined after the first scoping (mail tools appear when the first
   // account is added) register into every held Agent and are offered once.
@@ -3082,6 +3175,7 @@ export function install(rt) {
   let reapplying = false
   let reapplyQueued = false
   const reapplyToolMasks = () => {
+    clearBurstRuleCaches()
     reapplyScheduled = false
     if (isContextDisposing()) {
       reapplyQueued = false
@@ -3188,6 +3282,16 @@ export function install(rt) {
       }
       return
     }
+    // External change: self-originated register/restrict already consumed a
+    // credit above. If a mask pass is in flight, mark dirty and let that pass
+    // loop until clean so already-visited Bots still see the new tool. Otherwise
+    // coalesce into one microtask; flushPendingToolMasks closes the window.
+    if (reapplying) {
+      externalToolsChanged = true
+      reapplyQueued = true
+      return
+    }
+    if (scoped.size > 0) syncMaskAddedGlobalTools()
     scheduleReapplyToolMasks()
   })
   ctx.tools.guard((exec) => {
@@ -3220,14 +3324,50 @@ export function install(rt) {
   })
   ctx.on('agent/created', async ({ agent, signal }) => {
     try {
+      flushPendingToolMasks()
       signal?.throwIfAborted?.()
       await rt.load()
       signal?.throwIfAborted?.()
+      flushPendingToolMasks()
       hideBotUnusedTools(agent)
       scoped.get(agent?.session?.id)?.unlisted?.clear()
     } catch (error) {
       rt.warn('ds-bot: hiding %s on agent/created failed: %s', HIDDEN_TOOLS.join(', '), error)
     }
+  })
+
+  ctx.on('agent/pre-step', async function flushToolMasks(_payload, next) {
+    flushPendingToolMasks()
+    return next()
+  })
+
+  const systemPrompt = ctx.get?.('systemPrompt') ?? ctx.systemPrompt
+  const assemblyToolSets = new WeakMap()
+  // DSH reads the assembly's tool set after prompt variables and before the
+  // presentation waterfall. Keep registered names intact for toolOrder.
+  systemPrompt?.variable?.('ds_bot_connector_scope', (context) => {
+    const { agent, scope } = context
+    const previous = assemblyToolSets.get(context)
+    const toolSet = previous?.filtered === context.toolSet ? previous?.original : context.toolSet
+    if (previous !== undefined) {
+      context.toolSet = toolSet
+      assemblyToolSets.delete(context)
+    }
+    const id = scope?.session?.id ?? agent?.session?.id ?? agent?.id
+    if (scope === undefined || !rt.isBotSession(id)) return
+    const prefixes = connectorPrefixesFor(rt.selfOf(id))
+    if (!prefixes.some(Boolean)) return
+    if (typeof ctx.tools.definitions !== 'function') return
+    const filtered = {
+      dispose() {},
+      view(viewScope) {
+        if (viewScope !== scope) return new Map()
+        const tools = ctx.tools.definitions(scope, toolSet)
+        return new Map(tools.filter(tool => !matchesConnectorPrefix(tool.name, prefixes)).map(tool => [tool.name, tool]))
+      },
+    }
+    context.toolSet = filtered
+    assemblyToolSets.set(context, { original: toolSet, filtered })
   })
 
   const filterAssembled = (agent, id, assembled) => {
@@ -3287,11 +3427,13 @@ export function install(rt) {
   }, 'ds-bot: system prompt and tool prefix pinners')
 
   ctx.on('system-prompt/assemble', async function scopeTeamTools(_assembly, context, next) {
+    flushPendingToolMasks()
     const agent = context?.agent
     if (agent === undefined) return next()
     const id = agent.session?.id ?? agent.id
     try {
       await rt.load()
+      flushPendingToolMasks()
       hideBotUnusedTools(agent)
     } catch (error) {
       rt.warn('ds-bot: scoping the tools of %s failed: %s', id, error)
@@ -3338,9 +3480,14 @@ export function install(rt) {
   const resolvedSchemas = new WeakMap()
   const pinnedToolRequests = new WeakSet()
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
+    flushPendingToolMasks()
     if (rt.isCacheAffinityRewritten?.(options) || pinnedToolRequests.has(options) || !Array.isArray(options.tools)) return next()
-    let changed = false
-    let tools = options.tools.map((tool) => {
+    // A connector can be switched off after the Agent captured its tools.
+    const prefixes = rt.isBotSession(options.sessionId) ? connectorPrefixesFor(rt.selfOf(options.sessionId)) : []
+    const hasDisabledConnectors = prefixes.some(Boolean)
+    const enabled = hasDisabledConnectors ? options.tools.filter(tool => !matchesConnectorPrefix(tool?.name, prefixes)) : options.tools
+    let changed = enabled.length !== options.tools.length
+    let tools = enabled.map((tool) => {
       if (tool === null || typeof tool !== 'object' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
       const connector = tool.name?.startsWith('mcp__') === true
       const cache = connector ? plainSchemas : resolvedSchemas
@@ -3366,9 +3513,13 @@ export function install(rt) {
       const liveAgent = ctx.get?.('agents')?.get?.(sid)
       if (liveAgent?.session !== undefined) {
         const routeKey = `${options.provider ?? ''}/${options.model ?? ''}`
+        const sessionHidden = rt.hiddenSessionTools?.(sid)
+        const hidden = hasDisabledConnectors
+          ? { has: name => sessionHidden?.has(name) === true || matchesConnectorPrefix(name, prefixes) }
+          : sessionHidden
         const stabilized = toolCatalogPinner.stabilize(liveAgent.session, sid, tools, {
           routeKey,
-          hidden: rt.hiddenSessionTools?.(sid),
+          hidden,
         })
         if (stabilized.changed) {
           tools = stabilized.tools
@@ -3611,6 +3762,7 @@ export function install(rt) {
     addTeamTool,
     removeTeamTool,
     reapplyToolMasks,
+    flushPendingToolMasks,
     resumePausedWork,
     cancelWorkByUser,
   })
