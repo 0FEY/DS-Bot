@@ -2181,6 +2181,40 @@ test('(real ReactLoopAgent) two consecutive pre-upgrade notices ahead of a real 
   assert.equal(rig.eventsOf('g1').filter(ev => ev.type === 'turn/start').length, 3, 'exactly three turns with no stray empty wakeup')
 })
 
+test('(real ReactLoopAgent) redriveInbox moving a group report-back post behind a rejected schedule notice never cancels its pending report', async (t) => {
+  // Regression for Devin Review on PR #3396: when redriveInbox() removes and re-sends
+  // a queued group post (`source: { kind: 'ds-bot', role: 'post', ... }`), the discard
+  // listener in bot-tasks.js must honor rt.isMovingInboxMessage(message.id) instead of
+  // calling rt.roomRelayDiscarded() and marking the pending report stopped/neverStarted.
+  const rig = await createRealRelayRig(t, { streamHandler: plainTextStream })
+  const agent = await rig.registerSession('g1')
+  const discardedReports = []
+  const origRelayDiscarded = rig.rt.roomRelayDiscarded
+  rig.rt.roomRelayDiscarded = (src, sid) => {
+    discardedReports.push({ src, sid })
+    return origRelayDiscarded?.(src, sid)
+  }
+
+  const reportPost = createUserMessage({
+    content: [{ type: 'text', text: '[Chief] Please review the launch plan.' }],
+    source: { kind: 'ds-bot', role: 'post', roomId: 'g1', fromBotId: 'm1', workId: 'work-report-1', reportId: 'report-1' },
+  })
+
+  agent.followup(realReminder('first task'))
+  agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [realNotice('notice-before-post')] })
+  agent.session.append('agent/inbox/spliced', { target: 'next-turn', start: 1, inserted: [reportPost] })
+  assert.equal(agent.inbox.nextTurn.length, 2)
+
+  await settle(() => rig.eventsOf('g1').filter(ev => ev.type === 'turn/end').length >= 3, 5000, 'the queued report-back post must be re-driven and complete')
+
+  assert.deepEqual(discardedReports, [], 'moving a post inside redriveInbox must never invoke roomRelayDiscarded')
+  const calls = rig.llmCalls.filter(call => call.sessionId === 'g1')
+  assert.equal(calls.length, 2)
+  const secondText = calls[1].options.messages.filter(m => m.role === 'user').map(m => textOf(m.content)).join('\n')
+  assert.ok(secondText.includes('Please review the launch plan.'), 'the report-back post still runs after re-drive')
+  assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0)
+})
+
 test('(real ReactLoopAgent, real dsh-time-context) after a plain-text step, a mid-turn collapse adds 0 steps when the clock is not due and at most 1 clock-only step when it is due', async (t) => {
   // 1. Clock NOT due (refreshIntervalMs: 60_000): enter:[] hits dsh-agent-loop's
   //    empty-batch break so the plain-text turn ends with 0 extra model steps.
