@@ -3883,7 +3883,7 @@ export function install(rt) {
     if (typeof id === 'string' && id !== '') autoSwitchChains.delete(id)
   }
 
-  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
+  function startSwitch(agent, { idle = false, resume = false, carry = [], carriedIds, info, joined, overflow = false, contentBlocked = false, blockedRoomSeq: recoveryRoomSeq, manualClean = false, runtimeLost = false, toolHistoryRepair = false, failed, bare = false, folder = false, cutoff = false, engine = false, preset = false, hard = overflow || contentBlocked || manualClean || runtimeLost || toolHistoryRepair || folder || engine || cutoff || preset } = {}) {
     const place = placeOf(agent.id)
     if (place === undefined || switches.has(agent.id) || readOnly()) return false
     if (idle && !isAgentIdle(agent)) return false
@@ -3895,7 +3895,11 @@ export function install(rt) {
       }
     }
     const resumeOrigin = resume || place.botId === undefined ? rt.holdImOrigin?.(agent.id) : undefined
-    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, manualClean, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
+    let blockedRoomSeq
+    if (contentBlocked && place.roomId !== undefined) {
+      blockedRoomSeq = Number.isSafeInteger(recoveryRoomSeq) ? recoveryRoomSeq : rt.roomOf(place.roomId)?.seq
+    }
+    const job = { ...place, carry: [...carry], carriedIds: new Set(carriedIds ?? []), info, joined, resume, resumeOrigin, overflow, contentBlocked, blockedRoomSeq, manualClean, runtimeLost, toolHistoryRepair, failed, bare, folder, engine, preset, hard, cutoff, since: Date.now() }
     switches.set(agent.id, job)
     const done = runSwitch(agent, job)
       .catch(error => {
@@ -4425,8 +4429,9 @@ export function install(rt) {
         room.sessions[bot.id] = freshId
         if (job.contentBlocked === true && Number.isSafeInteger(room.seq)) {
           // The provider did not identify which earlier group line it rejected.
+          const anchorSeq = Number.isSafeInteger(job.blockedRoomSeq) ? Math.min(room.seq, job.blockedRoomSeq) : room.seq
           room.seen ??= {}
-          room.seen[bot.id] = Math.max(room.seen[bot.id] ?? 0, room.seq)
+          room.seen[bot.id] = Math.max(room.seen[bot.id] ?? 0, anchorSeq)
         }
       } else if (!foregroundRecovery) {
         pushThreadPart(bot, agent.id, freshId, segment)
@@ -6604,6 +6609,7 @@ export function install(rt) {
     const isCurrent = () => place?.botId === bot.id && threadTargetOf(targetId, place) === targetId
     if (!isCurrent()) throw new Error('Unknown conversation part')
     if (switches.has(targetId)) throw new Error('This conversation is already moving to a new part')
+    const blockedRoomSeq = place.roomId !== undefined ? rt.roomOf(place.roomId)?.seq : undefined
     const agent = await rt.resolveAgent(targetId)
     if (!isAgentIdle(agent)) throw new Error('Wait for the current turn to finish before starting a new part')
     const end = lastTurnEnd(agent)
@@ -6646,7 +6652,7 @@ export function install(rt) {
     const moved = manualClean
       ? await startSwitch(agent, { hard: true, idle: true, manualClean: true, bare: true, resume: false })
       : contentBlocked
-        ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, bare: true, resume: false })
+        ? await startSwitch(agent, { hard: true, idle: true, contentBlocked: true, blockedRoomSeq, bare: true, resume: false })
         : await startSwitch(agent, { hard: true, idle: true, overflow, contentBlocked, toolHistoryRepair: toolHistoryBroken, bare: !toolHistoryBroken, resume: false })
     if (moved !== true) throw new Error('Could not start a new part right now')
     if (bot.failures?.[targetId] !== undefined) {

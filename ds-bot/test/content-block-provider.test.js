@@ -71,6 +71,19 @@ test('local CLI policy refusals report input blocks without matching ordinary CL
   }
 })
 
+test('local CLI ignores quoted refusal lines inside a multiline failure', () => {
+  const refusal = 'Your prompt was blocked by the safety system.'
+  for (const message of [
+    `The command failed. Last output:\n${refusal}\nProcess exited with code 1.`,
+    `Error:\n${refusal}`,
+  ]) {
+    const error = { code: 'LOCAL_AGENT_ERROR', message }
+    assert.equal(normalizeFailureCode(error), 'LOCAL_AGENT_ERROR')
+    assert.equal(isContentModerationFailure(error), false)
+  }
+  assert.equal(normalizeFailureCode({ code: 'LOCAL_AGENT_ERROR', message: `Internal error\r\n${refusal}` }), 'INPUT_CONTENT_BLOCKED')
+})
+
 test('the pinned OpenAI-compatible adapter exposes a content inspection block, not a generic repairable 400', async t => {
   const gateway = createServer(async (request, response) => {
     let body = ''

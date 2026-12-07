@@ -4430,6 +4430,28 @@ test('Codex reports a local agent exit when closed during executable discovery',
   assert.equal(engine.peer, undefined)
 })
 
+for (const [label, detail, code, status] of [
+  ['policy enum', { message: 'Request declined', codexErrorInfo: 'usagePolicyViolation' }, 'INPUT_CONTENT_BLOCKED'],
+  ['tagged policy enum', { message: 'Request declined', codexErrorInfo: { usagePolicyViolation: {} } }, 'INPUT_CONTENT_BLOCKED'],
+  ['documented policy enum', { message: 'Request declined', codexErrorInfo: 'misalignmentPolicyViolation' }, 'INPUT_CONTENT_BLOCKED'],
+  ['non-refusal policy enum', { message: 'Request declined', codexErrorInfo: 'policyCapacityUnavailable' }, 'LOCAL_AGENT_ERROR'],
+  ['nested code', { message: 'Request declined', error: { code: 'usage_policy_violation' } }, 'INPUT_CONTENT_BLOCKED'],
+  ['additional details', { message: 'Request declined', additionalDetails: 'Your prompt was rejected due to our content policy.' }, 'INPUT_CONTENT_BLOCKED'],
+  ['nested 403', { message: 'Your prompt was rejected due to our content policy.', codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 403 } } }, 'LOCAL_AGENT_ERROR', 403],
+  ['direct 500', { message: 'Your prompt was rejected due to our content policy.', httpStatusCode: 500 }, 'LOCAL_AGENT_ERROR', 500],
+]) {
+  test(`Codex completed failure preserves ${label}`, async (t) => {
+    const adapter = makeAdapter({ codexArgs: ['--turn-error', JSON.stringify(detail)] })
+    t.after(() => adapter.dispose())
+    const stream = adapter.stream(options('s1', [user('m1', 'hello')], { provider: 'local-codex-cli' }))
+    await assert.rejects(collect(stream), error => {
+      assert.equal(error.code, code)
+      assert.equal(error.failure?.status, status)
+      return true
+    })
+  })
+}
+
 test('ACP classifies a definite input policy block at the source', async (t) => {
   const text = 'Your prompt was rejected due to our content policy.'
   for (const [detail, code] of [

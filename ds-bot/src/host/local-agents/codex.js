@@ -259,8 +259,11 @@ export class CodexEngine {
         thread.completedTurnId = turnId
         this.clearActiveTools(thread, turnId)
         if (turnId === undefined || thread.turnId === turnId) thread.turnId = undefined
-        if (turn.status === 'failed') thread.push({ type: 'error', error: new Error(turn.error?.message ?? 'the turn failed'), turnId })
-        else thread.push({ type: 'done', reason: 'stop', turnId })
+        if (turn.status === 'failed') {
+          const error = new Error(turn.error?.message ?? 'the turn failed')
+          if (turn.error !== null && typeof turn.error === 'object') error.data = turn.error
+          thread.push({ type: 'error', error, turnId })
+        } else thread.push({ type: 'done', reason: 'stop', turnId })
         break
       }
       case 'turn/failed':

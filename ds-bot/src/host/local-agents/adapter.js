@@ -3384,7 +3384,7 @@ function toLlmError(error, live) {
   const upstream = [error?.data?.error, error?.data].filter(value => value !== null && typeof value === 'object' && !Array.isArray(value))
   const text = [...new Set([errorText(error), ...upstream.flatMap(value => [value.message, value.detail]).filter(nonEmptyString)])].join('\n')
   const upstreamCode = upstream.map(value => value?.code).find(nonEmptyString)
-  const status = [...upstream, error].map(value => value?.status).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
+  const status = upstream.map(value => httpStatusOfError(value, '')).find(value => Number.isInteger(value) && value >= 100 && value <= 599)
     ?? httpStatusOfError(error, text)
   // Classify auth and explicit rate-limit/quota (including TPM "too many tokens per minute")
   // BEFORE context-window overflow so rate limits never trigger an unnecessary part switch.
@@ -3401,6 +3401,7 @@ function toLlmError(error, live) {
   })
   const localFailure = normalizeFailureCode({
     code: 'LOCAL_AGENT_ERROR', message: text, status,
+    data: error?.data,
     providerCode: upstreamCode ?? error?.code, errorCode: error?.errorCode,
     type: upstream.map(value => value.type).find(nonEmptyString) ?? error?.type,
     error: error?.data?.error ?? error?.error,
