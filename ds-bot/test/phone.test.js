@@ -687,8 +687,7 @@ test('tailscale serve ownership persists in phone.json and recovers the ephemera
   await run1.rt.phoneEndpoint('phone-set', { mode: 'tailscale', tailscale: { useServe: true, servePort: 8443, localPort: 0 }, on: true })
   const view1 = await until(async () => run1.rt.phoneView(), v => v.status === 'online')
   const target1 = `http://127.0.0.1:${view1.listening.port}`
-  assert.equal(phoneJson(home).tailscaleServeOwned?.servePort, 8443)
-  assert.deepEqual(phoneJson(home).tailscaleServeOwned?.targets, [target1])
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned, { byPort: { '8443': [target1] } })
   assert.deepEqual(fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: target1 })
 
   // Unclean exit: teardown never runs its `serve off`, so the `--bg` route and the
@@ -715,7 +714,7 @@ test('tailscale serve ownership persists in phone.json and recovers the ephemera
     { Proxy: target2 },
     'the stale ephemeral-port route is replaced instead of blocking recovery',
   )
-  assert.deepEqual(phoneJson(home).tailscaleServeOwned, { servePort: 8443, targets: [target2] }, 'the record collapses to the live target')
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned, { byPort: { '8443': [target2] } }, 'the record collapses to the live target')
 
   // A clean stop removes the route and clears the record.
   await run2.ctx.dispose()
@@ -725,8 +724,7 @@ test('tailscale serve ownership persists in phone.json and recovers the ephemera
 
 test('a foreign or off-port serve route still blocks recovery despite a persisted ownership record', async (t) => {
   // The user replaced `/` with their own app while DS Bot was down: the persisted
-  // record must never authorize overwriting it, and the record is dropped because
-  // the bridge's own routes are confirmed gone.
+  // record must never authorize overwriting it.
   const homeForeign = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-foreign-'))
   t.after(() => rmSync(homeForeign, { recursive: true, force: true, maxRetries: 5 }))
   writeServeOwner(homeForeign, { tailscaleServeOwned: { servePort: 8443, targets: ['http://127.0.0.1:40001'] } })
@@ -804,11 +802,34 @@ test('a rejected tailscale serve write preserves the stale route and the persist
     'stop after the rejection never deletes the untouched previous-generation target',
   )
   const record = phoneJson(home).tailscaleServeOwned
-  assert.equal(record?.servePort, 8443)
-  assert.equal(record?.targets?.length, 2)
-  assert.ok(record.targets.includes('http://127.0.0.1:40001'), 'the stale target stays recorded so the next retry can still adopt it')
+  const targets8443 = record?.byPort?.['8443']
+  assert.equal(targets8443?.length, 2)
+  assert.ok(targets8443.includes('http://127.0.0.1:40001'), 'the stale target stays recorded so the next retry can still adopt it')
   assert.ok(
-    record.targets.some(target => target !== 'http://127.0.0.1:40001' && /^http:\/\/127\.0\.0\.1:\d+$/.test(target)),
+    targets8443.some(target => target !== 'http://127.0.0.1:40001' && /^http:\/\/127\.0\.0\.1:\d+$/.test(target)),
     'the new ephemeral target was recorded before the write, so a crash at any point stays recoverable',
   )
+})
+
+test('switching serve ports after an unclean exit preserves the old port ownership record for later recovery', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-serve-port-switch-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  // Legacy single-port record for 8443 survives migration into per-port storage when starting on 8444.
+  writeServeOwner(home, {
+    tailscale: { useServe: true, servePort: 8444, localPort: 0, publicUrl: '' },
+    tailscaleServeOwned: { servePort: 8443, targets: ['http://127.0.0.1:40001'] },
+  })
+  const fake = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:40001' } } } } },
+  })
+  const run1 = tailscaleHarness(t, home, fake.execFileFn)
+  await until(async () => run1.rt.phoneView(), v => v.status === 'online')
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned?.byPort?.['8443'], ['http://127.0.0.1:40001'], 'starting on 8444 preserves 8443 ownership record')
+
+  // Switching back to 8443 still recognizes and replaces the stale 40001 route.
+  await run1.rt.phoneEndpoint('phone-set', { mode: 'tailscale', tailscale: { useServe: true, servePort: 8443, localPort: 0 }, on: true })
+  const viewBack = await until(async () => run1.rt.phoneView(), v => v.status === 'online' && v.tailscale?.servePort === 8443)
+  const targetBack = `http://127.0.0.1:${viewBack.listening.port}`
+  assert.deepEqual(fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: targetBack })
+  assert.deepEqual(phoneJson(home).tailscaleServeOwned, { byPort: { '8443': [targetBack] } })
 })

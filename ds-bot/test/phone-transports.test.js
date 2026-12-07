@@ -883,3 +883,88 @@ test('TailscaleServeBridge still refuses foreign `/` apps despite previousTarget
   // The bridge trusts previousTargets to belong to its own serve port; binding the
   // persisted record to its port is the host's job (covered in phone.test.js).
 })
+
+test('TailscaleServeBridge rejects non-loopback previousTargets, skips onBeforeWrite on pre-existing matching routes, guards foreground teardown, and awaits in-flight timed-out writes on stop', async () => {
+  // 1. Malformed/external previousTargets (e.g. https://example.com) must never authorize overwriting `/`.
+  const extFake = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'https://example.com' } } } } },
+  })
+  const extBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 40002,
+    execFileFn: extFake.execFileFn,
+    previousTargets: ['https://example.com', 'http://localhost:40001', 'http://127.0.0.1:99999'],
+  })
+  await assert.rejects(() => extBridge.start(), /already serves another app at \//)
+  assert.deepEqual(serveCallsOnly(extFake.state), [['serve', 'status', '--json']])
+
+  // 2. Rejected write over a pre-existing matching route must NOT invoke onBeforeWrite (never claims operator route).
+  const preEvents = []
+  const preFake = makeFakeTailscale({
+    config: { TCP: { 8443: { HTTPS: true } }, Web: { 'desk.tail99.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8789' } } } } },
+  })
+  const preBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8789,
+    execFileFn: rejectServeWrites(preFake.execFileFn),
+    onBeforeWrite: t => preEvents.push(['before', t]),
+    onWriteSucceeded: t => preEvents.push(['succeeded', t]),
+    onRouteRemoved: () => preEvents.push(['removed']),
+  })
+  await assert.rejects(() => preBridge.start(), /access denied/)
+  await preBridge.stop()
+  assert.deepEqual(preEvents, [], 'rejected write over a pre-existing matching route must not record ownership')
+
+  // 3. teardownOwnedRoute() refuses to run `off` if a foreground session appeared on the port.
+  const fgTeardownFake = makeFakeTailscale()
+  const fgTeardownBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8793,
+    execFileFn: fgTeardownFake.execFileFn,
+  })
+  await fgTeardownBridge.start()
+  fgTeardownFake.state.config.Foreground = {
+    'fg-1': { TCP: { 8443: { HTTPS: true } } },
+  }
+  await fgTeardownBridge.stop()
+  assert.equal(
+    serveCallsOnly(fgTeardownFake.state).some(args => args[args.length - 1] === 'off'),
+    false,
+    'teardown never runs off while a foreground session occupies the port',
+  )
+
+  // 4. Concurrent stop() while an in-flight write lands and then times out still cleans up after waiting for writePromise.
+  const raceFake = makeFakeTailscale()
+  let releaseTimedWrite
+  const writeInFlightStarted = new Promise(resolve => {
+    const orig = raceFake.execFileFn
+    raceFake.execFileFn = async (bin, args) => {
+      if (args.includes('--bg')) {
+        resolve()
+        await new Promise(r => { releaseTimedWrite = r })
+        await orig(bin, args)
+        throw new Error('ETIMEDOUT after tailscaled persisted route')
+      }
+      return orig(bin, args)
+    }
+  })
+  const raceEvents = []
+  const raceBridge = new TailscaleServeBridge({
+    cliPath: '/usr/local/bin/tailscale',
+    servePort: 8443,
+    localPort: 8794,
+    execFileFn: (...a) => raceFake.execFileFn(...a),
+    onRouteRemoved: () => raceEvents.push('removed'),
+  })
+  const raceStart = raceBridge.start()
+  await writeInFlightStarted
+  const raceStop = raceBridge.stop()
+  releaseTimedWrite()
+  await assert.rejects(() => raceStart, /ETIMEDOUT/)
+  await raceStop
+  assert.equal(raceFake.state.config.Web, undefined, 'stop() waited for in-flight timed-out write and cleaned up the leaked route')
+  assert.deepEqual(raceEvents, ['removed'])
+})

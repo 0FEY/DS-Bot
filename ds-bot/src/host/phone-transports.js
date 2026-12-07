@@ -275,6 +275,14 @@ function proxyTargetsMatch(a, b) {
   return trimTrailingSlashes(a) === trimTrailingSlashes(b)
 }
 
+export function isOwnLoopbackTarget(value) {
+  if (typeof value !== 'string') return false
+  const match = /^http:\/\/127\.0\.0\.1:(\d+)$/.exec(value.trim())
+  if (!match) return false
+  const port = Number(match[1])
+  return Number.isInteger(port) && port >= 1 && port <= 65535
+}
+
 /**
  * Inspects a parsed ServeConfig for everything occupying `port` in the node-level
  * (non-service) config. Host keys are not matched to the current node name because
@@ -326,7 +334,7 @@ function analyzeServePort(config, port, ownTarget, previousTargets = []) {
         if (mount !== '/') continue
         const proxy = handler && typeof handler === 'object' && typeof handler.Proxy === 'string' ? handler.Proxy : ''
         const matchesCurrent = proxy !== '' && proxyTargetsMatch(proxy, ownTarget)
-        const ours = matchesCurrent || (proxy !== '' && previousTargets.some(prev => typeof prev === 'string' && prev !== '' && proxyTargetsMatch(proxy, prev)))
+        const ours = matchesCurrent || (proxy !== '' && previousTargets.some(prev => isOwnLoopbackTarget(prev) && proxyTargetsMatch(proxy, prev)))
         state.slashHandlers.push({ hostKey, proxy, matchesCurrent, ours })
       }
     }
@@ -365,9 +373,10 @@ function analyzeServePort(config, port, ownTarget, previousTargets = []) {
  *   - stop() re-reads the status and only removes `/` when every `/` handler on
  *     the port still points at this bridge's CURRENT proxy, so a route the user
  *     swapped in — or an untouched previous-generation target — is never deleted.
- * The check-then-set sequence is not atomic, but the Tailscale CLI itself applies
- * serve config with preconditions, so a concurrent edit surfaces as a CLI error
- * rather than silent corruption.
+ * The check-then-set sequence is best-effort across separate CLI invocations:
+ * `tailscale serve` reads its own config ETag inside each write command rather
+ * than accepting a caller ETag, so an external edit landing between `status`
+ * and `serve` cannot be prevented atomically from outside the CLI.
  *
  * Optional lifecycle hooks let the host persist which targets it owned so a
  * restart after an unclean exit can adopt its own stale route: `onBeforeWrite`
@@ -393,7 +402,7 @@ export class TailscaleServeBridge {
     this.localPort = normalizePort(localPort, DEFAULT_DIRECT_PORT)
     this.execFileFn = execFileFn
     this.previousTargets = Array.isArray(previousTargets)
-      ? previousTargets.filter(target => typeof target === 'string' && target !== '')
+      ? previousTargets.map(target => (typeof target === 'string' ? target.trim() : '')).filter(isOwnLoopbackTarget)
       : []
     this.onBeforeWrite = typeof onBeforeWrite === 'function' ? onBeforeWrite : null
     this.onWriteSucceeded = typeof onWriteSucceeded === 'function' ? onWriteSucceeded : null
@@ -402,6 +411,7 @@ export class TailscaleServeBridge {
     this.owned = false
     this.stopped = false
     this.writeInFlight = false
+    this.writePromise = null
   }
 
   ownTarget() {
@@ -458,20 +468,29 @@ export class TailscaleServeBridge {
     //     leaking it — while a write that never landed leaves the stale route in
     //     place because teardown only removes mounts matching the current target.
     const hadPreexistingOwnTarget = state.slashHandlers.some(entry => entry.matchesCurrent)
-    if (!hadPreexistingOwnTarget) this.owned = true
-    // The hook runs before the write is sent; a throwing hook aborts the write so
-    // nothing is written that the host failed to record.
-    if (this.onBeforeWrite !== null) await this.onBeforeWrite(this.ownTarget())
+    if (!hadPreexistingOwnTarget) {
+      this.owned = true
+      // The hook runs before the write is sent only when we are creating/replacing
+      // a route; never record ownership for a pre-existing matching route before
+      // the write actually succeeds.
+      if (this.onBeforeWrite !== null) await this.onBeforeWrite(this.ownTarget())
+    }
+    if (this.stopped) return
     this.writeInFlight = true
+    const pendingWrite = Promise.resolve().then(() => this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS }))
+    this.writePromise = pendingWrite
     try {
-      await this.execFileFn(this.cliPath, args, { timeout: SERVE_TIMEOUT_MS })
+      await pendingWrite
       // The write settled, so post-write verification snapshots are accurate again
       // (the flag only guards snapshots that may predate an in-flight write).
       this.writeInFlight = false
+      this.writePromise = null
       this.owned = true
       try { if (this.onWriteSucceeded !== null) await this.onWriteSucceeded(this.ownTarget()) } catch { /* best-effort hook */ }
       if (this.stopped) {
-        await this.teardownOwnedRoute()
+        const shouldTeardown = this.owned
+        this.owned = false
+        if (shouldTeardown) await this.teardownOwnedRoute()
         return
       }
       this.active = true
@@ -480,6 +499,7 @@ export class TailscaleServeBridge {
       throw new Error(detail ? `Tailscale Serve failed: ${detail}` : 'Tailscale Serve failed')
     } finally {
       this.writeInFlight = false
+      if (this.writePromise === pendingWrite) this.writePromise = null
     }
   }
 
@@ -499,6 +519,7 @@ export class TailscaleServeBridge {
         state.tcpForwarding
         || state.nonHttpsWeb
         || state.funnelEnabled
+        || state.foregroundOccupied
       ) return
       if (state.slashHandlers.length > 0) {
         if (state.foreignSlash) {
@@ -527,6 +548,10 @@ export class TailscaleServeBridge {
   async stop() {
     this.stopped = true
     this.active = false
+    const pendingWrite = this.writePromise
+    if (pendingWrite !== null) {
+      try { await pendingWrite } catch { /* wait for in-flight write to settle before verifying and cleaning up */ }
+    }
     const owned = this.owned
     this.owned = false
     if (!owned || !this.cliPath) return
