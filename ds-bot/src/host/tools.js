@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
-import { carryPrefixReusableCompaction, createSystemPromptPinner } from './cache-prefix.js'
+import { carryPrefixReusableCompaction, createSystemPromptPinner, createToolCatalogPinner, isPrefixReusableCompaction } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -3265,14 +3265,26 @@ export function install(rt) {
   const systemPromptPinner = createSystemPromptPinner({
     getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
   })
+  const toolCatalogPinner = createToolCatalogPinner({
+    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
+  })
   ctx.on('agent/disposed', ({ agent }) => {
     const id = agent?.session?.id ?? agent?.id
-    if (typeof id === 'string') systemPromptPinner.forget(id)
+    if (typeof id === 'string') {
+      systemPromptPinner.forget(id)
+      toolCatalogPinner.forget(id)
+    }
   })
   rt.onSessionReleased?.((id) => {
-    if (typeof id === 'string') systemPromptPinner.forget(id)
+    if (typeof id === 'string') {
+      systemPromptPinner.forget(id)
+      toolCatalogPinner.forget(id)
+    }
   })
-  ctx.effect(() => () => systemPromptPinner.clear(), 'ds-bot: system prompt prefix pinner')
+  ctx.effect(() => () => {
+    systemPromptPinner.clear()
+    toolCatalogPinner.clear()
+  }, 'ds-bot: system prompt and tool prefix pinners')
 
   ctx.on('system-prompt/assemble', async function scopeTeamTools(_assembly, context, next) {
     const agent = context?.agent
@@ -3324,10 +3336,11 @@ export function install(rt) {
 
   const plainSchemas = new WeakMap()
   const resolvedSchemas = new WeakMap()
+  const pinnedToolRequests = new WeakSet()
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
-    if (rt.isCacheAffinityRewritten?.(options) || !Array.isArray(options.tools)) return next()
+    if (rt.isCacheAffinityRewritten?.(options) || pinnedToolRequests.has(options) || !Array.isArray(options.tools)) return next()
     let changed = false
-    const tools = options.tools.map((tool) => {
+    let tools = options.tools.map((tool) => {
       if (tool === null || typeof tool !== 'object' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
       const connector = tool.name?.startsWith('mcp__') === true
       const cache = connector ? plainSchemas : resolvedSchemas
@@ -3343,7 +3356,30 @@ export function install(rt) {
       changed = true
       return { ...tool, parameters: entry.plain }
     })
-    return changed ? ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, tools })) : next()
+    const sid = typeof options.sessionId === 'string' ? options.sessionId : ''
+    if (
+      sid !== ''
+      && rt.isBotSession(sid)
+      && (options.purpose === undefined || isPrefixReusableCompaction(options))
+      && rt.contextRuntime?.isLocal?.(sid) !== true
+    ) {
+      const liveAgent = ctx.get?.('agents')?.get?.(sid)
+      if (liveAgent?.session !== undefined) {
+        const routeKey = `${options.provider ?? ''}/${options.model ?? ''}`
+        const stabilized = toolCatalogPinner.stabilize(liveAgent.session, sid, tools, {
+          routeKey,
+          hidden: rt.hiddenSessionTools?.(sid),
+        })
+        if (stabilized.changed) {
+          tools = stabilized.tools
+          changed = true
+        }
+      }
+    }
+    if (!changed) return next()
+    const nextOptions = carryPrefixReusableCompaction(options, { ...options, tools })
+    pinnedToolRequests.add(nextOptions)
+    return ctx.llm.stream(nextOptions)
   })
 
   let goals = null

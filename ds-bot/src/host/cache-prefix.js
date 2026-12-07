@@ -423,3 +423,110 @@ export function createSystemPromptPinner({
     clear() { pinnedBySession.clear() },
   }
 }
+
+// Guards warm sessions against transient mid-session tool disappearances (e.g.
+// MCP server reconnect or external plugin reload) that would otherwise rewrite
+// position-0 `params.tools` on OpenAI-compatible routes and wipe the entire KV
+// cache. Explicitly hidden/revoked tools are retired immediately, permanent
+// removals retire after `maxTransientAbsenceSteps`, and cold/epoch/model
+// transitions always re-baseline cleanly.
+export function createToolCatalogPinner({
+  getEpoch = () => 0,
+  maxTransientAbsenceSteps = DEFAULT_TRANSIENT_ABSENCE_STEPS,
+  now = () => Date.now(),
+} = {}) {
+  const pinnedBySession = new Map()
+
+  const captureBaseline = (epoch, routeKey, tools) => {
+    const baselineOrder = []
+    const toolMap = new Map()
+    for (const tool of tools) {
+      const name = typeof tool?.name === 'string' ? tool.name : ''
+      if (name === '' || toolMap.has(name)) continue
+      baselineOrder.push(name)
+      toolMap.set(name, tool)
+    }
+    return { epoch, routeKey, baselineOrder, toolMap, missedCounts: new Map() }
+  }
+
+  function stabilize(session, sessionId, tools, { routeKey = '', hidden } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '' || !Array.isArray(tools)) return { tools, changed: false }
+    const epoch = getEpoch(sessionId) ?? 0
+    const existing = pinnedBySession.get(sessionId)
+    const warm = isSessionPrefixWarm(session, { now: now() })
+
+    if (
+      existing === undefined
+      || !warm
+      || existing.epoch !== epoch
+      || existing.routeKey !== routeKey
+    ) {
+      pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
+      return { tools, changed: false }
+    }
+
+    const currentNames = new Set()
+    let hasNewTool = false
+    for (const tool of tools) {
+      const name = typeof tool?.name === 'string' ? tool.name : ''
+      if (name === '') continue
+      currentNames.add(name)
+      existing.missedCounts.delete(name)
+      if (!existing.toolMap.has(name)) hasNewTool = true
+    }
+
+    // Retire explicitly hidden/disabled tools immediately so policy changes
+    // (connector offFor, pack disable, role change) take effect at once.
+    if (hidden !== undefined && typeof hidden.has === 'function') {
+      for (const name of existing.toolMap.keys()) {
+        if (hidden.has(name)) {
+          existing.toolMap.delete(name)
+          existing.missedCounts.delete(name)
+        }
+      }
+    }
+
+    // If genuinely new tools were added mid-session (e.g. user just connected a
+    // connector), params.tools already changes; accept and re-baseline cleanly.
+    if (hasNewTool) {
+      pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
+      return { tools, changed: false }
+    }
+
+    let changed = false
+    const nextTools = [...tools]
+    for (let baselineIndex = 0; baselineIndex < existing.baselineOrder.length; baselineIndex += 1) {
+      const name = existing.baselineOrder[baselineIndex]
+      if (currentNames.has(name)) continue
+      const baselineTool = existing.toolMap.get(name)
+      if (baselineTool === undefined) continue
+      const misses = (existing.missedCounts.get(name) ?? 0) + 1
+      if (misses > maxTransientAbsenceSteps) {
+        existing.toolMap.delete(name)
+        existing.missedCounts.delete(name)
+        continue
+      }
+      existing.missedCounts.set(name, misses)
+      changed = true
+      let anchor = -1
+      for (let prevIdx = baselineIndex - 1; prevIdx >= 0; prevIdx -= 1) {
+        const prevName = existing.baselineOrder[prevIdx]
+        const found = nextTools.findIndex(t => t?.name === prevName)
+        if (found >= 0) {
+          anchor = found
+          break
+        }
+      }
+      if (anchor >= 0) nextTools.splice(anchor + 1, 0, baselineTool)
+      else nextTools.unshift(baselineTool)
+    }
+
+    return changed ? { tools: nextTools, changed: true } : { tools, changed: false }
+  }
+
+  return {
+    stabilize,
+    forget(sessionId) { pinnedBySession.delete(sessionId) },
+    clear() { pinnedBySession.clear() },
+  }
+}

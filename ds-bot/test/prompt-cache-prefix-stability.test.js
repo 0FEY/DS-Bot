@@ -17,6 +17,7 @@ import {
   assessPruneCacheImpact,
   calibratedRetainTokens,
   createSystemPromptPinner,
+  createToolCatalogPinner,
   isPrefixReusableCompaction,
   isSessionPrefixWarm,
   markPrefixReusableCompaction,
@@ -903,4 +904,90 @@ test('images idle offload preserves warm KV prefix below high warm thresholds an
   assert.equal(appended.length, 1, 'cold session should offload images once cache has expired')
   assert.equal(appended[0].type, 'image/offload')
   assert.equal(flushed, 1)
+})
+
+test('llm-pi-ai/request-headers attaches hashed session affinity headers without overriding explicit user headers', () => {
+  const headerListeners = []
+  const ctx = {
+    on(name, listener) { if (name === 'llm-pi-ai/request-headers') headerListeners.push(listener) },
+    llm: {},
+  }
+  installChatGPT({ ctx }, { env: {}, request: async () => ({ state: 'unsupported' }), ipc: { on() {}, off() {} } })
+  const listener = headerListeners.find(fn => fn.name === 'sessionAffinityHeaders')
+  assert.ok(listener, 'sessionAffinityHeaders must register on llm-pi-ai/request-headers')
+
+  // 1. Pre-hashed cache key passes through unchanged into x-session-affinity & x-session-id.
+  const hashed = stableCacheKey('session', 'bot-1')
+  const h1 = new Headers()
+  const out1 = listener({ provider: 'custom', model: 'm1', sessionId: hashed }, h1, () => h1)
+  assert.equal(out1.get('x-session-affinity'), hashed)
+  assert.equal(out1.get('x-session-id'), hashed)
+
+  // 2. Raw session id is one-way hashed so raw IDs never leak on the wire.
+  const h2 = new Headers()
+  listener({ provider: 'custom', model: 'm1', sessionId: 'raw-secret-session-42' }, h2, () => h2)
+  assert.equal(h2.get('x-session-affinity'), stableCacheKey('session', 'raw-secret-session-42'))
+  assert.equal(h2.get('x-session-id'), stableCacheKey('session', 'raw-secret-session-42'))
+  assert.equal(h2.get('x-session-affinity')?.includes('raw-secret-session-42'), false)
+
+  // 3. User-configured explicit headers always take precedence.
+  const h3 = new Headers({ 'x-session-affinity': 'user-custom-affinity' })
+  listener({ provider: 'custom', model: 'm1', sessionId: hashed }, h3, () => h3)
+  assert.equal(h3.get('x-session-affinity'), 'user-custom-affinity')
+  assert.equal(h3.get('x-session-id'), hashed)
+
+  // 4. Requests without a sessionId leave headers untouched.
+  const h4 = new Headers()
+  listener({ provider: 'custom', model: 'm1' }, h4, () => h4)
+  assert.equal(h4.has('x-session-affinity'), false)
+  assert.equal(h4.has('x-session-id'), false)
+})
+
+test('createToolCatalogPinner holds warm tool catalog across transient flaps, retires permanent drops and hidden tools', () => {
+  let epoch = 0
+  let now = 1_700_000_000_000
+  let lastUsageTime = 0
+  const session = {
+    seq: 2,
+    eventAt: seq => (seq === 1 && lastUsageTime > 0
+      ? { type: 'assistant/message', time: lastUsageTime, data: { usage: { inputTokens: 800, cacheReadTokens: 120_000 } } }
+      : undefined),
+  }
+  const pinner = createToolCatalogPinner({ getEpoch: () => epoch, now: () => now })
+  const t = name => ({ name, description: name, parameters: { type: 'object' } })
+  const baseTools = [t('bash'), t('mcp__github__list_prs'), t('ego_open'), t('read')]
+
+  // Step 1 (cold / no usage yet): establishes baseline.
+  const s1 = pinner.stabilize(session, 's1', baseTools, { routeKey: 'p/m' })
+  assert.equal(s1.changed, false)
+
+  // Session becomes warm.
+  lastUsageTime = now - 15_000
+
+  // Step 2: mcp__github__list_prs and ego_open transiently vanish together -> preserved in exact order!
+  const dropBoth = [t('bash'), t('read')]
+  const s2 = pinner.stabilize(session, 's1', dropBoth, { routeKey: 'p/m' })
+  assert.equal(s2.changed, true)
+  assert.deepEqual(s2.tools.map(x => x.name), ['bash', 'mcp__github__list_prs', 'ego_open', 'read'])
+
+  // Step 3: if user explicitly disables mcp__github__list_prs (in `hidden`), it retires IMMEDIATELY,
+  // while transiently missing ego_open stays pinned for its 2nd grace step.
+  const s3 = pinner.stabilize(session, 's1', dropBoth, { routeKey: 'p/m', hidden: new Set(['mcp__github__list_prs']) })
+  assert.equal(s3.changed, true)
+  assert.deepEqual(s3.tools.map(x => x.name), ['bash', 'ego_open', 'read'])
+
+  // Step 4: 3rd consecutive miss exceeds grace window (2) -> ego_open retires permanently.
+  const s4 = pinner.stabilize(session, 's1', dropBoth, { routeKey: 'p/m' })
+  assert.equal(s4.changed, false)
+  assert.deepEqual(s4.tools.map(x => x.name), ['bash', 'read'])
+
+  // Step 5: genuinely new tool added mid-session re-baselines cleanly.
+  const withNew = [t('bash'), t('read'), t('mcp__linear__list')]
+  const s5 = pinner.stabilize(session, 's1', withNew, { routeKey: 'p/m' })
+  assert.equal(s5.changed, false)
+
+  // Step 6: epoch advance or cold cache re-baselines cleanly.
+  epoch = 1
+  const s6 = pinner.stabilize(session, 's1', [t('bash')], { routeKey: 'p/m' })
+  assert.equal(s6.changed, false)
 })

@@ -132,6 +132,23 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
     affinityOriginal.set(rewritten, options.sessionId)
     return rt.ctx.llm.stream(rewritten)
   })
+  // Contribute standard session-affinity routing headers (`x-session-affinity`,
+  // `x-session-id`) through DSH's official `llm-pi-ai/request-headers` waterfall
+  // so multi-replica OpenAI-compatible clusters and gateways pin consecutive turns
+  // to the same KV-cache replica. Always sends a one-way hashed key (never a raw
+  // session id) and preserves any user-configured header overrides.
+  const HASHED_CACHE_KEY = /^h:[A-Za-z0-9_.-]+:[0-9a-f]+$/
+  rt.ctx.on?.('llm-pi-ai/request-headers', function sessionAffinityHeaders(request, headers, next) {
+    const raw = typeof request?.sessionId === 'string' ? request.sessionId : ''
+    if (raw !== '' && typeof headers?.has === 'function' && typeof headers?.set === 'function') {
+      const affinity = HASHED_CACHE_KEY.test(raw) ? raw : stableCacheKey('session', raw)
+      if (affinity !== undefined) {
+        if (!headers.has('x-session-affinity')) headers.set('x-session-affinity', affinity)
+        if (!headers.has('x-session-id')) headers.set('x-session-id', affinity)
+      }
+    }
+    return next()
+  })
   Object.assign(rt, { chatgpt, chatgptSignIn, chatgptModels, isCacheAffinityRewritten, originalSessionId,
     chatgptCancel: () => call('chatgpt:cancel'),
     chatgptSignOut: async () => {
