@@ -6,10 +6,12 @@
 // `room-message.js` + `groups.js` + `room-reports.js`, and REAL read-only WAL snapshots.
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
+import * as fsObservationPolicy from '@deepseek-ai/dsh-fs-observation-policy'
 import LlmRuntime, { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -236,7 +238,7 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
 }
 
 describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8)', () => {
-  it('Scenario 2: foreground fast-path bypasses background workspace lock, shared canonical writable dir (including symlinks) serializes write tasks while distinct dirs run concurrently, mid-flight revise does not kill running tool, stopping task 1 spares sibling task and unblocks queued same-dir task', async () => {
+  it('Scenario 2: shared canonical workspace (including symlinks) runs separate-session tasks concurrently without folder locks, foreground stays responsive, mid-flight revise does not kill running tool, and stopping task 1 spares sibling tasks', async () => {
     const home = makeHome('s2')
     const dirA = join(home, 'ws-alpha')
     const dirALink = join(home, 'ws-alpha-link')
@@ -251,7 +253,10 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
     const abortedTools = new Set()
 
     const { ctx, rt, llmCalls, ensureSession } = await bootRealEnv(home, {
-      bots: { botA: { id: 'botA', name: 'Alpha' } },
+      bots: {
+        botA: { id: 'botA', name: 'Alpha' },
+        botB: { id: 'botB', name: 'Beta' },
+      },
       registerTools: (c) => {
         c.tools.register({
           name: 'run_slow_cmd',
@@ -294,7 +299,8 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
           return textStream('bg2-completed-cleanly')
         }
         if (options.sessionId === 'sess-s2-bg-same') {
-          return textStream('bg-same-dir-completed-after-lock-released')
+          if (entry.callIndex === 1) return toolCallStream('call-bg-same-1', 'run_slow_cmd', { tag: 'bg-same-turn1' })
+          return textStream('bg-same-dir-completed-in-parallel')
         }
         return textStream('ok')
       },
@@ -321,11 +327,11 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
         workspaceMode: 'write',
         priority: 'background',
       }).work
-      // Same canonical workspace via symlink -> MUST serialize behind bg1.
+      // Same canonical workspace via symlink -> MUST run concurrently on its own session without a folder lock.
       const bgSame = rt.coordDb.createWork({
         workId: 'task-s2-same',
         kind: 'task',
-        botId: 'botA',
+        botId: 'botB',
         logicalAddress: 'task:task-s2-same',
         sessionId: 'sess-s2-bg-same',
         workspaceDir: dirALink,
@@ -351,16 +357,11 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       rt.coordDb.receiveMessage({ workId: bg2.workId, kind: 'request', bodyPreview: 'Run slow build 2 on distinct dir', wake: true })
       await rt.kickScheduler()
 
-      // 2a: Distinct-dir write tasks run concurrently; same-canonical-dir write task stays serialized.
-      await waitUntil(() => startedTools.has('bg1-turn1') && startedTools.has('bg2-turn1'))
-      assert.equal(
-        llmCalls.filter(c => c.sessionId === 'sess-s2-bg-same').length,
-        0,
-        'same canonical writable workspace (symlink) must serialize behind running write task',
-      )
-      assert.equal(rt.coordDb.getWork(bgSame.workId).status, 'queued')
+      // 2a: Separate-session tasks run concurrently even when targeting the same canonical dir (including via symlink).
+      await waitUntil(() => startedTools.has('bg1-turn1') && startedTools.has('bg-same-turn1') && startedTools.has('bg2-turn1'))
+      assert.equal(rt.coordDb.getWork(bgSame.workId).status, 'running')
 
-      // 2b: Foreground fast-path executes immediately without being blocked by bg1's write workspace lock.
+      // 2b: Foreground fast-path executes immediately alongside running tasks on the same folder.
       rt.coordDb.receiveMessage({ workId: fg.workId, kind: 'request', bodyPreview: 'What is 2+2?', wake: true })
       await rt.kickScheduler({ workId: fg.workId })
       await waitUntil(() =>
@@ -389,21 +390,24 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
         llmCalls.filter(c => c.sessionId === 'sess-s2-bg2').every(c => !c.userTexts.some(t => t.includes('Include VAT breakdown'))),
         'revision for task-s2-1 must never leak to task-s2-2',
       )
-      assert.equal(llmCalls.filter(c => c.sessionId === 'sess-s2-bg-same').length, 0, 'same-dir task still serialized during bg1 turn 2')
 
-      // 2d: Stopping task-s2-1 cancels ONLY task-s2-1, spares sibling task-s2-2, AND unblocks queued bgSame!
+      // 2d: Stopping task-s2-1 cancels ONLY task-s2-1 and spares both same-dir sibling and distinct-dir sibling.
       await rt.abortWorkExecution(bg1.workId, { reason: 'User stopped task 1' })
       await waitUntil(() =>
         rt.coordDb.getWork(bg1.workId).status === 'stopped'
-        && abortedTools.has('bg1-turn2')
-        && rt.coordDb.getWork(bgSame.workId).status === 'done',
+        && abortedTools.has('bg1-turn2'),
       )
-      assert.equal(llmCalls.filter(c => c.sessionId === 'sess-s2-bg-same').length, 1)
-      assert.equal(abortedTools.has('bg2-turn1'), false, 'stopping task 1 must never abort sibling task 2')
+      assert.equal(abortedTools.has('bg-same-turn1'), false, 'stopping task 1 must never abort same-dir sibling task')
+      assert.equal(abortedTools.has('bg2-turn1'), false, 'stopping task 1 must never abort distinct-dir sibling task')
+      assert.equal(rt.coordDb.getWork(bgSame.workId).status, 'running')
       assert.equal(rt.coordDb.getWork(bg2.workId).status, 'running')
 
+      latches.get('bg-same-turn1').resolve()
       latches.get('bg2-turn1').resolve()
-      await waitUntil(() => rt.coordDb.getWork(bg2.workId).status === 'done')
+      await waitUntil(() =>
+        rt.coordDb.getWork(bgSame.workId).status === 'done'
+        && rt.coordDb.getWork(bg2.workId).status === 'done',
+      )
       assert.equal(rt.coordDb.getWork(bg1.workId).status, 'stopped')
     } finally {
       await ctx.fiber.dispose()
@@ -2190,6 +2194,66 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       assert.equal(rt.coordDb.getWork(root.workId).stagnationCount, 0)
       assert.equal(rt.coordDb.getWork(root.workId).progressSignature, null)
       assert.equal(rt.coordDb.getWork(root.workId).stagnationKey, null)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('per-file lock + observation CAS replaces folder locks: concurrent Bots edit distinct files freely and serialize/reject stale same-file writes', async () => {
+    const dir = makeHome('per-file-lock')
+    writeFileSync(join(dir, 'shared.txt'), 'line-1\nline-2\n', 'utf8')
+    writeFileSync(join(dir, 'file-a.txt'), 'alpha-0\n', 'utf8')
+    writeFileSync(join(dir, 'file-b.txt'), 'beta-0\n', 'utf8')
+
+    const ctx = new Context()
+    await ctx.plugin(LocalFileSystem, { cwd: dir })
+    await ctx.plugin(fsObservationPolicy)
+    try {
+      const fsService = ctx.get('fs')
+      const actorA = { agent: { session: { id: 'bot-a' } } }
+      const actorB = { agent: { session: { id: 'bot-b' } } }
+
+      // 1. Distinct files in the same folder edit concurrently with zero contention.
+      const targetA = await fsService.resolve('file-a.txt', { cwd: dir })
+      const targetB = await fsService.resolve('file-b.txt', { cwd: dir })
+      const [statA, statB] = await Promise.all([fsService.stat(targetA), fsService.stat(targetB)])
+      ctx.emit('fs/observed', targetA, { kind: 'present', version: statA.version }, actorA)
+      ctx.emit('fs/observed', targetB, { kind: 'present', version: statB.version }, actorB)
+      const [intentA, intentB] = await Promise.all([
+        ctx.waterfall('fs/edit-intent', targetA, actorA, () => undefined),
+        ctx.waterfall('fs/edit-intent', targetB, actorB, () => undefined),
+      ])
+      await Promise.all([
+        fsService.editText(targetA, { oldString: 'alpha-0', newString: 'alpha-1', replaceAll: false }, intentA),
+        fsService.editText(targetB, { oldString: 'beta-0', newString: 'beta-1', replaceAll: false }, intentB),
+      ])
+      assert.equal(readFileSync(join(dir, 'file-a.txt'), 'utf8'), 'alpha-1\n')
+      assert.equal(readFileSync(join(dir, 'file-b.txt'), 'utf8'), 'beta-1\n')
+
+      // 2. Concurrent edits to the same file serialize under `withLock(targetKey)`:
+      //    one wins atomically and the other rejects with FS_STALE_VERSION instead of clobbering.
+      const shared = await fsService.resolve('shared.txt', { cwd: dir })
+      const sharedStat = await fsService.stat(shared)
+      ctx.emit('fs/observed', shared, { kind: 'present', version: sharedStat.version }, actorA)
+      ctx.emit('fs/observed', shared, { kind: 'present', version: sharedStat.version }, actorB)
+      const [sharedIntentA, sharedIntentB] = await Promise.all([
+        ctx.waterfall('fs/edit-intent', shared, actorA, () => undefined),
+        ctx.waterfall('fs/edit-intent', shared, actorB, () => undefined),
+      ])
+      const results = await Promise.allSettled([
+        fsService.editText(shared, { oldString: 'line-1', newString: 'line-1-from-A', replaceAll: false }, sharedIntentA),
+        fsService.editText(shared, { oldString: 'line-2', newString: 'line-2-from-B', replaceAll: false }, sharedIntentB),
+      ])
+      const fulfilled = results.filter(r => r.status === 'fulfilled')
+      const rejected = results.filter(r => r.status === 'rejected')
+      assert.equal(fulfilled.length, 1, 'exactly one concurrent edit commits')
+      assert.equal(rejected.length, 1, 'the racing edit rejects instead of silently clobbering')
+      assert.equal(rejected[0].reason?.code, 'FS_STALE_VERSION')
+      const finalText = readFileSync(join(dir, 'shared.txt'), 'utf8')
+      assert.ok(
+        finalText === 'line-1-from-A\nline-2\n' || finalText === 'line-1\nline-2-from-B\n',
+        `expected atomic single-winner content, got ${JSON.stringify(finalText)}`,
+      )
     } finally {
       await ctx.fiber.dispose()
     }
