@@ -1040,3 +1040,44 @@ test('a 502 endpoint answer with a stalled body stays retryable', async (t) => {
   )
   assert.equal(statuses.some(s => s.state === 'error'), false, 'no permanent verdict for a 5xx')
 })
+
+test('a 200 Feishu endpoint answer with truncated invalid JSON retries and recovers instead of stopping permanently', async (t) => {
+  let endpointCalls = 0
+  const server = createServer((req, res) => {
+    if (req.url?.includes('tenant_access_token')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ tenant_access_token: 'fixture-token', expire: 7200 }))
+      return
+    }
+    if (!req.url?.includes('/callback/ws/endpoint')) { res.writeHead(404); res.end(); return }
+    endpointCalls += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"code":0,"data":{"URL":"wss://truncated')
+  })
+  t.after(() => {
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+
+  const statuses = []
+  const handle = feishu.connect(
+    { appId: 'fixture', appSecret: 'fixture' },
+    {
+      fetch: globalThis.fetch,
+      config: { api: base, fetchTimeoutMs: 500 },
+      log: { warn() {} },
+    },
+    { onStatus: status => statuses.push(status), onMessage() {}, onAction() {} },
+  )
+  t.after(() => handle.stop())
+
+  assert.equal(
+    await untilReal(() => statuses.some(s => s.state === 'retrying'), 120),
+    true,
+    'HTTP 200 with truncated invalid JSON must transition to retrying rather than permanent error',
+  )
+  assert.equal(statuses.some(s => s.state === 'error'), false, 'no permanent error for truncated HTTP 200 JSON')
+  assert.ok(endpointCalls >= 1)
+})

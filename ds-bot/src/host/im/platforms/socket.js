@@ -86,12 +86,18 @@ export const resolveProxyEnv = (env, secure) => {
     try { parsed = new URL(raw.includes('://') ? raw : `http://${raw}`) } catch { return undefined }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
     if (!parsed.hostname) return undefined
+    let username = ''
+    let password = ''
+    try {
+      username = parsed.username ? decodeURIComponent(parsed.username) : ''
+      password = parsed.password ? decodeURIComponent(parsed.password) : ''
+    } catch { return undefined }
     return {
       protocol: parsed.protocol,
       host: stripHostBrackets(parsed.hostname),
       port: parsed.port !== '' ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80),
-      username: parsed.username ? decodeURIComponent(parsed.username) : '',
-      password: parsed.password ? decodeURIComponent(parsed.password) : '',
+      username,
+      password,
     }
   }
   const own = slot(secure ? 'https_proxy' : 'http_proxy')
@@ -101,25 +107,41 @@ export const resolveProxyEnv = (env, secure) => {
   return fallback.present ? parse(fallback.raw) : undefined
 }
 
+const canonicalHost = (raw) => {
+  const host = stripHostBrackets(String(raw ?? '').toLowerCase().replace(/\.$/u, ''))
+  if (host === '') return ''
+  if (isIP(host) === 6) {
+    try { return stripHostBrackets(new URL(`http://[${host}]/`).hostname) } catch { return '' }
+  }
+  return host
+}
+
+const parseValidPort = (text) => {
+  if (!/^\d+$/u.test(text)) return undefined
+  const port = Number(text)
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : undefined
+}
+
 const splitRuleHostPort = (entry) => {
   if (entry.startsWith('[')) {
     const end = entry.indexOf(']')
-    if (end !== -1) {
-      const host = entry.slice(1, end).toLowerCase()
-      const rest = entry.slice(end + 1)
-      if (rest.startsWith(':')) {
-        const port = Number(rest.slice(1))
-        return { host, port: Number.isInteger(port) ? port : undefined }
-      }
-      return { host, port: undefined }
-    }
+    if (end === -1) return null
+    const host = entry.slice(1, end).toLowerCase()
+    if (host === '' || isIP(host) !== 6) return null
+    const rest = entry.slice(end + 1)
+    if (rest === '') return { host, port: undefined }
+    if (!rest.startsWith(':')) return null
+    const port = parseValidPort(rest.slice(1))
+    if (port === undefined) return null
+    return { host, port }
   }
   // A bare IPv6 literal carries several colons and no port, so only a
   // single-colon entry can be host:port.
   const colon = entry.indexOf(':')
   if (colon !== -1 && entry.indexOf(':', colon + 1) === -1) {
-    const port = Number(entry.slice(colon + 1))
-    if (Number.isInteger(port) && port > 0) return { host: entry.slice(0, colon).toLowerCase(), port }
+    const port = parseValidPort(entry.slice(colon + 1))
+    if (port === undefined) return null
+    return { host: entry.slice(0, colon).toLowerCase(), port }
   }
   return { host: entry.toLowerCase(), port: undefined }
 }
@@ -127,21 +149,24 @@ const splitRuleHostPort = (entry) => {
 // Whether no_proxy exempts one target. Entries are lowercase-normalized by
 // the host already (dsh publishes its own normalized list); every entry is
 // normalized again here because a hand-exported environment never went
-// through that normalization: trailing root dots and case both compare clean.
+// through that normalization: trailing root dots, IPv6 forms, and case all
+// compare clean.
 export const proxyBypassed = (noProxy, host, port) => {
   if (typeof noProxy !== 'string' || noProxy.trim() === '') return false
-  const target = stripHostBrackets(String(host ?? '').toLowerCase().replace(/\.$/u, ''))
+  const target = canonicalHost(host)
   if (!target) return false
   for (const raw of noProxy.split(/[,\s]+/u)) {
     const entry = raw.trim()
     if (!entry) continue
-    const { host: ruleHostRaw, port: rulePort } = splitRuleHostPort(entry)
+    const parsedRule = splitRuleHostPort(entry)
+    if (parsedRule === null) continue
+    const { host: ruleHostRaw, port: rulePort } = parsedRule
     if (rulePort !== undefined && Number(port) !== rulePort) continue
     // A leading `.` or `*.` means the same suffix rule: it matches the apex
     // itself together with every subdomain — the reading Node 24's undici and
     // dsh-http-proxy share, which keeps ws on the same route as fetch
     // wherever the environment reaches both.
-    const rule = ruleHostRaw.replace(/^\*?\./u, '').replace(/\.$/u, '')
+    const rule = canonicalHost(ruleHostRaw.replace(/^\*?\./u, ''))
     if (!rule) continue
     if (rule === '*') return true
     if (target === rule || target.endsWith(`.${rule}`)) return true
@@ -153,10 +178,8 @@ export const proxyBypassed = (noProxy, host, port) => {
 // or undefined for a direct connection. Read at construction time: a hot-
 // switched policy applies to the next socket, never retroactively.
 export const proxyForTarget = (target, env = process.env) => {
-  const proxy = resolveProxyEnv(env, target.secure)
-  if (proxy === undefined) return undefined
   if (proxyBypassed(envEntry(env, 'no_proxy'), target.host, target.port)) return undefined
-  return proxy
+  return resolveProxyEnv(env, target.secure)
 }
 
 // The target a ws constructor call points at, normalized the way ws itself
@@ -228,7 +251,7 @@ const readProxyStatus = (socket) => new Promise((resolve, reject) => {
         && buf[len - 4] === 0x0d && buf[len - 3] === 0x0a
         && buf[len - 2] === 0x0d && buf[len - 1] === 0x0a) {
         const head = buf.subarray(0, len - 4).toString('latin1')
-        const match = /^HTTP\/\d\.\d\s+(\d{3})/u.exec(head.split('\r\n')[0] ?? '')
+        const match = /^HTTP\/\d\.\d (\d{3})(?:[ \t].*)?$/u.exec(head.split('\r\n')[0] ?? '')
         if (!match) {
           finish(reject, new Error('the proxy answered the CONNECT with a malformed response'))
           return
@@ -350,17 +373,47 @@ const connectAgentClass = (base) => class extends base {
   createSocket(req, options, callback) {
     const { proxy, secureTarget } = this.proxyTarget
     const state = { socket: undefined }
-    const orphan = () => { state.socket?.destroy() }
+    let adopted = false
+    const orphan = () => {
+      if (!adopted) state.socket?.destroy()
+    }
     const release = () => {
       req.off('abort', orphan)
       req.off('close', orphan)
+      req.off('socket', onAssigned)
+    }
+    const onAssigned = () => {
+      adopted = true
+      release()
     }
     req.once('abort', orphan)
     req.once('close', orphan)
+    req.once('socket', onAssigned)
     dialTunnel(proxy, options, secureTarget, options, state).then(
       (socket) => {
-        release()
+        if (req.destroyed || req.aborted) {
+          release()
+          socket.destroy()
+          return
+        }
+        // Keep orphan listeners armed until Node confirms adoption via req's
+        // 'socket' event. If terminate() fires between callback() and adoption,
+        // Node emits 'free' instead of adopting — because createSocket bypassed
+        // the base Agent pool, destroy any freed socket explicitly here.
+        const onFree = () => {
+          if (!adopted) {
+            release()
+            socket.destroy()
+          }
+        }
+        socket.once('free', onFree)
+        req.once('socket', () => socket.off('free', onFree))
         callback(null, socket)
+        if (!adopted && (req.destroyed || req.aborted)) {
+          release()
+          socket.off('free', onFree)
+          socket.destroy()
+        }
       },
       (error) => {
         release()

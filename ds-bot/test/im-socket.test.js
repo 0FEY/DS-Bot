@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createServer as createNetServer } from 'node:net'
 import { test } from 'node:test'
 import {
   boundPeerClose,
@@ -632,4 +633,69 @@ test('socketClass passes a test-injected WebSocket class through unwrapped', asy
   const Ws = await loadWs()
   assert.ok(Ws.prototype instanceof WsPackage || Ws === WsPackage)
   assert.equal(typeof proxiedSocketClass, 'function')
+})
+
+test('NO_PROXY validates bracketed IPv6 rules, canonicalizes IPv6 on both sides, and bypasses malformed proxy credentials', () => {
+  assert.equal(proxyBypassed('[::1]:bad,[::1]trailing,[::1]:99999,[not-ipv6]', '::1', 443), false, 'malformed bracketed IPv6 rules never become wildcard bypasses')
+  assert.equal(proxyBypassed('0:0:0:0:0:0:0:1', '::1', 443), true, 'expanded IPv6 rule matches canonical ::1 target')
+  assert.equal(proxyBypassed('[0:0:0:0:0:0:0:1]:443', '::1', 443), true, 'bracketed expanded IPv6 with matching port matches')
+  assert.equal(proxyBypassed('[0:0:0:0:0:0:0:1]:8443', '::1', 443), false, 'bracketed expanded IPv6 with different port does not match')
+  assert.equal(proxyBypassed('2001:0db8::1', '2001:db8::1', 443), true, 'leading-zero IPv6 rule matches canonical target')
+  // Malformed percent-encoding in proxy credentials must not throw URIError or block a NO_PROXY target.
+  assert.equal(
+    proxyForTarget(
+      { secure: true, host: 'internal.test', port: 443 },
+      { HTTPS_PROXY: 'http://user%ZZ:pass@proxy.test:8080', NO_PROXY: 'internal.test' },
+    ),
+    undefined,
+    'NO_PROXY is checked before parsing proxy credentials',
+  )
+  assert.equal(
+    resolveProxyEnv({ HTTPS_PROXY: 'http://user%ZZ:pass@proxy.test:8080' }, true),
+    undefined,
+    'malformed percent-encoding in proxy credentials returns undefined instead of throwing URIError',
+  )
+})
+
+test('malformed CONNECT status lines like HTTP/1.1 2000 are rejected rather than treated as 200', async (t) => {
+  const badProxy = createNetServer((sock) => {
+    sock.once('data', () => {
+      sock.write('HTTP/1.1 2000 Weird\r\n\r\n')
+    })
+  })
+  await new Promise(resolve => badProxy.listen(0, '127.0.0.1', resolve))
+  t.after(() => badProxy.close())
+  const proxyUrl = `http://127.0.0.1:${badProxy.address().port}`
+  withProxyEnv(t, { http_proxy: proxyUrl, https_proxy: '', no_proxy: '' })
+  const Ws = await loadWs()
+  const ws = new Ws('ws://never-direct.test:8080/')
+  const error = await new Promise((resolve) => {
+    ws.addEventListener('error', ev => resolve(ev.error ?? new Error('error')), { once: true })
+  })
+  assert.match(String(error?.message ?? error), /malformed response/i)
+})
+
+test('terminating a proxied wss socket between CONNECT completion and req socket adoption destroys the tunnel with zero leak', async (t) => {
+  const certificate = selfSigned('gw-race.test')
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  const raw = await rawWsServer({
+    credentials: { key: certificate.key, cert: certificate.cert },
+  })
+  t.after(() => raw.close())
+  const targetPort = raw.server.address().port
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: '' })
+  const Ws = await loadWs()
+  const ws = new Ws(`wss://gw-race.test:${targetPort}/`, { ca: certificate.cert })
+  ws.addEventListener('error', () => {})
+  const closed = new Promise(resolve => ws.addEventListener('close', resolve, { once: true }))
+  // Fire terminate() right as the upstream TLS handshake completes, hitting the exact
+  // handoff window between dialTunnel() resolving and Node adopting the socket onto req.
+  raw.server.once('secureConnection', () => { ws.terminate() })
+  await closed
+  assert.equal(
+    await until(() => proxy.clientSockets.size === 0 && proxy.upstreamSockets.size === 0, 80),
+    true,
+    'proxy and upstream tunnel sockets must be destroyed promptly when terminate() races callback adoption',
+  )
 })
