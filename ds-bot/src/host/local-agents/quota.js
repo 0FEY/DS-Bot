@@ -83,7 +83,7 @@ function looksLikeApiKeyError(text) {
 }
 
 function looksLikeUnknownCommand(text) {
-  return /unexpected argument|unknown command|unrecognized command|unknown subcommand|not a valid command|invalid command/i.test(String(text ?? ''))
+  return /unexpected argument|unknown (?:command|subcommand|option|argument|flag)|unrecognized (?:command|option|arguments?)|not a valid command|invalid command/i.test(String(text ?? ''))
 }
 
 // ---------------------------------------------------------------------------
