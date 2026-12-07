@@ -284,12 +284,20 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 
 所有产品交互表面（插件态与桌面端共用）必须从 `ds-bot/src/client/ui/` 组合，严禁在业务文件中重复实现同类交互外壳：
 
+**新功能只有三个去处，没有第四个：**
+
+1. **对话区里的是 Deep View。** 待处理的新卡种加进 `transcript-tail.js` 的 `RequestTail`，插件和桌面端一起生效。
+2. **状态、进度、通知在灵动岛。** 一句话的短结果用岛下方的 toast。
+3. **输入框上方什么都不放。** 不放 Dock、状态条、胶囊、提示或卡片。粘贴折叠块和附件画在输入框里面。
+
+缺形式就给 Deep View 或灵动岛加一种新形式。不另造卡片组件，不新开挂载点。
+
 | 交互族 | 唯一载体模块 | 导出组件 |
 |---|---|---|
 | **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
-| **所有卡片（请求 / 审批 / 确认 / 表单 / 完成态）** | `ui/card.js`（`view-card.js` 接入 show_view 蓝图） | **`ViewCard`**：全产品唯一卡片。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key 都走它；`raised` 进输入框上方 Dock，`settled` 留在对话里。缺能力就扩展 `ViewCard`，不另造卡片 |
-| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都直接走 `ViewCard` 统一卡片壳与底部按钮条，风格完全一致）：默认内嵌在发起审批的工具调用下（与提问、视图、密钥卡一致），群灵动岛、成员详情、收件箱、后台任务及隐藏轮次兜底共用同一张卡 |
-| **工具折叠行 / Dock 容器** | `ui/card.js` | `CardShell`、`CardDock` |
+| **对话区里的一切框（请求 / 审批 / 确认 / 表单 / 排队 / 发送失败 / 完成态）** | `ui/deep-view.js`（`deep-view-blueprint.js` 接入 show_view 蓝图） | **`DeepView`**：全产品唯一卡片，只有一种外观。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key、排队消息、发送失败都走它。卡片要么在发起它的工具调用下，要么在对话末尾；`settled` 是完成态。缺能力就扩展 `DeepView`，不另造卡片 |
+| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都直接走 `DeepView` 统一卡片壳与底部按钮条，风格完全一致）：默认内嵌在发起审批的工具调用下（与提问、视图、密钥卡一致），群灵动岛、成员详情、收件箱、后台任务及隐藏轮次兜底共用同一张卡 |
+| **工具折叠行** | `ui/deep-view.js` | `DeepViewRow` |
 | **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
 | **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |
 | **锚定菜单与折叠** | `ui/popover.js` | `PopoverMenu`、`useAnchoredMenu`、`useInlineMenu`、`Collapse` |
@@ -335,3 +343,4 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 | 2026-11-28 | 统一交互载体与架构门禁 | 在 `ds-bot/src/client/ui/` 沉淀 6 类产品级唯一交互载体（灵动岛、卡片、滑块、对话框、弹出菜单、基础控件），插件与桌面端全面收口并新增 `ui-architecture-guard` CI 门禁 |
 | 2026-12-05 | 卡片只剩一个：`ViewCard` | show_view 蓝图改为在与提问、审批、密钥等同一个卡片外框里画内容；`ActionCard` / `SettledCard` / 手写 `.bt-q` 外框 / 私有卡片壳全部收进 `ViewCard`，门禁按「零存量」拦截第二种卡片；工具审批与应用授权在所有入口共用 `approval-card.js` |
 | 2026-12-05 | 待办清单与经典目标收口进灵动岛 | 移除输入框上方的 `TodoDock` / `ClassicGoalDock`，改为灵动岛内 `TodoIslandPod` / `ClassicGoalIslandPod`（复用 `IslandPod` + `IslandPanel`），并在 `ui-architecture-guard` 增设 `composerStatusDocks` 零存量门禁 |
+| 2026-12-07 | 输入框上方清空，卡片改名 Deep View | `ViewCard` / `CardShell` 改名 `DeepView` / `DeepViewRow`（工具名仍是 `show_view`）；删除 `CardDock` 与 `raised` 外观，待处理卡、排队消息、发送失败统一到对话末尾；命令结果与输入报错改为顶部 toast；门禁把输入框区域的白名单收到只剩输入框本身。此条取代 2026-12-05 中「`raised` 进 Dock」的做法 |
