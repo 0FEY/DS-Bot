@@ -706,7 +706,7 @@ test('a queued clarification wakes its worker when a late child relay finishes',
   const claimReady = rt.coordDb.claimReady
   t.mock.method(rt.coordDb, 'claimReady', options => claimReady({
     ...options,
-    ...(options.respectWorkspaceLock ? { excludeWorkIds: new Set([...options.excludeWorkIds, workId]) } : {}),
+    ...(options?.excludeWorkIds instanceof Set ? { excludeWorkIds: new Set([...options.excludeWorkIds, workId]) } : {}),
   }))
   await host.tool('answer_work', { answer: 'Check dev.' }, 'ga')
   host.finish('ga', '[PASS]')

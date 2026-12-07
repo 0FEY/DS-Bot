@@ -828,24 +828,9 @@ export function install(rt) {
           ? 'queued'
           : 'running'
       const retryReason = dispatchError?.code === 'coordination/dispatch-timeout' || dispatchError?.code === 'session/activation-timeout' ? 'delivery timed out before it reached the session' : 'a transient I/O error'
-      // A work queued behind another's write lock is not "busy": name the lock instead of the
-      // target, and resolve the holder to a display name — a Bot id stays on the host.
-      const workspaceHolder = finalStatus === 'queued' && !transientIo && finalWork?.workspaceMode === 'write'
-        ? rt.coordDb?.workspaceWriteHolder?.(finalWork?.workspaceDir, created.workId)
-        : undefined
-      const holderName = workspaceHolder === undefined
-        ? undefined
-        : rt.botOf?.(workspaceHolder.bot_id)?.name ?? 'another Bot'
-      // Only a lock held by someone else, while the target itself is free, makes the folder the
-      // reason. A busy target — or its own earlier work holding the folder — is just busy.
-      const holderIsTarget = workspaceHolder !== undefined
-        && (workspaceHolder.bot_id === target.id || workspaceHolder.bot_id === rt.chatOf?.(target.id))
-      const waitingOnOther = holderName !== undefined && !holderIsTarget && status === 'idle'
       const queuedReason = transientIo
         ? `queued for retry after ${retryReason}; not delivered yet`
-        : waitingOnOther
-          ? `queued for the write lock on ${finalWork?.workspaceDir}, held by ${holderName}`
-          : `queued while ${target.name} is busy`
+        : `queued while ${target.name} is busy`
       const ioLabel = dispatchError?.code === 'EIO' ? 'an I/O error' : 'a delivery error'
       const receipts = {
         needs_verification: `Delivery of${workNoun} to ${target.name} hit ${ioLabel} and could not be verified, so${theWork} is paused waiting for verification (the user can continue or cancel it from the paused work card once storage recovers). Do not re-send it (to avoid duplicate execution) and do not wait or poll.`,
@@ -858,10 +843,7 @@ export function install(rt) {
           ? `Queued${label} for ${target.name}: it will run and return the result once done. Do not wait or poll.`
           : `Delegated${label} to ${target.name}. Its result returns automatically and closes${theWork} when done; do not wait or poll.`,
       }
-      // The lock is already named in the receipt; only say what happens next.
-      const sent = holderName === undefined
-        ? receipts[receiptState]
-        : `${receipts[receiptState]} It starts on its own once that work finishes.`
+      const sent = receipts[receiptState]
       const notes = [
         status === 'idle' ? '' : `${target.name} now: ${status}.`,
         asker ? `When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to ${asker} once all of it is back.` : '',
