@@ -88,6 +88,11 @@ test('macOS View -> Reload (⌘R) delegates to renderer before reloading mainWin
   const win = mainWin
   win.show()
   await waitFor(() => win.visible === true, 'show main window for reload test')
+  // The fake window records the launch request without following the Host's cookie redirect.
+  const url = new URL(win.url)
+  url.searchParams.delete('token')
+  win.url = url.href
+  win.webContents.mainFrame.url = url.href
   const menu = state.menus.at(-1).template
   const reloadItem = menu.find(item => item.role === 'viewMenu').submenu.find(item => item.accelerator === 'CommandOrControl+R')
   const replyEvent = { sender: win.webContents, senderFrame: win.webContents.mainFrame }

@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { app, notifications, paths, state } from './helpers/fake-electron.mjs'
 import { state as hostState } from './helpers/fake-host-process.mjs'
-import { handOff, startAct, startApp, startState, teamWindows, trayMenu, waitFor, window } from './helpers/app-harness.mjs'
+import { handOff, startAct, startApp, startState, startWindows, teamWindows, trayMenu, waitFor, window } from './helpers/app-harness.mjs'
 import { installHooks } from './helpers/register.mjs'
 
 await installHooks()
@@ -197,4 +197,130 @@ test('a delivered notification click supersedes a pending click from a disposed 
   assert.deepEqual(openedSessions().slice(firstOpen), [latest])
   loaded()
   assert.deepEqual(openedSessions().slice(firstOpen), [latest])
+})
+
+test('manual reload second crash returns to viewFailed immediately and disposed sends never tear down the Host', async () => {
+  loaded()
+  const beforeStops = hostState.stops
+
+  // Since test 1 already used the auto-reload budget within MAIN_RENDERER_STABLE_MS,
+  // another renderer exit goes straight to the recovery page.
+  gone('oom', -1073741820)
+  await waitFor(() => startState()?.view === 'viewFailed', 'recovery page opens on repeat exit', 1500)
+  assert.equal(win.visible, false, 'team window hides while recovery page is shown')
+
+  // Background IPC sends to a disposed main frame while startWindow is open must not throw or kill the Host.
+  const origSend = contents.send
+  contents.send = () => { throw new Error('Render frame was disposed before WebFrameMain could be accessed') }
+  try {
+    assert.doesNotThrow(() => win.emit('enter-full-screen'))
+    assert.doesNotThrow(() => win.emit('leave-full-screen'))
+  } finally {
+    contents.send = origSend
+  }
+  assert.equal(hostState.stops, beforeStops, 'disposed sends during recovery do not stop the Host')
+
+  // Click "Reload team view", finish document load, then crash again before ds-bot:ready.
+  await startAct('reloadView')
+  assert.equal(startState()?.view, 'boot')
+  contents.emit('did-finish-load')
+  gone('crashed', -1073741819)
+  await waitFor(() => startState()?.view === 'viewFailed', 'second crash during manual reload shows viewFailed immediately', 500)
+  assert.equal(hostState.stops, beforeStops)
+
+  // Crash during pre-reveal handoff after manual reload aborts handoff straight back to viewFailed without focusing dead window.
+  await startAct('reloadView')
+  loaded()
+  assert.equal(startState()?.view, 'handoff')
+  const focusedBefore = win.focused
+  gone('crashed', -1073741819)
+  await waitFor(() => startState()?.view === 'viewFailed', 'mid-handoff crash aborts immediately to viewFailed', 500)
+  assert.equal(win.visible, false, 'aborted handoff keeps dead team window hidden')
+  assert.equal(win.focused, focusedBefore, 'aborted handoff never focuses dead team window')
+  assert.equal(hostState.stops, beforeStops)
+
+  // Recover cleanly on the next manual reload and wait for the hand-off to complete.
+  await startAct('reloadView')
+  loaded()
+  await waitFor(() => win.visible === true && startWindows().every(start => start.destroyed), 'team window returns after manual recovery', 3000)
+  assert.equal(hostState.stops, beforeStops)
+})
+
+test('hidden recovery failure opens startWindow on tray reveal without flashing the blank team window', async () => {
+  loaded()
+  const beforeStops = hostState.stops
+
+  // Hide the window to the tray, then trigger a repeat renderer exit.
+  win.hide()
+  assert.equal(win.visible, false)
+  gone('oom', -1073741820)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.notEqual(startState()?.view, 'viewFailed', 'recovery page waits while team window is hidden')
+
+  let shownDuringReveal = false
+  const origShow = win.show.bind(win)
+  win.show = () => { shownDuringReveal = true; origShow() }
+  try {
+    const openItem = trayMenu().find(item => item.label === 'Open DS Bot')
+    assert.ok(openItem, 'tray menu has Open DS Bot')
+    openItem.click()
+    await waitFor(() => startState()?.view === 'viewFailed', 'tray open switches directly to recovery page', 1500)
+    assert.equal(shownDuringReveal, false, 'blank team window does not flash before recovery page opens')
+  } finally {
+    win.show = origShow
+  }
+
+  await startAct('reloadView')
+  loaded()
+  await waitFor(() => win.visible === true && startWindows().every(start => start.destroyed), 'team window recovers from tray-triggered recovery page', 3000)
+  assert.equal(hostState.stops, beforeStops)
+})
+
+test('GPU child-process-gone logs diagnostics and invalidates the visible team window without stopping the Host', async () => {
+  loaded()
+  const beforeStops = hostState.stops
+  let invalidated = 0
+  contents.invalidate = () => { invalidated += 1 }
+  let vibrancyCalls = 0
+  const origVibrancy = win.setVibrancy.bind(win)
+  win.setVibrancy = (value) => { vibrancyCalls += 1; origVibrancy(value) }
+  try {
+    app.emit('child-process-gone', {}, { type: 'GPU', reason: 'crashed', exitCode: 1 })
+    assert.equal(invalidated, 1, 'visible team window invalidates compositor frame after GPU crash')
+    if (process.platform === 'darwin') {
+      assert.equal(vibrancyCalls, 1, 'macOS re-applies sidebar vibrancy after GPU crash')
+    }
+    await waitFor(() => /child process gone \(type=GPU reason=crashed exitCode=1\)/u.test(log()), 'logs GPU child process exit')
+    assert.equal(hostState.stops, beforeStops)
+  } finally {
+    delete contents.invalidate
+    win.setVibrancy = origVibrancy
+  }
+})
+
+test('macOS View -> Reload menu uses safe reloadTeamView when URL still carries a one-use token', async () => {
+  loaded()
+  const menu = state.menus.at(-1)?.template
+  if (!menu) return
+  const reloadItem = menu.find(item => item.role === 'viewMenu')?.submenu?.find(item => item.accelerator === 'CommandOrControl+R')
+  if (!reloadItem) return
+  const cleanUrl = win.url
+  const tokenUrl = `${cleanUrl}?token=spent-launch-token`
+  win.url = tokenUrl
+  contents.mainFrame.url = tokenUrl
+  const loadsBefore = win.loaded.length
+  const reloadsBefore = contents.reloads
+  try {
+    reloadItem.click(reloadItem, win)
+    const pending = contents.sent.filter(([ch]) => ch === 'ds-bot:reload-active').at(-1)?.[1]
+    assert.ok(pending?.id > 0)
+    state.ipc.get('ds-bot:reload-active-reply')(mainFrameEvent(), { id: pending.id, handled: false })
+    await waitFor(() => win.loaded.length > loadsBefore, 'reloads clean origin without reusing spent token', 1000)
+    assert.equal(contents.reloads, reloadsBefore, 'does not call raw webContents.reload on a tokenized URL')
+    assert.equal(win.loaded.at(-1), cleanUrl)
+  } finally {
+    win.url = cleanUrl
+    contents.mainFrame.url = cleanUrl
+    loaded()
+  }
 })

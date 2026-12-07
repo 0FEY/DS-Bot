@@ -133,10 +133,27 @@ function makeFakeAgent(sessionId, { zeroWakeNote = false, status = 'idle' } = {}
   const steers = []
   const notes = []
   const cancelled = []
+  const events = []
+  let eventSeq = 0
+  let msgSeq = 0
+  const queueLengths = { 'next-turn': 0, 'next-step': 0, note: 0 }
+  const recordSplice = (target, msg) => {
+    // Mirror real DSH ReactLoop.send() -> inbox.splice() so D2 event-log queries
+    // (`inspectDeliveryStatusFromEvents`) observe enqueued deliveries as `queued`
+    // rather than `not_found` if periodic reconcile fires under slow CI load (#3340).
+    const entry = msg?.id !== undefined ? msg : { ...msg, id: `fake-${sessionId}-${++msgSeq}` }
+    const start = queueLengths[target] ?? 0
+    queueLengths[target] = start + 1
+    events.push({
+      seq: ++eventSeq,
+      type: 'agent/inbox/spliced',
+      data: { target, start, removedCount: 0, inserted: [entry] },
+    })
+  }
   const agent = {
     id: sessionId,
     status,
-    session: { id: sessionId, snapshotEvents: () => [] },
+    session: { id: sessionId, snapshotEvents: () => [...events] },
     inbox: {
       nextStep: [],
       nextTurn: [],
@@ -152,8 +169,14 @@ function makeFakeAgent(sessionId, { zeroWakeNote = false, status = 'idle' } = {}
       },
     },
     capabilities: { zeroWakeNote },
-    followup(msg, opts) { followups.push({ msg, opts }) },
-    steer(msg, opts) { steers.push({ msg, opts }) },
+    followup(msg, opts) {
+      recordSplice('next-turn', msg)
+      followups.push({ msg, opts })
+    },
+    steer(msg, opts) {
+      recordSplice('next-step', msg)
+      steers.push({ msg, opts })
+    },
     cancel(reason) { cancelled.push(reason) },
     followups,
     steers,
@@ -161,7 +184,10 @@ function makeFakeAgent(sessionId, { zeroWakeNote = false, status = 'idle' } = {}
     cancelled,
   }
   if (zeroWakeNote) {
-    agent.appendNote = (msg, opts) => { notes.push({ msg, opts }) }
+    agent.appendNote = (msg, opts) => {
+      recordSplice('note', msg)
+      notes.push({ msg, opts })
+    }
   }
   return agent
 }
@@ -1114,6 +1140,10 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     await rt.kickScheduler({ workId: w1.workId })
     rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 2, source: sharedAgent.followups[1].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 2, reasonKind: 'completed', text: 'Final verified answer' })
+    await new Promise(resolve => setImmediate(resolve))
+    // Regression (#3340): a periodic reconcile tick firing before the parent's turn starts
+    // (e.g. >10s Windows CI runner stall) must observe the queued delivery splice and never re-send.
+    rt.reconcileScheduler({ reason: 'periodic_reconcile', kick: true })
     await new Promise(resolve => setImmediate(resolve))
     await rt.kickScheduler()
 
