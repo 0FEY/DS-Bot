@@ -88933,7 +88933,7 @@ function reasonFor(work) {
       return t("Paused for your decision");
   }
 }
-function WorkPauseCard({ work, roster, actions, inline = false, showViewChat = false }) {
+function WorkPauseCard({ work, roster, actions, showViewChat = false }) {
   const [closed, setClosed] = (0, import_react111.useState)(false);
   const busyRef = (0, import_react111.useRef)(false);
   const titleId = (0, import_react111.useId)();

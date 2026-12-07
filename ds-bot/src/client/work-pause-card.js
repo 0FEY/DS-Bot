@@ -29,7 +29,7 @@ function reasonFor(work) {
   }
 }
 
-export function WorkPauseCard({ work, roster, actions, inline = false, showViewChat = false }) {
+export function WorkPauseCard({ work, roster, actions, showViewChat = false }) {
   const [closed, setClosed] = useState(false)
   const busyRef = useRef(false)
   const titleId = useId()

@@ -2,8 +2,8 @@
 // Every product interaction family must compose from `ds-bot/src/client/ui/`:
 //   - Top surfaces / notices   -> `ui/island.js`   (DynamicIsland, IslandNotice, IslandPod, IslandPanel, IslandPager)
 //   - Every request card       -> `ui/deep-view.js`     (DeepView: host cards and, through `deep-view-blueprint.js`, show_view
-//                                                   blueprints; pending or settled, inline or raised)
-//   - Tool rows & dock stack   -> `ui/deep-view.js`     (DeepViewRow, CardDock)
+//                                                   blueprints; pending or settled; one look, in the transcript)
+//   - Tool rows                -> `ui/deep-view.js`     (DeepViewRow)
 //   - Continuous & stepped     -> `ui/slider.js`   (Slider)
 //   - Centered modals          -> `ui/dialog.js`   (Dialog)
 //   - Anchored popovers/menus  -> `ui/popover.js`  (PopoverMenu, useAnchoredMenu, useInlineMenu, Collapse)
@@ -99,8 +99,10 @@ const SWITCH_RE = /\brole\s*:\s*['"]switch['"]|(?<!\[)\brole=["']switch["']/g
 const SLIDER_RE = /\btype\s*:\s*['"]range['"]|(?<!\[)\btype=["']range["']|\brole\s*:\s*['"]slider['"]|(?<!\[)\brole=["']slider["']/g
 const SELECT_RE = /\b(?:h|createElement)\(\s*['"]select['"]/g
 const DIALOG_RE = /\brole\s*:\s*['"](?:dialog|alertdialog)['"]|(?<!\[)\brole=["'](?:dialog|alertdialog)["']/g
-// Match JS className expressions (string literals, template literals, or ternaries) that build a bare raised/dock/settled card shell outside ui/deep-view.js.
-const CARD_SHELL_RE = /\bclassName\s*:[^\n;]*\b(bt-q-raised|bt-q-dock|bt-q-settled)\b/g
+// Match JS className expressions (string literals, template literals, or ternaries) that build a bare settled card shell outside ui/deep-view.js.
+const CARD_SHELL_RE = /\bclassName\s*:[^\n;]*\b(bt-q-settled)\b/g
+// The cards that used to sit above the composer. Gone for good: no file, the carrier included.
+const GONE_DOCK_RE = /\b(bt-q-raised|bt-q-dock|bt-card-dock|CardDock)\b/g
 // One card: nothing outside ui/deep-view.js reaches for the frame, a second card component, or bare
 // `.bt-q` frame markup.
 const CARD_COMPONENT_RE = /\b(ActionCard|SettledCard|WidgetCard|CardFrame|SettledFrame)\b/g
@@ -127,9 +129,9 @@ export const checks = {
     ))
   ),
   cards: (file, text) => {
-    if (!file.endsWith('.js')) return []
-    if (file === 'ds-bot/src/client/ui/deep-view.js') return []
-    return [...text.matchAll(CARD_SHELL_RE)].map(m => m[1])
+    const gone = [...text.matchAll(GONE_DOCK_RE)].map(m => m[1])
+    if (!file.endsWith('.js') || file === 'ds-bot/src/client/ui/deep-view.js') return gone
+    return [...gone, ...[...text.matchAll(CARD_SHELL_RE)].map(m => m[1])]
   },
   cardComponents: (file, text) => {
     if (!file.endsWith('.js')) return []

@@ -41,7 +41,7 @@ test('centered modals compose from ui/dialog.js', () => {
 })
 
 test('interactive and settled cards compose from DeepView', () => {
-  check('cards', 'Use DeepView from ds-bot/src/client/ui/deep-view.js (raised / settled props) instead of a bare bt-q-raised/dock/settled shell.')
+  check('cards', 'Use DeepView from ds-bot/src/client/ui/deep-view.js. There is one look, in the transcript: no raised or dock card, nothing above the composer, no bare settled shell.')
 })
 
 test('DS Bot has one card component: DeepView', () => {
@@ -87,7 +87,10 @@ test('guard detectors catch disallowed patterns and allow canonical carriers', (
   assert.deepEqual(checks.dialogs('ds-bot/src/client/ui/dialog.js', "h('div', { role: 'dialog' })"), [])
   assert.deepEqual(checks.cards('app/ui/src/foo.js', "h('div', { className: 'bt-q bt-q-raised' })"), ['bt-q-raised'])
   assert.deepEqual(checks.cards('app/ui/src/foo.js', "h('div', { className: inline ? 'bt-q-inline' : 'bt-q-dock' })"), ['bt-q-dock'])
-  assert.deepEqual(checks.cards('ds-bot/src/client/ui/deep-view.js', "h('div', { className: 'bt-q bt-q-raised' })"), [])
+  assert.deepEqual(checks.cards('ds-bot/src/client/ui/deep-view.js', "h('div', { className: 'bt-q bt-q-raised' })"), ['bt-q-raised'])
+  assert.deepEqual(checks.cards('app/ui/src/app.css', '.bt-card-dock{gap:6px}'), ['bt-card-dock'])
+  assert.deepEqual(checks.cards('app/ui/src/foo.js', 'h(CardDock, null)'), ['CardDock'])
+  assert.deepEqual(checks.cards('ds-bot/src/client/ui/deep-view.js', "h('div', { className: 'bt-q-settled' })"), [])
   assert.deepEqual(checks.sliders('app/ui/src/foo.js', "el.closest('[role=\"slider\"]')"), [])
   assert.equal(stripComments("const url = 'https://example.com' /* inline */ + 1 // tail\n/* multi\nline */const x = 2"), "const url = 'https://example.com'   + 1 \n\n const x = 2")
   assert.deepEqual(checks.topBanners('app/ui/src/app.css', '.dsb-conn-banner{top:0}'), ['dsb-conn-banner'])
