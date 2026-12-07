@@ -2443,7 +2443,7 @@ export function install(rt) {
           }
         }
         const reason = event.data?.reason
-        const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error) : undefined
+        const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error ?? reason.failure) : undefined
         const failure = rawFailure !== undefined && overflowFailure
           ? { ...rawFailure, code: rawFailure.code === REQUEST_TOO_LARGE ? REQUEST_TOO_LARGE : 'CONTEXT_WINDOW_EXCEEDED' }
           : rawFailure
