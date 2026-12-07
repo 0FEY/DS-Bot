@@ -14,8 +14,8 @@ const utilValues = fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-util-valu
 const deepViewReact = fileURLToPath(import.meta.resolve('deep-view/react'))
 const stubs = {
   'cells.js': 'export const Bubbles = ({ texts }) => ({ type: "bubbles", props: { texts, children: texts } })\nexport const ThinkingRow = ({ text, live }) => ({ type: "thinking", props: { text, live, children: [text] } })\nexport const AgentActivityRow = ({ items, live }) => ({ type: "agent-activity", props: { items, live, children: items ?? [] } })\nexport const EarlierParts = () => null\nexport const PartLine = () => null\nexport const NewDivider = () => ({ type: "new-divider", props: { className: "bt-new-sep", children: [] } })\nexport const unseenSince = (visit, time) => typeof visit?.seen === "number" && Number.isFinite(time) && time > visit.seen && time <= visit.entered\nexport const ChatRows = (props) => ({ type: "chat-rows", props: { ...props, children: [] } })\nexport const Shimmer = () => null\nexport const Elapsed = () => null\nexport const workPhrase = () => ""\nexport const ToolCell = (props) => ({ type: "tool-cell", props: { ...props, children: [] } })\nexport const isBotTool = name => ["show_view", "ask_user", "request_secret", "message_bot", "computer_handoff"].includes(name)\n',
-  'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetDock = () => null\nexport const AnsweredReply = () => null\nexport const DeepView = () => null\n',
-  'model-menu.js': 'export const ModelChoiceDock = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
+  'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetTail = () => null\nexport const AnsweredReply = () => null\nexport const DeepView = () => null\n',
+  'model-menu.js': 'export const ModelChoiceTail = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
   'primitives.js': 'export const FishLogo = ({ size, className }) => ({ type: "fish-logo", props: { size, className, children: [] } })\nexport const MarkdownText = ({ text }) => ({ type: "markdown", props: { text, children: [text] } })\nexport const JsonBlock = ({ value }) => ({ type: "json-block", props: { value, children: [] } })\nexport const writeClipboard = async () => true\nexport const fileExtension = name => /\\.([^./\\\\]+)$/.exec(String(name ?? ""))?.[1] ?? ""\nexport const fileSizeText = bytes => (Number.isFinite(bytes) ? `${bytes} B` : "")\n',
 }
@@ -257,6 +257,33 @@ const view = (prefs, ready = true, question, { ui = {}, uiActions = {}, waitForS
     unmount: () => instance.unmount(),
   }
 }
+
+test('the transcript end skips an approval already drawn under its tool call', () => {
+  const roster = { ready: true, prefs: {}, byId: { b1: { id: 'b1', name: 'Bot' } }, roomsById: {}, questions: {} }
+  const work = { bots: {}, rooms: {}, approvals: [{ id: 'a1', botId: 'b1', sessionId: 'b1', tool: 'bash', answerable: true, at: 1 }] }
+  let shown = {}
+  const team = {
+    actions: { noteSent() {}, speech: () => undefined, openVoice() {}, clearQuote() {}, canReferenceChat: () => false, answerQuestion: async () => {}, dismissQuestion() {} },
+    hooks: {
+      useRoster: select => select(roster),
+      useUi: select => select({}),
+      useTurnClock: select => select({}),
+      useSessionStatus: select => select(new Map()),
+      useWork: select => select(work),
+      useCards: select => select(shown),
+    },
+    chat: { on: () => () => {} },
+  }
+  const instance = mount({ sessionId: 'b1', team })
+  const fallback = () => all(instance.render(), node => node.props?.['data-approval-dock'] !== undefined)
+  try {
+    assert.equal(fallback().length, 1, 'with no tool call on screen the request waits at the end')
+    shown = { b1: { 'approval:a1': 1 } }
+    assert.equal(fallback().length, 0, 'the inline card is the only copy')
+  } finally {
+    instance.unmount()
+  }
+})
 
 test('with Enter sending on, a plain Enter sends the draft and clears it', async () => {
   const { sent, tree } = view({ enterToSend: true })

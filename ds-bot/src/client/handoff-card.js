@@ -1,7 +1,7 @@
 import { createElement as h, useId, useRef, useState } from 'react'
 import { GlobeIcon } from './icons.js'
 import { t } from './i18n.js'
-import { useDockHold } from './card-hold.js'
+import { useCardHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
 import { DeepView } from './ui/deep-view.js'
@@ -42,7 +42,7 @@ export function PendingHandoff({ sessionId, bot, hold, hooks, actions, inline })
   const [closed, setClosed] = useState(false)
   const busyRef = useRef(false)
   const titleId = useId()
-  const keep = useDockHold(sessionId, 'handoff', hold.callId, actions, inline)
+  const keep = useCardHold(sessionId, 'handoff', hold.callId, actions, inline)
   const host = useSiteHost(hooks, bot.id)
   const taken = hold.by === 'user'
   const run = (make, close) => {
@@ -97,7 +97,7 @@ export function HandoffCall({ sessionId, callId, roster, actions, heldCards, hoo
 // A handoff whose call the transcript does not draw (a hidden turn, a history that is
 // still loading) waits above the composer. A card the user started on stays there
 // until it closes.
-export function HandoffDock({ sessionId, useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions }) {
+export function HandoffTail({ sessionId, useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions }) {
   const bot = useRoster(value => value.byId[sessionId])
   const hold = useBrowserHolds?.(map => (bot ? map[bot.id] : undefined))
   const drawn = useCards?.(state => state[sessionId]?.[hold?.callId] > 0) === true

@@ -66,7 +66,7 @@ export function WorkPauseCard({ work, roster, actions, showViewChat = false }) {
 }
 
 // Mounted in conversation.input.dock: surfaces paused Bot-to-Bot works involving the open Bot.
-export function WorkPauseDock({ sessionId, useRoster, useWork, actions }) {
+export function WorkPauseTail({ sessionId, useRoster, useWork, actions }) {
   const roster = useRoster(value => value)
   const paused = useWork(state => state.paused ?? EMPTY)
   const bot = roster.byId[sessionId]

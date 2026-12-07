@@ -563,7 +563,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
 
 const NO_CONN_HOOK = selector => selector({ status: 'connected' })
 
-export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, useConnection = NO_CONN_HOOK, actions, readOnly = false }) {
+export function ClassicQuestionTail({ sessionId, useUserQuestions, useRoster, useConnection = NO_CONN_HOOK, actions, readOnly = false }) {
   const list = useUserQuestions?.(items => (Array.isArray(items) ? items : [])) ?? []
   const enterToSend = useRoster(state => sendsOnEnter(state.prefs))
   const connected = useConnection(state => (state?.status ?? 'connected') === 'connected')
@@ -783,7 +783,7 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
   error ? h('p', { className: 'dsb-cq-error', role: 'alert' }, error) : null)
 }
 
-export function ClassicPlanReviewDock({ sessionId, useUserQuestions, useRoster, actions, readOnly = false }) {
+export function ClassicPlanReviewTail({ sessionId, useUserQuestions, useRoster, actions, readOnly = false }) {
   const list = useUserQuestions?.(items => (Array.isArray(items) ? items : [])) ?? []
   const enterToSend = useRoster(state => sendsOnEnter(state.prefs))
   const entry = useMemo(

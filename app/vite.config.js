@@ -74,14 +74,14 @@ const SCOPED_LAZY_ALIASES = new Map([
   ['approval-card.js', resolve(lazyClientDir, 'approval-card-lazy.js')],
 ])
 const UI_LAZY_ALIASES = new Map([
-  ['approval-dock.js', resolve(lazyClientDir, 'approval-dock-lazy.js')],
+  ['approval-tail.js', resolve(lazyClientDir, 'approval-tail-lazy.js')],
   ['classic-controls.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-questions.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['classic-sidebar.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['browser-computer-tool-views.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['subagent-job-tool-views.js', resolve(lazyClientDir, 'classic-lazy.js')],
   ['image-lightbox.js', resolve(lazyClientDir, 'image-lightbox-lazy.js')],
-  ['queue-dock.js', resolve(lazyClientDir, 'queue-dock-lazy.js')],
+  ['queue-card.js', resolve(lazyClientDir, 'queue-card-lazy.js')],
 ])
 
 const isEagerImporter = (importer) => {
@@ -112,7 +112,7 @@ const EAGER_CSS_SPECS = [
   ['changes-card.js', ['CHANGES_CSS']],
   ['handoff-card.js', ['HANDOFF_CSS']],
   ['turn-error.js', ['TURN_ERROR_CSS']],
-  ['queue-dock.js', ['QUEUE_CSS']],
+  ['queue-card.js', ['QUEUE_CSS']],
   ['text-annotation.js', ['ANNOTATION_CSS']],
   ['secret-card.js', ['SECRET_CSS']],
   ['connectors.js', ['CONNECTOR_CSS']],

@@ -26,10 +26,10 @@ const stubs = {
     export const ToolCell = () => null
     export const isBotTool = () => false
   `,
-  'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetDock = () => null\nexport const AnsweredReply = () => null\nexport const DeepView = () => null\n',
+  'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetTail = () => null\nexport const AnsweredReply = () => null\nexport const DeepView = () => null\n',
   'model-menu.js': `
     import { createElement as h, useState } from 'react'
-    export const ModelChoiceDock = () => null
+    export const ModelChoiceTail = () => null
     export const ModelKeyCard = () => null
     export const ModelMenu = (props) => {
       globalThis.__lastModelMenuProps = props
@@ -78,9 +78,9 @@ const stubs = {
 const entryCode = `
   export { Chat, clearFailedSends, pruneFailedSends } from './ui/src/chat.js'
   export { ClassicControls, ClassicPermissionMenu, ClassicPlanChip, classicPresetLabel } from './ui/src/classic-controls.js'
-  export { ClassicQuestionDock, ClassicPlanReviewDock, parseRecommendedLabel, extractPlanHeading, stripPlanHeading } from './ui/src/classic-questions.js'
+  export { ClassicQuestionTail, ClassicPlanReviewTail, parseRecommendedLabel, extractPlanHeading, stripPlanHeading } from './ui/src/classic-questions.js'
   export { ClassicPlanCard, planStatusOf, registerClassicPlanView } from './ui/src/classic-plan-view.js'
-  export { DesktopQueueDock, queueRowText } from './ui/src/queue-dock.js'
+  export { DesktopQueueTail, queueRowText } from './ui/src/queue-card.js'
   export { FailedSendBar } from './ui/src/failed-send-bar.js'
   export { activeComposerTrigger, applyTriggerText, formatClassicFileMention, buildComposerMenuItems, ComposerMenu } from './ui/src/composer-menus.js'
   export { createSlotRegistry, TOOL_VIEW_SLOT } from './ui/src/slots.js'
@@ -736,7 +736,7 @@ test('Classic drafts persist across switching Classic sessions and switching Cla
   }
 })
 
-test('ClassicQuestionDock handles multi-question batches, Recommended badges, multiSelect, free text, skip, minimize, and dismiss', async () => {
+test('ClassicQuestionTail handles multi-question batches, Recommended badges, multiSelect, free text, skip, minimize, and dismiss', async () => {
   assert.deepEqual(plain(mod.parseRecommendedLabel('SQLite (Recommended)')), { label: 'SQLite', recommended: true })
   assert.deepEqual(plain(mod.parseRecommendedLabel('方案一（推荐）')), { label: '方案一', recommended: true })
   assert.deepEqual(plain(mod.parseRecommendedLabel('Plain')), { label: 'Plain', recommended: false })
@@ -773,7 +773,7 @@ test('ClassicQuestionDock handles multi-question batches, Recommended badges, mu
     },
   })
 
-  const inst = mount(mod.ClassicQuestionDock, {
+  const inst = mount(mod.ClassicQuestionTail, {
     sessionId: 'classic-1',
     useUserQuestions: team.hooks.useUserQuestions,
     useRoster: team.hooks.useRoster,
@@ -845,7 +845,7 @@ test('ClassicQuestionDock handles multi-question batches, Recommended badges, mu
   }
 })
 
-test('ClassicPlanReviewDock approves, requests changes with feedback, uses real DSH exit_plan_mode outcomes, strips duplicate H1, and hides Dismiss on continued', async () => {
+test('ClassicPlanReviewTail approves, requests changes with feedback, uses real DSH exit_plan_mode outcomes, strips duplicate H1, and hides Dismiss on continued', async () => {
   const answers = []
   const planEntry = {
     id: 'plan-1',
@@ -868,7 +868,7 @@ test('ClassicPlanReviewDock approves, requests changes with feedback, uses real 
     },
   })
 
-  const inst = mount(mod.ClassicPlanReviewDock, {
+  const inst = mount(mod.ClassicPlanReviewTail, {
     sessionId: 'classic-1',
     useUserQuestions: team.hooks.useUserQuestions,
     useRoster: team.hooks.useRoster,
@@ -984,7 +984,7 @@ test('ClassicPlanReviewDock approves, requests changes with feedback, uses real 
   }
 })
 
-test('DesktopQueueDock uses shared presenter defaults, supports cross-chat Withdraw, inline Edit Escape via useEscape, Enter-to-steer placeholder/guard, and pending queued rows', async () => {
+test('DesktopQueueTail uses shared presenter defaults, supports cross-chat Withdraw, inline Edit Escape via useEscape, Enter-to-steer placeholder/guard, and pending queued rows', async () => {
   storageMap.clear()
   mod.forgetKeptFiles()
   mod.clearFailedSends()
@@ -1019,7 +1019,7 @@ test('DesktopQueueDock uses shared presenter defaults, supports cross-chat Withd
   const inst = mount(mod.Chat, { sessionId: 'b1', team })
   try {
     let tree = inst.render()
-    // 2 items start collapsed by default (matching DSH plugin QueueDockPresenter).
+    // 2 items start collapsed by default (matching DSH plugin QueueCardPresenter).
     const head = all(tree, n => n.type === 'button' && n.props?.className === 'bt-queue-head')[0]
     assert.ok(head)
     assert.equal(head.props['aria-expanded'], false, '2+ queued rows default to collapsed')
@@ -1072,13 +1072,13 @@ test('DesktopQueueDock uses shared presenter defaults, supports cross-chat Withd
     await tick()
     assert.deepEqual(plain(queueCalls[2]), { sid: 'b1', itemId: 'q2', action: { kind: 'steer' } })
 
-    // Sending while running places optimistic row inside DesktopQueueDock (`Sending…`) rather than PendingUserRows!
+    // Sending while running places optimistic row inside DesktopQueueTail (`Sending…`) rather than PendingUserRows!
     ta().props.onChange({ target: { value: 'third queued in flight', selectionStart: 22 } })
     tree = inst.render()
     all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0].props.onClick()
     tree = inst.render()
     assert.equal(all(tree, n => n.props?.className === 'dsb-pending').length, 0, 'running send does not flash in transcript PendingUserRows')
-    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('bt-queue-pending')).length, 1, 'running send renders as pending row inside QueueDock')
+    assert.equal(all(tree, n => String(n.props?.className ?? '').includes('bt-queue-pending')).length, 1, 'running send renders as pending row inside QueueTail')
 
     // Sending a second identical message (`queued second`) while `q2` (`queued second`) is ALREADY in `queues`
     // must keep the second `Sending…` pending row across unrelated queue updates until a brand-new row ID arrives!

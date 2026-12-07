@@ -25,8 +25,8 @@ const LazyClassicHeader = createRetryableLazy(loadClassicSidebar, m => m.Classic
 const LazyAgentEmptyHero = createRetryableLazy(loadClassicSidebar, m => m.AgentEmptyHero)
 const LazyClassicControls = createRetryableLazy(loadClassicControls, m => m.ClassicControls)
 const LazyContextMeter = createRetryableLazy(loadClassicControls, m => m.ContextMeter)
-const LazyClassicPlanReviewDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicPlanReviewDock)
-const LazyClassicQuestionDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicQuestionDock)
+const LazyClassicPlanReviewTail = createRetryableLazy(loadClassicQuestions, m => m.ClassicPlanReviewTail)
+const LazyClassicQuestionTail = createRetryableLazy(loadClassicQuestions, m => m.ClassicQuestionTail)
 const LazyComputerToolView = createRetryableLazy(loadComputerToolView, m => m.ComputerToolView)
 
 export const isComputerToolName = name => name === 'cua' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
@@ -95,15 +95,15 @@ export function ComputerToolView(props) {
 }
 
 const NO_LIST = () => []
-export function ClassicPlanReviewDock(props) {
+export function ClassicPlanReviewTail(props) {
   const useQuestions = props.useUserQuestions ?? NO_LIST
   const hasPlan = useQuestions(list => Array.isArray(list) && list.some(q => q?.sessionId === props.sessionId && q?.kind === 'plan-review'))
   if (!hasPlan) return null
-  return h(Suspense, { fallback: null }, h(LazyClassicPlanReviewDock, props))
+  return h(Suspense, { fallback: null }, h(LazyClassicPlanReviewTail, props))
 }
-export function ClassicQuestionDock(props) {
+export function ClassicQuestionTail(props) {
   const useQuestions = props.useUserQuestions ?? NO_LIST
   const hasQuestion = useQuestions(list => Array.isArray(list) && list.some(q => q?.sessionId === props.sessionId && q?.kind !== 'plan-review'))
   if (!hasQuestion) return null
-  return h(Suspense, { fallback: null }, h(LazyClassicQuestionDock, props))
+  return h(Suspense, { fallback: null }, h(LazyClassicQuestionTail, props))
 }

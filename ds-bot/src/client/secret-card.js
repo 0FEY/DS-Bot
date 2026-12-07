@@ -8,7 +8,7 @@ import { BotAvatar, BotMark } from './mark.js'
 import { contentText, currentPart } from './text.js'
 import { dateLocale, t } from './i18n.js'
 import { SPRING_POP, SPRING_SHAPE, Segmented, reducedMotion, spring } from './motion.js'
-import { useDockHold } from './card-hold.js'
+import { useCardHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
 import { DeepView } from './ui/deep-view.js'
@@ -126,7 +126,7 @@ export function SecretCard({ sessionId, bot, request, roster, actions, inline = 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const busyRef = useRef(false)
-  const hold = useDockHold(sessionId, 'secret', request.id, actions, inline)
+  const hold = useCardHold(sessionId, 'secret', request.id, actions, inline)
   const noteId = useId()
   const delivery = request.delivery ?? 'vault'
   const isVault = delivery === 'vault'
@@ -316,7 +316,7 @@ export function SecretToolCell({ sessionId, callId, name, done, content, roster,
 // A card whose call the transcript does not draw (an earlier part of the chat, a
 // hidden turn, a call outside the loaded history) waits at the end of the transcript.
 // Once editing starts it keeps that component until completion or cancellation.
-export function SecretDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
+export function SecretTail({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const roster = useRoster(value => value)
   const shown = useCards?.(state => state[sessionId]) ?? NONE
   const held = useHeldCards?.(state => state[sessionId]) ?? NONE

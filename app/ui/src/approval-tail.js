@@ -40,7 +40,7 @@ export function foregroundApprovalsOf(approvals, botId, sessionId = null, subage
  * not currently rendered inline in the transcript (e.g. hidden/earlier turns).
  * When the card is drawn inline in chat, `noteCards` hides the dock copy.
  */
-export function ApprovalDock({ botId, botName = '', sessionId, subagentSessionId = null, useWork, useCards, actions, readOnly = false }) {
+export function ApprovalTail({ botId, botName = '', sessionId, subagentSessionId = null, useWork, useCards, actions, readOnly = false }) {
   const approvals = useWork?.(work => work?.approvals) ?? EMPTY_APPROVALS
   const readCards = useCards ?? NO_CARDS
   const shown = readCards(state => state?.[sessionId])

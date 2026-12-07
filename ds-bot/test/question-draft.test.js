@@ -36,7 +36,7 @@ const bundle = await build({
   stdin: {
     contents: [
       "export { DraftKeeper } from './src/client/composer.js'",
-      "export { PendingQuestion, QuestionCard, QuestionDock, AskUserCell } from './src/client/questions.js'",
+      "export { PendingQuestion, QuestionCard, QuestionTail, AskUserCell } from './src/client/questions.js'",
       "export { createQuestionDrafts, mergeRescuedDraft } from './src/client/question-draft.js'",
       "export { keepDraft, takeDraft, forgetKeptFiles } from './src/client/draft-keep.js'",
       "export { createSource, indexRoster } from './src/client/sources.js'",
@@ -306,7 +306,7 @@ test('a withheld IM question shows one notice as it moves between dock and trans
     const notice = `This question wasn't sent to ${platform}; answer it here.`
     const expected = imWithheld === undefined ? 0 : 1
     for (const drawn of [false, true]) {
-      const dock = h.mount(h.QuestionDock, {
+      const dock = h.mount(h.QuestionTail, {
         sessionId, actions, useRoster: pick => pick(roster),
         useCards: pick => pick(drawn ? { [sessionId]: { [callId]: 1 } } : {}),
       }).render()

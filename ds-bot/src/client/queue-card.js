@@ -111,9 +111,9 @@ function RowButton({ label, title, disabled, onClick, children }) {
   return h('button', { type: 'button', className: 'bt-queue-action', 'aria-label': label, title: title ?? label, disabled, onClick }, children)
 }
 
-// Shared queue presenter used by both the DSH plugin QueueDock and the desktop
-// app's DesktopQueueDock so defaults, labels, keyboard handling, and row states stay aligned.
-export function QueueDockPresenter({
+// Shared queue presenter used by both the DSH plugin QueueTail and the desktop
+// app's DesktopQueueTail so defaults, labels, keyboard handling, and row states stay aligned.
+export function QueueCardPresenter({
   queue,
   pendingQueue = EMPTY_QUEUE,
   running = false,
@@ -220,7 +220,7 @@ export function QueueDockPresenter({
 // One item renders directly; several default to a collapsible count header; an
 // empty queue renders nothing. Rows still in flight show a sending state with
 // disabled actions until their queue rows arrive.
-export function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+export function QueueTail({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
   const inbox = useProjection?.('inbox')
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE
   const queue = useMemo(() => {
@@ -235,7 +235,7 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
   const running = useSession?.((s) => s.running) === true
   const queueMutable = useSession?.((s) => s.subagent === null || s.subagent === undefined || s.subagent.address?.mode === 'continuable') ?? true
   if (queue.length + pendingQueue.length === 0) return null
-  return h(QueueDockPresenter, {
+  return h(QueueCardPresenter, {
     queue,
     pendingQueue,
     running,
@@ -257,16 +257,16 @@ function isPrivateQueue(roster, sessionId) {
   return bot !== undefined || roster.agentOf?.[sessionId] !== undefined
 }
 
-export function SessionQueueDock(props) {
+export function SessionQueueTail(props) {
   const { sessionId, useRoster, useSessionQueues, useSession, updateQueue, loadImage, renderFactorySlot, actions } = props
   const parent = useSession(s => s.subagent?.address?.parentSessionId)
   const privateQueue = useRoster(roster => isPrivateQueue(roster, parent ?? sessionId))
   const queue = useSessionQueues(queues => queues?.[sessionId]) ?? EMPTY_QUEUE
   const running = useSession(s => s.running) === true
   const queueMutable = useSession(s => s.subagent == null || s.subagent.address?.mode === 'continuable')
-  if (privateQueue) return h(QueueDock, props)
+  if (privateQueue) return h(QueueTail, props)
   if (queue.length === 0) return null
-  return h(QueueDockPresenter, { queue, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions })
+  return h(QueueCardPresenter, { queue, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions })
 }
 
 export const QUEUE_CSS = `

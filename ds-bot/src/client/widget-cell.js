@@ -3,7 +3,7 @@ import { CellEmpty } from './cell-empty.js'
 import { t } from './i18n.js'
 import { reducedMotion, useMorph } from './motion.js'
 import { AnsweredCell, clearJustAnswered, closedLabel, keyLetter, noteJustAnswered, useAnswerMorph, useFoldCard } from './questions.js'
-import { useDockHold } from './card-hold.js'
+import { useCardHold } from './card-hold.js'
 import { SettledHandoff } from './handoff-card.js'
 import { SettledComputerHandoff } from './computer.js'
 import { heldCardKey } from './sources.js'
@@ -165,7 +165,7 @@ export function PendingView({ sessionId, view, actions, inline, bare = false }) 
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const boxRef = useRef(null)
-  const hold = useDockHold(sessionId, 'view', view.id, actions, inline)
+  const hold = useCardHold(sessionId, 'view', view.id, actions, inline)
   if (answered === view.id) return h(CellEmpty)
   const run = (make, { settle = false, onFail } = {}) => {
     // The ref, not the state: two clicks in the same frame both read busy=false.
@@ -238,7 +238,7 @@ export function ClosedView({ title, view, closed }) {
 
 // Views asked by a call the transcript does not draw wait above the composer,
 // mirroring the question dock.
-export function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
+export function WidgetTail({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const view = useRoster(value => value.views?.[sessionId])
   const drawn = useCards?.(state => state[sessionId]?.[view?.callId] > 0) === true
   const held = useHeldCards?.(state => state[sessionId]?.[heldCardKey('view', view?.id)] > 0) === true

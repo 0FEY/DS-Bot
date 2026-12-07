@@ -70,14 +70,14 @@ const stubs = {
       type: 'widget-cell',
       props: { callId, title: args?.text?.('title'), done, isError, heldCards, children: ['widget:' + (args?.text?.('title') ?? callId)] },
     })
-    export const WidgetDock = ({ sessionId, useHeldCards }) => ({ type: 'widget-dock', props: { sessionId, hasHeldHook: typeof useHeldCards === 'function', children: [] } })
+    export const WidgetTail = ({ sessionId, useHeldCards }) => ({ type: 'widget-dock', props: { sessionId, hasHeldHook: typeof useHeldCards === 'function', children: [] } })
     export const AnsweredReply = ({ node }) => ({
       type: 'answered-reply',
       props: { data: node?.data, children: ['answered:' + (node?.data?.questions?.[0]?.question ?? node?.data?.views?.[0]?.title ?? 'ok')] },
     })
     export const DeepView = () => null
   `,
-  'model-menu.js': 'export const ModelChoiceDock = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
+  'model-menu.js': 'export const ModelChoiceTail = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
   'primitives.js': `
     export const FishLogo = ({ size, className }) => ({ type: 'fish-logo', props: { size, className, children: [] } })
@@ -1196,7 +1196,7 @@ test('Chat DM renders real recorded session, show_view via WidgetCell, legacy re
     // Before opening snapshot arrives (`log.header === null`), EarlierParts must NOT mount prematurely.
     const initialTree = inst.render()
     assert.equal(all(initialTree, n => n.type === 'earlier-parts').length, 0, 'EarlierParts must wait for opening snapshot')
-    assert.equal(all(initialTree, n => n.type === 'widget-dock' && n.props.hasHeldHook).length, 1, 'WidgetDock must receive useHeldCards')
+    assert.equal(all(initialTree, n => n.type === 'widget-dock' && n.props.hasHeldHook).length, 1, 'WidgetTail must receive useHeldCards')
     await tick()
     assert.equal(fetchCtrl.calls.length, 1)
 
@@ -1340,7 +1340,7 @@ test('Chat DM renders real recorded session, show_view via WidgetCell, legacy re
   }
 })
 
-test('createTeam wires heldCards store so WidgetDock noteHeldCard updates cleanly without throwing', () => {
+test('createTeam wires heldCards store so WidgetTail noteHeldCard updates cleanly without throwing', () => {
   const store = new Map()
   sandbox.localStorage = {
     getItem: key => store.get(key) ?? null,
@@ -1351,7 +1351,7 @@ test('createTeam wires heldCards store so WidgetDock noteHeldCard updates cleanl
   assert.equal(typeof team.hooks.useHeldCards, 'function')
   assert.equal(typeof team.actions.noteHeldCard, 'function')
 
-  // Focus/pointer interaction on WidgetDock calls noteHeldCard(+1) and release calls (-1).
+  // Focus/pointer interaction on WidgetTail calls noteHeldCard(+1) and release calls (-1).
   team.actions.noteHeldCard('s1', 'view', 'v1', 1)
   const Probe = () => {
     const held = team.hooks.useHeldCards(state => state)

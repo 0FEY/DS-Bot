@@ -6,30 +6,30 @@
 import { createElement as h, Fragment, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { memo } from './memo.js'
-import { BtwDock } from './btw.js'
-import { AppAccessDock, ComputerHandoffDock } from './computer.js'
-import { ConnectorDock, MailDock } from './connectors.js'
+import { BtwTail } from './btw.js'
+import { AppAccessTail, ComputerHandoffTail } from './computer.js'
+import { ConnectorTail, MailTail } from './connectors.js'
 import { wrapCellBoundary } from './error-boundary.js'
-import { HandoffDock } from './handoff-card.js'
-import { LearningDock } from './learning-card.js'
-import { ModelChoiceDock } from './model-menu.js'
-import { QuestionDock } from './questions.js'
-import { SecretDock } from './secret-card.js'
-import { WidgetDock } from './widget-cell.js'
-import { WorkPauseDock } from './work-pause-card.js'
+import { HandoffTail } from './handoff-card.js'
+import { LearningTail } from './learning-card.js'
+import { ModelChoiceTail } from './model-menu.js'
+import { QuestionTail } from './questions.js'
+import { SecretTail } from './secret-card.js'
+import { WidgetTail } from './widget-cell.js'
+import { WorkPauseTail } from './work-pause-card.js'
 
-const ModelChoice = memo(ModelChoiceDock)
-const Question = memo(QuestionDock)
-const View = memo(WidgetDock)
-const Secret = memo(SecretDock)
-const Connector = memo(ConnectorDock)
-const Mail = memo(MailDock)
-const WorkPause = memo(WorkPauseDock)
-const Handoff = memo(HandoffDock)
-const ComputerHandoff = memo(ComputerHandoffDock)
-const AppAccess = memo(AppAccessDock)
-const Btw = memo(BtwDock)
-const Learning = memo(LearningDock)
+const ModelChoice = memo(ModelChoiceTail)
+const Question = memo(QuestionTail)
+const View = memo(WidgetTail)
+const Secret = memo(SecretTail)
+const Connector = memo(ConnectorTail)
+const Mail = memo(MailTail)
+const WorkPause = memo(WorkPauseTail)
+const Handoff = memo(HandoffTail)
+const ComputerHandoff = memo(ComputerHandoffTail)
+const AppAccess = memo(AppAccessTail)
+const Btw = memo(BtwTail)
+const Learning = memo(LearningTail)
 
 export function TranscriptTail({ children }) {
   return h('div', { className: 'bt-tail', 'data-bt-tail': '' }, children)
@@ -63,29 +63,42 @@ export function RequestTail({ sessionId, useRoster, useCards, useHeldCards, useW
 const flowNear = anchor => anchor?.closest?.('[data-bt-center]')?.querySelector('[data-bt-flow]')
   ?? document.querySelector('[data-bt-flow]')
 
+// A blank Session has no transcript yet. Its cards go on the empty page itself, before
+// the composer's seat, so they scroll with the page and are never part of the input.
+function blankPage(anchor, current) {
+  const seat = anchor?.closest?.('[data-composer-seat]')
+  if (!seat?.parentNode) return null
+  const page = current ?? document.createElement('div')
+  page.className = 'bt-tail-blank'
+  if (page.nextSibling !== seat) seat.parentNode.insertBefore(page, seat)
+  return page
+}
+
 // The DSH plugin only has slots around the composer, so what belongs to the transcript is
-// moved to its end from there. A Session with no transcript yet has no end to move to;
-// its cards draw in place, on the blank page.
+// moved to its end from there.
 export function IntoTranscript({ children }) {
   const anchor = useRef(null)
   const [host, setHost] = useState(null)
   useLayoutEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver !== 'function') return undefined
     let frame = 0
-    let current = null
+    let flow = null
+    let blank = null
     const find = () => {
       frame = 0
-      current = flowNear(anchor.current)
-      setHost(current)
+      flow = flowNear(anchor.current)
+      if (flow) { blank?.remove(); blank = null }
+      else blank = blankPage(anchor.current, blank)
+      setHost(flow ?? blank)
     }
-    // Streaming mutates the transcript constantly: look again only once the end is gone.
+    // Streaming mutates the transcript constantly: look again only once its end is gone.
     const observer = new MutationObserver(() => {
-      if (current?.isConnected || frame) return
+      if (flow?.isConnected || frame) return
       frame = requestAnimationFrame(find)
     })
     observer.observe(document.body, { childList: true, subtree: true })
     find()
-    return () => { cancelAnimationFrame(frame); observer.disconnect() }
+    return () => { cancelAnimationFrame(frame); observer.disconnect(); blank?.remove() }
   }, [])
   const tail = h(TranscriptTail, null, children)
   return h('div', { ref: anchor, className: 'bt-tail-anchor' }, host ? createPortal(tail, host) : tail)

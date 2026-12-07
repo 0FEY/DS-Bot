@@ -8,7 +8,7 @@ const loadMod = createChunkLoader(
 )
 
 const LazyWidgetCell = createRetryableLazy(loadMod, m => m.WidgetCell)
-const LazyWidgetDock = createRetryableLazy(loadMod, m => m.WidgetDock)
+const LazyWidgetTail = createRetryableLazy(loadMod, m => m.WidgetTail)
 const LazyClosedView = createRetryableLazy(loadMod, m => m.ClosedView)
 const LazyAnsweredReply = createRetryableLazy(loadMod, m => m.AnsweredReply)
 
@@ -21,10 +21,10 @@ export function ClosedView(props) {
 export function AnsweredReply(props) {
   return h(Suspense, { fallback: null }, h(LazyAnsweredReply, props))
 }
-export function WidgetDock(props) {
+export function WidgetTail(props) {
   const everActiveRef = useRef(false)
   const hasView = props.useRoster(value => Boolean(value.views?.[props.sessionId]))
   if (hasView) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyWidgetDock, props))
+  return h(Suspense, { fallback: null }, h(LazyWidgetTail, props))
 }

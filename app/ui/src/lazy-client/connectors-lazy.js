@@ -10,8 +10,8 @@ const loadMod = createChunkLoader(
 
 const LazyConnectorToolCell = createRetryableLazy(loadMod, m => m.ConnectorToolCell)
 const LazyMailToolCell = createRetryableLazy(loadMod, m => m.MailToolCell)
-const LazyConnectorDock = createRetryableLazy(loadMod, m => m.ConnectorDock)
-const LazyMailDock = createRetryableLazy(loadMod, m => m.MailDock)
+const LazyConnectorTail = createRetryableLazy(loadMod, m => m.ConnectorTail)
+const LazyMailTail = createRetryableLazy(loadMod, m => m.MailTail)
 
 export function ConnectorToolCell(props) {
   return h(Suspense, { fallback: null }, h(LazyConnectorToolCell, props))
@@ -19,7 +19,7 @@ export function ConnectorToolCell(props) {
 export function MailToolCell(props) {
   return h(Suspense, { fallback: null }, h(LazyMailToolCell, props))
 }
-export function ConnectorDock(props) {
+export function ConnectorTail(props) {
   const everActiveRef = useRef(false)
   const hasPending = props.useRoster((value) => {
     const bot = value.byId?.[props.sessionId]
@@ -29,9 +29,9 @@ export function ConnectorDock(props) {
   })
   if (hasPending) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyConnectorDock, props))
+  return h(Suspense, { fallback: null }, h(LazyConnectorTail, props))
 }
-export function MailDock(props) {
+export function MailTail(props) {
   const everActiveRef = useRef(false)
   const hasPending = props.useRoster((value) => {
     const bot = value.byId?.[props.sessionId]
@@ -41,5 +41,5 @@ export function MailDock(props) {
   })
   if (hasPending) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyMailDock, props))
+  return h(Suspense, { fallback: null }, h(LazyMailTail, props))
 }

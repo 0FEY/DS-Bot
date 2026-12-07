@@ -1,6 +1,6 @@
 import { createElement as h, useEffect, useId, useRef, useState } from 'react'
 import { BotAvatar } from './mark.js'
-import { useDockHold } from './card-hold.js'
+import { useCardHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
 import { DeepView } from './ui/deep-view.js'
@@ -150,7 +150,7 @@ export function ComputerView({ bot, actions, hooks }) {
 export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = useState(false)
   const titleId = useId()
-  const keep = useDockHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
+  const keep = useCardHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
   const onAnswer = (choice) => {
     keep()
     setClosed(true)
@@ -215,7 +215,7 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
 // An app ask docked above the composer of the Bot's own chat: its own-chat
 // turn when not drawn inline. Group-session asks live in the group's header
 // island and details panel instead (#1623).
-export function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
+export function AppAccessTail({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster(value => value.byId[sessionId])
   const readOnly = useRoster(value => Boolean(value?.readOnly))
   const ask = useComputer?.(map => (bot ? Object.values(map.asks ?? {}).find(item => item.botId === bot.id && item.roomId === undefined) : undefined))
@@ -239,7 +239,7 @@ export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }
   const [closed, setClosed] = useState(false)
   const busyRef = useRef(false)
   const titleId = useId()
-  const keep = useDockHold(sessionId, 'handoff', hold.callId ?? hold.id, actions, inline)
+  const keep = useCardHold(sessionId, 'handoff', hold.callId ?? hold.id, actions, inline)
   const taken = hold.by === 'user'
   const run = (make, close) => {
     if (busyRef.current) return
@@ -283,7 +283,7 @@ export function ComputerHandoffCall({ sessionId, callId, roster, actions, heldCa
   return h(PendingComputerHandoff, { key: callId, sessionId, bot, hold, actions, inline: true })
 }
 
-export function ComputerHandoffDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
+export function ComputerHandoffTail({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster(value => value.byId[sessionId])
   const hold = useComputer?.(map => (bot ? map.holds?.[bot.id] : undefined))
   const holdKey = hold?.callId ?? hold?.id

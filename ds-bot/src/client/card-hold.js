@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef } from 'react'
 
 // Keep an edited dock card in place when its history cell mounts. Only the
 // request's identity is shared; drafts and secret values stay in the component.
-export function useDockHold(sessionId, kind, requestId, actions, inline) {
+export function useCardHold(sessionId, kind, requestId, actions, inline) {
   const release = useRef(null)
   const note = actions.noteHeldCard
   useLayoutEffect(() => () => {

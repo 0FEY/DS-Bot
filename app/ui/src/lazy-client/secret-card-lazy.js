@@ -9,12 +9,12 @@ const loadMod = createChunkLoader(
 )
 
 const LazySecretToolCell = createRetryableLazy(loadMod, m => m.SecretToolCell)
-const LazySecretDock = createRetryableLazy(loadMod, m => m.SecretDock)
+const LazySecretTail = createRetryableLazy(loadMod, m => m.SecretTail)
 
 export function SecretToolCell(props) {
   return h(Suspense, { fallback: null }, h(LazySecretToolCell, props))
 }
-export function SecretDock(props) {
+export function SecretTail(props) {
   const everActiveRef = useRef(false)
   const hasPending = props.useRoster((value) => {
     const bot = value.byId?.[props.sessionId]
@@ -24,5 +24,5 @@ export function SecretDock(props) {
   })
   if (hasPending) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazySecretDock, props))
+  return h(Suspense, { fallback: null }, h(LazySecretTail, props))
 }

@@ -1,6 +1,6 @@
 // Matches pending tool approvals to the specific tool call that triggered them,
 // so Bot DM and Classic Agent transcripts can draw approval cards inline right
-// under their call while ApprovalDock / HeaderPill stay quiet for inline cards.
+// under their call while ApprovalTail / HeaderPill stay quiet for inline cards.
 
 export const approvalCardKey = id => `approval:${id}`
 

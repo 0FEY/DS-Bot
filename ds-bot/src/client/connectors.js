@@ -7,7 +7,7 @@ import { Switch, SwitchRow } from './bot-settings.js'
 import { Segmented, useMorph } from './motion.js'
 import { openPage, reserveWindow } from './open-window.js'
 import { contentText, currentPart } from './text.js'
-import { useDockHold } from './card-hold.js'
+import { useCardHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
 import { hostText, t } from './i18n.js'
@@ -495,7 +495,7 @@ const MailIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', f
 
 // A view card that stays put while the user works in it.
 function RequestView({ sessionId, kind, request, actions, inline, title, icon, footStart, view, onAnswer, busy = false }) {
-  const hold = useDockHold(sessionId, kind, request.id, actions, inline)
+  const hold = useCardHold(sessionId, kind, request.id, actions, inline)
   return h('div', { style: { display: 'contents' }, onFocusCapture: hold, onPointerDownCapture: hold },
     h(DeepView, {
       title, icon, footStart, view, busy,
@@ -548,7 +548,7 @@ export function ConnectorToolCell({ sessionId, callId, done, content, roster, ac
   return h(CellEmpty)
 }
 
-export function ConnectorDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
+export function ConnectorTail({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const roster = useRoster(value => value)
   const shown = useCards?.(state => state[sessionId]) ?? NONE
   const held = useHeldCards?.(state => state[sessionId]) ?? NONE
@@ -690,7 +690,7 @@ export function MailToolCell({ sessionId, callId, roster, actions, heldCards = N
   return h(CellEmpty)
 }
 
-export function MailDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
+export function MailTail({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const roster = useRoster(value => value)
   const shown = useCards?.(state => state[sessionId]) ?? NONE
   const held = useHeldCards?.(state => state[sessionId]) ?? NONE

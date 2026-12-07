@@ -348,7 +348,7 @@ function toResultBlock(prev, { seq, time, turn, step, content, isError, meta, er
 
 /**
  * Extracts DSH-compatible `{ turns: Map<number, { turn, status, start, end? }>, openTurn }`
- * from `SessionLog.events` for `BtwDock`, `BtwTurnTail`, `LearningDock`, and `LearningTurnTail`.
+ * from `SessionLog.events` for `BtwTail`, `BtwTurnTail`, `LearningTail`, and `LearningTurnTail`.
  * Hidden Bot-exchange turns (which have no visible `turn-tail`) are excluded so proposals
  * never strand on a hidden turn.
  */

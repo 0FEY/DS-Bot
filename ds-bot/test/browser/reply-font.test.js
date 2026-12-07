@@ -9,7 +9,7 @@ import { allThemes, themeCss } from '../../src/client/themes.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from '../../src/client/styles-dsh.js'
 import { CONVERSATION_CSS, SHELL_CSS } from '../../src/client/styles.js'
 import { PASTE_CSS } from '../../src/client/paste-card.js'
-import { QUEUE_CSS } from '../../src/client/queue-dock.js'
+import { QUEUE_CSS } from '../../src/client/queue-card.js'
 import { FONT_DIR } from '../../src/host/fonts.js'
 import { REPLY_FAMILY } from '../../src/shared/reply-fonts.js'
 

@@ -488,7 +488,7 @@ function InlineModelMenu({ bot, roster, actions, run, wide = false, onPick, onPi
 
 // The card a Bot's chat opens on while the Bot has no model, or has one that is no
 // longer served. The first Main Bot greets the user only after a pick.
-export function ModelChoiceDock({ sessionId, useRoster, actions }) {
+export function ModelChoiceTail({ sessionId, useRoster, actions }) {
   const roster = useRoster(value => value)
   const bot = roster.byId[sessionId]
   const [busy, setBusy] = useState('')

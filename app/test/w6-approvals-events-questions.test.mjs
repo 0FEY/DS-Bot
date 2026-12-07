@@ -13,14 +13,14 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { HeaderPill } from './ds-bot/src/client/header.js'
-      export { ApprovalDock, foregroundApprovalsOf } from './app/ui/src/approval-dock.js'
+      export { ApprovalTail, foregroundApprovalsOf } from './app/ui/src/approval-tail.js'
       export { buildSessionRows } from './app/ui/src/session-transcript.js'
       export { SessionTranscript } from './app/ui/src/session-chat.js'
       export { adaptRoomItem } from './app/ui/src/chat-transcript.js'
       export { ChatRows, EarlierParts } from './ds-bot/src/client/cells.js'
       export { migrateReactionKeys } from './ds-bot/src/client/reaction-key.js'
       export { toggleReaction } from './ds-bot/src/client/shared-map.js'
-      export { ClassicQuestionDock, clearClassicQuestionProgress } from './app/ui/src/classic-questions.js'
+      export { ClassicQuestionTail, clearClassicQuestionProgress } from './app/ui/src/classic-questions.js'
       export { ClassicPlanCard } from './app/ui/src/classic-plan-view.js'
       export { Composer } from './app/ui/src/composer-area.js'
     `,
@@ -157,14 +157,14 @@ runInNewContext(outputFiles[0].text, sandbox)
 
 const {
   HeaderPill,
-  ApprovalDock,
+  ApprovalTail,
   buildSessionRows,
   SessionTranscript,
   adaptRoomItem,
   ChatRows,
   migrateReactionKeys,
   toggleReaction,
-  ClassicQuestionDock,
+  ClassicQuestionTail,
   clearClassicQuestionProgress,
   ClassicPlanCard,
   Composer,
@@ -229,7 +229,7 @@ const textOf = (node) => {
 const tick = () => new Promise(resolve => setImmediate(resolve))
 const plain = v => JSON.parse(JSON.stringify(v))
 
-test('W6 PR D: Bot DM foreground approvals belong only to ApprovalDock when dockOwnsForegroundApprovals is true; HeaderPill keeps background & group approvals', () => {
+test('W6 PR D: Bot DM foreground approvals belong only to ApprovalTail when dockOwnsForegroundApprovals is true; HeaderPill keeps background & group approvals', () => {
   const bot = { id: 'b1', name: 'Chief', sessionId: 'b1' }
   const room = { id: 'r1', name: 'Launch', members: ['b1'], sessionId: 'r1' }
   const roster = { ready: true, bots: [bot], byId: { b1: bot }, rooms: [room], roomsById: { r1: room }, prefs: {} }
@@ -266,10 +266,10 @@ test('W6 PR D: Bot DM foreground approvals belong only to ApprovalDock when dock
   })
   const desktopTree = desktopDmOnlyFg.render()
   assert.equal(all(desktopTree, n => String(n.props?.className ?? '').includes('bt-approval-pod')).length, 0,
-    'Desktop HeaderPill must NOT claim Bot DM foreground approvals owned by ApprovalDock')
+    'Desktop HeaderPill must NOT claim Bot DM foreground approvals owned by ApprovalTail')
 
-  // ApprovalDock claims fg-1.
-  const dock = mount(ApprovalDock, { botId: 'b1', sessionId: 'b1', useWork: s => s(work), actions: {}, readOnly: false })
+  // ApprovalTail claims fg-1.
+  const dock = mount(ApprovalTail, { botId: 'b1', sessionId: 'b1', useWork: s => s(work), actions: {}, readOnly: false })
   assert.match(textOf(dock.render()), /Run build/)
 
   // Desktop HeaderPill still renders background-task approval and group approval.
@@ -297,9 +297,9 @@ test('W6 PR D: Bot DM foreground approvals belong only to ApprovalDock when dock
   })
   assert.match(textOf(pluginDm.render()), /waiting for your approval/i)
 
-  // Unified null/undefined predicate: roomId: null, taskId: null, omitted answerable still match in HeaderPill & ApprovalDock.
+  // Unified null/undefined predicate: roomId: null, taskId: null, omitted answerable still match in HeaderPill & ApprovalTail.
   const nullishApproval = { id: 'fg-null', botId: 'b1', sessionId: 'b1', roomId: null, taskId: null, tool: 'bash', reason: 'Nullish fields' }
-  const dockNullish = mount(ApprovalDock, { botId: 'b1', sessionId: 'b1', useWork: s => s({ bots: {}, approvals: [nullishApproval] }), actions: {}, readOnly: false })
+  const dockNullish = mount(ApprovalTail, { botId: 'b1', sessionId: 'b1', useWork: s => s({ bots: {}, approvals: [nullishApproval] }), actions: {}, readOnly: false })
   assert.match(textOf(dockNullish.render()), /Nullish fields/)
   const headerNullish = mount(HeaderPill, {
     ...baseHeaderProps,
@@ -482,7 +482,7 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
     }],
   }
   const roster = { prefs: {} }
-  const makeDock = sessionId => mount(ClassicQuestionDock, {
+  const makeDock = sessionId => mount(ClassicQuestionTail, {
     sessionId,
     useUserQuestions: s => s([entry]),
     useRoster: s => s(roster),
@@ -535,7 +535,7 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
   // Real desktop `connection` source shape from `app/ui/src/team.js:112` (`status: 'connected'|'reconnecting'|'error'`).
   let connSnapshot = { status: 'connected', error: null, code: null }
   let qList = [multiEntry]
-  const multiDock = mount(ClassicQuestionDock, {
+  const multiDock = mount(ClassicQuestionTail, {
     sessionId: 's1',
     useUserQuestions: s => s(qList),
     useRoster: s => s(roster),
@@ -569,7 +569,7 @@ test('W6 PR D: Classic question card persists progress across chat switches, ren
   qList = []
   multiDock.render()
   qList = [multiEntry]
-  const freshMultiDock = mount(ClassicQuestionDock, {
+  const freshMultiDock = mount(ClassicQuestionTail, {
     sessionId: 's1',
     useUserQuestions: s => s(qList),
     useRoster: s => s(roster),
@@ -618,7 +618,7 @@ test('W6 PR D regression: Classic question drafts stay isolated across sessions 
     }],
   }
   let qList = [entryA, entryB]
-  const mountDock = sessionId => mount(ClassicQuestionDock, {
+  const mountDock = sessionId => mount(ClassicQuestionTail, {
     sessionId,
     useUserQuestions: s => s(qList),
     useRoster: s => s(roster),

@@ -52,7 +52,7 @@ runInNewContext(btwBundle.outputFiles[0].text, {
     return platform[name]
   },
 })
-const { BtwDock } = btwModule.exports
+const { BtwTail } = btwModule.exports
 
 const findIn = (node, match, out = []) => {
   if (Array.isArray(node)) node.forEach(child => findIn(child, match, out))
@@ -310,7 +310,7 @@ test('a card whose turn is not loaded stays in the trailing block', () => {
   ])
 })
 
-// BtwDock, bundled and rendered with a minimal React stand-in: the dock is the
+// BtwTail, bundled and rendered with a minimal React stand-in: the dock is the
 // composer slot for cards whose turn is still open or matches nothing closed.
 // Old cards have no Cancel, but their delete action removes the saved aside.
 import { fileURLToPath } from 'node:url'
@@ -329,7 +329,7 @@ test('an open-turn card renders a delete action in the dock', async () => {
     deleteBtw: (sessionId, cardId) => { sent.push([sessionId, cardId]); return Promise.resolve({ deleted: true }) },
     reportError: error => { throw error },
   }
-  const tree = BtwDock({ sessionId: 's', useRoster: select => select(roster), actions })
+  const tree = BtwTail({ sessionId: 's', useRoster: select => select(roster), actions })
   assert.equal(findIn(tree, node => node.props?.className === 'bt-btw-dock').length, 1)
   // The card component sits in the tree as a vnode; render it to see the card.
   const [cardNode] = findIn(tree, node => typeof node.type === 'function' && node.props?.card?.id === 'c1')

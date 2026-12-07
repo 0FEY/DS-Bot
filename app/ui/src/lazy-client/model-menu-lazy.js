@@ -10,7 +10,7 @@ const loadMod = createChunkLoader(
   /\/model-menu(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
 
-const LazyModelChoiceDock = createRetryableLazy(loadMod, m => m.ModelChoiceDock)
+const LazyModelChoiceTail = createRetryableLazy(loadMod, m => m.ModelChoiceTail)
 const LazyDeepSeekSignIn = createRetryableLazy(loadMod, m => m.DeepSeekSignIn)
 const LazyModelKeyCard = createRetryableLazy(loadMod, m => m.ModelKeyCard)
 
@@ -20,7 +20,7 @@ export function ModelKeyCard(props) {
   return h(Suspense, { fallback: null }, h(LazyModelKeyCard, props))
 }
 
-export function ModelChoiceDock(props) {
+export function ModelChoiceTail(props) {
   const everMountedRef = useRef(false)
   const { sessionId, useRoster, actions } = props
   // Primitive return keeps useSyncExternalStore snapshots referentially stable.
@@ -34,14 +34,14 @@ export function ModelChoiceDock(props) {
     return (!bot.model || lost) ? 2 : 1
   })
   if (mode === 2) everMountedRef.current = true
-  // Only refresh models from the lightweight wrapper while the full ModelChoiceDock is not mounted
-  // (once mounted, ModelChoiceDock itself handles refreshing without double-fetching).
+  // Only refresh models from the lightweight wrapper while the full ModelChoiceTail is not mounted
+  // (once mounted, ModelChoiceTail itself handles refreshing without double-fetching).
   const refreshInWrapper = mode === 1 && !everMountedRef.current
   useEffect(() => {
     if (refreshInWrapper) void actions.refreshModels?.()
   }, [refreshInWrapper, sessionId, actions])
   if (!everMountedRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyModelChoiceDock, props))
+  return h(Suspense, { fallback: null }, h(LazyModelChoiceTail, props))
 }
 
 export function DeepSeekSignIn(props) {

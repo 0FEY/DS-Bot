@@ -24,12 +24,12 @@ const { outputFiles } = await build({
         registerBuiltinToolViews,
       } from './ui/src/builtin-tool-views.js'
       export { SUBAGENT_TOOL_NAMES, BackgroundJobPanel } from './ui/src/subagent-job-tool-views.js'
-      export { ApprovalDock, foregroundApprovalsOf } from './ui/src/approval-dock.js'
+      export { ApprovalTail, foregroundApprovalsOf } from './ui/src/approval-tail.js'
       export { ComposerArea } from './ui/src/composer-area.js'
       export { ChatTail } from './ui/src/chat-tail.js'
       export { SubagentLineageBar } from './ui/src/subagent-viewer.js'
       export { ClassicHeader } from './ui/src/classic-sidebar.js'
-      export { ClassicQuestionDock, ClassicPlanReviewDock, clearClassicQuestionProgress } from './ui/src/classic-questions.js'
+      export { ClassicQuestionTail, ClassicPlanReviewTail, clearClassicQuestionProgress } from './ui/src/classic-questions.js'
       export { ClassicPlanCard } from './ui/src/classic-plan-view.js'
       export { groupClassicTurnRows, buildSessionRows } from './ui/src/session-transcript.js'
       export { SessionTranscript, TurnProcessBar } from './ui/src/session-chat.js'
@@ -849,8 +849,8 @@ test('Timed ClassicQuestionCard supports Take my time hold, multi-select Recomme
     return {}
   })
   const {
-    ClassicQuestionDock,
-    ClassicPlanReviewDock,
+    ClassicQuestionTail,
+    ClassicPlanReviewTail,
     ClassicPlanCard,
     WorkspacePaneBody,
     buildWorkspaceTabs,
@@ -867,7 +867,7 @@ test('Timed ClassicQuestionCard supports Take my time hold, multi-select Recomme
     await tick()
     const useRoster = sel => sel({ ready: true, prefs: { enterToSend: true }, byId: {}, roomsById: {}, agentOf: { 'classic-1': 'a1' } })
 
-    const qInst = h.mount(ClassicQuestionDock, {
+    const qInst = h.mount(ClassicQuestionTail, {
       sessionId: 'classic-1',
       useUserQuestions: team.hooks.useUserQuestions,
       useRoster,
@@ -906,7 +906,7 @@ test('Timed ClassicQuestionCard supports Take my time hold, multi-select Recomme
 
     // 2. Plan cards "Open in panel" opens virtual Markdown tab in right panel without calling workspace-read.
     const planMd = '# Migration Plan\n\n- Step 1\n- Step 2'
-    const planReviewInst = h.mount(ClassicPlanReviewDock, {
+    const planReviewInst = h.mount(ClassicPlanReviewTail, {
       sessionId: 'classic-1',
       useUserQuestions: sel => sel([{
         id: 'pr-1',

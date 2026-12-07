@@ -5,7 +5,7 @@ import { CheckIcon } from './icons.js'
 import { CellEmpty } from './cell-empty.js'
 import { sendsOnEnter } from './enter-key.js'
 import { t } from './i18n.js'
-import { useDockHold } from './card-hold.js'
+import { useCardHold } from './card-hold.js'
 import { blockingQuestionId } from './question-draft.js'
 import { SPRING_SHAPE, SPRING_SLIDE, reducedEffects, reducedMotion, useMorph } from './motion.js'
 import { heldCardKey } from './sources.js'
@@ -341,7 +341,7 @@ export function PendingQuestion({ sessionId, question, actions, inline, enterToS
   const [busy, setBusy] = useState(false)
   const busyRef = useRef(false)
   const boxRef = useRef(null)
-  const hold = useDockHold(sessionId, 'question', question.id, actions, inline)
+  const hold = useCardHold(sessionId, 'question', question.id, actions, inline)
   const initialOwn = actions?.readQuestionDraft?.('ask_user', question.id) ?? ''
   if (answered === question.id) return h(CellEmpty)
   const run = (make, { settle = false, outcome, onFail } = {}) => {
@@ -407,7 +407,7 @@ export function AskUserCell({ sessionId, callId, arg, argValue, roster, actions,
 // Questions asked by a tool call render inline at that call (see ToolCell); the dock
 // carries the ones whose call the transcript does not draw, including while history
 // loads. A card the user starts editing stays in the dock until it closes.
-export function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
+export function QuestionTail({ sessionId, useRoster, useCards, useHeldCards, actions }) {
   const question = useRoster(value => value.questions?.[sessionId])
   const enterToSend = useRoster(value => sendsOnEnter(value.prefs))
   const drawn = useCards?.(state => state[sessionId]?.[question?.callId] > 0) === true

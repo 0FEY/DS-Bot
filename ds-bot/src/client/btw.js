@@ -108,7 +108,7 @@ function useSessionBtwCards(useRoster, sessionId) {
 
 // Cards whose turn is still open, or that no closed turn owns, sit in the
 // composer dock. No new cards can arrive, and old ones leave when deleted.
-export function BtwDock({ sessionId, useRoster, actions }) {
+export function BtwTail({ sessionId, useRoster, actions }) {
   const partCards = useSessionBtwCards(useRoster, sessionId)
   const facts = useTurnFacts(sessionId, actions, partCards.length > 0)
   const cards = partCards.length > 0 ? dockCards(partCards, facts) : EMPTY_CARDS

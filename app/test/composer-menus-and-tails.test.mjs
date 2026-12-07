@@ -24,8 +24,8 @@ const stubs = {
     export const ToolCell = () => null
     export const isBotTool = () => false
   `,
-  'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetDock = () => null\nexport const AnsweredReply = () => null\nexport const DeepView = () => null\n',
-  'model-menu.js': 'export const ModelChoiceDock = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
+  'widget-cell.js': 'export const WidgetCell = () => null\nexport const WidgetTail = () => null\nexport const AnsweredReply = () => null\nexport const DeepView = () => null\n',
+  'model-menu.js': 'export const ModelChoiceTail = () => null\nexport const ModelKeyCard = () => null\nexport const ModelMenu = () => null\nexport const Caret = () => null\nexport const useAnchoredMenu = () => ({ open: false, setOpen() {}, triggerRef: { current: null }, menuRef: { current: null }, style: {} })\nexport const modelOf = () => null\nexport const manageModels = () => undefined\n',
   'api.js': 'export const call = (...args) => globalThis.__testCall(...args)\n',
   'primitives.js': `
     export const FishLogo = ({ size, className }) => ({ type: 'fish-logo', props: { size, className, children: [] } })
@@ -39,7 +39,7 @@ const stubs = {
 
 const entryCode = `
   export { activeComposerTrigger, applyTriggerText, buildSlashCommands, buildComposerMenuItems, ComposerMenu } from './ui/src/composer-menus.js'
-  export { foregroundApprovalsOf, ApprovalDock } from './ui/src/approval-dock.js'
+  export { foregroundApprovalsOf, ApprovalTail } from './ui/src/approval-tail.js'
   export { matchGlobalShortcut, ShortcutsDialog } from './ui/src/shortcuts.js'
   export { extractTurnFacts, buildSessionRows } from './ui/src/session-transcript.js'
   export { SessionTranscript } from './ui/src/session-chat.js'
@@ -200,7 +200,7 @@ const {
   applyTriggerText,
   buildComposerMenuItems,
   foregroundApprovalsOf,
-  ApprovalDock,
+  ApprovalTail,
   matchGlobalShortcut,
   ShortcutsDialog,
   extractTurnFacts,
@@ -408,7 +408,7 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   ])
 })
 
-test('ApprovalDock shows only foreground DM approvals and dispatches allow/reject with error handling', async () => {
+test('ApprovalTail shows only foreground DM approvals and dispatches allow/reject with error handling', async () => {
   const decisions = []
   let failOnce = false
   const work = {
@@ -428,7 +428,7 @@ test('ApprovalDock shows only foreground DM approvals and dispatches allow/rejec
       decisions.push([id, choice])
     },
   }
-  const inst = mount(ApprovalDock, { botId: 'b1', useWork: s => s(work), actions, readOnly: false })
+  const inst = mount(ApprovalTail, { botId: 'b1', useWork: s => s(work), actions, readOnly: false })
   try {
     let tree = inst.render()
     assert.match(textOf(tree), /Allow running this command\?/)

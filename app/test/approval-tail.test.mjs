@@ -7,7 +7,7 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: `
-      export * from './ui/src/approval-dock.js'
+      export * from './ui/src/approval-tail.js'
       export { ShortcutsDialog } from './ui/src/shortcuts.js'
       export { ShortcutsPage } from '../ds-bot/src/client/shortcuts-page.js'
       export { createShortcutStore } from '../ds-bot/src/client/shortcuts-model.js'
@@ -24,7 +24,7 @@ const { outputFiles } = await build({
   logLevel: 'silent',
   external: ['react', 'react-dom'],
   plugins: [{
-    name: 'approval-dock-stubs',
+    name: 'approval-tail-stubs',
     setup(bundler) {
       bundler.onResolve({ filter: /dsh-primitives\.js$/ }, () => ({ path: 'dsh-primitives.js', namespace: 'ad-stub' }))
       bundler.onLoad({ filter: /.*/, namespace: 'ad-stub' }, () => ({
@@ -240,8 +240,8 @@ test('matchApprovalShortcut requires card focus, never binds Shift+Enter, and gu
   assert.equal(matchApprovalShortcut(baseEvent({ key: 'Escape', keyCode: 27, target: btnNode }), { cardEl, doc: buttonDoc, escapeLayerOpen: false }), 'reject')
 })
 
-test('ApprovalDock keeps Allow once primary, scopes shortcuts to card focus without Shift+Enter, and lists accurate shortcuts', async () => {
-  const { exports: { ApprovalDock, ShortcutsDialog, ShortcutsPage, createShortcutStore, resolveApprovalReason }, mount, all, textOf, winListeners, doc } = loadHarness()
+test('ApprovalTail keeps Allow once primary, scopes shortcuts to card focus without Shift+Enter, and lists accurate shortcuts', async () => {
+  const { exports: { ApprovalTail, ShortcutsDialog, ShortcutsPage, createShortcutStore, resolveApprovalReason }, mount, all, textOf, winListeners, doc } = loadHarness()
 
   // Localized displayReason resolution including zh-TW conversion.
   assert.equal(resolveApprovalReason({
@@ -264,7 +264,7 @@ test('ApprovalDock keeps Allow once primary, scopes shortcuts to card focus with
     alwaysAllow: { kind: 'extra-dir', dirs: ['/tmp/shared-notes'], scope: 'bot' },
     answerable: true,
   }]
-  const inst = mount(ApprovalDock, {
+  const inst = mount(ApprovalTail, {
     botId: 'b1',
     sessionId: 'b1',
     useWork: sel => sel({ approvals }),
@@ -288,7 +288,7 @@ test('ApprovalDock keeps Allow once primary, scopes shortcuts to card focus with
     assert.match(textOf(buttons[2]), /Always allow/)
     assert.equal(all(buttons[2], n => n.type === 'kbd').length, 0, 'Always allow must not carry a keyboard shortcut keycap')
 
-    // Zero global window keydown listeners registered by ApprovalDock.
+    // Zero global window keydown listeners registered by ApprovalTail.
     assert.equal((winListeners.get('keydown')?.size ?? 0), 0)
 
     // Card itself has tabIndex=0 and handles card-focused Enter/Esc, ignoring Shift+Enter.
@@ -412,8 +412,8 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
   roPanel.unmount()
 })
 
-test('foregroundApprovalsOf and ApprovalDock surface and answer Classic Agent subagent approvals via ownerSessionId', async () => {
-  const { exports: { ApprovalDock, foregroundApprovalsOf }, mount, all, textOf } = loadHarness()
+test('foregroundApprovalsOf and ApprovalTail surface and answer Classic Agent subagent approvals via ownerSessionId', async () => {
+  const { exports: { ApprovalTail, foregroundApprovalsOf }, mount, all, textOf } = loadHarness()
   const approvals = [
     {
       id: 'ap-sub-1',
@@ -438,7 +438,7 @@ test('foregroundApprovalsOf and ApprovalDock surface and answer Classic Agent su
   assert.deepEqual(matched.map(entry => entry.id), ['ap-sub-1'])
 
   const calls = []
-  const inst = mount(ApprovalDock, {
+  const inst = mount(ApprovalTail, {
     botId: undefined,
     sessionId: 'classic-parent-1',
     useWork: sel => sel({ approvals }),

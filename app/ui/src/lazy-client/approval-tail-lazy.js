@@ -1,4 +1,4 @@
-// Desktop-only lazy wrapper for approval-dock.js (and approval-helpers/zh-tw).
+// Desktop-only lazy wrapper for approval-tail.js (and approval-helpers/zh-tw).
 // Only loads when this Bot/session has a fallback foreground approval that is
 // not already drawn inline at its tool call in the transcript.
 import { createElement as h, Suspense, useRef } from 'react'
@@ -6,16 +6,16 @@ import { approvalCardKey } from '../../../../ds-bot/src/client/approval-match.js
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadMod = createChunkLoader(
-  () => import('../approval-dock.js'),
-  /\/approval-dock(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  () => import('../approval-tail.js'),
+  /\/approval-tail(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
 
-const LazyApprovalDock = createRetryableLazy(loadMod, m => m.ApprovalDock)
+const LazyApprovalTail = createRetryableLazy(loadMod, m => m.ApprovalTail)
 
 const NO_WORK = () => ''
 const NO_CARDS = () => undefined
 
-export function ApprovalDock(props) {
+export function ApprovalTail(props) {
   const everActiveRef = useRef(false)
   const { botId, sessionId, subagentSessionId, useWork, useCards } = props
   const useReadWork = useWork ?? NO_WORK
@@ -47,5 +47,5 @@ export function ApprovalDock(props) {
   })
   if (hasApproval) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyApprovalDock, props))
+  return h(Suspense, { fallback: null }, h(LazyApprovalTail, props))
 }

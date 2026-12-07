@@ -121,6 +121,12 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 [data-content-phase=hero] [class*="_composerHero"]{align-self:stretch!important;width:auto!important;padding-bottom:0!important}
 [data-content-phase=hero] [class*="_composerHero"]>[class$="_root"],[data-content-phase=hero] [class*="_heroWorkspaceRow"]{display:none!important}
 [data-content-phase=hero] [class*="_composerHero"] [class*="_input"]{min-height:0!important}
+/* A blank Session's cards sit on the page above the composer's seat. The auto margin
+   keeps them at the floor and, unlike flex-end, still lets a tall card scroll into view. */
+.bt-tail-blank{flex:none;width:100%;max-width:var(--bt-composer-max-w,748px);margin:auto auto 0;box-sizing:border-box}
+.bt-tail-blank:has(>.bt-tail:empty){display:none}
+.bt-tail-blank:has(>.bt-tail:not(:empty))+[data-composer-seat]{margin-top:0!important}
+[data-content-phase] [class*="_scrollBody"]:has(>.bt-tail-blank>.bt-tail:not(:empty)){justify-content:flex-start!important}
 [class*="_scroll"]:has(> [class*="_column"]){padding:calc(60px + env(safe-area-inset-top,0px)) calc(11px + env(safe-area-inset-right,0px)) calc(16px + env(safe-area-inset-bottom,0px)) calc(16px + env(safe-area-inset-left,0px))!important}
 body[data-bt-goal] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(90px + env(safe-area-inset-top,0px))!important}
 body[data-bt-goal="2"] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(120px + env(safe-area-inset-top,0px))!important}

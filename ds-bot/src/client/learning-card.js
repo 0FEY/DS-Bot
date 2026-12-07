@@ -251,7 +251,7 @@ export function LearningTurnTail(props) {
   return h(LearningProposals, { ...props, dock: false })
 }
 
-export function LearningDock(props) {
+export function LearningTail(props) {
   return h(LearningProposals, { ...props, dock: true })
 }
 

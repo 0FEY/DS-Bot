@@ -163,7 +163,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: [
       "export { ToolCell, ChatRows, GroupMessage, callTree } from './src/client/cells.js'",
-      "export { WidgetDock } from './src/client/widget-cell.js'",
+      "export { WidgetTail } from './src/client/widget-cell.js'",
       "export { CellErrorBoundary, wrapCellBoundary } from './src/client/error-boundary.js'",
       "export { clientErrors, clearClientErrors } from './src/client/diagnostics.js'",
     ].join('\n'),
@@ -421,9 +421,9 @@ test('GroupMessage filters null/non-object files safely and ChatRows isolates th
   assert.match(textOf(tree), /Healthy post after crash/)
 })
 
-test('WidgetDock isolates a throwing pending view internally and clears cleanly once the transcript claims the callId', () => {
+test('WidgetTail isolates a throwing pending view internally and clears cleanly once the transcript claims the callId', () => {
   const { react, render } = createRuntime()
-  const { WidgetDock, clearClientErrors } = loadModule(react)
+  const { WidgetTail, clearClientErrors } = loadModule(react)
   clearClientErrors()
 
   const poisonedView = { id: 'v-race', callId: 'call-race', callSessionId: 's1' }
@@ -437,9 +437,9 @@ test('WidgetDock isolates a throwing pending view internally and clears cleanly 
   const useCards = sel => sel(cardsState)
   const useHeldCards = sel => sel({})
 
-  // Before transcript mounts (`drawn === false`), WidgetDock isolates the throwing view inside its own boundary
+  // Before transcript mounts (`drawn === false`), WidgetTail isolates the throwing view inside its own boundary
   // using the real DeepView shell without crashing or trapping an outer dock boundary.
-  const beforeHandoff = render(react.createElement(WidgetDock, {
+  const beforeHandoff = render(react.createElement(WidgetTail, {
     sessionId: 's1',
     useRoster,
     useCards,
@@ -447,18 +447,18 @@ test('WidgetDock isolates a throwing pending view internally and clears cleanly 
     actions: {},
   }))
   const fallbacks = collect(beforeHandoff, isCardErrorRoot)
-  assert.equal(fallbacks.length, 1, 'WidgetDock isolates throwing view internally')
+  assert.equal(fallbacks.length, 1, 'WidgetTail isolates throwing view internally')
   assert.ok(collect(beforeHandoff, n => typeof n.props?.className === 'string' && n.props.className.includes('dv-view')).length >= 1, 'fallback renders through real DeepView')
 
-  // Once the transcript mounts and ToolCell claims the callId (`drawn === true`), WidgetDock unmounts cleanly to null
+  // Once the transcript mounts and ToolCell claims the callId (`drawn === true`), WidgetTail unmounts cleanly to null
   // instead of leaving a ghost error card floating above the composer.
   cardsState = { s1: { 'call-race': 1 } }
-  const afterHandoff = render(react.createElement(WidgetDock, {
+  const afterHandoff = render(react.createElement(WidgetTail, {
     sessionId: 's1',
     useRoster,
     useCards,
     useHeldCards,
     actions: {},
   }))
-  assert.equal(afterHandoff, null, 'WidgetDock must unmount to null once transcript claims the callId')
+  assert.equal(afterHandoff, null, 'WidgetTail must unmount to null once transcript claims the callId')
 })

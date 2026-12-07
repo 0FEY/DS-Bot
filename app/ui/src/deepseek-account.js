@@ -1,7 +1,7 @@
 // DeepSeek account sign-in bridge for the desktop window's own interface.
 // Uses only the host's public `engine-account-*` endpoints and exposes the exact
 // `signInEntry` / `canSignIn` / `accountT` contract shared views (`AccountLauncher`,
-// `FailureCell`, `ModelChoiceDock`, `DeepSeekSignIn`) expect.
+// `FailureCell`, `ModelChoiceTail`, `DeepSeekSignIn`) expect.
 import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
 import { hostText, language, t } from '../../../ds-bot/src/client/i18n.js'
 import { CheckIcon, CloseIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'

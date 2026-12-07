@@ -414,7 +414,7 @@ test('real DSH ReactLoopAgent: updateQueue steer (including re-steering active c
   await rig.sessionController.updateQueue({ sessionId: 'dm-a', itemId: anchor.id, action: { kind: 'steer' } })
   assert.equal(rig.agent.inbox.nextTurn[0]?.id, anchor.id)
 
-  // Simulate QueueDock deleting the anchor while STEER_CUT is still unwinding,
+  // Simulate QueueTail deleting the anchor while STEER_CUT is still unwinding,
   // then steering q1 via updateQueue and q2 via bot-steer-queue.
   assert.equal(rig.agent.inbox.remove(anchor.id), true)
   await rig.sessionController.updateQueue({ sessionId: 'dm-a', itemId: q1.id, action: { kind: 'steer' } })

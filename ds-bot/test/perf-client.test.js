@@ -1971,11 +1971,11 @@ test('agent-fork reports hasPending and tracks cross-tab storage entries during 
   assert.deepEqual(changes, [true, false])
 })
 
-test('BtwDock skips turnFacts and watchTurns when the session has no btw cards', async () => {
+test('BtwTail skips turnFacts and watchTurns when the session has no btw cards', async () => {
   let factsCalls = 0
   let watchCalls = 0
   const { exports, flushEffects } = await loadClientModule('btw.js')
-  const tree = exports.BtwDock({
+  const tree = exports.BtwTail({
     sessionId: 'b1',
     useRoster: select => select({ ready: true, byId: { b1: { id: 'b1' } }, roomsById: {}, btwCards: {} }),
     actions: {

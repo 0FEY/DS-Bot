@@ -33,13 +33,13 @@ function readEagerCssText() {
   ].join('\n')
 }
 
-test('eager chat and shell styles cover ConnectorDock, MailForm, Privacy/Feedback links, and CommandPalette keycaps without opening Settings', () => {
+test('eager chat and shell styles cover ConnectorTail, MailForm, Privacy/Feedback links, and CommandPalette keycaps without opening Settings', () => {
   const mainSrc = readFileSync(new URL('../ui/src/main.js', import.meta.url), 'utf8')
   assert.doesNotMatch(mainSrc, /APPEARANCE_PAGE_CSS/, 'main.js must not eagerly import APPEARANCE_PAGE_CSS')
   assert.doesNotMatch(mainSrc, /SHORTCUTS_PAGE_CSS/, 'main.js must not eagerly import SHORTCUTS_PAGE_CSS')
 
   const eagerCss = readEagerCssText()
-  assert.match(eagerCss, /\.bt-connector-mark\{[^}]*--bt-mark-ink:/, 'ConnectorDock/MailDock mark ink must live in eager CSS')
+  assert.match(eagerCss, /\.bt-connector-mark\{[^}]*--bt-mark-ink:/, 'ConnectorTail/MailTail mark ink must live in eager CSS')
   assert.match(eagerCss, /\.bt-provider-pair\{[^}]*grid-template-columns:/, 'MailForm Other-mail 2-column grid must live in eager CSS')
   assert.match(eagerCss, /\.bt-about-link\{/, 'PrivacyPage/AboutPage external link layout must live in eager CSS')
   assert.match(eagerCss, /\.bt-fb-primary:disabled\{/, 'FeedbackPage disabled primary button style must live in eager CSS')

@@ -20,7 +20,7 @@ import {
 import { formatClassicFileMention } from './composer-menus.js'
 import { revokeUrl } from './failed-send-bar.js'
 import { ChatErrorBoundary } from './error-boundary.js'
-import { queueRowText } from './queue-dock.js'
+import { queueRowText } from './queue-card.js'
 import { createClassicSessionData } from './classic-session-data.js'
 import { ChatTail } from './chat-tail.js'
 import { ClassicPromptTrace, ClassicSessionBar, ClassicStatsFooter, useClassicTab } from './classic-session-ui.js'
@@ -732,6 +732,7 @@ export function Chat({ sessionId, team, registry, classic = false, sessionContro
     activeSessionId,
     composerSessionId,
     botId,
+    botName: botId ? name : '',
     isRoom,
     isClassic,
     readOnly,

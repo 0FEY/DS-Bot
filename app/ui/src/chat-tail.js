@@ -2,25 +2,26 @@
 // the app has (foreground tool approvals, Classic questions and plans, queued sends).
 import { createElement as h, memo } from 'react'
 import { RequestTail, TranscriptTail } from '../../../ds-bot/src/client/transcript-tail.js'
-import { ApprovalDock } from './approval-dock.js'
-import { ClassicPlanReviewDock, ClassicQuestionDock } from './classic-questions.js'
+import { ApprovalTail } from './approval-tail.js'
+import { ClassicPlanReviewTail, ClassicQuestionTail } from './classic-questions.js'
 import { CardErrorBoundary } from './error-boundary.js'
-import { DesktopQueueDock } from './queue-dock.js'
+import { DesktopQueueTail } from './queue-card.js'
 
 const NO_HOOK = () => undefined
 const NO_WORK_HOOK = selector => selector({ bots: {}, rooms: {}, approvals: [] })
 const NO_LIST_HOOK = selector => selector([])
 const NO_OBJ_HOOK = selector => selector({})
 
-const Approval = memo(ApprovalDock)
-const ClassicPlan = memo(ClassicPlanReviewDock)
-const ClassicQuestion = memo(ClassicQuestionDock)
-const Queue = memo(DesktopQueueDock)
+const Approval = memo(ApprovalTail)
+const ClassicPlan = memo(ClassicPlanReviewTail)
+const ClassicQuestion = memo(ClassicQuestionTail)
+const Queue = memo(DesktopQueueTail)
 
 export const ChatTail = memo(function ChatTail({
   activeSessionId,
   composerSessionId,
   botId,
+  botName = '',
   isRoom,
   isClassic,
   readOnly,
@@ -39,13 +40,15 @@ export const ChatTail = memo(function ChatTail({
   const running = sessionRunning || (!isRoom && dmWriting)
 
   const entry = (name, element) => h(CardErrorBoundary, { key: name, name: `tail:${name}`, resetKey: composerSessionId, actions }, element)
-  const approval = subagentSessionId => entry('approval', h(Approval, { botId, sessionId: activeSessionId, subagentSessionId, useWork, actions, readOnly }))
+  // `useCards` hides this copy of a request already drawn under its tool call.
+  const useCards = hooks.useCards ?? NO_OBJ_HOOK
+  const approval = subagentSessionId => entry('approval', h(Approval, { botId, botName, sessionId: activeSessionId, subagentSessionId, useWork, useCards, actions, readOnly }))
   const requests = viewingSubagent
     ? (!isRoom && isClassic ? approval(viewingSubagent.sessionId ?? null) : null)
     : h(RequestTail, {
       sessionId: activeSessionId,
       useRoster: hooks.useRoster,
-      useCards: hooks.useCards ?? NO_OBJ_HOOK,
+      useCards,
       useHeldCards: hooks.useHeldCards ?? NO_OBJ_HOOK,
       useWork,
       useComputer: hooks.useComputer ?? NO_OBJ_HOOK,

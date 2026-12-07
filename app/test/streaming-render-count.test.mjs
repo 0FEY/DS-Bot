@@ -129,12 +129,12 @@ const stubs = {
   `,
   'widget-cell.js': `
     export const WidgetCell = () => null
-    export const WidgetDock = () => null
+    export const WidgetTail = () => null
     export const AnsweredReply = () => null
     export const DeepView = () => null
   `,
   'model-menu.js': `
-    export const ModelChoiceDock = () => null
+    export const ModelChoiceTail = () => null
     export const ModelKeyCard = () => null
     export const ModelMenu = () => null
     export const Caret = () => null
@@ -156,7 +156,7 @@ const stubs = {
 
 // Wrap real modules with React.Profiler via esbuild shim plugins so zero test hooks
 // exist in production code.
-const realQueueDockPath = join(appDir, 'ui/src/queue-dock.js')
+const realQueueTailPath = join(appDir, 'ui/src/queue-card.js')
 const realSessionChatPath = join(appDir, 'ui/src/session-chat.js')
 const realComposerAreaPath = join(appDir, 'ui/src/composer-area.js')
 const realTranscriptPath = join(appDir, 'ui/src/chat-transcript.js')
@@ -204,18 +204,18 @@ const { outputFiles } = await build({
       })
       bundler.onLoad({ filter: /.*/, namespace: 'stub' }, args => ({ contents: stubs[args.path], resolveDir: appDir, loader: 'js' }))
 
-      // Profile DesktopQueueDock inside the real ComposerArea (also catches pre-split Chat).
-      bundler.onResolve({ filter: /^\.\/queue-dock\.js$/ }, (args) => {
-        if (args.namespace === 'profile-wrap') return { path: realQueueDockPath }
-        return { path: 'queue-dock', namespace: 'profile-wrap' }
+      // Profile DesktopQueueTail inside the real ComposerArea (also catches pre-split Chat).
+      bundler.onResolve({ filter: /^\.\/queue-card\.js$/ }, (args) => {
+        if (args.namespace === 'profile-wrap') return { path: realQueueTailPath }
+        return { path: 'queue-card', namespace: 'profile-wrap' }
       })
-      bundler.onLoad({ filter: /^queue-dock$/, namespace: 'profile-wrap' }, () => ({
+      bundler.onLoad({ filter: /^queue-card$/, namespace: 'profile-wrap' }, () => ({
         contents: `
           import { createElement as h, Profiler } from 'react'
-          import { DesktopQueueDock as Real, queueRowText } from ${JSON.stringify(realQueueDockPath)}
+          import { DesktopQueueTail as Real, queueRowText } from ${JSON.stringify(realQueueTailPath)}
           export { queueRowText }
-          export function DesktopQueueDock(props) {
-            return h(Profiler, { id: 'DesktopQueueDock', onRender: (id, phase) => globalThis.__onProfile(id, phase) },
+          export function DesktopQueueTail(props) {
+            return h(Profiler, { id: 'DesktopQueueTail', onRender: (id, phase) => globalThis.__onProfile(id, phase) },
               h(Real, props))
           }
         `,
@@ -408,7 +408,7 @@ test('200 stream frames across 10 animation frames: ComposerArea renders 0 times
     }
 
     const composerCommits = commitCount('ComposerArea')
-    const queueDockCommits = commitCount('DesktopQueueDock')
+    const queueDockCommits = commitCount('DesktopQueueTail')
     const transcriptCommits = commitCount('Transcript')
     const sessionTranscriptCommits = commitCount('SessionTranscript')
 
@@ -421,7 +421,7 @@ test('200 stream frames across 10 animation frames: ComposerArea renders 0 times
     assert.ok(transcriptCommits >= 1 && transcriptCommits <= animFrames,
       `Transcript commits (${transcriptCommits}) must be <= animation frame count (${animFrames})`)
     assert.equal(composerCommits, 0, `ComposerArea must render 0 times during 200 stream frames, got ${composerCommits}`)
-    assert.equal(queueDockCommits, 0, `DesktopQueueDock must render 0 times during 200 stream frames, got ${queueDockCommits}`)
+    assert.equal(queueDockCommits, 0, `DesktopQueueTail must render 0 times during 200 stream frames, got ${queueDockCommits}`)
   } finally {
     act(() => root.unmount())
     container.remove()

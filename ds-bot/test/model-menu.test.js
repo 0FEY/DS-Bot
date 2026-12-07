@@ -32,7 +32,7 @@ const sandbox = {
   },
 }
 runInNewContext(bundle.outputFiles[0].text, sandbox)
-const { groupModels, ModelChoiceDock, ModelKeyCard, effortStops, EffortBar, stepMenuFocus, ModelRows, ModelGroupList, groupOpen, toggledGroup, manualFor } = module.exports
+const { groupModels, ModelChoiceTail, ModelKeyCard, effortStops, EffortBar, stepMenuFocus, ModelRows, ModelGroupList, groupOpen, toggledGroup, manualFor } = module.exports
 
 function nodes(tree, match) {
   if (!tree || typeof tree !== 'object') return []
@@ -54,7 +54,7 @@ function dock(models, { model, ready = true, harness = true } = {}) {
   const picked = []
   const bot = { id: 'chief', name: 'Chief', model }
   const roster = { ready, byId: { chief: bot }, models, defaultModel: models[0]?.ref }
-  const tree = ModelChoiceDock({
+  const tree = ModelChoiceTail({
     sessionId: bot.id, useRoster: select => select(roster),
     actions: {
       updateBot: (id, patch) => { picked.push([id, patch.model]); return Promise.resolve() },
@@ -234,7 +234,7 @@ test('models that need an API key are no choice', () => {
 test('the first choice asks for the missing API key through the host', () => {
   const saved = []
   const bot = { id: 'chief', name: 'Chief' }
-  const tree = ModelChoiceDock({
+  const tree = ModelChoiceTail({
     sessionId: bot.id,
     useRoster: select => select({ ready: true, byId: { chief: bot }, models: keyless }),
     actions: { setProviderKey: (provider, value) => { saved.push([provider, value]) } },
@@ -260,7 +260,7 @@ test('the DeepSeek API key card links to the key page and says the API is billed
 
 test('setting up a custom model opens the Models page of Settings', () => {
   const opened = []
-  const choices = actions => nodes(ModelChoiceDock({
+  const choices = actions => nodes(ModelChoiceTail({
     sessionId: 'chief', useRoster: select => select({ ready: true, byId: { chief: { id: 'chief', name: 'Chief' } }, models: [] }), actions,
   }), node => node.type === 'button')
   const custom = list => list.find(button => labelOf(button) === 'Open settings to set up a custom model')

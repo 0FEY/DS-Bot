@@ -1,6 +1,6 @@
 // Unit & DOM integration tests for Batch 2 parity fixes:
 //   1. Modal portal dialog & HeaderPill showCleanHistory
-//   2. Session references (@[label](dsh-session:...)), /skill chips, referenceLabels, QueueDock preview
+//   2. Session references (@[label](dsh-session:...)), /skill chips, referenceLabels, QueueTail preview
 //   3. Multi-step Bot DM AgentActivityRow (gated on showThinking) & turn-level reasoning/activity aggregation
 //   4. max-tokens, aborted, and llm/retry* countdown/recovery notices
 //   5. Markdown GFM footnotes/#anchor/mailto:, CodeBlock word wrap, focusable table wrapper, inline code URLs, JsonBlock for row.rest
@@ -31,7 +31,7 @@ const entryCode = `
     extractSessionRefs,
     UserMessageText,
   } from './ui/src/user-text.js'
-  export { DesktopQueueDock } from './ui/src/queue-dock.js'
+  export { DesktopQueueTail } from './ui/src/queue-card.js'
   export {
     buildSessionRows,
     buildSessionRowParts,
@@ -167,7 +167,7 @@ const {
   tokenizeUserText,
   decodeSessionRefPayload,
   UserMessageText,
-  DesktopQueueDock,
+  DesktopQueueTail,
   buildSessionRows,
   buildSessionRowParts,
   SessionTranscript,
@@ -297,7 +297,7 @@ test('Modal renders an accessible body-portaled dialog and closes via backdrop c
 })
 
 // ---------------------------------------------------------------------------
-// 2. Session References, /skill chips, referenceLabels, and QueueDock preview
+// 2. Session References, /skill chips, referenceLabels, and QueueTail preview
 
 test('user-text tokenizes and renders @[label](dsh-session:...) chips and /skill chips without false positives', () => {
   const token = sessionMention('sess-42', 'Chat with Alice [v2]')
@@ -335,7 +335,7 @@ test('user-text tokenizes and renders @[label](dsh-session:...) chips and /skill
   assert.equal(decodeSessionRefPayload('not-valid-base64!!!'), null)
 })
 
-test('session-transcript attaches referenceLabels and skillNames onto UserRow and QueueDock renders clean session chips', () => {
+test('session-transcript attaches referenceLabels and skillNames onto UserRow and QueueTail renders clean session chips', () => {
   const token = sessionMention('sess-99', 'Design Doc')
   const log = {
     header: { cwd: '/repo' },
@@ -377,10 +377,10 @@ test('session-transcript attaches referenceLabels and skillNames onto UserRow an
     view.unmount()
   }
 
-  // QueueDock preview renders clean session chip instead of raw dsh-session: base64.
+  // QueueTail preview renders clean session chip instead of raw dsh-session: base64.
   const queueRows = [{ id: 'q1', source: { kind: 'user' }, content: [{ type: 'text', text: `Follow up ${token}` }] }]
   const useSessionQueues = selector => selector({ b1: queueRows })
-  const qView = mountDom(h(DesktopQueueDock, {
+  const qView = mountDom(h(DesktopQueueTail, {
     sessionId: 'b1',
     running: true,
     useSessionQueues,
@@ -388,9 +388,9 @@ test('session-transcript attaches referenceLabels and skillNames onto UserRow an
   }))
   try {
     const preview = qView.host.querySelector('.bt-queue-preview')
-    assert.ok(preview, 'QueueDock renders preview')
+    assert.ok(preview, 'QueueTail renders preview')
     assert.match(preview.textContent, /@Design Doc/)
-    assert.ok(!preview.textContent.includes('dsh-session:'), 'QueueDock hides raw dsh-session base64')
+    assert.ok(!preview.textContent.includes('dsh-session:'), 'QueueTail hides raw dsh-session base64')
   } finally {
     qView.unmount()
   }

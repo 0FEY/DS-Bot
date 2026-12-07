@@ -225,7 +225,7 @@ export function ToolApprovalCard({
 /**
  * Inline wrapper that renders one or more pending tool approvals directly under
  * their triggering tool call and notifies `actions.noteCards` before paint so
- * ApprovalDock and HeaderPill stay hidden without double-display.
+ * ApprovalTail and HeaderPill stay hidden without double-display.
  */
 export function InlineToolApprovals({
   approvals,

@@ -10,7 +10,7 @@ const loadMod = createChunkLoader(
 
 const LazyPendingLearning = createRetryableLazy(loadMod, m => m.PendingLearning)
 const LazyLearningIslandPod = createRetryableLazy(loadMod, m => m.LearningIslandPod)
-const LazyLearningDock = createRetryableLazy(loadMod, m => m.LearningDock)
+const LazyLearningTail = createRetryableLazy(loadMod, m => m.LearningTail)
 const LazyLearningTurnTail = createRetryableLazy(loadMod, m => m.LearningTurnTail)
 
 function hasLearningItems(roster, sessionId, includeSettled = false) {
@@ -43,12 +43,12 @@ export function PendingLearning(props) {
   if (!everActiveRef.current) return null
   return h(Suspense, { fallback: null }, h(LazyPendingLearning, props))
 }
-export function LearningDock(props) {
+export function LearningTail(props) {
   const everActiveRef = useRef(false)
   const active = props.useRoster(value => hasLearningItems(value, props.sessionId, true))
   if (active) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyLearningDock, props))
+  return h(Suspense, { fallback: null }, h(LazyLearningTail, props))
 }
 export function LearningTurnTail(props) {
   const everActiveRef = useRef(false)

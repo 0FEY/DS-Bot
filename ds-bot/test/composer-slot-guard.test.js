@@ -75,7 +75,7 @@ test('blocks anything new above the composer, duplicate approved tags, extra cla
     })
     export const ComposerArea = memo(function ComposerArea() {
       return h('div', { className: 'dsb-composer-root' },
-        h(CardDock, null, h(ApprovalDock, {})),
+        h(CardDock, null, h(ApprovalTail, {})),
         showProgress ? h(ProgressStrip, { items }) : null,
         h(Composer, {}))
     })

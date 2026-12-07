@@ -11,12 +11,12 @@ import { teamActions } from '../src/client/team-actions.js'
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { useDockHold } from './src/client/card-hold.js'",
+      "export { useCardHold } from './src/client/card-hold.js'",
       "export { PendingQuestion, SettledQuestion } from './src/client/questions.js'",
       "export { SecretCard } from './src/client/secret-card.js'",
       "export { PendingView, AnsweredReply, SettledView } from './src/client/widget-cell.js'",
       "export { AnsweredCell } from './src/client/questions.js'",
-      "export { HandoffCall, HandoffDock, PendingHandoff, SettledHandoff } from './src/client/handoff-card.js'",
+      "export { HandoffCall, HandoffTail, PendingHandoff, SettledHandoff } from './src/client/handoff-card.js'",
       "export { CellEmpty } from './src/client/cell-empty.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -75,7 +75,7 @@ runInNewContext(outputFiles[0].text, {
   HTMLInputElement: class {}, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, HTMLElement: class {},
   URL,
 })
-const { useDockHold, PendingQuestion, SettledQuestion, SecretCard, PendingView, AnsweredReply, SettledView, AnsweredCell, HandoffCall, HandoffDock, PendingHandoff, SettledHandoff, CellEmpty } = module.exports
+const { useCardHold, PendingQuestion, SettledQuestion, SecretCard, PendingView, AnsweredReply, SettledView, AnsweredCell, HandoffCall, HandoffTail, PendingHandoff, SettledHandoff, CellEmpty } = module.exports
 const UI_CARRIERS = new Set(['DeepView', 'CardFrame', 'SettledFrame'])
 const expand = (node) => {
   if (Array.isArray(node)) return node.map(expand)
@@ -130,7 +130,7 @@ const lease = () => {
   const count = (sessionId, kind, id) => source.getSnapshot()[sessionId]?.[heldCardKey(kind, id)] ?? 0
   return { source, ui, actions, count }
 }
-const Hold = props => useDockHold(props.sessionId, props.kind, props.id, props.actions, props.inline)
+const Hold = props => useCardHold(props.sessionId, props.kind, props.id, props.actions, props.inline)
 const question = { id: 'question', question: 'Which draft?', options: ['Short', 'Detailed'], allowCustom: true, multiSelect: true }
 
 // Multiple slot instances may coexist briefly during a render. One cleanup must
@@ -561,7 +561,7 @@ test('a handoff call draws its card only while the browser is held for that call
 test('the dock draws a handoff the transcript does not, and keeps one the user started on', () => {
   const { actions } = lease()
   actions.browserGiveBack = () => Promise.resolve()
-  const dock = ({ drawn = 0, held = 0, ...rest } = {}) => mount(HandoffDock, {
+  const dock = ({ drawn = 0, held = 0, ...rest } = {}) => mount(HandoffTail, {
     sessionId: 'b2',
     useRoster: pick => pick({ byId: { b2: { id: 'b2' } } }),
     useCards: pick => pick({ b2: { 'call-1': drawn } }),

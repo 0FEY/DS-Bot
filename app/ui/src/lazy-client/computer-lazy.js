@@ -10,8 +10,8 @@ const loadMod = createChunkLoader(
 const LazyAppAccessCall = createRetryableLazy(loadMod, m => m.AppAccessCall)
 const LazyComputerCallRow = createRetryableLazy(loadMod, m => m.ComputerCallRow)
 const LazyComputerHandoffCall = createRetryableLazy(loadMod, m => m.ComputerHandoffCall)
-const LazyAppAccessDock = createRetryableLazy(loadMod, m => m.AppAccessDock)
-const LazyComputerHandoffDock = createRetryableLazy(loadMod, m => m.ComputerHandoffDock)
+const LazyAppAccessTail = createRetryableLazy(loadMod, m => m.AppAccessTail)
+const LazyComputerHandoffTail = createRetryableLazy(loadMod, m => m.ComputerHandoffTail)
 const LazyComputerIndicator = createRetryableLazy(loadMod, m => m.ComputerIndicator)
 
 const NO_COMP = () => undefined
@@ -25,23 +25,23 @@ export function ComputerCallRow(props) {
 export function ComputerHandoffCall(props) {
   return h(Suspense, { fallback: null }, h(LazyComputerHandoffCall, props))
 }
-export function AppAccessDock(props) {
+export function AppAccessTail(props) {
   const everActiveRef = useRef(false)
   const botId = props.useRoster(value => value.byId?.[props.sessionId]?.id ?? null)
   const useComp = props.useComputer ?? NO_COMP
   const hasAsk = useComp(map => Boolean(botId && Object.values(map?.asks ?? {}).some(item => item.botId === botId && item.roomId === undefined)))
   if (hasAsk) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyAppAccessDock, props))
+  return h(Suspense, { fallback: null }, h(LazyAppAccessTail, props))
 }
-export function ComputerHandoffDock(props) {
+export function ComputerHandoffTail(props) {
   const everActiveRef = useRef(false)
   const botId = props.useRoster(value => value.byId?.[props.sessionId]?.id ?? null)
   const useComp = props.useComputer ?? NO_COMP
   const hasHold = useComp(map => Boolean(botId && map?.holds?.[botId]))
   if (hasHold) everActiveRef.current = true
   if (!everActiveRef.current) return null
-  return h(Suspense, { fallback: null }, h(LazyComputerHandoffDock, props))
+  return h(Suspense, { fallback: null }, h(LazyComputerHandoffTail, props))
 }
 export function ComputerIndicator(props) {
   const everActiveRef = useRef(false)

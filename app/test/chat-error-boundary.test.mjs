@@ -269,11 +269,11 @@ test('CardErrorBoundary and ToolCallCard isolate a single throwing card while si
   }
 })
 
-test('ClassicQuestionDock tolerates malformed/null options without crashing', async () => {
+test('ClassicQuestionTail tolerates malformed/null options without crashing', async () => {
   installMiniDom()
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  const { ClassicQuestionDock } = await loadBundledUi(`
-    export { ClassicQuestionDock } from './app/ui/src/classic-questions.js'
+  const { ClassicQuestionTail } = await loadBundledUi(`
+    export { ClassicQuestionTail } from './app/ui/src/classic-questions.js'
   `)
 
   const container = document.createElement('div')
@@ -295,7 +295,7 @@ test('ClassicQuestionDock tolerates malformed/null options without crashing', as
       ],
     }
     await React.act(async () => {
-      root.render(React.createElement(ClassicQuestionDock, {
+      root.render(React.createElement(ClassicQuestionTail, {
         sessionId: 's-win',
         useUserQuestions: sel => sel([entry]),
         useRoster: sel => sel({ prefs: {} }),
@@ -412,7 +412,7 @@ test('ChatTail isolates a crashing queue in tail:queue without taking down the t
       useSessionStatus: sel => sel(new Map()),
       useSessions: sel => sel({ ids: [], byId: {} }),
       useUi: sel => sel({}),
-      // Malformed file block (`attachment: null`) crashes QueueDockPresenter/QueueFile while Composer stays healthy.
+      // Malformed file block (`attachment: null`) crashes QueueCardPresenter/QueueFile while Composer stays healthy.
       useSessionQueues: sel => sel({
         's-q': [{ id: 'q1', source: { kind: 'user' }, content: [{ type: 'file', attachment: null }] }],
       }),

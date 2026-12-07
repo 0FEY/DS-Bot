@@ -417,8 +417,8 @@ export function install(rt) {
       && !rt.taskOwners?.has?.(sessionId)
       && !rt.pastOwners?.has?.(sessionId)
   }
-  // Only Classic Agent sessions and active foreground Bot chats render `ClassicQuestionDock`
-  // / `ClassicPlanReviewDock` in `app/ui/src/chat.js`. Group rooms, group member sessions,
+  // Only Classic Agent sessions and active foreground Bot chats render `ClassicQuestionTail`
+  // / `ClassicPlanReviewTail` in `app/ui/src/chat.js`. Group rooms, group member sessions,
   // background tasks, and retired past segments have no dock and must pass through to `next()`.
   const isDrawableQuestionSession = sessionId => isOwnedClassic(sessionId) || isForegroundBotSession(sessionId)
   const isOwnedSession = sessionId => isOwnedClassic(sessionId)
@@ -887,7 +887,7 @@ export function install(rt) {
     const queue = queueView(sessionId, liveAgent !== undefined ? liveAgent.inbox?.nextTurn : projValues?.inbox?.['next-turn'])
 
     // Surface persisted `continued` questions for cold sessions too, and remember them for `live()`
-    // so `ClassicQuestionDock` sees them immediately without waking the cold Agent.
+    // so `ClassicQuestionTail` sees them immediately without waking the cold Agent.
     if (liveAgent === undefined) {
       const coldContinued = continuedQuestionsFromValues(sessionId, projValues)
       const prevJson = JSON.stringify(observedColdQuestions.get(sessionId) ?? [])

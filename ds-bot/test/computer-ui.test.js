@@ -7,7 +7,7 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { ComputerPage, BotComputerCard, ComputerView, PendingAppAccess, AppAccessDock, ComputerIndicator, ComputerCallRow } from './src/client/computer.js'",
+      "export { ComputerPage, BotComputerCard, ComputerView, PendingAppAccess, AppAccessTail, ComputerIndicator, ComputerCallRow } from './src/client/computer.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
@@ -91,10 +91,10 @@ test('the app-access card orders its buttons Deny, This time, Always, Full acces
   assert.equal(roBtns.every(btn => btn.props?.disabled === true), true)
 })
 
-test('AppAccessDock in a Bot own chat skips group-session asks and shows own-chat asks (#1623)', () => {
+test('AppAccessTail in a Bot own chat skips group-session asks and shows own-chat asks (#1623)', () => {
   const roster = { byId: { w1: { id: 'w1', name: 'Writer' } } }
   const actions = { computerAppAnswer: async () => true }
-  const dock = asks => render('AppAccessDock', {
+  const dock = asks => render('AppAccessTail', {
     sessionId: 'w1',
     useRoster: pick => pick(roster),
     useCards: pick => pick({}),
