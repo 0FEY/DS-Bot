@@ -1882,3 +1882,178 @@ test('inactive Ego Lite alias does not mask tools of the active Ego Lite package
   assert.equal(bundles[0].enabled, false)
   assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'ego_open'), true)
 })
+
+test('custom slot DSH install remapping to a new package disables the old bundle and preserves restart prefixes', async (t) => {
+  const bundles = [{
+    name: 'old-custom-browser',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const toggles = []
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async installBundle() {
+      bundles.push({
+        name: 'new-custom-browser',
+        official: false,
+        availability: 'profile',
+        version: '2.0.0',
+        enabled: false,
+        installed: true,
+        optional: false,
+        removable: true,
+        updatable: false,
+        rows: [],
+        overrides: [],
+      })
+      return { changed: true, application: 'applied', stage: 'install', target: 'new-custom-browser', bundle: 'new-custom-browser', version: '2.0.0' }
+    },
+    async setBundleEnabled(name, enabled) {
+      toggles.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      if (name === 'old-custom-browser' && !enabled) {
+        return { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'disable', target: name, enabled }
+      }
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:old-custom-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {
+          'dsh:old-custom-browser': {
+            id: 'dsh:old-custom-browser',
+            name: 'Custom Browser',
+            description: 'Custom browser',
+            category: 'browser',
+            slot: 'browser',
+            kind: 'dsh',
+            packageName: 'old-custom-browser',
+            toolPrefixes: ['oldcb_'],
+            install: { spec: 'github:acme/custom-browser', packageName: 'old-custom-browser' },
+          },
+        },
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  const installed = await call('plugins-install', { id: 'dsh:old-custom-browser', spec: 'github:acme/custom-browser' })
+  assert.equal(installed.ok, true)
+  assert.equal(bundles.find(b => b.name === 'old-custom-browser').enabled, false)
+  assert.equal(bundles.find(b => b.name === 'new-custom-browser').enabled, true)
+  assert.ok(toggles.some(([name, on]) => name === 'old-custom-browser' && on === false))
+  assert.deepEqual(rt.state.plugins.knownPrefixes['old-custom-browser'], ['oldcb_'])
+
+  // Switching away to built-in Playwright masks oldcb_ via preserved knownPrefixes even though
+  // the old custom entry id was remapped and deleted.
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
+  assert.equal(switched.ok, true)
+  assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'oldcb_open'), true)
+})
+
+test('bundle-backed native slot provider disables its DSH bundle on switch-away after mount failure and on inactive reconcile', async (t) => {
+  const bundles = [{
+    name: 'native-broken-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }, {
+    name: 'native-idle-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const disables = []
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      disables.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'provider:ext:broken-native-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  rt.plugins.registerNative(defineBrowserProvider({
+    id: 'ext:broken-native-browser',
+    name: 'Broken Native Browser',
+    packageName: 'native-broken-pkg',
+    mount() { throw new Error('boom') },
+  }))
+  rt.plugins.registerNative(defineBrowserProvider({
+    id: 'ext:idle-native-browser',
+    name: 'Idle Native Browser',
+    packageName: 'native-idle-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  // Inactive bundle-backed native slot provider is disabled on reconcile, while desired broken target stays until switched.
+  assert.equal(bundles.find(b => b.name === 'native-idle-pkg').enabled, false)
+  assert.equal(bundles.find(b => b.name === 'native-broken-pkg').enabled, true)
+
+  // Switching away from the failed native slot provider (active mount is builtin:readonly fallback, not the provider)
+  // still resolves descriptor.packageName and disables native-broken-pkg in DSH.
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
+  assert.equal(switched.ok, true)
+  assert.equal(bundles.find(b => b.name === 'native-broken-pkg').enabled, false)
+  assert.ok(disables.some(([name, on]) => name === 'native-broken-pkg' && on === false))
+})

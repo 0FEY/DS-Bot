@@ -2012,13 +2012,16 @@ function oversizedConsentMessage(hashError) {
     }
   }
 
-  async function disableReplacedSlotBundle(slot, previousTarget, previousMount, nextDshPkg) {
+  async function disableReplacedSlotBundle(slot, previousTarget, previousMount, nextDshPkg, { prevEntry: capturedEntry = null } = {}) {
     if (!previousTarget || !pluginManager()) return
-    const prevEntry = findKnownEntry(previousTarget)
-    const prevBundle = prevEntry
-      ? resolveDshBundleForEntry(prevEntry)
-      : (previousMount?.packageName ? cachedBundles.get(previousMount.packageName) : cachedBundles.get(previousTarget.replace(/^dsh:/, '')))
-    const prevPkg = prevBundle?.name ?? previousMount?.packageName ?? prevEntry?.install?.packageName ?? prevEntry?.packageName
+    const prevNative = nativePlugins.get(previousTarget)
+      ?? (previousTarget.startsWith('provider:') ? nativePlugins.get(previousTarget.slice('provider:'.length)) : null)
+    const prevEntry = capturedEntry ?? findKnownEntry(previousTarget) ?? prevNative
+    const prevPkg = packageForTarget(previousTarget)
+      ?? previousMount?.packageName
+      ?? prevEntry?.install?.packageName
+      ?? prevEntry?.packageName
+      ?? null
     if (!prevPkg || prevPkg === nextDshPkg) return
     // Switching away from a previously enforcement-stopped bundle clears its recovery
     // marker so approving it later never re-enables it behind the new slot selection.
@@ -2034,11 +2037,15 @@ function oversizedConsentMessage(hashError) {
     if (!pm || typeof pm.setBundleEnabled !== 'function') return
     const store = pluginStore()
     const catalogEntries = peekCatalog().entries
+    const nativeSlotCandidates = [...nativePlugins.values()]
+      .filter(d => d?.slot && d.packageName)
+      .map(d => ({ id: d.id, slot: d.slot, kind: 'dsh', packageName: d.packageName, toolPrefixes: d.toolPrefixes ?? [] }))
     const candidates = [
       ...catalogEntries,
       ...Object.values(store.custom),
       ...Object.values(store.snapshots),
       ...RETIRED_CATALOG_SLOT_BUNDLES,
+      ...nativeSlotCandidates,
     ].filter(e => e?.slot && e.kind === 'dsh' && (!onlySlot || e.slot === onlySlot))
 
     const checkedPkgs = new Set()
@@ -2874,11 +2881,29 @@ function oversizedConsentMessage(hashError) {
 
     let activeTargetId = existingEntry?.id ?? `dsh:${actualPkg}`
     const retiredInstallMatch = findRetiredSlotBundle(actualPkg)
-    let desiredSlot = existingEntry?.slot ?? retiredInstallMatch?.slot ?? null
+    const explicitMetaSlot = customMeta && typeof customMeta === 'object'
+      ? (customMeta.slot == null || customMeta.slot === '' ? null : String(customMeta.slot).trim().toLowerCase())
+      : null
+    const metaCatMatch = customMeta && typeof customMeta === 'object'
+      ? findCatalogEntry(`dsh:${actualPkg}`, catalogEntries)
+      : null
+    let desiredSlot = existingEntry?.slot ?? explicitMetaSlot ?? metaCatMatch?.slot ?? retiredInstallMatch?.slot ?? null
+
+    // Capture prior slot ownership BEFORE mutating `store.custom` or `store.slots`, so
+    // custom package-name remaps still disable the previously active DSH bundle.
+    const previousSlotTarget = desiredSlot ? desiredSlotTarget(desiredSlot) : null
+    const previousSlotMount = desiredSlot ? activeMounts.get(`slot:${desiredSlot}`) : null
+    const previousSlotEntry = previousSlotTarget ? findKnownEntry(previousSlotTarget) : null
+    let remappedOldPkg = null
+    let remappedOldEntry = null
+
     if (customEntry && customEntry.kind === 'dsh') {
       const oldPkg = customEntry.packageName ?? customEntry.id.replace(/^dsh:/, '')
       const nextId = `dsh:${actualPkg}`
-      if (oldPkg !== actualPkg) delete store.knownPrefixes[oldPkg]
+      if (oldPkg !== actualPkg) {
+        remappedOldPkg = oldPkg
+        remappedOldEntry = { ...customEntry }
+      }
       if (nextId !== customEntry.id) {
         delete store.custom[customEntry.id]
         store.custom[nextId] = { ...customEntry, id: nextId, packageName: actualPkg, install: { spec: installSpec, packageName: actualPkg } }
@@ -2889,10 +2914,8 @@ function oversizedConsentMessage(hashError) {
       }
     } else if (customMeta && typeof customMeta === 'object') {
       const nextId = `dsh:${actualPkg}`
-      const catMatch = findCatalogEntry(nextId, catalogEntries)
-      const explicitSlot = customMeta.slot == null || customMeta.slot === '' ? null : String(customMeta.slot).trim().toLowerCase()
-      const metaSlot = explicitSlot ?? catMatch?.slot ?? retiredInstallMatch?.slot ?? null
-      const metaCat = String(customMeta.category ?? (metaSlot === 'browser' ? 'browser' : (catMatch?.category ?? 'tools'))).trim().toLowerCase()
+      const metaSlot = explicitMetaSlot ?? metaCatMatch?.slot ?? retiredInstallMatch?.slot ?? null
+      const metaCat = String(customMeta.category ?? (metaSlot === 'browser' ? 'browser' : (metaCatMatch?.category ?? 'tools'))).trim().toLowerCase()
       const parsedPrefixes = cleanPrefixes(
         Array.isArray(customMeta.toolPrefixes)
           ? customMeta.toolPrefixes
@@ -2916,11 +2939,17 @@ function oversizedConsentMessage(hashError) {
 
     await refreshBundles()
     if (existingEntry && !customEntry) savePluginSnapshot(store, existingEntry)
+    if (remappedOldPkg) {
+      await disableDshSlotBundle(remappedOldPkg, {
+        entry: remappedOldEntry,
+        excludeSlot: remappedOldEntry?.slot ?? desiredSlot ?? null,
+        saveStore: false,
+      })
+      if (!pendingRestartPackages.has(remappedOldPkg)) delete store.knownPrefixes[remappedOldPkg]
+    }
     if (desiredSlot) {
-      const previousTarget = desiredSlotTarget(desiredSlot)
-      const previousMount = activeMounts.get(`slot:${desiredSlot}`)
-      if (previousTarget && previousTarget !== activeTargetId) {
-        await disableReplacedSlotBundle(desiredSlot, previousTarget, previousMount, actualPkg)
+      if (previousSlotTarget && previousSlotTarget !== activeTargetId) {
+        await disableReplacedSlotBundle(desiredSlot, previousSlotTarget, previousSlotMount, actualPkg, { prevEntry: previousSlotEntry })
       }
       store.slots[desiredSlot] = activeTargetId
     }
