@@ -27,6 +27,7 @@ const DEFAULT_SYSTEM_FILE_THRESHOLD = process.platform === 'win32' ? 4_000 : 64_
 export class ClaudeEngine {
   constructor(route, engine, {
     findExecutable,
+    onQuotaUpdate,
     systemFileThreshold = DEFAULT_SYSTEM_FILE_THRESHOLD,
     resultGraceMs = DEFAULT_RESULT_GRACE_MS,
     resultFallbackMs = DEFAULT_RESULT_FALLBACK_MS,
@@ -34,6 +35,7 @@ export class ClaudeEngine {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
+    this.onQuotaUpdate = onQuotaUpdate
     this.systemFileThreshold = systemFileThreshold
     this.resultGraceMs = resultGraceMs
     this.resultFallbackMs = resultFallbackMs
@@ -543,6 +545,10 @@ class ClaudeSession {
             options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
           })
         }
+        break
+      }
+      case 'rate_limit_event': {
+        this.engine.onQuotaUpdate?.(this.engine.route, event.rate_limit_info ?? event)
         break
       }
       case 'result':

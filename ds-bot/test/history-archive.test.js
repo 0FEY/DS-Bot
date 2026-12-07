@@ -1095,3 +1095,74 @@ test('Follow-up review regressions: PTC subcalls, read_own_chat self-exclusion, 
   assert.equal(ptcRecallNoDb.ok, false)
   assert.match(ptcRecallNoDb.text, /BUILD_ONLY_TOKEN/)
 })
+
+test('indexedParts skips catchUpToolOutputs on parts where message catchUp already failed', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-chat-idx-skip-tool-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    bots: {
+      b1: {
+        id: 'b1',
+        name: 'Bot1',
+        sessionId: 'ok-p2',
+        segments: [
+          { number: 1, sessionId: 'corrupt-p1', endedAt: 1000 },
+          { number: 2, sessionId: 'ok-p2' },
+        ],
+      },
+    },
+    rooms: {},
+    works: {},
+    switching: {},
+    prefs: {},
+  }))
+  const pageCalls = []
+  const warnings = []
+  const ctx = {
+    on: () => () => {},
+    effect: f => f(),
+    sessionController: {
+      async page({ address }) {
+        pageCalls.push(address.sessionId)
+        if (address.sessionId === 'corrupt-p1') {
+          throw Object.assign(new Error('corrupt session archive'), { code: 'SESSION_QUERY_CORRUPT_SESSION' })
+        }
+        return {
+          records: [{
+            event: {
+              seq: 0,
+              time: 1_700_000_000_000,
+              type: 'user/message',
+              data: { content: [{ type: 'text', text: 'Healthy message' }] },
+            },
+          }],
+          hasMore: false,
+          cursor: 0,
+        }
+      },
+    },
+  }
+  const rt = {
+    ctx,
+    home,
+    statePath: join(home, 'state.json'),
+    config: {},
+    teamTools: [],
+    roomProgress: new Map(),
+    ledger: { importer() {}, append() {}, tail() { return [] }, read() { return [] }, after() { return [] }, records() { return [] }, lastSeq() { return 0 } },
+    warn: (...args) => warnings.push(args),
+    pickRoom() { return { error: 'no rooms' } },
+  }
+  installStore(rt)
+  installContextRuntime(rt)
+  installChatIndex(rt)
+  installParts(rt)
+  installGroups(rt)
+  await rt.load()
+
+  const res = await rt.searchToolsOwnChat('b1', { query: 'anything', askingId: 'ok-p2' })
+  assert.deepEqual(res.failedParts, [1])
+  assert.equal(pageCalls.filter(id => id === 'corrupt-p1').length, 1, 'failed part should not be scanned a second time by catchUpToolOutputs')
+  assert.equal(warnings.length, 1, 'failed part should emit a single indexing warning instead of two')
+})

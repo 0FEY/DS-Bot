@@ -11,7 +11,7 @@
 
 取舍：
 
-- 前台保留直接执行快活的能力（问答、查文件、改代码、跑短命令），不按工具类别一刀切强行分流到后台；前台对话永不被后台任务的工作区写锁阻塞。
+- 前台保留直接执行快活的能力（问答、查文件、改代码、跑短命令），不按工具类别一刀切强行分流到后台；调度层不设目录写锁，多 Bot（含多个本地 CLI Bot）可在共享工作区并发工作。托管文件工具写入由底层单文件锁与乐观版本校验兜底；shell 命令与本地 CLI 原生文件写入不经此路径，靠分工或独立工作目录/worktree 隔离。
 - 工具超过等待时间转后台仅作用于 shell 命令（DSH 原生后台 job），不用于改写用户发送消息的意图。
 - 普通 Bot 私聊坚持「发送决定消息何时读，转后台决定旧活在哪里跑」：`steer` 纠正当前进行中的工作，`queue` 等待当前轮次结束后顺序处理，只有用户明确执行「将当前工作转到后台」（桌面/Web 按钮、IM `/background`）才将当前前台轮次整段移入后台任务并 fork 新前台；隐藏的同伴 Bot 工作轮在用户发言时仍自动隔离到 `bot-handoff`，同伴遇忙或已有活跃非前台工作占用会话时直接开轻量后台任务。
 - 后台的活是 DS Bot 自己的会话和 DSH 的后台 job，调度真相统一落盘在团队级 SQLite 协调总账（`<home>/coordination.sqlite`），用户看得见、停得下，换段和重启都不丢。所以仍然不用 DSH 的子代理（#798 的原因仍成立）。
@@ -52,7 +52,7 @@
 
 ## 已知限制
 
-- 本地 Agent 的 Bot：CLI 内部的工具调用由 CLI 自己管；遵循能力声明（`localAgentCapability`）的单会话串行与独占工作区约束，不支持跨进程 fork 换轨。
+- 本地 Agent 的 Bot：CLI 内部的工具调用由 CLI 自己管；遵循能力声明（`localAgentCapability`）的单会话串行约束，不独占共享工作区（多个本地 CLI Bot 可在同一目录并发），不支持跨进程 fork 换轨。
 - DSH 的本地 job 注册表默认每个会话最多同时 10 个 job。
 - 设置较大等待时间并在期间被用户插话提前转后台的极少数场景下，若模型在原等待时间内调用 `job_output(wait: true)`，命令提前结束时可能因底层原生等待收尾移表而报 `unknown job`，命令结果仍由兜底完成通知送达。
 - 等待时间设得很短时，如果命令在沙箱准备或子进程启动阶段就已超时，DSH `waitOnJob` 会按准备超时终止命令，不会转后台。
@@ -68,3 +68,4 @@
 - 2026-11-24：修复 #2077 / #2087：普通私聊取消忙时自动 `fg-handoff`，恢复 `steer` 插话当前轮与 `queue` 顺序排队，`backgroundAfterSec` 回归只控制 shell 命令；提供显式「将当前工作转到后台」动作（桌面/Web/IM `/background`）与幂等事务保护，保留隐藏同伴轮自动隔离与同伴遇忙 `bot-handoff`；修复 `restorePulledMessages` / `forwardPulledMessages` 落盘确认与 IM 平台消息 ID 入站去重。
 - 2026-11-25：异步工作底座升级为 SQLite 5 表协调总账（`<home>/coordination.sqlite`）与 DSH D1–D4 双模适配：移除旧双文件暂存与抢收件箱路径，改由发送前门禁与单事务重绑完成显式转后台和隐藏轮隔离；`task_send` 改为增量 `revise` 不杀运行中 shell；重启对账统一走冷读投递状态，中断写工具或日志损坏可见置 `needs_verification` 绝不盲重跑。
 - 2026-12-01（#2808）：回归 #783「并行靠多 Bot 分工，Bot 内不开短期 Worker」原则：下线同 Bot 后台任务子会话（`task_start` / `task_send` / `task_stop` / `task_list` / `task_read`）、忙时隐式拆 `bot-handoff` 子会话，以及运行中热转后台（`fg-handoff` / `bot-move-to-background` / IM `/background`）与对应 UI 入口（老数据启动时自动只读归档，不丢历史）；保留多 Bot 派活/群协作（忙时正常排队，前台永不被 `call` 等待阻塞）与慢 Shell 命令转 DSH 原生后台 job（`backgroundAfterSec`），并补齐水平触发运行期对账循环与确定性混沌交错不变式测试。
+- 2026-12-06（#2898 / #2917）：彻底移除调度层目录写锁（`hasWorkspaceWriteConflict` / `respectWorkspaceLock`）与本地 CLI 独占目录约束（`exclusiveWorkspace`），仅保留单会话 1:1 互斥；不同 Bot（含多个本地 CLI Bot）可在同一共享目录并发工作，托管文件写入由 DSH 底层 `dsh-fs-local` 按规范化路径的单文件锁（`withLocks`）、原子写入（`writeFileAtomic`）与 `dsh-fs-observation-policy` 乐观版本校验（`FS_STALE_VERSION`）兜底。
