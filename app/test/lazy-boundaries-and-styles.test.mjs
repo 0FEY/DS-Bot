@@ -844,3 +844,17 @@ test('createRetryableLazy.preload renders synchronously on first mount, deduplic
     container.remove()
   }
 })
+
+test('classic sidebar list scrollbar auto-hides when idle and reveals on scroll or thumb hover', () => {
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const classicSidebar = readFileSync(new URL('../ui/src/classic-sidebar.js', import.meta.url), 'utf8')
+
+  assert.match(appCss, /@property --bt-sb-alpha\{syntax:'<number>';inherits:true;initial-value:0\}/)
+  assert.match(appCss, /\.dsb-classic-list\{[^}]*margin-right:-12px;padding:0 0 6px;scrollbar-gutter:stable;scrollbar-width:auto;scrollbar-color:auto;--bt-sb-alpha:0;transition:--bt-sb-alpha \.32s ease\}/)
+  assert.match(appCss, /\.dsb-classic-list\[data-scrolling\]\{--bt-sb-alpha:\.22;transition-duration:\.08s\}/)
+  assert.match(appCss, /\.dsb-classic-list::-webkit-scrollbar-thumb\{border:4px solid transparent;border-radius:6px;background:color-mix\(in srgb,var\(--bt-ink\) calc\(var\(--bt-sb-alpha\) \* 100%\),transparent\) padding-box\}/)
+  assert.match(appCss, /\.dsb-classic-list::-webkit-scrollbar-thumb:hover,\.dsb-classic-list::-webkit-scrollbar-thumb:active\{background:color-mix\(in srgb,var\(--bt-ink\) 32%,transparent\) padding-box\}/)
+  assert.match(appCss, /@media \(prefers-reduced-motion:reduce\)\{\.dsb-classic-list\{transition:none\}\}/)
+  assert.match(classicSidebar, /useAutoHideScrollbar/)
+  assert.match(classicSidebar, /onScroll:\s*onListScroll/)
+})

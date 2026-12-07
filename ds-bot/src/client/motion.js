@@ -1,4 +1,4 @@
-import { createElement as h, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createElement as h, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { effectsTier, reducedEffects, reducedMotion } from './effects.js'
 
 export { effectsTier, reducedEffects, reducedMotion }
@@ -474,6 +474,48 @@ export function useLinger(value, ms) {
     return () => clearTimeout(timer)
   }, [value])
   return [value || kept, !value && Boolean(kept)]
+}
+
+// Marks a scrollable container with `data-scrolling` only while it is actively scrolling,
+// then clears the attribute after `delayMs` of rest so custom scrollbars auto-hide
+// cleanly across platforms without triggering React re-renders.
+export function useAutoHideScrollbar(delayMs = 900) {
+  const stateRef = useRef({ node: null, top: 0, left: 0, timer: 0 })
+  useEffect(() => () => {
+    const state = stateRef.current
+    clearTimeout(state.timer)
+    state.timer = 0
+    if (state.node?.dataset) delete state.node.dataset.scrolling
+    state.node = null
+  }, [])
+  return useCallback((event) => {
+    const el = event?.currentTarget
+    if (!el || !el.dataset) return
+    const state = stateRef.current
+    const top = el.scrollTop || 0
+    const left = el.scrollLeft || 0
+    const overflows = (el.scrollHeight || 0) > (el.clientHeight || 0) || (el.scrollWidth || 0) > (el.clientWidth || 0)
+    if (state.node !== el) {
+      clearTimeout(state.timer)
+      state.timer = 0
+      if (state.node?.dataset) delete state.node.dataset.scrolling
+      state.node = el
+      state.top = top
+      state.left = left
+      if (!overflows || (top === 0 && left === 0)) return
+    } else {
+      if (top === state.top && left === state.left) return
+      state.top = top
+      state.left = left
+      if (!overflows) return
+    }
+    el.dataset.scrolling = ''
+    clearTimeout(state.timer)
+    state.timer = setTimeout(() => {
+      state.timer = 0
+      if (state.node === el && el.dataset) delete el.dataset.scrolling
+    }, delayMs)
+  }, [delayMs])
 }
 
 // Moves keyboard focus through enabled menu items on ArrowDown, ArrowUp, Home and End.

@@ -18,7 +18,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { QUICK_EDGES, effectsTier, fitSegmented, reducedEffects, reducedMotion, useGlide, useViewport } from './src/client/motion.js'",
+      "export { QUICK_EDGES, effectsTier, fitSegmented, reducedEffects, reducedMotion, useAutoHideScrollbar, useGlide, useViewport } from './src/client/motion.js'",
       "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'",
       "export { DSH_SHELL_CSS } from './src/client/styles-dsh.js'",
       "export { SettingsDialog } from './src/client/settings.js'",
@@ -619,4 +619,76 @@ test('useGlide QUICK_EDGES keeps equal-height list thumbs steady without oversho
   for (const fn of firstFns) fn(998.4)
   const yAfterFirst = Number.parseFloat(/translateY\(([^)]+)px\)/.exec(thumb.style.transform)?.[1] ?? '152')
   assert.ok(yAfterFirst < 145, `first frame should make real progress instead of stalling (got ${yAfterFirst})`)
+})
+
+test('useAutoHideScrollbar reveals on real overflow scroll, extends on activity, hides after delay, and cleans up', () => {
+  const timers = new Map()
+  let nextId = 1
+  let cleanup = null
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextId++
+    timers.set(id, { fn, ms })
+    return id
+  }
+  const fakeClearTimeout = (id) => { timers.delete(id) }
+  const { exports: client } = loadClient(
+    { setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout },
+    { useEffect: (fn) => { cleanup = fn() } },
+  )
+
+  const onScroll = client.useAutoHideScrollbar(900)
+  const makeEl = (scrollHeight, clientHeight, scrollTop = 0) => ({
+    scrollHeight, clientHeight, scrollWidth: 200, clientWidth: 200,
+    scrollTop, scrollLeft: 0, dataset: {},
+  })
+
+  // Non-overflowing container never activates scrolling state.
+  const shortEl = makeEl(400, 600, 0)
+  onScroll({ currentTarget: shortEl })
+  assert.equal('scrolling' in shortEl.dataset, false)
+  assert.equal(timers.size, 0)
+
+  // Initial scroll event at position 0 on a newly attached list does not flash the thumb.
+  const listA = makeEl(1200, 600, 0)
+  onScroll({ currentTarget: listA })
+  assert.equal('scrolling' in listA.dataset, false)
+
+  // Real scroll movement sets data-scrolling and schedules hide after delayMs.
+  listA.scrollTop = 48
+  onScroll({ currentTarget: listA })
+  assert.equal(listA.dataset.scrolling, '')
+  assert.equal(timers.size, 1)
+  const firstId = [...timers.keys()][0]
+  assert.equal(timers.get(firstId).ms, 900)
+
+  // Duplicate event with unchanged scrollTop does not reset or churn timers.
+  onScroll({ currentTarget: listA })
+  assert.deepEqual([...timers.keys()], [firstId])
+
+  // Continued scroll replaces the pending hide timer.
+  listA.scrollTop = 120
+  onScroll({ currentTarget: listA })
+  assert.equal(timers.has(firstId), false)
+  assert.equal(timers.size, 1)
+
+  // Timer firing auto-hides the scrollbar.
+  const activeTimer = [...timers.values()][0]
+  timers.clear()
+  activeTimer.fn()
+  assert.equal('scrolling' in listA.dataset, false)
+
+  // Switching nodes clears the previous node's attribute and timer immediately.
+  listA.scrollTop = 180
+  onScroll({ currentTarget: listA })
+  assert.equal(listA.dataset.scrolling, '')
+  const listB = makeEl(1200, 600, 60)
+  onScroll({ currentTarget: listB })
+  assert.equal('scrolling' in listA.dataset, false)
+  assert.equal(listB.dataset.scrolling, '')
+
+  // Unmount cleanup clears pending timer and removes data-scrolling.
+  assert.equal(typeof cleanup, 'function')
+  cleanup()
+  assert.equal(timers.size, 0)
+  assert.equal('scrolling' in listB.dataset, false)
 })

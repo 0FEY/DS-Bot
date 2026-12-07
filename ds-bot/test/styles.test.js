@@ -532,3 +532,19 @@ test('Windows frameless right panel compacts drawer top and subhead below the ca
   assert.equal(mac.drawerTop.minHeight, '52px')
   assert.equal(mac.drawerTop.paddingTop, '11px')
 })
+
+test('sidebar list scrollbars auto-hide when idle and reveal on scroll or thumb hover', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const sidebar = readFileSync(new URL('../src/client/sidebar.js', import.meta.url), 'utf8')
+
+  assert.match(css, /@property --bt-sb-alpha\{syntax:'<number>';inherits:true;initial-value:0\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list\{[^}]*margin-right:-12px;scrollbar-gutter:stable;scrollbar-width:auto;scrollbar-color:auto;--bt-sb-alpha:0;transition:--bt-sb-alpha \.32s ease\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list\[data-scrolling\]\{--bt-sb-alpha:\.22;transition-duration:\.08s\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list::-webkit-scrollbar-thumb\{border:4px solid transparent;border-radius:6px;background:color-mix\(in srgb,var\(--bt-ink\) calc\(var\(--bt-sb-alpha\) \* 100%\),transparent\) padding-box\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list::-webkit-scrollbar-thumb:hover,\.bt-side:not\(\.bt-rail\)>\.bt-list::-webkit-scrollbar-thumb:active\{background:color-mix\(in srgb,var\(--bt-ink\) 32%,transparent\) padding-box\}/)
+  assert.match(css, /\.bt-rail \.bt-list\{[^}]*scrollbar-width:none\}/)
+  assert.match(css, /\.bt-rail \.bt-list::-webkit-scrollbar\{display:none\}/)
+  assert.match(css, /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.bt-side:not\(\.bt-rail\)>\.bt-list[^}]*transition:none\}/)
+  assert.match(sidebar, /useAutoHideScrollbar/)
+  assert.match(sidebar, /onScroll:\s*onListScroll/)
+})
