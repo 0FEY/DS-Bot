@@ -694,6 +694,15 @@ test('Round 2 security regressions: MCP executable disclosure + TOCTOU digest pi
         kind: 'dsh',
         install: { spec: 'acme-notes@1.0.0', packageName: 'acme-notes' },
       },
+      {
+        id: 'dsh:catalog-browser',
+        name: 'Catalog Browser',
+        category: 'browser',
+        slot: 'browser',
+        kind: 'dsh',
+        toolPrefixes: ['catb_'],
+        install: { spec: '@org/catalog-browser@1.0.0', packageName: '@org/catalog-browser' },
+      },
     ],
   }), { status: 200, headers: { 'content-type': 'application/json' } })
 
@@ -774,6 +783,13 @@ test('Round 2 security regressions: MCP executable disclosure + TOCTOU digest pi
   assert.match(retiredInstall, /Installed .*dsh:dsh-ego-browser/)
   assert.match(approvals.at(-1).displayReason.en, /switch the team "browser" slot/)
   assert.match(approvals.at(-1).displayReason.zh, /切换团队的「browser」槽位/)
+  assert.equal(rt.state.plugins.slots.browser, 'dsh:dsh-ego-browser')
+
+  // P2-NEW-1: Spec-only install of a non-retired catalog slot plugin both discloses AND applies the slot switch.
+  const catSlotInstall = await manageTool.execute({ action: 'install', spec: '@org/catalog-browser@1.0.0' }, exec())
+  assert.match(catSlotInstall, /Installed Catalog Browser \(dsh:catalog-browser\)/)
+  assert.match(approvals.at(-1).displayReason.en, /switch the team "browser" slot/)
+  assert.equal(rt.state.plugins.slots.browser, 'dsh:catalog-browser')
 })
 
 test('manage_plugin installs custom DSH package by spec and installs/removes catalog MCP plugins', async (t) => {

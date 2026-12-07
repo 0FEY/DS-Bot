@@ -972,7 +972,7 @@ export function install(rt) {
     if (text.startsWith('.') || text.startsWith('/') || /^[a-z]:[\\/]/i.test(text)) return null
     const at = text.startsWith('@') ? text.indexOf('@', 1) : text.indexOf('@')
     const name = (at === -1 ? text : text.slice(0, at)).trim()
-    return /^[a-z0-9._~-][a-z0-9._/-]*$/i.test(name) ? name : null
+    return /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-][a-z0-9._-]*$/i.test(name) ? name : null
   }
 
   // Full re-evaluation of a running mount's consent inputs — including a fresh content
@@ -2833,6 +2833,24 @@ function oversizedConsentMessage(hashError) {
     return buildPluginsView()
   }
 
+  function canonicalJson(value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value)
+    if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort()
+    return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`
+  }
+
+  function findCatalogDshByPackage(pkg, entries = peekCatalog().entries) {
+    if (!pkg) return null
+    return findCatalogEntry(`dsh:${pkg}`, entries)
+      ?? entries.find(e => e?.kind === 'dsh' && (
+        e.install?.packageName === pkg
+        || e.packageName === pkg
+        || (Array.isArray(e.install?.aliases) && e.install.aliases.includes(pkg))
+      ))
+      ?? null
+  }
+
   function mcpInstallDigest(entry) {
     if (!entry || entry.kind !== 'mcp') return null
     const payload = {
@@ -2840,7 +2858,7 @@ function oversizedConsentMessage(hashError) {
       slot: entry.slot ?? null,
       mcp: entry.install?.mcp ?? null,
     }
-    return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+    return createHash('sha256').update(canonicalJson(payload)).digest('hex')
   }
 
   function describeMcpInstall(entry) {
@@ -2971,15 +2989,16 @@ function oversizedConsentMessage(hashError) {
       delete store.knownPrefixes[actualPkg]
     }
 
-    let activeTargetId = existingEntry?.id ?? `dsh:${actualPkg}`
+    const catalogInstallMatch = existingEntry ? null : findCatalogDshByPackage(actualPkg, catalogEntries)
+    let activeTargetId = existingEntry?.id ?? (!customMeta ? catalogInstallMatch?.id : null) ?? `dsh:${actualPkg}`
     const retiredInstallMatch = findRetiredSlotBundle(actualPkg)
     const explicitMetaSlot = customMeta && typeof customMeta === 'object'
       ? (customMeta.slot == null || customMeta.slot === '' ? null : String(customMeta.slot).trim().toLowerCase())
       : null
     const metaCatMatch = customMeta && typeof customMeta === 'object'
-      ? findCatalogEntry(`dsh:${actualPkg}`, catalogEntries)
+      ? (catalogInstallMatch ?? findCatalogDshByPackage(actualPkg, catalogEntries))
       : null
-    let desiredSlot = existingEntry?.slot ?? explicitMetaSlot ?? metaCatMatch?.slot ?? retiredInstallMatch?.slot ?? null
+    let desiredSlot = existingEntry?.slot ?? explicitMetaSlot ?? catalogInstallMatch?.slot ?? metaCatMatch?.slot ?? retiredInstallMatch?.slot ?? null
 
     // Capture prior slot ownership BEFORE mutating `store.custom` or `store.slots`, so
     // custom package-name remaps still disable the previously active DSH bundle.
@@ -3030,7 +3049,8 @@ function oversizedConsentMessage(hashError) {
     }
 
     await refreshBundles()
-    if (existingEntry && !customEntry) savePluginSnapshot(store, existingEntry)
+    const snapshotTarget = existingEntry ?? (!customMeta ? catalogInstallMatch : null)
+    if (snapshotTarget && !customEntry) savePluginSnapshot(store, snapshotTarget)
     if (remappedOldPkg) {
       await disableDshSlotBundle(remappedOldPkg, {
         entry: remappedOldEntry,
@@ -3793,7 +3813,7 @@ function oversizedConsentMessage(hashError) {
       const raw = String(spec ?? '').trim()
       if (!raw) return null
       const pkg = registrySpecPackageName(raw) ?? raw
-      const cat = findCatalogEntry(`dsh:${pkg}`, peekCatalog().entries)
+      const cat = findCatalogDshByPackage(pkg, peekCatalog().entries)
       if (cat?.slot) return cat.slot
       const retired = findRetiredSlotBundle(pkg)
       return retired?.slot ?? null

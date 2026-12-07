@@ -165,11 +165,15 @@ function formatActionApproval(bot, details) {
     case 'disable': {
       const label = `${details.item.name} (${details.item.id})`
       if (details.item.slot) {
-        const fbEn = details.slotFallback ? ` (${details.slotFallback})` : ''
-        const fbZh = details.slotFallback ? `（${details.slotFallback}）` : ''
+        if (details.slotFallback) {
+          return {
+            en: `Allow ${name} to disable plugin ${label} and reset the team "${details.item.slot}" slot to its default (${details.slotFallback})?`,
+            zh: `允许 ${name} 停用插件 ${label} 并将全团队的「${details.item.slot}」槽位恢复默认（${details.slotFallback}）吗？`,
+          }
+        }
         return {
-          en: `Allow ${name} to disable plugin ${label} and reset the team "${details.item.slot}" slot to its default${fbEn}?`,
-          zh: `允许 ${name} 停用插件 ${label} 并将全团队的「${details.item.slot}」槽位恢复默认${fbZh}吗？`,
+          en: `Allow ${name} to disable plugin ${label} and deactivate the team "${details.item.slot}" slot?`,
+          zh: `允许 ${name} 停用插件 ${label} 并清空全团队的「${details.item.slot}」槽位吗？`,
         }
       }
       return {
