@@ -2105,8 +2105,8 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
   // so the cell redraws only when that changes.
   const pending = range !== undefined ? (view?.open ? view.speaking ?? [] : []) : done ? [] : live.speaking
   const doing = JSON.parse(useWork?.(work => JSON.stringify(pending.map((id) => {
-    const tool = work.bots?.[id]?.tool
-    return tool ? [tool, workPhrase(work.bots[id])] : []
+    const entry = work.rooms?.[roster.roomsById[sessionId]?.id]?.find(item => item.botId === id)
+    return entry ? [entry.tool, entry.tool ? workPhrase(entry) : '', entry.since, entry.switching === true] : []
   }))) ?? '[]')
   if (replies.length === 0 && pending.length === 0) {
     // A pruned tool result left nothing to draw; keep a marker row instead of an
@@ -2158,10 +2158,16 @@ function GroupReplies({ sessionId, callId, done, content, roster, actions, useRo
     pending.map((id, at) => {
       const bot = roster.byId[id]
       if (!bot) return null
-      const [tool, phrase] = doing[at] ?? []
-      return h('div', { key: `pending-${id}`, className: 'bt-activity' },
+      const [tool, phrase, since, switching] = doing[at] ?? []
+      const text = phrase ? `${bot.name} · ${phrase}…` : t('{name} is typing…', { name: bot.name })
+      const canOpen = room && actions.openGroupActivity
+      const label = t('View {name}’s group activity', { name: bot.name })
+      return h(canOpen ? 'button' : 'div', {
+        key: `pending-${id}`, className: canOpen ? 'bt-activity bt-activity-open' : 'bt-activity',
+        ...(canOpen ? { type: 'button', title: label, 'aria-label': `${text} · ${label}`, onClick: () => actions.openGroupActivity(room.id, id, since, switching) } : {}),
+      },
         h(BotMark, { bot: bot, size: 22, state: tool ? toolState(tool) : 'thinking' }),
-        h(Shimmer, null, phrase ? `${bot.name} · ${phrase}…` : t('{name} is typing…', { name: bot.name })))
+        h(Shimmer, null, text))
     }))
 }
 

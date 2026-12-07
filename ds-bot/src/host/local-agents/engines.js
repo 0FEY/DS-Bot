@@ -81,6 +81,10 @@ const CLIS = {
   'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
   'antigravity': {
     name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy acp --login',
+    // agy retries a silent model stream after its own ten-minute timeout without
+    // an ACP update first. A running prompt with no active tool gets this much
+    // past the idle deadline so the backoff and the retried reply can still land.
+    turnIdleGraceMs: 2 * 60_000,
     quota: { minVersion: '1.5.20', probe: probeAntigravityQuota },
     // Antigravity stores OAuth credentials via go-keyring: macOS Keychain
     // (`gemini` / `antigravity`) on macOS and Windows Credential Manager

@@ -4,7 +4,7 @@
 // has it replaced by [secret:<NAME>] before it leaves.
 import { randomUUID } from 'node:crypto'
 import { chmodSync, copyFileSync, readFileSync, statSync } from 'node:fs'
-import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, unlink } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import { approveEscalation, ESCALATION_TARGETS, validateEscalationArgs } from '@deepseek-ai/dsh-sandbox'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -16,7 +16,7 @@ import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js
 import { createDefaultProviderRegistry } from './secret-providers/registry.js'
 import { createSecretResolver } from './secret-providers/resolver.js'
 import { serviceOf } from './services.js'
-import { replaceFile } from './files.js'
+import { replaceFile, writeFileFlushed } from './files.js'
 import { output } from './tools.js'
 
 export const GROUP_SCHEDULE_LOCKED = 'The vault is locked or unavailable. Open Settings → Secrets before scheduling a group message.'
@@ -829,7 +829,7 @@ export function install(rt) {
       await mkdir(home, { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
-        await writeFile(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
+        await writeFileFlushed(temp, snapshot, { encoding: 'utf8', mode: 0o600 })
         await chmod(temp, 0o600)
         assertLease()
         await replaceFile(temp, path, assertLease, { sync: useLease })
@@ -1165,11 +1165,13 @@ export function install(rt) {
     return sessionId
   }
 
-  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false } = {}) {
+  const groupRequestTurns = new WeakMap()
+  function cancelStoppedGroupSecretRequests(roomId, botId, { includeDirect = false, sessionId, turn } = {}) {
     const db = existingWritableCoordDb()
     let canceled = false
     for (const request of rt.own(state.secretRequests, botId) ?? []) {
       if (request.roomId !== roomId || (request.status !== 'pending' && request.answerPending !== true)) continue
+      if (Number.isInteger(turn) && (request.sessionId !== sessionId || groupRequestTurns.get(request) !== turn)) continue
       const wait = groupAnswerWait(db, request)
       if (wait === undefined) {
         if (!includeDirect || groupSecretSession(botId, request) === undefined) continue
@@ -1991,10 +1993,11 @@ export function install(rt) {
     },
     output,
     async execute(args, exec) {
+      const id = exec.agent?.id
+      const activityTurn = rt.live?.get(id)?.turn
       await rt.load()
       await loadSecrets()
       if (store.locked) return LOCKED
-      const id = exec.agent?.id
       const bot = rt.botOf(callerOf(exec))
       if (bot === undefined) return 'Only Bots on the team can use request_secret.'
       const roomId = rt.groupOwners.get(id)?.roomId
@@ -2052,6 +2055,7 @@ export function install(rt) {
         status: 'pending',
         askedAt: now,
       }
+      if (roomId !== undefined && Number.isInteger(activityTurn)) groupRequestTurns.set(entry, activityTurn)
       list.push(entry)
       trimRequests(list)
       openCoordSecretWait(bot.id, id, entry)

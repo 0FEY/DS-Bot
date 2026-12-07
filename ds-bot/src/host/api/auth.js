@@ -1,11 +1,12 @@
 // External API configuration, token store, scope/target authorization, rate limits,
 // DNS-rebinding guards, and metadata-only audit log.
 import { createHash, randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, watch, writeFileSync } from 'node:fs'
-import { appendFile, chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, watch } from 'node:fs'
+import { appendFile, chmod, mkdir, readFile, rename, rm, stat } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { writeFileFlushed, writeFileFlushedSync } from '../files.js'
 
 export const DEFAULT_HOST = '127.0.0.1'
 export const DEFAULT_PORT = 17830
@@ -61,7 +62,7 @@ function writeJsonAtomic(path, data) {
   mkdirSync(join(path, '..'), { recursive: true })
   const temp = `${path}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
   try {
-    writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    writeFileFlushedSync(temp, `${JSON.stringify(data, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
     try { chmodSync(temp, 0o600) } catch { /* windows */ }
     renameSyncWithRetry(temp, path)
   } finally {
@@ -541,14 +542,14 @@ export function createApiAuth(rt) {
     const temp = `${targetPath}.${process.pid}.${randomBytes(3).toString('hex')}.tmp`
     try {
       try {
-        await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+        await writeFileFlushed(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
       } catch (error) {
         if (error?.code !== 'ENOENT') throw error
         auditDirReady = false
         if (canWrite && !canWrite()) return false
         await ensureHomeDirAsync()
         if (canWrite && !canWrite()) return false
-        await writeFile(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+        await writeFileFlushed(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
       }
       try { await chmod(temp, 0o600) } catch { /* windows */ }
       if (canWrite && !canWrite()) return false
