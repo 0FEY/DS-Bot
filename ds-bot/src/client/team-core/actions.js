@@ -634,7 +634,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     },
     // A message with no failure behind it (a review that expired, a window without the
     // column): a toast, but not in the client-error log.
-    notice: text => ui.set(state => ({ ...state, toast: { text, token: Date.now() } })),
+    notice: (text, { plain = false } = {}) => ui.set(state => ({ ...state, toast: { text, plain, token: Date.now() } })),
     dismissToast: token => ui.set(state => (state.toast && (token === undefined || state.toast.token === token) ? { ...state, toast: null } : state)),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === undefined || !Number.isFinite(turn) || !Number.isFinite(time)) return

@@ -534,6 +534,7 @@ const TRANSCRIPT_ROSTER_FIELDS = [
 // Scrollable conversation transcript that owns the live streaming subscription
 // (`useSessionFollow` for DM / Classic / Subagent sessions and `useRoomChat` for group chats).
 export const Transcript = memo(function Transcript({
+  tail = null,
   sessionId,
   activeSessionId,
   viewedSessionId,
@@ -1207,7 +1208,8 @@ export const Transcript = memo(function Transcript({
             }),
           !subagentReadOnly ? h(PendingUserRows, { items: transcriptPending, sessionId: viewedSessionId, classic: isClassic, reconnecting: feedDisconnected }) : null,
           // The Bot views' activity row (from the header pill) draws itself in here.
-          !viewingSubagent ? h('div', { 'data-bt-running': '' }) : null))),
+          !viewingSubagent ? h('div', { 'data-bt-running': '' }) : null,
+          tail))),
     !following ? h('button', {
       type: 'button',
       className: 'bt-to-bottom',

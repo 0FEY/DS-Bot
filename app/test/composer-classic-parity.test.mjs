@@ -645,11 +645,8 @@ test('Classic / menu loads commands lazily, toggles /plan off when active, avoid
     tree = inst.render()
     assert.deepEqual(plain(ranCmds.at(-1)), { line: '/compact', extra: { images: [], files: ['staged-notes.txt'] } })
     assert.equal(ta().props.value, 'fresh draft typed mid-command', 'command completion never erases newer user draft')
-    const statusBar = all(tree, n => n.props?.className === 'dsb-composer-notice')[0]
-    assert.ok(statusBar && textOf(statusBar).includes('Compacted'))
-    all(statusBar, n => n.type === 'button' && n.props?.className === 'dsb-composer-notice-x')[0].props.onClick()
     tree = inst.render()
-    assert.equal(all(tree, n => n.props?.className === 'dsb-composer-notice').length, 0)
+    assert.ok(notices.includes('Compacted'), 'a command result is a toast, not a bar above the input')
 
     // Submitting `/code-review check this` (a skill, not a host command) falls through to `actions.send`.
     ta().props.onChange({ target: { value: '/code-review check this', selectionStart: 23 } })
@@ -1179,7 +1176,7 @@ test('Failed send protects in-flight image URLs across unmount, re-keys restored
     // Active draft is untouched, AND FailedSendBar surfaces the failed message with Retry / Restore / Dismiss.
     assert.equal(ta().props.value, 'next message in progress', 'active draft is never overwritten')
     const failedRegion = all(tree, n => n.props?.['data-failed-sends'] === '')[0]
-    assert.ok(failedRegion, 'FailedSendBar renders above composer')
+    assert.ok(failedRegion, 'FailedSendBar renders at the end of the transcript')
     assert.ok(textOf(failedRegion).includes('first important message'))
 
     // Click Retry -> resends failed message without touching active draft and clears the bar on success.

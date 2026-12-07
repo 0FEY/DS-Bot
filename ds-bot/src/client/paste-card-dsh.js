@@ -1,7 +1,8 @@
 // Plugin-only paste-card wiring for DSH's contenteditable composer and attachment rail.
 // Shared PasteCard / PASTE_LIMIT / foldPastedText / pastedName / PASTE_CSS live in `paste-card.js`.
 // Never imported by the desktop app (`app/ui/src/main.js`).
-import { createElement as h, useEffect, useRef } from 'react'
+import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { PASTE_LIMIT, PasteCard, blockLives, foldPastedText, pasteLinks, pastedName, putBackText } from './paste-card.js'
 
 export { PASTE_LIMIT, PasteCard, blockLives, foldPastedText, pasteLinks, pastedName, putBackText }
@@ -50,8 +51,8 @@ const isEditableOnly = records => records.length > 0 && records.every((record) =
   return typeof el?.closest === 'function' && el.closest('[contenteditable=true]') !== null
 })
 
-// The cards of the pastes still in this chat, above the composer.
-export function PasteDock({ sessionId, inputActions, useUi, useInput, actions }) {
+// The cards of the pastes still in this chat, attachments of the input box itself.
+export function PasteList({ sessionId, inputActions, useUi, useInput, actions }) {
   const blocks = useUi(state => state.paste?.[sessionId]) ?? NO_BLOCKS
   const draftRef = useRef('')
   useInput?.((state) => { draftRef.current = state.draft ?? ''; return null })
@@ -60,7 +61,7 @@ export function PasteDock({ sessionId, inputActions, useUi, useInput, actions })
     if (block.attachmentId && typeof inputActions?.removeAttachment === 'function') inputActions.removeAttachment(block.attachmentId)
     actions.removePaste(sessionId, [block.id])
   }
-  return h('div', { className: 'bt-paste-dock' }, blocks.map(block => h(PasteCard, {
+  return h('div', { className: 'bt-paste-list' }, blocks.map(block => h(PasteCard, {
     key: block.id, text: block.text,
     onPutBack: () => { if (putBackText({ block, inputActions, draft: draftRef.current })) actions.removePaste(sessionId, [block.id]) },
     onRemove: () => drop(block),
@@ -71,6 +72,8 @@ export function PasteDock({ sessionId, inputActions, useUi, useInput, actions })
 // attachment for it. It draws nothing: it sits beside the "+" to find that card.
 export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
   const anchor = useRef(null)
+  const [card, setCard] = useState(null)
+  useEffect(() => { setCard(anchor.current?.closest('[data-composer-card]') ?? null) }, [sessionId])
   const blocks = useUi(state => state.paste?.[sessionId]) ?? NO_BLOCKS
   const idsRef = useRef(NO_IDS)
   const idsKey = useInput?.((state) => {
@@ -156,7 +159,8 @@ export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }
     card.addEventListener('paste', onPaste, true)
     return () => card.removeEventListener('paste', onPaste, true)
   }, [sessionId])
-  return h('span', { ref: anchor, className: 'bt-paste-guard', 'aria-hidden': true })
+  return h('span', { ref: anchor, className: 'bt-paste-guard' },
+    card && blocks.length > 0 ? createPortal(h(PasteList, { sessionId, inputActions, useUi, useInput, actions }), card) : null)
 }
 
 export const DSH_PASTE_CSS = `[data-composer-card] [data-bt-paste]{display:none!important}`

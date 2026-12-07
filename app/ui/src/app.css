@@ -177,7 +177,6 @@ body[data-ds-dark-theme] .dsb-quote-pill{background:color-mix(in srgb,var(--bt-a
 [data-bt-composer]:has(.dsb-send:disabled:not([data-blocked])):not([data-running]):not(:has(.dsb-continue-btn)) .bt-voice{display:inline-grid}
 [data-bt-composer][data-running] .bt-voice{display:none!important}
 :is(body[data-bt-room],.dsb-chat[data-bt-room]) [data-bt-composer]:has(.dsb-send:disabled:not([data-blocked])):not([data-running]) .bt-mic:not([aria-pressed=true]){background:var(--bt-accent);color:var(--bt-accent-ink,#fff)}
-.dsb-composer-error{margin:0 0 6px 4px;font-size:12px;line-height:16px;color:var(--bt-danger)}
 
 /* User image attachments and click-to-zoom lightbox. */
 .dsb-ufile-icon{flex:none;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2)}
@@ -1094,7 +1093,7 @@ body[data-ds-dark-theme] .dsb-dsh-asst .md_markdown{color:color-mix(in srgb,var(
 .dsb-classic-chat .dsb-pending .dsb-dsh-user{opacity:.65}
 
 .dsb-scroll[data-empty-hero]{display:flex;flex-direction:column}
-.dsb-scroll[data-empty-hero]>.dsb-column{display:none}
+.dsb-scroll[data-empty-hero]>.dsb-column:not(:has(.bt-tail:not(:empty))){display:none}
 .dsb-classic-none{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;padding:60px 16px 48px}
 .dsb-agent-hero{margin:auto;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px 20px 8vh;max-width:min(520px,100%);text-align:center;box-sizing:border-box}
 .dsb-agent-hero-head{display:inline-flex;align-items:center;justify-content:center;gap:12px}

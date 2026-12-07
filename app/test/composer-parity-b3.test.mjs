@@ -343,6 +343,7 @@ test('Fix #1: /side <question> intercepts in Bot DM, opens side chat, refuses in
   const sideCalls = []
   const openedSide = []
   const sent = []
+  const notices = []
   const roster = makeRoster()
 
   // 1. Bot DM `/side what changed?` calls side-ask with recent: true, opens side chat, never calls onSend.
@@ -353,6 +354,7 @@ test('Fix #1: /side <question> intercepts in Bot DM, opens side chat, refuses in
     running: false,
     onSend: async (val) => { sent.push(val) },
     actions: {
+      notice: text => notices.push(text),
       sideCall: async (ep, payload) => {
         sideCalls.push([ep, payload])
         return { chatId: 'sc-1', entryId: 'se-1' }
@@ -392,7 +394,8 @@ test('Fix #1: /side <question> intercepts in Bot DM, opens side chat, refuses in
     await tick()
     tree = dm.render()
     assert.equal(sent.length, 0)
-    assert.ok(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error').length === 1, 'empty /side surfaces inline feedback')
+    dm.render()
+    assert.equal(notices.length, 1, 'empty /side surfaces inline feedback')
 
     // 3. `/side` with an attachment refuses cleanly without sending.
     const fileInput = all(tree, n => n.type === 'input' && n.props?.type === 'file')[0]
@@ -407,7 +410,8 @@ test('Fix #1: /side <question> intercepts in Bot DM, opens side chat, refuses in
     tree = dm.render()
     assert.equal(sent.length, 0, '/side with attachments refuses instead of calling onSend')
     assert.equal(sideCalls.length, 1, 'no extra side-ask call when refused for attachments')
-    assert.ok(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error').length === 1)
+    dm.render()
+    assert.equal(notices.length, 2)
   } finally {
     dm.unmount()
   }
@@ -420,6 +424,7 @@ test('Fix #1: /side <question> intercepts in Bot DM, opens side chat, refuses in
     running: false,
     onSend: async (val) => { sent.push(val) },
     actions: {
+      notice: text => notices.push(text),
       sideCall: async (ep, payload) => { sideCalls.push([ep, payload]); return {} },
       canReferenceChat: () => false,
       speech: () => null,
@@ -442,7 +447,8 @@ test('Fix #1: /side <question> intercepts in Bot DM, opens side chat, refuses in
     tree = grp.render()
     assert.equal(sent.length, 0, 'group /side never leaks to main thread')
     assert.equal(sideCalls.length, 1)
-    assert.ok(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error').length === 1)
+    grp.render()
+    assert.equal(notices.length, 3)
   } finally {
     grp.unmount()
   }
@@ -662,6 +668,7 @@ test('Fix #4: Directory drop guard, image count/total-bytes limits, and binary X
   assert.equal(limits.maxMessageImageBytes, 1500)
 
   const addFilesRef = { current: null }
+  const notices = []
   const inst = mount(Composer, {
     sessionId: 'b1',
     placeholder: 'Message Chief',
@@ -670,6 +677,7 @@ test('Fix #4: Directory drop guard, image count/total-bytes limits, and binary X
     onSend: async () => {},
     addFilesRef,
     actions: {
+      notice: text => notices.push(text),
       stageImage: async () => ({ id: 'img-1' }),
       canReferenceChat: () => false,
       speech: () => null,
@@ -690,7 +698,8 @@ test('Fix #4: Directory drop guard, image count/total-bytes limits, and binary X
     let tree = inst.render()
     // imgA (900B) accepted; imgB (800B) would bring total to 1700B > 1500B -> rejected with error!
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-thumb').length, 1)
-    assert.ok(textOf(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Images too large'))
+    inst.render()
+    assert.ok(notices.at(-1).includes('Images too large'))
 
     // Adding 2 small images (100B each): 1st accepted (total 2 images), 2nd rejected by maxImagesPerMessage = 2.
     const imgC = new sandbox.File([Buffer.alloc(100)], 'c.png', { type: 'image/png' })
@@ -698,7 +707,8 @@ test('Fix #4: Directory drop guard, image count/total-bytes limits, and binary X
     addFilesRef.current([imgC, imgD])
     tree = inst.render()
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-thumb').length, 2)
-    assert.ok(textOf(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Too many images'))
+    inst.render()
+    assert.ok(notices.at(-1).includes('Too many images'))
   } finally {
     inst.unmount()
   }

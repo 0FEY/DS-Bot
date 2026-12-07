@@ -1098,6 +1098,7 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
   const stoppedBots = []
   const stoppedRooms = []
   let failSendOnce = false
+  const notices = []
   let unconfirmedOnRetry = false
   const statusMap = new Map([['b1', { running: true }]])
   const roster = {
@@ -1113,6 +1114,7 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
   }
   const team = {
     actions: {
+      notice: text => notices.push(text),
       noteSent() {},
       noteLive() {},
       stageImage: async (mediaType, data) => {
@@ -1188,7 +1190,8 @@ test('composer supports file picker, clipboard paste, drag-drop, attachment-only
     chatRoot.props.onDrop({ dataTransfer: { files: [txtFile, hugeFile] }, preventDefault() {} })
     tree = dm.render()
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-dropzone').length, 0)
-    assert.equal(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error').length, 1, 'oversized file surfaces error')
+    dm.render()
+    assert.equal(notices.length, 1, 'oversized file surfaces error')
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-thumb').length, 1)
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-chip').length, 1)
 
@@ -1282,8 +1285,10 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     views: {},
     exchangeTurns: {},
   }
+  const notices = []
   const team = {
     actions: {
+      notice: text => notices.push(text),
       noteSent() {},
       noteLive() {},
       stageImage: async () => ({ id: 'img-ro' }),
@@ -1338,7 +1343,8 @@ test('composer guards read-only mode, resets Stop on queued turns, preserves blo
     all(tree, n => n.type === 'input' && n.props?.type === 'file')[0].props.onChange({ target: { files: bigBatch, value: '' } })
     tree = inst.render()
     assert.equal(all(tree, n => n.type === 'div' && n.props?.className === 'dsb-attach-chip').length, 4, 'at most 4 x 14MB fit inside 64MB batch budget')
-    assert.equal(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error').length, 1)
+    inst.render()
+    assert.equal(notices.length, 1)
     // Clear those 4 chips before the rollover test.
     for (const btn of all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-x')) {
       btn.props.onClick()

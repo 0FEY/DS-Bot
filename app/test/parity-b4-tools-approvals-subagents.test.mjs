@@ -26,6 +26,7 @@ const { outputFiles } = await build({
       export { SUBAGENT_TOOL_NAMES, BackgroundJobPanel } from './ui/src/subagent-job-tool-views.js'
       export { ApprovalDock, foregroundApprovalsOf } from './ui/src/approval-dock.js'
       export { ComposerArea } from './ui/src/composer-area.js'
+      export { ChatTail } from './ui/src/chat-tail.js'
       export { SubagentLineageBar } from './ui/src/subagent-viewer.js'
       export { ClassicHeader } from './ui/src/classic-sidebar.js'
       export { ClassicQuestionDock, ClassicPlanReviewDock, clearClassicQuestionProgress } from './ui/src/classic-questions.js'
@@ -575,7 +576,7 @@ test('Missing DSH built-in tool families, SkillToolView, DiffToolView NKB prepar
 
 test('Classic approvals stay visible while viewing a subagent, unfocused ApprovalCard hides <kbd> via CSS, and continuable subagent unlocks live composer', () => {
   const h = createHarness()
-  const { foregroundApprovalsOf, ComposerArea, SubagentLineageBar } = h.exports
+  const { foregroundApprovalsOf, ComposerArea, ChatTail, SubagentLineageBar } = h.exports
 
   // 1. The approval card CSS hides its <kbd> unless focus is within the card.
   assert.match(approvalCardCss, /\.bt-approval \.bt-card-kbd\{display:none\}/)
@@ -590,7 +591,7 @@ test('Classic approvals stay visible while viewing a subagent, unfocused Approva
   const matched = foregroundApprovalsOf(approvals, undefined, 'classic-1', 'sub-1')
   assert.deepEqual(JSON.parse(JSON.stringify(matched.map(a => a.id))), ['ap-parent', 'ap-sub'])
 
-  // 3. ComposerArea renders ApprovalDock when isClassic && viewingSubagent, and unlocks Composer for continuable subagents.
+  // 3. ChatTail draws the approval when isClassic && viewingSubagent; ComposerArea unlocks the Composer for continuable subagents.
   const hooks = {
     useRoster: sel => sel({ ready: true, prefs: { enterToSend: true }, byId: {}, roomsById: {}, agentOf: { 'classic-1': 'a1' }, agents: [{ id: 'a1', sessions: ['classic-1'] }] }),
     useUi: sel => sel({}),
@@ -608,7 +609,16 @@ test('Classic approvals stay visible while viewing a subagent, unfocused Approva
     useBrowserPages: sel => sel({}),
   }
 
-  // Continuable subagent: shows ApprovalDock AND live Composer (no SubagentReadOnlyBar).
+  const tailApprovals = (viewingSubagent) => {
+    const inst = h.mount(ChatTail, { activeSessionId: 'classic-1', composerSessionId: viewingSubagent.sessionId, isRoom: false, isClassic: true, readOnly: false, viewingSubagent, dmWriting: false, pendingQueue: [], actions: { answerApproval: async () => {} }, hooks })
+    const count = h.all(inst.render(), n => n.props?.['data-approval-dock'] === '').length
+    inst.unmount()
+    return count
+  }
+  assert.equal(tailApprovals({ sessionId: 'sub-1', parentSessionId: 'classic-1', mode: 'continuable', label: 'Helper' }), 1, 'approval stays visible in Classic subagent view')
+  assert.equal(tailApprovals({ sessionId: 'sub-2', parentSessionId: 'classic-1', mode: 'one-shot', label: 'Explorer' }), 1, 'approval stays visible for a one-shot subagent in Classic mode')
+
+  // Continuable subagent: live Composer (no SubagentReadOnlyBar).
   const composerActions = {
     answerApproval: async () => {},
     speech: () => ({}),
@@ -632,12 +642,12 @@ test('Classic approvals stay visible while viewing a subagent, unfocused Approva
     hooks,
   })
   const contTree = contInst.render()
-  assert.equal(h.all(contTree, n => n.props?.['data-approval-dock'] === '').length, 1, 'ApprovalDock stays visible in Classic subagent view')
+  assert.equal(h.all(contTree, n => n.props?.['data-approval-dock'] === '').length, 0, 'nothing is drawn above the input')
   assert.equal(h.all(contTree, n => n.props?.className === 'dsb-sub-readonly').length, 0, 'continuable subagent does not show SubagentReadOnlyBar')
   assert.ok(h.all(contTree, n => n.type === 'textarea' && n.props?.['data-bt-composer-input'] === '').length === 1, 'continuable subagent mounts live Composer')
   contInst.unmount()
 
-  // One-shot subagent: still shows ApprovalDock in Classic mode, and shows SubagentReadOnlyBar instead of Composer.
+  // One-shot subagent: SubagentReadOnlyBar instead of Composer.
   const oneShotInst = h.mount(ComposerArea, {
     activeSessionId: 'classic-1',
     viewedSessionId: 'sub-2',
@@ -654,7 +664,6 @@ test('Classic approvals stay visible while viewing a subagent, unfocused Approva
     hooks,
   })
   const oneShotTree = oneShotInst.render()
-  assert.equal(h.all(oneShotTree, n => n.props?.['data-approval-dock'] === '').length, 1, 'ApprovalDock stays visible for one-shot subagent in Classic mode')
   assert.equal(h.all(oneShotTree, n => n.props?.className === 'dsb-sub-readonly').length, 1, 'one-shot subagent keeps SubagentReadOnlyBar')
   oneShotInst.unmount()
 

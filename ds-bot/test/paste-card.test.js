@@ -50,7 +50,7 @@ runInNewContext(outputFiles[0].text, {
   clearTimeout: (handle) => { const index = timers.indexOf(handle); if (index !== -1) timers.splice(index, 1) },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { PASTE_LIMIT, foldPastedText, handOffPaste, liveBlocks: _live, blockLives, pastedName, putBackText, PasteDock, PasteGuard } = module.exports
+const { PASTE_LIMIT, foldPastedText, handOffPaste, liveBlocks: _live, blockLives, pastedName, putBackText, PasteList, PasteGuard } = module.exports
 void _live
 
 const text = (node, out = []) => {
@@ -121,9 +121,9 @@ test('a card with no composer to write to does nothing', () => {
   assert.equal(putBackText({ block: { id: 'p', text: 'kept' }, inputActions: undefined }), false)
 })
 
-test('the dock draws one card per paste, with its size and its two actions', () => {
+test('the list draws one card per paste, with its size and its two actions', () => {
   const blocks = [{ id: 'p', text: 'x'.repeat(3200), name: 'n', attachmentId: 'att-1' }]
-  const tree = expand(PasteDock({
+  const tree = expand(PasteList({
     sessionId: 'bot-1', inputActions: inputActions(), actions: { removePaste() {} },
     useUi: select => select({ paste: { 'bot-1': blocks } }),
     useInput: select => select({ draft: '' }),
@@ -140,7 +140,7 @@ test('the dock draws one card per paste, with its size and its two actions', () 
 test('the card drops the shell attachment and its own block', () => {
   const calls = []
   const actions = inputActions()
-  const tree = expand(PasteDock({
+  const tree = expand(PasteList({
     sessionId: 'bot-1', inputActions: actions,
     actions: { removePaste: (sessionId, ids) => calls.push(['removePaste', sessionId, ids]) },
     useUi: select => select({ paste: { 'bot-1': [{ id: 'p', text: 'x'.repeat(2000), name: 'n', attachmentId: 'att-4' }] } }),
@@ -151,8 +151,8 @@ test('the card drops the shell attachment and its own block', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['removePaste', 'bot-1', ['p']]])
 })
 
-test('the dock draws nothing while no paste waits', () => {
-  assert.equal(PasteDock({ sessionId: 'bot-1', useUi: select => select({ paste: {} }), actions: {} }), null)
+test('the list draws nothing while no paste waits', () => {
+  assert.equal(PasteList({ sessionId: 'bot-1', useUi: select => select({ paste: {} }), actions: {} }), null)
 })
 
 // A paste event over the composer's own file input, as the guard receives it.
@@ -280,7 +280,7 @@ function guardMount() {
 }
 
 function dismissPaste(ui, actions, recorder) {
-  const tree = expand(PasteDock({
+  const tree = expand(PasteList({
     sessionId: 'bot-1', inputActions: recorder, actions,
     useUi: select => select(ui.getSnapshot()),
     useInput: select => select({ draft: '' }),

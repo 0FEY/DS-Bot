@@ -1741,6 +1741,8 @@ body[data-bt-effects=off] :is(.bt-spin,.bt-model-spin,.bt-mem-spin,.bt-loading-s
 `
 
 export const CONVERSATION_CSS = `
+.bt-tail{order:2147483647;display:flex;flex-direction:column;gap:6px;min-width:0}
+.bt-tail:empty,.bt-tail-anchor:empty{display:none}
 .bt-message-jump{outline:2px solid var(--bt-accent);outline-offset:2px;border-radius:8px}
 @media(prefers-reduced-motion:no-preference){.bt-message-jump{animation:bt-message-jump-fade 1.8s both}}
 @keyframes bt-message-jump-fade{75%{outline-color:var(--bt-accent)}to{outline-color:transparent}}

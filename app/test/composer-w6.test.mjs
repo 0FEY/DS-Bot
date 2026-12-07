@@ -241,7 +241,9 @@ test('W6 PR C: attachments upload on select, show progress, support per-item ret
   let stageCalls = 0
   const staged = []
   let resolveUpload
+  const notices = []
   const actions = {
+    notice: text => notices.push(text),
     stageImage: (mediaType, data, name) => {
       stageCalls += 1
       if (failFirst) {
@@ -285,8 +287,9 @@ test('W6 PR C: attachments upload on select, show progress, support per-item ret
   const tooBig = { name: 'huge.png', type: 'image/png', size: 2048, arrayBuffer: async () => new Uint8Array(2048).buffer }
   addFilesRef.current([tooBig])
   let tree = inst.render()
-  assert.match(textOf(tree), /1 KB/)
-  assert.equal(textOf(tree).includes('16 MB'), false)
+  inst.render()
+  assert.match(notices.at(-1), /1 KB/)
+  assert.equal(notices.join(' ').includes('16 MB'), false)
 
   // Valid image starts uploading immediately on select; first attempt fails -> shows per-item Retry.
   const imgFile = { name: 'pic.png', type: 'image/png', size: 16, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }
@@ -788,7 +791,9 @@ test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore 
   let resolveRestoredUpload
   let imgAttempts = 0
   let fileAttempts = 0
+  const notices = []
   const actions = {
+    notice: text => notices.push(text),
     stageImage: (_mediaType, _data, name) => {
       imgAttempts += 1
       stagedCalls.push(['image', name, imgAttempts])
@@ -843,13 +848,14 @@ test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore 
   assert.equal(imgAttempts, 1)
   assert.equal(fileAttempts, 1)
 
-  // Clicking Send while uploading is blocked and surfaces an inline notice instead of dispatching onSend.
+  // Clicking Send while uploading is blocked and surfaces a toast instead of dispatching onSend.
   let sendBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-send')[0]
   assert.equal(sendBtn.props.disabled, true, 'Send button must stay disabled while attachments are uploading')
   sendBtn.props.onClick()
   tree = inst.render()
   assert.equal(rejectSend, null, 'onSend must not run while attachments are uploading')
-  assert.ok(JSON.stringify(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Still uploading'))
+  inst.render()
+  assert.ok(String(notices.at(-1)).includes('Still uploading'))
 
   // If an upload fails, Send stays blocked with an error notice until retried or removed.
   failPendingUpload()
@@ -862,7 +868,8 @@ test('W6 PR C: FailedSendBar never stores stale uploading snapshots and Restore 
   sendBtn.props.onClick()
   tree = inst.render()
   assert.equal(rejectSend, null, 'onSend must not run when an attachment failed')
-  assert.ok(JSON.stringify(all(tree, n => n.type === 'p' && n.props?.className === 'dsb-composer-error')[0]).includes('Remove or retry failed attachments'))
+  inst.render()
+  assert.ok(String(notices.at(-1)).includes('Remove or retry failed attachments'))
 
   // Retry the failed image, settle it, then click Send and type a next draft before onSend fails.
   const retryBtn = all(tree, n => n.type === 'button' && n.props?.className === 'dsb-attach-retry')[0]

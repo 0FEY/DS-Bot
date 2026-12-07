@@ -8,7 +8,7 @@ import { t } from './i18n.js'
 // the card is opened or not; the card's buttons only put the text back into the box
 // or drop the paste.
 // Shared pure helpers, PasteCard, and PASTE_CSS live here; plugin-only DSH DOM
-// wiring (PasteGuard, PasteDock, handOffPaste) lives in `paste-card-dsh.js`.
+// wiring (PasteGuard, PasteList, handOffPaste) lives in `paste-card-dsh.js`.
 
 // Longer than this and the paste folds. It is where the transcript starts folding a
 // message, so "long" means the same in the box and in the chat.
@@ -68,7 +68,7 @@ export function PasteCard({ text, onPutBack, onRemove }) {
 
 export const PASTE_CSS = `
 .bt-paste-guard{display:none}
-.bt-paste-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) + 8px);padding:0 var(--bt-composer-dock-inset,0px);flex:none;display:flex;flex-direction:column;gap:6px}
+.bt-paste-list{order:-1;box-sizing:border-box;width:100%;display:flex;flex-direction:column;gap:6px;padding:8px 8px 0}
 .bt-paste-card{box-sizing:border-box;display:flex;align-items:center;gap:8px;min-height:36px;padding:4px 5px 4px 10px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;line-height:18px}
 .bt-paste-icon{flex:none;display:inline-flex;width:16px;height:16px;color:var(--bt-ink-3)}
 .bt-paste-label{min-width:0;flex:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
