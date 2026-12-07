@@ -302,12 +302,6 @@ var init_zh = __esm({
       "Add an IM bot": "添加 IM 机器人",
       "Choose a platform": "选择平台",
       "Waiting for approval": "等你允许",
-      "Allow {name} to run this command?": "允许 {name} 运行这条命令吗？",
-      "Allow {name} to change this file?": "允许 {name} 改这个文件吗？",
-      "Allow {name} to use {tool}?": "允许 {name} 使用 {tool} 吗？",
-      "Run this command?": "允许运行这条命令吗？",
-      "Change this file?": "允许改这个文件吗？",
-      "Use {tool}?": "允许使用 {tool} 吗？",
       "Wants to talk through {bot}": "想通过 {bot} 对话",
       "{count} waiting for approval": "{count} 个等你允许",
       "{count} added": "已添加 {count} 个",
@@ -4346,12 +4340,6 @@ var init_ja = __esm({
       "Add an IM bot": "IM ボットを追加",
       "Choose a platform": "プラットフォームを選択",
       "Waiting for approval": "承認待ち",
-      "Allow {name} to run this command?": "{name} にこのコマンドの実行を許可しますか？",
-      "Allow {name} to change this file?": "{name} にこのファイルの変更を許可しますか？",
-      "Allow {name} to use {tool}?": "{name} に {tool} の使用を許可しますか？",
-      "Run this command?": "このコマンドの実行を許可しますか？",
-      "Change this file?": "このファイルの変更を許可しますか？",
-      "Use {tool}?": "{tool} の使用を許可しますか？",
       "Wants to talk through {bot}": "{bot} 経由での会話をリクエスト中",
       "{count} waiting for approval": "{count} 件が承認待ち",
       "{count} added": "{count} 件追加済み",
@@ -8698,12 +8686,6 @@ var init_ko = __esm({
       "Add an IM bot": "IM 봇 추가",
       "Choose a platform": "플랫폼 선택",
       "Waiting for approval": "승인 대기 중",
-      "Allow {name} to run this command?": "{name}이(가) 이 명령을 실행하도록 허용하시겠습니까?",
-      "Allow {name} to change this file?": "{name}이(가) 이 파일을 변경하도록 허용하시겠습니까?",
-      "Allow {name} to use {tool}?": "{name}이(가) {tool}을(를) 사용하도록 허용하시겠습니까?",
-      "Run this command?": "이 명령을 실행하도록 허용하시겠습니까?",
-      "Change this file?": "이 파일을 변경하도록 허용하시겠습니까?",
-      "Use {tool}?": "{tool} 사용을 허용하시겠습니까?",
       "Wants to talk through {bot}": "{bot}을(를) 통해 대화 요청",
       "{count} waiting for approval": "{count}개 승인 대기 중",
       "{count} added": "{count}개 추가됨",
@@ -13093,12 +13075,6 @@ var init_es = __esm({
       "Add an IM bot": "Añadir un bot de IM",
       "Choose a platform": "Elige una plataforma",
       "Waiting for approval": "Esperando aprobación",
-      "Allow {name} to run this command?": "¿Permitir que {name} ejecute este comando?",
-      "Allow {name} to change this file?": "¿Permitir que {name} cambie este archivo?",
-      "Allow {name} to use {tool}?": "¿Permitir que {name} use {tool}?",
-      "Run this command?": "¿Ejecutar este comando?",
-      "Change this file?": "¿Cambiar este archivo?",
-      "Use {tool}?": "¿Usar {tool}?",
       "Wants to talk through {bot}": "Quiere hablar a través de {bot}",
       "{count} waiting for approval": "{count} esperando aprobación",
       "{count} added": "{count} añadidos",
@@ -17486,12 +17462,6 @@ var init_fr = __esm({
       "Add an IM bot": "Ajouter un bot IM",
       "Choose a platform": "Choisir une plateforme",
       "Waiting for approval": "En attente d’approbation",
-      "Allow {name} to run this command?": "Autoriser {name} à exécuter cette commande ?",
-      "Allow {name} to change this file?": "Autoriser {name} à modifier ce fichier ?",
-      "Allow {name} to use {tool}?": "Autoriser {name} à utiliser {tool} ?",
-      "Run this command?": "Exécuter cette commande ?",
-      "Change this file?": "Modifier ce fichier ?",
-      "Use {tool}?": "Utiliser {tool} ?",
       "Wants to talk through {bot}": "Souhaite discuter via {bot}",
       "{count} waiting for approval": "{count} en attente d’approbation",
       "{count} added": "{count} ajouté(s)",
@@ -21838,12 +21808,6 @@ var init_de = __esm({
       "Add an IM bot": "IM-Bot hinzufügen",
       "Choose a platform": "Plattform wählen",
       "Waiting for approval": "Wartet auf Freigabe",
-      "Allow {name} to run this command?": "{name} diesen Befehl ausführen lassen?",
-      "Allow {name} to change this file?": "{name} diese Datei ändern lassen?",
-      "Allow {name} to use {tool}?": "{name} {tool} nutzen lassen?",
-      "Run this command?": "Diesen Befehl ausführen?",
-      "Change this file?": "Diese Datei ändern?",
-      "Use {tool}?": "{tool} nutzen?",
       "Wants to talk through {bot}": "Möchte über {bot} schreiben",
       "{count} waiting for approval": "{count} warten auf Freigabe",
       "{count} added": "{count} hinzugefügt",
@@ -26181,4603 +26145,6 @@ var init_i18n = __esm({
   }
 });
 
-// src/shared/inks.js
-var INKS, GRADIENTS, ACCENT_INKS, LEGACY_INKS, isHex, luminance, inkName, inkFill, inkText, paintCss;
-var init_inks = __esm({
-  "src/shared/inks.js"() {
-    INKS = {
-      deepseek: ["#4D6BFE", "#6A84FF"],
-      charcoal: ["#141416", "#F1F2F4"],
-      graphite: ["#2D2D2D", "#D6D6DA"],
-      rose: ["#EC2F6B", "#FF5A7A"],
-      sky: ["#0AA8D6", "#2EE6E0"],
-      tangerine: ["#FF6900", "#FF8A2E"],
-      cobalt: ["#082DFF", "#5C78FF"],
-      black: ["#000000", "#FFFFFF"],
-      brown: ["#9A6B44", "#7C5332"],
-      red: ["#FF3E51", "#E02135"],
-      orange: ["#FF6B1A", "#FF5E00"],
-      yellow: ["#FFB020", "#F59E0B"],
-      green: ["#10B981", "#059669"],
-      cyan: ["#06B6D4", "#0891B2"],
-      blue: ["#2563EB", "#3B82F6"],
-      violet: ["#8B5CF6", "#7C3AED"],
-      magenta: ["#F43F85", "#E11D74"],
-      gray: ["#8A8F98", "#6E737B"],
-      aurora: ["#00B8D4", "#2EE6E0"]
-    };
-    GRADIENTS = { aurora: [[0, "#A4FFB0"], [0.42, "#00F0E4"], [1, "#2E9EF7"]] };
-    ACCENT_INKS = ["deepseek", "charcoal", "graphite", "rose", "sky", "tangerine", "cobalt"];
-    LEGACY_INKS = { kimi: "charcoal", zai: "graphite", minimax: "rose", stepfun: "sky", mimo: "tangerine", qwen: "cobalt" };
-    isHex = (color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color);
-    luminance = (hex) => [1, 3, 5].map((index) => parseInt(hex.slice(index, index + 2), 16) / 255).map((channel3) => channel3 <= 0.04045 ? channel3 / 12.92 : ((channel3 + 0.055) / 1.055) ** 2.4).reduce((sum, channel3, index) => sum + channel3 * [0.2126, 0.7152, 0.0722][index], 0);
-    inkName = (color) => INKS[color] ? color : INKS[LEGACY_INKS[color]] ? LEGACY_INKS[color] : "gray";
-    inkFill = (color) => isHex(color) ? color : `var(--bt-ink-${inkName(color)})`;
-    inkText = (color) => color === "black" ? "var(--bt-ink-gray)" : inkFill(color);
-    paintCss = (color) => GRADIENTS[color] ? `linear-gradient(135deg,${GRADIENTS[color].map(([offset, value]) => `${value} ${offset * 100}%`).join(",")})` : inkFill(color);
-  }
-});
-
-// src/client/inks.js
-var init_inks2 = __esm({
-  "src/client/inks.js"() {
-    init_inks();
-  }
-});
-
-// src/shared/lru.js
-function lruGet(map, key) {
-  if (!map.has(key)) return void 0;
-  const value = map.get(key);
-  map.delete(key);
-  map.set(key, value);
-  return value;
-}
-function lruSet(map, key, value, max) {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  while (map.size > max) map.delete(map.keys().next().value);
-}
-var init_lru = __esm({
-  "src/shared/lru.js"() {
-  }
-});
-
-// src/shared/characters.js
-function fnv1a(text) {
-  let value = 2166136261;
-  for (let index = 0; index < text.length; index += 1) value = Math.imul(value ^ text.charCodeAt(index), 16777619);
-  return value >>> 0;
-}
-function defaultColor(id) {
-  const t2 = fnv1a(id) + 1831565813 | 0;
-  let n = Math.imul(t2 ^ t2 >>> 15, 1 | t2);
-  n = n + Math.imul(n ^ n >>> 7, 61 | n) ^ n;
-  return DEFAULT_COLORS[Math.floor(((n ^ n >>> 14) >>> 0) / 4294967296 * DEFAULT_COLORS.length)];
-}
-function defaultShape(id) {
-  let value = fnv1a(id) | 0;
-  value = Math.imul(value ^ value >>> 16, 73244475);
-  value = Math.imul(value ^ value >>> 13, 3266489909);
-  return DEFAULT_SHAPES[((value ^ value >>> 16) >>> 0) % DEFAULT_SHAPES.length];
-}
-function lookOf(bot) {
-  const avatar = bot?.avatar ?? {};
-  const stored = resolveShape(avatar.shape);
-  return {
-    shape: hasShape(stored) ? stored : bot?.id ? defaultShape(String(bot.id)) : FALLBACK_SHAPE,
-    image: avatar.image,
-    color: colorOf(bot)
-  };
-}
-function bodyOf(def, paint, flat = false) {
-  if (def.path) return `<g fill-rule="evenodd"><path d="${def.path}" fill="${paint}"/>${flat ? "" : def.layers}</g>`;
-  try {
-    return def.body(paint);
-  } catch {
-    return "";
-  }
-}
-function characterMarkup(shape, color) {
-  const resolved = shapeId(shape);
-  const key = `${resolved}|${color}`;
-  let markup = lruGet(markupCache, key);
-  if (markup === void 0) {
-    const def = SHAPES[resolved];
-    const eyes = `<g class="bt-eyes" fill="#000">${def.eyes.map(eyeMarkup).join("")}</g>`;
-    const stops = GRADIENTS[color];
-    const gradient2 = stops ? `<linearGradient id="${MASK_ID}g" gradientUnits="userSpaceOnUse" x1="18" y1="10" x2="78" y2="92">${stops.map(([offset, value]) => `<stop offset="${offset}" stop-color="${value}"/>`).join("")}</linearGradient>` : "";
-    const body = `<g mask="url(#${MASK_ID})">${bodyOf(def, stops ? `url(#${MASK_ID}g)` : inkFill(color))}</g>`;
-    markup = `<defs>${gradient2}<mask id="${MASK_ID}" ${maskBox(def.size)}>${holes(def, eyes)}</mask></defs><g class="bt-b">${def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body}</g>`;
-    lruSet(markupCache, key, markup, MAX_MARKUP_CACHE);
-  }
-  return markup;
-}
-function maskOf(shape) {
-  const resolved = shapeId(shape);
-  let mask = lruGet(maskCache, resolved);
-  if (mask === void 0) {
-    const def = SHAPES[resolved];
-    const body = `<g mask="url(#e)">${bodyOf(def, "#000", true)}</g>`;
-    mask = svgUrl(`<mask id="e" ${maskBox(def.size)}>${holes(def, def.eyes.map(eyeMarkup).join("").replaceAll('class="bt-eye"', 'fill="#000"'))}</mask>${def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body}`, def.size);
-    lruSet(maskCache, resolved, mask, MAX_MASK_CACHE);
-  }
-  return mask;
-}
-function characterStandaloneSvg(shape, color, { dark = false, size = 32 } = {}) {
-  const def = SHAPES[shapeId(shape)];
-  const stops = GRADIENTS[color];
-  const gradient2 = stops ? `<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="18" y1="10" x2="78" y2="92">${stops.map(([offset, value]) => `<stop offset="${offset}" stop-color="${value}"/>`).join("")}</linearGradient>` : "";
-  const fill2 = stops ? "url(#g)" : isHex(color) ? color : (INKS[inkName(color)] ?? INKS.gray)[dark ? 1 : 0];
-  const eyes = `<g fill="#000">${def.eyes.map(eyeMarkup).join("").replaceAll('class="bt-eye"', 'fill="#000"')}</g>`;
-  const body = `<g mask="url(#m)">${bodyOf(def, fill2)}</g>`;
-  const wrapped = def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body;
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${def.size} ${def.size}"><defs>${gradient2}<mask id="m" ${maskBox(def.size)}>${holes(def, eyes)}</mask></defs>${wrapped}</svg>`;
-}
-var CHARACTERS, LEGACY_SHAPES, SHAPE_ALIASES, PICKER_SHAPES, PICKER_COLUMNS, DEFAULT_SHAPES, FALLBACK_SHAPE, MAIN_LOOK, CHARACTER_COLORS, DEFAULT_COLORS, isColor, SHAPES, colorOf, resolveShape, hasShape, shapeId, shapeOf, eyeMarkup, maskBox, holes, MASK_ID, markSerial, nextMarkSerial, MAX_MARKUP_CACHE, MAX_MASK_CACHE, markupCache, svgUrl, maskCache, shapeRev, shapeRevision, bumpShapeRevision, DEFAULT_MASK;
-var init_characters = __esm({
-  "src/shared/characters.js"() {
-    init_inks();
-    init_lru();
-    CHARACTERS = {
-      whale: { label: "Whale", body: "M65.3 20.9l5.1 .1 4.8 .9 4.8 1.7 4.3 2.3 3.8 3.1 3 3.4 2.3 3.8 1.6 4.3 .9 4.3 0 4.8-.8 4.8-1.4 4.3-2.3 4.3-3.2 4.3-3.4 3.3-4.3 3.1-7.2 3.5-7.6 1.7-7.2 .1-9.6-1.6-3.3-1-2.9-1.7-8.8-8.9-6-4.7-3.3-.5-7.7 1.1-4.8-.1-4.7-1.2-1.9-1.2-1-1-.5-1.5 .4-1.4 1.1-1.3 1.9-1.3 4.7-1.5 7.7-.6 1.1-.5 .7-1 0-1.4-2.8-7.2-1.2-5.3-.1-4.3 .4-1.4 .9-1.2 1.9-.2 2 1 2.2 2.3 2.2 3.4 3.2 7.6 1.9 9.7 .5-.1 1.1-7.2 1.8-4.8 3.2-5.2 3.9-4.3 4.9-3.9 5.6-2.9 5.8-1.9z", paints: [["M93.3 55.8l1-.3 .1 1.2-2.4 5.3-3.4 4.8-3.8 3.8-4.8 3.4-5.7 2.8-4.8 1.5-4.8 .4 20.1-17.4 5.2-3.7z", "#fff", 1]], shade: "M88.6 29.5l2.4 2.9 1.9 2.8 2.4 6.3 .5 3.3 .1 5.3-1.5 6.6-1.9 4.3-2 3.3-4.8 5.4-5.7 4.3-7.2 3.3-6.2 1.5-6.7 .1-3.3-.2-9.6-1.8-3.3-1.5-2.4-1.9-8.6-8.9-5.3-3.9-3.3-.1-2.9 .2-3.3 .8-5.8 0-4.3-1-2.9-1.9 .6-.6 3.8-1.3 10.5-2.5 4.3 .9 1.4-.1 2.2-1.7 .5-1.4-.3-1.5-1.2-1.4-2.2-1.4-1.2-1.9-.6-12 .4-3.3 .5-.5 2.9 3.8 2.4 4.8 1.9 5.7 .7 5.8 .7 2.8 2.1 2.4 2.7 5.5 3.8 4.3 2.9 2.2 3.3 1 3.4-.4 6.2-3 7.1-4.5 7.3-5.6 6.6-5.9 5.9-6.5 3.7-5.3 1.7-4.2 .1-2.9z", light: "M55.6 22.8l1.9-.3 1.5 .3 .6 1 .1 .9-2 4.3-3.8 5.3-5.8 6.2-5.4 4.4-4.8 2.3-1.4 0-1.2-.5-.8-1.9 .5-3.3 2.5-4.8 3.3-4.3 2.4-2.4 5.3-3.9zM19.3 28.1l-1.4 2 .3-1.1zM21.7 49.1l.6 .5-.3 .5-.8 0zM35.8 52l1.2-.4 .9 .7 .7 1.6-.4 .9-1.2 .1-2.6-.5zM7.2 52.9l-2.9 2.9 1.2-1.6z", eyes: [[72.5, 48.4, 9.3, 23, -15.8], [85.6, 43.4, 7, 22.9, -21.2]] },
-      star: { label: "Star", body: "M40.1 4.4l1.5-.4 1.9 .1 5.2 1.1 1.9 .9 13.2 14.9 17.1-.8 5.2 1.1 1.8 .9 1.7 1.6 .7 2.4-.4 1.9-9.7 23.6 5.6 23.7 .1 1.9-.6 1.4-2.1 1.8-2.3 .5-19.9-1.8-16.6 15.5-1.9 1-1.9 .3-7-1.5-2.6-2.1-.9-2.4-2.8-24.1-16-13.6-1.1-1.5-.5-1.9 .4-1.9 1.2-1.5 18.9-13.6 7.1-24.6 1-1.7z", eyes: [[53.9, 53.4, 7.2, 18.8, -10], [65.1, 49.2, 7.2, 18.8, -10]] },
-      moon: { label: "Moon", body: "M44.4 4.3l8-.1 11.7 2.5 6.6 2.6 5.6 3.8 5.6 5.7 4.4 7.1 3.1 7.9 1.5 8.5 .1 9.4-1.6 9.4-3.2 8.9-4.9 8.4-5.9 6.8-7 5.4-7.5 3.6-8 1.7-7.5-.2-10.7-2.3-5.8-2.1-5-3-5.3-4.7-4.7-6.1-3.4-7.1-1.6-6.1 .3-4.2 .5-.9 .9-.4 7.5 1.7 6.1 5.3 1.5 0 2.8-1.1 2.5-1.8 2.3-2.3 2.2-3.1 2.7-6.3 .9-7-.9-6.6-1.3-3.1-1.6-2.5-1.8-1.9-1.3-.7-2.8 .9-6.1 3.1-1.9 .4-7-1.6-.7-1.2 .1-1.9 1.1-3.7 2.2-3.8 3.9-4.8 4.3-4.1 4.6-3.2 4.7-2.5 4.7-1.7z", eyes: [[61.3, 54.8, 6.9, 18.1, -10], [72.4, 50.7, 6.9, 18.1, -10]] },
-      cloud: { label: "Cloud", body: "M43.6 11.6l6.7 .1 6.6 1.9 5.3 3.4 7.7 7.9 11.3 2.5 3.6 1.6 3.6 2.5 4.1 4.7 2.6 5.7 .9 6.6-1.1 6.5-1.5 3.6-1.9 2.9-4.9 5.3-17 11.4-6.8 3.5-8.9 2.8-9.5 1.3-13.1 2.5-6.5 .2-5.9-1.1-4.2-1.8-3.6-2.6-2.7-3-2.2-3.6-1.5-4.2-.7-4.1 .2-4.2 1-4.1 1.5-3.6 2.4-3.6 8.6-8.8 1.8-2.5 1.3-2.9 2.5-10.7 1.7-3.6 2.2-3.2 3.5-3.6 3.9-2.7 4.5-1.9z", eyes: [[55.7, 62.2, 8.5, 20.1, -10.7], [74.4, 55.5, 6.8, 20, -11.5]] },
-      spark: { label: "Spark", body: "M32.9 4.3l2.9-.2 2.3 1 21.5 19.1 1.5-.7 2.4-2.3 1.9-1.1 2.3-.1 2.1 1.2 1.2 1.7 3.1 7.6 8.4 13.9 2.6 6.5 1.2 6.2-.2 7-1.6 7-3.1 6.4-4.4 5.8-5.3 4.8-6.3 3.9-6.4 2.4-7 1.4-7 .1-6.9-1.2-6.4-2.4-5.8-3.7-5-4.8-3.7-5.5-2.4-6.1-.9-4-.3-4.1 .3-4.6 .8-4.1 2.5-7 6-11 1.8-4.1 .9-3.4 3.4-21.5 1.2-2.5z", eyes: [[60.7, 67.1, 8.3, 19.7, -11.2], [76.9, 61, 6.2, 19.6, -12.1]] },
-      bear: { label: "Bear", body: "M63.8 4.5l5.2-.4 4.9 1.4 3.9 2.8 2.9 4.4 1 3.2 .1 3.9-.5 2.7-1.7 4.4-.2 2.1 .9 2.2 3.8 4.4 2.6 3.8 1.9 3.9 1.3 3.8 1 4.4 .3 4.9-.3 4.9-1.1 4.9-2.8 7.1-4.3 6.7-5.7 5.9-6.9 4.7-7.6 3.3-7.7 1.8-8.2 .2-7.6-1.3-7.1-2.7-6.6-4.3-5.4-5.5-3.6-6.1-2.5-7.1-.8-7.1 .6-7.1 2.1-7.1-3.5-3.3-2.3-3.8-1.1-4.3 .5-5 1.3-3.2 2.5-3.3 2.9-2.2 3.8-1.5 4.4-.4 3.9 .8 3.8 2 3.2 3.3 7.1-2.9 8.2-2 1.1-.7 .9-1.3 1.3-6.1 2.2-4 3.3-3.1z", eyes: [[62.1, 63.9, 9, 21.4, -11.5], [80.4, 57, 6.7, 21.3, -13.3]] },
-      puppy: { label: "Puppy", body: "M48.2 13.7l4.1 0 4.3 .5 7.7 2.3 3.8-2.2 3.9-.5 3.2 .8 2.8 1.7 2.2 2.7 15 26.4 .8 4.4-.3 2.2-.9 2.2-2.6 3.1-3.8 1.9-3.8 .2-3.9-1.3-3.8 6.5-4.9 5.5-5.5 4.2-6.6 3.2-4.4 1.3-4.3 .8-5 .2-4.3-.4-4.4-1-4.4-1.6-3.8-2-3.9-2.8-.4 .8-1.4 7.1-1.2 2.2-1.9 2-2.7 1.6-2.8 .6-2.7-.1-2.7-.9-2.3-1.5-1.8-2.2-1.2-2.8-.3-2.7 5.5-34.5 1.1-3.2 1.3-1.7 1.8-1.7 4.1-1.6 5.4-7.7 3.4-3.3 3.8-2.8 4.3-2.4 4.4-1.8 4.4-1.1z", eyes: [[58, 51.9, 8.8, 20.6, -11.1], [74.8, 45.6, 6.3, 20.5, -12.6]] },
-      kitty: { body: "M62.4 4.2l1.6-.1 1.5 1.2 7.4 21.3 3.7 6.4 6.2 7.4 3.1 5.9 1.5 4.8 .7 5.3-.2 5.4-1.1 5.3-3 7.4-4.4 6.4-5.3 5.4-6.9 4.6-7.5 3.1-8 1.7-8 .2-7.4-1.4-4.3-1.5-3.7-1.8-3.8-2.5-3.1-2.7-2.7-3-2.5-3.7-1.9-3.7-1.4-4.3-.9-5.3 .1-5.8 1.4-7 1.6-4.2 2-3.8 .8-3.2 .2-20.2 1.1-1.4 1.1-.3 1.1 .3 12.2 9.7 5.9-2.5 8-2.1 3.2-1.8 2.3-2.4 8.3-16z", eyes: [[59.6, 65.1, 9.4, 22.6, -11.9], [77.5, 58.4, 7, 22.5, -14]] },
-      bunny: { body: "M49.3 4.4l1.5-.4 2 1.2 1.6 2.7 1.2 3.4 1.6 8.9 .2 6-.2 6.4 .6 3 2.4 2.5 5.4 3 3.4 2.4 5.1 5.5 2.4 3.9 1.7 4 1.1 4.4 .4 4.5-.5 5.9-1.6 5.5-2.8 5.4-3.6 4.5-4.6 3.8-4.9 2.7-5.5 1.7-5.9 .7-6-.5-5.4-1.7-4.9-2.5-4.7-3.7-3.8-4.5-2.7-4.9-1.8-5.5-.7-5.9 .6-6.5 1.9-5.9 3.1-5.4 4.6-5.5-.4-2-3.4-8.4-1.8-6.9-.6-6.9 .3-3 .6-2 1.3-1.4 2-.1 2.5 1.5 2.1 2.5 4 6.9 2.1 5.5 1.7 5.9 1.5 2.1 1.8-1.6 .7-2-.4-12.4 1-8.9 1.6-4.9z", eyes: [[59.2, 69.2, 8.2, 19.3, -12], [72.9, 64, 5.6, 19.1, -15.4]] },
-      octopus: { label: "Octopus", body: "M41.9 4.2l4.4-.2 4.5 .3 8 2 4 1.7 3.5 2.1 3.4 2.7 2.8 3 2.4 3.3 1.9 3.4 1.5 4 .8 4 .3 4-.3 4.5-.9 4-1.4 4 1.4 1.5 9.8 5.7 1.7 1.5 1.2 1.6 .9 2.3 .4 2.3-.2 2.3-.8 2.3-1.6 2.2-2.2 1.8-2.9 1.1-2.3 .1-2.2-.3-6.6-3.2 2.7 6.2 .2 4-.6 2.3-1.4 2.3-1.8 1.7-1.7 1-4 .8-4-.9-2.8-2-2.3-3.6-.3 .7 .2 5.7-1.6 3.8-1.7 1.8-2 1.3-2.6 .8-2.3 .1-3.4-.9-3-2.3-1.7-2.8-1.3-5.2-.3-.6-.6 .1-3.1 7.9-2 2.9-1.7 1.3-2.3 1-2.3 .4-2.3-.2-2.4-.8-2.4-1.7-1.7-2.3-.9-2.3-.3-2.3 .3-2.2 4.8-13.8 .4-3.4-1.2-3.4-6.9-7.9-3.4-6.4-1.2-4-.6-4 0-4 .5-4.5 1.6-5.2 2.5-5.1 3.2-4.6 4.3-4.3 5-3.7 5.3-2.7 5.7-1.9z", eyes: [[53.6, 44.1, 8.6, 19.9, -10], [71.1, 37.5, 6.1, 19.9, -10]] },
-      sprout: { label: "Sprout", body: "M63.2 4.1l3 .2 1.2 .8 .7 1.1 .3 1.6-.2 2.1-1.6 4.2-3.6 5-4.7 4.4-4.8 3-5.4 1.7-.3 1.1 .4 2.6 .6 .5 4.7-.1 4.3 .5 6.3 1.7 6.3 3.2 5.7 4.9 4.4 6.1 2.6 6.8 .8 7.4-1.1 7.4-2.4 6.3-3.7 5.7-4.8 5-5.7 4-6.3 2.8-6.9 1.6-6.8 .2-6.8-1-4.8-1.6-4.7-2.5-4.1-3.2-3.5-3.7-2.7-4.2-2-4.7-1.1-4.7-.4-5.3 .6-4.7 1.2-4.8 2.1-4.7 2.8-4.2 3.4-3.9 4.2-3.5 4.8-2.9 5.4-2.3 0-1.6-.2-.4-3.1 1.6-3.7 .7-3.7-.2-3.7-.9-3.1-1.5-2.6-2.1-1.4-2.4 0-2.1 .9-1.6 1.5-1.2 2.6-1 2.7-.4 5.7 .5 6.3 2.6 .3-3.1 1.3-1.9 2.1-.7 2.6 .9 4-5.7 4.4-4.5 5.1-3.3z", eyes: [[59.4, 69.3, 8.7, 20.6, -11.1], [75.5, 63.2, 6.3, 20.6, -12.6]] },
-      bloom: { label: "Blossom", body: "M45 4.1l3-.1 2.9 .4 2.9 .9 2.8 1.5 2.4 1.9 2.1 2.3 3 5.3 4-1.3 4.6-.4 4.6 .9 4 2 3.7 3.3 2.7 4 1.5 4.6 .4 4.6-.7 4.6-1.9 4.6-2.2 3.3-4.1 3.6-.5 1.1 3.1 4.1 1.6 2.8 1.2 3.5 .6 3.4-.1 4.1-.8 3.4-1.4 3.5-1.9 2.9-2.3 2.5-2.8 2-3 1.5-2.8 .9-3.5 .3-2.8-.2-6.4-2-2.8 4.9-4.1 3.9-5.1 2.5-5.8 .8-4-.6-4-1.7-3.5-2.6-2.5-3.1-2.3-4.6-.9-4.6 .3-5.1 1.4-4.6-6.3-2.6-2.7-2-2.2-2.3-1.8-2.9-1.2-2.9-.8-3.4-.2-3.5 .4-3.4 1.1-3.5 1.8-3.4 2.2-2.9 2.8-2.4 2.9-1.7 3.4-1.2 4.1-.5 .3-.5-.9-5.2 .3-4.6 1.3-4.6 2.4-4.1 2.6-2.8 3.1-2.3 3.5-1.5z", eyes: [[54.2, 55.2, 8, 18.1, -10], [69.4, 49.5, 5.1, 18.1, -10]] },
-      acorn: { body: "M47.6 4l2.1 .6 1.3 1.5 .4 1.5-.4 5.2 .3 .3 8.8-.1 7.7 1 7.3 2.1 5.7 2.9 3.6 2.9 2.6 3 1.8 3.4 .9 3.7 0 4.1-1 3.6-1.7 2.2-3.9 3 2.9 8.3 .9 8.3-.9 8.3-2.7 7.7-4.2 6.8-2.9 3.1-3.2 2.6-6.7 3.8-3.7 1.2-4.1 .8-7.2 0-7.3-1.7-7-3.6-5.9-5.1-4.8-6.3-3.3-7.3-1.8-7.7-.1-8.3-4.5-1.5-2.6-1.7-2.6-4.1-1.1-4.1 0-4.2 1.2-4.1 2.2-4.1 2.8-3.7 5.2-4.6 6.3-3.8 7.2-3.2 8.3-2.3 .9-8.3 1.2-1.4z", eyes: [[63.6, 63.3, 9.6, 22.7, -11.9], [79.5, 57.3, 6.5, 22.5, -15.5]] },
-      squircle: { label: "Squircle", body: "M54.5 4.2l3.9-.2 3.7 .3 11.6 2.7 3.1 1.6 2.8 1.9 2.6 2.7 2.2 3.1 2.4 4.8 1.9 5.8 3.7 19.4 .8 11.1-.4 4.7-1 4.7-1.3 3.5-1.8 3.4-4.8 5.8-6.4 4.7-8 4-14.2 5.3-9.5 2.2-7.4 .1-10.5-2.2-5.3-2.5-4.3-3.7-3.3-4.8-2.7-6.3-2.4-9.5-2.8-17.9-.2-7.8 1.3-7.9 2.2-5.3 2.8-4.2 4.1-4.2 4.3-3.1 6.3-3.4 11.6-4.6 7.9-2.7z", eyes: [[52.6, 52.4, 8.4, 22.1, -10], [67.3, 46.9, 8.4, 22.1, -10]] },
-      gumdrop: { body: "M38.7 4.5l4.4-.5 4.6 .8 4.1 1.9 3.7 3.2 23.2 36.6 2.3 5 1.4 5.1 .7 6.4-.7 6.4-1.8 6.1-3.1 5.7-4.1 5.1-5.2 4.2-5.8 3.1-6 1.8-6.4 .6-6.4-.6-6-1.8-5.9-3.1-5.1-4.2-4.1-5.1-3-5.4-1.9-6.4-.7-6 .5-5.9 9-41.6 2-4.1 2.6-3.2 3.4-2.5z", eyes: [[52.1, 40.3, 9.7, 22.9, -15.2], [64.8, 35.6, 6.3, 23, -27]] },
-      peanut: { body: "M43.5 4l6.6 .7 5.8 2.2 5.4 3.8 4.1 4.7 2 3.8 1.4 4.3 1.3 11.9 1 4.3 1.6 3.8 5.8 10.5 1.4 3.8 .8 4.3 .1 6.2-1 5.7-2.1 5.5-3.2 4.9-4.1 4.3-4.8 3.4-5.6 2.4-5.7 1.3-6.1 .1-5.8-1.1-5.7-2.2-4.7-3.1-4.3-4.1-3.3-4.8-2.5-5.7-1.2-5.7-.1-6.7 1.7-9 .4-4.3-.5-4.7-2.5-9.6-.6-3.8 .2-5.2 1.2-5.2 1.5-3.4 2.2-3.3 2.5-2.9 2.8-2.3 3.4-2.1 3.4-1.4 3.8-.9z", eyes: [[50.9, 31.5, 8.7, 20.5, -11.9], [64.2, 26.5, 5.7, 20.3, -16.3]] },
-      saucer: { body: "M45 22.7l6.7 .1 6.7 1.9 4.3 2.5 3.5 3.1 2.8 3.5 2.5 4.5 6.8 .9 5.6 1.2 4.5 1.6 3.5 2.1 2.8 2.8 1.3 3.5-.5 3.5-2 3.5-2.6 2.8-3.5 2.8-4.5 2.8-5.1 2.6-12 4.4-13.6 3.1-13.6 1.5-12.6-.3-5.5-.7-5-1.2-4.1-1.6-3.5-2-2.8-3.1-1.1-3 .5-3.5 2-3.6 2.7-3 3.7-2.9 10.3-5.6 .7-5.1 1.5-4.5 2.6-4.5 3.1-3.5 3-2.4 3.5-2 3.5-1.4z", eyes: [[53.6, 45, 7.8, 18.4, -14.5], [66.2, 40.3, 5, 18.3, -25.1]] },
-      beacon: { body: "M40 4.1l2.7 0 2.5 .9 2 1.7 1.1 2.1 .5 2-.2 2.1-2.1 4.1-.4 1.6 1.5 7.7 9-3.1 4.1-.2 18.5 4 3.1 1.6 2.4 2.3 1.3 2.1 .9 2.6 5.8 33.4-.4 3.1-1.3 3.1-2 2.5-2.6 1.9-41.7 15.7-4.1 .7-19.6-4-3.5-1.9-2.5-2.5-1.2-2.1-.8-2.6-5.7-32.9 .4-3.1 1-2.7 1.7-2.5 2.4-1.9 28.4-10.9-1.5-9.3-.7-1-3.5-3.3-.9-1.9-.4-2 .5-2.6 1.1-2.1 1.7-1.5z", eyes: [[55.5, 65.3, 8.4, 22.1, -10], [74.2, 58.3, 8.4, 22.1, -10]] },
-      pebbles: { body: "M47.3 4.5l2.7-.4 2.7 .1 13.7 3 4.3 2.1 3.3 3.4 1.3 2.2 1 2.8 2 12-.5 4.3-3.1 7.7 .2 .5 8.4 1.9 2.7 1 3.3 2.1 2.7 2.8 2.4 4.3 1.4 6.5 .1 4.4-.8 3.8-1.3 2.7-2 2.8-2.4 2.2-2.7 1.6-45.5 17-3.3 .6-3.2-.2-19.2-4.2-4.9-2.8-3.4-3.8-1.9-4.4-1.3-7.7 .2-3.2 .8-2.8 1.3-2.7 2-2.7 3.2-2.8 7.9-3.8 2.5-2.2-.4-1.6-5.4-6.1-1.8-3.8-2.3-12.5 .2-3.3 .7-2.7 2.6-4.4 2.2-2 2.2-1.4z", eyes: [[51.2, 34.1, 6.9, 18.1, -10], [66.4, 28.4, 6.9, 18.1, -10]] },
-      plus: { body: "M44.6 4.3l3.3-.1 11.9 2.5 2.5 1.3 1.3 1.4 .7 1.6 2.1 11.4 4.1-1.2 2.1 0 12.3 2.6 2.8 1.6 1.2 1.5 .7 1.5 3.8 21.6-.5 3.1-1 1.5-1.3 1.3-17 6.6 3.4 20.4-.4 2.5-1.2 2.1-2.3 1.6-19 6.9-2-.2-11.9-2.5-2.5-1.3-1.3-1.4-.7-1.6-2.1-11.4-4.1 1.2-2.1 0-12.3-2.6-2.8-1.6-1.2-1.5-.7-1.5-3.8-21.6 .5-3.1 1-1.5 1.3-1.3 17-6.6-3.4-20.4 .2-2 1.1-2.2 2.6-2z", eyes: [[54.5, 53.1, 6.1, 15.9, -10], [64.5, 49.4, 6.1, 15.9, -10]] },
-      magnet: { body: "M71.9 4.2l1.2-.2 12.1 2.6 .5 .3 .6 1 6.2 35.6 .6 5.8-.1 5.7-.7 5.8-1.5 5.7-2.2 5.8-4.2 7.3-5.5 6.5-6.5 5-7.1 3.4-6.3 1.3-6.3 0-15.2-3.1-5.2-1.8-5.2-3-4.6-4.1-4-5.2-2.9-5.8-2.4-7.8-6.4-36.2 25-9.5 13.1 2.9 .5 .9 6.3 35.3 1.8-3.9 .5-4.7-6.3-36.1 .4-.6z", eyes: [[59.6, 82.1, 6.1, 15.9, -10], [72, 77.5, 6.1, 15.9, -10]] },
-      ring: { body: "M48.1 4.3l8-.1 7.8 1.8 7.3 3.5 6.7 5.4 5.2 6.7 4.1 8.3 2.3 8.9 .7 9-1 9.5-2.5 8.9-4.1 8.3-5.3 7.3-6.6 6.1-7.3 4.5-7.8 2.7-8.4 .9-7.2-.8-7.3-2.5-6.7-4.1-5.6-5.3-4.5-6.5-3.5-7.8-2-8.4-.6-8.4 .9-8.9 2.2-8.4 3.5-7.8 4.9-7.2 5.8-6.1 6.3-4.5 7.1-3.3zM50.5 33.8l2.3-.3 1.7 .4 1.6 1.1 2 2.2 1.3 2.8 .8 2.7 .4 3.4-.1 3.3-1.4 6.2-3 5.6-2.2 2.4-2.2 1.6-2.3 1-2.2 .3-1.7-.4-1.6-1.1-2.8-3.7-1.5-5.2-.1-5.5 1.2-5.6 2.4-5 3.6-4z", eyes: [[56.2, 84.6, 5.3, 13.3, -6.8], [71.7, 78.8, 5.1, 13.4, -6.5]] },
-      gem: { body: "M57 9.3l2.9-.4 14.9 3.5 19.6 14.1 1 1.4 .6 1.6-.5 2.6-27.1 56.5-1.6 1.8-2.1 .7-15.9-3.4-42.9-30.7-1.3-1.6-.6-1.6 .5-2.6 12-25.2 1.1-1.5 1.5-1z", eyes: [[51.4, 42.9, 6.7, 17.7, -10], [66.1, 37.4, 6.7, 17.7, -10]] }
-    };
-    LEGACY_SHAPES = /* @__PURE__ */ new Set(["magnet", "ring", "gem"]);
-    SHAPE_ALIASES = Object.freeze({
-      zed: "bear",
-      wave: "octopus",
-      hex: "bloom",
-      cushion: "squircle",
-      dolphin: "whale",
-      turtle: "acorn",
-      crab: "octopus",
-      puffer: "cloud",
-      jelly: "octopus",
-      starfish: "star",
-      seahorse: "whale"
-    });
-    PICKER_SHAPES = Object.keys(CHARACTERS).filter((id) => !LEGACY_SHAPES.has(id));
-    PICKER_COLUMNS = 5;
-    DEFAULT_SHAPES = ["star", "moon", "cloud", "octopus", "spark", "bear", "puppy", "sprout", "bloom", "squircle", "gumdrop", "peanut", "bunny", "kitty", "acorn"];
-    FALLBACK_SHAPE = "gumdrop";
-    MAIN_LOOK = Object.freeze({ shape: "whale", color: "deepseek" });
-    CHARACTER_COLORS = ["black", "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray", "aurora"];
-    DEFAULT_COLORS = CHARACTER_COLORS.filter((color) => !["black", "gray", "brown"].includes(color) && !GRADIENTS[color]);
-    isColor = (color) => isHex(color) || Object.hasOwn(INKS, color);
-    SHAPES = {};
-    for (const [id, character] of Object.entries(CHARACTERS)) {
-      const layers = (character.paints ?? []).map(([d, fill2, opacity]) => `<path d="${d}" fill="${fill2}" fill-opacity="${opacity}"/>`).join("");
-      SHAPES[id] = { label: character.label ?? id[0].toUpperCase() + id.slice(1), size: 100, path: character.body, layers, eyes: character.eyes };
-    }
-    colorOf = (bot) => isColor(bot?.color) ? bot.color : bot?.id ? defaultColor(String(bot.id)) : "black";
-    resolveShape = (id) => typeof id === "string" && !Object.hasOwn(SHAPES, id) && Object.hasOwn(SHAPE_ALIASES, id) ? SHAPE_ALIASES[id] : id;
-    hasShape = (id) => typeof id === "string" && Object.hasOwn(SHAPES, resolveShape(id));
-    shapeId = (id) => {
-      const resolved = resolveShape(id);
-      return typeof resolved === "string" && Object.hasOwn(SHAPES, resolved) ? resolved : FALLBACK_SHAPE;
-    };
-    shapeOf = (id) => SHAPES[shapeId(id)];
-    eyeMarkup = ([cx, cy, w, h117, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h117 / 2}" width="${w}" height="${h117}" rx="${w / 2}"/></g>`;
-    maskBox = (size) => `maskUnits="userSpaceOnUse" x="${-size}" y="${-size}" width="${size * 3}" height="${size * 3}"`;
-    holes = (def, eyes) => `<rect x="${-def.size}" y="${-def.size}" width="${def.size * 3}" height="${def.size * 3}" fill="#fff"/>${eyes}`;
-    MASK_ID = "%MASK%";
-    markSerial = 0;
-    nextMarkSerial = () => markSerial += 1;
-    MAX_MARKUP_CACHE = 256;
-    MAX_MASK_CACHE = 128;
-    markupCache = /* @__PURE__ */ new Map();
-    svgUrl = (inner, size) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}">${inner}</svg>`)}")`;
-    maskCache = /* @__PURE__ */ new Map();
-    shapeRev = 0;
-    shapeRevision = () => shapeRev;
-    bumpShapeRevision = () => {
-      shapeRev += 1;
-    };
-    DEFAULT_MASK = maskOf(FALLBACK_SHAPE);
-  }
-});
-
-// src/client/characters.js
-var init_characters2 = __esm({
-  "src/client/characters.js"() {
-    init_characters();
-  }
-});
-
-// src/client/lru.js
-var init_lru2 = __esm({
-  "src/client/lru.js"() {
-    init_lru();
-  }
-});
-
-// src/shared/mentions.js
-function sortedBotEntries(bots) {
-  if (!Array.isArray(bots) || bots.length === 0) return [];
-  const cached = sortedBotsCache.get(bots);
-  if (cached !== void 0 && cached.sourceLen === bots.length) {
-    let valid = true;
-    const entries3 = cached.entries;
-    if (cached.validCount === bots.length) {
-      for (let i = 0; i < entries3.length; i += 1) {
-        const entry = entries3[i];
-        if (bots[entry.index] !== entry.bot || entry.bot?.name !== entry.name) {
-          valid = false;
-          break;
-        }
-      }
-      if (valid) return entries3;
-    }
-  }
-  const entries2 = [];
-  for (let i = 0; i < bots.length; i += 1) {
-    const bot = bots[i];
-    const name = bot?.name;
-    if (!name) continue;
-    const lower = name.toLowerCase();
-    entries2.push({ bot, name, lower, len: name.length, first: lower.charCodeAt(0), index: i });
-  }
-  entries2.sort((a, b2) => b2.len - a.len);
-  sortedBotsCache.set(bots, { sourceLen: bots.length, validCount: entries2.length, entries: entries2 });
-  return entries2;
-}
-function nameProblem(name) {
-  const text = String(name ?? "").trim();
-  if (text === "") return "A Bot needs a name";
-  if (/[@`\r\n]/.test(text)) return "A Bot name cannot contain @, ` or a line break";
-  if (ALL_WORDS.includes(text.toLowerCase())) return `"${text}" calls everyone in a group, so it cannot be a Bot name`;
-  if (USER_NAMES.includes(text.toLowerCase())) return `"${text}" stands for the user in a chat, so it cannot be a Bot name`;
-  return void 0;
-}
-function referenceSpans(text, labels2 = []) {
-  if (!labels2 || labels2.length === 0 || text.indexOf("@") === -1) return [];
-  const spans = [];
-  for (const label of [...labels2].sort((a, b2) => b2.length - a.length)) {
-    const mention = `@${label}`;
-    for (let at2 = text.indexOf(mention); at2 !== -1; at2 = text.indexOf(mention, at2 + 1)) {
-      const end = at2 + mention.length;
-      if (at2 > 0 && isAddressBefore(text.charCodeAt(at2 - 1)) || isGoesOnAt(text, end) || overlaps(spans, at2, end)) continue;
-      spans.push({ start: at2, end, label });
-      break;
-    }
-  }
-  return spans.sort((a, b2) => a.start - b2.start);
-}
-function mentionSpans(text, bots, { references = [] } = {}) {
-  const value = String(text ?? "");
-  let at2 = value.indexOf("@");
-  if (at2 === -1) return [];
-  const skip = [];
-  if (value.indexOf("`") !== -1 || value.indexOf("](") !== -1) {
-    LITERAL.lastIndex = 0;
-    for (let match = LITERAL.exec(value); match !== null; match = LITERAL.exec(value)) {
-      skip.push({ start: match.index, end: match.index + match[0].length });
-    }
-  }
-  if (references.length > 0) {
-    const refs = referenceSpans(value, references);
-    for (let i = 0; i < refs.length; i += 1) skip.push(refs[i]);
-    if (skip.length > 1) skip.sort((a, b2) => a.start - b2.start);
-  }
-  const byLength = sortedBotEntries(bots);
-  const spans = [];
-  let skipIdx = 0;
-  for (; at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
-    if (at2 > 0 && isAddressBefore(value.charCodeAt(at2 - 1))) continue;
-    while (skipIdx < skip.length && skip[skipIdx].end <= at2) skipIdx += 1;
-    if (skipIdx < skip.length && skip[skipIdx].start <= at2) {
-      at2 = skip[skipIdx].end - 1;
-      continue;
-    }
-    let bot;
-    for (let i = 0; i < byLength.length; i += 1) {
-      const c = byLength[i];
-      if (fitsAtLower(value, at2 + 1, c.lower, c.len, c.first)) {
-        bot = c.bot;
-        break;
-      }
-    }
-    let all;
-    if (!bot) {
-      for (let i = 0; i < ALL_ENTRIES.length; i += 1) {
-        const entry = ALL_ENTRIES[i];
-        if (fitsAtLower(value, at2 + 1, entry.lower, entry.len, entry.first)) {
-          all = entry.word;
-          break;
-        }
-      }
-    }
-    if (!bot && !all) continue;
-    const end = at2 + 1 + (bot ? bot.name.length : all.length);
-    spans.push(bot ? { start: at2, end, bot } : { start: at2, end, all: true });
-    at2 = end - 1;
-  }
-  return spans;
-}
-function historicalMentionSpans(text, bots, time, options) {
-  if (!Number.isFinite(time)) return mentionSpans(text, bots, options);
-  const names = [];
-  for (const bot of bots) {
-    if (!bot || Number.isFinite(bot.createdAt) && bot.createdAt > time) continue;
-    const prior = bot.mentionNames?.find((entry) => time < entry.until);
-    names.push(prior ? { name: prior.name, bot } : { name: bot.name, bot });
-  }
-  return mentionSpans(text, names, options).map((span) => span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span);
-}
-function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) {
-  if (refs === void 0) return historicalMentionSpans(text, bots, time, { references });
-  const skip = referenceSpans(text, references);
-  return refs.flatMap(({ start, end, botId }) => {
-    if (end > text.length || text[start] !== "@" || overlaps(skip, start, end)) return [];
-    const bot = bots.find((item) => item?.id === botId);
-    return bot ? [{ start, end, bot, renamed: true }] : [];
-  });
-}
-var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, LITERAL, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
-var init_mentions = __esm({
-  "src/shared/mentions.js"() {
-    ALL_WORDS = ["all", "everyone", "所有人", "全体"];
-    USER_NAMES = ["user", "you"];
-    speakerOf = (line) => line.botId !== void 0 && USER_NAMES.includes(String(line.who ?? "").trim().toLowerCase()) ? `Bot "${line.who}"` : line.who;
-    isWordAscii = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 45;
-    isGoesOnAt = (text, pos) => {
-      if (pos >= text.length) return false;
-      const c = text.charCodeAt(pos);
-      if (isWordAscii(c) || c === 47 || c === 92) return true;
-      if (c === 46 && pos + 1 < text.length) return isWordAscii(text.charCodeAt(pos + 1));
-      return false;
-    };
-    isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
-    LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
-    ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
-    asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
-    fitsAtLower = (text, at2, lower, len2, first) => {
-      if (at2 + len2 > text.length) return false;
-      const c0 = text.charCodeAt(at2);
-      if (c0 < 128 && first < 128 && asciiLower(c0) !== first) return false;
-      if (isGoesOnAt(text, at2 + len2)) return false;
-      return text.slice(at2, at2 + len2).toLowerCase() === lower;
-    };
-    overlaps = (spans, start, end) => spans.some((span) => start < span.end && span.start < end);
-    sortedBotsCache = /* @__PURE__ */ new WeakMap();
-    captureMentionRefs = (text, bots, options) => mentionSpans(text, bots, options).flatMap(({ start, end, bot }) => bot ? [{ start, end, botId: bot.id }] : []);
-    sliceMentionRefs = (refs, start, end) => refs?.flatMap((ref) => ref.start >= start && ref.end <= end ? [{ ...ref, start: ref.start - start, end: ref.end - start }] : []);
-  }
-});
-
-// src/shared/assistant-text.js
-var DSML_CLOSING_TAG, DSML_EDGE_TOP, DSML_EDGE_END, DSML_TAG_LINE, DSML_TAG_INLINE, stripLongNote, stripToolCallTags;
-var init_assistant_text = __esm({
-  "src/shared/assistant-text.js"() {
-    DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i;
-    DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i;
-    DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
-    DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
-    DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
-    stripLongNote = (text) => typeof text === "string" ? text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "") : "";
-    stripToolCallTags = (text) => {
-      const value = String(text ?? "");
-      if (!DSML_CLOSING_TAG.test(value)) return value;
-      return value.replace(DSML_EDGE_TOP, "").replace(DSML_EDGE_END, "").replace(DSML_TAG_LINE, "").replace(DSML_TAG_INLINE, (match, offset, whole2) => {
-        const before = offset > 0 ? whole2[offset - 1] : "";
-        const after = whole2[offset + match.length] ?? "";
-        return before && after && !/\s/.test(before) && !/\s/.test(after) ? " " : "";
-      });
-    };
-  }
-});
-
-// src/client/text.js
-function linkMentions(text, bots, selfId, time, refs) {
-  if (!text || !text.includes("@")) return text;
-  let out = "";
-  let cursor = 0;
-  for (const span of resolvedMentionSpans(text, bots, time, { refs })) {
-    if (!span.bot || span.bot.id === selfId) continue;
-    const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end);
-    out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, "\\$&")}](${MENTION_ORIGIN}${span.bot.id})`;
-    cursor = span.end;
-  }
-  return cursor === 0 ? text : out + text.slice(cursor);
-}
-function fenceOpen(line) {
-  const match = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?$/.exec(line);
-  if (!match) return null;
-  const marker = match[1];
-  if (marker[0] === "`" && match[2].includes("`")) return null;
-  return { char: marker[0], length: marker.length };
-}
-function fenceClose(line, fence) {
-  const match = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
-  return Boolean(match && match[1][0] === fence.char && match[1].length >= fence.length);
-}
-function findCodeSpanEnd(text, from, ticks) {
-  let i = from;
-  while (i < text.length) {
-    if (text[i] === "\n") {
-      const next = i + 1;
-      const nextEnd = lineEnd(text, next);
-      if (next < text.length && isBlankLine(text, next, nextEnd)) return -1;
-      i = next;
-      continue;
-    }
-    if (text[i] === "`") {
-      let end = i;
-      while (end < text.length && text[end] === "`") end += 1;
-      if (end - i === ticks) return end;
-      i = end;
-      continue;
-    }
-    i += 1;
-  }
-  return -1;
-}
-function skipLinkWs(text, from) {
-  let i = from;
-  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
-  if (text[i] === "\r" && text[i + 1] === "\n") i += 2;
-  else if (text[i] === "\n") i += 1;
-  else return i;
-  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
-  return i;
-}
-function skipOptionalTitleAndClose(text, from) {
-  let i = skipLinkWs(text, from);
-  if (i >= text.length) return -1;
-  if (text[i] === ")") return i + 1;
-  const open = text[i];
-  if (open !== '"' && open !== "'" && open !== "(") return -1;
-  if (i === from) return -1;
-  const close = open === "(" ? ")" : open;
-  i += 1;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\\" && i + 1 < text.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === "\n") {
-      const nextEnd = lineEnd(text, i + 1);
-      if (i + 1 < text.length && isBlankLine(text, i + 1, nextEnd)) return -1;
-      i += 1;
-      continue;
-    }
-    if (open === "(" && ch === "(") return -1;
-    if (ch === close) {
-      const after = skipLinkWs(text, i + 1);
-      return text[after] === ")" ? after + 1 : -1;
-    }
-    i += 1;
-  }
-  return -1;
-}
-function normalizeFileLinks(text) {
-  if (typeof text !== "string" || !text.includes("](") || !text.includes("\\")) return text;
-  let out = "";
-  let cursor = 0;
-  let i = 0;
-  let atLineStart = true;
-  let canIndentCode = true;
-  let fence = null;
-  while (i < text.length) {
-    if (atLineStart) {
-      const end = lineEnd(text, i);
-      const line = text.slice(i, end);
-      if (fence !== null) {
-        if (fenceClose(line, fence)) fence = null;
-        i = end;
-        canIndentCode = false;
-        continue;
-      }
-      if (isBlankLine(text, i, end)) {
-        i = end;
-        canIndentCode = true;
-        continue;
-      }
-      const opened = fenceOpen(line);
-      if (opened !== null) {
-        fence = opened;
-        i = end;
-        canIndentCode = false;
-        continue;
-      }
-      if (canIndentCode && /^(?: {4}|\t)/.test(line)) {
-        i = end;
-        continue;
-      }
-      atLineStart = false;
-      canIndentCode = false;
-    }
-    const ch = text[i];
-    if (ch === "\n") {
-      atLineStart = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "`" && !isEscaped(text, i)) {
-      let ticksEnd = i;
-      while (ticksEnd < text.length && text[ticksEnd] === "`") ticksEnd += 1;
-      const spanEnd = findCodeSpanEnd(text, ticksEnd, ticksEnd - i);
-      if (spanEnd !== -1) {
-        i = spanEnd;
-        atLineStart = text[i - 1] === "\n";
-        continue;
-      }
-      i = ticksEnd;
-      continue;
-    }
-    if (ch === "]" && text[i + 1] === "(" && !isEscaped(text, i)) {
-      const destStart = skipLinkWs(text, i + 2);
-      let destInnerStart = destStart;
-      let destInnerEnd = -1;
-      let afterDest = -1;
-      if (text[destStart] === "<") {
-        destInnerStart = destStart + 1;
-        let j = destInnerStart;
-        while (j < text.length && text[j] !== ">" && text[j] !== "\n" && text[j] !== "\r") {
-          if (text[j] === "\\" && j + 1 < text.length && !DRIVE_BACKSLASH_PATH.test(text.slice(destInnerStart, destInnerStart + 3))) {
-            j += 2;
-            continue;
-          }
-          j += 1;
-        }
-        if (text[j] === ">") {
-          destInnerEnd = j;
-          afterDest = j + 1;
-        }
-      } else {
-        const isWinDrive = DRIVE_BACKSLASH_PATH.test(text.slice(destStart, destStart + 3));
-        let j = destStart;
-        let depth = 0;
-        while (j < text.length) {
-          const c = text[j];
-          if (c === " " || c === "	" || c === "\n" || c === "\r") break;
-          if (!isWinDrive && c === "\\" && j + 1 < text.length) {
-            j += 2;
-            continue;
-          }
-          if (c === "(") depth += 1;
-          else if (c === ")") {
-            if (depth === 0) break;
-            depth -= 1;
-          }
-          j += 1;
-        }
-        if (j > destStart && depth === 0) {
-          destInnerEnd = j;
-          afterDest = j;
-        }
-      }
-      if (afterDest !== -1) {
-        const linkEnd = skipOptionalTitleAndClose(text, afterDest);
-        if (linkEnd !== -1) {
-          const dest = text.slice(destInnerStart, destInnerEnd);
-          if (DRIVE_BACKSLASH_PATH.test(dest)) {
-            out += text.slice(cursor, destInnerStart) + dest.replace(/\\/g, "/");
-            cursor = destInnerEnd;
-          }
-          i = linkEnd;
-          atLineStart = text[i - 1] === "\n";
-          continue;
-        }
-      }
-    }
-    i += 1;
-  }
-  return cursor === 0 ? text : out + text.slice(cursor);
-}
-function mentionTarget(event) {
-  const anchor = event.target instanceof Element ? event.target.closest(`a[href^="${MENTION_ORIGIN}"]`) : null;
-  return anchor ? anchor.getAttribute("href").slice(MENTION_ORIGIN.length) : null;
-}
-function formatDateCached(ms, key, options) {
-  const value = ms instanceof Date ? ms.getTime() : ms;
-  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return "Invalid Date";
-  const locale = dateLocale();
-  const cacheKey = `${locale}\0${key}`;
-  let fmt2 = dateFormatters.get(cacheKey);
-  if (fmt2 === void 0) {
-    fmt2 = new Intl.DateTimeFormat(locale, options);
-    if (dateFormatters.size > 32) dateFormatters.clear();
-    dateFormatters.set(cacheKey, fmt2);
-  }
-  return fmt2.format(value);
-}
-function clockTime(ms) {
-  return formatDateCached(ms, "hm", { hour: "numeric", minute: "2-digit" });
-}
-function dayLabel(ms) {
-  const date = new Date(ms);
-  const today = /* @__PURE__ */ new Date();
-  const sameDay = date.toDateString() === today.toDateString();
-  return sameDay ? t("Today {time}", { time: clock(ms) }) : `${formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" })} ${clock(ms)}`;
-}
-function clockLabel(time, now3 = Date.now()) {
-  const date = new Date(time);
-  const days = daysBefore(date, now3);
-  const stamp = clock(time);
-  if (days === 0) return t("Today {time}", { time: stamp });
-  if (days === 1) return t("Yesterday {time}", { time: stamp });
-  const sameYear = date.getFullYear() === new Date(now3).getFullYear();
-  const day = sameYear ? formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" }) : formatDateCached(date, "wmdy", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
-  return `${day} ${stamp}`;
-}
-function messageClock(time, now3 = Date.now()) {
-  return daysBefore(new Date(time), now3) === 0 ? clock(time) : clockLabel(time, now3);
-}
-function relativeShort(ms) {
-  const diff = Math.max(0, Date.now() - ms);
-  if (diff < 6e4) return t("just now");
-  if (diff < 36e5) return t("{n} min", { n: Math.floor(diff / 6e4) });
-  if (diff < 864e5) return t("{n} h", { n: Math.floor(diff / 36e5) });
-  if (diff < 30 * 864e5) return t("{n} d", { n: Math.floor(diff / 864e5) });
-  return formatDateCached(ms, "md", { month: "short", day: "numeric" });
-}
-function elapsedLabel(ms) {
-  const total = Math.max(0, Math.floor(ms / 1e3));
-  const hours = Math.floor(total / 3600);
-  return `${hours > 0 ? `${hours}h ` : ""}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ""}${total % 60}s`;
-}
-function reminderPrompts(text) {
-  const one = /^reminder_prompt_json: (.*)$/m.exec(text);
-  const batch = /^reminders_json: (.*)$/m.exec(text);
-  try {
-    const prompts = [...one ? [JSON.parse(one[1])] : [], ...batch ? JSON.parse(batch[1]).map((entry) => entry.reminder_prompt) : []];
-    return prompts.filter((prompt) => typeof prompt === "string" && prompt.trim() !== "");
-  } catch {
-    return [];
-  }
-}
-function latestMemoryChange(news, ids) {
-  const at2 = (id) => news?.[id]?.seen ? news[id].at ?? 0 : 0;
-  return ids.reduce((best, id) => at2(id) > at2(best) ? id : best, ids[0] ?? null);
-}
-function summaryBlocks(text) {
-  const blocks2 = [];
-  let paragraph = [];
-  const flush = () => {
-    if (paragraph.length > 0) blocks2.push({ kind: "p", text: paragraph.join(" ") });
-    paragraph = [];
-  };
-  for (const raw of String(text ?? "").split("\n")) {
-    const line = raw.trim().replace(/\*\*|__/g, "");
-    const heading = /^#{1,6}\s+(.+)$/.exec(line);
-    if (heading) {
-      flush();
-      blocks2.push({ kind: "h", text: heading[1].trim() });
-    } else if (line === "") {
-      flush();
-    } else {
-      paragraph.push(line.replace(/^[-*•]\s+/, ""));
-    }
-  }
-  flush();
-  return blocks2;
-}
-function isHiddenTurn(roster, sessionId, turn) {
-  if (sessionId === void 0 || turn === void 0) return false;
-  return (roster.exchangeTurns[sessionId] ?? []).includes(turn);
-}
-function toolArgs(root) {
-  if (typeof root.args?.text === "function") {
-    return { text: (key) => root.args.text(key) ?? void 0, value: (key) => typeof root.args.value === "function" ? root.args.value(key) : void 0 };
-  }
-  let parsed;
-  const object = () => {
-    if (parsed === void 0) {
-      try {
-        parsed = JSON.parse(root.argsRaw ?? root.call?.argsRaw ?? "");
-      } catch {
-        parsed = null;
-      }
-      if (typeof parsed !== "object" || Array.isArray(parsed)) parsed = null;
-    }
-    return parsed;
-  };
-  return {
-    text: (key) => {
-      const value = object()?.[key];
-      return typeof value === "string" ? value : void 0;
-    },
-    value: (key) => object()?.[key]
-  };
-}
-function relaysBefore(contexts, steps, step) {
-  const index = steps.findIndex((entry) => entry?.step === step?.step);
-  if (index === -1) return [];
-  let prev = -Infinity;
-  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-    if (stepShows(steps[cursor])) {
-      prev = steps[cursor].time;
-      break;
-    }
-  }
-  return (contexts ?? []).filter((data) => isRelayContext(data) && typeof data.time === "number" && data.time >= prev && data.time < step.time);
-}
-function commRunOf(order, peers, turn, hiddenTurns = []) {
-  const turns2 = [];
-  for (const entry of order) {
-    const peer = peers[entry];
-    const hidden = hiddenTurns.includes(entry);
-    if (hidden && peer === void 0) continue;
-    turns2.push({ turn: entry, peer, hidden });
-  }
-  const at2 = turns2.findIndex((entry) => entry.turn === turn);
-  if (at2 === -1 || turns2[at2].peer === void 0) return null;
-  const previous = turns2[at2 - 1];
-  if (previous?.peer !== void 0 && previous.hidden) return "folded";
-  let count = 0;
-  const peerIds = [];
-  for (let index = at2; index < turns2.length; index += 1) {
-    const entry = turns2[index];
-    if (entry.peer === void 0 || index > at2 && !turns2[index - 1].hidden) break;
-    count += entry.hidden ? 2 : 1;
-    if (!peerIds.includes(entry.peer)) peerIds.push(entry.peer);
-  }
-  return { count, peerIds };
-}
-function turnOutlineOf(list, id) {
-  return list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline;
-}
-function previewOf(list, id, hiddenTurns = []) {
-  const outline2 = turnOutlineOf(list, id);
-  if (!Array.isArray(outline2)) return "";
-  for (let index = outline2.length - 1; index >= 0; index -= 1) {
-    const entry = outline2[index];
-    if (hiddenTurns.includes(entry.turn)) continue;
-    const text = entry.response || entry.prompt || "";
-    if (text !== "") return stripHeader(text).replace(/\s+/g, " ").trim();
-  }
-  return "";
-}
-function usageOf(list, ids) {
-  let input = 0;
-  let cacheRead = 0;
-  let output = 0;
-  for (const id of ids) {
-    const usage = list.projectionsBySession?.[id]?.values?.tokenUsage;
-    if (!usage) continue;
-    input += (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-    cacheRead += usage.cacheReadTokens ?? 0;
-    output += usage.outputTokens ?? 0;
-  }
-  if (input + output === 0) return "";
-  const hit = input > 0 ? Math.round(cacheRead / input * 100) : 0;
-  return t("{tokens} tok · Cache hit {hit}%", { tokens: formatTokens(input + output), hit });
-}
-function percentText(part, whole2) {
-  if (part >= whole2) return "100";
-  for (let places = 0; places < 3; places += 1) {
-    const text = (part / whole2 * 100).toFixed(places);
-    if (Number(text) < 100) return text;
-  }
-  return "99.99";
-}
-function runStatsOf(values) {
-  const stats = values?.sessionStats;
-  const usage = values?.tokenUsage;
-  const pressure = values?.contextPressure;
-  const shown = [];
-  if (stats?.turns > 0) shown.push({ key: "turns", text: stats.turns === 1 ? t("1 turn") : t("{count} turns", { count: stats.turns }) });
-  if (stats?.decodeMs > 0 && stats.decodeTokens > 0) {
-    const speed = stats.decodeTokens / (stats.decodeMs / 1e3);
-    shown.push({ key: "speed", text: t("{speed} tok/s", { speed: speed >= 10 ? Math.round(speed) : Math.round(speed * 10) / 10 }) });
-  }
-  const prompt = (usage?.uncachedInputTokens ?? 0) + (usage?.cacheReadTokens ?? 0) + (usage?.cacheWriteTokens ?? 0);
-  if (prompt > 0) shown.push({ key: "cache", text: t("Cache hit {hit}%", { hit: percentText(usage.cacheReadTokens ?? 0, prompt) }) });
-  const used = pressure?.projectedTokens ?? pressure?.pressureTokens;
-  if (Number.isFinite(used) && pressure.contextWindow > 0) {
-    shown.push({
-      key: "context",
-      text: t("Context {percent}%", { percent: Math.min(100, Math.round(used / pressure.contextWindow * 100)) }),
-      title: t("{used} of {total} tokens of context in use", { used: formatTokens(used), total: formatTokens(pressure.contextWindow) })
-    });
-  }
-  return shown;
-}
-var MENTION_ORIGIN, DRIVE_BACKSLASH_PATH, isEscaped, lineEnd, isBlankLine, MAX_DATE_MS, dateFormatters, clock, midnight, daysBefore, contentText, HEADER, currentPart, stripHeader, toolName, RELAY_ROLES, isRelayContext, stepShows, stepHasReasoning, relayPart, formatTokens;
-var init_text = __esm({
-  "src/client/text.js"() {
-    init_i18n();
-    init_mentions();
-    init_assistant_text();
-    MENTION_ORIGIN = "https://bots.local/";
-    DRIVE_BACKSLASH_PATH = /^[A-Za-z]:\\/;
-    isEscaped = (text, index) => {
-      let slashes = 0;
-      for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) slashes += 1;
-      return (slashes & 1) === 1;
-    };
-    lineEnd = (text, from) => {
-      const nl = text.indexOf("\n", from);
-      return nl === -1 ? text.length : nl + 1;
-    };
-    isBlankLine = (text, start, end) => /^[ \t]*\r?\n?$/.test(text.slice(start, end));
-    MAX_DATE_MS = 864e13;
-    dateFormatters = /* @__PURE__ */ new Map();
-    clock = clockTime;
-    midnight = (value) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
-    daysBefore = (date, now3) => Math.round((midnight(new Date(now3)) - midnight(date)) / 864e5);
-    contentText = (content) => (content ?? []).filter((block) => block?.type === "text").map((block) => typeof block.text === "string" ? stripToolCallTags(block.text) : "").join("\n");
-    HEADER = /^\[(Message from|Reply from|Work(?:\s+#W\d+)?(?:\s+from|\s+completed\s+by|\s+cancelled\s+by|\s+·)|Note from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/;
-    currentPart = (bot) => bot.sessionId ?? bot.id;
-    stripHeader = (text) => text.replace(HEADER, "");
-    toolName = (root) => root.name || root.call?.name;
-    RELAY_ROLES = /* @__PURE__ */ new Set(["request", "reply", "stopped", "ask_back", "answer"]);
-    isRelayContext = (data) => {
-      const source = data?.source;
-      if (source === null || typeof source !== "object" || source.kind !== "bot" || source.handoff === true) return false;
-      if (source.deferred === true || source.resumed === true || source.retried === true || source.silent === true) return false;
-      return RELAY_ROLES.has(source.role) && typeof source.senderSessionId === "string";
-    };
-    stepShows = (step) => (step?.blocks ?? []).some((block) => {
-      if (block === void 0 || block.kind === "tool-call") return false;
-      return block.kind === "text" || block.kind === "reasoning" ? String(block.text ?? "").trim() !== "" : true;
-    });
-    stepHasReasoning = (step) => (step?.blocks ?? []).some((block) => block?.kind === "reasoning" && String(block.text ?? "").trim() !== "");
-    relayPart = (data, groupPart) => groupPart === void 0 || (stepHasReasoning(data) ? groupPart === "reasoning" : groupPart === "response");
-    formatTokens = (count) => count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count);
-  }
-});
-
-// src/client/avatar/clips.js
-function bezier(x1, y1, x2, y2) {
-  const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx;
-  const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
-  const sampleX = (t2) => ((ax * t2 + bx) * t2 + cx) * t2;
-  const sampleY = (t2) => ((ay * t2 + by) * t2 + cy) * t2;
-  const slopeX = (t2) => (3 * ax * t2 + 2 * bx) * t2 + cx;
-  return (x) => {
-    let t2 = x;
-    for (let i = 0; i < 6; i += 1) {
-      const dx = sampleX(t2) - x;
-      const slope = slopeX(t2);
-      if (Math.abs(dx) < 1e-5 || Math.abs(slope) < 1e-6) break;
-      t2 -= dx / slope;
-    }
-    return sampleY(Math.max(0, Math.min(1, t2)));
-  };
-}
-function sampleTrack(keys, t2) {
-  if (t2 <= keys[0][0]) return keys[0][1];
-  for (let i = 1; i < keys.length; i += 1) {
-    const [t1, v1, ease2] = keys[i];
-    if (t2 <= t1) {
-      const [t0, v0] = keys[i - 1];
-      const span = t1 - t0;
-      const k = span <= 0 ? 1 : (EASES[ease2] ?? EASES.inOut)((t2 - t0) / span);
-      return v0 + (v1 - v0) * k;
-    }
-  }
-  return keys[keys.length - 1][1];
-}
-function clip(dur, tracks, extra = {}) {
-  return { dur, tracks, ...extra };
-}
-function hopTracks(h117, pace = 1) {
-  return {
-    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h117, "out"], [0.36, -h117, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
-    sq: at([[0, 0], [0.1, 0.09, "out"], [0.2, -0.09, "out"], [0.36, 0, "inOut"], [0.54, 0, "linear"], [0.6, 0.12, "out"], [0.72, -0.035, "inOut"], [0.84, 0, "inOut"]], pace),
-    pitch: at([[0, 0], [0.1, 3], [0.3, -4], [0.56, 2.5], [0.76, 0]], pace)
-  };
-}
-var TURN, EASES, CHANNELS, MIRRORED, jitter, side, mirror, at, HOP, CLIPS, blinkClip;
-var init_clips = __esm({
-  "src/client/avatar/clips.js"() {
-    TURN = 5;
-    EASES = {
-      linear: (t2) => t2,
-      in: bezier(0.5, 0, 0.9, 0.5),
-      out: bezier(0.15, 0.6, 0.4, 1),
-      inOut: bezier(0.45, 0, 0.25, 1),
-      // Fast start that lands soft: eyes snapping to a new spot.
-      snap: bezier(0.1, 0.8, 0.2, 1),
-      // Overshoots and settles back.
-      back: bezier(0.3, 1.5, 0.55, 1)
-    };
-    CHANNELS = ["x", "y", "yaw", "pitch", "roll", "sq", "scale", "gx", "gy", "lid", "pupil"];
-    MIRRORED = /* @__PURE__ */ new Set(["x", "yaw", "roll", "gx"]);
-    jitter = (rng, value, spread = 0.15) => value * (1 + (rng() * 2 - 1) * spread);
-    side = (rng) => rng() < 0.5 ? -1 : 1;
-    mirror = (made, s) => {
-      if (s === 1) return made;
-      const tracks = {};
-      for (const [name, keys] of Object.entries(made.tracks)) tracks[name] = MIRRORED.has(name) ? keys.map(([t2, v, e]) => [t2, -v, e]) : keys;
-      return { ...made, tracks };
-    };
-    at = (keys, k) => keys.map(([t2, v, e]) => [t2 * k, v, e]);
-    HOP = 0.84;
-    CLIPS = {
-      // ---- Idle: small signs of life between states.
-      glance(rng) {
-        const s = side(rng);
-        const hold = 0.7 + rng() * 0.9;
-        const gx = 0.55 + rng() * 0.3;
-        const gy = rng() * 0.6 - 0.32;
-        return mirror(clip(hold + 0.62, {
-          gx: [[0, 0], [0.1, gx, "snap"], [0.1 + hold, gx, "linear"], [0.28 + hold, 0, "inOut"]],
-          gy: [[0, 0], [0.1, gy, "snap"], [0.1 + hold, gy, "linear"], [0.28 + hold, 0, "inOut"]],
-          yaw: [[0, 0], [0.12, 0, "linear"], [0.5, 2.5, "inOut"], [0.1 + hold, 2.5, "linear"], [0.62 + hold, 0, "inOut"]],
-          roll: [[0, 0], [0.12, 0, "linear"], [0.5, -1.5, "inOut"], [0.1 + hold, -1.5, "linear"], [0.62 + hold, 0, "inOut"]]
-        }), s);
-      },
-      lookAround(rng) {
-        const k = jitter(rng, 1, 0.12);
-        return mirror(clip(2.3 * k, {
-          gx: at([[0, 0], [0.1, 0.8, "snap"], [0.9, 0.8, "linear"], [1.05, -0.7, "snap"], [1.8, -0.7, "linear"], [2.05, 0, "inOut"], [2.3, 0]], k),
-          yaw: at([[0, 0], [0.5, 4, "inOut"], [0.95, 4, "linear"], [1.55, -3.5, "inOut"], [1.85, -3.5, "linear"], [2.3, 0, "inOut"]], k),
-          x: at([[0, 0], [0.5, 1.4, "inOut"], [0.95, 1.4, "linear"], [1.55, -1.2, "inOut"], [1.85, -1.2, "linear"], [2.3, 0, "inOut"]], k),
-          roll: at([[0, 0], [0.5, -2.5, "inOut"], [0.95, -2.5, "linear"], [1.55, 2, "inOut"], [1.85, 2, "linear"], [2.3, 0, "inOut"]], k),
-          pitch: at([[0, 0], [0.5, -2], [1.55, -1], [2.3, 0]], k)
-        }, { blink: [0.98 * k] }), side(rng));
-      },
-      // Looks up at you for a moment, as if checking in: a glance away, then straight
-      // out of the screen, a little taller.
-      checkIn(rng) {
-        const hold = 0.9 + rng() * 0.8;
-        return clip(hold + 1, {
-          gx: [[0, 0], [0.12, -0.5, "snap"], [0.45, 0, "inOut"], [hold + 1, 0]],
-          gy: [[0, 0], [0.45, -0.12, "inOut"], [0.5 + hold, -0.12, "linear"], [hold + 1, 0, "inOut"]],
-          y: [[0, 0], [0.5, -1.6, "back"], [0.5 + hold, -1.6, "linear"], [hold + 1, 0, "inOut"]],
-          scale: [[0, 0], [0.5, 0.03, "back"], [0.5 + hold, 0.03, "linear"], [hold + 1, 0, "inOut"]],
-          pitch: [[0, 0], [0.5, -5, "inOut"], [0.5 + hold, -5, "linear"], [hold + 1, 0, "inOut"]]
-        }, { blink: [0.22], face: [[0.55, "content"], [hold + 0.45, null]] });
-      },
-      stretch() {
-        return clip(1.4, {
-          sq: [[0, 0], [0.18, 0.07, "out"], [0.55, -0.12, "out"], [0.95, -0.12, "linear"], [1.15, 0.05, "inOut"], [1.4, 0, "inOut"]],
-          pitch: [[0, 0], [0.55, -10], [0.95, -10, "linear"], [1.25, 0]],
-          y: [[0, 0], [0.18, 0.8, "out"], [0.55, -1], [1.2, 0]],
-          lid: [[0, 0], [0.5, 0.75], [0.95, 0.75, "linear"], [1.15, 0]]
-        });
-      },
-      hop(rng) {
-        return clip(0.84, hopTracks(jitter(rng, 11)), { face: [[0.12, "wide"], [0.7, null]] });
-      },
-      sway(rng) {
-        return mirror(clip(1.8, {
-          roll: [[0, 0], [0.4, 6], [0.95, -4], [1.4, 1.5], [1.8, 0]],
-          x: [[0, 0], [0.4, 1.5], [0.95, -1], [1.8, 0]],
-          gx: [[0, 0], [0.4, -0.2], [0.95, 0.2], [1.8, 0]]
-        }), side(rng));
-      },
-      breathe() {
-        return clip(2.6, {
-          scale: [[0, 0], [1.2, 0.022], [2.6, 0]],
-          y: [[0, 0], [1.2, -0.4], [2.6, 0]]
-        });
-      },
-      // A happy little turn all the way around.
-      twirl() {
-        return clip(1.05, {
-          ...hopTracks(9),
-          yaw: [[0, 0], [0.12, -10, "out"], [0.78, 360, "inOut"], [1.05, 360, "linear"]]
-        }, { commit: true, face: [[0.16, "happy"], [0.95, null]] });
-      },
-      peek(rng) {
-        return mirror(clip(1.9, {
-          x: [[0, 0], [0.4, 4], [1.4, 4, "linear"], [1.9, 0]],
-          roll: [[0, 0], [0.4, -5], [1.4, -5, "linear"], [1.9, 0]],
-          gx: [[0, 0], [0.15, 0.85, "snap"], [1.4, 0.85, "linear"], [1.7, 0]],
-          pitch: [[0, 0], [0.4, 3], [1.4, 3, "linear"], [1.9, 0]]
-        }), side(rng));
-      },
-      // ---- Thinking: the head tips slowly to one side and stays there a while, then to the
-      // other. The slow tilt is what reads as thinking, down to the smallest mark.
-      ponder(rng) {
-        const hold = 0.7 + rng() * 0.8;
-        return mirror(clip(1.4 + hold, {
-          roll: [[0, 0], [0.7, 12], [0.7 + hold, 12, "linear"], [1.4 + hold, 0]],
-          x: [[0, 0], [0.7, 3.5], [0.7 + hold, 3.5, "linear"], [1.4 + hold, 0]],
-          pitch: [[0, 0], [0.7, -2], [0.7 + hold, -2, "linear"], [1.4 + hold, 0]],
-          gx: [[0, 0], [0.5, 0.3], [0.7 + hold, 0.3, "linear"], [1.3 + hold, 0]]
-        }), side(rng));
-      },
-      // Tips the head the other way and looks up to the other side.
-      ponderSwap() {
-        return clip(2.4, {
-          roll: [[0, 0], [0.6, -17], [1.8, -17, "linear"], [2.4, 0]],
-          x: [[0, 0], [0.6, -4], [1.8, -4, "linear"], [2.4, 0]],
-          gx: [[0, 0], [0.16, -0.95, "snap"], [1.8, -0.95, "linear"], [2.15, 0]],
-          yaw: [[0, 0], [0.6, -3], [1.8, -3, "linear"], [2.4, 0]]
-        }, { blink: [0.3] });
-      },
-      hmm() {
-        return clip(0.7, {
-          pitch: [[0, 0], [0.14, 5, "out"], [0.32, 0], [0.46, 4, "out"], [0.66, 0]],
-          y: [[0, 0], [0.14, 0.6], [0.32, 0], [0.46, 0.5], [0.66, 0]]
-        });
-      },
-      // ---- Searching: quick looks one way, the other, and back, the body following the
-      // eyes. Quick and side to side, unlike thinking's slow tilt.
-      scan(rng) {
-        return mirror(clip(1.5, {
-          gx: [[0, 0], [0.08, 0.95, "snap"], [0.5, 0.95, "linear"], [0.58, -0.95, "snap"], [1, -0.95, "linear"], [1.08, 0.6, "snap"], [1.3, 0.6, "linear"], [1.5, 0]],
-          x: [[0, 0], [0.25, 4.5], [0.5, 4.5, "linear"], [0.75, -4.5], [1, -4.5, "linear"], [1.25, 2], [1.5, 0]],
-          roll: [[0, 0], [0.25, 4], [0.75, -4], [1.25, 2], [1.5, 0]],
-          yaw: [[0, 0], [0.25, 3], [0.75, -3], [1.25, 1.5], [1.5, 0]],
-          pitch: [[0, 0], [0.3, 2], [1.2, 2, "linear"], [1.5, 0]]
-        }, { blink: [0.55] }), side(rng));
-      },
-      peer() {
-        return clip(1.3, {
-          pitch: [[0, 0], [0.3, 8, "out"], [0.9, 8, "linear"], [1.3, 0]],
-          scale: [[0, 0], [0.3, 0.045, "out"], [0.9, 0.045, "linear"], [1.3, 0]],
-          lid: [[0, 0], [0.3, 0.35], [0.9, 0.35, "linear"], [1.2, 0]],
-          y: [[0, 0], [0.3, 1], [1.3, 0]]
-        });
-      },
-      sniff() {
-        return clip(0.62, {
-          y: [[0, 0], [0.1, 1.2, "out"], [0.22, 0], [0.34, 1.2, "out"], [0.48, 0], [0.62, 0]],
-          pitch: [[0, 0], [0.1, 4, "out"], [0.22, 0], [0.34, 4, "out"], [0.48, 0], [0.62, 0]]
-        });
-      },
-      // ---- Working: a quick, steady beat with the head down, as if typing. The fastest
-      // regular rhythm of any state.
-      type(rng) {
-        const s = side(rng);
-        return clip(0.82, {
-          pitch: [[0, 0], [0.09, 4, "out"], [0.2, 0], [0.29, 3.5, "out"], [0.4, 0], [0.49, 4, "out"], [0.6, 0], [0.69, 3, "out"], [0.82, 0]],
-          y: [[0, 0], [0.09, 1.8, "out"], [0.2, 0], [0.29, 1.6, "out"], [0.4, 0], [0.49, 1.8, "out"], [0.6, 0], [0.69, 1.3, "out"], [0.82, 0]],
-          sq: [[0, 0], [0.09, 0.02], [0.2, 0], [0.49, 0.02], [0.6, 0], [0.82, 0]],
-          gx: [[0, 0], [0.12, -0.3 * s], [0.7, 0.3 * s, "linear"], [0.82, 0]]
-        });
-      },
-      nodWork() {
-        return clip(0.6, {
-          pitch: [[0, 0], [0.22, 8, "out"], [0.42, -2], [0.6, 0]],
-          y: [[0, 0], [0.22, 1.2, "out"], [0.6, 0]]
-        });
-      },
-      read(rng) {
-        return mirror(clip(1.8, {
-          gx: [[0, 0], [0.12, -0.5, "snap"], [1.5, 0.5, "linear"], [1.8, 0]],
-          roll: [[0, 0], [0.9, 2], [1.8, 0]],
-          yaw: [[0, 0], [0.4, -2], [1.5, 2.5], [1.8, 0]]
-        }, { blink: [1.55] }), side(rng));
-      },
-      bob() {
-        return clip(0.55, hopTracks(3.5, 0.55 / HOP));
-      },
-      // ---- Sending a message on: wind up, dash toward the chat, come back.
-      dash() {
-        return clip(1.1, {
-          x: [[0, 0], [0.22, -3.5], [0.36, 8, "snap"], [0.62, 8, "linear"], [0.9, -1], [1.1, 0]],
-          roll: [[0, 0], [0.22, -7], [0.36, 9, "snap"], [0.62, 6], [0.9, -2], [1.1, 0]],
-          sq: [[0, 0], [0.22, 0.06], [0.34, -0.1, "out"], [0.5, 0], [1.1, 0]],
-          yaw: [[0, 0], [0.22, -3], [0.36, 4, "snap"], [0.9, 0], [1.1, 0]],
-          gx: [[0, 0], [0.18, 0.9, "snap"], [0.8, 0.9, "linear"], [1, 0]]
-        });
-      },
-      // ---- Relaying in a group: leans to one side as if taking the words, then swings
-      // across to pass them on. Even, both ways, unlike sending's one dash.
-      relay(rng) {
-        return mirror(clip(2, {
-          x: [[0, 0], [0.4, -6], [0.75, -6, "linear"], [1.2, 6], [1.6, 6, "linear"], [2, 0]],
-          roll: [[0, 0], [0.4, -6], [0.75, -6, "linear"], [1.2, 6], [1.6, 6, "linear"], [2, 0]],
-          yaw: [[0, 0], [0.4, -4.5], [0.75, -4.5, "linear"], [1.2, 4], [1.6, 4, "linear"], [2, 0]],
-          gx: [[0, 0], [0.1, -0.85, "snap"], [0.75, -0.85, "linear"], [0.85, 0.85, "snap"], [1.6, 0.85, "linear"], [1.9, 0]]
-        }, { blink: [0.8] }), side(rng));
-      },
-      // ---- Waiting on other Bots: taps its foot, three quick small hops on the spot, and
-      // looks over to where the work went.
-      tap() {
-        return clip(0.96, {
-          y: [[0, 0], [0.1, -3.5, "out"], [0.2, 0, "in"], [0.42, -3.5, "out"], [0.52, 0, "in"], [0.74, -3.5, "out"], [0.84, 0, "in"], [0.96, 0]],
-          sq: [[0, 0], [0.2, 0.045, "out"], [0.3, 0], [0.52, 0.045, "out"], [0.62, 0], [0.84, 0.045, "out"], [0.96, 0]]
-        });
-      },
-      // Looks over to one side, where the work went, and leans after it for a while.
-      patient(rng) {
-        const hold = 0.8 + rng() * 0.8;
-        return mirror(clip(1.2 + hold, {
-          x: [[0, 0], [0.6, 3.5], [0.6 + hold, 3.5, "linear"], [1.2 + hold, 0]],
-          roll: [[0, 0], [0.6, 5], [0.6 + hold, 5, "linear"], [1.2 + hold, 0]],
-          yaw: [[0, 0], [0.6, 3], [0.6 + hold, 3, "linear"], [1.2 + hold, 0]],
-          gx: [[0, 0], [0.12, 0.8, "snap"], [0.7 + hold, 0.8, "linear"], [1.1 + hold, 0]]
-        }), side(rng));
-      },
-      sigh() {
-        return clip(1.5, {
-          sq: [[0, 0], [0.5, -0.04], [1.1, 0.05], [1.5, 0]],
-          lid: [[0, 0], [0.9, 0.4], [1.4, 0]],
-          pitch: [[0, 0], [0.5, -2], [1.1, 4], [1.5, 0]]
-        });
-      },
-      // ---- Background tasks: working's nod, at half its pace: busy, but calmly.
-      hum() {
-        return clip(1.4, {
-          pitch: [[0, 0], [0.3, 9, "out"], [0.7, 0], [1, 8, "out"], [1.4, 0]],
-          y: [[0, 0], [0.3, 4.5, "out"], [0.7, 0], [1, 4, "out"], [1.4, 0]],
-          sq: [[0, 0], [0.3, 0.05, "out"], [0.7, 0], [1, 0.045, "out"], [1.4, 0]]
-        });
-      },
-      // ---- Needs you: two hops to catch your eye, and two smaller ones every few seconds
-      // until you answer.
-      attention() {
-        return clip(0.96, {
-          y: [[0, 0], [0.08, 0.6, "out"], [0.24, -10, "out"], [0.4, 0, "in"], [0.46, 0.4, "out"], [0.6, -7, "out"], [0.76, 0, "in"], [0.96, 0]],
-          sq: [[0, 0], [0.08, 0.07, "out"], [0.16, -0.08, "out"], [0.3, 0], [0.4, 0.1, "out"], [0.5, -0.06, "out"], [0.64, 0], [0.76, 0.08, "out"], [0.86, -0.02], [0.96, 0]],
-          pupil: [[0, 0], [0.24, 0.08], [0.6, 0.06], [0.96, 0]]
-        });
-      },
-      call() {
-        return clip(0.9, {
-          y: [[0, 0], [0.07, 0.5, "out"], [0.22, -7, "out"], [0.38, 0, "in"], [0.44, 0.4, "out"], [0.58, -5, "out"], [0.74, 0, "in"], [0.9, 0]],
-          sq: [[0, 0], [0.07, 0.06, "out"], [0.15, -0.07, "out"], [0.3, 0], [0.38, 0.08, "out"], [0.47, -0.05, "out"], [0.6, 0], [0.74, 0.06, "out"], [0.82, -0.015], [0.9, 0]],
-          scale: [[0, 0], [0.22, 0.04], [0.58, 0.03], [0.9, 0]],
-          pupil: [[0, 0], [0.22, 0.06], [0.9, 0]]
-        });
-      },
-      // ---- Failed: shakes its head, no, and sinks with a sigh now and then.
-      shake() {
-        return clip(0.8, {
-          x: [[0, 0], [0.1, 5, "out"], [0.24, -5], [0.38, 4.2], [0.52, -3.2], [0.66, 1.2], [0.8, 0]],
-          roll: [[0, 0], [0.1, 6, "out"], [0.24, -6], [0.38, 5], [0.52, -3.5], [0.66, 1.2], [0.8, 0]],
-          yaw: [[0, 0], [0.1, 3], [0.24, -3], [0.38, 2.5], [0.52, -2], [0.8, 0]]
-        });
-      },
-      slump() {
-        return clip(1.6, {
-          y: [[0, 0], [0.5, -1.2], [1.1, 2.6, "in"], [1.6, 0]],
-          sq: [[0, 0], [0.5, -0.04], [1.1, 0.07, "out"], [1.6, 0]],
-          pitch: [[0, 0], [0.5, -3], [1.1, 5], [1.6, 0]],
-          lid: [[0, 0], [0.9, 0.35], [1.5, 0]]
-        });
-      },
-      // ---- Done: a small celebration, not the same one every time.
-      celebrate() {
-        return clip(1.15, {
-          ...hopTracks(14),
-          yaw: [[0, 0], [0.1, -12, "out"], [0.62, 360, "inOut"], [1.15, 360, "linear"]]
-        }, { commit: true, face: [[0.14, "happy"]], accent: "sparkle" });
-      },
-      nodHappy() {
-        return clip(0.82, {
-          pitch: [[0, 0], [0.18, 9, "out"], [0.38, -2], [0.54, 6, "out"], [0.78, 0]],
-          y: [[0, 0], [0.18, 1.4, "out"], [0.38, 0], [0.54, 1, "out"], [0.78, 0]]
-        }, { face: [[0.06, "happy"]], accent: "sparkle" });
-      },
-      hopHappy(rng) {
-        return clip(0.84, { ...hopTracks(jitter(rng, 10)), pupil: [[0, 0], [0.3, 0.06], [0.84, 0]] }, { face: [[0.08, "happy"]], accent: "sparkle" });
-      },
-      // ---- Asleep: now and then one eye opens a crack, looks to one side, then at you,
-      // and shuts quickly, as if it was never awake.
-      sneak(rng) {
-        const s = side(rng);
-        const hold = 0.45 + rng() * 0.5;
-        const back = 0.95 + hold;
-        return clip(back + 1, {
-          gx: [[0, 0], [0.32, 0, "linear"], [0.44, 0.7 * s, "snap"], [0.44 + hold, 0.7 * s, "linear"], [0.58 + hold, 0, "snap"], [back + 0.4, 0, "linear"], [back + 0.75, 0]],
-          gy: [[0, 0], [0.32, 0, "linear"], [0.44, 0.15, "snap"], [0.44 + hold, 0.15, "linear"], [0.58 + hold, 0, "snap"], [back + 1, 0]],
-          pitch: [[0, 0], [0.4, -2.5], [back + 0.3, -2.5, "linear"], [back + 1, 0]],
-          y: [[0, 0], [0.4, -0.6], [back + 0.3, -0.6, "linear"], [back + 1, 0]]
-        }, { face: [[0.12, "peek"], [back + 0.35, null]] });
-      },
-      // ---- Waking from a doze.
-      wake() {
-        return clip(1.2, {
-          sq: [[0, 0], [0.2, 0.05], [0.5, -0.1, "out"], [0.8, 0.03], [1.2, 0]],
-          pitch: [[0, 0], [0.5, -6], [1.2, 0]],
-          y: [[0, 0], [0.5, -1.5], [1.2, 0]]
-        }, { face: [[0, "surprised"], [0.4, null]], blink: [0.5] });
-      },
-      // ---- Answers to the pointer.
-      // A poke: one bounce, then a spin, then two, then it gets dizzy.
-      pokeBounce(rng) {
-        return clip(0.7, { ...hopTracks(jitter(rng, 8, 0.1), 0.7 / HOP), pupil: [[0, 0], [0.12, 0.1, "out"], [0.5, 0], [0.7, 0]] }, { face: [[0.06, "happy"], [0.62, null]] });
-      },
-      pokeSpin() {
-        return clip(0.9, {
-          ...hopTracks(8),
-          yaw: [[0, 0], [0.08, -10, "out"], [0.62, 360, "inOut"], [0.9, 360, "linear"]]
-        }, { commit: true, face: [[0.1, "happy"], [0.82, null]], accent: "confetti" });
-      },
-      pokeSpin2() {
-        return clip(1.25, {
-          ...hopTracks(12),
-          yaw: [[0, 0], [0.1, -14, "out"], [0.95, 720, "inOut"], [1.25, 720, "linear"]]
-        }, { commit: true, face: [[0.1, "happy"], [1.15, null]], accent: "confetti" });
-      },
-      dizzy() {
-        return clip(1.9, {
-          roll: [[0, 0], [0.2, 12], [0.45, -10], [0.7, 8], [0.95, -6], [1.2, 4], [1.45, -2], [1.7, 0]],
-          yaw: [[0, 0], [0.3, -5], [0.6, 4], [0.9, -3], [1.2, 2], [1.6, 0]],
-          x: [[0, 0], [0.25, 2], [0.55, -2], [0.85, 1.5], [1.15, -1], [1.5, 0]],
-          y: [[0, 0], [0.4, 1], [1.9, 0]]
-        }, { commit: true, face: [[0, "dizzy"], [1.65, null]], blink: [1.66] });
-      },
-      // Petting: leans into the pointer and purrs.
-      nuzzle(rng) {
-        return mirror(clip(0.85, {
-          roll: [[0, 0], [0.42, 4], [0.85, 0]],
-          sq: [[0, 0], [0.42, 0.025], [0.85, 0]],
-          y: [[0, 0], [0.42, 0.4], [0.85, 0]]
-        }), side(rng));
-      },
-      // A new Bot arrives.
-      appear() {
-        return clip(0.8, {
-          scale: [[0, -0.55], [0.28, 0.08, "out"], [0.46, -0.025], [0.62, 0], [0.8, 0]],
-          y: [[0, 5], [0.28, -3, "out"], [0.5, 0], [0.8, 0]],
-          sq: [[0, 0], [0.28, -0.06], [0.46, 0.05], [0.62, 0], [0.8, 0]]
-        }, { commit: true, face: [[0.32, "happy"], [0.74, null]] });
-      }
-    };
-    blinkClip = (double = false) => clip(double ? 0.5 : 0.26, {
-      lid: double ? [[0, 0], [0.065, 1, "in"], [0.1, 1, "linear"], [0.2, 0, "out"], [0.27, 0, "linear"], [0.33, 1, "in"], [0.36, 1, "linear"], [0.5, 0, "out"]] : [[0, 0], [0.07, 1, "in"], [0.11, 1, "linear"], [0.26, 0, "out"]],
-      pupil: double ? [[0, 0], [0.2, 0.03], [0.27, 0], [0.45, 0.03], [0.5, 0]] : [[0, 0], [0.2, 0.03], [0.26, 0]]
-    });
-  }
-});
-
-// src/client/avatar/face.js
-function mixEye(a, b2, t2) {
-  if (t2 <= 0) return a;
-  if (t2 >= 1) return b2;
-  if (a.kind !== "capsule" || b2.kind !== "capsule") return t2 < 0.5 ? a : b2;
-  const out = { kind: "capsule" };
-  for (const key of Object.keys(CAPSULE)) if (key !== "kind") out[key] = lerp(a[key], b2[key], t2);
-  return out;
-}
-function capsule(W, H) {
-  const r = W / 2;
-  const a = Math.max(0, H / 2 - r);
-  const ry2 = Math.min(r, H / 2);
-  const points = [];
-  for (let i = 0; i <= CAP_POINTS; i += 1) {
-    const angle = Math.PI + Math.PI * i / CAP_POINTS;
-    points.push(Math.cos(angle) * r, -a + Math.sin(angle) * ry2);
-  }
-  for (let i = 1; i < SIDE_POINTS; i += 1) points.push(r, -a + 2 * a * i / SIDE_POINTS);
-  for (let i = 0; i <= CAP_POINTS; i += 1) {
-    const angle = Math.PI * i / CAP_POINTS;
-    points.push(Math.cos(angle) * r, a + Math.sin(angle) * ry2);
-  }
-  for (let i = 1; i < SIDE_POINTS; i += 1) points.push(-r, a - 2 * a * i / SIDE_POINTS);
-  return points;
-}
-function liddedEye(w, h117, top, bottom) {
-  const r = w / 2;
-  const a = Math.max(0, h117 / 2 - r);
-  const ry2 = Math.min(r, h117 / 2);
-  const deepest = (lid) => [-r, 0, r].map((x) => lid.at(x));
-  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h117 / 2)) : 0;
-  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h117 / 2 - Math.min(...deepest(bottom)))) : 0;
-  const body = (x, y) => a > 0 ? Math.hypot(x, Math.max(Math.abs(y) - a, 0)) - r : (Math.hypot(x / r, y / ry2) - 1) * ry2;
-  const inside = (x, y) => {
-    let d = body(x, y);
-    if (top) d = smoothMax(d, top.distance(x, y, 1), kTop);
-    if (bottom) d = smoothMax(d, bottom.distance(x, y, -1), kBottom);
-    return d;
-  };
-  const upper = top ? Math.max(-h117 / 2, top.at(0)) : -h117 / 2;
-  const lower = bottom ? Math.min(h117 / 2, bottom.at(0)) : h117 / 2;
-  const cy = (upper + lower) / 2;
-  const reach = Math.hypot(w, h117);
-  const points = [];
-  for (let i = 0; i < EYE_POINTS; i += 1) {
-    const angle = Math.PI + 2 * Math.PI * i / EYE_POINTS;
-    const dx = Math.cos(angle);
-    const dy = Math.sin(angle);
-    const t2 = edgeAlong((s) => inside(dx * s, cy + dy * s), reach);
-    points.push(dx * t2, cy + dy * t2);
-  }
-  return points;
-}
-function edgeAlong(f, reach) {
-  let lo = 0, hi = reach;
-  let flo = f(lo), fhi = f(hi);
-  if (flo >= 0) return 0;
-  let t2 = hi;
-  let last = 0;
-  for (let i = 0; i < 24; i += 1) {
-    t2 = (lo * fhi - hi * flo) / (fhi - flo);
-    const ft = f(t2);
-    if (Math.abs(ft) < 1e-4) break;
-    if (ft < 0) {
-      lo = t2;
-      flo = ft;
-      if (last < 0) fhi /= 2;
-      last = -1;
-    } else {
-      hi = t2;
-      fhi = ft;
-      if (last > 0) flo /= 2;
-      last = 1;
-    }
-  }
-  return t2;
-}
-function lidOf(y0, slope, bow, width) {
-  const at2 = (x) => {
-    const k = 2 * x / width;
-    return y0 + slope * x - bow * Math.max(0, 1 - k * k);
-  };
-  const tilt = (x) => {
-    const k = 2 * x / width;
-    return slope + (Math.abs(k) < 1 ? 8 * bow * x / (width * width) : 0);
-  };
-  return { at: at2, distance: (x, y, side2) => side2 * (at2(x) - y) / Math.hypot(1, tilt(x)) };
-}
-function smoothMax(a, b2, k) {
-  if (k <= 0) return Math.max(a, b2);
-  const h117 = Math.max(k - Math.abs(a - b2), 0) / k;
-  return Math.max(a, b2) + h117 * h117 * k / 4;
-}
-function stroke(centerline, width, out) {
-  const n = centerline.length / 2;
-  const left = [];
-  const right = [];
-  const half = width / 2;
-  for (let i = 0; i < n; i += 1) {
-    const i0 = Math.max(0, i - 1);
-    const i1 = Math.min(n - 1, i + 1);
-    let tx = centerline[i1 * 2] - centerline[i0 * 2];
-    let ty = centerline[i1 * 2 + 1] - centerline[i0 * 2 + 1];
-    const l = Math.hypot(tx, ty) || 1;
-    tx /= l;
-    ty /= l;
-    const x = centerline[i * 2];
-    const y = centerline[i * 2 + 1];
-    left.push(x - ty * half, y + tx * half);
-    right.push(x + ty * half, y - tx * half);
-  }
-  const points = [...left];
-  const cap = (cx, cy, from) => {
-    for (let k = 1; k < 8; k += 1) {
-      const angle = from - Math.PI * k / 8;
-      points.push(cx + Math.cos(angle) * half, cy + Math.sin(angle) * half);
-    }
-  };
-  const ex = centerline[(n - 1) * 2], ey = centerline[(n - 1) * 2 + 1];
-  cap(ex, ey, Math.atan2(left[left.length - 1] - ey, left[left.length - 2] - ex));
-  for (let i = n - 1; i >= 0; i -= 1) points.push(right[i * 2], right[i * 2 + 1]);
-  const sx = centerline[0], sy = centerline[1];
-  cap(sx, sy, Math.atan2(right[1] - sy, right[0] - sx));
-  out.push(points);
-}
-function quadratic(x0, y0, cx, cy, x1, y1, steps = 10) {
-  const points = [];
-  for (let i = 0; i <= steps; i += 1) {
-    const t2 = i / steps;
-    const m = 1 - t2;
-    points.push(m * m * x0 + 2 * m * t2 * cx + t2 * t2 * x1, m * m * y0 + 2 * m * t2 * cy + t2 * t2 * y1);
-  }
-  return points;
-}
-function eyePolygons(shape, W, H, side2, closed = 0) {
-  const out = [];
-  if (shape.kind === "capsule") {
-    const w = W * shape.w;
-    const h117 = H * shape.h;
-    const inner = -side2;
-    const top = shape.top > 0 ? lidOf(-h117 / 2 + shape.top * h117, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
-    const bottom = shape.bottom > 0 ? lidOf(h117 / 2 - shape.bottom * h117, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h117, w) : null;
-    const points = top || bottom ? liddedEye(w, h117, top, bottom) : capsule(w, h117);
-    for (let i = 0; i < points.length; i += 2) {
-      points[i] += shape.dx * W;
-      points[i + 1] += shape.dy * H;
-    }
-    out.push(points);
-  } else if (shape.curve === "arch") {
-    stroke(quadratic(-0.6 * W, 0.1 * H, 0, -0.3 * H, 0.6 * W, 0.1 * H, 14), 0.48 * W, out);
-  } else if (shape.curve === "rest") {
-    stroke(quadratic(-0.58 * W, 0.02 * H, 0, 0.26 * H, 0.58 * W, 0.02 * H), 0.38 * W, out);
-  } else if (shape.curve === "cross") {
-    const r = 0.62 * W;
-    stroke([-r, -r, r, r], 0.36 * W, out);
-    stroke([-r, r, r, -r], 0.36 * W, out);
-  }
-  if (closed > 0) {
-    let top = Infinity;
-    let bottom = -Infinity;
-    for (const points of out) for (let i = 1; i < points.length; i += 2) {
-      top = Math.min(top, points[i]);
-      bottom = Math.max(bottom, points[i]);
-    }
-    const height = bottom - top;
-    const pivot = top + height * 0.62;
-    const slit = Math.min(1, 0.2 * W / Math.max(height, 1e-6));
-    const k = 1 - Math.min(1, closed) * (1 - slit);
-    for (const points of out) for (let i = 1; i < points.length; i += 2) points[i] = pivot + (points[i] - pivot) * k;
-  }
-  return out;
-}
-var CAPSULE, eye, both, FACES, FACE_NAMES, lerp, blendable, CAP_POINTS, SIDE_POINTS, LID_ROUND, EYE_POINTS;
-var init_face = __esm({
-  "src/client/avatar/face.js"() {
-    CAPSULE = { kind: "capsule", w: 1, h: 1, dx: 0, dy: 0, top: 0, topTilt: 0, bottom: 0, bottomTilt: 0, bottomCurve: 0 };
-    eye = (shape) => ({ ...CAPSULE, ...shape });
-    both = (shape) => [eye(shape), eye(shape)];
-    FACES = {
-      neutral: both({}),
-      // Attention: a little bigger, as when someone looks up at you.
-      wide: both({ w: 1.1, h: 1.12 }),
-      // Surprise pops wider still; the engine plays it short.
-      surprised: both({ w: 1.2, h: 1.2 }),
-      // Calm concentration: the upper lids come down to a level line.
-      focus: both({ top: 0.3, h: 0.98 }),
-      // Pondering: lower lids raised, the far eye a touch narrower.
-      think: [eye({ bottom: 0.2, bottomTilt: 8, top: 0.06 }), eye({ bottom: 0.26, bottomTilt: 8, top: 0.16 })],
-      // Inspecting something: one eye opens, the other narrows.
-      curious: [eye({ w: 1.08, h: 1.1 }), eye({ w: 0.92, h: 0.86, top: 0.18, topTilt: -8 })],
-      // At ease: softer, shorter eyes that sit a little low, the lower lids bowed up.
-      content: both({ w: 1.08, h: 0.7, dy: 0.08, bottom: 0.08, bottomCurve: 0.06 }),
-      // Drowsy: heavy lids that droop to the outside.
-      sleepy: both({ top: 0.58, topTilt: 10 }),
-      // Sorry or unsure: the inner corners rise.
-      worried: both({ top: 0.24, topTilt: 18, h: 0.95 }),
-      // Set on a task: the inner corners drop.
-      determined: both({ top: 0.28, topTilt: -16 }),
-      // Closed and happy: upturned arcs.
-      happy: [{ kind: "stroke", curve: "arch" }, { kind: "stroke", curve: "arch" }],
-      // Closed and at rest: gentle downturned arcs.
-      asleep: [{ kind: "stroke", curve: "rest" }, { kind: "stroke", curve: "rest" }],
-      wink: [{ kind: "stroke", curve: "arch" }, eye({ w: 1.04, h: 1.04 })],
-      // Pretending to sleep: one eye open a crack.
-      peek: [{ kind: "stroke", curve: "rest" }, eye({ w: 0.96, top: 0.46, topTilt: 4, bottom: 0.06, bottomCurve: 0.03 })],
-      dizzy: [{ kind: "stroke", curve: "cross" }, { kind: "stroke", curve: "cross" }]
-    };
-    FACE_NAMES = Object.keys(FACES);
-    lerp = (a, b2, t2) => a + (b2 - a) * t2;
-    blendable = (a, b2) => a.every((shape, index) => shape.kind === "capsule" && b2[index].kind === "capsule");
-    CAP_POINTS = 16;
-    SIDE_POINTS = 8;
-    LID_ROUND = 0.6;
-    EYE_POINTS = 56;
-  }
-});
-
-// src/client/avatar/states.js
-var STATES, STATE_ALIASES, stateName;
-var init_states = __esm({
-  "src/client/avatar/states.js"() {
-    STATES = {
-      idle: {
-        face: "neutral",
-        pose: {},
-        idle: { bag: { glance: 4, lookAround: 2, checkIn: 2, sway: 2, breathe: 2, stretch: 1, hop: 1, peek: 1, twirl: 0.5 }, gap: [3.5, 9] },
-        blink: [2.4, 6.4]
-      },
-      thinking: {
-        face: "think",
-        pose: { pitch: -7, roll: 7, gx: 0.3, gy: -0.65 },
-        loop: { bag: { ponder: 2, ponderSwap: 1.5, hmm: 0.5 }, gap: [0.2, 0.9] },
-        compact: { bag: { ponder: 1, ponderSwap: 1 }, gap: [0.2, 0.9] },
-        blink: [3, 7],
-        accent: "dots"
-      },
-      searching: {
-        face: "curious",
-        pose: { pitch: 4 },
-        loop: { bag: { scan: 3, peer: 1, sniff: 1 }, gap: [0.1, 0.6] },
-        compact: { bag: { scan: 1 }, gap: [0.2, 0.8] },
-        blink: [2.5, 5]
-      },
-      working: {
-        face: "focus",
-        pose: { pitch: 6, gy: 0.35 },
-        loop: { bag: { type: 4, read: 2, nodWork: 1, bob: 1 }, gap: [0, 0.35] },
-        compact: { bag: { type: 2, bob: 1 }, gap: [0.1, 0.6] },
-        blink: [2.5, 6]
-      },
-      sending: {
-        face: "determined",
-        pose: {},
-        enter: { dash: 1 },
-        loop: { bag: { dash: 1 }, gap: [0.4, 1] },
-        blink: [3, 6]
-      },
-      relaying: {
-        face: "neutral",
-        pose: {},
-        loop: { bag: { relay: 1 }, gap: [0.2, 0.8] },
-        blink: [3, 6]
-      },
-      // Waiting for work it handed on: taps its foot, and looks over to where the work went.
-      waiting: {
-        face: "neutral",
-        pose: { roll: -2 },
-        loop: { bag: { tap: 2, patient: 2, sigh: 1 }, gap: [1, 2.6] },
-        compact: { bag: { tap: 1, patient: 1 }, gap: [1, 2.6] },
-        blink: [2, 5]
-      },
-      // Background tasks run while its chat is idle: working's nod at half the pace.
-      background: {
-        face: "neutral",
-        pose: { pitch: 3, gy: 0.3 },
-        loop: { bag: { hum: 1 }, gap: [0.9, 1.8] },
-        blink: [2.5, 6]
-      },
-      // Needs your answer: sits up, eyes wide and on you, and hops to catch your eye every
-      // few seconds until you answer, at every motion level.
-      alert: {
-        face: "wide",
-        pose: { pitch: -5, y: -1, scale: 0.03 },
-        enter: { attention: 1 },
-        loop: { bag: { call: 1 }, gap: [2.4, 4.2] },
-        blink: [2, 4.5]
-      },
-      // The last turn failed: slumped and worried, it shakes its head now and then until a
-      // turn goes through.
-      failed: {
-        face: "worried",
-        pose: { pitch: 8, y: 2.5, roll: -6, sq: 0.04 },
-        enter: { slump: 1 },
-        loop: { bag: { shake: 2, slump: 1 }, gap: [2.6, 4.6] },
-        compact: { bag: { shake: 1 }, gap: [2.6, 4.6] },
-        blink: [3, 7]
-      },
-      done: {
-        face: "happy",
-        pose: {},
-        enter: { celebrate: 1, nodHappy: 2, hopHappy: 2 },
-        compactEnter: { nodHappy: 1, hopHappy: 1 },
-        next: "idle",
-        hold: 1.6,
-        blink: false
-      },
-      // Finished with a reply you have not read: a soft smile, nothing more (the row's
-      // unread dot says the rest).
-      replied: {
-        face: "content",
-        pose: {},
-        blink: [3, 7]
-      },
-      sleeping: {
-        face: "asleep",
-        pose: { pitch: 9, roll: -6, y: 1.5, sq: 0.03 },
-        loop: { bag: { breathe: 1 }, gap: [0.3, 0.8] },
-        blink: false,
-        accent: "z",
-        settle: 0.35
-      }
-    };
-    STATE_ALIASES = { orbit: "relaying" };
-    stateName = (name) => Object.hasOwn(STATES, name) ? name : STATE_ALIASES[name] ?? "idle";
-  }
-});
-
-// src/client/avatar/engine.js
-function random(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = a + 1831565813 | 0;
-    let t2 = Math.imul(a ^ a >>> 15, 1 | a);
-    t2 = t2 + Math.imul(t2 ^ t2 >>> 7, 61 | t2) ^ t2;
-    return ((t2 ^ t2 >>> 14) >>> 0) / 4294967296;
-  };
-}
-var SPRINGS, lodOf, FACE_BLEND, ONE_SHOT, ACCENT_RUN, Z_RUN, SWAP_CLOSE, POKE_WINDOW, SNEAK_FIRST, SNEAK_DEEPER, REST_GAP, AMBIENT, Avatar, clamp, ease;
-var init_engine = __esm({
-  "src/client/avatar/engine.js"() {
-    init_clips();
-    init_face();
-    init_states();
-    SPRINGS = {
-      x: [13, 0.7],
-      y: [13, 0.7],
-      yaw: [9, 0.78],
-      pitch: [11, 0.75],
-      roll: [11, 0.7],
-      sq: [16, 0.42],
-      scale: [14, 0.6],
-      gx: [30, 0.9],
-      gy: [30, 0.9],
-      lid: [22, 1],
-      pupil: [18, 0.55]
-    };
-    lodOf = (size) => size >= 48 ? "hero" : size >= 28 ? "row" : "chip";
-    FACE_BLEND = 0.22;
-    ONE_SHOT = { sparkle: 1.1, confetti: 1.7 };
-    ACCENT_RUN = 600;
-    Z_RUN = 8;
-    SWAP_CLOSE = 0.075;
-    POKE_WINDOW = 1.6;
-    SNEAK_FIRST = [7, 14];
-    SNEAK_DEEPER = 1.7;
-    REST_GAP = [4, 7];
-    AMBIENT = /* @__PURE__ */ new Set(["idle", "sleeping"]);
-    Avatar = class {
-      constructor({ seed = 1, size = 36, live = false, tier = "normal", effects = "full", state = "idle" } = {}) {
-        this.rng = random(seed);
-        this.time = 0;
-        this.size = size;
-        this.lod = lodOf(size);
-        this.live = live;
-        this.tier = tier;
-        this.effects = effects;
-        this.springs = Object.fromEntries(CHANNELS.map((name) => [name, { x: 0, v: 0, target: 0 }]));
-        this.springs.scale.x = 0;
-        this.clips = [];
-        this.frame = { face: FACES.neutral, closed: [0, 0], accent: null };
-        for (const name of CHANNELS) this.frame[name] = 0;
-        this.face = { from: FACES.neutral, to: FACES.neutral, mix: 1, name: "neutral", swap: null };
-        this.override = { face: null, faceUntil: 0, pose: null };
-        this.gazeTarget = null;
-        this.petting = null;
-        this.pokes = { count: 0, last: -Infinity };
-        this.saccade = { gx: 0, gy: 0, until: 0, next: 0 };
-        this.dozing = false;
-        this.resting = false;
-        this.state = null;
-        this.setState(state, { instant: true });
-      }
-      get still() {
-        return this.effects === "off";
-      }
-      get calm() {
-        return this.effects !== "full";
-      }
-      // Whether the mark answers the pointer (petting, following it).
-      get follows() {
-        return !this.calm && this.tier !== "quiet";
-      }
-      // Whether the frame is the flat art: nothing playing, every channel at zero, and open
-      // neutral eyes, now and on the next tick. Until a mark leaves this pose it needs no model.
-      get atRest() {
-        if (this.clips.length > 0 || this.frame.accent || this.face.swap || this.face.mix < 1 || this.face.name !== "neutral" || this.faceWanted() !== "neutral") return false;
-        for (const name of CHANNELS) {
-          const spring2 = this.springs[name];
-          if (spring2.x !== 0 || spring2.v !== 0 || spring2.target !== 0) return false;
-        }
-        return true;
-      }
-      setOptions({ size, live, tier, effects }) {
-        if (size !== void 0) {
-          this.size = size;
-          this.lod = lodOf(size);
-        }
-        if (live !== void 0) this.live = live;
-        if (tier !== void 0) this.tier = tier;
-        if (effects !== void 0) this.effects = effects;
-        if (this.still) this.clips = [];
-        if (!this.follows) {
-          this.gazeTarget = null;
-          this.petting = null;
-        }
-        if (this.calm && this.frame.accent && !ONE_SHOT[this.frame.accent.kind]) this.frame.accent = null;
-        if (!Number.isFinite(this.nextLoop)) this.nextLoop = this.time + 0.3;
-        this.retarget();
-      }
-      // ---- State.
-      setState(name, { instant = false } = {}) {
-        const next = stateName(name);
-        if (next === this.state && !instant) return;
-        const was = this.state;
-        this.state = next;
-        this.stateSince = this.time;
-        const def = STATES[next];
-        for (const play of this.clips) if (!play.commit && !play.blink) play.fade = -1;
-        if (was === "sleeping" && next !== "sleeping" && !this.still) this.play("wake");
-        if (next === "sleeping") this.sneak = { wait: SNEAK_FIRST[0] + this.rng() * (SNEAK_FIRST[1] - SNEAK_FIRST[0]), at: 0 };
-        if (!this.still && !instant) {
-          const enter = this.lod === "chip" && def.compactEnter ? def.compactEnter : def.enter;
-          if (enter) this.play(this.draw(enter));
-        }
-        this.nextLoop = this.time + (def.enter ? 0.6 : 0.15 + this.rng() * 0.4);
-        this.nextBlink = this.time + 0.6 + this.rng() * 1.6;
-        this.retarget();
-        if (instant) this.snap();
-      }
-      // Dozing: a resting mark nods off after a long while without input, and wakes on input.
-      doze(on) {
-        if (on === this.dozing) return;
-        this.dozing = on;
-        if (on && this.state === "idle") this.setState("sleeping");
-        else if (!on && this.state === "sleeping") this.setState("idle");
-      }
-      // ---- Actions.
-      play(name, options = {}) {
-        const make = CLIPS[name];
-        if (!make || this.still) return null;
-        const clip3 = make(this.rng);
-        const play = { name, clip: clip3, t: 0, weight: 1, fade: 0, commit: !!clip3.commit, blink: false, ...options };
-        this.clips.push(play);
-        if (clip3.accent && this.lod !== "chip") this.burst(clip3.accent);
-        return play;
-      }
-      // A one-shot accent, each with its own seed. Confetti thrown while some is still in
-      // the air joins it, so the first burst falls on instead of vanishing.
-      burst(kind) {
-        const seed = Math.floor(this.rng() * 2 ** 31);
-        const accent = this.frame.accent;
-        if (kind === "confetti" && accent?.kind === "confetti") accent.bursts.push({ at: accent.t, seed });
-        else this.frame.accent = kind === "confetti" ? { kind, t: 0, bursts: [{ at: 0, seed }] } : { kind, t: 0, seed };
-      }
-      blink(double = this.rng() < 0.18) {
-        if (this.still) return;
-        const shape = this.shownFace();
-        if (shape.some((eye2) => eye2.kind !== "capsule")) return;
-        this.clips.push({ name: "blink", clip: blinkClip(double), t: 0, weight: 1, fade: 0, commit: true, blink: true });
-      }
-      // Holds an expression for `hold` seconds (Infinity until cleared with null).
-      setFace(name, hold = 1.6) {
-        this.override.face = name && FACES[name] ? name : null;
-        this.override.faceUntil = this.time + hold;
-      }
-      // Looks somewhere for a while: eyes go first, the head follows.
-      look(gx, gy, hold = 1.2) {
-        if (this.calm) return;
-        this.saccade = { gx: clamp(gx, -1, 1), gy: clamp(gy, -1, 1), until: this.time + hold, next: this.time + hold + 2 };
-        this.retarget();
-      }
-      // Follows a point: {x, y} from the mark's middle in mark radii, or null to stop.
-      gaze(point) {
-        this.gazeTarget = point && this.follows ? point : null;
-        this.retarget();
-      }
-      // Petting: the pointer rests on the mark. `side` is where the pointer sits (-1 left).
-      pet(on, side2 = 1) {
-        const allowed2 = on && this.follows;
-        if (!!this.petting === allowed2) return;
-        this.petting = allowed2 ? { since: this.time, side: side2 < 0 ? -1 : 1 } : null;
-        if (!allowed2) {
-          for (const play of this.clips) if (play.name === "nuzzle") play.fade = -1;
-          this.blink(false);
-        }
-        this.nextLoop = this.time + 0.25;
-        this.retarget();
-      }
-      // A click: each quick poke goes one step further, from a bounce to a dizzy spell.
-      poke() {
-        if (this.still || this.tier === "quiet") return;
-        if (this.clips.some((play) => play.commit && !play.blink && play.name.startsWith("poke"))) return;
-        const quick = this.time - this.pokes.last < POKE_WINDOW;
-        this.pokes.count = quick ? this.pokes.count + 1 : 1;
-        this.pokes.last = this.time;
-        if (this.calm) {
-          this.play("pokeBounce");
-          return;
-        }
-        const step = ["pokeBounce", "pokeSpin", "pokeSpin2"][this.pokes.count - 1];
-        if (step) this.play(step);
-        else {
-          this.play("dizzy");
-          this.pokes.count = 0;
-        }
-      }
-      // ---- Running.
-      // Moves time on by dt seconds. Returns whether the frame changed: anything moving, or,
-      // with motion off, a face or pose that switched in place. A mark whose frame did not
-      // change can stop asking for frames until `wakeIn()`.
-      tick(dt) {
-        dt = Math.max(dt, 0);
-        if (dt > 0.1) {
-          if (this.settled) this.time += dt - 0.1;
-          dt = 0.1;
-        }
-        this.time += dt;
-        const def = STATES[this.state];
-        if (this.override.face && this.time >= this.override.faceUntil) this.override.face = null;
-        if (def.next && this.time - this.stateSince >= def.hold && !this.clips.some((play) => play.commit && !play.blink)) this.setState(def.next);
-        this.schedule();
-        let moving = false;
-        let changed = false;
-        const settle = STATES[this.state].settle ?? 1;
-        for (const name of CHANNELS) {
-          const spring2 = this.springs[name];
-          if (this.still) {
-            if (spring2.x !== spring2.target) changed = true;
-            spring2.x = spring2.target;
-            spring2.v = 0;
-            continue;
-          }
-          const [w0, zeta] = SPRINGS[name];
-          const w = w0 * settle;
-          let rest = dt;
-          while (rest > 0) {
-            const h117 = Math.min(rest, 1 / 240);
-            const a = w * w * (spring2.target - spring2.x) - 2 * zeta * w * spring2.v;
-            spring2.v += a * h117;
-            spring2.x += spring2.v * h117;
-            rest -= h117;
-          }
-          if (Math.abs(spring2.target - spring2.x) > 1e-3 || Math.abs(spring2.v) > 1e-3) moving = true;
-          else {
-            spring2.x = spring2.target;
-            spring2.v = 0;
-          }
-        }
-        const out = {};
-        for (const name of CHANNELS) out[name] = this.springs[name].x;
-        let clipFace = null;
-        let blinks = 0;
-        for (const play of this.clips) {
-          play.t += dt;
-          if (play.fade < 0) play.weight = Math.max(0, play.weight - dt / 0.25);
-          const { clip: clip3 } = play;
-          const t2 = Math.min(play.t, clip3.dur);
-          for (const [name, keys] of Object.entries(clip3.tracks)) out[name] += sampleTrack(keys, t2) * play.weight;
-          if (clip3.face) {
-            for (const [at2, face] of clip3.face) if (t2 >= at2) clipFace = face === null ? void 0 : face;
-          }
-          if (clip3.blink) {
-            for (const at2 of clip3.blink) if (!play.blinked?.includes(at2) && t2 >= at2) {
-              (play.blinked ??= []).push(at2);
-              blinks += 1;
-            }
-          }
-          moving = true;
-        }
-        this.clips = this.clips.filter((play) => play.t < play.clip.dur && play.weight > 0);
-        if (blinks > 0) this.blink(false);
-        if (this.updateFace(clipFace ?? this.faceWanted(), dt)) changed = true;
-        if (this.face.mix < 1 || this.face.swap) moving = true;
-        let swapLid = 0;
-        if (this.face.swap) {
-          const s = this.face.swap;
-          s.t += dt;
-          swapLid = s.t < SWAP_CLOSE ? s.t / SWAP_CLOSE : Math.max(0, 1 - (s.t - SWAP_CLOSE) / 0.16);
-          if (!s.done && s.t >= SWAP_CLOSE) {
-            this.face.from = FACES[s.name];
-            this.face.to = FACES[s.name];
-            this.face.mix = 1;
-            s.done = true;
-          }
-          if (s.t >= SWAP_CLOSE + 0.16) this.face.swap = null;
-        }
-        const closed = clamp(out.lid + swapLid, 0, 1);
-        Object.assign(this.frame, out, {
-          face: this.shownFace(),
-          closed: [closed, closed],
-          pupil: out.pupil
-        });
-        const held = STATES[this.state].accent;
-        let accent = this.frame.accent;
-        if (accent && !ONE_SHOT[accent.kind] && (accent.kind !== held || this.calm)) accent = this.frame.accent = null;
-        if (!accent && held && this.lod === "hero" && !this.calm) accent = this.frame.accent = { kind: held, t: 0 };
-        if (accent) {
-          if (ONE_SHOT[accent.kind]) {
-            accent.t += dt;
-            const life = ONE_SHOT[accent.kind];
-            const bursts = accent.bursts;
-            if (bursts) while (bursts.length > 0 && accent.t - bursts[0].at > life) bursts.shift();
-            if (bursts ? bursts.length === 0 : accent.t > life) this.frame.accent = null;
-            moving = true;
-          } else if ((!this.resting || accent.kind === "z" && accent.t < Z_RUN) && accent.t < ACCENT_RUN) {
-            accent.t += dt;
-            moving = true;
-          }
-        }
-        this.settled = !moving;
-        return moving || changed;
-      }
-      // Seconds until the next thing this mark will do on its own.
-      wakeIn() {
-        if (this.clips.length > 0 || this.face.swap || this.face.mix < 1) return 0;
-        const times = [];
-        const def = STATES[this.state];
-        if (def.next) times.push(this.stateSince + def.hold);
-        if (this.override.face) times.push(this.override.faceUntil);
-        if (this.sneaks()) times.push(this.sneakAt());
-        if (this.still) return Math.max(0, Math.min(...times) - this.time);
-        if (this.resting) {
-          if (this.stateLoop(def)) times.push(this.nextLoop);
-          return Math.max(0, Math.min(...times.filter(Number.isFinite)) - this.time);
-        }
-        if (this.loopOf(def)) times.push(this.nextLoop);
-        if (this.blinks()) times.push(this.nextBlink);
-        if (this.glances()) times.push(this.saccade.until > this.time ? this.saccade.until : this.saccade.next);
-        return Math.max(0, Math.min(...times.filter(Number.isFinite)) - this.time);
-      }
-      // Resting: nobody has touched the window for a while. Moves under way finish. A state
-      // keeps showing what the Bot is doing, a move every REST_GAP seconds, also under a
-      // pointer left on the mark: someone glancing at the screen to see how the work goes is
-      // not touching anything. Idle and asleep hold still; fidgets, glances, blinks and
-      // petting wait for input.
-      rest(on) {
-        const changed = this.resting !== on;
-        this.resting = on;
-        if (changed && this.petting) this.retarget();
-        if (!on) {
-          this.nextLoop = Math.min(this.nextLoop, this.time + 0.4 + this.rng() * 1.2);
-          this.nextBlink = Math.min(this.nextBlink, this.time + 0.3 + this.rng());
-        }
-      }
-      // ---- Inside.
-      schedule() {
-        if (this.still) return;
-        const def = STATES[this.state];
-        if (this.sneaks() && this.time >= this.sneakAt() && !this.clips.some((play) => !play.blink)) {
-          this.play("sneak");
-          this.sneak = { wait: this.sneak.wait * SNEAK_DEEPER, at: this.time };
-        }
-        if (this.resting) {
-          this.loopOn(def, this.stateLoop(def), REST_GAP);
-          return;
-        }
-        if (this.blinks() && this.time >= this.nextBlink) {
-          this.blink();
-          this.nextBlink = this.time + def.blink[0] + this.rng() * (def.blink[1] - def.blink[0]);
-        }
-        if (this.glances()) {
-          const s = this.saccade;
-          if (s.until > 0 && this.time >= s.until) {
-            s.until = 0;
-            s.gx = 0;
-            s.gy = 0;
-            this.retarget();
-          }
-          if (s.until === 0 && this.time >= s.next) {
-            s.gx = (this.rng() * 2 - 1) * 0.3;
-            s.gy = (this.rng() * 2 - 1) * 0.18;
-            s.until = this.time + 0.5 + this.rng() * 1.3;
-            s.next = s.until + 2.5 + this.rng() * 4;
-            this.retarget();
-          }
-        }
-        const loop2 = this.loopOf(def);
-        this.loopOn(def, loop2, loop2?.gap);
-      }
-      // Plays the next clip of `loop` once its time has come, `gap` seconds [min, max] after
-      // the last one ends.
-      loopOn(def, loop2, gap) {
-        if (this.time < this.nextLoop) return;
-        if (this.clips.some((play) => !play.blink && play.weight >= 1)) return;
-        if (!loop2) {
-          this.nextLoop = this.petted || def.next ? this.time + 0.5 : Infinity;
-          return;
-        }
-        this.play(this.draw(loop2.bag));
-        const dur = this.clips.at(-1)?.clip.dur ?? 0;
-        this.nextLoop = this.time + dur + gap[0] + this.rng() * (gap[1] - gap[0]);
-      }
-      // Blinks are part of every state's motion (they repeat, so reduced motion has none);
-      // at rest only a lively mark blinks.
-      blinks() {
-        const def = STATES[this.state];
-        return !!def.blink && !this.calm && (!AMBIENT.has(this.state) || this.petted || this.live && this.tier === "lively");
-      }
-      // Peeks while asleep, on large lively marks (only they doze off).
-      sneaks() {
-        return this.state === "sleeping" && !!this.sneak && this.live && this.tier === "lively" && !this.calm && this.lod !== "chip";
-      }
-      sneakAt() {
-        return (this.sneak.at || this.stateSince) + this.sneak.wait;
-      }
-      // Small glances while resting, on large lively marks.
-      glances() {
-        return this.state === "idle" && this.live && this.tier === "lively" && !this.calm && this.lod !== "chip" && !this.gazeTarget && !this.petted;
-      }
-      loopOf(def) {
-        if (this.calm) return null;
-        if (this.petted) return { bag: { nuzzle: 1 }, gap: [0.05, 0.3] };
-        const own = this.stateLoop(def);
-        if (own) return own;
-        if (def.lively && this.tier === "lively") return def.lively;
-        if (def.idle && this.live && this.tier === "lively" && this.lod !== "chip") return def.idle;
-        return null;
-      }
-      // Petting counts while someone is around: a pointer left on the mark of a resting
-      // window is nobody's hand, so the mark shows its state, face and pose.
-      get petted() {
-        return !!this.petting && !this.resting;
-      }
-      // The moves that show what the Bot is doing: they play at every motion level, and on
-      // through a resting window, also under a pointer left on the mark. Idle and asleep
-      // show nothing going on, so a resting window holds them still.
-      stateLoop(def) {
-        if (this.calm) return null;
-        if (this.resting ? AMBIENT.has(this.state) : this.petted) return null;
-        return this.lod === "chip" && def.compact || def.loop || null;
-      }
-      // A weighted draw that avoids playing the same clip twice in a row.
-      draw(bag) {
-        const entries2 = Object.entries(bag).filter(([name]) => CLIPS[name]);
-        const pool = entries2.length > 1 ? entries2.filter(([name]) => name !== this.lastDrawn) : entries2;
-        const total = pool.reduce((sum, [, weight]) => sum + weight, 0);
-        let pick2 = this.rng() * total;
-        for (const [name, weight] of pool) {
-          pick2 -= weight;
-          if (pick2 <= 0) {
-            this.lastDrawn = name;
-            return name;
-          }
-        }
-        this.lastDrawn = pool[pool.length - 1]?.[0];
-        return this.lastDrawn;
-      }
-      retarget() {
-        const pose = STATES[this.state].pose;
-        const target = Object.fromEntries(CHANNELS.map((name) => [name, pose[name] ?? 0]));
-        const g = this.gazeTarget;
-        if (g) {
-          const fx = clamp(g.x / 2.5, -1, 1);
-          const fy = clamp(g.y / 2.5, -1, 1);
-          target.gx = fx;
-          target.gy = fy * 0.85;
-          target.x += fx * 1.4;
-          target.roll -= fx * 3;
-          target.pitch += fy * 3;
-        } else if (this.saccade.until > this.time) {
-          target.gx += this.saccade.gx;
-          target.gy += this.saccade.gy;
-        }
-        if (this.petted) {
-          target.x = (pose.x ?? 0) + this.petting.side * 1.2;
-          target.roll = (pose.roll ?? 0) - this.petting.side * 5;
-          target.pitch -= 2;
-          target.sq += 0.03;
-          target.gx = 0;
-          target.gy = 0;
-        }
-        if (this.state === "sleeping" || this.state === "done") {
-          target.gx = pose.gx ?? 0;
-          target.gy = pose.gy ?? 0;
-        }
-        for (const name of CHANNELS) this.springs[name].target = target[name];
-      }
-      snap() {
-        for (const name of CHANNELS) {
-          const s = this.springs[name];
-          s.x = s.target;
-          s.v = 0;
-        }
-        const face = FACES[STATES[this.state].face];
-        this.face = { from: face, to: face, mix: 1, name: STATES[this.state].face, swap: null };
-      }
-      // The face the mark is going to, clips aside: a held face over petting over the state's.
-      faceWanted() {
-        if (this.override.face && this.time < this.override.faceUntil) return this.override.face;
-        if (this.petted) return this.time - this.petting.since > 0.35 ? "happy" : "content";
-        return STATES[this.state].face;
-      }
-      shownFace() {
-        const { from, to, mix } = this.face;
-        return mix >= 1 ? to : [mixEye(from[0], to[0], ease(mix)), mixEye(from[1], to[1], ease(mix))];
-      }
-      // Moves the face toward `name`; returns whether it set out for a new one.
-      updateFace(name, dt) {
-        const face = this.face;
-        const fresh = name !== face.name;
-        if (fresh) {
-          const target = FACES[name] ?? FACES.neutral;
-          const shown = this.shownFace();
-          face.name = name;
-          if (this.still) {
-            face.from = target;
-            face.to = target;
-            face.mix = 1;
-            face.swap = null;
-          } else if (blendable(shown, target)) {
-            face.from = shown;
-            face.to = target;
-            face.mix = 0;
-            face.swap = null;
-          } else {
-            face.swap = { name, t: 0, done: false };
-            face.from = shown;
-            face.to = shown;
-            face.mix = 1;
-          }
-        }
-        if (face.mix < 1) face.mix = Math.min(1, face.mix + dt / FACE_BLEND);
-        return fresh;
-      }
-    };
-    clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
-    ease = (t2) => t2 * t2 * (3 - 2 * t2);
-  }
-});
-
-// src/client/avatar/steps.js
-var STEP_MS, clock2;
-var init_steps = __esm({
-  "src/client/avatar/steps.js"() {
-    STEP_MS = 1;
-    clock2 = () => performance.now();
-  }
-});
-
-// src/client/avatar/sdf.js
-function ellipsoid(c, radii, turn) {
-  const m = turn ? tr(rz(turn)) : null;
-  return (p) => {
-    let q = sub(p, c);
-    if (m) q = mul(m, q);
-    const k0 = len([q[0] / radii[0], q[1] / radii[1], q[2] / radii[2]]);
-    const k1 = len([q[0] / radii[0] ** 2, q[1] / radii[1] ** 2, q[2] / radii[2] ** 2]);
-    return k1 === 0 ? -Math.min(...radii) : k0 * (k0 - 1) / k1;
-  };
-}
-function roundBox(c, half, r) {
-  return (p) => {
-    const q = sub(p, c).map((v, i) => Math.abs(v) - (half[i] - r));
-    return len(q.map((v) => Math.max(v, 0))) + Math.min(Math.max(...q), 0) - r;
-  };
-}
-function capsule2(a, b2, r) {
-  const ba = sub(b2, a);
-  return (p) => {
-    const pa = sub(p, a);
-    const h117 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
-    return len(sub(pa, ba.map((v) => v * h117))) - r;
-  };
-}
-function roundCone(a, b2, r1, r2) {
-  const ba = sub(b2, a);
-  const l2 = dot(ba, ba);
-  const rr = r1 - r2;
-  const a2 = l2 - rr * rr;
-  const il2 = 1 / l2;
-  return (p) => {
-    const pa = sub(p, a);
-    const y = dot(pa, ba);
-    const z = y - l2;
-    const xv = sub(pa.map((v) => v * l2), ba.map((v) => v * y));
-    const x2 = dot(xv, xv);
-    const y2 = y * y * l2;
-    const z2 = z * z * l2;
-    const k = Math.sign(rr) * rr * rr * x2;
-    if (Math.sign(z) * a2 * z2 > k) return Math.sqrt(x2 + z2) * il2 - r2;
-    if (Math.sign(y) * a2 * y2 < k) return Math.sqrt(x2 + y2) * il2 - r1;
-    return (Math.sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
-  };
-}
-function flatten(d) {
-  const tokens = d.match(/[a-zA-Z]|-?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/g);
-  const loops = [];
-  let loop2 = [];
-  let i = 0;
-  let cmd = "M";
-  let [x, y] = [0, 0];
-  let [sx, sy] = [0, 0];
-  let control = null;
-  const num2 = () => parseFloat(tokens[i++]);
-  const close = () => {
-    if (loop2.length > 2) loops.push(loop2);
-    loop2 = [];
-  };
-  const curve = (points, steps = 12) => {
-    for (let s = 1; s <= steps; s += 1) {
-      const t2 = s / steps;
-      const m = 1 - t2;
-      const p = points.length === 3 ? [m * m * points[0][0] + 2 * m * t2 * points[1][0] + t2 * t2 * points[2][0], m * m * points[0][1] + 2 * m * t2 * points[1][1] + t2 * t2 * points[2][1]] : [0, 1].map((k) => m * m * m * points[0][k] + 3 * m * m * t2 * points[1][k] + 3 * m * t2 * t2 * points[2][k] + t2 * t2 * t2 * points[3][k]);
-      loop2.push(p);
-    }
-  };
-  const arc = (rx2, ry2, phi, large, sweep, x2, y2) => {
-    const c = Math.cos(rad(phi));
-    const s = Math.sin(rad(phi));
-    const dx = (x - x2) / 2;
-    const dy = (y - y2) / 2;
-    const x1p = c * dx + s * dy;
-    const y1p = -s * dx + c * dy;
-    const lambda = x1p * x1p / (rx2 * rx2) + y1p * y1p / (ry2 * ry2);
-    if (lambda > 1) {
-      rx2 *= Math.sqrt(lambda);
-      ry2 *= Math.sqrt(lambda);
-    }
-    const sign = large === sweep ? -1 : 1;
-    const k = sign * Math.sqrt(Math.max(0, (rx2 * rx2 * ry2 * ry2 - rx2 * rx2 * y1p * y1p - ry2 * ry2 * x1p * x1p) / (rx2 * rx2 * y1p * y1p + ry2 * ry2 * x1p * x1p)));
-    const cxp = k * rx2 * y1p / ry2;
-    const cyp = -k * ry2 * x1p / rx2;
-    const cx = c * cxp - s * cyp + (x + x2) / 2;
-    const cy = s * cxp + c * cyp + (y + y2) / 2;
-    const angle = (ux, uy, vx, vy) => Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
-    const t1 = angle(1, 0, (x1p - cxp) / rx2, (y1p - cyp) / ry2);
-    let dt = angle((x1p - cxp) / rx2, (y1p - cyp) / ry2, (-x1p - cxp) / rx2, (-y1p - cyp) / ry2);
-    if (!sweep && dt > 0) dt -= 2 * Math.PI;
-    if (sweep && dt < 0) dt += 2 * Math.PI;
-    const steps = Math.max(4, Math.ceil(Math.abs(dt) / 0.12));
-    for (let n = 1; n <= steps; n += 1) {
-      const t2 = t1 + dt * n / steps;
-      loop2.push([cx + rx2 * Math.cos(t2) * c - ry2 * Math.sin(t2) * s, cy + rx2 * Math.cos(t2) * s + ry2 * Math.sin(t2) * c]);
-    }
-  };
-  while (i < tokens.length) {
-    if (/[a-zA-Z]/.test(tokens[i])) cmd = tokens[i++];
-    const rel = cmd === cmd.toLowerCase();
-    const ox = rel ? x : 0;
-    const oy = rel ? y : 0;
-    switch (cmd.toUpperCase()) {
-      case "M":
-        close();
-        x = ox + num2();
-        y = oy + num2();
-        [sx, sy] = [x, y];
-        loop2.push([x, y]);
-        cmd = rel ? "l" : "L";
-        control = null;
-        break;
-      case "L":
-        x = ox + num2();
-        y = oy + num2();
-        loop2.push([x, y]);
-        control = null;
-        break;
-      case "H":
-        x = ox + num2();
-        loop2.push([x, y]);
-        control = null;
-        break;
-      case "V":
-        y = oy + num2();
-        loop2.push([x, y]);
-        control = null;
-        break;
-      case "C": {
-        const p1 = [ox + num2(), oy + num2()];
-        const p2 = [ox + num2(), oy + num2()];
-        const p = [ox + num2(), oy + num2()];
-        curve([[x, y], p1, p2, p]);
-        [x, y] = p;
-        control = p2;
-        break;
-      }
-      case "S": {
-        const p1 = control ? [2 * x - control[0], 2 * y - control[1]] : [x, y];
-        const p2 = [ox + num2(), oy + num2()];
-        const p = [ox + num2(), oy + num2()];
-        curve([[x, y], p1, p2, p]);
-        [x, y] = p;
-        control = p2;
-        break;
-      }
-      case "Q": {
-        const p1 = [ox + num2(), oy + num2()];
-        const p = [ox + num2(), oy + num2()];
-        curve([[x, y], p1, p]);
-        [x, y] = p;
-        control = null;
-        break;
-      }
-      case "A": {
-        const [rx2, ry2, phi, large, sweep] = [num2(), num2(), num2(), num2(), num2()];
-        const x2 = ox + num2();
-        const y2 = oy + num2();
-        arc(Math.abs(rx2), Math.abs(ry2), phi, !!large, !!sweep, x2, y2);
-        [x, y] = [x2, y2];
-        control = null;
-        break;
-      }
-      case "Z":
-        close();
-        [x, y] = [sx, sy];
-        control = null;
-        break;
-      default:
-        throw new Error(`Unsupported path command ${cmd}`);
-    }
-  }
-  close();
-  return loops;
-}
-function polygonDistance(loops, x, y) {
-  let best = Infinity;
-  let inside = false;
-  for (const loop2 of loops) {
-    for (let a = 0, b2 = loop2.length - 1; a < loop2.length; b2 = a, a += 1) {
-      const [x1, y1] = loop2[b2];
-      const [x2, y2] = loop2[a];
-      const dx = x2 - x1;
-      const dy = y2 - y1;
-      const h117 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
-      best = Math.min(best, Math.hypot(x - x1 - dx * h117, y - y1 - dy * h117));
-      if (y1 > y !== y2 > y && x < x1 + (y - y1) * dx / dy) inside = !inside;
-    }
-  }
-  return inside ? -best : best;
-}
-function outline(paths, { map, unit, grow = 0, grid: G = 260 }) {
-  const R = 1.6;
-  let grid = null;
-  function* rows2() {
-    if (grid !== null) return;
-    const shapes = paths.map(flatten);
-    const baking = new Float64Array((G + 1) * (G + 1));
-    let since = clock2();
-    for (let i = 0; i <= G; i += 1) {
-      for (let j = 0; j <= G; j += 1) {
-        const [px, py] = map(-R + 2 * R * j / G, R - 2 * R * i / G);
-        baking[i * (G + 1) + j] = (Math.min(...shapes.map((loops) => polygonDistance(loops, px, py))) - grow) / unit;
-      }
-      if (clock2() - since > STEP_MS) {
-        yield;
-        since = clock2();
-      }
-    }
-    grid = baking;
-  }
-  const bake = () => {
-    const steps = rows2();
-    while (!steps.next().done) ;
-  };
-  const profile = (x, y) => {
-    if (grid === null) bake();
-    const fj = Math.max(0, Math.min(G - 1e-9, (x + R) / (2 * R) * G));
-    const fi = Math.max(0, Math.min(G - 1e-9, (R - y) / (2 * R) * G));
-    const [i, j] = [Math.floor(fi), Math.floor(fj)];
-    const [ti, tj] = [fi - i, fj - j];
-    const at2 = (a, b2) => grid[a * (G + 1) + b2];
-    const inner = (at2(i, j) * (1 - tj) + at2(i, j + 1) * tj) * (1 - ti) + (at2(i + 1, j) * (1 - tj) + at2(i + 1, j + 1) * tj) * ti;
-    return inner + Math.max(0, Math.abs(x) - R, Math.abs(y) - R);
-  };
-  profile.rows = rows2;
-  return profile;
-}
-function gradient(sdf, p) {
-  const e = 1e-3;
-  return norm([0, 1, 2].map((axis) => {
-    const plus = [...p];
-    const minus = [...p];
-    plus[axis] += e;
-    minus[axis] -= e;
-    return sdf(plus) - sdf(minus);
-  }));
-}
-function surfaceAt(sdf, x, y) {
-  let z = 2.5;
-  for (let i = 0; i < 300; i += 1) {
-    const d = sdf([x, y, z]);
-    if (d < 1e-4) break;
-    z -= Math.max(d, 1e-4);
-  }
-  const p = [x, y, z];
-  return { p, n: gradient(sdf, p) };
-}
-var sub, dot, len, norm, cross, rad, mul, mm, tr, rx, ry, rz, sphere, torus, extrude, puffy, box2, circle2, smin, clipBelow, box512;
-var init_sdf = __esm({
-  "src/client/avatar/sdf.js"() {
-    init_steps();
-    sub = (a, b2) => [a[0] - b2[0], a[1] - b2[1], a[2] - b2[2]];
-    dot = (a, b2) => a[0] * b2[0] + a[1] * b2[1] + a[2] * b2[2];
-    len = (a) => Math.hypot(a[0], a[1], a[2]);
-    norm = (a) => {
-      const l = len(a);
-      return [a[0] / l, a[1] / l, a[2] / l];
-    };
-    cross = (a, b2) => [a[1] * b2[2] - a[2] * b2[1], a[2] * b2[0] - a[0] * b2[2], a[0] * b2[1] - a[1] * b2[0]];
-    rad = (deg) => deg * Math.PI / 180;
-    mul = (m, p) => [dot(m[0], p), dot(m[1], p), dot(m[2], p)];
-    mm = (a, b2) => a.map((row) => [0, 1, 2].map((j) => row[0] * b2[0][j] + row[1] * b2[1][j] + row[2] * b2[2][j]));
-    tr = (m) => [0, 1, 2].map((i) => [m[0][i], m[1][i], m[2][i]]);
-    rx = (d) => {
-      const c = Math.cos(rad(d)), s = Math.sin(rad(d));
-      return [[1, 0, 0], [0, c, -s], [0, s, c]];
-    };
-    ry = (d) => {
-      const c = Math.cos(rad(d)), s = Math.sin(rad(d));
-      return [[c, 0, s], [0, 1, 0], [-s, 0, c]];
-    };
-    rz = (d) => {
-      const c = Math.cos(rad(d)), s = Math.sin(rad(d));
-      return [[c, -s, 0], [s, c, 0], [0, 0, 1]];
-    };
-    sphere = (c, r) => (p) => len(sub(p, c)) - r;
-    torus = (c, R, r) => (p) => {
-      const q = sub(p, c);
-      return Math.hypot(Math.hypot(q[0], q[1]) - R, q[2]) - r;
-    };
-    extrude = (profile, depth, round2) => (p) => {
-      const d = profile(p[0], p[1]);
-      const w = Math.abs(p[2]) - depth;
-      return Math.min(Math.max(d, w), 0) + Math.hypot(Math.max(d, 0), Math.max(w, 0)) - round2;
-    };
-    puffy = (profile, depth, round2) => extrude((x, y) => profile(x, y) + round2, depth, round2);
-    box2 = (cx, cy, hx, hy) => (x, y) => {
-      const qx = Math.abs(x - cx) - hx;
-      const qy = Math.abs(y - cy) - hy;
-      return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0);
-    };
-    circle2 = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) - r;
-    smin = (k, ...parts) => (p) => parts.map((f) => f(p)).reduce((a, b2) => {
-      const h117 = Math.max(k - Math.abs(a - b2), 0) / k;
-      return Math.min(a, b2) - h117 * h117 * k / 4;
-    });
-    clipBelow = (f, y) => (p) => Math.max(f(p), y - p[1]);
-    box512 = (cx, cy, per = 190) => ({ map: (x, y) => [cx + x * per, cy - y * per], unit: per });
-  }
-});
-
-// src/client/avatar/outlines.js
-var STAR_BODY, SQUIRCLE_BODY;
-var init_outlines = __esm({
-  "src/client/avatar/outlines.js"() {
-    STAR_BODY = "M256.0 72.0 321.8 177.4 442.4 207.4 362.5 302.6 371.2 426.6 256.0 380.0 140.8 426.6 149.5 302.6 69.6 207.4 190.2 177.4Z";
-    SQUIRCLE_BODY = "M440.0 256.0 440.0 262.4 440.0 268.9 439.9 275.3 439.8 281.8 439.6 288.4 439.3 295.0 438.9 301.6 438.3 308.3 437.6 315.0 436.6 321.7 435.5 328.5 434.0 335.3 432.3 342.0 430.2 348.6 427.8 355.2 425.1 361.7 422.0 367.9 418.4 374.0 414.5 379.8 410.2 385.4 405.5 390.6 400.5 395.5 395.1 400.1 389.5 404.2 383.6 408.0 377.4 411.4 371.1 414.4 364.7 417.1 358.1 419.5 351.5 421.5 344.9 423.2 338.3 424.7 331.6 425.9 325.0 426.9 318.5 427.7 312.0 428.3 305.6 428.9 299.2 429.2 292.9 429.5 286.6 429.7 280.4 429.9 274.3 429.9 268.2 430.0 262.1 430.0 256.0 430.0 249.9 430.0 243.8 430.0 237.7 429.9 231.6 429.9 225.4 429.7 219.1 429.5 212.8 429.2 206.4 428.9 200.0 428.3 193.5 427.7 187.0 426.9 180.4 425.9 173.7 424.7 167.1 423.2 160.5 421.5 153.9 419.5 147.3 417.1 140.9 414.4 134.6 411.4 128.4 408.0 122.5 404.2 116.9 400.1 111.5 395.5 106.5 390.6 101.8 385.4 97.5 379.8 93.6 374.0 90.0 367.9 86.9 361.7 84.2 355.2 81.8 348.6 79.7 342.0 78.0 335.3 76.5 328.5 75.4 321.7 74.4 315.0 73.7 308.3 73.1 301.6 72.7 295.0 72.4 288.4 72.2 281.8 72.1 275.3 72.0 268.9 72.0 262.4 72.0 256.0 72.0 249.6 72.0 243.1 72.1 236.7 72.2 230.2 72.4 223.6 72.7 217.0 73.1 210.4 73.7 203.7 74.4 197.0 75.4 190.3 76.5 183.5 78.0 176.7 79.7 170.0 81.8 163.4 84.2 156.8 86.9 150.3 90.0 144.1 93.6 138.0 97.5 132.2 101.8 126.6 106.5 121.4 111.5 116.5 116.9 111.9 122.5 107.8 128.4 104.0 134.6 100.6 140.9 97.6 147.3 94.9 153.9 92.5 160.5 90.5 167.1 88.8 173.7 87.3 180.4 86.1 187.0 85.1 193.5 84.3 200.0 83.7 206.4 83.1 212.8 82.8 219.1 82.5 225.4 82.3 231.6 82.1 237.7 82.1 243.8 82.0 249.9 82.0 256.0 82.0 262.1 82.0 268.2 82.0 274.3 82.1 280.4 82.1 286.6 82.3 292.9 82.5 299.2 82.8 305.6 83.1 312.0 83.7 318.5 84.3 325.0 85.1 331.6 86.1 338.3 87.3 344.9 88.8 351.5 90.5 358.1 92.5 364.7 94.9 371.1 97.6 377.4 100.6 383.6 104.0 389.5 107.8 395.1 111.9 400.5 116.5 405.5 121.4 410.2 126.6 414.5 132.2 418.4 138.0 422.0 144.1 425.1 150.3 427.8 156.8 430.2 163.4 432.3 170.0 434.0 176.7 435.5 183.5 436.6 190.3 437.6 197.0 438.3 203.7 438.9 210.4 439.3 217.0 439.6 223.6 439.8 230.2 439.9 236.7 440.0 243.1 440.0 249.6Z";
-  }
-});
-
-// src/client/avatar/models.js
-function createModels({ grid = 260 } = {}) {
-  const starOutline = outline([STAR_BODY], { ...box512(256, 262), grow: 22, grid });
-  const squircleOutline = outline([SQUIRCLE_BODY], { ...box512(256, 256), grid });
-  const MASCOTS = {
-    whale: {
-      label: "Whale",
-      keepShading: true,
-      // The flukes are thin; a live mark meshes it finer.
-      cell: 0.036,
-      sdf: smin(
-        0.14,
-        ellipsoid([0.12, -0.06, 0], [0.8, 0.68, 0.66]),
-        roundCone([-0.42, -0.34, 0], [-1, 0.16, 0], 0.18, 0.065),
-        ellipsoid([-0.96, 0.5, 0], [0.13, 0.36, 0.09], 14),
-        ellipsoid([-1.28, 0.22, 0], [0.13, 0.34, 0.09], 74)
-      ),
-      eyes: [[-0.06, 0.12], [0.34, 0.12]],
-      paints: [{ region: (p) => Math.max(sphere([0.42, -0.98, 0.52], 0.72)(p), -0.04 - p[2]), fill: "#fff", opacity: 1 }]
-    },
-    star: {
-      label: "Star",
-      sdf: puffy(starOutline, 0.1, 0.2),
-      prepare: [starOutline],
-      eyes: [[-0.17, -0.02], [0.17, -0.02]],
-      eye: 0.85
-    },
-    moon: {
-      label: "Moon",
-      sdf: extrude((x, y) => {
-        const outer = circle2(0.06, 0, 0.88)(x, y);
-        const inner = circle2(-0.52, 0.24, 0.69)(x, y);
-        const k = 0.14;
-        const h117 = Math.max(k - Math.abs(outer + inner), 0) / k;
-        return Math.max(outer, -inner) + h117 * h117 * k / 4;
-      }, 0.14, 0.22),
-      eyes: [[0.14, -0.1], [0.48, -0.1]],
-      eye: 0.82
-    },
-    cloud: {
-      label: "Cloud",
-      sdf: smin(
-        0.18,
-        ellipsoid([0, -0.06, 0.04], [0.76, 0.54, 0.52]),
-        ellipsoid([0, 0.34, -0.02], [0.48, 0.46, 0.44]),
-        ellipsoid([-0.58, -0.1, -0.02], [0.43, 0.42, 0.4]),
-        ellipsoid([0.58, -0.1, -0.02], [0.43, 0.42, 0.4])
-      ),
-      eyes: [[-0.26, -0.04], [0.18, -0.04]],
-      eye: 0.9
-    },
-    spark: {
-      label: "Spark",
-      sdf: smin(
-        0.14,
-        ellipsoid([0, -0.24, 0], [0.74, 0.66, 0.66]),
-        roundCone([0.04, -0.08, 0], [-0.14, 0.88, 0], 0.54, 0.11),
-        roundCone([0.36, -0.16, 0.02], [0.54, 0.36, 0], 0.28, 0.09)
-      ),
-      eyes: [[-0.2, -0.2], [0.2, -0.2]],
-      eye: 0.88
-    },
-    bear: {
-      label: "Bear",
-      sdf: smin(
-        0.12,
-        ellipsoid([0, -0.14, 0], [0.86, 0.76, 0.72]),
-        sphere([-0.58, 0.56, -0.04], 0.3),
-        sphere([0.58, 0.56, -0.04], 0.3)
-      ),
-      eyes: [[-0.24, -0.08], [0.24, -0.08]],
-      eye: 0.95
-    },
-    puppy: {
-      label: "Puppy",
-      sdf: smin(
-        0.06,
-        ellipsoid([0, 0.02, 0], [0.74, 0.68, 0.66]),
-        capsule2([-0.68, 0.3, -0.04], [-0.94, -0.34, -0.06], 0.21),
-        capsule2([0.68, 0.3, -0.04], [0.94, -0.34, -0.06], 0.21)
-      ),
-      eyes: [[-0.22, 0.06], [0.22, 0.06]],
-      eye: 0.92
-    },
-    sprout: {
-      label: "Sprout",
-      sdf: smin(
-        0.06,
-        ellipsoid([0, -0.22, 0], [0.76, 0.68, 0.68]),
-        capsule2([0, 0.36, 0], [0, 0.74, 0], 0.08),
-        ellipsoid([0.38, 0.76, 0], [0.36, 0.16, 0.12], 22),
-        ellipsoid([-0.34, 0.72, 0], [0.3, 0.14, 0.1], -26)
-      ),
-      eyes: [[-0.22, -0.18], [0.22, -0.18]],
-      eye: 0.92
-    },
-    bloom: {
-      label: "Blossom",
-      sdf: smin(
-        0.05,
-        ellipsoid([0, 0, 0], [0.46, 0.46, 0.38]),
-        ...[0, 1, 2, 3, 4].map((i) => {
-          const a = rad(90 + i * 72);
-          return ellipsoid([Math.cos(a) * 0.56, Math.sin(a) * 0.56, 0], [0.38, 0.38, 0.32]);
-        })
-      ),
-      eyes: [[-0.19, 0], [0.19, 0]],
-      eye: 0.82
-    },
-    squircle: {
-      label: "Squircle",
-      sdf: puffy(squircleOutline, 0.12, 0.26),
-      prepare: [squircleOutline],
-      eyes: [[-0.2, 0.06], [0.2, 0.06]]
-    }
-  };
-  const GEOMETRIC = {
-    gumdrop: {
-      sdf: roundCone([0, -0.55, 0], [0, 0.55, 0], 0.82, 0.42),
-      eyes: [[-0.2, 0.18], [0.2, 0.18]]
-    },
-    peanut: {
-      sdf: smin(0.35, sphere([0, 0.42, 0], 0.6), sphere([0, -0.5, 0], 0.72)),
-      eyes: [[-0.2, 0.5], [0.2, 0.5]],
-      eye: 0.9
-    },
-    saucer: {
-      sdf: smin(0.12, ellipsoid([0, -0.25, 0], [1.05, 0.3, 1.05]), sphere([0, 0, 0], 0.56)),
-      eyes: [[-0.18, 0.18], [0.18, 0.18]],
-      eye: 0.8
-    },
-    bunny: {
-      sdf: smin(0.14, sphere([0, -0.3, 0], 0.68), ellipsoid([-0.26, 0.62, -0.05], [0.16, 0.48, 0.12], 10), ellipsoid([0.26, 0.62, -0.05], [0.16, 0.48, 0.12], -10)),
-      eyes: [[-0.2, -0.22], [0.2, -0.22]],
-      eye: 0.85
-    },
-    kitty: {
-      sdf: smin(0.12, ellipsoid([0, -0.12, 0], [0.86, 0.74, 0.72]), roundCone([-0.42, 0.4, 0], [-0.58, 0.92, 0], 0.26, 0.05), roundCone([0.42, 0.4, 0], [0.58, 0.92, 0], 0.26, 0.05)),
-      eyes: [[-0.24, -0.05], [0.24, -0.05]]
-    },
-    beacon: {
-      sdf: smin(0.05, roundBox([0, -0.22, 0], [0.82, 0.62, 0.56], 0.26), capsule2([0, 0.3, 0], [0, 0.82, 0], 0.07), sphere([0, 0.9, 0], 0.16)),
-      eyes: [[-0.26, -0.2], [0.26, -0.2]]
-    },
-    plus: {
-      sdf: extrude((x, y) => Math.min(box2(0, 0, 0.82, 0.24)(x, y), box2(0, 0, 0.24, 0.82)(x, y)), 0.22, 0.14),
-      eyes: [[-0.14, 0.02], [0.14, 0.02]],
-      eye: 0.72
-    },
-    magnet: {
-      sdf: extrude((x, y) => Math.max(y < 0 ? Math.abs(Math.hypot(x, y) - 0.56) - 0.24 : Math.abs(Math.abs(x) - 0.56) - 0.24, y - 0.72), 0.22, 0.1),
-      eyes: [[-0.17, -0.56], [0.17, -0.56]],
-      eye: 0.72
-    },
-    acorn: {
-      sdf: smin(0.04, ellipsoid([0, -0.22, 0], [0.72, 0.78, 0.72]), clipBelow(ellipsoid([0, 0.3, 0], [0.88, 0.5, 0.88]), 0.16), capsule2([0, 0.72, 0], [0.08, 0.98, 0], 0.08)),
-      eyes: [[-0.22, -0.12], [0.22, -0.12]]
-    },
-    pebbles: {
-      sdf: smin(0.22, roundBox([0, -0.48, 0], [0.9, 0.38, 0.62], 0.34), roundBox([0.05, 0.36, 0], [0.62, 0.4, 0.5], 0.3)),
-      eyes: [[-0.16, 0.38], [0.24, 0.38]],
-      eye: 0.82
-    },
-    ring: {
-      sdf: torus([0, 0, 0], 0.64, 0.3),
-      eyes: [[-0.2, -0.64], [0.2, -0.64]],
-      eye: 0.62
-    },
-    gem: {
-      sdf: extrude((x, y) => polygonDistance([[[-0.52, 0.56], [0.52, 0.56], [0.94, 0.12], [0, -0.86], [-0.94, 0.12]]], x, y), 0.24, 0.1),
-      eyes: [[-0.2, 0.2], [0.2, 0.2]],
-      eye: 0.8
-    },
-    octopus: {
-      label: "Octopus",
-      sdf: smin(
-        0.15,
-        ellipsoid([0, 0.18, 0], [0.74, 0.64, 0.66]),
-        capsule2([-0.46, -0.32, 0.08], [-0.76, -0.6, 0.18], 0.19),
-        capsule2([-0.16, -0.38, 0.14], [-0.24, -0.72, 0.22], 0.19),
-        capsule2([0.18, -0.38, 0.12], [0.26, -0.72, 0.18], 0.19),
-        capsule2([0.48, -0.32, 0.04], [0.76, -0.58, 0.08], 0.19)
-      ),
-      eyes: [[-0.22, 0.18], [0.22, 0.18]],
-      eye: 0.9
-    }
-  };
-  return { ...Object.fromEntries(ORDER.map((id) => [id, MASCOTS[id] ?? GEOMETRIC[id]])), ...GEOMETRIC };
-}
-var VIEW, ORDER;
-var init_models = __esm({
-  "src/client/avatar/models.js"() {
-    init_sdf();
-    init_outlines();
-    VIEW = Object.freeze({ yaw: 34, pitch: 16, roll: 10 });
-    ORDER = [
-      "whale",
-      "star",
-      "moon",
-      "cloud",
-      "spark",
-      "bear",
-      "puppy",
-      "kitty",
-      "bunny",
-      "octopus",
-      "sprout",
-      "bloom",
-      "acorn",
-      "squircle",
-      "gumdrop",
-      "peanut",
-      "saucer",
-      "beacon",
-      "pebbles",
-      "plus"
-    ];
-  }
-});
-
-// src/client/avatar/mesh.js
-function meshDistance(sdf, options) {
-  const steps = meshSteps(sdf, options);
-  for (; ; ) {
-    const { done, value } = steps.next();
-    if (done) return value;
-  }
-}
-function* meshSteps(sdf, { bounds = [[-1.7, -1.7, -1.7], [1.7, 1.7, 1.7]], cell = 0.05 } = {}) {
-  const [lo, hi] = bounds;
-  const nx = Math.ceil((hi[0] - lo[0]) / cell) + 1;
-  const ny = Math.ceil((hi[1] - lo[1]) / cell) + 1;
-  const nz = Math.ceil((hi[2] - lo[2]) / cell) + 1;
-  const at2 = (i, j, k) => (k * ny + j) * nx + i;
-  const values = new Float32Array(nx * ny * nz);
-  const p = [0, 0, 0];
-  const B = 4;
-  let since = clock2();
-  for (let k0 = 0; k0 < nz; k0 += B) {
-    for (let j0 = 0; j0 < ny; j0 += B) {
-      for (let i0 = 0; i0 < nx; i0 += B) {
-        if (clock2() - since > STEP_MS) {
-          yield;
-          since = clock2();
-        }
-        const ci = Math.min(i0 + B / 2, nx - 1);
-        const cj = Math.min(j0 + B / 2, ny - 1);
-        const ck = Math.min(k0 + B / 2, nz - 1);
-        p[0] = lo[0] + ci * cell;
-        p[1] = lo[1] + cj * cell;
-        p[2] = lo[2] + ck * cell;
-        const d = sdf(p);
-        const reach = cell * B * 0.9;
-        for (let k = k0; k < Math.min(k0 + B, nz); k += 1) {
-          for (let j = j0; j < Math.min(j0 + B, ny); j += 1) {
-            for (let i = i0; i < Math.min(i0 + B, nx); i += 1) {
-              if (Math.abs(d) > reach) {
-                values[at2(i, j, k)] = d;
-                continue;
-              }
-              p[0] = lo[0] + i * cell;
-              p[1] = lo[1] + j * cell;
-              p[2] = lo[2] + k * cell;
-              values[at2(i, j, k)] = sdf(p);
-            }
-          }
-        }
-      }
-    }
-  }
-  const cubeVertex = new Int32Array((nx - 1) * (ny - 1) * (nz - 1)).fill(-1);
-  const cubeAt = (i, j, k) => (k * (ny - 1) + j) * (nx - 1) + i;
-  const positions = [];
-  const corner = new Float32Array(8);
-  for (let k = 0; k < nz - 1; k += 1) {
-    for (let j = 0; j < ny - 1; j += 1) {
-      if (clock2() - since > STEP_MS) {
-        yield;
-        since = clock2();
-      }
-      for (let i = 0; i < nx - 1; i += 1) {
-        let inside = 0;
-        for (let c = 0; c < 8; c += 1) {
-          corner[c] = values[at2(i + (c & 1), j + (c >> 1 & 1), k + (c >> 2 & 1))];
-          if (corner[c] < 0) inside += 1;
-        }
-        if (inside === 0 || inside === 8) continue;
-        let sx = 0, sy = 0, sz = 0, count2 = 0;
-        for (const [a, b2] of EDGES) {
-          const va = corner[a];
-          const vb = corner[b2];
-          if (va < 0 === vb < 0) continue;
-          const t2 = va / (va - vb);
-          sx += (a & 1) + ((b2 & 1) - (a & 1)) * t2;
-          sy += (a >> 1 & 1) + ((b2 >> 1 & 1) - (a >> 1 & 1)) * t2;
-          sz += (a >> 2 & 1) + ((b2 >> 2 & 1) - (a >> 2 & 1)) * t2;
-          count2 += 1;
-        }
-        cubeVertex[cubeAt(i, j, k)] = positions.length / 3;
-        positions.push(lo[0] + (i + sx / count2) * cell, lo[1] + (j + sy / count2) * cell, lo[2] + (k + sz / count2) * cell);
-      }
-    }
-  }
-  const triangles = [];
-  const quad = (a, b2, c, d, flip) => {
-    if (a < 0 || b2 < 0 || c < 0 || d < 0) return;
-    const [q0, q1, q2, q3] = flip ? [a, d, c, b2] : [a, b2, c, d];
-    const d02 = dist2(positions, q0, q2);
-    const d13 = dist2(positions, q1, q3);
-    if (d02 <= d13) triangles.push(q0, q1, q2, q0, q2, q3);
-    else triangles.push(q0, q1, q3, q1, q2, q3);
-  };
-  for (let k = 1; k < nz - 1; k += 1) {
-    for (let j = 1; j < ny - 1; j += 1) {
-      if (clock2() - since > STEP_MS) {
-        yield;
-        since = clock2();
-      }
-      for (let i = 0; i < nx - 1; i += 1) {
-        const a = values[at2(i, j, k)] < 0;
-        if (a === values[at2(i + 1, j, k)] < 0) continue;
-        quad(cubeVertex[cubeAt(i, j - 1, k - 1)], cubeVertex[cubeAt(i, j, k - 1)], cubeVertex[cubeAt(i, j, k)], cubeVertex[cubeAt(i, j - 1, k)], !a);
-      }
-    }
-  }
-  for (let k = 1; k < nz - 1; k += 1) {
-    for (let j = 0; j < ny - 1; j += 1) {
-      if (clock2() - since > STEP_MS) {
-        yield;
-        since = clock2();
-      }
-      for (let i = 1; i < nx - 1; i += 1) {
-        const a = values[at2(i, j, k)] < 0;
-        if (a === values[at2(i, j + 1, k)] < 0) continue;
-        quad(cubeVertex[cubeAt(i - 1, j, k - 1)], cubeVertex[cubeAt(i - 1, j, k)], cubeVertex[cubeAt(i, j, k)], cubeVertex[cubeAt(i, j, k - 1)], !a);
-      }
-    }
-  }
-  for (let k = 0; k < nz - 1; k += 1) {
-    for (let j = 1; j < ny - 1; j += 1) {
-      if (clock2() - since > STEP_MS) {
-        yield;
-        since = clock2();
-      }
-      for (let i = 1; i < nx - 1; i += 1) {
-        const a = values[at2(i, j, k)] < 0;
-        if (a === values[at2(i, j, k + 1)] < 0) continue;
-        quad(cubeVertex[cubeAt(i - 1, j - 1, k)], cubeVertex[cubeAt(i, j - 1, k)], cubeVertex[cubeAt(i, j, k)], cubeVertex[cubeAt(i - 1, j, k)], !a);
-      }
-    }
-  }
-  yield;
-  since = clock2();
-  const count = positions.length / 3;
-  const pos = new Float32Array(count * 3);
-  const nrm = new Float32Array(count * 3);
-  const q = [0, 0, 0];
-  const e = cell * 0.05;
-  const grad = (out) => {
-    const x = q[0], y = q[1], z = q[2];
-    q[0] = x + e;
-    const gx1 = sdf(q);
-    q[0] = x - e;
-    const gx0 = sdf(q);
-    q[0] = x;
-    q[1] = y + e;
-    const gy1 = sdf(q);
-    q[1] = y - e;
-    const gy0 = sdf(q);
-    q[1] = y;
-    q[2] = z + e;
-    const gz1 = sdf(q);
-    q[2] = z - e;
-    const gz0 = sdf(q);
-    q[2] = z;
-    out[0] = gx1 - gx0;
-    out[1] = gy1 - gy0;
-    out[2] = gz1 - gz0;
-    const l = Math.hypot(out[0], out[1], out[2]) || 1;
-    out[0] /= l;
-    out[1] /= l;
-    out[2] /= l;
-  };
-  const g = [0, 0, 0];
-  for (let v = 0; v < count; v += 1) {
-    if (clock2() - since > STEP_MS) {
-      yield;
-      since = clock2();
-    }
-    q[0] = positions[v * 3];
-    q[1] = positions[v * 3 + 1];
-    q[2] = positions[v * 3 + 2];
-    for (let step = 0; step < 2; step += 1) {
-      const d = sdf(q);
-      if (Math.abs(d) > cell) break;
-      grad(g);
-      q[0] -= g[0] * d;
-      q[1] -= g[1] * d;
-      q[2] -= g[2] * d;
-    }
-    grad(g);
-    pos[v * 3] = q[0];
-    pos[v * 3 + 1] = q[1];
-    pos[v * 3 + 2] = q[2];
-    nrm[v * 3] = g[0];
-    nrm[v * 3 + 1] = g[1];
-    nrm[v * 3 + 2] = g[2];
-  }
-  yield;
-  const tri = count < 65536 ? new Uint16Array(triangles) : new Uint32Array(triangles);
-  return { pos, nrm, tri };
-}
-var EDGES, dist2;
-var init_mesh = __esm({
-  "src/client/avatar/mesh.js"() {
-    init_steps();
-    EDGES = [
-      [0, 1],
-      [2, 3],
-      [4, 5],
-      [6, 7],
-      // along x
-      [0, 2],
-      [1, 3],
-      [4, 6],
-      [5, 7],
-      // along y
-      [0, 4],
-      [1, 5],
-      [2, 6],
-      [3, 7]
-      // along z
-    ];
-    dist2 = (positions, a, b2) => {
-      const dx = positions[a * 3] - positions[b2 * 3];
-      const dy = positions[a * 3 + 1] - positions[b2 * 3 + 1];
-      const dz = positions[a * 3 + 2] - positions[b2 * 3 + 2];
-      return dx * dx + dy * dy + dz * dz;
-    };
-  }
-});
-
-// src/client/avatar/silhouette.js
-function edgesOf(mesh) {
-  const steps = edgeSteps(mesh);
-  for (; ; ) {
-    const { done, value } = steps.next();
-    if (done) return value;
-  }
-}
-function* edgeSteps(mesh) {
-  let edges = EDGES2.get(mesh);
-  if (edges) return edges;
-  const { tri } = mesh;
-  const vertexCount = mesh.pos.length / 3;
-  const ids = /* @__PURE__ */ new Map();
-  const a = [];
-  const b2 = [];
-  const of = new Int32Array(tri.length);
-  let since = clock2();
-  for (let t2 = 0; t2 < tri.length; t2 += 3) {
-    if (t2 % 384 === 0 && clock2() - since > STEP_MS) {
-      yield;
-      since = clock2();
-    }
-    for (let k = 0; k < 3; k += 1) {
-      const p = tri[t2 + k];
-      const q = tri[t2 + (k + 1) % 3];
-      const key = p < q ? p * vertexCount + q : q * vertexCount + p;
-      let id = ids.get(key);
-      if (id === void 0) {
-        id = a.length;
-        ids.set(key, id);
-        a.push(p);
-        b2.push(q);
-      }
-      of[t2 + k] = id;
-    }
-  }
-  edges = { a: Int32Array.from(a), b: Int32Array.from(b2), of, count: a.length };
-  EDGES2.set(mesh, edges);
-  return edges;
-}
-function silhouette(mesh, view, scratch = {}) {
-  const { pos, nrm, tri } = mesh;
-  const vertexCount = pos.length / 3;
-  const edges = edgesOf(mesh);
-  if (scratch.edgeMesh !== mesh) {
-    scratch.edgeMesh = mesh;
-    scratch.facing = new Float32Array(vertexCount);
-    scratch.next = new Int32Array(edges.count).fill(-1);
-    scratch.used = new Int32Array(edges.count);
-  }
-  const { facing, next, used } = scratch;
-  const [dx, dy, dz] = view;
-  for (let v = 0; v < vertexCount; v += 1) {
-    const g = nrm[v * 3] * dx + nrm[v * 3 + 1] * dy + nrm[v * 3 + 2] * dz;
-    facing[v] = g === 0 ? -1e-7 : g;
-  }
-  let usedCount = 0;
-  const { of } = edges;
-  for (let t2 = 0; t2 < tri.length; t2 += 3) {
-    const fa = facing[tri[t2]] > 0, fb = facing[tri[t2 + 1]] > 0, fc = facing[tri[t2 + 2]] > 0;
-    if (fa === fb && fb === fc) continue;
-    let l, lm, nl;
-    if (fb !== fa && fb !== fc) {
-      l = tri[t2 + 1];
-      lm = of[t2 + 1];
-      nl = of[t2];
-    } else if (fc !== fa && fc !== fb) {
-      l = tri[t2 + 2];
-      lm = of[t2 + 2];
-      nl = of[t2 + 1];
-    } else {
-      l = tri[t2];
-      lm = of[t2];
-      nl = of[t2 + 2];
-    }
-    const from = facing[l] > 0 ? lm : nl;
-    next[from] = facing[l] > 0 ? nl : lm;
-    used[usedCount] = from;
-    usedCount += 1;
-  }
-  const loops = [];
-  for (let u = 0; u < usedCount; u += 1) {
-    let key = used[u];
-    if (next[key] === -1) continue;
-    const loop2 = [];
-    while (next[key] !== -1) {
-      const a = edges.a[key], b2 = edges.b[key];
-      const t2 = facing[a] / (facing[a] - facing[b2]);
-      loop2.push(
-        pos[a * 3] + (pos[b2 * 3] - pos[a * 3]) * t2,
-        pos[a * 3 + 1] + (pos[b2 * 3 + 1] - pos[a * 3 + 1]) * t2,
-        pos[a * 3 + 2] + (pos[b2 * 3 + 2] - pos[a * 3 + 2]) * t2
-      );
-      const to = next[key];
-      next[key] = -1;
-      key = to;
-    }
-    if (loop2.length >= 9) loops.push(loop2);
-  }
-  return loops;
-}
-var EDGES2;
-var init_silhouette = __esm({
-  "src/client/avatar/silhouette.js"() {
-    init_steps();
-    EDGES2 = /* @__PURE__ */ new WeakMap();
-  }
-});
-
-// src/client/avatar/rig.js
-function rotation(yaw, pitch, roll, out = new Float64Array(9)) {
-  const r = Math.PI / 180;
-  const cy = Math.cos(yaw * r), sy = Math.sin(yaw * r);
-  const cp = Math.cos(pitch * r), sp = Math.sin(pitch * r);
-  const cr = Math.cos(roll * r), sr = Math.sin(roll * r);
-  const m00 = cy, m01 = 0, m02 = sy;
-  const m10 = sp * sy, m11 = cp, m12 = -sp * cy;
-  const m20 = -cp * sy, m21 = sp, m22 = cp * cy;
-  out[0] = cr * m00 - sr * m10;
-  out[1] = cr * m01 - sr * m11;
-  out[2] = cr * m02 - sr * m12;
-  out[3] = sr * m00 + cr * m10;
-  out[4] = sr * m01 + cr * m11;
-  out[5] = sr * m02 + cr * m12;
-  out[6] = m20;
-  out[7] = m21;
-  out[8] = m22;
-  return out;
-}
-function buildRig(model, options) {
-  const steps = rigSteps(model, options);
-  for (; ; ) {
-    const { done, value } = steps.next();
-    if (done) return value;
-  }
-}
-function* rigSteps(model, { view = VIEW, cell = model.cell ?? 0.05 } = {}) {
-  for (const profile of model.prepare ?? []) yield* profile.rows();
-  const mesh = yield* meshSteps(model.sdf, { cell });
-  yield;
-  yield* edgeSteps(mesh);
-  yield;
-  const R = rotation(view.yaw, view.pitch, view.roll);
-  const loops = silhouette(mesh, [R[6], R[7], R[8]]);
-  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
-  for (const loop2 of loops) {
-    for (let i = 0; i < loop2.length; i += 3) {
-      const wx = R[0] * loop2[i] + R[1] * loop2[i + 1] + R[2] * loop2[i + 2];
-      const wy = R[3] * loop2[i] + R[4] * loop2[i + 1] + R[5] * loop2[i + 2];
-      x0 = Math.min(x0, wx);
-      x1 = Math.max(x1, wx);
-      y0 = Math.min(y0, wy);
-      y1 = Math.max(y1, wy);
-    }
-  }
-  const scale = 92 / Math.max(x1 - x0, y1 - y0);
-  const cx = (x0 + x1) / 2;
-  const cy = (y0 + y1) / 2;
-  yield;
-  const eyes = model.eyes.map(([x, y]) => {
-    const { p, n } = surfaceAt(model.sdf, x, y);
-    const u = norm(cross([0, 1, 0], n));
-    const v = cross(n, u);
-    return { p, n, u, v, size: model.eye ?? 1, w: 10, h: 23 };
-  });
-  const box = (wx, wy) => [50 + (wx - cx) * scale, 50 - (wy - cy) * scale];
-  const outline2 = loops.map((loop2) => {
-    const out = new Float32Array(loop2.length / 3 * 2);
-    for (let i = 0, j = 0; i < loop2.length; i += 3, j += 2) {
-      const [bx, by] = box(R[0] * loop2[i] + R[1] * loop2[i + 1] + R[2] * loop2[i + 2], R[3] * loop2[i] + R[4] * loop2[i + 1] + R[5] * loop2[i + 2]);
-      out[j] = bx;
-      out[j + 1] = by;
-    }
-    return out;
-  });
-  const paints = [];
-  for (const paint of model.paints ?? []) paints.push({ fill: paint.fill, opacity: paint.opacity ?? 1, faces: yield* clipSteps(mesh, paint.region) });
-  yield;
-  const decals = [];
-  for (const { faces } of paints) {
-    for (const { points, normal } of faces) {
-      if (normal[0] * R[6] + normal[1] * R[7] + normal[2] * R[8] <= 0) continue;
-      const out = new Float32Array(points.length / 3 * 2);
-      for (let i = 0, j = 0; i < points.length; i += 3, j += 2) {
-        const [bx, by] = box(R[0] * points[i] + R[1] * points[i + 1] + R[2] * points[i + 2], R[3] * points[i] + R[4] * points[i + 1] + R[5] * points[i + 2]);
-        out[j] = bx;
-        out[j + 1] = by;
-      }
-      decals.push(out);
-    }
-  }
-  yield;
-  const free = yield* freeSteps(outline2, decals);
-  yield;
-  const look = yield* lookSteps(free, eyes.map((eye2) => {
-    const n = cross(eye2.u, eye2.v);
-    const facing = n[0] * R[6] + n[1] * R[7] + n[2] * R[8];
-    const across = (d) => Math.hypot(R[0] * d[0] + R[1] * d[1] + R[2] * d[2], R[3] * d[0] + R[4] * d[1] + R[5] * d[2]);
-    const [x, y] = box(R[0] * eye2.p[0] + R[1] * eye2.p[1] + R[2] * eye2.p[2], R[3] * eye2.p[0] + R[4] * eye2.p[1] + R[5] * eye2.p[2]);
-    const tilt = Math.atan2(R[0] * eye2.v[0] + R[1] * eye2.v[1] + R[2] * eye2.v[2], R[3] * eye2.v[0] + R[4] * eye2.v[1] + R[5] * eye2.v[2]);
-    return { x, y, tilt, w: eye2.w * eye2.size * across(eye2.u) * Math.min(1, facing / 0.15), h: eye2.h * eye2.size * across(eye2.v) };
-  }));
-  return { sdf: model.sdf, mesh, view, cx, cy, scale, bottom: 50 + (cy - y0) * scale, eyes, look, paints };
-}
-function* freeSteps(outline2, decals) {
-  const cells = new Uint8Array(FREE_SIZE * FREE_SIZE);
-  let since = clock2();
-  function* fill2(loops, value, nonzero, top = 0, bottom = 100) {
-    const first = Math.max(0, Math.floor(top / FREE_CELL - 0.5));
-    const last = Math.min(FREE_SIZE - 1, Math.ceil(bottom / FREE_CELL - 0.5));
-    for (let row = first; row <= last; row += 1) {
-      if (clock2() - since > STEP_MS) {
-        yield;
-        since = clock2();
-      }
-      const y = (row + 0.5) * FREE_CELL;
-      const hits = [];
-      for (const pts of loops) {
-        const n = pts.length / 2;
-        for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
-          const ay = pts[j * 2 + 1], by = pts[i * 2 + 1];
-          if (ay <= y === by <= y) continue;
-          const ax = pts[j * 2], bx = pts[i * 2];
-          hits.push(ax + (y - ay) / (by - ay) * (bx - ax), by > ay ? 1 : -1);
-        }
-      }
-      if (hits.length === 0) continue;
-      const order = [...Array(hits.length / 2).keys()].sort((p, q) => hits[p * 2] - hits[q * 2]);
-      let winding = 0;
-      for (let k = 0; k < order.length; k += 1) {
-        const before = winding;
-        winding += nonzero ? hits[order[k] * 2 + 1] : 1;
-        const inside = nonzero ? before !== 0 : before % 2 === 1;
-        if (!inside || k === 0) continue;
-        const from = Math.max(0, Math.ceil(hits[order[k - 1] * 2] / FREE_CELL - 0.5));
-        const to = Math.min(FREE_SIZE - 1, Math.floor(hits[order[k] * 2] / FREE_CELL - 0.5));
-        for (let col = from; col <= to; col += 1) cells[row * FREE_SIZE + col] = value;
-      }
-    }
-  }
-  yield* fill2(outline2, 1, true);
-  for (const decal of decals) {
-    let top = Infinity, bottom = -Infinity;
-    for (let i = 1; i < decal.length; i += 2) {
-      top = Math.min(top, decal[i]);
-      bottom = Math.max(bottom, decal[i]);
-    }
-    if (bottom - top < FREE_CELL / 4) continue;
-    yield* fill2([decal], 0, false, top, bottom);
-  }
-  return (x, y) => {
-    const col = Math.floor(x / FREE_CELL);
-    const row = Math.floor(y / FREE_CELL);
-    return col >= 0 && row >= 0 && col < FREE_SIZE && row < FREE_SIZE && cells[row * FREE_SIZE + col] === 1;
-  };
-}
-function* lookSteps(free, eyes) {
-  const room2 = {};
-  let since = clock2();
-  const reach = (x, y, dx, dy, most) => {
-    let t2 = 0;
-    while (t2 < most && free(x + dx * (t2 + FREE_CELL / 2), y + dy * (t2 + FREE_CELL / 2))) t2 += FREE_CELL / 2;
-    return t2;
-  };
-  for (const [name, grown] of [["ways", 1], ["big", LOOK_BIG]]) {
-    const ways = room2[name] = new Float64Array(LOOK_WAYS).fill(LOOK_MAX);
-    const rims = [];
-    for (const eye2 of eyes) {
-      if (!free(eye2.x, eye2.y)) continue;
-      const c = Math.cos(eye2.tilt), s = Math.sin(eye2.tilt);
-      const rim = eyePolygons(FACES.neutral[0], eye2.w * grown, eye2.h * grown, 1)[0];
-      for (let i = 0; i < rim.length; i += 2) {
-        const ox = rim[i] * c - rim[i + 1] * s;
-        const oy = rim[i] * s + rim[i + 1] * c;
-        const length = Math.hypot(ox, oy);
-        const edge = Math.min(length, reach(eye2.x, eye2.y, ox / length, oy / length, length));
-        rims.push(eye2.x + ox / length * edge, eye2.y + oy / length * edge);
-      }
-    }
-    if (rims.length === 0) ways.fill(0);
-    for (let k = 0; k < LOOK_WAYS && rims.length > 0; k += 1) {
-      if (clock2() - since > STEP_MS) {
-        yield;
-        since = clock2();
-      }
-      const angle = 2 * Math.PI * k / LOOK_WAYS;
-      const dx = Math.cos(angle);
-      const dy = Math.sin(angle);
-      for (let i = 0; i < rims.length; i += 2) ways[k] = Math.min(ways[k], Math.max(0, reach(rims[i], rims[i + 1], dx, dy, LOOK_MAX + EYE_EDGE) - EYE_EDGE));
-    }
-    const each = Float64Array.from(ways);
-    for (let k = 0; k < LOOK_WAYS; k += 1) ways[k] = Math.min(each[(k + LOOK_WAYS - 1) % LOOK_WAYS], each[k], each[(k + 1) % LOOK_WAYS]);
-  }
-  return room2;
-}
-function* clipSteps(mesh, region) {
-  const { pos, tri } = mesh;
-  const values = new Float32Array(pos.length / 3);
-  let since = clock2();
-  for (let v = 0; v < values.length; v += 1) {
-    if (v % 64 === 0 && clock2() - since > STEP_MS) {
-      yield;
-      since = clock2();
-    }
-    values[v] = region([pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]]);
-  }
-  const faces = [];
-  const point = (v) => [pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]];
-  for (let t2 = 0; t2 < tri.length; t2 += 3) {
-    if (t2 % 192 === 0 && clock2() - since > STEP_MS) {
-      yield;
-      since = clock2();
-    }
-    const ids = [tri[t2], tri[t2 + 1], tri[t2 + 2]];
-    const inside = ids.map((v) => values[v] < 0);
-    if (!inside.some(Boolean)) continue;
-    const corners2 = ids.map(point);
-    const normal = norm(cross(sub3(corners2[1], corners2[0]), sub3(corners2[2], corners2[0])));
-    const polygon2 = [];
-    for (let k = 0; k < 3; k += 1) {
-      const a = ids[k], b2 = ids[(k + 1) % 3];
-      const pa = corners2[k], pb = corners2[(k + 1) % 3];
-      if (values[a] < 0) polygon2.push(pa);
-      if (values[a] < 0 !== values[b2] < 0) {
-        const s = values[a] / (values[a] - values[b2]);
-        polygon2.push([pa[0] + (pb[0] - pa[0]) * s, pa[1] + (pb[1] - pa[1]) * s, pa[2] + (pb[2] - pa[2]) * s]);
-      }
-    }
-    faces.push({ points: Float32Array.from(polygon2.flat()), normal });
-  }
-  return faces;
-}
-function rigFor(id, def) {
-  if (!turns(id, def)) return null;
-  if (!rigs.has(id)) rigs.set(id, buildRig(models()[id]));
-  return rigs.get(id);
-}
-function rigJob(id, def) {
-  if (!turns(id, def) || rigs.has(id)) return () => true;
-  const steps = rigSteps(models()[id]);
-  return () => {
-    if (rigs.has(id)) return true;
-    const step = steps.next();
-    if (step.done) rigs.set(id, step.value);
-    return step.done;
-  };
-}
-var MODELS, models, FREE_CELL, FREE_SIZE, LOOK_WAYS, LOOK_BIG, LOOK_RAMP, LOOK_MAX, EYE_EDGE, sub3, rigs, turns, rigReady;
-var init_rig = __esm({
-  "src/client/avatar/rig.js"() {
-    init_models();
-    init_mesh();
-    init_silhouette();
-    init_sdf();
-    init_steps();
-    init_face();
-    init_characters2();
-    MODELS = null;
-    models = () => MODELS ??= createModels({ grid: 110 });
-    FREE_CELL = 0.5;
-    FREE_SIZE = Math.ceil(100 / FREE_CELL);
-    LOOK_WAYS = 16;
-    LOOK_BIG = 1.35;
-    LOOK_RAMP = 0.08;
-    LOOK_MAX = 9;
-    EYE_EDGE = 1.5;
-    sub3 = (a, b2) => [a[0] - b2[0], a[1] - b2[1], a[2] - b2[2]];
-    rigs = /* @__PURE__ */ new Map();
-    turns = (id, def) => Object.hasOwn(models(), id) && (!def || def.body === void 0 && def.path === CHARACTERS[id]?.body);
-    rigReady = (id, def) => !turns(id, def) || rigs.has(id);
-  }
-});
-
-// src/client/avatar/render.js
-function shapesOf(rig, frame3, scratch = {}) {
-  const { view, cx, cy, scale, bottom, mesh, sdf, look } = rig;
-  const R = rotation(view.yaw + frame3.yaw, view.pitch + frame3.pitch, view.roll + frame3.roll, scratch.R);
-  scratch.R = R;
-  const dir = [R[6], R[7], R[8]];
-  const sy = 1 - clamp2(frame3.sq, -0.4, 0.4);
-  const sx = 1 / sy;
-  const s = 1 + frame3.scale;
-  const ox = 50 + frame3.x;
-  const oy = 50 + frame3.y;
-  const place = (wx, wy, out, at2) => {
-    const bx = 50 + (wx - cx) * scale;
-    const by = 50 - (wy - cy) * scale;
-    out[at2] = ox + s * sx * (bx - 50);
-    out[at2 + 1] = oy + s * (bottom + sy * (by - bottom) - 50);
-  };
-  const body = silhouette(mesh, dir, scratch).map((loop2) => {
-    const out = new Float32Array(loop2.length / 3 * 2);
-    for (let i = 0, j = 0; i < loop2.length; i += 3, j += 2) {
-      place(R[0] * loop2[i] + R[1] * loop2[i + 1] + R[2] * loop2[i + 2], R[3] * loop2[i] + R[4] * loop2[i + 1] + R[5] * loop2[i + 2], out, j);
-    }
-    return out;
-  });
-  if (scratch.paintRig !== rig) {
-    scratch.paintRig = rig;
-    scratch.paints = rig.paints.map(({ fill: fill2, opacity, faces }) => ({
-      fill: fill2,
-      opacity,
-      count: 0,
-      points: new Float32Array(faces.reduce((sum, face) => sum + face.points.length / 3 * 2, 0)),
-      ends: new Int32Array(faces.length)
-    }));
-  }
-  const paints = scratch.paints;
-  rig.paints.forEach(({ faces }, index) => {
-    const paint = paints[index];
-    let j = 0;
-    paint.count = 0;
-    for (const { points, normal } of faces) {
-      if (normal[0] * dir[0] + normal[1] * dir[1] + normal[2] * dir[2] <= 0) continue;
-      for (let i = 0; i < points.length; i += 3, j += 2) {
-        place(R[0] * points[i] + R[1] * points[i + 1] + R[2] * points[i + 2], R[3] * points[i] + R[4] * points[i + 1] + R[5] * points[i + 2], paint.points, j);
-      }
-      paint.ends[paint.count] = j;
-      paint.count += 1;
-    }
-  });
-  const eyes = [];
-  const pupil = 1 + frame3.pupil;
-  let gx = 0;
-  let gy = 0;
-  const reach = Math.min(1, Math.hypot(frame3.gx, frame3.gy));
-  if (reach > 0) {
-    const angle = Math.atan2(frame3.gy, frame3.gx);
-    const at2 = (angle / (2 * Math.PI) * LOOK_WAYS % LOOK_WAYS + LOOK_WAYS) % LOOK_WAYS;
-    const k = Math.floor(at2);
-    const grown = Math.min(1, Math.max(0, pupil * Math.max(...frame3.face.map((eye2) => Math.max(eye2.w ?? 1, eye2.h ?? 1))) - 1) / LOOK_RAMP);
-    const way = (i) => look.ways[i] + (look.big[i] - look.ways[i]) * grown;
-    const room2 = way(k) + (way((k + 1) % LOOK_WAYS) - way(k)) * (at2 - k);
-    gx = Math.cos(angle) * reach * room2;
-    gy = Math.sin(angle) * reach * room2;
-  }
-  const lean = frame3.roll * Math.PI / 180;
-  const glance = [s * sx * (gx * Math.cos(lean) + gy * Math.sin(lean)), s * sy * (gy * Math.cos(lean) - gx * Math.sin(lean))];
-  rig.eyes.forEach((eye2, index) => {
-    const { p } = eye2;
-    const { n, u, v } = eye2.n && eye2.u && eye2.v ? eye2 : surfaceFrame(sdf, p);
-    const facing = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
-    if (facing <= 0.02) return;
-    const ux = R[0] * u[0] + R[1] * u[1] + R[2] * u[2];
-    const uy = R[3] * u[0] + R[4] * u[1] + R[5] * u[2];
-    const vx = R[0] * v[0] + R[1] * v[1] + R[2] * v[2];
-    const vy = R[3] * v[0] + R[4] * v[1] + R[5] * v[2];
-    const W = eye2.w * eye2.size * Math.hypot(ux, uy) * Math.min(1, facing / 0.15) * pupil;
-    const H = eye2.h * eye2.size * Math.hypot(vx, vy) * pupil;
-    const tilt = Math.atan2(vx, vy);
-    const c = Math.cos(tilt), sn = Math.sin(tilt);
-    const center = [0, 0];
-    place(R[0] * p[0] + R[1] * p[1] + R[2] * p[2], R[3] * p[0] + R[4] * p[1] + R[5] * p[2], center, 0);
-    center[0] += glance[0];
-    center[1] += glance[1];
-    const shape = frame3.face[index] ?? frame3.face[0];
-    for (const poly of eyePolygons(shape, W, H, index === 0 ? -1 : 1, frame3.closed[index] ?? 0)) {
-      const out = new Float32Array(poly.length);
-      for (let i = 0; i < poly.length; i += 2) {
-        const lx = poly[i] * c - poly[i + 1] * sn;
-        const ly = poly[i] * sn + poly[i + 1] * c;
-        out[i] = center[0] + lx * s * sx;
-        out[i + 1] = center[1] + ly * s * sy;
-      }
-      eyes.push(out);
-    }
-  });
-  return { body, paints, eyes, accent: frame3.accent, offset: [frame3.x, frame3.y] };
-}
-function surfaceFrame(sdf, p) {
-  const n = normalAt(sdf, p);
-  let u = [n[2], 0, -n[0]];
-  const l = Math.hypot(u[0], u[2]);
-  u = l < 1e-6 ? [1, 0, 0] : [u[0] / l, 0, u[2] / l];
-  const v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
-  return { n, u, v };
-}
-function normalAt(sdf, p) {
-  const e = 1e-3;
-  const q = [p[0], p[1], p[2]];
-  const g = [0, 0, 0];
-  for (let axis = 0; axis < 3; axis += 1) {
-    q[axis] = p[axis] + e;
-    const a = sdf(q);
-    q[axis] = p[axis] - e;
-    const b2 = sdf(q);
-    q[axis] = p[axis];
-    g[axis] = a - b2;
-  }
-  const l = Math.hypot(g[0], g[1], g[2]) || 1;
-  return [g[0] / l, g[1] / l, g[2] / l];
-}
-function smoothLoop(ctx, pts) {
-  const n = pts.length / 2;
-  if (n < 3) return;
-  const mx = (pts[(n - 1) * 2] + pts[0]) / 2;
-  const my = (pts[(n - 1) * 2 + 1] + pts[1]) / 2;
-  ctx.moveTo(mx, my);
-  for (let i = 0; i < n; i += 1) {
-    const j = (i + 1) % n;
-    ctx.quadraticCurveTo(pts[i * 2], pts[i * 2 + 1], (pts[i * 2] + pts[j * 2]) / 2, (pts[i * 2 + 1] + pts[j * 2 + 1]) / 2);
-  }
-  ctx.closePath();
-}
-function polygon(ctx, pts, from = 0, to = pts.length) {
-  ctx.moveTo(pts[from], pts[from + 1]);
-  for (let i = from + 2; i < to; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
-  ctx.closePath();
-}
-function* decalPolys(paint) {
-  for (let k = 0, from = 0; k < paint.count; k += 1) {
-    yield [from, paint.ends[k]];
-    from = paint.ends[k];
-  }
-}
-function drawShapes(ctx, shapes, ink, confetti = []) {
-  ctx.fillStyle = ink;
-  ctx.beginPath();
-  for (const loop2 of shapes.body) smoothLoop(ctx, loop2);
-  ctx.fill("nonzero");
-  ctx.globalCompositeOperation = "source-atop";
-  for (const paint of shapes.paints) {
-    if (paint.count === 0) continue;
-    ctx.globalAlpha = paint.opacity;
-    ctx.fillStyle = paint.fill;
-    ctx.beginPath();
-    for (let k = 0, from = 0; k < paint.count; from = paint.ends[k], k += 1) polygon(ctx, paint.points, from, paint.ends[k]);
-    ctx.fill("nonzero");
-    ctx.globalAlpha = 1;
-  }
-  ctx.globalCompositeOperation = "source-over";
-  if (shapes.accent?.kind === "confetti") {
-    ctx.globalCompositeOperation = "destination-over";
-    drawConfetti(ctx, shapes.accent, [ink, ...confetti]);
-    ctx.globalCompositeOperation = "source-over";
-  }
-  if (shapes.eyes.length > 0) {
-    ctx.globalCompositeOperation = "destination-out";
-    ctx.fillStyle = ink;
-    ctx.beginPath();
-    for (const eye2 of shapes.eyes) polygon(ctx, eye2);
-    ctx.fill("nonzero");
-    ctx.globalCompositeOperation = "source-over";
-  }
-  if (shapes.accent && shapes.accent.kind !== "confetti") drawAccent(ctx, shapes.accent, ink, shapes.offset);
-}
-function drawConfetti(ctx, accent, colors) {
-  for (const { at: at2, seed } of accent.bursts) drawBurst(ctx, accent.t - at2, seed, colors);
-}
-function drawBurst(ctx, t2, seed, colors) {
-  const rng = random(seed);
-  const drag = 2.4;
-  const flight = (1 - Math.exp(-drag * t2)) / drag;
-  const fall = 0.5 * 75 * t2 * t2;
-  const alpha = Math.min(1, t2 / 0.06) * Math.max(0, Math.min(1, (1.7 - t2) / 0.5));
-  if (alpha <= 0) return;
-  ctx.save();
-  ctx.globalAlpha = alpha;
-  ctx.lineCap = "round";
-  for (let index = 0; index < CONFETTI; index += 1) {
-    const angle = -Math.PI / 2 + (rng() * 2 - 1) * 1.2;
-    const speed = 100 + rng() * 60;
-    const spin = (rng() * 2 - 1) * 9;
-    const tilt = rng() * Math.PI;
-    const x = 50 + Math.cos(angle) * speed * flight;
-    const y = 40 + Math.sin(angle) * speed * flight + fall;
-    const color = colors[index % colors.length];
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(tilt + spin * t2);
-    if (index % 3 === 0) {
-      const curl = Math.sin(t2 * 11 + tilt * 3) * 2.6;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1.7;
-      ctx.beginPath();
-      ctx.moveTo(-5, 0);
-      ctx.bezierCurveTo(-2, -curl, 2, curl, 5, 0);
-      ctx.stroke();
-    } else {
-      const w = 4.4 * Math.max(0.15, Math.abs(Math.cos(t2 * 13 + tilt)));
-      ctx.fillStyle = color;
-      ctx.fillRect(-w / 2, -1.3, w, 2.6);
-    }
-    ctx.restore();
-  }
-  ctx.restore();
-}
-function drawAccent(ctx, accent, ink, [ox, oy]) {
-  const { kind, t: t2 } = accent;
-  ctx.save();
-  ctx.translate(ox * 0.5, oy * 0.5);
-  ctx.fillStyle = ink;
-  ctx.strokeStyle = ink;
-  if (kind === "dots") {
-    const dots = [[90, 19, 2.7], [98, 13, 3.5], [107, 6, 4.4]];
-    dots.forEach(([x, y, r], index) => {
-      const phase = ((t2 - index * 0.24) % 1.5 + 1.5) % 1.5;
-      const k = phase < 0.9 ? wave(phase / 0.9) : 0;
-      ctx.globalAlpha = Math.min(1, t2 * 2) * (0.28 + 0.6 * k);
-      ctx.beginPath();
-      ctx.arc(x, y - k * 1.5, r * (0.9 + 0.15 * k), 0, Math.PI * 2);
-      ctx.fill();
-    });
-  } else if (kind === "z") {
-    ctx.lineWidth = 2.6;
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    for (let index = 0; index < 2; index += 1) {
-      const phase = ((t2 / 2.6 - index * 0.5) % 1 + 1) % 1;
-      const size = 6.5 + phase * 4.5;
-      const x = 86 + phase * 10;
-      const y = 19 - phase * 18;
-      ctx.globalAlpha = Math.min(1, t2) * Math.sin(phase * Math.PI) * 0.8;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + size, y);
-      ctx.lineTo(x, y + size);
-      ctx.lineTo(x + size, y + size);
-      ctx.stroke();
-    }
-  } else if (kind === "sparkle") {
-    const k = Math.min(1, t2 / 1.1);
-    for (let index = 0; index < 5; index += 1) {
-      const angle = -Math.PI / 2 + (index - 2) * 0.62;
-      const reach = 39 + 19 * easeOut(k);
-      const x = 50 + Math.cos(angle) * reach;
-      const y = 48 + Math.sin(angle) * reach * 0.85;
-      const r = (index % 2 ? 4.2 : 5.6) * Math.sin(Math.min(1, k * 1.3) * Math.PI);
-      if (r <= 0) continue;
-      ctx.globalAlpha = 0.9;
-      ctx.beginPath();
-      ctx.moveTo(x, y - r);
-      ctx.quadraticCurveTo(x, y, x + r, y);
-      ctx.quadraticCurveTo(x, y, x, y + r);
-      ctx.quadraticCurveTo(x, y, x - r, y);
-      ctx.quadraticCurveTo(x, y, x, y - r);
-      ctx.fill();
-    }
-  }
-  ctx.restore();
-}
-function pathsOf(shapes) {
-  const loop2 = (pts) => {
-    const n = pts.length / 2;
-    if (n < 3) return "";
-    let d = `M${fmt((pts[(n - 1) * 2] + pts[0]) / 2)} ${fmt((pts[(n - 1) * 2 + 1] + pts[1]) / 2)}`;
-    for (let i = 0; i < n; i += 1) {
-      const j = (i + 1) % n;
-      d += `Q${fmt(pts[i * 2])} ${fmt(pts[i * 2 + 1])} ${fmt((pts[i * 2] + pts[j * 2]) / 2)} ${fmt((pts[i * 2 + 1] + pts[j * 2 + 1]) / 2)}`;
-    }
-    return `${d}Z`;
-  };
-  const poly = (pts, from = 0, to = pts.length) => {
-    let d = `M${fmt(pts[from])} ${fmt(pts[from + 1])}`;
-    for (let i = from + 2; i < to; i += 2) d += `L${fmt(pts[i])} ${fmt(pts[i + 1])}`;
-    return `${d}Z`;
-  };
-  return {
-    body: shapes.body.map(loop2).join(""),
-    paints: shapes.paints.map((paint) => ({ fill: paint.fill, opacity: paint.opacity, d: [...decalPolys(paint)].map(([from, to]) => poly(paint.points, from, to)).join("") })),
-    eyes: shapes.eyes.map((pts) => poly(pts)).join("")
-  };
-}
-var clamp2, CONFETTI, wave, easeOut, fmt;
-var init_render = __esm({
-  "src/client/avatar/render.js"() {
-    init_engine();
-    init_face();
-    init_rig();
-    init_silhouette();
-    clamp2 = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
-    CONFETTI = 18;
-    wave = (t2) => 0.5 - 0.5 * Math.cos(t2 * Math.PI * 2);
-    easeOut = (t2) => 1 - (1 - t2) ** 3;
-    fmt = (v) => (Math.round(v * 100) / 100).toString();
-  }
-});
-
-// src/client/effects.js
-var effectsTier, systemReducedMotion, reducedMotion, reducedEffects;
-var init_effects = __esm({
-  "src/client/effects.js"() {
-    effectsTier = () => {
-      const tier = typeof document === "undefined" ? void 0 : document.body?.dataset?.btEffects || document.documentElement?.dataset?.btEffects;
-      return tier === "reduced" || tier === "off" ? tier : "full";
-    };
-    systemReducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
-    reducedMotion = () => effectsTier() === "off" || systemReducedMotion();
-    reducedEffects = () => effectsTier() !== "full" || systemReducedMotion();
-  }
-});
-
-// src/shared/motion-rest.js
-var REST_MS;
-var init_motion_rest = __esm({
-  "src/shared/motion-rest.js"() {
-    REST_MS = 3e4;
-  }
-});
-
-// src/client/motion-rest.js
-function installMotionRest({ doc = document, win = window, restMs = REST_MS, now: now3 = () => Date.now() } = {}) {
-  if (typeof doc?.getAnimations !== "function") return () => {
-  };
-  const loops = /* @__PURE__ */ new Map();
-  const held = /* @__PURE__ */ new Set();
-  const watched = /* @__PURE__ */ new Map();
-  const inView = /* @__PURE__ */ new WeakMap();
-  let last = now3();
-  let resting2 = doc.hidden === true;
-  let cover = null;
-  let coverIsModal = false;
-  let timer3 = 0;
-  let queued = false;
-  let stopped = false;
-  const readCover = () => {
-    if (typeof doc.querySelectorAll !== "function") return { node: null, modal: false };
-    const modals = doc.querySelectorAll('[aria-modal="true"]');
-    if (modals.length > 0) return { node: modals[modals.length - 1], modal: true };
-    const scrims = doc.querySelectorAll(".bt-scrim");
-    if (scrims.length === 0) return { node: null, modal: false };
-    const scrim = scrims[scrims.length - 1];
-    const parent = scrim.parentElement;
-    return { node: parent && parent !== doc.body && parent !== doc.documentElement ? parent : scrim, modal: false };
-  };
-  const isCoverNode = (node) => {
-    if (!node || node.nodeType !== 1) return false;
-    if (node.getAttribute?.("aria-modal") === "true" || node.classList?.contains?.("bt-scrim")) return true;
-    return node.firstElementChild !== null && typeof node.querySelector === "function" && node.querySelector('[aria-modal="true"],.bt-scrim') !== null;
-  };
-  const hasCoverMutation = (records) => {
-    if (cover !== null && (cover.isConnected === false || coverIsModal && cover.getAttribute?.("aria-modal") !== "true")) return true;
-    if (!Array.isArray(records)) return true;
-    for (const record of records) {
-      if (record.type === "attributes") {
-        if (record.attributeName === "aria-modal") return true;
-        continue;
-      }
-      if (record.type === "childList") {
-        for (const node of record.addedNodes ?? []) if (isCoverNode(node)) return true;
-        for (const node of record.removedNodes ?? []) if (isCoverNode(node)) return true;
-      }
-    }
-    return false;
-  };
-  const runs = (animation) => {
-    if (resting2) return false;
-    const element = loops.get(animation);
-    if (cover !== null && cover.isConnected !== false && (element === null || typeof cover.contains === "function" && !cover.contains(element))) return false;
-    return inView.get(element) !== false;
-  };
-  const apply2 = () => {
-    for (const animation of loops.keys()) {
-      if (runs(animation)) {
-        if (held.delete(animation) && animation.playState === "paused") animation.play();
-      } else if (animation.playState === "running") {
-        animation.pause();
-        held.add(animation);
-      }
-    }
-  };
-  const observer2 = typeof win.IntersectionObserver === "function" ? new win.IntersectionObserver((entries2) => {
-    for (const entry of entries2) inView.set(entry.target, entry.isIntersecting);
-    apply2();
-  }) : null;
-  const watch2 = (element) => {
-    const count = watched.get(element) ?? 0;
-    watched.set(element, count + 1);
-    if (count === 0) observer2?.observe(element);
-  };
-  const unwatch2 = (element) => {
-    const count = (watched.get(element) ?? 1) - 1;
-    if (count > 0) {
-      watched.set(element, count);
-      return;
-    }
-    watched.delete(element);
-    inView.delete(element);
-    observer2?.unobserve(element);
-  };
-  const sync2 = () => {
-    queued = false;
-    if (stopped) return;
-    const found = readCover();
-    cover = found.node;
-    coverIsModal = found.modal;
-    const current2 = new Set(doc.getAnimations().filter(isLoop));
-    for (const [animation, element] of loops) {
-      if (current2.has(animation)) continue;
-      loops.delete(animation);
-      if (held.delete(animation) && animation.playState === "paused") animation.play();
-      if (element) unwatch2(element);
-    }
-    for (const animation of current2) {
-      if (loops.has(animation)) continue;
-      const element = boxOf(animation.effect?.target);
-      loops.set(animation, element);
-      if (element) watch2(element);
-    }
-    apply2();
-  };
-  const later = () => {
-    if (queued) return;
-    queued = true;
-    void Promise.resolve().then(sync2);
-  };
-  const onAnimationChange = (event) => {
-    const target = event?.target;
-    if (target !== void 0 && target !== null) {
-      const box = boxOf(target);
-      if (event.type === "animationstart") {
-        if (!event.pseudoElement && typeof target.getAnimations === "function") {
-          const own = target.getAnimations();
-          if (!own.some(isLoop) && !watched.has(box)) return;
-        }
-      } else if (event.type === "animationend" || event.type === "animationcancel") {
-        if (!watched.has(box)) return;
-      }
-    }
-    later();
-  };
-  const bodyObserver = typeof win.MutationObserver === "function" && doc.body ? new win.MutationObserver((records) => {
-    if (!hasCoverMutation(records)) return;
-    const next = readCover();
-    if (next.node === cover && next.modal === coverIsModal) return;
-    cover = next.node;
-    coverIsModal = next.modal;
-    apply2();
-  }) : null;
-  bodyObserver?.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-modal"] });
-  const check = () => {
-    timer3 = 0;
-    const left = last + restMs - now3();
-    if (left > 0) {
-      timer3 = win.setTimeout(check, left);
-      return;
-    }
-    resting2 = true;
-    sync2();
-  };
-  const touch = () => {
-    last = now3();
-    if (!timer3) timer3 = win.setTimeout(check, restMs);
-    if (resting2 && doc.hidden !== true) {
-      resting2 = false;
-      sync2();
-    }
-  };
-  const shown = () => {
-    if (doc.hidden === true) {
-      resting2 = true;
-      sync2();
-    } else touch();
-  };
-  for (const type of INPUTS) win.addEventListener(type, touch, { capture: true, passive: true });
-  win.addEventListener("focus", touch);
-  doc.addEventListener("visibilitychange", shown);
-  for (const type of CHANGES) doc.addEventListener(type, onAnimationChange, true);
-  timer3 = win.setTimeout(check, restMs);
-  sync2();
-  return () => {
-    stopped = true;
-    for (const type of INPUTS) win.removeEventListener(type, touch, { capture: true });
-    win.removeEventListener("focus", touch);
-    doc.removeEventListener("visibilitychange", shown);
-    for (const type of CHANGES) doc.removeEventListener(type, onAnimationChange, true);
-    if (timer3) win.clearTimeout(timer3);
-    observer2?.disconnect();
-    bodyObserver?.disconnect();
-    for (const animation of held) if (animation.playState === "paused") animation.play();
-    held.clear();
-    loops.clear();
-    watched.clear();
-  };
-}
-var INPUTS, CHANGES, isLoop, boxOf;
-var init_motion_rest2 = __esm({
-  "src/client/motion-rest.js"() {
-    init_motion_rest();
-    INPUTS = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"];
-    CHANGES = ["animationstart", "animationcancel", "animationend"];
-    isLoop = (animation) => animation?.effect?.getTiming?.().iterations === Infinity;
-    boxOf = (target) => {
-      let element = target ?? null;
-      while (element?.ownerSVGElement) element = element.ownerSVGElement;
-      return element;
-    };
-  }
-});
-
-// src/client/avatar/stage.js
-function flatPose(frame3) {
-  const sy = 1 - Math.max(-0.4, Math.min(0.4, frame3.sq));
-  const s = 1 + frame3.scale;
-  const turn = Math.max(0.15, Math.abs(Math.cos(frame3.yaw * Math.PI / 180)));
-  return { x: frame3.x, y: frame3.y, roll: frame3.roll * 0.6, sx: s * turn / sy, sy: s * sy };
-}
-var DOZE_MS, MARGIN, CONFETTI_INKS, FLAT_ORIGIN;
-var init_stage = __esm({
-  "src/client/avatar/stage.js"() {
-    DOZE_MS = 15e4;
-    MARGIN = 0.3;
-    CONFETTI_INKS = ["rose", "sky", "yellow", "green", "violet"];
-    FLAT_ORIGIN = "50% 92%";
-  }
-});
-
-// src/client/avatar/live.js
-function motionSettings() {
-  const tier = typeof document === "undefined" ? void 0 : document.body?.dataset?.btMotion;
-  return {
-    tier: tier === "quiet" || tier === "lively" ? tier : "normal",
-    effects: reducedMotion() ? "off" : reducedEffects() ? "reduced" : "full"
-  };
-}
-function now() {
-  return performance.now();
-}
-function hasVisibleFollower() {
-  if (followers <= 0) return false;
-  for (const mark2 of marks) if (mark2.follow && mark2.visible) return true;
-  return false;
-}
-function hasVisibleMark() {
-  for (const mark2 of marks) if (mark2.visible) return true;
-  return false;
-}
-function pauseLoop() {
-  if (frame) {
-    cancelAnimationFrame(frame);
-    frame = 0;
-  }
-  if (timer) {
-    clearTimeout(timer);
-    timer = 0;
-  }
-}
-function kick() {
-  if (frame || looping || marks.size === 0 || document.hidden === true || !hasVisibleMark()) return;
-  if (timer) {
-    clearTimeout(timer);
-    timer = 0;
-  }
-  frame = requestAnimationFrame(loop);
-}
-function loop(time) {
-  frame = 0;
-  looping = true;
-  let soonest = Infinity;
-  const hidden = document.hidden === true;
-  try {
-    if (!aimed && !hidden) aim();
-    for (const mark2 of marks) {
-      if (hidden || !mark2.visible) continue;
-      soonest = Math.min(soonest, mark2.step(time));
-    }
-  } finally {
-    looping = false;
-  }
-  if (hidden || marks.size === 0 || !hasVisibleMark()) {
-    pauseLoop();
-    return;
-  }
-  if (soonest <= 0.03) frame = requestAnimationFrame(loop);
-  else if (Number.isFinite(soonest)) timer = setTimeout(() => {
-    timer = 0;
-    kick();
-  }, Math.min(soonest * 1e3, 6e4));
-}
-function onPointer(event) {
-  onInput();
-  if (pointer && pointer.x === event.clientX && pointer.y === event.clientY) return;
-  pointer = { x: event.clientX, y: event.clientY };
-  aimed = false;
-  if (hasVisibleFollower()) kick();
-}
-function onPointerLeave() {
-  pointer = null;
-  aimed = false;
-  if (hasVisibleFollower()) kick();
-}
-function onResize() {
-  const dpr = Math.min(3, window.devicePixelRatio || 1);
-  let changed = false;
-  for (const mark2 of marks) {
-    if (!mark2.canvas) continue;
-    const px = Math.round(mark2.size * (1 + MARGIN * 2) * dpr);
-    if (mark2.canvas.width !== px) {
-      mark2.resize();
-      changed = true;
-    }
-  }
-  if (pointer && hasVisibleFollower()) {
-    aimed = false;
-    changed = true;
-  }
-  if (changed) kick();
-}
-function aim() {
-  aimed = true;
-  const boxes = [];
-  for (const mark2 of marks) {
-    if (!mark2.follow || !mark2.visible || !mark2.host.isConnected) continue;
-    if (pointer && !mark2.engine.follows) continue;
-    boxes.push([mark2, pointer ? mark2.host.getBoundingClientRect() : null]);
-  }
-  for (const [mark2, box] of boxes) {
-    const r = box ? Math.max(box.width / 2, 1) : 1;
-    mark2.engine.gaze(box && { x: (pointer.x - box.left - r) / r, y: (pointer.y - box.top - box.height / 2) / r });
-    mark2.dirty = true;
-  }
-}
-function onInput() {
-  lastInput = now();
-  if (resting || dozing) {
-    resting = false;
-    dozing = false;
-    for (const mark2 of marks) {
-      mark2.engine.rest(false);
-      mark2.engine.doze(false);
-      mark2.dirty = true;
-    }
-    kick();
-  }
-}
-function checkRest() {
-  const idle = now() - lastInput;
-  if (!resting && idle >= REST_MS) {
-    resting = true;
-    let woke = false;
-    for (const mark2 of marks) {
-      const wasPetting = !!mark2.engine.petting;
-      mark2.engine.rest(true);
-      if (wasPetting) {
-        mark2.dirty = true;
-        woke = true;
-      }
-    }
-    if (woke) kick();
-  }
-  if (!dozing && idle >= DOZE_MS) {
-    dozing = true;
-    let woke = false;
-    for (const mark2 of marks) {
-      if (mark2.engine.live && mark2.engine.tier === "lively") {
-        const before = mark2.engine.state;
-        mark2.engine.doze(true);
-        if (mark2.engine.state !== before) {
-          mark2.dirty = true;
-          woke = true;
-        }
-      }
-    }
-    if (woke) kick();
-  }
-}
-function onVisibility() {
-  if (document.hidden === true) {
-    pauseLoop();
-    return;
-  }
-  for (const mark2 of marks) mark2.sync();
-  kick();
-}
-function onSettings() {
-  const settings = motionSettings();
-  const key = `${settings.tier}|${settings.effects}`;
-  const dark = document.body?.hasAttribute("data-ds-dark-theme") === true;
-  if (key === shownSettings && dark === shownDark) return;
-  if (dark !== shownDark) themeEpoch += 1;
-  shownSettings = key;
-  shownDark = dark;
-  aimed = false;
-  for (const mark2 of marks) {
-    mark2.engine.setOptions(settings);
-    mark2.dirty = true;
-  }
-  kick();
-}
-function watch() {
-  if (watching) return;
-  watching = true;
-  lastInput = now();
-  resting = false;
-  dozing = false;
-  const settings = motionSettings();
-  shownSettings = `${settings.tier}|${settings.effects}`;
-  shownDark = document.body?.hasAttribute("data-ds-dark-theme") === true;
-  window.addEventListener("pointermove", onPointer, { passive: true, capture: true });
-  window.addEventListener("resize", onResize, { passive: true });
-  for (const type of INPUTS2) window.addEventListener(type, onInput, { passive: true, capture: true });
-  document.documentElement.addEventListener("pointerleave", onPointerLeave);
-  document.addEventListener("visibilitychange", onVisibility);
-  restTimer = setInterval(checkRest, 5e3);
-  if (typeof IntersectionObserver === "function") {
-    observer = new IntersectionObserver((records) => {
-      let becameVisible = false;
-      for (const record of records) {
-        const mark2 = record.target.__btLive;
-        if (!mark2) continue;
-        mark2.visible = record.isIntersecting;
-        if (mark2.visible) {
-          mark2.sync();
-          aimed = false;
-          becameVisible = true;
-        }
-      }
-      if (becameVisible) kick();
-      else if (!hasVisibleMark()) pauseLoop();
-    });
-  }
-  if (typeof MutationObserver === "function" && document.body) {
-    settingsObserver = new MutationObserver(onSettings);
-    settingsObserver.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme", "data-bt-motion", "data-bt-effects"] });
-    settingsObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-bt-effects"] });
-  }
-  reduceQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
-  reduceQuery?.addEventListener?.("change", onSettings);
-}
-function unwatch() {
-  if (!watching || marks.size > 0) return;
-  watching = false;
-  window.removeEventListener("pointermove", onPointer, { capture: true });
-  window.removeEventListener("resize", onResize);
-  for (const type of INPUTS2) window.removeEventListener(type, onInput, { capture: true });
-  document.documentElement.removeEventListener("pointerleave", onPointerLeave);
-  document.removeEventListener("visibilitychange", onVisibility);
-  pointer = null;
-  clearInterval(restTimer);
-  observer?.disconnect();
-  observer = null;
-  settingsObserver?.disconnect();
-  settingsObserver = null;
-  reduceQuery?.removeEventListener?.("change", onSettings);
-  reduceQuery = null;
-  pauseLoop();
-  stopBuilding();
-}
-function stopBuilding() {
-  idleAsk?.cancel();
-  idleAsk = null;
-  building = false;
-  if (marks.size === 0) jobs.clear();
-}
-function buildSoon(mark2) {
-  if (!queue.includes(mark2)) queue.push(mark2);
-  if (building) return;
-  building = true;
-  const work = (deadline) => {
-    idleAsk = null;
-    const until = deadline.didTimeout === true ? now() + FORCED_MS : 0;
-    while (now() < until || deadline.timeRemaining() > 2) {
-      const mark3 = queue[0];
-      if (!mark3) {
-        stopBuilding();
-        return;
-      }
-      const { shape } = mark3.look;
-      let job = jobs.get(shape);
-      if (!job) jobs.set(shape, job = rigJob(shape, mark3.def));
-      if (!job()) continue;
-      jobs.delete(shape);
-      for (const waiting of queue.filter((other) => rigReady(other.look.shape, other.def))) {
-        queue.splice(queue.indexOf(waiting), 1);
-        if (marks.has(waiting)) waiting.attachRig();
-      }
-    }
-    if (queue.length === 0) {
-      stopBuilding();
-      return;
-    }
-    idleSoon(work);
-  };
-  idleSoon(work);
-}
-function flatTransform(frame3) {
-  const { x, y, roll, sx, sy } = flatPose(frame3);
-  return `translate(${x.toFixed(2)}%,${y.toFixed(2)}%) rotate(${roll.toFixed(2)}deg) scale(${sx.toFixed(4)},${sy.toFixed(4)})`;
-}
-var marks, frame, timer, looping, lastInput, resting, dozing, watching, restTimer, observer, settingsObserver, reduceQuery, shownSettings, shownDark, themeEpoch, pointer, aimed, followers, INPUTS2, queue, jobs, building, idleAsk, IDLE_WAIT_MS, FORCED_MS, idleSoon, LiveMark;
-var init_live = __esm({
-  "src/client/avatar/live.js"() {
-    init_engine();
-    init_rig();
-    init_render();
-    init_inks2();
-    init_effects();
-    init_motion_rest2();
-    init_stage();
-    marks = /* @__PURE__ */ new Set();
-    frame = 0;
-    timer = 0;
-    looping = false;
-    lastInput = typeof performance === "undefined" ? 0 : performance.now();
-    resting = false;
-    dozing = false;
-    watching = false;
-    restTimer = 0;
-    observer = null;
-    settingsObserver = null;
-    reduceQuery = null;
-    shownSettings = "";
-    shownDark = null;
-    themeEpoch = 0;
-    pointer = null;
-    aimed = true;
-    followers = 0;
-    INPUTS2 = ["pointerdown", "keydown", "wheel", "touchstart"];
-    queue = [];
-    jobs = /* @__PURE__ */ new Map();
-    building = false;
-    idleAsk = null;
-    IDLE_WAIT_MS = 300;
-    FORCED_MS = 5;
-    idleSoon = (fn) => {
-      if (typeof window.requestIdleCallback === "function") {
-        const id = window.requestIdleCallback(fn, { timeout: IDLE_WAIT_MS });
-        idleAsk = { cancel: () => window.cancelIdleCallback?.(id) };
-      } else {
-        const id = setTimeout(() => {
-          const start = now();
-          fn({ timeRemaining: () => Math.max(0, 8 - (now() - start)) });
-        }, 16);
-        idleAsk = { cancel: () => clearTimeout(id) };
-      }
-    };
-    LiveMark = class {
-      // host: the mark's element. `look` { shape, color }, `def` its shape (characters.js).
-      // `canvas: false` keeps the flat art and moves it as a whole (an uploaded photo).
-      // `follow`: the eyes and head follow the pointer.
-      constructor(host, { look, def, size, seed, live = false, state = "idle", canvas = true, follow = false } = {}) {
-        this.host = host;
-        this.look = look;
-        this.def = def;
-        this.size = size;
-        this.visible = true;
-        this.dirty = true;
-        this.tickedAt = 0;
-        this.rig = void 0;
-        this.inkEpoch = -1;
-        this.wantsCanvas = canvas;
-        watch();
-        this.engine = new Avatar({ seed, size, live, state: "idle", ...motionSettings() });
-        if (resting) this.engine.rest(true);
-        if (state !== "idle") this.engine.setState(state);
-        this.follow = false;
-        host.__btLive = this;
-        marks.add(this);
-        this.setFollow(follow);
-        observer?.observe(host);
-        if (!canvas) this.attachRig();
-        kick();
-      }
-      attachRig() {
-        if (this.rig !== void 0) return;
-        this.rig = this.wantsCanvas ? rigFor(this.look.shape, this.def) : null;
-        const canvas = this.rig ? document.createElement("canvas") : null;
-        const ctx = canvas?.getContext?.("2d") ?? null;
-        if (!ctx) this.rig = null;
-        if (!this.rig) {
-          this.flat = this.host.firstElementChild;
-          if (this.flat) this.flat.style.transformOrigin = FLAT_ORIGIN;
-          this.dirty = true;
-          kick();
-          return;
-        }
-        canvas.className = "bt-mark-live";
-        canvas.setAttribute("aria-hidden", "true");
-        this.canvas = canvas;
-        this.ctx = ctx;
-        this.resize();
-        this.host.appendChild(canvas);
-        this.host.dataset.live3d = "";
-        this.dirty = true;
-        kick();
-      }
-      // Back to the flat art, for a new shape; the model is built again when it moves.
-      detachRig() {
-        this.rig = void 0;
-        this.canvas?.remove();
-        this.canvas = null;
-        this.ctx = null;
-        this.scratch = null;
-        if (this.flat) {
-          this.flat.style.transform = "";
-          this.flat.style.transformOrigin = "";
-        }
-        this.flat = null;
-        delete this.host.dataset.live3d;
-        const at2 = queue.indexOf(this);
-        if (at2 >= 0) queue.splice(at2, 1);
-      }
-      resize() {
-        if (!this.canvas) return;
-        const dpr = Math.min(3, window.devicePixelRatio || 1);
-        const box = this.size * (1 + MARGIN * 2);
-        const px = Math.round(box * dpr);
-        if (this.canvas.width !== px) {
-          this.canvas.width = px;
-          this.canvas.height = px;
-        }
-        this.canvas.style.width = `${box}px`;
-        this.canvas.style.height = `${box}px`;
-        this.canvas.style.left = `${-this.size * MARGIN}px`;
-        this.canvas.style.top = `${-this.size * MARGIN}px`;
-        this.scale = px / ((1 + MARGIN * 2) * 100);
-        this.dirty = true;
-        kick();
-      }
-      setFollow(on) {
-        if (on === this.follow) return;
-        this.follow = on;
-        followers += on ? 1 : -1;
-        if (on) aimed = false;
-        else this.engine.gaze(null);
-        this.dirty = true;
-        kick();
-      }
-      update({ look, def, size, live, state, follow }) {
-        let changed = false;
-        if (look && (look.shape !== this.look.shape || def !== this.def)) {
-          this.detachRig();
-          this.look = look;
-          this.def = def;
-          this.inkEpoch = -1;
-          if (!this.wantsCanvas) this.attachRig();
-          changed = true;
-        } else if (look && look.color !== this.look.color) {
-          this.look = look;
-          this.inkEpoch = -1;
-          changed = true;
-        }
-        if (size !== void 0 && size !== this.size) {
-          this.size = size;
-          this.engine.setOptions({ size });
-          this.resize();
-          changed = true;
-        }
-        if (live !== void 0 && live !== this.engine.live) {
-          this.engine.setOptions({ live });
-          changed = true;
-        }
-        if (state !== void 0) {
-          const before = this.engine.state;
-          this.engine.setState(state);
-          if (this.engine.state !== before) changed = true;
-        }
-        if (follow !== void 0 && follow !== this.follow) {
-          this.setFollow(follow);
-          changed = true;
-        }
-        if (!changed) return;
-        this.dirty = true;
-        kick();
-      }
-      // Called by the clock: moves on and draws. Returns seconds until it needs a frame.
-      step(time) {
-        const elapsed = this.tickedAt ? Math.max(0, (time - this.tickedAt) / 1e3) : 1 / 60;
-        if (this.engine.settled && !this.dirty && this.tickedAt) {
-          const wait = this.engine.wakeIn();
-          if (wait > elapsed) return wait - elapsed;
-        }
-        if ((this.engine.lod === "chip" || this.engine.resting) && elapsed < 1 / 31 && !this.dirty) return 1 / 30 - elapsed;
-        if (this.rig === void 0 && !(this.engine.atRest && this.engine.wakeIn() > elapsed)) {
-          if (!rigReady(this.look.shape, this.def)) {
-            buildSoon(this);
-            this.tickedAt = 0;
-            return Infinity;
-          }
-          this.attachRig();
-        }
-        this.tickedAt = time;
-        const moving = this.engine.tick(elapsed);
-        if (moving || this.dirty) this.draw();
-        return moving ? 0 : this.engine.wakeIn();
-      }
-      // The clock skipped this mark (hidden, or out of view); start its time again.
-      sync() {
-        this.tickedAt = 0;
-        this.dirty = true;
-      }
-      ink() {
-        if (this.inkEpoch === themeEpoch && this.inkValue) return this.inkValue;
-        const color = this.look.color;
-        let value;
-        if (GRADIENTS[color]) {
-          value = this.ctx.createLinearGradient(18, 10, 78, 92);
-          for (const [offset, stop] of GRADIENTS[color]) value.addColorStop(offset, stop);
-        } else if (isHex(color)) value = color;
-        else value = getComputedStyle(this.host).getPropertyValue(`--bt-ink-${inkName(color)}`).trim() || INKS[inkName(color)][0];
-        this.inkValue = value;
-        this.inkEpoch = themeEpoch;
-        return value;
-      }
-      // The colors a spin's confetti mixes with the body's: the theme's inks.
-      confetti() {
-        if (this.confettiEpoch === themeEpoch && this.confettiValue) return this.confettiValue;
-        const style = getComputedStyle(this.host);
-        this.confettiValue = CONFETTI_INKS.map((name) => style.getPropertyValue(`--bt-ink-${name}`).trim() || INKS[name][0]);
-        this.confettiEpoch = themeEpoch;
-        return this.confettiValue;
-      }
-      draw() {
-        this.dirty = false;
-        if (this.flat) {
-          this.flat.style.transform = flatTransform(this.engine.frame);
-          return;
-        }
-        if (!this.rig || !this.ctx) return;
-        const ctx = this.ctx;
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-        ctx.setTransform(this.scale, 0, 0, this.scale, MARGIN * 100 * this.scale, MARGIN * 100 * this.scale);
-        const shapes = shapesOf(this.rig, this.engine.frame, this.scratch ??= {});
-        drawShapes(ctx, shapes, this.ink(), shapes.accent?.kind === "confetti" ? this.confetti() : void 0);
-      }
-      // Actions, each answered with a frame.
-      act(fn) {
-        fn(this.engine);
-        this.dirty = true;
-        kick();
-      }
-      destroy() {
-        if (this.follow) {
-          this.follow = false;
-          followers -= 1;
-        }
-        this.detachRig();
-        marks.delete(this);
-        observer?.unobserve(this.host);
-        delete this.host.__btLive;
-        if (marks.size === 0) unwatch();
-        else if (!hasVisibleMark()) pauseLoop();
-      }
-    };
-  }
-});
-
-// src/shared/mark-states.js
-var MARK_STATES, RUNNING_STATES, BETWEEN, botState, toolState, avatarBadge, isBrowserHandoff, isComputerHandoff;
-var init_mark_states = __esm({
-  "src/shared/mark-states.js"() {
-    MARK_STATES = ["idle", "thinking", "searching", "working", "sending", "orbit", "waiting", "background", "alert", "failed", "done", "replied"];
-    RUNNING_STATES = /* @__PURE__ */ new Set(["thinking", "searching", "working", "sending", "orbit", "done"]);
-    BETWEEN = /* @__PURE__ */ new Set(["waiting", "background", "failed", "replied"]);
-    botState = (running, activity, alert, { failed = false, background = false, replied = false } = {}) => running ? MARK_STATES.includes(activity) && !BETWEEN.has(activity) ? activity : "working" : alert ? "alert" : failed ? "failed" : activity === "waiting" ? "waiting" : background ? "background" : replied ? "replied" : "idle";
-    toolState = (name) => /^(message_bot|delegate_work|ask_back|answer_work|cancel_work|note_bot|stop_bot|create_bot|update_bot|create_group|update_group|delete_group|post_to_group)$/.test(name) ? "sending" : /search|fetch|browse|read|grep|glob|list|recall/i.test(name) ? "searching" : "working";
-    avatarBadge = (state, { main = false, admin = false, badge = true } = {}) => !badge ? null : state === "alert" ? "alert" : RUNNING_STATES.has(state) ? "working" : admin ? "admin" : main ? "main" : null;
-    isBrowserHandoff = (hold) => hold?.callId !== void 0;
-    isComputerHandoff = (hold) => hold != null && (hold.by === "bot" || hold.fromBot === true || hold.callId !== void 0 || typeof hold.reason === "string" && hold.reason !== "" && hold.reason !== "takeover");
-  }
-});
-
-// src/client/mark-states.js
-var init_mark_states2 = __esm({
-  "src/client/mark-states.js"() {
-    init_mark_states();
-  }
-});
-
-// src/client/memo.js
-function memo(component, compare, displayName) {
-  if (displayName && component.name !== displayName) {
-    Object.defineProperty(component, "name", { value: displayName, configurable: true });
-  }
-  if (typeof React.memo === "function") {
-    const wrapped = React.memo(component, compare);
-    if (displayName) wrapped.displayName = displayName;
-    return wrapped;
-  }
-  return component;
-}
-function useRosterPick(useRoster, fields) {
-  const prev = React.useRef(null);
-  return useRoster((roster) => {
-    const last = prev.current;
-    if (last !== null && roster !== null && roster !== void 0 && fields.every((key) => last[key] === roster[key])) return last;
-    prev.current = roster;
-    return roster;
-  });
-}
-var React;
-var init_memo = __esm({
-  "src/client/memo.js"() {
-    React = __toESM(require("react"), 1);
-    init_lru2();
-  }
-});
-
-// src/client/mark.js
-function lastTurnFailed(bot, latestTurn) {
-  if (bot === void 0) return false;
-  if (bot.blocked !== void 0) return true;
-  const failure = bot.failures?.[currentPart(bot)];
-  if (failure === void 0) return false;
-  return !(failure.turn >= 1 && latestTurn > failure.turn);
-}
-function botPendingOf(roster, bot) {
-  if (bot === void 0) return { learning: false, cardApproval: false, question: false };
-  const id = bot.id;
-  const part = currentPart(bot);
-  const learning = (roster?.learning?.[id]?.length ?? 0) > 0;
-  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id], (entry) => entry.roomId === void 0) || hasPendingRequest(roster?.connectorRequests?.[id]) || hasPendingRequest(roster?.mailRequests?.[id]);
-  const question = roster?.questions?.[part] !== void 0 || roster?.views?.[part] !== void 0;
-  return { learning, cardApproval, question };
-}
-function useBotApprovals(botId, useWork, useComputer) {
-  const useReadWork = useWork ?? useFalse;
-  const useReadComputer = useComputer ?? useFalse;
-  const fgTool = useReadWork((work) => botId !== void 0 && (work.approvals ?? []).some((entry) => entry.roomId === void 0 && entry.botId === botId && entry.taskId === void 0 && entry.answerable !== false));
-  const fgComputer = useReadComputer((comp) => botId !== void 0 && Object.values(comp?.asks ?? {}).some((ask) => ask.roomId === void 0 && ask.botId === botId));
-  const bgApproval = useReadWork((work) => botId !== void 0 && (work.approvals ?? []).some((entry) => entry.roomId === void 0 && entry.botId === botId && entry.taskId !== void 0 && entry.answerable !== false));
-  return { fgApproval: fgTool || fgComputer, bgApproval };
-}
-function useBotHandoff(botId, useBrowserHolds, useComputer) {
-  const useReadBrowserHolds = useBrowserHolds ?? useFalse;
-  const useReadComputer = useComputer ?? useFalse;
-  const browserHandoff = useReadBrowserHolds((map) => botId !== void 0 && isBrowserHandoff(map?.[botId]));
-  const computerHandoff = useReadComputer((comp) => botId !== void 0 && isComputerHandoff(comp?.holds?.[botId]));
-  return browserHandoff || computerHandoff;
-}
-function dmMarkState({ running = false, doing, failed = false, background = false, waitingApproval = false, replied = false, fgApproval = false, bgApproval = false, handoff = false, pending = {} }) {
-  const blockingAlert = Boolean(fgApproval || pending.cardApproval || pending.question || handoff);
-  const alert = blockingAlert || Boolean(bgApproval || pending.learning || waitingApproval);
-  const dmDoing = blockingAlert ? "alert" : doing === "alert" ? void 0 : doing;
-  return botState(running, dmDoing, alert, { failed, background, replied });
-}
-function useLive(ref, { look, image, size, state, live, gaze, pokeable, seed }) {
-  const awake = (0, import_react.useRef)(false);
-  if (live || gaze || pokeable || state !== "idle") awake.current = true;
-  const shape = image ? `image:${image}` : look.shape;
-  (0, import_react.useEffect)(() => {
-    const node = ref.current;
-    if (!awake.current || !node) return void 0;
-    const def = image ? void 0 : shapeOf(look.shape);
-    const mark2 = new LiveMark(node, { look: { shape: image ? "image" : shapeId(look.shape), color: look.color }, def, size, seed, live, state, canvas: !image, follow: gaze });
-    const zone = live || pokeable ? node.parentElement?.closest(PET_ZONE) ?? (node.matches(PET_ZONE) ? node : pokeable ? node : null) : null;
-    const enter = (event) => {
-      const box = node.getBoundingClientRect();
-      mark2.act((engine) => engine.pet(true, event.clientX < box.left + box.width / 2 ? -1 : 1));
-    };
-    const leave = () => mark2.act((engine) => engine.pet(false));
-    zone?.addEventListener("pointerenter", enter);
-    zone?.addEventListener("pointerleave", leave);
-    return () => {
-      zone?.removeEventListener("pointerenter", enter);
-      zone?.removeEventListener("pointerleave", leave);
-      mark2.destroy();
-    };
-  }, [awake.current, shape]);
-  (0, import_react.useEffect)(() => {
-    ref.current?.__btLive?.update({ look: image ? void 0 : { shape: shapeId(look.shape), color: look.color }, def: image ? void 0 : shapeOf(look.shape), size, live, state, follow: gaze });
-  }, [look.color, size, live, state, gaze]);
-}
-function StarIcon({ size = 8 }) {
-  return (0, import_react.createElement)(
-    "svg",
-    { width: size, height: size, viewBox: "0 0 10 10", "aria-hidden": true },
-    (0, import_react.createElement)("path", { d: "M5 .6l1.3 2.8 3 .3-2.3 2 .7 3L5 7.2 2.3 8.7l.7-3L.7 3.7l3-.3z", fill: "#fff" })
-  );
-}
-function AdminStar() {
-  return (0, import_react.createElement)("span", { className: "bt-admin-star", role: "img", "aria-label": t("Admin") }, (0, import_react.createElement)(StarIcon, { size: 7 }));
-}
-function MainStar() {
-  return (0, import_react.createElement)(
-    "svg",
-    { viewBox: "0 0 20 20", "aria-hidden": true },
-    (0, import_react.createElement)("path", { d: "M10 2.4l2.29 5.04 5.51.63-4.09 3.74 1.11 5.42L10 14.5l-4.82 2.73 1.11-5.42L2.2 8.07l5.51-.63z" })
-  );
-}
-function useSettled(state, id) {
-  const after = AFTER_WORK.has(state);
-  const before = (0, import_react.useRef)({ state, id });
-  const [settled, setSettled] = (0, import_react.useState)(false);
-  (0, import_react.useEffect)(() => {
-    const was = before.current;
-    before.current = { state, id };
-    if (was.id !== id || !after) {
-      setSettled(false);
-      return void 0;
-    }
-    if (AFTER_WORK.has(was.state) || NOT_WORK.has(was.state)) return void 0;
-    setSettled(true);
-    const timer3 = setTimeout(() => setSettled(false), 1800);
-    return () => clearTimeout(timer3);
-  }, [after, id]);
-  (0, import_react.useEffect)(() => {
-    if (!after) before.current = { state, id };
-  });
-  return settled;
-}
-function clusterSeats(count, frame3) {
-  if (count === 1) return [[0, 0, frame3]];
-  if (count === 2) return [[0, 0, frame3 * 2 / 3], [frame3 / 3, frame3 / 3, frame3 * 2 / 3]];
-  if (count === 3) {
-    const size = frame3 * 5 / 9;
-    const rest = frame3 - size;
-    return [[rest / 2, 0, size], [0, rest, size], [rest, rest, size]];
-  }
-  const half = frame3 / 2;
-  return [[0, 0, half], [half, 0, half], [0, half, half], [half, half, half]];
-}
-function sameRoomAvatar(a, b2) {
-  if (a.size !== b2.size || a.room?.id !== b2.room?.id || a.room?.avatar?.image !== b2.room?.avatar?.image) return false;
-  const am = a.room?.members ?? [];
-  const bm = b2.room?.members ?? [];
-  const aById = a.roster?.byId;
-  const bById = b2.roster?.byId;
-  let ai = 0;
-  let bi = 0;
-  let visible = 0;
-  for (; ; ) {
-    let aBot;
-    while (ai < am.length && !(aBot = aById?.[am[ai]])) ai += 1;
-    let bBot;
-    while (bi < bm.length && !(bBot = bById?.[bm[bi]])) bi += 1;
-    const aDone = ai >= am.length;
-    const bDone = bi >= bm.length;
-    if (aDone !== bDone) return false;
-    if (aDone) return true;
-    if (visible < 4 && !sameBotLook(aBot, bBot)) return false;
-    visible += 1;
-    ai += 1;
-    bi += 1;
-  }
-}
-var import_react, latestTurnOf, useFalse, hasPendingRequest, PET_ZONE, sameLook, sameBotLook, BotMark, AFTER_WORK, NOT_WORK, BotAvatar, RoomAvatar;
-var init_mark = __esm({
-  "src/client/mark.js"() {
-    import_react = require("react");
-    init_characters2();
-    init_live();
-    init_mark_states2();
-    init_memo();
-    init_text();
-    init_i18n();
-    init_characters2();
-    latestTurnOf = (list, part) => {
-      const outline2 = turnOutlineOf(list, part);
-      return Array.isArray(outline2) && outline2.length > 0 ? outline2.at(-1).turn : void 0;
-    };
-    useFalse = () => false;
-    hasPendingRequest = (list, matches3 = () => true) => Array.isArray(list) && list.some((entry) => entry?.status === "pending" && matches3(entry));
-    PET_ZONE = ":is(.bt-row,.bt-tile)>:is(.bt-mark,.bt-cluster),.bt-pet-zone";
-    sameLook = (a, b2) => a === b2 || a?.shape === b2?.shape && a?.color === b2?.color && a?.image === b2?.image;
-    sameBotLook = (a, b2) => a === b2 || a?.id === b2?.id && a?.color === b2?.color && a?.avatar?.shape === b2?.avatar?.shape && a?.avatar?.color === b2?.avatar?.color && a?.avatar?.image === b2?.avatar?.image;
-    BotMark = memo(function BotMark2({ bot, look: given, size = 36, state = "idle", live = false, gaze = false, pokeable = false, label }) {
-      const look = given ?? lookOf(bot);
-      const ref = (0, import_react.useRef)(null);
-      const maskId = (0, import_react.useRef)("");
-      if (maskId.current === "") maskId.current = `bt-mark-${nextMarkSerial()}`;
-      const [broken, setBroken] = (0, import_react.useState)("");
-      const image = look.image && look.image !== broken ? look.image : void 0;
-      const markState = MARK_STATES.includes(state) ? state : "idle";
-      useLive(ref, { look, image, size, state: markState, live, gaze, pokeable, seed: fnv1a(String(bot?.id ?? look.shape)) });
-      const common = {
-        ref,
-        className: "bt-mark",
-        "data-shape": image ? "image" : shapeId(look.shape),
-        "data-state": markState,
-        "data-live": live ? "" : void 0,
-        "data-poke": pokeable ? "" : void 0,
-        style: { width: size, height: size },
-        role: label ? "img" : void 0,
-        "aria-label": label,
-        "aria-hidden": label ? void 0 : true,
-        onClick: pokeable ? () => ref.current?.__btLive?.act((engine) => engine.poke()) : void 0
-      };
-      if (image) return (0, import_react.createElement)("span", common, (0, import_react.createElement)("img", { className: "bt-mark-img", src: image, alt: "", draggable: false, onError: () => setBroken(image) }));
-      const box = shapeOf(look.shape).size;
-      return (0, import_react.createElement)("span", common, (0, import_react.createElement)("svg", { viewBox: `0 0 ${box} ${box}`, dangerouslySetInnerHTML: { __html: characterMarkup(look.shape, look.color).replaceAll(MASK_ID, maskId.current) } }));
-    }, (a, b2) => sameBotLook(a.bot, b2.bot) && sameLook(a.look, b2.look) && a.size === b2.size && a.state === b2.state && a.live === b2.live && a.gaze === b2.gaze && a.pokeable === b2.pokeable && a.label === b2.label, "BotMark");
-    AFTER_WORK = /* @__PURE__ */ new Set(["idle", "replied"]);
-    NOT_WORK = /* @__PURE__ */ new Set(["alert", "failed"]);
-    BotAvatar = memo(function BotAvatar2({ bot, size, state = "idle", main, admin, badge = true, live = true, gaze = false, pokeable = false }) {
-      const settled = useSettled(state, bot?.id);
-      if (bot === void 0) return (0, import_react.createElement)(BotMark, { size });
-      const badgeKind = avatarBadge(state, { main, admin, badge });
-      return (0, import_react.createElement)(
-        "span",
-        { className: "bt-mark", style: { width: size, height: size, "--bt-size": `${size}px` } },
-        (0, import_react.createElement)(BotMark, { bot, size, state: settled ? "done" : state, live, gaze, pokeable }),
-        badgeKind === "working" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-working", "aria-label": t("Working"), role: "img" }) : null,
-        badgeKind === "alert" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-alert", "aria-label": t("Waiting for your answer"), role: "img" }, "?") : null,
-        badgeKind === "admin" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-admin", "aria-label": t("Admin"), role: "img" }, (0, import_react.createElement)(StarIcon)) : null,
-        badgeKind === "main" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-main", "aria-label": t("Main Bot"), role: "img" }, (0, import_react.createElement)(MainStar)) : null
-      );
-    }, (a, b2) => sameBotLook(a.bot, b2.bot) && a.size === b2.size && a.state === b2.state && a.main === b2.main && a.admin === b2.admin && a.badge === b2.badge && a.live === b2.live && a.gaze === b2.gaze && a.pokeable === b2.pokeable, "BotAvatar");
-    RoomAvatar = memo(function RoomAvatar2({ room: room2, roster, size = 36 }) {
-      const [broken, setBroken] = (0, import_react.useState)("");
-      const image = room2.avatar?.image;
-      if (image && image !== broken) return (0, import_react.createElement)(
-        "span",
-        { className: "bt-mark", style: { width: size, height: size }, "aria-hidden": true },
-        (0, import_react.createElement)("img", { className: "bt-mark-img", src: image, alt: "", draggable: false, onError: () => setBroken(image) })
-      );
-      const members = room2.members.map((id) => roster.byId[id]).filter(Boolean);
-      const people = members.length === 1 ? [members[0], null] : members;
-      const seat = (bot, seatSize, key) => bot ? (0, import_react.createElement)(BotMark, { key, bot, size: seatSize }) : (0, import_react.createElement)("span", { key, className: "bt-cluster-you", style: { width: seatSize * 0.92, height: seatSize * 0.92, margin: seatSize * 0.04 } });
-      if (people.length === 0) return (0, import_react.createElement)(BotMark, { size });
-      if (size <= 20 && people.length > 1) {
-        return (0, import_react.createElement)(
-          "span",
-          { className: "bt-stack", style: { "--bt-stack-size": `${size}px` } },
-          people.slice(0, 3).map((bot, index) => seat(bot, size, bot?.id ?? `you-${index}`)),
-          people.length > 3 ? (0, import_react.createElement)("span", { className: "bt-stack-more" }, `+${people.length - 3}`) : null
-        );
-      }
-      const seats = clusterSeats(Math.min(people.length, 4), size);
-      const overflow = people.length > 4 ? people.length - 3 : 0;
-      const gap = size / 14;
-      const rings = seats.map(([x, y, s]) => ({ cx: x + s / 2, cy: y + s / 2, r: s * 0.48 + gap }));
-      return (0, import_react.createElement)(
-        "span",
-        { className: "bt-cluster", style: { width: size, height: size } },
-        seats.map(([x, y, s], index) => {
-          const holes2 = rings.slice(index + 1).filter((ring) => Math.hypot(ring.cx - x - s / 2, ring.cy - y - s / 2) < ring.r + s * 0.46).map((ring) => `radial-gradient(circle at ${ring.cx - x}px ${ring.cy - y}px,transparent ${ring.r}px,#000 ${ring.r + 0.5}px)`);
-          const style = { left: x, top: y, width: s, height: s };
-          if (holes2.length > 0) Object.assign(style, { WebkitMaskImage: holes2.join(","), maskImage: holes2.join(","), WebkitMaskComposite: "source-in", maskComposite: "intersect" });
-          if (overflow > 0 && index === 3) {
-            return (0, import_react.createElement)("span", { key: "more", className: "bt-cluster-more", style: { ...style, width: s * 0.92, height: s * 0.92, margin: s * 0.04, fontSize: Math.max(8, Math.round(s * 0.36)) } }, `+${overflow}`);
-          }
-          const bot = people[index];
-          return (0, import_react.createElement)("span", { key: bot?.id ?? "you", style }, seat(bot, s));
-        })
-      );
-    }, sameRoomAvatar, "RoomAvatar");
-  }
-});
-
 // src/client/icons.js
 function PlusIcon() {
   return (0, import_react3.createElement)("svg", { width: 18, height: 18, viewBox: "0 0 20 20", "aria-hidden": true }, (0, import_react3.createElement)("path", { d: "M10 3.5v13M3.5 10h13", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round" }));
@@ -31721,7 +27088,6 @@ __export(approval_card_exports, {
   APPROVAL_CARD_CSS: () => APPROVAL_CARD_CSS,
   AppAccessCard: () => AppAccessCard,
   ToolApprovalCard: () => ToolApprovalCard,
-  approvalTitle: () => approvalTitle,
   matchApprovalShortcut: () => matchApprovalShortcut
 });
 function isEditableElement(node) {
@@ -31798,23 +27164,9 @@ function useAnswer(send, readOnly) {
   }, [send, readOnly]);
   return { busy, error, answer };
 }
-function approvalTitle(approval, name = "") {
-  const tool = textOf(approval?.tool);
-  if (!tool) return t("Waiting for approval");
-  const kind = COMMAND_TOOL.test(tool) ? "command" : FILE_TOOL.test(tool) ? "file" : "tool";
-  if (name) {
-    if (kind === "command") return t("Allow {name} to run this command?", { name });
-    if (kind === "file") return t("Allow {name} to change this file?", { name });
-    return t("Allow {name} to use {tool}?", { name, tool });
-  }
-  if (kind === "command") return t("Run this command?");
-  if (kind === "file") return t("Change this file?");
-  return t("Use {tool}?", { tool });
-}
 function ToolApprovalCard({
   approval,
   actions,
-  bot = null,
   readOnly = false,
   raised = false,
   shortcuts = false,
@@ -31853,10 +27205,8 @@ function ToolApprovalCard({
   const reason = cleanApprovalReason(approval, detailText);
   const scopeText = canAlways ? alwaysAllowScopeLabel(approval.alwaysAllow) : "";
   const reviewNote = approval.review ? approval.review.status === "reviewing" ? t("Reviewing this action…") : approval.review.reason || "" : "";
-  const shownTitle = title ?? approvalTitle(approval, textOf(bot?.name));
-  const shownIcon = icon3 ?? (bot ? (0, import_react13.createElement)("span", { className: "bt-approval-who" }, (0, import_react13.createElement)(BotMark, { bot, size: 28 }), (0, import_react13.createElement)("span", { className: "bt-approval-shield" }, (0, import_react13.createElement)(ShieldIcon))) : null);
-  const subtitle = detailText && (typeof shownTitle !== "string" || detailText.trim() !== shownTitle.trim()) ? detailText : "";
-  const task = title === null ? textOf(approval.taskTitle) : "";
+  const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : approval.tool || approval.taskTitle || "";
+  const shownTitle = title ?? t("Waiting for approval");
   const keys = (raised || shortcuts) && !readOnly;
   const off = busy || readOnly;
   return (0, import_react13.createElement)(
@@ -31870,12 +27220,11 @@ function ToolApprovalCard({
       dataAttrs: { "data-approval-card": "" },
       role: keys ? "region" : "group",
       tabIndex: keys ? 0 : void 0,
-      icon: shownIcon,
+      icon: icon3,
       title: shownTitle,
-      detail: subtitle || null,
       ariaLabel: ariaLabel ?? void 0,
       headMeta,
-      badge: task ? (0, import_react13.createElement)("span", { className: "bt-approval-task", title: task }, task) : null,
+      badge: tool ? (0, import_react13.createElement)("span", { className: "bt-approval-tool", title: tool }, tool) : null,
       busy,
       error,
       onKeyDown,
@@ -31903,6 +27252,7 @@ function ToolApprovalCard({
       ] : onOpenChat ? [{ key: "open", label: openChatLabel || t("Open chat"), variant: "secondary", onClick: onOpenChat }] : null
     },
     code ? (0, import_react13.createElement)("pre", { className: "bt-approval-code" }, (0, import_react13.createElement)("code", null, code)) : null,
+    detailText && (typeof shownTitle !== "string" || detailText.trim() !== shownTitle.trim()) ? (0, import_react13.createElement)("p", { className: "bt-approval-text" }, detailText) : null,
     reason ? (0, import_react13.createElement)("p", { className: "bt-approval-reason" }, reason) : null,
     reviewNote ? (0, import_react13.createElement)("p", { className: "bt-approval-review", role: "status" }, reviewNote) : null,
     scopeText ? (0, import_react13.createElement)("p", { className: "bt-approval-scope" }, scopeText) : null
@@ -31944,43 +27294,31 @@ function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = nul
     ]
   });
 }
-var import_react13, textOf, COMMAND_TOOL, FILE_TOOL, APPROVAL_CARD_CSS;
+var import_react13, textOf, APPROVAL_CARD_CSS;
 var init_approval_card = __esm({
   "src/client/approval-card.js"() {
     import_react13 = require("react");
     init_approval_helpers();
     init_enter_key();
     init_i18n();
-    init_icons();
-    init_mark();
     init_overlay_hooks();
     init_card();
     textOf = (value) => typeof value === "string" && value.trim() !== "" ? value : "";
-    COMMAND_TOOL = /(^|[_-])(bash|pwsh|powershell|shell|exec|command|terminal|run)([_-]|$)/i;
-    FILE_TOOL = /(write|edit|patch|replace|create_file|delete_file|move_file)/i;
     APPROVAL_CARD_CSS = `
 .bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
 /* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
 .bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
 .dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-approval-task{margin-left:auto;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
-.bt-approval-who{position:relative;flex:none;display:inline-flex}
-.bt-approval-shield{position:absolute;right:-4px;bottom:-3px;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--bt-card);color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--bt-line-2);box-shadow:0 0 0 2px var(--bt-card);box-sizing:border-box}
-.bt-approval-shield svg{width:10px;height:10px}
-.bt-approval>.bt-q-head{align-items:center;gap:10px}
-.bt-approval>.bt-q-head .bt-q-title{font-size:14px;line-height:20px;font-weight:600}
-.bt-approval>.bt-q-head .bt-q-detail{margin-top:2px;overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised):not(.bt-approval-flat)>.bt-q-head:not(:last-child){padding-bottom:10px;border-bottom:1px solid var(--bt-q-rule)}
-.bt-q.bt-approval:not(.bt-q-raised):not(.bt-approval-flat)>.bt-q-foot{padding-top:10px;border-top:1px solid var(--bt-q-rule)}
-.bt-q.bt-approval:not(.bt-q-raised):not(.bt-approval-flat)>.bt-q-head+.bt-q-foot{padding-top:0;border-top:0}
+.bt-approval-tool{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-family:var(--bt-mono);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
 .bt-approval-code{margin:0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main));font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
-.bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-approval-text,.bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-approval-review{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-3);overflow-wrap:anywhere}
 .bt-approval-scope{margin:0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised){gap:10px}
+.bt-q.bt-approval:not(.bt-q-raised){gap:8px}
+.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:4px}
 .bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
-.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
+.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-text,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
 .bt-approval .bt-card-kbd{display:none}
 .bt-approval:focus-within .bt-card-kbd{display:inline-flex}
 .bt-approval .bt-q-btn:disabled,.bt-approval .bt-q-submit:disabled{opacity:.5;cursor:default}
@@ -32249,6 +27587,201 @@ var call = async (endpoint, payload, signal) => {
   }
   return result.value;
 };
+
+// src/shared/inks.js
+var INKS = {
+  deepseek: ["#4D6BFE", "#6A84FF"],
+  charcoal: ["#141416", "#F1F2F4"],
+  graphite: ["#2D2D2D", "#D6D6DA"],
+  rose: ["#EC2F6B", "#FF5A7A"],
+  sky: ["#0AA8D6", "#2EE6E0"],
+  tangerine: ["#FF6900", "#FF8A2E"],
+  cobalt: ["#082DFF", "#5C78FF"],
+  black: ["#000000", "#FFFFFF"],
+  brown: ["#9A6B44", "#7C5332"],
+  red: ["#FF3E51", "#E02135"],
+  orange: ["#FF6B1A", "#FF5E00"],
+  yellow: ["#FFB020", "#F59E0B"],
+  green: ["#10B981", "#059669"],
+  cyan: ["#06B6D4", "#0891B2"],
+  blue: ["#2563EB", "#3B82F6"],
+  violet: ["#8B5CF6", "#7C3AED"],
+  magenta: ["#F43F85", "#E11D74"],
+  gray: ["#8A8F98", "#6E737B"],
+  aurora: ["#00B8D4", "#2EE6E0"]
+};
+var GRADIENTS = { aurora: [[0, "#A4FFB0"], [0.42, "#00F0E4"], [1, "#2E9EF7"]] };
+var ACCENT_INKS = ["deepseek", "charcoal", "graphite", "rose", "sky", "tangerine", "cobalt"];
+var LEGACY_INKS = { kimi: "charcoal", zai: "graphite", minimax: "rose", stepfun: "sky", mimo: "tangerine", qwen: "cobalt" };
+var isHex = (color) => typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color);
+var luminance = (hex) => [1, 3, 5].map((index) => parseInt(hex.slice(index, index + 2), 16) / 255).map((channel3) => channel3 <= 0.04045 ? channel3 / 12.92 : ((channel3 + 0.055) / 1.055) ** 2.4).reduce((sum, channel3, index) => sum + channel3 * [0.2126, 0.7152, 0.0722][index], 0);
+var inkName = (color) => INKS[color] ? color : INKS[LEGACY_INKS[color]] ? LEGACY_INKS[color] : "gray";
+var inkFill = (color) => isHex(color) ? color : `var(--bt-ink-${inkName(color)})`;
+var inkText = (color) => color === "black" ? "var(--bt-ink-gray)" : inkFill(color);
+var paintCss = (color) => GRADIENTS[color] ? `linear-gradient(135deg,${GRADIENTS[color].map(([offset, value]) => `${value} ${offset * 100}%`).join(",")})` : inkFill(color);
+
+// src/shared/lru.js
+function lruGet(map, key) {
+  if (!map.has(key)) return void 0;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+function lruSet(map, key, value, max) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
+
+// src/shared/characters.js
+var CHARACTERS = {
+  whale: { label: "Whale", body: "M65.3 20.9l5.1 .1 4.8 .9 4.8 1.7 4.3 2.3 3.8 3.1 3 3.4 2.3 3.8 1.6 4.3 .9 4.3 0 4.8-.8 4.8-1.4 4.3-2.3 4.3-3.2 4.3-3.4 3.3-4.3 3.1-7.2 3.5-7.6 1.7-7.2 .1-9.6-1.6-3.3-1-2.9-1.7-8.8-8.9-6-4.7-3.3-.5-7.7 1.1-4.8-.1-4.7-1.2-1.9-1.2-1-1-.5-1.5 .4-1.4 1.1-1.3 1.9-1.3 4.7-1.5 7.7-.6 1.1-.5 .7-1 0-1.4-2.8-7.2-1.2-5.3-.1-4.3 .4-1.4 .9-1.2 1.9-.2 2 1 2.2 2.3 2.2 3.4 3.2 7.6 1.9 9.7 .5-.1 1.1-7.2 1.8-4.8 3.2-5.2 3.9-4.3 4.9-3.9 5.6-2.9 5.8-1.9z", paints: [["M93.3 55.8l1-.3 .1 1.2-2.4 5.3-3.4 4.8-3.8 3.8-4.8 3.4-5.7 2.8-4.8 1.5-4.8 .4 20.1-17.4 5.2-3.7z", "#fff", 1]], shade: "M88.6 29.5l2.4 2.9 1.9 2.8 2.4 6.3 .5 3.3 .1 5.3-1.5 6.6-1.9 4.3-2 3.3-4.8 5.4-5.7 4.3-7.2 3.3-6.2 1.5-6.7 .1-3.3-.2-9.6-1.8-3.3-1.5-2.4-1.9-8.6-8.9-5.3-3.9-3.3-.1-2.9 .2-3.3 .8-5.8 0-4.3-1-2.9-1.9 .6-.6 3.8-1.3 10.5-2.5 4.3 .9 1.4-.1 2.2-1.7 .5-1.4-.3-1.5-1.2-1.4-2.2-1.4-1.2-1.9-.6-12 .4-3.3 .5-.5 2.9 3.8 2.4 4.8 1.9 5.7 .7 5.8 .7 2.8 2.1 2.4 2.7 5.5 3.8 4.3 2.9 2.2 3.3 1 3.4-.4 6.2-3 7.1-4.5 7.3-5.6 6.6-5.9 5.9-6.5 3.7-5.3 1.7-4.2 .1-2.9z", light: "M55.6 22.8l1.9-.3 1.5 .3 .6 1 .1 .9-2 4.3-3.8 5.3-5.8 6.2-5.4 4.4-4.8 2.3-1.4 0-1.2-.5-.8-1.9 .5-3.3 2.5-4.8 3.3-4.3 2.4-2.4 5.3-3.9zM19.3 28.1l-1.4 2 .3-1.1zM21.7 49.1l.6 .5-.3 .5-.8 0zM35.8 52l1.2-.4 .9 .7 .7 1.6-.4 .9-1.2 .1-2.6-.5zM7.2 52.9l-2.9 2.9 1.2-1.6z", eyes: [[72.5, 48.4, 9.3, 23, -15.8], [85.6, 43.4, 7, 22.9, -21.2]] },
+  star: { label: "Star", body: "M40.1 4.4l1.5-.4 1.9 .1 5.2 1.1 1.9 .9 13.2 14.9 17.1-.8 5.2 1.1 1.8 .9 1.7 1.6 .7 2.4-.4 1.9-9.7 23.6 5.6 23.7 .1 1.9-.6 1.4-2.1 1.8-2.3 .5-19.9-1.8-16.6 15.5-1.9 1-1.9 .3-7-1.5-2.6-2.1-.9-2.4-2.8-24.1-16-13.6-1.1-1.5-.5-1.9 .4-1.9 1.2-1.5 18.9-13.6 7.1-24.6 1-1.7z", eyes: [[53.9, 53.4, 7.2, 18.8, -10], [65.1, 49.2, 7.2, 18.8, -10]] },
+  moon: { label: "Moon", body: "M44.4 4.3l8-.1 11.7 2.5 6.6 2.6 5.6 3.8 5.6 5.7 4.4 7.1 3.1 7.9 1.5 8.5 .1 9.4-1.6 9.4-3.2 8.9-4.9 8.4-5.9 6.8-7 5.4-7.5 3.6-8 1.7-7.5-.2-10.7-2.3-5.8-2.1-5-3-5.3-4.7-4.7-6.1-3.4-7.1-1.6-6.1 .3-4.2 .5-.9 .9-.4 7.5 1.7 6.1 5.3 1.5 0 2.8-1.1 2.5-1.8 2.3-2.3 2.2-3.1 2.7-6.3 .9-7-.9-6.6-1.3-3.1-1.6-2.5-1.8-1.9-1.3-.7-2.8 .9-6.1 3.1-1.9 .4-7-1.6-.7-1.2 .1-1.9 1.1-3.7 2.2-3.8 3.9-4.8 4.3-4.1 4.6-3.2 4.7-2.5 4.7-1.7z", eyes: [[61.3, 54.8, 6.9, 18.1, -10], [72.4, 50.7, 6.9, 18.1, -10]] },
+  cloud: { label: "Cloud", body: "M43.6 11.6l6.7 .1 6.6 1.9 5.3 3.4 7.7 7.9 11.3 2.5 3.6 1.6 3.6 2.5 4.1 4.7 2.6 5.7 .9 6.6-1.1 6.5-1.5 3.6-1.9 2.9-4.9 5.3-17 11.4-6.8 3.5-8.9 2.8-9.5 1.3-13.1 2.5-6.5 .2-5.9-1.1-4.2-1.8-3.6-2.6-2.7-3-2.2-3.6-1.5-4.2-.7-4.1 .2-4.2 1-4.1 1.5-3.6 2.4-3.6 8.6-8.8 1.8-2.5 1.3-2.9 2.5-10.7 1.7-3.6 2.2-3.2 3.5-3.6 3.9-2.7 4.5-1.9z", eyes: [[55.7, 62.2, 8.5, 20.1, -10.7], [74.4, 55.5, 6.8, 20, -11.5]] },
+  spark: { label: "Spark", body: "M32.9 4.3l2.9-.2 2.3 1 21.5 19.1 1.5-.7 2.4-2.3 1.9-1.1 2.3-.1 2.1 1.2 1.2 1.7 3.1 7.6 8.4 13.9 2.6 6.5 1.2 6.2-.2 7-1.6 7-3.1 6.4-4.4 5.8-5.3 4.8-6.3 3.9-6.4 2.4-7 1.4-7 .1-6.9-1.2-6.4-2.4-5.8-3.7-5-4.8-3.7-5.5-2.4-6.1-.9-4-.3-4.1 .3-4.6 .8-4.1 2.5-7 6-11 1.8-4.1 .9-3.4 3.4-21.5 1.2-2.5z", eyes: [[60.7, 67.1, 8.3, 19.7, -11.2], [76.9, 61, 6.2, 19.6, -12.1]] },
+  bear: { label: "Bear", body: "M63.8 4.5l5.2-.4 4.9 1.4 3.9 2.8 2.9 4.4 1 3.2 .1 3.9-.5 2.7-1.7 4.4-.2 2.1 .9 2.2 3.8 4.4 2.6 3.8 1.9 3.9 1.3 3.8 1 4.4 .3 4.9-.3 4.9-1.1 4.9-2.8 7.1-4.3 6.7-5.7 5.9-6.9 4.7-7.6 3.3-7.7 1.8-8.2 .2-7.6-1.3-7.1-2.7-6.6-4.3-5.4-5.5-3.6-6.1-2.5-7.1-.8-7.1 .6-7.1 2.1-7.1-3.5-3.3-2.3-3.8-1.1-4.3 .5-5 1.3-3.2 2.5-3.3 2.9-2.2 3.8-1.5 4.4-.4 3.9 .8 3.8 2 3.2 3.3 7.1-2.9 8.2-2 1.1-.7 .9-1.3 1.3-6.1 2.2-4 3.3-3.1z", eyes: [[62.1, 63.9, 9, 21.4, -11.5], [80.4, 57, 6.7, 21.3, -13.3]] },
+  puppy: { label: "Puppy", body: "M48.2 13.7l4.1 0 4.3 .5 7.7 2.3 3.8-2.2 3.9-.5 3.2 .8 2.8 1.7 2.2 2.7 15 26.4 .8 4.4-.3 2.2-.9 2.2-2.6 3.1-3.8 1.9-3.8 .2-3.9-1.3-3.8 6.5-4.9 5.5-5.5 4.2-6.6 3.2-4.4 1.3-4.3 .8-5 .2-4.3-.4-4.4-1-4.4-1.6-3.8-2-3.9-2.8-.4 .8-1.4 7.1-1.2 2.2-1.9 2-2.7 1.6-2.8 .6-2.7-.1-2.7-.9-2.3-1.5-1.8-2.2-1.2-2.8-.3-2.7 5.5-34.5 1.1-3.2 1.3-1.7 1.8-1.7 4.1-1.6 5.4-7.7 3.4-3.3 3.8-2.8 4.3-2.4 4.4-1.8 4.4-1.1z", eyes: [[58, 51.9, 8.8, 20.6, -11.1], [74.8, 45.6, 6.3, 20.5, -12.6]] },
+  kitty: { body: "M62.4 4.2l1.6-.1 1.5 1.2 7.4 21.3 3.7 6.4 6.2 7.4 3.1 5.9 1.5 4.8 .7 5.3-.2 5.4-1.1 5.3-3 7.4-4.4 6.4-5.3 5.4-6.9 4.6-7.5 3.1-8 1.7-8 .2-7.4-1.4-4.3-1.5-3.7-1.8-3.8-2.5-3.1-2.7-2.7-3-2.5-3.7-1.9-3.7-1.4-4.3-.9-5.3 .1-5.8 1.4-7 1.6-4.2 2-3.8 .8-3.2 .2-20.2 1.1-1.4 1.1-.3 1.1 .3 12.2 9.7 5.9-2.5 8-2.1 3.2-1.8 2.3-2.4 8.3-16z", eyes: [[59.6, 65.1, 9.4, 22.6, -11.9], [77.5, 58.4, 7, 22.5, -14]] },
+  bunny: { body: "M49.3 4.4l1.5-.4 2 1.2 1.6 2.7 1.2 3.4 1.6 8.9 .2 6-.2 6.4 .6 3 2.4 2.5 5.4 3 3.4 2.4 5.1 5.5 2.4 3.9 1.7 4 1.1 4.4 .4 4.5-.5 5.9-1.6 5.5-2.8 5.4-3.6 4.5-4.6 3.8-4.9 2.7-5.5 1.7-5.9 .7-6-.5-5.4-1.7-4.9-2.5-4.7-3.7-3.8-4.5-2.7-4.9-1.8-5.5-.7-5.9 .6-6.5 1.9-5.9 3.1-5.4 4.6-5.5-.4-2-3.4-8.4-1.8-6.9-.6-6.9 .3-3 .6-2 1.3-1.4 2-.1 2.5 1.5 2.1 2.5 4 6.9 2.1 5.5 1.7 5.9 1.5 2.1 1.8-1.6 .7-2-.4-12.4 1-8.9 1.6-4.9z", eyes: [[59.2, 69.2, 8.2, 19.3, -12], [72.9, 64, 5.6, 19.1, -15.4]] },
+  octopus: { label: "Octopus", body: "M41.9 4.2l4.4-.2 4.5 .3 8 2 4 1.7 3.5 2.1 3.4 2.7 2.8 3 2.4 3.3 1.9 3.4 1.5 4 .8 4 .3 4-.3 4.5-.9 4-1.4 4 1.4 1.5 9.8 5.7 1.7 1.5 1.2 1.6 .9 2.3 .4 2.3-.2 2.3-.8 2.3-1.6 2.2-2.2 1.8-2.9 1.1-2.3 .1-2.2-.3-6.6-3.2 2.7 6.2 .2 4-.6 2.3-1.4 2.3-1.8 1.7-1.7 1-4 .8-4-.9-2.8-2-2.3-3.6-.3 .7 .2 5.7-1.6 3.8-1.7 1.8-2 1.3-2.6 .8-2.3 .1-3.4-.9-3-2.3-1.7-2.8-1.3-5.2-.3-.6-.6 .1-3.1 7.9-2 2.9-1.7 1.3-2.3 1-2.3 .4-2.3-.2-2.4-.8-2.4-1.7-1.7-2.3-.9-2.3-.3-2.3 .3-2.2 4.8-13.8 .4-3.4-1.2-3.4-6.9-7.9-3.4-6.4-1.2-4-.6-4 0-4 .5-4.5 1.6-5.2 2.5-5.1 3.2-4.6 4.3-4.3 5-3.7 5.3-2.7 5.7-1.9z", eyes: [[53.6, 44.1, 8.6, 19.9, -10], [71.1, 37.5, 6.1, 19.9, -10]] },
+  sprout: { label: "Sprout", body: "M63.2 4.1l3 .2 1.2 .8 .7 1.1 .3 1.6-.2 2.1-1.6 4.2-3.6 5-4.7 4.4-4.8 3-5.4 1.7-.3 1.1 .4 2.6 .6 .5 4.7-.1 4.3 .5 6.3 1.7 6.3 3.2 5.7 4.9 4.4 6.1 2.6 6.8 .8 7.4-1.1 7.4-2.4 6.3-3.7 5.7-4.8 5-5.7 4-6.3 2.8-6.9 1.6-6.8 .2-6.8-1-4.8-1.6-4.7-2.5-4.1-3.2-3.5-3.7-2.7-4.2-2-4.7-1.1-4.7-.4-5.3 .6-4.7 1.2-4.8 2.1-4.7 2.8-4.2 3.4-3.9 4.2-3.5 4.8-2.9 5.4-2.3 0-1.6-.2-.4-3.1 1.6-3.7 .7-3.7-.2-3.7-.9-3.1-1.5-2.6-2.1-1.4-2.4 0-2.1 .9-1.6 1.5-1.2 2.6-1 2.7-.4 5.7 .5 6.3 2.6 .3-3.1 1.3-1.9 2.1-.7 2.6 .9 4-5.7 4.4-4.5 5.1-3.3z", eyes: [[59.4, 69.3, 8.7, 20.6, -11.1], [75.5, 63.2, 6.3, 20.6, -12.6]] },
+  bloom: { label: "Blossom", body: "M45 4.1l3-.1 2.9 .4 2.9 .9 2.8 1.5 2.4 1.9 2.1 2.3 3 5.3 4-1.3 4.6-.4 4.6 .9 4 2 3.7 3.3 2.7 4 1.5 4.6 .4 4.6-.7 4.6-1.9 4.6-2.2 3.3-4.1 3.6-.5 1.1 3.1 4.1 1.6 2.8 1.2 3.5 .6 3.4-.1 4.1-.8 3.4-1.4 3.5-1.9 2.9-2.3 2.5-2.8 2-3 1.5-2.8 .9-3.5 .3-2.8-.2-6.4-2-2.8 4.9-4.1 3.9-5.1 2.5-5.8 .8-4-.6-4-1.7-3.5-2.6-2.5-3.1-2.3-4.6-.9-4.6 .3-5.1 1.4-4.6-6.3-2.6-2.7-2-2.2-2.3-1.8-2.9-1.2-2.9-.8-3.4-.2-3.5 .4-3.4 1.1-3.5 1.8-3.4 2.2-2.9 2.8-2.4 2.9-1.7 3.4-1.2 4.1-.5 .3-.5-.9-5.2 .3-4.6 1.3-4.6 2.4-4.1 2.6-2.8 3.1-2.3 3.5-1.5z", eyes: [[54.2, 55.2, 8, 18.1, -10], [69.4, 49.5, 5.1, 18.1, -10]] },
+  acorn: { body: "M47.6 4l2.1 .6 1.3 1.5 .4 1.5-.4 5.2 .3 .3 8.8-.1 7.7 1 7.3 2.1 5.7 2.9 3.6 2.9 2.6 3 1.8 3.4 .9 3.7 0 4.1-1 3.6-1.7 2.2-3.9 3 2.9 8.3 .9 8.3-.9 8.3-2.7 7.7-4.2 6.8-2.9 3.1-3.2 2.6-6.7 3.8-3.7 1.2-4.1 .8-7.2 0-7.3-1.7-7-3.6-5.9-5.1-4.8-6.3-3.3-7.3-1.8-7.7-.1-8.3-4.5-1.5-2.6-1.7-2.6-4.1-1.1-4.1 0-4.2 1.2-4.1 2.2-4.1 2.8-3.7 5.2-4.6 6.3-3.8 7.2-3.2 8.3-2.3 .9-8.3 1.2-1.4z", eyes: [[63.6, 63.3, 9.6, 22.7, -11.9], [79.5, 57.3, 6.5, 22.5, -15.5]] },
+  squircle: { label: "Squircle", body: "M54.5 4.2l3.9-.2 3.7 .3 11.6 2.7 3.1 1.6 2.8 1.9 2.6 2.7 2.2 3.1 2.4 4.8 1.9 5.8 3.7 19.4 .8 11.1-.4 4.7-1 4.7-1.3 3.5-1.8 3.4-4.8 5.8-6.4 4.7-8 4-14.2 5.3-9.5 2.2-7.4 .1-10.5-2.2-5.3-2.5-4.3-3.7-3.3-4.8-2.7-6.3-2.4-9.5-2.8-17.9-.2-7.8 1.3-7.9 2.2-5.3 2.8-4.2 4.1-4.2 4.3-3.1 6.3-3.4 11.6-4.6 7.9-2.7z", eyes: [[52.6, 52.4, 8.4, 22.1, -10], [67.3, 46.9, 8.4, 22.1, -10]] },
+  gumdrop: { body: "M38.7 4.5l4.4-.5 4.6 .8 4.1 1.9 3.7 3.2 23.2 36.6 2.3 5 1.4 5.1 .7 6.4-.7 6.4-1.8 6.1-3.1 5.7-4.1 5.1-5.2 4.2-5.8 3.1-6 1.8-6.4 .6-6.4-.6-6-1.8-5.9-3.1-5.1-4.2-4.1-5.1-3-5.4-1.9-6.4-.7-6 .5-5.9 9-41.6 2-4.1 2.6-3.2 3.4-2.5z", eyes: [[52.1, 40.3, 9.7, 22.9, -15.2], [64.8, 35.6, 6.3, 23, -27]] },
+  peanut: { body: "M43.5 4l6.6 .7 5.8 2.2 5.4 3.8 4.1 4.7 2 3.8 1.4 4.3 1.3 11.9 1 4.3 1.6 3.8 5.8 10.5 1.4 3.8 .8 4.3 .1 6.2-1 5.7-2.1 5.5-3.2 4.9-4.1 4.3-4.8 3.4-5.6 2.4-5.7 1.3-6.1 .1-5.8-1.1-5.7-2.2-4.7-3.1-4.3-4.1-3.3-4.8-2.5-5.7-1.2-5.7-.1-6.7 1.7-9 .4-4.3-.5-4.7-2.5-9.6-.6-3.8 .2-5.2 1.2-5.2 1.5-3.4 2.2-3.3 2.5-2.9 2.8-2.3 3.4-2.1 3.4-1.4 3.8-.9z", eyes: [[50.9, 31.5, 8.7, 20.5, -11.9], [64.2, 26.5, 5.7, 20.3, -16.3]] },
+  saucer: { body: "M45 22.7l6.7 .1 6.7 1.9 4.3 2.5 3.5 3.1 2.8 3.5 2.5 4.5 6.8 .9 5.6 1.2 4.5 1.6 3.5 2.1 2.8 2.8 1.3 3.5-.5 3.5-2 3.5-2.6 2.8-3.5 2.8-4.5 2.8-5.1 2.6-12 4.4-13.6 3.1-13.6 1.5-12.6-.3-5.5-.7-5-1.2-4.1-1.6-3.5-2-2.8-3.1-1.1-3 .5-3.5 2-3.6 2.7-3 3.7-2.9 10.3-5.6 .7-5.1 1.5-4.5 2.6-4.5 3.1-3.5 3-2.4 3.5-2 3.5-1.4z", eyes: [[53.6, 45, 7.8, 18.4, -14.5], [66.2, 40.3, 5, 18.3, -25.1]] },
+  beacon: { body: "M40 4.1l2.7 0 2.5 .9 2 1.7 1.1 2.1 .5 2-.2 2.1-2.1 4.1-.4 1.6 1.5 7.7 9-3.1 4.1-.2 18.5 4 3.1 1.6 2.4 2.3 1.3 2.1 .9 2.6 5.8 33.4-.4 3.1-1.3 3.1-2 2.5-2.6 1.9-41.7 15.7-4.1 .7-19.6-4-3.5-1.9-2.5-2.5-1.2-2.1-.8-2.6-5.7-32.9 .4-3.1 1-2.7 1.7-2.5 2.4-1.9 28.4-10.9-1.5-9.3-.7-1-3.5-3.3-.9-1.9-.4-2 .5-2.6 1.1-2.1 1.7-1.5z", eyes: [[55.5, 65.3, 8.4, 22.1, -10], [74.2, 58.3, 8.4, 22.1, -10]] },
+  pebbles: { body: "M47.3 4.5l2.7-.4 2.7 .1 13.7 3 4.3 2.1 3.3 3.4 1.3 2.2 1 2.8 2 12-.5 4.3-3.1 7.7 .2 .5 8.4 1.9 2.7 1 3.3 2.1 2.7 2.8 2.4 4.3 1.4 6.5 .1 4.4-.8 3.8-1.3 2.7-2 2.8-2.4 2.2-2.7 1.6-45.5 17-3.3 .6-3.2-.2-19.2-4.2-4.9-2.8-3.4-3.8-1.9-4.4-1.3-7.7 .2-3.2 .8-2.8 1.3-2.7 2-2.7 3.2-2.8 7.9-3.8 2.5-2.2-.4-1.6-5.4-6.1-1.8-3.8-2.3-12.5 .2-3.3 .7-2.7 2.6-4.4 2.2-2 2.2-1.4z", eyes: [[51.2, 34.1, 6.9, 18.1, -10], [66.4, 28.4, 6.9, 18.1, -10]] },
+  plus: { body: "M44.6 4.3l3.3-.1 11.9 2.5 2.5 1.3 1.3 1.4 .7 1.6 2.1 11.4 4.1-1.2 2.1 0 12.3 2.6 2.8 1.6 1.2 1.5 .7 1.5 3.8 21.6-.5 3.1-1 1.5-1.3 1.3-17 6.6 3.4 20.4-.4 2.5-1.2 2.1-2.3 1.6-19 6.9-2-.2-11.9-2.5-2.5-1.3-1.3-1.4-.7-1.6-2.1-11.4-4.1 1.2-2.1 0-12.3-2.6-2.8-1.6-1.2-1.5-.7-1.5-3.8-21.6 .5-3.1 1-1.5 1.3-1.3 17-6.6-3.4-20.4 .2-2 1.1-2.2 2.6-2z", eyes: [[54.5, 53.1, 6.1, 15.9, -10], [64.5, 49.4, 6.1, 15.9, -10]] },
+  magnet: { body: "M71.9 4.2l1.2-.2 12.1 2.6 .5 .3 .6 1 6.2 35.6 .6 5.8-.1 5.7-.7 5.8-1.5 5.7-2.2 5.8-4.2 7.3-5.5 6.5-6.5 5-7.1 3.4-6.3 1.3-6.3 0-15.2-3.1-5.2-1.8-5.2-3-4.6-4.1-4-5.2-2.9-5.8-2.4-7.8-6.4-36.2 25-9.5 13.1 2.9 .5 .9 6.3 35.3 1.8-3.9 .5-4.7-6.3-36.1 .4-.6z", eyes: [[59.6, 82.1, 6.1, 15.9, -10], [72, 77.5, 6.1, 15.9, -10]] },
+  ring: { body: "M48.1 4.3l8-.1 7.8 1.8 7.3 3.5 6.7 5.4 5.2 6.7 4.1 8.3 2.3 8.9 .7 9-1 9.5-2.5 8.9-4.1 8.3-5.3 7.3-6.6 6.1-7.3 4.5-7.8 2.7-8.4 .9-7.2-.8-7.3-2.5-6.7-4.1-5.6-5.3-4.5-6.5-3.5-7.8-2-8.4-.6-8.4 .9-8.9 2.2-8.4 3.5-7.8 4.9-7.2 5.8-6.1 6.3-4.5 7.1-3.3zM50.5 33.8l2.3-.3 1.7 .4 1.6 1.1 2 2.2 1.3 2.8 .8 2.7 .4 3.4-.1 3.3-1.4 6.2-3 5.6-2.2 2.4-2.2 1.6-2.3 1-2.2 .3-1.7-.4-1.6-1.1-2.8-3.7-1.5-5.2-.1-5.5 1.2-5.6 2.4-5 3.6-4z", eyes: [[56.2, 84.6, 5.3, 13.3, -6.8], [71.7, 78.8, 5.1, 13.4, -6.5]] },
+  gem: { body: "M57 9.3l2.9-.4 14.9 3.5 19.6 14.1 1 1.4 .6 1.6-.5 2.6-27.1 56.5-1.6 1.8-2.1 .7-15.9-3.4-42.9-30.7-1.3-1.6-.6-1.6 .5-2.6 12-25.2 1.1-1.5 1.5-1z", eyes: [[51.4, 42.9, 6.7, 17.7, -10], [66.1, 37.4, 6.7, 17.7, -10]] }
+};
+var LEGACY_SHAPES = /* @__PURE__ */ new Set(["magnet", "ring", "gem"]);
+var SHAPE_ALIASES = Object.freeze({
+  zed: "bear",
+  wave: "octopus",
+  hex: "bloom",
+  cushion: "squircle",
+  dolphin: "whale",
+  turtle: "acorn",
+  crab: "octopus",
+  puffer: "cloud",
+  jelly: "octopus",
+  starfish: "star",
+  seahorse: "whale"
+});
+var PICKER_SHAPES = Object.keys(CHARACTERS).filter((id) => !LEGACY_SHAPES.has(id));
+var PICKER_COLUMNS = 5;
+var DEFAULT_SHAPES = ["star", "moon", "cloud", "octopus", "spark", "bear", "puppy", "sprout", "bloom", "squircle", "gumdrop", "peanut", "bunny", "kitty", "acorn"];
+var FALLBACK_SHAPE = "gumdrop";
+var MAIN_LOOK = Object.freeze({ shape: "whale", color: "deepseek" });
+var CHARACTER_COLORS = ["black", "brown", "red", "orange", "yellow", "green", "cyan", "blue", "violet", "magenta", "gray", "aurora"];
+var DEFAULT_COLORS = CHARACTER_COLORS.filter((color) => !["black", "gray", "brown"].includes(color) && !GRADIENTS[color]);
+var isColor = (color) => isHex(color) || Object.hasOwn(INKS, color);
+var SHAPES = {};
+for (const [id, character] of Object.entries(CHARACTERS)) {
+  const layers = (character.paints ?? []).map(([d, fill2, opacity]) => `<path d="${d}" fill="${fill2}" fill-opacity="${opacity}"/>`).join("");
+  SHAPES[id] = { label: character.label ?? id[0].toUpperCase() + id.slice(1), size: 100, path: character.body, layers, eyes: character.eyes };
+}
+function fnv1a(text) {
+  let value = 2166136261;
+  for (let index = 0; index < text.length; index += 1) value = Math.imul(value ^ text.charCodeAt(index), 16777619);
+  return value >>> 0;
+}
+function defaultColor(id) {
+  const t2 = fnv1a(id) + 1831565813 | 0;
+  let n = Math.imul(t2 ^ t2 >>> 15, 1 | t2);
+  n = n + Math.imul(n ^ n >>> 7, 61 | n) ^ n;
+  return DEFAULT_COLORS[Math.floor(((n ^ n >>> 14) >>> 0) / 4294967296 * DEFAULT_COLORS.length)];
+}
+function defaultShape(id) {
+  let value = fnv1a(id) | 0;
+  value = Math.imul(value ^ value >>> 16, 73244475);
+  value = Math.imul(value ^ value >>> 13, 3266489909);
+  return DEFAULT_SHAPES[((value ^ value >>> 16) >>> 0) % DEFAULT_SHAPES.length];
+}
+var colorOf = (bot) => isColor(bot?.color) ? bot.color : bot?.id ? defaultColor(String(bot.id)) : "black";
+var resolveShape = (id) => typeof id === "string" && !Object.hasOwn(SHAPES, id) && Object.hasOwn(SHAPE_ALIASES, id) ? SHAPE_ALIASES[id] : id;
+function lookOf(bot) {
+  const avatar = bot?.avatar ?? {};
+  const stored = resolveShape(avatar.shape);
+  return {
+    shape: hasShape(stored) ? stored : bot?.id ? defaultShape(String(bot.id)) : FALLBACK_SHAPE,
+    image: avatar.image,
+    color: colorOf(bot)
+  };
+}
+var hasShape = (id) => typeof id === "string" && Object.hasOwn(SHAPES, resolveShape(id));
+var shapeId = (id) => {
+  const resolved = resolveShape(id);
+  return typeof resolved === "string" && Object.hasOwn(SHAPES, resolved) ? resolved : FALLBACK_SHAPE;
+};
+var shapeOf = (id) => SHAPES[shapeId(id)];
+function bodyOf(def, paint, flat = false) {
+  if (def.path) return `<g fill-rule="evenodd"><path d="${def.path}" fill="${paint}"/>${flat ? "" : def.layers}</g>`;
+  try {
+    return def.body(paint);
+  } catch {
+    return "";
+  }
+}
+var eyeMarkup = ([cx, cy, w, h117, tilt]) => `<g transform="translate(${cx} ${cy}) rotate(${tilt})"><rect class="bt-eye" x="${-w / 2}" y="${-h117 / 2}" width="${w}" height="${h117}" rx="${w / 2}"/></g>`;
+var maskBox = (size) => `maskUnits="userSpaceOnUse" x="${-size}" y="${-size}" width="${size * 3}" height="${size * 3}"`;
+var holes = (def, eyes) => `<rect x="${-def.size}" y="${-def.size}" width="${def.size * 3}" height="${def.size * 3}" fill="#fff"/>${eyes}`;
+var MASK_ID = "%MASK%";
+var markSerial = 0;
+var nextMarkSerial = () => markSerial += 1;
+var MAX_MARKUP_CACHE = 256;
+var MAX_MASK_CACHE = 128;
+var markupCache = /* @__PURE__ */ new Map();
+function characterMarkup(shape, color) {
+  const resolved = shapeId(shape);
+  const key = `${resolved}|${color}`;
+  let markup = lruGet(markupCache, key);
+  if (markup === void 0) {
+    const def = SHAPES[resolved];
+    const eyes = `<g class="bt-eyes" fill="#000">${def.eyes.map(eyeMarkup).join("")}</g>`;
+    const stops = GRADIENTS[color];
+    const gradient2 = stops ? `<linearGradient id="${MASK_ID}g" gradientUnits="userSpaceOnUse" x1="18" y1="10" x2="78" y2="92">${stops.map(([offset, value]) => `<stop offset="${offset}" stop-color="${value}"/>`).join("")}</linearGradient>` : "";
+    const body = `<g mask="url(#${MASK_ID})">${bodyOf(def, stops ? `url(#${MASK_ID}g)` : inkFill(color))}</g>`;
+    markup = `<defs>${gradient2}<mask id="${MASK_ID}" ${maskBox(def.size)}>${holes(def, eyes)}</mask></defs><g class="bt-b">${def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body}</g>`;
+    lruSet(markupCache, key, markup, MAX_MARKUP_CACHE);
+  }
+  return markup;
+}
+var svgUrl = (inner, size) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}">${inner}</svg>`)}")`;
+var maskCache = /* @__PURE__ */ new Map();
+function maskOf(shape) {
+  const resolved = shapeId(shape);
+  let mask = lruGet(maskCache, resolved);
+  if (mask === void 0) {
+    const def = SHAPES[resolved];
+    const body = `<g mask="url(#e)">${bodyOf(def, "#000", true)}</g>`;
+    mask = svgUrl(`<mask id="e" ${maskBox(def.size)}>${holes(def, def.eyes.map(eyeMarkup).join("").replaceAll('class="bt-eye"', 'fill="#000"'))}</mask>${def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body}`, def.size);
+    lruSet(maskCache, resolved, mask, MAX_MASK_CACHE);
+  }
+  return mask;
+}
+var shapeRev = 0;
+var shapeRevision = () => shapeRev;
+var bumpShapeRevision = () => {
+  shapeRev += 1;
+};
+var DEFAULT_MASK = maskOf(FALLBACK_SHAPE);
+function characterStandaloneSvg(shape, color, { dark = false, size = 32 } = {}) {
+  const def = SHAPES[shapeId(shape)];
+  const stops = GRADIENTS[color];
+  const gradient2 = stops ? `<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="18" y1="10" x2="78" y2="92">${stops.map(([offset, value]) => `<stop offset="${offset}" stop-color="${value}"/>`).join("")}</linearGradient>` : "";
+  const fill2 = stops ? "url(#g)" : isHex(color) ? color : (INKS[inkName(color)] ?? INKS.gray)[dark ? 1 : 0];
+  const eyes = `<g fill="#000">${def.eyes.map(eyeMarkup).join("").replaceAll('class="bt-eye"', 'fill="#000"')}</g>`;
+  const body = `<g mask="url(#m)">${bodyOf(def, fill2)}</g>`;
+  const wrapped = def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${def.size} ${def.size}"><defs>${gradient2}<mask id="m" ${maskBox(def.size)}>${holes(def, eyes)}</mask></defs>${wrapped}</svg>`;
+}
 
 // src/client/sources.js
 function createSource(initial) {
@@ -32781,9 +28314,619 @@ function writeSidebar(value, storage = globalThis.localStorage) {
   }
 }
 
+// src/shared/mentions.js
+var ALL_WORDS = ["all", "everyone", "所有人", "全体"];
+var USER_NAMES = ["user", "you"];
+var speakerOf = (line) => line.botId !== void 0 && USER_NAMES.includes(String(line.who ?? "").trim().toLowerCase()) ? `Bot "${line.who}"` : line.who;
+var isWordAscii = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 45;
+var isGoesOnAt = (text, pos) => {
+  if (pos >= text.length) return false;
+  const c = text.charCodeAt(pos);
+  if (isWordAscii(c) || c === 47 || c === 92) return true;
+  if (c === 46 && pos + 1 < text.length) return isWordAscii(text.charCodeAt(pos + 1));
+  return false;
+};
+var isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
+var LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
+var ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
+var asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
+var fitsAtLower = (text, at2, lower, len2, first) => {
+  if (at2 + len2 > text.length) return false;
+  const c0 = text.charCodeAt(at2);
+  if (c0 < 128 && first < 128 && asciiLower(c0) !== first) return false;
+  if (isGoesOnAt(text, at2 + len2)) return false;
+  return text.slice(at2, at2 + len2).toLowerCase() === lower;
+};
+var overlaps = (spans, start, end) => spans.some((span) => start < span.end && span.start < end);
+var sortedBotsCache = /* @__PURE__ */ new WeakMap();
+function sortedBotEntries(bots) {
+  if (!Array.isArray(bots) || bots.length === 0) return [];
+  const cached = sortedBotsCache.get(bots);
+  if (cached !== void 0 && cached.sourceLen === bots.length) {
+    let valid = true;
+    const entries3 = cached.entries;
+    if (cached.validCount === bots.length) {
+      for (let i = 0; i < entries3.length; i += 1) {
+        const entry = entries3[i];
+        if (bots[entry.index] !== entry.bot || entry.bot?.name !== entry.name) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) return entries3;
+    }
+  }
+  const entries2 = [];
+  for (let i = 0; i < bots.length; i += 1) {
+    const bot = bots[i];
+    const name = bot?.name;
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    entries2.push({ bot, name, lower, len: name.length, first: lower.charCodeAt(0), index: i });
+  }
+  entries2.sort((a, b2) => b2.len - a.len);
+  sortedBotsCache.set(bots, { sourceLen: bots.length, validCount: entries2.length, entries: entries2 });
+  return entries2;
+}
+function nameProblem(name) {
+  const text = String(name ?? "").trim();
+  if (text === "") return "A Bot needs a name";
+  if (/[@`\r\n]/.test(text)) return "A Bot name cannot contain @, ` or a line break";
+  if (ALL_WORDS.includes(text.toLowerCase())) return `"${text}" calls everyone in a group, so it cannot be a Bot name`;
+  if (USER_NAMES.includes(text.toLowerCase())) return `"${text}" stands for the user in a chat, so it cannot be a Bot name`;
+  return void 0;
+}
+function referenceSpans(text, labels2 = []) {
+  if (!labels2 || labels2.length === 0 || text.indexOf("@") === -1) return [];
+  const spans = [];
+  for (const label of [...labels2].sort((a, b2) => b2.length - a.length)) {
+    const mention = `@${label}`;
+    for (let at2 = text.indexOf(mention); at2 !== -1; at2 = text.indexOf(mention, at2 + 1)) {
+      const end = at2 + mention.length;
+      if (at2 > 0 && isAddressBefore(text.charCodeAt(at2 - 1)) || isGoesOnAt(text, end) || overlaps(spans, at2, end)) continue;
+      spans.push({ start: at2, end, label });
+      break;
+    }
+  }
+  return spans.sort((a, b2) => a.start - b2.start);
+}
+function mentionSpans(text, bots, { references = [] } = {}) {
+  const value = String(text ?? "");
+  let at2 = value.indexOf("@");
+  if (at2 === -1) return [];
+  const skip = [];
+  if (value.indexOf("`") !== -1 || value.indexOf("](") !== -1) {
+    LITERAL.lastIndex = 0;
+    for (let match = LITERAL.exec(value); match !== null; match = LITERAL.exec(value)) {
+      skip.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+  if (references.length > 0) {
+    const refs = referenceSpans(value, references);
+    for (let i = 0; i < refs.length; i += 1) skip.push(refs[i]);
+    if (skip.length > 1) skip.sort((a, b2) => a.start - b2.start);
+  }
+  const byLength = sortedBotEntries(bots);
+  const spans = [];
+  let skipIdx = 0;
+  for (; at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
+    if (at2 > 0 && isAddressBefore(value.charCodeAt(at2 - 1))) continue;
+    while (skipIdx < skip.length && skip[skipIdx].end <= at2) skipIdx += 1;
+    if (skipIdx < skip.length && skip[skipIdx].start <= at2) {
+      at2 = skip[skipIdx].end - 1;
+      continue;
+    }
+    let bot;
+    for (let i = 0; i < byLength.length; i += 1) {
+      const c = byLength[i];
+      if (fitsAtLower(value, at2 + 1, c.lower, c.len, c.first)) {
+        bot = c.bot;
+        break;
+      }
+    }
+    let all;
+    if (!bot) {
+      for (let i = 0; i < ALL_ENTRIES.length; i += 1) {
+        const entry = ALL_ENTRIES[i];
+        if (fitsAtLower(value, at2 + 1, entry.lower, entry.len, entry.first)) {
+          all = entry.word;
+          break;
+        }
+      }
+    }
+    if (!bot && !all) continue;
+    const end = at2 + 1 + (bot ? bot.name.length : all.length);
+    spans.push(bot ? { start: at2, end, bot } : { start: at2, end, all: true });
+    at2 = end - 1;
+  }
+  return spans;
+}
+function historicalMentionSpans(text, bots, time, options) {
+  if (!Number.isFinite(time)) return mentionSpans(text, bots, options);
+  const names = [];
+  for (const bot of bots) {
+    if (!bot || Number.isFinite(bot.createdAt) && bot.createdAt > time) continue;
+    const prior = bot.mentionNames?.find((entry) => time < entry.until);
+    names.push(prior ? { name: prior.name, bot } : { name: bot.name, bot });
+  }
+  return mentionSpans(text, names, options).map((span) => span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span);
+}
+var captureMentionRefs = (text, bots, options) => mentionSpans(text, bots, options).flatMap(({ start, end, bot }) => bot ? [{ start, end, botId: bot.id }] : []);
+var sliceMentionRefs = (refs, start, end) => refs?.flatMap((ref) => ref.start >= start && ref.end <= end ? [{ ...ref, start: ref.start - start, end: ref.end - start }] : []);
+function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) {
+  if (refs === void 0) return historicalMentionSpans(text, bots, time, { references });
+  const skip = referenceSpans(text, references);
+  return refs.flatMap(({ start, end, botId }) => {
+    if (end > text.length || text[start] !== "@" || overlaps(skip, start, end)) return [];
+    const bot = bots.find((item) => item?.id === botId);
+    return bot ? [{ start, end, bot, renamed: true }] : [];
+  });
+}
+
+// src/shared/assistant-text.js
+var DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i;
+var DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i;
+var DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
+var DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
+var DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
+var stripLongNote = (text) => typeof text === "string" ? text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "") : "";
+var stripToolCallTags = (text) => {
+  const value = String(text ?? "");
+  if (!DSML_CLOSING_TAG.test(value)) return value;
+  return value.replace(DSML_EDGE_TOP, "").replace(DSML_EDGE_END, "").replace(DSML_TAG_LINE, "").replace(DSML_TAG_INLINE, (match, offset, whole2) => {
+    const before = offset > 0 ? whole2[offset - 1] : "";
+    const after = whole2[offset + match.length] ?? "";
+    return before && after && !/\s/.test(before) && !/\s/.test(after) ? " " : "";
+  });
+};
+
+// src/client/text.js
+init_i18n();
+var MENTION_ORIGIN = "https://bots.local/";
+function linkMentions(text, bots, selfId, time, refs) {
+  if (!text || !text.includes("@")) return text;
+  let out = "";
+  let cursor = 0;
+  for (const span of resolvedMentionSpans(text, bots, time, { refs })) {
+    if (!span.bot || span.bot.id === selfId) continue;
+    const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end);
+    out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, "\\$&")}](${MENTION_ORIGIN}${span.bot.id})`;
+    cursor = span.end;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+var DRIVE_BACKSLASH_PATH = /^[A-Za-z]:\\/;
+var isEscaped = (text, index) => {
+  let slashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) slashes += 1;
+  return (slashes & 1) === 1;
+};
+var lineEnd = (text, from) => {
+  const nl = text.indexOf("\n", from);
+  return nl === -1 ? text.length : nl + 1;
+};
+var isBlankLine = (text, start, end) => /^[ \t]*\r?\n?$/.test(text.slice(start, end));
+function fenceOpen(line) {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?$/.exec(line);
+  if (!match) return null;
+  const marker = match[1];
+  if (marker[0] === "`" && match[2].includes("`")) return null;
+  return { char: marker[0], length: marker.length };
+}
+function fenceClose(line, fence) {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
+  return Boolean(match && match[1][0] === fence.char && match[1].length >= fence.length);
+}
+function findCodeSpanEnd(text, from, ticks) {
+  let i = from;
+  while (i < text.length) {
+    if (text[i] === "\n") {
+      const next = i + 1;
+      const nextEnd = lineEnd(text, next);
+      if (next < text.length && isBlankLine(text, next, nextEnd)) return -1;
+      i = next;
+      continue;
+    }
+    if (text[i] === "`") {
+      let end = i;
+      while (end < text.length && text[end] === "`") end += 1;
+      if (end - i === ticks) return end;
+      i = end;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+function skipLinkWs(text, from) {
+  let i = from;
+  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
+  if (text[i] === "\r" && text[i + 1] === "\n") i += 2;
+  else if (text[i] === "\n") i += 1;
+  else return i;
+  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
+  return i;
+}
+function skipOptionalTitleAndClose(text, from) {
+  let i = skipLinkWs(text, from);
+  if (i >= text.length) return -1;
+  if (text[i] === ")") return i + 1;
+  const open = text[i];
+  if (open !== '"' && open !== "'" && open !== "(") return -1;
+  if (i === from) return -1;
+  const close = open === "(" ? ")" : open;
+  i += 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "\n") {
+      const nextEnd = lineEnd(text, i + 1);
+      if (i + 1 < text.length && isBlankLine(text, i + 1, nextEnd)) return -1;
+      i += 1;
+      continue;
+    }
+    if (open === "(" && ch === "(") return -1;
+    if (ch === close) {
+      const after = skipLinkWs(text, i + 1);
+      return text[after] === ")" ? after + 1 : -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+function normalizeFileLinks(text) {
+  if (typeof text !== "string" || !text.includes("](") || !text.includes("\\")) return text;
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  let atLineStart = true;
+  let canIndentCode = true;
+  let fence = null;
+  while (i < text.length) {
+    if (atLineStart) {
+      const end = lineEnd(text, i);
+      const line = text.slice(i, end);
+      if (fence !== null) {
+        if (fenceClose(line, fence)) fence = null;
+        i = end;
+        canIndentCode = false;
+        continue;
+      }
+      if (isBlankLine(text, i, end)) {
+        i = end;
+        canIndentCode = true;
+        continue;
+      }
+      const opened = fenceOpen(line);
+      if (opened !== null) {
+        fence = opened;
+        i = end;
+        canIndentCode = false;
+        continue;
+      }
+      if (canIndentCode && /^(?: {4}|\t)/.test(line)) {
+        i = end;
+        continue;
+      }
+      atLineStart = false;
+      canIndentCode = false;
+    }
+    const ch = text[i];
+    if (ch === "\n") {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "`" && !isEscaped(text, i)) {
+      let ticksEnd = i;
+      while (ticksEnd < text.length && text[ticksEnd] === "`") ticksEnd += 1;
+      const spanEnd = findCodeSpanEnd(text, ticksEnd, ticksEnd - i);
+      if (spanEnd !== -1) {
+        i = spanEnd;
+        atLineStart = text[i - 1] === "\n";
+        continue;
+      }
+      i = ticksEnd;
+      continue;
+    }
+    if (ch === "]" && text[i + 1] === "(" && !isEscaped(text, i)) {
+      const destStart = skipLinkWs(text, i + 2);
+      let destInnerStart = destStart;
+      let destInnerEnd = -1;
+      let afterDest = -1;
+      if (text[destStart] === "<") {
+        destInnerStart = destStart + 1;
+        let j = destInnerStart;
+        while (j < text.length && text[j] !== ">" && text[j] !== "\n" && text[j] !== "\r") {
+          if (text[j] === "\\" && j + 1 < text.length && !DRIVE_BACKSLASH_PATH.test(text.slice(destInnerStart, destInnerStart + 3))) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+        }
+        if (text[j] === ">") {
+          destInnerEnd = j;
+          afterDest = j + 1;
+        }
+      } else {
+        const isWinDrive = DRIVE_BACKSLASH_PATH.test(text.slice(destStart, destStart + 3));
+        let j = destStart;
+        let depth = 0;
+        while (j < text.length) {
+          const c = text[j];
+          if (c === " " || c === "	" || c === "\n" || c === "\r") break;
+          if (!isWinDrive && c === "\\" && j + 1 < text.length) {
+            j += 2;
+            continue;
+          }
+          if (c === "(") depth += 1;
+          else if (c === ")") {
+            if (depth === 0) break;
+            depth -= 1;
+          }
+          j += 1;
+        }
+        if (j > destStart && depth === 0) {
+          destInnerEnd = j;
+          afterDest = j;
+        }
+      }
+      if (afterDest !== -1) {
+        const linkEnd = skipOptionalTitleAndClose(text, afterDest);
+        if (linkEnd !== -1) {
+          const dest = text.slice(destInnerStart, destInnerEnd);
+          if (DRIVE_BACKSLASH_PATH.test(dest)) {
+            out += text.slice(cursor, destInnerStart) + dest.replace(/\\/g, "/");
+            cursor = destInnerEnd;
+          }
+          i = linkEnd;
+          atLineStart = text[i - 1] === "\n";
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+function mentionTarget(event) {
+  const anchor = event.target instanceof Element ? event.target.closest(`a[href^="${MENTION_ORIGIN}"]`) : null;
+  return anchor ? anchor.getAttribute("href").slice(MENTION_ORIGIN.length) : null;
+}
+var MAX_DATE_MS = 864e13;
+var dateFormatters = /* @__PURE__ */ new Map();
+function formatDateCached(ms, key, options) {
+  const value = ms instanceof Date ? ms.getTime() : ms;
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return "Invalid Date";
+  const locale = dateLocale();
+  const cacheKey = `${locale}\0${key}`;
+  let fmt2 = dateFormatters.get(cacheKey);
+  if (fmt2 === void 0) {
+    fmt2 = new Intl.DateTimeFormat(locale, options);
+    if (dateFormatters.size > 32) dateFormatters.clear();
+    dateFormatters.set(cacheKey, fmt2);
+  }
+  return fmt2.format(value);
+}
+function clockTime(ms) {
+  return formatDateCached(ms, "hm", { hour: "numeric", minute: "2-digit" });
+}
+var clock = clockTime;
+var midnight = (value) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
+var daysBefore = (date, now3) => Math.round((midnight(new Date(now3)) - midnight(date)) / 864e5);
+function dayLabel(ms) {
+  const date = new Date(ms);
+  const today = /* @__PURE__ */ new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  return sameDay ? t("Today {time}", { time: clock(ms) }) : `${formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" })} ${clock(ms)}`;
+}
+function clockLabel(time, now3 = Date.now()) {
+  const date = new Date(time);
+  const days = daysBefore(date, now3);
+  const stamp = clock(time);
+  if (days === 0) return t("Today {time}", { time: stamp });
+  if (days === 1) return t("Yesterday {time}", { time: stamp });
+  const sameYear = date.getFullYear() === new Date(now3).getFullYear();
+  const day = sameYear ? formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" }) : formatDateCached(date, "wmdy", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  return `${day} ${stamp}`;
+}
+function messageClock(time, now3 = Date.now()) {
+  return daysBefore(new Date(time), now3) === 0 ? clock(time) : clockLabel(time, now3);
+}
+function relativeShort(ms) {
+  const diff = Math.max(0, Date.now() - ms);
+  if (diff < 6e4) return t("just now");
+  if (diff < 36e5) return t("{n} min", { n: Math.floor(diff / 6e4) });
+  if (diff < 864e5) return t("{n} h", { n: Math.floor(diff / 36e5) });
+  if (diff < 30 * 864e5) return t("{n} d", { n: Math.floor(diff / 864e5) });
+  return formatDateCached(ms, "md", { month: "short", day: "numeric" });
+}
+function elapsedLabel(ms) {
+  const total = Math.max(0, Math.floor(ms / 1e3));
+  const hours = Math.floor(total / 3600);
+  return `${hours > 0 ? `${hours}h ` : ""}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ""}${total % 60}s`;
+}
+var contentText = (content) => (content ?? []).filter((block) => block?.type === "text").map((block) => typeof block.text === "string" ? stripToolCallTags(block.text) : "").join("\n");
+var HEADER = /^\[(Message from|Reply from|Work(?:\s+#W\d+)?(?:\s+from|\s+completed\s+by|\s+cancelled\s+by|\s+·)|Note from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/;
+var currentPart = (bot) => bot.sessionId ?? bot.id;
+function reminderPrompts(text) {
+  const one = /^reminder_prompt_json: (.*)$/m.exec(text);
+  const batch = /^reminders_json: (.*)$/m.exec(text);
+  try {
+    const prompts = [...one ? [JSON.parse(one[1])] : [], ...batch ? JSON.parse(batch[1]).map((entry) => entry.reminder_prompt) : []];
+    return prompts.filter((prompt) => typeof prompt === "string" && prompt.trim() !== "");
+  } catch {
+    return [];
+  }
+}
+var stripHeader = (text) => text.replace(HEADER, "");
+function latestMemoryChange(news, ids) {
+  const at2 = (id) => news?.[id]?.seen ? news[id].at ?? 0 : 0;
+  return ids.reduce((best, id) => at2(id) > at2(best) ? id : best, ids[0] ?? null);
+}
+function summaryBlocks(text) {
+  const blocks2 = [];
+  let paragraph = [];
+  const flush = () => {
+    if (paragraph.length > 0) blocks2.push({ kind: "p", text: paragraph.join(" ") });
+    paragraph = [];
+  };
+  for (const raw of String(text ?? "").split("\n")) {
+    const line = raw.trim().replace(/\*\*|__/g, "");
+    const heading = /^#{1,6}\s+(.+)$/.exec(line);
+    if (heading) {
+      flush();
+      blocks2.push({ kind: "h", text: heading[1].trim() });
+    } else if (line === "") {
+      flush();
+    } else {
+      paragraph.push(line.replace(/^[-*•]\s+/, ""));
+    }
+  }
+  flush();
+  return blocks2;
+}
+function isHiddenTurn(roster, sessionId, turn) {
+  if (sessionId === void 0 || turn === void 0) return false;
+  return (roster.exchangeTurns[sessionId] ?? []).includes(turn);
+}
+var toolName = (root) => root.name || root.call?.name;
+function toolArgs(root) {
+  if (typeof root.args?.text === "function") {
+    return { text: (key) => root.args.text(key) ?? void 0, value: (key) => typeof root.args.value === "function" ? root.args.value(key) : void 0 };
+  }
+  let parsed;
+  const object = () => {
+    if (parsed === void 0) {
+      try {
+        parsed = JSON.parse(root.argsRaw ?? root.call?.argsRaw ?? "");
+      } catch {
+        parsed = null;
+      }
+      if (typeof parsed !== "object" || Array.isArray(parsed)) parsed = null;
+    }
+    return parsed;
+  };
+  return {
+    text: (key) => {
+      const value = object()?.[key];
+      return typeof value === "string" ? value : void 0;
+    },
+    value: (key) => object()?.[key]
+  };
+}
+var RELAY_ROLES = /* @__PURE__ */ new Set(["request", "reply", "stopped", "ask_back", "answer"]);
+var isRelayContext = (data) => {
+  const source = data?.source;
+  if (source === null || typeof source !== "object" || source.kind !== "bot" || source.handoff === true) return false;
+  if (source.deferred === true || source.resumed === true || source.retried === true || source.silent === true) return false;
+  return RELAY_ROLES.has(source.role) && typeof source.senderSessionId === "string";
+};
+var stepShows = (step) => (step?.blocks ?? []).some((block) => {
+  if (block === void 0 || block.kind === "tool-call") return false;
+  return block.kind === "text" || block.kind === "reasoning" ? String(block.text ?? "").trim() !== "" : true;
+});
+var stepHasReasoning = (step) => (step?.blocks ?? []).some((block) => block?.kind === "reasoning" && String(block.text ?? "").trim() !== "");
+var relayPart = (data, groupPart) => groupPart === void 0 || (stepHasReasoning(data) ? groupPart === "reasoning" : groupPart === "response");
+function relaysBefore(contexts, steps, step) {
+  const index = steps.findIndex((entry) => entry?.step === step?.step);
+  if (index === -1) return [];
+  let prev = -Infinity;
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    if (stepShows(steps[cursor])) {
+      prev = steps[cursor].time;
+      break;
+    }
+  }
+  return (contexts ?? []).filter((data) => isRelayContext(data) && typeof data.time === "number" && data.time >= prev && data.time < step.time);
+}
+function commRunOf(order, peers, turn, hiddenTurns = []) {
+  const turns2 = [];
+  for (const entry of order) {
+    const peer = peers[entry];
+    const hidden = hiddenTurns.includes(entry);
+    if (hidden && peer === void 0) continue;
+    turns2.push({ turn: entry, peer, hidden });
+  }
+  const at2 = turns2.findIndex((entry) => entry.turn === turn);
+  if (at2 === -1 || turns2[at2].peer === void 0) return null;
+  const previous = turns2[at2 - 1];
+  if (previous?.peer !== void 0 && previous.hidden) return "folded";
+  let count = 0;
+  const peerIds = [];
+  for (let index = at2; index < turns2.length; index += 1) {
+    const entry = turns2[index];
+    if (entry.peer === void 0 || index > at2 && !turns2[index - 1].hidden) break;
+    count += entry.hidden ? 2 : 1;
+    if (!peerIds.includes(entry.peer)) peerIds.push(entry.peer);
+  }
+  return { count, peerIds };
+}
+function turnOutlineOf(list, id) {
+  return list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline;
+}
+function previewOf(list, id, hiddenTurns = []) {
+  const outline2 = turnOutlineOf(list, id);
+  if (!Array.isArray(outline2)) return "";
+  for (let index = outline2.length - 1; index >= 0; index -= 1) {
+    const entry = outline2[index];
+    if (hiddenTurns.includes(entry.turn)) continue;
+    const text = entry.response || entry.prompt || "";
+    if (text !== "") return stripHeader(text).replace(/\s+/g, " ").trim();
+  }
+  return "";
+}
+var formatTokens = (count) => count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count);
+function usageOf(list, ids) {
+  let input = 0;
+  let cacheRead = 0;
+  let output = 0;
+  for (const id of ids) {
+    const usage = list.projectionsBySession?.[id]?.values?.tokenUsage;
+    if (!usage) continue;
+    input += (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    cacheRead += usage.cacheReadTokens ?? 0;
+    output += usage.outputTokens ?? 0;
+  }
+  if (input + output === 0) return "";
+  const hit = input > 0 ? Math.round(cacheRead / input * 100) : 0;
+  return t("{tokens} tok · Cache hit {hit}%", { tokens: formatTokens(input + output), hit });
+}
+function percentText(part, whole2) {
+  if (part >= whole2) return "100";
+  for (let places = 0; places < 3; places += 1) {
+    const text = (part / whole2 * 100).toFixed(places);
+    if (Number(text) < 100) return text;
+  }
+  return "99.99";
+}
+function runStatsOf(values) {
+  const stats = values?.sessionStats;
+  const usage = values?.tokenUsage;
+  const pressure = values?.contextPressure;
+  const shown = [];
+  if (stats?.turns > 0) shown.push({ key: "turns", text: stats.turns === 1 ? t("1 turn") : t("{count} turns", { count: stats.turns }) });
+  if (stats?.decodeMs > 0 && stats.decodeTokens > 0) {
+    const speed = stats.decodeTokens / (stats.decodeMs / 1e3);
+    shown.push({ key: "speed", text: t("{speed} tok/s", { speed: speed >= 10 ? Math.round(speed) : Math.round(speed * 10) / 10 }) });
+  }
+  const prompt = (usage?.uncachedInputTokens ?? 0) + (usage?.cacheReadTokens ?? 0) + (usage?.cacheWriteTokens ?? 0);
+  if (prompt > 0) shown.push({ key: "cache", text: t("Cache hit {hit}%", { hit: percentText(usage.cacheReadTokens ?? 0, prompt) }) });
+  const used = pressure?.projectedTokens ?? pressure?.pressureTokens;
+  if (Number.isFinite(used) && pressure.contextWindow > 0) {
+    shown.push({
+      key: "context",
+      text: t("Context {percent}%", { percent: Math.min(100, Math.round(used / pressure.contextWindow * 100)) }),
+      title: t("{used} of {total} tokens of context in use", { used: formatTokens(used), total: formatTokens(pressure.contextWindow) })
+    });
+  }
+  return shown;
+}
+
 // src/client/draft-keep.js
-init_lru2();
-init_text();
 var NO_FILES = [];
 var keptFiles = /* @__PURE__ */ new Map();
 var storageCache = /* @__PURE__ */ new WeakMap();
@@ -34489,9 +30632,3602 @@ function createTeamPull({
   return { pull, reset, avatarRefs };
 }
 
+// src/client/avatar/clips.js
+var TURN = 5;
+function bezier(x1, y1, x2, y2) {
+  const cx = 3 * x1, bx = 3 * (x2 - x1) - cx, ax = 1 - cx - bx;
+  const cy = 3 * y1, by = 3 * (y2 - y1) - cy, ay = 1 - cy - by;
+  const sampleX = (t2) => ((ax * t2 + bx) * t2 + cx) * t2;
+  const sampleY = (t2) => ((ay * t2 + by) * t2 + cy) * t2;
+  const slopeX = (t2) => (3 * ax * t2 + 2 * bx) * t2 + cx;
+  return (x) => {
+    let t2 = x;
+    for (let i = 0; i < 6; i += 1) {
+      const dx = sampleX(t2) - x;
+      const slope = slopeX(t2);
+      if (Math.abs(dx) < 1e-5 || Math.abs(slope) < 1e-6) break;
+      t2 -= dx / slope;
+    }
+    return sampleY(Math.max(0, Math.min(1, t2)));
+  };
+}
+var EASES = {
+  linear: (t2) => t2,
+  in: bezier(0.5, 0, 0.9, 0.5),
+  out: bezier(0.15, 0.6, 0.4, 1),
+  inOut: bezier(0.45, 0, 0.25, 1),
+  // Fast start that lands soft: eyes snapping to a new spot.
+  snap: bezier(0.1, 0.8, 0.2, 1),
+  // Overshoots and settles back.
+  back: bezier(0.3, 1.5, 0.55, 1)
+};
+function sampleTrack(keys, t2) {
+  if (t2 <= keys[0][0]) return keys[0][1];
+  for (let i = 1; i < keys.length; i += 1) {
+    const [t1, v1, ease2] = keys[i];
+    if (t2 <= t1) {
+      const [t0, v0] = keys[i - 1];
+      const span = t1 - t0;
+      const k = span <= 0 ? 1 : (EASES[ease2] ?? EASES.inOut)((t2 - t0) / span);
+      return v0 + (v1 - v0) * k;
+    }
+  }
+  return keys[keys.length - 1][1];
+}
+var CHANNELS = ["x", "y", "yaw", "pitch", "roll", "sq", "scale", "gx", "gy", "lid", "pupil"];
+var MIRRORED = /* @__PURE__ */ new Set(["x", "yaw", "roll", "gx"]);
+function clip(dur, tracks, extra = {}) {
+  return { dur, tracks, ...extra };
+}
+var jitter = (rng, value, spread = 0.15) => value * (1 + (rng() * 2 - 1) * spread);
+var side = (rng) => rng() < 0.5 ? -1 : 1;
+var mirror = (made, s) => {
+  if (s === 1) return made;
+  const tracks = {};
+  for (const [name, keys] of Object.entries(made.tracks)) tracks[name] = MIRRORED.has(name) ? keys.map(([t2, v, e]) => [t2, -v, e]) : keys;
+  return { ...made, tracks };
+};
+var at = (keys, k) => keys.map(([t2, v, e]) => [t2 * k, v, e]);
+var HOP = 0.84;
+function hopTracks(h117, pace = 1) {
+  return {
+    y: at([[0, 0], [0.1, 0.8, "out"], [0.3, -h117, "out"], [0.36, -h117, "linear"], [0.54, 0, "in"], [0.84, 0, "linear"]], pace),
+    sq: at([[0, 0], [0.1, 0.09, "out"], [0.2, -0.09, "out"], [0.36, 0, "inOut"], [0.54, 0, "linear"], [0.6, 0.12, "out"], [0.72, -0.035, "inOut"], [0.84, 0, "inOut"]], pace),
+    pitch: at([[0, 0], [0.1, 3], [0.3, -4], [0.56, 2.5], [0.76, 0]], pace)
+  };
+}
+var CLIPS = {
+  // ---- Idle: small signs of life between states.
+  glance(rng) {
+    const s = side(rng);
+    const hold = 0.7 + rng() * 0.9;
+    const gx = 0.55 + rng() * 0.3;
+    const gy = rng() * 0.6 - 0.32;
+    return mirror(clip(hold + 0.62, {
+      gx: [[0, 0], [0.1, gx, "snap"], [0.1 + hold, gx, "linear"], [0.28 + hold, 0, "inOut"]],
+      gy: [[0, 0], [0.1, gy, "snap"], [0.1 + hold, gy, "linear"], [0.28 + hold, 0, "inOut"]],
+      yaw: [[0, 0], [0.12, 0, "linear"], [0.5, 2.5, "inOut"], [0.1 + hold, 2.5, "linear"], [0.62 + hold, 0, "inOut"]],
+      roll: [[0, 0], [0.12, 0, "linear"], [0.5, -1.5, "inOut"], [0.1 + hold, -1.5, "linear"], [0.62 + hold, 0, "inOut"]]
+    }), s);
+  },
+  lookAround(rng) {
+    const k = jitter(rng, 1, 0.12);
+    return mirror(clip(2.3 * k, {
+      gx: at([[0, 0], [0.1, 0.8, "snap"], [0.9, 0.8, "linear"], [1.05, -0.7, "snap"], [1.8, -0.7, "linear"], [2.05, 0, "inOut"], [2.3, 0]], k),
+      yaw: at([[0, 0], [0.5, 4, "inOut"], [0.95, 4, "linear"], [1.55, -3.5, "inOut"], [1.85, -3.5, "linear"], [2.3, 0, "inOut"]], k),
+      x: at([[0, 0], [0.5, 1.4, "inOut"], [0.95, 1.4, "linear"], [1.55, -1.2, "inOut"], [1.85, -1.2, "linear"], [2.3, 0, "inOut"]], k),
+      roll: at([[0, 0], [0.5, -2.5, "inOut"], [0.95, -2.5, "linear"], [1.55, 2, "inOut"], [1.85, 2, "linear"], [2.3, 0, "inOut"]], k),
+      pitch: at([[0, 0], [0.5, -2], [1.55, -1], [2.3, 0]], k)
+    }, { blink: [0.98 * k] }), side(rng));
+  },
+  // Looks up at you for a moment, as if checking in: a glance away, then straight
+  // out of the screen, a little taller.
+  checkIn(rng) {
+    const hold = 0.9 + rng() * 0.8;
+    return clip(hold + 1, {
+      gx: [[0, 0], [0.12, -0.5, "snap"], [0.45, 0, "inOut"], [hold + 1, 0]],
+      gy: [[0, 0], [0.45, -0.12, "inOut"], [0.5 + hold, -0.12, "linear"], [hold + 1, 0, "inOut"]],
+      y: [[0, 0], [0.5, -1.6, "back"], [0.5 + hold, -1.6, "linear"], [hold + 1, 0, "inOut"]],
+      scale: [[0, 0], [0.5, 0.03, "back"], [0.5 + hold, 0.03, "linear"], [hold + 1, 0, "inOut"]],
+      pitch: [[0, 0], [0.5, -5, "inOut"], [0.5 + hold, -5, "linear"], [hold + 1, 0, "inOut"]]
+    }, { blink: [0.22], face: [[0.55, "content"], [hold + 0.45, null]] });
+  },
+  stretch() {
+    return clip(1.4, {
+      sq: [[0, 0], [0.18, 0.07, "out"], [0.55, -0.12, "out"], [0.95, -0.12, "linear"], [1.15, 0.05, "inOut"], [1.4, 0, "inOut"]],
+      pitch: [[0, 0], [0.55, -10], [0.95, -10, "linear"], [1.25, 0]],
+      y: [[0, 0], [0.18, 0.8, "out"], [0.55, -1], [1.2, 0]],
+      lid: [[0, 0], [0.5, 0.75], [0.95, 0.75, "linear"], [1.15, 0]]
+    });
+  },
+  hop(rng) {
+    return clip(0.84, hopTracks(jitter(rng, 11)), { face: [[0.12, "wide"], [0.7, null]] });
+  },
+  sway(rng) {
+    return mirror(clip(1.8, {
+      roll: [[0, 0], [0.4, 6], [0.95, -4], [1.4, 1.5], [1.8, 0]],
+      x: [[0, 0], [0.4, 1.5], [0.95, -1], [1.8, 0]],
+      gx: [[0, 0], [0.4, -0.2], [0.95, 0.2], [1.8, 0]]
+    }), side(rng));
+  },
+  breathe() {
+    return clip(2.6, {
+      scale: [[0, 0], [1.2, 0.022], [2.6, 0]],
+      y: [[0, 0], [1.2, -0.4], [2.6, 0]]
+    });
+  },
+  // A happy little turn all the way around.
+  twirl() {
+    return clip(1.05, {
+      ...hopTracks(9),
+      yaw: [[0, 0], [0.12, -10, "out"], [0.78, 360, "inOut"], [1.05, 360, "linear"]]
+    }, { commit: true, face: [[0.16, "happy"], [0.95, null]] });
+  },
+  peek(rng) {
+    return mirror(clip(1.9, {
+      x: [[0, 0], [0.4, 4], [1.4, 4, "linear"], [1.9, 0]],
+      roll: [[0, 0], [0.4, -5], [1.4, -5, "linear"], [1.9, 0]],
+      gx: [[0, 0], [0.15, 0.85, "snap"], [1.4, 0.85, "linear"], [1.7, 0]],
+      pitch: [[0, 0], [0.4, 3], [1.4, 3, "linear"], [1.9, 0]]
+    }), side(rng));
+  },
+  // ---- Thinking: the head tips slowly to one side and stays there a while, then to the
+  // other. The slow tilt is what reads as thinking, down to the smallest mark.
+  ponder(rng) {
+    const hold = 0.7 + rng() * 0.8;
+    return mirror(clip(1.4 + hold, {
+      roll: [[0, 0], [0.7, 12], [0.7 + hold, 12, "linear"], [1.4 + hold, 0]],
+      x: [[0, 0], [0.7, 3.5], [0.7 + hold, 3.5, "linear"], [1.4 + hold, 0]],
+      pitch: [[0, 0], [0.7, -2], [0.7 + hold, -2, "linear"], [1.4 + hold, 0]],
+      gx: [[0, 0], [0.5, 0.3], [0.7 + hold, 0.3, "linear"], [1.3 + hold, 0]]
+    }), side(rng));
+  },
+  // Tips the head the other way and looks up to the other side.
+  ponderSwap() {
+    return clip(2.4, {
+      roll: [[0, 0], [0.6, -17], [1.8, -17, "linear"], [2.4, 0]],
+      x: [[0, 0], [0.6, -4], [1.8, -4, "linear"], [2.4, 0]],
+      gx: [[0, 0], [0.16, -0.95, "snap"], [1.8, -0.95, "linear"], [2.15, 0]],
+      yaw: [[0, 0], [0.6, -3], [1.8, -3, "linear"], [2.4, 0]]
+    }, { blink: [0.3] });
+  },
+  hmm() {
+    return clip(0.7, {
+      pitch: [[0, 0], [0.14, 5, "out"], [0.32, 0], [0.46, 4, "out"], [0.66, 0]],
+      y: [[0, 0], [0.14, 0.6], [0.32, 0], [0.46, 0.5], [0.66, 0]]
+    });
+  },
+  // ---- Searching: quick looks one way, the other, and back, the body following the
+  // eyes. Quick and side to side, unlike thinking's slow tilt.
+  scan(rng) {
+    return mirror(clip(1.5, {
+      gx: [[0, 0], [0.08, 0.95, "snap"], [0.5, 0.95, "linear"], [0.58, -0.95, "snap"], [1, -0.95, "linear"], [1.08, 0.6, "snap"], [1.3, 0.6, "linear"], [1.5, 0]],
+      x: [[0, 0], [0.25, 4.5], [0.5, 4.5, "linear"], [0.75, -4.5], [1, -4.5, "linear"], [1.25, 2], [1.5, 0]],
+      roll: [[0, 0], [0.25, 4], [0.75, -4], [1.25, 2], [1.5, 0]],
+      yaw: [[0, 0], [0.25, 3], [0.75, -3], [1.25, 1.5], [1.5, 0]],
+      pitch: [[0, 0], [0.3, 2], [1.2, 2, "linear"], [1.5, 0]]
+    }, { blink: [0.55] }), side(rng));
+  },
+  peer() {
+    return clip(1.3, {
+      pitch: [[0, 0], [0.3, 8, "out"], [0.9, 8, "linear"], [1.3, 0]],
+      scale: [[0, 0], [0.3, 0.045, "out"], [0.9, 0.045, "linear"], [1.3, 0]],
+      lid: [[0, 0], [0.3, 0.35], [0.9, 0.35, "linear"], [1.2, 0]],
+      y: [[0, 0], [0.3, 1], [1.3, 0]]
+    });
+  },
+  sniff() {
+    return clip(0.62, {
+      y: [[0, 0], [0.1, 1.2, "out"], [0.22, 0], [0.34, 1.2, "out"], [0.48, 0], [0.62, 0]],
+      pitch: [[0, 0], [0.1, 4, "out"], [0.22, 0], [0.34, 4, "out"], [0.48, 0], [0.62, 0]]
+    });
+  },
+  // ---- Working: a quick, steady beat with the head down, as if typing. The fastest
+  // regular rhythm of any state.
+  type(rng) {
+    const s = side(rng);
+    return clip(0.82, {
+      pitch: [[0, 0], [0.09, 4, "out"], [0.2, 0], [0.29, 3.5, "out"], [0.4, 0], [0.49, 4, "out"], [0.6, 0], [0.69, 3, "out"], [0.82, 0]],
+      y: [[0, 0], [0.09, 1.8, "out"], [0.2, 0], [0.29, 1.6, "out"], [0.4, 0], [0.49, 1.8, "out"], [0.6, 0], [0.69, 1.3, "out"], [0.82, 0]],
+      sq: [[0, 0], [0.09, 0.02], [0.2, 0], [0.49, 0.02], [0.6, 0], [0.82, 0]],
+      gx: [[0, 0], [0.12, -0.3 * s], [0.7, 0.3 * s, "linear"], [0.82, 0]]
+    });
+  },
+  nodWork() {
+    return clip(0.6, {
+      pitch: [[0, 0], [0.22, 8, "out"], [0.42, -2], [0.6, 0]],
+      y: [[0, 0], [0.22, 1.2, "out"], [0.6, 0]]
+    });
+  },
+  read(rng) {
+    return mirror(clip(1.8, {
+      gx: [[0, 0], [0.12, -0.5, "snap"], [1.5, 0.5, "linear"], [1.8, 0]],
+      roll: [[0, 0], [0.9, 2], [1.8, 0]],
+      yaw: [[0, 0], [0.4, -2], [1.5, 2.5], [1.8, 0]]
+    }, { blink: [1.55] }), side(rng));
+  },
+  bob() {
+    return clip(0.55, hopTracks(3.5, 0.55 / HOP));
+  },
+  // ---- Sending a message on: wind up, dash toward the chat, come back.
+  dash() {
+    return clip(1.1, {
+      x: [[0, 0], [0.22, -3.5], [0.36, 8, "snap"], [0.62, 8, "linear"], [0.9, -1], [1.1, 0]],
+      roll: [[0, 0], [0.22, -7], [0.36, 9, "snap"], [0.62, 6], [0.9, -2], [1.1, 0]],
+      sq: [[0, 0], [0.22, 0.06], [0.34, -0.1, "out"], [0.5, 0], [1.1, 0]],
+      yaw: [[0, 0], [0.22, -3], [0.36, 4, "snap"], [0.9, 0], [1.1, 0]],
+      gx: [[0, 0], [0.18, 0.9, "snap"], [0.8, 0.9, "linear"], [1, 0]]
+    });
+  },
+  // ---- Relaying in a group: leans to one side as if taking the words, then swings
+  // across to pass them on. Even, both ways, unlike sending's one dash.
+  relay(rng) {
+    return mirror(clip(2, {
+      x: [[0, 0], [0.4, -6], [0.75, -6, "linear"], [1.2, 6], [1.6, 6, "linear"], [2, 0]],
+      roll: [[0, 0], [0.4, -6], [0.75, -6, "linear"], [1.2, 6], [1.6, 6, "linear"], [2, 0]],
+      yaw: [[0, 0], [0.4, -4.5], [0.75, -4.5, "linear"], [1.2, 4], [1.6, 4, "linear"], [2, 0]],
+      gx: [[0, 0], [0.1, -0.85, "snap"], [0.75, -0.85, "linear"], [0.85, 0.85, "snap"], [1.6, 0.85, "linear"], [1.9, 0]]
+    }, { blink: [0.8] }), side(rng));
+  },
+  // ---- Waiting on other Bots: taps its foot, three quick small hops on the spot, and
+  // looks over to where the work went.
+  tap() {
+    return clip(0.96, {
+      y: [[0, 0], [0.1, -3.5, "out"], [0.2, 0, "in"], [0.42, -3.5, "out"], [0.52, 0, "in"], [0.74, -3.5, "out"], [0.84, 0, "in"], [0.96, 0]],
+      sq: [[0, 0], [0.2, 0.045, "out"], [0.3, 0], [0.52, 0.045, "out"], [0.62, 0], [0.84, 0.045, "out"], [0.96, 0]]
+    });
+  },
+  // Looks over to one side, where the work went, and leans after it for a while.
+  patient(rng) {
+    const hold = 0.8 + rng() * 0.8;
+    return mirror(clip(1.2 + hold, {
+      x: [[0, 0], [0.6, 3.5], [0.6 + hold, 3.5, "linear"], [1.2 + hold, 0]],
+      roll: [[0, 0], [0.6, 5], [0.6 + hold, 5, "linear"], [1.2 + hold, 0]],
+      yaw: [[0, 0], [0.6, 3], [0.6 + hold, 3, "linear"], [1.2 + hold, 0]],
+      gx: [[0, 0], [0.12, 0.8, "snap"], [0.7 + hold, 0.8, "linear"], [1.1 + hold, 0]]
+    }), side(rng));
+  },
+  sigh() {
+    return clip(1.5, {
+      sq: [[0, 0], [0.5, -0.04], [1.1, 0.05], [1.5, 0]],
+      lid: [[0, 0], [0.9, 0.4], [1.4, 0]],
+      pitch: [[0, 0], [0.5, -2], [1.1, 4], [1.5, 0]]
+    });
+  },
+  // ---- Background tasks: working's nod, at half its pace: busy, but calmly.
+  hum() {
+    return clip(1.4, {
+      pitch: [[0, 0], [0.3, 9, "out"], [0.7, 0], [1, 8, "out"], [1.4, 0]],
+      y: [[0, 0], [0.3, 4.5, "out"], [0.7, 0], [1, 4, "out"], [1.4, 0]],
+      sq: [[0, 0], [0.3, 0.05, "out"], [0.7, 0], [1, 0.045, "out"], [1.4, 0]]
+    });
+  },
+  // ---- Needs you: two hops to catch your eye, and two smaller ones every few seconds
+  // until you answer.
+  attention() {
+    return clip(0.96, {
+      y: [[0, 0], [0.08, 0.6, "out"], [0.24, -10, "out"], [0.4, 0, "in"], [0.46, 0.4, "out"], [0.6, -7, "out"], [0.76, 0, "in"], [0.96, 0]],
+      sq: [[0, 0], [0.08, 0.07, "out"], [0.16, -0.08, "out"], [0.3, 0], [0.4, 0.1, "out"], [0.5, -0.06, "out"], [0.64, 0], [0.76, 0.08, "out"], [0.86, -0.02], [0.96, 0]],
+      pupil: [[0, 0], [0.24, 0.08], [0.6, 0.06], [0.96, 0]]
+    });
+  },
+  call() {
+    return clip(0.9, {
+      y: [[0, 0], [0.07, 0.5, "out"], [0.22, -7, "out"], [0.38, 0, "in"], [0.44, 0.4, "out"], [0.58, -5, "out"], [0.74, 0, "in"], [0.9, 0]],
+      sq: [[0, 0], [0.07, 0.06, "out"], [0.15, -0.07, "out"], [0.3, 0], [0.38, 0.08, "out"], [0.47, -0.05, "out"], [0.6, 0], [0.74, 0.06, "out"], [0.82, -0.015], [0.9, 0]],
+      scale: [[0, 0], [0.22, 0.04], [0.58, 0.03], [0.9, 0]],
+      pupil: [[0, 0], [0.22, 0.06], [0.9, 0]]
+    });
+  },
+  // ---- Failed: shakes its head, no, and sinks with a sigh now and then.
+  shake() {
+    return clip(0.8, {
+      x: [[0, 0], [0.1, 5, "out"], [0.24, -5], [0.38, 4.2], [0.52, -3.2], [0.66, 1.2], [0.8, 0]],
+      roll: [[0, 0], [0.1, 6, "out"], [0.24, -6], [0.38, 5], [0.52, -3.5], [0.66, 1.2], [0.8, 0]],
+      yaw: [[0, 0], [0.1, 3], [0.24, -3], [0.38, 2.5], [0.52, -2], [0.8, 0]]
+    });
+  },
+  slump() {
+    return clip(1.6, {
+      y: [[0, 0], [0.5, -1.2], [1.1, 2.6, "in"], [1.6, 0]],
+      sq: [[0, 0], [0.5, -0.04], [1.1, 0.07, "out"], [1.6, 0]],
+      pitch: [[0, 0], [0.5, -3], [1.1, 5], [1.6, 0]],
+      lid: [[0, 0], [0.9, 0.35], [1.5, 0]]
+    });
+  },
+  // ---- Done: a small celebration, not the same one every time.
+  celebrate() {
+    return clip(1.15, {
+      ...hopTracks(14),
+      yaw: [[0, 0], [0.1, -12, "out"], [0.62, 360, "inOut"], [1.15, 360, "linear"]]
+    }, { commit: true, face: [[0.14, "happy"]], accent: "sparkle" });
+  },
+  nodHappy() {
+    return clip(0.82, {
+      pitch: [[0, 0], [0.18, 9, "out"], [0.38, -2], [0.54, 6, "out"], [0.78, 0]],
+      y: [[0, 0], [0.18, 1.4, "out"], [0.38, 0], [0.54, 1, "out"], [0.78, 0]]
+    }, { face: [[0.06, "happy"]], accent: "sparkle" });
+  },
+  hopHappy(rng) {
+    return clip(0.84, { ...hopTracks(jitter(rng, 10)), pupil: [[0, 0], [0.3, 0.06], [0.84, 0]] }, { face: [[0.08, "happy"]], accent: "sparkle" });
+  },
+  // ---- Asleep: now and then one eye opens a crack, looks to one side, then at you,
+  // and shuts quickly, as if it was never awake.
+  sneak(rng) {
+    const s = side(rng);
+    const hold = 0.45 + rng() * 0.5;
+    const back = 0.95 + hold;
+    return clip(back + 1, {
+      gx: [[0, 0], [0.32, 0, "linear"], [0.44, 0.7 * s, "snap"], [0.44 + hold, 0.7 * s, "linear"], [0.58 + hold, 0, "snap"], [back + 0.4, 0, "linear"], [back + 0.75, 0]],
+      gy: [[0, 0], [0.32, 0, "linear"], [0.44, 0.15, "snap"], [0.44 + hold, 0.15, "linear"], [0.58 + hold, 0, "snap"], [back + 1, 0]],
+      pitch: [[0, 0], [0.4, -2.5], [back + 0.3, -2.5, "linear"], [back + 1, 0]],
+      y: [[0, 0], [0.4, -0.6], [back + 0.3, -0.6, "linear"], [back + 1, 0]]
+    }, { face: [[0.12, "peek"], [back + 0.35, null]] });
+  },
+  // ---- Waking from a doze.
+  wake() {
+    return clip(1.2, {
+      sq: [[0, 0], [0.2, 0.05], [0.5, -0.1, "out"], [0.8, 0.03], [1.2, 0]],
+      pitch: [[0, 0], [0.5, -6], [1.2, 0]],
+      y: [[0, 0], [0.5, -1.5], [1.2, 0]]
+    }, { face: [[0, "surprised"], [0.4, null]], blink: [0.5] });
+  },
+  // ---- Answers to the pointer.
+  // A poke: one bounce, then a spin, then two, then it gets dizzy.
+  pokeBounce(rng) {
+    return clip(0.7, { ...hopTracks(jitter(rng, 8, 0.1), 0.7 / HOP), pupil: [[0, 0], [0.12, 0.1, "out"], [0.5, 0], [0.7, 0]] }, { face: [[0.06, "happy"], [0.62, null]] });
+  },
+  pokeSpin() {
+    return clip(0.9, {
+      ...hopTracks(8),
+      yaw: [[0, 0], [0.08, -10, "out"], [0.62, 360, "inOut"], [0.9, 360, "linear"]]
+    }, { commit: true, face: [[0.1, "happy"], [0.82, null]], accent: "confetti" });
+  },
+  pokeSpin2() {
+    return clip(1.25, {
+      ...hopTracks(12),
+      yaw: [[0, 0], [0.1, -14, "out"], [0.95, 720, "inOut"], [1.25, 720, "linear"]]
+    }, { commit: true, face: [[0.1, "happy"], [1.15, null]], accent: "confetti" });
+  },
+  dizzy() {
+    return clip(1.9, {
+      roll: [[0, 0], [0.2, 12], [0.45, -10], [0.7, 8], [0.95, -6], [1.2, 4], [1.45, -2], [1.7, 0]],
+      yaw: [[0, 0], [0.3, -5], [0.6, 4], [0.9, -3], [1.2, 2], [1.6, 0]],
+      x: [[0, 0], [0.25, 2], [0.55, -2], [0.85, 1.5], [1.15, -1], [1.5, 0]],
+      y: [[0, 0], [0.4, 1], [1.9, 0]]
+    }, { commit: true, face: [[0, "dizzy"], [1.65, null]], blink: [1.66] });
+  },
+  // Petting: leans into the pointer and purrs.
+  nuzzle(rng) {
+    return mirror(clip(0.85, {
+      roll: [[0, 0], [0.42, 4], [0.85, 0]],
+      sq: [[0, 0], [0.42, 0.025], [0.85, 0]],
+      y: [[0, 0], [0.42, 0.4], [0.85, 0]]
+    }), side(rng));
+  },
+  // A new Bot arrives.
+  appear() {
+    return clip(0.8, {
+      scale: [[0, -0.55], [0.28, 0.08, "out"], [0.46, -0.025], [0.62, 0], [0.8, 0]],
+      y: [[0, 5], [0.28, -3, "out"], [0.5, 0], [0.8, 0]],
+      sq: [[0, 0], [0.28, -0.06], [0.46, 0.05], [0.62, 0], [0.8, 0]]
+    }, { commit: true, face: [[0.32, "happy"], [0.74, null]] });
+  }
+};
+var blinkClip = (double = false) => clip(double ? 0.5 : 0.26, {
+  lid: double ? [[0, 0], [0.065, 1, "in"], [0.1, 1, "linear"], [0.2, 0, "out"], [0.27, 0, "linear"], [0.33, 1, "in"], [0.36, 1, "linear"], [0.5, 0, "out"]] : [[0, 0], [0.07, 1, "in"], [0.11, 1, "linear"], [0.26, 0, "out"]],
+  pupil: double ? [[0, 0], [0.2, 0.03], [0.27, 0], [0.45, 0.03], [0.5, 0]] : [[0, 0], [0.2, 0.03], [0.26, 0]]
+});
+
+// src/client/avatar/face.js
+var CAPSULE = { kind: "capsule", w: 1, h: 1, dx: 0, dy: 0, top: 0, topTilt: 0, bottom: 0, bottomTilt: 0, bottomCurve: 0 };
+var eye = (shape) => ({ ...CAPSULE, ...shape });
+var both = (shape) => [eye(shape), eye(shape)];
+var FACES = {
+  neutral: both({}),
+  // Attention: a little bigger, as when someone looks up at you.
+  wide: both({ w: 1.1, h: 1.12 }),
+  // Surprise pops wider still; the engine plays it short.
+  surprised: both({ w: 1.2, h: 1.2 }),
+  // Calm concentration: the upper lids come down to a level line.
+  focus: both({ top: 0.3, h: 0.98 }),
+  // Pondering: lower lids raised, the far eye a touch narrower.
+  think: [eye({ bottom: 0.2, bottomTilt: 8, top: 0.06 }), eye({ bottom: 0.26, bottomTilt: 8, top: 0.16 })],
+  // Inspecting something: one eye opens, the other narrows.
+  curious: [eye({ w: 1.08, h: 1.1 }), eye({ w: 0.92, h: 0.86, top: 0.18, topTilt: -8 })],
+  // At ease: softer, shorter eyes that sit a little low, the lower lids bowed up.
+  content: both({ w: 1.08, h: 0.7, dy: 0.08, bottom: 0.08, bottomCurve: 0.06 }),
+  // Drowsy: heavy lids that droop to the outside.
+  sleepy: both({ top: 0.58, topTilt: 10 }),
+  // Sorry or unsure: the inner corners rise.
+  worried: both({ top: 0.24, topTilt: 18, h: 0.95 }),
+  // Set on a task: the inner corners drop.
+  determined: both({ top: 0.28, topTilt: -16 }),
+  // Closed and happy: upturned arcs.
+  happy: [{ kind: "stroke", curve: "arch" }, { kind: "stroke", curve: "arch" }],
+  // Closed and at rest: gentle downturned arcs.
+  asleep: [{ kind: "stroke", curve: "rest" }, { kind: "stroke", curve: "rest" }],
+  wink: [{ kind: "stroke", curve: "arch" }, eye({ w: 1.04, h: 1.04 })],
+  // Pretending to sleep: one eye open a crack.
+  peek: [{ kind: "stroke", curve: "rest" }, eye({ w: 0.96, top: 0.46, topTilt: 4, bottom: 0.06, bottomCurve: 0.03 })],
+  dizzy: [{ kind: "stroke", curve: "cross" }, { kind: "stroke", curve: "cross" }]
+};
+var FACE_NAMES = Object.keys(FACES);
+var lerp = (a, b2, t2) => a + (b2 - a) * t2;
+function mixEye(a, b2, t2) {
+  if (t2 <= 0) return a;
+  if (t2 >= 1) return b2;
+  if (a.kind !== "capsule" || b2.kind !== "capsule") return t2 < 0.5 ? a : b2;
+  const out = { kind: "capsule" };
+  for (const key of Object.keys(CAPSULE)) if (key !== "kind") out[key] = lerp(a[key], b2[key], t2);
+  return out;
+}
+var blendable = (a, b2) => a.every((shape, index) => shape.kind === "capsule" && b2[index].kind === "capsule");
+var CAP_POINTS = 16;
+var SIDE_POINTS = 8;
+function capsule(W, H) {
+  const r = W / 2;
+  const a = Math.max(0, H / 2 - r);
+  const ry2 = Math.min(r, H / 2);
+  const points = [];
+  for (let i = 0; i <= CAP_POINTS; i += 1) {
+    const angle = Math.PI + Math.PI * i / CAP_POINTS;
+    points.push(Math.cos(angle) * r, -a + Math.sin(angle) * ry2);
+  }
+  for (let i = 1; i < SIDE_POINTS; i += 1) points.push(r, -a + 2 * a * i / SIDE_POINTS);
+  for (let i = 0; i <= CAP_POINTS; i += 1) {
+    const angle = Math.PI * i / CAP_POINTS;
+    points.push(Math.cos(angle) * r, a + Math.sin(angle) * ry2);
+  }
+  for (let i = 1; i < SIDE_POINTS; i += 1) points.push(-r, a - 2 * a * i / SIDE_POINTS);
+  return points;
+}
+var LID_ROUND = 0.6;
+var EYE_POINTS = 56;
+function liddedEye(w, h117, top, bottom) {
+  const r = w / 2;
+  const a = Math.max(0, h117 / 2 - r);
+  const ry2 = Math.min(r, h117 / 2);
+  const deepest = (lid) => [-r, 0, r].map((x) => lid.at(x));
+  const kTop = top ? Math.min(LID_ROUND * w, Math.max(0, Math.max(...deepest(top)) + h117 / 2)) : 0;
+  const kBottom = bottom ? Math.min(LID_ROUND * w, Math.max(0, h117 / 2 - Math.min(...deepest(bottom)))) : 0;
+  const body = (x, y) => a > 0 ? Math.hypot(x, Math.max(Math.abs(y) - a, 0)) - r : (Math.hypot(x / r, y / ry2) - 1) * ry2;
+  const inside = (x, y) => {
+    let d = body(x, y);
+    if (top) d = smoothMax(d, top.distance(x, y, 1), kTop);
+    if (bottom) d = smoothMax(d, bottom.distance(x, y, -1), kBottom);
+    return d;
+  };
+  const upper = top ? Math.max(-h117 / 2, top.at(0)) : -h117 / 2;
+  const lower = bottom ? Math.min(h117 / 2, bottom.at(0)) : h117 / 2;
+  const cy = (upper + lower) / 2;
+  const reach = Math.hypot(w, h117);
+  const points = [];
+  for (let i = 0; i < EYE_POINTS; i += 1) {
+    const angle = Math.PI + 2 * Math.PI * i / EYE_POINTS;
+    const dx = Math.cos(angle);
+    const dy = Math.sin(angle);
+    const t2 = edgeAlong((s) => inside(dx * s, cy + dy * s), reach);
+    points.push(dx * t2, cy + dy * t2);
+  }
+  return points;
+}
+function edgeAlong(f, reach) {
+  let lo = 0, hi = reach;
+  let flo = f(lo), fhi = f(hi);
+  if (flo >= 0) return 0;
+  let t2 = hi;
+  let last = 0;
+  for (let i = 0; i < 24; i += 1) {
+    t2 = (lo * fhi - hi * flo) / (fhi - flo);
+    const ft = f(t2);
+    if (Math.abs(ft) < 1e-4) break;
+    if (ft < 0) {
+      lo = t2;
+      flo = ft;
+      if (last < 0) fhi /= 2;
+      last = -1;
+    } else {
+      hi = t2;
+      fhi = ft;
+      if (last > 0) flo /= 2;
+      last = 1;
+    }
+  }
+  return t2;
+}
+function lidOf(y0, slope, bow, width) {
+  const at2 = (x) => {
+    const k = 2 * x / width;
+    return y0 + slope * x - bow * Math.max(0, 1 - k * k);
+  };
+  const tilt = (x) => {
+    const k = 2 * x / width;
+    return slope + (Math.abs(k) < 1 ? 8 * bow * x / (width * width) : 0);
+  };
+  return { at: at2, distance: (x, y, side2) => side2 * (at2(x) - y) / Math.hypot(1, tilt(x)) };
+}
+function smoothMax(a, b2, k) {
+  if (k <= 0) return Math.max(a, b2);
+  const h117 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.max(a, b2) + h117 * h117 * k / 4;
+}
+function stroke(centerline, width, out) {
+  const n = centerline.length / 2;
+  const left = [];
+  const right = [];
+  const half = width / 2;
+  for (let i = 0; i < n; i += 1) {
+    const i0 = Math.max(0, i - 1);
+    const i1 = Math.min(n - 1, i + 1);
+    let tx = centerline[i1 * 2] - centerline[i0 * 2];
+    let ty = centerline[i1 * 2 + 1] - centerline[i0 * 2 + 1];
+    const l = Math.hypot(tx, ty) || 1;
+    tx /= l;
+    ty /= l;
+    const x = centerline[i * 2];
+    const y = centerline[i * 2 + 1];
+    left.push(x - ty * half, y + tx * half);
+    right.push(x + ty * half, y - tx * half);
+  }
+  const points = [...left];
+  const cap = (cx, cy, from) => {
+    for (let k = 1; k < 8; k += 1) {
+      const angle = from - Math.PI * k / 8;
+      points.push(cx + Math.cos(angle) * half, cy + Math.sin(angle) * half);
+    }
+  };
+  const ex = centerline[(n - 1) * 2], ey = centerline[(n - 1) * 2 + 1];
+  cap(ex, ey, Math.atan2(left[left.length - 1] - ey, left[left.length - 2] - ex));
+  for (let i = n - 1; i >= 0; i -= 1) points.push(right[i * 2], right[i * 2 + 1]);
+  const sx = centerline[0], sy = centerline[1];
+  cap(sx, sy, Math.atan2(right[1] - sy, right[0] - sx));
+  out.push(points);
+}
+function quadratic(x0, y0, cx, cy, x1, y1, steps = 10) {
+  const points = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const t2 = i / steps;
+    const m = 1 - t2;
+    points.push(m * m * x0 + 2 * m * t2 * cx + t2 * t2 * x1, m * m * y0 + 2 * m * t2 * cy + t2 * t2 * y1);
+  }
+  return points;
+}
+function eyePolygons(shape, W, H, side2, closed = 0) {
+  const out = [];
+  if (shape.kind === "capsule") {
+    const w = W * shape.w;
+    const h117 = H * shape.h;
+    const inner = -side2;
+    const top = shape.top > 0 ? lidOf(-h117 / 2 + shape.top * h117, Math.tan(shape.topTilt * Math.PI / 180) * -inner, 0, w) : null;
+    const bottom = shape.bottom > 0 ? lidOf(h117 / 2 - shape.bottom * h117, Math.tan(shape.bottomTilt * Math.PI / 180) * -inner, shape.bottomCurve * h117, w) : null;
+    const points = top || bottom ? liddedEye(w, h117, top, bottom) : capsule(w, h117);
+    for (let i = 0; i < points.length; i += 2) {
+      points[i] += shape.dx * W;
+      points[i + 1] += shape.dy * H;
+    }
+    out.push(points);
+  } else if (shape.curve === "arch") {
+    stroke(quadratic(-0.6 * W, 0.1 * H, 0, -0.3 * H, 0.6 * W, 0.1 * H, 14), 0.48 * W, out);
+  } else if (shape.curve === "rest") {
+    stroke(quadratic(-0.58 * W, 0.02 * H, 0, 0.26 * H, 0.58 * W, 0.02 * H), 0.38 * W, out);
+  } else if (shape.curve === "cross") {
+    const r = 0.62 * W;
+    stroke([-r, -r, r, r], 0.36 * W, out);
+    stroke([-r, r, r, -r], 0.36 * W, out);
+  }
+  if (closed > 0) {
+    let top = Infinity;
+    let bottom = -Infinity;
+    for (const points of out) for (let i = 1; i < points.length; i += 2) {
+      top = Math.min(top, points[i]);
+      bottom = Math.max(bottom, points[i]);
+    }
+    const height = bottom - top;
+    const pivot = top + height * 0.62;
+    const slit = Math.min(1, 0.2 * W / Math.max(height, 1e-6));
+    const k = 1 - Math.min(1, closed) * (1 - slit);
+    for (const points of out) for (let i = 1; i < points.length; i += 2) points[i] = pivot + (points[i] - pivot) * k;
+  }
+  return out;
+}
+
+// src/client/avatar/states.js
+var STATES = {
+  idle: {
+    face: "neutral",
+    pose: {},
+    idle: { bag: { glance: 4, lookAround: 2, checkIn: 2, sway: 2, breathe: 2, stretch: 1, hop: 1, peek: 1, twirl: 0.5 }, gap: [3.5, 9] },
+    blink: [2.4, 6.4]
+  },
+  thinking: {
+    face: "think",
+    pose: { pitch: -7, roll: 7, gx: 0.3, gy: -0.65 },
+    loop: { bag: { ponder: 2, ponderSwap: 1.5, hmm: 0.5 }, gap: [0.2, 0.9] },
+    compact: { bag: { ponder: 1, ponderSwap: 1 }, gap: [0.2, 0.9] },
+    blink: [3, 7],
+    accent: "dots"
+  },
+  searching: {
+    face: "curious",
+    pose: { pitch: 4 },
+    loop: { bag: { scan: 3, peer: 1, sniff: 1 }, gap: [0.1, 0.6] },
+    compact: { bag: { scan: 1 }, gap: [0.2, 0.8] },
+    blink: [2.5, 5]
+  },
+  working: {
+    face: "focus",
+    pose: { pitch: 6, gy: 0.35 },
+    loop: { bag: { type: 4, read: 2, nodWork: 1, bob: 1 }, gap: [0, 0.35] },
+    compact: { bag: { type: 2, bob: 1 }, gap: [0.1, 0.6] },
+    blink: [2.5, 6]
+  },
+  sending: {
+    face: "determined",
+    pose: {},
+    enter: { dash: 1 },
+    loop: { bag: { dash: 1 }, gap: [0.4, 1] },
+    blink: [3, 6]
+  },
+  relaying: {
+    face: "neutral",
+    pose: {},
+    loop: { bag: { relay: 1 }, gap: [0.2, 0.8] },
+    blink: [3, 6]
+  },
+  // Waiting for work it handed on: taps its foot, and looks over to where the work went.
+  waiting: {
+    face: "neutral",
+    pose: { roll: -2 },
+    loop: { bag: { tap: 2, patient: 2, sigh: 1 }, gap: [1, 2.6] },
+    compact: { bag: { tap: 1, patient: 1 }, gap: [1, 2.6] },
+    blink: [2, 5]
+  },
+  // Background tasks run while its chat is idle: working's nod at half the pace.
+  background: {
+    face: "neutral",
+    pose: { pitch: 3, gy: 0.3 },
+    loop: { bag: { hum: 1 }, gap: [0.9, 1.8] },
+    blink: [2.5, 6]
+  },
+  // Needs your answer: sits up, eyes wide and on you, and hops to catch your eye every
+  // few seconds until you answer, at every motion level.
+  alert: {
+    face: "wide",
+    pose: { pitch: -5, y: -1, scale: 0.03 },
+    enter: { attention: 1 },
+    loop: { bag: { call: 1 }, gap: [2.4, 4.2] },
+    blink: [2, 4.5]
+  },
+  // The last turn failed: slumped and worried, it shakes its head now and then until a
+  // turn goes through.
+  failed: {
+    face: "worried",
+    pose: { pitch: 8, y: 2.5, roll: -6, sq: 0.04 },
+    enter: { slump: 1 },
+    loop: { bag: { shake: 2, slump: 1 }, gap: [2.6, 4.6] },
+    compact: { bag: { shake: 1 }, gap: [2.6, 4.6] },
+    blink: [3, 7]
+  },
+  done: {
+    face: "happy",
+    pose: {},
+    enter: { celebrate: 1, nodHappy: 2, hopHappy: 2 },
+    compactEnter: { nodHappy: 1, hopHappy: 1 },
+    next: "idle",
+    hold: 1.6,
+    blink: false
+  },
+  // Finished with a reply you have not read: a soft smile, nothing more (the row's
+  // unread dot says the rest).
+  replied: {
+    face: "content",
+    pose: {},
+    blink: [3, 7]
+  },
+  sleeping: {
+    face: "asleep",
+    pose: { pitch: 9, roll: -6, y: 1.5, sq: 0.03 },
+    loop: { bag: { breathe: 1 }, gap: [0.3, 0.8] },
+    blink: false,
+    accent: "z",
+    settle: 0.35
+  }
+};
+var STATE_ALIASES = { orbit: "relaying" };
+var stateName = (name) => Object.hasOwn(STATES, name) ? name : STATE_ALIASES[name] ?? "idle";
+
+// src/client/avatar/engine.js
+var SPRINGS = {
+  x: [13, 0.7],
+  y: [13, 0.7],
+  yaw: [9, 0.78],
+  pitch: [11, 0.75],
+  roll: [11, 0.7],
+  sq: [16, 0.42],
+  scale: [14, 0.6],
+  gx: [30, 0.9],
+  gy: [30, 0.9],
+  lid: [22, 1],
+  pupil: [18, 0.55]
+};
+function random(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = a + 1831565813 | 0;
+    let t2 = Math.imul(a ^ a >>> 15, 1 | a);
+    t2 = t2 + Math.imul(t2 ^ t2 >>> 7, 61 | t2) ^ t2;
+    return ((t2 ^ t2 >>> 14) >>> 0) / 4294967296;
+  };
+}
+var lodOf = (size) => size >= 48 ? "hero" : size >= 28 ? "row" : "chip";
+var FACE_BLEND = 0.22;
+var ONE_SHOT = { sparkle: 1.1, confetti: 1.7 };
+var ACCENT_RUN = 600;
+var Z_RUN = 8;
+var SWAP_CLOSE = 0.075;
+var POKE_WINDOW = 1.6;
+var SNEAK_FIRST = [7, 14];
+var SNEAK_DEEPER = 1.7;
+var REST_GAP = [4, 7];
+var AMBIENT = /* @__PURE__ */ new Set(["idle", "sleeping"]);
+var Avatar = class {
+  constructor({ seed = 1, size = 36, live = false, tier = "normal", effects = "full", state = "idle" } = {}) {
+    this.rng = random(seed);
+    this.time = 0;
+    this.size = size;
+    this.lod = lodOf(size);
+    this.live = live;
+    this.tier = tier;
+    this.effects = effects;
+    this.springs = Object.fromEntries(CHANNELS.map((name) => [name, { x: 0, v: 0, target: 0 }]));
+    this.springs.scale.x = 0;
+    this.clips = [];
+    this.frame = { face: FACES.neutral, closed: [0, 0], accent: null };
+    for (const name of CHANNELS) this.frame[name] = 0;
+    this.face = { from: FACES.neutral, to: FACES.neutral, mix: 1, name: "neutral", swap: null };
+    this.override = { face: null, faceUntil: 0, pose: null };
+    this.gazeTarget = null;
+    this.petting = null;
+    this.pokes = { count: 0, last: -Infinity };
+    this.saccade = { gx: 0, gy: 0, until: 0, next: 0 };
+    this.dozing = false;
+    this.resting = false;
+    this.state = null;
+    this.setState(state, { instant: true });
+  }
+  get still() {
+    return this.effects === "off";
+  }
+  get calm() {
+    return this.effects !== "full";
+  }
+  // Whether the mark answers the pointer (petting, following it).
+  get follows() {
+    return !this.calm && this.tier !== "quiet";
+  }
+  // Whether the frame is the flat art: nothing playing, every channel at zero, and open
+  // neutral eyes, now and on the next tick. Until a mark leaves this pose it needs no model.
+  get atRest() {
+    if (this.clips.length > 0 || this.frame.accent || this.face.swap || this.face.mix < 1 || this.face.name !== "neutral" || this.faceWanted() !== "neutral") return false;
+    for (const name of CHANNELS) {
+      const spring2 = this.springs[name];
+      if (spring2.x !== 0 || spring2.v !== 0 || spring2.target !== 0) return false;
+    }
+    return true;
+  }
+  setOptions({ size, live, tier, effects }) {
+    if (size !== void 0) {
+      this.size = size;
+      this.lod = lodOf(size);
+    }
+    if (live !== void 0) this.live = live;
+    if (tier !== void 0) this.tier = tier;
+    if (effects !== void 0) this.effects = effects;
+    if (this.still) this.clips = [];
+    if (!this.follows) {
+      this.gazeTarget = null;
+      this.petting = null;
+    }
+    if (this.calm && this.frame.accent && !ONE_SHOT[this.frame.accent.kind]) this.frame.accent = null;
+    if (!Number.isFinite(this.nextLoop)) this.nextLoop = this.time + 0.3;
+    this.retarget();
+  }
+  // ---- State.
+  setState(name, { instant = false } = {}) {
+    const next = stateName(name);
+    if (next === this.state && !instant) return;
+    const was = this.state;
+    this.state = next;
+    this.stateSince = this.time;
+    const def = STATES[next];
+    for (const play of this.clips) if (!play.commit && !play.blink) play.fade = -1;
+    if (was === "sleeping" && next !== "sleeping" && !this.still) this.play("wake");
+    if (next === "sleeping") this.sneak = { wait: SNEAK_FIRST[0] + this.rng() * (SNEAK_FIRST[1] - SNEAK_FIRST[0]), at: 0 };
+    if (!this.still && !instant) {
+      const enter = this.lod === "chip" && def.compactEnter ? def.compactEnter : def.enter;
+      if (enter) this.play(this.draw(enter));
+    }
+    this.nextLoop = this.time + (def.enter ? 0.6 : 0.15 + this.rng() * 0.4);
+    this.nextBlink = this.time + 0.6 + this.rng() * 1.6;
+    this.retarget();
+    if (instant) this.snap();
+  }
+  // Dozing: a resting mark nods off after a long while without input, and wakes on input.
+  doze(on) {
+    if (on === this.dozing) return;
+    this.dozing = on;
+    if (on && this.state === "idle") this.setState("sleeping");
+    else if (!on && this.state === "sleeping") this.setState("idle");
+  }
+  // ---- Actions.
+  play(name, options = {}) {
+    const make = CLIPS[name];
+    if (!make || this.still) return null;
+    const clip3 = make(this.rng);
+    const play = { name, clip: clip3, t: 0, weight: 1, fade: 0, commit: !!clip3.commit, blink: false, ...options };
+    this.clips.push(play);
+    if (clip3.accent && this.lod !== "chip") this.burst(clip3.accent);
+    return play;
+  }
+  // A one-shot accent, each with its own seed. Confetti thrown while some is still in
+  // the air joins it, so the first burst falls on instead of vanishing.
+  burst(kind) {
+    const seed = Math.floor(this.rng() * 2 ** 31);
+    const accent = this.frame.accent;
+    if (kind === "confetti" && accent?.kind === "confetti") accent.bursts.push({ at: accent.t, seed });
+    else this.frame.accent = kind === "confetti" ? { kind, t: 0, bursts: [{ at: 0, seed }] } : { kind, t: 0, seed };
+  }
+  blink(double = this.rng() < 0.18) {
+    if (this.still) return;
+    const shape = this.shownFace();
+    if (shape.some((eye2) => eye2.kind !== "capsule")) return;
+    this.clips.push({ name: "blink", clip: blinkClip(double), t: 0, weight: 1, fade: 0, commit: true, blink: true });
+  }
+  // Holds an expression for `hold` seconds (Infinity until cleared with null).
+  setFace(name, hold = 1.6) {
+    this.override.face = name && FACES[name] ? name : null;
+    this.override.faceUntil = this.time + hold;
+  }
+  // Looks somewhere for a while: eyes go first, the head follows.
+  look(gx, gy, hold = 1.2) {
+    if (this.calm) return;
+    this.saccade = { gx: clamp(gx, -1, 1), gy: clamp(gy, -1, 1), until: this.time + hold, next: this.time + hold + 2 };
+    this.retarget();
+  }
+  // Follows a point: {x, y} from the mark's middle in mark radii, or null to stop.
+  gaze(point) {
+    this.gazeTarget = point && this.follows ? point : null;
+    this.retarget();
+  }
+  // Petting: the pointer rests on the mark. `side` is where the pointer sits (-1 left).
+  pet(on, side2 = 1) {
+    const allowed2 = on && this.follows;
+    if (!!this.petting === allowed2) return;
+    this.petting = allowed2 ? { since: this.time, side: side2 < 0 ? -1 : 1 } : null;
+    if (!allowed2) {
+      for (const play of this.clips) if (play.name === "nuzzle") play.fade = -1;
+      this.blink(false);
+    }
+    this.nextLoop = this.time + 0.25;
+    this.retarget();
+  }
+  // A click: each quick poke goes one step further, from a bounce to a dizzy spell.
+  poke() {
+    if (this.still || this.tier === "quiet") return;
+    if (this.clips.some((play) => play.commit && !play.blink && play.name.startsWith("poke"))) return;
+    const quick = this.time - this.pokes.last < POKE_WINDOW;
+    this.pokes.count = quick ? this.pokes.count + 1 : 1;
+    this.pokes.last = this.time;
+    if (this.calm) {
+      this.play("pokeBounce");
+      return;
+    }
+    const step = ["pokeBounce", "pokeSpin", "pokeSpin2"][this.pokes.count - 1];
+    if (step) this.play(step);
+    else {
+      this.play("dizzy");
+      this.pokes.count = 0;
+    }
+  }
+  // ---- Running.
+  // Moves time on by dt seconds. Returns whether the frame changed: anything moving, or,
+  // with motion off, a face or pose that switched in place. A mark whose frame did not
+  // change can stop asking for frames until `wakeIn()`.
+  tick(dt) {
+    dt = Math.max(dt, 0);
+    if (dt > 0.1) {
+      if (this.settled) this.time += dt - 0.1;
+      dt = 0.1;
+    }
+    this.time += dt;
+    const def = STATES[this.state];
+    if (this.override.face && this.time >= this.override.faceUntil) this.override.face = null;
+    if (def.next && this.time - this.stateSince >= def.hold && !this.clips.some((play) => play.commit && !play.blink)) this.setState(def.next);
+    this.schedule();
+    let moving = false;
+    let changed = false;
+    const settle = STATES[this.state].settle ?? 1;
+    for (const name of CHANNELS) {
+      const spring2 = this.springs[name];
+      if (this.still) {
+        if (spring2.x !== spring2.target) changed = true;
+        spring2.x = spring2.target;
+        spring2.v = 0;
+        continue;
+      }
+      const [w0, zeta] = SPRINGS[name];
+      const w = w0 * settle;
+      let rest = dt;
+      while (rest > 0) {
+        const h117 = Math.min(rest, 1 / 240);
+        const a = w * w * (spring2.target - spring2.x) - 2 * zeta * w * spring2.v;
+        spring2.v += a * h117;
+        spring2.x += spring2.v * h117;
+        rest -= h117;
+      }
+      if (Math.abs(spring2.target - spring2.x) > 1e-3 || Math.abs(spring2.v) > 1e-3) moving = true;
+      else {
+        spring2.x = spring2.target;
+        spring2.v = 0;
+      }
+    }
+    const out = {};
+    for (const name of CHANNELS) out[name] = this.springs[name].x;
+    let clipFace = null;
+    let blinks = 0;
+    for (const play of this.clips) {
+      play.t += dt;
+      if (play.fade < 0) play.weight = Math.max(0, play.weight - dt / 0.25);
+      const { clip: clip3 } = play;
+      const t2 = Math.min(play.t, clip3.dur);
+      for (const [name, keys] of Object.entries(clip3.tracks)) out[name] += sampleTrack(keys, t2) * play.weight;
+      if (clip3.face) {
+        for (const [at2, face] of clip3.face) if (t2 >= at2) clipFace = face === null ? void 0 : face;
+      }
+      if (clip3.blink) {
+        for (const at2 of clip3.blink) if (!play.blinked?.includes(at2) && t2 >= at2) {
+          (play.blinked ??= []).push(at2);
+          blinks += 1;
+        }
+      }
+      moving = true;
+    }
+    this.clips = this.clips.filter((play) => play.t < play.clip.dur && play.weight > 0);
+    if (blinks > 0) this.blink(false);
+    if (this.updateFace(clipFace ?? this.faceWanted(), dt)) changed = true;
+    if (this.face.mix < 1 || this.face.swap) moving = true;
+    let swapLid = 0;
+    if (this.face.swap) {
+      const s = this.face.swap;
+      s.t += dt;
+      swapLid = s.t < SWAP_CLOSE ? s.t / SWAP_CLOSE : Math.max(0, 1 - (s.t - SWAP_CLOSE) / 0.16);
+      if (!s.done && s.t >= SWAP_CLOSE) {
+        this.face.from = FACES[s.name];
+        this.face.to = FACES[s.name];
+        this.face.mix = 1;
+        s.done = true;
+      }
+      if (s.t >= SWAP_CLOSE + 0.16) this.face.swap = null;
+    }
+    const closed = clamp(out.lid + swapLid, 0, 1);
+    Object.assign(this.frame, out, {
+      face: this.shownFace(),
+      closed: [closed, closed],
+      pupil: out.pupil
+    });
+    const held = STATES[this.state].accent;
+    let accent = this.frame.accent;
+    if (accent && !ONE_SHOT[accent.kind] && (accent.kind !== held || this.calm)) accent = this.frame.accent = null;
+    if (!accent && held && this.lod === "hero" && !this.calm) accent = this.frame.accent = { kind: held, t: 0 };
+    if (accent) {
+      if (ONE_SHOT[accent.kind]) {
+        accent.t += dt;
+        const life = ONE_SHOT[accent.kind];
+        const bursts = accent.bursts;
+        if (bursts) while (bursts.length > 0 && accent.t - bursts[0].at > life) bursts.shift();
+        if (bursts ? bursts.length === 0 : accent.t > life) this.frame.accent = null;
+        moving = true;
+      } else if ((!this.resting || accent.kind === "z" && accent.t < Z_RUN) && accent.t < ACCENT_RUN) {
+        accent.t += dt;
+        moving = true;
+      }
+    }
+    this.settled = !moving;
+    return moving || changed;
+  }
+  // Seconds until the next thing this mark will do on its own.
+  wakeIn() {
+    if (this.clips.length > 0 || this.face.swap || this.face.mix < 1) return 0;
+    const times = [];
+    const def = STATES[this.state];
+    if (def.next) times.push(this.stateSince + def.hold);
+    if (this.override.face) times.push(this.override.faceUntil);
+    if (this.sneaks()) times.push(this.sneakAt());
+    if (this.still) return Math.max(0, Math.min(...times) - this.time);
+    if (this.resting) {
+      if (this.stateLoop(def)) times.push(this.nextLoop);
+      return Math.max(0, Math.min(...times.filter(Number.isFinite)) - this.time);
+    }
+    if (this.loopOf(def)) times.push(this.nextLoop);
+    if (this.blinks()) times.push(this.nextBlink);
+    if (this.glances()) times.push(this.saccade.until > this.time ? this.saccade.until : this.saccade.next);
+    return Math.max(0, Math.min(...times.filter(Number.isFinite)) - this.time);
+  }
+  // Resting: nobody has touched the window for a while. Moves under way finish. A state
+  // keeps showing what the Bot is doing, a move every REST_GAP seconds, also under a
+  // pointer left on the mark: someone glancing at the screen to see how the work goes is
+  // not touching anything. Idle and asleep hold still; fidgets, glances, blinks and
+  // petting wait for input.
+  rest(on) {
+    const changed = this.resting !== on;
+    this.resting = on;
+    if (changed && this.petting) this.retarget();
+    if (!on) {
+      this.nextLoop = Math.min(this.nextLoop, this.time + 0.4 + this.rng() * 1.2);
+      this.nextBlink = Math.min(this.nextBlink, this.time + 0.3 + this.rng());
+    }
+  }
+  // ---- Inside.
+  schedule() {
+    if (this.still) return;
+    const def = STATES[this.state];
+    if (this.sneaks() && this.time >= this.sneakAt() && !this.clips.some((play) => !play.blink)) {
+      this.play("sneak");
+      this.sneak = { wait: this.sneak.wait * SNEAK_DEEPER, at: this.time };
+    }
+    if (this.resting) {
+      this.loopOn(def, this.stateLoop(def), REST_GAP);
+      return;
+    }
+    if (this.blinks() && this.time >= this.nextBlink) {
+      this.blink();
+      this.nextBlink = this.time + def.blink[0] + this.rng() * (def.blink[1] - def.blink[0]);
+    }
+    if (this.glances()) {
+      const s = this.saccade;
+      if (s.until > 0 && this.time >= s.until) {
+        s.until = 0;
+        s.gx = 0;
+        s.gy = 0;
+        this.retarget();
+      }
+      if (s.until === 0 && this.time >= s.next) {
+        s.gx = (this.rng() * 2 - 1) * 0.3;
+        s.gy = (this.rng() * 2 - 1) * 0.18;
+        s.until = this.time + 0.5 + this.rng() * 1.3;
+        s.next = s.until + 2.5 + this.rng() * 4;
+        this.retarget();
+      }
+    }
+    const loop2 = this.loopOf(def);
+    this.loopOn(def, loop2, loop2?.gap);
+  }
+  // Plays the next clip of `loop` once its time has come, `gap` seconds [min, max] after
+  // the last one ends.
+  loopOn(def, loop2, gap) {
+    if (this.time < this.nextLoop) return;
+    if (this.clips.some((play) => !play.blink && play.weight >= 1)) return;
+    if (!loop2) {
+      this.nextLoop = this.petted || def.next ? this.time + 0.5 : Infinity;
+      return;
+    }
+    this.play(this.draw(loop2.bag));
+    const dur = this.clips.at(-1)?.clip.dur ?? 0;
+    this.nextLoop = this.time + dur + gap[0] + this.rng() * (gap[1] - gap[0]);
+  }
+  // Blinks are part of every state's motion (they repeat, so reduced motion has none);
+  // at rest only a lively mark blinks.
+  blinks() {
+    const def = STATES[this.state];
+    return !!def.blink && !this.calm && (!AMBIENT.has(this.state) || this.petted || this.live && this.tier === "lively");
+  }
+  // Peeks while asleep, on large lively marks (only they doze off).
+  sneaks() {
+    return this.state === "sleeping" && !!this.sneak && this.live && this.tier === "lively" && !this.calm && this.lod !== "chip";
+  }
+  sneakAt() {
+    return (this.sneak.at || this.stateSince) + this.sneak.wait;
+  }
+  // Small glances while resting, on large lively marks.
+  glances() {
+    return this.state === "idle" && this.live && this.tier === "lively" && !this.calm && this.lod !== "chip" && !this.gazeTarget && !this.petted;
+  }
+  loopOf(def) {
+    if (this.calm) return null;
+    if (this.petted) return { bag: { nuzzle: 1 }, gap: [0.05, 0.3] };
+    const own = this.stateLoop(def);
+    if (own) return own;
+    if (def.lively && this.tier === "lively") return def.lively;
+    if (def.idle && this.live && this.tier === "lively" && this.lod !== "chip") return def.idle;
+    return null;
+  }
+  // Petting counts while someone is around: a pointer left on the mark of a resting
+  // window is nobody's hand, so the mark shows its state, face and pose.
+  get petted() {
+    return !!this.petting && !this.resting;
+  }
+  // The moves that show what the Bot is doing: they play at every motion level, and on
+  // through a resting window, also under a pointer left on the mark. Idle and asleep
+  // show nothing going on, so a resting window holds them still.
+  stateLoop(def) {
+    if (this.calm) return null;
+    if (this.resting ? AMBIENT.has(this.state) : this.petted) return null;
+    return this.lod === "chip" && def.compact || def.loop || null;
+  }
+  // A weighted draw that avoids playing the same clip twice in a row.
+  draw(bag) {
+    const entries2 = Object.entries(bag).filter(([name]) => CLIPS[name]);
+    const pool = entries2.length > 1 ? entries2.filter(([name]) => name !== this.lastDrawn) : entries2;
+    const total = pool.reduce((sum, [, weight]) => sum + weight, 0);
+    let pick2 = this.rng() * total;
+    for (const [name, weight] of pool) {
+      pick2 -= weight;
+      if (pick2 <= 0) {
+        this.lastDrawn = name;
+        return name;
+      }
+    }
+    this.lastDrawn = pool[pool.length - 1]?.[0];
+    return this.lastDrawn;
+  }
+  retarget() {
+    const pose = STATES[this.state].pose;
+    const target = Object.fromEntries(CHANNELS.map((name) => [name, pose[name] ?? 0]));
+    const g = this.gazeTarget;
+    if (g) {
+      const fx = clamp(g.x / 2.5, -1, 1);
+      const fy = clamp(g.y / 2.5, -1, 1);
+      target.gx = fx;
+      target.gy = fy * 0.85;
+      target.x += fx * 1.4;
+      target.roll -= fx * 3;
+      target.pitch += fy * 3;
+    } else if (this.saccade.until > this.time) {
+      target.gx += this.saccade.gx;
+      target.gy += this.saccade.gy;
+    }
+    if (this.petted) {
+      target.x = (pose.x ?? 0) + this.petting.side * 1.2;
+      target.roll = (pose.roll ?? 0) - this.petting.side * 5;
+      target.pitch -= 2;
+      target.sq += 0.03;
+      target.gx = 0;
+      target.gy = 0;
+    }
+    if (this.state === "sleeping" || this.state === "done") {
+      target.gx = pose.gx ?? 0;
+      target.gy = pose.gy ?? 0;
+    }
+    for (const name of CHANNELS) this.springs[name].target = target[name];
+  }
+  snap() {
+    for (const name of CHANNELS) {
+      const s = this.springs[name];
+      s.x = s.target;
+      s.v = 0;
+    }
+    const face = FACES[STATES[this.state].face];
+    this.face = { from: face, to: face, mix: 1, name: STATES[this.state].face, swap: null };
+  }
+  // The face the mark is going to, clips aside: a held face over petting over the state's.
+  faceWanted() {
+    if (this.override.face && this.time < this.override.faceUntil) return this.override.face;
+    if (this.petted) return this.time - this.petting.since > 0.35 ? "happy" : "content";
+    return STATES[this.state].face;
+  }
+  shownFace() {
+    const { from, to, mix } = this.face;
+    return mix >= 1 ? to : [mixEye(from[0], to[0], ease(mix)), mixEye(from[1], to[1], ease(mix))];
+  }
+  // Moves the face toward `name`; returns whether it set out for a new one.
+  updateFace(name, dt) {
+    const face = this.face;
+    const fresh = name !== face.name;
+    if (fresh) {
+      const target = FACES[name] ?? FACES.neutral;
+      const shown = this.shownFace();
+      face.name = name;
+      if (this.still) {
+        face.from = target;
+        face.to = target;
+        face.mix = 1;
+        face.swap = null;
+      } else if (blendable(shown, target)) {
+        face.from = shown;
+        face.to = target;
+        face.mix = 0;
+        face.swap = null;
+      } else {
+        face.swap = { name, t: 0, done: false };
+        face.from = shown;
+        face.to = shown;
+        face.mix = 1;
+      }
+    }
+    if (face.mix < 1) face.mix = Math.min(1, face.mix + dt / FACE_BLEND);
+    return fresh;
+  }
+};
+var clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
+var ease = (t2) => t2 * t2 * (3 - 2 * t2);
+
+// src/client/avatar/steps.js
+var STEP_MS = 1;
+var clock2 = () => performance.now();
+
+// src/client/avatar/sdf.js
+var sub = (a, b2) => [a[0] - b2[0], a[1] - b2[1], a[2] - b2[2]];
+var dot = (a, b2) => a[0] * b2[0] + a[1] * b2[1] + a[2] * b2[2];
+var len = (a) => Math.hypot(a[0], a[1], a[2]);
+var norm = (a) => {
+  const l = len(a);
+  return [a[0] / l, a[1] / l, a[2] / l];
+};
+var cross = (a, b2) => [a[1] * b2[2] - a[2] * b2[1], a[2] * b2[0] - a[0] * b2[2], a[0] * b2[1] - a[1] * b2[0]];
+var rad = (deg) => deg * Math.PI / 180;
+var mul = (m, p) => [dot(m[0], p), dot(m[1], p), dot(m[2], p)];
+var mm = (a, b2) => a.map((row) => [0, 1, 2].map((j) => row[0] * b2[0][j] + row[1] * b2[1][j] + row[2] * b2[2][j]));
+var tr = (m) => [0, 1, 2].map((i) => [m[0][i], m[1][i], m[2][i]]);
+var rx = (d) => {
+  const c = Math.cos(rad(d)), s = Math.sin(rad(d));
+  return [[1, 0, 0], [0, c, -s], [0, s, c]];
+};
+var ry = (d) => {
+  const c = Math.cos(rad(d)), s = Math.sin(rad(d));
+  return [[c, 0, s], [0, 1, 0], [-s, 0, c]];
+};
+var rz = (d) => {
+  const c = Math.cos(rad(d)), s = Math.sin(rad(d));
+  return [[c, -s, 0], [s, c, 0], [0, 0, 1]];
+};
+var sphere = (c, r) => (p) => len(sub(p, c)) - r;
+function ellipsoid(c, radii, turn) {
+  const m = turn ? tr(rz(turn)) : null;
+  return (p) => {
+    let q = sub(p, c);
+    if (m) q = mul(m, q);
+    const k0 = len([q[0] / radii[0], q[1] / radii[1], q[2] / radii[2]]);
+    const k1 = len([q[0] / radii[0] ** 2, q[1] / radii[1] ** 2, q[2] / radii[2] ** 2]);
+    return k1 === 0 ? -Math.min(...radii) : k0 * (k0 - 1) / k1;
+  };
+}
+function roundBox(c, half, r) {
+  return (p) => {
+    const q = sub(p, c).map((v, i) => Math.abs(v) - (half[i] - r));
+    return len(q.map((v) => Math.max(v, 0))) + Math.min(Math.max(...q), 0) - r;
+  };
+}
+function capsule2(a, b2, r) {
+  const ba = sub(b2, a);
+  return (p) => {
+    const pa = sub(p, a);
+    const h117 = Math.max(0, Math.min(1, dot(pa, ba) / dot(ba, ba)));
+    return len(sub(pa, ba.map((v) => v * h117))) - r;
+  };
+}
+function roundCone(a, b2, r1, r2) {
+  const ba = sub(b2, a);
+  const l2 = dot(ba, ba);
+  const rr = r1 - r2;
+  const a2 = l2 - rr * rr;
+  const il2 = 1 / l2;
+  return (p) => {
+    const pa = sub(p, a);
+    const y = dot(pa, ba);
+    const z = y - l2;
+    const xv = sub(pa.map((v) => v * l2), ba.map((v) => v * y));
+    const x2 = dot(xv, xv);
+    const y2 = y * y * l2;
+    const z2 = z * z * l2;
+    const k = Math.sign(rr) * rr * rr * x2;
+    if (Math.sign(z) * a2 * z2 > k) return Math.sqrt(x2 + z2) * il2 - r2;
+    if (Math.sign(y) * a2 * y2 < k) return Math.sqrt(x2 + y2) * il2 - r1;
+    return (Math.sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
+  };
+}
+var torus = (c, R, r) => (p) => {
+  const q = sub(p, c);
+  return Math.hypot(Math.hypot(q[0], q[1]) - R, q[2]) - r;
+};
+var extrude = (profile, depth, round2) => (p) => {
+  const d = profile(p[0], p[1]);
+  const w = Math.abs(p[2]) - depth;
+  return Math.min(Math.max(d, w), 0) + Math.hypot(Math.max(d, 0), Math.max(w, 0)) - round2;
+};
+var puffy = (profile, depth, round2) => extrude((x, y) => profile(x, y) + round2, depth, round2);
+var box2 = (cx, cy, hx, hy) => (x, y) => {
+  const qx = Math.abs(x - cx) - hx;
+  const qy = Math.abs(y - cy) - hy;
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0);
+};
+var circle2 = (cx, cy, r) => (x, y) => Math.hypot(x - cx, y - cy) - r;
+var smin = (k, ...parts) => (p) => parts.map((f) => f(p)).reduce((a, b2) => {
+  const h117 = Math.max(k - Math.abs(a - b2), 0) / k;
+  return Math.min(a, b2) - h117 * h117 * k / 4;
+});
+var clipBelow = (f, y) => (p) => Math.max(f(p), y - p[1]);
+function flatten(d) {
+  const tokens = d.match(/[a-zA-Z]|-?(?:\d*\.\d+|\d+\.?)(?:e[-+]?\d+)?/g);
+  const loops = [];
+  let loop2 = [];
+  let i = 0;
+  let cmd = "M";
+  let [x, y] = [0, 0];
+  let [sx, sy] = [0, 0];
+  let control = null;
+  const num2 = () => parseFloat(tokens[i++]);
+  const close = () => {
+    if (loop2.length > 2) loops.push(loop2);
+    loop2 = [];
+  };
+  const curve = (points, steps = 12) => {
+    for (let s = 1; s <= steps; s += 1) {
+      const t2 = s / steps;
+      const m = 1 - t2;
+      const p = points.length === 3 ? [m * m * points[0][0] + 2 * m * t2 * points[1][0] + t2 * t2 * points[2][0], m * m * points[0][1] + 2 * m * t2 * points[1][1] + t2 * t2 * points[2][1]] : [0, 1].map((k) => m * m * m * points[0][k] + 3 * m * m * t2 * points[1][k] + 3 * m * t2 * t2 * points[2][k] + t2 * t2 * t2 * points[3][k]);
+      loop2.push(p);
+    }
+  };
+  const arc = (rx2, ry2, phi, large, sweep, x2, y2) => {
+    const c = Math.cos(rad(phi));
+    const s = Math.sin(rad(phi));
+    const dx = (x - x2) / 2;
+    const dy = (y - y2) / 2;
+    const x1p = c * dx + s * dy;
+    const y1p = -s * dx + c * dy;
+    const lambda = x1p * x1p / (rx2 * rx2) + y1p * y1p / (ry2 * ry2);
+    if (lambda > 1) {
+      rx2 *= Math.sqrt(lambda);
+      ry2 *= Math.sqrt(lambda);
+    }
+    const sign = large === sweep ? -1 : 1;
+    const k = sign * Math.sqrt(Math.max(0, (rx2 * rx2 * ry2 * ry2 - rx2 * rx2 * y1p * y1p - ry2 * ry2 * x1p * x1p) / (rx2 * rx2 * y1p * y1p + ry2 * ry2 * x1p * x1p)));
+    const cxp = k * rx2 * y1p / ry2;
+    const cyp = -k * ry2 * x1p / rx2;
+    const cx = c * cxp - s * cyp + (x + x2) / 2;
+    const cy = s * cxp + c * cyp + (y + y2) / 2;
+    const angle = (ux, uy, vx, vy) => Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+    const t1 = angle(1, 0, (x1p - cxp) / rx2, (y1p - cyp) / ry2);
+    let dt = angle((x1p - cxp) / rx2, (y1p - cyp) / ry2, (-x1p - cxp) / rx2, (-y1p - cyp) / ry2);
+    if (!sweep && dt > 0) dt -= 2 * Math.PI;
+    if (sweep && dt < 0) dt += 2 * Math.PI;
+    const steps = Math.max(4, Math.ceil(Math.abs(dt) / 0.12));
+    for (let n = 1; n <= steps; n += 1) {
+      const t2 = t1 + dt * n / steps;
+      loop2.push([cx + rx2 * Math.cos(t2) * c - ry2 * Math.sin(t2) * s, cy + rx2 * Math.cos(t2) * s + ry2 * Math.sin(t2) * c]);
+    }
+  };
+  while (i < tokens.length) {
+    if (/[a-zA-Z]/.test(tokens[i])) cmd = tokens[i++];
+    const rel = cmd === cmd.toLowerCase();
+    const ox = rel ? x : 0;
+    const oy = rel ? y : 0;
+    switch (cmd.toUpperCase()) {
+      case "M":
+        close();
+        x = ox + num2();
+        y = oy + num2();
+        [sx, sy] = [x, y];
+        loop2.push([x, y]);
+        cmd = rel ? "l" : "L";
+        control = null;
+        break;
+      case "L":
+        x = ox + num2();
+        y = oy + num2();
+        loop2.push([x, y]);
+        control = null;
+        break;
+      case "H":
+        x = ox + num2();
+        loop2.push([x, y]);
+        control = null;
+        break;
+      case "V":
+        y = oy + num2();
+        loop2.push([x, y]);
+        control = null;
+        break;
+      case "C": {
+        const p1 = [ox + num2(), oy + num2()];
+        const p2 = [ox + num2(), oy + num2()];
+        const p = [ox + num2(), oy + num2()];
+        curve([[x, y], p1, p2, p]);
+        [x, y] = p;
+        control = p2;
+        break;
+      }
+      case "S": {
+        const p1 = control ? [2 * x - control[0], 2 * y - control[1]] : [x, y];
+        const p2 = [ox + num2(), oy + num2()];
+        const p = [ox + num2(), oy + num2()];
+        curve([[x, y], p1, p2, p]);
+        [x, y] = p;
+        control = p2;
+        break;
+      }
+      case "Q": {
+        const p1 = [ox + num2(), oy + num2()];
+        const p = [ox + num2(), oy + num2()];
+        curve([[x, y], p1, p]);
+        [x, y] = p;
+        control = null;
+        break;
+      }
+      case "A": {
+        const [rx2, ry2, phi, large, sweep] = [num2(), num2(), num2(), num2(), num2()];
+        const x2 = ox + num2();
+        const y2 = oy + num2();
+        arc(Math.abs(rx2), Math.abs(ry2), phi, !!large, !!sweep, x2, y2);
+        [x, y] = [x2, y2];
+        control = null;
+        break;
+      }
+      case "Z":
+        close();
+        [x, y] = [sx, sy];
+        control = null;
+        break;
+      default:
+        throw new Error(`Unsupported path command ${cmd}`);
+    }
+  }
+  close();
+  return loops;
+}
+function polygonDistance(loops, x, y) {
+  let best = Infinity;
+  let inside = false;
+  for (const loop2 of loops) {
+    for (let a = 0, b2 = loop2.length - 1; a < loop2.length; b2 = a, a += 1) {
+      const [x1, y1] = loop2[b2];
+      const [x2, y2] = loop2[a];
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const h117 = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy || 1)));
+      best = Math.min(best, Math.hypot(x - x1 - dx * h117, y - y1 - dy * h117));
+      if (y1 > y !== y2 > y && x < x1 + (y - y1) * dx / dy) inside = !inside;
+    }
+  }
+  return inside ? -best : best;
+}
+function outline(paths, { map, unit, grow = 0, grid: G = 260 }) {
+  const R = 1.6;
+  let grid = null;
+  function* rows2() {
+    if (grid !== null) return;
+    const shapes = paths.map(flatten);
+    const baking = new Float64Array((G + 1) * (G + 1));
+    let since = clock2();
+    for (let i = 0; i <= G; i += 1) {
+      for (let j = 0; j <= G; j += 1) {
+        const [px, py] = map(-R + 2 * R * j / G, R - 2 * R * i / G);
+        baking[i * (G + 1) + j] = (Math.min(...shapes.map((loops) => polygonDistance(loops, px, py))) - grow) / unit;
+      }
+      if (clock2() - since > STEP_MS) {
+        yield;
+        since = clock2();
+      }
+    }
+    grid = baking;
+  }
+  const bake = () => {
+    const steps = rows2();
+    while (!steps.next().done) ;
+  };
+  const profile = (x, y) => {
+    if (grid === null) bake();
+    const fj = Math.max(0, Math.min(G - 1e-9, (x + R) / (2 * R) * G));
+    const fi = Math.max(0, Math.min(G - 1e-9, (R - y) / (2 * R) * G));
+    const [i, j] = [Math.floor(fi), Math.floor(fj)];
+    const [ti, tj] = [fi - i, fj - j];
+    const at2 = (a, b2) => grid[a * (G + 1) + b2];
+    const inner = (at2(i, j) * (1 - tj) + at2(i, j + 1) * tj) * (1 - ti) + (at2(i + 1, j) * (1 - tj) + at2(i + 1, j + 1) * tj) * ti;
+    return inner + Math.max(0, Math.abs(x) - R, Math.abs(y) - R);
+  };
+  profile.rows = rows2;
+  return profile;
+}
+var box512 = (cx, cy, per = 190) => ({ map: (x, y) => [cx + x * per, cy - y * per], unit: per });
+function gradient(sdf, p) {
+  const e = 1e-3;
+  return norm([0, 1, 2].map((axis) => {
+    const plus = [...p];
+    const minus = [...p];
+    plus[axis] += e;
+    minus[axis] -= e;
+    return sdf(plus) - sdf(minus);
+  }));
+}
+function surfaceAt(sdf, x, y) {
+  let z = 2.5;
+  for (let i = 0; i < 300; i += 1) {
+    const d = sdf([x, y, z]);
+    if (d < 1e-4) break;
+    z -= Math.max(d, 1e-4);
+  }
+  const p = [x, y, z];
+  return { p, n: gradient(sdf, p) };
+}
+
+// src/client/avatar/outlines.js
+var STAR_BODY = "M256.0 72.0 321.8 177.4 442.4 207.4 362.5 302.6 371.2 426.6 256.0 380.0 140.8 426.6 149.5 302.6 69.6 207.4 190.2 177.4Z";
+var SQUIRCLE_BODY = "M440.0 256.0 440.0 262.4 440.0 268.9 439.9 275.3 439.8 281.8 439.6 288.4 439.3 295.0 438.9 301.6 438.3 308.3 437.6 315.0 436.6 321.7 435.5 328.5 434.0 335.3 432.3 342.0 430.2 348.6 427.8 355.2 425.1 361.7 422.0 367.9 418.4 374.0 414.5 379.8 410.2 385.4 405.5 390.6 400.5 395.5 395.1 400.1 389.5 404.2 383.6 408.0 377.4 411.4 371.1 414.4 364.7 417.1 358.1 419.5 351.5 421.5 344.9 423.2 338.3 424.7 331.6 425.9 325.0 426.9 318.5 427.7 312.0 428.3 305.6 428.9 299.2 429.2 292.9 429.5 286.6 429.7 280.4 429.9 274.3 429.9 268.2 430.0 262.1 430.0 256.0 430.0 249.9 430.0 243.8 430.0 237.7 429.9 231.6 429.9 225.4 429.7 219.1 429.5 212.8 429.2 206.4 428.9 200.0 428.3 193.5 427.7 187.0 426.9 180.4 425.9 173.7 424.7 167.1 423.2 160.5 421.5 153.9 419.5 147.3 417.1 140.9 414.4 134.6 411.4 128.4 408.0 122.5 404.2 116.9 400.1 111.5 395.5 106.5 390.6 101.8 385.4 97.5 379.8 93.6 374.0 90.0 367.9 86.9 361.7 84.2 355.2 81.8 348.6 79.7 342.0 78.0 335.3 76.5 328.5 75.4 321.7 74.4 315.0 73.7 308.3 73.1 301.6 72.7 295.0 72.4 288.4 72.2 281.8 72.1 275.3 72.0 268.9 72.0 262.4 72.0 256.0 72.0 249.6 72.0 243.1 72.1 236.7 72.2 230.2 72.4 223.6 72.7 217.0 73.1 210.4 73.7 203.7 74.4 197.0 75.4 190.3 76.5 183.5 78.0 176.7 79.7 170.0 81.8 163.4 84.2 156.8 86.9 150.3 90.0 144.1 93.6 138.0 97.5 132.2 101.8 126.6 106.5 121.4 111.5 116.5 116.9 111.9 122.5 107.8 128.4 104.0 134.6 100.6 140.9 97.6 147.3 94.9 153.9 92.5 160.5 90.5 167.1 88.8 173.7 87.3 180.4 86.1 187.0 85.1 193.5 84.3 200.0 83.7 206.4 83.1 212.8 82.8 219.1 82.5 225.4 82.3 231.6 82.1 237.7 82.1 243.8 82.0 249.9 82.0 256.0 82.0 262.1 82.0 268.2 82.0 274.3 82.1 280.4 82.1 286.6 82.3 292.9 82.5 299.2 82.8 305.6 83.1 312.0 83.7 318.5 84.3 325.0 85.1 331.6 86.1 338.3 87.3 344.9 88.8 351.5 90.5 358.1 92.5 364.7 94.9 371.1 97.6 377.4 100.6 383.6 104.0 389.5 107.8 395.1 111.9 400.5 116.5 405.5 121.4 410.2 126.6 414.5 132.2 418.4 138.0 422.0 144.1 425.1 150.3 427.8 156.8 430.2 163.4 432.3 170.0 434.0 176.7 435.5 183.5 436.6 190.3 437.6 197.0 438.3 203.7 438.9 210.4 439.3 217.0 439.6 223.6 439.8 230.2 439.9 236.7 440.0 243.1 440.0 249.6Z";
+
+// src/client/avatar/models.js
+var VIEW = Object.freeze({ yaw: 34, pitch: 16, roll: 10 });
+var ORDER = [
+  "whale",
+  "star",
+  "moon",
+  "cloud",
+  "spark",
+  "bear",
+  "puppy",
+  "kitty",
+  "bunny",
+  "octopus",
+  "sprout",
+  "bloom",
+  "acorn",
+  "squircle",
+  "gumdrop",
+  "peanut",
+  "saucer",
+  "beacon",
+  "pebbles",
+  "plus"
+];
+function createModels({ grid = 260 } = {}) {
+  const starOutline = outline([STAR_BODY], { ...box512(256, 262), grow: 22, grid });
+  const squircleOutline = outline([SQUIRCLE_BODY], { ...box512(256, 256), grid });
+  const MASCOTS = {
+    whale: {
+      label: "Whale",
+      keepShading: true,
+      // The flukes are thin; a live mark meshes it finer.
+      cell: 0.036,
+      sdf: smin(
+        0.14,
+        ellipsoid([0.12, -0.06, 0], [0.8, 0.68, 0.66]),
+        roundCone([-0.42, -0.34, 0], [-1, 0.16, 0], 0.18, 0.065),
+        ellipsoid([-0.96, 0.5, 0], [0.13, 0.36, 0.09], 14),
+        ellipsoid([-1.28, 0.22, 0], [0.13, 0.34, 0.09], 74)
+      ),
+      eyes: [[-0.06, 0.12], [0.34, 0.12]],
+      paints: [{ region: (p) => Math.max(sphere([0.42, -0.98, 0.52], 0.72)(p), -0.04 - p[2]), fill: "#fff", opacity: 1 }]
+    },
+    star: {
+      label: "Star",
+      sdf: puffy(starOutline, 0.1, 0.2),
+      prepare: [starOutline],
+      eyes: [[-0.17, -0.02], [0.17, -0.02]],
+      eye: 0.85
+    },
+    moon: {
+      label: "Moon",
+      sdf: extrude((x, y) => {
+        const outer = circle2(0.06, 0, 0.88)(x, y);
+        const inner = circle2(-0.52, 0.24, 0.69)(x, y);
+        const k = 0.14;
+        const h117 = Math.max(k - Math.abs(outer + inner), 0) / k;
+        return Math.max(outer, -inner) + h117 * h117 * k / 4;
+      }, 0.14, 0.22),
+      eyes: [[0.14, -0.1], [0.48, -0.1]],
+      eye: 0.82
+    },
+    cloud: {
+      label: "Cloud",
+      sdf: smin(
+        0.18,
+        ellipsoid([0, -0.06, 0.04], [0.76, 0.54, 0.52]),
+        ellipsoid([0, 0.34, -0.02], [0.48, 0.46, 0.44]),
+        ellipsoid([-0.58, -0.1, -0.02], [0.43, 0.42, 0.4]),
+        ellipsoid([0.58, -0.1, -0.02], [0.43, 0.42, 0.4])
+      ),
+      eyes: [[-0.26, -0.04], [0.18, -0.04]],
+      eye: 0.9
+    },
+    spark: {
+      label: "Spark",
+      sdf: smin(
+        0.14,
+        ellipsoid([0, -0.24, 0], [0.74, 0.66, 0.66]),
+        roundCone([0.04, -0.08, 0], [-0.14, 0.88, 0], 0.54, 0.11),
+        roundCone([0.36, -0.16, 0.02], [0.54, 0.36, 0], 0.28, 0.09)
+      ),
+      eyes: [[-0.2, -0.2], [0.2, -0.2]],
+      eye: 0.88
+    },
+    bear: {
+      label: "Bear",
+      sdf: smin(
+        0.12,
+        ellipsoid([0, -0.14, 0], [0.86, 0.76, 0.72]),
+        sphere([-0.58, 0.56, -0.04], 0.3),
+        sphere([0.58, 0.56, -0.04], 0.3)
+      ),
+      eyes: [[-0.24, -0.08], [0.24, -0.08]],
+      eye: 0.95
+    },
+    puppy: {
+      label: "Puppy",
+      sdf: smin(
+        0.06,
+        ellipsoid([0, 0.02, 0], [0.74, 0.68, 0.66]),
+        capsule2([-0.68, 0.3, -0.04], [-0.94, -0.34, -0.06], 0.21),
+        capsule2([0.68, 0.3, -0.04], [0.94, -0.34, -0.06], 0.21)
+      ),
+      eyes: [[-0.22, 0.06], [0.22, 0.06]],
+      eye: 0.92
+    },
+    sprout: {
+      label: "Sprout",
+      sdf: smin(
+        0.06,
+        ellipsoid([0, -0.22, 0], [0.76, 0.68, 0.68]),
+        capsule2([0, 0.36, 0], [0, 0.74, 0], 0.08),
+        ellipsoid([0.38, 0.76, 0], [0.36, 0.16, 0.12], 22),
+        ellipsoid([-0.34, 0.72, 0], [0.3, 0.14, 0.1], -26)
+      ),
+      eyes: [[-0.22, -0.18], [0.22, -0.18]],
+      eye: 0.92
+    },
+    bloom: {
+      label: "Blossom",
+      sdf: smin(
+        0.05,
+        ellipsoid([0, 0, 0], [0.46, 0.46, 0.38]),
+        ...[0, 1, 2, 3, 4].map((i) => {
+          const a = rad(90 + i * 72);
+          return ellipsoid([Math.cos(a) * 0.56, Math.sin(a) * 0.56, 0], [0.38, 0.38, 0.32]);
+        })
+      ),
+      eyes: [[-0.19, 0], [0.19, 0]],
+      eye: 0.82
+    },
+    squircle: {
+      label: "Squircle",
+      sdf: puffy(squircleOutline, 0.12, 0.26),
+      prepare: [squircleOutline],
+      eyes: [[-0.2, 0.06], [0.2, 0.06]]
+    }
+  };
+  const GEOMETRIC = {
+    gumdrop: {
+      sdf: roundCone([0, -0.55, 0], [0, 0.55, 0], 0.82, 0.42),
+      eyes: [[-0.2, 0.18], [0.2, 0.18]]
+    },
+    peanut: {
+      sdf: smin(0.35, sphere([0, 0.42, 0], 0.6), sphere([0, -0.5, 0], 0.72)),
+      eyes: [[-0.2, 0.5], [0.2, 0.5]],
+      eye: 0.9
+    },
+    saucer: {
+      sdf: smin(0.12, ellipsoid([0, -0.25, 0], [1.05, 0.3, 1.05]), sphere([0, 0, 0], 0.56)),
+      eyes: [[-0.18, 0.18], [0.18, 0.18]],
+      eye: 0.8
+    },
+    bunny: {
+      sdf: smin(0.14, sphere([0, -0.3, 0], 0.68), ellipsoid([-0.26, 0.62, -0.05], [0.16, 0.48, 0.12], 10), ellipsoid([0.26, 0.62, -0.05], [0.16, 0.48, 0.12], -10)),
+      eyes: [[-0.2, -0.22], [0.2, -0.22]],
+      eye: 0.85
+    },
+    kitty: {
+      sdf: smin(0.12, ellipsoid([0, -0.12, 0], [0.86, 0.74, 0.72]), roundCone([-0.42, 0.4, 0], [-0.58, 0.92, 0], 0.26, 0.05), roundCone([0.42, 0.4, 0], [0.58, 0.92, 0], 0.26, 0.05)),
+      eyes: [[-0.24, -0.05], [0.24, -0.05]]
+    },
+    beacon: {
+      sdf: smin(0.05, roundBox([0, -0.22, 0], [0.82, 0.62, 0.56], 0.26), capsule2([0, 0.3, 0], [0, 0.82, 0], 0.07), sphere([0, 0.9, 0], 0.16)),
+      eyes: [[-0.26, -0.2], [0.26, -0.2]]
+    },
+    plus: {
+      sdf: extrude((x, y) => Math.min(box2(0, 0, 0.82, 0.24)(x, y), box2(0, 0, 0.24, 0.82)(x, y)), 0.22, 0.14),
+      eyes: [[-0.14, 0.02], [0.14, 0.02]],
+      eye: 0.72
+    },
+    magnet: {
+      sdf: extrude((x, y) => Math.max(y < 0 ? Math.abs(Math.hypot(x, y) - 0.56) - 0.24 : Math.abs(Math.abs(x) - 0.56) - 0.24, y - 0.72), 0.22, 0.1),
+      eyes: [[-0.17, -0.56], [0.17, -0.56]],
+      eye: 0.72
+    },
+    acorn: {
+      sdf: smin(0.04, ellipsoid([0, -0.22, 0], [0.72, 0.78, 0.72]), clipBelow(ellipsoid([0, 0.3, 0], [0.88, 0.5, 0.88]), 0.16), capsule2([0, 0.72, 0], [0.08, 0.98, 0], 0.08)),
+      eyes: [[-0.22, -0.12], [0.22, -0.12]]
+    },
+    pebbles: {
+      sdf: smin(0.22, roundBox([0, -0.48, 0], [0.9, 0.38, 0.62], 0.34), roundBox([0.05, 0.36, 0], [0.62, 0.4, 0.5], 0.3)),
+      eyes: [[-0.16, 0.38], [0.24, 0.38]],
+      eye: 0.82
+    },
+    ring: {
+      sdf: torus([0, 0, 0], 0.64, 0.3),
+      eyes: [[-0.2, -0.64], [0.2, -0.64]],
+      eye: 0.62
+    },
+    gem: {
+      sdf: extrude((x, y) => polygonDistance([[[-0.52, 0.56], [0.52, 0.56], [0.94, 0.12], [0, -0.86], [-0.94, 0.12]]], x, y), 0.24, 0.1),
+      eyes: [[-0.2, 0.2], [0.2, 0.2]],
+      eye: 0.8
+    },
+    octopus: {
+      label: "Octopus",
+      sdf: smin(
+        0.15,
+        ellipsoid([0, 0.18, 0], [0.74, 0.64, 0.66]),
+        capsule2([-0.46, -0.32, 0.08], [-0.76, -0.6, 0.18], 0.19),
+        capsule2([-0.16, -0.38, 0.14], [-0.24, -0.72, 0.22], 0.19),
+        capsule2([0.18, -0.38, 0.12], [0.26, -0.72, 0.18], 0.19),
+        capsule2([0.48, -0.32, 0.04], [0.76, -0.58, 0.08], 0.19)
+      ),
+      eyes: [[-0.22, 0.18], [0.22, 0.18]],
+      eye: 0.9
+    }
+  };
+  return { ...Object.fromEntries(ORDER.map((id) => [id, MASCOTS[id] ?? GEOMETRIC[id]])), ...GEOMETRIC };
+}
+
+// src/client/avatar/mesh.js
+var EDGES = [
+  [0, 1],
+  [2, 3],
+  [4, 5],
+  [6, 7],
+  // along x
+  [0, 2],
+  [1, 3],
+  [4, 6],
+  [5, 7],
+  // along y
+  [0, 4],
+  [1, 5],
+  [2, 6],
+  [3, 7]
+  // along z
+];
+function meshDistance(sdf, options) {
+  const steps = meshSteps(sdf, options);
+  for (; ; ) {
+    const { done, value } = steps.next();
+    if (done) return value;
+  }
+}
+function* meshSteps(sdf, { bounds = [[-1.7, -1.7, -1.7], [1.7, 1.7, 1.7]], cell = 0.05 } = {}) {
+  const [lo, hi] = bounds;
+  const nx = Math.ceil((hi[0] - lo[0]) / cell) + 1;
+  const ny = Math.ceil((hi[1] - lo[1]) / cell) + 1;
+  const nz = Math.ceil((hi[2] - lo[2]) / cell) + 1;
+  const at2 = (i, j, k) => (k * ny + j) * nx + i;
+  const values = new Float32Array(nx * ny * nz);
+  const p = [0, 0, 0];
+  const B = 4;
+  let since = clock2();
+  for (let k0 = 0; k0 < nz; k0 += B) {
+    for (let j0 = 0; j0 < ny; j0 += B) {
+      for (let i0 = 0; i0 < nx; i0 += B) {
+        if (clock2() - since > STEP_MS) {
+          yield;
+          since = clock2();
+        }
+        const ci = Math.min(i0 + B / 2, nx - 1);
+        const cj = Math.min(j0 + B / 2, ny - 1);
+        const ck = Math.min(k0 + B / 2, nz - 1);
+        p[0] = lo[0] + ci * cell;
+        p[1] = lo[1] + cj * cell;
+        p[2] = lo[2] + ck * cell;
+        const d = sdf(p);
+        const reach = cell * B * 0.9;
+        for (let k = k0; k < Math.min(k0 + B, nz); k += 1) {
+          for (let j = j0; j < Math.min(j0 + B, ny); j += 1) {
+            for (let i = i0; i < Math.min(i0 + B, nx); i += 1) {
+              if (Math.abs(d) > reach) {
+                values[at2(i, j, k)] = d;
+                continue;
+              }
+              p[0] = lo[0] + i * cell;
+              p[1] = lo[1] + j * cell;
+              p[2] = lo[2] + k * cell;
+              values[at2(i, j, k)] = sdf(p);
+            }
+          }
+        }
+      }
+    }
+  }
+  const cubeVertex = new Int32Array((nx - 1) * (ny - 1) * (nz - 1)).fill(-1);
+  const cubeAt = (i, j, k) => (k * (ny - 1) + j) * (nx - 1) + i;
+  const positions = [];
+  const corner = new Float32Array(8);
+  for (let k = 0; k < nz - 1; k += 1) {
+    for (let j = 0; j < ny - 1; j += 1) {
+      if (clock2() - since > STEP_MS) {
+        yield;
+        since = clock2();
+      }
+      for (let i = 0; i < nx - 1; i += 1) {
+        let inside = 0;
+        for (let c = 0; c < 8; c += 1) {
+          corner[c] = values[at2(i + (c & 1), j + (c >> 1 & 1), k + (c >> 2 & 1))];
+          if (corner[c] < 0) inside += 1;
+        }
+        if (inside === 0 || inside === 8) continue;
+        let sx = 0, sy = 0, sz = 0, count2 = 0;
+        for (const [a, b2] of EDGES) {
+          const va = corner[a];
+          const vb = corner[b2];
+          if (va < 0 === vb < 0) continue;
+          const t2 = va / (va - vb);
+          sx += (a & 1) + ((b2 & 1) - (a & 1)) * t2;
+          sy += (a >> 1 & 1) + ((b2 >> 1 & 1) - (a >> 1 & 1)) * t2;
+          sz += (a >> 2 & 1) + ((b2 >> 2 & 1) - (a >> 2 & 1)) * t2;
+          count2 += 1;
+        }
+        cubeVertex[cubeAt(i, j, k)] = positions.length / 3;
+        positions.push(lo[0] + (i + sx / count2) * cell, lo[1] + (j + sy / count2) * cell, lo[2] + (k + sz / count2) * cell);
+      }
+    }
+  }
+  const triangles = [];
+  const quad = (a, b2, c, d, flip) => {
+    if (a < 0 || b2 < 0 || c < 0 || d < 0) return;
+    const [q0, q1, q2, q3] = flip ? [a, d, c, b2] : [a, b2, c, d];
+    const d02 = dist2(positions, q0, q2);
+    const d13 = dist2(positions, q1, q3);
+    if (d02 <= d13) triangles.push(q0, q1, q2, q0, q2, q3);
+    else triangles.push(q0, q1, q3, q1, q2, q3);
+  };
+  for (let k = 1; k < nz - 1; k += 1) {
+    for (let j = 1; j < ny - 1; j += 1) {
+      if (clock2() - since > STEP_MS) {
+        yield;
+        since = clock2();
+      }
+      for (let i = 0; i < nx - 1; i += 1) {
+        const a = values[at2(i, j, k)] < 0;
+        if (a === values[at2(i + 1, j, k)] < 0) continue;
+        quad(cubeVertex[cubeAt(i, j - 1, k - 1)], cubeVertex[cubeAt(i, j, k - 1)], cubeVertex[cubeAt(i, j, k)], cubeVertex[cubeAt(i, j - 1, k)], !a);
+      }
+    }
+  }
+  for (let k = 1; k < nz - 1; k += 1) {
+    for (let j = 0; j < ny - 1; j += 1) {
+      if (clock2() - since > STEP_MS) {
+        yield;
+        since = clock2();
+      }
+      for (let i = 1; i < nx - 1; i += 1) {
+        const a = values[at2(i, j, k)] < 0;
+        if (a === values[at2(i, j + 1, k)] < 0) continue;
+        quad(cubeVertex[cubeAt(i - 1, j, k - 1)], cubeVertex[cubeAt(i - 1, j, k)], cubeVertex[cubeAt(i, j, k)], cubeVertex[cubeAt(i, j, k - 1)], !a);
+      }
+    }
+  }
+  for (let k = 0; k < nz - 1; k += 1) {
+    for (let j = 1; j < ny - 1; j += 1) {
+      if (clock2() - since > STEP_MS) {
+        yield;
+        since = clock2();
+      }
+      for (let i = 1; i < nx - 1; i += 1) {
+        const a = values[at2(i, j, k)] < 0;
+        if (a === values[at2(i, j, k + 1)] < 0) continue;
+        quad(cubeVertex[cubeAt(i - 1, j - 1, k)], cubeVertex[cubeAt(i, j - 1, k)], cubeVertex[cubeAt(i, j, k)], cubeVertex[cubeAt(i - 1, j, k)], !a);
+      }
+    }
+  }
+  yield;
+  since = clock2();
+  const count = positions.length / 3;
+  const pos = new Float32Array(count * 3);
+  const nrm = new Float32Array(count * 3);
+  const q = [0, 0, 0];
+  const e = cell * 0.05;
+  const grad = (out) => {
+    const x = q[0], y = q[1], z = q[2];
+    q[0] = x + e;
+    const gx1 = sdf(q);
+    q[0] = x - e;
+    const gx0 = sdf(q);
+    q[0] = x;
+    q[1] = y + e;
+    const gy1 = sdf(q);
+    q[1] = y - e;
+    const gy0 = sdf(q);
+    q[1] = y;
+    q[2] = z + e;
+    const gz1 = sdf(q);
+    q[2] = z - e;
+    const gz0 = sdf(q);
+    q[2] = z;
+    out[0] = gx1 - gx0;
+    out[1] = gy1 - gy0;
+    out[2] = gz1 - gz0;
+    const l = Math.hypot(out[0], out[1], out[2]) || 1;
+    out[0] /= l;
+    out[1] /= l;
+    out[2] /= l;
+  };
+  const g = [0, 0, 0];
+  for (let v = 0; v < count; v += 1) {
+    if (clock2() - since > STEP_MS) {
+      yield;
+      since = clock2();
+    }
+    q[0] = positions[v * 3];
+    q[1] = positions[v * 3 + 1];
+    q[2] = positions[v * 3 + 2];
+    for (let step = 0; step < 2; step += 1) {
+      const d = sdf(q);
+      if (Math.abs(d) > cell) break;
+      grad(g);
+      q[0] -= g[0] * d;
+      q[1] -= g[1] * d;
+      q[2] -= g[2] * d;
+    }
+    grad(g);
+    pos[v * 3] = q[0];
+    pos[v * 3 + 1] = q[1];
+    pos[v * 3 + 2] = q[2];
+    nrm[v * 3] = g[0];
+    nrm[v * 3 + 1] = g[1];
+    nrm[v * 3 + 2] = g[2];
+  }
+  yield;
+  const tri = count < 65536 ? new Uint16Array(triangles) : new Uint32Array(triangles);
+  return { pos, nrm, tri };
+}
+var dist2 = (positions, a, b2) => {
+  const dx = positions[a * 3] - positions[b2 * 3];
+  const dy = positions[a * 3 + 1] - positions[b2 * 3 + 1];
+  const dz = positions[a * 3 + 2] - positions[b2 * 3 + 2];
+  return dx * dx + dy * dy + dz * dz;
+};
+
+// src/client/avatar/silhouette.js
+var EDGES2 = /* @__PURE__ */ new WeakMap();
+function edgesOf(mesh) {
+  const steps = edgeSteps(mesh);
+  for (; ; ) {
+    const { done, value } = steps.next();
+    if (done) return value;
+  }
+}
+function* edgeSteps(mesh) {
+  let edges = EDGES2.get(mesh);
+  if (edges) return edges;
+  const { tri } = mesh;
+  const vertexCount = mesh.pos.length / 3;
+  const ids = /* @__PURE__ */ new Map();
+  const a = [];
+  const b2 = [];
+  const of = new Int32Array(tri.length);
+  let since = clock2();
+  for (let t2 = 0; t2 < tri.length; t2 += 3) {
+    if (t2 % 384 === 0 && clock2() - since > STEP_MS) {
+      yield;
+      since = clock2();
+    }
+    for (let k = 0; k < 3; k += 1) {
+      const p = tri[t2 + k];
+      const q = tri[t2 + (k + 1) % 3];
+      const key = p < q ? p * vertexCount + q : q * vertexCount + p;
+      let id = ids.get(key);
+      if (id === void 0) {
+        id = a.length;
+        ids.set(key, id);
+        a.push(p);
+        b2.push(q);
+      }
+      of[t2 + k] = id;
+    }
+  }
+  edges = { a: Int32Array.from(a), b: Int32Array.from(b2), of, count: a.length };
+  EDGES2.set(mesh, edges);
+  return edges;
+}
+function silhouette(mesh, view, scratch = {}) {
+  const { pos, nrm, tri } = mesh;
+  const vertexCount = pos.length / 3;
+  const edges = edgesOf(mesh);
+  if (scratch.edgeMesh !== mesh) {
+    scratch.edgeMesh = mesh;
+    scratch.facing = new Float32Array(vertexCount);
+    scratch.next = new Int32Array(edges.count).fill(-1);
+    scratch.used = new Int32Array(edges.count);
+  }
+  const { facing, next, used } = scratch;
+  const [dx, dy, dz] = view;
+  for (let v = 0; v < vertexCount; v += 1) {
+    const g = nrm[v * 3] * dx + nrm[v * 3 + 1] * dy + nrm[v * 3 + 2] * dz;
+    facing[v] = g === 0 ? -1e-7 : g;
+  }
+  let usedCount = 0;
+  const { of } = edges;
+  for (let t2 = 0; t2 < tri.length; t2 += 3) {
+    const fa = facing[tri[t2]] > 0, fb = facing[tri[t2 + 1]] > 0, fc = facing[tri[t2 + 2]] > 0;
+    if (fa === fb && fb === fc) continue;
+    let l, lm, nl;
+    if (fb !== fa && fb !== fc) {
+      l = tri[t2 + 1];
+      lm = of[t2 + 1];
+      nl = of[t2];
+    } else if (fc !== fa && fc !== fb) {
+      l = tri[t2 + 2];
+      lm = of[t2 + 2];
+      nl = of[t2 + 1];
+    } else {
+      l = tri[t2];
+      lm = of[t2];
+      nl = of[t2 + 2];
+    }
+    const from = facing[l] > 0 ? lm : nl;
+    next[from] = facing[l] > 0 ? nl : lm;
+    used[usedCount] = from;
+    usedCount += 1;
+  }
+  const loops = [];
+  for (let u = 0; u < usedCount; u += 1) {
+    let key = used[u];
+    if (next[key] === -1) continue;
+    const loop2 = [];
+    while (next[key] !== -1) {
+      const a = edges.a[key], b2 = edges.b[key];
+      const t2 = facing[a] / (facing[a] - facing[b2]);
+      loop2.push(
+        pos[a * 3] + (pos[b2 * 3] - pos[a * 3]) * t2,
+        pos[a * 3 + 1] + (pos[b2 * 3 + 1] - pos[a * 3 + 1]) * t2,
+        pos[a * 3 + 2] + (pos[b2 * 3 + 2] - pos[a * 3 + 2]) * t2
+      );
+      const to = next[key];
+      next[key] = -1;
+      key = to;
+    }
+    if (loop2.length >= 9) loops.push(loop2);
+  }
+  return loops;
+}
+
+// src/client/avatar/rig.js
+var MODELS = null;
+var models = () => MODELS ??= createModels({ grid: 110 });
+function rotation(yaw, pitch, roll, out = new Float64Array(9)) {
+  const r = Math.PI / 180;
+  const cy = Math.cos(yaw * r), sy = Math.sin(yaw * r);
+  const cp = Math.cos(pitch * r), sp = Math.sin(pitch * r);
+  const cr = Math.cos(roll * r), sr = Math.sin(roll * r);
+  const m00 = cy, m01 = 0, m02 = sy;
+  const m10 = sp * sy, m11 = cp, m12 = -sp * cy;
+  const m20 = -cp * sy, m21 = sp, m22 = cp * cy;
+  out[0] = cr * m00 - sr * m10;
+  out[1] = cr * m01 - sr * m11;
+  out[2] = cr * m02 - sr * m12;
+  out[3] = sr * m00 + cr * m10;
+  out[4] = sr * m01 + cr * m11;
+  out[5] = sr * m02 + cr * m12;
+  out[6] = m20;
+  out[7] = m21;
+  out[8] = m22;
+  return out;
+}
+function buildRig(model, options) {
+  const steps = rigSteps(model, options);
+  for (; ; ) {
+    const { done, value } = steps.next();
+    if (done) return value;
+  }
+}
+function* rigSteps(model, { view = VIEW, cell = model.cell ?? 0.05 } = {}) {
+  for (const profile of model.prepare ?? []) yield* profile.rows();
+  const mesh = yield* meshSteps(model.sdf, { cell });
+  yield;
+  yield* edgeSteps(mesh);
+  yield;
+  const R = rotation(view.yaw, view.pitch, view.roll);
+  const loops = silhouette(mesh, [R[6], R[7], R[8]]);
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const loop2 of loops) {
+    for (let i = 0; i < loop2.length; i += 3) {
+      const wx = R[0] * loop2[i] + R[1] * loop2[i + 1] + R[2] * loop2[i + 2];
+      const wy = R[3] * loop2[i] + R[4] * loop2[i + 1] + R[5] * loop2[i + 2];
+      x0 = Math.min(x0, wx);
+      x1 = Math.max(x1, wx);
+      y0 = Math.min(y0, wy);
+      y1 = Math.max(y1, wy);
+    }
+  }
+  const scale = 92 / Math.max(x1 - x0, y1 - y0);
+  const cx = (x0 + x1) / 2;
+  const cy = (y0 + y1) / 2;
+  yield;
+  const eyes = model.eyes.map(([x, y]) => {
+    const { p, n } = surfaceAt(model.sdf, x, y);
+    const u = norm(cross([0, 1, 0], n));
+    const v = cross(n, u);
+    return { p, n, u, v, size: model.eye ?? 1, w: 10, h: 23 };
+  });
+  const box = (wx, wy) => [50 + (wx - cx) * scale, 50 - (wy - cy) * scale];
+  const outline2 = loops.map((loop2) => {
+    const out = new Float32Array(loop2.length / 3 * 2);
+    for (let i = 0, j = 0; i < loop2.length; i += 3, j += 2) {
+      const [bx, by] = box(R[0] * loop2[i] + R[1] * loop2[i + 1] + R[2] * loop2[i + 2], R[3] * loop2[i] + R[4] * loop2[i + 1] + R[5] * loop2[i + 2]);
+      out[j] = bx;
+      out[j + 1] = by;
+    }
+    return out;
+  });
+  const paints = [];
+  for (const paint of model.paints ?? []) paints.push({ fill: paint.fill, opacity: paint.opacity ?? 1, faces: yield* clipSteps(mesh, paint.region) });
+  yield;
+  const decals = [];
+  for (const { faces } of paints) {
+    for (const { points, normal } of faces) {
+      if (normal[0] * R[6] + normal[1] * R[7] + normal[2] * R[8] <= 0) continue;
+      const out = new Float32Array(points.length / 3 * 2);
+      for (let i = 0, j = 0; i < points.length; i += 3, j += 2) {
+        const [bx, by] = box(R[0] * points[i] + R[1] * points[i + 1] + R[2] * points[i + 2], R[3] * points[i] + R[4] * points[i + 1] + R[5] * points[i + 2]);
+        out[j] = bx;
+        out[j + 1] = by;
+      }
+      decals.push(out);
+    }
+  }
+  yield;
+  const free = yield* freeSteps(outline2, decals);
+  yield;
+  const look = yield* lookSteps(free, eyes.map((eye2) => {
+    const n = cross(eye2.u, eye2.v);
+    const facing = n[0] * R[6] + n[1] * R[7] + n[2] * R[8];
+    const across = (d) => Math.hypot(R[0] * d[0] + R[1] * d[1] + R[2] * d[2], R[3] * d[0] + R[4] * d[1] + R[5] * d[2]);
+    const [x, y] = box(R[0] * eye2.p[0] + R[1] * eye2.p[1] + R[2] * eye2.p[2], R[3] * eye2.p[0] + R[4] * eye2.p[1] + R[5] * eye2.p[2]);
+    const tilt = Math.atan2(R[0] * eye2.v[0] + R[1] * eye2.v[1] + R[2] * eye2.v[2], R[3] * eye2.v[0] + R[4] * eye2.v[1] + R[5] * eye2.v[2]);
+    return { x, y, tilt, w: eye2.w * eye2.size * across(eye2.u) * Math.min(1, facing / 0.15), h: eye2.h * eye2.size * across(eye2.v) };
+  }));
+  return { sdf: model.sdf, mesh, view, cx, cy, scale, bottom: 50 + (cy - y0) * scale, eyes, look, paints };
+}
+var FREE_CELL = 0.5;
+var FREE_SIZE = Math.ceil(100 / FREE_CELL);
+function* freeSteps(outline2, decals) {
+  const cells = new Uint8Array(FREE_SIZE * FREE_SIZE);
+  let since = clock2();
+  function* fill2(loops, value, nonzero, top = 0, bottom = 100) {
+    const first = Math.max(0, Math.floor(top / FREE_CELL - 0.5));
+    const last = Math.min(FREE_SIZE - 1, Math.ceil(bottom / FREE_CELL - 0.5));
+    for (let row = first; row <= last; row += 1) {
+      if (clock2() - since > STEP_MS) {
+        yield;
+        since = clock2();
+      }
+      const y = (row + 0.5) * FREE_CELL;
+      const hits = [];
+      for (const pts of loops) {
+        const n = pts.length / 2;
+        for (let i = 0, j = n - 1; i < n; j = i, i += 1) {
+          const ay = pts[j * 2 + 1], by = pts[i * 2 + 1];
+          if (ay <= y === by <= y) continue;
+          const ax = pts[j * 2], bx = pts[i * 2];
+          hits.push(ax + (y - ay) / (by - ay) * (bx - ax), by > ay ? 1 : -1);
+        }
+      }
+      if (hits.length === 0) continue;
+      const order = [...Array(hits.length / 2).keys()].sort((p, q) => hits[p * 2] - hits[q * 2]);
+      let winding = 0;
+      for (let k = 0; k < order.length; k += 1) {
+        const before = winding;
+        winding += nonzero ? hits[order[k] * 2 + 1] : 1;
+        const inside = nonzero ? before !== 0 : before % 2 === 1;
+        if (!inside || k === 0) continue;
+        const from = Math.max(0, Math.ceil(hits[order[k - 1] * 2] / FREE_CELL - 0.5));
+        const to = Math.min(FREE_SIZE - 1, Math.floor(hits[order[k] * 2] / FREE_CELL - 0.5));
+        for (let col = from; col <= to; col += 1) cells[row * FREE_SIZE + col] = value;
+      }
+    }
+  }
+  yield* fill2(outline2, 1, true);
+  for (const decal of decals) {
+    let top = Infinity, bottom = -Infinity;
+    for (let i = 1; i < decal.length; i += 2) {
+      top = Math.min(top, decal[i]);
+      bottom = Math.max(bottom, decal[i]);
+    }
+    if (bottom - top < FREE_CELL / 4) continue;
+    yield* fill2([decal], 0, false, top, bottom);
+  }
+  return (x, y) => {
+    const col = Math.floor(x / FREE_CELL);
+    const row = Math.floor(y / FREE_CELL);
+    return col >= 0 && row >= 0 && col < FREE_SIZE && row < FREE_SIZE && cells[row * FREE_SIZE + col] === 1;
+  };
+}
+var LOOK_WAYS = 16;
+var LOOK_BIG = 1.35;
+var LOOK_RAMP = 0.08;
+var LOOK_MAX = 9;
+var EYE_EDGE = 1.5;
+function* lookSteps(free, eyes) {
+  const room2 = {};
+  let since = clock2();
+  const reach = (x, y, dx, dy, most) => {
+    let t2 = 0;
+    while (t2 < most && free(x + dx * (t2 + FREE_CELL / 2), y + dy * (t2 + FREE_CELL / 2))) t2 += FREE_CELL / 2;
+    return t2;
+  };
+  for (const [name, grown] of [["ways", 1], ["big", LOOK_BIG]]) {
+    const ways = room2[name] = new Float64Array(LOOK_WAYS).fill(LOOK_MAX);
+    const rims = [];
+    for (const eye2 of eyes) {
+      if (!free(eye2.x, eye2.y)) continue;
+      const c = Math.cos(eye2.tilt), s = Math.sin(eye2.tilt);
+      const rim = eyePolygons(FACES.neutral[0], eye2.w * grown, eye2.h * grown, 1)[0];
+      for (let i = 0; i < rim.length; i += 2) {
+        const ox = rim[i] * c - rim[i + 1] * s;
+        const oy = rim[i] * s + rim[i + 1] * c;
+        const length = Math.hypot(ox, oy);
+        const edge = Math.min(length, reach(eye2.x, eye2.y, ox / length, oy / length, length));
+        rims.push(eye2.x + ox / length * edge, eye2.y + oy / length * edge);
+      }
+    }
+    if (rims.length === 0) ways.fill(0);
+    for (let k = 0; k < LOOK_WAYS && rims.length > 0; k += 1) {
+      if (clock2() - since > STEP_MS) {
+        yield;
+        since = clock2();
+      }
+      const angle = 2 * Math.PI * k / LOOK_WAYS;
+      const dx = Math.cos(angle);
+      const dy = Math.sin(angle);
+      for (let i = 0; i < rims.length; i += 2) ways[k] = Math.min(ways[k], Math.max(0, reach(rims[i], rims[i + 1], dx, dy, LOOK_MAX + EYE_EDGE) - EYE_EDGE));
+    }
+    const each = Float64Array.from(ways);
+    for (let k = 0; k < LOOK_WAYS; k += 1) ways[k] = Math.min(each[(k + LOOK_WAYS - 1) % LOOK_WAYS], each[k], each[(k + 1) % LOOK_WAYS]);
+  }
+  return room2;
+}
+function* clipSteps(mesh, region) {
+  const { pos, tri } = mesh;
+  const values = new Float32Array(pos.length / 3);
+  let since = clock2();
+  for (let v = 0; v < values.length; v += 1) {
+    if (v % 64 === 0 && clock2() - since > STEP_MS) {
+      yield;
+      since = clock2();
+    }
+    values[v] = region([pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]]);
+  }
+  const faces = [];
+  const point = (v) => [pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]];
+  for (let t2 = 0; t2 < tri.length; t2 += 3) {
+    if (t2 % 192 === 0 && clock2() - since > STEP_MS) {
+      yield;
+      since = clock2();
+    }
+    const ids = [tri[t2], tri[t2 + 1], tri[t2 + 2]];
+    const inside = ids.map((v) => values[v] < 0);
+    if (!inside.some(Boolean)) continue;
+    const corners2 = ids.map(point);
+    const normal = norm(cross(sub3(corners2[1], corners2[0]), sub3(corners2[2], corners2[0])));
+    const polygon2 = [];
+    for (let k = 0; k < 3; k += 1) {
+      const a = ids[k], b2 = ids[(k + 1) % 3];
+      const pa = corners2[k], pb = corners2[(k + 1) % 3];
+      if (values[a] < 0) polygon2.push(pa);
+      if (values[a] < 0 !== values[b2] < 0) {
+        const s = values[a] / (values[a] - values[b2]);
+        polygon2.push([pa[0] + (pb[0] - pa[0]) * s, pa[1] + (pb[1] - pa[1]) * s, pa[2] + (pb[2] - pa[2]) * s]);
+      }
+    }
+    faces.push({ points: Float32Array.from(polygon2.flat()), normal });
+  }
+  return faces;
+}
+var sub3 = (a, b2) => [a[0] - b2[0], a[1] - b2[1], a[2] - b2[2]];
+var rigs = /* @__PURE__ */ new Map();
+var turns = (id, def) => Object.hasOwn(models(), id) && (!def || def.body === void 0 && def.path === CHARACTERS[id]?.body);
+function rigFor(id, def) {
+  if (!turns(id, def)) return null;
+  if (!rigs.has(id)) rigs.set(id, buildRig(models()[id]));
+  return rigs.get(id);
+}
+function rigJob(id, def) {
+  if (!turns(id, def) || rigs.has(id)) return () => true;
+  const steps = rigSteps(models()[id]);
+  return () => {
+    if (rigs.has(id)) return true;
+    const step = steps.next();
+    if (step.done) rigs.set(id, step.value);
+    return step.done;
+  };
+}
+var rigReady = (id, def) => !turns(id, def) || rigs.has(id);
+
+// src/client/avatar/render.js
+function shapesOf(rig, frame3, scratch = {}) {
+  const { view, cx, cy, scale, bottom, mesh, sdf, look } = rig;
+  const R = rotation(view.yaw + frame3.yaw, view.pitch + frame3.pitch, view.roll + frame3.roll, scratch.R);
+  scratch.R = R;
+  const dir = [R[6], R[7], R[8]];
+  const sy = 1 - clamp2(frame3.sq, -0.4, 0.4);
+  const sx = 1 / sy;
+  const s = 1 + frame3.scale;
+  const ox = 50 + frame3.x;
+  const oy = 50 + frame3.y;
+  const place = (wx, wy, out, at2) => {
+    const bx = 50 + (wx - cx) * scale;
+    const by = 50 - (wy - cy) * scale;
+    out[at2] = ox + s * sx * (bx - 50);
+    out[at2 + 1] = oy + s * (bottom + sy * (by - bottom) - 50);
+  };
+  const body = silhouette(mesh, dir, scratch).map((loop2) => {
+    const out = new Float32Array(loop2.length / 3 * 2);
+    for (let i = 0, j = 0; i < loop2.length; i += 3, j += 2) {
+      place(R[0] * loop2[i] + R[1] * loop2[i + 1] + R[2] * loop2[i + 2], R[3] * loop2[i] + R[4] * loop2[i + 1] + R[5] * loop2[i + 2], out, j);
+    }
+    return out;
+  });
+  if (scratch.paintRig !== rig) {
+    scratch.paintRig = rig;
+    scratch.paints = rig.paints.map(({ fill: fill2, opacity, faces }) => ({
+      fill: fill2,
+      opacity,
+      count: 0,
+      points: new Float32Array(faces.reduce((sum, face) => sum + face.points.length / 3 * 2, 0)),
+      ends: new Int32Array(faces.length)
+    }));
+  }
+  const paints = scratch.paints;
+  rig.paints.forEach(({ faces }, index) => {
+    const paint = paints[index];
+    let j = 0;
+    paint.count = 0;
+    for (const { points, normal } of faces) {
+      if (normal[0] * dir[0] + normal[1] * dir[1] + normal[2] * dir[2] <= 0) continue;
+      for (let i = 0; i < points.length; i += 3, j += 2) {
+        place(R[0] * points[i] + R[1] * points[i + 1] + R[2] * points[i + 2], R[3] * points[i] + R[4] * points[i + 1] + R[5] * points[i + 2], paint.points, j);
+      }
+      paint.ends[paint.count] = j;
+      paint.count += 1;
+    }
+  });
+  const eyes = [];
+  const pupil = 1 + frame3.pupil;
+  let gx = 0;
+  let gy = 0;
+  const reach = Math.min(1, Math.hypot(frame3.gx, frame3.gy));
+  if (reach > 0) {
+    const angle = Math.atan2(frame3.gy, frame3.gx);
+    const at2 = (angle / (2 * Math.PI) * LOOK_WAYS % LOOK_WAYS + LOOK_WAYS) % LOOK_WAYS;
+    const k = Math.floor(at2);
+    const grown = Math.min(1, Math.max(0, pupil * Math.max(...frame3.face.map((eye2) => Math.max(eye2.w ?? 1, eye2.h ?? 1))) - 1) / LOOK_RAMP);
+    const way = (i) => look.ways[i] + (look.big[i] - look.ways[i]) * grown;
+    const room2 = way(k) + (way((k + 1) % LOOK_WAYS) - way(k)) * (at2 - k);
+    gx = Math.cos(angle) * reach * room2;
+    gy = Math.sin(angle) * reach * room2;
+  }
+  const lean = frame3.roll * Math.PI / 180;
+  const glance = [s * sx * (gx * Math.cos(lean) + gy * Math.sin(lean)), s * sy * (gy * Math.cos(lean) - gx * Math.sin(lean))];
+  rig.eyes.forEach((eye2, index) => {
+    const { p } = eye2;
+    const { n, u, v } = eye2.n && eye2.u && eye2.v ? eye2 : surfaceFrame(sdf, p);
+    const facing = n[0] * dir[0] + n[1] * dir[1] + n[2] * dir[2];
+    if (facing <= 0.02) return;
+    const ux = R[0] * u[0] + R[1] * u[1] + R[2] * u[2];
+    const uy = R[3] * u[0] + R[4] * u[1] + R[5] * u[2];
+    const vx = R[0] * v[0] + R[1] * v[1] + R[2] * v[2];
+    const vy = R[3] * v[0] + R[4] * v[1] + R[5] * v[2];
+    const W = eye2.w * eye2.size * Math.hypot(ux, uy) * Math.min(1, facing / 0.15) * pupil;
+    const H = eye2.h * eye2.size * Math.hypot(vx, vy) * pupil;
+    const tilt = Math.atan2(vx, vy);
+    const c = Math.cos(tilt), sn = Math.sin(tilt);
+    const center = [0, 0];
+    place(R[0] * p[0] + R[1] * p[1] + R[2] * p[2], R[3] * p[0] + R[4] * p[1] + R[5] * p[2], center, 0);
+    center[0] += glance[0];
+    center[1] += glance[1];
+    const shape = frame3.face[index] ?? frame3.face[0];
+    for (const poly of eyePolygons(shape, W, H, index === 0 ? -1 : 1, frame3.closed[index] ?? 0)) {
+      const out = new Float32Array(poly.length);
+      for (let i = 0; i < poly.length; i += 2) {
+        const lx = poly[i] * c - poly[i + 1] * sn;
+        const ly = poly[i] * sn + poly[i + 1] * c;
+        out[i] = center[0] + lx * s * sx;
+        out[i + 1] = center[1] + ly * s * sy;
+      }
+      eyes.push(out);
+    }
+  });
+  return { body, paints, eyes, accent: frame3.accent, offset: [frame3.x, frame3.y] };
+}
+function surfaceFrame(sdf, p) {
+  const n = normalAt(sdf, p);
+  let u = [n[2], 0, -n[0]];
+  const l = Math.hypot(u[0], u[2]);
+  u = l < 1e-6 ? [1, 0, 0] : [u[0] / l, 0, u[2] / l];
+  const v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+  return { n, u, v };
+}
+function normalAt(sdf, p) {
+  const e = 1e-3;
+  const q = [p[0], p[1], p[2]];
+  const g = [0, 0, 0];
+  for (let axis = 0; axis < 3; axis += 1) {
+    q[axis] = p[axis] + e;
+    const a = sdf(q);
+    q[axis] = p[axis] - e;
+    const b2 = sdf(q);
+    q[axis] = p[axis];
+    g[axis] = a - b2;
+  }
+  const l = Math.hypot(g[0], g[1], g[2]) || 1;
+  return [g[0] / l, g[1] / l, g[2] / l];
+}
+var clamp2 = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
+function smoothLoop(ctx, pts) {
+  const n = pts.length / 2;
+  if (n < 3) return;
+  const mx = (pts[(n - 1) * 2] + pts[0]) / 2;
+  const my = (pts[(n - 1) * 2 + 1] + pts[1]) / 2;
+  ctx.moveTo(mx, my);
+  for (let i = 0; i < n; i += 1) {
+    const j = (i + 1) % n;
+    ctx.quadraticCurveTo(pts[i * 2], pts[i * 2 + 1], (pts[i * 2] + pts[j * 2]) / 2, (pts[i * 2 + 1] + pts[j * 2 + 1]) / 2);
+  }
+  ctx.closePath();
+}
+function polygon(ctx, pts, from = 0, to = pts.length) {
+  ctx.moveTo(pts[from], pts[from + 1]);
+  for (let i = from + 2; i < to; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+  ctx.closePath();
+}
+function* decalPolys(paint) {
+  for (let k = 0, from = 0; k < paint.count; k += 1) {
+    yield [from, paint.ends[k]];
+    from = paint.ends[k];
+  }
+}
+function drawShapes(ctx, shapes, ink, confetti = []) {
+  ctx.fillStyle = ink;
+  ctx.beginPath();
+  for (const loop2 of shapes.body) smoothLoop(ctx, loop2);
+  ctx.fill("nonzero");
+  ctx.globalCompositeOperation = "source-atop";
+  for (const paint of shapes.paints) {
+    if (paint.count === 0) continue;
+    ctx.globalAlpha = paint.opacity;
+    ctx.fillStyle = paint.fill;
+    ctx.beginPath();
+    for (let k = 0, from = 0; k < paint.count; from = paint.ends[k], k += 1) polygon(ctx, paint.points, from, paint.ends[k]);
+    ctx.fill("nonzero");
+    ctx.globalAlpha = 1;
+  }
+  ctx.globalCompositeOperation = "source-over";
+  if (shapes.accent?.kind === "confetti") {
+    ctx.globalCompositeOperation = "destination-over";
+    drawConfetti(ctx, shapes.accent, [ink, ...confetti]);
+    ctx.globalCompositeOperation = "source-over";
+  }
+  if (shapes.eyes.length > 0) {
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = ink;
+    ctx.beginPath();
+    for (const eye2 of shapes.eyes) polygon(ctx, eye2);
+    ctx.fill("nonzero");
+    ctx.globalCompositeOperation = "source-over";
+  }
+  if (shapes.accent && shapes.accent.kind !== "confetti") drawAccent(ctx, shapes.accent, ink, shapes.offset);
+}
+var CONFETTI = 18;
+function drawConfetti(ctx, accent, colors) {
+  for (const { at: at2, seed } of accent.bursts) drawBurst(ctx, accent.t - at2, seed, colors);
+}
+function drawBurst(ctx, t2, seed, colors) {
+  const rng = random(seed);
+  const drag = 2.4;
+  const flight = (1 - Math.exp(-drag * t2)) / drag;
+  const fall = 0.5 * 75 * t2 * t2;
+  const alpha = Math.min(1, t2 / 0.06) * Math.max(0, Math.min(1, (1.7 - t2) / 0.5));
+  if (alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.lineCap = "round";
+  for (let index = 0; index < CONFETTI; index += 1) {
+    const angle = -Math.PI / 2 + (rng() * 2 - 1) * 1.2;
+    const speed = 100 + rng() * 60;
+    const spin = (rng() * 2 - 1) * 9;
+    const tilt = rng() * Math.PI;
+    const x = 50 + Math.cos(angle) * speed * flight;
+    const y = 40 + Math.sin(angle) * speed * flight + fall;
+    const color = colors[index % colors.length];
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(tilt + spin * t2);
+    if (index % 3 === 0) {
+      const curl = Math.sin(t2 * 11 + tilt * 3) * 2.6;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(-5, 0);
+      ctx.bezierCurveTo(-2, -curl, 2, curl, 5, 0);
+      ctx.stroke();
+    } else {
+      const w = 4.4 * Math.max(0.15, Math.abs(Math.cos(t2 * 13 + tilt)));
+      ctx.fillStyle = color;
+      ctx.fillRect(-w / 2, -1.3, w, 2.6);
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}
+var wave = (t2) => 0.5 - 0.5 * Math.cos(t2 * Math.PI * 2);
+function drawAccent(ctx, accent, ink, [ox, oy]) {
+  const { kind, t: t2 } = accent;
+  ctx.save();
+  ctx.translate(ox * 0.5, oy * 0.5);
+  ctx.fillStyle = ink;
+  ctx.strokeStyle = ink;
+  if (kind === "dots") {
+    const dots = [[90, 19, 2.7], [98, 13, 3.5], [107, 6, 4.4]];
+    dots.forEach(([x, y, r], index) => {
+      const phase = ((t2 - index * 0.24) % 1.5 + 1.5) % 1.5;
+      const k = phase < 0.9 ? wave(phase / 0.9) : 0;
+      ctx.globalAlpha = Math.min(1, t2 * 2) * (0.28 + 0.6 * k);
+      ctx.beginPath();
+      ctx.arc(x, y - k * 1.5, r * (0.9 + 0.15 * k), 0, Math.PI * 2);
+      ctx.fill();
+    });
+  } else if (kind === "z") {
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (let index = 0; index < 2; index += 1) {
+      const phase = ((t2 / 2.6 - index * 0.5) % 1 + 1) % 1;
+      const size = 6.5 + phase * 4.5;
+      const x = 86 + phase * 10;
+      const y = 19 - phase * 18;
+      ctx.globalAlpha = Math.min(1, t2) * Math.sin(phase * Math.PI) * 0.8;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + size, y);
+      ctx.lineTo(x, y + size);
+      ctx.lineTo(x + size, y + size);
+      ctx.stroke();
+    }
+  } else if (kind === "sparkle") {
+    const k = Math.min(1, t2 / 1.1);
+    for (let index = 0; index < 5; index += 1) {
+      const angle = -Math.PI / 2 + (index - 2) * 0.62;
+      const reach = 39 + 19 * easeOut(k);
+      const x = 50 + Math.cos(angle) * reach;
+      const y = 48 + Math.sin(angle) * reach * 0.85;
+      const r = (index % 2 ? 4.2 : 5.6) * Math.sin(Math.min(1, k * 1.3) * Math.PI);
+      if (r <= 0) continue;
+      ctx.globalAlpha = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(x, y - r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.quadraticCurveTo(x, y, x, y + r);
+      ctx.quadraticCurveTo(x, y, x - r, y);
+      ctx.quadraticCurveTo(x, y, x, y - r);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+var easeOut = (t2) => 1 - (1 - t2) ** 3;
+var fmt = (v) => (Math.round(v * 100) / 100).toString();
+function pathsOf(shapes) {
+  const loop2 = (pts) => {
+    const n = pts.length / 2;
+    if (n < 3) return "";
+    let d = `M${fmt((pts[(n - 1) * 2] + pts[0]) / 2)} ${fmt((pts[(n - 1) * 2 + 1] + pts[1]) / 2)}`;
+    for (let i = 0; i < n; i += 1) {
+      const j = (i + 1) % n;
+      d += `Q${fmt(pts[i * 2])} ${fmt(pts[i * 2 + 1])} ${fmt((pts[i * 2] + pts[j * 2]) / 2)} ${fmt((pts[i * 2 + 1] + pts[j * 2 + 1]) / 2)}`;
+    }
+    return `${d}Z`;
+  };
+  const poly = (pts, from = 0, to = pts.length) => {
+    let d = `M${fmt(pts[from])} ${fmt(pts[from + 1])}`;
+    for (let i = from + 2; i < to; i += 2) d += `L${fmt(pts[i])} ${fmt(pts[i + 1])}`;
+    return `${d}Z`;
+  };
+  return {
+    body: shapes.body.map(loop2).join(""),
+    paints: shapes.paints.map((paint) => ({ fill: paint.fill, opacity: paint.opacity, d: [...decalPolys(paint)].map(([from, to]) => poly(paint.points, from, to)).join("") })),
+    eyes: shapes.eyes.map((pts) => poly(pts)).join("")
+  };
+}
+
+// src/client/effects.js
+var effectsTier = () => {
+  const tier = typeof document === "undefined" ? void 0 : document.body?.dataset?.btEffects || document.documentElement?.dataset?.btEffects;
+  return tier === "reduced" || tier === "off" ? tier : "full";
+};
+var systemReducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+var reducedMotion = () => effectsTier() === "off" || systemReducedMotion();
+var reducedEffects = () => effectsTier() !== "full" || systemReducedMotion();
+
+// src/shared/motion-rest.js
+var REST_MS = 3e4;
+
+// src/client/motion-rest.js
+var INPUTS = ["pointermove", "pointerdown", "keydown", "wheel", "touchstart"];
+var CHANGES = ["animationstart", "animationcancel", "animationend"];
+var isLoop = (animation) => animation?.effect?.getTiming?.().iterations === Infinity;
+var boxOf = (target) => {
+  let element = target ?? null;
+  while (element?.ownerSVGElement) element = element.ownerSVGElement;
+  return element;
+};
+function installMotionRest({ doc = document, win = window, restMs = REST_MS, now: now3 = () => Date.now() } = {}) {
+  if (typeof doc?.getAnimations !== "function") return () => {
+  };
+  const loops = /* @__PURE__ */ new Map();
+  const held = /* @__PURE__ */ new Set();
+  const watched = /* @__PURE__ */ new Map();
+  const inView = /* @__PURE__ */ new WeakMap();
+  let last = now3();
+  let resting2 = doc.hidden === true;
+  let cover = null;
+  let coverIsModal = false;
+  let timer3 = 0;
+  let queued = false;
+  let stopped = false;
+  const readCover = () => {
+    if (typeof doc.querySelectorAll !== "function") return { node: null, modal: false };
+    const modals = doc.querySelectorAll('[aria-modal="true"]');
+    if (modals.length > 0) return { node: modals[modals.length - 1], modal: true };
+    const scrims = doc.querySelectorAll(".bt-scrim");
+    if (scrims.length === 0) return { node: null, modal: false };
+    const scrim = scrims[scrims.length - 1];
+    const parent = scrim.parentElement;
+    return { node: parent && parent !== doc.body && parent !== doc.documentElement ? parent : scrim, modal: false };
+  };
+  const isCoverNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.getAttribute?.("aria-modal") === "true" || node.classList?.contains?.("bt-scrim")) return true;
+    return node.firstElementChild !== null && typeof node.querySelector === "function" && node.querySelector('[aria-modal="true"],.bt-scrim') !== null;
+  };
+  const hasCoverMutation = (records) => {
+    if (cover !== null && (cover.isConnected === false || coverIsModal && cover.getAttribute?.("aria-modal") !== "true")) return true;
+    if (!Array.isArray(records)) return true;
+    for (const record of records) {
+      if (record.type === "attributes") {
+        if (record.attributeName === "aria-modal") return true;
+        continue;
+      }
+      if (record.type === "childList") {
+        for (const node of record.addedNodes ?? []) if (isCoverNode(node)) return true;
+        for (const node of record.removedNodes ?? []) if (isCoverNode(node)) return true;
+      }
+    }
+    return false;
+  };
+  const runs = (animation) => {
+    if (resting2) return false;
+    const element = loops.get(animation);
+    if (cover !== null && cover.isConnected !== false && (element === null || typeof cover.contains === "function" && !cover.contains(element))) return false;
+    return inView.get(element) !== false;
+  };
+  const apply2 = () => {
+    for (const animation of loops.keys()) {
+      if (runs(animation)) {
+        if (held.delete(animation) && animation.playState === "paused") animation.play();
+      } else if (animation.playState === "running") {
+        animation.pause();
+        held.add(animation);
+      }
+    }
+  };
+  const observer2 = typeof win.IntersectionObserver === "function" ? new win.IntersectionObserver((entries2) => {
+    for (const entry of entries2) inView.set(entry.target, entry.isIntersecting);
+    apply2();
+  }) : null;
+  const watch2 = (element) => {
+    const count = watched.get(element) ?? 0;
+    watched.set(element, count + 1);
+    if (count === 0) observer2?.observe(element);
+  };
+  const unwatch2 = (element) => {
+    const count = (watched.get(element) ?? 1) - 1;
+    if (count > 0) {
+      watched.set(element, count);
+      return;
+    }
+    watched.delete(element);
+    inView.delete(element);
+    observer2?.unobserve(element);
+  };
+  const sync2 = () => {
+    queued = false;
+    if (stopped) return;
+    const found = readCover();
+    cover = found.node;
+    coverIsModal = found.modal;
+    const current2 = new Set(doc.getAnimations().filter(isLoop));
+    for (const [animation, element] of loops) {
+      if (current2.has(animation)) continue;
+      loops.delete(animation);
+      if (held.delete(animation) && animation.playState === "paused") animation.play();
+      if (element) unwatch2(element);
+    }
+    for (const animation of current2) {
+      if (loops.has(animation)) continue;
+      const element = boxOf(animation.effect?.target);
+      loops.set(animation, element);
+      if (element) watch2(element);
+    }
+    apply2();
+  };
+  const later = () => {
+    if (queued) return;
+    queued = true;
+    void Promise.resolve().then(sync2);
+  };
+  const onAnimationChange = (event) => {
+    const target = event?.target;
+    if (target !== void 0 && target !== null) {
+      const box = boxOf(target);
+      if (event.type === "animationstart") {
+        if (!event.pseudoElement && typeof target.getAnimations === "function") {
+          const own = target.getAnimations();
+          if (!own.some(isLoop) && !watched.has(box)) return;
+        }
+      } else if (event.type === "animationend" || event.type === "animationcancel") {
+        if (!watched.has(box)) return;
+      }
+    }
+    later();
+  };
+  const bodyObserver = typeof win.MutationObserver === "function" && doc.body ? new win.MutationObserver((records) => {
+    if (!hasCoverMutation(records)) return;
+    const next = readCover();
+    if (next.node === cover && next.modal === coverIsModal) return;
+    cover = next.node;
+    coverIsModal = next.modal;
+    apply2();
+  }) : null;
+  bodyObserver?.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-modal"] });
+  const check = () => {
+    timer3 = 0;
+    const left = last + restMs - now3();
+    if (left > 0) {
+      timer3 = win.setTimeout(check, left);
+      return;
+    }
+    resting2 = true;
+    sync2();
+  };
+  const touch = () => {
+    last = now3();
+    if (!timer3) timer3 = win.setTimeout(check, restMs);
+    if (resting2 && doc.hidden !== true) {
+      resting2 = false;
+      sync2();
+    }
+  };
+  const shown = () => {
+    if (doc.hidden === true) {
+      resting2 = true;
+      sync2();
+    } else touch();
+  };
+  for (const type of INPUTS) win.addEventListener(type, touch, { capture: true, passive: true });
+  win.addEventListener("focus", touch);
+  doc.addEventListener("visibilitychange", shown);
+  for (const type of CHANGES) doc.addEventListener(type, onAnimationChange, true);
+  timer3 = win.setTimeout(check, restMs);
+  sync2();
+  return () => {
+    stopped = true;
+    for (const type of INPUTS) win.removeEventListener(type, touch, { capture: true });
+    win.removeEventListener("focus", touch);
+    doc.removeEventListener("visibilitychange", shown);
+    for (const type of CHANGES) doc.removeEventListener(type, onAnimationChange, true);
+    if (timer3) win.clearTimeout(timer3);
+    observer2?.disconnect();
+    bodyObserver?.disconnect();
+    for (const animation of held) if (animation.playState === "paused") animation.play();
+    held.clear();
+    loops.clear();
+    watched.clear();
+  };
+}
+
+// src/client/avatar/stage.js
+var DOZE_MS = 15e4;
+var MARGIN = 0.3;
+var CONFETTI_INKS = ["rose", "sky", "yellow", "green", "violet"];
+var FLAT_ORIGIN = "50% 92%";
+function flatPose(frame3) {
+  const sy = 1 - Math.max(-0.4, Math.min(0.4, frame3.sq));
+  const s = 1 + frame3.scale;
+  const turn = Math.max(0.15, Math.abs(Math.cos(frame3.yaw * Math.PI / 180)));
+  return { x: frame3.x, y: frame3.y, roll: frame3.roll * 0.6, sx: s * turn / sy, sy: s * sy };
+}
+
+// src/client/avatar/live.js
+var marks = /* @__PURE__ */ new Set();
+var frame = 0;
+var timer = 0;
+var looping = false;
+var lastInput = typeof performance === "undefined" ? 0 : performance.now();
+var resting = false;
+var dozing = false;
+var watching = false;
+var restTimer = 0;
+var observer = null;
+var settingsObserver = null;
+var reduceQuery = null;
+var shownSettings = "";
+var shownDark = null;
+var themeEpoch = 0;
+var pointer = null;
+var aimed = true;
+var followers = 0;
+function motionSettings() {
+  const tier = typeof document === "undefined" ? void 0 : document.body?.dataset?.btMotion;
+  return {
+    tier: tier === "quiet" || tier === "lively" ? tier : "normal",
+    effects: reducedMotion() ? "off" : reducedEffects() ? "reduced" : "full"
+  };
+}
+function now() {
+  return performance.now();
+}
+function hasVisibleFollower() {
+  if (followers <= 0) return false;
+  for (const mark2 of marks) if (mark2.follow && mark2.visible) return true;
+  return false;
+}
+function hasVisibleMark() {
+  for (const mark2 of marks) if (mark2.visible) return true;
+  return false;
+}
+function pauseLoop() {
+  if (frame) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+  if (timer) {
+    clearTimeout(timer);
+    timer = 0;
+  }
+}
+function kick() {
+  if (frame || looping || marks.size === 0 || document.hidden === true || !hasVisibleMark()) return;
+  if (timer) {
+    clearTimeout(timer);
+    timer = 0;
+  }
+  frame = requestAnimationFrame(loop);
+}
+function loop(time) {
+  frame = 0;
+  looping = true;
+  let soonest = Infinity;
+  const hidden = document.hidden === true;
+  try {
+    if (!aimed && !hidden) aim();
+    for (const mark2 of marks) {
+      if (hidden || !mark2.visible) continue;
+      soonest = Math.min(soonest, mark2.step(time));
+    }
+  } finally {
+    looping = false;
+  }
+  if (hidden || marks.size === 0 || !hasVisibleMark()) {
+    pauseLoop();
+    return;
+  }
+  if (soonest <= 0.03) frame = requestAnimationFrame(loop);
+  else if (Number.isFinite(soonest)) timer = setTimeout(() => {
+    timer = 0;
+    kick();
+  }, Math.min(soonest * 1e3, 6e4));
+}
+function onPointer(event) {
+  onInput();
+  if (pointer && pointer.x === event.clientX && pointer.y === event.clientY) return;
+  pointer = { x: event.clientX, y: event.clientY };
+  aimed = false;
+  if (hasVisibleFollower()) kick();
+}
+function onPointerLeave() {
+  pointer = null;
+  aimed = false;
+  if (hasVisibleFollower()) kick();
+}
+function onResize() {
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  let changed = false;
+  for (const mark2 of marks) {
+    if (!mark2.canvas) continue;
+    const px = Math.round(mark2.size * (1 + MARGIN * 2) * dpr);
+    if (mark2.canvas.width !== px) {
+      mark2.resize();
+      changed = true;
+    }
+  }
+  if (pointer && hasVisibleFollower()) {
+    aimed = false;
+    changed = true;
+  }
+  if (changed) kick();
+}
+function aim() {
+  aimed = true;
+  const boxes = [];
+  for (const mark2 of marks) {
+    if (!mark2.follow || !mark2.visible || !mark2.host.isConnected) continue;
+    if (pointer && !mark2.engine.follows) continue;
+    boxes.push([mark2, pointer ? mark2.host.getBoundingClientRect() : null]);
+  }
+  for (const [mark2, box] of boxes) {
+    const r = box ? Math.max(box.width / 2, 1) : 1;
+    mark2.engine.gaze(box && { x: (pointer.x - box.left - r) / r, y: (pointer.y - box.top - box.height / 2) / r });
+    mark2.dirty = true;
+  }
+}
+function onInput() {
+  lastInput = now();
+  if (resting || dozing) {
+    resting = false;
+    dozing = false;
+    for (const mark2 of marks) {
+      mark2.engine.rest(false);
+      mark2.engine.doze(false);
+      mark2.dirty = true;
+    }
+    kick();
+  }
+}
+function checkRest() {
+  const idle = now() - lastInput;
+  if (!resting && idle >= REST_MS) {
+    resting = true;
+    let woke = false;
+    for (const mark2 of marks) {
+      const wasPetting = !!mark2.engine.petting;
+      mark2.engine.rest(true);
+      if (wasPetting) {
+        mark2.dirty = true;
+        woke = true;
+      }
+    }
+    if (woke) kick();
+  }
+  if (!dozing && idle >= DOZE_MS) {
+    dozing = true;
+    let woke = false;
+    for (const mark2 of marks) {
+      if (mark2.engine.live && mark2.engine.tier === "lively") {
+        const before = mark2.engine.state;
+        mark2.engine.doze(true);
+        if (mark2.engine.state !== before) {
+          mark2.dirty = true;
+          woke = true;
+        }
+      }
+    }
+    if (woke) kick();
+  }
+}
+function onVisibility() {
+  if (document.hidden === true) {
+    pauseLoop();
+    return;
+  }
+  for (const mark2 of marks) mark2.sync();
+  kick();
+}
+function onSettings() {
+  const settings = motionSettings();
+  const key = `${settings.tier}|${settings.effects}`;
+  const dark = document.body?.hasAttribute("data-ds-dark-theme") === true;
+  if (key === shownSettings && dark === shownDark) return;
+  if (dark !== shownDark) themeEpoch += 1;
+  shownSettings = key;
+  shownDark = dark;
+  aimed = false;
+  for (const mark2 of marks) {
+    mark2.engine.setOptions(settings);
+    mark2.dirty = true;
+  }
+  kick();
+}
+var INPUTS2 = ["pointerdown", "keydown", "wheel", "touchstart"];
+function watch() {
+  if (watching) return;
+  watching = true;
+  lastInput = now();
+  resting = false;
+  dozing = false;
+  const settings = motionSettings();
+  shownSettings = `${settings.tier}|${settings.effects}`;
+  shownDark = document.body?.hasAttribute("data-ds-dark-theme") === true;
+  window.addEventListener("pointermove", onPointer, { passive: true, capture: true });
+  window.addEventListener("resize", onResize, { passive: true });
+  for (const type of INPUTS2) window.addEventListener(type, onInput, { passive: true, capture: true });
+  document.documentElement.addEventListener("pointerleave", onPointerLeave);
+  document.addEventListener("visibilitychange", onVisibility);
+  restTimer = setInterval(checkRest, 5e3);
+  if (typeof IntersectionObserver === "function") {
+    observer = new IntersectionObserver((records) => {
+      let becameVisible = false;
+      for (const record of records) {
+        const mark2 = record.target.__btLive;
+        if (!mark2) continue;
+        mark2.visible = record.isIntersecting;
+        if (mark2.visible) {
+          mark2.sync();
+          aimed = false;
+          becameVisible = true;
+        }
+      }
+      if (becameVisible) kick();
+      else if (!hasVisibleMark()) pauseLoop();
+    });
+  }
+  if (typeof MutationObserver === "function" && document.body) {
+    settingsObserver = new MutationObserver(onSettings);
+    settingsObserver.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme", "data-bt-motion", "data-bt-effects"] });
+    settingsObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-bt-effects"] });
+  }
+  reduceQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)") ?? null;
+  reduceQuery?.addEventListener?.("change", onSettings);
+}
+function unwatch() {
+  if (!watching || marks.size > 0) return;
+  watching = false;
+  window.removeEventListener("pointermove", onPointer, { capture: true });
+  window.removeEventListener("resize", onResize);
+  for (const type of INPUTS2) window.removeEventListener(type, onInput, { capture: true });
+  document.documentElement.removeEventListener("pointerleave", onPointerLeave);
+  document.removeEventListener("visibilitychange", onVisibility);
+  pointer = null;
+  clearInterval(restTimer);
+  observer?.disconnect();
+  observer = null;
+  settingsObserver?.disconnect();
+  settingsObserver = null;
+  reduceQuery?.removeEventListener?.("change", onSettings);
+  reduceQuery = null;
+  pauseLoop();
+  stopBuilding();
+}
+var queue = [];
+var jobs = /* @__PURE__ */ new Map();
+var building = false;
+var idleAsk = null;
+var IDLE_WAIT_MS = 300;
+var FORCED_MS = 5;
+var idleSoon = (fn) => {
+  if (typeof window.requestIdleCallback === "function") {
+    const id = window.requestIdleCallback(fn, { timeout: IDLE_WAIT_MS });
+    idleAsk = { cancel: () => window.cancelIdleCallback?.(id) };
+  } else {
+    const id = setTimeout(() => {
+      const start = now();
+      fn({ timeRemaining: () => Math.max(0, 8 - (now() - start)) });
+    }, 16);
+    idleAsk = { cancel: () => clearTimeout(id) };
+  }
+};
+function stopBuilding() {
+  idleAsk?.cancel();
+  idleAsk = null;
+  building = false;
+  if (marks.size === 0) jobs.clear();
+}
+function buildSoon(mark2) {
+  if (!queue.includes(mark2)) queue.push(mark2);
+  if (building) return;
+  building = true;
+  const work = (deadline) => {
+    idleAsk = null;
+    const until = deadline.didTimeout === true ? now() + FORCED_MS : 0;
+    while (now() < until || deadline.timeRemaining() > 2) {
+      const mark3 = queue[0];
+      if (!mark3) {
+        stopBuilding();
+        return;
+      }
+      const { shape } = mark3.look;
+      let job = jobs.get(shape);
+      if (!job) jobs.set(shape, job = rigJob(shape, mark3.def));
+      if (!job()) continue;
+      jobs.delete(shape);
+      for (const waiting of queue.filter((other) => rigReady(other.look.shape, other.def))) {
+        queue.splice(queue.indexOf(waiting), 1);
+        if (marks.has(waiting)) waiting.attachRig();
+      }
+    }
+    if (queue.length === 0) {
+      stopBuilding();
+      return;
+    }
+    idleSoon(work);
+  };
+  idleSoon(work);
+}
+function flatTransform(frame3) {
+  const { x, y, roll, sx, sy } = flatPose(frame3);
+  return `translate(${x.toFixed(2)}%,${y.toFixed(2)}%) rotate(${roll.toFixed(2)}deg) scale(${sx.toFixed(4)},${sy.toFixed(4)})`;
+}
+var LiveMark = class {
+  // host: the mark's element. `look` { shape, color }, `def` its shape (characters.js).
+  // `canvas: false` keeps the flat art and moves it as a whole (an uploaded photo).
+  // `follow`: the eyes and head follow the pointer.
+  constructor(host, { look, def, size, seed, live = false, state = "idle", canvas = true, follow = false } = {}) {
+    this.host = host;
+    this.look = look;
+    this.def = def;
+    this.size = size;
+    this.visible = true;
+    this.dirty = true;
+    this.tickedAt = 0;
+    this.rig = void 0;
+    this.inkEpoch = -1;
+    this.wantsCanvas = canvas;
+    watch();
+    this.engine = new Avatar({ seed, size, live, state: "idle", ...motionSettings() });
+    if (resting) this.engine.rest(true);
+    if (state !== "idle") this.engine.setState(state);
+    this.follow = false;
+    host.__btLive = this;
+    marks.add(this);
+    this.setFollow(follow);
+    observer?.observe(host);
+    if (!canvas) this.attachRig();
+    kick();
+  }
+  attachRig() {
+    if (this.rig !== void 0) return;
+    this.rig = this.wantsCanvas ? rigFor(this.look.shape, this.def) : null;
+    const canvas = this.rig ? document.createElement("canvas") : null;
+    const ctx = canvas?.getContext?.("2d") ?? null;
+    if (!ctx) this.rig = null;
+    if (!this.rig) {
+      this.flat = this.host.firstElementChild;
+      if (this.flat) this.flat.style.transformOrigin = FLAT_ORIGIN;
+      this.dirty = true;
+      kick();
+      return;
+    }
+    canvas.className = "bt-mark-live";
+    canvas.setAttribute("aria-hidden", "true");
+    this.canvas = canvas;
+    this.ctx = ctx;
+    this.resize();
+    this.host.appendChild(canvas);
+    this.host.dataset.live3d = "";
+    this.dirty = true;
+    kick();
+  }
+  // Back to the flat art, for a new shape; the model is built again when it moves.
+  detachRig() {
+    this.rig = void 0;
+    this.canvas?.remove();
+    this.canvas = null;
+    this.ctx = null;
+    this.scratch = null;
+    if (this.flat) {
+      this.flat.style.transform = "";
+      this.flat.style.transformOrigin = "";
+    }
+    this.flat = null;
+    delete this.host.dataset.live3d;
+    const at2 = queue.indexOf(this);
+    if (at2 >= 0) queue.splice(at2, 1);
+  }
+  resize() {
+    if (!this.canvas) return;
+    const dpr = Math.min(3, window.devicePixelRatio || 1);
+    const box = this.size * (1 + MARGIN * 2);
+    const px = Math.round(box * dpr);
+    if (this.canvas.width !== px) {
+      this.canvas.width = px;
+      this.canvas.height = px;
+    }
+    this.canvas.style.width = `${box}px`;
+    this.canvas.style.height = `${box}px`;
+    this.canvas.style.left = `${-this.size * MARGIN}px`;
+    this.canvas.style.top = `${-this.size * MARGIN}px`;
+    this.scale = px / ((1 + MARGIN * 2) * 100);
+    this.dirty = true;
+    kick();
+  }
+  setFollow(on) {
+    if (on === this.follow) return;
+    this.follow = on;
+    followers += on ? 1 : -1;
+    if (on) aimed = false;
+    else this.engine.gaze(null);
+    this.dirty = true;
+    kick();
+  }
+  update({ look, def, size, live, state, follow }) {
+    let changed = false;
+    if (look && (look.shape !== this.look.shape || def !== this.def)) {
+      this.detachRig();
+      this.look = look;
+      this.def = def;
+      this.inkEpoch = -1;
+      if (!this.wantsCanvas) this.attachRig();
+      changed = true;
+    } else if (look && look.color !== this.look.color) {
+      this.look = look;
+      this.inkEpoch = -1;
+      changed = true;
+    }
+    if (size !== void 0 && size !== this.size) {
+      this.size = size;
+      this.engine.setOptions({ size });
+      this.resize();
+      changed = true;
+    }
+    if (live !== void 0 && live !== this.engine.live) {
+      this.engine.setOptions({ live });
+      changed = true;
+    }
+    if (state !== void 0) {
+      const before = this.engine.state;
+      this.engine.setState(state);
+      if (this.engine.state !== before) changed = true;
+    }
+    if (follow !== void 0 && follow !== this.follow) {
+      this.setFollow(follow);
+      changed = true;
+    }
+    if (!changed) return;
+    this.dirty = true;
+    kick();
+  }
+  // Called by the clock: moves on and draws. Returns seconds until it needs a frame.
+  step(time) {
+    const elapsed = this.tickedAt ? Math.max(0, (time - this.tickedAt) / 1e3) : 1 / 60;
+    if (this.engine.settled && !this.dirty && this.tickedAt) {
+      const wait = this.engine.wakeIn();
+      if (wait > elapsed) return wait - elapsed;
+    }
+    if ((this.engine.lod === "chip" || this.engine.resting) && elapsed < 1 / 31 && !this.dirty) return 1 / 30 - elapsed;
+    if (this.rig === void 0 && !(this.engine.atRest && this.engine.wakeIn() > elapsed)) {
+      if (!rigReady(this.look.shape, this.def)) {
+        buildSoon(this);
+        this.tickedAt = 0;
+        return Infinity;
+      }
+      this.attachRig();
+    }
+    this.tickedAt = time;
+    const moving = this.engine.tick(elapsed);
+    if (moving || this.dirty) this.draw();
+    return moving ? 0 : this.engine.wakeIn();
+  }
+  // The clock skipped this mark (hidden, or out of view); start its time again.
+  sync() {
+    this.tickedAt = 0;
+    this.dirty = true;
+  }
+  ink() {
+    if (this.inkEpoch === themeEpoch && this.inkValue) return this.inkValue;
+    const color = this.look.color;
+    let value;
+    if (GRADIENTS[color]) {
+      value = this.ctx.createLinearGradient(18, 10, 78, 92);
+      for (const [offset, stop] of GRADIENTS[color]) value.addColorStop(offset, stop);
+    } else if (isHex(color)) value = color;
+    else value = getComputedStyle(this.host).getPropertyValue(`--bt-ink-${inkName(color)}`).trim() || INKS[inkName(color)][0];
+    this.inkValue = value;
+    this.inkEpoch = themeEpoch;
+    return value;
+  }
+  // The colors a spin's confetti mixes with the body's: the theme's inks.
+  confetti() {
+    if (this.confettiEpoch === themeEpoch && this.confettiValue) return this.confettiValue;
+    const style = getComputedStyle(this.host);
+    this.confettiValue = CONFETTI_INKS.map((name) => style.getPropertyValue(`--bt-ink-${name}`).trim() || INKS[name][0]);
+    this.confettiEpoch = themeEpoch;
+    return this.confettiValue;
+  }
+  draw() {
+    this.dirty = false;
+    if (this.flat) {
+      this.flat.style.transform = flatTransform(this.engine.frame);
+      return;
+    }
+    if (!this.rig || !this.ctx) return;
+    const ctx = this.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    ctx.setTransform(this.scale, 0, 0, this.scale, MARGIN * 100 * this.scale, MARGIN * 100 * this.scale);
+    const shapes = shapesOf(this.rig, this.engine.frame, this.scratch ??= {});
+    drawShapes(ctx, shapes, this.ink(), shapes.accent?.kind === "confetti" ? this.confetti() : void 0);
+  }
+  // Actions, each answered with a frame.
+  act(fn) {
+    fn(this.engine);
+    this.dirty = true;
+    kick();
+  }
+  destroy() {
+    if (this.follow) {
+      this.follow = false;
+      followers -= 1;
+    }
+    this.detachRig();
+    marks.delete(this);
+    observer?.unobserve(this.host);
+    delete this.host.__btLive;
+    if (marks.size === 0) unwatch();
+    else if (!hasVisibleMark()) pauseLoop();
+  }
+};
+
+// src/shared/mark-states.js
+var MARK_STATES = ["idle", "thinking", "searching", "working", "sending", "orbit", "waiting", "background", "alert", "failed", "done", "replied"];
+var RUNNING_STATES = /* @__PURE__ */ new Set(["thinking", "searching", "working", "sending", "orbit", "done"]);
+var BETWEEN = /* @__PURE__ */ new Set(["waiting", "background", "failed", "replied"]);
+var botState = (running, activity, alert, { failed = false, background = false, replied = false } = {}) => running ? MARK_STATES.includes(activity) && !BETWEEN.has(activity) ? activity : "working" : alert ? "alert" : failed ? "failed" : activity === "waiting" ? "waiting" : background ? "background" : replied ? "replied" : "idle";
+var toolState = (name) => /^(message_bot|delegate_work|ask_back|answer_work|cancel_work|note_bot|stop_bot|create_bot|update_bot|create_group|update_group|delete_group|post_to_group)$/.test(name) ? "sending" : /search|fetch|browse|read|grep|glob|list|recall/i.test(name) ? "searching" : "working";
+var avatarBadge = (state, { main = false, admin = false, badge = true } = {}) => !badge ? null : state === "alert" ? "alert" : RUNNING_STATES.has(state) ? "working" : admin ? "admin" : main ? "main" : null;
+var isBrowserHandoff = (hold) => hold?.callId !== void 0;
+var isComputerHandoff = (hold) => hold != null && (hold.by === "bot" || hold.fromBot === true || hold.callId !== void 0 || typeof hold.reason === "string" && hold.reason !== "" && hold.reason !== "takeover");
+
+// src/client/memo.js
+var React = __toESM(require("react"), 1);
+function memo(component, compare, displayName) {
+  if (displayName && component.name !== displayName) {
+    Object.defineProperty(component, "name", { value: displayName, configurable: true });
+  }
+  if (typeof React.memo === "function") {
+    const wrapped = React.memo(component, compare);
+    if (displayName) wrapped.displayName = displayName;
+    return wrapped;
+  }
+  return component;
+}
+function useRosterPick(useRoster, fields) {
+  const prev = React.useRef(null);
+  return useRoster((roster) => {
+    const last = prev.current;
+    if (last !== null && roster !== null && roster !== void 0 && fields.every((key) => last[key] === roster[key])) return last;
+    prev.current = roster;
+    return roster;
+  });
+}
+
+// src/client/mark.js
+var import_react = require("react");
+init_i18n();
+var latestTurnOf = (list, part) => {
+  const outline2 = turnOutlineOf(list, part);
+  return Array.isArray(outline2) && outline2.length > 0 ? outline2.at(-1).turn : void 0;
+};
+function lastTurnFailed(bot, latestTurn) {
+  if (bot === void 0) return false;
+  if (bot.blocked !== void 0) return true;
+  const failure = bot.failures?.[currentPart(bot)];
+  if (failure === void 0) return false;
+  return !(failure.turn >= 1 && latestTurn > failure.turn);
+}
+var useFalse = () => false;
+var hasPendingRequest = (list, matches3 = () => true) => Array.isArray(list) && list.some((entry) => entry?.status === "pending" && matches3(entry));
+function botPendingOf(roster, bot) {
+  if (bot === void 0) return { learning: false, cardApproval: false, question: false };
+  const id = bot.id;
+  const part = currentPart(bot);
+  const learning = (roster?.learning?.[id]?.length ?? 0) > 0;
+  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id], (entry) => entry.roomId === void 0) || hasPendingRequest(roster?.connectorRequests?.[id]) || hasPendingRequest(roster?.mailRequests?.[id]);
+  const question = roster?.questions?.[part] !== void 0 || roster?.views?.[part] !== void 0;
+  return { learning, cardApproval, question };
+}
+function useBotApprovals(botId, useWork, useComputer) {
+  const useReadWork = useWork ?? useFalse;
+  const useReadComputer = useComputer ?? useFalse;
+  const fgTool = useReadWork((work) => botId !== void 0 && (work.approvals ?? []).some((entry) => entry.roomId === void 0 && entry.botId === botId && entry.taskId === void 0 && entry.answerable !== false));
+  const fgComputer = useReadComputer((comp) => botId !== void 0 && Object.values(comp?.asks ?? {}).some((ask) => ask.roomId === void 0 && ask.botId === botId));
+  const bgApproval = useReadWork((work) => botId !== void 0 && (work.approvals ?? []).some((entry) => entry.roomId === void 0 && entry.botId === botId && entry.taskId !== void 0 && entry.answerable !== false));
+  return { fgApproval: fgTool || fgComputer, bgApproval };
+}
+function useBotHandoff(botId, useBrowserHolds, useComputer) {
+  const useReadBrowserHolds = useBrowserHolds ?? useFalse;
+  const useReadComputer = useComputer ?? useFalse;
+  const browserHandoff = useReadBrowserHolds((map) => botId !== void 0 && isBrowserHandoff(map?.[botId]));
+  const computerHandoff = useReadComputer((comp) => botId !== void 0 && isComputerHandoff(comp?.holds?.[botId]));
+  return browserHandoff || computerHandoff;
+}
+function dmMarkState({ running = false, doing, failed = false, background = false, waitingApproval = false, replied = false, fgApproval = false, bgApproval = false, handoff = false, pending = {} }) {
+  const blockingAlert = Boolean(fgApproval || pending.cardApproval || pending.question || handoff);
+  const alert = blockingAlert || Boolean(bgApproval || pending.learning || waitingApproval);
+  const dmDoing = blockingAlert ? "alert" : doing === "alert" ? void 0 : doing;
+  return botState(running, dmDoing, alert, { failed, background, replied });
+}
+var PET_ZONE = ":is(.bt-row,.bt-tile)>:is(.bt-mark,.bt-cluster),.bt-pet-zone";
+function useLive(ref, { look, image, size, state, live, gaze, pokeable, seed }) {
+  const awake = (0, import_react.useRef)(false);
+  if (live || gaze || pokeable || state !== "idle") awake.current = true;
+  const shape = image ? `image:${image}` : look.shape;
+  (0, import_react.useEffect)(() => {
+    const node = ref.current;
+    if (!awake.current || !node) return void 0;
+    const def = image ? void 0 : shapeOf(look.shape);
+    const mark2 = new LiveMark(node, { look: { shape: image ? "image" : shapeId(look.shape), color: look.color }, def, size, seed, live, state, canvas: !image, follow: gaze });
+    const zone = live || pokeable ? node.parentElement?.closest(PET_ZONE) ?? (node.matches(PET_ZONE) ? node : pokeable ? node : null) : null;
+    const enter = (event) => {
+      const box = node.getBoundingClientRect();
+      mark2.act((engine) => engine.pet(true, event.clientX < box.left + box.width / 2 ? -1 : 1));
+    };
+    const leave = () => mark2.act((engine) => engine.pet(false));
+    zone?.addEventListener("pointerenter", enter);
+    zone?.addEventListener("pointerleave", leave);
+    return () => {
+      zone?.removeEventListener("pointerenter", enter);
+      zone?.removeEventListener("pointerleave", leave);
+      mark2.destroy();
+    };
+  }, [awake.current, shape]);
+  (0, import_react.useEffect)(() => {
+    ref.current?.__btLive?.update({ look: image ? void 0 : { shape: shapeId(look.shape), color: look.color }, def: image ? void 0 : shapeOf(look.shape), size, live, state, follow: gaze });
+  }, [look.color, size, live, state, gaze]);
+}
+var sameLook = (a, b2) => a === b2 || a?.shape === b2?.shape && a?.color === b2?.color && a?.image === b2?.image;
+var sameBotLook = (a, b2) => a === b2 || a?.id === b2?.id && a?.color === b2?.color && a?.avatar?.shape === b2?.avatar?.shape && a?.avatar?.color === b2?.avatar?.color && a?.avatar?.image === b2?.avatar?.image;
+var BotMark = memo(function BotMark2({ bot, look: given, size = 36, state = "idle", live = false, gaze = false, pokeable = false, label }) {
+  const look = given ?? lookOf(bot);
+  const ref = (0, import_react.useRef)(null);
+  const maskId = (0, import_react.useRef)("");
+  if (maskId.current === "") maskId.current = `bt-mark-${nextMarkSerial()}`;
+  const [broken, setBroken] = (0, import_react.useState)("");
+  const image = look.image && look.image !== broken ? look.image : void 0;
+  const markState = MARK_STATES.includes(state) ? state : "idle";
+  useLive(ref, { look, image, size, state: markState, live, gaze, pokeable, seed: fnv1a(String(bot?.id ?? look.shape)) });
+  const common = {
+    ref,
+    className: "bt-mark",
+    "data-shape": image ? "image" : shapeId(look.shape),
+    "data-state": markState,
+    "data-live": live ? "" : void 0,
+    "data-poke": pokeable ? "" : void 0,
+    style: { width: size, height: size },
+    role: label ? "img" : void 0,
+    "aria-label": label,
+    "aria-hidden": label ? void 0 : true,
+    onClick: pokeable ? () => ref.current?.__btLive?.act((engine) => engine.poke()) : void 0
+  };
+  if (image) return (0, import_react.createElement)("span", common, (0, import_react.createElement)("img", { className: "bt-mark-img", src: image, alt: "", draggable: false, onError: () => setBroken(image) }));
+  const box = shapeOf(look.shape).size;
+  return (0, import_react.createElement)("span", common, (0, import_react.createElement)("svg", { viewBox: `0 0 ${box} ${box}`, dangerouslySetInnerHTML: { __html: characterMarkup(look.shape, look.color).replaceAll(MASK_ID, maskId.current) } }));
+}, (a, b2) => sameBotLook(a.bot, b2.bot) && sameLook(a.look, b2.look) && a.size === b2.size && a.state === b2.state && a.live === b2.live && a.gaze === b2.gaze && a.pokeable === b2.pokeable && a.label === b2.label, "BotMark");
+function StarIcon({ size = 8 }) {
+  return (0, import_react.createElement)(
+    "svg",
+    { width: size, height: size, viewBox: "0 0 10 10", "aria-hidden": true },
+    (0, import_react.createElement)("path", { d: "M5 .6l1.3 2.8 3 .3-2.3 2 .7 3L5 7.2 2.3 8.7l.7-3L.7 3.7l3-.3z", fill: "#fff" })
+  );
+}
+function AdminStar() {
+  return (0, import_react.createElement)("span", { className: "bt-admin-star", role: "img", "aria-label": t("Admin") }, (0, import_react.createElement)(StarIcon, { size: 7 }));
+}
+function MainStar() {
+  return (0, import_react.createElement)(
+    "svg",
+    { viewBox: "0 0 20 20", "aria-hidden": true },
+    (0, import_react.createElement)("path", { d: "M10 2.4l2.29 5.04 5.51.63-4.09 3.74 1.11 5.42L10 14.5l-4.82 2.73 1.11-5.42L2.2 8.07l5.51-.63z" })
+  );
+}
+var AFTER_WORK = /* @__PURE__ */ new Set(["idle", "replied"]);
+var NOT_WORK = /* @__PURE__ */ new Set(["alert", "failed"]);
+function useSettled(state, id) {
+  const after = AFTER_WORK.has(state);
+  const before = (0, import_react.useRef)({ state, id });
+  const [settled, setSettled] = (0, import_react.useState)(false);
+  (0, import_react.useEffect)(() => {
+    const was = before.current;
+    before.current = { state, id };
+    if (was.id !== id || !after) {
+      setSettled(false);
+      return void 0;
+    }
+    if (AFTER_WORK.has(was.state) || NOT_WORK.has(was.state)) return void 0;
+    setSettled(true);
+    const timer3 = setTimeout(() => setSettled(false), 1800);
+    return () => clearTimeout(timer3);
+  }, [after, id]);
+  (0, import_react.useEffect)(() => {
+    if (!after) before.current = { state, id };
+  });
+  return settled;
+}
+var BotAvatar = memo(function BotAvatar2({ bot, size, state = "idle", main, admin, badge = true, live = true, gaze = false, pokeable = false }) {
+  const settled = useSettled(state, bot?.id);
+  if (bot === void 0) return (0, import_react.createElement)(BotMark, { size });
+  const badgeKind = avatarBadge(state, { main, admin, badge });
+  return (0, import_react.createElement)(
+    "span",
+    { className: "bt-mark", style: { width: size, height: size, "--bt-size": `${size}px` } },
+    (0, import_react.createElement)(BotMark, { bot, size, state: settled ? "done" : state, live, gaze, pokeable }),
+    badgeKind === "working" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-working", "aria-label": t("Working"), role: "img" }) : null,
+    badgeKind === "alert" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-alert", "aria-label": t("Waiting for your answer"), role: "img" }, "?") : null,
+    badgeKind === "admin" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-admin", "aria-label": t("Admin"), role: "img" }, (0, import_react.createElement)(StarIcon)) : null,
+    badgeKind === "main" ? (0, import_react.createElement)("span", { className: "bt-badge bt-badge-main", "aria-label": t("Main Bot"), role: "img" }, (0, import_react.createElement)(MainStar)) : null
+  );
+}, (a, b2) => sameBotLook(a.bot, b2.bot) && a.size === b2.size && a.state === b2.state && a.main === b2.main && a.admin === b2.admin && a.badge === b2.badge && a.live === b2.live && a.gaze === b2.gaze && a.pokeable === b2.pokeable, "BotAvatar");
+function clusterSeats(count, frame3) {
+  if (count === 1) return [[0, 0, frame3]];
+  if (count === 2) return [[0, 0, frame3 * 2 / 3], [frame3 / 3, frame3 / 3, frame3 * 2 / 3]];
+  if (count === 3) {
+    const size = frame3 * 5 / 9;
+    const rest = frame3 - size;
+    return [[rest / 2, 0, size], [0, rest, size], [rest, rest, size]];
+  }
+  const half = frame3 / 2;
+  return [[0, 0, half], [half, 0, half], [0, half, half], [half, half, half]];
+}
+function sameRoomAvatar(a, b2) {
+  if (a.size !== b2.size || a.room?.id !== b2.room?.id || a.room?.avatar?.image !== b2.room?.avatar?.image) return false;
+  const am = a.room?.members ?? [];
+  const bm = b2.room?.members ?? [];
+  const aById = a.roster?.byId;
+  const bById = b2.roster?.byId;
+  let ai = 0;
+  let bi = 0;
+  let visible = 0;
+  for (; ; ) {
+    let aBot;
+    while (ai < am.length && !(aBot = aById?.[am[ai]])) ai += 1;
+    let bBot;
+    while (bi < bm.length && !(bBot = bById?.[bm[bi]])) bi += 1;
+    const aDone = ai >= am.length;
+    const bDone = bi >= bm.length;
+    if (aDone !== bDone) return false;
+    if (aDone) return true;
+    if (visible < 4 && !sameBotLook(aBot, bBot)) return false;
+    visible += 1;
+    ai += 1;
+    bi += 1;
+  }
+}
+var RoomAvatar = memo(function RoomAvatar2({ room: room2, roster, size = 36 }) {
+  const [broken, setBroken] = (0, import_react.useState)("");
+  const image = room2.avatar?.image;
+  if (image && image !== broken) return (0, import_react.createElement)(
+    "span",
+    { className: "bt-mark", style: { width: size, height: size }, "aria-hidden": true },
+    (0, import_react.createElement)("img", { className: "bt-mark-img", src: image, alt: "", draggable: false, onError: () => setBroken(image) })
+  );
+  const members = room2.members.map((id) => roster.byId[id]).filter(Boolean);
+  const people = members.length === 1 ? [members[0], null] : members;
+  const seat = (bot, seatSize, key) => bot ? (0, import_react.createElement)(BotMark, { key, bot, size: seatSize }) : (0, import_react.createElement)("span", { key, className: "bt-cluster-you", style: { width: seatSize * 0.92, height: seatSize * 0.92, margin: seatSize * 0.04 } });
+  if (people.length === 0) return (0, import_react.createElement)(BotMark, { size });
+  if (size <= 20 && people.length > 1) {
+    return (0, import_react.createElement)(
+      "span",
+      { className: "bt-stack", style: { "--bt-stack-size": `${size}px` } },
+      people.slice(0, 3).map((bot, index) => seat(bot, size, bot?.id ?? `you-${index}`)),
+      people.length > 3 ? (0, import_react.createElement)("span", { className: "bt-stack-more" }, `+${people.length - 3}`) : null
+    );
+  }
+  const seats = clusterSeats(Math.min(people.length, 4), size);
+  const overflow = people.length > 4 ? people.length - 3 : 0;
+  const gap = size / 14;
+  const rings = seats.map(([x, y, s]) => ({ cx: x + s / 2, cy: y + s / 2, r: s * 0.48 + gap }));
+  return (0, import_react.createElement)(
+    "span",
+    { className: "bt-cluster", style: { width: size, height: size } },
+    seats.map(([x, y, s], index) => {
+      const holes2 = rings.slice(index + 1).filter((ring) => Math.hypot(ring.cx - x - s / 2, ring.cy - y - s / 2) < ring.r + s * 0.46).map((ring) => `radial-gradient(circle at ${ring.cx - x}px ${ring.cy - y}px,transparent ${ring.r}px,#000 ${ring.r + 0.5}px)`);
+      const style = { left: x, top: y, width: s, height: s };
+      if (holes2.length > 0) Object.assign(style, { WebkitMaskImage: holes2.join(","), maskImage: holes2.join(","), WebkitMaskComposite: "source-in", maskComposite: "intersect" });
+      if (overflow > 0 && index === 3) {
+        return (0, import_react.createElement)("span", { key: "more", className: "bt-cluster-more", style: { ...style, width: s * 0.92, height: s * 0.92, margin: s * 0.04, fontSize: Math.max(8, Math.round(s * 0.36)) } }, `+${overflow}`);
+      }
+      const bot = people[index];
+      return (0, import_react.createElement)("span", { key: bot?.id ?? "you", style }, seat(bot, s));
+    })
+  );
+}, sameRoomAvatar, "RoomAvatar");
+
 // src/client/team-core/sessions.js
-init_mark();
-init_text();
 var EMPTY_PENDING = Object.freeze([]);
 var EMPTY_TURN_FACTS = Object.freeze({ turns: void 0, openTurn: void 0 });
 var MAX_CONFIRMED_USERS = 512;
@@ -35082,7 +34818,6 @@ function orderConversations(entries2, activityOf) {
 }
 
 // src/client/team-core/feed.js
-init_text();
 var DEFAULT_RECONNECT_NOTICE_MS = 2e3;
 function createFeedController({
   store,
@@ -36532,8 +36267,6 @@ function dropSession(tabKey, sessionId) {
 
 // src/client/team-core/actions.js
 init_i18n();
-init_mark();
-init_text();
 function sectionFoldWrites() {
   const saved = /* @__PURE__ */ new Map();
   return {
@@ -38072,8 +37805,6 @@ var REPLY_FACES = [["normal", FONT_FILES.latin], ["italic", FONT_FILES.latinItal
 ]));
 
 // src/client/themes.js
-init_inks2();
-init_characters2();
 var fontFace = ({ file, style, weight, range }) => `@font-face{font-family:"${REPLY_FAMILY}";src:url(${FONT_ROUTE}/${file}) format("woff2");font-style:${style};font-weight:${weight};font-display:swap;unicode-range:${FONT_RANGES[range]}}`;
 var SERIF_REPLIES = `${REPLY_FACES.map(fontFace).join("\n")}
 .bt-look-bot,.bt-model-dock .bt-bubble,.bt-bubble .bt-md,.bt-bubble .bt-md :is(h1,h2,h3,h4,h5,h6,th,td){font-family:var(--bt-reply-font,"${REPLY_FAMILY}","Source Han Serif SC","Noto Serif CJK SC","Songti SC"),var(--bt-reply-font-default,sans-serif)}`;
@@ -38692,7 +38423,6 @@ function mountUserStylesheet(doc, css) {
 }
 
 // src/client/appearance.js
-init_lru2();
 var DENSITY = {
   compact: `.bt-row{min-height:44px;padding:5px 8px}
 .bt-rail .bt-row{width:48px;height:48px;min-height:48px}
@@ -39230,7 +38960,6 @@ function messageJumpStep({ row, waiting, failed, cursor }, triedCursors) {
 
 // src/client/motion.js
 var import_react2 = require("react");
-init_effects();
 var noHover = () => window.matchMedia?.("(hover: none)").matches === true;
 var viewBottom = () => window.visualViewport ? window.visualViewport.height + window.visualViewport.offsetTop : window.innerHeight;
 function useViewport(enabled = true) {
@@ -39873,9 +39602,6 @@ function installCompiledStyles(source, tag) {
 }
 
 // src/client/styles.js
-init_inks2();
-init_characters2();
-init_text();
 var SHELL_CSS = `
 body{--bt-im-telegram:#229ed9;--bt-im-weixin:#07c160;--bt-im-feishu:#3370ff;--bt-im-dingtalk:#1e88e5;--bt-im-wecom:#0082ef;--bt-im-qq:#e03e3e;--bt-im-discord:#5865f2;--bt-im-slack:#4a154b;--bt-im-mark-ink:#ffffff;--bt-qr-paper:#ffffff;--bt-qr-ink:#141414;--bt-ink:#141414;--bt-danger:#e02135;--bt-warn:#8a5a00;--bt-ink-2:rgba(20,20,20,.6);--bt-ink-3:rgba(20,20,20,.36);--bt-bubble:#eeeeee;--bt-sidebar:#f7f7f7;--bt-main:#fcfcfc;--bt-line:rgba(20,20,20,.08);--bt-line-2:rgba(20,20,20,.15);--bt-line-weak:rgba(20,20,20,.1);--bt-hover:rgba(119,119,119,.09);--bt-active:rgba(119,119,119,.17);--bt-card:#ffffff;--bt-accent:#4d6bfe;--bt-green:#00c972;--bt-star:#ff9800;--bt-user:#070707;--bt-user-ink:#fcfcfc;--bt-tag-bg:rgba(20,20,20,.06);--bt-tag-ink:rgba(20,20,20,.56);--bt-knob:#ffffff;--bt-seg-track:var(--bt-hover);--bt-seg-thumb:var(--bt-card);--bt-seg-shadow:0 1px 3px rgba(0,0,0,.08);--bt-palette-scrim:rgba(0,0,0,.28);--bt-cli-tile:#ffffff;--bt-glass-bg:color-mix(in srgb,var(--bt-main) 78%,transparent);--bt-glass-border:rgba(255,255,255,.72);--bt-glass-rim:rgba(20,20,20,.09);--bt-glass-shadow:0 8px 28px -6px rgba(0,0,0,.08),0 2px 6px -1px rgba(0,0,0,.04),inset 0 1px 0 rgba(255,255,255,.82);--bt-island-rim:rgba(255,255,255,.92);--bt-island-shadow:0 22px 54px -16px rgba(15,23,42,.15),0 6px 20px -6px rgba(15,23,42,.07),0 0 0 .5px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,1),inset 0 -1px 0 rgba(15,23,42,.04);--bt-island-sheen:linear-gradient(180deg,rgba(255,255,255,.55) 0%,rgba(255,255,255,.06) 34%,transparent 60%);--bt-island-well:rgba(20,20,20,.045);--bt-island-well-focus:rgba(255,255,255,.92);--bt-island-btn:rgba(255,255,255,.75);--bt-island-btn-hover:rgba(20,20,20,.07);--bt-island-btn-shadow:0 2px 8px -2px rgba(0,0,0,.22);--bt-dialog-shadow:0 28px 90px -12px rgba(0,0,0,.22),0 8px 24px -4px rgba(0,0,0,.08),inset 0 1px 0 rgba(255,255,255,.78);--bt-card-shadow:0 1px 2px rgba(20,20,20,.03),inset 0 1px 0 rgba(255,255,255,.65);--bt-btn-shadow:0 1px 2px rgba(20,20,20,.04);--bt-nav-thumb-bg:color-mix(in srgb,var(--bt-accent) 10%,var(--bt-card));--bt-nav-thumb-shadow:0 1px 2px rgba(20,20,20,.07),inset 0 0 0 .5px color-mix(in srgb,var(--bt-accent) 22%,var(--bt-line-2));--bt-select-arrow:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23888' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");--bt-accent-soft:color-mix(in srgb,var(--bt-accent) 14%,transparent);--bt-danger-soft:color-mix(in srgb,var(--bt-danger) 14%,transparent);--bt-danger-glow:color-mix(in srgb,var(--bt-danger) 24%,transparent);-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;--bt-font:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);--bt-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
 /* iOS waits out a double-tap zoom on buttons; the plugin's own controls never zoom. */
@@ -43790,7 +43516,6 @@ function installDshAdapter(doc = document, subscribeCovered) {
 var import_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // src/client/sidebar-order.js
-init_text();
 function orderedTeamEntries(roster, updatedAtOf) {
   const entries2 = [
     ...(roster.bots ?? []).filter((bot) => bot.id !== roster.mainBotId).map((item) => ({ kind: "bot", item })),
@@ -43887,7 +43612,6 @@ var AGENT_LOGOS = {
 };
 
 // src/shared/agent-routes.js
-init_inks();
 var PREFIX = "local-";
 var CUSTOM_PREFIX = `${PREFIX}acp-`;
 var PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -43964,7 +43688,6 @@ function agentAvatar(engine) {
 
 // src/client/agent-badge.js
 var import_react12 = require("react");
-init_inks2();
 var badgeColor = (hex) => {
   const full2 = `#${String(hex ?? "").replace(/^#/, "")}`;
   return isHex(full2) && luminance(full2) < 0.05 ? "var(--bt-ink, currentColor)" : full2;
@@ -44300,7 +44023,6 @@ var ReaderIcon = lineIcon2(["M10 6.2C8.6 5 6.6 4.6 4 4.8v9.4c2.6-.2 4.6.2 6 1.4"
 
 // src/client/side-app-card.js
 var import_react16 = require("react");
-init_text();
 init_i18n();
 var APPS = { open_canvas: { app: "canvas", Icon: CanvasIcon, name: "Canvas app" }, open_reader: { app: "reader", Icon: ReaderIcon, name: "Reader app" } };
 var isOpenTool = (tool) => Object.hasOwn(APPS, tool);
@@ -44330,8 +44052,6 @@ function SideAppCard({ tool, done, isError, content, arg, sessionId, actions }) 
 
 // src/client/goal.js
 var import_react17 = require("react");
-init_mark();
-init_inks2();
 init_icons();
 init_i18n();
 var REPORTED = /* @__PURE__ */ new Set(["reported", "done"]);
@@ -48153,13 +47873,9 @@ var HANDOFF_CSS = `
 
 // src/client/computer.js
 var import_react30 = require("react");
-init_mark();
 init_card();
 init_approval_card();
-init_characters2();
-init_inks2();
 init_i18n();
-init_text();
 var LEVELS = [
   ["off", "Off"],
   ["view", "View only"],
@@ -49066,8 +48782,6 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 // src/client/secret-card.js
 var import_react33 = require("react");
 init_icons();
-init_mark();
-init_text();
 init_i18n();
 init_card();
 var MIN_VALUE = 4;
@@ -49957,11 +49671,8 @@ var SECRET_CSS = `
 // src/client/model-menu.js
 var import_react34 = require("react");
 var import_react_dom4 = require("react-dom");
-init_text();
 init_icons();
-init_mark();
 init_i18n();
-init_memo();
 init_card();
 var MAX_EFFORT_CACHE = 200;
 function groupModels(models2) {
@@ -52147,7 +51858,6 @@ var FOLDER_CSS = `
 
 // src/client/schedules.js
 var import_react38 = require("react");
-init_mark();
 init_icons();
 init_i18n();
 var POLL_MS = 3e4;
@@ -53214,8 +52924,6 @@ var import_react41 = require("react");
 init_overlay_hooks();
 init_icons();
 init_i18n();
-init_text();
-init_memo();
 var POLL_MS2 = 1500;
 var MENU_EXIT_MS3 = 120;
 var MOVE_MENU_GAP = 12;
@@ -54006,9 +53714,7 @@ function parseVscodeTheme(text, fallbackLabel = "VS Code theme") {
 // src/client/appearance-page.js
 var import_react42 = require("react");
 var import_react_dom7 = require("react-dom");
-init_inks2();
 init_icons();
-init_mark();
 init_popup_ownership();
 init_overlay_hooks();
 init_i18n();
@@ -55117,10 +54823,7 @@ function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled 
 
 // src/client/bot-settings.js
 var import_react45 = require("react");
-init_inks2();
-init_characters2();
 init_icons();
-init_mark();
 init_i18n();
 init_overlay_hooks();
 var capitalize2 = (word) => word[0].toUpperCase() + word.slice(1);
@@ -55751,11 +55454,9 @@ var MARKS = {
 
 // src/client/connectors.js
 var import_react47 = require("react");
-init_text();
 init_i18n();
 init_icons();
 init_overlay_hooks();
-init_memo();
 var TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
 function ConnectorMark({ connector }) {
   const Mark = MARKS[connector.id];
@@ -56667,10 +56368,8 @@ function isConsecutiveRecoverableCode(code, status) {
 
 // src/client/turn-error.js
 var import_react48 = require("react");
-init_text();
 init_icons();
 init_i18n();
-init_memo();
 var OFFICIAL = "deepseek-official";
 var ACCOUNT = "deepseek-account";
 var TOP_UP_URL = "https://platform.deepseek.com/top_up";
@@ -57270,8 +56969,6 @@ function metaToolTextName(text) {
 // src/client/fold.js
 var import_react49 = require("react");
 init_i18n();
-init_mentions();
-init_assistant_text();
 var FOLD_AT = { chars: 1500, lines: 25 };
 var FOLD_HUGE = { chars: 2e4, lines: Infinity };
 var ALWAYS = { chars: -1, lines: 0 };
@@ -58066,7 +57763,6 @@ function withBtwRows(items, cards) {
 var import_react52 = require("react");
 init_i18n();
 init_icons();
-init_text();
 var EMPTY_TURN_FACTS2 = { turns: void 0, openTurn: void 0 };
 var EMPTY_CARDS = [];
 function failureText2(card) {
@@ -58216,14 +57912,10 @@ async function* fileChunks(call2, target) {
 // src/client/user-message.js
 var import_react53 = require("react");
 var import_react_dom9 = require("react-dom");
-init_mentions();
-init_mark();
 init_icons();
 init_i18n();
-init_memo();
 init_overlay_hooks();
 init_popup_ownership();
-init_text();
 var EMPTY_REVEALED_SECRETS = /* @__PURE__ */ new Set();
 var projects = typeof import_dsh_client_ui_primitives.projectUserText === "function";
 var canDrawUserMessages = (drawsUserContent = false) => projects || drawsUserContent;
@@ -58768,14 +58460,10 @@ body:not([data-bt-layout=flat]) .bt-group-msg>.bt-pfiles{margin-left:30px}
 // src/client/cells.js
 var import_react54 = require("react");
 var import_react_dom10 = require("react-dom");
-init_inks2();
-init_text();
 init_icons();
-init_mark();
 init_i18n();
 init_overlay_hooks();
 init_popup_ownership();
-init_memo();
 var useNullUi = () => null;
 var EMPTY_PICKED = [];
 var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs"];
@@ -61018,7 +60706,7 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
   }, [approvalIds, allApprovals]);
   useShownCards(actions, sessionId, drawn.filter((call2) => (CARDS.has(toolName(call2)) || isComputerCall(toolName(call2))) && call2.callId).map((call2) => call2.callId));
   const approvalCards = approvals.map((approval) => safeRenderCard(
-    () => (0, import_react54.createElement)(InlineToolApproval, { approval, bot: approval.botId ? roster?.byId?.[approval.botId] ?? null : null, sessionId, actions, readOnly: Boolean(roster?.readOnly) }),
+    () => (0, import_react54.createElement)(InlineToolApproval, { approval, sessionId, actions, readOnly: Boolean(roster?.readOnly) }),
     { key: `approval:${approval.id}`, name: "approval", resetKey: `${sessionId ?? ""}:${approval.id}`, actions }
   ));
   if (drawn.length === 0) return approvalCards.length > 0 ? (0, import_react54.createElement)(import_react54.Fragment, null, approvalCards) : (0, import_react54.createElement)(CellEmpty);
@@ -61033,7 +60721,7 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
   }), approvalCards);
 }
 var approvalCardModule = null;
-function InlineToolApproval({ approval, bot, sessionId, actions, readOnly }) {
+function InlineToolApproval({ approval, sessionId, actions, readOnly }) {
   const [mod, setMod] = (0, import_react54.useState)(approvalCardModule);
   (0, import_react54.useEffect)(() => {
     if (mod) return void 0;
@@ -61053,7 +60741,7 @@ function InlineToolApproval({ approval, bot, sessionId, actions, readOnly }) {
     return () => actions.noteCards(sessionId, [callId], -1);
   }, [mod, actions, sessionId, callId]);
   if (!mod) return null;
-  return (0, import_react54.createElement)("div", { className: "bt-q-inline" }, (0, import_react54.createElement)(mod.ToolApprovalCard, { approval, actions, bot, readOnly, shortcuts: true }));
+  return (0, import_react54.createElement)("div", { className: "bt-q-inline" }, (0, import_react54.createElement)(mod.ToolApprovalCard, { approval, actions, readOnly, shortcuts: true }));
 }
 function approvalIdsForCalls(approvals, sessionId, callKey, turn) {
   if (!Array.isArray(approvals) || !sessionId || !callKey) return "";
@@ -61064,7 +60752,6 @@ function approvalIdsForCalls(approvals, sessionId, callKey, turn) {
 // src/client/activity-row.js
 var import_react55 = require("react");
 var import_react_dom11 = require("react-dom");
-init_mark();
 init_i18n();
 var PHRASE_HOLD_MS = 800;
 var STREAM_PAUSE_MS = 3e3;
@@ -61459,13 +61146,7 @@ function statusFacts(bot, work, roster, { running = false } = {}) {
 // src/client/sidebar.js
 var import_react58 = require("react");
 var import_react_dom12 = require("react-dom");
-init_memo();
-init_inks2();
-init_text();
 init_icons();
-init_characters2();
-init_mark();
-init_mark();
 init_i18n();
 init_overlay_hooks();
 var MAX_COLLAPSE_RETRIES = 3;
@@ -63331,7 +63012,6 @@ function summarizeModelChange(results) {
 
 // src/client/bot-models-page.js
 var import_react59 = require("react");
-init_mark();
 init_icons();
 init_i18n();
 var modelLine = (bot, roster) => {
@@ -64491,7 +64171,6 @@ function settingsPreferences(ctx) {
 
 // src/client/shortcuts-model.js
 init_enter_key();
-init_text();
 var STORAGE_KEY = "ds-bot.shortcuts.v1";
 function isMacPlatform() {
   if (typeof navigator === "undefined") return false;
@@ -65144,8 +64823,6 @@ function visibleClassicSessions(roster, sessionsById = {}) {
 var import_react63 = require("react");
 init_i18n();
 init_icons();
-init_mark();
-init_characters2();
 var CHEER_MS = 1800;
 var starCount = (count) => new Intl.NumberFormat(dateLocale(), { notation: "compact", maximumFractionDigits: 1 }).format(count);
 function botHint(update) {
@@ -67101,7 +66778,6 @@ function browserPaneMode(browserSlot, hold = null) {
 
 // src/client/browser-settings.js
 var import_react67 = require("react");
-init_mark();
 init_icons();
 init_i18n();
 var ACTIONS = [["post", "Post"], ["upload", "Upload"], ["download", "Download"], ["delete", "Delete"]];
@@ -67991,12 +67667,9 @@ var CONNECTORS_PAGE_CSS = `
 
 // src/client/create-bot.js
 var import_react70 = require("react");
-init_mark();
-init_characters2();
 init_icons();
 init_overlay_hooks();
 init_i18n();
-init_mentions();
 var pick = (list) => list[Math.floor(Math.random() * list.length)];
 var randomLook = (avoid = {}) => {
   const shapes = DEFAULT_SHAPES.filter((shape) => shape !== avoid.shape);
@@ -68403,7 +68076,6 @@ var PERMISSION_CSS = `
 // src/client/group-settings.js
 var import_react72 = require("react");
 init_icons();
-init_mark();
 init_i18n();
 var ROOM_MODES = [
   ["admin", "Admin leads", "The admin answers plain messages."],
@@ -70386,7 +70058,6 @@ var stringToBytes = qrcode.stringToBytes;
 // src/client/im-page.js
 var import_react73 = require("react");
 var import_react_dom15 = require("react-dom");
-init_mark();
 init_icons();
 init_i18n();
 var BRAND = { telegram: "telegram", weixin: "wechat", qq: "qq", discord: "discord", slack: "slack" };
@@ -72477,7 +72148,6 @@ function DelayedLoading({ children }) {
 
 // src/client/plugins-page.js
 var import_react79 = require("react");
-init_mark();
 init_icons();
 init_i18n();
 var PREVIEW_COUNT = 6;
@@ -77130,11 +76800,8 @@ var RETRY_EDITOR_CSS = `
 
 // src/client/providers-page.js
 var import_react85 = require("react");
-init_mark();
 init_icons();
-init_effects();
 init_i18n();
-init_lru2();
 var PROTOCOL_NAMES = {
   "openai-completions": "OpenAI Chat Completions",
   "openai-responses": "OpenAI Responses",
@@ -78452,7 +78119,6 @@ function percent2(part, whole2) {
 
 // src/client/settings-overview.js
 var import_react87 = require("react");
-init_mark();
 init_icons();
 init_i18n();
 var TEAM_SLOTS = 6;
@@ -78738,7 +78404,6 @@ function OverviewPage({ roster, actions, run: run2, icons, hasProviders, needsMo
 
 // src/client/settings-palette.js
 var import_react88 = require("react");
-init_mark();
 init_icons();
 init_enter_key();
 init_overlay_hooks();
@@ -79379,14 +79044,10 @@ var SHORTCUTS_PAGE_CSS = `
 
 // src/client/usage-page.js
 var import_react90 = require("react");
-init_characters2();
-init_inks2();
-init_mark();
 init_icons();
 init_i18n();
 init_popup_ownership();
 init_overlay_hooks();
-init_memo();
 var HEAT_WEEKS = 53;
 var TOP_SERIES = 7;
 var RING_R = 42;
@@ -80579,7 +80240,6 @@ button.bt-us-row:hover{background:var(--bt-hover)}
 // src/client/settings.js
 var import_react91 = require("react");
 init_icons();
-init_mark();
 init_overlay_hooks();
 init_i18n();
 init_enter_key();
@@ -82721,11 +82381,9 @@ function selectReleaseNotes(entry, locale = "en") {
 
 // src/client/release-notes-dialog.js
 var import_react92 = require("react");
-init_characters2();
 init_i18n();
 init_icons();
 init_zh_tw();
-init_mark();
 var DEFAULT_RELEASES_URL = "https://github.com/Fei-Craft/DS-Bot/releases";
 function localizeBlock(entry, loc) {
   const picked = selectReleaseNotes(entry, loc);
@@ -82967,10 +82625,7 @@ function notificationRows({ statuses, roster }) {
 }
 
 // src/client/tray-status.js
-init_characters2();
 init_i18n();
-init_lru2();
-init_text();
 var STATE_PRIORITY = { waiting: 3, working: 2, unread: 1, idle: 0 };
 var ICON_CACHE_MAX = 64;
 var ICON_PNG_MAX = 16384;
@@ -84603,12 +84258,10 @@ function proposalCards({ proposals = [], settled = [], failures = {} }) {
 
 // src/client/learning-card.js
 var import_react97 = require("react");
-init_text();
 init_i18n();
 init_icons();
 init_overlay_hooks();
 init_card();
-init_lru2();
 var failedAnswers = /* @__PURE__ */ new Map();
 var MAX_FAILED_ANSWERS = 128;
 var recordFailedAnswer = (proposal, failure) => {
@@ -84951,8 +84604,6 @@ var LEARNING_CSS = `
 
 // src/client/task-board.js
 var import_react98 = require("react");
-init_mark();
-init_text();
 init_i18n();
 var OPEN = ["active", "review", "blocked"];
 var URGENCY = ["blocked", "review", "active"];
@@ -85114,8 +84765,6 @@ var TASK_CSS = `
 
 // src/client/member-status.js
 var import_react99 = require("react");
-init_mark();
-init_inks2();
 init_icons();
 init_approval_card();
 init_i18n();
@@ -85504,9 +85153,7 @@ function TodoIslandPod({ todos, open = false, onToggle }) {
 // src/client/header.js
 var import_react101 = require("react");
 var import_react_dom17 = require("react-dom");
-init_text();
 init_icons();
-init_mark();
 init_i18n();
 var GoArrow = () => (0, import_react101.createElement)("svg", { width: 14, height: 14, viewBox: "-12 -12 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react101.createElement)("path", { d: "M-7 0H7M2 -5L7 0L2 5" }));
 var MEMORY_NOTICE_MS = 3200;
@@ -86224,10 +85871,8 @@ function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
 var import_react102 = require("react");
 var import_react_dom18 = require("react-dom");
 init_icons();
-init_mark();
 init_i18n();
 init_enter_key();
-init_memo();
 var speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition;
 var keepComposerFocus = (event) => event.preventDefault();
 var WORD_EDGE = /[\p{L}\p{N}]/u;
@@ -87068,7 +86713,6 @@ function DraftKeeper({
 
 // src/client/at-menu.js
 init_i18n();
-init_text();
 var BOTS_SOURCE = "ds-bot";
 var CHATS_SOURCE = "ds-bot-chats";
 var ROOM_ALL = ["all", "everyone", "所有人", "全体"];
@@ -87853,9 +87497,7 @@ function fileMentionSource(ctx, sessionId) {
 
 // src/client/palette.js
 var import_react106 = require("react");
-init_text();
 init_icons();
-init_mark();
 init_overlay_hooks();
 init_i18n();
 var PALETTE_EXIT_MS = 160;
@@ -88123,7 +87765,6 @@ var import_react107 = require("react");
 init_i18n();
 init_icons();
 init_overlay_hooks();
-init_text();
 var EXIT_MS = 160;
 var MIN_QUERY = 2;
 var DEBOUNCE_MS = 220;
@@ -88346,8 +87987,6 @@ function GroupSearch({ room: room2, roster, token, actions }) {
 // src/client/group-activity.js
 var import_react108 = require("react");
 init_i18n();
-init_mark();
-init_text();
 var STATUS = {
   starting: "Starting",
   running: "Running",
@@ -88552,7 +88191,6 @@ var PASTE_CSS = `
 // src/client/new-chat.js
 var import_react110 = require("react");
 init_icons();
-init_mark();
 init_overlay_hooks();
 init_i18n();
 init_enter_key();
@@ -88934,11 +88572,9 @@ function inboxSummary(item, t2, nameOf2 = () => void 0) {
 
 // src/client/inbox.js
 var import_react111 = require("react");
-init_mark();
 init_overlay_hooks();
 init_icons();
 init_enter_key();
-init_text();
 init_i18n();
 var NONE4 = [];
 var useNothing = () => void 0;
@@ -89484,9 +89120,6 @@ var INBOX_CSS = `
 
 // src/client/exchange.js
 var import_react113 = require("react");
-init_inks2();
-init_text();
-init_mark();
 init_overlay_hooks();
 init_i18n();
 var SHEET_EXIT_MS = 220;
@@ -89796,9 +89429,7 @@ var createSpeechPlayer = (synthesize) => {
 
 // src/client/voice.js
 var import_react114 = require("react");
-init_text();
 init_icons();
-init_mark();
 init_overlay_hooks();
 init_i18n();
 var plainSpeech = (text) => stripHeader(text).replace(/```[\s\S]*?```/g, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>|~-]+/g, " ").replace(/\s+/g, " ").trim();
@@ -90236,10 +89867,7 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
 
 // src/client/context-menu.js
 var import_react115 = require("react");
-init_inks2();
-init_text();
 init_icons();
-init_mark();
 init_overlay_hooks();
 init_i18n();
 var SECTION_COLORS = ["blue", "orange", "green", "violet", "rose"];
@@ -90703,8 +90331,6 @@ function createFlight(env) {
 // src/client/group-delegations.js
 var import_react116 = require("react");
 init_i18n();
-init_mark();
-init_text();
 var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["done", "failed", "stopped"]);
 var HELD_STATUSES = /* @__PURE__ */ new Set(["paused", "needs_verification"]);
 var RECENT_VISIBLE = 5;
@@ -90828,9 +90454,7 @@ var DELEGATIONS_CSS = `
 
 // src/client/details-drawer.js
 var import_react117 = require("react");
-init_text();
 init_icons();
-init_mark();
 init_overlay_hooks();
 init_i18n();
 var TAB_LABELS = { details: "Details", tasks: "Tasks", browser: "Browser", computer: "Computer" };
@@ -91749,7 +91373,6 @@ function changeRuns(rows2) {
 // src/client/side-file-views.js
 var import_react119 = require("react");
 init_icons();
-init_text();
 init_i18n();
 var MODE_LABELS = {
   canvas: { preview: "Render", source: "Source", diff: "Changes" },
@@ -92575,7 +92198,6 @@ function rectsOverlap(a, b2) {
 // src/client/browser-pane.js
 var import_react122 = require("react");
 var import_react_dom20 = require("react-dom");
-init_mark();
 init_icons();
 init_i18n();
 init_overlay_hooks();
@@ -94124,7 +93746,6 @@ function openingModel({ pending, current: current2, roster }) {
 
 // src/client/opening.js
 var import_react123 = require("react");
-init_mark();
 init_icons();
 init_i18n();
 var OPENING_WAIT_MS = 5e3;
@@ -94700,7 +94321,6 @@ registerLocalePack("de", { dict: DE, hostErrors: HOST_ERRORS_DE, dsh: DSH_DE });
 // src/client/command-actions.js
 init_icons();
 init_i18n();
-init_text();
 var SCHEDULED_TASK = "scheduled-task";
 var NEW_PART = "new-part";
 function commandEntries({ roster, actions }) {
@@ -94833,7 +94453,6 @@ function createSwitchWindow(settle) {
 }
 
 // src/client/user-text-rule.js
-init_mentions();
 var BOT_MENTION_ID = "bot-mention";
 var ORDER2 = 5;
 var EMPTY_REFERENCES = Object.freeze([]);
@@ -95983,7 +95602,6 @@ function installAgentForks({ sessions: sessions2, ownerOf, hasAgent, pending, ad
 }
 
 // src/client/bot-completions.js
-init_text();
 function watchBotCompletions({ roster, sessions: sessions2, statuses, unread, ui, onReconcile }) {
   const seen = /* @__PURE__ */ new Map();
   let lastTarget = null;
@@ -96063,13 +95681,8 @@ function watchBotCompletions({ roster, sessions: sessions2, statuses, unread, ui
 
 // src/client/index.js
 var import_react129 = require("react");
-init_inks2();
-init_characters2();
-init_text();
-init_mark();
 init_i18n();
 init_approval_card();
-init_motion_rest2();
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || String(globalThis.navigator?.platform ?? "").startsWith("Win");
 function apply(ctx) {

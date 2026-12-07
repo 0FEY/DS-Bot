@@ -7,8 +7,6 @@ import { createElement as h, useCallback, useEffect, useRef, useState } from 're
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
 import { isImeComposing } from './enter-key.js'
 import { hostText, t } from './i18n.js'
-import { ShieldIcon } from './icons.js'
-import { BotMark } from './mark.js'
 import { hasEscapeLayer } from './overlay-hooks.js'
 import { ViewCard } from './ui/card.js'
 
@@ -102,35 +100,14 @@ function useAnswer(send, readOnly) {
 
 const textOf = value => (typeof value === 'string' && value.trim() !== '' ? value : '')
 
-const COMMAND_TOOL = /(^|[_-])(bash|pwsh|powershell|shell|exec|command|terminal|run)([_-]|$)/i
-const FILE_TOOL = /(write|edit|patch|replace|create_file|delete_file|move_file)/i
-
-// The card asks the question it stands for, like every other request card:
-// what the Bot wants to do, by the kind of tool.
-export function approvalTitle(approval, name = '') {
-  const tool = textOf(approval?.tool)
-  if (!tool) return t('Waiting for approval')
-  const kind = COMMAND_TOOL.test(tool) ? 'command' : FILE_TOOL.test(tool) ? 'file' : 'tool'
-  if (name) {
-    if (kind === 'command') return t('Allow {name} to run this command?', { name })
-    if (kind === 'file') return t('Allow {name} to change this file?', { name })
-    return t('Allow {name} to use {tool}?', { name, tool })
-  }
-  if (kind === 'command') return t('Run this command?')
-  if (kind === 'file') return t('Change this file?')
-  return t('Use {tool}?', { tool })
-}
-
 /**
  * A pending tool approval. `raised` docks it above the composer with the Enter /
- * Esc shortcuts; `bot` names the asking Bot in the title and shows its mark, the
- * way the key card does; `icon` and `headMeta` name the Bot where the surface
- * mixes Bots. An approval the user cannot answer here offers `onOpenChat` instead.
+ * Esc shortcuts; `icon` and `headMeta` name the Bot where the surface mixes Bots.
+ * An approval the user cannot answer here offers `onOpenChat` instead.
  */
 export function ToolApprovalCard({
   approval,
   actions,
-  bot = null,
   readOnly = false,
   raised = false,
   shortcuts = false,
@@ -173,10 +150,8 @@ export function ToolApprovalCard({
   const reviewNote = approval.review
     ? (approval.review.status === 'reviewing' ? t('Reviewing this action…') : (approval.review.reason || ''))
     : ''
-  const shownTitle = title ?? approvalTitle(approval, textOf(bot?.name))
-  const shownIcon = icon ?? (bot ? h('span', { className: 'bt-approval-who' }, h(BotMark, { bot, size: 28 }), h('span', { className: 'bt-approval-shield' }, h(ShieldIcon))) : null)
-  const subtitle = detailText && (typeof shownTitle !== 'string' || detailText.trim() !== shownTitle.trim()) ? detailText : ''
-  const task = title === null ? textOf(approval.taskTitle) : ''
+  const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : (approval.tool || approval.taskTitle || '')
+  const shownTitle = title ?? t('Waiting for approval')
   const keys = (raised || shortcuts) && !readOnly
   const off = busy || readOnly
 
@@ -189,12 +164,11 @@ export function ToolApprovalCard({
     dataAttrs: { 'data-approval-card': '' },
     role: keys ? 'region' : 'group',
     tabIndex: keys ? 0 : undefined,
-    icon: shownIcon,
+    icon,
     title: shownTitle,
-    detail: subtitle || null,
     ariaLabel: ariaLabel ?? undefined,
     headMeta,
-    badge: task ? h('span', { className: 'bt-approval-task', title: task }, task) : null,
+    badge: tool ? h('span', { className: 'bt-approval-tool', title: tool }, tool) : null,
     busy,
     error,
     onKeyDown,
@@ -212,6 +186,7 @@ export function ToolApprovalCard({
         : null,
   },
   code ? h('pre', { className: 'bt-approval-code' }, h('code', null, code)) : null,
+  detailText && (typeof shownTitle !== 'string' || detailText.trim() !== shownTitle.trim()) ? h('p', { className: 'bt-approval-text' }, detailText) : null,
   reason ? h('p', { className: 'bt-approval-reason' }, reason) : null,
   reviewNote ? h('p', { className: 'bt-approval-review', role: 'status' }, reviewNote) : null,
   scopeText ? h('p', { className: 'bt-approval-scope' }, scopeText) : null)
@@ -257,23 +232,15 @@ export const APPROVAL_CARD_CSS = `
 .bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
 .dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-approval-task{margin-left:auto;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
-.bt-approval-who{position:relative;flex:none;display:inline-flex}
-.bt-approval-shield{position:absolute;right:-4px;bottom:-3px;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--bt-card);color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--bt-line-2);box-shadow:0 0 0 2px var(--bt-card);box-sizing:border-box}
-.bt-approval-shield svg{width:10px;height:10px}
-.bt-approval>.bt-q-head{align-items:center;gap:10px}
-.bt-approval>.bt-q-head .bt-q-title{font-size:14px;line-height:20px;font-weight:600}
-.bt-approval>.bt-q-head .bt-q-detail{margin-top:2px;overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised):not(.bt-approval-flat)>.bt-q-head:not(:last-child){padding-bottom:10px;border-bottom:1px solid var(--bt-q-rule)}
-.bt-q.bt-approval:not(.bt-q-raised):not(.bt-approval-flat)>.bt-q-foot{padding-top:10px;border-top:1px solid var(--bt-q-rule)}
-.bt-q.bt-approval:not(.bt-q-raised):not(.bt-approval-flat)>.bt-q-head+.bt-q-foot{padding-top:0;border-top:0}
+.bt-approval-tool{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-family:var(--bt-mono);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
 .bt-approval-code{margin:0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main));font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
-.bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-approval-text,.bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-approval-review{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-3);overflow-wrap:anywhere}
 .bt-approval-scope{margin:0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised){gap:10px}
+.bt-q.bt-approval:not(.bt-q-raised){gap:8px}
+.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:4px}
 .bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
-.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
+.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-text,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
 .bt-approval .bt-card-kbd{display:none}
 .bt-approval:focus-within .bt-card-kbd{display:inline-flex}
 .bt-approval .bt-q-btn:disabled,.bt-approval .bt-q-submit:disabled{opacity:.5;cursor:default}

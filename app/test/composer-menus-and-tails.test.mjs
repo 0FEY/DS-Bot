@@ -428,10 +428,10 @@ test('ApprovalDock shows only foreground DM approvals and dispatches allow/rejec
       decisions.push([id, choice])
     },
   }
-  const inst = mount(ApprovalDock, { botId: 'b1', useWork: s => s(work), useRoster: s => s({ byId: { b1: { id: 'b1', name: 'Builder' } } }), actions, readOnly: false })
+  const inst = mount(ApprovalDock, { botId: 'b1', useWork: s => s(work), actions, readOnly: false })
   try {
     let tree = inst.render()
-    assert.match(textOf(tree), /Allow Builder to run this command\?/, 'the card asks the question, naming the Bot')
+    assert.match(textOf(tree), /Waiting for approval/)
     assert.match(textOf(tree), /npm run deploy/)
     assert.match(textOf(tree), /Run deploy/)
 
