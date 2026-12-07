@@ -188,13 +188,17 @@ test('connector-import skips non-https non-loopback addresses and still imports 
   await rt.load()
   const realHome = process.env.HOME
   const realAppData = process.env.APPDATA
+  const realUserProfile = process.env.USERPROFILE
   process.env.HOME = fakeHome
   process.env.APPDATA = appData
+  process.env.USERPROFILE = fakeHome
   t.after(() => {
     if (realHome === undefined) delete process.env.HOME
     else process.env.HOME = realHome
     if (realAppData === undefined) delete process.env.APPDATA
     else process.env.APPDATA = realAppData
+    if (realUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = realUserProfile
   })
 
   const scanned = await rt.connectorEndpoint('connector-import-scan', {})
@@ -334,7 +338,11 @@ const writeSlices = (res, payload, sliceBytes) => {
 // time, and records how far it got when the connection closed.
 const streamingUpstream = async (t, { chunkBytes = 32 * 1024, chunks = 20, delayMs = 10, sse = false } = {}) => {
   const state = { hits: 0, closed: false, finished: false, writtenAtClose: null }
-  const chunk = Buffer.alloc(chunkBytes, 'x')
+  const ssePrefix = 'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"pad":"'
+  const sseSuffix = '"}}\n\n'
+  const chunk = sse
+    ? Buffer.from(`${ssePrefix}${'x'.repeat(Math.max(1, chunkBytes - ssePrefix.length - sseSuffix.length))}${sseSuffix}`, 'utf8')
+    : Buffer.alloc(chunkBytes, 'x')
   const server = createServer((req, res) => {
     state.hits += 1
     req.resume()
@@ -474,17 +482,24 @@ test('a filtered tools/list over SSE is capped the same way and a healthy SSE li
   const big = await streamingUpstream(t, { sse: true })
   const normal = await toolsUpstream(t, { sse: true })
   let url = `http://127.0.0.1:${big.server.address().port}/mcp`
+  const logs = []
   const gw = createGateway({
     credential: () => ({ url, headers: {} }),
     readOnly: () => true,
     onUnauthorized: async () => false,
     maxToolsListBytes,
+    log: (...args) => logs.push(args),
   })
   await gw.listen()
   t.after(() => gw.close())
 
   const response = await post(gw, 'svc', { jsonrpc: '2.0', id: 1, method: 'tools/list' })
   assert.equal(response.status, 502)
+  assert.deepEqual(await response.json(), { error: 'connector upstream failed' })
+  await waitUntil(() => big.state.closed, { message: 'SSE upstream never closed' })
+  assert.equal(big.state.finished, false)
+  assert.ok(big.state.writtenAtClose < 20, `SSE upstream stopped early (at chunk ${big.state.writtenAtClose})`)
+  assert.ok(logs.some(args => args.some(arg => String(arg).includes('exceeded'))), 'rejection must come from the byte cap')
 
   url = `http://127.0.0.1:${normal.server.address().port}/mcp`
   const list = await post(gw, 'svc', { jsonrpc: '2.0', id: 2, method: 'tools/list' })
@@ -559,6 +574,23 @@ test('a broken maxToolsListBytes falls back to the default instead of weakening 
     assert.deepEqual((await list.json()).result.tools.map(tool => tool.name).sort(), ['read-thing', 'write-thing'])
     await gw.close()
   }
+  // Prove the fallback still enforces the 16 MiB default cap (not unlimited).
+  const overDefault = await streamingUpstream(t, { chunkBytes: 1024 * 1024, chunks: 20, delayMs: 0 })
+  const overDefaultUrl = `http://127.0.0.1:${overDefault.server.address().port}/mcp`
+  const gwFallback = createGateway({
+    credential: () => ({ url: overDefaultUrl, headers: {} }),
+    readOnly: () => false,
+    onUnauthorized: async () => false,
+    maxToolsListBytes: Number.NaN,
+  })
+  await gwFallback.listen()
+  t.after(() => gwFallback.close())
+  const rejected = await post(gwFallback, 'svc', { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+  assert.equal(rejected.status, 502, 'invalid maxToolsListBytes still enforces the 16 MiB default cap')
+  await waitUntil(() => overDefault.state.closed, { message: 'over-default upstream never closed' })
+  assert.equal(overDefault.state.finished, false)
+  await gwFallback.close()
+
   // Valid overrides within the ceiling are honored as they are.
   for (const valid of [1, 4096, 256 * 1024 * 1024]) {
     const gw = createGateway({
