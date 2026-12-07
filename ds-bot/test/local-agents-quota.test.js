@@ -424,3 +424,24 @@ test('probeGrokQuota passes --leader-socket for isolated profiles and fails clos
     assert.equal(badResult.error, 'probe-failed')
   }
 })
+
+test('probeGrokQuota with socketDir rejecting flag does not permanently latch the global binary path', async (t) => {
+  resetQuotaLatches()
+  const cli = fakeCli(t, 'grok-flag-mismatch', `
+    const args = process.argv.slice(2)
+    if (args.includes('--leader-socket')) {
+      process.stderr.write('unknown option --leader-socket\\n')
+      process.exit(2)
+    }
+    process.stdout.write(JSON.stringify({ creditUsagePercent: 10, subscriptionTier: 'supergrok' }))
+  `)
+  const socketDir = join(cli.dir, 'sock')
+  const profileResult = await probeGrokQuota(cli.path, { socketDir })
+  assert.equal(profileResult.status, 'unsupported')
+  assert.equal(profileResult.unsupportedReason, 'version')
+
+  // Subsequent global probe of the same binary path must still execute and succeed.
+  const globalResult = await probeGrokQuota(cli.path)
+  assert.equal(globalResult.status, 'ok')
+  assert.equal(globalResult.groups[0].windows[0].remainingFraction, 0.9)
+})

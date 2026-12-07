@@ -372,9 +372,9 @@ function computePopoverPlace(rect) {
   if (!rect || (rect.width === 0 && rect.height === 0)) return { right: 16, top: 16 }
   const vw = typeof window === 'undefined' ? 1280 : window.innerWidth
   const vh = typeof window === 'undefined' ? 800 : window.innerHeight
-  const width = Math.min(POPOVER_MAX_WIDTH, vw - 24)
+  const width = Math.max(0, Math.min(POPOVER_MAX_WIDTH, vw - 24))
   const desiredLeft = rect.right - width - 16
-  const left = Math.max(12, Math.min(desiredLeft, vw - width - 12))
+  const left = Math.max(12, Math.min(desiredLeft, Math.max(12, vw - width - 12)))
   const below = vh - rect.bottom
   return below >= 132 || below >= rect.top
     ? { left, top: rect.bottom + 6 }
@@ -523,6 +523,7 @@ export function QuotaHoverRow({ route, initialQuota = null, children }) {
         if (open) scheduleClose()
         return
       }
+      cancelClose()
       if (!open && openTimer.current === null) scheduleOpen(event)
     },
     onMouseLeave: scheduleClose,

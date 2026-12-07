@@ -110,7 +110,7 @@ function useCopySignIn(command) {
 // A detected agent's row: logo, name + version, path, and sign-in state. An agent
 // that is already signed in or has no sign-in command of its own shows no Sign in
 // button; when clicked, the copy result is always visible (#1083).
-export function AgentSignInRow({ agent, quotaAction }) {
+export function AgentSignInRow({ agent }) {
   const { copy, message } = useCopySignIn(agent.signIn)
   const version = shortVersion(agent.version)
   const canSignIn = Boolean(agent.signIn) && agent.signedIn !== true
@@ -123,11 +123,10 @@ export function AgentSignInRow({ agent, quotaAction }) {
         version ? h('span', { className: 'bt-la-ver' }, version) : null),
       agent.path ? h('span', { className: 'bt-la-path' }, agent.path) : null,
       message),
-    status !== null || canSignIn || quotaAction ? h('div', { className: 'bt-set-control bt-la-actions' },
+    status !== null || canSignIn ? h('div', { className: 'bt-set-control bt-la-actions' },
       status !== null ? h('span', { className: 'bt-la-state', 'data-state': String(agent.signedIn) },
         h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), status) : null,
-      canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null,
-      quotaAction) : null)
+      canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null) : null)
 }
 
 function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlurRemove }) {

@@ -144,6 +144,21 @@ test('LocalAgentsPage never adds a View quota button and shows a floating quota 
   assert.ok(hasText(tree, 'Cached'))
   assert.ok(hasText(tree, '84%'))
 
+  // Moving from the popover or a row button back onto the row body cancels any pending close timer
+  // so the popover stays open without flickering or re-fetching.
+  const callsBeforeMove = quotaCalls().length
+  const openPopovers = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-q-pop'))
+  assert.equal(openPopovers.length, 2)
+  const activeRows = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-hover-quota'))
+  openPopovers[0].props.onMouseLeave({ stopPropagation() {} })
+  activeRows[0].props.onMouseMove({ target: { closest: () => null } })
+  activeRows[1].props.onMouseMove({ target: { closest: sel => sel === 'button' } })
+  activeRows[1].props.onMouseMove({ target: { closest: () => null } })
+  await settle(210)
+  tree = draw()
+  assert.equal(findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-q-pop')).length, 2)
+  assert.equal(quotaCalls().length, callsBeforeMove)
+
   // Leaving the rows closes the floating popovers cleanly.
   const openHoverRows = findAll(tree, node => typeof node.props.className === 'string' && node.props.className.includes('bt-la-hover-quota'))
   openHoverRows[0].props.onMouseLeave()

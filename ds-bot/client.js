@@ -39541,7 +39541,7 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-item{display:flex;flex-direction:column}
 .bt-la-hover-quota>.bt-la-row{transition:background-color .12s ease}
 .bt-la-hover-quota>.bt-la-row:hover{background:var(--bt-hover)}
-.bt-la-q-pop{position:fixed;z-index:95;width:min(360px,calc(100vw - 24px));box-sizing:border-box;padding:10px 12px;border-radius:12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);box-shadow:var(--bt-glass-shadow);animation:bt-veil-in .12s ease-out}
+.bt-la-q-pop{position:fixed;z-index:95;width:min(360px,calc(100vw - 24px));max-height:min(320px,calc(100vh - 24px));overflow-y:auto;box-sizing:border-box;padding:10px 12px;border-radius:12px;background:var(--bt-card);border:.5px solid var(--bt-line-2);box-shadow:var(--bt-glass-shadow);animation:bt-veil-in .12s ease-out}
 .bt-la-quota{padding:10px 16px 12px 60px;border-top:.5px solid var(--bt-line)}
 .bt-la-quota-compact{padding:0;border-top:0}
 .bt-la-q-inline{display:flex;align-items:center;gap:10px;min-width:0}
@@ -70975,9 +70975,9 @@ function computePopoverPlace(rect) {
   if (!rect || rect.width === 0 && rect.height === 0) return { right: 16, top: 16 };
   const vw = typeof window === "undefined" ? 1280 : window.innerWidth;
   const vh = typeof window === "undefined" ? 800 : window.innerHeight;
-  const width = Math.min(POPOVER_MAX_WIDTH, vw - 24);
+  const width = Math.max(0, Math.min(POPOVER_MAX_WIDTH, vw - 24));
   const desiredLeft = rect.right - width - 16;
-  const left = Math.max(12, Math.min(desiredLeft, vw - width - 12));
+  const left = Math.max(12, Math.min(desiredLeft, Math.max(12, vw - width - 12)));
   const below = vh - rect.bottom;
   return below >= 132 || below >= rect.top ? { left, top: rect.bottom + 6 } : { left, bottom: vh - rect.top + 6 };
 }
@@ -71126,6 +71126,7 @@ function QuotaHoverRow({ route, initialQuota = null, children }) {
         if (open) scheduleClose();
         return;
       }
+      cancelClose();
       if (!open && openTimer.current === null) scheduleOpen(event);
     },
     onMouseLeave: scheduleClose
@@ -71328,7 +71329,7 @@ function useCopySignIn(command) {
   }, note.copied ? t("Sign-in command copied. Run it in a terminal: {command}", { command: note.command }) : t("Could not copy the sign-in command. Run this in a terminal: {command}", { command: note.command }));
   return { copy: copy2, message };
 }
-function AgentSignInRow({ agent, quotaAction }) {
+function AgentSignInRow({ agent }) {
   const { copy: copy2, message } = useCopySignIn(agent.signIn);
   const version2 = shortVersion(agent.version);
   const canSignIn = Boolean(agent.signIn) && agent.signedIn !== true;
@@ -71349,7 +71350,7 @@ function AgentSignInRow({ agent, quotaAction }) {
       agent.path ? (0, import_react76.createElement)("span", { className: "bt-la-path" }, agent.path) : null,
       message
     ),
-    status !== null || canSignIn || quotaAction ? (0, import_react76.createElement)(
+    status !== null || canSignIn ? (0, import_react76.createElement)(
       "div",
       { className: "bt-set-control bt-la-actions" },
       status !== null ? (0, import_react76.createElement)(
@@ -71358,8 +71359,7 @@ function AgentSignInRow({ agent, quotaAction }) {
         (0, import_react76.createElement)("i", { className: "bt-cli-dot", "aria-hidden": true }),
         status
       ) : null,
-      canSignIn ? (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", title: t("Copies the sign-in command"), onClick: copy2 }, t("Sign in")) : null,
-      quotaAction
+      canSignIn ? (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", title: t("Copies the sign-in command"), onClick: copy2 }, t("Sign in")) : null
     ) : null
   );
 }
