@@ -7,6 +7,9 @@ import { promisify } from 'node:util'
 import { chunkMarkdown } from '../src/host/im/format.js'
 import wecom from '../src/host/im/platforms/wecom.js'
 import { fakeWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 const execFileP = promisify(execFile)
 

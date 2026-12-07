@@ -11,6 +11,7 @@ import {
   fileExtension, FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
+import { boundPeerClose, CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
 const API = 'https://api.sgroup.qq.com'
 const TOKEN_API = 'https://bots.qq.com'
@@ -18,6 +19,10 @@ const TEXT_LIMIT = 2000
 const DIRECT_UPLOAD_LIMIT = 5 * 1024 * 1024
 // GROUP_AND_C2C covers C2C_MESSAGE_CREATE and GROUP_AT_MESSAGE_CREATE.
 const INTENTS = 1 << 25
+// How long a fresh socket gets to deliver the gateway `hello` (op 10). Without
+// this deadline a server that accepts the upgrade but never speaks held the
+// connection open forever: no close event, no heartbeat, no reconnect.
+const SOCKET_TIMEOUT = 30_000
 
 // Chunks QQ already took, by reply job: a retry of the same job (after a backoff
 // or from Try again) resumes after them instead of posting them a second time.
@@ -152,6 +157,7 @@ export default {
     let refreshAttempt = 0
     let heartbeatTimer
     let heartbeatAcked = true
+    let connectTimer
     let reconnectTimer
     let reconnectAttempt = 0
     let generation = 0
@@ -173,28 +179,133 @@ export default {
     }
 
     let terminal = false
+    let pendingDrop
+    // The token the connection is trying to authenticate with was rotated but
+    // no socket has authenticated with it yet. This is connection state, not a
+    // property of one open() call: a socket construction that fails
+    // transiently before connecting retries the open with the same token, and
+    // the verdict that matters — the freshly rotated token itself is refused
+    // with 4004, so rotating again cannot help — must survive every one of
+    // those retries. It is proven false only by a socket actually
+    // authenticating (READY / RESUMED): a token the gateway once accepted is
+    // not refused at minting time.
+    let tokenRefreshed = false
     const stopPermanently = (errorMessage) => {
       terminal = true
+      // Like stop(), advancing the generation invalidates every timer and
+      // listener guard at once: a reconnect already in flight must not open a
+      // socket that identifies straight into the same refusal.
+      generation += 1
       clearTimeout(heartbeatTimer)
       heartbeatTimer = undefined
+      clearTimeout(connectTimer)
+      connectTimer = undefined
       clearTimeout(reconnectTimer)
       reconnectTimer = undefined
       clearTimeout(refreshTimer)
       refreshTimer = undefined
       sessionId = undefined
       sequence = undefined
+      pendingDrop = undefined
+      const previous = socket
+      socket = undefined
+      closeOrTerminate(previous, 1000, 'stopped')
       handlers.onStatus({ state: 'error', error: errorMessage })
     }
 
-    const send = packet => { if (socket?.readyState === 1) socket.send(JSON.stringify(packet)) }
-    const heartbeat = () => send({ op: 1, d: sequence ?? null })
-    const scheduleHeartbeat = (interval) => {
+    // The close of a detached socket whose reconnect is still unclassified: the
+    // only close event allowed to decide when the reconnect happens. `ws` emits
+    // 'close' with the peer's real close code even when terminate() has to
+    // destroy the transport first, so fatal and 4004 verdicts are read in the
+    // close handler alone — a reconnect that started before the verdict was
+    // exactly the race that let a fresh socket resume with a token the gateway
+    // had already expired, or identify into a fatal refusal it never saw
+    // coming. Fatal and 4004 are honored on any detached socket; only a plain
+    // close arrives here, and only the pending drop's own close may consume it.
+    const classifyDrop = (target) => {
+      if (stopped || terminal || pendingDrop?.target !== target) return
+      const { gen, attempt } = pendingDrop
+      pendingDrop = undefined
+      clearTimeout(reconnectTimer)
+      reconnectTimer = setTimeout(() => {
+        if (!stopped && !terminal && generation === gen) void reconnect(gen, { resume: sessionId !== undefined })
+      }, retryDelay(attempt))
+      reconnectTimer.unref?.()
+    }
+    const dropSocket = (gen, target, reason) => {
+      if (stopped || terminal || generation !== gen || socket !== target) return
+      // Detach before anything else: a blackholed peer never answers close()
+      // with a 'close' event, so waiting for one would strand the reconnect
+      // forever. But do not reconnect yet either: the close code is not known.
+      // closeOrTerminate forces the verdict — terminate() inside the grace
+      // window emits 'close' with the peer's real code even when the peer
+      // blackholes the TCP teardown — and the detached close handler then
+      // classifies. On a socket that can terminate(), 'close' is guaranteed:
+      // terminate() destroys the transport itself, so the event fires no
+      // matter what the peer does, and no independent reconnect timer may
+      // run — one would only race ahead of the classification whenever the
+      // event loop stalls past it, resuming or identifying into a refusal the
+      // gateway had already sent. The fallback is kept only for a socket
+      // whose close event is not guaranteed at all (a test fake or a non-ws
+      // implementation without terminate()).
+      const nextGen = ++generation
+      const attempt = reconnectAttempt++
+      clearTimeout(heartbeatTimer)
+      clearTimeout(connectTimer)
+      connectTimer = undefined
+      clearTimeout(reconnectTimer)
+      socket = undefined
+      pendingDrop = { target, gen: nextGen, attempt }
+      // A socket that is already closing carries its verdict in the close frame
+      // it has, so there is nothing to wait for: terminate() at once and the
+      // real code is still delivered. A socket that is still open may have a
+      // close frame in flight — the peer can answer our own close with one —
+      // so it gets the polite close first and the bounded grace window.
+      if (target.readyState === 1) closeOrTerminate(target, 4000, reason)
+      else terminateSocket(target, 4000, reason)
+      handlers.onStatus({ state: 'connecting' })
+      if (typeof target.terminate !== 'function') {
+        reconnectTimer = setTimeout(() => {
+          if (!stopped && !terminal && generation === nextGen) void reconnect(nextGen, { resume: sessionId !== undefined })
+        }, CLOSE_GRACE_MS + retryDelay(attempt))
+        reconnectTimer.unref?.()
+      }
+    }
+
+    const send = (gen, target, packet) => {
+      if (stopped || generation !== gen || socket !== target) return false
+      // A write into a socket that is no longer open goes nowhere, and the
+      // socket's close verdict is already fixed: drop it on the spot instead
+      // of letting the watchdog exit quietly and hold a dead connection in
+      // `ready` until the close handshake gives up on its own — with a peer
+      // that close frame first and then blackholes the TCP teardown, that is
+      // the full 30 seconds of the ws close timeout.
+      if (target?.readyState !== 1) {
+        dropSocket(gen, target, 'Socket closing')
+        return false
+      }
+      // A write can throw on a half-dead transport; letting it escape beat()
+      // would crash the process as an uncaught exception inside a timer.
+      try {
+        target.send(JSON.stringify(packet))
+        return true
+      } catch {
+        dropSocket(gen, target, 'Send failed')
+        return false
+      }
+    }
+    const heartbeat = (gen, target) => send(gen, target, { op: 1, d: sequence ?? null })
+    const scheduleHeartbeat = (interval, gen, target) => {
       clearTimeout(heartbeatTimer)
       heartbeatAcked = true
       const beat = () => {
-        if (!heartbeatAcked) { socket?.close(4000, 'Heartbeat lost'); return }
+        // A timer armed by a replaced or stopped connection must not touch the
+        // new generation's socket: an unguarded beat read the shared `socket`
+        // and closed the live one for a heartbeat the dead one missed.
+        if (stopped || generation !== gen || socket !== target) return
+        if (!heartbeatAcked) { dropSocket(gen, target, 'Heartbeat lost'); return }
         heartbeatAcked = false
-        heartbeat()
+        if (!heartbeat(gen, target)) return
         heartbeatTimer = setTimeout(beat, interval)
         heartbeatTimer.unref?.()
       }
@@ -255,10 +366,11 @@ export default {
           if (stopped || terminal) return
           env.log?.warn?.('ds-bot im: qq token refresh failed: %s', error?.message ?? error)
           if (error?.permanent === true) {
-            terminal = true
-            clearTimeout(refreshTimer)
-            refreshTimer = undefined
-            handlers.onStatus({ state: 'error', error: error.message })
+            // A permanent credential refusal ends the connection for good,
+            // like any other terminal verdict: setting the flag alone left the
+            // live socket open and the generation valid, so heartbeats (and
+            // their disconnecting drops) kept running on a dead connection.
+            stopPermanently(error.message)
             return
           }
           refreshAttempt += 1
@@ -272,6 +384,7 @@ export default {
       if (packet.t === 'READY') {
         reconnectAttempt = 0
         openFailures = 0
+        tokenRefreshed = false
         sessionId = packet.d?.session_id
         handlers.onStatus({ state: 'ready', account: { id: String(fields.appId).trim(), name: packet.d?.user?.username ? `@${packet.d.user.username}` : String(fields.appId).trim() } })
         return
@@ -279,6 +392,7 @@ export default {
       if (packet.t === 'RESUMED') {
         reconnectAttempt = 0
         openFailures = 0
+        tokenRefreshed = false
         handlers.onStatus({ state: 'ready' })
         return
       }
@@ -328,23 +442,54 @@ export default {
         }
       }
       if (stopped || generation !== gen) return
-      open(resume && sessionId !== undefined, { refreshed: needsRefresh })
+      void open(resume && sessionId !== undefined, { refreshed: needsRefresh })
     }
 
     let openFailures = 0
-    const open = (resume, { refreshed = false } = {}) => {
+    // A fresh socket gets a bounded window to deliver the gateway hello (op 10):
+    // a peer that accepts the upgrade (or stalls inside it) and never speaks
+    // otherwise strands the connection forever — QQ reconnects only out of the
+    // close handler, and a blackholed socket never fires one. Past the deadline
+    // the socket is dropped like any dead one, which reclaims its transport and
+    // retries.
+    const socketTimeoutMs = Number(env.config?.socketTimeoutMs) > 0 ? Number(env.config.socketTimeoutMs) : SOCKET_TIMEOUT
+    const open = async (resume, { refreshed = false } = {}) => {
       if (stopped) return
       const gen = ++generation
       let authenticated = false
+      // A fresh rotation marks the connection's token as unproven and stays
+      // marked until a socket authenticates with it; an open that rotates
+      // nothing neither sets nor clears it, so transient construction retries
+      // of the same token keep the verdict pending instead of resetting it.
+      if (refreshed) tokenRefreshed = true
       clearTimeout(heartbeatTimer)
+      clearTimeout(connectTimer)
+      connectTimer = undefined
+      // A replacement socket does not inherit the previous generation's
+      // unclassified close: any close that still arrives for it belongs to a
+      // dead generation, except for a fatal or token-expiry code, which is
+      // always honored.
+      pendingDrop = undefined
       const previous = socket
       socket = undefined
-      try { previous?.close(1000, 'replaced') } catch { /* already gone */ }
+      closeOrTerminate(previous, 1000, 'replaced')
       let next
       try {
-        next = new env.WebSocket(gatewayUrl)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class; the same
+        // generation guard as every other await in this loop applies.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(gatewayUrl)
         socket = next
         openFailures = 0
+        // A peer-initiated close frame must not wait out ws's own 30-second
+        // close timer when the FIN never follows: the production heartbeat
+        // interval is tens of seconds, so even the first watchdog beat lands
+        // after that timer, and a fatal verdict (4004) would surface half a
+        // minute late. The hook bounds the peer's close handshake to the
+        // terminate grace instead.
+        boundPeerClose(next)
       } catch (error) {
         // A socket that cannot be built yet is retried like a dropped one; the
         // connection is not over (#1119).
@@ -357,23 +502,25 @@ export default {
         return
       }
       next.addEventListener('message', (event) => {
-        if (stopped || generation !== gen) return
+        if (stopped || generation !== gen || socket !== next) return
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (Number.isSafeInteger(packet.s)) sequence = packet.s
         if (packet.op === 10) {
-          scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000)
-          send(resume && sessionId
+          clearTimeout(connectTimer)
+          connectTimer = undefined
+          scheduleHeartbeat(Number(packet.d?.heartbeat_interval) || 40_000, gen, next)
+          send(gen, next, resume && sessionId
             ? { op: 6, d: { token: `QQBot ${token}`, session_id: sessionId, seq: sequence ?? null } }
             : { op: 2, d: { token: `QQBot ${token}`, intents: INTENTS, shard: [0, 1], properties: { os: process.platform, browser: 'ds-bot', device: 'ds-bot' } } })
           return
         }
         if (packet.op === 11) { heartbeatAcked = true; return }
-        if (packet.op === 1) { heartbeat(); return }
-        if (packet.op === 7) { next.close(4000, 'Reconnect requested'); return }
+        if (packet.op === 1) { heartbeat(gen, next); return }
+        if (packet.op === 7) { dropSocket(gen, next, 'Reconnect requested'); return }
         if (packet.op === 9) {
           if (packet.d !== true) { sessionId = undefined; sequence = undefined }
-          next.close(4000, 'Invalid session')
+          dropSocket(gen, next, 'Invalid session')
           return
         }
         if (packet.op === 0) {
@@ -382,8 +529,68 @@ export default {
         }
       })
       next.addEventListener('close', (event) => {
-        clearTimeout(heartbeatTimer)
+        // A fatal close code means the credentials themselves are refused, so it
+        // is honored even when it arrives on a socket the watchdog already
+        // detached: the teardown kills whatever the classification fallback may
+        // have opened in the meantime, and nothing reconnects past it.
+        if (socket !== next) {
+          if (stopped || terminal) return
+          if (FATAL_CLOSE_CODES.has(event?.code)) {
+            stopPermanently(`QQ closed the gateway (${event.code}${event?.reason ? `: ${event.reason}` : ''})`)
+            return
+          }
+          if (event?.code === 4004) {
+            // The gateway expired the token on a socket the connection already
+            // dropped. Nothing the dropped socket knew may survive: the session
+            // cannot be resumed, the token cannot be trusted again, and a
+            // connection the classification fallback already opened — the only
+            // way one can exist before this verdict — was built on both, so it
+            // is torn down with the rest and the recovery starts clean. A 4004
+            // on a socket opened with a freshly rotated token means the fresh
+            // token is refused too; that is the permanent case, and it is what
+            // keeps the refresh from looping forever.
+            if (tokenRefreshed && !authenticated) {
+              stopPermanently(`QQ closed the gateway (${event.code}${event?.reason ? `: ${event.reason}` : ''})`)
+              return
+            }
+            const pending = pendingDrop?.target === next ? pendingDrop : undefined
+            const nextGen = pending?.gen ?? generation + 1
+            const attempt = pending?.attempt ?? reconnectAttempt++
+            generation = nextGen
+            pendingDrop = undefined
+            clearTimeout(heartbeatTimer)
+            clearTimeout(connectTimer)
+            connectTimer = undefined
+            clearTimeout(reconnectTimer)
+            sessionId = undefined
+            sequence = undefined
+            expiresAt = 0
+            const live = socket
+            socket = undefined
+            closeOrTerminate(live, 1000, 'token expired')
+            handlers.onStatus({ state: 'connecting' })
+            reconnectTimer = setTimeout(() => {
+              if (!stopped && !terminal && generation === nextGen) void reconnect(nextGen, { resume: false, forceRefresh: true })
+            }, retryDelay(attempt))
+            reconnectTimer.unref?.()
+            return
+          }
+          // The only other detached close allowed to act is the one whose
+          // reconnect is still unclassified; a close that arrives after the
+          // fallback already opened the replacement belongs to a dead
+          // generation and must not schedule a second socket next to it.
+          classifyDrop(next)
+          return
+        }
         if (stopped || generation !== gen) return
+        // Detach and advance the generation before branching: a late message on
+        // the closed socket must not resurrect what its close already ended.
+        const nextGen = ++generation
+        clearTimeout(heartbeatTimer)
+        clearTimeout(connectTimer)
+        connectTimer = undefined
+        clearTimeout(reconnectTimer)
+        socket = undefined
         const code = event?.code
         if (FATAL_CLOSE_CODES.has(code)) {
           stopPermanently(`QQ closed the gateway (${code}${event?.reason ? `: ${event.reason}` : ''})`)
@@ -392,22 +599,26 @@ export default {
         if (code === 4004) {
           sessionId = undefined
           sequence = undefined
-          if (refreshed && !authenticated) {
+          if (tokenRefreshed && !authenticated) {
             stopPermanently(`QQ closed the gateway (${code}${event?.reason ? `: ${event.reason}` : ''})`)
             return
           }
           handlers.onStatus({ state: 'connecting' })
-          clearTimeout(reconnectTimer)
-          reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void reconnect(gen, { resume: false, forceRefresh: true }) }, retryDelay(reconnectAttempt++))
+          reconnectTimer = setTimeout(() => { if (!stopped && !terminal && generation === nextGen) void reconnect(nextGen, { resume: false, forceRefresh: true }) }, retryDelay(reconnectAttempt++))
           reconnectTimer.unref?.()
           return
         }
         handlers.onStatus({ state: 'connecting' })
-        clearTimeout(reconnectTimer)
-        reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void reconnect(gen, { resume: sessionId !== undefined }) }, retryDelay(reconnectAttempt++))
+        reconnectTimer = setTimeout(() => { if (!stopped && !terminal && generation === nextGen) void reconnect(nextGen, { resume: sessionId !== undefined }) }, retryDelay(reconnectAttempt++))
         reconnectTimer.unref?.()
       })
       next.addEventListener('error', () => {})
+      // The hello deadline is armed only after the socket exists: constructing
+      // it can throw, and a socket that never opens must not double with the
+      // close its refusal already produces.
+      clearTimeout(connectTimer)
+      connectTimer = setTimeout(() => dropSocket(gen, next, 'Hello timed out'), socketTimeoutMs)
+      connectTimer.unref?.()
     }
 
     let gatewayUrl
@@ -449,7 +660,7 @@ export default {
       }
       if (stopped) return
       refresh()
-      open(false)
+      void open(false)
     })()
 
     // Every outbound platform call goes through authedApi: the token is fresh
@@ -538,15 +749,18 @@ export default {
         generation += 1
         clearTimeout(heartbeatTimer)
         heartbeatTimer = undefined
+        clearTimeout(connectTimer)
+        connectTimer = undefined
         clearTimeout(reconnectTimer)
         reconnectTimer = undefined
         clearTimeout(refreshTimer)
         refreshTimer = undefined
+        pendingDrop = undefined
         msgSeq.clear()
         lastMsgId.clear()
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* not open */ }
+        closeOrTerminate(previous, 1000, 'stop')
       },
     }
   },
