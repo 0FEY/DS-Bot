@@ -275,7 +275,6 @@ export const parseBook = (text) => {
 
 export function install(rt) {
   const dir = join(rt.home, 'ledger')
-  let dirEnsured = false
   const pathOf = book => join(dir, bookFile(book))
   const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
   const writes = () => rt.readOnly?.() === undefined && (!leaseAware() || rt.teamWriteLease() !== undefined)
@@ -864,7 +863,6 @@ export function install(rt) {
       assertWriteLease(lease, `ledger:${book}`)
       if (entry.pendingImport !== undefined) {
         await mkdir(dir, { recursive: true })
-        dirEnsured = true
         const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport, () => assertWriteLease(lease, `ledger:${book}`))
         if (outcome === 'contended') {
           const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
@@ -882,10 +880,7 @@ export function install(rt) {
         }
         entry.pendingImport = undefined
       }
-      if (!dirEnsured) {
-        await mkdir(dir, { recursive: true })
-        dirEnsured = true
-      }
+      await mkdir(dir, { recursive: true })
       assertWriteLease(lease, `ledger:${book}`)
       // Construct the line inside the serialized queue so if a prior write failed
       // and set `entry.torn = true`, this write prepends `\n` instead of fusing lines.
@@ -896,18 +891,7 @@ export function install(rt) {
       entry.bytes += addedBytes
       if (books.get(book) === entry) totalBytes += addedBytes
       touchedDisk = true
-      try {
-        await appendFile(pathOf(book), line, 'utf8')
-      } catch (err) {
-        if (err?.code === 'ENOENT') {
-          dirEnsured = false
-          await mkdir(dir, { recursive: true })
-          dirEnsured = true
-          await appendFile(pathOf(book), line, 'utf8')
-        } else {
-          throw err
-        }
-      }
+      await appendFile(pathOf(book), line, 'utf8')
     })
     const current = run.catch((error) => {
       rt.warn('ds-bot: a record of %s was not written: %s', book, error?.message ?? error)

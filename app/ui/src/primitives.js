@@ -522,7 +522,8 @@ const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
       }
     }
     if (/^https?:/i.test(href)) {
-      return h(InLinkContext.Provider, { value: true }, h('a', { ...props, target: '_blank', rel: 'noopener noreferrer' }, children))
+      const { title, ...restProps } = props
+      return h(InLinkContext.Provider, { value: true }, h('a', { ...restProps, target: '_blank', rel: 'noopener noreferrer', ...(title !== undefined ? { title } : {}) }, children))
     }
     return h(InLinkContext.Provider, { value: true }, h('a', props, children))
   },
