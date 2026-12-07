@@ -9,7 +9,7 @@ import { RelayTransport, RpcClient, SecureTransport, deviceIdFor, generateKeyPai
 import { startRelayServer } from '../../link/server/server.ts'
 import { fakeContext } from './fake-ctx.js'
 import { makeFakeTailscale, rejectServeWrites } from './fake-tailscale.js'
-import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError } from '../src/host/phone.js'
+import { BROWSER_ALLOWED, DEFAULT_SERVER, install as installPhone, remoteAccessError, resolveRelayCloudIssuer } from '../src/host/phone.js'
 import { COMPUTER_ONLY_ENDPOINTS, COMPUTER_ONLY_PREFIXES, TEAM_COMPUTER_PREFIX_EXCEPTIONS, TEAM_ENDPOINTS, isClassifiedEndpoint, isComputerOnlyEndpoint, isTeamEndpoint } from '../src/shared/remote-endpoints.js'
 
 const TEAM = {
@@ -832,4 +832,51 @@ test('switching serve ports after an unclean exit preserves the old port ownersh
   const targetBack = `http://127.0.0.1:${viewBack.listening.port}`
   assert.deepEqual(fake.state.config.Web['desk.tail99.ts.net:8443'].Handlers['/'], { Proxy: targetBack })
   assert.deepEqual(phoneJson(home).tailscaleServeOwned, { byPort: { '8443': [targetBack] } })
+})
+
+test('phone link coalesces rapid stream text deltas and flushes strictly before phase end', async (t) => {
+  const localServer = await startRelayServer()
+  t.after(() => localServer.close())
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-stream-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const desk = open(home)
+  t.after(async () => { await desk.ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await desk.call('phone-set', { on: true, server: localServer.url })
+  await until(() => desk.call('state', {}), state => state.value.phone.status === 'online')
+  const offered = await desk.call('phone-pair', {})
+  const offer = parsePairingUri(offered.value.pairing.uri)
+  const peer = phone(offer, { pairingCode: offer.code, name: 'Android' })
+  await peer.client.connect()
+
+  const received = []
+  peer.client.onEvent(({ event, data }) => {
+    if (event === 'stream') received.push(data)
+  })
+
+  desk.rt.publishFeed('stream', { botId: 'm1', sessionId: 'm1', attemptId: 'att-1', phase: 'start' })
+  for (let i = 0; i < 80; i += 1) {
+    desk.rt.publishFeed('stream', { botId: 'm1', sessionId: 'm1', attemptId: 'att-1', text: 'x' })
+  }
+  desk.rt.publishFeed('stream', { botId: 'm1', sessionId: 'm1', attemptId: 'att-1', phase: 'end' })
+
+  await until(() => received, list => list.some(ev => ev.phase === 'end'))
+  assert.equal(received[0].phase, 'start')
+  assert.equal(received.at(-1).phase, 'end')
+  const deltas = received.filter(ev => ev.phase === undefined)
+  assert.ok(deltas.length < 10, `expected coalesced deltas, got ${deltas.length}`)
+  assert.equal(deltas.map(ev => ev.text).join(''), 'x'.repeat(80), 'all text preserved in exact order before end')
+})
+
+test('resolveRelayCloudIssuer caches HTTP 404 responses for /v1/auth-info', async () => {
+  const cache = new Map()
+  let hits = 0
+  const fetch404 = async () => {
+    hits += 1
+    return new Response(null, { status: 404 })
+  }
+  const first = await resolveRelayCloudIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404, cache })
+  const second = await resolveRelayCloudIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404, cache })
+  assert.equal(first, 'https://auth.dsbot.app')
+  assert.equal(second, 'https://auth.dsbot.app')
+  assert.equal(hits, 1, '404 auth-info response should be cached across reconnects')
 })

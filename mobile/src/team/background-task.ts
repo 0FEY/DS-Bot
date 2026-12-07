@@ -50,30 +50,59 @@ async function handlePushWakeup(rawPayload?: string): Promise<void> {
   })
 }
 
+let syncAbort: AbortController | null = null
+
+export function stopBackgroundSync(): void {
+  syncAbort?.abort()
+  syncAbort = null
+}
+
 async function handlePeriodicSync(): Promise<void> {
   if (DEMO) return
   // Never open a second socket with the same phone identity while keepalive or UI link is active.
   if (keepaliveAbort !== null || isForegroundLinkOnline() || AppState.currentState === 'active') return
-  const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
-  if (!prefs.enabled || prefs.bgMode === 'off') return
-  const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
-  if (computer === undefined || !isValidWsServerUrl(computer.server)) return
-
-  const client = await openLink(computer, identity)
+  stopBackgroundSync()
+  const controller = new AbortController()
+  syncAbort = controller
+  const signal = controller.signal
+  const shouldYield = () => signal.aborted || keepaliveAbort !== null || isForegroundLinkOnline() || AppState.currentState === 'active'
   try {
-    const hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
-    if (hello.api === null) return
-    const saved = await loadNoticeCursor(computer.hostDeviceId)
+    const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
+    if (shouldYield() || !prefs.enabled || prefs.bgMode === 'off') return
+    const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
+    if (shouldYield() || computer === undefined || !isValidWsServerUrl(computer.server)) return
+
+    const client = await openLink(computer, identity, undefined, { signal })
+    const onAbort = () => { void client.close().catch(() => {}) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    let hello: { api: number | null; boot: string; seq: number }
+    let saved: { boot: string; seq: number } | null
+    let answer: NoticeCursorAnswer | undefined
+    try {
+      if (shouldYield()) return
+      hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
+      if (shouldYield() || hello.api === null) return
+      saved = await loadNoticeCursor(computer.hostDeviceId)
+      if (shouldYield()) return
+      if (saved !== null) {
+        answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq })
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      await client.close().catch(() => {})
+    }
+    if (shouldYield()) return
     if (saved === null) {
       // First sync seeds the watermark so historical notices do not flood the phone.
       await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
       return
     }
-    const answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq })
+    if (answer === undefined) return
     const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
     // Both same-boot gaps and post-restart resets on an already-tracked host carry retained notices to deliver.
     const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
     for (const entry of list) {
+      if (shouldYield()) return
       await deliverSystemNotice(entry, {
         hostId: computer.hostDeviceId,
         hostName: computer.name,
@@ -82,10 +111,11 @@ async function handlePeriodicSync(): Promise<void> {
         dedupe: true,
       })
     }
+    if (shouldYield()) return
     const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
     await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
   } finally {
-    await client.close().catch(() => {})
+    if (syncAbort === controller) syncAbort = null
   }
 }
 
@@ -105,6 +135,7 @@ function ensureStopListener(): void {
 
 async function handleKeepalive(): Promise<void> {
   ensureStopListener()
+  stopBackgroundSync()
   stopHeadlessKeepalive()
   const controller = new AbortController()
   keepaliveAbort = controller
@@ -131,7 +162,7 @@ async function handleKeepalive(): Promise<void> {
     try {
       await updateBackgroundStatusText(t('Connecting…'))
       if (signal.aborted) break
-      client = await openLink(computer, identity)
+      client = await openLink(computer, identity, undefined, { signal })
 
       // Bind close, abort, and event listeners immediately after openLink() so an early
       // socket drop or stopKeepalive signal during hello/notices can never leave await closed hung.

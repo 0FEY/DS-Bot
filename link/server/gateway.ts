@@ -206,13 +206,20 @@ export class Gateway {
   private accept(ws: WebSocket, address: string): void {
     let peer: Peer | undefined
     let authenticating = false
-    const deadline = setTimeout(() => ws.terminate(), 5_000)
+    let deadline: ReturnType<typeof setTimeout> | undefined = setTimeout(() => ws.terminate(), 5_000)
+    deadline.unref()
+    const clearDeadline = () => {
+      if (deadline !== undefined) {
+        clearTimeout(deadline)
+        deadline = undefined
+      }
+    }
     let windowStart = Date.now()
     let frames = 0
     let bytes = 0
     ws.on('error', () => {})
     ws.on('close', () => {
-      clearTimeout(deadline)
+      clearDeadline()
       if (peer !== undefined && this.peers.get(peer.id) === peer) this.disconnect(peer.id, 'CONNECTION_FAILED')
     })
     const failSocket = (code: string, message: string, retryable = false, closeCode = 4001) => {
@@ -239,24 +246,29 @@ export class Gateway {
           const auth = this.options.accountAuth
           if (auth === undefined || auth.mode === 'off') {
             peer = this.completeHello(ws, parsedHello, address, undefined)
-            clearTimeout(deadline)
+            clearDeadline()
             return
           }
           authenticating = true
+          // Hello arrived on time: give async JWKS / JWT verification its own bounded budget
+          // so cold JWKS fetches do not eat into the 5 s hello-receipt deadline.
+          clearDeadline()
+          deadline = setTimeout(() => ws.terminate(), 10_000)
+          deadline.unref()
           void auth.verify(parsedHello.accountToken)
             .then((result) => {
               authenticating = false
               if (ws.readyState !== WebSocket.OPEN) return
               if (!result.ok) {
-                clearTimeout(deadline)
+                clearDeadline()
                 failSocket(result.code, result.message, result.code === 'ACCOUNT_AUTH_EXPIRED', 4002)
                 return
               }
               try {
                 peer = this.completeHello(ws, parsedHello, address, result.accountId)
-                clearTimeout(deadline)
+                clearDeadline()
               } catch (err) {
-                clearTimeout(deadline)
+                clearDeadline()
                 const code = err instanceof LinkError ? err.code : 'INVALID_MESSAGE'
                 failSocket(code, code, false, 4001)
               }
@@ -264,7 +276,7 @@ export class Gateway {
             .catch(() => {
               authenticating = false
               if (ws.readyState !== WebSocket.OPEN) return
-              clearTimeout(deadline)
+              clearDeadline()
               failSocket('ACCOUNT_AUTH_INVALID', 'Account verification failed.', true, 4002)
             })
           return

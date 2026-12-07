@@ -475,3 +475,37 @@ test('keepalive does not drain buffered live notices past a failed notices catch
   assert.deepEqual(mocks.delivered.map(d => d.notice.seq), [2, 3, 4])
   assert.equal(mocks.savedCursor?.seq, 4)
 })
+
+test('periodic sync yields and closes its socket when stopBackgroundSync runs or foreground resumes mid-flight', async () => {
+  resetMocks()
+  let opened = 0
+  let closed = 0
+  let resolveOpen!: () => void
+  mocks.openImpl = async () => {
+    opened += 1
+    await new Promise<void>(resolve => { resolveOpen = resolve })
+    return {
+      onClose: () => () => {},
+      onEvent: () => () => {},
+      close: async () => { closed += 1 },
+    }
+  }
+  let helloCalls = 0
+  mocks.callBotImpl = async (_client, endpoint) => {
+    if (endpoint === 'hello') helloCalls += 1
+    return { api: 1, boot: 'b1', seq: 1 }
+  }
+
+  const syncPromise = bgMod.runBackgroundTask({ kind: 'sync' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(opened, 1)
+
+  // User brings app back to foreground while sync's openLink is still in flight.
+  mocks.appState = 'active'
+  bgMod.stopBackgroundSync()
+  resolveOpen()
+  await syncPromise
+
+  assert.equal(closed, 1, 'aborted sync must immediately close its socket without running RPCs')
+  assert.equal(helloCalls, 0)
+})
