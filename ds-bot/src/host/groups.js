@@ -2355,8 +2355,11 @@ export function install(rt) {
     }
     const roomSid = rt.sessionOfRoom?.(room)
     if (typeof roomSid === 'string' && roomSid !== '') {
+      if (rt.live.get(roomSid)?.turn !== undefined) return true
       const roomAgent = ctx.get?.('agents')?.get?.(roomSid)
-      if ((roomAgent?.inbox?.nextTurn?.length ?? 0) > 0 || (roomAgent?.inbox?.nextStep?.length ?? 0) > 0) {
+      if ((roomAgent?.status !== undefined && roomAgent.status !== 'idle')
+        || (roomAgent?.inbox?.nextTurn?.length ?? 0) > 0
+        || (roomAgent?.inbox?.nextStep?.length ?? 0) > 0) {
         return true
       }
     }
@@ -5391,6 +5394,8 @@ export function install(rt) {
 
     if (running !== undefined) {
       const releasePendingPost = enterPendingRoomPost(room.id)
+      let loggedSeq
+      let callOutcome
       try {
         if (openingBotPost) rt.taintRoomImOrigin?.(room.id, postOrigin)
         const { tainted } = openingBotPost
@@ -5399,7 +5404,6 @@ export function install(rt) {
         if (postExtra.reportBack === true) {
           registerQueuedReport(room, sender, postExtra, { imOrigin, tainted: imOrigin !== undefined && tainted })
         }
-        let loggedSeq
         if (postExtra.failed !== undefined) {
           running.failed.push(sender.name)
         } else if (postExtra.resumed === true || postExtra.stopped === true || postExtra.done === true) {
@@ -5471,7 +5475,7 @@ export function install(rt) {
             return undefined
           }
         }
-        const callOutcome = callPost(room, running, sender, text, typeof loggedSeq === 'number' ? { ...postExtra, logged: loggedSeq } : postExtra)
+        callOutcome = callPost(room, running, sender, text, typeof loggedSeq === 'number' ? { ...postExtra, logged: loggedSeq } : postExtra)
         if (callOutcome === 'closed' && !isVisibleRoute(postExtra.route)) {
           const aborted = running.abort?.signal.aborted === true || runningRound(room.id)?.abort?.signal.aborted === true
           if (aborted) {

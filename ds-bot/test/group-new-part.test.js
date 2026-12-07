@@ -99,6 +99,7 @@ function openGroupHost(t, team = baseTeam(), { beforeApply } = {}) {
   }
 
   ctx.workspaceRegistry = {
+    archivedSessionIds: archived,
     get: id => (agents.has(id) ? { id, archived: archived.includes(id) } : undefined),
     list: () => [...agents.keys()].map(id => ({ id, archived: archived.includes(id) })),
     resolveByPath: async path => ({ id: 'ws-1', path }),
@@ -426,6 +427,18 @@ test('group-new-part checks group Session inbox, syncRename, cold-start ledger a
   assert.deepEqual(whileRoomInbox.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'busy' }])
   inboxHost.agents.get('r1').inbox.nextTurn.length = 0
 
+  // 1b. Group Session actively running (after inbox dequeue, before user/message enters roomInbox) also marks members busy.
+  inboxHost.agents.get('r1').status = 'running'
+  const whileRoomRunning = await inboxHost.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(whileRoomRunning.ok, true)
+  assert.deepEqual(whileRoomRunning.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'busy' }])
+  inboxHost.agents.get('r1').status = 'idle'
+  inboxHost.rt.live.set('r1', { turn: 1 })
+  const whileRoomLiveTurn = await inboxHost.rt.channelCall('group-new-part', { roomId: 'r1', botIds: ['b2'] })
+  assert.equal(whileRoomLiveTurn.ok, true)
+  assert.deepEqual(whileRoomLiveTurn.value.skipped, [{ botId: 'b2', name: 'Writer', reason: 'busy' }])
+  inboxHost.rt.live.delete('r1')
+
   // 2. Sessionless member anchoring always uses syncRename: true.
   const saveCalls = []
   const origSave = inboxHost.rt.save
@@ -500,11 +513,13 @@ test('corrupt/missing group session recovery keeps team/vault ownership, blocks 
   assert.equal(rt.state.switching['g-b2-1']?.archiveOnly, true, 'transient archive failure must retain retryable switching record')
 
   // 2. Retrying heldBack archives g-b2-1 and clears switching record, while Classic restore stays blocked.
+  archived.push('classic-1')
   await rt.heldBack()
   assert.ok(archived.includes('g-b2-1'), 'heldBack must retry and archive retired corrupt session')
   assert.equal(rt.state.switching['g-b2-1'], undefined)
   const archivedList = await rt.channelCall('engine-archived-list', {})
   assert.equal(archivedList.ok, true)
+  assert.equal(archivedList.value.sessions.some(item => item.id === 'classic-1'), true, 'real archived Classic session must be listed')
   assert.equal(archivedList.value.sessions.some(item => item.id === 'g-b2-1'), false, 'retired group segment must never appear in Classic archived-list')
   const unarchiveAttempt = await rt.channelCall('engine-archived-unarchive', { sessionId: 'g-b2-1' })
   assert.equal(unarchiveAttempt.ok, false)
