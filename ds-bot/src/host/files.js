@@ -1,4 +1,4 @@
-import { renameSync, writeFileSync } from 'node:fs'
+import { closeSync, fsyncSync, openSync, renameSync, writeFileSync } from 'node:fs'
 import { open, rename, writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -76,7 +76,7 @@ export async function syncFile(filePath) {
   }
 }
 
-const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
+const DIR_SYNC_UNSUPPORTED = new Set(['EINVAL', 'EBADF', 'EISDIR', 'EROFS', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS'])
 
 /**
  * Flushes directory-entry metadata for `dirPath` so recent creates, renames,
@@ -109,6 +109,35 @@ export async function syncDir(dirPath) {
     throw error
   } finally {
     await fh.close().catch(() => {})
+  }
+}
+
+/**
+ * Synchronous counterpart of `syncDir`, for writers that publish with `linkSync`/
+ * `renameSync` on the JS thread. Same POSIX semantics: real permission and I/O
+ * errors (`EACCES`, `EPERM`, `EIO`, `ENOENT`, ...) propagate so the caller knows
+ * its publication is not crash-durable, while platforms that cannot fsync a
+ * directory (`EINVAL`, `EBADF`, `EISDIR`, `EROFS`, `ENOTSUP`, `EOPNOTSUPP`,
+ * `ENOSYS`) degrade to the file-data flush alone. No-op on Windows, exactly like
+ * `syncDir`.
+ */
+export function syncDirSync(dirPath) {
+  assertFilePath(dirPath, 'syncDirSync')
+  if (process.platform === 'win32') return
+  let fd
+  try {
+    fd = openSync(dirPath, 'r')
+  } catch (error) {
+    if (DIR_SYNC_UNSUPPORTED.has(error?.code)) return
+    throw error
+  }
+  try {
+    fsyncSync(fd)
+  } catch (error) {
+    if (DIR_SYNC_UNSUPPORTED.has(error?.code)) return
+    throw error
+  } finally {
+    if (fd !== undefined) try { closeSync(fd) } catch {}
   }
 }
 

@@ -13,9 +13,9 @@ import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFi
 import { appendFile, link, mkdir, open as openFile, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { hostname } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { replaceFile } from './files.js'
+import { replaceFile, syncDir, syncDirSync, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { pidAlive } from './home-lock.js'
 import { searchTextFor } from './search-text.js'
 
@@ -146,10 +146,12 @@ function createExclusiveSync(target, text) {
   try {
     // Flushed before the link/rename publishes it: after a crash or power loss, a
     // published file whose data never reached the disk can come back empty (#2238).
-    writeFileSync(temp, text, { encoding: 'utf8', flush: true })
+    // `writeFileFlushedSync` converts the string to a Buffer first because Node 22/24's
+    // UTF-8 string fast path (`binding.writeFileUtf8`) silently skips `fsyncSync` even
+    // when `flush: true` is passed.
+    writeFileFlushedSync(temp, text, 'utf8')
     try {
       linkSync(temp, target)
-      return 'created'
     } catch (error) {
       if (error?.code === 'EEXIST') return 'exists'
       if (!LINK_UNSUPPORTED.has(error?.code)) throw error
@@ -178,6 +180,7 @@ function createExclusiveSync(target, text) {
         if (!locked) return existsSync(target) ? 'exists' : 'contended'
         if (existsSync(target)) return 'exists'
         renameSync(temp, target)
+        syncDirSync(dirname(target))
         return 'created'
       } finally {
         if (locked) {
@@ -188,6 +191,12 @@ function createExclusiveSync(target, text) {
         untrackImportLock(lock, token)
       }
     }
+    // The link is a new directory entry: without a directory fsync a power loss can
+    // still lose the published book even though its contents reached the disk. This
+    // runs outside the link catch so an EPERM it raises is never misread as a
+    // filesystem without hardlink support.
+    syncDirSync(dirname(target))
+    return 'created'
   } finally {
     try { unlinkSync(temp) } catch {}
   }
@@ -197,11 +206,10 @@ async function createExclusiveAsync(target, text, check = () => {}) {
   const temp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
   try {
     // Flushed before the link/rename publishes it, as in `createExclusiveSync`.
-    await writeFile(temp, text, { encoding: 'utf8', flush: true })
+    await writeFileFlushed(temp, text, 'utf8')
     check()
     try {
       await link(temp, target)
-      return 'created'
     } catch (error) {
       if (error?.code === 'EEXIST') return 'exists'
       if (!LINK_UNSUPPORTED.has(error?.code)) throw error
@@ -240,6 +248,7 @@ async function createExclusiveAsync(target, text, check = () => {}) {
         check()
         if (await targetExists()) return 'exists'
         await replaceFile(temp, target, check)
+        await syncDir(dirname(target))
         return 'created'
       } finally {
         if (locked) {
@@ -249,6 +258,10 @@ async function createExclusiveAsync(target, text, check = () => {}) {
         untrackImportLock(lock, token)
       }
     }
+    // A new directory entry needs a directory fsync, as in `createExclusiveSync`;
+    // outside the link catch so its EPERM is never misread as missing hardlink support.
+    await syncDir(dirname(target))
+    return 'created'
   } finally {
     await unlink(temp).catch(() => {})
   }
@@ -276,6 +289,19 @@ export const parseBook = (text) => {
 export function install(rt) {
   const dir = join(rt.home, 'ledger')
   const pathOf = book => join(dir, bookFile(book))
+  // The ledger directory itself is a directory entry in its parent: when mkdir creates
+  // it, publish that entry durably before records inside it claim durability. mkdir -p
+  // returns the first path it created (which can be an ancestor of `dir`), so the entry
+  // durably published is `dirname(created)`'s child, and entries between that ancestor
+  // and `dir` ride the ledger dir's own sync in the same write.
+  const mkdirDurableSync = () => {
+    const created = mkdirSync(dir, { recursive: true })
+    if (created !== undefined) syncDirSync(dirname(created))
+  }
+  const mkdirDurable = async () => {
+    const created = await mkdir(dir, { recursive: true })
+    if (created !== undefined) await syncDir(dirname(created))
+  }
   const leaseAware = () => typeof rt.teamWriteLease === 'function' && typeof rt.assertTeamWriteLease === 'function'
   const writes = () => rt.readOnly?.() === undefined && (!leaseAware() || rt.teamWriteLease() !== undefined)
   const assertWriteLease = (lease, context) => {
@@ -486,7 +512,7 @@ export function install(rt) {
           try {
             const lease = leaseAware() ? rt.teamWriteLease() : undefined
             assertWriteLease(lease, `ledger:${book}`)
-            mkdirSync(dir, { recursive: true })
+            mkdirDurableSync()
             assertWriteLease(lease, `ledger:${book}`)
             outcome = createExclusiveSync(pathOf(book), payload)
           } catch (error) {
@@ -741,7 +767,7 @@ export function install(rt) {
                 importAborted = true
                 return
               }
-              await mkdir(dir, { recursive: true })
+              await mkdirDurable()
               const guard = () => {
                 if (disposed || (dropGen.get(book) ?? 0) !== gen || !writes() || racedFull(books.get(book))) {
                   const err = new Error('ds-bot: ledger import superseded')
@@ -859,10 +885,11 @@ export function install(rt) {
     const lease = useLease ? rt.teamWriteLease() : undefined
     let addedBytes = 0
     let touchedDisk = false
+    let landed = false
     const run = (writing.get(book) ?? Promise.resolve()).then(async () => {
       assertWriteLease(lease, `ledger:${book}`)
       if (entry.pendingImport !== undefined) {
-        await mkdir(dir, { recursive: true })
+        await mkdirDurable()
         const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport, () => assertWriteLease(lease, `ledger:${book}`))
         if (outcome === 'contended') {
           const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
@@ -880,23 +907,35 @@ export function install(rt) {
         }
         entry.pendingImport = undefined
       }
-      await mkdir(dir, { recursive: true })
+      await mkdirDurable()
       assertWriteLease(lease, `ledger:${book}`)
       // Construct the line inside the serialized queue so if a prior write failed
       // and set `entry.torn = true`, this write prepends `\n` instead of fusing lines.
       const line = `${entry.torn ? '\n' : ''}${JSON.stringify(record)}\n`
       entry.torn = false
       addedBytes = Buffer.byteLength(line)
+      // appendFile creates the file when it is missing: the book file itself is a new
+      // directory entry then, so the directory needs an fsync after the append too.
+      const fileMissing = entry.size < 0
       entry.size = (entry.size < 0 ? 0 : entry.size) + addedBytes
       entry.bytes += addedBytes
       if (books.get(book) === entry) totalBytes += addedBytes
       touchedDisk = true
-      await appendFile(pathOf(book), line, 'utf8')
+      // `flush: true` fsyncs the file before the write resolves: without it a power loss
+      // can drop records `flush()`/`written()` already confirmed.
+      await appendFile(pathOf(book), line, { encoding: 'utf8', flush: true })
+      // The complete line is on disk now. When the directory fsync after it fails, the
+      // write still rejects (the new file's entry is not confirmed durable) but memory
+      // must keep the record: rolling it back would diverge memory from disk and write
+      // the line a second time when it is sent again.
+      landed = true
+      if (fileMissing) await syncDir(dir)
     })
     const current = run.catch((error) => {
       rt.warn('ds-bot: a record of %s was not written: %s', book, error?.message ?? error)
       // Memory holds only what the disk has, so a record that did not land is written again
       // when it is sent again. Part of its line may have landed: the next one starts anew.
+      if (landed) return
       if (books.get(book) !== entry) return
       // Replace the array reference on rollback so incremental readers (`delivery.js`) can
       // detect mutations in O(1) via reference identity.
@@ -971,11 +1010,12 @@ export function install(rt) {
     let wasTorn = false
     let deltaBytes = 0
     let touchedDisk = false
+    let landed = false
     const run = (writing.get(book) ?? Promise.resolve()).then(async () => {
       try {
         assertWriteLease(lease, `ledger:${book}`)
         if (entry.pendingImport !== undefined) {
-          await mkdir(dir, { recursive: true })
+          await mkdirDurable()
           const outcome = await createExclusiveAsync(pathOf(book), entry.pendingImport, () => assertWriteLease(lease, `ledger:${book}`))
           if (outcome === 'contended') {
             const err = new Error(`ds-bot: ledger ${book} import is still in progress`)
@@ -986,32 +1026,42 @@ export function install(rt) {
         }
         wasTorn = entry.torn
         const snapshot = entry.records.filter(record => !excluded.has(record)).map(record => `${JSON.stringify(record)}\n`).join('')
-        await mkdir(dir, { recursive: true })
+        await mkdirDurable()
         assertWriteLease(lease, `ledger:${book}`)
         const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
         try {
           // Flushed before the rename: after a crash or power loss, a renamed file whose
           // data never reached the disk can come back empty (#2238).
-          await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
+          await writeFileFlushed(temp, snapshot, 'utf8')
           assertWriteLease(lease, `ledger:${book}`)
           await replaceFile(temp, pathOf(book), () => assertWriteLease(lease, `ledger:${book}`), { sync: useLease })
+          // The rewrite is published now: bookkeeping commits before the directory fsync
+          // so a failure of that fsync leaves memory consistent with what is on disk.
+          // The write still rejects then (the entry is not confirmed durable) but memory
+          // must keep the prepended records: rolling them back would diverge memory from
+          // disk, and a retry dedupes them by seq instead of doubling.
+          landed = true
+          touchedDisk = true
+          entry.torn = false
+          const nextBytes = Buffer.byteLength(snapshot)
+          deltaBytes = nextBytes - entry.bytes
+          if (books.get(book) === entry) totalBytes += deltaBytes
+          entry.size = nextBytes
+          entry.bytes = nextBytes
+          // The rename replaced the directory entry: without a directory fsync a power
+          // loss can still roll the book back to the pre-rename inode.
+          await syncDir(dir)
         } catch (error) {
           await unlink(temp).catch(() => {})
           throw error
         }
-        touchedDisk = true
-        entry.torn = false
-        const nextBytes = Buffer.byteLength(snapshot)
-        deltaBytes = nextBytes - entry.bytes
-        if (books.get(book) === entry) totalBytes += deltaBytes
-        entry.size = nextBytes
-        entry.bytes = nextBytes
       } finally {
         untrack()
       }
     })
     const current = run.catch((error) => {
       rt.warn('ds-bot: earlier records of %s were not written: %s', book, error?.message ?? error)
+      if (landed) return
       if (books.get(book) !== entry) return
       const dropped = new Set(added)
       entry.records = entry.records.filter(record => !dropped.has(record))
@@ -1143,7 +1193,7 @@ export function install(rt) {
           if (existingOnDisk && deduped.length === 0 && merged.every((record, i) => record === current[i])) return true
           if (merged.length === 0) return true
           const snapshot = merged.map(record => `${JSON.stringify(record)}\n`).join('')
-          await mkdir(dir, { recursive: true })
+          await mkdirDurable()
           if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) return false
           const temp = `${pathOf(book)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
           // Commit memory in place, positionally, atomically with the rename: the merged
@@ -1223,12 +1273,16 @@ export function install(rt) {
           try {
             // Flushed before the rename: after a crash or power loss, a renamed file whose
             // data never reached the disk can come back empty (#2238).
-            await writeFile(temp, snapshot, { encoding: 'utf8', flush: true })
+            await writeFileFlushed(temp, snapshot, 'utf8')
             if (!leaseOk() || (dropGen.get(book) ?? 0) !== gen) {
               await unlink(temp).catch(() => {})
               return false
             }
             await replaceFile(temp, pathOf(book), guard, { sync: true, onReplaced: commitMemory })
+            // The rename replaced the directory entry, as in prepend's rewrite: a power
+            // loss without a directory fsync can roll the book back to the old inode, so
+            // `true` (every record confirmed on disk) must wait for it.
+            await syncDir(dir)
           } catch (error) {
             if (error?.code === 'EREMERGE' && retries < 2) {
               await unlink(temp).catch(() => {})
