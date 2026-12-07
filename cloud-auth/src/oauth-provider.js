@@ -131,9 +131,13 @@ function removePromptFlag(prompt, flag) {
 function isSameOriginPost(request, issuer) {
   const expectedOrigin = new URL(issuer).origin
   const origin = request.headers.get('origin')
-  if (origin !== null && origin !== expectedOrigin) return false
   const fetchSite = request.headers.get('sec-fetch-site')
   if (fetchSite !== null && fetchSite !== 'same-origin' && fetchSite !== 'none') return false
+  if (origin !== null && origin !== expectedOrigin) {
+    // Browsers or privacy extensions may serialize Origin as "null" on same-origin POSTs.
+    // Permit only when the forbidden Sec-Fetch-Site header explicitly asserts same-origin.
+    if (!(origin === 'null' && fetchSite === 'same-origin')) return false
+  }
   return true
 }
 

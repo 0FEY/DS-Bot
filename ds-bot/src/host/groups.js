@@ -3412,7 +3412,8 @@ export function install(rt) {
         ...(slot.resumedUpstream ? { resumedUpstream: true } : {}),
         ...(slot.userOriginated ? { userOriginated: true } : {}),
       })
-      room.seen[member.id] = seenAt
+      // An in-flight delivery can finish flushing after a clean part advances the cursor.
+      room.seen[member.id] = Math.max(room.seen[member.id] ?? 0, seenAt)
       if (meta !== undefined) rt.contextRuntime?.setGroupMeta?.(sessionId, meta, { persist: false })
       onDelivered()
       if (rt.state.questions[sessionId] !== undefined || rt.state.views[sessionId] !== undefined) rt.roomWaiters.get(exchangeId)?.resolve({ answer: true })

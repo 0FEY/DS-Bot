@@ -710,3 +710,85 @@ test('gateway refuses to record id-less initialize and rejects empty result even
   await second.text()
   assert.equal(recoveries, 2, 'empty result: {} without protocolVersion must always reject re-init and trigger recovery')
 })
+
+test('transparent re-init refuses a forbidden connector URL with 502 and recovers once fixed', async (t) => {
+  let hits = 0
+  let activeSid = null
+  const upstream = createServer((req, res) => {
+    hits += 1
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      if (rpc.method === 'initialize') {
+        activeSid = `s-${hits}`
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': activeSid })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26', capabilities: {} } }))
+        return
+      }
+      if (rpc.method === 'notifications/initialized') {
+        res.writeHead(202).end()
+        return
+      }
+      if (req.headers['mcp-session-id'] !== activeSid) {
+        res.writeHead(404).end('expired')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { ok: true } }))
+    })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections?.(); upstream.close() })
+
+  const goodUrl = `http://127.0.0.1:${upstream.address().port}/mcp`
+  let currentUrl = goodUrl
+  const gw = createGateway({
+    credential: () => ({ url: currentUrl, headers: {} }),
+    readOnly: () => false,
+    onUnauthorized: async () => false,
+  })
+  await gw.listen()
+  t.after(() => gw.close())
+  const baseHeaders = { ...gw.headers(), 'content-type': 'application/json' }
+
+  const init = await fetch(gw.urlFor('urlcheck'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+  })
+  const sid = init.headers.get('mcp-session-id')
+  const h = { ...baseHeaders, 'mcp-session-id': sid }
+  await (await fetch(gw.urlFor('urlcheck'), {
+    method: 'POST', headers: h,
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  })).text()
+
+  // Expire upstream session so the next request triggers transparent re-init.
+  activeSid = 'expired-server-side'
+  const expired = await fetch(gw.urlFor('urlcheck'), {
+    method: 'POST', headers: h,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'a' } }),
+  })
+  assert.equal(expired.status, 404)
+  await expired.text()
+
+  // Switch credential to a forbidden look-alike URL before re-init runs.
+  const hitsBeforeBad = hits
+  currentUrl = 'http://localhost.evil.com/mcp'
+  const bad = await fetch(gw.urlFor('urlcheck'), {
+    method: 'POST', headers: h,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'b' } }),
+  })
+  assert.equal(bad.status, 502)
+  assert.deepEqual(await bad.json(), { error: 'connector address must be https' })
+  assert.equal(hits, hitsBeforeBad, 'forbidden URL during re-init must never reach any upstream')
+
+  // Restoring a valid URL allows transparent re-init and the call to succeed.
+  currentUrl = goodUrl
+  const ok = await fetch(gw.urlFor('urlcheck'), {
+    method: 'POST', headers: h,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'c' } }),
+  })
+  assert.equal(ok.status, 200)
+  assert.deepEqual((await ok.json()).result, { ok: true })
+})
