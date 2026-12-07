@@ -5,6 +5,7 @@ import { ModelKeyCard, manageModels } from './model-menu.js'
 import { extractProviderReason, isAuthLikeFailure, knownFailure, shouldShowProviderReason } from './diagnostics.js'
 import { hostText, t } from './i18n.js'
 import { useRosterPick } from './memo.js'
+import { DeepView } from './ui/deep-view.js'
 import { isConsecutiveRecoverableCode } from '../shared/failure-recovery.js'
 
 export { isConsecutiveRecoverableCode }
@@ -211,6 +212,15 @@ export function TechnicalDetails({ facts }) {
     h('button', { type: 'button', className: 'bt-mini bt-fail-copy', onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon), copied ? t('Copied') : t('Copy')))
 }
 
+// The read-only failure left behind by a later turn or an older part. It asks nothing
+// of the user, so it is a quiet line and not a card.
+export function SettledFailure({ text, reason = '', facts = [], tooltip = undefined }) {
+  return h('div', { className: 'bt-fail-past', 'data-settled': '', role: 'status', title: tooltip },
+    h('div', { className: 'bt-fail-past-head' }, h('span', { className: 'bt-card-dot', 'data-tone': 'danger', 'aria-hidden': true }), h('span', null, text)),
+    reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
+    h(TechnicalDetails, { facts }))
+}
+
 const FAILURE_ROSTER_FIELDS = ['byId', 'models', 'defaultModel', 'exchangeTurns']
 
 export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions }) {
@@ -262,10 +272,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     const timer = setTimeout(() => { setJoining(null); actions.showDetails?.(sessionId) }, ACCOUNT_MODELS_WAIT_MS)
     return () => clearTimeout(timer)
   }, [joining, signedIn, listed])
-  const settled = () => h('div', { className: 'bt-fail', 'data-settled': '', role: 'status' },
-    h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
-    reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
-    h(TechnicalDetails, { facts }))
+  const settled = () => h(SettledFailure, { text, reason, facts })
   if (!current) return settled()
   const official = provider === OFFICIAL
   const canSignIn = typeof actions.signIn === 'function' && actions.canSignIn?.() === true
@@ -312,59 +319,62 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
       .then(() => setRetry('sent'), (failure) => { setRetry('idle'); setError(hostText(failure?.message ?? String(failure))) })
   }
   const button = (fix, primary) => {
-    const className = primary ? 'bt-send bt-fail-go' : 'bt-soft bt-soft-sm'
+    const variant = primary ? 'primary' : 'secondary'
     if (fix === 'top-up') {
-      return h('a', { key: fix, className: `${className} bt-fail-link`, href: data.code === 'ACCOUNT_QUOTA' ? topUp : TOP_UP_URL, target: '_blank', rel: 'noopener noreferrer' }, FIX_LABELS[fix]())
+      return h('a', { key: fix, className: `${primary ? 'bt-q-submit' : 'bt-q-btn'} bt-fail-link`, href: data.code === 'ACCOUNT_QUOTA' ? topUp : TOP_UP_URL, target: '_blank', rel: 'noopener noreferrer' }, FIX_LABELS[fix]())
     }
     if (fix === 'new-part') {
-      return h('button', { key: fix, type: 'button', className, disabled: switching !== 'idle', onClick: () => startNewPart() }, switching === 'idle' ? FIX_LABELS[fix](data.code) : t('Starting a new part…'))
+      return { key: fix, label: switching === 'idle' ? FIX_LABELS[fix](data.code) : t('Starting a new part…'), variant, disabled: switching !== 'idle', onClick: () => startNewPart() }
     }
     const toggles = keyHere && (fix === 'key' || fix === 'rekey')
-    return h('button', { key: fix, type: 'button', className, 'aria-expanded': toggles ? keying : undefined, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn))
+    return { key: fix, label: FIX_LABELS[fix](signedIn), variant, ariaExpanded: toggles ? keying : undefined, onClick: () => runs[fix]() }
   }
   const paused = PAUSED_CODES.has(data.code)
-  const retryButton = primary => h('button', { key: 'retry', type: 'button', className: primary ? 'bt-send bt-fail-go' : 'bt-soft bt-soft-sm', disabled: retry !== 'idle', onClick: resume }, retry === 'idle' ? (paused ? t('Continue') : t('Retry')) : (paused ? t('Continuing…') : t('Retrying…')))
+  const retryButton = primary => ({
+    key: 'retry',
+    label: retry === 'idle' ? (paused ? t('Continue') : t('Retry')) : (paused ? t('Continuing…') : t('Retrying…')),
+    variant: primary ? 'primary' : 'secondary',
+    disabled: retry !== 'idle',
+    onClick: resume,
+  })
   const cleanPartButton = repeatedCleanPart
-    ? h('button', {
+    ? {
         key: 'new-part',
-        type: 'button',
-        className: 'bt-soft bt-soft-sm',
+        label: switching === 'idle' ? t('Start a clean part') : t('Starting a new part…'),
+        variant: 'secondary',
         disabled: switching !== 'idle',
         onClick: () => startNewPart({ clean: true }),
-      }, switching === 'idle' ? t('Start a clean part') : t('Starting a new part…'))
+      }
     : null
   const row = retryFirst
     ? [retryButton(true), ...fixes.map(fix => button(fix, false)), cleanPartButton]
     : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null, cleanPartButton]
   // With nothing to do here the card reads as one a later turn moved past.
   if (!row.some(Boolean)) return settled()
-  return h('div', { className: 'bt-fail', role: 'status' },
-    h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
-    reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
-    repeatedCleanPart ? h('div', { className: 'bt-fail-hint' }, t('Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.', { count: repeatedCount })) : null,
-    h('div', { className: 'bt-fail-actions' }, row),
-    keying && keyHere ? h(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
-    error ? h('div', { className: 'bt-fail-error', role: 'alert' }, error) : null,
-    h(TechnicalDetails, { facts }))
+  return h(DeepView, {
+    className: 'bt-fail',
+    role: 'status',
+    dotTone: 'danger',
+    title: text,
+    error,
+    buttons: row,
+  },
+  reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
+  repeatedCleanPart ? h('div', { className: 'bt-fail-hint' }, t('Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.', { count: repeatedCount })) : null,
+  keying && keyHere ? h(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
+  h(TechnicalDetails, { facts }))
 }
 
 export const TURN_ERROR_CSS = `
-.bt-fail{display:flex;flex-direction:column;gap:10px;margin:4px 0 6px;width:max-content;max-width:min(550px,86%);padding:12px 14px;border-radius:16px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);box-sizing:border-box;color:var(--bt-ink);font-size:14px;line-height:20px}
-.bt-fail[data-settled]{gap:4px;padding:2px 0;background:none;box-shadow:none;color:var(--bt-ink-2);font-size:13px;line-height:18px}
-.bt-fail-head{display:flex;align-items:flex-start;gap:8px;min-width:0}
-.bt-fail-dot{flex:none;width:7px;height:7px;margin-top:6.5px;border-radius:50%;background:var(--bt-danger)}
-.bt-fail[data-settled] .bt-fail-dot{margin-top:5.5px}
-.bt-fail-text{min-width:0;overflow-wrap:anywhere}
-.bt-fail-reason{margin-left:15px;padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:17px;overflow-wrap:anywhere;user-select:text}
-.bt-fail[data-settled] .bt-fail-reason{background:none;padding:0;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}
-.bt-fail-hint{margin-left:15px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-fail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:15px}
-.bt-fail-actions .bt-fail-go{height:28px;padding:0 12px;font:inherit;font-size:12px}
-.bt-fail-link{display:inline-flex;align-items:center;box-sizing:border-box;text-decoration:none}
-.bt-fail:has(.bt-model-key){width:min(480px,86%)}
-.bt-fail .bt-q.bt-model-key{margin:0 0 0 15px;width:auto;padding:0;background:none;box-shadow:none;border-radius:0;animation:none}
-.bt-fail-error{margin-left:15px;font-size:12px;line-height:17px;color:var(--bt-danger);overflow-wrap:anywhere}
-.bt-fail-tech{margin-left:15px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
+.bt-fail-reason{padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:17px;overflow-wrap:anywhere;user-select:text}
+.bt-fail-past{display:flex;flex-direction:column;gap:4px;margin:4px 0 6px;max-width:min(550px,86%);padding:2px 0;color:var(--bt-ink-2);font-size:13px;line-height:18px}
+.bt-fail-past-head{display:flex;align-items:flex-start;gap:7px;min-width:0;overflow-wrap:anywhere}
+.bt-fail-past .bt-fail-reason{margin-left:15px;background:none;padding:0;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}
+.bt-fail-past .bt-fail-tech{margin-left:15px}
+.bt-fail-hint{font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-fail-link{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;text-decoration:none}
+.bt-fail .bt-q.bt-model-key{margin:0;width:auto;padding:0;background:none;box-shadow:none;border-radius:0;animation:none}
+.bt-fail-tech{font-size:12px;line-height:17px;color:var(--bt-ink-2)}
 .bt-fail-tech summary{width:max-content;cursor:pointer;color:var(--bt-ink-3)}
 .bt-fail-tech summary:hover{color:var(--bt-ink-2)}
 .bt-fail-tech dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:6px 0}
@@ -372,16 +382,13 @@ export const TURN_ERROR_CSS = `
 .bt-fail-tech dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
 .bt-fail-copy{display:inline-flex;align-items:center;gap:4px}
 .bt-fail-copy svg{width:13px;height:13px}
-.bt-event.bt-fail-row{flex-direction:column;align-items:stretch;gap:6px;margin:6px auto;max-width:min(580px,92%);padding:8px 12px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink);text-align:left;box-sizing:border-box}
-.bt-event.bt-fail-row .bt-fail-row-head{display:flex;align-items:flex-start;gap:8px;min-width:0}
-.bt-event.bt-fail-row .bt-fail-row-dot{flex:none;width:7px;height:7px;margin-top:5px;border-radius:50%;background:var(--bt-danger)}
-.bt-event.bt-fail-row .bt-fail-row-text{flex:1;min-width:0;font-size:12.5px;line-height:18px;color:var(--bt-ink);overflow-wrap:anywhere}
+.bt-event.bt-fail-row{flex-direction:column;align-items:stretch;gap:6px;margin:6px auto;max-width:min(580px,92%);text-align:left}
 .bt-event.bt-fail-row .bt-fail-row-toggle{flex:none;height:22px;padding:0 8px;border-radius:999px;font-size:11.5px;color:var(--bt-ink-2)}
-.bt-event.bt-fail-row .bt-fail-row-reason{margin-left:15px;padding:5px 9px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:16px;overflow-wrap:anywhere;user-select:text}
-.bt-event.bt-fail-row .bt-fail-row-details{margin-left:15px;padding-top:6px;border-top:1px solid var(--bt-line);font-size:11.5px;line-height:16px;color:var(--bt-ink-2)}
-.bt-event.bt-fail-row .bt-fail-row-details dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:0 0 6px}
-.bt-event.bt-fail-row .bt-fail-row-details dt{color:var(--bt-ink-3)}
-.bt-event.bt-fail-row .bt-fail-row-details dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+.bt-fail-row-reason{padding:5px 9px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:16px;overflow-wrap:anywhere;user-select:text}
+.bt-fail-row-details{font-size:11.5px;line-height:16px;color:var(--bt-ink-2)}
+.bt-fail-row-details dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:0 0 6px}
+.bt-fail-row-details dt{color:var(--bt-ink-3)}
+.bt-fail-row-details dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
 .bt-event.bt-fail-row .bt-fail-copy{height:24px;padding:0 8px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11.5px}
 .bt-event.bt-fail-row .bt-fail-copy:hover{background:var(--bt-active);color:var(--bt-ink)}
 `

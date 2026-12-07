@@ -3,6 +3,7 @@ import { call } from '../../../ds-bot/src/client/api.js'
 import { ChatRows, Shimmer } from '../../../ds-bot/src/client/cells.js'
 import { isHiddenTurn } from '../../../ds-bot/src/client/text.js'
 import { retryShown } from '../../../ds-bot/src/client/turn-error.js'
+import { DeepView } from '../../../ds-bot/src/client/ui/deep-view.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ArrowDownIcon } from '../../../ds-bot/src/client/icons.js'
 import { useRosterPick } from '../../../ds-bot/src/client/memo.js'
@@ -1018,11 +1019,16 @@ export const Transcript = memo(function Transcript({
         : dmChat.hasMore ? h('button', { type: 'button', className: 'bt-soft', onClick: () => dmChat.loadEarlier(scrollerRef.current) }, t('Load earlier')) : null)
 
   const sessionNotice = !isRoom && (dmChat.terminalError || dmChat.failed)
-    ? h('div', { className: 'dsb-session-error', role: 'alert' },
-      h('span', null, dmChat.terminalError?.code === 'bot/stream-overflow'
+    ? h(DeepView, {
+      wrap: false,
+      className: 'dsb-session-error',
+      role: 'alert',
+      dotTone: 'danger',
+      title: dmChat.terminalError?.code === 'bot/stream-overflow'
         ? t('Live updates paused: message too large')
-        : dmChat.terminalError ? t('Session unavailable') : t('Couldn’t load this conversation')),
-      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: dmChat.retry }, t('Retry')))
+        : dmChat.terminalError ? t('Session unavailable') : t('Couldn’t load this conversation'),
+      buttons: [{ key: 'retry', label: t('Retry'), onClick: dmChat.retry }],
+    })
     : null
 
   const renderRoomUserAttachments = useCallback((row) => {

@@ -7,6 +7,7 @@ import { CanvasIcon, ReaderIcon } from './side-app-icons.js'
 import { descriptorFromResult } from './side-apps.js'
 import { contentText } from './text.js'
 import { t } from './i18n.js'
+import { DeepView } from './ui/deep-view.js'
 
 const APPS = { open_canvas: { app: 'canvas', Icon: CanvasIcon, name: 'Canvas app' }, open_reader: { app: 'reader', Icon: ReaderIcon, name: 'Reader app' } }
 export const isOpenTool = tool => Object.hasOwn(APPS, tool)
@@ -21,10 +22,14 @@ export function SideAppCard({ tool, done, isError, content, arg, sessionId, acti
     if (!descriptor) return
     void Promise.resolve(actions.openSideApp(sessionId, descriptor, { reopen: true })).catch(error => actions.reportError?.(error, 'side-app-open'))
   }
-  return h('div', { className: 'bt-sapp-card', 'data-failed': failed || undefined, 'data-app': meta.app },
-    h('span', { className: 'bt-sapp-card-ico', 'aria-hidden': true }, h(meta.Icon)),
-    h('span', { className: 'bt-sapp-card-text' },
-      h('span', { className: 'bt-sapp-card-name' }, path.split('/').pop() || t(meta.name)),
-      h('span', { className: 'bt-sapp-card-sub' }, failed ? t("Couldn't open {path}", { path }) : done ? path : t('Opening {path}…', { path }))),
-    descriptor ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: reopen }, t('Open')) : null)
+  return h(DeepView, {
+    settled: true,
+    inline: false,
+    className: 'bt-sapp-card',
+    dataAttrs: { 'data-failed': failed || undefined, 'data-app': meta.app },
+    icon: h('span', { className: 'bt-sapp-card-ico', 'aria-hidden': true }, h(meta.Icon)),
+    title: h('span', { className: 'bt-sapp-card-name' }, path.split('/').pop() || t(meta.name)),
+    detail: h('span', { className: 'bt-sapp-card-sub' }, failed ? t("Couldn't open {path}", { path }) : done ? path : t('Opening {path}…', { path })),
+    badge: descriptor ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: reopen }, t('Open')) : null,
+  })
 }

@@ -50,6 +50,12 @@ const textOf = (node) => {
   if (!node || typeof node !== 'object') return String(node ?? '')
   return textOf(node.props?.children)
 }
+const expand = (node) => {
+  if (Array.isArray(node)) return node.map(expand)
+  if (!node || typeof node !== 'object') return node
+  if (typeof node.type === 'function') return expand(node.type(node.props))
+  return { ...node, props: { ...node.props, children: expand(node.props?.children) } }
+}
 const plain = value => JSON.parse(JSON.stringify(value))
 
 const views = await load("export * from './src/client/side-file-views.js'")
@@ -127,7 +133,7 @@ test('the card draws from the call alone, and only a good result can be opened a
   const opened = []
   const actions = { openSideApp: (...args) => { opened.push(args); return Promise.resolve() }, reportError() {} }
   const arg = name => (name === 'path' ? 'site/index.html' : undefined)
-  const done = card.render(() => SideAppCard({ tool: 'open_canvas', done: true, isError: false, content: result(`${JSON.stringify(descriptor)}\nCanvas opened.`), arg, sessionId: 's1', actions }))
+  const done = expand(card.render(() => SideAppCard({ tool: 'open_canvas', done: true, isError: false, content: result(`${JSON.stringify(descriptor)}\nCanvas opened.`), arg, sessionId: 's1', actions })))
   assert.ok(textOf(done).includes('index.html'))
   assert.ok(textOf(done).includes('site/index.html'))
   const button = walk(done, node => node.type === 'button')[0]
@@ -136,10 +142,10 @@ test('the card draws from the call alone, and only a good result can be opened a
   assert.equal(opened[0][0], 's1')
   assert.deepEqual(plain(opened[0][1]), descriptor)
   assert.equal(opened[0][2].reopen, true)
-  const running = card.render(() => SideAppCard({ tool: 'open_canvas', done: false, content: [], arg, sessionId: 's1', actions }))
+  const running = expand(card.render(() => SideAppCard({ tool: 'open_canvas', done: false, content: [], arg, sessionId: 's1', actions })))
   assert.ok(textOf(running).includes('Opening'))
   assert.equal(walk(running, node => node.type === 'button').length, 0)
-  const refused = card.render(() => SideAppCard({ tool: 'open_reader', done: true, isError: false, content: result('Could not open the file: The file is no longer there'), arg: name => (name === 'path' ? 'gone.md' : undefined), sessionId: 's1', actions }))
+  const refused = expand(card.render(() => SideAppCard({ tool: 'open_reader', done: true, isError: false, content: result('Could not open the file: The file is no longer there'), arg: name => (name === 'path' ? 'gone.md' : undefined), sessionId: 's1', actions })))
   assert.ok(textOf(refused).includes("Couldn't open gone.md"))
   assert.equal(walk(refused, node => node.type === 'button').length, 0)
   assert.equal(card.exports.isOpenTool('open_reader'), true)
