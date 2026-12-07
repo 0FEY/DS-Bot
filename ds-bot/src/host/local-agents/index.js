@@ -34,7 +34,7 @@ import {
   validateProfileDirUnique,
 } from './engines.js'
 import { findEngineExecutable, findExecutable, probeEnv, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
-import { QuotaProbes, unsupportedQuota } from './quota.js'
+import { QuotaProbes, parseClaudeRateLimitEvent, parseCodexRateLimits, unsupportedQuota } from './quota.js'
 
 const SIGNED_IN_TTL_MS = 60_000
 const SIGNED_IN_RETRY_MS = 20_000
@@ -113,9 +113,9 @@ function ownPresetOf(rt, sessionId) {
   return spec.sandbox === 'danger-full-access' && spec.approval !== 'never' ? 'workspace-write' : spec.sandbox
 }
 
-const spawnEngine = (kind, route, spec) => (kind === 'acp' ? new AcpEngine(route, spec, { findExecutable })
-  : kind === 'codex' ? new CodexEngine(route, spec, { findExecutable })
-    : new ClaudeEngine(route, spec, { findExecutable }))
+const spawnEngineWithHooks = (kind, route, spec, hooks) => (kind === 'acp' ? new AcpEngine(route, spec, { findExecutable })
+  : kind === 'codex' ? new CodexEngine(route, spec, { findExecutable, ...hooks })
+    : new ClaudeEngine(route, spec, { findExecutable, ...hooks }))
 
 export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersion: checkVersion = probeVersion, now = Date.now } = {}) {
   const { ctx, state } = rt
@@ -158,6 +158,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     const pState = profileProbes.get(route)
     pState?.signInAbort?.abort()
     profileProbes.delete(route)
+    quotaProbes.invalidate(route)
   }
   const clearEngineProfileProbes = (baseRoute) => {
     for (const route of profileProbes.keys()) {
@@ -326,6 +327,24 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return { available: supported(), detected: detected(), profiles: profilesView(), custom: customView() }
   }
 
+  const onQuotaUpdate = (route, payload) => {
+    if (disposed || typeof route !== 'string' || route === '') return
+    const baseRoute = splitProfileRoute(route)?.baseRoute ?? route
+    const kind = ENGINES[baseRoute]?.kind
+    if (kind === 'codex') {
+      const parsed = parseCodexRateLimits(payload, { source: 'live', ignoreNonMain: true })
+      if (parsed?.status === 'ok' && parsed.groups[0]?.windows?.length > 0) {
+        quotaProbes.ingestLive(route, parsed.groups[0].windows, { planType: parsed.planType ?? null })
+      }
+    } else if (kind === 'claude') {
+      const windows = parseClaudeRateLimitEvent(payload)
+      if (windows !== null && windows.length > 0) {
+        quotaProbes.ingestLive(route, windows)
+      }
+    }
+  }
+  const spawnEngine = (kind, route, spec) => spawnEngineWithHooks(kind, route, spec, { onQuotaUpdate })
+
   const adapter = new LocalAgentAdapter({
     rt,
     home: rt.home,
@@ -333,6 +352,11 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     profiles,
     findExecutable,
     spawnEngine,
+    onQuotaExhausted: (route) => {
+      if (disposed || typeof route !== 'string' || route === '') return
+      quotaProbes.invalidate(route, { dropLastGood: false })
+      void readRouteQuota(route, { refresh: true }).catch(() => {})
+    },
     prepareSecretEnvForSession: (sessionId, signal) => rt.prepareSecretEnvForSession?.(sessionId, signal),
     secretEnvForSession: sessionId => rt.secretEnvForSession?.(sessionId),
     usedModels: route => usedRefs().map(ref => splitRef(ref)).filter(used => used?.provider === route).map(used => used.model),
@@ -517,7 +541,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   // Honest execution boundaries for the coordination scheduler (`dsh-adapter.js`):
   // local CLIs own their internal tool loop, cannot be mid-turn forked to background,
-  // serialize per CLI session, and require exclusive workspace access unless isolated.
+  // and serialize per CLI session — without locking the shared workspace folder so
+  // multiple local CLI Bots can work concurrently in the same team folder.
   const localAgentCapability = (botOrId) => {
     const bot = typeof botOrId === 'string'
       ? (rt.botOf?.(botOrId) ?? rt.botOf?.(rt.selfOf?.(botOrId)))
@@ -553,7 +578,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       supportsSteer,
       serialPerSession: true,
       allowForkHandoff: false,
-      exclusiveWorkspace: true,
+      // Kept false intentionally so multiple local CLI Bots can work concurrently in a shared folder.
+      exclusiveWorkspace: false,
       cwdPerProcess: spec?.cwdPerProcess === true,
     }
   }
@@ -617,12 +643,14 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     route: entry.route, name: entry.name, path: entry.path, version: entry.version ?? null, signIn: entry.signIn,
     signedIn: entry.signedIn ?? null, supportsProfiles: supportsProfiles(entry.route),
     supportsQuota: supportsQuota(ENGINES[entry.route]?.quota, entry.version),
+    quota: quotaProbes.peek(entry.route),
   }))
   const profileViewOf = (profile) => {
     const route = profileRoute(profile.baseRoute, profile.id)
     const baseFound = found.get(profile.baseRoute)
     const spec = engineSpecOf(route, [], store().profiles, { home: rt.home })
     const pState = profileProbes.get(route)
+    const available = Boolean(baseFound && registeredRoutes.has(route))
     return {
       id: profile.id,
       baseRoute: profile.baseRoute,
@@ -632,11 +660,13 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       configDir: spec?.profileDir ?? profile.configDir ?? null,
       customConfigDir: profile.configDir ?? null,
       env: profile.env ?? {},
-      available: Boolean(baseFound && registeredRoutes.has(route)),
+      available,
       path: baseFound?.path ?? null,
       version: baseFound?.version ?? null,
       signIn: signInFor(spec, baseFound?.path),
       signedIn: baseFound ? (pState?.signedIn ?? null) : null,
+      supportsQuota: available && supportsQuota(spec?.quota, baseFound?.version),
+      quota: quotaProbes.peek(route),
     }
   }
   const profilesView = () => store().profiles
@@ -693,6 +723,77 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return adapter.modelsInWorkspace(route, model, cwd ?? rt.teamFolder?.() ?? tmpdir(), options)
   }
 
+  const resolveQuotaTarget = (route) => {
+    if (typeof route !== 'string' || route === '') return null
+    if (Object.hasOwn(ENGINES, route)) {
+      const spec = ENGINES[route]
+      return spec?.quota === undefined ? null : { route, baseRoute: route, spec, isProfile: false }
+    }
+    const split = splitProfileRoute(route)
+    if (split === null) return null
+    const spec = engineSpecOf(route, [], store().profiles, { home: rt.home })
+    if (spec?.quota === undefined) return null
+    return { route, baseRoute: split.baseRoute, spec, isProfile: true }
+  }
+
+  async function readRouteQuota(route, { refresh = false } = {}) {
+    const target = resolveQuotaTarget(route)
+    if (target === null) return unsupportedQuota('engine')
+    await initialScan
+    const entry = found.get(target.baseRoute)
+    if (disposed || entry === undefined || !registeredRoutes.has(route)) return unsupportedQuota('unavailable')
+    const signedIn = target.isProfile ? profileProbes.get(route)?.signedIn : entry.signedIn
+    if (signedIn === false) {
+      quotaProbes.invalidate(route, { dropLastGood: true })
+      return unsupportedQuota('not-signed-in')
+    }
+    const quota = target.spec.quota
+    return quotaProbes.read(route, {
+      refresh,
+      async probe(signal) {
+        signal.throwIfAborted()
+        let detectedVersion = entry.version
+        if (quota.minVersion !== undefined) {
+          // An older CLI may treat an unknown slash command as a model prompt.
+          const version = await checkVersion(entry.path, target.spec.version ?? ['--version'], probeEnv(target.spec.env ?? {}), { signal })
+          signal.throwIfAborted()
+          if (!version?.ok || !supportsQuota(quota, version.version)) {
+            return { status: 'unsupported', unsupportedReason: 'version' }
+          }
+          detectedVersion = version.version
+        }
+        return quota.probe(entry.path, {
+          signal,
+          env: target.spec.env ?? {},
+          version: detectedVersion,
+          ...(target.spec.socketDir ? { socketDir: target.spec.socketDir } : {}),
+          readLive: target.spec.kind === 'codex'
+            ? (sig) => adapter.readLiveQuota(route, { signal: sig })
+            : undefined,
+        })
+      },
+    })
+  }
+
+  const quotaEligibleRoutes = () => {
+    const routes = []
+    for (const entry of found.values()) {
+      if (registeredRoutes.has(entry.route) && supportsQuota(ENGINES[entry.route]?.quota, entry.version)) {
+        routes.push(entry.route)
+      }
+    }
+    for (const profile of store().profiles) {
+      if (ENGINES[profile?.baseRoute] === undefined || !isValidProfileId(profile?.id)) continue
+      const route = profileRoute(profile.baseRoute, profile.id)
+      const baseFound = found.get(profile.baseRoute)
+      const spec = engineSpecOf(route, [], store().profiles, { home: rt.home })
+      if (baseFound !== undefined && registeredRoutes.has(route) && supportsQuota(spec?.quota, baseFound.version)) {
+        routes.push(route)
+      }
+    }
+    return routes
+  }
+
   async function localAgentsEndpoint(endpoint, body) {
     switch (endpoint) {
       case 'local-agents': {
@@ -703,7 +804,16 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         adapter.dropModelCache()
         await scan({ force: true })
         await rt.catalog?.({ fresh: true })
-        return freshList({ forceSignIn: true, forceVersion: true })
+        const list = await freshList({ forceSignIn: true, forceVersion: true })
+        for (const agent of list.detected) {
+          quotaProbes.invalidate(agent.route, { dropLastGood: agent.signedIn === false })
+          agent.quota = quotaProbes.peek(agent.route)
+        }
+        for (const profile of list.profiles) {
+          quotaProbes.invalidate(profile.route, { dropLastGood: profile.signedIn === false })
+          profile.quota = quotaProbes.peek(profile.route)
+        }
+        return list
       }
       case 'local-agent-models': {
         const models = await localAgentModels(String(body.route ?? ''))
@@ -712,27 +822,26 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
       case 'local-agent-quota': {
         const route = typeof body?.route === 'string' ? body.route : ''
-        const spec = Object.hasOwn(ENGINES, route) ? ENGINES[route] : undefined
-        const quota = spec?.quota
-        if (quota === undefined) return unsupportedQuota('engine')
-        await initialScan
-        const entry = found.get(route)
-        if (disposed || entry === undefined || !registeredRoutes.has(route)) return unsupportedQuota('unavailable')
-        return quotaProbes.read(route, {
-          refresh: body.refresh === true,
-          async probe(signal) {
-            signal.throwIfAborted()
-            if (quota.minVersion !== undefined) {
-              // An older CLI may treat an unknown slash command as a model prompt.
-              const version = await checkVersion(entry.path, spec.version ?? ['--version'], probeEnv(spec.env ?? {}), { signal })
-              signal.throwIfAborted()
-              if (!version?.ok || !supportsQuota(quota, version.version)) {
-                return { status: 'unsupported', unsupportedReason: 'version' }
-              }
-            }
-            return quota.probe(entry.path, { signal })
-          },
-        })
+        return readRouteQuota(route, { refresh: body?.refresh === true })
+      }
+      case 'local-agent-quotas': {
+        if (body?.cachedOnly === true) {
+          await initialScan
+          const routes = Array.isArray(body?.routes)
+            ? [...new Set(body.routes.filter(route => typeof route === 'string' && route !== ''))]
+            : quotaEligibleRoutes()
+          return { quotas: Object.fromEntries(routes.map(route => [route, quotaProbes.peek(route)])) }
+        }
+        await scan()
+        await Promise.all([probeVersions(), probeSignIns()])
+        const routes = Array.isArray(body?.routes)
+          ? [...new Set(body.routes.filter(route => typeof route === 'string' && route !== ''))]
+          : quotaEligibleRoutes()
+        const entries = await Promise.all(routes.map(async route => [
+          route,
+          await readRouteQuota(route, { refresh: body?.refresh === true }),
+        ]))
+        return { quotas: Object.fromEntries(entries) }
       }
       case 'local-agent-add': {
         const clean = validateCustom(body)

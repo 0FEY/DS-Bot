@@ -370,3 +370,42 @@ test('resolveRelayTokenIssuer probes /v1/auth-info, fails closed for third-party
   assert.equal(offlineRes.reachable, false)
   assert.deepEqual(offlineRes.providers.map(p => p.id), ['google', 'github', 'zhihu'])
 })
+
+test('silent getCloudAccessToken refresh rotates stored token without firing onCloudAuthChange listeners', async () => {
+  const { client, held, waitHeld } = await heldSessionClient()
+  let notifications = 0
+  const off = client.onCloudAuthChange(() => { notifications += 1 })
+  try {
+    const tokenPromise = client.getCloudAccessToken({ forceRefresh: true })
+    await waitHeld(1)
+    held[0].answer(200, { access_token: 'fresh-access', refresh_token: 'rotated-refresh', expires_in: 900 })
+    assert.equal(await tokenPromise, 'fresh-access')
+    assert.equal((await client.loadCloudSession())?.refreshToken, 'rotated-refresh')
+    assert.equal(notifications, 0, 'routine access-token refresh must not trigger link teardown')
+
+    // A 401 expiry clears the session and DOES notify listeners.
+    const expiredPromise = client.getCloudAccessToken({ forceRefresh: true })
+    await waitHeld(2)
+    held[1].answer(401, { error: 'invalid_grant' })
+    assert.equal(await expiredPromise, undefined)
+    assert.equal(notifications, 1, 'session expiration must notify listeners')
+  } finally {
+    off()
+  }
+})
+
+test('resolveRelayTokenIssuer caches HTTP 404 responses until invalidated', async () => {
+  const client = createCloudAuthClient({ store: memoryStore() })
+  let hits = 0
+  const fetch404: typeof fetch = async () => {
+    hits += 1
+    return new Response(null, { status: 404 })
+  }
+  assert.equal(await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404 }), ISSUER)
+  assert.equal(await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404 }), ISSUER)
+  assert.equal(hits, 1, '404 auth-info must be cached across rapid reconnects')
+
+  client.invalidateRelayAuthInfo('wss://relay.dsbot.app/v1/link')
+  assert.equal(await client.resolveRelayTokenIssuer('wss://relay.dsbot.app/v1/link', { fetchFn: fetch404 }), ISSUER)
+  assert.equal(hits, 2)
+})

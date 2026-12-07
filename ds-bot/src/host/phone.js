@@ -57,6 +57,8 @@ const FILE = 'phone.json'
 const PHONE_MODES = new Set(['official', 'custom-relay', 'tailscale', 'ssh'])
 const AUTH_INFO_CACHE_MS = 30_000
 const AUTH_INFO_TIMEOUT_MS = 5_000
+const STREAM_COALESCE_MS = 50
+const STREAM_COALESCE_MAX_CHARS = 4096
 const MAX_PUSH_QUEUE = 16
 const PUSH_TIMEOUT_MS = 5_000
 const PUSH_TEXT_MAX_BYTES = 600
@@ -122,6 +124,14 @@ export async function resolveRelayCloudIssuer(rawUrl, { fetchFn = fetch, bypassC
       }
       cache?.set(cacheKey, { at: now(), issuer: trustedIssuer })
       return trustedIssuer
+    }
+    if (res.status === 404 || res.status === 405) {
+      await res.body?.cancel?.().catch(() => {})
+      const fallback = isOfficialRelayUrl(rawUrl) && (normalizedSession === null || normalizedSession === DEFAULT_CLOUD_AUTH_ISSUER)
+        ? DEFAULT_CLOUD_AUTH_ISSUER
+        : null
+      cache?.set(cacheKey, { at: now(), issuer: fallback })
+      return fallback
     }
   } catch { /* fall through to fail-closed / official-relay fallback */ }
   if (isOfficialRelayUrl(rawUrl) && (normalizedSession === null || normalizedSession === DEFAULT_CLOUD_AUTH_ISSUER)) {
@@ -450,6 +460,37 @@ export function install(rt, {
     }
   }
 
+  const streamBuffers = new Map()
+  let streamFlushTimer = null
+  const clearStreamBuffers = () => {
+    if (streamFlushTimer !== null) {
+      clearTimeout(streamFlushTimer)
+      streamFlushTimer = null
+    }
+    streamBuffers.clear()
+  }
+  const flushStreamKey = (running, key) => {
+    const entry = streamBuffers.get(key)
+    if (entry === undefined) return
+    streamBuffers.delete(key)
+    if (streamBuffers.size === 0 && streamFlushTimer !== null) {
+      clearTimeout(streamFlushTimer)
+      streamFlushTimer = null
+    }
+    if (link === running && readyCount > 0) running.emit('stream', entry)
+  }
+  const flushAllStreams = (running) => {
+    if (streamFlushTimer !== null) {
+      clearTimeout(streamFlushTimer)
+      streamFlushTimer = null
+    }
+    if (streamBuffers.size === 0) return
+    const pending = [...streamBuffers.values()]
+    streamBuffers.clear()
+    if (link !== running || readyCount <= 0) return
+    for (const entry of pending) running.emit('stream', entry)
+  }
+
   const reconcileFeed = () => {
     const running = link
     const wantFeed = running !== null && (readyCount > 0 || hasPushDevices())
@@ -457,18 +498,47 @@ export function install(rt, {
       feedUntap = rt.feedTap((event, payload) => {
         if (event === 'terminal' || event === 'terminal-exit' || event === 'jobs' || event === 'workspace-changed') return
         if (readyCount > 0) {
-          if (event === 'live') {
-            running.emit(event, remoteState(payload, { browser: true }), (targetDeviceId) => {
-              const target = registry.list().find(entry => entry.deviceId === targetDeviceId)
-              return remoteState(payload, { browser: target?.kind !== 'phone' })
-            })
+          if (event === 'stream'
+            && payload !== null
+            && typeof payload === 'object'
+            && payload.phase === undefined
+            && typeof payload.text === 'string'
+            && typeof payload.sessionId === 'string'
+            && typeof payload.attemptId === 'string') {
+            const key = `${payload.sessionId}\0${payload.attemptId}`
+            const existing = streamBuffers.get(key)
+            if (existing !== undefined) {
+              existing.text += payload.text
+              if (existing.text.length >= STREAM_COALESCE_MAX_CHARS) flushStreamKey(running, key)
+            } else {
+              streamBuffers.set(key, { ...payload })
+              if (payload.text.length >= STREAM_COALESCE_MAX_CHARS) {
+                flushStreamKey(running, key)
+              } else if (streamFlushTimer === null) {
+                streamFlushTimer = setTimeout(() => flushAllStreams(running), STREAM_COALESCE_MS)
+                streamFlushTimer.unref?.()
+              }
+            }
           } else {
-            running.emit(event, payload)
+            if (event === 'stream' && payload && typeof payload.sessionId === 'string' && typeof payload.attemptId === 'string') {
+              flushStreamKey(running, `${payload.sessionId}\0${payload.attemptId}`)
+            } else if (event === 'message' || event === 'room') {
+              flushAllStreams(running)
+            }
+            if (event === 'live') {
+              running.emit(event, remoteState(payload, { browser: true }), (targetDeviceId) => {
+                const target = registry.list().find(entry => entry.deviceId === targetDeviceId)
+                return remoteState(payload, { browser: target?.kind !== 'phone' })
+              })
+            } else {
+              running.emit(event, payload)
+            }
           }
         }
         if (event === 'notice') enqueueOfflinePushes(payload)
       })
     } else if (!wantFeed && feedUntap !== null) {
+      clearStreamBuffers()
       feedUntap()
       feedUntap = null
     }
@@ -708,6 +778,7 @@ export function install(rt, {
     pushQueues.clear()
     feedUntap?.()
     feedUntap = null
+    clearStreamBuffers()
     // Chain teardown after any in-flight start/stop transition so a superseded
     // `TailscaleServeBridge.start()` or `DirectHostLink.listen()` finishes and rolls
     // back before the next generation starts or `ctx.dispose()` resolves.
@@ -733,6 +804,7 @@ export function install(rt, {
     onReadyCount: count => {
       if (myGen !== runGen) return
       readyCount = count
+      if (count <= 0) clearStreamBuffers()
       reconcileFeed()
     },
     onStatus: () => {

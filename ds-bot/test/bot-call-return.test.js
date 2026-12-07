@@ -175,25 +175,21 @@ test('note_bot leaves silent zero-wake context via dispatchNote (SQLite note / D
   assert.match(textOf(appended[0][0].content), /^\[Note from Chief · FYI only, no reply needed\]/)
 })
 
-// #3159: two Bots without a folder of their own share the team folder, and the second writable
-// work waits for it. That wait used to be invisible in the receipt, which reads as "never ran".
-test('a delegation queued behind a folder write lock says why it waits', async (t) => {
-  const { rt, ctx, tool, stop } = await start()
+// #2898 / #2917: two Bots sharing the team folder must run concurrently without a folder-level write lock.
+test('delegating to an idle Bot sharing the team folder runs immediately while another Bot works there', async (t) => {
+  const { rt, ctx, agents, tool, stop } = await start()
   t.after(stop)
-  // Give the team a folder so delegated work is writable there, and hold it with another work.
   const teamFolder = resolve('/team-folder')
   ctx.workspaceRegistry = { get: () => ({ id: 'w-team', path: teamFolder }) }
   rt.state.workspaceId = 'w-team'
-  const holder = rt.coordDb.createWork({ botId: 'c', kind: 'task', workspaceDir: teamFolder, workspaceMode: 'write' }).work
+  const holder = rt.coordDb.createWork({ botId: 'c', kind: 'task', sessionId: 'c', workspaceDir: teamFolder, workspaceMode: 'write' }).work
   rt.coordDb.receiveMessage({ workId: holder.workId, kind: 'request', bodyPreview: 'long job' })
-  assert.equal(rt.coordDb.claimReady({ respectWorkspaceLock: true }).work.workId, holder.workId, 'the folder is held')
+  assert.equal(rt.coordDb.claimReady().work.workId, holder.workId, 'Reviewer is actively working in the team folder')
 
   const out = await tool('delegate_work', { to: 'Writer', goal: '整理发布说明' }, 'a')
-  assert.match(out, /^(Delegated|Queued)/, 'the receipt still says what it always said')
-  assert.ok(out.includes(`write lock on ${teamFolder}`), 'and now says why it is not running yet')
-  assert.match(out, /held by Reviewer/, 'naming the Bot that holds the folder by its display name')
-  assert.doesNotMatch(out, /is busy/, 'the target is idle, so the receipt must not claim it is busy')
-  assert.doesNotMatch(out, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/, 'a Session id stays on the host')
+  assert.match(out, /^Delegated work #W1 to Writer\./)
+  assert.doesNotMatch(out, /write lock|is busy/)
+  assert.equal(agents.get('b').calls.length, 1, 'Writer receives the delegation immediately in parallel')
   assert.equal(rt.coordDb.getWork(holder.workId).status, 'running')
 })
 
