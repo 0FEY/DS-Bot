@@ -593,6 +593,26 @@ test('RelayTransport resolves getAccountToken before creating the socket and abo
   assert.equal(createdAfterClose, 0)
 })
 
+test('RelayTransport.close() while socket is connecting or mid-handshake rejects connect() immediately', async () => {
+  const socket = new FakeSocket()
+  let closes = 0
+  const transport = new RelayTransport('ws://unused', {
+    deviceId: 'd-phone',
+    identityKey: 'k',
+    accessToken: 't',
+    targetDeviceId: 'd-host',
+    handshakeTimeoutMs: 10_000,
+    createSocket: () => socket as unknown as WebSocket,
+  })
+  transport.onClose(() => { closes += 1 })
+  const pending = transport.connect()
+  // Close while socket is still in CONNECTING (before onopen / hello.ack / connect.accepted).
+  await transport.close()
+  await assert.rejects(pending, { code: 'SERVER_UNREACHABLE' })
+  assert.equal(socket.readyState, 3)
+  assert.equal(closes, 0, 'aborting a never-ready socket must not emit a spurious onClose')
+})
+
 test('RelayTransport watchdog re-probes instead of killing a healthy socket after an OS timer suspension jump', async () => {
   const realNow = Date.now
   let fakeNow = 100_000

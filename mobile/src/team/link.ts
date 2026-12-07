@@ -288,6 +288,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
       dialAbort = controller
       const superseded = () => stopped || myAttempt !== connectAttempt
       let client: RpcClient | undefined
+      let notifiedConnected = false
       try {
         client = await openLink(computerRef.current, identityRef.current, undefined, { signal: controller.signal })
         if (dialAbort === controller) dialAbort = undefined
@@ -380,6 +381,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
         setOnline(true)
         setError(null)
         setAuthError(null)
+        notifiedConnected = true
         hooksRef.current?.onConnected?.(helloResult, (endpoint, payload) => callBot(client!, endpoint, payload))
         // Seed memory cursor from persisted cursor so notices already delivered via offline
         // push or periodic sync are not replayed as duplicates.
@@ -447,6 +449,7 @@ export function useTeamLink(computer: SavedComputer, identity: PhoneIdentity, ho
           clientRef.current = undefined
           setOnline(false)
           setLinked(false)
+          if (notifiedConnected) hooksRef.current?.onDisconnected?.()
           void client.close()
         }
         const intentionalBgClose = bgDisconnected && closedAlready && !rejected(failure)

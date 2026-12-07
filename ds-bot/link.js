@@ -13192,6 +13192,10 @@ var RelayTransport = class extends BaseTransport {
     this.connectGen += 1;
     this.connecting = false;
     this.abortPreConnect?.();
+    if (this.readyReject !== void 0) {
+      this.failConnection(Object.assign(new Error("Relay connection closed"), { code: "SERVER_UNREACHABLE" }));
+      return;
+    }
     this.clearHandshake();
     this.clearProbe();
     const end = this.endCurrent;
