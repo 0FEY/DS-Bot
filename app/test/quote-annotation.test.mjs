@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
 import { installMiniDom } from './mini-dom.mjs'
+import { mountSelectionRange, selectionEdges, selectionForEdge, selectionStyles } from './text-selection-fixtures.mjs'
 
 const nodeRequire = createRequire(import.meta.url)
 const React = nodeRequire('react')
@@ -400,61 +401,14 @@ test('TextSelectionOverlay shows floating Copy/Quote/Annotate bar and preserves 
   }
 })
 
-const selectionEdges = [
-  { name: 'ends before the timestamp contents', end: 'stamp', endOffset: 0 },
-  { name: 'ends at the start of timestamp text', end: 'stampText', endOffset: 0 },
-  { name: 'ends before the next non-source block', end: 'stamp', endOffset: 0, stampClass: 'metadata' },
-  { name: 'ends at a parent boundary after the bubble', end: 'group', endOffset: 1 },
-  { name: 'starts at the end of preceding metadata', start: 'beforeText', startOffset: 9, end: 'lineText', endOffset: 10 },
-  { name: 'includes timestamp characters', end: 'stampText', endOffset: 2, copyOnly: true },
-  { name: 'includes preceding metadata characters', start: 'beforeText', startOffset: 7, end: 'lineText', endOffset: 10, copyOnly: true },
-  { name: 'includes text from two message sources', end: 'nextText', endOffset: 4, copyOnly: true },
-  { name: 'ends in an editor', end: 'editorText', endOffset: 3, hidden: true },
-  { name: 'contains only layout whitespace', end: 'stamp', endOffset: 0, selectedText: '\n', hidden: true },
-]
 for (const edge of selectionEdges) {
   test(`last-line selection ${edge.name}`, async () => {
-    const container = document.createElement('div')
-    const before = document.createElement('div')
-    before.textContent = 'Previous!'
-    const group = document.createElement('div')
-    const bubble = document.createElement('div')
-    bubble.setAttribute('data-text-interaction-source', '')
-    const line = document.createElement('p')
-    line.textContent = 'Final line of the message.'
-    bubble.appendChild(line)
-    const stamp = document.createElement('div')
-    stamp.className = edge.stampClass ?? 'bt-utime'
-    stamp.textContent = '12:34'
-    const next = document.createElement('div')
-    next.setAttribute('data-text-interaction-source', '')
-    next.textContent = 'Next message.'
-    const editor = document.createElement('div')
-    editor.setAttribute('contenteditable', 'true')
-    editor.textContent = 'Editable text'
-    group.appendChild(bubble)
-    group.appendChild(stamp)
-    container.appendChild(before)
-    container.appendChild(group)
-    container.appendChild(next)
-    container.appendChild(editor)
-    document.body.appendChild(container)
-
-    const nodes = { beforeText: before.firstChild, group, lineText: line.firstChild, stamp, stampText: stamp.firstChild, nextText: next.firstChild, editorText: editor.firstChild }
-    const range = {
-      startContainer: nodes[edge.start ?? 'lineText'],
-      startOffset: edge.startOffset ?? 0,
-      endContainer: nodes[edge.end],
-      endOffset: edge.endOffset,
-      getBoundingClientRect: () => ({ left: 120, right: 260, top: 180, bottom: 202, width: 140, height: 22 }),
+    const { container, range, start, end } = mountSelectionRange(document, edge)
+    for (const [selector, property, value] of selectionStyles) {
+      for (const node of container.querySelectorAll(selector)) node.style.setProperty(property, value)
     }
     const previousSelection = window.getSelection
-    window.getSelection = () => ({
-      isCollapsed: false,
-      rangeCount: 1,
-      toString: () => edge.selectedText ?? 'Final line of the message.',
-      getRangeAt: () => range,
-    })
+    window.getSelection = () => selectionForEdge(edge, range)
     const view = mountDom(React.createElement(TextSelectionOverlay, {
       sessionId: 's1',
       containerRef: { current: container },
@@ -467,7 +421,8 @@ for (const edge of selectionEdges) {
       await React.act(async () => { document.dispatchEvent(makeEvent('mouseup', { button: 0 })) })
       const labels = Array.from(document.body.querySelectorAll('.bt-selection-action'), button => button.getAttribute('aria-label'))
       assert.deepEqual(labels, edge.hidden ? [] : edge.copyOnly ? ['Copy'] : ['Copy', 'Quote', 'Annotate'])
-      assert.equal(window.getSelection().getRangeAt(0), range, 'the browser selection stays in place')
+      assert.equal(range.startContainer, start, 'the selection start stays in place')
+      assert.equal(range.endContainer, end, 'the selection end stays in place')
     } finally {
       view.unmount()
       window.getSelection = previousSelection
