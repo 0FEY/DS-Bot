@@ -157,10 +157,10 @@ function walkTsFiles(dir: string): string[] {
 }
 
 function mountActionRowHarness(initial: { reduced?: boolean; platformOs?: 'ios' | 'android' | 'web' } = {}) {
-  const source = readFileSync(new URL('./dock.tsx', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('./pending-tail.tsx', import.meta.url), 'utf8')
   const start = source.indexOf('export function ActionRow(')
   const end = source.indexOf('\nconst type =', start)
-  assert.ok(start >= 0 && end > start, 'ActionRow declaration must exist in dock.tsx')
+  assert.ok(start >= 0 && end > start, 'ActionRow declaration must exist in pending-tail.tsx')
   const snippet = source.slice(start, end).replace(/^export /, '')
   const { outputText } = ts.transpileModule(snippet, { compilerOptions: { jsx: ts.JsxEmit.React } })
 

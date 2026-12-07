@@ -14,7 +14,7 @@ import { ALL_NOTICE_KINDS, readNotifyPrefsFromRecord, type NoticeEntry, type Ope
 import { bannerNotice, dismissNotice, noticeAccessibilityLabel, noticeSender, noticeTarget, type BannerNotice } from './notice-banner.ts'
 import { ErrorBoundary } from '../ui/error-boundary.tsx'
 import { t } from '../ui/i18n.ts'
-import { roomTitle } from '../ui/phrases.ts'
+import { roomTitle, workPhrase } from '../ui/phrases.ts'
 import { shadow, type as typeScale, useTheme } from '../ui/tokens.ts'
 import { Avatar, RoomAvatar } from '../ui/marks.tsx'
 import { FishLogo, GearIcon, PeopleIcon, PlusIcon, SearchIcon, SidebarIcon, SideIcon } from '../ui/icons.tsx'
@@ -31,7 +31,7 @@ import { Side } from '../screens/side.tsx'
 import { BotBrowser } from '../screens/manage.tsx'
 import type { Agent, Bot, Room } from '../connection.ts'
 import { pendingCountOf } from './pending.ts'
-import { botMarkState } from '../team/mark-state.ts'
+import { botMarkState, ownWorkOf } from '../team/mark-state.ts'
 import { activeChatTarget, openChat } from './open-chat.ts'
 import { Sheet, SheetHeader } from './sheet.tsx'
 
@@ -157,17 +157,45 @@ function DrawerContent() {
 function Pill({ title, bot, room, agent, bots }: { title: string; bot?: Parameters<typeof Avatar>[0]['bot']; room?: Room; agent?: Agent; bots: Bot[] }) {
   const { p, dark } = useTheme()
   const { team } = useTeam()
+  const own = bot !== undefined ? ownWorkOf(team, bot.id) : undefined
+  const roomWork = room !== undefined ? (team?.work?.rooms?.[room.id] ?? []) : []
+  const roomBot = roomWork[0] !== undefined ? bots.find(entry => entry.id === roomWork[0].botId) : undefined
+  const activity = own !== undefined ? workPhrase(own) : roomWork[0] !== undefined ? `${roomBot?.name ?? ''} · ${workPhrase(roomWork[0])}` : ''
   return (
-    <View style={[styles.pill, { backgroundColor: p.card, borderColor: p.line2 }]}>
+    <View style={[activity === '' ? styles.pill : styles.pillActive, { backgroundColor: p.card, borderColor: p.line2 }]}>
       {bot ? <Avatar bot={bot} dark={dark} size={24} ring={p.card} state={botMarkState(team, bot)} badge={false} live /> : room ? <RoomAvatar room={room} bots={bots} dark={dark} size={24} ring={p.card} /> : agent ? <FishLogo size={22} /> : null}
-      <Text style={{ color: p.ink, fontSize: 14, lineHeight: 20, fontWeight: '500', marginLeft: bot || room || agent ? 8 : 0, flexShrink: 1 }} numberOfLines={1}>{title}</Text>
+      <View style={{ marginLeft: bot || room || agent ? 8 : 0, flexShrink: 1, minWidth: 0 }}>
+        <Text style={{ color: p.ink, fontSize: 14, lineHeight: 20, fontWeight: '500' }} numberOfLines={1}>{title}</Text>
+        {activity !== '' ? <Text style={{ color: p.ink2, fontSize: 11, lineHeight: 15 }} numberOfLines={1}>{activity}…</Text> : null}
+      </View>
+    </View>
+  )
+}
+
+// A Bot holding the computer: its state and Stop stay with the title, in reach wherever
+// the chat is scrolled.
+function ComputerControl({ botId, team, call }: { botId: string; team: unknown; call: (endpoint: string, payload?: unknown) => Promise<unknown> }) {
+  const { p } = useTheme()
+  const [error, setError] = useState('')
+  const control = (team as { computerLive?: { bots?: Record<string, { state?: string; app?: string }> } } | null)?.computerLive?.bots?.[botId]
+  if (control?.state === undefined || control.state === 'idle') return null
+  const stop = () => { call('computer-stop', { botId }).then(() => setError(''), (failure: Error) => setError(failure?.message ?? String(failure))) }
+  return (
+    <View style={styles.computer}>
+      <View style={[styles.pill, { backgroundColor: p.card, borderColor: p.line2, paddingRight: 4 }]}>
+        <Text style={[typeScale.caption, { color: p.ink, flexShrink: 1 }]} numberOfLines={1}>{control.app ? `${t('Computer use')} · ${control.app}` : t('Computer use')}</Text>
+        <Pressable accessibilityRole="button" onPress={stop} hitSlop={6} style={styles.computerStop}>
+          <Text style={[typeScale.caption, { color: p.danger, fontWeight: '600' }]}>{t('Stop')}</Text>
+        </Pressable>
+      </View>
+      {error !== '' ? <Text accessibilityRole="alert" style={[typeScale.caption, { color: p.danger, marginTop: 4 }]}>{error}</Text> : null}
     </View>
   )
 }
 
 function Header({ title, bot, room, agent, bots = [], onMenu, onPill, onSide, onSignIn }: { title: string; bot?: Parameters<typeof Avatar>[0]['bot']; room?: Room; agent?: Agent; bots?: Bot[]; onMenu: () => void; onPill?: () => void; onSide?: () => void; onSignIn?: () => void }) {
   const { p } = useTheme()
-  const { team, online, authError, error } = useTeam()
+  const { team, online, authError, error, call } = useTeam()
   const pending = pendingCountOf(team) > 0
   const insets = useSafeAreaInsets()
   // The link dropped after the team loaded: the screen keeps what it shows and says so.
@@ -191,6 +219,7 @@ function Header({ title, bot, room, agent, bots = [], onMenu, onPill, onSide, on
         </Pressable>
       ) : <View style={{ width: 44 }} />}
     </View>
+    {bot !== undefined ? <ComputerControl key={bot.id} botId={bot.id} team={team} call={call} /> : null}
     {reconnecting ? (
       authError ? (
         <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, paddingBottom: 6, paddingHorizontal: 16 }} accessibilityRole="alert">
@@ -499,4 +528,7 @@ const styles = StyleSheet.create({
   noticeCopy: { flex: 1, minWidth: 0 },
   noticeSender: { width: NOTICE_AVATAR, height: NOTICE_AVATAR },
   pill: { flexDirection: 'row', alignItems: 'center', height: 40, borderRadius: 20, paddingHorizontal: 14, borderWidth: 0.5, maxWidth: '100%', ...shadow(1) },
+  computer: { alignItems: 'center', paddingBottom: 6, paddingHorizontal: 16 },
+  computerStop: { minHeight: 32, justifyContent: 'center', paddingHorizontal: 10, marginLeft: 6 },
+  pillActive: { flexDirection: 'row', alignItems: 'center', minHeight: 40, borderRadius: 20, paddingHorizontal: 14, paddingVertical: 4, borderWidth: 0.5, maxWidth: '100%', ...shadow(1) },
 })

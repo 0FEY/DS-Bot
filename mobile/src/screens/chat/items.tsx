@@ -11,7 +11,7 @@ import { imPlatform } from '../../../../ds-bot/src/shared/im-platforms.js'
 import { inkColor, radius, type as typeScale, useTheme, type Palette } from '../../ui/tokens.ts'
 import { Markdown, hasBlockContent } from './markdown.tsx'
 import { useTeam } from '../../team/context.tsx'
-import { ViewCard } from './view.tsx'
+import { DeepView } from './view.tsx'
 import { viewHasControls } from './inline-views.ts'
 import { handoffTitleOf, relayReplyText, roundEventText, settledQuestionPicks, stripLongNote, type RelayReplyData, type SettledQuestionData } from './settled.ts'
 import { viewAnswerText } from 'deep-view/core'
@@ -154,20 +154,17 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
     const badge = t(item.closed === 'replied' ? 'Answered by message' : 'Dismissed')
     const prompt = item.question?.question ?? item.title ?? ''
     return (
-      <View style={[styles.settledCard, { backgroundColor: p.card, borderColor: p.line }]}>
-        <View style={styles.settledHead}>
-          <Text style={[type.small, { color: p.ink2, fontWeight: '500', flex: 1, minWidth: 0 }]}>{prompt}</Text>
-          <View style={[styles.settledBadge, { borderColor: p.line2 }]}>
-            <Text style={[type.caption, { color: p.ink2 }]}>{badge}</Text>
-          </View>
+      <DeepView settled title={prompt} p={p} badge={(
+        <View style={[styles.settledBadge, { borderColor: p.line2 }]}>
+          <Text style={[type.caption, { color: p.ink2 }]}>{badge}</Text>
         </View>
-      </View>
+      )} />
     )
   }
   if (item.kind === 'view') {
     if (pendingView !== undefined) {
       return (
-        <ViewCard
+        <DeepView
           sessionId={pendingView.sessionId}
           id={pendingView.view.id}
           title={pendingView.view.title ?? item.title}
@@ -180,13 +177,9 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
     if (item.pending === true) return null
     if (item.view !== undefined) {
       const hasControls = viewHasControls(item.view)
-      return <ViewCard sessionId={rowSessionId ?? ''} title={item.title} root={item.view} p={p} readOnly={!hasControls} displayOnly={hasControls} unframed={!hasControls} />
+      return <DeepView sessionId={rowSessionId ?? ''} title={item.title} root={item.view} p={p} readOnly={!hasControls} displayOnly={hasControls} unframed={!hasControls} />
     }
-    return (
-      <View style={[styles.settledCard, { backgroundColor: p.card, borderColor: p.line }]}>
-        <Text style={[type.settingsRow, { color: p.ink, fontWeight: '600' }]}>{item.title ?? 'View'}</Text>
-      </View>
-    )
+    return <DeepView settled title={item.title ?? 'View'} p={p} />
   }
   if (item.kind === 'answer') {
     let handoff = item.handoff
@@ -203,16 +196,11 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
       const returned = handoff.outcome === 'returned'
       const title = handoffTitleOf(handoff.reason)
       return (
-        <View style={[styles.settledCard, { backgroundColor: p.card, borderColor: p.line }]}>
-          <View style={styles.settledHead}>
-            <Text style={[type.small, { color: p.ink2, fontWeight: '500', flex: 1, minWidth: 0 }]}>{title}</Text>
-            {skipped || returned ? (
-              <View style={[styles.settledBadge, { borderColor: p.line2 }]}>
-                <Text style={[type.caption, { color: p.ink2 }]}>{t(skipped ? 'Skipped' : 'Returned')}</Text>
-              </View>
-            ) : <CheckIcon size={16} color={p.ink2} />}
+        <DeepView settled title={title} p={p} badge={skipped || returned ? (
+          <View style={[styles.settledBadge, { borderColor: p.line2 }]}>
+            <Text style={[type.caption, { color: p.ink2 }]}>{t(skipped ? 'Skipped' : 'Returned')}</Text>
           </View>
-        </View>
+        ) : <CheckIcon size={16} color={p.ink2} />} />
       )
     }
     const viewReplies = (item.views ?? []).map((entry, i) => {
@@ -221,19 +209,22 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
       return { title: entry.title, detail }
     })
     if (viewReplies.length > 0) return (
-      <Pressable onLongPress={longPress} style={[styles.settledCard, { backgroundColor: p.card, borderColor: p.line }]}>
+      <Pressable onLongPress={longPress}>
+        <DeepView settled p={p}>
         {viewReplies.map((reply, i) => (
           <View key={i} style={{ gap: 4 }}>
             {reply.title ? <Text style={[type.small, { color: p.ink2, fontWeight: '500' }]}>{reply.title}</Text> : null}
             <Text style={[type.small, { color: p.ink }]}>{reply.detail !== '' ? reply.detail : source}</Text>
           </View>
         ))}
+        </DeepView>
       </Pressable>
     )
     // An answered ask_user card folds to its result across the chat column, matching the
     // desktop's SettledQuestion: full width so multi-line picks never collapse or clip.
     if ((item.questions ?? []).length > 0) return (
-      <Pressable onLongPress={longPress} style={[styles.settledCard, { backgroundColor: p.card, borderColor: p.line }]}>
+      <Pressable onLongPress={longPress}>
+        <DeepView settled p={p}>
         {(item.questions ?? []).map((question, i) => {
           const answer = (item.answers ?? []).find(a => question.id !== undefined && a.id === question.id) ?? item.answers?.[i]
           const picks = settledQuestionPicks(question, answer)
@@ -251,6 +242,7 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
             </View>
           )
         })}
+        </DeepView>
       </Pressable>
     )
     return (
@@ -554,8 +546,6 @@ const styles = StyleSheet.create({
   userBubble: { alignSelf: 'flex-end' },
   partDivider: { flexDirection: 'row', alignItems: 'center', gap: 10, marginVertical: 12 },
   partLine: { flex: 1, height: StyleSheet.hairlineWidth },
-  settledCard: { alignSelf: 'stretch', width: '100%', borderRadius: radius.dialog, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 16, paddingVertical: 12, marginVertical: 6, gap: 8 },
-  settledHead: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 },
   settledBadge: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, borderWidth: 1, borderStyle: 'dashed', flexShrink: 0 },
   pickBadge: { width: 22, height: 22, borderRadius: 7, alignItems: 'center', justifyContent: 'center', marginTop: 1, flexShrink: 0 },
   pickLine: { flexDirection: 'row', alignItems: 'flex-start', gap: 10, paddingVertical: 2 },

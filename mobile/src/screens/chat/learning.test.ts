@@ -13,11 +13,11 @@ test('handled, absent and historical proposals take no pending space', () => {
   assert.deepEqual(learningForChat({ b: proposals }, 'b', 'part', 'old'), [])
   assert.deepEqual(learningForChat({ b: proposals }, undefined, undefined, 'room'), [])
 })
-test('learning proposals are wired into the pending dock and refresh gate', () => {
+test('learning proposals are wired into the pending tail and refresh gate', () => {
   const chat = readFileSync(new URL('../Chat.tsx', import.meta.url), 'utf8')
   assert.match(chat, /hasChatPending[^\n]*learning.length > 0/)
-  assert.match(chat, /<Dock[^\n]*learning=\{learning\}/)
-  const dock = readFileSync(new URL('./dock.tsx', import.meta.url), 'utf8')
+  assert.match(chat, /pendingTailCards\(\{[\s\S]*?learning,/)
+  const dock = readFileSync(new URL('./pending-tail.tsx', import.meta.url), 'utf8')
   assert.match(dock, /call\('learning-answer', \{ id: proposal.id, approve \}\)/)
   assert.match(dock, /catch \(failure\).*setError/)
 })

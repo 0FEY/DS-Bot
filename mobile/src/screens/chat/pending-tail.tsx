@@ -1,85 +1,76 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Haptics from 'expo-haptics'
-import { ChevronRightIcon } from '../../ui/icons.tsx'
-import { ViewCard } from './view.tsx'
-import { Animated, Platform, ScrollView, StyleSheet, Text, TextInput, useWindowDimensions, View, Pressable } from 'react-native'
-import Reanimated, { useReducedMotion, useAnimatedStyle, withSpring, useSharedValue } from 'react-native-reanimated'
+import { DeepView } from './view.tsx'
+import { Animated, Platform, StyleSheet, Text, TextInput, View, Pressable } from 'react-native'
+import { useReducedMotion } from 'react-native-reanimated'
 import type { Approval, ConnectorRequest, MailRequest, Question, ShownView } from '../../connection.ts'
 import { connectorCanConnectOnMobile } from '../../team/connectors.ts'
 import { t } from '../../ui/i18n.ts'
-import { MONO, radius, shadow, SPRING_TAP, type as typeScale, type Palette } from '../../ui/tokens.ts'
+import { MONO, radius, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import { Avatar } from '../../ui/marks.tsx'
 import type { Bot } from '../../connection.ts'
 import type { LearningProposal } from './learning.ts'
 import { initialShimmerOpacity, startShimmerLoop } from './shimmer.ts'
+import { clearPersistentStatePrefix, usePersistentState } from './draft-state.ts'
 import { agentEditRows, lineDiff } from '../../../../ds-bot/src/shared/learning-card-model.js'
 
 type Call = (endpoint: string, payload?: unknown) => Promise<unknown>
 
-// The pending dock above the composer: question card (ui-standard 10.8), then
-// approval cards. Taller than 50% of the screen, the dock scrolls inside.
-function useChevron(expanded: boolean) {
-  const progress = useSharedValue(expanded ? 1 : 0)
-  const reduced = useReducedMotion()
-  useEffect(() => {
-    progress.value = reduced ? (expanded ? 1 : 0) : withSpring(expanded ? 1 : 0, SPRING_TAP)
-  }, [expanded, reduced])
-  return useAnimatedStyle(() => ({ transform: [{ rotate: `${progress.value * 90}deg` }] }))
-}
+export interface PendingViewEntry { sessionId: string; view: ShownView }
 
-function AccordionCard({ title, dot, expanded, onToggle, p, children }: { title: string; dot?: boolean; expanded: boolean; onToggle: () => void; p: Palette; children: React.ReactNode }) {
-  const chevron = useChevron(expanded)
-  return (
-    <View style={[styles.accordion, { backgroundColor: p.card, borderColor: p.line }]}>
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => { void Haptics.selectionAsync(); onToggle() }}
-        style={{ flexDirection: 'row', alignItems: 'center', minHeight: 46, paddingHorizontal: 16, paddingVertical: 10, gap: 8 }}>
-        <Text style={[typeScale.settingsRow, { color: p.ink, fontWeight: '600', flex: 1, minWidth: 0 }]} numberOfLines={expanded ? 4 : 1}>{title}</Text>
-        {dot === true ? <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p.accent, flexShrink: 0 }} /> : null}
-        <Reanimated.View style={[chevron, { flexShrink: 0 }]}><ChevronRightIcon size={16} color={p.ink3} /></Reanimated.View>
-      </Pressable>
-      {expanded ? <View style={{ paddingHorizontal: 16, paddingBottom: 14 }}>{children}</View> : null}
-    </View>
-  )
-}
-
-export function Dock({ question, questions, sessionId, questionSessionId, viewSessionId, approvals, learning = [], secrets = [], connectorRequests = [], mailRequests = [], botName, onOpenConnector, btw = [], handoff, onViewBrowser, view, views, onViewSettled, call, p, maxHeight, expanded, onExpand }: {
-  view?: ShownView
-  views?: { sessionId: string; view: ShownView }[]
+export interface PendingCardEntry {
+  key: string
+  title: string
+  body?: React.ReactNode
+  raw?: boolean
+  viewEntry?: PendingViewEntry
   onViewSettled?: () => void
-  questionSessionId?: string; viewSessionId?: string
-  secrets?: SecretRequest[]; connectorRequests?: ConnectorRequest[]; mailRequests?: MailRequest[]; botName?: string; onOpenConnector?: (connectorId: string) => void
-  btw?: BtwCardData[]; handoff?: HandoffData; onViewBrowser?: () => void
-  maxHeight?: number; expanded: string | null; onExpand: (key: string | null) => void
+}
+
+export interface PendingTailInput {
+  view?: ShownView
+  views?: PendingViewEntry[]
+  onViewSettled?: () => void
+  questionSessionId?: string
+  viewSessionId?: string
+  secrets?: SecretRequest[]
+  connectorRequests?: ConnectorRequest[]
+  mailRequests?: MailRequest[]
+  botName?: string
+  onOpenConnector?: (connectorId: string) => void
+  btw?: BtwCardData[]
+  handoff?: HandoffData
+  onViewBrowser?: () => void
   question?: Question
   questions?: { sessionId: string; question: Question; botName?: string }[]
-  sessionId: string; approvals: Approval[]; call: Call; p: Palette
+  sessionId: string
+  approvals: Approval[]
+  call: Call
+  p: Palette
   learning?: LearningProposal[]
-}) {
-  interface CardEntry { key: string; title: string; needs: boolean; order: number; body: React.ReactNode }
-  const { height: windowHeight } = useWindowDimensions()
-  const cap = maxHeight ?? Math.round(windowHeight * 0.52)
-  const cards: CardEntry[] = []
+}
+
+// The pending cards in visual transcript order. They render as tail rows of the
+// inverted chat list; none of them is collapsed or mounted above the composer.
+export function pendingTailCards({ question, questions, sessionId, questionSessionId, viewSessionId, approvals, learning = [], secrets = [], connectorRequests = [], mailRequests = [], botName, onOpenConnector, btw = [], handoff, onViewBrowser, view, views, onViewSettled, call, p }: PendingTailInput): PendingCardEntry[] {
+  const cards: PendingCardEntry[] = []
   const questionEntries = questions ?? (question !== undefined ? [{ sessionId: questionSessionId ?? sessionId, question }] : [])
   const viewEntries = views ?? (view !== undefined ? [{ sessionId: viewSessionId ?? sessionId, view }] : [])
-  for (const proposal of learning) cards.push({ key: `learning-${proposal.id}`, title: proposal.kind === 'agents' ? t('AGENTS.md update') : `${t(proposal.action === 'update' ? 'Skill update' : 'New skill')} · ${proposal.name}`, needs: true, order: 0, body: <LearningCard proposal={proposal} call={call} p={p} /> })
-  for (const approval of approvals) cards.push({ key: `approval-${approval.id}`, title: approval.tool ?? t('Approval'), needs: true, order: 0, body: <ApprovalCard approval={approval} call={call} p={p} bare /> })
+  for (const proposal of learning) cards.push({ key: `learning-${proposal.id}`, title: proposal.kind === 'agents' ? t('AGENTS.md update') : `${t(proposal.action === 'update' ? 'Skill update' : 'New skill')} · ${proposal.name}`, body: <LearningCard proposal={proposal} call={call} p={p} /> })
+  for (const approval of approvals) cards.push({ key: `approval-${approval.id}`, title: approval.tool ?? t('Approval'), body: <ApprovalCard approval={approval} call={call} p={p} bare /> })
   for (const entry of questionEntries) {
     const title = entry.question.question ?? t('Question')
     cards.push({
       key: entry.question.id ? `question-${entry.question.id}` : `question-${entry.sessionId}`,
       title: entry.botName ? `${entry.botName} · ${title}` : title,
-      needs: true,
-      order: 1,
       body: <QuestionCard question={entry.question} sessionId={entry.sessionId} call={call} p={p} bare />,
     })
   }
-  for (const secret of secrets) cards.push({ key: `secret-${secret.id}`, title: secret.kind === 'allow' ? t('Allow a secret') : (secret.name ? t('{name} needs a key', { name: secret.name }) : t('A secret is needed')), needs: true, order: 2, body: <SecretCard secret={secret} call={call} p={p} bare /> })
+  for (const secret of secrets) cards.push({ key: `secret-${secret.id}`, title: secret.kind === 'allow' ? t('Allow a secret') : (secret.name ? t('{name} needs a key', { name: secret.name }) : t('A secret is needed')), body: <SecretCard secret={secret} call={call} p={p} bare /> })
   for (const request of connectorRequests) {
     cards.push({
       key: `connector-${request.id}`,
       title: t('{bot} needs {name}', { bot: botName || t('the Bot'), name: request.name || request.connectorId }),
-      needs: true,
-      order: 2,
       body: <ConnectorRequestCard request={request} onConnect={onOpenConnector} call={call} p={p} bare />,
     })
   }
@@ -87,35 +78,36 @@ export function Dock({ question, questions, sessionId, questionSessionId, viewSe
     cards.push({
       key: `mail-${request.id}`,
       title: request.subject || t('Send email'),
-      needs: true,
-      order: 2,
       body: <MailRequestCard request={request} call={call} p={p} bare />,
     })
   }
-  if (handoff !== undefined) cards.push({ key: 'handoff', title: t('Browser handoff'), needs: true, order: 3, body: <HandoffCard handoff={handoff} botId={sessionId.split(':')[0]} onView={onViewBrowser} call={call} p={p} bare /> })
+  if (handoff !== undefined) cards.push({ key: 'handoff', title: t('Browser handoff'), body: <HandoffCard handoff={handoff} botId={sessionId.split(':')[0]} onView={onViewBrowser} call={call} p={p} bare /> })
   for (const entry of viewEntries) {
     cards.push({
       key: `view-${entry.view.id ?? entry.sessionId}`,
       title: entry.view.title || t('Card'),
-      needs: true,
-      order: 4,
-      body: <ViewCard sessionId={entry.sessionId} id={entry.view.id} title={entry.view.title} root={entry.view.view} p={p} bare onSettled={onViewSettled} />,
+      viewEntry: entry,
+      onViewSettled,
     })
   }
-  for (const card of btw) cards.push({ key: `btw-${card.id}`, title: card.question ?? t('Aside'), needs: false, order: 5, body: <BtwCard card={card} sessionId={sessionId} call={call} p={p} bare /> })
-  if (cards.length === 0) return null
-  const chosen = cards.find(card => card.key === expanded)
-  const active = chosen ?? cards.slice().sort((a, b) => a.order - b.order).find(card => card.needs) ?? cards[0]
-  return (
-    <ScrollView style={[styles.dock, { maxHeight: cap }]} contentContainerStyle={{ paddingBottom: 4 }} keyboardShouldPersistTaps="handled">
-      {cards.map(card => (
-        <AccordionCard key={card.key} title={card.title} dot={card.needs && card.key !== active.key && chosen === undefined} p={p}
-          expanded={card.key === active.key} onToggle={() => onExpand(card.key === active.key && chosen !== undefined ? null : card.key)}>
-          {card.body}
-        </AccordionCard>
-      ))}
-    </ScrollView>
-  )
+  for (const card of btw) cards.push({ key: `btw-${card.id}`, title: card.question ?? t('Aside'), body: <BtwCard card={card} sessionId={sessionId} call={call} p={p} bare /> })
+  return cards
+}
+
+// One tail row. Host-card bodies are children of the single DeepView shell; a
+// show_view blueprint uses the same shell directly.
+export function PendingTailCard({ card, p }: { card: PendingCardEntry; p: Palette }) {
+  if (card.viewEntry !== undefined) {
+    const entry = card.viewEntry
+    return <DeepView sessionId={entry.sessionId} id={entry.view.id} title={entry.view.title} root={entry.view.view} p={p} onSettled={card.onViewSettled} />
+  }
+  if (card.raw === true) return <>{card.body}</>
+  return <DeepView title={card.title} p={p}>{card.body}</DeepView>
+}
+
+// Kept for callers that render the whole tail outside row virtualization.
+export function PendingTail(props: PendingTailInput) {
+  return <>{pendingTailCards(props).map(card => <PendingTailCard key={card.key} card={card} p={props.p} />)}</>
 }
 
 const LEARNING_COLLAPSE_ROWS = 8
@@ -166,15 +158,16 @@ function LearningCard({ proposal, call, p }: { proposal: LearningProposal; call:
 }
 
 export function QuestionCard({ question, sessionId, call, p , bare = false }: { question: Question; sessionId: string; call: Call; p: Palette; bare?: boolean }) {
-  const [picked, setPicked] = useState<Set<string>>(new Set())
-  const [custom, setCustom] = useState('')
+  const draftKey = `question:${sessionId}:${question.id}`
+  const [picked, setPicked] = usePersistentState<Set<string>>(`${draftKey}/picked`, () => new Set())
+  const [custom, setCustom] = usePersistentState<string>(`${draftKey}/custom`, '')
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
   const options = question.options ?? []
 
   const send = async (selected: string[]) => {
     setBusy(true); setFailed(false)
-    try { await call('answer-question', { sessionId, questionId: question.id, answer: { selected, custom: custom.trim() } }); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) }
+    try { await call('answer-question', { sessionId, questionId: question.id, answer: { selected, custom: custom.trim() } }); clearPersistentStatePrefix(draftKey); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) }
     catch { setFailed(true) } finally { setBusy(false) }
   }
   const toggle = (label: string) => {
@@ -250,14 +243,15 @@ export function ApprovalCard({ approval, call, p , bare = false }: { approval: A
 export interface SecretRequest { id: string; name?: string; kind?: string; status?: string; scope?: string | string[] }
 
 export function SecretCard({ secret, call, p , bare = false }: { secret: SecretRequest; call: Call; p: Palette; bare?: boolean }) {
-  const [value, setValue] = useState('')
+  const draftKey = `secret:${secret.id}`
+  const [value, setValue] = usePersistentState<string>(`${draftKey}/value`, '')
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
   const allow = secret.kind === 'allow'
   const send = async (endpoint: string, payload: Record<string, unknown>) => {
     if (busy) return
     setBusy(true)
-    try { await call(endpoint, { requestId: secret.id, ...payload }) } catch (failure) {
+    try { await call(endpoint, { requestId: secret.id, ...payload }); clearPersistentStatePrefix(draftKey) } catch (failure) {
       if ((failure as { code?: string })?.code === 'unlock/canceled') { /* stay open */ }
       else if ((failure as { code?: string })?.code === 'unlock/unavailable') setFailed(true)
       else setFailed(true)
@@ -265,7 +259,7 @@ export function SecretCard({ secret, call, p , bare = false }: { secret: SecretR
   }
   return (
     <View style={bare ? undefined : [styles.card, { backgroundColor: p.card, borderColor: p.line }]}>
-      {bare && !allow ? null : <Text style={[type.settingsRow, { color: p.ink, fontWeight: '600' }]}>{allow ? t('Let {bot} use {name}?', { bot: t('the Bot'), name: secret.name ?? "" }) : t('{name} needs a key', { name: secret.name ?? "" })}</Text>}
+      {bare ? null : <Text style={[type.settingsRow, { color: p.ink, fontWeight: '600' }]}>{allow ? t('Let {bot} use {name}?', { bot: t('the Bot'), name: secret.name ?? "" }) : t('{name} needs a key', { name: secret.name ?? "" })}</Text>}
       {allow && secret.scope ? <Text style={[type.small, { color: p.ink2, marginTop: 6 }]}>{Array.isArray(secret.scope) ? secret.scope.join(", ") : secret.scope}</Text> : null}
       {!allow ? (
         <TextInput style={[styles.secretInput, { color: p.ink, borderColor: p.line }]} value={value} onChangeText={setValue}
@@ -281,7 +275,7 @@ export function SecretCard({ secret, call, p , bare = false }: { secret: SecretR
             <Text style={{ color: p.accentInk, fontSize: 14, fontWeight: '600' }}>{busy ? t('Allowing…') : t('Allow')}</Text>
           </Pressable>
         ) : (
-          <Pressable accessibilityRole="button" disabled={busy || value.trim() === ''} onPress={() => { const next = value; setValue(''); void send('secret-set', { value: next }) }}
+          <Pressable accessibilityRole="button" disabled={busy || value.trim() === ''} onPress={() => void send('secret-set', { value })}
             style={[styles.choice, { backgroundColor: p.accent, opacity: busy || value.trim() === '' ? 0.35 : 1 }]}>
             <Text style={{ color: p.accentInk, fontSize: 14, fontWeight: '600' }}>{busy ? t('Saving…') : t('Save')}</Text>
           </Pressable>
@@ -442,22 +436,6 @@ export function HandoffCard({ handoff, botId, onView, call, p , bare = false }: 
   )
 }
 
-export function ViewJumpStrip({ items, p }: { items: { key: string; label: string; onJump: () => void }[]; p: Palette }) {
-  if (items.length === 0) return null
-  return (
-    <View style={styles.jumpWrap}>
-      {items.map(item => (
-        <Pressable key={item.key} accessibilityRole="button" onPress={() => { void Haptics.selectionAsync(); item.onJump() }}
-          style={({ pressed }) => [styles.jumpRow, { backgroundColor: pressed ? p.hover : p.card, borderColor: p.line }]}>
-          <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: p.accent, flexShrink: 0 }} />
-          <Text style={[typeScale.small, { color: p.ink, fontWeight: '500', flex: 1, minWidth: 0 }]} numberOfLines={1}>{item.label}</Text>
-          <ChevronRightIcon size={15} color={p.ink3} />
-        </Pressable>
-      ))}
-    </View>
-  )
-}
-
 export function ActionRow({ bot, doing, state = 'thinking', p, dark, active = true }: { bot: Bot; doing: string; state?: string; p: Palette; dark: boolean; active?: boolean }) {
   const reduced = useReducedMotion()
   const opacityRef = useRef<Animated.Value | null>(null)
@@ -480,38 +458,10 @@ export function ActionRow({ bot, doing, state = 'thinking', p, dark, active = tr
 }
 
 const type = typeScale
-function DockView({ sessionId, view, p, cap, collapsed, onCollapse }: { sessionId: string; view: ShownView; p: Palette; cap?: number; collapsed: boolean | null; onCollapse?: (id: string, value: boolean) => void }) {
-  const id = view.id ?? ''
-  const title = view.title || t('Card')
-  const shut = collapsed === true
-  const reduced = useReducedMotion()
-  const spin = useSharedValue(shut ? 0 : 90)
-  useEffect(() => { spin.value = reduced ? (shut ? 0 : 90) : withSpring(shut ? 0 : 90, SPRING_TAP) }, [shut, reduced])
-  const chevron = useAnimatedStyle(() => ({ transform: [{ rotate: `${spin.value}deg` }] }))
-  return (
-    <View style={[styles.card, { backgroundColor: p.card, borderColor: p.line, paddingVertical: 0 }]}>
-      <Pressable accessibilityRole="button" accessibilityState={{ expanded: !shut }} onPress={() => onCollapse?.(id, !shut)} style={styles.viewHead}>
-        <Text style={[typeScale.settingsRow, { color: p.ink, fontWeight: '600', flex: 1, minWidth: 0 }]}>{title}</Text>
-        <Reanimated.View style={[chevron, { flexShrink: 0 }]}><ChevronRightIcon size={16} color={p.ink3} /></Reanimated.View>
-      </Pressable>
-      {shut ? null : (
-        <View style={{ paddingBottom: 14 }} onLayout={e => { if (cap !== undefined && collapsed === null && e.nativeEvent.layout.height > cap) onCollapse?.(id, true) }}>
-          <ViewCard sessionId={sessionId} id={view.id} title={view.title} root={view.view} p={p} bare />
-        </View>
-      )}
-    </View>
-  )
-}
-
 const styles = StyleSheet.create({
-  dock: { maxHeight: '55%', flexGrow: 0, marginBottom: 6 },
-  jumpWrap: { gap: 4, marginBottom: 6 },
-  jumpRow: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 42, marginHorizontal: 12, paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, ...shadow(1) },
-  accordion: { marginHorizontal: 12, marginVertical: 5, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: 'hidden', ...shadow(1) },
-  card: { marginHorizontal: 12, marginVertical: 6, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 16, paddingVertical: 14, ...shadow(1) },
+  card: { marginHorizontal: 12, marginVertical: 6, borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, paddingHorizontal: 16, paddingVertical: 14 },
   option: { paddingHorizontal: 12, paddingVertical: 10, minHeight: 44, justifyContent: 'center' },
   answerRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 8, marginTop: 12 },
-  viewHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, minHeight: 44 },
   answerInput: { flex: 1, minWidth: 160, minHeight: 40, borderRadius: radius.input, paddingHorizontal: 12, paddingVertical: 8, fontSize: 15 },
   submit: { minHeight: 40, borderRadius: radius.pill, paddingHorizontal: 16, paddingVertical: 8, alignItems: 'center', justifyContent: 'center' },
   secretInput: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, minHeight: 40, paddingVertical: 8, marginTop: 10, fontSize: 14 },

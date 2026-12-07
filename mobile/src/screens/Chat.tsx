@@ -19,8 +19,9 @@ import { ErrorBoundary } from '../ui/error-boundary.tsx'
 import { shadow, useTheme } from '../ui/tokens.ts'
 import { Avatar, RoomAvatar } from '../ui/marks.tsx'
 import { ArrowDownIcon, FishLogo } from '../ui/icons.tsx'
-import { roomTitle, workPhrase } from '../ui/phrases.ts'
-import { ActionRow, Dock, ViewJumpStrip } from './chat/dock.tsx'
+import { roomTitle } from '../ui/phrases.ts'
+import { PendingTailCard, pendingTailCards, type PendingCardEntry } from './chat/pending-tail.tsx'
+import { DeepView } from './chat/view.tsx'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type Photo } from './chat/composer.tsx'
@@ -29,7 +30,7 @@ import { DocumentView } from './chat/document-view'
 import { Actions, Item, PhotoViewer, PhotoViewerCtx, type ChatItem, type ImageRef } from './chat/items.tsx'
 import { bumpMarkdownImageCache } from './chat/markdown.tsx'
 import { isComputerHandoff } from '../../../ds-bot/src/shared/mark-states.js'
-import { ownWorkOf, workMarkState } from '../team/mark-state.ts'
+import { ownWorkOf } from '../team/mark-state.ts'
 
 // Feed events refresh the chat as things happen; the poll only catches what a
 // dropped event missed, so it runs rarely.
@@ -39,7 +40,9 @@ const POLL_MS = 15_000
 const KEYBOARD_GAP = 6
 
 interface ChatPage { sessionId?: string; items: ChatItem[]; cursor: unknown; read: number }
-interface Row { item: ChatItem; key: string; stamp?: string }
+interface MessageRow { item: ChatItem; key: string; stamp?: string }
+interface PendingRow { key: string; pending: PendingCardEntry }
+type Row = MessageRow | PendingRow
 
 // A refreshed page reuses the item objects that did not change, so the memoized
 // rows keep their identity and only new or changed rows render again.
@@ -328,15 +331,9 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const roomWork = room !== undefined ? (team?.work?.rooms?.[room.id] ?? []) : []
   const agentWork = agent !== undefined ? team?.work?.agents?.[agent.id] : undefined
   const running = doing !== undefined || roomWork.length > 0 || agentWork !== undefined
-  const doingBot = bot ?? (roomWork[0] !== undefined ? team?.bots?.find(b => b.id === roomWork[0].botId) : undefined)
-  const doingText = doing !== undefined ? workPhrase(doing) : roomWork[0] !== undefined ? `${doingBot?.name ?? ''} · ${workPhrase(roomWork[0])}` : ''
   const flat = team?.prefs?.layout === 'flat'
   const width = Math.min(100, Math.max(50, team?.prefs?.width ?? 80))
   const [chatWidth, setChatWidth] = useState(() => Math.max(0, Dimensions.get('window').width - 24))
-  const [expandedKey, setExpandedKey] = useState<string | null>(focus ?? null)
-  useEffect(() => {
-    if (focus !== undefined) setExpandedKey(focus)
-  }, [focus, focusToken])
   const [menuText, setMenuText] = useState<string | null>(null)
   const [readerText, setReaderText] = useState<string | null>(null)
   const [readerTitle, setReaderTitle] = useState<string | null>(null)
@@ -523,15 +520,15 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   useEffect(() => {
     if (visiblePending !== pending) setOutbox(chatKey, list => list === pending ? visiblePending : list)
   }, [chatKey, pending, visiblePending])
-  const rows = useMemo<Row[]>(() => {
+  const messageRows = useMemo<MessageRow[]>(() => {
     const all = [...items, ...visiblePending.map(o => o.item)]
     const keys = keysOf(all)
     // Inverted list: index 0 sits at the bottom, so the newest row comes first.
     return all.map((item, index) => ({ item, key: keys[index], stamp: room !== undefined || item.local !== undefined ? undefined : stampOf(all, index) })).reverse()
   }, [items, visiblePending, room !== undefined])
   const { inline: inlineViews, dock: dockViews, inlineByKey } = useMemo(
-    () => splitChatViews(rows, shownViews),
-    [rows, shownViews],
+    () => splitChatViews(messageRows, shownViews),
+    [messageRows, shownViews],
   )
   // If a pending view arrived on team state before the chat page fetched its tool call,
   // refresh once per view id so it can render inline at its call site.
@@ -547,7 +544,63 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     })
     if (missing.length > 0) void refresh(generation.current)
   }, [page, dockViews, refresh])
-  const rowsRef = useRef(rows)
+  const handleViewSettled = useCallback(() => {
+    refreshTeam?.()
+    void refresh(generation.current)
+  }, [refreshTeam, refresh])
+  const openConnector = useCallback((connectorId: string) => {
+    if (connectorCanConnectOnMobile(connectorId)) navigation.navigate('Settings', { screen: 'Connectors', params: { focusId: connectorId }, initial: false })
+  }, [navigation])
+  const rowsRef = useRef<Row[]>([])
+  const computerState = computerCardState(team, bot, room)
+  const jumpCards = inlineViews.map(entry => ({
+    key: `jump-${viewFocusKey(entry)}`,
+    title: viewReminderLabel(bot?.name, entry.view.title, t),
+    body: (
+      <Pressable accessibilityRole="button" onPress={() => { const index = rowsRef.current.findIndex(row => row.key === entry.rowKey); if (index >= 0) list.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 }) }} style={{ alignSelf: 'flex-start', minHeight: 36, justifyContent: 'center', paddingHorizontal: 14, borderRadius: 18, backgroundColor: p.hover }}>
+        <Text style={[type.small, { color: p.accent, fontWeight: '600' }]}>{t('View')}</Text>
+      </Pressable>
+    ),
+  }))
+  const tailCards = [
+    ...(fileError !== null ? [{ key: 'file-error', title: t('Error'), body: <Text accessibilityRole="alert" style={[type.small, { color: p.danger }]}>{fileError}</Text> }] : []),
+    ...(page !== null && loadError !== null ? [{ key: 'chat-error', title: t('Error'), body: <Text accessibilityRole="alert" style={[type.small, { color: p.danger }]}>{loadError}</Text> }] : []),
+    ...(bot?.blocked != null ? [{ key: 'blocked', title: '', raw: true, body: <BlockedCard bot={bot} p={p} /> }] : []),
+    ...(computerState.show ? [{ key: 'computer-use', title: '', raw: true, body: <ComputerCards bot={bot} room={room} p={p} /> }] : []),
+    ...jumpCards,
+    ...pendingTailCards({
+      questions,
+      sessionId,
+      approvals,
+      learning,
+      secrets,
+      connectorRequests,
+      mailRequests,
+      botName: bot?.name,
+      onOpenConnector: openConnector,
+      btw,
+      handoff: browserHold,
+      views: dockViews,
+      onViewSettled: handleViewSettled,
+      call,
+      p,
+    }),
+  ]
+  const tailKeys = tailCards.map(card => card.key).join('|')
+  const lastTailKeys = useRef<string | null>(null)
+  useEffect(() => { lastTailKeys.current = null }, [chatKey])
+  useEffect(() => {
+    const prev = lastTailKeys.current
+    lastTailKeys.current = tailKeys
+    if (prev !== null && prev !== tailKeys && offsetRef.current <= 80) {
+      setTimeout(() => list.current?.scrollToOffset({ offset: 0, animated: true }), 80)
+    }
+  }, [tailKeys])
+  // Inverted-list data order is the reverse of reading order. With nothing pending the
+  // list keeps the same data, so unrelated team updates do not redraw it.
+  const rows: Row[] = tailCards.length === 0
+    ? messageRows
+    : [...tailCards.slice().reverse().map(card => ({ key: card.key, pending: card })), ...messageRows]
   rowsRef.current = rows
   const scrollRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const scrollRetryCountRef = useRef(0)
@@ -570,10 +623,6 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     list.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 })
     return true
   }, [chatKey, clearScrollRetry])
-  const handleViewSettled = useCallback(() => {
-    refreshTeam?.()
-    void refresh(generation.current)
-  }, [refreshTeam, refresh])
   // Opening a chat from Needs you for an inline view scrolls straight to that card.
   // Compare focusToken by object reference (ShellB passes params object, not a primitive)
   // and mark handled only once the timer actually runs so a mid-wait refresh reschedules.
@@ -583,8 +632,8 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     const prev = jumpedFocusRef.current
     if (prev !== null && prev.chatKey === chatKey && prev.focus === focus && prev.token === focusToken) return
     const match = inlineViews.find(entry => viewFocusKey(entry) === focus)
-    if (match === undefined) return
-    const targetRowKey = match.rowKey
+    const targetRowKey = match?.rowKey ?? (rowsRef.current.some(row => row.key === focus) ? focus : undefined)
+    if (targetRowKey === undefined) return
     restoredForRef.current = chatKey
     const timer = setTimeout(() => {
       if (jumpToRowKey(targetRowKey)) {
@@ -592,7 +641,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       }
     }, 80)
     return () => clearTimeout(timer)
-  }, [chatKey, focus, focusToken, inlineViews, jumpToRowKey])
+  }, [chatKey, focus, focusToken, inlineViews, jumpToRowKey, tailKeys])
   const inlineViewSig = inlineViews.map(entry => `${entry.rowKey}:${entry.view.id ?? ''}`).join('|')
   const listExtraData = useMemo(() => ({ openSteps, inlineViewSig }), [openSteps, inlineViewSig])
   // Group rows show each member's name, color and mark; a team refresh that changes
@@ -604,6 +653,13 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const admin = room?.admin
 
   const renderRow = useCallback<ListRenderItem<Row>>(({ item: row }) => {
+    if ('pending' in row) {
+      return (
+        <ErrorBoundary inline>
+          <PendingTailCard card={row.pending} p={p} />
+        </ErrorBoundary>
+      )
+    }
     const { item } = row
     const skey = item.kind === 'steps' ? row.key : row.key
     return (
@@ -616,7 +672,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     )
   }, [inRoom, botsById, admin, p, flat, botMax, userMax, sessionId, inlineByKey, handleViewSettled, openFile, readLongMessage, saveFile, retry, openSteps])
 
-  const empty = page !== null && rows.length === 0
+  const empty = page !== null && messageRows.length === 0
   return (
     <PhotoViewerCtx.Provider value={setPhotos}>
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={KEYBOARD_GAP - insets.bottom} style={[styles.screen, { backgroundColor: p.main }]}>
@@ -703,20 +759,6 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
           </Pressable>
         ) : null}
       </View>
-      {bot?.blocked != null ? <BlockedCard bot={bot} p={p} /> : null}
-      {bot !== undefined || room !== undefined ? <ComputerCards bot={bot} room={room} p={p} /> : null}
-      {running && doingBot ? <ActionRow bot={doingBot} doing={doingText} state={workMarkState(doing ?? roomWork[0])} p={p} dark={dark} /> : null}
-      <ViewJumpStrip
-        items={inlineViews.map(entry => ({
-          key: viewFocusKey(entry),
-          label: viewReminderLabel(bot?.name, entry.view.title, t),
-          onJump: () => { jumpToRowKey(entry.rowKey) },
-        }))}
-        p={p}
-      />
-      <Dock questions={questions} sessionId={sessionId} approvals={approvals} learning={learning} secrets={secrets} connectorRequests={connectorRequests} mailRequests={mailRequests} botName={bot?.name} onOpenConnector={connectorId => { if (connectorCanConnectOnMobile(connectorId)) navigation.navigate('Settings', { screen: 'Connectors', params: { focusId: connectorId }, initial: false }) }} btw={btw} handoff={browserHold} views={dockViews} onViewSettled={handleViewSettled} call={call} p={p} expanded={expandedKey} onExpand={setExpandedKey} />
-      {fileError ? <Text style={[type.small, { color: p.danger, textAlign: 'center', marginBottom: 4 }]} accessibilityRole="alert">{fileError}</Text> : null}
-      {page !== null && loadError !== null ? <Text style={[type.small, { color: p.danger, textAlign: 'center', marginBottom: 4, marginHorizontal: 16 }]} accessibilityRole="alert">{loadError}</Text> : null}
       <Composer key={chatKey} chatKey={chatKey} name={bot?.name ?? (room && roomTitle(room)) ?? agent?.name ?? ''} running={running} canStop={canStop} canAttach={hello?.capabilities?.includes('send-images') === true} sends={sends} onSend={send} onStop={stop} p={p} />
       <Actions visible={menuText !== null} text={menuText ?? ''} p={p}
         onClose={() => setMenuText(null)}
@@ -820,62 +862,56 @@ function GoalBar({ goal, p }: { goal: Goal; p: ReturnType<typeof useTheme>['p'] 
 }
 
 // Computer use (computer.js): a Bot's ask to use an app, answered Deny / This time /
-// Always, and a bar with Stop while it holds the computer.
-function ComputerCards({ bot, room, p }: { bot?: Bot; room?: Room; p: ReturnType<typeof useTheme>['p'] }) {
-  const { team, call } = useTeam()
-  const [error, setError] = useState<string | null>(null)
+// Always, and its handoff. While it holds the computer, the header shows Stop.
+function computerCardState(team: unknown, bot?: Bot, room?: Room) {
   const live = (team as {
     computerLive?: {
-      bots?: Record<string, { state?: string; app?: string }>
       asks?: Record<string, { id: string; botId: string; appName?: string; roomId?: string }>
       holds?: Record<string, { id?: string; by?: string; fromBot?: boolean; callId?: string; reason?: string; note?: string }>
     }
   } | null)?.computerLive
-  const asks = computerAsksForChat(team, { bot, room })
+  const asks = computerAsksForChat(team as never, { bot, room })
   const rawHold = bot !== undefined ? live?.holds?.[bot.id] : undefined
   const hold = isComputerHandoff(rawHold) ? rawHold : undefined
-  const control = bot !== undefined ? live?.bots?.[bot.id] : undefined
-  const acting = control !== undefined && control.state !== undefined && control.state !== 'idle'
+  return { asks, hold, show: asks.length > 0 || hold !== undefined }
+}
+
+function ComputerCards({ bot, room, p }: { bot?: Bot; room?: Room; p: ReturnType<typeof useTheme>['p'] }) {
+  const { team, call } = useTeam()
+  const [error, setError] = useState<string | null>(null)
+  const state = computerCardState(team, bot, room)
   const act = (endpoint: string, body: Record<string, unknown>) => { call(endpoint, body).then(() => setError(null), (failure: Error) => setError(failure?.message ?? String(failure))) }
-  if (asks.length === 0 && hold === undefined && !acting) return null
+  if (!state.show) return null
   return (
-    <View>
-      {asks.map(ask => (
-        <View key={ask.id} style={[styles.blocked, { backgroundColor: p.card, borderColor: p.line }]}>
-          <Text style={[type.settingsRow, { color: p.ink }]}>{t('Allow {name} to use {app}?', { name: ask.botName, app: ask.appName ?? '' })}</Text>
+    <>
+      {state.asks.map(ask => (
+        <DeepView key={ask.id} title={t('Allow {name} to use {app}?', { name: ask.botName, app: ask.appName ?? '' })} p={p}>
           {Platform.OS === 'web' ? (
-            <Text style={[type.small, { color: p.ink2, marginTop: 8 }]}>{t('Not available from a browser. Use the phone app or the computer.')}</Text>
+            <Text style={[type.small, { color: p.ink2 }]}>{t('Not available from a browser. Use the phone app or the computer.')}</Text>
           ) : (
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
               <Pressable accessibilityRole="button" onPress={() => act('computer-app-answer', { id: ask.id, answer: 'deny' })} style={[styles.fix, { backgroundColor: p.hover }]}><Text style={{ color: p.ink }}>{t('Deny')}</Text></Pressable>
               <Pressable accessibilityRole="button" onPress={() => act('computer-app-answer', { id: ask.id, answer: 'once' })} style={[styles.fix, { backgroundColor: p.hover }]}><Text style={{ color: p.ink }}>{t('This time')}</Text></Pressable>
               <Pressable accessibilityRole="button" onPress={() => act('computer-app-answer', { id: ask.id, answer: 'always' })} style={[styles.fix, { backgroundColor: p.accent }]}><Text style={{ color: p.accentInk, fontWeight: '600' }}>{t('Always')}</Text></Pressable>
             </View>
           )}
-        </View>
+        </DeepView>
       ))}
-      {bot !== undefined && hold !== undefined ? (
-        <View style={[styles.blocked, { backgroundColor: p.card, borderColor: p.line }]}>
-          <Text style={[type.settingsRow, { color: p.ink, fontWeight: '600' }]}>{t('Computer handoff')}</Text>
-          {hold.note || hold.reason ? <Text style={[type.small, { color: p.ink2, marginTop: 4 }]}>{hold.note || hold.reason}</Text> : null}
+      {bot !== undefined && state.hold !== undefined ? (
+        <DeepView title={t('Computer handoff')} p={p}>
+          {state.hold.note || state.hold.reason ? <Text style={[type.small, { color: p.ink2 }]}>{state.hold.note || state.hold.reason}</Text> : null}
           {Platform.OS === 'web' ? (
-            <Text style={[type.small, { color: p.ink2, marginTop: 8 }]}>{t('Not available from a browser. Use the phone app or the computer.')}</Text>
+            <Text style={[type.small, { color: p.ink2 }]}>{t('Not available from a browser. Use the phone app or the computer.')}</Text>
           ) : (
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
               <Pressable accessibilityRole="button" onPress={() => act('computer-hold-answer', { botId: bot.id, outcome: 'skip' })} style={[styles.fix, { backgroundColor: p.hover }]}><Text style={{ color: p.ink }}>{t('Skip')}</Text></Pressable>
               <Pressable accessibilityRole="button" onPress={() => act('computer-hold-answer', { botId: bot.id, outcome: 'done' })} style={[styles.fix, { backgroundColor: p.accent }]}><Text style={{ color: p.accentInk, fontWeight: '600' }}>{t("I'm done")}</Text></Pressable>
             </View>
           )}
-        </View>
+        </DeepView>
       ) : null}
-      {bot !== undefined && acting ? (
-        <View style={[styles.blocked, { backgroundColor: p.card, borderColor: p.line, flexDirection: 'row', alignItems: 'center', paddingVertical: 8 }]}>
-          <Text style={[type.small, { color: p.ink, flex: 1 }]} numberOfLines={1}>{control?.app ? `${t('Computer use')} · ${control.app}` : t('Computer use')}</Text>
-          <Pressable accessibilityRole="button" onPress={() => act('computer-stop', { botId: bot.id })} style={[styles.fix, { backgroundColor: p.hover, minHeight: 36 }]}><Text style={{ color: p.danger }}>{t('Stop')}</Text></Pressable>
-        </View>
-      ) : null}
-      {error ? <Text style={[type.small, { color: p.danger, marginHorizontal: 16, marginBottom: 6 }]}>{error}</Text> : null}
-    </View>
+      {error ? <DeepView title={t('Error')} p={p}><Text accessibilityRole="alert" style={[type.small, { color: p.danger }]}>{error}</Text></DeepView> : null}
+    </>
   )
 }
 
@@ -901,14 +937,13 @@ function BlockedCard({ bot, p }: { bot: Bot; p: ReturnType<typeof useTheme>['p']
   const key = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'].includes(blocked.code)
   const topUp = blocked.code === 'QUOTA' && blocked.provider === 'deepseek-official' || blocked.code === 'ACCOUNT_QUOTA'
   return (
-    <View style={[styles.blocked, { backgroundColor: p.card, borderColor: p.line }]} accessibilityRole="alert">
-      <Text style={[type.settingsRow, { color: p.ink }]}>{failureText(blocked.code, bot.name, provider, blocked.status)}</Text>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+    <DeepView title={failureText(blocked.code, bot.name, provider, blocked.status)} p={p}>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
         {key ? <Pressable accessibilityRole="button" onPress={() => navigation.navigate('Settings', { screen: 'Providers', initial: false })} style={[styles.fix, { backgroundColor: p.accent }]}><Text style={{ color: p.accentInk, fontWeight: '600' }}>{blocked.code === 'MISSING_CREDENTIAL' ? t('Enter API key') : t('Enter the key again')}</Text></Pressable> : null}
         {topUp ? <Pressable accessibilityRole="button" onPress={() => void Linking.openURL('https://platform.deepseek.com/top_up')} style={[styles.fix, { backgroundColor: p.accent }]}><Text style={{ color: p.accentInk, fontWeight: '600' }}>{t('Top up ↗')}</Text></Pressable> : null}
         <Pressable accessibilityRole="button" onPress={() => navigation.navigate('BotDetails', { botId: bot.id })} style={[styles.fix, { backgroundColor: p.hover }]}><Text style={{ color: p.ink }}>{t('Pick another model')}</Text></Pressable>
       </View>
-    </View>
+    </DeepView>
   )
 }
 
