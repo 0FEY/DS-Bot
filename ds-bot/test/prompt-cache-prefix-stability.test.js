@@ -16,16 +16,13 @@ import { stableCacheKey } from '../src/host/cache-key.js'
 import {
   assessPruneCacheImpact,
   calibratedRetainTokens,
-  carryPrefixReusableCompaction,
   createSystemPromptPinner,
-  createToolCatalogPinner,
   isPrefixReusableCompaction,
   isSessionPrefixWarm,
   markPrefixReusableCompaction,
   shouldPruneForCache,
 } from '../src/host/cache-prefix.js'
 import { install as installImages } from '../src/host/images.js'
-import { install as installTools } from '../src/host/tools.js'
 import { install as installUsage } from '../src/host/usage.js'
 import { fakeContext } from './fake-ctx.js'
 import { inspect, review, setupV2 } from './approval-v2-helpers.js'
@@ -928,12 +925,19 @@ test('llm-pi-ai/request-headers attaches hashed session affinity headers without
   assert.equal(out1.get('x-session-affinity'), hashed)
   assert.equal(out1.get('x-session-id'), hashed)
 
-  // 2. Raw session id is one-way hashed so raw IDs never leak on the wire.
+  // 2. Raw session id (including lookalikes shaped like `h:...:hex` not issued by stableCacheKey)
+  //    is always one-way hashed so raw IDs never leak on the wire.
   const h2 = new Headers()
   listener({ provider: 'custom', model: 'm1', sessionId: 'raw-secret-session-42' }, h2, () => h2)
   assert.equal(h2.get('x-session-affinity'), stableCacheKey('session', 'raw-secret-session-42'))
   assert.equal(h2.get('x-session-id'), stableCacheKey('session', 'raw-secret-session-42'))
   assert.equal(h2.get('x-session-affinity')?.includes('raw-secret-session-42'), false)
+
+  const lookalike = 'h:session:deadbeef0123456789'
+  const h2b = new Headers()
+  listener({ provider: 'custom', model: 'm1', sessionId: lookalike }, h2b, () => h2b)
+  assert.notEqual(h2b.get('x-session-affinity'), lookalike, 'unissued lookalike IDs must still be hashed')
+  assert.equal(h2b.get('x-session-affinity'), stableCacheKey('session', lookalike))
 
   // 3. User-configured explicit headers always take precedence.
   const h3 = new Headers({ 'x-session-affinity': 'user-custom-affinity' })
@@ -948,170 +952,73 @@ test('llm-pi-ai/request-headers attaches hashed session affinity headers without
   assert.equal(h4.has('x-session-id'), false)
 })
 
-test('createToolCatalogPinner holds warm tool catalog across transient flaps, retires permanent drops and hidden tools', () => {
-  let epoch = 0
-  let now = 1_700_000_000_000
-  let lastUsageTime = 0
-  const session = {
-    seq: 2,
-    eventAt: seq => (seq === 1 && lastUsageTime > 0
-      ? { type: 'assistant/message', time: lastUsageTime, data: { usage: { inputTokens: 800, cacheReadTokens: 120_000 } } }
-      : undefined),
-  }
-  const pinner = createToolCatalogPinner({ getEpoch: () => epoch, now: () => now })
-  const t = name => ({ name, description: name, parameters: { type: 'object' } })
-  const baseTools = [t('bash'), t('mcp__github__list_prs'), t('ego_open'), t('read')]
-
-  // Step 1 (cold / no usage yet): establishes baseline.
-  const s1 = pinner.stabilize(session, 's1', baseTools, { routeKey: 'p/m' })
-  assert.equal(s1.changed, false)
-
-  // Session becomes warm.
-  lastUsageTime = now - 15_000
-
-  // Step 2: mcp__github__list_prs and ego_open transiently vanish together -> preserved in exact order!
-  const dropBoth = [t('bash'), t('read')]
-  const s2 = pinner.stabilize(session, 's1', dropBoth, { routeKey: 'p/m' })
-  assert.equal(s2.changed, true)
-  assert.deepEqual(s2.tools.map(x => x.name), ['bash', 'mcp__github__list_prs', 'ego_open', 'read'])
-
-  // Step 3: if user explicitly disables mcp__github__list_prs (in `hidden`), it retires IMMEDIATELY,
-  // while transiently missing ego_open stays pinned for its 2nd grace step.
-  const s3 = pinner.stabilize(session, 's1', dropBoth, { routeKey: 'p/m', hidden: new Set(['mcp__github__list_prs']) })
-  assert.equal(s3.changed, true)
-  assert.deepEqual(s3.tools.map(x => x.name), ['bash', 'ego_open', 'read'])
-
-  // Step 4: 3rd consecutive miss exceeds grace window (2) -> ego_open retires permanently.
-  const s4 = pinner.stabilize(session, 's1', dropBoth, { routeKey: 'p/m' })
-  assert.equal(s4.changed, false)
-  assert.deepEqual(s4.tools.map(x => x.name), ['bash', 'read'])
-
-  // Step 5: genuinely new tool added mid-session re-baselines cleanly.
-  const withNew = [t('bash'), t('read'), t('mcp__linear__list')]
-  const s5 = pinner.stabilize(session, 's1', withNew, { routeKey: 'p/m' })
-  assert.equal(s5.changed, false)
-
-  // Step 6: epoch advance or cold cache re-baselines cleanly.
-  epoch = 1
-  const s6 = pinner.stabilize(session, 's1', [t('bash')], { routeKey: 'p/m' })
-  assert.equal(s6.changed, false)
-})
-
-test('plainConnectorSchemas carries pin marker across downstream llm/stream rewrites so removed tools retire and compaction stays read-only', async (t) => {
-  const ctx = fakeContext()
-  const delivered = []
-  const rewrittenMessages = new WeakSet()
-  let lastUsageTime = 0
-  const session = {
-    id: 'bot-s1',
-    seq: 2,
-    eventAt: seq => (seq === 1 && lastUsageTime > 0
-      ? { type: 'assistant/message', time: lastUsageTime, data: { usage: { inputTokens: 800, cacheReadTokens: 120_000 } } }
-      : undefined),
-  }
-  const agents = new Map([['bot-s1', { id: 'bot-s1', session }]])
-  ctx.services = { ...ctx.services, agents }
-  const origGet = ctx.get?.bind(ctx)
-  ctx.get = name => (name === 'agents' ? agents : origGet?.(name))
-  ctx.llm = {
-    ...ctx.llm,
-    stream(options) {
-      const chain = ctx.listeners.get('llm/stream') ?? []
-      const terminal = async function* () {
-        delivered.push(options)
-        yield { type: 'finish', reason: { kind: 'stop' } }
-      }
-      const run = (index) => {
-        if (index >= chain.length) return terminal()
-        return chain[index](options, () => run(index + 1))
-      }
-      return run(0)
+test('createSystemPromptPinner never pins security/computer-use sections, explicit clears, or unexpanded {{template}} sections', () => {
+  const agent = {
+    session: {
+      seq: 2,
+      surface: { nodes: [0, 1] },
+      eventAt: seq => (seq === 0
+        ? { type: 'system/message', data: { content: [{ type: 'text', text: 'sys' }] } }
+        : { type: 'assistant/message', time: Date.now() - 10_000, data: { usage: { inputTokens: 800, cacheReadTokens: 80_000 } } }),
     },
   }
-  const rt = {
-    ctx,
-    state: { bots: { b1: { id: 'b1', name: 'Bot', connectors: {} } }, rooms: {}, connectors: {} },
-    teamTools: [],
-    live: new Map(),
-    groupOwners: new Map(),
-    load: async () => {},
-    isBotSession: id => id === 'bot-s1',
-    selfOf: id => (id === 'bot-s1' ? 'b1' : undefined),
-    botOf: id => (id === 'b1' ? rt.state.bots.b1 : undefined),
-    roomOf: () => undefined,
-    hiddenSessionTools: () => new Set(),
-    contextRuntime: { epochOf: () => 0, isLocal: () => false },
-    warn: () => {},
-  }
-  t.after(() => ctx.dispose())
-  installTools(rt)
+  const pinner = createSystemPromptPinner({ getEpoch: () => 0 })
 
-  // Downstream rewrite middleware (same pattern as images.js / secrets.js):
-  // creates a fresh options copy via carryPrefixReusableCompaction and re-enters ctx.llm.stream().
-  ctx.on('llm/stream', function downstreamMessageRewrite(options, next) {
-    if (rewrittenMessages.has(options)) return next()
-    const copy = carryPrefixReusableCompaction(options, {
-      ...options,
-      messages: [...(options.messages ?? []), { role: 'user', content: [{ type: 'text', text: 'hint' }] }],
-    })
-    rewrittenMessages.add(copy)
-    return ctx.llm.stream(copy)
+  // Baseline includes computer-use:ds-bot (security/permission), a templated plugin section
+  // with `{{pluginVar}}`, and a literal plugin section (`interpolate: false`).
+  pinner.stabilize(agent, 's-sec', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'computer-use:ds-bot', text: 'Computer Use: FULL CONTROL granted.' },
+      { name: 'plugin:templated', text: 'Hello {{pluginVar}}' },
+      { name: 'plugin:literal', text: 'Literal plugin rules', interpolate: false },
+    ],
+    contexts: [],
   })
 
-  const tool = name => ({ name, description: name, parameters: { type: 'object' } })
-  const runStream = async (opts) => {
-    for await (const chunk of ctx.llm.stream(opts)) void chunk
-    return delivered.at(-1).tools.map(x => x.name)
-  }
-
-  // Step 1 (cold baseline): captures [bash, mcp__github__list_prs, read].
-  assert.deepEqual(await runStream({
-    provider: 'p',
-    model: 'm',
-    sessionId: 'bot-s1',
-    tools: [tool('bash'), tool('mcp__github__list_prs'), tool('read')],
-    messages: [],
-  }), ['bash', 'mcp__github__list_prs', 'read'])
-
-  // Session becomes warm; mcp__github__list_prs permanently vanishes.
-  lastUsageTime = Date.now() - 15_000
-  const missingTools = () => [tool('bash'), tool('read')]
-
-  // Step 2 (miss 1, with downstream rewrite triggering pass 2): stays pinned, missedCounts=1 (NOT reset!).
-  assert.deepEqual(await runStream({
-    provider: 'p',
-    model: 'm',
-    sessionId: 'bot-s1',
-    tools: missingTools(),
-    messages: [],
-  }), ['bash', 'mcp__github__list_prs', 'read'])
-
-  // Prefix-reusable compaction right after miss 1: keeps pinned catalog for KV cache hit WITHOUT burning miss 2.
-  const compactionReq = markPrefixReusableCompaction({
-    provider: 'p',
-    model: 'm',
-    sessionId: 'bot-s1',
-    purpose: 'compaction',
-    tools: missingTools(),
-    messages: [],
+  // 1) Downgrading computer-use:ds-bot to view-only or off (`text: ''`) MUST update node 0 immediately!
+  const viewOnly = pinner.stabilize(agent, 's-sec', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'computer-use:ds-bot', text: 'Computer Use: VIEW ONLY.' },
+      { name: 'plugin:templated', text: 'Hello {{pluginVar}}' },
+      { name: 'plugin:literal', text: 'Literal plugin rules', interpolate: false },
+    ],
+    contexts: [],
   })
-  assert.deepEqual(await runStream(compactionReq), ['bash', 'mcp__github__list_prs', 'read'])
+  assert.equal(viewOnly.sections.find(s => s.name === 'computer-use:ds-bot').text, 'Computer Use: VIEW ONLY.')
 
-  // Step 3 (miss 2, with downstream rewrite triggering pass 2): still pinned (grace step 2 intact!).
-  assert.deepEqual(await runStream({
-    provider: 'p',
-    model: 'm',
-    sessionId: 'bot-s1',
-    tools: missingTools(),
-    messages: [],
-  }), ['bash', 'mcp__github__list_prs', 'read'])
+  const turnedOff = pinner.stabilize(agent, 's-sec', {
+    sections: [
+      { name: 'deployment:persona-prefix', text: 'Model A' },
+      { name: 'computer-use:ds-bot', text: '' },
+      // Unloading templated plugin removes its section AND variables: MUST NOT be re-inserted!
+      // Explicitly clearing literal plugin (`text: ''`) MUST clear node 0 immediately!
+      { name: 'plugin:literal', text: '', interpolate: false },
+    ],
+    contexts: [],
+  })
+  assert.equal(turnedOff.sections.find(s => s.name === 'computer-use:ds-bot').text, '')
+  assert.equal(turnedOff.sections.find(s => s.name === 'plugin:templated'), undefined, 'templated {{var}} section must never be re-inserted after plugin unload')
+  assert.equal(turnedOff.sections.find(s => s.name === 'plugin:literal').text, '', 'explicit empty clear must retire pinned literal section immediately')
+})
 
-  // Step 4 (miss 3, exceeds grace window=2): permanently removed tool MUST retire — no zombie tool!
-  assert.deepEqual(await runStream({
-    provider: 'p',
-    model: 'm',
-    sessionId: 'bot-s1',
-    tools: missingTools(),
-    messages: [],
-  }), ['bash', 'read'])
+test('calibratedRetainTokens ignores usage spans crossed by request/header route or tool shifts', () => {
+  const meter = { estimateMessage: m => Math.ceil((m.content?.[0]?.text?.length ?? 0) / 4) }
+  // Usage jumps from 55k to 135k (+80k), but a `request/header` sits in between (e.g. model switch
+  // or tool schema growth), so the two usage endpoints are NOT comparable -> scale stays 1.0!
+  const events = [
+    { seq: 0, type: 'assistant/message', time: Date.now() - 60_000, data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 55_000 } } },
+    { seq: 1, type: 'request/header', data: { reason: 'model-switch' } },
+    { seq: 2, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: '中'.repeat(160_000) }] } } },
+    { seq: 3, type: 'assistant/message', time: Date.now(), data: { message: { role: 'assistant', content: [{ type: 'text', text: '' }] }, usage: { inputTokens: 1_000, cacheReadTokens: 134_000 } } },
+  ]
+  const session = {
+    seq: events.length,
+    surface: { nodes: [0, 2, 3] },
+    eventAt: seq => events[seq],
+    deriveEventMessage: ev => ev.data.message,
+  }
+  const retain = calibratedRetainTokens({ usable: 196_608, check: 157_286, session, meter })
+  assert.equal(retain, 16_000, 'request/header boundary must prevent misattributing overhead jumps to text density')
 })

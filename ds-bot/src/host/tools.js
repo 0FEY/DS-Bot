@@ -4,14 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
-import {
-  carryPrefixReusableCompaction,
-  createSystemPromptPinner,
-  createToolCatalogPinner,
-  isPrefixReusableCompaction,
-  isToolCatalogPinned,
-  markToolCatalogPinned,
-} from './cache-prefix.js'
+import { carryPrefixReusableCompaction, createSystemPromptPinner } from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -2553,15 +2546,11 @@ export function install(rt) {
   const systemPromptPinner = createSystemPromptPinner({
     getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
   })
-  const toolCatalogPinner = createToolCatalogPinner({
-    getEpoch: id => rt.contextRuntime?.epochOf?.(id) ?? 0,
-  })
   ctx.effect(() => () => {
     disposed = true
     reapplyScheduled = false
     externalToolsChanged = false
     systemPromptPinner.clear()
-    toolCatalogPinner.clear()
     withToolMutation(undefined, () => {
       for (const id of Array.from(scoped.keys())) unscope(id)
     }, { notify: false })
@@ -3471,13 +3460,12 @@ export function install(rt) {
   const resolvedSchemas = new WeakMap()
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
     flushPendingToolMasks()
-    if (rt.isCacheAffinityRewritten?.(options) || isToolCatalogPinned(options) || !Array.isArray(options.tools)) return next()
+    if (rt.isCacheAffinityRewritten?.(options) || !Array.isArray(options.tools)) return next()
     // A connector can be switched off after the Agent captured its tools.
     const prefixes = rt.isBotSession(options.sessionId) ? connectorPrefixesFor(rt.selfOf(options.sessionId)) : []
-    const hasDisabledConnectors = prefixes.some(Boolean)
-    const enabled = hasDisabledConnectors ? options.tools.filter(tool => !matchesConnectorPrefix(tool?.name, prefixes)) : options.tools
+    const enabled = prefixes.some(Boolean) ? options.tools.filter(tool => !matchesConnectorPrefix(tool?.name, prefixes)) : options.tools
     let changed = enabled.length !== options.tools.length
-    let tools = enabled.map((tool) => {
+    const tools = enabled.map((tool) => {
       if (tool === null || typeof tool !== 'object' || tool.parameters === null || typeof tool.parameters !== 'object') return tool
       const connector = tool.name?.startsWith('mcp__') === true
       const cache = connector ? plainSchemas : resolvedSchemas
@@ -3493,37 +3481,7 @@ export function install(rt) {
       changed = true
       return { ...tool, parameters: entry.plain }
     })
-    const sid = typeof options.sessionId === 'string' ? options.sessionId : ''
-    const isMainChat = options.purpose === undefined
-    const isReusableCompaction = !isMainChat && isPrefixReusableCompaction(options)
-    if (
-      sid !== ''
-      && rt.isBotSession(sid)
-      && (isMainChat || isReusableCompaction)
-      && rt.contextRuntime?.isLocal?.(sid) !== true
-    ) {
-      const liveAgent = ctx.get?.('agents')?.get?.(sid)
-      if (liveAgent?.session !== undefined) {
-        const routeKey = `${options.provider ?? ''}/${options.model ?? ''}`
-        const sessionHidden = rt.hiddenSessionTools?.(sid)
-        const hidden = hasDisabledConnectors
-          ? { has: name => sessionHidden?.has(name) === true || matchesConnectorPrefix(name, prefixes) }
-          : sessionHidden
-        const stabilized = toolCatalogPinner.stabilize(liveAgent.session, sid, tools, {
-          routeKey,
-          hidden,
-          readOnly: isReusableCompaction,
-        })
-        markToolCatalogPinned(options)
-        if (stabilized.changed) {
-          tools = stabilized.tools
-          changed = true
-        }
-      }
-    }
-    if (!changed) return next()
-    const nextOptions = markToolCatalogPinned(carryPrefixReusableCompaction(options, { ...options, tools }))
-    return ctx.llm.stream(nextOptions)
+    return changed ? ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, tools })) : next()
   })
 
   let goals = null
@@ -3575,14 +3533,8 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id ?? agent?.session?.id
     const sessionId = agent?.session?.id
-    if (typeof sessionId === 'string') {
-      systemPromptPinner.forget(sessionId)
-      toolCatalogPinner.forget(sessionId)
-    }
-    if (typeof id === 'string' && id !== sessionId) {
-      systemPromptPinner.forget(id)
-      toolCatalogPinner.forget(id)
-    }
+    if (typeof sessionId === 'string') systemPromptPinner.forget(sessionId)
+    if (typeof id === 'string' && id !== sessionId) systemPromptPinner.forget(id)
     if (id === undefined) return
     liveRoomPartTurns.delete(id)
     if (scoped.get(id)?.agent === agent) unscope(id)
@@ -3590,10 +3542,7 @@ export function install(rt) {
     keptUp.delete(id)
   })
   rt.onSessionReleased?.((id) => {
-    if (typeof id === 'string') {
-      systemPromptPinner.forget(id)
-      toolCatalogPinner.forget(id)
-    }
+    if (typeof id === 'string') systemPromptPinner.forget(id)
     liveRoomPartTurns.delete(id)
     unscope(id)
     calledInPosts.delete(id)

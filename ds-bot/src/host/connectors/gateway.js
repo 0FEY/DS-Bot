@@ -44,6 +44,41 @@ const readAll = stream => new Promise((resolve, reject) => {
   stream.on('error', reject)
 })
 
+const parseJsonRpcPayload = (body, contentType) => {
+  const raw = body?.toString('utf8') ?? ''
+  if (raw.trim() === '') return undefined
+  const isSse = String(contentType ?? '').includes('text/event-stream')
+  if (isSse) {
+    for (const block of raw.split(/\r?\n\r?\n/)) {
+      const data = block.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
+      if (data === '') continue
+      try {
+        const parsed = JSON.parse(data)
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && ('result' in parsed || 'error' in parsed)) return parsed
+      } catch { /* ignore non-JSON SSE keepalive/comment frames */ }
+    }
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const awaitWithinSignal = (promise, signal) => {
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+      error => { signal.removeEventListener('abort', onAbort); reject(error) },
+    )
+  })
+}
+
 const badGateway = (res) => {
   if (res.headersSent) { res.destroy(); return }
   res.writeHead(502, { 'content-type': 'application/json' })
@@ -71,7 +106,8 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
   // Re-establishes an expired upstream MCP session transparently using the client's
   // recorded initialize handshake, mapping the client's stable mcp-session-id onto
   // the fresh upstream session id so dsh-mcp-client never needs to dispose and drop
-  // every Bot's registered tools / prompt cache.
+  // every Bot's registered tools / prompt cache. Only commits the new upstream id
+  // atomically AFTER initialize result validation AND notifications/initialized succeed.
   const reinitializeSession = (id, session, initialEntry) => {
     if (session.reinitPromise !== undefined) return session.reinitPromise
     const task = (async () => {
@@ -81,12 +117,13 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       active.add(controller)
       try {
         const initTimeout = Number.isFinite(reinitTimeoutMs) && reinitTimeoutMs > 0 ? reinitTimeoutMs : 30_000
+        // Single end-to-end deadline covering initialize, OAuth refresh, body reads, and notifications/initialized.
         const initSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(initTimeout)])
         const sendInit = async (target) => {
           let upstream = await sendUpstream(id, target, 'POST', session.init.path, session.init.headers, session.init.body, initSignal)
           if (upstream.statusCode === 401) {
             let retried = false
-            try { retried = await onUnauthorized(id) === true } catch { upstream.destroy(); return undefined }
+            try { retried = await awaitWithinSignal(onUnauthorized(id), initSignal) === true } catch { upstream.destroy(); return undefined }
             if (retried) {
               upstream.resume()
               upstream = await sendUpstream(id, credential(id) ?? target, 'POST', session.init.path, session.init.headers, session.init.body, initSignal)
@@ -98,22 +135,48 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
         if (target === undefined) return false
         const initRes = await sendInit(target)
         if (initRes === undefined) return false
-        try { await readAll(initRes) } catch { initRes.destroy(); return false }
+        let initBody
+        try { initBody = await awaitWithinSignal(readAll(initRes), initSignal) } catch { initRes.destroy(); return false }
         if (sessions.get(id) !== session) return false
         if (initRes.statusCode !== 200) return false
-        const nextUpstreamId = initRes.headers['mcp-session-id']
-        session.upstreamId = typeof nextUpstreamId === 'string' && nextUpstreamId !== '' ? nextUpstreamId : undefined
-        session.needsReinit = false
-        if (session.initialized !== undefined) {
-          const notifHeaders = session.upstreamId !== undefined
-            ? { ...session.initialized.headers, 'mcp-session-id': session.upstreamId }
-            : session.initialized.headers
-          const notifSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(Math.min(initTimeout, 5_000))])
-          const notifRes = await sendUpstream(id, credential(id) ?? target, 'POST', session.initialized.path, notifHeaders, session.initialized.body, notifSignal).catch(() => undefined)
-          if (notifRes !== undefined) {
-            try { await readAll(notifRes) } catch { notifRes.destroy() }
-          }
+        const initRpc = parseJsonRpcPayload(initBody, initRes.headers['content-type'])
+        if (initRpc === undefined || initRpc.error !== undefined || initRpc.result === null || typeof initRpc.result !== 'object') {
+          return false
         }
+        const expectedVersion = session.protocolVersion ?? session.init.protocolVersion
+        const negotiatedVersion = initRpc.result.protocolVersion
+        if (
+          typeof expectedVersion === 'string'
+          && expectedVersion !== ''
+          && typeof negotiatedVersion === 'string'
+          && negotiatedVersion !== ''
+          && negotiatedVersion !== expectedVersion
+        ) {
+          return false
+        }
+        const rawUpstreamId = initRes.headers['mcp-session-id']
+        const nextUpstreamId = typeof rawUpstreamId === 'string' && rawUpstreamId !== '' ? rawUpstreamId : undefined
+        if (session.initialized !== undefined) {
+          const notifHeaders = nextUpstreamId !== undefined
+            ? { ...session.initialized.headers, 'mcp-session-id': nextUpstreamId }
+            : session.initialized.headers
+          const notifRes = await sendUpstream(
+            id,
+            credential(id) ?? target,
+            'POST',
+            session.initialized.path,
+            notifHeaders,
+            session.initialized.body,
+            initSignal,
+          ).catch(() => undefined)
+          if (notifRes === undefined) return false
+          try { await awaitWithinSignal(readAll(notifRes), initSignal) } catch { notifRes.destroy(); return false }
+          if (notifRes.statusCode < 200 || notifRes.statusCode >= 300) return false
+        }
+        if (sessions.get(id) !== session) return false
+        // Atomic commit: publish the initialized upstream session only after full handshake success.
+        session.upstreamId = nextUpstreamId
+        session.needsReinit = false
         return true
       } catch {
         return false
@@ -233,6 +296,9 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
     if (req.method === 'POST' && body !== undefined) {
       try { rpc = JSON.parse(body.toString('utf8')) } catch { /* not JSON-RPC */ }
     }
+    if (matchesSession && typeof req.headers['mcp-protocol-version'] === 'string' && req.headers['mcp-protocol-version'] !== '') {
+      session.protocolVersion = req.headers['mcp-protocol-version']
+    }
     if (matchesSession && req.method === 'POST' && rpc?.method === 'notifications/initialized' && body !== undefined) {
       session.initialized = { path, headers: snapshotForwardHeaders(req.headers), body }
     }
@@ -253,17 +319,21 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       return heads
     }
     const send = async (target) => {
-      // If a previous request observed an expired upstream session (404), transparently
-      // re-run the saved initialize handshake before forwarding this new request so the
-      // mounted MCP client keeps its tools registered without busting prompt caches.
-      if (matchesSession && session.needsReinit === true && session.init !== undefined) {
+      // DELETE cancels any in-flight re-handshake and never creates a new upstream session.
+      if (req.method === 'DELETE' && matchesSession) {
+        session.reinitAbort?.abort()
+      } else if (matchesSession && (session.needsReinit === true || session.reinitPromise !== undefined) && session.init !== undefined) {
+        // If a previous request observed an expired upstream session (404), transparently
+        // re-run the saved initialize handshake before forwarding this new request so the
+        // mounted MCP client keeps its tools registered without busting prompt caches.
         const ok = await reinitializeSession(id, session, target)
         if (!ok && recover !== undefined) {
           res.once('finish', () => recover(() => sessions.get(id) === session))
         }
       }
+      const effectiveTarget = credential(id) ?? target
       const sentUpstreamId = matchesSession ? session.upstreamId : undefined
-      const upstream = await sendUpstream(id, target, req.method, path, buildOutgoingHeaders(), body, abort.signal)
+      const upstream = await sendUpstream(id, effectiveTarget, req.method, path, buildOutgoingHeaders(), body, abort.signal)
       if (req.method === 'DELETE' && matchesSession && (upstream.statusCode < 300 || upstream.statusCode === 404 || upstream.statusCode === 405)) {
         if (sessions.get(id) === session) {
           session.reinitAbort?.abort()
@@ -372,10 +442,15 @@ export function createGateway({ credential, readOnly, onUnauthorized, sessionRec
       const prev = sessions.get(id)
       prev?.reinitAbort?.abort()
       if (typeof idHeader === 'string' && idHeader !== '') {
+        const initProtocolVersion = typeof rpc?.params?.protocolVersion === 'string' ? rpc.params.protocolVersion : undefined
+        const headerProtocolVersion = typeof upstream.headers['mcp-protocol-version'] === 'string' && upstream.headers['mcp-protocol-version'] !== ''
+          ? upstream.headers['mcp-protocol-version']
+          : undefined
         sessions.set(id, {
           id: idHeader,
           upstreamId: idHeader,
-          init: body !== undefined ? { path, headers: snapshotForwardHeaders(req.headers), body } : undefined,
+          protocolVersion: headerProtocolVersion,
+          init: body !== undefined ? { path, headers: snapshotForwardHeaders(req.headers), body, protocolVersion: initProtocolVersion } : undefined,
           initialized: undefined,
           needsReinit: false,
           reinitPromise: undefined,

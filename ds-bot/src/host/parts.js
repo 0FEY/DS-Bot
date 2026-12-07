@@ -5149,11 +5149,18 @@ export function install(rt) {
       try {
         const cutoff = protectedPruneCutoff(agent.session)
         if (cutoff !== undefined) {
-          await rt.offloadColdImages?.(agent.session, { beforeSeq: cutoff })
+          const offloaded = await rt.offloadColdImages?.(agent.session, { beforeSeq: cutoff })
+          if (Number.isFinite(offloaded) && offloaded > 0) {
+            const afterImages = tokensOf(agent.session)
+            if (afterImages !== undefined) {
+              tokens = afterImages
+              lowerPartBase(agent.id, afterImages)
+            }
+          }
         }
         const pruner = prunerOf(agent)
         const coldDry = pruner === undefined ? undefined : estimatePrunableSavings(agent.session, pruner, { beforeSeq: cutoff })
-        if (coldDry !== undefined && coldDry.count > 0 && coldDry.saved >= 4_000) {
+        if (tokens >= Math.floor(lines.check * 0.5) && coldDry !== undefined && coldDry.count > 0 && coldDry.saved >= 4_000) {
           const reclaimed = await pruneToolResults(agent, { inTurn: true, target: Math.floor(lines.check * 0.5), signal: payload.signal })
           if (reclaimed.pruned > 0) {
             const afterCold = tokensOf(agent.session)
@@ -5678,13 +5685,14 @@ export function install(rt) {
       const pruner = prunerOf(agent)
       const dry = pruner === undefined ? { count: 0, saved: 0, invalidatedSuffix: 0 } : estimatePrunableSavings(agent.session, pruner)
       // Defer only when the dry run positively says pruning alone would land below the
-      // check line AND is cache-positive (never ambush a warm 150k+ prefix on the next
-      // turn for small tool savings when steward/checkpoint can run on the hot prefix).
+      // check line AND is cache-positive (or no compaction engine exists to make room,
+      // in which case deferred pruning avoids an unnecessary context switch).
+      const canCompact = engineOf(agent) !== undefined
       const prunableOnly = pruner !== undefined
         && dry !== undefined
         && dry.count > 0
         && tokens - dry.saved < lines.check
-        && shouldPruneForCache({
+        && (!canCompact || shouldPruneForCache({
           warm: isSessionPrefixWarm(agent.session),
           tokens,
           target: lines.check,
@@ -5692,7 +5700,7 @@ export function install(rt) {
           saved: dry.saved,
           invalidatedSuffix: dry.invalidatedSuffix,
           count: dry.count,
-        })
+        }))
       if (prunableOnly) {
         // Pruning alone may land below the line, but its replacement records may only be
         // written inside an open turn (see turnIsOpen): leave the history alone here and let

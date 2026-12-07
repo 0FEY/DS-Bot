@@ -365,3 +365,172 @@ test('gateway ignores straggler 404s from already-replaced sessions, bounds hung
   await hNext.text()
   assert.equal(hungRecoveries, 1, 'timed-out re-init must unblock and trigger sessionRecovery fallback')
 })
+
+test('gateway commits re-init only after notifications/initialized succeeds, rejects invalid init, skips re-init on DELETE, and uses refreshed credentials', async (t) => {
+  let initCount = 0
+  let notifMode = 'ok' // 'ok' | 'reject-delayed'
+  let initMode = 'ok' // 'ok' | 'jsonrpc-error' | 'version-mismatch'
+  let requireToken = 'tok-1'
+  let currentToken = 'tok-1'
+  const seenCalls = []
+  let releaseDelayedNotif
+
+  const upstream = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      if (req.headers.authorization !== `Bearer ${requireToken}`) {
+        res.writeHead(401).end('unauthorized')
+        return
+      }
+      if (req.method === 'DELETE') {
+        seenCalls.push({ method: 'DELETE', sid: req.headers['mcp-session-id'] })
+        res.writeHead(200).end()
+        return
+      }
+      const rpc = JSON.parse(Buffer.concat(chunks).toString())
+      const sid = req.headers['mcp-session-id']
+      if (rpc.method === 'initialize') {
+        initCount += 1
+        if (initMode === 'jsonrpc-error') {
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `bad-${initCount}` })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: { code: -32600, message: 'bad init' } }))
+          return
+        }
+        if (initMode === 'version-mismatch') {
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `mismatch-${initCount}` })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '1999-01-01' } }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `s-${initCount}` })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26' } }))
+        return
+      }
+      if (rpc.method === 'notifications/initialized') {
+        if (notifMode === 'reject-delayed') {
+          releaseDelayedNotif = () => {
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'not initialized' }))
+          }
+          return
+        }
+        res.writeHead(202).end()
+        return
+      }
+      seenCalls.push({ method: rpc.method, name: rpc.params?.name, sid, auth: req.headers.authorization })
+      if (sid === 's-1' || sid === 's-3') {
+        res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"expired"}')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { sid, auth: req.headers.authorization } }))
+    })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections?.(); upstream.close() })
+
+  let recoveries = 0
+  const gw = createGateway({
+    credential: () => ({ url: `http://127.0.0.1:${upstream.address().port}/mcp`, headers: { authorization: `Bearer ${currentToken}` } }),
+    readOnly: () => false,
+    onUnauthorized: async () => { currentToken = requireToken; return true },
+    sessionRecovery: () => isCurrent => { if (isCurrent()) recoveries += 1 },
+    reinitTimeoutMs: 500,
+  })
+  await gw.listen()
+  t.after(() => gw.close())
+  const baseHeaders = { ...gw.headers(), 'content-type': 'application/json' }
+
+  // 1. Initial handshake s-1 + notifications/initialized.
+  const init1 = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+  })
+  assert.equal(init1.status, 200)
+  const sid1 = init1.headers.get('mcp-session-id')
+  const h1 = { ...baseHeaders, 'mcp-session-id': sid1, 'mcp-protocol-version': '2025-03-26' }
+  const notif1 = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+  })
+  assert.equal(notif1.status, 202)
+  await notif1.text()
+
+  // 2. s-1 expires (404), then delayed + rejected notifications/initialized happens during re-init.
+  const expired = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'expire' } }),
+  })
+  assert.equal(expired.status, 404)
+  await expired.text()
+
+  notifMode = 'reject-delayed'
+  const reqA = fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'a' } }),
+  })
+  while (releaseDelayedNotif === undefined) await new Promise(r => setTimeout(r, 10))
+  // Concurrent request B arrives while notifications/initialized is STILL pending:
+  // it MUST wait on the same reinitPromise rather than sneaking through on uncommitted s-2!
+  const reqB = fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h1,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'b' } }),
+  })
+  await new Promise(r => setTimeout(r, 25))
+  assert.equal(seenCalls.filter(c => c.name === 'a' || c.name === 'b').length, 0, 'no caller may bypass pending notifications/initialized')
+
+  // Reject notifications/initialized: uncommitted s-2 MUST NOT be published, and sessionRecovery MUST fire!
+  releaseDelayedNotif()
+  releaseDelayedNotif = undefined
+  const [resA, resB] = await Promise.all([reqA, reqB])
+  assert.equal(resA.status, 404)
+  assert.equal(resB.status, 404)
+  await Promise.all([resA.text(), resB.text()])
+  assert.ok(seenCalls.filter(c => c.name === 'a' || c.name === 'b').every(c => c.sid === 's-1'), 'failed notifications/initialized must not publish s-2')
+  assert.ok(recoveries >= 1, 'failed notifications/initialized must trigger sessionRecovery fallback')
+
+  // 3. DELETE on a needsReinit session MUST NOT trigger a new initialize handshake!
+  const beforeDelInit = initCount
+  const delRes = await fetch(gw.urlFor('svc'), { method: 'DELETE', headers: h1 })
+  assert.equal(delRes.status, 200)
+  await delRes.text()
+  assert.equal(initCount, beforeDelInit, 'DELETE must never trigger re-initialize')
+
+  // 4. Fresh session s-3 -> expires -> OAuth token rotates -> re-init refreshes token -> next call uses tok-2!
+  notifMode = 'ok'
+  recoveries = 0
+  const init3 = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: baseHeaders,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'initialize', params: { protocolVersion: '2025-03-26' } }),
+  })
+  const sid3 = init3.headers.get('mcp-session-id')
+  assert.equal(sid3, 's-3')
+  const h3 = { ...baseHeaders, 'mcp-session-id': sid3, 'mcp-protocol-version': '2025-03-26' }
+  const exp3 = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h3,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'expire3' } }),
+  })
+  assert.equal(exp3.status, 404)
+  await exp3.text()
+
+  // First test JSON-RPC error in HTTP 200 initialize -> rejected, triggers recovery!
+  initMode = 'jsonrpc-error'
+  const badInitCall = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h3,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'bad-init' } }),
+  })
+  assert.equal(badInitCall.status, 404)
+  await badInitCall.text()
+  assert.equal(recoveries, 1, 'JSON-RPC error inside HTTP 200 initialize must reject re-init and trigger recovery')
+
+  // Next test OAuth rotation during valid re-init -> refreshed tok-2 is immediately used by the forwarded request.
+  initMode = 'ok'
+  requireToken = 'tok-2'
+  const refreshedCall = await fetch(gw.urlFor('svc'), {
+    method: 'POST', headers: h3,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'after-refresh' } }),
+  })
+  assert.equal(refreshedCall.status, 200)
+  const refreshedJson = await refreshedCall.json()
+  assert.equal(refreshedJson.result.auth, 'Bearer tok-2')
+})

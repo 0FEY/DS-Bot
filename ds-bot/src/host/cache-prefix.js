@@ -1,7 +1,6 @@
 // Prompt-cache prefix reuse markers, warm-cache heuristics, cache-aware pruning
 // and tail calibration, and session-scoped system-prompt pinning.
 const prefixReusableCompactions = new WeakSet()
-const pinnedToolRequests = new WeakSet()
 
 // Most providers (Anthropic, OpenAI, Devin/vLLM gateways) expire warm KV prefixes
 // around 5 minutes of inactivity. Using 5 minutes as the warm-cache window keeps
@@ -33,19 +32,9 @@ export function isPrefixReusableCompaction(options) {
   return options !== null && typeof options === 'object' && prefixReusableCompactions.has(options)
 }
 
-export function markToolCatalogPinned(options) {
-  if (options !== null && typeof options === 'object') pinnedToolRequests.add(options)
-  return options
-}
-
-export function isToolCatalogPinned(options) {
-  return options !== null && typeof options === 'object' && pinnedToolRequests.has(options)
-}
-
 export function carryPrefixReusableCompaction(from, to) {
-  if (to !== null && typeof to === 'object') {
-    if (isPrefixReusableCompaction(from)) prefixReusableCompactions.add(to)
-    if (isToolCatalogPinned(from)) pinnedToolRequests.add(to)
+  if (isPrefixReusableCompaction(from) && to !== null && typeof to === 'object') {
+    prefixReusableCompactions.add(to)
   }
   return to
 }
@@ -174,9 +163,18 @@ export function shouldPruneForCache({
   return true
 }
 
-// Measures heuristic-vs-provider tokenizer density using the delta between the
-// earliest and latest assistant usage records on the current surface so fixed
-// system prompt + tool schema overhead cancels out completely.
+const DENSITY_BOUNDARY_EVENTS = new Set([
+  'request/header',
+  'surface/replace',
+  'compaction/checkpoint',
+  'image/offload',
+  'tool-result/prune',
+])
+
+// Measures heuristic-vs-provider tokenizer density using the delta between two
+// comparable assistant usage records on the current surface (with no intervening
+// model/tool header shift or history rewrite) so fixed system+tools overhead
+// cancels out cleanly without misattributing route or schema changes to density.
 function measureDensityScale(session, { meter, fallbackMessageTokens } = {}) {
   if (typeof session?.eventAt !== 'function') return 1
   const nodes = session?.surface?.nodes
@@ -188,20 +186,39 @@ function measureDensityScale(session, { meter, fallbackMessageTokens } = {}) {
     const total = nonNegativeInt(usage.inputTokens) + nonNegativeInt(usage.cacheReadTokens) + nonNegativeInt(usage.cacheWriteTokens)
     return total > 0 ? total : undefined
   }
-  let firstIndex = -1
-  let firstPrompt = 0
   let lastIndex = -1
   let lastPrompt = 0
-  for (let index = 0; index < nodes.length; index += 1) {
-    const event = session.eventAt(nodes[index])
-    const promptTokens = usagePromptOf(event)
-    if (promptTokens === undefined) continue
-    if (firstIndex === -1) {
+  for (let index = nodes.length - 1; index >= 0; index -= 1) {
+    const promptTokens = usagePromptOf(session.eventAt(nodes[index]))
+    if (promptTokens !== undefined) {
+      lastIndex = index
+      lastPrompt = promptTokens
+      break
+    }
+  }
+  if (lastIndex <= 0) return 1
+  const lastSeq = nodes[lastIndex]
+  const earliestSeq = nodes[0]
+  let minComparableSeq = earliestSeq
+  if (Number.isInteger(lastSeq) && Number.isInteger(earliestSeq)) {
+    for (let seq = lastSeq - 1; seq > earliestSeq; seq -= 1) {
+      const event = session.eventAt(seq)
+      if (event !== undefined && DENSITY_BOUNDARY_EVENTS.has(event.type)) {
+        minComparableSeq = seq + 1
+        break
+      }
+    }
+  }
+  let firstIndex = -1
+  let firstPrompt = 0
+  for (let index = 0; index < lastIndex; index += 1) {
+    if (Number.isInteger(minComparableSeq) && nodes[index] < minComparableSeq) continue
+    const promptTokens = usagePromptOf(session.eventAt(nodes[index]))
+    if (promptTokens !== undefined) {
       firstIndex = index
       firstPrompt = promptTokens
+      break
     }
-    lastIndex = index
-    lastPrompt = promptTokens
   }
   if (firstIndex === -1 || lastIndex <= firstIndex) return 1
   const deltaReal = lastPrompt - firstPrompt
@@ -233,9 +250,10 @@ function measureDensityScale(session, { meter, fallbackMessageTokens } = {}) {
   return Math.max(0.4, Math.min(1, deltaHeuristic / deltaReal))
 }
 
-// Calibrates the verbatim tail retained by mid-turn compaction so large-window
-// models and dense CJK/JSON tool outputs do not leave 70k-85k uncached tokens
-// behind after every checkpoint.
+// Calibrates the verbatim-tail retention budget target for mid-turn compaction so
+// large-window models and dense CJK/JSON tool outputs do not leave 70k-85k uncached
+// tokens behind after every checkpoint (actual retention may exceed this budget
+// slightly when preserving an atomic tool-call/result pair).
 export function calibratedRetainTokens({
   usable,
   check,
@@ -256,8 +274,8 @@ export function calibratedRetainTokens({
   return targetReal
 }
 
-// Sections owned by DS Bot / DSH core where mid-session updates reflect explicit
-// user/model/mode transitions and should reach surface node 0 directly.
+// Sections owned by DS Bot / DSH core or carrying permission/security/enable-disable
+// instructions where mid-session updates MUST reach surface node 0 immediately.
 const CORE_MUTABLE_SECTIONS = new Set([
   'harness-identity',
   'deployment:persona-prefix',
@@ -270,11 +288,30 @@ const CORE_MUTABLE_SECTIONS = new Set([
   'plan-mode',
   'team-policy',
   'ptc-only',
+  'computer-use:ds-bot',
 ])
+
+const CORE_MUTABLE_PREFIXES = [
+  'tool:',
+  'computer-use:',
+  'approval:',
+  'security:',
+  'permission:',
+  'policy:',
+]
 
 export function isCoreMutablePromptSection(name) {
   if (typeof name !== 'string' || name === '') return true
-  return CORE_MUTABLE_SECTIONS.has(name) || name.startsWith('tool:')
+  return CORE_MUTABLE_SECTIONS.has(name) || CORE_MUTABLE_PREFIXES.some(prefix => name.startsWith(prefix))
+}
+
+// Only literal sections (either interpolate: false, or containing no `{{` template
+// directives) are safe to pin and re-insert across plugin reloads without risking
+// `unknown prompt variable` errors when a plugin unregisters its variables.
+function isPinnablePromptSection(section) {
+  if (!section || typeof section.name !== 'string' || isCoreMutablePromptSection(section.name)) return false
+  if (section.interpolate === false) return true
+  return !String(section.text ?? '').includes('{{')
 }
 
 function hasCommittedSystemHead(session) {
@@ -287,12 +324,11 @@ function hasCommittedSystemHead(session) {
   }
 }
 
-// Pins volatile non-core system prompt sections (third-party plugin rules such as
-// dynamic browser rules, MCP server instruction blocks, and MCP resource listings)
-// for the duration of a Session's context epoch once surface node 0 is committed.
-// Late-appearing or updated volatile sections are delivered at the tail via
-// `assembly.contexts` (`runtime-context`) instead of mutating node 0 and wiping
-// the entire KV prefix cache.
+// Pins literal non-core system prompt sections (e.g. plugin browser rules and
+// static MCP instruction blocks) for the duration of a Session's context epoch
+// once surface node 0 is committed. Core/security sections, templated sections
+// containing `{{...}}` variables, and explicit empty-text clears always reach
+// node 0 directly.
 export function createSystemPromptPinner({
   getEpoch = () => 0,
   maxTransientAbsenceSteps = DEFAULT_TRANSIENT_ABSENCE_STEPS,
@@ -311,8 +347,10 @@ export function createSystemPromptPinner({
       if (!section || typeof section.name !== 'string') continue
       baselineOrder.push(section.name)
       if (section.name === 'deployment:persona-prefix') personaPrefix = String(section.text ?? '')
-      if (isCoreMutablePromptSection(section.name)) continue
-      const copy = { ...section }
+      if (!isPinnablePromptSection(section)) continue
+      // Stored copy is guaranteed literal (interpolate: false or contains no `{{`),
+      // so marking interpolate: false makes later re-insertion crash-proof.
+      const copy = { ...section, interpolate: false }
       volatileOrder.push({ name: section.name, baselineIndex: baselineOrder.length - 1 })
       volatileSections.set(section.name, copy)
     }
@@ -352,17 +390,26 @@ export function createSystemPromptPinner({
     const nextSections = []
 
     for (const section of assembled.sections) {
-      if (!section || typeof section.name !== 'string' || isCoreMutablePromptSection(section.name)) {
+      if (!section || typeof section.name !== 'string') {
         nextSections.push(section)
         continue
       }
       const name = section.name
+      if (!isPinnablePromptSection(section)) {
+        // Core/security sections or newly templated sections pass through directly;
+        // retire any stale pinned entry under the same name so it is never re-inserted.
+        seenVolatile.add(name)
+        existing.volatileSections.delete(name)
+        existing.missedCounts.delete(name)
+        nextSections.push(section)
+        continue
+      }
       seenVolatile.add(name)
       existing.missedCounts.delete(name)
       const currentText = String(section.text ?? '')
       const baseline = existing.volatileSections.get(name)
       if (baseline === undefined) {
-        // Brand-new volatile section appearing mid-session: keep it out of node 0
+        // Brand-new literal volatile section appearing mid-session: keep it out of node 0
         // and deliver its non-empty text via trailing runtime-context.
         sectionsChanged = true
         if (currentText.trim() !== '') {
@@ -375,7 +422,15 @@ export function createSystemPromptPinner({
         nextSections.push(section)
         continue
       }
-      // Volatile section mutated mid-session (e.g. lazy plugin rule activation):
+      // Explicit clear (owner remained mounted and returned empty text, e.g. feature
+      // disabled): never preserve stale non-empty prose in node 0.
+      if (currentText.trim() === '' && baseText.trim() !== '') {
+        existing.volatileSections.delete(name)
+        existing.missedCounts.delete(name)
+        nextSections.push(section)
+        continue
+      }
+      // Literal volatile section mutated mid-session (e.g. lazy plugin rule activation):
       // preserve node-0 text byte-for-byte and route non-empty updates to contexts.
       sectionsChanged = true
       nextSections.push(baseline)
@@ -384,7 +439,7 @@ export function createSystemPromptPinner({
       }
     }
 
-    // Re-insert baseline volatile sections that transiently vanished mid-session
+    // Re-insert baseline literal sections that transiently vanished mid-session
     // (e.g. brief MCP reconnect), preserving exact baseline relative order.
     // Permanent removals (absent past the grace window, or once the KV prefix is
     // already cold) are retired from baseline so deleted connectors/plugins never
@@ -426,119 +481,6 @@ export function createSystemPromptPinner({
       ...(sectionsChanged ? { sections: nextSections } : {}),
       ...(appended.length > 0 ? { contexts: [...baseContexts, ...appended] } : {}),
     }
-  }
-
-  return {
-    stabilize,
-    forget(sessionId) { pinnedBySession.delete(sessionId) },
-    clear() { pinnedBySession.clear() },
-  }
-}
-
-// Guards warm sessions against transient mid-session tool disappearances (e.g.
-// MCP server reconnect or external plugin reload) that would otherwise rewrite
-// position-0 `params.tools` on OpenAI-compatible routes and wipe the entire KV
-// cache. Explicitly hidden/revoked tools are retired immediately, permanent
-// removals retire after `maxTransientAbsenceSteps`, and cold/epoch/model
-// transitions always re-baseline cleanly.
-export function createToolCatalogPinner({
-  getEpoch = () => 0,
-  maxTransientAbsenceSteps = DEFAULT_TRANSIENT_ABSENCE_STEPS,
-  now = () => Date.now(),
-} = {}) {
-  const pinnedBySession = new Map()
-
-  const captureBaseline = (epoch, routeKey, tools) => {
-    const baselineOrder = []
-    const toolMap = new Map()
-    for (const tool of tools) {
-      const name = typeof tool?.name === 'string' ? tool.name : ''
-      if (name === '' || toolMap.has(name)) continue
-      baselineOrder.push(name)
-      toolMap.set(name, tool)
-    }
-    return { epoch, routeKey, baselineOrder, toolMap, missedCounts: new Map() }
-  }
-
-  function stabilize(session, sessionId, tools, { routeKey = '', hidden, readOnly = false } = {}) {
-    if (typeof sessionId !== 'string' || sessionId === '' || !Array.isArray(tools)) return { tools, changed: false }
-    const epoch = getEpoch(sessionId) ?? 0
-    const existing = pinnedBySession.get(sessionId)
-    const warm = isSessionPrefixWarm(session, { now: now() })
-
-    if (
-      existing === undefined
-      || !warm
-      || existing.epoch !== epoch
-      || existing.routeKey !== routeKey
-    ) {
-      if (!readOnly) pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
-      return { tools, changed: false }
-    }
-
-    const currentNames = new Set()
-    let hasNewTool = false
-    for (const tool of tools) {
-      const name = typeof tool?.name === 'string' ? tool.name : ''
-      if (name === '') continue
-      currentNames.add(name)
-      if (!readOnly) existing.missedCounts.delete(name)
-      if (!existing.toolMap.has(name)) hasNewTool = true
-    }
-
-    const isHidden = hidden !== undefined && typeof hidden.has === 'function'
-      ? name => hidden.has(name)
-      : () => false
-
-    // Retire explicitly hidden/disabled tools immediately so policy changes
-    // (connector offFor, pack disable, role change) take effect at once.
-    if (!readOnly && hidden !== undefined && typeof hidden.has === 'function') {
-      for (const name of existing.toolMap.keys()) {
-        if (hidden.has(name)) {
-          existing.toolMap.delete(name)
-          existing.missedCounts.delete(name)
-        }
-      }
-    }
-
-    // If genuinely new tools were added mid-session (e.g. user just connected a
-    // connector), params.tools already changes; accept and re-baseline cleanly.
-    if (hasNewTool) {
-      if (!readOnly) pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
-      return { tools, changed: false }
-    }
-
-    let changed = false
-    const nextTools = [...tools]
-    for (let baselineIndex = 0; baselineIndex < existing.baselineOrder.length; baselineIndex += 1) {
-      const name = existing.baselineOrder[baselineIndex]
-      if (currentNames.has(name)) continue
-      const baselineTool = existing.toolMap.get(name)
-      if (baselineTool === undefined || isHidden(name)) continue
-      if (!readOnly) {
-        const misses = (existing.missedCounts.get(name) ?? 0) + 1
-        if (misses > maxTransientAbsenceSteps) {
-          existing.toolMap.delete(name)
-          existing.missedCounts.delete(name)
-          continue
-        }
-        existing.missedCounts.set(name, misses)
-      }
-      changed = true
-      let anchor = -1
-      for (let prevIdx = baselineIndex - 1; prevIdx >= 0; prevIdx -= 1) {
-        const prevName = existing.baselineOrder[prevIdx]
-        const found = nextTools.findIndex(t => t?.name === prevName)
-        if (found >= 0) {
-          anchor = found
-          break
-        }
-      }
-      if (anchor >= 0) nextTools.splice(anchor + 1, 0, baselineTool)
-      else nextTools.unshift(baselineTool)
-    }
-
-    return changed ? { tools: nextTools, changed: true } : { tools, changed: false }
   }
 
   return {
