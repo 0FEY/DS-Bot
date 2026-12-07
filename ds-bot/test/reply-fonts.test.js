@@ -86,9 +86,8 @@ test('Fei sets the serif on Bot replies only, and a text font from Settings stil
   assert.doesNotMatch(css, /--dsw-font-family:|--ds-font-family-code/)
   // Only the Markdown inside the bubble: the bubble also holds interface parts (the fold note and button).
   assert.ok(!rule.split('{')[0].split(',').includes('.bt-bubble'), rule)
-  // The model picker's greeting stands for the Bot's first message.
   // Settings installs the theme through botOwnCss, which keeps only its own selectors:
-  // the faces and the rule for the Appearance preview and the model picker survive it.
+  // the faces and the rule for the Appearance preview survive it.
   const own = botOwnCss(css)
   assert.equal(own.match(/@font-face\{/g)?.length, REPLY_FACES.length)
   assert.ok(own.includes('.bt-look-bot,.bt-bubble .bt-md,.bt-bubble .bt-md :is(h1,h2,h3,h4,h5,h6,th,td){font-family:var(--bt-reply-font,'))

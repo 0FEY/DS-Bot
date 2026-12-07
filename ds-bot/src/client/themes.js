@@ -12,9 +12,8 @@ import { FONT_RANGES, FONT_ROUTE, REPLY_FACES, REPLY_FAMILY } from '../shared/re
 // DSH resolves its Markdown font tokens on body, so rebinding --dsw-font-family here
 // would not reach them; the reply sets font-family on the Markdown root, headings and
 // table cells instead, which DSH draws with `font` shorthands. Only the Markdown is set:
-// the bubble also holds interface parts (the fold note and button). The model picker's
-// greeting is plain text in a bubble that stands for the Bot's first message, so it is set
-// too. Code keeps its own family, and a text font the user set in Settings still wins.
+// the bubble also holds interface parts (the fold note and button). Code keeps its own
+// family, and a text font the user set in Settings still wins.
 const fontFace = ({ file, style, weight, range }) => `@font-face{font-family:"${REPLY_FAMILY}";src:url(${FONT_ROUTE}/${file}) format("woff2");font-style:${style};font-weight:${weight};font-display:swap;unicode-range:${FONT_RANGES[range]}}`
 export const SERIF_REPLIES = `${REPLY_FACES.map(fontFace).join('\n')}
 .bt-look-bot,.bt-bubble .bt-md,.bt-bubble .bt-md :is(h1,h2,h3,h4,h5,h6,th,td){font-family:var(--bt-reply-font,"${REPLY_FAMILY}","Source Han Serif SC","Noto Serif CJK SC","Songti SC"),var(--bt-reply-font-default,sans-serif)}`
