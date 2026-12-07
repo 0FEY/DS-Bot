@@ -16,6 +16,7 @@ import { stableCacheKey } from '../src/host/cache-key.js'
 import {
   assessPruneCacheImpact,
   calibratedRetainTokens,
+  carryPrefixReusableCompaction,
   createSystemPromptPinner,
   createToolCatalogPinner,
   isPrefixReusableCompaction,
@@ -24,6 +25,7 @@ import {
   shouldPruneForCache,
 } from '../src/host/cache-prefix.js'
 import { install as installImages } from '../src/host/images.js'
+import { install as installTools } from '../src/host/tools.js'
 import { install as installUsage } from '../src/host/usage.js'
 import { fakeContext } from './fake-ctx.js'
 import { inspect, review, setupV2 } from './approval-v2-helpers.js'
@@ -993,4 +995,123 @@ test('createToolCatalogPinner holds warm tool catalog across transient flaps, re
   epoch = 1
   const s6 = pinner.stabilize(session, 's1', [t('bash')], { routeKey: 'p/m' })
   assert.equal(s6.changed, false)
+})
+
+test('plainConnectorSchemas carries pin marker across downstream llm/stream rewrites so removed tools retire and compaction stays read-only', async (t) => {
+  const ctx = fakeContext()
+  const delivered = []
+  const rewrittenMessages = new WeakSet()
+  let lastUsageTime = 0
+  const session = {
+    id: 'bot-s1',
+    seq: 2,
+    eventAt: seq => (seq === 1 && lastUsageTime > 0
+      ? { type: 'assistant/message', time: lastUsageTime, data: { usage: { inputTokens: 800, cacheReadTokens: 120_000 } } }
+      : undefined),
+  }
+  const agents = new Map([['bot-s1', { id: 'bot-s1', session }]])
+  ctx.services = { ...ctx.services, agents }
+  const origGet = ctx.get?.bind(ctx)
+  ctx.get = name => (name === 'agents' ? agents : origGet?.(name))
+  ctx.llm = {
+    ...ctx.llm,
+    stream(options) {
+      const chain = ctx.listeners.get('llm/stream') ?? []
+      const terminal = async function* () {
+        delivered.push(options)
+        yield { type: 'finish', reason: { kind: 'stop' } }
+      }
+      const run = (index) => {
+        if (index >= chain.length) return terminal()
+        return chain[index](options, () => run(index + 1))
+      }
+      return run(0)
+    },
+  }
+  const rt = {
+    ctx,
+    state: { bots: { b1: { id: 'b1', name: 'Bot', connectors: {} } }, rooms: {}, connectors: {} },
+    teamTools: [],
+    live: new Map(),
+    groupOwners: new Map(),
+    load: async () => {},
+    isBotSession: id => id === 'bot-s1',
+    selfOf: id => (id === 'bot-s1' ? 'b1' : undefined),
+    botOf: id => (id === 'b1' ? rt.state.bots.b1 : undefined),
+    roomOf: () => undefined,
+    hiddenSessionTools: () => new Set(),
+    contextRuntime: { epochOf: () => 0, isLocal: () => false },
+    warn: () => {},
+  }
+  t.after(() => ctx.dispose())
+  installTools(rt)
+
+  // Downstream rewrite middleware (same pattern as images.js / secrets.js):
+  // creates a fresh options copy via carryPrefixReusableCompaction and re-enters ctx.llm.stream().
+  ctx.on('llm/stream', function downstreamMessageRewrite(options, next) {
+    if (rewrittenMessages.has(options)) return next()
+    const copy = carryPrefixReusableCompaction(options, {
+      ...options,
+      messages: [...(options.messages ?? []), { role: 'user', content: [{ type: 'text', text: 'hint' }] }],
+    })
+    rewrittenMessages.add(copy)
+    return ctx.llm.stream(copy)
+  })
+
+  const tool = name => ({ name, description: name, parameters: { type: 'object' } })
+  const runStream = async (opts) => {
+    for await (const chunk of ctx.llm.stream(opts)) void chunk
+    return delivered.at(-1).tools.map(x => x.name)
+  }
+
+  // Step 1 (cold baseline): captures [bash, mcp__github__list_prs, read].
+  assert.deepEqual(await runStream({
+    provider: 'p',
+    model: 'm',
+    sessionId: 'bot-s1',
+    tools: [tool('bash'), tool('mcp__github__list_prs'), tool('read')],
+    messages: [],
+  }), ['bash', 'mcp__github__list_prs', 'read'])
+
+  // Session becomes warm; mcp__github__list_prs permanently vanishes.
+  lastUsageTime = Date.now() - 15_000
+  const missingTools = () => [tool('bash'), tool('read')]
+
+  // Step 2 (miss 1, with downstream rewrite triggering pass 2): stays pinned, missedCounts=1 (NOT reset!).
+  assert.deepEqual(await runStream({
+    provider: 'p',
+    model: 'm',
+    sessionId: 'bot-s1',
+    tools: missingTools(),
+    messages: [],
+  }), ['bash', 'mcp__github__list_prs', 'read'])
+
+  // Prefix-reusable compaction right after miss 1: keeps pinned catalog for KV cache hit WITHOUT burning miss 2.
+  const compactionReq = markPrefixReusableCompaction({
+    provider: 'p',
+    model: 'm',
+    sessionId: 'bot-s1',
+    purpose: 'compaction',
+    tools: missingTools(),
+    messages: [],
+  })
+  assert.deepEqual(await runStream(compactionReq), ['bash', 'mcp__github__list_prs', 'read'])
+
+  // Step 3 (miss 2, with downstream rewrite triggering pass 2): still pinned (grace step 2 intact!).
+  assert.deepEqual(await runStream({
+    provider: 'p',
+    model: 'm',
+    sessionId: 'bot-s1',
+    tools: missingTools(),
+    messages: [],
+  }), ['bash', 'mcp__github__list_prs', 'read'])
+
+  // Step 4 (miss 3, exceeds grace window=2): permanently removed tool MUST retire — no zombie tool!
+  assert.deepEqual(await runStream({
+    provider: 'p',
+    model: 'm',
+    sessionId: 'bot-s1',
+    tools: missingTools(),
+    messages: [],
+  }), ['bash', 'read'])
 })

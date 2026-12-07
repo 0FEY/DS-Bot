@@ -1,6 +1,7 @@
 // Prompt-cache prefix reuse markers, warm-cache heuristics, cache-aware pruning
 // and tail calibration, and session-scoped system-prompt pinning.
 const prefixReusableCompactions = new WeakSet()
+const pinnedToolRequests = new WeakSet()
 
 // Most providers (Anthropic, OpenAI, Devin/vLLM gateways) expire warm KV prefixes
 // around 5 minutes of inactivity. Using 5 minutes as the warm-cache window keeps
@@ -32,9 +33,19 @@ export function isPrefixReusableCompaction(options) {
   return options !== null && typeof options === 'object' && prefixReusableCompactions.has(options)
 }
 
+export function markToolCatalogPinned(options) {
+  if (options !== null && typeof options === 'object') pinnedToolRequests.add(options)
+  return options
+}
+
+export function isToolCatalogPinned(options) {
+  return options !== null && typeof options === 'object' && pinnedToolRequests.has(options)
+}
+
 export function carryPrefixReusableCompaction(from, to) {
-  if (isPrefixReusableCompaction(from) && to !== null && typeof to === 'object') {
-    prefixReusableCompactions.add(to)
+  if (to !== null && typeof to === 'object') {
+    if (isPrefixReusableCompaction(from)) prefixReusableCompactions.add(to)
+    if (isToolCatalogPinned(from)) pinnedToolRequests.add(to)
   }
   return to
 }
@@ -449,7 +460,7 @@ export function createToolCatalogPinner({
     return { epoch, routeKey, baselineOrder, toolMap, missedCounts: new Map() }
   }
 
-  function stabilize(session, sessionId, tools, { routeKey = '', hidden } = {}) {
+  function stabilize(session, sessionId, tools, { routeKey = '', hidden, readOnly = false } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '' || !Array.isArray(tools)) return { tools, changed: false }
     const epoch = getEpoch(sessionId) ?? 0
     const existing = pinnedBySession.get(sessionId)
@@ -461,7 +472,7 @@ export function createToolCatalogPinner({
       || existing.epoch !== epoch
       || existing.routeKey !== routeKey
     ) {
-      pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
+      if (!readOnly) pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
       return { tools, changed: false }
     }
 
@@ -471,13 +482,17 @@ export function createToolCatalogPinner({
       const name = typeof tool?.name === 'string' ? tool.name : ''
       if (name === '') continue
       currentNames.add(name)
-      existing.missedCounts.delete(name)
+      if (!readOnly) existing.missedCounts.delete(name)
       if (!existing.toolMap.has(name)) hasNewTool = true
     }
 
+    const isHidden = hidden !== undefined && typeof hidden.has === 'function'
+      ? name => hidden.has(name)
+      : () => false
+
     // Retire explicitly hidden/disabled tools immediately so policy changes
     // (connector offFor, pack disable, role change) take effect at once.
-    if (hidden !== undefined && typeof hidden.has === 'function') {
+    if (!readOnly && hidden !== undefined && typeof hidden.has === 'function') {
       for (const name of existing.toolMap.keys()) {
         if (hidden.has(name)) {
           existing.toolMap.delete(name)
@@ -489,7 +504,7 @@ export function createToolCatalogPinner({
     // If genuinely new tools were added mid-session (e.g. user just connected a
     // connector), params.tools already changes; accept and re-baseline cleanly.
     if (hasNewTool) {
-      pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
+      if (!readOnly) pinnedBySession.set(sessionId, captureBaseline(epoch, routeKey, tools))
       return { tools, changed: false }
     }
 
@@ -499,14 +514,16 @@ export function createToolCatalogPinner({
       const name = existing.baselineOrder[baselineIndex]
       if (currentNames.has(name)) continue
       const baselineTool = existing.toolMap.get(name)
-      if (baselineTool === undefined) continue
-      const misses = (existing.missedCounts.get(name) ?? 0) + 1
-      if (misses > maxTransientAbsenceSteps) {
-        existing.toolMap.delete(name)
-        existing.missedCounts.delete(name)
-        continue
+      if (baselineTool === undefined || isHidden(name)) continue
+      if (!readOnly) {
+        const misses = (existing.missedCounts.get(name) ?? 0) + 1
+        if (misses > maxTransientAbsenceSteps) {
+          existing.toolMap.delete(name)
+          existing.missedCounts.delete(name)
+          continue
+        }
+        existing.missedCounts.set(name, misses)
       }
-      existing.missedCounts.set(name, misses)
       changed = true
       let anchor = -1
       for (let prevIdx = baselineIndex - 1; prevIdx >= 0; prevIdx -= 1) {

@@ -4,7 +4,14 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readAvatar } from './avatar.js'
-import { carryPrefixReusableCompaction, createSystemPromptPinner, createToolCatalogPinner, isPrefixReusableCompaction } from './cache-prefix.js'
+import {
+  carryPrefixReusableCompaction,
+  createSystemPromptPinner,
+  createToolCatalogPinner,
+  isPrefixReusableCompaction,
+  isToolCatalogPinned,
+  markToolCatalogPinned,
+} from './cache-prefix.js'
 import {
   CATALOG_PACK_TOOLS,
   COLORS,
@@ -3462,10 +3469,9 @@ export function install(rt) {
 
   const plainSchemas = new WeakMap()
   const resolvedSchemas = new WeakMap()
-  const pinnedToolRequests = new WeakSet()
   ctx.on('llm/stream', function plainConnectorSchemas(options, next) {
     flushPendingToolMasks()
-    if (rt.isCacheAffinityRewritten?.(options) || pinnedToolRequests.has(options) || !Array.isArray(options.tools)) return next()
+    if (rt.isCacheAffinityRewritten?.(options) || isToolCatalogPinned(options) || !Array.isArray(options.tools)) return next()
     // A connector can be switched off after the Agent captured its tools.
     const prefixes = rt.isBotSession(options.sessionId) ? connectorPrefixesFor(rt.selfOf(options.sessionId)) : []
     const hasDisabledConnectors = prefixes.some(Boolean)
@@ -3488,10 +3494,12 @@ export function install(rt) {
       return { ...tool, parameters: entry.plain }
     })
     const sid = typeof options.sessionId === 'string' ? options.sessionId : ''
+    const isMainChat = options.purpose === undefined
+    const isReusableCompaction = !isMainChat && isPrefixReusableCompaction(options)
     if (
       sid !== ''
       && rt.isBotSession(sid)
-      && (options.purpose === undefined || isPrefixReusableCompaction(options))
+      && (isMainChat || isReusableCompaction)
       && rt.contextRuntime?.isLocal?.(sid) !== true
     ) {
       const liveAgent = ctx.get?.('agents')?.get?.(sid)
@@ -3504,7 +3512,9 @@ export function install(rt) {
         const stabilized = toolCatalogPinner.stabilize(liveAgent.session, sid, tools, {
           routeKey,
           hidden,
+          readOnly: isReusableCompaction,
         })
+        markToolCatalogPinned(options)
         if (stabilized.changed) {
           tools = stabilized.tools
           changed = true
@@ -3512,8 +3522,7 @@ export function install(rt) {
       }
     }
     if (!changed) return next()
-    const nextOptions = carryPrefixReusableCompaction(options, { ...options, tools })
-    pinnedToolRequests.add(nextOptions)
+    const nextOptions = markToolCatalogPinned(carryPrefixReusableCompaction(options, { ...options, tools }))
     return ctx.llm.stream(nextOptions)
   })
 
