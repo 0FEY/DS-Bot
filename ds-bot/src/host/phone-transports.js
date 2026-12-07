@@ -561,7 +561,9 @@ export class TailscaleServeBridge {
 
 /**
  * Maintains an outbound `ssh -N -R` reverse tunnel pointing to the host's local DirectHostLink.
- * Uses `BatchMode=yes` and `ExitOnForwardFailure=yes` so auth or bind failures surface immediately.
+ * Uses `BatchMode=yes` and `ExitOnForwardFailure=yes` so auth or bind failures surface immediately,
+ * and disables OpenSSH connection multiplexing and background forking so the tunnel stays bound to
+ * this child process lifecycle.
  */
 export class SshTunnelBridge {
   constructor({
@@ -598,6 +600,7 @@ export class SshTunnelBridge {
     this.retryTimer = null
     this.killTimer = null
     this.delay = retryMs[0]
+    this.disableForkOption = true
   }
 
   buildArgs() {
@@ -605,6 +608,12 @@ export class SshTunnelBridge {
       '-N', '-T',
       '-o', 'BatchMode=yes',
       '-o', 'ExitOnForwardFailure=yes',
+      // Prevent `~/.ssh/config` ControlMaster/ControlPersist or ForkAfterAuthentication
+      // from detaching the reverse forward outside this child process lifecycle.
+      '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none',
+      '-o', 'ControlPersist=no',
+      ...(this.disableForkOption ? ['-o', 'ForkAfterAuthentication=no'] : []),
       '-o', 'ServerAliveInterval=30',
       '-o', 'ServerAliveCountMax=3',
       '-o', `ConnectTimeout=${DEFAULT_SSH_CONNECT_TIMEOUT_SEC}`,
@@ -668,6 +677,7 @@ export class SshTunnelBridge {
     this.clearTimers()
     this.setStatus('connecting')
     let stderrBuf = ''
+    const usedDisableForkOption = this.disableForkOption
     let child
     try {
       child = this.spawnFn('ssh', this.buildArgs(), {
@@ -695,6 +705,9 @@ export class SshTunnelBridge {
     child.stderr?.on('data', (chunk) => {
       const text = String(chunk)
       stderrBuf = `${stderrBuf}${text}`.slice(-4096)
+      if (usedDisableForkOption && /bad configuration option:\s*forkafterauthentication\b/i.test(stderrBuf)) {
+        this.disableForkOption = false
+      }
       if (/remote forward success|Allocated port \d+/i.test(stderrBuf)) {
         markOnline()
       }
@@ -711,6 +724,11 @@ export class SshTunnelBridge {
       if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
       if (!this.running) {
         this.setStatus('stopped')
+        return
+      }
+      // OpenSSH < 8.7 predates ForkAfterAuthentication; retry immediately without that option.
+      if (!err && establishedAt === 0 && usedDisableForkOption && !this.disableForkOption) {
+        this.launch()
         return
       }
       const stderrLine = lastMeaningfulSshError(stderrBuf)
