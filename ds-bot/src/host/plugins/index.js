@@ -2412,8 +2412,8 @@ function oversizedConsentMessage(hashError) {
     })
     const combinedEntries = [
       ...mergedCustom,
-      ...catalogSnapshot.entries.map(e => ({ ...e, custom: false })),
-      ...Object.values(store.snapshots).map(e => ({ ...e, custom: false })),
+      ...catalogSnapshot.entries.map(e => normalizeRetiredSlotEntry({ ...e, custom: false })),
+      ...Object.values(store.snapshots).map(e => normalizeRetiredSlotEntry({ ...e, custom: false })),
     ]
     for (const entry of combinedEntries) {
       if (!entry?.id || seenIds.has(entry.id)) continue
