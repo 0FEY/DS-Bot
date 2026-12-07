@@ -4,18 +4,25 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { SshTunnelBridge, buildSshCommands } from '../src/host/phone-transports.js'
 
-function makeFakeChild() {
+function makeFakeChild({ streamStderr = false } = {}) {
   const child = new EventEmitter()
-  child.stderr = new EventEmitter()
+  child.stderr = streamStderr ? new PassThrough() : new EventEmitter()
   child.exitCode = null
   child.killed = false
   child.kill = (sig) => {
     child.killed = true
     child.exitCode = 0
-    queueMicrotask(() => child.emit('exit', 0, sig ?? 'SIGTERM'))
+    queueMicrotask(() => {
+      child.emit('exit', 0, sig ?? 'SIGTERM')
+      if (streamStderr) {
+        child.stderr.end()
+        child.emit('close', 0, sig ?? 'SIGTERM')
+      }
+    })
     return true
   }
   return child
@@ -158,9 +165,77 @@ test('SshTunnelBridge spawns managed ssh with multiplexing disabled across start
   assert.equal(secondOpts.get('forkafterauthentication'), 'no')
 })
 
-test('SshTunnelBridge falls back cleanly when OpenSSH < 8.7 rejects ForkAfterAuthentication', async (t) => {
+test('SshTunnelBridge verifies OpenSSH < 8.7 via isolated ssh -G probe, including late chunked stderr after exit', async (t) => {
   const spawned = []
   const statuses = []
+  const bridge = new SshTunnelBridge({
+    target: 'alice@vps.example.com',
+    remoteBind: '127.0.0.1',
+    remotePort: 8787,
+    localPort: 8789,
+    readyGraceMs: 5_000,
+    retryMs: [5_000, 10_000],
+    spawnFn: (cmd, args) => {
+      const child = makeFakeChild({ streamStderr: true })
+      spawned.push({ cmd, args, child })
+      return child
+    },
+    onStatus: s => statuses.push(s),
+  })
+  t.after(() => bridge.stop())
+
+  bridge.start()
+  assert.equal(spawned.length, 1)
+  assert.equal(collectDashOOptions(spawned[0].args).get('forkafterauthentication'), 'no')
+
+  // Simulate Node's legal exit -> late chunked stderr -> close order on OpenSSH < 8.7.
+  spawned[0].child.exitCode = 255
+  spawned[0].child.emit('exit', 255, null)
+  assert.equal(spawned.length, 1, 'must wait for stderr drain and close before deciding')
+  assert.equal(bridge.status, 'connecting')
+
+  spawned[0].child.stderr.write('command-line: line 0: Bad configuration ')
+  spawned[0].child.stderr.end('option: forkafterauthentication\n')
+  await new Promise(resolve => setImmediate(resolve))
+  spawned[0].child.emit('close', 255, null)
+
+  // Triggers isolated local `ssh -G -F none` probe on the same ssh executable.
+  assert.equal(spawned.length, 2)
+  assert.deepEqual(spawned[1].args, ['-G', '-F', 'none', '-o', 'ForkAfterAuthentication=no', 'localhost'])
+  assert.deepEqual(statuses, ['connecting'])
+
+  // Local probe confirms OpenSSH < 8.7 rejects ForkAfterAuthentication (also with exit -> late stderr -> close).
+  spawned[1].child.exitCode = 255
+  spawned[1].child.emit('exit', 255, null)
+  spawned[1].child.stderr.write('command-line: line 0: Bad configuration ')
+  spawned[1].child.stderr.end('option: forkafterauthentication\n')
+  await new Promise(resolve => setImmediate(resolve))
+  spawned[1].child.emit('close', 255, null)
+
+  // Retries immediately without ForkAfterAuthentication, never flashing offline, while keeping Control* disabled.
+  assert.equal(spawned.length, 3)
+  assert.deepEqual(statuses, ['connecting'])
+  const fallbackOpts = collectDashOOptions(spawned[2].args)
+  assert.equal(fallbackOpts.has('forkafterauthentication'), false)
+  assert.equal(fallbackOpts.get('controlmaster'), 'no')
+  assert.equal(fallbackOpts.get('controlpath'), 'none')
+  assert.equal(fallbackOpts.get('controlpersist'), 'no')
+
+  spawned[2].child.stderr.write('debug1: remote forward success for: listen 127.0.0.1:8787, connect 127.0.0.1:8789\n')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(bridge.status, 'online')
+  assert.deepEqual(statuses, ['connecting', 'online'])
+
+  // Subsequent stop -> start remembers the verified local ssh capability.
+  await bridge.stop()
+  bridge.start()
+  assert.equal(spawned.length, 4)
+  assert.equal(collectDashOOptions(spawned[3].args).has('forkafterauthentication'), false)
+  assert.equal(collectDashOOptions(spawned[3].args).get('controlmaster'), 'no')
+})
+
+test('SshTunnelBridge never lets remote banners or proxy stderr disable ForkAfterAuthentication', async (t) => {
+  const spawned = []
   const bridge = new SshTunnelBridge({
     target: 'alice@vps.example.com',
     remoteBind: '127.0.0.1',
@@ -173,38 +248,40 @@ test('SshTunnelBridge falls back cleanly when OpenSSH < 8.7 rejects ForkAfterAut
       spawned.push({ cmd, args, child })
       return child
     },
-    onStatus: s => statuses.push(s),
   })
   t.after(() => bridge.stop())
 
+  // Case 1: Remote banner prints matching text before/after going online -> next start MUST keep ForkAfterAuthentication=no.
   bridge.start()
   assert.equal(spawned.length, 1)
-  assert.equal(collectDashOOptions(spawned[0].args).get('forkafterauthentication'), 'no')
-
-  // Simulate OpenSSH < 8.7 rejecting the unknown option before connecting.
-  spawned[0].child.stderr.emit('data', 'command-line: line 0: Bad configuration option: forkafterauthentication\n')
-  spawned[0].child.exitCode = 255
-  spawned[0].child.emit('exit', 255, null)
-
-  // Retries immediately without ForkAfterAuthentication, never flashing offline, while keeping Control* disabled.
-  assert.equal(spawned.length, 2)
-  assert.deepEqual(statuses, ['connecting'])
-  const fallbackOpts = collectDashOOptions(spawned[1].args)
-  assert.equal(fallbackOpts.has('forkafterauthentication'), false)
-  assert.equal(fallbackOpts.get('controlmaster'), 'no')
-  assert.equal(fallbackOpts.get('controlpath'), 'none')
-  assert.equal(fallbackOpts.get('controlpersist'), 'no')
-
-  spawned[1].child.stderr.emit('data', 'debug1: remote forward success for: listen 127.0.0.1:8787, connect 127.0.0.1:8789\n')
+  spawned[0].child.stderr.emit('data', 'Welcome! Bad configuration option: forkafterauthentication\n')
+  spawned[0].child.stderr.emit('data', 'debug1: remote forward success for: listen 127.0.0.1:8787, connect 127.0.0.1:8789\n')
   assert.equal(bridge.status, 'online')
-  assert.deepEqual(statuses, ['connecting', 'online'])
 
-  // Subsequent stop -> start remembers the local ssh binary lacks ForkAfterAuthentication.
   await bridge.stop()
   bridge.start()
+  assert.equal(spawned.length, 2)
+  assert.equal(collectDashOOptions(spawned[1].args).get('forkafterauthentication'), 'no')
+
+  // Case 2: Pre-online exit with spoofed proxy stderr, but isolated local `ssh -G -F none` probe succeeds (code 0).
+  spawned[1].child.stderr.emit('data', 'proxy: Bad configuration option: forkafterauthentication\n')
+  spawned[1].child.exitCode = 255
+  spawned[1].child.emit('exit', 255, null)
+
   assert.equal(spawned.length, 3)
-  assert.equal(collectDashOOptions(spawned[2].args).has('forkafterauthentication'), false)
-  assert.equal(collectDashOOptions(spawned[2].args).get('controlmaster'), 'no')
+  assert.deepEqual(spawned[2].args, ['-G', '-F', 'none', '-o', 'ForkAfterAuthentication=no', 'localhost'])
+  spawned[2].child.exitCode = 0
+  spawned[2].child.emit('exit', 0, null)
+
+  // Local ssh supports ForkAfterAuthentication -> must stay enabled and transition to offline (normal retry).
+  assert.equal(spawned.length, 3)
+  assert.equal(bridge.status, 'offline')
+  assert.equal(collectDashOOptions(bridge.buildArgs()).get('forkafterauthentication'), 'no')
+
+  await bridge.stop()
+  bridge.start()
+  assert.equal(spawned.length, 4)
+  assert.equal(collectDashOOptions(spawned[3].args).get('forkafterauthentication'), 'no')
 })
 
 test('SshTunnelBridge does not drop ForkAfterAuthentication on unrelated SSH exit errors', async (t) => {

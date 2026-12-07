@@ -596,9 +596,11 @@ export class SshTunnelBridge {
     this.status = 'stopped'
     this.error = undefined
     this.child = null
+    this.probeChild = null
     this.readyTimer = null
     this.retryTimer = null
     this.killTimer = null
+    this.probeTimer = null
     this.delay = retryMs[0]
     this.disableForkOption = true
   }
@@ -635,6 +637,11 @@ export class SshTunnelBridge {
   async stop() {
     this.running = false
     this.clearTimers()
+    const probe = this.probeChild
+    this.probeChild = null
+    if (probe && probe.exitCode === null && !probe.killed) {
+      try { probe.kill('SIGKILL') } catch {}
+    }
     const child = this.child
     this.child = null
     if (child && child.exitCode === null && !child.killed) {
@@ -670,6 +677,50 @@ export class SshTunnelBridge {
     if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null }
     if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = null }
+    if (this.probeTimer) { clearTimeout(this.probeTimer); this.probeTimer = null }
+  }
+
+  probeForkOptionUnsupported(onDone) {
+    let probe
+    try {
+      probe = this.spawnFn('ssh', ['-G', '-F', 'none', '-o', 'ForkAfterAuthentication=no', 'localhost'], {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      })
+    } catch {
+      onDone(false)
+      return
+    }
+    this.probeChild = probe
+    let probeStderr = ''
+    let settled = false
+    const finish = (unsupported) => {
+      if (settled) return
+      settled = true
+      const isCurrent = this.probeChild === probe
+      if (isCurrent) this.probeChild = null
+      if (this.probeTimer) { clearTimeout(this.probeTimer); this.probeTimer = null }
+      if (!isCurrent) return
+      onDone(unsupported)
+    }
+    probe.stderr?.on('data', (chunk) => {
+      probeStderr = `${probeStderr}${String(chunk)}`.slice(-4096)
+    })
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null
+      try { probe.kill('SIGKILL') } catch {}
+      finish(false)
+    }, 2_000)
+    this.probeTimer.unref?.()
+    probe.once('error', () => finish(false))
+    probe.once('close', (code) => {
+      finish(code !== 0 && /bad configuration option:\s*forkafterauthentication\b/i.test(probeStderr))
+    })
+    probe.once('exit', (code) => {
+      if (probe.stderr && typeof probe.stderr.readableEnded === 'boolean' && !probe.stderr.readableEnded) return
+      finish(code !== 0 && /bad configuration option:\s*forkafterauthentication\b/i.test(probeStderr))
+    })
   }
 
   launch() {
@@ -705,9 +756,6 @@ export class SshTunnelBridge {
     child.stderr?.on('data', (chunk) => {
       const text = String(chunk)
       stderrBuf = `${stderrBuf}${text}`.slice(-4096)
-      if (usedDisableForkOption && /bad configuration option:\s*forkafterauthentication\b/i.test(stderrBuf)) {
-        this.disableForkOption = false
-      }
       if (/remote forward success|Allocated port \d+/i.test(stderrBuf)) {
         markOnline()
       }
@@ -718,17 +766,9 @@ export class SshTunnelBridge {
     this.readyTimer = setTimeout(markOnline, this.readyGraceMs)
     this.readyTimer.unref?.()
 
-    const onEnd = (code, signal, err) => {
-      if (this.child !== child) return
-      this.child = null
-      if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
+    const finalizeOffline = (code, signal, err) => {
       if (!this.running) {
         this.setStatus('stopped')
-        return
-      }
-      // OpenSSH < 8.7 predates ForkAfterAuthentication; retry immediately without that option.
-      if (!err && establishedAt === 0 && usedDisableForkOption && !this.disableForkOption) {
-        this.launch()
         return
       }
       const stderrLine = lastMeaningfulSshError(stderrBuf)
@@ -742,8 +782,48 @@ export class SshTunnelBridge {
       this.scheduleRetry()
     }
 
+    let settled = false
+    const onEnd = (code, signal, err) => {
+      if (settled) return
+      settled = true
+      if (this.child !== child) return
+      this.child = null
+      if (this.readyTimer) { clearTimeout(this.readyTimer); this.readyTimer = null }
+      if (!this.running) {
+        this.setStatus('stopped')
+        return
+      }
+      // OpenSSH < 8.7 predates ForkAfterAuthentication; verify locally via an
+      // isolated `ssh -G -F none` probe so remote banners or proxy stderr cannot
+      // disable foreground protection on newer clients.
+      if (!err && code !== 0 && establishedAt === 0 && usedDisableForkOption
+        && /bad configuration option:\s*forkafterauthentication\b/i.test(stderrBuf)) {
+        this.probeForkOptionUnsupported((unsupported) => {
+          if (!this.running || this.child !== null) return
+          if (unsupported) {
+            this.disableForkOption = false
+            this.launch()
+            return
+          }
+          finalizeOffline(code, signal, err)
+        })
+        return
+      }
+      finalizeOffline(code, signal, err)
+    }
+
     child.once('error', err => onEnd(null, null, err))
-    child.once('exit', (code, signal) => onEnd(code, signal, null))
+    child.once('close', (code, signal) => onEnd(code, signal, null))
+    child.once('exit', (code, signal) => {
+      if (this.child === child && this.readyTimer) {
+        clearTimeout(this.readyTimer)
+        this.readyTimer = null
+      }
+      // Wait for `close` when stderr is an open Node Readable stream so late
+      // stderr chunks arriving after `exit` are captured before handling exit.
+      if (child.stderr && typeof child.stderr.readableEnded === 'boolean' && !child.stderr.readableEnded) return
+      onEnd(code, signal, null)
+    })
   }
 
   scheduleRetry() {
