@@ -45,6 +45,14 @@ export function avatarAfter(bot, target) {
   return { avatar: Object.keys(rest).length > 0 ? rest : null }
 }
 
+// The updateBot patch that moves a Bot across engines (model <-> CLI or CLI A <-> CLI B).
+export const engineSwitchPatch = (bot, target) => ({
+  model: target,
+  effort: null,
+  changeEngine: true,
+  ...avatarAfter(bot, target),
+})
+
 // What the change does to this Bot, in the words the confirmation shows.
 export function runModeNotes({ bot, roster, target, agent }) {
   const groups = (roster.rooms ?? []).filter(room => room.members?.includes(bot.id)).length

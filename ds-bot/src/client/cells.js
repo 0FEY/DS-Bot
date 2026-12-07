@@ -28,6 +28,7 @@ import { metaToolTextName } from '../shared/meta-tools.js'
 import { FOLD_AT, FOLD_HUGE, stripLongNote, useFold } from './fold.js'
 import { useSessionMentions } from './session-mentions.js'
 import { ReplyGuide } from './reading.js'
+import { peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages } from './earlier-cache.js'
 import { noHover, useViewport, viewBottom } from './motion.js'
 import { BtwCardView } from './btw.js'
 import { partIndexOf, withBtwRows } from './btw-model.js'
@@ -946,50 +947,109 @@ export function earlierItems(pages, { cursor, loading } = {}) {
   return { items, hasContent: items.some(item => item.kind !== 'divider') }
 }
 
+export { peekEarlierPage, peekEarlierPages, primeEarlierPage, primeEarlierPages }
+
+function viewFromPrimed(sessionId, entries, partIndexFor) {
+  let pages = []
+  let startedAt = null
+  let cursor
+  for (const item of entries) {
+    const page = item?.page ?? item
+    if (!page) continue
+    pages = mergeEarlierPage(pages, page, partIndexFor(item?.cursorUsed))
+    if (startedAt === null && page.startedAt !== undefined && page.startedAt !== null) startedAt = page.startedAt
+    cursor = page.cursor
+  }
+  return { sessionId, pages, cursor, loading: false, failed: false, startedAt }
+}
+
 // The earlier parts of a Bot's own chat, above its current part as one conversation.
 // Pages load from the host as the user scrolls up; a thin line marks where each
 // part begins, the last one where the current part begins.
 export function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
-  const [view, setView] = useState({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
+  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards)
+  const ownerId = roster.byId[sessionId]?.id ?? roster.roomsById[sessionId]?.id ?? null
+  const partIndexFor = (cursor) => {
+    const room = roster.roomsById[sessionId]
+    const owner = roster.byId[sessionId] ?? (room === undefined ? undefined : { parts: room.ownParts, sessionId: room.sessionId })
+    return partIndexOf(owner, sessionId, cursor)
+  }
+  const initialPrimed = useRef(undefined)
+  if (initialPrimed.current === undefined) initialPrimed.current = peekEarlierPages(sessionId)
+  const [view, setView] = useState(() => {
+    const entries = initialPrimed.current
+    if (!entries) return { sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null }
+    return viewFromPrimed(sessionId, entries, partIndexFor)
+  })
   const top = useRef(null)
   const busy = useRef(false)
   const generation = useRef(0)
   const restore = useRef(null)
-  const load = (cursor) => {
+  const prevOwnerRef = useRef(ownerId)
+  const prevClosedRef = useRef(closedEarlier)
+  const consumedPrimeKeyRef = useRef(initialPrimed.current ? `${sessionId}:${closedEarlier}` : '')
+  // Synchronously adopt preloaded earlier pages when the same-Bot session rolls over
+  // while EarlierParts stays mounted, preventing even a single frame of stale/missing history.
+  if (view.sessionId !== sessionId && prevClosedRef.current === closedEarlier) {
+    const primed = peekEarlierPages(sessionId)
+    if (primed) {
+      consumedPrimeKeyRef.current = `${sessionId}:${closedEarlier}`
+      setView(viewFromPrimed(sessionId, primed, partIndexFor))
+    }
+  }
+  const load = (cursor, { replace = false, silent = false } = {}) => {
     if (busy.current) return
     const mine = generation.current
     // The host numbers a page by the same part index: cursor.part, or the part
     // before this one. A group's own Session chains `room.ownParts` + `sessionId`.
-    const room = roster.roomsById[sessionId]
-    const owner = roster.byId[sessionId] ?? (room === undefined ? undefined : { parts: room.ownParts, sessionId: room.sessionId })
-    const partIndex = partIndexOf(owner, sessionId, cursor)
+    const partIndex = partIndexFor(cursor)
     busy.current = true
-    setView(current => ({ ...current, loading: true, failed: false }))
+    if (!silent) setView(current => ({ ...current, loading: true, failed: false }))
     actions.earlier(sessionId, cursor, typeof renderDeliverables === 'function').then((page) => {
       if (mine !== generation.current) return
       busy.current = false
       // The chat's scroller does not anchor content prepended above the viewport,
       // so the page keeps its distance from the end by hand.
       const scroller = top.current && scrollParent(top.current)
-      if (scroller) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop }
+      if (scroller && !replace) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop }
       setView(current => ({
-        pages: mergeEarlierPage(current.pages, page, partIndex),
+        sessionId,
+        pages: mergeEarlierPage(replace ? [] : current.pages, page, partIndex),
         cursor: page.cursor,
         loading: false,
         failed: false,
-        startedAt: page.startedAt ?? current.startedAt,
+        startedAt: page.startedAt ?? (replace ? null : current.startedAt),
       }))
     }, () => {
       if (mine !== generation.current) return
       busy.current = false
-      setView(current => ({ ...current, loading: false, failed: true }))
+      setView(current => ({ ...current, sessionId, loading: false, failed: true }))
     })
   }
-  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards)
   useEffect(() => {
+    const key = `${sessionId}:${closedEarlier}`
+    const sameOwner = ownerId !== null && prevOwnerRef.current === ownerId
+    const closedChanged = prevClosedRef.current !== closedEarlier
+    prevOwnerRef.current = ownerId
+    prevClosedRef.current = closedEarlier
+    if (consumedPrimeKeyRef.current === key) {
+      consumedPrimeKeyRef.current = ''
+      return undefined
+    }
     generation.current += 1
     busy.current = false
-    setView({ pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
+    const primed = !closedChanged ? peekEarlierPages(sessionId) : null
+    if (primed) {
+      setView(viewFromPrimed(sessionId, primed, partIndexFor))
+      return () => { generation.current += 1 }
+    }
+    if (sameOwner) {
+      // Keep the previous segment's rendered history on screen until the new segment's
+      // earlier page arrives, so same-Bot part rollovers never flash blank or show a loader.
+      load(undefined, { replace: true, silent: true })
+      return () => { generation.current += 1 }
+    }
+    setView({ sessionId, pages: [], cursor: undefined, loading: true, failed: false, startedAt: null })
     load(undefined)
     return () => { generation.current += 1 }
   }, [sessionId, closedEarlier])

@@ -918,6 +918,10 @@ var init_zh = __esm({
       "Search models": "搜索模型",
       "Search models…": "搜索模型…",
       "No matching models.": "没有匹配的模型。",
+      "Local agents…": "本地 Agent…",
+      "Search local agents": "搜索本地 Agent",
+      "Search local agents…": "搜索本地 Agent…",
+      "No matching local agents.": "没有匹配的本地 Agent。",
       Models: "模型",
       "Harness default": "Harness 默认",
       Saving: "保存中",
@@ -4906,6 +4910,10 @@ var init_ja = __esm({
       "Search models": "モデルを検索",
       "Search models…": "モデルを検索…",
       "No matching models.": "一致するモデルがありません。",
+      "Local agents…": "ローカルエージェント…",
+      "Search local agents": "ローカルエージェントを検索",
+      "Search local agents…": "ローカルエージェントを検索…",
+      "No matching local agents.": "一致するローカルエージェントがありません。",
       "Models": "モデル",
       "Harness default": "Harness デフォルト",
       "Saving": "保存中",
@@ -9265,6 +9273,10 @@ var init_ko = __esm({
       "Search models": "모델 검색",
       "Search models…": "모델 검색…",
       "No matching models.": "일치하는 모델이 없습니다.",
+      "Local agents…": "로컬 에이전트…",
+      "Search local agents": "로컬 에이전트 검색",
+      "Search local agents…": "로컬 에이전트 검색…",
+      "No matching local agents.": "일치하는 로컬 에이전트가 없습니다.",
       Models: "모델",
       "Harness default": "Harness 기본값",
       Saving: "저장 중",
@@ -13654,6 +13666,10 @@ var init_es = __esm({
       "Search models": "Buscar modelos",
       "Search models…": "Buscar modelos…",
       "No matching models.": "No hay modelos coincidentes.",
+      "Local agents…": "Agentes locales…",
+      "Search local agents": "Buscar agentes locales",
+      "Search local agents…": "Buscar agentes locales…",
+      "No matching local agents.": "No hay agentes locales coincidentes.",
       Models: "Modelos",
       "Harness default": "Predeterminado de Harness",
       Saving: "Guardando",
@@ -18028,6 +18044,10 @@ var init_fr = __esm({
       "Search models": "Rechercher des modèles",
       "Search models…": "Rechercher des modèles…",
       "No matching models.": "Aucun modèle correspondant.",
+      "Local agents…": "Agents locaux…",
+      "Search local agents": "Rechercher des agents locaux",
+      "Search local agents…": "Rechercher des agents locaux…",
+      "No matching local agents.": "Aucun agent local correspondant.",
       "Models": "Modèles",
       "Harness default": "Par défaut de Harness",
       "Saving": "Enregistrement",
@@ -22387,6 +22407,10 @@ var init_de = __esm({
       "Search models": "Modelle suchen",
       "Search models…": "Modelle suchen…",
       "No matching models.": "Keine passenden Modelle.",
+      "Local agents…": "Lokale Agenten…",
+      "Search local agents": "Lokale Agenten suchen",
+      "Search local agents…": "Lokale Agenten suchen…",
+      "No matching local agents.": "Keine passenden lokalen Agenten.",
       Models: "Modelle",
       "Harness default": "Harness-Standard",
       Saving: "Wird gespeichert",
@@ -26768,10 +26792,10 @@ function indexRoster(value, prev = null) {
   }
   return merged;
 }
-function isAgentSession(roster, cache, sessionId) {
+function isAgentSession(roster, cache2, sessionId) {
   if (sessionId === void 0 || sessionId === null || sessionId === "") return false;
   if (roster.ready) return roster.agentOf[sessionId] !== void 0;
-  return cache.has(sessionId);
+  return cache2.has(sessionId);
 }
 var heldCardKey = (kind, requestId) => JSON.stringify([kind, requestId]);
 function countCards(state, sessionId, callIds, delta) {
@@ -29163,7 +29187,7 @@ function stripRef(avatar, image) {
   return typeof image === "string" ? { ...rest, image } : rest;
 }
 function createAvatarRefCache(call2) {
-  const cache = /* @__PURE__ */ new Map();
+  const cache2 = /* @__PURE__ */ new Map();
   const inflight = /* @__PURE__ */ new Map();
   const ownerImage = /* @__PURE__ */ new Map();
   let latestGen = 0;
@@ -29175,7 +29199,7 @@ function createAvatarRefCache(call2) {
         if (typeof reply?.image === "string") {
           const actual = typeof reply?.ref === "string" && reply.ref !== "" ? reply.ref : ref;
           if (latestLiveRefs.has(actual) || latestLiveRefs.has(ref)) {
-            cache.set(actual, reply.image);
+            cache2.set(actual, reply.image);
           }
           return { status: "ok", ref: actual, image: reply.image };
         }
@@ -29206,7 +29230,7 @@ function createAvatarRefCache(call2) {
         const ref = entry?.avatar?.imageRef;
         if (typeof ref !== "string" || ref === "") continue;
         liveRefs.add(ref);
-        if (!cache.has(ref) && !missing.has(ref)) {
+        if (!cache2.has(ref) && !missing.has(ref)) {
           missing.set(ref, { [key]: entry.id, ref });
         }
       }
@@ -29229,8 +29253,8 @@ function createAvatarRefCache(call2) {
     }
     const isLatest = gen === latestGen;
     if (isLatest) {
-      for (const ref of cache.keys()) {
-        if (!liveRefs.has(ref) && !fetched.has(ref)) cache.delete(ref);
+      for (const ref of cache2.keys()) {
+        if (!liveRefs.has(ref) && !fetched.has(ref)) cache2.delete(ref);
       }
       for (const key of ownerImage.keys()) {
         if (!liveOwners.has(key)) ownerImage.delete(key);
@@ -29251,7 +29275,7 @@ function createAvatarRefCache(call2) {
         if (isLatest) ownerImage.set(ownerKey, avatar.image);
         return { ...entry, avatar: stripRef(avatar, avatar.image) };
       }
-      const cached = cache.get(avatar.imageRef);
+      const cached = cache2.get(avatar.imageRef);
       if (typeof cached === "string") {
         if (isLatest) ownerImage.set(ownerKey, cached);
         return { ...entry, avatar: stripRef(avatar, cached) };
@@ -29280,12 +29304,12 @@ function createAvatarRefCache(call2) {
   }
   return {
     hydrate,
-    size: () => cache.size,
-    has: (ref) => cache.has(ref),
+    size: () => cache2.size,
+    has: (ref) => cache2.has(ref),
     clear: () => {
       latestGen += 1;
       latestLiveRefs = /* @__PURE__ */ new Set();
-      cache.clear();
+      cache2.clear();
       inflight.clear();
       ownerImage.clear();
     }
@@ -43326,6 +43350,15 @@ var badgeOf = (engine) => {
 };
 var isLocalRoute = (ref) => badgeOf(String(ref ?? "").split("/")[0]) !== void 0;
 var routeOf = (ref) => String(ref ?? "").split("/")[0];
+var engineOfRef = (ref) => isLocalRoute(ref) ? routeOf(ref) : void 0;
+function botEngineOf(bot) {
+  if (typeof bot?.engine === "string" && bot.engine !== "" && bot.engine !== "dsh") return bot.engine;
+  return engineOfRef(bot?.model ?? bot?.appliedModel);
+}
+function isEngineSwitch(bot, targetRef) {
+  if (!targetRef) return false;
+  return botEngineOf(bot) !== engineOfRef(targetRef);
+}
 function modelsFor(models2, ref) {
   const list = models2 ?? [];
   return isLocalRoute(ref) ? list.filter((model) => routeOf(model.ref) === routeOf(ref)) : list.filter((model) => !isLocalRoute(model.ref));
@@ -49601,8 +49634,427 @@ var SECRET_CSS = `
 @media (prefers-reduced-motion:reduce){.bt-secret-glide{transition:none}.bt-secret-check,.bt-secret-done,.bt-secret-ok,.bt-secret-edit{animation:none}}
 `;
 
-// src/client/model-menu.js
+// src/client/bot-draft.js
+function freshBotName(roster, base = "New Bot") {
+  const taken = new Set(roster.bots.map((bot) => bot.name.toLowerCase()));
+  if (!taken.has(base.toLowerCase())) return base;
+  let index = 2;
+  while (taken.has(`${base.toLowerCase()} ${index}`)) index += 1;
+  return `${base} ${index}`;
+}
+function startModel(roster) {
+  const usable = modelsFor(roster.models).filter((model) => model.needsKey !== true);
+  return (usable.find((model) => model.ref === roster.prefs?.defaultBotModel) ?? usable.find((model) => model.ref === roster.defaultModel) ?? usable[0])?.ref ?? "";
+}
+function createPayload({ name, look, image, model, effort, brief, role, instructions, agentPreset, ownLook = false, sectionId }) {
+  const badge = !image && !ownLook && isLocalRoute(model) ? agentAvatar(String(model).split("/")[0]) : void 0;
+  const payload = { name, color: look.color, avatar: image ? { shape: look.shape, image } : badge !== void 0 ? { shape: look.shape, image: badge.image } : { shape: look.shape } };
+  if (model) payload.model = model;
+  if (effort !== void 0) payload.effort = effort;
+  if (brief) payload.brief = brief;
+  const cleanRole = String(role ?? "").trim();
+  if (cleanRole) payload.role = cleanRole;
+  const cleanInstructions = String(instructions ?? "").trim();
+  if (cleanInstructions) payload.instructions = cleanInstructions;
+  if (agentPreset !== void 0) payload.agentPreset = agentPreset;
+  if (sectionId) payload.sectionId = sectionId;
+  return payload;
+}
+function avatarAfter(bot, target) {
+  const worn = bot.engine === void 0 ? void 0 : agentAvatar(bot.engine)?.image;
+  if (worn === void 0 || bot.avatar?.image !== worn) return {};
+  const { image: _worn, ...rest } = bot.avatar;
+  const logo = isLocalRoute(target) ? agentAvatar(routeOf(target))?.image : void 0;
+  if (logo !== void 0) return { avatar: { ...rest, image: logo } };
+  return { avatar: Object.keys(rest).length > 0 ? rest : null };
+}
+var engineSwitchPatch = (bot, target) => ({
+  model: target,
+  effort: null,
+  changeEngine: true,
+  ...avatarAfter(bot, target)
+});
+function runModeNotes({ bot, roster, target, agent }) {
+  const groups = (roster.rooms ?? []).filter((room2) => room2.members?.includes(bot.id)).length;
+  const notes = [groups === 0 ? t("Its own chat starts a new part with a handoff before the next turn.") : t("Its own chat and {count} group chats each start a new part with a handoff before the next turn.", { count: groups })];
+  notes.push(t("Earlier messages stay readable. Its memory and instructions stay the same."));
+  if (!isLocalRoute(target)) return notes;
+  if ((bot.capabilities ?? []).length > 0) notes.push(t("Its shared MCP servers and skills do not reach a local agent."));
+  if (agent?.signedIn === false) notes.push(t("{agent} is not signed in. Sign in first, or its turns fail.", { agent: agent.name }));
+  if (bot.private === true) notes.push(t("The privacy rules of a private Bot do not cover the tools of a local agent."));
+  return notes;
+}
+
+// src/client/agent-cards.js
 var import_react34 = require("react");
+var MenuCaret = () => (0, import_react34.createElement)("svg", { className: "bt-model-caret", width: 12, height: 12, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react34.createElement)("path", { d: "M5.5 8l4.5 4.5L14.5 8" }));
+var localModelLabel = (model) => model.id === "default" && isLocalRoute(model.ref) ? t("CLI default") : model.name;
+function useLocalAgents(wanted) {
+  const [view, setView] = (0, import_react34.useState)(null);
+  const [scanning, setScanning] = (0, import_react34.useState)(false);
+  const load = (endpoint) => {
+    setScanning(true);
+    return call(endpoint).then(setView).catch(() => setView({ detected: [], profiles: [], custom: [] })).finally(() => setScanning(false));
+  };
+  (0, import_react34.useEffect)(() => {
+    if (wanted && view === null) void load("local-agents");
+  }, [wanted]);
+  const profiles = (view?.profiles ?? []).filter((profile) => profile.available !== false).map((profile) => ({
+    route: profile.route,
+    baseRoute: profile.baseRoute,
+    profileId: profile.id,
+    name: profile.displayName ?? profile.name,
+    version: profile.version,
+    signIn: profile.signIn,
+    signedIn: profile.signedIn,
+    configDir: profile.configDir
+  }));
+  const agents = view === null ? [] : [
+    ...view.detected,
+    ...profiles,
+    ...view.custom.filter((agent) => agent.available !== false).map((agent) => ({ route: agent.route, name: agent.name, command: agent.command, args: agent.args, signedIn: null }))
+  ];
+  return { agents, known: view !== null, scanning, refresh: () => load("local-agent-refresh") };
+}
+var shortVersion = (version2) => {
+  if (!version2) return "";
+  return String(version2).replace(/\s*\([^)]*\)\s*$/u, "").replace(/^[a-z][\w-]*\s+(?=v?\d)/iu, "").trim();
+};
+function AgentLogo({ route, name = "", size = 28, className = "bt-cli-logo" }) {
+  const logo = agentAvatar(route)?.image;
+  if (logo) return (0, import_react34.createElement)("img", { className, src: logo, width: size, height: size, alt: "" });
+  return (0, import_react34.createElement)(
+    "span",
+    { className: `${className} bt-cli-mono`, style: { width: size, height: size }, "aria-hidden": true },
+    (name.trim() || "?").slice(0, 2).toUpperCase()
+  );
+}
+var SIGNED_IN = { true: "Signed in", false: "Not signed in", null: "Sign-in unknown" };
+function cliMeta(agent) {
+  if (agent.signedIn === true || agent.signedIn === false || agent.signIn) {
+    return (0, import_react34.createElement)(
+      "span",
+      { className: "bt-cli-meta", "data-state": String(agent.signedIn) },
+      (0, import_react34.createElement)("i", { className: "bt-cli-dot", "aria-hidden": true }),
+      t(SIGNED_IN[agent.signedIn])
+    );
+  }
+  const detail = shortVersion(agent.version) || [agent.command, ...agent.args ?? []].filter(Boolean).join(" ");
+  return detail ? (0, import_react34.createElement)("span", { className: "bt-cli-meta" }, detail) : null;
+}
+function CliCard({ agent, selected, onPick }) {
+  const [copied, setCopied] = (0, import_react34.useState)(false);
+  const copySignIn = () => {
+    void navigator.clipboard?.writeText(agent.signIn)?.catch(() => {
+    });
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
+  return (0, import_react34.createElement)(
+    "div",
+    { className: "bt-cli", "data-selected": selected ? "" : void 0 },
+    (0, import_react34.createElement)(
+      "button",
+      { type: "button", className: "bt-cli-pick", "aria-pressed": selected, onClick: onPick },
+      (0, import_react34.createElement)(AgentLogo, { route: agent.route, name: agent.name, size: 28 }),
+      (0, import_react34.createElement)(
+        "span",
+        { className: "bt-cli-copy" },
+        (0, import_react34.createElement)("span", { className: "bt-cli-name" }, agent.name),
+        cliMeta(agent)
+      ),
+      selected ? (0, import_react34.createElement)("span", { className: "bt-cli-check", "aria-hidden": true }, (0, import_react34.createElement)(CheckIcon)) : null
+    ),
+    agent.signedIn === false && agent.signIn ? (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-cli-login", title: t("Copies the sign-in command"), onClick: copySignIn }, copied ? t("Copied") : t("Sign in")) : null
+  );
+}
+function CliList({ agents, known, scanning, refresh, selected, onPick, actions }) {
+  if (!known) return (0, import_react34.createElement)("div", { className: "bt-cli-none" }, (0, import_react34.createElement)("div", { className: "bt-empty" }, t("Looking for agent CLIs…")));
+  if (agents.length === 0) {
+    return (0, import_react34.createElement)(
+      "div",
+      { className: "bt-cli-none" },
+      (0, import_react34.createElement)("div", { className: "bt-empty" }, scanning ? t("Looking for agent CLIs…") : t("No agent CLIs found")),
+      (0, import_react34.createElement)(
+        "div",
+        { className: "bt-cli-none-actions" },
+        (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: scanning, onClick: refresh }, t("Refresh")),
+        (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openSettings?.("local-agents") }, t("Local agents"))
+      )
+    );
+  }
+  return (0, import_react34.createElement)("div", { className: "bt-cli-list" }, agents.map((agent) => (0, import_react34.createElement)(CliCard, {
+    key: agent.route,
+    agent,
+    selected: selected === agent.route,
+    onPick: () => onPick(agent)
+  })));
+}
+function localAgentModelsFor(rosterModels, agent) {
+  const list = (rosterModels ?? []).filter((model) => routeOf(model.ref) === agent.route);
+  if (list.length > 0) return list;
+  return [{
+    ref: `${agent.route}/default`,
+    id: "default",
+    name: "CLI default",
+    provider: agent.route,
+    providerName: agent.name
+  }];
+}
+function mergeLocalAgents(agents, rosterModels, currentEngine) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const agent of agents ?? []) {
+    if (!agent?.route || seen.has(agent.route)) continue;
+    seen.add(agent.route);
+    out.push(agent);
+  }
+  const fallbackRoutes = /* @__PURE__ */ new Map();
+  for (const model of rosterModels ?? []) {
+    const route = routeOf(model?.ref);
+    if (!isLocalRoute(model?.ref) || seen.has(route) || fallbackRoutes.has(route)) continue;
+    fallbackRoutes.set(route, { route, name: model.providerName ?? route, signedIn: null });
+  }
+  if (currentEngine && isLocalRoute(currentEngine) && !seen.has(currentEngine) && !fallbackRoutes.has(currentEngine)) {
+    fallbackRoutes.set(currentEngine, { route: currentEngine, name: currentEngine, signedIn: null });
+  }
+  for (const entry of fallbackRoutes.values()) out.push(entry);
+  return out;
+}
+function filterLocalAgents(agents, rosterModels, query) {
+  const tokens = typeof query === "string" ? query.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
+  const result = [];
+  for (const agent of agents ?? []) {
+    const models2 = localAgentModelsFor(rosterModels, agent);
+    if (tokens.length === 0) {
+      result.push({ agent, models: models2 });
+      continue;
+    }
+    const agentHay = `${agent.name ?? ""} ${agent.route ?? ""}`.toLowerCase();
+    if (tokens.every((token) => agentHay.includes(token))) {
+      result.push({ agent, models: models2 });
+      continue;
+    }
+    const matched = models2.filter((model) => {
+      const hay = `${agentHay} ${model.name ?? ""} ${localModelLabel(model) ?? ""} ${model.ref ?? ""} ${model.providerName ?? ""}`.toLowerCase();
+      return tokens.every((token) => hay.includes(token));
+    });
+    if (matched.length > 0) result.push({ agent, models: matched });
+  }
+  return result;
+}
+var NO_MANUAL = {};
+function CliGroupSignIn({ command }) {
+  const [copied, setCopied] = (0, import_react34.useState)(false);
+  const copy2 = (event) => {
+    event.stopPropagation();
+    void navigator.clipboard?.writeText(command)?.catch(() => {
+    });
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
+  return (0, import_react34.createElement)("button", {
+    type: "button",
+    className: "bt-mini bt-cli-menu-login",
+    title: t("Copies the sign-in command"),
+    onClick: copy2
+  }, copied ? t("Copied") : t("Sign in"));
+}
+function LocalAgentMenuList({ agents, known, scanning, refresh, rosterModels, current: current2, currentEngine, query = "", opening = 0, readingRoute = "", onExpand, onPick, actions, onClose }) {
+  const [state, setState] = (0, import_react34.useState)({ opening, manual: NO_MANUAL });
+  const merged = mergeLocalAgents(agents, rosterModels, currentEngine);
+  const trimmed2 = typeof query === "string" ? query.trim() : "";
+  const filtering = trimmed2.length > 0;
+  if (!known && merged.length === 0) {
+    return (0, import_react34.createElement)("div", { className: "bt-model-none", role: "status" }, t("Looking for agent CLIs…"));
+  }
+  if (merged.length === 0) {
+    return (0, import_react34.createElement)(
+      "div",
+      { className: "bt-cli-none bt-cli-none-menu" },
+      (0, import_react34.createElement)("div", { className: "bt-empty" }, scanning ? t("Looking for agent CLIs…") : t("No agent CLIs found")),
+      (0, import_react34.createElement)(
+        "div",
+        { className: "bt-cli-none-actions" },
+        (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: scanning, onClick: refresh }, t("Refresh")),
+        actions?.openSettings ? (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => {
+          onClose?.();
+          actions.openSettings("local-agents");
+        } }, t("Local agents")) : null
+      )
+    );
+  }
+  const groups = filterLocalAgents(merged, rosterModels, trimmed2);
+  if (groups.length === 0) {
+    return (0, import_react34.createElement)("div", { className: "bt-model-none", role: "status" }, t("No matching local agents."));
+  }
+  const manual = state.opening === opening ? state.manual : NO_MANUAL;
+  const toggle = (route, open) => {
+    const next = !open;
+    setState((previous) => ({
+      opening,
+      manual: { ...previous.opening === opening ? previous.manual : NO_MANUAL, [route]: next }
+    }));
+    if (next) onExpand?.(route);
+  };
+  const openOf = (route) => {
+    if (filtering) return true;
+    if (manual[route] !== void 0) return manual[route];
+    if (currentEngine) return route === currentEngine;
+    return groups.length === 1;
+  };
+  return groups.map(({ agent, models: models2 }) => {
+    const open = openOf(agent.route);
+    const statusLabel = agent.signedIn === true || agent.signedIn === false ? t(SIGNED_IN[agent.signedIn]) : "";
+    return (0, import_react34.createElement)(
+      import_react34.Fragment,
+      { key: `cli:${agent.route}` },
+      (0, import_react34.createElement)(
+        "div",
+        { className: "bt-cli-group-row" },
+        filtering ? (0, import_react34.createElement)(
+          "div",
+          { className: "bt-model-group bt-cli-group-head", role: "presentation" },
+          (0, import_react34.createElement)(AgentLogo, { route: agent.route, name: agent.name, size: 16, className: "bt-cli-menu-logo" }),
+          (0, import_react34.createElement)("span", { className: "bt-menu-label" }, agent.name),
+          statusLabel ? (0, import_react34.createElement)("span", { className: "bt-cli-menu-dot", "data-state": String(agent.signedIn), title: statusLabel, "aria-label": statusLabel }) : null
+        ) : (0, import_react34.createElement)(
+          "button",
+          {
+            type: "button",
+            role: "menuitem",
+            className: "bt-model-group bt-model-group-toggle bt-cli-group-toggle",
+            "aria-expanded": open,
+            "data-open": open ? "" : void 0,
+            onClick: () => toggle(agent.route, open)
+          },
+          (0, import_react34.createElement)(MenuCaret),
+          (0, import_react34.createElement)(AgentLogo, { route: agent.route, name: agent.name, size: 16, className: "bt-cli-menu-logo" }),
+          (0, import_react34.createElement)("span", { className: "bt-menu-label" }, agent.name),
+          statusLabel ? (0, import_react34.createElement)("span", { className: "bt-cli-menu-dot", "data-state": String(agent.signedIn), title: statusLabel, "aria-label": statusLabel }) : null
+        ),
+        agent.signedIn === false && agent.signIn ? (0, import_react34.createElement)(CliGroupSignIn, { command: agent.signIn }) : null
+      ),
+      open ? (0, import_react34.createElement)(
+        import_react34.Fragment,
+        null,
+        models2.map((model) => (0, import_react34.createElement)(
+          "button",
+          {
+            key: model.ref,
+            type: "button",
+            role: "menuitemradio",
+            className: "bt-cli-model-item",
+            "aria-checked": model.ref === current2,
+            "aria-description": model.ref,
+            onClick: () => onPick(model.ref, { agent })
+          },
+          (0, import_react34.createElement)("span", { className: "bt-menu-label" }, localModelLabel(model)),
+          (0, import_react34.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, model.ref === current2 ? (0, import_react34.createElement)(CheckIcon) : null)
+        )),
+        readingRoute === agent.route ? (0, import_react34.createElement)("div", { className: "bt-model-none bt-cli-reading", role: "status" }, t("Reading models…")) : null
+      ) : null
+    );
+  });
+}
+var RunModeSwitch = ({ mode, setMode }) => (0, import_react34.createElement)(
+  Segmented,
+  { label: t("Engine"), value: mode },
+  (0, import_react34.createElement)("button", { type: "button", "aria-pressed": mode === "model", onClick: () => setMode("model") }, t("Built-in engine")),
+  (0, import_react34.createElement)("button", { type: "button", "aria-pressed": mode === "local", onClick: () => setMode("local") }, t("Local agent"))
+);
+var ReadingModels = () => (0, import_react34.createElement)(
+  "span",
+  { className: "bt-loading" },
+  (0, import_react34.createElement)("i", { className: "bt-loading-spin", "aria-hidden": true }),
+  t("Reading models…")
+);
+function describeTarget(target, roster, agent) {
+  if (!target) return { name: "", provider: "" };
+  const served = (roster?.models ?? []).find((model) => model.ref === target);
+  const [provider, ...rest] = String(target).split("/");
+  const name = served ? localModelLabel(served) : rest.join("/") === "default" && isLocalRoute(target) ? t("CLI default") : rest.join("/");
+  const providerLabel2 = agent?.name ?? served?.providerName ?? provider;
+  return { name, provider: providerLabel2 };
+}
+function EngineSwitchConfirm({ bot, roster, target, agent, busy = false, onConfirm, onCancel }) {
+  if (!target) return null;
+  const local = isLocalRoute(target);
+  const info = describeTarget(target, roster, agent);
+  const summary = [info.provider, info.name].filter(Boolean).join(" · ");
+  return (0, import_react34.createElement)(
+    "div",
+    {
+      className: "bt-runmode-confirm",
+      role: "group",
+      "aria-label": t("Change what {name} runs on?", { name: bot.name })
+    },
+    (0, import_react34.createElement)(
+      "div",
+      { className: "bt-runmode-head" },
+      local ? (0, import_react34.createElement)(AgentLogo, { route: routeOf(target), name: info.provider, size: 22, className: "bt-runmode-logo" }) : null,
+      (0, import_react34.createElement)(
+        "div",
+        { className: "bt-runmode-heading" },
+        (0, import_react34.createElement)("div", { className: "bt-runmode-title" }, t("Change what {name} runs on?", { name: bot.name })),
+        summary ? (0, import_react34.createElement)("div", { className: "bt-runmode-target" }, summary) : null
+      )
+    ),
+    (0, import_react34.createElement)("ul", { className: "bt-runmode-notes" }, runModeNotes({ bot, roster, target, agent }).map((note) => (0, import_react34.createElement)("li", { key: note }, note))),
+    (0, import_react34.createElement)(
+      "div",
+      { className: "bt-runmode-actions" },
+      (0, import_react34.createElement)("button", { type: "button", className: "bt-send bt-runmode-go", disabled: busy, onClick: onConfirm }, busy ? t("Switching…") : t("Change and start a new part")),
+      (0, import_react34.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: busy, onClick: onCancel }, t("Cancel"))
+    )
+  );
+}
+var AGENT_CARDS_CSS = `
+.bt-cli-list{display:flex;flex-direction:column;gap:8px}
+.bt-cli{display:flex;align-items:center;gap:4px;padding:5px 6px 5px 8px;border:1px solid var(--bt-line);border-radius:12px;background:var(--bt-card);transition:background-color .12s ease,box-shadow .12s ease}
+.bt-cli:hover{background:var(--bt-hover)}
+.bt-cli[data-selected]{box-shadow:inset 0 0 0 1.5px var(--bt-accent)}
+.bt-cli-pick{display:flex;align-items:center;gap:10px;flex:1;min-width:0;min-height:42px;padding:2px 4px;border:0;border-radius:8px;background:none;color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer}
+.bt-cli-pick:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-cli-logo{flex:none;width:28px;height:28px;border-radius:8px;box-shadow:0 0 0 .5px var(--bt-line-2);object-fit:cover}
+.bt-cli-mono{display:inline-flex;align-items:center;justify-content:center;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11px;font-weight:600}
+.bt-cli-copy{display:flex;flex:1;flex-direction:column;min-width:0}
+.bt-cli-name{font-size:13px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-cli-meta{display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
+.bt-cli-dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3)}
+.bt-cli-meta[data-state=true] .bt-cli-dot{background:var(--bt-green)}
+.bt-cli-check{flex:none;display:inline-flex;width:16px;height:16px;color:var(--bt-accent)}
+.bt-cli-login{flex:none;margin-right:2px}
+.bt-cli-none{display:flex;flex-direction:column;align-items:center;gap:10px;padding:20px 12px;border:1px dashed var(--bt-line-2);border-radius:12px;background:var(--bt-card)}
+.bt-cli-none-menu{padding:14px 10px;border:0;background:transparent}
+.bt-cli-none .bt-empty{padding:0}
+.bt-cli-none-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+.bt-field-label .bt-loading{display:inline-flex;align-items:center;gap:6px;margin-left:8px;font-weight:400;color:var(--bt-ink-3)}
+.bt-loading-spin{flex:none;width:10px;height:10px;border-radius:50%;border:1.5px solid var(--bt-line-2);border-top-color:var(--bt-ink-3);animation:bt-model-spin .7s linear infinite}
+.bt-cli-group-row{display:flex;align-items:center;gap:4px;min-width:0}
+.bt-cli-group-toggle,.bt-cli-group-head{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
+.bt-cli-menu-logo{flex:none;width:16px;height:16px;border-radius:4px;box-shadow:0 0 0 .5px var(--bt-line-2);object-fit:cover;font-size:8px}
+.bt-cli-menu-dot{flex:none;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-ink-3);margin-right:2px}
+.bt-cli-menu-dot[data-state=true]{background:var(--bt-green)}
+.bt-cli-menu-dot[data-state=false]{background:var(--bt-warn)}
+.bt-cli-menu-login{flex:none;min-height:22px;padding:0 6px}
+.bt-menu button.bt-cli-model-item{padding-left:28px}
+.bt-cli-reading{padding:4px 8px 6px 28px;font-size:12px;line-height:16px;color:var(--bt-ink-3)}
+.bt-runmode{display:flex;flex-direction:column;gap:12px;padding:0 12px 12px}
+.bt-runmode-confirm{display:flex;flex-direction:column;align-items:stretch;gap:8px;padding:12px;border:1px solid var(--bt-line);border-radius:12px;background:var(--bt-hover)}
+.bt-runmode-head{display:flex;align-items:center;gap:8px;min-width:0}
+.bt-runmode-logo{flex:none;width:22px;height:22px;border-radius:6px;box-shadow:0 0 0 .5px var(--bt-line-2);object-fit:cover;font-size:10px}
+.bt-runmode-heading{display:flex;flex-direction:column;min-width:0;gap:1px}
+.bt-runmode-title{font-size:13px;line-height:18px;font-weight:600;color:var(--bt-ink)}
+.bt-runmode-target{font-size:12px;line-height:16px;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-runmode-notes{display:flex;flex-direction:column;gap:4px;margin:0;padding:0 0 0 16px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
+.bt-runmode-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding-top:2px}
+.bt-runmode-go{height:28px;min-width:0;padding:0 12px;font-size:12px;font-weight:500}
+@media (prefers-reduced-motion:reduce){.bt-loading-spin{animation-duration:2s}}
+`;
+
+// src/client/model-menu.js
+var import_react35 = require("react");
 var import_react_dom4 = require("react-dom");
 var MAX_EFFORT_CACHE = 200;
 function groupModels(models2) {
@@ -49633,10 +50085,12 @@ function modelOf(bot, roster) {
 }
 var effortCache = /* @__PURE__ */ new Map();
 function useEfforts(served, ref, actions, version2 = 0) {
-  const [fetched, setFetched] = (0, import_react34.useState)(void 0);
-  (0, import_react34.useEffect)(() => {
-    setFetched(void 0);
-    if (ref === void 0 || served?.reasoning !== void 0 || actions?.efforts === void 0) return void 0;
+  const [fetched, setFetched] = (0, import_react35.useState)(void 0);
+  (0, import_react35.useEffect)(() => {
+    if (ref === void 0 || served?.reasoning !== void 0 || actions?.efforts === void 0) {
+      setFetched(void 0);
+      return void 0;
+    }
     let live = true;
     if (effortCache.has(ref)) setFetched(lruGet(effortCache, ref));
     else void Promise.resolve(actions.efforts(ref)).then((value) => {
@@ -49644,6 +50098,7 @@ function useEfforts(served, ref, actions, version2 = 0) {
       lruSet(effortCache, ref, reasoning, MAX_EFFORT_CACHE);
       if (live) setFetched(reasoning);
     }).catch(() => {
+      if (live) setFetched(null);
     });
     return () => {
       live = false;
@@ -49671,16 +50126,16 @@ function effortStops(reasoning) {
 }
 function EffortBar({ reasoning, current: current2, onPick }) {
   const stops = effortStops(reasoning);
-  const [picked, setPicked] = (0, import_react34.useState)(current2);
-  const queue2 = (0, import_react34.useRef)({ busy: false, hasPending: false, pending: void 0 });
-  const dragging = (0, import_react34.useRef)(false);
-  const chosen = (0, import_react34.useRef)(void 0);
-  const latest = (0, import_react34.useRef)(current2);
-  const pick2 = (0, import_react34.useRef)(onPick);
+  const [picked, setPicked] = (0, import_react35.useState)(current2);
+  const queue2 = (0, import_react35.useRef)({ busy: false, hasPending: false, pending: void 0 });
+  const dragging = (0, import_react35.useRef)(false);
+  const chosen = (0, import_react35.useRef)(void 0);
+  const latest = (0, import_react35.useRef)(current2);
+  const pick2 = (0, import_react35.useRef)(onPick);
   latest.current = current2;
   pick2.current = onPick;
   const same2 = (a, b2) => (a ?? null) === (b2 ?? null);
-  (0, import_react34.useEffect)(() => {
+  (0, import_react35.useEffect)(() => {
     if (dragging.current || queue2.current.busy || queue2.current.hasPending) return;
     if (chosen.current !== void 0 && !same2(current2, chosen.current)) return;
     chosen.current = void 0;
@@ -49748,7 +50203,7 @@ function EffortBar({ reasoning, current: current2, onPick }) {
     state.hasPending = true;
     if (!state.busy) void drain();
   };
-  return (0, import_react34.createElement)(Slider, {
+  return (0, import_react35.createElement)(Slider, {
     label: t("Thinking level"),
     headerLabel: t("Thinking level"),
     stops: stops.map((stop) => ({ key: stop.effort ?? "default", value: stop.effort, label: stop.label })),
@@ -49784,10 +50239,10 @@ function ModelGroupList({ groups, current: current2, currentId, defaultModel, on
   return groups.map(([provider, list], index) => {
     const id = groupIdOf(list);
     const open = groupOpen({ id, index, currentId, filtering, manual });
-    return (0, import_react34.createElement)(
-      import_react34.Fragment,
+    return (0, import_react35.createElement)(
+      import_react35.Fragment,
       { key: `group:${id || provider}` },
-      filtering ? (0, import_react34.createElement)("div", { className: "bt-model-group", role: "presentation" }, provider) : (0, import_react34.createElement)(
+      filtering ? (0, import_react35.createElement)("div", { className: "bt-model-group", role: "presentation" }, provider) : (0, import_react35.createElement)(
         "button",
         {
           type: "button",
@@ -49797,10 +50252,10 @@ function ModelGroupList({ groups, current: current2, currentId, defaultModel, on
           "data-open": open ? "" : void 0,
           onClick: () => onToggle(id, open)
         },
-        (0, import_react34.createElement)(Caret),
-        (0, import_react34.createElement)("span", { className: "bt-menu-label" }, provider)
+        (0, import_react35.createElement)(Caret),
+        (0, import_react35.createElement)("span", { className: "bt-menu-label" }, provider)
       ),
-      open ? list.map((model) => (0, import_react34.createElement)(
+      open ? list.map((model) => (0, import_react35.createElement)(
         "button",
         {
           key: model.ref,
@@ -49810,16 +50265,16 @@ function ModelGroupList({ groups, current: current2, currentId, defaultModel, on
           "aria-description": model.ref,
           onClick: () => onPick(model.ref)
         },
-        (0, import_react34.createElement)("span", { className: "bt-menu-label" }, nameOf(model)),
-        model.needsKey ? (0, import_react34.createElement)("span", { className: "bt-menu-hint" }, t("Needs an API key")) : null,
-        model.ref === defaultModel ? (0, import_react34.createElement)("span", { className: "bt-menu-hint" }, t("Default")) : null,
-        (0, import_react34.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, model.ref === current2 ? (0, import_react34.createElement)(CheckIcon) : null)
+        (0, import_react35.createElement)("span", { className: "bt-menu-label" }, nameOf(model)),
+        model.needsKey ? (0, import_react35.createElement)("span", { className: "bt-menu-hint" }, t("Needs an API key")) : null,
+        model.ref === defaultModel ? (0, import_react35.createElement)("span", { className: "bt-menu-hint" }, t("Default")) : null,
+        (0, import_react35.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, model.ref === current2 ? (0, import_react35.createElement)(CheckIcon) : null)
       )) : null
     );
   });
 }
-var NO_MANUAL = {};
-var manualFor = (state, opening) => state.opening === opening ? state.manual : NO_MANUAL;
+var NO_MANUAL2 = {};
+var manualFor = (state, opening) => state.opening === opening ? state.manual : NO_MANUAL2;
 function filterModelGroups(models2, query) {
   const tokens = typeof query === "string" ? query.trim().toLowerCase().split(/\s+/).filter(Boolean) : [];
   const groups = groupModels(models2);
@@ -49832,10 +50287,10 @@ function filterModelGroups(models2, query) {
 function ModelRows({ roster, current: current2, onPick, query = "", filtering = false, opening = 0 }) {
   const trimmed2 = typeof query === "string" ? query.trim() : "";
   const groups = filterModelGroups(roster.models, trimmed2);
-  const [state, setState] = (0, import_react34.useState)({ opening, manual: NO_MANUAL });
-  if (groups.length === 0) return (0, import_react34.createElement)("div", { className: "bt-model-none", role: "status" }, t("No matching models."));
+  const [state, setState] = (0, import_react35.useState)({ opening, manual: NO_MANUAL2 });
+  if (groups.length === 0) return (0, import_react35.createElement)("div", { className: "bt-model-none", role: "status" }, t("No matching models."));
   const manual = manualFor(state, opening);
-  return (0, import_react34.createElement)(ModelGroupList, {
+  return (0, import_react35.createElement)(ModelGroupList, {
     groups,
     current: current2,
     currentId: currentGroupId(groups, current2),
@@ -49846,35 +50301,45 @@ function ModelRows({ roster, current: current2, onPick, query = "", filtering = 
     onToggle: (id, open) => setState((previous) => ({ opening, manual: toggledGroup(manualFor(previous, opening), id, open) }))
   });
 }
-var Caret = () => (0, import_react34.createElement)("svg", { className: "bt-model-caret", width: 12, height: 12, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react34.createElement)("path", { d: "M5.5 8l4.5 4.5L14.5 8" }));
+var Caret = () => (0, import_react35.createElement)("svg", { className: "bt-model-caret", width: 12, height: 12, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react35.createElement)("path", { d: "M5.5 8l4.5 4.5L14.5 8" }));
 function useAgentModels(actions) {
-  const [reading, setReading] = (0, import_react34.useState)(false);
+  const [readingRoute, setReadingRoute] = (0, import_react35.useState)("");
+  const reading = readingRoute !== "";
   const read = (route) => {
-    if (actions?.agentModels === void 0) return;
-    setReading(true);
-    void Promise.resolve(actions.agentModels(route)).finally(() => setReading(false));
+    if (!route || actions?.agentModels === void 0) return;
+    setReadingRoute(route);
+    void Promise.resolve(actions.agentModels(route)).finally(() => {
+      setReadingRoute((current2) => current2 === route ? "" : current2);
+    });
   };
-  return [reading, read];
+  return [reading, read, readingRoute];
 }
-function useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel }) {
-  const [reading, readModels] = useAgentModels(actions);
+function useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel, allowEngineSwitch = false, isOpen = false }) {
+  const [reading, readModels, readingRoute] = useAgentModels(actions);
   const inherited = !bot.model && !bot.appliedModel && (roster.models ?? []).some((model) => model.ref === fallbackModel && !model.needsKey && !isLocalRoute(model.ref));
   const current2 = bot.model ?? bot.appliedModel ?? (inherited ? fallbackModel : void 0);
   const shown = modelOf({ ...bot, model: current2 }, roster);
+  const currentEngine = botEngineOf(bot);
   const local = isLocalRoute(current2);
   const served = servedOf(roster, current2);
-  const [opening, setOpening] = (0, import_react34.useState)(0);
-  const [query, setQuery] = (0, import_react34.useState)("");
+  const [opening, setOpening] = (0, import_react35.useState)(0);
+  const [query, setQuery] = (0, import_react35.useState)("");
+  const [tab, setTab] = (0, import_react35.useState)(() => local ? "local" : "model");
+  const localAgents = useLocalAgents(allowEngineSwitch && isOpen && tab === "local");
   const reasoning = useEfforts(served, withEfforts ? current2 : void 0, actions, opening);
   const picked = reasoning?.efforts?.some((effort) => effort.id === bot.effort) ? bot.effort : void 0;
   const currentEffort = picked ?? reasoning?.defaultEffort;
   const effortLabel = currentEffort === void 0 ? reasoning?.efforts?.length > 0 ? t("Default") : void 0 : reasoning.efforts.find((effort) => effort.id === currentEffort)?.name ?? currentEffort;
-  const models2 = modelsFor(roster.models, current2);
+  const models2 = allowEngineSwitch ? modelsFor(roster.models) : modelsFor(roster.models, current2);
+  const activeTab = allowEngineSwitch ? tab : local ? "local" : "model";
+  const manageLocal = actions?.openSettings ? () => actions.openSettings("local-agents") : void 0;
   return {
     bot,
     roster,
+    actions,
     shown,
     current: current2,
+    currentEngine,
     inherited,
     local,
     reasoning,
@@ -49885,11 +50350,29 @@ function useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort,
     query,
     setQuery,
     reading,
+    readingRoute,
+    readModels,
     withEfforts,
-    manage: local ? void 0 : manageModels(actions),
+    allowEngineSwitch,
+    tab: activeTab,
+    localAgents,
+    manage: allowEngineSwitch ? activeTab === "local" ? manageLocal : manageModels(actions) : local ? void 0 : manageModels(actions),
     hasEfforts: withEfforts && effortStops(reasoning).length > 0,
+    switchTab: (next) => {
+      if (next === tab) return;
+      setTab(next);
+      setQuery("");
+      if (next === "local") {
+        if (currentEngine) readModels(currentEngine);
+      } else {
+        effortCache.clear();
+        void actions?.refreshModels?.();
+      }
+    },
     // DSH settings can change the list at any time, so opening asks again.
     opened: () => {
+      const startTab = local ? "local" : "model";
+      if (allowEngineSwitch) setTab(startTab);
       if (local) readModels(routeOf(current2));
       else {
         effortCache.clear();
@@ -49907,12 +50390,12 @@ function useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort,
   };
 }
 var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen, onClick, unsetLabel }) => {
-  const { shown, models: models2, withEfforts, effortLabel, inherited } = picker;
+  const { shown, models: models2, withEfforts, effortLabel, inherited, local, current: current2 } = picker;
   const emptyLabel = unsetLabel ?? t("Choose a model");
   const accessibleName = unsetLabel !== void 0 ? `${picker.bot.name}: ${shown?.name ?? unsetLabel}` : t("Model: {model}", { model: shown?.name ?? t("none") });
   if (compact2) {
     const sub2 = withEfforts && effortLabel !== void 0 ? effortLabel : null;
-    return (0, import_react34.createElement)(
+    return (0, import_react35.createElement)(
       "button",
       {
         ref: button,
@@ -49927,12 +50410,12 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
         "data-empty": !shown || void 0,
         onClick
       },
-      (0, import_react34.createElement)("span", { className: "bt-model-name" }, shown?.name ?? emptyLabel),
-      sub2 ? (0, import_react34.createElement)("span", { className: "bt-model-compact-effort" }, sub2) : null,
-      (0, import_react34.createElement)(Caret)
+      (0, import_react35.createElement)("span", { className: "bt-model-name" }, shown?.name ?? emptyLabel),
+      sub2 ? (0, import_react35.createElement)("span", { className: "bt-model-compact-effort" }, sub2) : null,
+      (0, import_react35.createElement)(Caret)
     );
   }
-  return (0, import_react34.createElement)(
+  return (0, import_react35.createElement)(
     "button",
     {
       ref: button,
@@ -49943,33 +50426,49 @@ var modelTrigger = (picker, { wide, compact: compact2, disabled, button, isOpen,
       "aria-haspopup": "menu",
       "aria-expanded": isOpen,
       "aria-label": accessibleName,
-      "data-missing": shown !== void 0 && !shown.served && models2.length > 0 ? "" : void 0,
+      "data-missing": shown !== void 0 && !shown.served && (local ? (picker.roster?.models ?? []).length > 0 : models2.length > 0) ? "" : void 0,
       onClick,
       "data-empty": !shown || void 0
     },
-    (0, import_react34.createElement)(
+    local ? (0, import_react35.createElement)(AgentLogo, { route: routeOf(current2), name: shown?.provider ?? "", size: 16, className: "bt-model-cli-logo" }) : null,
+    (0, import_react35.createElement)(
       "span",
       { className: "bt-model-copy" },
-      (0, import_react34.createElement)(
-        wide ? "span" : import_react34.Fragment,
+      (0, import_react35.createElement)(
+        wide ? "span" : import_react35.Fragment,
         wide ? { className: "bt-model-label" } : null,
-        (0, import_react34.createElement)("span", { className: "bt-model-name" }, shown?.name ?? emptyLabel),
-        shown ? (0, import_react34.createElement)("span", { className: "bt-model-provider" }, shown.served || models2.length === 0 ? !withEfforts || effortLabel === void 0 ? shown.provider : `${shown.provider} · ${effortLabel}` : t("{provider} · not available", { provider: shown.provider })) : null
+        (0, import_react35.createElement)("span", { className: "bt-model-name" }, shown?.name ?? emptyLabel),
+        shown ? (0, import_react35.createElement)("span", { className: "bt-model-provider" }, shown.served || (local ? (picker.roster?.models ?? []).length === 0 : models2.length === 0) ? !withEfforts || effortLabel === void 0 ? shown.provider : `${shown.provider} · ${effortLabel}` : t("{provider} · not available", { provider: shown.provider })) : null
       ),
-      inherited ? (0, import_react34.createElement)("span", { className: "bt-model-default" }, t("Default")) : null
+      inherited ? (0, import_react35.createElement)("span", { className: "bt-model-default" }, t("Default")) : null
     ),
-    (0, import_react34.createElement)(Caret)
+    (0, import_react35.createElement)(Caret)
   );
 };
-var modelSearch = ({ models: models2, query, setQuery }, menu) => {
-  return models2.length > 0 ? (0, import_react34.createElement)(
+var modelEngineTabs = (picker) => {
+  if (!picker.allowEngineSwitch) return null;
+  return (0, import_react35.createElement)(
+    "div",
+    { className: "bt-model-tabs", role: "presentation" },
+    (0, import_react35.createElement)(
+      Segmented,
+      { label: t("Engine"), value: picker.tab },
+      (0, import_react35.createElement)("button", { type: "button", "aria-pressed": picker.tab === "model", onClick: () => picker.switchTab("model") }, t("Models")),
+      (0, import_react35.createElement)("button", { type: "button", "aria-pressed": picker.tab === "local", onClick: () => picker.switchTab("local") }, t("Local agents"))
+    )
+  );
+};
+var modelSearch = ({ models: models2, query, setQuery, allowEngineSwitch, tab, localAgents, roster, currentEngine }, menu) => {
+  const inLocal = allowEngineSwitch && tab === "local";
+  const show2 = inLocal ? mergeLocalAgents(localAgents.agents, roster.models, currentEngine).length > 0 : models2.length > 0;
+  return show2 ? (0, import_react35.createElement)(
     "div",
     { className: "bt-model-search", role: "presentation" },
-    (0, import_react34.createElement)("input", {
+    (0, import_react35.createElement)("input", {
       type: "search",
       className: "bt-input bt-model-search-input",
-      placeholder: t("Search models…"),
-      "aria-label": t("Search models"),
+      placeholder: inLocal ? t("Search local agents…") : t("Search models…"),
+      "aria-label": inLocal ? t("Search local agents") : t("Search models"),
       value: query,
       autoFocus: true,
       autoComplete: "off",
@@ -49981,37 +50480,59 @@ var modelSearch = ({ models: models2, query, setQuery }, menu) => {
     })
   ) : null;
 };
-var modelScroll = ({ roster, models: models2, current: current2, local, reading, opening, query }, pick2, unsetLabel) => (0, import_react34.createElement)(
-  "div",
-  { className: "bt-model-scroll" },
-  unsetLabel !== void 0 ? (0, import_react34.createElement)(
-    "button",
-    { type: "button", role: "menuitemradio", "aria-checked": current2 === void 0, onClick: () => pick2(null) },
-    (0, import_react34.createElement)("span", { className: "bt-menu-label" }, unsetLabel),
-    (0, import_react34.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, current2 === void 0 ? (0, import_react34.createElement)(CheckIcon) : null)
-  ) : null,
-  models2.length > 0 ? (0, import_react34.createElement)(ModelRows, { roster: { ...roster, models: models2 }, current: current2, onPick: pick2, query, opening }) : local ? null : (0, import_react34.createElement)("div", { className: "bt-model-none" }, t("No models are set up in DeepSeek Harness yet.")),
-  reading ? (0, import_react34.createElement)("div", { className: "bt-model-none" }, t("Reading models…")) : null
-);
-var manageButton = (manage, close) => (0, import_react34.createElement)(
+var modelScroll = (picker, pick2, unsetLabel, close) => {
+  const { roster, models: models2, current: current2, currentEngine, local, reading, readingRoute, readModels, opening, query, allowEngineSwitch, tab, localAgents, actions } = picker;
+  if (allowEngineSwitch && tab === "local") {
+    return (0, import_react35.createElement)(
+      "div",
+      { className: "bt-model-scroll" },
+      (0, import_react35.createElement)(LocalAgentMenuList, {
+        ...localAgents,
+        rosterModels: roster.models,
+        current: current2,
+        currentEngine,
+        query,
+        opening,
+        readingRoute,
+        onExpand: (route) => readModels(route),
+        onPick: pick2,
+        actions,
+        onClose: close
+      })
+    );
+  }
+  return (0, import_react35.createElement)(
+    "div",
+    { className: "bt-model-scroll" },
+    unsetLabel !== void 0 ? (0, import_react35.createElement)(
+      "button",
+      { type: "button", role: "menuitemradio", "aria-checked": current2 === void 0, onClick: () => pick2(null) },
+      (0, import_react35.createElement)("span", { className: "bt-menu-label" }, unsetLabel),
+      (0, import_react35.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, current2 === void 0 ? (0, import_react35.createElement)(CheckIcon) : null)
+    ) : null,
+    models2.length > 0 ? (0, import_react35.createElement)(ModelRows, { roster: { ...roster, models: models2 }, current: current2, onPick: pick2, query, opening }) : local && !allowEngineSwitch ? null : (0, import_react35.createElement)("div", { className: "bt-model-none" }, t("No models are set up in DeepSeek Harness yet.")),
+    reading && !allowEngineSwitch ? (0, import_react35.createElement)("div", { className: "bt-model-none" }, t("Reading models…")) : null
+  );
+};
+var manageButton = (manage, close, isLocalTab = false) => (0, import_react35.createElement)(
   "button",
   { type: "button", role: "menuitem", onClick: () => {
     close();
     manage();
   } },
-  (0, import_react34.createElement)(SlidersIcon),
-  (0, import_react34.createElement)("span", { className: "bt-menu-label" }, t("Models and providers…"))
+  isLocalTab ? (0, import_react35.createElement)(TerminalIcon) : (0, import_react35.createElement)(SlidersIcon),
+  (0, import_react35.createElement)("span", { className: "bt-menu-label" }, isLocalTab ? t("Local agents…") : t("Models and providers…"))
 );
 var modelMenuLabel = (bot) => t("Model for {name}", { name: bot.name });
 function ModelMenu(props) {
-  return props.inline ? (0, import_react34.createElement)(InlineModelMenu, props) : (0, import_react34.createElement)(PopupModelMenu, props);
+  return props.inline ? (0, import_react35.createElement)(InlineModelMenu, props) : (0, import_react35.createElement)(PopupModelMenu, props);
 }
-function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef, openRef }) {
-  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align);
-  const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel });
+function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact: compact2 = false, disabled = false, align = "right", onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef, openRef, allowEngineSwitch = false, onStageEngineSwitch }) {
+  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(allowEngineSwitch ? 280 : wide ? 260 : 240, align);
+  const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, fallbackModel, allowEngineSwitch, isOpen });
   const { manage, hasEfforts } = picker;
   const hasModels = picker.models.length > 0;
-  (0, import_react34.useEffect)(() => {
+  (0, import_react35.useEffect)(() => {
     if (!openRef) return void 0;
     openRef.current = () => {
       if (disabled) return;
@@ -50025,7 +50546,7 @@ function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact
       openRef.current = void 0;
     };
   }, [openRef, disabled, isOpen, picker, open, button]);
-  (0, import_react34.useLayoutEffect)(() => {
+  (0, import_react35.useLayoutEffect)(() => {
     if (!wide || typeof ResizeObserver !== "function") return;
     const provider = button.current?.querySelector(".bt-model-provider");
     if (!provider) return;
@@ -50044,34 +50565,49 @@ function PopupModelMenu({ bot, roster, actions, run: run2, wide = false, compact
     picker.opened();
     open();
   };
-  const pick2 = (ref) => {
+  const pick2 = (ref, meta) => {
     close();
-    if (!disabled) picker.choose(ref);
+    if (disabled) return;
+    if (allowEngineSwitch && isEngineSwitch(bot, ref)) {
+      onStageEngineSwitch?.({ target: ref, agent: meta?.agent });
+      return;
+    }
+    if (allowEngineSwitch) onStageEngineSwitch?.(null);
+    picker.choose(ref);
   };
-  return (0, import_react34.createElement)(
-    import_react34.Fragment,
+  const isLocalTab = allowEngineSwitch && picker.tab === "local";
+  return (0, import_react35.createElement)(
+    import_react35.Fragment,
     null,
     modelTrigger(picker, { wide, compact: compact2, disabled, button, isOpen, onClick: toggle, unsetLabel }),
-    shownPlace ? (0, import_react_dom4.createPortal)((0, import_react34.createElement)(
+    shownPlace ? (0, import_react_dom4.createPortal)((0, import_react35.createElement)(
       "div",
       { ref: menu, className: `bt-menu bt-model-menu${shownPlace.bottom !== void 0 ? " bt-menu-up" : ""}`, "data-wide": wide || void 0, role: "menu", "aria-label": modelMenuLabel(bot), style: shownPlace, "data-leaving": leaving || void 0 },
+      modelEngineTabs(picker),
       modelSearch(picker, menu),
-      modelScroll(picker, pick2, unsetLabel),
-      hasEfforts || manage ? (0, import_react34.createElement)(
+      modelScroll(picker, pick2, unsetLabel, close),
+      hasEfforts || manage ? (0, import_react35.createElement)(
         "div",
         { className: "bt-model-foot" },
-        hasEfforts ? (0, import_react34.createElement)(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort }) : null,
-        hasEfforts && manage ? (0, import_react34.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
-        manage ? manageButton(manage, close) : null
+        hasEfforts ? (0, import_react35.createElement)(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort }) : null,
+        hasEfforts && manage ? (0, import_react35.createElement)("div", { className: "bt-menu-sep", role: "separator" }) : null,
+        manage ? manageButton(manage, close, isLocalTab) : null
       ) : null
     ), portalRef?.current ?? document.body) : null
   );
 }
-function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, onPick, onPickEffort, withEfforts = true }) {
+function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, disabled = false, onPick, onPickEffort, withEfforts = true, allowEngineSwitch = false, onStageEngineSwitch }) {
   const { isOpen, root, button, menu, open, close } = useInlineMenu();
-  const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts });
+  const picker = useModelPicker({ bot, roster, actions, run: run2, onPick, onPickEffort, withEfforts, allowEngineSwitch, isOpen });
   const { manage, hasEfforts } = picker;
+  const [pending, setPending] = (0, import_react35.useState)(null);
+  const [confirming, setConfirming] = (0, import_react35.useState)(false);
+  (0, import_react35.useEffect)(() => {
+    setPending(null);
+    setConfirming(false);
+  }, [bot.id, picker.currentEngine]);
   const toggle = () => {
+    if (disabled) return;
     if (isOpen) {
       close();
       return;
@@ -50079,40 +50615,77 @@ function InlineModelMenu({ bot, roster, actions, run: run2, wide = false, onPick
     picker.opened();
     open();
   };
-  const pick2 = (ref) => {
+  const pick2 = (ref, meta) => {
     close();
     button.current?.focus();
+    if (disabled) return;
+    if (allowEngineSwitch && isEngineSwitch(bot, ref)) {
+      if (onStageEngineSwitch) onStageEngineSwitch({ target: ref, agent: meta?.agent });
+      else setPending({ target: ref, agent: meta?.agent });
+      return;
+    }
+    if (allowEngineSwitch) {
+      onStageEngineSwitch?.(null);
+      setPending(null);
+    }
     picker.choose(ref);
   };
-  return (0, import_react34.createElement)(
+  const confirmPending = () => {
+    if (!pending || confirming || disabled) return;
+    setConfirming(true);
+    void Promise.resolve(run2(actions.updateBot(bot.id, engineSwitchPatch(bot, pending.target)))).then((done) => {
+      if (done !== false) setPending(null);
+    }).finally(() => setConfirming(false));
+  };
+  const isLocalTab = allowEngineSwitch && picker.tab === "local";
+  const showConfirm = allowEngineSwitch && !onStageEngineSwitch && pending !== null;
+  return (0, import_react35.createElement)(
     "div",
     { ref: root, className: "bt-model-inline" },
-    modelTrigger(picker, { wide, button, isOpen, onClick: toggle }),
-    (0, import_react34.createElement)(
+    modelTrigger(picker, { wide, disabled, button, isOpen, onClick: toggle }),
+    (0, import_react35.createElement)(
       Collapse,
       { open: isOpen },
-      (0, import_react34.createElement)(
+      (0, import_react35.createElement)(
         "div",
         { ref: menu, className: "bt-menu bt-model-menu bt-model-inline-menu", role: "menu", "aria-label": modelMenuLabel(bot) },
+        modelEngineTabs(picker),
         modelSearch(picker, menu),
-        modelScroll(picker, pick2),
-        manage ? (0, import_react34.createElement)("div", { className: "bt-model-foot" }, manageButton(manage, close)) : null
+        modelScroll(picker, pick2, void 0, close),
+        manage ? (0, import_react35.createElement)("div", { className: "bt-model-foot" }, manageButton(manage, close, isLocalTab)) : null
       )
     ),
-    (0, import_react34.createElement)(
+    ...allowEngineSwitch && !onStageEngineSwitch ? [(0, import_react35.createElement)(
+      Collapse,
+      { open: showConfirm },
+      showConfirm ? (0, import_react35.createElement)(
+        "div",
+        { className: "bt-model-confirm" },
+        (0, import_react35.createElement)(EngineSwitchConfirm, {
+          bot,
+          roster,
+          target: pending.target,
+          agent: pending.agent,
+          busy: confirming,
+          onConfirm: confirmPending,
+          onCancel: () => setPending(null)
+        })
+      ) : null
+    )] : [],
+    (0, import_react35.createElement)(
       Collapse,
       { open: hasEfforts },
-      hasEfforts ? (0, import_react34.createElement)("div", { className: "bt-model-effort" }, (0, import_react34.createElement)(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort })) : null
+      hasEfforts ? (0, import_react35.createElement)("div", { className: "bt-model-effort" }, (0, import_react35.createElement)(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort })) : null
     )
   );
 }
 function ModelChoiceDock({ sessionId, useRoster, actions }) {
   const roster = useRoster((value) => value);
   const bot = roster.byId[sessionId];
-  const [busy, setBusy] = (0, import_react34.useState)("");
-  const [error, setError] = (0, import_react34.useState)("");
+  const [busy, setBusy] = (0, import_react35.useState)("");
+  const [error, setError] = (0, import_react35.useState)("");
   const shown = Boolean(bot) && currentPart(bot) === sessionId && roster.ready;
-  (0, import_react34.useEffect)(() => {
+  (0, import_react35.useEffect)(() => {
     if (shown) void actions.refreshModels?.();
   }, [shown, sessionId]);
   if (!bot || currentPart(bot) !== sessionId || !roster.ready) return null;
@@ -50132,12 +50705,12 @@ function ModelChoiceDock({ sessionId, useRoster, actions }) {
     }).finally(() => setBusy(""));
   };
   const text = lost ? t("{model} is not available anymore. Pick another model for me.", { model: bot.model.split("/").slice(1).join("/") }) : keyFor ? t("Hi, I'm {name}. I need a {provider} API key before I can start.", { name: bot.name, provider: keyFor.providerName ?? keyFor.provider }) : usable.length === 0 ? t("Hi, I'm {name}. I don't have a model yet. How do you want to set one up?", { name: bot.name }) : t("Hi, I'm {name}. Pick a model for me first. You can change it later in my details.", { name: bot.name });
-  const choices = usable.length === 0 ? setupChoices(actions).map(([label, run2]) => (0, import_react34.createElement)("button", { key: label, type: "button", className: "bt-model-chip", onClick: run2 }, label)) : [
-    ...groupModels(usable).map(([provider, list]) => (0, import_react34.createElement)(
+  const choices = usable.length === 0 ? setupChoices(actions).map(([label, run2]) => (0, import_react35.createElement)("button", { key: label, type: "button", className: "bt-model-chip", onClick: run2 }, label)) : [
+    ...groupModels(usable).map(([provider, list]) => (0, import_react35.createElement)(
       "div",
       { key: list[0].provider ?? provider, className: "bt-model-choice-group", role: "group", "aria-label": provider },
-      (0, import_react34.createElement)("div", { className: "bt-model-choice-provider", "aria-hidden": true }, provider),
-      (0, import_react34.createElement)("div", { className: "bt-model-choice-chips" }, list.map((model) => (0, import_react34.createElement)("button", {
+      (0, import_react35.createElement)("div", { className: "bt-model-choice-provider", "aria-hidden": true }, provider),
+      (0, import_react35.createElement)("div", { className: "bt-model-choice-chips" }, list.map((model) => (0, import_react35.createElement)("button", {
         key: model.ref,
         type: "button",
         className: "bt-model-chip",
@@ -50146,36 +50719,36 @@ function ModelChoiceDock({ sessionId, useRoster, actions }) {
         "aria-label": `${model.name} · ${provider}`,
         title: model.ref === roster.defaultModel ? `${model.ref} · ${t("Harness default")}` : model.ref,
         onClick: () => pick2(model.ref)
-      }, model.name, busy === model.ref ? (0, import_react34.createElement)("span", { className: "bt-model-spin", "aria-label": t("Saving…") }) : null)))
+      }, model.name, busy === model.ref ? (0, import_react35.createElement)("span", { className: "bt-model-spin", "aria-label": t("Saving…") }) : null)))
     )),
-    manage ? (0, import_react34.createElement)("button", { key: "manage", type: "button", className: "bt-model-chip bt-model-chip-quiet", onClick: manage }, (0, import_react34.createElement)(SlidersIcon), t("Manage models")) : null
+    manage ? (0, import_react35.createElement)("button", { key: "manage", type: "button", className: "bt-model-chip bt-model-chip-quiet", onClick: manage }, (0, import_react35.createElement)(SlidersIcon), t("Manage models")) : null
   ];
-  return (0, import_react34.createElement)(
+  return (0, import_react35.createElement)(
     "div",
     { className: "bt-model-dock" },
-    (0, import_react34.createElement)(
+    (0, import_react35.createElement)(
       "div",
       { className: "bt-astack", "data-lead": "" },
-      (0, import_react34.createElement)(
+      (0, import_react35.createElement)(
         "div",
         { className: "bt-msg" },
-        (0, import_react34.createElement)(
+        (0, import_react35.createElement)(
           "div",
           { className: "bt-msg-line" },
-          (0, import_react34.createElement)(BotMark, { bot, size: 22 }),
-          (0, import_react34.createElement)("div", { className: "bt-bubble" }, text)
+          (0, import_react35.createElement)(BotMark, { bot, size: 22 }),
+          (0, import_react35.createElement)("div", { className: "bt-bubble" }, text)
         )
       )
     ),
-    keyFor ? (0, import_react34.createElement)(ModelKeyCard, { key: keyFor.provider, model: keyFor, actions }) : (0, import_react34.createElement)("div", { className: "bt-model-chips", role: "group", "aria-label": t("Choose a model") }, choices),
-    error ? (0, import_react34.createElement)("div", { className: "bt-secret-error bt-model-error", role: "alert" }, error) : null
+    keyFor ? (0, import_react35.createElement)(ModelKeyCard, { key: keyFor.provider, model: keyFor, actions }) : (0, import_react35.createElement)("div", { className: "bt-model-chips", role: "group", "aria-label": t("Choose a model") }, choices),
+    error ? (0, import_react35.createElement)("div", { className: "bt-secret-error bt-model-error", role: "alert" }, error) : null
   );
 }
 var DEEPSEEK_KEYS_URL = "https://platform.deepseek.com/api_keys";
 function ModelKeyCard({ model, actions, onSaved }) {
-  const [value, setValue] = (0, import_react34.useState)("");
-  const [busy, setBusy] = (0, import_react34.useState)(false);
-  const [error, setError] = (0, import_react34.useState)("");
+  const [value, setValue] = (0, import_react35.useState)("");
+  const [busy, setBusy] = (0, import_react35.useState)(false);
+  const [error, setError] = (0, import_react35.useState)("");
   const label = t("{provider} API key", { provider: model.providerName ?? model.provider });
   const ready = value.trim() !== "" && !busy;
   const save = () => {
@@ -50188,29 +50761,29 @@ function ModelKeyCard({ model, actions, onSaved }) {
     }, (failure) => setError(hostText(failure?.message ?? String(failure)))).finally(() => setBusy(false));
   };
   const official = model.provider === "deepseek-official";
-  return (0, import_react34.createElement)(
+  return (0, import_react35.createElement)(
     ViewCard,
     {
       wrap: false,
       className: "bt-model-key",
       ariaLabel: label,
       busy,
-      icon: (0, import_react34.createElement)(KeyIcon),
+      icon: (0, import_react35.createElement)(KeyIcon),
       title: label,
       error,
-      footer: (0, import_react34.createElement)(
+      footer: (0, import_react35.createElement)(
         "div",
         { className: "bt-q-foot" },
-        actions.openModels ? (0, import_react34.createElement)("button", { type: "button", className: "bt-q-btn bt-model-key-other", onClick: actions.openModels }, t("Another provider")) : null,
-        (0, import_react34.createElement)("button", { type: "button", className: "bt-q-submit", disabled: !ready, onClick: save }, busy ? t("Saving…") : t("Save"))
+        actions.openModels ? (0, import_react35.createElement)("button", { type: "button", className: "bt-q-btn bt-model-key-other", onClick: actions.openModels }, t("Another provider")) : null,
+        (0, import_react35.createElement)("button", { type: "button", className: "bt-q-submit", disabled: !ready, onClick: save }, busy ? t("Saving…") : t("Save"))
       )
     },
-    (0, import_react34.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react34.createElement)(MaskedInput, { value, onChange: setValue, onEnter: save, label, autoFocus: true })),
-    official ? (0, import_react34.createElement)(
+    (0, import_react35.createElement)("label", { className: "bt-q-field bt-secret-field" }, (0, import_react35.createElement)(MaskedInput, { value, onChange: setValue, onEnter: save, label, autoFocus: true })),
+    official ? (0, import_react35.createElement)(
       "div",
       { className: "bt-model-key-help" },
-      (0, import_react34.createElement)("a", { className: "bt-model-key-link", href: DEEPSEEK_KEYS_URL, target: "_blank", rel: "noopener noreferrer" }, t("Create a key on the DeepSeek platform ↗")),
-      (0, import_react34.createElement)("span", { className: "bt-model-key-note" }, t("The API is billed by usage; the account needs a balance first."))
+      (0, import_react35.createElement)("a", { className: "bt-model-key-link", href: DEEPSEEK_KEYS_URL, target: "_blank", rel: "noopener noreferrer" }, t("Create a key on the DeepSeek platform ↗")),
+      (0, import_react35.createElement)("span", { className: "bt-model-key-note" }, t("The API is billed by usage; the account needs a balance first."))
     ) : null
   );
 }
@@ -50228,18 +50801,18 @@ function DeepSeekSignIn({ useUi, actions }) {
   const [shown, leaving] = useLinger(open, 160);
   const entry = shown ? actions.signInEntry?.() : null;
   if (!entry) return null;
-  return (0, import_react34.createElement)(SignInHost, { key: shown, entry, actions, leaving });
+  return (0, import_react35.createElement)(SignInHost, { key: shown, entry, actions, leaving });
 }
 function makeSourceHook(source) {
   return function useBoundSource(selector) {
-    return (0, import_react34.useSyncExternalStore)(source.subscribe, () => selector(source.getSnapshot()));
+    return (0, import_react35.useSyncExternalStore)(source.subscribe, () => selector(source.getSnapshot()));
   };
 }
 function SignInHost({ entry, actions, leaving = false }) {
-  const [ops] = (0, import_react34.useState)(() => entry.inject?.() ?? {});
+  const [ops] = (0, import_react35.useState)(() => entry.inject?.() ?? {});
   const close = () => actions.closeSignIn();
-  const [hooks] = (0, import_react34.useState)(() => ({ useAccount: makeSourceHook(ops.hooks.account), useTheme: makeSourceHook(ops.hooks.theme) }));
-  return (0, import_react34.createElement)(entry.component, {
+  const [hooks] = (0, import_react35.useState)(() => ({ useAccount: makeSourceHook(ops.hooks.account), useTheme: makeSourceHook(ops.hooks.theme) }));
+  return (0, import_react35.createElement)(entry.component, {
     ...ops,
     ...hooks,
     leaving,
@@ -50275,14 +50848,18 @@ var MODEL_CSS = `
 .bt-model-trigger[data-wide] .bt-model-caret path{display:none}
 .bt-model-default,.bt-model-menu[data-wide] .bt-menu-hint{flex:none;background:var(--bt-tag-bg);color:var(--bt-tag-ink);font-size:10.5px;line-height:14px;border-radius:4px;padding:1px 5px}
 .bt-model-menu[data-wide] .bt-model-search-input:focus-visible{outline:none;border-color:transparent;box-shadow:0 0 0 1px color-mix(in srgb,var(--bt-accent) 40%,transparent)}
-.bt-model-copy{display:flex;flex-direction:column;min-width:0}
+.bt-model-copy{display:flex;flex:1 1 auto;flex-direction:column;min-width:0}
 .bt-model-name{font-size:13px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-model-provider{font-size:11px;line-height:14px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-model-caret{flex:none;color:var(--bt-ink-3);transition:${spring(SPRING_SHAPE, "transform")}}
 .bt-model-trigger[aria-expanded=true] .bt-model-caret{transform:rotate(180deg)}
 .bt-model-menu{overflow-y:auto;scrollbar-width:thin}
 .bt-model-menu:not(.bt-folder-menu){padding:0;overflow:hidden;display:flex;flex-direction:column;gap:0}
-.bt-model-search{flex:none;display:flex;padding:6px 6px 4px;border-bottom:.5px solid var(--bt-line-2)}
+.bt-model-cli-logo{flex:none;width:16px;height:16px;border-radius:4px;box-shadow:0 0 0 .5px var(--bt-line-2);object-fit:cover;font-size:8px}
+.bt-model-tabs{flex:none;padding:6px 6px 0}
+.bt-model-tabs .bt-seg{width:100%}
+.bt-model-tabs .bt-seg button{height:28px;font-size:12px;padding:0 8px}
+.bt-model-search{flex:none;display:flex;padding:6px 6px 6px;border-bottom:.5px solid var(--bt-line-2)}
 .bt-model-search-input{flex:1 1 auto;width:100%;box-sizing:border-box;height:28px;padding:4px 8px;border:0;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink);font:inherit;font-size:12px;line-height:18px;outline:0}
 .bt-model-search-input:focus-visible{box-shadow:inset 0 0 0 1px var(--bt-accent)}
 .bt-model-search-input::placeholder{color:var(--bt-ink-3)}
@@ -50293,6 +50870,7 @@ var MODEL_CSS = `
 /* The inline list is a menu in the flow: the popup's float, glass and entrance give way to a card the width of its trigger. */
 .bt-menu.bt-model-inline-menu{position:static;z-index:auto;min-width:0;margin-top:4px;background:var(--bt-card);-webkit-backdrop-filter:none;backdrop-filter:none;border:0;box-shadow:inset 0 0 0 1px var(--bt-line);animation:none}
 .bt-model-inline-menu .bt-model-scroll{max-height:min(280px,45vh)}
+.bt-model-confirm{padding-top:8px}
 .bt-collapse{display:grid;grid-template-rows:0fr;transition:${spring(SPRING_SHAPE, "grid-template-rows")}}
 .bt-collapse[data-open]{grid-template-rows:1fr}
 .bt-collapse:not([data-open]){pointer-events:none}
@@ -50566,33 +51144,33 @@ function createReader(ask) {
 }
 
 // src/client/agent-preset-menu.js
-var import_react35 = require("react");
+var import_react36 = require("react");
 var import_react_dom5 = require("react-dom");
 function useAgentPresets(actions) {
-  const [state, setState] = (0, import_react35.useState)({ presets: null, dsBotDefault: null, error: "" });
+  const [state, setState] = (0, import_react36.useState)({ presets: null, dsBotDefault: null, error: "" });
   const ask = actions?.presets;
-  const live = (0, import_react35.useRef)(true);
-  const reader = (0, import_react35.useMemo)(() => typeof ask === "function" ? createReader(ask) : void 0, [ask]);
-  (0, import_react35.useEffect)(() => {
+  const live = (0, import_react36.useRef)(true);
+  const reader = (0, import_react36.useMemo)(() => typeof ask === "function" ? createReader(ask) : void 0, [ask]);
+  (0, import_react36.useEffect)(() => {
     live.current = true;
     return () => {
       live.current = false;
     };
   }, []);
-  const refresh = (0, import_react35.useCallback)(async () => {
+  const refresh = (0, import_react36.useCallback)(async () => {
     if (reader === void 0) return void 0;
     const answer = await reader();
     if (answer === void 0 || !live.current) return void 0;
     setState(answer);
     return answer;
   }, [reader]);
-  (0, import_react35.useEffect)(() => {
+  (0, import_react36.useEffect)(() => {
     void refresh();
   }, [refresh]);
   return { ...state, refresh };
 }
 function presetRow(row, current2, pick2) {
-  return (0, import_react35.createElement)(
+  return (0, import_react36.createElement)(
     "button",
     {
       key: row.id ?? "default",
@@ -50607,13 +51185,13 @@ function presetRow(row, current2, pick2) {
       title: row.description ?? void 0,
       onClick: () => pick2(row.id)
     },
-    (0, import_react35.createElement)(
+    (0, import_react36.createElement)(
       "span",
       { className: "bt-preset-copy" },
-      (0, import_react35.createElement)("span", { className: "bt-preset-name" }, row.name),
-      row.description ? (0, import_react35.createElement)("span", { className: "bt-preset-desc" }, row.description) : null
+      (0, import_react36.createElement)("span", { className: "bt-preset-name" }, row.name),
+      row.description ? (0, import_react36.createElement)("span", { className: "bt-preset-desc" }, row.description) : null
     ),
-    (0, import_react35.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, row.id === current2 ? (0, import_react35.createElement)(CheckIcon) : null)
+    (0, import_react36.createElement)("span", { className: "bt-model-tick", "aria-hidden": true }, row.id === current2 ? (0, import_react36.createElement)(CheckIcon) : null)
   );
 }
 function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRefresh, onPick, allowReselect = false, wide = false, disabled = false, portalRef }) {
@@ -50635,17 +51213,17 @@ function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRe
     if (allowReselect || next !== current2) onPick(next);
   };
   const children = [
-    error ? (0, import_react35.createElement)("div", { className: "bt-preset-error", role: "alert" }, t("The preset list could not be loaded.")) : null,
-    (0, import_react35.createElement)("div", { className: "bt-model-scroll" }, rows2.map((row) => presetRow(row, current2, pick2))),
-    error ? (0, import_react35.createElement)(
+    error ? (0, import_react36.createElement)("div", { className: "bt-preset-error", role: "alert" }, t("The preset list could not be loaded.")) : null,
+    (0, import_react36.createElement)("div", { className: "bt-model-scroll" }, rows2.map((row) => presetRow(row, current2, pick2))),
+    error ? (0, import_react36.createElement)(
       "div",
       { className: "bt-model-foot" },
-      (0, import_react35.createElement)("button", { type: "button", role: "menuitem", onClick: () => {
+      (0, import_react36.createElement)("button", { type: "button", role: "menuitem", onClick: () => {
         void onRefresh?.();
       } }, t("Try again"))
     ) : null
   ];
-  const node = (0, import_react35.createElement)("div", {
+  const node = (0, import_react36.createElement)("div", {
     ref: menu,
     className: `bt-menu bt-model-menu bt-preset-menu${shownPlace?.bottom !== void 0 ? " bt-menu-up" : ""}`,
     role: "menu",
@@ -50653,10 +51231,10 @@ function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRe
     style: shownPlace,
     "data-leaving": leaving || void 0
   }, children);
-  return (0, import_react35.createElement)(
-    import_react35.Fragment,
+  return (0, import_react36.createElement)(
+    import_react36.Fragment,
     null,
-    (0, import_react35.createElement)(
+    (0, import_react36.createElement)(
       "button",
       {
         ref: button,
@@ -50671,13 +51249,13 @@ function AgentPresetMenu({ value, presets = null, dsBotDefault, error = "", onRe
         onClick: toggle,
         disabled
       },
-      (0, import_react35.createElement)(
+      (0, import_react36.createElement)(
         "span",
         { className: "bt-model-copy" },
-        (0, import_react35.createElement)("span", { className: "bt-model-name" }, state.name),
-        state.id === null ? null : (0, import_react35.createElement)("span", { className: "bt-model-provider" }, state.description ?? state.id)
+        (0, import_react36.createElement)("span", { className: "bt-model-name" }, state.name),
+        state.id === null ? null : (0, import_react36.createElement)("span", { className: "bt-model-provider" }, state.description ?? state.id)
       ),
-      (0, import_react35.createElement)(Caret)
+      (0, import_react36.createElement)(Caret)
     ),
     shownPlace ? (0, import_react_dom5.createPortal)(node, portalRef?.current ?? document.body) : null
   );
@@ -50694,245 +51272,6 @@ var AGENT_PRESET_CSS = `
 .bt-menu .bt-preset-item[data-broken] .bt-preset-desc,.bt-menu .bt-preset-item[data-error] .bt-preset-desc{color:var(--bt-danger)}
 .bt-preset-trigger[data-missing] .bt-model-name,.bt-preset-trigger[data-error] .bt-model-name{color:var(--bt-danger)}
 .bt-set-hint[data-error]{color:var(--bt-danger)}
-`;
-
-// src/client/bot-draft.js
-function freshBotName(roster, base = "New Bot") {
-  const taken = new Set(roster.bots.map((bot) => bot.name.toLowerCase()));
-  if (!taken.has(base.toLowerCase())) return base;
-  let index = 2;
-  while (taken.has(`${base.toLowerCase()} ${index}`)) index += 1;
-  return `${base} ${index}`;
-}
-function startModel(roster) {
-  const usable = modelsFor(roster.models).filter((model) => model.needsKey !== true);
-  return (usable.find((model) => model.ref === roster.prefs?.defaultBotModel) ?? usable.find((model) => model.ref === roster.defaultModel) ?? usable[0])?.ref ?? "";
-}
-function createPayload({ name, look, image, model, effort, brief, role, instructions, agentPreset, ownLook = false, sectionId }) {
-  const badge = !image && !ownLook && isLocalRoute(model) ? agentAvatar(String(model).split("/")[0]) : void 0;
-  const payload = { name, color: look.color, avatar: image ? { shape: look.shape, image } : badge !== void 0 ? { shape: look.shape, image: badge.image } : { shape: look.shape } };
-  if (model) payload.model = model;
-  if (effort !== void 0) payload.effort = effort;
-  if (brief) payload.brief = brief;
-  const cleanRole = String(role ?? "").trim();
-  if (cleanRole) payload.role = cleanRole;
-  const cleanInstructions = String(instructions ?? "").trim();
-  if (cleanInstructions) payload.instructions = cleanInstructions;
-  if (agentPreset !== void 0) payload.agentPreset = agentPreset;
-  if (sectionId) payload.sectionId = sectionId;
-  return payload;
-}
-function avatarAfter(bot, target) {
-  const worn = bot.engine === void 0 ? void 0 : agentAvatar(bot.engine)?.image;
-  if (worn === void 0 || bot.avatar?.image !== worn) return {};
-  const { image: _worn, ...rest } = bot.avatar;
-  const logo = isLocalRoute(target) ? agentAvatar(routeOf(target))?.image : void 0;
-  if (logo !== void 0) return { avatar: { ...rest, image: logo } };
-  return { avatar: Object.keys(rest).length > 0 ? rest : null };
-}
-function runModeNotes({ bot, roster, target, agent }) {
-  const groups = (roster.rooms ?? []).filter((room2) => room2.members?.includes(bot.id)).length;
-  const notes = [groups === 0 ? t("Its own chat starts a new part with a handoff before the next turn.") : t("Its own chat and {count} group chats each start a new part with a handoff before the next turn.", { count: groups })];
-  notes.push(t("Earlier messages stay readable. Its memory and instructions stay the same."));
-  if (!isLocalRoute(target)) return notes;
-  if ((bot.capabilities ?? []).length > 0) notes.push(t("Its shared MCP servers and skills do not reach a local agent."));
-  if (agent?.signedIn === false) notes.push(t("{agent} is not signed in. Sign in first, or its turns fail.", { agent: agent.name }));
-  if (bot.private === true) notes.push(t("The privacy rules of a private Bot do not cover the tools of a local agent."));
-  return notes;
-}
-
-// src/client/agent-cards.js
-var import_react36 = require("react");
-function useLocalAgents(wanted) {
-  const [view, setView] = (0, import_react36.useState)(null);
-  const [scanning, setScanning] = (0, import_react36.useState)(false);
-  const load = (endpoint) => {
-    setScanning(true);
-    return call(endpoint).then(setView).catch(() => setView({ detected: [], profiles: [], custom: [] })).finally(() => setScanning(false));
-  };
-  (0, import_react36.useEffect)(() => {
-    if (wanted && view === null) void load("local-agents");
-  }, [wanted]);
-  const profiles = (view?.profiles ?? []).filter((profile) => profile.available !== false).map((profile) => ({
-    route: profile.route,
-    baseRoute: profile.baseRoute,
-    profileId: profile.id,
-    name: profile.displayName ?? profile.name,
-    version: profile.version,
-    signIn: profile.signIn,
-    signedIn: profile.signedIn,
-    configDir: profile.configDir
-  }));
-  const agents = view === null ? [] : [
-    ...view.detected,
-    ...profiles,
-    ...view.custom.filter((agent) => agent.available !== false).map((agent) => ({ route: agent.route, name: agent.name, command: agent.command, args: agent.args, signedIn: null }))
-  ];
-  return { agents, known: view !== null, scanning, refresh: () => load("local-agent-refresh") };
-}
-var shortVersion = (version2) => {
-  if (!version2) return "";
-  return String(version2).replace(/\s*\([^)]*\)\s*$/u, "").replace(/^[a-z][\w-]*\s+(?=v?\d)/iu, "").trim();
-};
-function AgentLogo({ route, name = "", size = 28, className = "bt-cli-logo" }) {
-  const logo = agentAvatar(route)?.image;
-  if (logo) return (0, import_react36.createElement)("img", { className, src: logo, width: size, height: size, alt: "" });
-  return (0, import_react36.createElement)(
-    "span",
-    { className: `${className} bt-cli-mono`, style: { width: size, height: size }, "aria-hidden": true },
-    (name.trim() || "?").slice(0, 2).toUpperCase()
-  );
-}
-var SIGNED_IN = { true: "Signed in", false: "Not signed in", null: "Sign-in unknown" };
-function cliMeta(agent) {
-  if (agent.signedIn === true || agent.signedIn === false || agent.signIn) {
-    return (0, import_react36.createElement)(
-      "span",
-      { className: "bt-cli-meta", "data-state": String(agent.signedIn) },
-      (0, import_react36.createElement)("i", { className: "bt-cli-dot", "aria-hidden": true }),
-      t(SIGNED_IN[agent.signedIn])
-    );
-  }
-  const detail = shortVersion(agent.version) || [agent.command, ...agent.args ?? []].filter(Boolean).join(" ");
-  return detail ? (0, import_react36.createElement)("span", { className: "bt-cli-meta" }, detail) : null;
-}
-function CliCard({ agent, selected, onPick }) {
-  const [copied, setCopied] = (0, import_react36.useState)(false);
-  const copySignIn = () => {
-    void navigator.clipboard?.writeText(agent.signIn)?.catch(() => {
-    });
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
-  };
-  return (0, import_react36.createElement)(
-    "div",
-    { className: "bt-cli", "data-selected": selected ? "" : void 0 },
-    (0, import_react36.createElement)(
-      "button",
-      { type: "button", className: "bt-cli-pick", "aria-pressed": selected, onClick: onPick },
-      (0, import_react36.createElement)(AgentLogo, { route: agent.route, name: agent.name, size: 28 }),
-      (0, import_react36.createElement)(
-        "span",
-        { className: "bt-cli-copy" },
-        (0, import_react36.createElement)("span", { className: "bt-cli-name" }, agent.name),
-        cliMeta(agent)
-      ),
-      selected ? (0, import_react36.createElement)("span", { className: "bt-cli-check", "aria-hidden": true }, (0, import_react36.createElement)(CheckIcon)) : null
-    ),
-    agent.signedIn === false && agent.signIn ? (0, import_react36.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm bt-cli-login", title: t("Copies the sign-in command"), onClick: copySignIn }, copied ? t("Copied") : t("Sign in")) : null
-  );
-}
-function CliList({ agents, known, scanning, refresh, selected, onPick, actions }) {
-  if (!known) return (0, import_react36.createElement)("div", { className: "bt-cli-none" }, (0, import_react36.createElement)("div", { className: "bt-empty" }, t("Looking for agent CLIs…")));
-  if (agents.length === 0) {
-    return (0, import_react36.createElement)(
-      "div",
-      { className: "bt-cli-none" },
-      (0, import_react36.createElement)("div", { className: "bt-empty" }, scanning ? t("Looking for agent CLIs…") : t("No agent CLIs found")),
-      (0, import_react36.createElement)(
-        "div",
-        { className: "bt-cli-none-actions" },
-        (0, import_react36.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled: scanning, onClick: refresh }, t("Refresh")),
-        (0, import_react36.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", onClick: () => actions.openSettings?.("local-agents") }, t("Local agents"))
-      )
-    );
-  }
-  return (0, import_react36.createElement)("div", { className: "bt-cli-list" }, agents.map((agent) => (0, import_react36.createElement)(CliCard, {
-    key: agent.route,
-    agent,
-    selected: selected === agent.route,
-    onPick: () => onPick(agent)
-  })));
-}
-var RunModeSwitch = ({ mode, setMode }) => (0, import_react36.createElement)(
-  Segmented,
-  { label: t("Engine"), value: mode },
-  (0, import_react36.createElement)("button", { type: "button", "aria-pressed": mode === "model", onClick: () => setMode("model") }, t("Built-in engine")),
-  (0, import_react36.createElement)("button", { type: "button", "aria-pressed": mode === "local", onClick: () => setMode("local") }, t("Local agent"))
-);
-var ReadingModels = () => (0, import_react36.createElement)(
-  "span",
-  { className: "bt-loading" },
-  (0, import_react36.createElement)("i", { className: "bt-loading-spin", "aria-hidden": true }),
-  t("Reading models…")
-);
-function RunModeCard({ bot, roster, actions, run: run2, Card: Card2, disabled = false, children = null }) {
-  const [open, setOpen] = (0, import_react36.useState)(false);
-  const [mode, setMode] = (0, import_react36.useState)("model");
-  const [target, setTarget] = (0, import_react36.useState)("");
-  const { agents, known, scanning, refresh } = useLocalAgents(open && mode === "local");
-  const others = agents.filter((agent2) => agent2.route !== bot.engine);
-  const engineName = (roster.models ?? []).find((model) => model.provider === bot.engine)?.providerName ?? bot.engine;
-  const start = () => {
-    if (disabled) return;
-    const toLocal = bot.engine === void 0;
-    setMode(toLocal ? "local" : "model");
-    setTarget(toLocal ? "" : startModel(roster));
-    setOpen(true);
-  };
-  const switchMode = (next) => {
-    setMode(next);
-    setTarget(next === "model" ? startModel(roster) : "");
-  };
-  const agent = agents.find((entry) => entry.route === routeOf(target));
-  const changing = target !== "" && (isLocalRoute(target) ? routeOf(target) !== bot.engine : bot.engine !== void 0);
-  const confirm = () => run2(actions.updateBot(bot.id, { model: target, changeEngine: true, ...avatarAfter(bot, target) })).then((done) => {
-    if (done !== false) setOpen(false);
-  });
-  return (0, import_react36.createElement)(
-    Card2,
-    { title: t("Engine") },
-    (0, import_react36.createElement)(
-      "div",
-      { className: "bt-set-row bt-bs-row" },
-      (0, import_react36.createElement)(
-        "span",
-        { className: "bt-set-copy" },
-        (0, import_react36.createElement)("span", { className: "bt-bs-label" }, bot.engine === void 0 ? t("Built-in engine") : engineName, bot.engine === void 0 ? null : (0, import_react36.createElement)(AgentBadge, { engine: bot.engine }))
-      ),
-      (0, import_react36.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, "aria-expanded": open, onClick: () => open ? setOpen(false) : start() }, open ? t("Cancel") : t("Switch"))
-    ),
-    open ? (0, import_react36.createElement)(
-      "div",
-      { className: "bt-runmode" },
-      (0, import_react36.createElement)(RunModeSwitch, { mode, setMode: switchMode }),
-      mode === "local" ? (0, import_react36.createElement)(CliList, { agents: others, known, scanning, refresh, selected: routeOf(target), onPick: (entry) => setTarget(`${entry.route}/default`), actions }) : (0, import_react36.createElement)(ModelMenu, { bot: { id: bot.id, name: bot.name, model: target || void 0 }, roster, actions, wide: true, withEfforts: false, onPick: setTarget }),
-      changing ? (0, import_react36.createElement)(
-        "div",
-        { className: "bt-runmode-confirm", role: "group", "aria-label": t("Change what {name} runs on?", { name: bot.name }) },
-        (0, import_react36.createElement)("div", { className: "bt-runmode-title" }, t("Change what {name} runs on?", { name: bot.name })),
-        (0, import_react36.createElement)("ul", { className: "bt-runmode-notes" }, runModeNotes({ bot, roster, target, agent }).map((note) => (0, import_react36.createElement)("li", { key: note }, note))),
-        (0, import_react36.createElement)("button", { type: "button", className: "bt-send", onClick: () => void confirm() }, t("Change and start a new part"))
-      ) : null
-    ) : children
-  );
-}
-var AGENT_CARDS_CSS = `
-.bt-cli-list{display:flex;flex-direction:column;gap:8px}
-.bt-cli{display:flex;align-items:center;gap:4px;padding:5px 6px 5px 8px;border:1px solid var(--bt-line);border-radius:12px;background:var(--bt-card);transition:background-color .12s ease,box-shadow .12s ease}
-.bt-cli:hover{background:var(--bt-hover)}
-.bt-cli[data-selected]{box-shadow:inset 0 0 0 1.5px var(--bt-accent)}
-.bt-cli-pick{display:flex;align-items:center;gap:10px;flex:1;min-width:0;min-height:42px;padding:2px 4px;border:0;border-radius:8px;background:none;color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer}
-.bt-cli-pick:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
-.bt-cli-logo{flex:none;width:28px;height:28px;border-radius:8px;box-shadow:0 0 0 .5px var(--bt-line-2);object-fit:cover}
-.bt-cli-mono{display:inline-flex;align-items:center;justify-content:center;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11px;font-weight:600}
-.bt-cli-copy{display:flex;flex:1;flex-direction:column;min-width:0}
-.bt-cli-name{font-size:13px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bt-cli-meta{display:inline-flex;align-items:center;gap:5px;font-size:12px;line-height:16px;color:var(--bt-ink-2)}
-.bt-cli-dot{flex:none;width:6px;height:6px;border-radius:50%;background:var(--bt-ink-3)}
-.bt-cli-meta[data-state=true] .bt-cli-dot{background:var(--bt-green)}
-.bt-cli-check{flex:none;display:inline-flex;width:16px;height:16px;color:var(--bt-accent)}
-.bt-cli-login{flex:none;margin-right:2px}
-.bt-cli-none{display:flex;flex-direction:column;align-items:center;gap:10px;padding:20px 12px;border:1px dashed var(--bt-line-2);border-radius:12px;background:var(--bt-card)}
-.bt-cli-none .bt-empty{padding:0}
-.bt-cli-none-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
-.bt-field-label .bt-loading{display:inline-flex;align-items:center;gap:6px;margin-left:8px;font-weight:400;color:var(--bt-ink-3)}
-.bt-loading-spin{flex:none;width:10px;height:10px;border-radius:50%;border:1.5px solid var(--bt-line-2);border-top-color:var(--bt-ink-3);animation:bt-model-spin .7s linear infinite}
-.bt-runmode{display:flex;flex-direction:column;gap:12px;padding:0 12px 12px}
-.bt-runmode-confirm{display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:12px;border-radius:12px;background:var(--bt-hover)}
-.bt-runmode-title{font-size:13px;line-height:18px;font-weight:600}
-.bt-runmode-notes{display:flex;flex-direction:column;gap:4px;margin:0;padding:0 0 0 16px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
-@media (prefers-reduced-motion:reduce){.bt-loading-spin{animation-duration:2s}}
 `;
 
 // src/client/folder-menu.js
@@ -54741,6 +55080,64 @@ function modelHint(bot, roster) {
   if (bot.appliedModel && bot.appliedModel === bot.model) return "";
   return t("Applies from the next message.");
 }
+function RunModeCard({ bot, roster, actions, run: run2, Card: CardBox = SettingCard, disabled = false, hint }) {
+  const [staged, setStaged] = (0, import_react45.useState)(null);
+  const [confirming, setConfirming] = (0, import_react45.useState)(false);
+  const currentEngine = botEngineOf(bot);
+  const engineName = currentEngine === void 0 ? t("Built-in engine") : (roster?.models ?? []).find((model) => model.provider === currentEngine)?.providerName ?? currentEngine;
+  (0, import_react45.useEffect)(() => {
+    setStaged(null);
+    setConfirming(false);
+  }, [bot.id, currentEngine]);
+  const confirm = () => {
+    if (!staged || confirming || disabled) return;
+    setConfirming(true);
+    void Promise.resolve(run2(actions.updateBot(bot.id, engineSwitchPatch(bot, staged.target)))).then((done) => {
+      if (done !== false) setStaged(null);
+    }).finally(() => setConfirming(false));
+  };
+  const open = staged !== null;
+  return (0, import_react45.createElement)(
+    CardBox,
+    { title: t("Model") },
+    (0, import_react45.createElement)(
+      "div",
+      { className: "bt-set-row bt-bs-row" },
+      (0, import_react45.createElement)(
+        "span",
+        { className: "bt-set-copy" },
+        (0, import_react45.createElement)("span", { className: "bt-bs-label" }, engineName),
+        hint ? (0, import_react45.createElement)("span", { className: "bt-set-hint" }, hint) : null
+      ),
+      (0, import_react45.createElement)(ModelMenu, {
+        bot,
+        roster,
+        actions,
+        run: run2,
+        disabled,
+        allowEngineSwitch: true,
+        onStageEngineSwitch: (next) => setStaged(next ?? null)
+      })
+    ),
+    (0, import_react45.createElement)(
+      Collapse,
+      { open },
+      open ? (0, import_react45.createElement)(
+        "div",
+        { className: "bt-runmode" },
+        (0, import_react45.createElement)(EngineSwitchConfirm, {
+          bot,
+          roster,
+          target: staged.target,
+          agent: staged.agent,
+          busy: confirming,
+          onConfirm: confirm,
+          onCancel: () => setStaged(null)
+        })
+      ) : null
+    )
+  );
+}
 function ShapeRing({ shape, size }) {
   const maskId = (0, import_react45.useRef)("");
   if (maskId.current === "") maskId.current = `bt-ring-${nextMarkSerial()}`;
@@ -54963,17 +55360,8 @@ function BotSettingsForm({ bot, roster, actions, run: run2 }) {
       (0, import_react45.createElement)(Row, { label: t("Name") }, (0, import_react45.createElement)(InlineText, { label: t("Name"), value: bot.name, placeholder: "Bob", required: true, maxLength: 40, disabled: readOnly, onSave: (name) => save({ name }) })),
       (0, import_react45.createElement)(Row, { label: t("Label"), hint: t("Optional. Shown under the name.") }, (0, import_react45.createElement)(InlineText, { label: t("Label"), value: bot.role, placeholder: t("Research, admin…"), maxLength: 24, disabled: readOnly, onSave: (role) => save({ role }) }))
     ),
-    (0, import_react45.createElement)(
-      RunModeCard,
-      { bot, roster, actions, run: run2, Card: SettingCard, disabled: readOnly },
-      (0, import_react45.createElement)(
-        "div",
-        { className: "bt-set-row bt-bs-row" },
-        (0, import_react45.createElement)("span", { className: "bt-set-copy" }, (0, import_react45.createElement)("span", { className: "bt-bs-label" }, t("Model")), modelNote ? (0, import_react45.createElement)("span", { className: "bt-set-hint" }, modelNote) : null),
-        (0, import_react45.createElement)(ModelMenu, { bot, roster, actions, run: run2, disabled: readOnly })
-      )
-    ),
-    !bot.engine ? (0, import_react45.createElement)(
+    (0, import_react45.createElement)(RunModeCard, { bot, roster, actions, run: run2, Card: SettingCard, disabled: readOnly, hint: modelNote }),
+    !botEngineOf(bot) ? (0, import_react45.createElement)(
       SettingCard,
       { title: t("Agent preset") },
       (0, import_react45.createElement)(
@@ -57448,6 +57836,37 @@ function ReplyGuide({ box, active }) {
   );
 }
 
+// src/client/earlier-cache.js
+var MAX_ENTRIES = 8;
+var TTL_MS = 1e4;
+var cache = /* @__PURE__ */ new Map();
+function primeEarlierPages(sessionId, entries2) {
+  if (!sessionId || !Array.isArray(entries2) || entries2.length === 0) return;
+  cache.delete(sessionId);
+  cache.set(sessionId, { entries: entries2, at: Date.now() });
+  while (cache.size > MAX_ENTRIES) {
+    cache.delete(cache.keys().next().value);
+  }
+}
+function peekEarlierPages(sessionId) {
+  if (!sessionId) return null;
+  const entry = cache.get(sessionId);
+  if (!entry) return null;
+  if (Date.now() - entry.at > TTL_MS) {
+    cache.delete(sessionId);
+    return null;
+  }
+  return entry.entries;
+}
+function primeEarlierPage(sessionId, page) {
+  if (!sessionId || !page) return;
+  primeEarlierPages(sessionId, [{ page, cursorUsed: void 0 }]);
+}
+function peekEarlierPage(sessionId) {
+  const entries2 = peekEarlierPages(sessionId);
+  return entries2?.[0]?.page ?? null;
+}
+
 // src/client/btw-model.js
 function seqNum(value) {
   const seq = value !== null && typeof value === "object" ? value.seq : value;
@@ -59195,43 +59614,99 @@ function earlierItems(pages, { cursor, loading } = {}) {
   }
   return { items, hasContent: items.some((item) => item.kind !== "divider") };
 }
+function viewFromPrimed(sessionId, entries2, partIndexFor) {
+  let pages = [];
+  let startedAt = null;
+  let cursor;
+  for (const item of entries2) {
+    const page = item?.page ?? item;
+    if (!page) continue;
+    pages = mergeEarlierPage(pages, page, partIndexFor(item?.cursorUsed));
+    if (startedAt === null && page.startedAt !== void 0 && page.startedAt !== null) startedAt = page.startedAt;
+    cursor = page.cursor;
+  }
+  return { sessionId, pages, cursor, loading: false, failed: false, startedAt };
+}
 function EarlierParts({ sessionId, roster, actions, openFile, useUi, renderUserAttachments, renderUserText, renderDeliverables, wrapBotReply }) {
-  const [view, setView] = (0, import_react54.useState)({ pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
+  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards);
+  const ownerId = roster.byId[sessionId]?.id ?? roster.roomsById[sessionId]?.id ?? null;
+  const partIndexFor = (cursor) => {
+    const room2 = roster.roomsById[sessionId];
+    const owner = roster.byId[sessionId] ?? (room2 === void 0 ? void 0 : { parts: room2.ownParts, sessionId: room2.sessionId });
+    return partIndexOf(owner, sessionId, cursor);
+  };
+  const initialPrimed = (0, import_react54.useRef)(void 0);
+  if (initialPrimed.current === void 0) initialPrimed.current = peekEarlierPages(sessionId);
+  const [view, setView] = (0, import_react54.useState)(() => {
+    const entries2 = initialPrimed.current;
+    if (!entries2) return { sessionId, pages: [], cursor: void 0, loading: true, failed: false, startedAt: null };
+    return viewFromPrimed(sessionId, entries2, partIndexFor);
+  });
   const top = (0, import_react54.useRef)(null);
   const busy = (0, import_react54.useRef)(false);
   const generation = (0, import_react54.useRef)(0);
   const restore = (0, import_react54.useRef)(null);
-  const load = (cursor) => {
+  const prevOwnerRef = (0, import_react54.useRef)(ownerId);
+  const prevClosedRef = (0, import_react54.useRef)(closedEarlier);
+  const consumedPrimeKeyRef = (0, import_react54.useRef)(initialPrimed.current ? `${sessionId}:${closedEarlier}` : "");
+  if (view.sessionId !== sessionId && prevClosedRef.current === closedEarlier) {
+    const primed = peekEarlierPages(sessionId);
+    if (primed) {
+      consumedPrimeKeyRef.current = `${sessionId}:${closedEarlier}`;
+      setView(viewFromPrimed(sessionId, primed, partIndexFor));
+    }
+  }
+  const load = (cursor, { replace = false, silent = false } = {}) => {
     if (busy.current) return;
     const mine = generation.current;
-    const room2 = roster.roomsById[sessionId];
-    const owner = roster.byId[sessionId] ?? (room2 === void 0 ? void 0 : { parts: room2.ownParts, sessionId: room2.sessionId });
-    const partIndex = partIndexOf(owner, sessionId, cursor);
+    const partIndex = partIndexFor(cursor);
     busy.current = true;
-    setView((current2) => ({ ...current2, loading: true, failed: false }));
+    if (!silent) setView((current2) => ({ ...current2, loading: true, failed: false }));
     actions.earlier(sessionId, cursor, typeof renderDeliverables === "function").then((page) => {
       if (mine !== generation.current) return;
       busy.current = false;
       const scroller = top.current && scrollParent(top.current);
-      if (scroller) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop };
+      if (scroller && !replace) restore.current = { scroller, fromEnd: scroller.scrollHeight - scroller.scrollTop };
       setView((current2) => ({
-        pages: mergeEarlierPage(current2.pages, page, partIndex),
+        sessionId,
+        pages: mergeEarlierPage(replace ? [] : current2.pages, page, partIndex),
         cursor: page.cursor,
         loading: false,
         failed: false,
-        startedAt: page.startedAt ?? current2.startedAt
+        startedAt: page.startedAt ?? (replace ? null : current2.startedAt)
       }));
     }, () => {
       if (mine !== generation.current) return;
       busy.current = false;
-      setView((current2) => ({ ...current2, loading: false, failed: true }));
+      setView((current2) => ({ ...current2, sessionId, loading: false, failed: true }));
     });
   };
-  const closedEarlier = earlierClosedKey(roster.byId[sessionId]?.parts, sessionId, roster.closedCards);
   (0, import_react54.useEffect)(() => {
+    const key = `${sessionId}:${closedEarlier}`;
+    const sameOwner = ownerId !== null && prevOwnerRef.current === ownerId;
+    const closedChanged = prevClosedRef.current !== closedEarlier;
+    prevOwnerRef.current = ownerId;
+    prevClosedRef.current = closedEarlier;
+    if (consumedPrimeKeyRef.current === key) {
+      consumedPrimeKeyRef.current = "";
+      return void 0;
+    }
     generation.current += 1;
     busy.current = false;
-    setView({ pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
+    const primed = !closedChanged ? peekEarlierPages(sessionId) : null;
+    if (primed) {
+      setView(viewFromPrimed(sessionId, primed, partIndexFor));
+      return () => {
+        generation.current += 1;
+      };
+    }
+    if (sameOwner) {
+      load(void 0, { replace: true, silent: true });
+      return () => {
+        generation.current += 1;
+      };
+    }
+    setView({ sessionId, pages: [], cursor: void 0, loading: true, failed: false, startedAt: null });
     load(void 0);
     return () => {
       generation.current += 1;
@@ -60744,6 +61219,10 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
     const entry = bot !== void 0 ? work.bots?.[bot.id] : room2 !== void 0 ? work.rooms?.[room2.id]?.find((item) => item.self === true) : void 0;
     return entry?.switching === true && entry.folder === true && entry.roomId === void 0 ? entry.since : 0;
   }) ?? 0;
+  const engineSwitching = useWork?.((work) => {
+    const entry = bot !== void 0 ? work.bots?.[bot.id] : void 0;
+    return entry?.switching === true && entry.engine === true && entry.roomId === void 0;
+  }) === true;
   const localWorkKey = useWork?.((work) => {
     if (!running || bot === void 0) return "";
     const entry = work.bots?.[bot.id];
@@ -60776,7 +61255,7 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
   const tools = entries2.filter((entry) => !entry.text).sort((a, b2) => a.at - b2.at);
   const relaying = tools.some((entry) => entry.relay);
   const selected = pickActivity({ tools, localNote, localAt: localSeen.current.at, streaming, streamPaused });
-  const fgVisible = rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room: room2 });
+  const fgVisible = !engineSwitching && rowVisible({ running, streaming, tools: selected ? [selected] : [], relaying, bot, room: room2 });
   const visible = moveAt !== 0 || fgVisible;
   const inputRef = (0, import_react55.useRef)(0);
   const inputAt = Math.max(inputRef.current, pendingInput);
@@ -90605,7 +91084,7 @@ function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, extraMenu
           "div",
           { key: "model", className: "bt-drawer-model" },
           (0, import_react117.createElement)("div", { className: "bt-section-title" }, t("Model")),
-          (0, import_react117.createElement)(ModelMenu, { bot, roster, actions, run: run2, wide: true, inline: true }),
+          (0, import_react117.createElement)(ModelMenu, { bot, roster, actions, run: run2, wide: true, inline: true, allowEngineSwitch: true, disabled: Boolean(roster.readOnly) }),
           modelOf(bot, roster) ? null : (0, import_react117.createElement)("div", { className: "bt-note" }, t("Pick a model and {name} can start.", { name: bot.name }))
         ),
         (0, import_react117.createElement)(PermissionRow, { key: "permission", bot, roster, actions, run: run2 }),
@@ -94170,12 +94649,12 @@ function findSpanFrom(spans, sorted, from) {
 }
 function botMentionRule(bots, { resolve: resolve2 = resolvedMentionSpans, maxCache = DEFAULT_MAX_CACHE } = {}) {
   const named = bots.filter((bot) => bot?.name);
-  const cache = /* @__PURE__ */ new Map();
+  const cache2 = /* @__PURE__ */ new Map();
   const spansFor = (text, time, references, refs) => {
-    const hit = cache.get(text);
+    const hit = cache2.get(text);
     if (hit !== void 0 && hit.time === time && sameReferences(hit.references, references) && sameRefs(hit.refs, refs)) {
-      cache.delete(text);
-      cache.set(text, hit);
+      cache2.delete(text);
+      cache2.set(text, hit);
       return hit;
     }
     const resolved = resolve2(text, named, time, { references, refs });
@@ -94199,9 +94678,9 @@ function botMentionRule(bots, { resolve: resolve2 = resolvedMentionSpans, maxCac
       sorted
     };
     if (maxCache > 0) {
-      if (cache.has(text)) cache.delete(text);
-      else if (cache.size >= maxCache) cache.delete(cache.keys().next().value);
-      cache.set(text, entry);
+      if (cache2.has(text)) cache2.delete(text);
+      else if (cache2.size >= maxCache) cache2.delete(cache2.keys().next().value);
+      cache2.set(text, entry);
     }
     return entry;
   };

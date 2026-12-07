@@ -12,6 +12,7 @@ import { pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-lo
 import { mentionableBots } from '../../../ds-bot/src/client/user-message.js'
 import { AgentEmptyHero } from './classic-sidebar.js'
 import { SessionTranscript, UserAttachments, useSessionFollow } from './session-chat.js'
+import { isBareHandoffTurn } from './session-transcript.js'
 import { resolveSubagentCatalog } from './subagent-job-tool-views.js'
 import { SubagentLineageBar } from './subagent-viewer.js'
 import { UserMessageText } from './user-text.js'
@@ -704,12 +705,21 @@ export const Transcript = memo(function Transcript({
     onUserMessage: viewingSubagent ? undefined : onSessionUser,
     onClassicStats: viewingSubagent ? undefined : classicData?.onStats,
     keep,
+    ownerKey: !isRoom && !viewingSubagent && bot ? bot.id : null,
+    preloadEarlier: !isRoom && !viewingSubagent && typeof actions?.earlier === 'function' ? actions.earlier : null,
   })
   useEffect(() => {
     if (!viewingSubagent) classicData?.setCursor(dmChat.log.cursor)
   }, [classicData, viewingSubagent, dmChat.log.cursor])
 
-  const dmWriting = !isRoom && dmChat.log.writing !== null
+  const dmDisplaySessionId = dmChat.displaySessionId ?? viewedSessionId
+  const dmWritingHidden = !isRoom
+    && dmChat.log.writing !== null
+    && (
+      (roster?.exchangeTurns && dmDisplaySessionId ? isHiddenTurn(roster, dmDisplaySessionId, dmChat.log.writing.turn) : false)
+      || isBareHandoffTurn(dmChat.log, dmChat.log.writing.turn)
+    )
+  const dmWriting = !isRoom && dmChat.log.writing !== null && !dmWritingHidden
   useEffect(() => {
     onWritingChange?.(dmWriting)
   }, [dmWriting, onWritingChange])
@@ -725,7 +735,7 @@ export const Transcript = memo(function Transcript({
   // While a DM reply streams text through `api/bot/session`, mark it live with its
   // cumulative text length so `ActivityIndicator` yields immediately and recovers
   // cleanly when streaming resumes after a subagent wait pause.
-  const dmWritingBlocks = isRoom ? [] : writingBlocks(dmChat.log)
+  const dmWritingBlocks = isRoom || dmWritingHidden ? [] : writingBlocks(dmChat.log)
   let dmWritingTextLen = 0
   for (const block of dmWritingBlocks) {
     if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
@@ -1176,7 +1186,7 @@ export const Transcript = memo(function Transcript({
             ? h(MemoChatRows, { items: visibleRoomItems, sessionId, roster, actions, useUi: hooks.useUi, clock: true, renderUserAttachments: renderRoomUserAttachments, renderUserText: renderRoomUserText })
             : h(SessionTranscript, {
               log: dmChat.log,
-              sessionId: viewedSessionId,
+              sessionId: dmChat.displaySessionId ?? viewedSessionId,
               parent: viewingSubagent?.parentSessionId,
               mode: viewingSubagent?.mode,
               ancestors: subagentAncestors,

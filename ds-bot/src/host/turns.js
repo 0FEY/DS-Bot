@@ -1213,12 +1213,31 @@ export function install(rt) {
     }
   }
 
+  // Bare silent handoff ack turns (new part receiving a handoff package while idle)
+  // and idle engine switches should not surface as active "working" turns in the UI.
+  const isQuietHandoff = entry => entry?.quietHandoffPending === true
+    || (entry?.info?.handoff === true && entry.info.resume !== true && entry.answers !== true)
+  const isQuietEngineSwitch = job => job?.engine === true && job.resume !== true && job.folder !== true
+  const hasQuietEngineSwitchFor = (sessionId) => {
+    const owner = rt.groupOwners.get(sessionId)
+    const botId = owner?.botId ?? rt.chatOwners.get(sessionId)
+    if (botId === undefined) return false
+    for (const job of rt.switchJobs()) {
+      if (isQuietEngineSwitch(job) && job.botId === botId && (job.roomId ?? undefined) === (owner?.roomId ?? undefined)) {
+        return true
+      }
+    }
+    return false
+  }
+
   const activityView = () => {
     const merged = {}
     for (const [id, value] of Object.entries(activity)) {
+      if (isQuietHandoff(live.get(id))) continue
       if (!rt.groupOwners.has(id) && !rt.taskOwners?.has(id)) merged[rt.chatOwners.get(id) ?? id] = value
     }
     for (const [id, value] of Object.entries(activity)) {
+      if (isQuietHandoff(live.get(id))) continue
       const owner = rt.groupOwners.get(id)
       if (owner !== undefined) merged[owner.botId] ??= value
     }
@@ -1229,6 +1248,7 @@ export function install(rt) {
       if (botId !== undefined) merged[botId] ??= 'working'
     }
     for (const job of rt.switchJobs()) {
+      if (isQuietEngineSwitch(job)) continue
       if (job.roomId === undefined) merged[job.botId] = 'thinking'
       else merged[job.botId ?? job.roomId] ??= 'thinking'
     }
@@ -1264,7 +1284,7 @@ export function install(rt) {
   const workView = () => {
     const bots = {}
     for (const [id, entry] of live) {
-      if (entry.turn === undefined || rt.taskOwners?.has(id)) continue
+      if (entry.turn === undefined || rt.taskOwners?.has(id) || isQuietHandoff(entry)) continue
       const owner = rt.groupOwners.get(id)
       const botId = owner?.botId ?? rt.chatOwners.get(id)
       if (botId === undefined || (owner !== undefined && bots[botId] !== undefined)) continue
@@ -1279,8 +1299,8 @@ export function install(rt) {
       bots[botId] = { ...sub, ...(owner ? { roomId: owner.roomId } : {}) }
     }
     for (const job of rt.switchJobs()) {
-      if (job.botId === undefined) continue
-      const work = { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.roomId ? { roomId: job.roomId } : {}) }
+      if (job.botId === undefined || isQuietEngineSwitch(job)) continue
+      const work = { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.engine === true ? { engine: true } : {}), ...(job.roomId ? { roomId: job.roomId } : {}) }
       if (job.roomId === undefined) bots[job.botId] = work
       else bots[job.botId] ??= work
     }
@@ -1288,7 +1308,7 @@ export function install(rt) {
   }
 
   const turnsView = () => Object.fromEntries([...live]
-    .filter(([, entry]) => entry.turn !== undefined && entry.since !== undefined)
+    .filter(([, entry]) => entry.turn !== undefined && entry.since !== undefined && !isQuietHandoff(entry))
     .map(([id, entry]) => [id, entry.since]))
 
   const steeredView = () => Object.fromEntries([...live]
@@ -1305,7 +1325,7 @@ export function install(rt) {
     }
     for (const [id, entry] of live) {
       const owner = rt.groupOwners.get(id)
-      if (entry.turn !== undefined && owner !== undefined) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry, id) })
+      if (entry.turn !== undefined && owner !== undefined && !isQuietHandoff(entry)) add(owner.roomId, owner.botId, { since: entry.since, ...doingOf(entry, id) })
     }
     for (const [id] of subagentsByParent) {
       const owner = rt.groupOwners.get(id)
@@ -1316,7 +1336,7 @@ export function install(rt) {
       add(item.roomId, item.botId, { since: item.task.startedAt, tool: 'task', ...(item.task.title ? { note: item.task.title.slice(0, 120) } : {}) })
     }
     for (const job of rt.switchJobs()) {
-      if (job.roomId !== undefined) add(job.roomId, job.botId, { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.botId === undefined ? { self: true } : {}) })
+      if (job.roomId !== undefined && !isQuietEngineSwitch(job)) add(job.roomId, job.botId, { since: job.since, switching: true, ...(job.folder === true ? { folder: true } : {}), ...(job.engine === true ? { engine: true } : {}), ...(job.botId === undefined ? { self: true } : {}) })
     }
     return rooms
   }
@@ -1963,10 +1983,12 @@ export function install(rt) {
         // A model that could not be applied before is tried again now that a turn has
         // proved its Session can be reached; the first try may have come too early (#1937).
         if (rt.readOnly?.() === undefined) void rt.retryModel?.(rt.selfOf?.(id))
-        setActivity(id, 'thinking')
+        const quietStart = entry.pending === undefined && entry.carry === undefined && hasQuietEngineSwitchFor(id)
+        if (!quietStart) setActivity(id, 'thinking')
         entry.turn = event.data.turn
         recordTurn(id, event.data?.turn)
         entry.since = event.time ?? Date.now()
+        entry.quietHandoffPending = quietStart
         entry.texts = []
         entry.shown = 0
         entry.local = false
@@ -2004,6 +2026,7 @@ export function install(rt) {
           entry.pendingText = undefined
           entry.pendingImages = undefined
           entry.pendingFiles = undefined
+          if (isQuietHandoff(entry)) setActivity(id, undefined)
         }
         if (entry.carry !== undefined) {
           const carry = entry.carry
@@ -2115,16 +2138,21 @@ export function install(rt) {
           && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
           entry.opened = true
         }
-        if (entry.turn !== undefined) entry.hadUserMessage = true
+        if (entry.turn !== undefined) {
+          entry.hadUserMessage = true
+          entry.quietHandoffPending = false
+        }
         if (entry.turn !== undefined && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === SOURCE_KIND)) {
           if (bare(source)) {
             if (entry.answers) break
+            setActivity(id, undefined)
           } else {
             entry.answers = true
             if (bare(entry.info)) {
               unmarkExchangeTurn(id, entry.turn)
               entry.info = undefined
             }
+            if (activity[id] === undefined) setActivity(id, 'thinking')
           }
         }
         if (source?.kind === SOURCE_KIND && source.role === 'post' && rt.roomOf(id)) {
@@ -2363,6 +2391,7 @@ export function install(rt) {
         break
       }
       case 'turn/end': {
+        entry.quietHandoffPending = false
         setActivity(id, undefined)
         const cut = entry.cut
         entry.cut = undefined

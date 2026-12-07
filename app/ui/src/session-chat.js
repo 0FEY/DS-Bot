@@ -8,6 +8,7 @@ import { createElement as h, Fragment, memo, startTransition, useCallback, useEf
 import { call } from '../../../ds-bot/src/client/api.js'
 import { BtwTurnTail } from '../../../ds-bot/src/client/btw.js'
 import { AgentActivityRow, Bubbles, EarlierParts, NewDivider, PartLine, ThinkingRow, ToolCell, isBotTool, unseenSince } from '../../../ds-bot/src/client/cells.js'
+import { primeEarlierPages } from '../../../ds-bot/src/client/earlier-cache.js'
 import { ChangesCard } from '../../../ds-bot/src/client/changes-card.js'
 import { MarkdownText, fileExtension, fileSizeText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { JsonBlock } from './json-block.js'
@@ -212,7 +213,9 @@ function reasoningStartFrom(log, existing, now) {
  * Follows one Bot's current Session via `api/bot/session` and pages older records
  * via `session-page`, keeping `SessionLog` in sync across reconnects and read-only updates.
  */
-export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readOnly, readOnlyUpdatedAt, onUserMessage, onClassicStats, keep, openFollow = openSessionFollow }) {
+const ROLLOVER_PRELOAD_TIMEOUT_MS = 1500
+
+export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readOnly, readOnlyUpdatedAt, onUserMessage, onClassicStats, keep, openFollow = openSessionFollow, ownerKey = null, preloadEarlier = null }) {
   const localCacheRef = useRef(null)
   const cacheKey = enabled && sessionId ? `${sessionId}\0${parent ?? ''}\0${mode ?? ''}` : ''
   const [state, setState] = useState(() => {
@@ -220,6 +223,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     if (cached) {
       return {
         log: cached.log,
+        displaySessionId: sessionId,
         thinkingAt: cached.thinkingAt,
         loading: false,
         paging: false,
@@ -233,6 +237,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     }
     return {
       log: emptyLog(),
+      displaySessionId: sessionId,
       thinkingAt: {},
       loading: enabled,
       paging: false,
@@ -257,12 +262,16 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
   const resyncRef = useRef(false)
   const seenUserSeqsRef = useRef(new Set())
   const readOnlyUpdatedAtRef = useRef(readOnlyUpdatedAt)
+  const prevTargetRef = useRef({ ownerKey, sessionId })
+  const holdingRolloverRef = useRef(false)
   const onUserRef = useRef(onUserMessage)
   onUserRef.current = onUserMessage
   const openFollowRef = useRef(openFollow)
   openFollowRef.current = openFollow
   const feedRef = useRef(feed)
   feedRef.current = feed
+  const preloadEarlierRef = useRef(preloadEarlier)
+  preloadEarlierRef.current = preloadEarlier
 
   useEffect(() => {
     const myGen = ++genRef.current
@@ -274,6 +283,18 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     const cache = getSessionLogCache(feedRef.current, localCacheRef)
     const key = enabled && sessionId ? `${sessionId}\0${parent ?? ''}\0${mode ?? ''}` : ''
     const cached = key ? readCachedSessionLog(cache, key) : null
+    const prevTarget = prevTargetRef.current
+    const sameOwnerRollover = Boolean(
+      enabled
+      && sessionId
+      && ownerKey
+      && prevTarget.ownerKey === ownerKey
+      && prevTarget.sessionId
+      && prevTarget.sessionId !== sessionId
+      && !cached,
+    )
+    prevTargetRef.current = { ownerKey, sessionId }
+    holdingRolloverRef.current = sameOwnerRollover
     const initialLog = cached ? cached.log : emptyLog()
     const initialThinkingAt = cached ? cached.thinkingAt : {}
     const initialQuietSeq = cached ? cached.quietSeq : -1
@@ -283,31 +304,60 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
     quietSeqRef.current = initialQuietSeq
     flushFramesRef.current = null
     reopenFollowRef.current = null
-    setState(current => (
-      current.log === initialLog
-      && current.thinkingAt === initialThinkingAt
-      && current.loading === (cached ? false : enabled)
-      && !current.paging
-      && !current.failed
-      && !current.pageFailed
-      && current.terminalError === null
-      && !current.historyReloaded
-      && current.quietSeq === initialQuietSeq
-      && current.reloadEpoch === 0
-        ? current
-        : {
-          log: initialLog,
-          thinkingAt: initialThinkingAt,
-          loading: cached ? false : enabled,
-          paging: false,
-          failed: false,
-          pageFailed: false,
-          terminalError: null,
-          historyReloaded: false,
-          quietSeq: initialQuietSeq,
-          reloadEpoch: 0,
+    let rolloverPreloadDone = !sameOwnerRollover
+    let rolloverPreloadPromise = null
+    if (sameOwnerRollover && typeof preloadEarlierRef.current === 'function') {
+      const preload = preloadEarlierRef.current
+      const preloadPages = async () => {
+        const entries = []
+        let cursor
+        let itemCount = 0
+        for (let i = 0; i < 3; i += 1) {
+          const page = await Promise.resolve(preload(sessionId, cursor, true))
+          if (!page) break
+          entries.push({ page, cursorUsed: cursor })
+          itemCount += Array.isArray(page.items) ? page.items.length : 0
+          cursor = page.cursor
+          if (!cursor || itemCount >= 12) break
         }
-    ))
+        if (entries.length > 0) primeEarlierPages(sessionId, entries)
+      }
+      rolloverPreloadPromise = Promise.race([
+        preloadPages().catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, ROLLOVER_PRELOAD_TIMEOUT_MS)),
+      ]).finally(() => { rolloverPreloadDone = true })
+    } else {
+      rolloverPreloadDone = true
+    }
+    if (!sameOwnerRollover) {
+      setState(current => (
+        current.log === initialLog
+        && current.displaySessionId === sessionId
+        && current.thinkingAt === initialThinkingAt
+        && current.loading === (cached ? false : enabled)
+        && !current.paging
+        && !current.failed
+        && !current.pageFailed
+        && current.terminalError === null
+        && !current.historyReloaded
+        && current.quietSeq === initialQuietSeq
+        && current.reloadEpoch === 0
+          ? current
+          : {
+            log: initialLog,
+            displaySessionId: sessionId,
+            thinkingAt: initialThinkingAt,
+            loading: cached ? false : enabled,
+            paging: false,
+            failed: false,
+            pageFailed: false,
+            terminalError: null,
+            historyReloaded: false,
+            quietSeq: initialQuietSeq,
+            reloadEpoch: 0,
+          }
+      ))
+    }
     if (!enabled || !sessionId) return undefined
 
     const fillGap = async (myGapGen, prevLastSeq, openingFirstSeq, snapshotCursor, snapshotHasMore) => {
@@ -494,40 +544,61 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
           break
         }
       }
-      const committedLog = logRef.current
-      const now = Date.now()
-      const nextCursor = Number.isFinite(committedLog.cursor) ? committedLog.cursor : -1
-      setState((current) => {
-        const nextThinkingAt = reasoningStartFrom(committedLog, current.thinkingAt, now)
-        const nextHistoryReloaded = current.historyReloaded || anyReloaded
-        const nextReloadEpoch = anyReloaded ? current.reloadEpoch + 1 : current.reloadEpoch
-        const nextQuietSeq = anyReloaded
-          ? Math.max(0, nextCursor)
-          : (anySnapshot ? Math.max(current.quietSeq, nextCursor) : current.quietSeq)
-        thinkingAtRef.current = nextThinkingAt
-        quietSeqRef.current = nextQuietSeq
-        if (
-          current.log === committedLog
-          && current.thinkingAt === nextThinkingAt
-          && !current.loading
-          && !current.failed
-          && current.terminalError === null
-          && current.historyReloaded === nextHistoryReloaded
-          && current.reloadEpoch === nextReloadEpoch
-          && current.quietSeq === nextQuietSeq
-        ) return current
-        return {
-          ...current,
-          log: committedLog,
-          thinkingAt: nextThinkingAt,
-          loading: false,
-          failed: false,
-          terminalError: null,
-          historyReloaded: nextHistoryReloaded,
-          reloadEpoch: nextReloadEpoch,
-          quietSeq: nextQuietSeq,
+      const commitLogState = () => {
+        const committedLog = logRef.current
+        const now = Date.now()
+        const nextCursor = Number.isFinite(committedLog.cursor) ? committedLog.cursor : -1
+        setState((current) => {
+          const nextThinkingAt = reasoningStartFrom(committedLog, current.thinkingAt, now)
+          const nextHistoryReloaded = current.historyReloaded || anyReloaded
+          const nextReloadEpoch = anyReloaded ? current.reloadEpoch + 1 : current.reloadEpoch
+          const nextQuietSeq = anyReloaded
+            ? Math.max(0, nextCursor)
+            : (anySnapshot ? Math.max(current.quietSeq, nextCursor) : current.quietSeq)
+          thinkingAtRef.current = nextThinkingAt
+          quietSeqRef.current = nextQuietSeq
+          if (
+            current.log === committedLog
+            && current.displaySessionId === sessionId
+            && current.thinkingAt === nextThinkingAt
+            && !current.loading
+            && !current.failed
+            && current.terminalError === null
+            && current.historyReloaded === nextHistoryReloaded
+            && current.reloadEpoch === nextReloadEpoch
+            && current.quietSeq === nextQuietSeq
+          ) return current
+          return {
+            ...current,
+            log: committedLog,
+            displaySessionId: sessionId,
+            thinkingAt: nextThinkingAt,
+            loading: false,
+            failed: false,
+            terminalError: null,
+            historyReloaded: nextHistoryReloaded,
+            reloadEpoch: nextReloadEpoch,
+            quietSeq: nextQuietSeq,
+          }
+        })
+      }
+      if (holdingRolloverRef.current) {
+        if (!openedRef.current) {
+          if (needReopen) reopenFollow()
+          return
         }
-      })
+        if (!rolloverPreloadDone && rolloverPreloadPromise) {
+          void rolloverPreloadPromise.then(() => {
+            if (genRef.current !== myGen || !holdingRolloverRef.current) return
+            holdingRolloverRef.current = false
+            commitLogState()
+          })
+          if (needReopen) reopenFollow()
+          return
+        }
+        holdingRolloverRef.current = false
+      }
+      commitLogState()
       if (needReopen) reopenFollow()
     }
     flushFramesRef.current = flushFrames
@@ -601,15 +672,18 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
           || data?.code === 'bot/invalid'
           || data?.code === 'bot/stale'
           || data?.code === 'bot/stream-overflow'
+        holdingRolloverRef.current = false
         setState(current => ({
           ...current,
+          displaySessionId: sessionId,
           loading: false,
           failed: !terminal && !openedRef.current,
           terminalError: terminal ? data : current.terminalError,
         }))
       } else if (event === 'lost') {
         if (pendingFrames.length > 0) flushFrames()
-        setState(current => (openedRef.current ? current : { ...current, failed: true, loading: false }))
+        holdingRolloverRef.current = false
+        setState(current => (openedRef.current ? current : { ...current, displaySessionId: sessionId, failed: true, loading: false }))
       }
     }
     const prefetched = openFollowRef.current === openSessionFollow && !onClassicStats
@@ -649,7 +723,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
       if (!parent) onClassicStats?.(null)
       if (followRef.current === handle) followRef.current = null
     }
-  }, [sessionId, parent, mode, enabled, onClassicStats])
+  }, [sessionId, parent, mode, enabled, onClassicStats, ownerKey])
 
   // Read-only windows only receive the opening snapshot from DSH (host/session-follow.js):
   // reopen when the team live feed reports a revision/unresumed reconnect, or when the
@@ -712,6 +786,7 @@ export function useSessionFollow({ sessionId, parent, mode, enabled, feed, readO
 
   return {
     log: state.log,
+    displaySessionId: state.displaySessionId,
     loading: state.loading,
     paging: state.paging,
     failed: state.failed,
@@ -1675,13 +1750,17 @@ function renderTranscriptRows({
 }) {
   const seenTurnSpeaker = new Set(initialSpeakers)
   let prevTime = initialPrevTime
+  let usedStableEarlierKey = false
 
   return rows.flatMap((row) => {
     if (row.kind === 'part-start') {
       prevTime = undefined
+      const earlierKey = !usedStableEarlierKey
+        ? (usedStableEarlierKey = true, `earlier-parts:${bot?.id ?? sessionId}`)
+        : row.key
       return [canLoadEarlierParts
         ? h(EarlierParts, {
-          key: row.key,
+          key: earlierKey,
           sessionId,
           roster,
           actions,
@@ -2302,7 +2381,7 @@ export function SessionTranscript({
 
   return [
     ...(showTopEarlierParts ? [h(EarlierParts, {
-      key: `earlier-parts:${sessionId}`,
+      key: `earlier-parts:${bot?.id ?? sessionId}`,
       sessionId,
       roster,
       actions,
