@@ -120,12 +120,19 @@ test('leaving the chat removes the place made for a blank Session', () => {
 test('an approval takeover leaves the card under its call, else draws one that answers DSH', () => {
   const view = world()
   const answers = []
-  const matched = { key: 'ask-1', toolName: 'bash', reason: 'writes outside', answerable: true, answer: choice => answers.push(choice) }
-  const drawn = view.TranscriptApproval({ matched, sessionId: 's1', useCards: read => read({ s1: { 'approval:a': 1 } }) })
+  const matched = { key: 'ask-1', callId: 'call-1', toolName: 'bash', reason: 'writes outside', answerable: true, answer: choice => answers.push(choice) }
+  const shown = cards => read => read({ s1: cards })
+  const drawn = view.TranscriptApproval({ matched, sessionId: 's1', useCards: shown({ 'approval-call:call-1': 1 }) })
   assert.equal(drawn.props.className, 'bt-takeover')
   assert.equal(drawn.props.children, null, 'nothing is drawn a second time')
 
-  const alone = view.TranscriptApproval({ matched, sessionId: 's1', useCards: read => read({ s1: { 'approval:a': 0 } }) })
+  // Another call's card, or an ask without a call, never hides this one
+  for (const ask of [matched, { ...matched, callId: undefined }]) {
+    const other = view.TranscriptApproval({ matched: ask, sessionId: 's1', useCards: shown({ 'approval:a': 1, 'approval-call:call-2': 1, 'approval-call:undefined': 1 }) })
+    assert.notEqual(other.props.children, null)
+  }
+
+  const alone = view.TranscriptApproval({ matched, sessionId: 's1', useCards: shown({ 'approval-call:call-1': 0 }) })
   const card = alone.props.children.props.children.props.children
   assert.equal(card.type, 'approval-card')
   card.props.actions.answerApproval('ask-1', 'allow')

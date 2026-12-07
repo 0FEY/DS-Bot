@@ -47749,6 +47749,7 @@ function alwaysAllowScopeLabel(alwaysAllow) {
 
 // src/client/approval-match.js
 var approvalCardKey = (id) => `approval:${id}`;
+var approvalCallKey = (callId) => `approval-call:${callId}`;
 function matchCallApprovals(approvals, { sessionId = null, botId = null, callId = null, turn = void 0 } = {}) {
   if (!Array.isArray(approvals) || approvals.length === 0 || !callId || !sessionId) return [];
   return approvals.filter((entry) => {
@@ -47957,15 +47958,15 @@ function InlineToolApprovals({
   readOnly = false
 }) {
   const list = Array.isArray(approvals) ? approvals : [];
-  const idsKey = list.map((entry) => entry.id).join("\0");
+  const shownKey = JSON.stringify(list.flatMap((entry) => [approvalCardKey(entry.id), ...entry.callId ? [approvalCallKey(entry.callId)] : []]));
   (0, import_react29.useLayoutEffect)(() => {
-    if (!sessionId || !idsKey || typeof actions?.noteCards !== "function") return void 0;
-    const keys = idsKey.split("\0").map(approvalCardKey);
+    const keys = JSON.parse(shownKey);
+    if (!sessionId || keys.length === 0 || typeof actions?.noteCards !== "function") return void 0;
     actions.noteCards(sessionId, keys, 1);
     return () => {
       actions.noteCards(sessionId, keys, -1);
     };
-  }, [actions, sessionId, idsKey]);
+  }, [actions, sessionId, shownKey]);
   if (list.length === 0) return null;
   return list.map((entry) => (0, import_react29.createElement)(
     "div",
@@ -56165,7 +56166,7 @@ function AddMenu({ actions, run: run2, initialKind = null, onCancel = null, read
     )
   );
 }
-var literal = (text) => String(text ?? "").replace(/[\\`*_{}[\]()#+\-.!|<>~&@:]/g, "\\$&");
+var literal = (text) => String(text ?? "").replace(/[\\`*_{}#+\-.!|<>~&@:$]/g, "\\$&").replaceAll("[", "&#91;").replaceAll("]", "&#93;");
 var MailIcon = () => (0, import_react47.createElement)(
   "svg",
   { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -57923,7 +57924,7 @@ function BtwCardView({ card, compact: compact2 = false, sessionId, actions, onDe
         import_react52.Fragment,
         null,
         when3 !== void 0 ? (0, import_react52.createElement)("time", { className: "bt-btw-time", dateTime: new Date(when3).toISOString() }, messageClock(when3)) : null,
-        answering ? (0, import_react52.createElement)("span", { className: "bt-shimmer" }, t("Answering…")) : null,
+        answering ? (0, import_react52.createElement)("span", { className: "bt-btw-status" }, (0, import_react52.createElement)("span", { className: "bt-shimmer" }, t("Answering…"))) : null,
         card.status === "cancelled" ? (0, import_react52.createElement)("span", { className: "bt-btw-status" }, t("Cancelled")) : null,
         (0, import_react52.createElement)("button", {
           type: "button",
@@ -95433,7 +95434,7 @@ function TranscriptQuestion(props) {
   return takeover((0, import_react129.createElement)(QuestionCard, props));
 }
 function TranscriptApproval({ matched, sessionId, useCards, resolveReason }) {
-  const drawn = useCards?.((map) => Object.entries(map?.[sessionId] ?? {}).some(([key, count]) => count > 0 && key.startsWith(approvalCardKey("")))) ?? false;
+  const drawn = useCards?.((map) => Boolean(matched.callId) && (map?.[sessionId]?.[approvalCallKey(matched.callId)] ?? 0) > 0) ?? false;
   const answerApproval = (0, import_react129.useCallback)((_id, choice) => matched.answer(choice === "allow" ? "allowed-once" : "rejected"), [matched]);
   if (drawn) return takeover(null);
   const reason = matched.displayReason === void 0 ? matched.reason : resolveReason?.(matched.displayReason);
@@ -97386,11 +97387,14 @@ ${rules.join("\n")}` : rules.join("\n");
       inject: face,
       select: (owner) => owner.pendingInteraction?.kind === "question" ? owner.pendingInteraction : null
     }, TranscriptQuestion),
-    () => shadow("conversation.composer", {
-      priority: BOT_PRIORITY,
+    // Just ahead of DSH's approval panel (priority 1): its other takeovers, such as a
+    // read-only record, still come first
+    () => ctx.slots.inject("conversation.composer", () => ctx.slots.register({
+      name: "conversation.composer",
+      priority: 0.5,
       inject: () => ({ ...face(), resolveReason: (reason) => ctx.get("locale")?.resolveText?.(reason) }),
       select: (owner) => owner.pendingInteraction?.kind === "approval" ? owner.pendingInteraction : null
-    }, TranscriptApproval),
+    }, pinActions(TranscriptApproval))),
     // The only entry above the input, and it draws nothing there: it reuses the shell's
     // queue cell (whose own list would show the team's relayed mail, #663) and moves the
     // queued sends and every waiting request card to the end of the transcript.

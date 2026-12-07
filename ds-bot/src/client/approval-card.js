@@ -5,7 +5,7 @@
 // as the Computer Use app-access card (AppAccessCard).
 import { createElement as h, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
-import { approvalCardKey } from './approval-match.js'
+import { approvalCallKey, approvalCardKey } from './approval-match.js'
 import { isImeComposing } from './enter-key.js'
 import { hostText, t } from './i18n.js'
 import { hasEscapeLayer } from './overlay-hooks.js'
@@ -235,13 +235,13 @@ export function InlineToolApprovals({
   readOnly = false,
 }) {
   const list = Array.isArray(approvals) ? approvals : []
-  const idsKey = list.map(entry => entry.id).join('\0')
+  const shownKey = JSON.stringify(list.flatMap(entry => [approvalCardKey(entry.id), ...(entry.callId ? [approvalCallKey(entry.callId)] : [])]))
   useLayoutEffect(() => {
-    if (!sessionId || !idsKey || typeof actions?.noteCards !== 'function') return undefined
-    const keys = idsKey.split('\0').map(approvalCardKey)
+    const keys = JSON.parse(shownKey)
+    if (!sessionId || keys.length === 0 || typeof actions?.noteCards !== 'function') return undefined
     actions.noteCards(sessionId, keys, 1)
     return () => { actions.noteCards(sessionId, keys, -1) }
-  }, [actions, sessionId, idsKey])
+  }, [actions, sessionId, shownKey])
   if (list.length === 0) return null
   return list.map(entry => h('div', { key: entry.id, className: 'bt-q-inline' },
     h(ToolApprovalCard, {

@@ -63,7 +63,7 @@ export function BtwCardView({ card, compact = false, sessionId, actions, onDelet
     h('span', { className: 'bt-btw-q' }, question)),
     badge: h(Fragment, null,
       when !== undefined ? h('time', { className: 'bt-btw-time', dateTime: new Date(when).toISOString() }, messageClock(when)) : null,
-      answering ? h('span', { className: 'bt-shimmer' }, t('Answering…')) : null,
+      answering ? h('span', { className: 'bt-btw-status' }, h('span', { className: 'bt-shimmer' }, t('Answering…'))) : null,
       card.status === 'cancelled' ? h('span', { className: 'bt-btw-status' }, t('Cancelled')) : null,
       h('button', {
         type: 'button', className: 'bt-icon-btn bt-btw-delete', disabled: deleting,

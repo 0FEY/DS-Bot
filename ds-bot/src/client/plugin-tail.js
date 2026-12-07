@@ -1,7 +1,7 @@
 // The DSH plugin's side of the transcript tail. Never imported by the desktop app.
 import { createElement as h, useCallback } from 'react'
 import { ToolApprovalCard } from './approval-card.js'
-import { approvalCardKey } from './approval-match.js'
+import { approvalCallKey } from './approval-match.js'
 import { SessionQueueTail } from './queue-card.js'
 import { QuestionCard } from './questions.js'
 import { IntoTranscript, RequestTail } from './transcript-tail.js'
@@ -38,8 +38,8 @@ export function TranscriptQuestion(props) {
 // The approval card is the one drawn under its tool call. When no call on screen has one,
 // this card stands at the end of the chat and answers DSH's request itself.
 export function TranscriptApproval({ matched, sessionId, useCards, resolveReason }) {
-  const drawn = useCards?.(map => Object.entries(map?.[sessionId] ?? {})
-    .some(([key, count]) => count > 0 && key.startsWith(approvalCardKey('')))) ?? false
+  // Only the card of this very call stands in; any doubt draws the card here too
+  const drawn = useCards?.(map => Boolean(matched.callId) && (map?.[sessionId]?.[approvalCallKey(matched.callId)] ?? 0) > 0) ?? false
   const answerApproval = useCallback((_id, choice) => matched.answer(choice === 'allow' ? 'allowed-once' : 'rejected'), [matched])
   if (drawn) return takeover(null)
   const reason = matched.displayReason === undefined ? matched.reason : resolveReason?.(matched.displayReason)

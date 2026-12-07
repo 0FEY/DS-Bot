@@ -1296,11 +1296,14 @@ export function apply(ctx) {
       inject: face,
       select: owner => (owner.pendingInteraction?.kind === 'question' ? owner.pendingInteraction : null),
     }, TranscriptQuestion),
-    () => shadow('conversation.composer', {
-      priority: BOT_PRIORITY,
+    // Just ahead of DSH's approval panel (priority 1): its other takeovers, such as a
+    // read-only record, still come first
+    () => ctx.slots.inject('conversation.composer', () => ctx.slots.register({
+      name: 'conversation.composer',
+      priority: 0.5,
       inject: () => ({ ...face(), resolveReason: reason => ctx.get('locale')?.resolveText?.(reason) }),
       select: owner => (owner.pendingInteraction?.kind === 'approval' ? owner.pendingInteraction : null),
-    }, TranscriptApproval),
+    }, pinActions(TranscriptApproval))),
     // The only entry above the input, and it draws nothing there: it reuses the shell's
     // queue cell (whose own list would show the team's relayed mail, #663) and moves the
     // queued sends and every waiting request card to the end of the transcript.

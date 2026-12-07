@@ -3,6 +3,8 @@
 // under their call while ApprovalTail / HeaderPill stay quiet for inline cards.
 
 export const approvalCardKey = id => `approval:${id}`
+// The DSH shell names a pending approval by its tool call, never by the id above
+export const approvalCallKey = callId => `approval-call:${callId}`
 
 export function matchCallApprovals(approvals, { sessionId = null, botId = null, callId = null, turn = undefined } = {}) {
   if (!Array.isArray(approvals) || approvals.length === 0 || !callId || !sessionId) return []
