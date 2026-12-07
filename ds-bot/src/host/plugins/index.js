@@ -853,8 +853,8 @@ export function install(rt) {
       // A bare `dsh:` id with neither a catalog/custom/snapshot entry nor an installed
       // bundle resolves to nothing: there is no plugin to consent to.
       if (!entry && !bundle) return null
-      const retired = !entry ? findRetiredSlotBundle(bundle?.name ?? pkgName) : null
-      const resolvedSlot = slot ?? retired?.slot
+      const retired = findRetiredSlotBundle(bundle?.name ?? pkgName)
+      const resolvedSlot = slot ?? entry?.slot ?? retired?.slot
       return { activationKind: 'dsh', entry, bundle, ...(resolvedSlot ? { slot: resolvedSlot } : {}) }
     }
     return null
@@ -2142,6 +2142,16 @@ function oversizedConsentMessage(hashError) {
       ...Object.values(store.snapshots),
       ...RETIRED_CATALOG_SLOT_BUNDLES,
     ].filter(e => e?.slot && e.kind === 'dsh')
+    // Prefixes belonging to an active plain DSH slot bundle (not pending restart) must never
+    // be masked by an inactive or disabled sibling alias sharing the same prefixes.
+    const activeDshPrefixes = new Set()
+    for (const entry of slotEntries) {
+      const matched = installedBundlesForEntry(entry)
+      const hasActivePkg = matched.some(b => activeSlotPackages.has(b.name) && !pendingRestartPackages.has(b.name))
+      if (hasActivePkg) {
+        for (const p of cleanPrefixes(entry.toolPrefixes)) activeDshPrefixes.add(p)
+      }
+    }
     for (const entry of slotEntries) {
       const matched = installedBundlesForEntry(entry)
       const fallbackPkg = entry.install?.packageName ?? entry.packageName
@@ -2151,7 +2161,9 @@ function oversizedConsentMessage(hashError) {
       for (const pkg of pkgs) {
         const isPendingRestart = pendingRestartPackages.has(pkg)
         if (!activeSlotPackages.has(pkg) || isPendingRestart) {
-          for (const p of cleanPrefixes(entry.toolPrefixes)) prefixes.add(p)
+          for (const p of cleanPrefixes(entry.toolPrefixes)) {
+            if (!activeDshPrefixes.has(p)) prefixes.add(p)
+          }
         }
       }
     }
@@ -2159,7 +2171,9 @@ function oversizedConsentMessage(hashError) {
     // 3. Mask knownPrefixes of removed or disabled DSH bundles waiting for restart.
     for (const [pkg, list] of Object.entries(store.knownPrefixes)) {
       if (!activeSlotPackages.has(pkg)) {
-        for (const p of cleanPrefixes(list)) prefixes.add(p)
+        for (const p of cleanPrefixes(list)) {
+          if (!activeDshPrefixes.has(p)) prefixes.add(p)
+        }
       }
     }
 
@@ -2374,9 +2388,16 @@ function oversizedConsentMessage(hashError) {
     const catalogById = new Map(catalogSnapshot.entries.map(e => [e.id, e]))
     const mergedCustom = Object.values(store.custom).map((custom) => {
       const cat = catalogById.get(custom.id)
+      const retired = !cat && custom.kind === 'dsh'
+        ? findRetiredSlotBundle(custom.install?.packageName ?? custom.packageName ?? custom.id.replace(/^dsh:/, ''))
+        : null
+      const base = cat ?? retired
+      if (!base) return { ...custom, custom: true }
+      const slot = custom.slot ?? base.slot ?? null
+      const toolPrefixes = custom.toolPrefixes?.length ? custom.toolPrefixes : base.toolPrefixes
       return cat
-        ? { ...cat, ...custom, slot: custom.slot ?? cat.slot ?? null, install: custom.install ?? cat.install, toolPrefixes: custom.toolPrefixes?.length ? custom.toolPrefixes : cat.toolPrefixes, custom: true }
-        : { ...custom, custom: true }
+        ? { ...cat, ...custom, slot, install: custom.install ?? cat.install, toolPrefixes, custom: true }
+        : { ...custom, slot, category: slot === 'browser' ? 'browser' : (custom.category ?? base.category), toolPrefixes, custom: true }
     })
     const combinedEntries = [
       ...mergedCustom,
@@ -2841,7 +2862,8 @@ function oversizedConsentMessage(hashError) {
     }
 
     let activeTargetId = existingEntry?.id ?? `dsh:${actualPkg}`
-    let desiredSlot = existingEntry?.slot ?? null
+    const retiredInstallMatch = findRetiredSlotBundle(actualPkg)
+    let desiredSlot = existingEntry?.slot ?? retiredInstallMatch?.slot ?? null
     if (customEntry && customEntry.kind === 'dsh') {
       const oldPkg = customEntry.packageName ?? customEntry.id.replace(/^dsh:/, '')
       const nextId = `dsh:${actualPkg}`
@@ -2858,13 +2880,14 @@ function oversizedConsentMessage(hashError) {
       const nextId = `dsh:${actualPkg}`
       const catMatch = findCatalogEntry(nextId, catalogEntries)
       const explicitSlot = customMeta.slot == null || customMeta.slot === '' ? null : String(customMeta.slot).trim().toLowerCase()
-      const metaSlot = explicitSlot ?? catMatch?.slot ?? null
+      const metaSlot = explicitSlot ?? catMatch?.slot ?? retiredInstallMatch?.slot ?? null
       const metaCat = String(customMeta.category ?? (metaSlot === 'browser' ? 'browser' : (catMatch?.category ?? 'tools'))).trim().toLowerCase()
-      const metaPrefixes = cleanPrefixes(
+      const parsedPrefixes = cleanPrefixes(
         Array.isArray(customMeta.toolPrefixes)
           ? customMeta.toolPrefixes
           : String(customMeta.toolPrefixes ?? '').split(',').map(s => s.trim()),
       )
+      const metaPrefixes = parsedPrefixes.length > 0 ? parsedPrefixes : cleanPrefixes(retiredInstallMatch?.toolPrefixes)
       store.custom[nextId] = {
         id: nextId,
         name: String(customMeta.name ?? '').trim().slice(0, 120) || actualPkg,
@@ -2948,10 +2971,8 @@ function oversizedConsentMessage(hashError) {
     await Promise.all([refreshBundles(), loadCatalogFresh()])
     const store = pluginStore()
     const entry = findKnownEntry(targetId) ?? nativePlugins.get(targetId)
-    const retiredToggleSlot = !entry && targetId.startsWith('dsh:')
-      ? findRetiredSlotBundle(targetId.slice('dsh:'.length))?.slot ?? null
-      : null
-    const toggleSlot = entry?.slot ?? retiredToggleSlot
+    const togglePkg = entry?.install?.packageName ?? entry?.packageName ?? (targetId.startsWith('dsh:') ? targetId.slice('dsh:'.length) : null)
+    const toggleSlot = entry?.slot ?? findRetiredSlotBundle(togglePkg)?.slot ?? null
 
     if (toggleSlot) {
       if (enabled) return setSlot(toggleSlot, targetId)
@@ -3301,7 +3322,8 @@ function oversizedConsentMessage(hashError) {
       const id = `dsh:${packageName}`
       await hydrateCatalog()
       const catMatch = findCatalogEntry(id)
-      const effectiveSlot = rawSlot ?? catMatch?.slot ?? null
+      const retiredMatch = findRetiredSlotBundle(packageName)
+      const effectiveSlot = rawSlot ?? catMatch?.slot ?? retiredMatch?.slot ?? null
       entry = {
         id,
         name,
@@ -3312,7 +3334,7 @@ function oversizedConsentMessage(hashError) {
         ...executionFields,
         ...(replacesList.length > 0 ? { replaces: replacesList } : {}),
         packageName,
-        toolPrefixes,
+        toolPrefixes: toolPrefixes.length > 0 ? toolPrefixes : cleanPrefixes(retiredMatch?.toolPrefixes),
         install: { spec, packageName },
       }
       publicEntry = { ...entry }
