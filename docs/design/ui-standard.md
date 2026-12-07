@@ -288,7 +288,7 @@ Bot 形象色定义在 `inks.js`（均含浅色、深色双值）：
 |---|---|---|
 | **顶部弹窗 / 通知 / 状态胶囊** | `ui/island.js` | `DynamicIsland`、`IslandNotice`、`IslandPod`、`IslandPanel`、`IslandPager` |
 | **所有卡片（请求 / 审批 / 确认 / 表单 / 完成态）** | `ui/card.js`（`view-card.js` 接入 show_view 蓝图） | **`ViewCard`**：全产品唯一卡片。show_view、提问、审批、密钥、连接器、交接、应用授权、暂停、学习提案、经典计划/提问、配 Key 都走它；`raised` 进输入框上方 Dock，`settled` 留在对话里。缺能力就扩展 `ViewCard`，不另造卡片 |
-| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都基于 `ViewCard`）：输入框上方 Dock、群灵动岛、成员详情、收件箱、后台任务都画同一张审批卡，不再各写按钮 |
+| **工具审批 / 应用授权** | `approval-card.js` | `ToolApprovalCard`、`AppAccessCard`（都基于 `ViewCard` 并复用 `.bt-q-list` 选项行范式）：默认内嵌在发起审批的工具调用下（与提问、视图、密钥卡一致），群灵动岛、成员详情、收件箱、后台任务及隐藏轮次兜底共用同一张卡 |
 | **工具折叠行 / Dock 容器** | `ui/card.js` | `CardShell`、`CardDock` |
 | **连续与分档滑块** | `ui/slider.js` | `Slider`（内置弹簧轨迹、键盘、拖拽与重置） |
 | **居中模态对话框** | `ui/dialog.js` | `Dialog`（内置无边框顶栏拖拽带、Escape 栈、焦点陷阱与弹簧升降） |

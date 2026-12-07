@@ -67,7 +67,7 @@ const buttons = (node, found = []) => {
   return found
 }
 
-test('the app-access card orders its buttons Deny, This time, Always, Full access', () => {
+test('the app-access card orders its options This time, Always, Full access, Deny', () => {
   const answered = []
   const actions = { computerAppAnswer: async (id, choice) => { answered.push([id, choice]); return true } }
   const ask = { id: 'a1', sessionId: 'w1', botName: 'Writer', appName: 'Notes' }
@@ -81,8 +81,12 @@ test('the app-access card orders its buttons Deny, This time, Always, Full acces
     return list
   }
   const rendered = findButtons(tree)
-  assert.deepEqual(rendered.map(btn => texts(btn.props?.children).join('')), ['Deny', 'This time', 'Always', 'Full access'])
-  const fullBtn = rendered.find(btn => texts(btn.props?.children).join('') === 'Full access')
+  assert.deepEqual(rendered.map(btn => btn.props?.['data-approval-choice']), ['once', 'always', 'full', 'deny'])
+  assert.ok(texts(rendered[0].props?.children).includes('This time'))
+  assert.ok(texts(rendered[1].props?.children).includes('Always'))
+  assert.ok(texts(rendered[2].props?.children).includes('Full access'))
+  assert.ok(texts(rendered[3].props?.children).includes('Deny'))
+  const fullBtn = rendered.find(btn => btn.props?.['data-approval-choice'] === 'full')
   assert.ok(fullBtn)
   assert.match(fullBtn.props.className, /bt-card-btn-danger/)
   fullBtn.props.onClick()

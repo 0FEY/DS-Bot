@@ -12,6 +12,7 @@ import { ApprovalIslandPod, roomApprovals } from './member-status.js'
 import { Modal } from './dsh-primitives.js'
 import { OverlayBoundary } from './overlay-boundary.js'
 import { hasActiveTodos, TodoIslandPod } from './todo-island.js'
+import { approvalCardKey } from './approval-match.js'
 import { EarlierUserAttachments } from './user-message.js'
 import { IslandNotice, IslandPod } from './ui/island.js'
 import { viewBottom } from './motion.js'
@@ -91,7 +92,7 @@ function followsCleanPart(owner, parts, sessionId) {
   return index > 0 && owner.cleanParts.includes(parts[index - 1])
 }
 
-export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, todos, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
+export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus, useSession, useActivity, useMemoryNews, useTurnClock, useUi, useLive, useWork, useCards, useBrowserHolds, useComputer, useStore, useConversationViews, useConnection, onReconnect, selectView, actions, PendingLearning, todos, dockOwnsForegroundApprovals = false, showCleanHistory = false }) {
   const roster = useRoster(value => value)
   const selectedView = useStore?.(state => state.view)
   const away = useConversationViews?.(views => views.some(view => view.id === selectedView && view.id !== 'chat')) === true
@@ -162,6 +163,7 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
     return list && list.length > 0 ? JSON.stringify(list) : ''
   }) ?? ''
   const roomWork = useMemo(() => (room && roomWorkKey ? JSON.parse(roomWorkKey) : []), [room, roomWorkKey])
+  const shownCards = useCards?.(state => state?.[sessionId])
   const workApprovalsKey = useWork?.(work => {
     const list = work.approvals
     if (!list || list.length === 0) return ''
@@ -173,7 +175,8 @@ export function HeaderPill({ sessionId, useRoster, useSessions, useSessionStatus
       const matched = list.filter(entry => entry.botId === bot.id
         && !entry.roomId
         && entry.answerable !== false
-        && (!dockOwnsForegroundApprovals || Boolean(entry.taskId)))
+        && (!dockOwnsForegroundApprovals || Boolean(entry.taskId))
+        && (Boolean(entry.taskId) || !(shownCards?.[approvalCardKey(entry.id)] > 0)))
       return matched.length > 0 ? JSON.stringify(matched) : ''
     }
     return ''

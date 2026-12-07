@@ -1,10 +1,12 @@
 import { createElement as h } from 'react'
 import { alwaysAllowScopeLabel, cleanApprovalReason, resolveApprovalReason } from '../../../ds-bot/src/client/approval-helpers.js'
 import { matchApprovalShortcut, ToolApprovalCard } from '../../../ds-bot/src/client/approval-card.js'
+import { approvalCardKey } from '../../../ds-bot/src/client/approval-match.js'
 
 export { alwaysAllowScopeLabel, cleanApprovalReason, matchApprovalShortcut, resolveApprovalReason }
 
 const EMPTY_APPROVALS = []
+const NO_CARDS = () => undefined
 
 /**
  * Selects pending foreground DM or Classic Agent tool approvals (excludes group &
@@ -34,17 +36,26 @@ export function foregroundApprovalsOf(approvals, botId, sessionId = null, subage
 }
 
 /**
- * Foreground DM tool approval dock above the composer: the same approval card the
- * island, Inbox and task deck draw, raised, with the Enter / Esc shortcuts.
+ * Fallback composer dock for foreground approvals whose triggering tool call is
+ * not currently rendered inline in the transcript (e.g. hidden/earlier turns).
+ * When the card is drawn inline in chat, `noteCards` hides the dock copy.
  */
-export function ApprovalDock({ botId, sessionId, subagentSessionId = null, useWork, actions, readOnly = false }) {
+export function ApprovalDock({ botId, botName = '', sessionId, subagentSessionId = null, useWork, useCards, actions, readOnly = false }) {
   const approvals = useWork?.(work => work?.approvals) ?? EMPTY_APPROVALS
+  const readCards = useCards ?? NO_CARDS
+  const shown = readCards(state => state?.[sessionId])
+  const shownSub = readCards(state => (subagentSessionId ? state?.[subagentSessionId] : undefined))
   const pending = foregroundApprovalsOf(approvals, botId, sessionId, subagentSessionId)
+    .filter((entry) => {
+      const key = approvalCardKey(entry.id)
+      return !(shown?.[key] > 0 || shownSub?.[key] > 0)
+    })
   if (pending.length === 0) return null
   return h('div', { className: 'dsb-approval-dock', 'data-approval-dock': '' },
     pending.map(entry => h(ToolApprovalCard, {
       key: entry.id,
       approval: entry,
+      botName,
       actions,
       readOnly,
       raised: true,

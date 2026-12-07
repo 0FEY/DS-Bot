@@ -5,6 +5,8 @@
 import { createElement as h, useCallback, useMemo, useState } from 'react'
 import { writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { CheckIcon, ChevronRightIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'
+import { InlineToolApprovals } from '../../../ds-bot/src/client/approval-card.js'
+import { matchCallApprovals } from '../../../ds-bot/src/client/approval-match.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { elapsedLabel } from '../../../ds-bot/src/client/text.js'
 import { clipAnsiSpans, hasAnsiSequence, parseAnsiSpans, renderAnsiSpans } from './ansi.js'
@@ -246,12 +248,21 @@ export function AutoReviewDeniedCard({ callId, toolName, phase, block, useDisclo
 }
 
 function ToolCallBranch({
-  block, cwd, openFile, loadImage, registry, fallback,
+  block, turn, cwd, openFile, loadImage, registry, fallback,
   sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
 }) {
   const callId = block?.callId ?? ''
   const toolName = block?.name || block?.call?.name || ''
   const phase = phaseOf(block)
+  const effectiveTurn = typeof turn === 'number' ? turn : block?.turn
+  const matchedApprovalsKey = hooks?.useWork?.((work) => {
+    const matched = matchCallApprovals(work?.approvals, { sessionId, botId, callId, turn: effectiveTurn })
+    return matched.length > 0 ? JSON.stringify(matched) : ''
+  }) ?? ''
+  const matchedApprovals = useMemo(
+    () => (matchedApprovalsKey ? JSON.parse(matchedApprovalsKey) : []),
+    [matchedApprovalsKey],
+  )
   const ownerProps = {
     useDisclosure: useToolDisclosure,
     callId,
@@ -298,18 +309,33 @@ function ToolCallBranch({
       props: ownerProps,
       fallback: renderFallback,
     })
+  const inlineApprovalNode = matchedApprovals.length > 0
+    ? h(CardErrorBoundary, {
+      name: 'tool-approval-inline',
+      resetKey: `${sessionId ?? ''}:${callId}:${matchedApprovals.map(entry => entry.id).join(',')}`,
+      actions,
+    }, h(InlineToolApprovals, {
+      approvals: matchedApprovals,
+      sessionId,
+      botName: botId ? (roster?.byId?.[botId]?.name ?? roster?.byId?.[sessionId]?.name ?? '') : '',
+      actions,
+      readOnly: Boolean(readOnly),
+    }))
+    : null
   const anchor = {
     className: subCalls.length > 0 ? 'dsb-tool-tree' : 'dsb-tool-wrap',
     'data-bt-anchor-key': callId ? `call:${callId}` : undefined,
     'data-bt-call-id': callId || undefined,
   }
-  if (subCalls.length === 0) return h('div', anchor, card)
+  if (subCalls.length === 0) return h('div', anchor, card, inlineApprovalNode)
   return h('div', anchor,
     card,
+    inlineApprovalNode,
     h('div', { className: 'dsb-tool-children' },
       subCalls.map((child, index) => h(ToolCallBranch, {
         key: child?.callId ? `call:${child.callId}` : `sub:${index}`,
         block: child,
+        turn: effectiveTurn,
         cwd,
         openFile,
         loadImage,
@@ -332,13 +358,13 @@ function ToolCallBranch({
  * dispatching each atomic call through `tool.call.toolview` before falling back to `GenericToolCard`.
  */
 export function ToolCallCard({
-  entry, block, cwd, openFile, loadImage, registry = defaultSlots, fallback,
+  entry, block, turn, cwd, openFile, loadImage, registry = defaultSlots, fallback,
   sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
 }) {
   const target = block ?? entry?.block
   if (!target) return null
   return h(ToolCallBranch, {
-    block: target, cwd, openFile, loadImage, registry, fallback,
+    block: target, turn: turn ?? entry?.turn, cwd, openFile, loadImage, registry, fallback,
     sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
   })
 }

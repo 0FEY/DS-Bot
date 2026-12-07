@@ -1,14 +1,19 @@
 // The one tool-approval and app-access card. Every surface that asks the user to
-// allow something — the composer dock of a DM or Classic chat, the group island,
-// member details, Inbox, the background task deck, an inline app ask — draws it
-// here, on ViewCard, so the same request reads and answers the same way wherever
-// it shows up.
+// allow something — inline at the tool call in Bot DM or Classic chat, the fallback
+// composer dock, the group island, member details, Inbox, and the background task
+// deck — renders through ViewCard with the same option-row grammar as ask_user and
+// show_view, so every request card in DS Bot shares one unified visual language.
 import { createElement as h, useCallback, useEffect, useRef, useState } from 'react'
 import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
+import { approvalCardKey } from './approval-match.js'
 import { isImeComposing } from './enter-key.js'
 import { hostText, t } from './i18n.js'
+import { CheckIcon, ChevronRightIcon, CloseIcon, LayersIcon, WarnIcon } from './icons.js'
 import { hasEscapeLayer } from './overlay-hooks.js'
 import { ViewCard } from './ui/card.js'
+
+const SHELL_TOOLS = new Set(['bash', 'pwsh', 'vault_shell', 'shell'])
+const FILE_EDIT_TOOLS = new Set(['write', 'edit', 'apply_patch'])
 
 function isEditableElement(node) {
   if (!node || typeof node !== 'object') return false
@@ -69,7 +74,7 @@ export function matchApprovalShortcut(event, {
   return null
 }
 
-// One answer at a time. A sent answer keeps the buttons off until the host
+// One answer at a time. A sent answer keeps the options off until the host
 // withdraws the card; a failure shows on the card and frees them.
 function useAnswer(send, readOnly) {
   const [busy, setBusy] = useState(false)
@@ -101,15 +106,80 @@ function useAnswer(send, readOnly) {
 const textOf = value => (typeof value === 'string' && value.trim() !== '' ? value : '')
 
 /**
- * A pending tool approval. `raised` docks it above the composer with the Enter /
- * Esc shortcuts; `icon` and `headMeta` name the Bot where the surface mixes Bots.
- * An approval the user cannot answer here offers `onOpenChat` instead.
+ * Natural question title for a tool approval, matching AppAccessCard's phrasing.
+ */
+export function approvalQuestionTitle(approval, botName = '') {
+  const tool = textOf(approval?.tool)
+  const name = textOf(botName)
+  if (SHELL_TOOLS.has(tool)) {
+    return name
+      ? t('Allow {name} to run this command?', { name })
+      : t('Allow running this command?')
+  }
+  if (FILE_EDIT_TOOLS.has(tool)) {
+    return name
+      ? t('Allow {name} to edit this file?', { name })
+      : t('Allow editing this file?')
+  }
+  if (tool) {
+    return name
+      ? t('Allow {name} to use {tool}?', { name, tool })
+      : t('Allow using {tool}?', { tool })
+  }
+  return name
+    ? t('Allow {name} to continue?', { name })
+    : t('Waiting for approval')
+}
+
+function renderApprovalOption({
+  key,
+  choice,
+  label,
+  description = '',
+  icon = null,
+  kbd = null,
+  tone = 'default',
+  disabled = false,
+  title = undefined,
+  onClick,
+}) {
+  const cls = [
+    'bt-q-opt',
+    'bt-approval-opt',
+    tone === 'primary' ? 'bt-approval-opt-primary' : '',
+    tone === 'danger' ? 'bt-approval-opt-danger bt-card-btn-danger' : '',
+    tone === 'reject' ? 'bt-approval-opt-reject' : '',
+  ].filter(Boolean).join(' ')
+  return h('button', {
+    key,
+    type: 'button',
+    className: cls,
+    'data-approval-choice': choice,
+    'data-primary': tone === 'primary' ? '' : undefined,
+    'data-danger': tone === 'danger' ? '' : undefined,
+    disabled,
+    title,
+    onClick,
+  },
+  h('span', { className: 'bt-key bt-approval-key', 'aria-hidden': true }, icon),
+  h('span', { className: 'bt-q-body' },
+    h('span', { className: 'bt-q-label' }, label),
+    description ? h('span', { className: 'bt-q-desc' }, description) : null),
+  kbd ? h('kbd', { className: 'bt-card-kbd bt-approval-kbd', 'aria-hidden': true }, kbd) : null)
+}
+
+/**
+ * A pending tool approval rendered in the unified ViewCard option-row format.
+ * Supports inline transcript placement (at its tool call), fallback dock,
+ * group island, member details, Inbox, and background task deck.
  */
 export function ToolApprovalCard({
   approval,
+  botName = '',
   actions,
   readOnly = false,
   raised = false,
+  shortcuts = null,
   title = null,
   icon = null,
   headMeta = null,
@@ -123,6 +193,7 @@ export function ToolApprovalCard({
   const compositionEndedRef = useRef(false)
   const canAlways = Boolean(approval.alwaysAllow) && !readOnly
   const answerable = approval.answerable !== false
+  const allowShortcuts = (shortcuts ?? raised) && !readOnly && answerable
   const send = useCallback((choice) => {
     if (choice === 'always' && !canAlways) return undefined
     return actions?.answerApproval?.(approval.id, choice)
@@ -130,7 +201,7 @@ export function ToolApprovalCard({
   const { busy, error, answer } = useAnswer(send, readOnly)
 
   const onKeyDown = useCallback((event) => {
-    if (!raised || busy || readOnly || !answerable) return
+    if (!allowShortcuts || busy) return
     const choice = matchApprovalShortcut(event, {
       cardEl: cardRef.current ?? event.currentTarget,
       composing: composingRef.current,
@@ -140,7 +211,7 @@ export function ToolApprovalCard({
     event.preventDefault()
     event.stopPropagation()
     void answer(choice)
-  }, [raised, busy, readOnly, answerable, answer])
+  }, [allowShortcuts, busy, answer])
 
   const code = textOf(approval.detail?.code)
   const detailText = textOf(approval.detail?.text)
@@ -149,10 +220,59 @@ export function ToolApprovalCard({
   const reviewNote = approval.review
     ? (approval.review.status === 'reviewing' ? t('Reviewing this action…') : (approval.review.reason || ''))
     : ''
-  const tool = approval.taskTitle && approval.tool ? `${approval.taskTitle} · ${approval.tool}` : (approval.tool || approval.taskTitle || '')
-  const shownTitle = title ?? t('Waiting for approval')
-  const keys = raised && !readOnly
+  const shownTitle = title ?? approvalQuestionTitle(approval, icon || headMeta ? '' : botName)
+  const shownDetail = detailText && (typeof shownTitle !== 'string' || detailText.trim() !== shownTitle.trim()) ? detailText : null
+  const taskBadge = textOf(approval.taskTitle)
+  const isShell = SHELL_TOOLS.has(textOf(approval.tool))
   const off = busy || readOnly
+
+  const options = answerable
+    ? [
+        renderApprovalOption({
+          key: 'allow',
+          choice: 'allow',
+          tone: 'primary',
+          icon: h(CheckIcon),
+          label: t('Allow once'),
+          kbd: allowShortcuts ? '↵' : null,
+          disabled: off,
+          onClick: () => { void answer('allow') },
+        }),
+        canAlways
+          ? renderApprovalOption({
+              key: 'always',
+              choice: 'always',
+              tone: 'default',
+              icon: h(LayersIcon),
+              label: t('Always allow'),
+              description: scopeText,
+              disabled: off,
+              onClick: () => { void answer('always') },
+            })
+          : null,
+        renderApprovalOption({
+          key: 'reject',
+          choice: 'reject',
+          tone: 'reject',
+          icon: h(CloseIcon),
+          label: t('Reject'),
+          kbd: allowShortcuts ? 'Esc' : null,
+          disabled: off,
+          onClick: () => { void answer('reject') },
+        }),
+      ].filter(Boolean)
+    : onOpenChat
+      ? [
+          renderApprovalOption({
+            key: 'open',
+            choice: 'open',
+            tone: 'default',
+            icon: h(ChevronRightIcon),
+            label: openChatLabel || t('Open chat'),
+            onClick: onOpenChat,
+          }),
+        ]
+      : []
 
   return h(ViewCard, {
     raised,
@@ -162,40 +282,65 @@ export function ToolApprovalCard({
     className: ['bt-approval', className].filter(Boolean).join(' '),
     dataAttrs: { 'data-approval-card': '' },
     role: raised ? 'region' : 'group',
-    tabIndex: raised && !readOnly ? 0 : undefined,
-    dotTone: icon ? null : 'star',
+    tabIndex: allowShortcuts ? 0 : undefined,
     icon,
     title: shownTitle,
+    detail: shownDetail,
     ariaLabel: ariaLabel ?? undefined,
     headMeta,
-    badge: tool ? h('span', { className: 'bt-approval-tool', title: tool }, tool) : null,
+    badge: taskBadge ? h('span', { className: 'bt-q-badge', title: taskBadge }, taskBadge) : null,
     busy,
     error,
     onKeyDown,
     onKeyUpCapture: () => { compositionEndedRef.current = false },
     onCompositionStartCapture: () => { composingRef.current = true; compositionEndedRef.current = false },
     onCompositionEndCapture: () => { composingRef.current = false; compositionEndedRef.current = true },
-    buttons: answerable
-      ? [
-          { key: 'reject', label: t('Reject'), variant: 'secondary', kbd: keys ? 'Esc' : undefined, disabled: off, onClick: () => { void answer('reject') } },
-          { key: 'allow', label: t('Allow once'), variant: 'primary', kbd: keys ? '↵' : undefined, disabled: off, onClick: () => { void answer('allow') } },
-          canAlways ? { key: 'always', label: t('Always allow'), variant: 'secondary', disabled: off, onClick: () => { void answer('always') } } : null,
-        ]
-      : onOpenChat
-        ? [{ key: 'open', label: openChatLabel || t('Open chat'), variant: 'secondary', onClick: onOpenChat }]
-        : null,
   },
-  code ? h('pre', { className: 'bt-approval-code' }, h('code', null, code)) : null,
-  detailText && (typeof shownTitle !== 'string' || detailText.trim() !== shownTitle.trim()) ? h('p', { className: 'bt-approval-text' }, detailText) : null,
+  code
+    ? h('div', { className: 'bt-approval-preview', 'data-shell': isShell ? '' : undefined },
+        isShell ? h('span', { className: 'bt-approval-prompt', 'aria-hidden': true }, '$') : null,
+        h('pre', { className: 'bt-approval-code' }, h('code', null, code)))
+    : null,
   reason ? h('p', { className: 'bt-approval-reason' }, reason) : null,
   reviewNote ? h('p', { className: 'bt-approval-review', role: 'status' }, reviewNote) : null,
-  scopeText ? h('p', { className: 'bt-approval-scope' }, scopeText) : null)
+  options.length > 0 ? h('div', { className: 'bt-q-list bt-approval-list', role: 'group' }, options) : null)
 }
 
 /**
- * A pending computer app-access ask. Frame props (`raised`, `hidden`, focus
- * holds, `titleId`) pass through to ViewCard, so the inline, docked and island
- * forms are the same card.
+ * Inline wrapper that renders one or more pending tool approvals directly under
+ * their triggering tool call and notifies `actions.noteCards` while mounted so
+ * ApprovalDock and HeaderPill stay hidden without double-display.
+ */
+export function InlineToolApprovals({
+  approvals,
+  sessionId,
+  botName = '',
+  actions,
+  readOnly = false,
+}) {
+  const list = Array.isArray(approvals) ? approvals : []
+  const idsKey = list.map(entry => entry.id).join('\0')
+  useEffect(() => {
+    if (!sessionId || !idsKey || typeof actions?.noteCards !== 'function') return undefined
+    const keys = idsKey.split('\0').map(approvalCardKey)
+    actions.noteCards(sessionId, keys, 1)
+    return () => { actions.noteCards(sessionId, keys, -1) }
+  }, [actions, sessionId, idsKey])
+  if (list.length === 0) return null
+  return list.map(entry => h('div', { key: entry.id, className: 'bt-q-inline' },
+    h(ToolApprovalCard, {
+      approval: entry,
+      botName,
+      actions,
+      readOnly,
+      raised: false,
+      shortcuts: !readOnly,
+    })))
+}
+
+/**
+ * A pending computer app-access ask. Uses the exact same ViewCard option-row
+ * format as ToolApprovalCard, ask_user, and show_view.
  */
 export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswer = null, icon = null, headMeta = null, className = '', ...frame }) {
   const name = botName ?? ask.botName ?? t('a Bot')
@@ -206,46 +351,84 @@ export function AppAccessCard({ ask, botName, actions, readOnly = false, onAnswe
     ...frame,
     className: ['bt-approval', className].filter(Boolean).join(' '),
     icon,
-    dotTone: icon ? null : 'star',
     headMeta,
     busy,
     error,
     title: t('Allow {name} to use {app}?', { name, app: ask.appName }),
-    buttons: [
-      { key: 'deny', label: t('Deny'), variant: 'secondary', disabled: off, onClick: () => { void answer('deny') } },
-      { key: 'once', label: t('This time'), variant: 'secondary', disabled: off, onClick: () => { void answer('once') } },
-      { key: 'always', label: t('Always'), variant: 'primary', disabled: off, onClick: () => { void answer('always') } },
-      {
-        key: 'full',
-        label: t('Full access'),
-        variant: 'danger',
-        disabled: off,
-        title: t('Allow {name} to use all apps without asking', { name }),
-        onClick: () => { void answer('full') },
-      },
-    ],
-  })
+  },
+  h('div', { className: 'bt-q-list bt-approval-list', role: 'group' },
+    renderApprovalOption({
+      key: 'once',
+      choice: 'once',
+      tone: 'primary',
+      icon: h(CheckIcon),
+      label: t('This time'),
+      disabled: off,
+      onClick: () => { void answer('once') },
+    }),
+    renderApprovalOption({
+      key: 'always',
+      choice: 'always',
+      tone: 'default',
+      icon: h(LayersIcon),
+      label: t('Always'),
+      disabled: off,
+      onClick: () => { void answer('always') },
+    }),
+    renderApprovalOption({
+      key: 'full',
+      choice: 'full',
+      tone: 'danger',
+      icon: h(WarnIcon),
+      label: t('Full access'),
+      description: t('Allow {name} to use all apps without asking', { name }),
+      disabled: off,
+      title: t('Allow {name} to use all apps without asking', { name }),
+      onClick: () => { void answer('full') },
+    }),
+    renderApprovalOption({
+      key: 'deny',
+      choice: 'deny',
+      tone: 'reject',
+      icon: h(CloseIcon),
+      label: t('Deny'),
+      disabled: off,
+      onClick: () => { void answer('deny') },
+    })))
 }
 
 export const APPROVAL_CARD_CSS = `
 .bt-q.bt-approval-fill{width:100%;max-width:none;margin:0;box-sizing:border-box}
 /* Inside a panel that already frames it (the background task deck), the card drops its own frame. */
 .bt-q.bt-approval-flat{padding:0;border:0;border-radius:0;background:none;box-shadow:none}
-.bt-q.bt-approval-flat .bt-card-dot{display:none}
 .dsb-approval-dock>.bt-q.bt-approval{width:100%;max-width:none}
-.bt-q.bt-approval.bt-q-raised{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--bt-star) 35%,var(--bt-line)),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
-.bt-q.bt-approval.bt-q-raised:focus-within{box-shadow:inset 0 0 0 1.5px var(--bt-accent),0 2px 8px -1px rgba(0,0,0,.06),0 1px 2px rgba(0,0,0,.04)}
 .bt-q.bt-approval:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
-.bt-approval-tool{margin-left:auto;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;border-radius:999px;background:var(--bt-hover);font-family:var(--bt-mono);font-size:11px;line-height:16px;color:var(--bt-ink-2)}
-.bt-approval-code{margin:0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main));font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:160px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
-.bt-approval-text,.bt-approval-reason{margin:0;font-size:13px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-q.bt-approval:not(.bt-q-raised){gap:10px}
+.bt-approval-preview{display:flex;align-items:flex-start;gap:8px;padding:8px 12px;border-radius:10px;background:color-mix(in srgb,var(--bt-ink) 4%,transparent);box-shadow:inset 0 0 0 1px var(--bt-q-rule);min-width:0;box-sizing:border-box}
+.bt-approval-prompt{flex:none;font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink-3);user-select:none}
+.bt-approval-code{flex:1 1 0;min-width:0;margin:0;padding:0;background:none;font-family:var(--bt-mono);font-size:12px;line-height:18px;color:var(--bt-ink);max-height:150px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.bt-approval-reason{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-approval-review{margin:0;font-size:12px;line-height:17px;color:var(--bt-ink-3);overflow-wrap:anywhere}
-.bt-approval-scope{margin:0;padding:6px 10px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:12px;line-height:17px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-q.bt-approval:not(.bt-q-raised){gap:8px}
-.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-foot{margin-top:4px}
-.bt-q-raised.bt-approval>.bt-q-head:has(+.bt-q-foot){padding-bottom:12px}
-.bt-q-raised.bt-approval>:is(.bt-approval-code,.bt-approval-text,.bt-approval-reason,.bt-approval-review,.bt-approval-scope){margin:0 16px 8px 20px}
+.bt-q.bt-approval:not(.bt-q-raised)>.bt-approval-list{position:relative;margin:0 -8px -4px;padding-top:6px}
+.bt-q.bt-approval:not(.bt-q-raised)>.bt-approval-list::before{content:"";position:absolute;top:0;left:8px;right:8px;height:1px;background:var(--bt-q-rule);pointer-events:none}
+.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-head+.bt-approval-list{padding-top:0;margin-top:-6px}
+.bt-q.bt-approval:not(.bt-q-raised)>.bt-q-head+.bt-approval-list::before{display:none}
+.bt-q.bt-approval.bt-approval-flat>.bt-approval-list{margin:0 -8px;padding-top:4px}
+.bt-q-raised.bt-approval>.bt-approval-preview,.bt-q-raised.bt-approval>.bt-approval-reason,.bt-q-raised.bt-approval>.bt-approval-review{margin:0 16px 8px 20px}
+.bt-approval-opt{align-items:center}
+.bt-approval-opt:not(:has(.bt-q-desc)) .bt-q-body{padding-top:0}
+.bt-approval-opt:has(.bt-q-desc){align-items:flex-start;--bt-key:24px}
+.bt-approval-opt:has(.bt-q-desc) .bt-key{margin-top:1px;border-radius:8px}
+.bt-approval-opt:disabled{opacity:.48;cursor:default}
+.bt-approval-opt:disabled:hover{background:transparent}
+.bt-approval-key{display:inline-flex;align-items:center;justify-content:center}
+.bt-approval-key svg{width:14px;height:14px}
+.bt-approval-opt-primary .bt-approval-key{background:color-mix(in srgb,var(--bt-accent) 12%,transparent);color:var(--bt-accent)}
+.bt-q:not(.bt-q-raised) button.bt-approval-opt-primary:hover:not(:disabled) .bt-approval-key,.bt-q-raised button.bt-approval-opt-primary:hover:not(:disabled) .bt-approval-key{background:var(--bt-accent);color:var(--bt-accent-ink)}
+.bt-approval-opt-danger .bt-approval-key{background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger)}
+.bt-approval-opt-danger .bt-q-label{color:var(--bt-danger)}
+.bt-q:not(.bt-q-raised) button.bt-approval-opt-danger:hover:not(:disabled) .bt-approval-key,.bt-q-raised button.bt-approval-opt-danger:hover:not(:disabled) .bt-approval-key{background:var(--bt-danger);color:var(--bt-accent-ink)}
 .bt-approval .bt-card-kbd{display:none}
 .bt-approval:focus-within .bt-card-kbd{display:inline-flex}
-.bt-approval .bt-q-btn:disabled,.bt-approval .bt-q-submit:disabled{opacity:.5;cursor:default}
+.bt-approval-kbd{flex:none;margin-left:auto;align-self:center;color:var(--bt-ink-3)}
 `

@@ -280,12 +280,14 @@ test('ApprovalDock keeps Allow once primary, scopes shortcuts to card focus with
     assert.match(text, /Allow once/)
     assert.match(text, /Always allow/)
 
-    // Reject (secondary), Allow once (primary), Always allow (secondary, NO keycap!).
+    // Unified ViewCard option rows: Allow once (primary), Always allow (NO keycap!), Reject.
     const buttons = all(tree, n => n.type === 'button')
-    assert.equal(buttons[0].props.className, 'bt-q-btn')
-    assert.equal(buttons[1].props.className, 'bt-q-submit')
-    assert.equal(buttons[2].props.className, 'bt-q-btn')
-    assert.equal(all(buttons[2], n => n.type === 'kbd').length, 0, 'Always allow must not carry a keyboard shortcut keycap')
+    assert.deepEqual(buttons.map(b => b.props['data-approval-choice']), ['allow', 'always', 'reject'])
+    assert.match(buttons[0].props.className, /\bbt-q-opt\b/)
+    assert.match(buttons[0].props.className, /\bbt-approval-opt-primary\b/)
+    assert.match(buttons[1].props.className, /\bbt-q-opt\b/)
+    assert.match(buttons[2].props.className, /\bbt-q-opt\b/)
+    assert.equal(all(buttons[1], n => n.type === 'kbd').length, 0, 'Always allow must not carry a keyboard shortcut keycap')
 
     // Zero global window keydown listeners registered by ApprovalDock.
     assert.equal((winListeners.get('keydown')?.size ?? 0), 0)
@@ -370,9 +372,8 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
   assert.match(cardText, /Save design notes outside group workspace/)
   assert.match(cardText, /Always allow this group to edit files in \/tmp\/design/)
   const cardBtns = all(cardTree, n => n.type === 'button')
-  assert.equal(cardBtns[0].props.className, 'bt-q-btn')
-  assert.equal(cardBtns[1].props.className, 'bt-q-submit')
-  assert.equal(cardBtns[2].props.className, 'bt-q-btn')
+  assert.deepEqual(cardBtns.map(b => b.props['data-approval-choice']), ['allow', 'always', 'reject'])
+  assert.match(cardBtns[0].props.className, /\bbt-approval-opt-primary\b/)
   card.unmount()
 
   // Read-only group ApprovalCard hides Always allow and disables buttons.
@@ -393,10 +394,10 @@ test('group ApprovalCard and background TaskIslandPanel disclose group/bot scope
   })
   const panelTree = panel.render()
   assert.match(textOf(panelTree), /Always allow this group to edit files in \/tmp\/design/)
-  const allowBtn = all(panelTree, n => n.type === 'button' && textOf(n).trim() === 'Allow once')[0]
-  const alwaysBtn = all(panelTree, n => n.type === 'button' && textOf(n).trim() === 'Always allow')[0]
-  assert.equal(allowBtn.props.className, 'bt-q-submit', 'the task deck draws the one approval card')
-  assert.equal(alwaysBtn.props.className, 'bt-q-btn')
+  const allowBtn = all(panelTree, n => n.type === 'button' && n.props['data-approval-choice'] === 'allow')[0]
+  const alwaysBtn = all(panelTree, n => n.type === 'button' && n.props['data-approval-choice'] === 'always')[0]
+  assert.match(allowBtn.props.className, /\bbt-approval-opt-primary\b/, 'the task deck draws the one approval card')
+  assert.match(alwaysBtn.props.className, /\bbt-q-opt\b/)
   panel.unmount()
 
   const roPanel = mount(TaskIslandPanel, {

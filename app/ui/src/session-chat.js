@@ -1385,8 +1385,8 @@ const SessionToolRow = memo(function SessionToolRow({
   useRoster, useUi, useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer,
 }) {
   const toolHooks = useMemo(
-    () => ({ useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer }),
-    [useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer],
+    () => ({ useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer }),
+    [useWork, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer],
   )
   // Bot DM mode delegates the full call tree (including PTC sub-calls) to DS Bot's
   // `ToolCell`, matching plugin mode: only Bot-level cards/events draw while non-Bot
@@ -1447,6 +1447,7 @@ const SessionToolRow = memo(function SessionToolRow({
 
   return h(ToolCallCard, {
     entry: row,
+    turn: row.turn,
     cwd,
     openFile: actions?.openFile,
     loadImage,
