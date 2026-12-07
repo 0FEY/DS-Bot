@@ -127,7 +127,9 @@ test('indented code examples stay literal and real links after them still resolv
 test('a stray backtick in one list item does not swallow links in the next item', () => {
   const text = '1. Press the ` key to open the console.\n2. Read [setup](docs/setup.md) and run `npm test`.'
   assert.deepEqual(fileLinks(text), ['docs/setup.md'])
-  assert.match(absoluteLinks(text, folder), /\]\(\/work\/group%20folder\/docs\/setup\.md\)/)
+  // Build the expected absolute target the same cross-platform way the other
+  // tests do: a hard-coded POSIX regex never matches a Windows drive letter.
+  assert.equal(absoluteLinks(text, folder), `1. Press the \` key to open the console.\n2. Read [setup](${full('docs/setup.md').replaceAll(' ', '%20')}) and run \`npm test\`.`)
 })
 
 test('a stray backtick in a heading does not swallow links in the next block', () => {

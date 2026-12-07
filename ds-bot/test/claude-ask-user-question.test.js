@@ -147,6 +147,30 @@ const toolResult = (id, callId, text, isError = false) => ({
   source: { kind: 'tool', callId },
 })
 
+// Node's own rmSync retries are nearly useless on Windows: the C++ retry loop
+// computes its sleep as `Sleep(i * retryDelay / 1000)` — integer math in whole
+// seconds, so every retry under ~20 attempts x 50ms sleeps ZERO milliseconds.
+// Meanwhile engine.close()/adapter.dispose() only ASK the CLI child to die
+// (taskkill on Windows): the process still holds files in the temp directory
+// briefly after disposal resolves, and a recursive delete hits EPERM. A real
+// asynchronous backoff loop is the only retry that actually waits the process
+// out — which is also why every teardown in this file disposes BEFORE it
+// removes: node:test runs t.after hooks FIFO, in registration order, so the
+// removal must be registered after (or inside the same hook as) every disposer.
+const RM_RETRY_MS = 5_000
+async function rmrf(path) {
+  const deadline = Date.now() + RM_RETRY_MS
+  for (;;) {
+    try {
+      rmSync(path, { recursive: true, force: true })
+      return
+    } catch (error) {
+      if (!['EPERM', 'EBUSY', 'ENOTEMPTY', 'EACCES'].includes(error?.code) || Date.now() >= deadline) throw error
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+  }
+}
+
 test('claude: spawn argv includes --disallowedTools AskUserQuestion with and without MCP (#3315)', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-askuser-argv-'))
   const scriptPath = writeFakeClaude(dir)
@@ -157,7 +181,7 @@ test('claude: spawn argv includes --disallowedTools AskUserQuestion with and wit
   )
   t.after(async () => {
     await engine.close()
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rmrf(dir)
   })
 
   // Case 1: with MCP configured
@@ -200,9 +224,10 @@ test('claude: older CLI rejecting --disallowedTools falls back cleanly once with
     cwd: dir,
     env: { REJECT_DISALLOWED_TOOLS: '1', FAKE_CLAUDE_LOG: logPath },
   })
+  const fallbackDisposers = [() => adapter.dispose()]
   t.after(async () => {
-    await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    for (const dispose of fallbackDisposers) await dispose()
+    await rmrf(dir)
   })
 
   const out = await collect(adapter.stream({
@@ -236,7 +261,7 @@ test('claude: older CLI rejecting --disallowedTools falls back cleanly once with
     },
     { findExecutable: path => path },
   )
-  t.after(() => loopEngine.close())
+  fallbackDisposers.push(() => loopEngine.close())
   loopEngine.noDisallowedTools = true
   const session = await loopEngine.open('s-no-loop', { cwd: dir })
   let errEvent
@@ -258,7 +283,7 @@ test('claude: can_use_tool for AskUserQuestion is denied immediately without an 
   )
   t.after(async () => {
     await engine.close()
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rmrf(dir)
   })
 
   // Case 1: MCP active — denies with guidance to use ask_user (mcp__dsbot__ask_user)
@@ -304,7 +329,14 @@ test('claude: can_use_tool for AskUserQuestion is denied immediately without an 
 test('claude: adapter denies AskUserQuestion even under workspace-write and full-access presets (#3315)', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-askuser-presets-'))
   const scriptPath = writeFakeClaude(dir)
-  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  // t.after hooks run FIFO in registration order: the adapters are disposed
+  // FIRST and the directory is removed LAST, inside this one hook, so Windows
+  // never sees a live CLI child pinning the directory during the delete.
+  const disposers = []
+  t.after(async () => {
+    for (const dispose of disposers) await dispose()
+    await rmrf(dir)
+  })
 
   for (const preset of ['workspace-write', 'full-access']) {
     const { adapter } = makeClaudeAdapter({
@@ -313,7 +345,7 @@ test('claude: adapter denies AskUserQuestion even under workspace-write and full
       preset,
       env: { REJECT_DISALLOWED_TOOLS: '1' },
     })
-    t.after(() => adapter.dispose())
+    disposers.push(() => adapter.dispose())
 
     const out = await collect(adapter.stream({
       provider: 'local-claude-code',
@@ -337,7 +369,7 @@ test('claude: normal tool can_use_tool requests (Bash, Edit) still emit permissi
   const { adapter } = makeClaudeAdapter({ scriptPath, cwd: dir, preset: 'workspace-write' })
   t.after(async () => {
     await adapter.dispose()
-    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    await rmrf(dir)
   })
 
   // Bash -> approve_agent_action -> allow
