@@ -752,7 +752,13 @@ export function install(rt) {
     if (activationKind === 'builtin') return { kind: 'builtin' }
     const assignedSlot = slot ?? slotOfTarget(targetId)
     if (activationKind === 'provider' && descriptor) {
-      const tier = normalizedTierOf(descriptor)
+      // A bundle-backed native provider runs host-trusted DSH package code, so its
+      // implied capabilities match `activationKind: 'dsh'` — ensuring a persisted
+      // snapshot or catalog entry and the live native descriptor always produce the
+      // same consent fingerprint for identical bytes and declarations.
+      const tier = descriptor.packageName
+        ? (normalizeExecutionWithImplied(descriptor, ['entry', 'process', 'worker']) ?? normalizedTierOf(descriptor))
+        : normalizedTierOf(descriptor)
       // A bundle-backed native provider shares the bundle's executable truth — same
       // package bytes, same version, same content hash as a package-only activation —
       // so upgrading a running slot from `dsh` to its native provider re-runs the very
@@ -1975,6 +1981,14 @@ function oversizedConsentMessage(hashError) {
     const store = pluginStore()
     const retired = findRetiredSlotBundle(pkgName)
     const prefixes = cleanPrefixes(entry?.toolPrefixes?.length ? entry.toolPrefixes : retired?.toolPrefixes)
+    // Capture any bundle-backed native slot descriptor BEFORE disabling the bundle:
+    // live HMR disable can dispose the bundle and invoke `unregisterNativePlugin`
+    // before `setBundleEnabled` returns.
+    const backingNative = findNativeForPackage(pkgName)
+    const hasPersistedOrCatalogRecord = Boolean(retired)
+      || catalogEntries.some(e => bundleMatchesCatalog(pkgName, e))
+      || Object.values(store.custom).some(e => bundleMatchesCatalog(pkgName, e))
+      || Object.values(store.snapshots).some(e => bundleMatchesCatalog(pkgName, e))
 
     try {
       const res = await pm.setBundleEnabled(pkgName, false)
@@ -1988,14 +2002,9 @@ function oversizedConsentMessage(hashError) {
         rt.warn?.('ds-bot: disabled inactive slot plugin bundle %s in the profile.', pkgName)
       }
       let mutatedStore = false
-      // If a bundle-backed native slot provider has no catalog/custom/snapshot/retired record,
-      // persist a snapshot under `dsh:<pkgName>` before the disabled bundle stops registering
-      // on the next restart, so Browser Plugins keeps its picker entry and Use action.
-      const backingNative = findNativeForPackage(pkgName)
-      const hasPersistedOrCatalogRecord = Boolean(retired)
-        || catalogEntries.some(e => bundleMatchesCatalog(pkgName, e))
-        || Object.values(store.custom).some(e => bundleMatchesCatalog(pkgName, e))
-        || Object.values(store.snapshots).some(e => bundleMatchesCatalog(pkgName, e))
+      // If a bundle-backed native slot provider had no catalog/custom/snapshot/retired record,
+      // persist a snapshot under `dsh:<pkgName>` so Browser Plugins keeps its picker entry
+      // and Use action both immediately after live disable and across restarts.
       if (backingNative?.slot && !hasPersistedOrCatalogRecord) {
         savePluginSnapshot(store, {
           id: `dsh:${pkgName}`,

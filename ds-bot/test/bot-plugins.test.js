@@ -2002,12 +2002,21 @@ test('bundle-backed native slot provider disables its DSH bundle on switch-away 
     overrides: [],
   }]
   const disables = []
+  let activeRt = null
+  const pkgToNativeId = new Map([
+    ['native-broken-pkg', 'ext:broken-native-browser'],
+    ['native-idle-pkg', 'ext:idle-native-browser'],
+  ])
   const fakePm = {
     async listBundles() { return bundles.map(b => ({ ...b })) },
     async setBundleEnabled(name, enabled) {
       disables.push([name, enabled])
       const b = bundles.find(item => item.name === name)
       if (b) b.enabled = enabled
+      // Simulate live HMR bundle disposal unregistering the native descriptor before returning.
+      if (!enabled && activeRt && pkgToNativeId.has(name)) {
+        activeRt.plugins.unregisterNative(pkgToNativeId.get(name))
+      }
       return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
     },
   }
@@ -2030,25 +2039,30 @@ test('bundle-backed native slot provider disables its DSH bundle on switch-away 
     },
     services: { pluginManager: fakePm },
   })
+  activeRt = rt
   t.after(stop)
+  const makeIdleProvider = () => defineBrowserProvider({
+    id: 'ext:idle-native-browser',
+    name: 'Idle Native Browser',
+    packageName: 'native-idle-pkg',
+    capabilities: ['entry', 'worker'],
+    mount() { return { dispose() {} } },
+  })
   rt.plugins.registerNative(defineBrowserProvider({
     id: 'ext:broken-native-browser',
     name: 'Broken Native Browser',
     packageName: 'native-broken-pkg',
     mount() { throw new Error('boom') },
   }))
-  rt.plugins.registerNative(defineBrowserProvider({
-    id: 'ext:idle-native-browser',
-    name: 'Idle Native Browser',
-    packageName: 'native-idle-pkg',
-    mount() { return { dispose() {} } },
-  }))
+  rt.plugins.registerNative(makeIdleProvider())
   await rt.load()
   await rt.reconcilePlugins()
 
-  // Inactive bundle-backed native slot provider is disabled on reconcile, while desired broken target stays until switched.
+  // Inactive bundle-backed native slot provider is disabled live on reconcile (disposing its
+  // live registration), yet its snapshot is still persisted before returning.
   assert.equal(bundles.find(b => b.name === 'native-idle-pkg').enabled, false)
   assert.equal(bundles.find(b => b.name === 'native-broken-pkg').enabled, true)
+  assert.equal(rt.state.plugins.snapshots['dsh:native-idle-pkg']?.slot, 'browser')
 
   // Switching away from the failed native slot provider (active mount is builtin:readonly fallback, not the provider)
   // still resolves descriptor.packageName and disables native-broken-pkg in DSH.
@@ -2056,12 +2070,13 @@ test('bundle-backed native slot provider disables its DSH bundle on switch-away 
   assert.equal(switched.ok, true)
   assert.equal(bundles.find(b => b.name === 'native-broken-pkg').enabled, false)
   assert.ok(disables.some(([name, on]) => name === 'native-broken-pkg' && on === false))
-  assert.equal(rt.state.plugins.snapshots['dsh:native-idle-pkg']?.slot, 'browser')
   assert.equal(rt.state.plugins.snapshots['dsh:native-broken-pkg']?.slot, 'browser')
 
   // Simulate restart: the disabled bundle does not run to register its native descriptor,
-  // yet the persisted snapshot keeps its Browser Plugins picker entry and Use action working.
+  // yet the persisted snapshot keeps its Browser Plugins picker entry, passes unchanged consent
+  // even when the provider declared a capability subset, and mounts cleanly once re-registered.
   const persistedState = structuredClone(rt.state)
+  activeRt = null
   const restarted = startRuntime({
     state: persistedState,
     services: { pluginManager: fakePm },
@@ -2082,4 +2097,11 @@ test('bundle-backed native slot provider disables its DSH bundle on switch-away 
   assert.equal(reselected.ok, true)
   assert.equal(bundles.find(b => b.name === 'native-idle-pkg').enabled, true)
   assert.equal(reselected.value.slots.browser.active, 'dsh:native-idle-pkg')
+
+  // Once the re-enabled bundle registers its native provider again, consent still matches
+  // and the slot upgrades cleanly to the live native provider without a consent mismatch.
+  restarted.rt.plugins.registerNative(makeIdleProvider())
+  await restarted.rt.reconcilePlugins()
+  assert.equal(restarted.rt.plugins.getSlotActiveId('browser'), 'dsh:native-idle-pkg')
+  assert.equal(restarted.rt.plugins.getActiveMount('slot:browser')?.kind, 'provider')
 })
