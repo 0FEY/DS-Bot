@@ -52,6 +52,7 @@ const entryCode = `
   export { ensureLocale, installLocale } from '../ds-bot/src/client/i18n.js'
   export { createLocale } from './ui/src/locale.js'
   export { mentionSpans } from '../ds-bot/src/shared/mentions.js'
+  export { ErrorToast } from '../ds-bot/src/client/feedback.js'
 `
 
 const { outputFiles } = await build({
@@ -218,6 +219,7 @@ const {
   installLocale,
   createLocale,
   mentionSpans,
+  ErrorToast,
 } = mod.exports
 
 const resolveType = type => (type && typeof type === 'object' && type.$$typeof === MEMO_TYPE ? type.type : type)
@@ -331,7 +333,18 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
     composeGoal: id => ran.push(['goal', id]),
     showDetails: id => ran.push(['details', id]),
     openShortcuts: () => ran.push(['shortcuts']),
+    notice: (text, options) => ran.push(['notice', text, options]),
     newPart: async (botId, sid, options) => { ran.push(['newPart', botId, sid, options]); return { sessionId: 'b1-next' } },
+    groupNewPart: async (roomId, options) => {
+      ran.push(['groupNewPart', roomId, options])
+      return {
+        roomId,
+        explicit: options?.botIds !== undefined,
+        switched: [{ botId: 'b1', name: 'Chief', sessionId: 'g-b1-next' }, { botId: 'b2', name: 'Writer', sessionId: 'g-b2-next' }],
+        alreadyClean: [],
+        skipped: [],
+      }
+    },
   }
 
   // DM mentions exclude self.
@@ -371,7 +384,7 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   assert.match(refs[0].insertText, /^@\[Chat with Writer\]\(dsh-session:/)
   assert.match(refs[1].insertText, /^@\[External Chat\]\(dsh-session:/)
 
-  // Slash commands include /new-part in DM current part and exclude /new-part in group;
+  // Slash commands include /new-part in both DM current part and group current part;
   // /goal is included in group (with admin) and excluded in DM, and every command carries a 1-line subtitle.
   const dmCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'b1', actions })
   assert.deepEqual(plain(dmCmds.map(c => c.code)), ['/scheduled-task', '/new-part', '/details', '/shortcuts'])
@@ -385,8 +398,13 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   await dmCmds.find(c => c.code === '/new-part').run()
 
   const roomCmds = buildComposerMenuItems({ mode: 'command', query: '', roster, sessionId: 'r1', actions })
-  assert.deepEqual(plain(roomCmds.map(c => c.code)), ['/scheduled-task', '/goal', '/details', '/shortcuts'])
+  assert.deepEqual(plain(roomCmds.map(c => c.code)), ['/scheduled-task', '/new-part', '/goal', '/details', '/shortcuts'])
   assert.equal(roomCmds.every(c => typeof c.subtitle === 'string' && c.subtitle.trim().length > 0), true)
+  const roomNewPart = roomCmds.find(c => c.code === '/new-part')
+  assert.match(roomNewPart.subtitle, /@Bot/)
+  const roomByChinese = buildComposerMenuItems({ mode: 'command', query: '换段', roster, sessionId: 'r1', actions })
+  assert.deepEqual(plain(roomByChinese.map(c => c.code)), ['/new-part'])
+  await roomNewPart.run()
   const agentRoster = { ...roster, agentOf: { 'a-s1': 'a1' } }
   const agentCmds = buildComposerMenuItems({
     mode: 'command',
@@ -402,6 +420,8 @@ test('buildComposerMenuItems populates @ mentions, + -> Reference a chat, and / 
   roomCmds.find(c => c.code === '/shortcuts').run()
   assert.deepEqual(plain(ran), [
     ['newPart', 'b1', 'b1', { manual: true, clean: true }],
+    ['groupNewPart', 'r1', null],
+    ['notice', 'Started a clean part for Chief, Writer', { tone: 'success' }],
     ['goal', 'r1'],
     ['settings', 'schedules', 'room:r1'],
     ['shortcuts'],
@@ -1087,5 +1107,127 @@ test('editing text after remount strips in-flight attachments by content and fai
     returned.unmount()
     storageMap.clear()
     forgetKeptFiles()
+  }
+})
+
+test('group chat composer intercepts /new-part @Bot and preserves draft on validation or busy refusal', async () => {
+  storageMap.clear()
+  forgetKeptFiles()
+  clearFailedSends()
+  const sent = []
+  const groupCalls = []
+  const notices = []
+  let nextOutcome = {
+    roomId: 'r1',
+    explicit: true,
+    switched: [{ botId: 'b2', name: 'Writer', sessionId: 'g-b2-next' }],
+    alreadyClean: [],
+    skipped: [],
+  }
+  const roster = {
+    ready: true,
+    bots: [
+      { id: 'b1', name: 'Chief', sessionId: 'b1' },
+      { id: 'b2', name: 'Writer', sessionId: 'b2' },
+    ],
+    byId: {
+      b1: { id: 'b1', name: 'Chief', sessionId: 'b1' },
+      b2: { id: 'b2', name: 'Writer', sessionId: 'b2' },
+    },
+    rooms: [{ id: 'r1', name: 'Launch', admin: 'b1', members: ['b1', 'b2'], sessionId: 'r1' }],
+    roomsById: { r1: { id: 'r1', name: 'Launch', admin: 'b1', members: ['b1', 'b2'], sessionId: 'r1' } },
+  }
+  const feed = { on: () => () => {} }
+  const team = {
+    roster: { getSnapshot: () => roster, subscribe: () => () => {} },
+    actions: {
+      roomChat: async () => ({ items: [], cursor: null }),
+      roomProgress: async () => [],
+      canReferenceChat: () => false,
+      speech: () => null,
+      openVoice: () => {},
+      send: async (...args) => { sent.push(args); return true },
+      notice: (text, options) => notices.push([text, options]),
+      groupNewPart: async (roomId, options) => {
+        groupCalls.push([roomId, options])
+        return nextOutcome
+      },
+      sessionSkills: async () => ({ skills: [] }),
+      sessionFiles: async () => ({ files: [] }),
+    },
+    hooks: {
+      useRoster: s => s(roster),
+      useActivity: s => s({}),
+      useWork: s => s({ approvals: [], delegations: {} }),
+      useComputer: s => s({}),
+      useUi: s => s({}),
+      useSessions: s => s({ ids: [], byId: {} }),
+      useSessionStatus: s => s(new Map()),
+    },
+    chat: feed,
+  }
+
+  const inst = mount(Chat, { sessionId: 'r1', team })
+  try {
+    // 1. Valid `/new-part @Writer` calls groupNewPart with only b2, clears draft, and notices success.
+    composerInput(inst.render()).props.onChange({ target: { value: '/new-part @Writer', selectionStart: 17 } })
+    composerSend(inst.render()).props.onClick()
+    await tick()
+    await tick()
+    assert.deepEqual(plain(groupCalls), [['r1', { botIds: ['b2'] }]])
+    assert.deepEqual(plain(notices), [['Started a clean part for Writer', { tone: 'success' }]])
+    assert.deepEqual(sent, [])
+    assert.equal(composerInput(inst.render()).props.value, '')
+
+    // 2. Unknown member `/new-part @Ghost` refuses, surfaces error, and preserves draft.
+    composerInput(inst.render()).props.onChange({ target: { value: '/new-part @Ghost', selectionStart: 16 } })
+    composerSend(inst.render()).props.onClick()
+    await tick()
+    let tree = inst.render()
+    assert.equal(composerInput(tree).props.value, '/new-part @Ghost', 'draft must stay on unknown member error')
+    assert.match(textOf(tree), /Unknown group member: Ghost/)
+    assert.equal(groupCalls.length, 1)
+    assert.deepEqual(sent, [])
+
+    // 3. Busy target `/new-part @Chief` refuses, surfaces busy message, and preserves draft for easy retry.
+    nextOutcome = { roomId: 'r1', explicit: true, switched: [], alreadyClean: [], skipped: [{ botId: 'b1', name: 'Chief', reason: 'busy' }] }
+    composerInput(inst.render()).props.onChange({ target: { value: '/new-part @Chief', selectionStart: 16 } })
+    composerSend(inst.render()).props.onClick()
+    await tick()
+    await tick()
+    tree = inst.render()
+    assert.equal(composerInput(tree).props.value, '/new-part @Chief', 'draft must stay when all targets are busy')
+    assert.match(textOf(tree), /Wait for Chief to finish before starting a new part/)
+    assert.deepEqual(sent, [])
+  } finally {
+    inst.unmount()
+    storageMap.clear()
+    forgetKeptFiles()
+  }
+})
+
+test('ErrorToast renders semantic tones as status without Feedback Details button and keeps alert for errors', () => {
+  const actions = { dismissToast: () => {}, openSettings: () => {} }
+  const successToast = mount(ErrorToast, {
+    useUi: s => s({ toast: { text: 'Started a clean part for Chief', tone: 'success', token: 1 } }),
+    actions,
+  })
+  const errorToast = mount(ErrorToast, {
+    useUi: s => s({ toast: { text: 'Something failed', token: 2 } }),
+    actions,
+  })
+  try {
+    const okTree = successToast.render()
+    assert.equal(okTree.props.role, 'status')
+    assert.equal(okTree.props['data-tone'], 'success')
+    assert.equal(all(okTree, n => n.props?.className === 'bt-toast-link').length, 0)
+
+    const errTree = errorToast.render()
+    assert.equal(errTree.props.role, 'alert')
+    assert.equal(errTree.props['data-tone'], undefined)
+    assert.equal(all(errTree, n => n.props?.className === 'bt-toast-link').length, 1)
+  } finally {
+    successToast.unmount()
+    errorToast.unmount()
   }
 })

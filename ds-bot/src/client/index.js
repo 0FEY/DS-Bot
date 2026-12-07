@@ -78,7 +78,7 @@ import './locales/all.js'
 import { installLocale, t } from './i18n.js'
 import { noteClientError, quietly } from './diagnostics.js'
 import { steerQueued } from './enter-steer.js'
-import { installCommandActions } from './command-actions.js'
+import { installCommandActions, newPartSource } from './command-actions.js'
 import { RIGHTBAR_ATTRIBUTES, columnOpened, createSwitchWindow, drawerOpened, rightColumnOpen } from './right-panel.js'
 import { ErrorToast, FEEDBACK_CSS } from './feedback.js'
 import { PRIVACY_CSS } from './privacy-page.js'
@@ -1098,6 +1098,7 @@ export function apply(ctx) {
         const offs = [
           ...atSources({ roster, sessions: ctx.sessions, launched, iconFor: menuIcons(roster) }).map(source => triggers.registerSource(source)),
           triggers.registerSource(sideSource({ roster, actions })),
+          triggers.registerSource(newPartSource({ roster, actions })),
         ]
         atMenu = { controllerOf }
         return () => {

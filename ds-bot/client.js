@@ -1943,6 +1943,27 @@ var init_zh = __esm({
       "The model service blocked this input.": "模型服务拦截了这次输入。",
       "Start a clean part": "换到全新的一段",
       "Start a clean conversation part; earlier messages stay searchable": "开启全新的一段对话，旧消息仍可翻查与搜索",
+      "Start a clean part for idle Bots here, or add @Bot": "为群内空闲 Bot 开启干净新段，或加 @Bot 指定成员",
+      "/new-part does not take attachments.": "/new-part 不支持附带附件或引用。",
+      "Open the current part to start a new part.": "请切回当前分段后再开启新段。",
+      "Use /new-part with no arguments in a direct chat.": "单聊中请直接输入 /new-part，不需要附加参数。",
+      "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.": "直接输入 /new-part 为全群空闲 Bot 换段，或输入 /new-part @Bot 指定成员。",
+      "Unknown group member: {names}": "未找到群成员：{names}",
+      "Started a clean part for {names}": "已为 {names} 开启干净新段",
+      "Started a clean part for {switched}; skipped busy: {busy}": "已为 {switched} 开启干净新段；以下成员忙碌中已跳过：{busy}",
+      "Started a clean part for {switched}; could not switch: {failed}": "已为 {switched} 开启干净新段；以下成员未能换段：{failed}",
+      "{clean} already in a clean part; skipped busy: {busy}": "{clean} 已处于干净新段；以下成员忙碌中已跳过：{busy}",
+      "{clean} already in a clean part; could not switch: {failed}": "{clean} 已处于干净新段；以下成员未能换段：{failed}",
+      "Could not start a new part for {names}": "暂时无法为 {names} 开启新段",
+      "{name} is already in a clean part": "{name} 已处于干净新段",
+      "{names} are already in a clean part": "{names} 均已处于干净新段",
+      "Wait for {name} to finish before starting a new part": "请等 {name} 完成当前工作后再换段",
+      "Wait for busy Bots to finish before starting a new part: {names}": "以下成员忙碌中，请等它们完成后再换段：{names}",
+      "No Bots needed a new part": "没有需要换段的 Bot",
+      "Choose at least one group member": "请至少指定一位群成员",
+      "Unknown group member": "未找到该群成员",
+      "This group has no members": "这个群聊里没有成员",
+      "Wait for the current turn to finish before starting a new part": "请等当前回复完成后再换到新的一段",
       "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "已连续失败 {count} 次。换到全新的一段可清除卡住的上下文或上游拦截。",
       "Starting a new part…": "正在换到新的一段…",
       "The model service refused the request": "模型服务拒绝了请求",
@@ -5761,6 +5782,27 @@ var init_ja = __esm({
       "The model service blocked this input.": "モデルサービスがこの入力をブロックしました。",
       "Start a clean part": "新しい空のパートを開始",
       "Start a clean conversation part; earlier messages stay searchable": "新しい空の会話パートを開始します。以前のメッセージも検索できます",
+      "Start a clean part for idle Bots here, or add @Bot": "待機中の Bot に新しいパートを開始（@Bot で指定可）",
+      "/new-part does not take attachments.": "/new-part には添付ファイルや引用を付けられません。",
+      "Open the current part to start a new part.": "新しいパートを開始するには現在のパートを開いてください。",
+      "Use /new-part with no arguments in a direct chat.": "1対1のチャットでは引数なしで /new-part と入力してください。",
+      "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.": "全員（待機中）には /new-part、特定のメンバーには /new-part @Bot と入力してください。",
+      "Unknown group member: {names}": "グループメンバーが見つかりません: {names}",
+      "Started a clean part for {names}": "{names} の新しいパートを開始しました",
+      "Started a clean part for {switched}; skipped busy: {busy}": "{switched} の新しいパートを開始しました（応答中のためスキップ: {busy}）",
+      "Started a clean part for {switched}; could not switch: {failed}": "{switched} の新しいパートを開始しました（切り替え失敗: {failed}）",
+      "{clean} already in a clean part; skipped busy: {busy}": "{clean} はすでに新しいパートです（応答中のためスキップ: {busy}）",
+      "{clean} already in a clean part; could not switch: {failed}": "{clean} はすでに新しいパートです（切り替え失敗: {failed}）",
+      "Could not start a new part for {names}": "{names} の新しいパートを開始できませんでした",
+      "{name} is already in a clean part": "{name} はすでに新しいパートです",
+      "{names} are already in a clean part": "{names} はすでに新しいパートです",
+      "Wait for {name} to finish before starting a new part": "{name} の処理が終わってから新しいパートを開始してください",
+      "Wait for busy Bots to finish before starting a new part: {names}": "処理中の Bot が終わってから新しいパートを開始してください: {names}",
+      "No Bots needed a new part": "新しいパートへの切り替えが必要な Bot はありません",
+      "Choose at least one group member": "グループメンバーを1人以上指定してください",
+      "Unknown group member": "グループメンバーが見つかりません",
+      "This group has no members": "このグループにはメンバーがいません",
+      "Wait for the current turn to finish before starting a new part": "現在の応答が終わってから新しいパートを開始してください",
       "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "{count} 回連続で失敗しました。新しい空のパートを開始すると、詰まったコンテキストや上流のブロックを解消できる場合があります。",
       "Starting a new part…": "新しいパートに切り替え中…",
       "The model service refused the request": "モデルサービスがリクエストを拒否しました",
@@ -10159,6 +10201,27 @@ var init_ko = __esm({
       "The model service blocked this input.": "모델 서비스가 이 입력을 차단했습니다.",
       "Start a clean part": "빈 파트 시작",
       "Start a clean conversation part; earlier messages stay searchable": "빈 대화 파트를 새로 시작합니다. 이전 메시지는 계속 검색할 수 있습니다",
+      "Start a clean part for idle Bots here, or add @Bot": "대기 중인 Bot의 새 파트를 시작하거나 @Bot으로 지정",
+      "/new-part does not take attachments.": "/new-part에는 첨부 파일이나 인용을 함께 보낼 수 없습니다.",
+      "Open the current part to start a new part.": "새 파트를 시작하려면 현재 파트를 열어 주세요.",
+      "Use /new-part with no arguments in a direct chat.": "1:1 채팅에서는 인수 없이 /new-part만 입력해 주세요.",
+      "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.": "대기 중인 모든 Bot은 /new-part, 특정 멤버는 /new-part @Bot으로 입력하세요.",
+      "Unknown group member: {names}": "그룹 멤버를 찾을 수 없습니다: {names}",
+      "Started a clean part for {names}": "{names}의 새 파트를 시작했습니다",
+      "Started a clean part for {switched}; skipped busy: {busy}": "{switched}의 새 파트를 시작했습니다. 작업 중이라 건너뜀: {busy}",
+      "Started a clean part for {switched}; could not switch: {failed}": "{switched}의 새 파트를 시작했습니다. 전환 실패: {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}": "{clean}은(는) 이미 새 파트 상태입니다. 작업 중이라 건너뜀: {busy}",
+      "{clean} already in a clean part; could not switch: {failed}": "{clean}은(는) 이미 새 파트 상태입니다. 전환 실패: {failed}",
+      "Could not start a new part for {names}": "{names}의 새 파트를 시작하지 못했습니다",
+      "{name} is already in a clean part": "{name}은(는) 이미 새 파트 상태입니다",
+      "{names} are already in a clean part": "{names}은(는) 이미 새 파트 상태입니다",
+      "Wait for {name} to finish before starting a new part": "{name}의 현재 작업이 끝난 뒤 새 파트를 시작해 주세요",
+      "Wait for busy Bots to finish before starting a new part: {names}": "작업 중인 Bot이 끝난 뒤 새 파트를 시작해 주세요: {names}",
+      "No Bots needed a new part": "새 파트가 필요한 Bot이 없습니다",
+      "Choose at least one group member": "그룹 멤버를 한 명 이상 지정해 주세요",
+      "Unknown group member": "알 수 없는 그룹 멤버입니다",
+      "This group has no members": "이 그룹에는 멤버가 없습니다",
+      "Wait for the current turn to finish before starting a new part": "현재 응답이 끝난 뒤 새 파트를 시작해 주세요",
       "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "연속으로 {count}회 실패했습니다. 빈 파트를 새로 시작하면 막힌 컨텍스트나 업스트림 차단을 해소할 수 있습니다.",
       "Starting a new part…": "새 파트로 전환 중…",
       "The model service refused the request": "모델 서비스가 요청을 거부했습니다",
@@ -14563,6 +14626,27 @@ var init_es = __esm({
       "The model service blocked this input.": "El servicio del modelo bloqueó esta entrada.",
       "Start a clean part": "Iniciar una parte desde cero",
       "Start a clean conversation part; earlier messages stay searchable": "Inicia una parte nueva desde cero; los mensajes anteriores siguen siendo buscables",
+      "Start a clean part for idle Bots here, or add @Bot": "Inicia una parte nueva para los Bots inactivos aquí, o añade @Bot",
+      "/new-part does not take attachments.": "/new-part no admite archivos adjuntos ni citas.",
+      "Open the current part to start a new part.": "Abre la parte actual para iniciar una nueva parte.",
+      "Use /new-part with no arguments in a direct chat.": "Usa /new-part sin argumentos en un chat directo.",
+      "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.": "Usa /new-part para todos los Bots inactivos, o /new-part @Bot para elegir miembros concretos.",
+      "Unknown group member: {names}": "Miembro del grupo desconocido: {names}",
+      "Started a clean part for {names}": "Se inició una parte nueva para {names}",
+      "Started a clean part for {switched}; skipped busy: {busy}": "Se inició una parte nueva para {switched}; omitidos por estar ocupados: {busy}",
+      "Started a clean part for {switched}; could not switch: {failed}": "Se inició una parte nueva para {switched}; no se pudo cambiar: {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}": "{clean} ya está en una parte nueva; omitidos por estar ocupados: {busy}",
+      "{clean} already in a clean part; could not switch: {failed}": "{clean} ya está en una parte nueva; no se pudo cambiar: {failed}",
+      "Could not start a new part for {names}": "No se pudo iniciar una parte nueva para {names}",
+      "{name} is already in a clean part": "{name} ya está en una parte nueva",
+      "{names} are already in a clean part": "{names} ya están en una parte nueva",
+      "Wait for {name} to finish before starting a new part": "Espera a que {name} termine antes de iniciar una parte nueva",
+      "Wait for busy Bots to finish before starting a new part: {names}": "Espera a que los Bots ocupados terminen antes de iniciar una parte nueva: {names}",
+      "No Bots needed a new part": "Ningún Bot necesitaba una parte nueva",
+      "Choose at least one group member": "Elige al menos un miembro del grupo",
+      "Unknown group member": "Miembro del grupo desconocido",
+      "This group has no members": "Este grupo no tiene miembros",
+      "Wait for the current turn to finish before starting a new part": "Espera a que termine el turno actual antes de iniciar una nueva parte",
       "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "Falló {count} veces seguidas. Iniciar una parte desde cero puede despejar contexto atascado o bloqueos del servicio.",
       "Starting a new part…": "Iniciando una nueva parte…",
       "The model service refused the request": "El servicio de modelos rechazó la solicitud",
@@ -18928,6 +19012,27 @@ var init_fr = __esm({
       "The model service blocked this input.": "Le service du modèle a bloqué cette entrée.",
       "Start a clean part": "Démarrer une partie vierge",
       "Start a clean conversation part; earlier messages stay searchable": "Démarre une nouvelle partie vierge ; les messages précédents restent recherchables",
+      "Start a clean part for idle Bots here, or add @Bot": "Démarre une nouvelle partie pour les Bots inactifs ici, ou ajoutez @Bot",
+      "/new-part does not take attachments.": "/new-part n’accepte ni pièces jointes ni citations.",
+      "Open the current part to start a new part.": "Ouvrez la partie en cours pour en démarrer une nouvelle.",
+      "Use /new-part with no arguments in a direct chat.": "Utilisez /new-part sans argument dans une discussion directe.",
+      "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.": "Utilisez /new-part pour tous les Bots inactifs, ou /new-part @Bot pour cibler des membres.",
+      "Unknown group member: {names}": "Membre du groupe introuvable : {names}",
+      "Started a clean part for {names}": "Nouvelle partie vierge démarrée pour {names}",
+      "Started a clean part for {switched}; skipped busy: {busy}": "Nouvelle partie démarrée pour {switched} ; ignorés car occupés : {busy}",
+      "Started a clean part for {switched}; could not switch: {failed}": "Nouvelle partie démarrée pour {switched} ; impossible de basculer : {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}": "{clean} est déjà dans une partie vierge ; ignorés car occupés : {busy}",
+      "{clean} already in a clean part; could not switch: {failed}": "{clean} est déjà dans une partie vierge ; impossible de basculer : {failed}",
+      "Could not start a new part for {names}": "Impossible de démarrer une nouvelle partie pour {names}",
+      "{name} is already in a clean part": "{name} est déjà dans une partie vierge",
+      "{names} are already in a clean part": "{names} sont déjà dans une partie vierge",
+      "Wait for {name} to finish before starting a new part": "Attendez que {name} ait terminé avant de démarrer une nouvelle partie",
+      "Wait for busy Bots to finish before starting a new part: {names}": "Attendez que les Bots occupés aient terminé avant de démarrer une nouvelle partie : {names}",
+      "No Bots needed a new part": "Aucun Bot n’avait besoin d’une nouvelle partie",
+      "Choose at least one group member": "Choisissez au moins un membre du groupe",
+      "Unknown group member": "Membre du groupe introuvable",
+      "This group has no members": "Ce groupe n’a aucun membre",
+      "Wait for the current turn to finish before starting a new part": "Attendez la fin du tour en cours avant de démarrer une nouvelle partie",
       "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "Échec {count} fois de suite. Démarrer une partie vierge peut débloquer un contexte figé ou un blocage en amont.",
       "Starting a new part…": "Passage à une nouvelle partie…",
       "The model service refused the request": "Le service de modèles a refusé la requête",
@@ -23326,6 +23431,27 @@ var init_de = __esm({
       "The model service blocked this input.": "Der Modelldienst hat diese Eingabe blockiert.",
       "Start a clean part": "Leeren Abschnitt starten",
       "Start a clean conversation part; earlier messages stay searchable": "Startet einen neuen leeren Abschnitt; frühere Nachrichten bleiben durchsuchbar",
+      "Start a clean part for idle Bots here, or add @Bot": "Neuen leeren Abschnitt für freie Bots hier starten, oder @Bot angeben",
+      "/new-part does not take attachments.": "/new-part unterstützt keine Anhänge oder Zitate.",
+      "Open the current part to start a new part.": "Öffne den aktuellen Abschnitt, um einen neuen zu starten.",
+      "Use /new-part with no arguments in a direct chat.": "Verwende /new-part im Einzelchat ohne Argumente.",
+      "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.": "Verwende /new-part für alle freien Bots oder /new-part @Bot für bestimmte Mitglieder.",
+      "Unknown group member: {names}": "Unbekanntes Gruppenmitglied: {names}",
+      "Started a clean part for {names}": "Neuen leeren Abschnitt gestartet für {names}",
+      "Started a clean part for {switched}; skipped busy: {busy}": "Neuen leeren Abschnitt gestartet für {switched}; übersprungen (beschäftigt): {busy}",
+      "Started a clean part for {switched}; could not switch: {failed}": "Neuen leeren Abschnitt gestartet für {switched}; Wechsel fehlgeschlagen: {failed}",
+      "{clean} already in a clean part; skipped busy: {busy}": "{clean} ist bereits in einem leeren Abschnitt; übersprungen (beschäftigt): {busy}",
+      "{clean} already in a clean part; could not switch: {failed}": "{clean} ist bereits in einem leeren Abschnitt; Wechsel fehlgeschlagen: {failed}",
+      "Could not start a new part for {names}": "Konnte keinen neuen Abschnitt starten für {names}",
+      "{name} is already in a clean part": "{name} ist bereits in einem leeren Abschnitt",
+      "{names} are already in a clean part": "{names} sind bereits in einem leeren Abschnitt",
+      "Wait for {name} to finish before starting a new part": "Warte, bis {name} fertig ist, bevor du einen neuen Abschnitt startest",
+      "Wait for busy Bots to finish before starting a new part: {names}": "Warte, bis beschäftigte Bots fertig sind, bevor du einen neuen Abschnitt startest: {names}",
+      "No Bots needed a new part": "Kein Bot benötigte einen neuen Abschnitt",
+      "Choose at least one group member": "Wähle mindestens ein Gruppenmitglied aus",
+      "Unknown group member": "Unbekanntes Gruppenmitglied",
+      "This group has no members": "Diese Gruppe hat keine Mitglieder",
+      "Wait for the current turn to finish before starting a new part": "Warte, bis der aktuelle Durchgang fertig ist, bevor du einen neuen Abschnitt startest",
       "Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.": "{count} Mal hintereinander fehlgeschlagen. Ein leerer Abschnitt kann feststeckenden Kontext oder vorgelagerte Blockierungen lösen.",
       "Starting a new part…": "Neuer Abschnitt wird gestartet…",
       "The model service refused the request": "Der Modelldienst hat die Anfrage abgelehnt",
@@ -35594,6 +35720,11 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
       ...options?.manual ? { manual: true } : {},
       ...options?.clean ? { clean: true } : {}
     })),
+    // Manual `/new-part` in a group chat: clean-rotates idle target Bots (or all idle members).
+    groupNewPart: (roomId, options) => after(call2("group-new-part", {
+      roomId,
+      ...Array.isArray(options?.botIds) && options.botIds.length > 0 ? { botIds: options.botIds } : {}
+    })),
     folders: () => call2("folders"),
     folderPick: () => call2("folder-pick"),
     folderList: (path2, options) => call2("folder-list", { path: path2 ?? "", ...options?.includeHidden ? { includeHidden: true } : {} }),
@@ -35822,8 +35953,11 @@ function teamActions({ call: call2, after, partFor, roster, ui, live, cards, hel
       ui.set((state) => ({ ...state, toast: { text: error?.message ?? String(error), token: Date.now() } }));
     },
     // A message with no failure behind it (a review that expired, a window without the
-    // column): a toast, but not in the client-error log.
-    notice: (text) => ui.set((state) => ({ ...state, toast: { text, token: Date.now() } })),
+    // column, or `/new-part` feedback): a toast, but not in the client-error log.
+    notice: (text, options) => ui.set((state) => ({
+      ...state,
+      toast: { text, ...options?.tone ? { tone: options.tone } : {}, token: Date.now() }
+    })),
     dismissToast: (token) => ui.set((state) => state.toast && (token === void 0 || state.toast.token === token) ? { ...state, toast: null } : state),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === void 0 || !Number.isFinite(turn) || !Number.isFinite(time)) return;
@@ -63319,11 +63453,14 @@ function ErrorToast({ useUi, actions }) {
     return () => clearTimeout(gone);
   }, [toast?.token, leaving]);
   if (!toast) return null;
+  const tone = toast.tone ?? "error";
+  const isError = tone === "error";
   return (0, import_react60.createElement)(
     "div",
     {
       className: "bt-toast",
-      role: "alert",
+      role: isError ? "alert" : "status",
+      "data-tone": isError ? void 0 : tone,
       "data-leaving": leaving || void 0,
       onMouseEnter: () => setPaused(true),
       onMouseLeave: () => setPaused(false),
@@ -63333,10 +63470,10 @@ function ErrorToast({ useUi, actions }) {
       }
     },
     (0, import_react60.createElement)("span", { className: "bt-toast-text" }, toast.text),
-    (0, import_react60.createElement)("button", { type: "button", className: "bt-toast-link", onClick: () => {
+    isError ? (0, import_react60.createElement)("button", { type: "button", className: "bt-toast-link", onClick: () => {
       actions.dismissToast(toast.token);
       actions.openSettings("feedback");
-    } }, t("Details")),
+    } }, t("Details")) : null,
     (0, import_react60.createElement)("button", { type: "button", className: "bt-icon-btn bt-toast-close", "aria-label": t("Dismiss"), onClick: () => setLeaving(true) }, (0, import_react60.createElement)(CloseIcon))
   );
 }
@@ -63357,11 +63494,14 @@ var FEEDBACK_CSS = `
 .bt-fb-text{overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
 .bt-fb-code{flex:none;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px}
 .bt-event-error{color:var(--bt-danger,#e02135)}
-.bt-toast{position:fixed;left:50%;bottom:28px;z-index:1000;display:flex;align-items:center;gap:8px;max-width:min(560px,calc(100vw - 32px));padding:8px 8px 8px 14px;border-radius:12px;background:var(--bt-card,#fff);color:var(--bt-ink,#141414);border:1px solid var(--bt-line-2,rgba(0,0,0,.15));box-shadow:0 8px 28px rgba(0,0,0,.14);font-size:13px;line-height:18px;transform:translateX(-50%);animation:bt-toast-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing},bt-veil-in .2s ease-out}
-.bt-toast{bottom:calc(28px + env(safe-area-inset-bottom,0px))}
+.bt-toast{position:fixed;left:50%;bottom:74px;z-index:1000;display:flex;align-items:center;gap:8px;max-width:min(560px,calc(100vw - 32px));padding:8px 8px 8px 14px;border-radius:12px;background:var(--bt-card,#fff);color:var(--bt-ink,#141414);border:1px solid var(--bt-line-2,rgba(0,0,0,.15));box-shadow:0 8px 28px rgba(0,0,0,.14);font-size:13px;line-height:18px;transform:translateX(-50%);animation:bt-toast-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing},bt-veil-in .2s ease-out}
+.bt-toast{bottom:calc(74px + env(safe-area-inset-bottom,0px))}
 .bt-toast[data-leaving]{opacity:0;transform:translate(-50%,6px) scale(.98);filter:blur(3px);transition:opacity .18s ease-in,transform .18s ease-in,filter .18s ease-in}
 .bt-toast-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
 .bt-toast-text::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;corner-shape:round;background:var(--bt-danger,#e02135);margin:0 8px 1px 0}
+.bt-toast[data-tone=success] .bt-toast-text::before{background:var(--bt-green)}
+.bt-toast[data-tone=info] .bt-toast-text::before{background:var(--bt-accent)}
+.bt-toast[data-tone=warn] .bt-toast-text::before{background:var(--bt-warn)}
 .bt-toast-link{flex:none;border:0;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;cursor:pointer;padding:4px 6px;border-radius:6px}
 .bt-toast-link:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-toast-close{flex:none}
@@ -94681,19 +94821,296 @@ registerLocalePack("es", { dict: ES, hostErrors: HOST_ERRORS_ES, dsh: DSH_ES });
 registerLocalePack("fr", { dict: FR, hostErrors: HOST_ERRORS_FR, dsh: DSH_FR });
 registerLocalePack("de", { dict: DE, hostErrors: HOST_ERRORS_DE, dsh: DSH_DE });
 
+// src/client/new-part-model.js
+var NEW_PART_SOURCE = "ds-bot-new-part";
+var NEW_PART_ALIASES = Object.freeze(["换段", "新的一段", "换到新的一段"]);
+var LOADING_REFUSAL2 = "DS Bot is still loading this chat.";
+var ATTACHMENT_REFUSAL2 = "/new-part does not take attachments.";
+var OLDER_PART_REFUSAL = "Open the current part to start a new part.";
+var DM_ARGS_REFUSAL = "Use /new-part with no arguments in a direct chat.";
+var GROUP_ARGS_REFUSAL = "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.";
+var CJK_LIST_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja"]);
+function joinNames2(entries2) {
+  const names = entries2.map((entry) => typeof entry === "string" ? entry : entry?.name).filter(Boolean);
+  const sep = CJK_LIST_LOCALES.has(language()) ? "、" : ", ";
+  return names.join(sep);
+}
+function newPartSurface(roster, sessionId) {
+  if (!roster?.ready) return "unknown";
+  if (roster.roomsById?.[sessionId]) return "group";
+  if (roster.byId?.[sessionId]) return "bot";
+  return "other";
+}
+function parseNewPartLine(line) {
+  const trimmed2 = String(line ?? "").trim();
+  if (!trimmed2.startsWith("/")) return null;
+  const gap = trimmed2.search(/\s/);
+  const token = gap === -1 ? trimmed2 : trimmed2.slice(0, gap);
+  const rawName = token.slice(1);
+  if (rawName === "") return null;
+  const lower = rawName.toLowerCase();
+  const isCanonical = lower === "new-part";
+  const isAlias = !isCanonical && NEW_PART_ALIASES.some((alias) => alias.toLowerCase() === lower);
+  if (!isCanonical && !isAlias) return null;
+  const args = gap === -1 ? "" : trimmed2.slice(gap + 1);
+  return { token, args, bare: args.trim() === "", isAlias };
+}
+function stripSpans(text, spans) {
+  if (spans.length === 0) return text;
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += `${text.slice(cursor, span.start)} `;
+    cursor = span.end;
+  }
+  return out + text.slice(cursor);
+}
+function parseGroupNewPartArgs(args, room2, roster) {
+  const trimmed2 = String(args ?? "").trim();
+  if (trimmed2 === "") return { ok: true, botIds: void 0, all: true };
+  const members = (room2?.members ?? []).map((id) => roster?.byId?.[id]).filter(Boolean);
+  const spans = mentionSpans(trimmed2, members);
+  const remainder = stripSpans(trimmed2, spans);
+  const leftover = remainder.replace(/[\s,，、;；]+/g, " ").trim();
+  if (leftover !== "") {
+    const externalSpans = mentionSpans(leftover, roster?.bots ?? []);
+    const afterExternal = stripSpans(leftover, externalSpans).replace(/[\s,，、;；]+/g, " ").trim();
+    const extraTokens = afterExternal === "" ? [] : afterExternal.split(/\s+/).filter(Boolean);
+    if (extraTokens.every((token) => token.startsWith("@") && token.length > 1)) {
+      const unknown = [
+        ...externalSpans.map((span) => span.bot?.name).filter(Boolean),
+        ...extraTokens.map((token) => token.slice(1))
+      ];
+      if (unknown.length > 0) return { ok: false, error: "unknown-member", unknown };
+    }
+    return { ok: false, error: "invalid-args" };
+  }
+  if (spans.length === 0) return { ok: false, error: "invalid-args" };
+  if (spans.some((span) => span.all === true)) return { ok: true, botIds: void 0, all: true };
+  const botIds = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const span of spans) {
+    if (!span.bot || seen.has(span.bot.id)) continue;
+    seen.add(span.bot.id);
+    botIds.push(span.bot.id);
+  }
+  if (botIds.length === 0) return { ok: false, error: "invalid-args" };
+  return { ok: true, botIds, all: false };
+}
+function formatGroupNewPartOutcome(result) {
+  const switched = Array.isArray(result?.switched) ? result.switched : [];
+  const alreadyClean = Array.isArray(result?.alreadyClean) ? result.alreadyClean : [];
+  const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
+  const busySkipped = skipped.filter((entry) => entry?.reason !== "failed");
+  const failedSkipped = skipped.filter((entry) => entry?.reason === "failed");
+  if (switched.length > 0 && skipped.length === 0) {
+    return {
+      tone: "success",
+      text: t("Started a clean part for {names}", { names: joinNames2(switched) })
+    };
+  }
+  if (switched.length > 0 && skipped.length > 0) {
+    if (busySkipped.length === 0) {
+      return {
+        tone: "warn",
+        text: t("Started a clean part for {switched}; could not switch: {failed}", {
+          switched: joinNames2(switched),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
+    return {
+      tone: "warn",
+      text: t("Started a clean part for {switched}; skipped busy: {busy}", {
+        switched: joinNames2(switched),
+        busy: joinNames2(busySkipped)
+      })
+    };
+  }
+  if (alreadyClean.length > 0 && skipped.length > 0) {
+    if (busySkipped.length === 0) {
+      return {
+        tone: "warn",
+        text: t("{clean} already in a clean part; could not switch: {failed}", {
+          clean: joinNames2(alreadyClean),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
+    return {
+      tone: "warn",
+      text: t("{clean} already in a clean part; skipped busy: {busy}", {
+        clean: joinNames2(alreadyClean),
+        busy: joinNames2(busySkipped)
+      })
+    };
+  }
+  if (alreadyClean.length > 0) {
+    if (alreadyClean.length === 1) {
+      return {
+        tone: "info",
+        text: t("{name} is already in a clean part", { name: alreadyClean[0].name })
+      };
+    }
+    return {
+      tone: "info",
+      text: t("{names} are already in a clean part", { names: joinNames2(alreadyClean) })
+    };
+  }
+  if (failedSkipped.length > 0 && busySkipped.length === 0) {
+    return {
+      tone: "error",
+      text: t("Could not start a new part for {names}", { names: joinNames2(failedSkipped) })
+    };
+  }
+  if (busySkipped.length > 0) {
+    if (busySkipped.length === 1) {
+      return {
+        tone: "error",
+        text: t("Wait for {name} to finish before starting a new part", { name: busySkipped[0].name })
+      };
+    }
+    return {
+      tone: "error",
+      text: t("Wait for busy Bots to finish before starting a new part: {names}", { names: joinNames2(busySkipped) })
+    };
+  }
+  return {
+    tone: "info",
+    text: t("No Bots needed a new part")
+  };
+}
+async function runGroupNewPart({ room: room2, actions, botIds }) {
+  if (!room2 || typeof actions?.groupNewPart !== "function") return void 0;
+  const result = await actions.groupNewPart(room2.id, botIds === void 0 ? void 0 : { botIds });
+  const outcome = formatGroupNewPartOutcome(result);
+  if (outcome.tone === "error") {
+    throw Object.assign(new Error(outcome.text), { code: "bot/busy", result });
+  }
+  actions.notice?.(outcome.text, { tone: outcome.tone });
+  return { result, outcome };
+}
+function liveRoster2(roster) {
+  if (typeof roster?.getSnapshot === "function" && typeof roster?.subscribe === "function") return roster;
+  return void 0;
+}
+function readRoster2(roster) {
+  return typeof roster?.getSnapshot === "function" ? roster.getSnapshot() : roster;
+}
+function abortError2(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new Error("slash adjudication aborted");
+}
+function whenRosterReady2(roster, signal) {
+  const current2 = readRoster2(roster);
+  if (current2?.ready) return Promise.resolve(current2);
+  const live = liveRoster2(roster);
+  if (!live) return Promise.reject(new Error(t(LOADING_REFUSAL2)));
+  return new Promise((resolve2, reject) => {
+    if (signal?.aborted) {
+      reject(abortError2(signal));
+      return;
+    }
+    let gate = true;
+    let off = () => {
+    };
+    const stop = () => {
+      off();
+      off = () => {
+      };
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = () => {
+      const next = live.getSnapshot();
+      if (!next?.ready) return;
+      stop();
+      resolve2(next);
+    };
+    const onAbort = () => {
+      stop();
+      reject(abortError2(signal));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    off = live.subscribe(() => {
+      if (!gate) finish();
+    });
+    gate = false;
+    finish();
+  });
+}
+function resolveNewPartCommand(roster, sessionId, parsed, envelope2 = {}) {
+  const surface = newPartSurface(roster, sessionId);
+  if (surface === "other") return void 0;
+  if (surface !== "bot" && surface !== "group") throw new Error(t(LOADING_REFUSAL2));
+  if ((envelope2.attachments ?? 0) > 0 || (envelope2.quotes ?? 0) > 0) {
+    throw new Error(t(ATTACHMENT_REFUSAL2));
+  }
+  if (surface === "bot") {
+    const bot = roster.byId?.[sessionId];
+    if (!bot || currentPart(bot) !== sessionId) throw new Error(t(OLDER_PART_REFUSAL));
+    if (!parsed.bare) throw new Error(t(DM_ARGS_REFUSAL));
+    return { kind: "bot", bot, sessionId };
+  }
+  const room2 = roster.roomsById?.[sessionId];
+  if (!room2 || currentPart(room2) !== sessionId) throw new Error(t(OLDER_PART_REFUSAL));
+  const parsedArgs = parseGroupNewPartArgs(parsed.args, room2, roster);
+  if (!parsedArgs.ok) {
+    if (parsedArgs.error === "unknown-member") {
+      throw new Error(t("Unknown group member: {names}", { names: joinNames2(parsedArgs.unknown) }));
+    }
+    throw new Error(t(GROUP_ARGS_REFUSAL));
+  }
+  return { kind: "group", room: room2, sessionId, botIds: parsedArgs.botIds };
+}
+async function matchNewPartEnter(roster, sessionId, line, envelope2, signal, { argsOrAliasOnly = false } = {}) {
+  const parsed = parseNewPartLine(line);
+  if (!parsed) return void 0;
+  const attachments = envelope2?.attachments ?? 0;
+  const quotes = envelope2?.quotes ?? 0;
+  if (argsOrAliasOnly && parsed.bare && !parsed.isAlias && attachments === 0 && quotes === 0) {
+    return void 0;
+  }
+  const snap = readRoster2(roster)?.ready ? readRoster2(roster) : await whenRosterReady2(roster, signal);
+  const resolved = resolveNewPartCommand(snap, sessionId, parsed, { attachments, quotes });
+  if (resolved === void 0) return void 0;
+  return { claim: true, resolved };
+}
+async function submitNewPart({ roster, sessionId, line, args, attachments = [], quotes = 0, actions }) {
+  const parsed = line !== void 0 ? parseNewPartLine(line) : { token: "/new-part", args: String(args ?? ""), bare: String(args ?? "").trim() === "", isAlias: false };
+  if (!parsed) return void 0;
+  const snap = readRoster2(roster);
+  const resolved = resolveNewPartCommand(snap, sessionId, parsed, {
+    attachments: Array.isArray(attachments) ? attachments.length : Number(attachments) || 0,
+    quotes
+  });
+  if (resolved === void 0) return void 0;
+  if (resolved.kind === "bot") {
+    if (typeof actions?.newPart !== "function") return void 0;
+    await actions.newPart(resolved.bot.id, sessionId, { manual: true, clean: true });
+    return { kind: "success" };
+  }
+  await runGroupNewPart({ room: resolved.room, actions, botIds: resolved.botIds });
+  return { kind: "success" };
+}
+
 // src/client/command-actions.js
 var SCHEDULED_TASK = "scheduled-task";
 var NEW_PART = "new-part";
 function commandEntries({ roster, actions }) {
   const botEntry = (sessionId) => roster.getSnapshot().byId?.[sessionId];
+  const roomEntry = (sessionId) => roster.getSnapshot().roomsById?.[sessionId];
   const entry = (sessionId) => {
     const snapshot = roster.getSnapshot();
     return snapshot.byId?.[sessionId] ?? snapshot.roomsById?.[sessionId];
   };
-  const isRoom = (sessionId) => roster.getSnapshot().roomsById?.[sessionId] !== void 0;
+  const isRoom = (sessionId) => roomEntry(sessionId) !== void 0;
   const isBotSurface = (sessionId) => entry(sessionId) !== void 0;
   const canStartNewPart = (sessionId) => {
-    if (typeof actions?.newPart !== "function" || isRoom(sessionId)) return false;
+    const room2 = roomEntry(sessionId);
+    if (room2 !== void 0) {
+      return typeof actions?.groupNewPart === "function" && currentPart(room2) === sessionId;
+    }
+    if (typeof actions?.newPart !== "function") return false;
     const bot = botEntry(sessionId);
     return bot !== void 0 && currentPart(bot) === sessionId;
   };
@@ -94715,15 +95132,21 @@ function commandEntries({ roster, actions }) {
       name: NEW_PART,
       label: () => t("Start a new part"),
       description: () => t("Start a clean conversation part; earlier messages stay searchable"),
-      aliases: ["换段", "新的一段", "换到新的一段"],
+      aliases: [...NEW_PART_ALIASES],
       icon: RefreshIcon,
       available: (session) => canStartNewPart(session?.sessionId),
       ui: {
         kind: "action",
         run(session) {
-          const target = botEntry(session?.sessionId);
-          if (target === void 0 || !canStartNewPart(session?.sessionId)) return void 0;
-          return actions.newPart(target.id, session.sessionId, { manual: true, clean: true });
+          const sessionId = session?.sessionId;
+          if (!canStartNewPart(sessionId)) return void 0;
+          const room2 = roomEntry(sessionId);
+          if (room2 !== void 0) {
+            return runGroupNewPart({ room: room2, actions });
+          }
+          const target = botEntry(sessionId);
+          if (target === void 0) return void 0;
+          return actions.newPart(target.id, sessionId, { manual: true, clean: true });
         }
       }
     }],
@@ -94782,6 +95205,37 @@ function installCommandActions(ctx, { roster, actions }) {
       };
     }, "ds-bot: bot command actions");
   });
+}
+function newPartSource({ roster, actions }) {
+  const claimFor = (sessionId, line) => ({
+    name: NEW_PART,
+    token: `/${NEW_PART} `,
+    submit: (args, actx, attachments) => {
+      void actx;
+      return submitNewPart({
+        roster: roster.getSnapshot(),
+        sessionId,
+        ...line !== void 0 ? { line } : { args },
+        attachments,
+        actions
+      });
+    }
+  });
+  return {
+    trigger: "/",
+    name: NEW_PART_SOURCE,
+    order: -45,
+    showGroupTitle: false,
+    async candidates() {
+      return [];
+    },
+    matchEnter(session, line, signal, envelope2) {
+      return matchNewPartEnter(roster, session.sessionId, line, envelope2, signal, { argsOrAliasOnly: true }).then((outcome) => {
+        if (outcome === void 0) return void 0;
+        return { claim: claimFor(session.sessionId, line) };
+      });
+    }
+  };
 }
 
 // src/client/right-panel.js
@@ -96953,7 +97407,8 @@ ${rules.join("\n")}` : rules.join("\n");
         const launched = (sessionId) => controllerOf(sessionId)?.launcher.getSnapshot() === CHATS_SOURCE;
         const offs = [
           ...atSources({ roster, sessions: ctx.sessions, launched, iconFor: menuIcons(roster) }).map((source) => triggers.registerSource(source)),
-          triggers.registerSource(sideSource({ roster, actions }))
+          triggers.registerSource(sideSource({ roster, actions })),
+          triggers.registerSource(newPartSource({ roster, actions }))
         ];
         atMenu = { controllerOf };
         return () => {

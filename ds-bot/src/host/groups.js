@@ -1002,7 +1002,7 @@ export function install(rt) {
     }
     room.sessions[member.id] = id
     rt.groupOwners.set(id, { botId: member.id, roomId: room.id })
-    delete room.seen[member.id]
+    const hadAnchoredSeen = Number.isInteger(room.seen?.[member.id])
     const ref = await rt.desiredModel(member)
     if (ref !== undefined) {
       const modelScope = await rt.sessionModelScope?.(id, { cwd: dir }, ref) ?? { cwd: dir }
@@ -1016,7 +1016,7 @@ export function install(rt) {
     await rt.resolveAgent(id)
       .catch(error => rt.warn('ds-bot: scoped tools for %s in %s not applied: %s', member.name, room.name, error))
     await rt.ensureCapabilities(id)
-    return { id, brief: await rt.ownChatBrief(member) }
+    return { id, brief: hadAnchoredSeen ? undefined : await rt.ownChatBrief(member) }
   }
 
   // ---------------------------------------------------------------------------
@@ -2299,6 +2299,28 @@ export function install(rt) {
       && round.slots.some(slot => slot.id === botId && (slot.status === 'waiting' || slot.status === 'speaking')))) return true
     return false
   }
+
+  const isRoomMemberActive = (roomId, botId) => {
+    const room = rt.roomOf(roomId)
+    if (room === undefined || !room.members.includes(botId)) return false
+    if (activeInRoom(room, botId)) return true
+    for (const waiter of rt.roomWaiters.values()) {
+      if (waiter.roomId === room.id && waiter.botId === botId) return true
+    }
+    const handle = existingDb()
+    if (handle !== null) {
+      try {
+        const works = handle.listWorks({ kind: 'room_work', roomId: room.id, activeOnly: true, limit: 500 })
+        if (works.some(work => work.botId === botId && isDelegationWork(work) && !isHeldRoomStatus(work.status))) {
+          return true
+        }
+      } catch {
+        // Best-effort read; fall back to live in-memory checks above.
+      }
+    }
+    return false
+  }
+  rt.isRoomMemberActive = isRoomMemberActive
 
   const unreadCount = (room, botId) => unseenLines(room, botId).length
   const minutesSince = at => Math.max(1, Math.round((Date.now() - at) / 60000))

@@ -22,6 +22,7 @@ import { mergeRescuedDraft, readRescuedForChat } from '../../../ds-bot/src/clien
 import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
 import { newSendRequestId } from '../../../ds-bot/src/client/send-request.js'
+import { matchNewPartEnter, parseNewPartLine, submitNewPart } from '../../../ds-bot/src/client/new-part-model.js'
 import { matchSideEnter, parseSideLine, submitSide } from '../../../ds-bot/src/client/side-model.js'
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { composeQuotedMessage, quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
@@ -759,6 +760,7 @@ export const Composer = memo(function Composer({
   const draftEditSeqRef = useRef(0)
   const steeringRef = useRef(false)
   const submittingSideRef = useRef(false)
+  const submittingNewPartRef = useRef(false)
   const uploadPromisesRef = useRef(undefined)
   if (uploadPromisesRef.current === undefined) uploadPromisesRef.current = new Map()
   const uploadControllersRef = useRef(undefined)
@@ -1885,6 +1887,53 @@ export const Composer = memo(function Composer({
           return
         } finally {
           submittingSideRef.current = false
+        }
+      }
+    }
+    // In Bot DM & group chats, intercept `/new-part` (and localized aliases, with or without
+    // `@Bot` targets in groups) before generic bare-command or plain-message dispatch so
+    // `/new-part @Bot` executes cleanly and validation/busy refusals preserve the draft.
+    if (!isAgentChat) {
+      const parsedNewPart = parseNewPartLine(rawValue)
+      if (parsedNewPart !== null) {
+        if (submittingNewPartRef.current) return
+        submittingNewPartRef.current = true
+        const submitEditSeq = draftEditSeqRef.current
+        const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
+        try {
+          const claim = await matchNewPartEnter(rosterRef.current, originSessionId, rawValue, {
+            attachments: items.length,
+            quotes: stagedQuotes.length,
+          })
+          if (claim !== undefined) {
+            await submitNewPart({
+              roster: rosterRef.current,
+              sessionId: originSessionId,
+              line: rawValue,
+              attachments: items,
+              quotes: stagedQuotes.length,
+              actions,
+            })
+            const untouchedLive = mountedRef.current
+              && chatKeyRef.current === originChatKey
+              && draftEditSeqRef.current === submitEditSeq
+            if (untouchedLive) {
+              textRef.current = ''
+              setText('')
+              setCaret(0)
+              if (originChatId) writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
+            } else if (originChatId && (draftRevision(originChatId) ?? 0) === startDraftRev) {
+              writeDraft({ chatId: originChatId, part: originSessionId, text: '', files: [] })
+            }
+            return
+          }
+        } catch (failure) {
+          if (mountedRef.current && chatKeyRef.current === originChatKey) {
+            setError(hostText(failure?.message ?? String(failure)))
+          }
+          return
+        } finally {
+          submittingNewPartRef.current = false
         }
       }
     }

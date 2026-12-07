@@ -1,6 +1,6 @@
 import { createElement as h, Fragment, useEffect, useRef } from 'react'
 import { chatRows, mentionRows, sessionMention } from '../../../ds-bot/src/client/at-menu.js'
-import { commandEntries } from '../../../ds-bot/src/client/command-actions.js'
+import { NEW_PART, commandEntries } from '../../../ds-bot/src/client/command-actions.js'
 import { canSetGoal } from '../../../ds-bot/src/client/goal.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import {
@@ -432,12 +432,15 @@ export function buildSlashCommands({
 
   for (const contrib of contributions) {
     if (typeof contrib.available === 'function' && !contrib.available(session)) continue
+    const description = contrib.name === NEW_PART && room
+      ? t('Start a clean part for idle Bots here, or add @Bot')
+      : (typeof contrib.description === 'function' ? contrib.description() : '')
     items.push({
       key: `cmd:${contrib.name}`,
       name: `/${contrib.name}`,
       ...(Array.isArray(contrib.aliases) && contrib.aliases.length > 0 ? { aliases: contrib.aliases } : {}),
       label: typeof contrib.label === 'function' ? contrib.label() : contrib.name,
-      description: typeof contrib.description === 'function' ? contrib.description() : '',
+      description,
       icon: contrib.icon ?? ClockIcon,
       ...(hasRichCatalog ? { section: t('Commands') } : {}),
       run: () => contrib.ui?.run?.(session),

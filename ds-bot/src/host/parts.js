@@ -4695,9 +4695,12 @@ export function install(rt) {
         room.segments ??= {}
         ;(room.segments[bot.id] ??= []).push(segment)
         room.sessions[bot.id] = freshId
-        if (job.contentBlocked === true && Number.isSafeInteger(room.seq)) {
-          // The provider did not identify which earlier group line it rejected.
-          const anchorSeq = Number.isSafeInteger(job.blockedRoomSeq) ? Math.min(room.seq, job.blockedRoomSeq) : room.seq
+        if ((job.contentBlocked === true || job.manualClean === true) && Number.isSafeInteger(room.seq)) {
+          // Anchor the member's read cursor so a clean part (after a content block or
+          // manual /new-part) does not immediately re-ingest earlier group lines.
+          const anchorSeq = job.contentBlocked === true && Number.isSafeInteger(job.blockedRoomSeq)
+            ? Math.min(room.seq, job.blockedRoomSeq)
+            : room.seq
           room.seen ??= {}
           room.seen[bot.id] = Math.max(room.seen[bot.id] ?? 0, anchorSeq)
         }
@@ -4751,7 +4754,7 @@ export function install(rt) {
         snap(room, 'segments')
         snap(room.sessions, bot.id)
         snap(room, 'sessions')
-        if (job.contentBlocked === true) {
+        if (job.contentBlocked === true || job.manualClean === true) {
           snap(room.seen, bot.id)
           snap(room, 'seen')
         }
@@ -6996,10 +6999,15 @@ export function install(rt) {
       || isOrphanToolUseError(recorded)
       || (!localPart(agent.session) && typeof agent.session?.deriveMessages === 'function' && findMalformedToolHistory(agent.session.deriveMessages()) !== undefined)
     )
-    const manualAllowed = manual === true
-      && place.roomId === undefined
-      && threadOfPart(bot, targetId)?.thread === 'current'
-      && targetId === rt.chatOf(bot.id)
+    const room = place.roomId === undefined ? undefined : rt.roomOf(place.roomId)
+    const manualAllowed = manual === true && (
+      (place.roomId === undefined
+        && threadOfPart(bot, targetId)?.thread === 'current'
+        && targetId === rt.chatOf(bot.id))
+      || (room !== undefined
+        && room.members.includes(bot.id)
+        && room.sessions?.[bot.id] === targetId)
+    )
     const repeatedFailure = !contentBlocked && !overflow && !toolHistoryBroken
       && canUseRecorded
       && (recorded?.consecutive ?? 0) >= 2
@@ -7013,7 +7021,13 @@ export function install(rt) {
         (repeatedFailure && !overflow && !toolHistoryBroken)
         || (manualAllowed && !overflow && !toolHistoryBroken)
       ))
-    if (manualClean && activeWorkSignals(agent).hasLiveActivity) {
+    const hasQueuedGroupInput = place.roomId !== undefined
+      && ((agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0)
+    if (manualClean && (
+      activeWorkSignals(agent).hasLiveActivity
+      || (place.roomId !== undefined && rt.isRoomMemberActive?.(place.roomId, bot.id) === true)
+      || hasQueuedGroupInput
+    )) {
       throw new Error('Wait for the current turn to finish before starting a new part')
     }
     const moved = manualClean
@@ -7029,6 +7043,145 @@ export function install(rt) {
     }
     const nextId = place.roomId === undefined ? (threadCurrentOfPart(bot, targetId) ?? rt.chatOf(bot.id)) : rt.roomOf(place.roomId)?.sessions?.[bot.id]
     return { sessionId: nextId }
+  }
+
+  // Starts clean parts for idle members in a group chat (`/new-part` or `/new-part @Bot`),
+  // anchoring `room.seen[botId]` to `room.seq` so rotated or never-spoken members do not
+  // re-ingest pre-reset group messages while keeping `room.log`, notice, todos, and memory intact.
+  const groupNewPartLocks = new Set()
+  const isLostGroupSessionError = error => isMissingSessionError(error)
+    || /\bis corrupt\b|\bcorrupt session log\b/i.test(String(error?.message ?? ''))
+
+  async function recoverGroupNewPart(roomId, { botIds } = {}) {
+    await rt.load()
+    if (readOnly()) throw Object.assign(new Error('DS Bot is read-only in this window'), { code: 'bot/read-only' })
+    const room = rt.roomOf(roomId)
+    if (room === undefined || rt.deletingRooms?.has(room.id)) {
+      throw Object.assign(new Error('Unknown group chat'), { code: 'bot/not-found' })
+    }
+    const explicit = botIds !== undefined
+    let targets
+    if (explicit) {
+      if (!Array.isArray(botIds) || botIds.length === 0) {
+        throw Object.assign(new Error('Choose at least one group member'), { code: 'bot/invalid' })
+      }
+      const unique = []
+      const seenIds = new Set()
+      for (const raw of botIds) {
+        const id = typeof raw === 'string' ? raw.trim() : ''
+        if (id === '' || !room.members.includes(id) || rt.botOf(id) === undefined) {
+          throw Object.assign(new Error('Unknown group member'), { code: 'bot/invalid' })
+        }
+        if (!seenIds.has(id)) {
+          seenIds.add(id)
+          unique.push(id)
+        }
+      }
+      targets = unique
+    } else {
+      targets = room.members.filter(id => rt.botOf(id) !== undefined)
+    }
+    if (targets.length === 0) {
+      throw Object.assign(new Error('This group has no members'), { code: 'bot/invalid' })
+    }
+
+    const switched = []
+    const alreadyClean = []
+    const skipped = []
+    let seenDirty = false
+
+    for (const botId of targets) {
+      if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(botId)) continue
+      const bot = rt.botOf(botId)
+      if (bot === undefined) continue
+      const lockKey = `${room.id}:${botId}`
+      if (groupNewPartLocks.has(lockKey)) {
+        skipped.push({ botId, name: bot.name, reason: 'switching' })
+        continue
+      }
+      groupNewPartLocks.add(lockKey)
+      try {
+        const targetSid = room.sessions?.[botId]
+        if (targetSid !== undefined && switches.has(targetSid)) {
+          skipped.push({ botId, name: bot.name, reason: 'switching' })
+          continue
+        }
+        if (rt.isRoomMemberActive?.(room.id, botId) === true) {
+          skipped.push({ botId, name: bot.name, reason: 'busy' })
+          continue
+        }
+        if (targetSid === undefined) {
+          const roomSeq = Number.isSafeInteger(room.seq) ? room.seq : 0
+          const currentSeen = Number.isInteger(room.seen?.[botId]) ? room.seen[botId] : -1
+          if (roomSeq > 0 && currentSeen < roomSeq) {
+            room.seen ??= {}
+            room.seen[botId] = roomSeq
+            seenDirty = true
+            switched.push({ botId, name: bot.name, sessionId: null, anchored: true })
+          } else {
+            alreadyClean.push({ botId, name: bot.name })
+          }
+          continue
+        }
+        let agent
+        try {
+          agent = await rt.resolveAgent(targetSid)
+        } catch (error) {
+          if (!isLostGroupSessionError(error)) throw error
+          if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(botId) || room.sessions?.[botId] !== targetSid) continue
+          if (rt.isRoomMemberActive?.(room.id, botId) === true) {
+            skipped.push({ botId, name: bot.name, reason: 'busy' })
+            continue
+          }
+          rt.retireGroupSession?.(room, botId)
+          const roomSeq = Number.isSafeInteger(room.seq) ? room.seq : 0
+          if (roomSeq > 0) {
+            room.seen ??= {}
+            room.seen[botId] = Math.max(room.seen[botId] ?? 0, roomSeq)
+          }
+          if (bot.failures?.[targetSid] !== undefined) {
+            delete bot.failures[targetSid]
+            if (Object.keys(bot.failures).length === 0) delete bot.failures
+          }
+          seenDirty = true
+          switched.push({ botId, name: bot.name, previousSessionId: targetSid, sessionId: null, recovered: true })
+          continue
+        }
+        if (rt.roomOf(room.id) !== room || rt.deletingRooms?.has(room.id) || !room.members.includes(botId) || room.sessions?.[botId] !== targetSid) continue
+        if (switches.has(targetSid)) {
+          skipped.push({ botId, name: bot.name, reason: 'switching' })
+          continue
+        }
+        const hasQueuedInput = (agent.inbox?.nextStep?.length ?? 0) > 0 || (agent.inbox?.nextTurn?.length ?? 0) > 0
+        if (!isAgentIdle(agent) || rt.isRoomMemberActive?.(room.id, botId) === true || activeWorkSignals(agent).hasLiveActivity || hasQueuedInput) {
+          skipped.push({ botId, name: bot.name, reason: 'busy' })
+          continue
+        }
+        const moved = await startSwitch(agent, { hard: true, idle: true, manualClean: true, bare: true, resume: false })
+        if (moved !== true) {
+          const reason = switches.has(targetSid)
+            ? 'switching'
+            : (!isAgentIdle(agent) || rt.isRoomMemberActive?.(room.id, botId) === true || activeWorkSignals(agent).hasLiveActivity)
+                ? 'busy'
+                : 'failed'
+          skipped.push({ botId, name: bot.name, reason })
+          continue
+        }
+        if (bot.failures?.[targetSid] !== undefined) {
+          delete bot.failures[targetSid]
+          if (Object.keys(bot.failures).length === 0) delete bot.failures
+          seenDirty = true
+        }
+        const nextId = rt.roomOf(room.id)?.sessions?.[botId] ?? null
+        switched.push({ botId, name: bot.name, previousSessionId: targetSid, sessionId: nextId })
+      } finally {
+        groupNewPartLocks.delete(lockKey)
+      }
+    }
+
+    if (seenDirty) await rt.save()
+    if (switched.length > 0) rt.notifyLive?.()
+    return { roomId: room.id, explicit, switched, alreadyClean, skipped }
   }
 
   // Replaces a Bot's foreground Session when it is gone from the Session library (#1929).
@@ -7147,5 +7300,28 @@ export function install(rt) {
     }
   }
 
-  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverMissingSession, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+  Object.assign(rt, { clock, partsOf, partsOfTask, partsOfThread, historyEntry, partLines, noteText, earlierPage, chatPage, agentPage, taskPage, displayItems, applySteps, followFolder, followEngine, heldBack, hasHeldPartDelivery, openTaskPart, forkForegroundPart, forgetSessionParts, recoverNewPart, recoverGroupNewPart, recoverMissingSession, redriveInbox, isSwitchingPart: id => switches.has(id), isCheckingContext: id => checking.has(id) || condensing.has(id), isCompactingPart: id => condensing.has(id), isMovingInboxMessage: id => id !== undefined && movingInboxMessages.has(id), applyBotPreset, noteDefaultPresetPending, sessionTokens: session => tokensOf(session), switchJobs: () => switches.values(), clearAutoSwitchChain, clearToolHistoryRecovery })
+}
+
+export function partsRoutes(rt) {
+  return {
+    'group-new-part': {
+      handler: async ({ body }) => {
+        await rt.load()
+        const roomId = typeof body?.roomId === 'string' ? body.roomId.trim() : ''
+        if (roomId === '') throw Object.assign(new Error('Unknown group chat'), { code: 'bot/invalid' })
+        let botIds
+        if (body?.botIds !== undefined) {
+          if (!Array.isArray(body.botIds) || body.botIds.length === 0) {
+            throw Object.assign(new Error('Choose at least one group member'), { code: 'bot/invalid' })
+          }
+          botIds = body.botIds.map(id => (typeof id === 'string' ? id.trim() : ''))
+          if (botIds.some(id => id === '')) {
+            throw Object.assign(new Error('Unknown group member'), { code: 'bot/invalid' })
+          }
+        }
+        return rt.recoverGroupNewPart(roomId, botIds === undefined ? {} : { botIds })
+      },
+    },
+  }
 }

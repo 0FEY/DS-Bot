@@ -822,6 +822,8 @@ export interface HostRuntime {
   isProtectedData: any
   /** @owner src/host/store.js */
   isRetiring: any
+  /** @owner src/host/groups.js */
+  isRoomMemberActive: any
   /** @owner src/host/session-pool.js */
   isSessionDisposing: any
   /** @owner src/host/bot-tasks.js */
@@ -1246,6 +1248,8 @@ export interface HostRuntime {
   recordUsage: any
   /** @owner src/host/handoffs.js */
   recordWorkProgress: any
+  /** @owner src/host/parts.js */
+  recoverGroupNewPart: any
   /** @owner src/host/secrets.js */
   recoverGroupSecretAnswers: any
   /** @owner src/host/parts.js */

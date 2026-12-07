@@ -16,13 +16,18 @@ runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
   require: name => (name === 'react' ? { createElement: () => null } : {}),
 })
-const { installCommandActions, commandEntries, NEW_PART, SCHEDULED_TASK } = module.exports
+const { installCommandActions, commandEntries, newPartSource, NEW_PART, SCHEDULED_TASK } = module.exports
+const plain = value => JSON.parse(JSON.stringify(value))
 
 const bot = { id: 'a', name: 'A', sessionId: 'a-current' }
-const room = { id: 'r1', name: 'G', members: ['a'], admin: 'a' }
+const bot2 = { id: 'b', name: 'Code Reviewer', sessionId: 'b-current' }
+const outsideBot = { id: 'c', name: 'Outside Bot', sessionId: 'c-current' }
+const room = { id: 'r1', name: 'G', members: ['a', 'b'], admin: 'a' }
 const rosterOf = () => ({
   getSnapshot: () => ({
-    byId: { a: bot, 'a-current': bot, 'a-part': bot },
+    ready: true,
+    bots: [bot, bot2, outsideBot],
+    byId: { a: bot, 'a-current': bot, 'a-part': bot, b: bot2, 'b-current': bot2, c: outsideBot },
     roomsById: { r1: room, 'r1-part': room },
   }),
 })
@@ -32,6 +37,16 @@ const actions = {
   openSettings: (...args) => calls.push(['settings', ...args]),
   composeGoal: id => calls.push(['goal', id]),
   newPart: async (...args) => { calls.push(['newPart', ...args]); return { sessionId: 'a-next' } },
+  groupNewPart: async (roomId, options) => {
+    calls.push(['groupNewPart', roomId, options])
+    return {
+      roomId,
+      explicit: options?.botIds !== undefined,
+      switched: [{ botId: 'a', name: 'A', sessionId: 'ga-next' }],
+      alreadyClean: [],
+      skipped: [],
+    }
+  },
 }
 
 test('the scheduled-task action exists for a Bot chat and a group chat, and for nothing else', () => {
@@ -58,35 +73,117 @@ test('picking the scheduled-task action opens this chat\u2019s scheduled tasks',
   assert.deepEqual(calls, [['settings', 'schedules', 'bot:a'], ['settings', 'schedules', 'room:r1']])
 })
 
-test('the new-part action exists only on a Bot DM current part and starts a clean manual part', async () => {
+test('the new-part action works on Bot DM current part and group chat current part', async () => {
   const localCalls = []
+  const localNotices = []
   const localActions = {
     ...actions,
+    notice: (text, options) => localNotices.push([text, options]),
     newPart: async (botId, sid, options) => {
       localCalls.push(['newPart', botId, sid, options ? { ...options } : undefined])
       return { sessionId: 'a-next' }
+    },
+    groupNewPart: async (roomId, options) => {
+      localCalls.push(['groupNewPart', roomId, options ? { ...options } : undefined])
+      return {
+        roomId,
+        explicit: false,
+        switched: [{ botId: 'a', name: 'A', sessionId: 'ga-2' }],
+        alreadyClean: [],
+        skipped: [{ botId: 'b', name: 'Code Reviewer', reason: 'busy' }],
+      }
     },
   }
   const { contributions } = commandEntries({ roster: rosterOf(), actions: localActions })
   const nextPart = contributions.find(item => item.name === NEW_PART)
   assert.ok(nextPart)
   assert.equal(nextPart.available({ sessionId: 'a-current' }), true)
-  assert.equal(nextPart.available({ sessionId: 'a-part' }), false, 'older part must not offer /new-part')
-  assert.equal(nextPart.available({ sessionId: 'a' }), false, 'non-current id must not offer /new-part')
-  assert.equal(nextPart.available({ sessionId: 'r1' }), false, 'group chat must not offer /new-part')
-  assert.equal(nextPart.available({ sessionId: 'r1-part' }), false)
+  assert.equal(nextPart.available({ sessionId: 'a-part' }), false, 'older DM part must not offer /new-part')
+  assert.equal(nextPart.available({ sessionId: 'a' }), false, 'non-current DM id must not offer /new-part')
+  assert.equal(nextPart.available({ sessionId: 'r1' }), true, 'group chat current part must offer /new-part')
+  assert.equal(nextPart.available({ sessionId: 'r1-part' }), false, 'older group part must not offer /new-part')
   assert.equal(nextPart.available({ sessionId: 'plain-dsh-agent' }), false)
   assert.equal(nextPart.label(), 'Start a new part')
   assert.equal(nextPart.description(), 'Start a clean conversation part; earlier messages stay searchable')
 
   const result = await nextPart.ui.run({ sessionId: 'a-current' })
   assert.deepEqual(result, { sessionId: 'a-next' })
-  assert.deepEqual(localCalls, [['newPart', 'a', 'a-current', { manual: true, clean: true }]])
 
-  // Absent newPart action hides /new-part cleanly.
+  const groupResult = await nextPart.ui.run({ sessionId: 'r1' })
+  assert.equal(groupResult.outcome.tone, 'warn')
+  assert.match(groupResult.outcome.text, /Started a clean part for A; skipped busy: Code Reviewer/)
+  assert.deepEqual(plain(localCalls), [
+    ['newPart', 'a', 'a-current', { manual: true, clean: true }],
+    ['groupNewPart', 'r1', null],
+  ])
+  assert.deepEqual(plain(localNotices), [
+    ['Started a clean part for A; skipped busy: Code Reviewer', { tone: 'warn' }],
+  ])
+
+  // Absent actions hide /new-part cleanly on the corresponding surface.
   const withoutAction = commandEntries({ roster: rosterOf(), actions: { openSettings: actions.openSettings, composeGoal: actions.composeGoal } })
   const hidden = withoutAction.contributions.find(item => item.name === NEW_PART)
   assert.equal(hidden.available({ sessionId: 'a-current' }), false)
+  assert.equal(hidden.available({ sessionId: 'r1' }), false)
+})
+
+test('newPartSource handles /new-part @Bot targeting, aliases, and validation in DSH plugin mode', async () => {
+  const localCalls = []
+  const localNotices = []
+  let nextResponse = {
+    roomId: 'r1',
+    explicit: true,
+    switched: [{ botId: 'b', name: 'Code Reviewer', sessionId: 'gb-2' }],
+    alreadyClean: [],
+    skipped: [],
+  }
+  const source = newPartSource({
+    roster: rosterOf(),
+    actions: {
+      notice: (text, options) => localNotices.push([text, options]),
+      newPart: async (...args) => { localCalls.push(['newPart', ...args]); return { sessionId: 'a-next' } },
+      groupNewPart: async (roomId, options) => {
+        localCalls.push(['groupNewPart', roomId, options])
+        return nextResponse
+      },
+    },
+  })
+
+  // Never duplicates the commandUi `/` menu row.
+  assert.deepEqual(plain(await source.candidates({ sessionId: 'r1' }, { query: 'new' })), [])
+  // Bare canonical `/new-part` without attachments yields to commandUi.
+  assert.equal(await source.matchEnter({ sessionId: 'r1' }, '/new-part', undefined, { attachments: 0 }), undefined)
+
+  // `/new-part @Code Reviewer` (name with space) claims and targets only b.
+  const claimSingle = await source.matchEnter({ sessionId: 'r1' }, '/new-part @Code Reviewer', undefined, { attachments: 0 })
+  assert.ok(claimSingle?.claim)
+  await claimSingle.claim.submit('@Code Reviewer', null, [])
+  assert.deepEqual(plain(localCalls.at(-1)), ['groupNewPart', 'r1', { botIds: ['b'] }])
+  assert.deepEqual(plain(localNotices.at(-1)), ['Started a clean part for Code Reviewer', { tone: 'success' }])
+
+  // Chinese alias with multiple targets `/换段 @A @Code Reviewer`.
+  const claimMulti = await source.matchEnter({ sessionId: 'r1' }, '/换段 @A @Code Reviewer', undefined, { attachments: 0 })
+  assert.ok(claimMulti?.claim)
+  await claimMulti.claim.submit('@A @Code Reviewer', null, [])
+  assert.deepEqual(plain(localCalls.at(-1)), ['groupNewPart', 'r1', { botIds: ['a', 'b'] }])
+
+  // `@everyone` targets all idle members (`options` undefined).
+  const claimAll = await source.matchEnter({ sessionId: 'r1' }, '/new-part @everyone', undefined, { attachments: 0 })
+  assert.ok(claimAll?.claim)
+  await claimAll.claim.submit('@everyone', null, [])
+  assert.deepEqual(plain(localCalls.at(-1)), ['groupNewPart', 'r1', null])
+
+  // All-busy outcome throws so composer keeps draft and surfaces the busy reason.
+  nextResponse = { roomId: 'r1', explicit: true, switched: [], alreadyClean: [], skipped: [{ botId: 'a', name: 'A', reason: 'busy' }] }
+  const claimBusy = await source.matchEnter({ sessionId: 'r1' }, '/new-part @A', undefined, { attachments: 0 })
+  await assert.rejects(claimBusy.claim.submit('@A', null, []), /Wait for A to finish/)
+
+  // Invalid member, Bot outside the group, arbitrary extra text, and attachments reject cleanly.
+  await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part @Outside Bot', undefined, { attachments: 0 }), /Unknown group member: Outside Bot/)
+  await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part @Ghost', undefined, { attachments: 0 }), /Unknown group member: Ghost/)
+  await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part hello', undefined, { attachments: 0 }), /Use \/new-part/)
+  await assert.rejects(source.matchEnter({ sessionId: 'r1' }, '/new-part', undefined, { attachments: 1 }), /attachments/)
+  await assert.rejects(source.matchEnter({ sessionId: 'a-current' }, '/new-part @A', undefined, { attachments: 0 }), /no arguments/)
 })
 
 test('a bare /goal in a group chat opens the group goal, and a Bot chat is left to the host', () => {
