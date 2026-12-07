@@ -284,6 +284,93 @@ test('SshTunnelBridge never lets remote banners or proxy stderr disable ForkAfte
   assert.equal(collectDashOOptions(spawned[3].args).get('forkafterauthentication'), 'no')
 })
 
+test('SshTunnelBridge bounds post-exit stderr wait when a descendant holds stderr open and ignores late online after signal exit', async (t) => {
+  const spawned = []
+  const statuses = []
+  const bridge = new SshTunnelBridge({
+    target: 'alice@vps.example.com',
+    readyGraceMs: 5_000,
+    retryMs: [5_000, 10_000],
+    spawnFn: (cmd, args) => {
+      const child = makeFakeChild({ streamStderr: true })
+      spawned.push({ cmd, args, child })
+      return child
+    },
+    onStatus: s => statuses.push(s),
+  })
+  t.after(() => bridge.stop())
+
+  bridge.start()
+  assert.equal(spawned.length, 1)
+
+  // Process terminates by signal (`exitCode` remains null), while a ProxyCommand
+  // descendant keeps stderr open so `close` never arrives.
+  spawned[0].child.emit('exit', null, 'SIGTERM')
+
+  // Late forward-success output after signal exit must never mark the dead child online.
+  spawned[0].child.stderr.write('debug1: remote forward success for: listen 127.0.0.1:8787, connect 127.0.0.1:8789\n')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.notEqual(bridge.status, 'online')
+  assert.equal(statuses.includes('online'), false)
+
+  // Bounded post-exit drain timer settles offline and schedules retry even without `close`.
+  await new Promise(resolve => setTimeout(resolve, 400))
+  assert.equal(bridge.status, 'offline')
+  assert.equal(statuses.includes('online'), false)
+  assert.ok(bridge.retryTimer !== null, 'must schedule reconnect retry')
+
+  // Late close after timer settlement must be a no-op (no double settlement).
+  spawned[0].child.stderr.end()
+  spawned[0].child.emit('close', null, 'SIGTERM')
+  assert.equal(bridge.status, 'offline')
+})
+
+test('SshTunnelBridge stale probe close cannot clear a newer probe timeout across stop -> start', async (t) => {
+  const spawned = []
+  const bridge = new SshTunnelBridge({
+    target: 'alice@vps.example.com',
+    readyGraceMs: 5_000,
+    retryMs: [5_000, 10_000],
+    spawnFn: (cmd, args) => {
+      const child = makeFakeChild()
+      // Let test control when the first probe emits close/exit manually.
+      if (args[0] === '-G') {
+        child.kill = () => { child.killed = true; return true }
+      }
+      spawned.push({ cmd, args, child })
+      return child
+    },
+  })
+  t.after(() => bridge.stop())
+
+  bridge.start()
+  spawned[0].child.stderr.emit('data', 'Bad configuration option: forkafterauthentication\n')
+  spawned[0].child.exitCode = 255
+  spawned[0].child.emit('exit', 255, null)
+  assert.equal(spawned.length, 2)
+  const staleProbe = spawned[1].child
+
+  // Stop & start again before staleProbe emits close.
+  await bridge.stop()
+  bridge.start()
+  assert.equal(spawned.length, 3)
+  spawned[2].child.stderr.emit('data', 'Bad configuration option: forkafterauthentication\n')
+  spawned[2].child.exitCode = 255
+  spawned[2].child.emit('exit', 255, null)
+  assert.equal(spawned.length, 4)
+  const freshProbe = spawned[3].child
+
+  // Stale probe closes late: must NOT cancel freshProbe's timeout or flip state.
+  staleProbe.emit('close', 255, null)
+  assert.equal(bridge.status, 'connecting')
+
+  // Fresh probe stays hanging and must still time out cleanly (within ~2.5s) -> offline + retry.
+  await new Promise(resolve => setTimeout(resolve, 2_300))
+  assert.equal(freshProbe.killed, true)
+  assert.equal(bridge.status, 'offline')
+  assert.equal(collectDashOOptions(bridge.buildArgs()).get('forkafterauthentication'), 'no')
+})
+
 test('SshTunnelBridge does not drop ForkAfterAuthentication on unrelated SSH exit errors', async (t) => {
   const spawned = []
   const bridge = new SshTunnelBridge({
