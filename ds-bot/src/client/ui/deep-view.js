@@ -42,6 +42,7 @@ function renderActionButton(item, index) {
     disabled: item.disabled,
     title: item.title,
     'aria-label': item.ariaLabel,
+    'aria-expanded': item.ariaExpanded,
     onClick: item.onClick,
   }, ...content)
 }
@@ -156,6 +157,8 @@ function CardFrame({
 function SettledFrame({
   title = null,
   icon = null,
+  dotTone = null,
+  detail = null,
   badge = null,
   checked = false,
   checkedLabel = '',
@@ -196,13 +199,19 @@ function SettledFrame({
         title: open ? t('Show less') : t('Show more'),
         onClick: onToggle,
       },
+      dotTone ? h('span', { className: 'bt-card-dot', 'data-tone': dotTone, 'aria-hidden': true }) : null,
       icon ? h('span', { className: 'bt-card-icon', 'aria-hidden': true }, icon) : null,
-      h('span', { className: 'bt-q-text' }, title ? h('span', { className: 'bt-q-title' }, title) : null),
+      h('span', { className: 'bt-q-text' },
+        title ? h('span', { className: 'bt-q-title' }, title) : null,
+        detail ? h('span', { className: 'bt-q-detail' }, detail) : null),
       statusTrailing,
       h('span', { className: 'bt-q-chevron', 'aria-hidden': true }, h(ChevronDownIcon)))
-    : (icon || title || statusTrailing) ? h('div', { className: 'bt-q-head' },
+    : (icon || dotTone || title || detail || statusTrailing) ? h('div', { className: 'bt-q-head' },
+        dotTone ? h('span', { className: 'bt-card-dot', 'data-tone': dotTone, 'aria-hidden': true }) : null,
         icon ? h('span', { className: 'bt-card-icon', 'aria-hidden': true }, icon) : null,
-        h('div', { className: 'bt-q-text' }, title ? h('p', { className: 'bt-q-title' }, title) : null),
+        h('div', { className: 'bt-q-text' },
+          title ? h('p', { className: 'bt-q-title' }, title) : null,
+          detail ? h('div', { className: 'bt-q-detail' }, detail) : null),
         statusTrailing) : null
 
   const body = h('div', {
@@ -257,6 +266,7 @@ export function DeepViewRow({
   onToggle = null,
   hasBody = false,
   className = '',
+  dataAttrs = null,
   children = null,
 }) {
   const running = phase === 'preparing' || phase === 'start'
@@ -283,6 +293,7 @@ export function DeepViewRow({
     'data-phase': phase,
     'data-error': isError || undefined,
     'data-open': expanded || undefined,
+    ...dataAttrs,
   },
   headerAction
     ? h('div', { className: 'dsb-tool-head-row' },

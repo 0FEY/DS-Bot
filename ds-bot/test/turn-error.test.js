@@ -132,22 +132,24 @@ function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, la
     for (const effect of effects.splice(0)) effect()
     return tree
   }
-  const buttons = tree => walk(tree, node => node.type === 'button' || node.type === 'a').map(node => ({ node, label: textOf(node), primary: String(node.props.className).includes('bt-send') }))
+  const buttons = tree => walk(tree, node => (node.type === 'button' || node.type === 'a') && !String(node.props.className).includes('bt-fail-copy')).map(node => ({ node, label: textOf(node), primary: String(node.props.className).includes('bt-q-submit') }))
   const tech = tree => walk(tree, node => node.type === 'dd').map(textOf)
   return { render, buttons, tech, calls, actions, bot, roster }
 }
+// The failure sentence: a card's title, or the line a past failure leaves.
+const isTitle = node => ['bt-q-title', 'bt-fail-past-head'].includes(node.props?.className)
 const labels = list => list.filter(entry => !entry.node.props.className?.includes('bt-fail-copy')).map(entry => entry.label)
 
 test('a missing key offers the key first, the sign-in and another model, but no retry while the host holds it', () => {
   const side = cell({ code: 'MISSING_CREDENTIAL', message: 'llm-deepseek: no API key for provider route', blocked: { code: 'MISSING_CREDENTIAL', provider: 'deepseek-official', at: 1 } })
   const tree = side.render()
-  assert.match(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), /^Chief's model has no API key yet\.$/)
+  assert.match(textOf(walk(tree, isTitle)[0]), /^Chief's model has no API key yet\.$/)
   const list = side.buttons(tree)
   assert.deepEqual(labels(list), ['Enter API key', 'Sign in with a DeepSeek account', 'Pick another model'])
   assert.equal(list[0].primary, true)
   assert.equal(list.filter(entry => entry.primary).length, 1)
   // The raw text is only under Technical details.
-  assert.equal(walk(tree, node => node.props?.className === 'bt-fail-text').some(node => textOf(node).includes('no API key for provider')), false)
+  assert.equal(walk(tree, isTitle).some(node => textOf(node).includes('no API key for provider')), false)
   assert.ok(side.tech(tree).includes('llm-deepseek: no API key for provider route'))
   list[1].node.props.onClick()
   list[2].node.props.onClick()
@@ -201,14 +203,14 @@ test('a failed retry says why and can be tried again', async () => {
   side.buttons(side.render())[0].node.props.onClick()
   await tick()
   const tree = side.render()
-  assert.match(textOf(walk(tree, node => node.props?.className === 'bt-fail-error')[0]), /still loading/)
+  assert.match(textOf(walk(tree, node => node.props?.className === 'bt-card-error')[0]), /still loading/)
   assert.equal(side.buttons(tree)[0].node.props.disabled, false)
 })
 
 test('AUTH names the provider and status from the host, and never shows the raw message', () => {
   const side = cell({ code: 'AUTH', message: 'Authentication Fails (sk-... is invalid)', blocked: { code: 'AUTH', status: 401, requestId: 'req-1', provider: 'deepseek-official', at: 1 } })
   const tree = side.render()
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek did not accept the current API key (401).')
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'DeepSeek did not accept the current API key (401).')
   assert.deepEqual(labels(side.buttons(tree)), ['Enter the key again', 'Use a DeepSeek account instead', 'Pick another model'])
   assert.deepEqual(side.tech(tree), ['AUTH', '401', 'req-1'])
   assert.equal(JSON.stringify(tree).includes('Authentication Fails'), false)
@@ -217,11 +219,11 @@ test('AUTH names the provider and status from the host, and never shows the raw 
 test('QUOTA takes its provider and status from the failure, and tops up only the official route', () => {
   const router = cell({ code: 'QUOTA', model: models[1].ref, blocked: { code: 'QUOTA', provider: 'router', at: 1 } })
   let tree = router.render()
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'Router is out of balance or quota.')
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'Router is out of balance or quota.')
   assert.deepEqual(labels(router.buttons(tree)), ['Retry'])
   const official = cell({ code: 'QUOTA', blocked: { code: 'QUOTA', status: 402, provider: 'deepseek-official', at: 1 } })
   tree = official.render()
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek is out of balance or quota (402).')
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'DeepSeek is out of balance or quota (402).')
   const list = official.buttons(tree)
   assert.deepEqual(labels(list), ['Top up ↗', 'Retry'])
   assert.equal(list[0].node.props.href, 'https://platform.deepseek.com/top_up')
@@ -242,7 +244,7 @@ test('an account sign-in failure asks to sign in again, or offers another model 
   for (const code of ['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID']) {
     const side = cell({ code, blocked: { code, provider: 'deepseek-account', at: 1 } })
     const tree = side.render()
-    assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'The DeepSeek account sign-in has expired.')
+    assert.equal(textOf(walk(tree, isTitle)[0]), 'The DeepSeek account sign-in has expired.')
     const list = side.buttons(tree)
     assert.deepEqual(labels(list), ['Sign in again'])
     list[0].node.props.onClick()
@@ -337,15 +339,15 @@ test('a model the user picked during the sign-in stands, and a failed move says 
   failing.actions.failUpdate = 'Model deepseek-account/deepseek-v4-flash is not available.'
   failing.buttons(failing.render()).find(entry => entry.label === 'Use the DeepSeek account').node.props.onClick()
   await tick()
-  assert.match(textOf(walk(failing.render(), node => node.props?.className === 'bt-fail-error')[0]), /not available/)
+  assert.match(textOf(walk(failing.render(), node => node.props?.className === 'bt-card-error')[0]), /not available/)
 })
 
 test('a failed turn another Bot asked for offers its fixes but no Retry', () => {
   const server = cell({ code: 'SERVER', asked: true })
   const tree = server.render()
   assert.deepEqual(labels(server.buttons(tree)), [])
-  assert.equal(tree.props['data-settled'], '')
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'The model service failed.')
+  assert.equal(walk(tree, node => node.props?.['data-settled'] !== undefined).length, 1)
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'The model service failed.')
   const key = cell({ code: 'MISSING_CREDENTIAL', asked: true })
   const list = key.buttons(key.render())
   assert.deepEqual(labels(list), ['Enter API key', 'Sign in with a DeepSeek account', 'Pick another model'])
@@ -367,7 +369,7 @@ test('connection, rate and server failures retry; other codes keep a short line,
   for (const [code, text] of cases) {
     const side = cell({ code, message: 'socket hang up at 10.0.0.1' })
     const tree = side.render()
-    assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), text, code)
+    assert.equal(textOf(walk(tree, isTitle)[0]), text, code)
     assert.deepEqual(labels(side.buttons(tree)), ['Retry'], code)
     assert.ok(side.tech(tree).includes('socket hang up at 10.0.0.1'), code)
   }
@@ -403,7 +405,7 @@ test('only a recognized input block offers Start a clean part without retrying t
 test('CONTEXT_WINDOW_EXCEEDED offers Start a new part as primary recovery action, handles busy/error state, and localizes in Chinese', async () => {
   const side = cell({ code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long' })
   const tree = side.render()
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'This conversation no longer fits in the context window. Start a new part to continue.')
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'This conversation no longer fits in the context window. Start a new part to continue.')
   const list = side.buttons(tree)
   assert.deepEqual(labels(list), ['Start a new part', 'Pick another model', 'Retry'])
   assert.equal(list[0].primary, true)
@@ -423,7 +425,7 @@ test('CONTEXT_WINDOW_EXCEEDED offers Start a new part as primary recovery action
   failing.buttons(failing.render())[0].node.props.onClick()
   await tick()
   const errTree = failing.render()
-  assert.match(textOf(walk(errTree, node => node.props?.className === 'bt-fail-error')[0]), /Wait for the current turn/)
+  assert.match(textOf(walk(errTree, node => node.props?.className === 'bt-card-error')[0]), /Wait for the current turn/)
   assert.equal(failing.buttons(errTree)[0].node.props.disabled, false)
 
   // Localized Chinese copy.
@@ -439,7 +441,7 @@ test('CONTEXT_WINDOW_EXCEEDED offers Start a new part as primary recovery action
   try {
     const zhSide = cell({ code: 'CONTEXT_WINDOW_EXCEEDED' })
     const zhTree = zhSide.render()
-    assert.equal(textOf(walk(zhTree, node => node.props?.className === 'bt-fail-text')[0]), '这段对话已超出上下文窗口。换到新的一段即可继续。')
+    assert.equal(textOf(walk(zhTree, isTitle)[0]), '这段对话已超出上下文窗口。换到新的一段即可继续。')
     assert.equal(labels(zhSide.buttons(zhTree))[0], '换到新的一段')
   } finally {
     off()
@@ -449,7 +451,7 @@ test('CONTEXT_WINDOW_EXCEEDED offers Start a new part as primary recovery action
 test('NO_ADAPTER explains the missing model service, offers Pick another model, and localizes in Chinese', () => {
   const side = cell({ code: 'NO_ADAPTER', message: 'no adapter registered for provider "gone"' })
   const tree = side.render()
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'The model service this Bot is set to no longer exists')
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'The model service this Bot is set to no longer exists')
   const list = side.buttons(tree)
   assert.deepEqual(labels(list), ['Pick another model', 'Retry'])
   assert.equal(list[0].primary, true)
@@ -466,7 +468,7 @@ test('NO_ADAPTER explains the missing model service, offers Pick another model, 
   try {
     const zhSide = cell({ code: 'NO_ADAPTER' })
     const zhTree = zhSide.render()
-    assert.equal(textOf(walk(zhTree, node => node.props?.className === 'bt-fail-text')[0]), '这个 Bot 使用的模型服务已不存在')
+    assert.equal(textOf(walk(zhTree, isTitle)[0]), '这个 Bot 使用的模型服务已不存在')
     assert.equal(labels(zhSide.buttons(zhTree))[0], '换个模型')
   } finally {
     off()
@@ -485,22 +487,22 @@ test('every failure code a Bot chat can show offers at least one button', () => 
 test('a failure a later turn or part moved past keeps its line and details, without buttons', () => {
   const later = cell({ code: 'AUTH', later: true, blocked: { code: 'AUTH', status: 401, at: 1 } })
   let tree = later.render()
-  assert.equal(walk(tree, node => node.props?.className === 'bt-fail-actions').length, 0)
-  assert.equal(tree.props['data-settled'], '')
+  assert.deepEqual(labels(later.buttons(tree)), [])
+  assert.equal(walk(tree, node => node.props?.['data-settled'] !== undefined).length, 1)
   const older = cell({ code: 'SERVER', sessionId: 'chief-old', bot: { parts: ['chief-old', 'chief-part'] } })
   tree = older.render()
-  assert.equal(walk(tree, node => node.props?.className === 'bt-fail-actions').length, 0)
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'The model service failed.')
+  assert.deepEqual(labels(older.buttons(tree)), [])
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'The model service failed.')
   const outside = cell({ code: 'MISSING_CREDENTIAL', sessionId: 'room-1' })
   tree = outside.render()
-  assert.equal(walk(tree, node => node.props?.className === 'bt-fail-actions').length, 0)
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), "This Bot's model has no API key yet.")
+  assert.deepEqual(labels(outside.buttons(tree)), [])
+  assert.equal(textOf(walk(tree, isTitle)[0]), "This Bot's model has no API key yet.")
 })
 
 test('the host facts of another failure are not this one', () => {
   const side = cell({ code: 'QUOTA', blocked: { code: 'AUTH', status: 401, requestId: 'req-2', provider: 'router', at: 1 } })
   const tree = side.render()
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek is out of balance or quota.')
+  assert.equal(textOf(walk(tree, isTitle)[0]), 'DeepSeek is out of balance or quota.')
   assert.deepEqual(side.tech(tree), ['QUOTA'])
 })
 
@@ -516,7 +518,7 @@ test('Copy puts the technical details on the clipboard in English', async () => 
 test('a failed model-switch compaction offers retry, another model and settings', () => {
   const side = cell({ code: 'MODEL_SWITCH_COMPACTION_FAILED', message: 'compaction-basic: deepseek-official/deepseek-flash reserves 256000 completion tokens of its 20480-token context window' })
   const tree = side.render()
-  assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), "The conversation could not be compacted for this model. Try again or choose another model.")
+  assert.equal(textOf(walk(tree, isTitle)[0]), "The conversation could not be compacted for this model. Try again or choose another model.")
   const buttons = side.buttons(tree)
   assert.deepEqual(labels(buttons), ['Pick another model', 'Open model settings', 'Retry'])
   assert.equal(buttons.some(entry => entry.label === 'Retry'), true)
@@ -568,7 +570,7 @@ test('the host correction reaches the card for the failed turn', () => {
     bot: { id: 'b', model: 'alt/other', failures: { 'chief-part': { turn: 3, code: 'CONTENT_POLICY', message: body, status: 403, requestId: 'req-7', provider: 'gateway', at: 1 } } },
   })
   const tree = side.render()
-  assert.match(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), /gateway blocked this request with its content filter \(403\)/)
+  assert.match(textOf(walk(tree, isTitle)[0]), /gateway blocked this request with its content filter \(403\)/)
   assert.equal(side.buttons(tree).some(entry => /Enter the key again|Use a DeepSeek account|Pick another model/.test(entry.label)), false)
   assert.ok(side.tech(tree).includes(body))
   assert.ok(side.tech(tree).includes('req-7'))
@@ -632,7 +634,7 @@ test('INVALID_REQUEST surfaces the extracted provider reason and HTTP status, wh
     bot: { failures: { 'chief-part': { turn: 3, code: 'INVALID_REQUEST', status: 400, requestId: 'req-9', message: '400 {"error":{"message":"Unknown parameter: reasoning_effort (request_id: req-9)"}}' } } },
   })
   const invalidTree = invalid.render()
-  assert.equal(textOf(walk(invalidTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek refused this request (400).')
+  assert.equal(textOf(walk(invalidTree, isTitle)[0]), 'DeepSeek refused this request (400).')
   const [reasonNode] = walk(invalidTree, node => node.props?.['data-provider-reason'] !== undefined)
   assert.equal(textOf(reasonNode), 'Unknown parameter: reasoning_effort')
 
@@ -652,12 +654,12 @@ test('REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID, and UNKNOWN_MODEL show clear copy
     bot: { failures: { 'chief-part': { turn: 3, code: 'REQUEST_TOO_LARGE', status: 413, message: '413 Payload Too Large' } } },
   })
   const largeTree = large.render()
-  assert.equal(textOf(walk(largeTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek rejected this request because it is too large (413). Start a new part or send less content.')
+  assert.equal(textOf(walk(largeTree, isTitle)[0]), 'DeepSeek rejected this request because it is too large (413). Start a new part or send less content.')
   assert.deepEqual(labels(large.buttons(largeTree)), ['Start a new part', 'Pick another model', 'Retry'])
 
   const brokenTools = cell({ code: 'TOOL_HISTORY_INVALID', message: '400 tool_use ids were found without tool_result blocks' })
   const brokenTree = brokenTools.render()
-  assert.equal(textOf(walk(brokenTree, node => node.props?.className === 'bt-fail-text')[0]), 'This conversation has an incomplete tool call in its history. Start a new part to continue.')
+  assert.equal(textOf(walk(brokenTree, isTitle)[0]), 'This conversation has an incomplete tool call in its history. Start a new part to continue.')
   assert.deepEqual(labels(brokenTools.buttons(brokenTree)), ['Start a new part', 'Retry'])
 
   const unknownModel = cell({ code: 'UNKNOWN_MODEL', message: 'model_not_found' })

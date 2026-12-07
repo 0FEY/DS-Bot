@@ -25,7 +25,8 @@ import { messageAnchor, sessionEventMessageId } from '../../../ds-bot/src/client
 import { deepEqual } from '../../../ds-bot/src/client/sources.js'
 import { clockLabel, elapsedLabel, messageClock, normalizeFileLinks } from '../../../ds-bot/src/client/text.js'
 import { layoutOf, thinkingShown } from '../../../ds-bot/src/client/themes.js'
-import { FailureCell, failureText } from '../../../ds-bot/src/client/turn-error.js'
+import { FailureCell, SettledFailure, failureText } from '../../../ds-bot/src/client/turn-error.js'
+import { DeepView, DeepViewRow } from '../../../ds-bot/src/client/ui/deep-view.js'
 import { isAuthLikeFailure } from '../../../ds-bot/src/client/diagnostics.js'
 import { ViaTag, contentParts, mentionableBots } from '../../../ds-bot/src/client/user-message.js'
 import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
@@ -940,7 +941,13 @@ const CompactionRow = memo(function CompactionRow({ row }) {
         h('span', null, label),
         h('span', { className: 'dsb-compaction-chev', 'aria-hidden': true }, h(ChevronRightIcon)))
         : h('span', { className: 'dsb-compaction-pill', 'data-static': '' }, label)),
-    open && hasSummary ? h('div', { className: 'dsb-compaction-summary' }, row.summary) : null)
+    open && hasSummary ? h(DeepView, {
+      settled: true,
+      inline: false,
+      className: 'dsb-compaction-summary',
+      ariaLabel: label,
+      summary: h('div', { className: 'bt-q-summary' }, row.summary),
+    }) : null)
 })
 
 const SessionEventRow = memo(function SessionEventRow({ row, selfId, roster, actions }) {
@@ -953,12 +960,8 @@ const SessionEventRow = memo(function SessionEventRow({ row, selfId, roster, act
       const label = row.text ? t('Scheduled task: {text}', { text: row.text }) : t('Routine started')
       const body = typeof row.fullText === 'string' ? row.fullText.trim() : ''
       if (body === '') return h('div', { className: 'bt-event' }, label)
-      return h('details', { className: 'dsb-trigger-row dsb-schedule-trigger', 'data-turn-trigger': 'schedule' },
-        h('summary', { className: 'dsb-trigger-head' },
-          h('span', { className: 'dsb-trigger-title' }, label),
-          Number.isFinite(row.time) ? h('span', { className: 'dsb-trigger-time', title: clockLabel(row.time) }, messageClock(row.time)) : null,
-          h('span', { className: 'dsb-trigger-chev', 'aria-hidden': true }, h(ChevronRightIcon))),
-        h('div', { className: 'dsb-trigger-body' }, body))
+      return h(FoldRow, { className: 'dsb-trigger-row dsb-schedule-trigger', label, time: row.time, dataAttrs: { 'data-turn-trigger': 'schedule' } },
+        h('div', { className: 'dsb-fold-body dsb-trigger-body' }, body))
     }
     case 'report': {
       const room = roster.roomsById?.[row.roomId]
@@ -1020,26 +1023,37 @@ const TurnTriggerRow = memo(function TurnTriggerRow({ row }) {
     return h('div', { className: 'dsb-trigger-compact', 'data-turn-trigger': row.triggerKind, role: 'status' }, title)
   }
   const body = typeof row.text === 'string' ? row.text.trim() : ''
-  const hasTime = Number.isFinite(row.time)
-  return h('details', { className: 'dsb-trigger-row', 'data-turn-trigger': row.triggerKind },
-    h('summary', { className: 'dsb-trigger-head' },
-      h('span', { className: 'dsb-trigger-title' }, title),
-      hasTime ? h('span', { className: 'dsb-trigger-time', title: clockLabel(row.time) }, messageClock(row.time)) : null,
-      h('span', { className: 'dsb-trigger-chev', 'aria-hidden': true }, h(ChevronRightIcon))),
-    body !== '' ? h('div', { className: 'dsb-trigger-body' }, body) : null)
+  return h(FoldRow, { className: 'dsb-trigger-row', label: title, time: row.time, dataAttrs: { 'data-turn-trigger': row.triggerKind } },
+    body !== '' ? h('div', { className: 'dsb-fold-body dsb-trigger-body' }, body) : null)
 })
+
+// A read-only line of the transcript that unfolds to its text.
+function FoldRow({ className, label, summary = null, time = null, dataAttrs = null, children = null }) {
+  const [open, setOpen] = useState(false)
+  return h(DeepViewRow, {
+    className: `dsb-fold-row ${className}`,
+    label,
+    summary,
+    badges: Number.isFinite(time) ? h('span', { className: 'dsb-tool-time', title: clockLabel(time) }, messageClock(time)) : null,
+    hasBody: Boolean(children),
+    expanded: open,
+    onToggle: () => setOpen(value => !value),
+    dataAttrs,
+  }, children)
+}
 
 const ContextInjectionRow = memo(function ContextInjectionRow({ row }) {
   const role = row.producer?.role === 'recall' ? 'recall' : 'inject'
   const label = row.producer?.label || row.source?.kind || ''
   const title = role === 'recall' ? t('Recalled context') : t('Injected context')
   const body = typeof row.text === 'string' ? row.text.trim() : ''
-  return h('details', { className: 'dsb-ctx-row', 'data-context-role': role, 'data-context-source': label || undefined },
-    h('summary', { className: 'dsb-ctx-head' },
-      h('span', { className: 'dsb-ctx-title' }, title),
-      label ? h('span', { className: 'dsb-ctx-source' }, label) : null,
-      h('span', { className: 'dsb-trigger-chev', 'aria-hidden': true }, h(ChevronRightIcon))),
-    body !== '' ? h('div', { className: 'dsb-ctx-body' }, body) : null)
+  return h(FoldRow, {
+    className: 'dsb-ctx-row',
+    label: title,
+    summary: label ? h('span', { className: 'dsb-ctx-source' }, label) : null,
+    dataAttrs: { 'data-context-role': role, 'data-context-source': label || undefined },
+  },
+  body !== '' ? h('div', { className: 'dsb-fold-body dsb-ctx-body' }, body) : null)
 })
 
 const TurnStatusRow = memo(function TurnStatusRow({ row }) {
@@ -1102,15 +1116,11 @@ const ModelRetryRow = memo(function ModelRetryRow({ row }) {
       : t('Retried ({attempt}/{max}) after {seconds}s', { attempt, max: maxLabel, seconds })
   const failureDetail = sanitizedRetryFailure(current.failure)
 
-  return h('details', {
+  return h(FoldRow, {
     className: 'dsb-retry-row',
-    'data-active': active ? '' : undefined,
-    'data-retry-state': current.retryState,
+    label: h('span', { className: 'dsb-retry-text', role: 'status' }, summaryText),
+    dataAttrs: { 'data-active': active ? '' : undefined, 'data-retry-state': current.retryState },
   },
-  h('summary', { className: 'dsb-retry-summary' },
-    h('span', { className: 'dsb-retry-dot', 'aria-hidden': true }),
-    h('span', { className: 'dsb-retry-text', role: 'status' }, summaryText),
-    h('span', { className: 'dsb-trigger-chev', 'aria-hidden': true }, h(ChevronRightIcon))),
   h('div', { className: 'dsb-retry-details' },
     h('div', { className: 'dsb-retry-detail' },
       h('span', { className: 'dsb-retry-label' }, t('Delay')),
@@ -1352,8 +1362,7 @@ const TurnErrorRow = memo(function TurnErrorRow({ row, bot, sessionId, useRoster
   const code = row.error?.code ?? ''
   const text = failureText(code, { name: bot?.name ?? t('This Bot'), provider: t('The model service'), status: row.error?.status })
   const title = isAuthLikeFailure(code, row.error?.status) ? code : (row.error?.message || code || undefined)
-  return h('div', { className: 'bt-fail', 'data-settled': '', role: 'status', title },
-    h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)))
+  return h(SettledFailure, { text, tooltip: title })
 })
 
 
@@ -1520,19 +1529,24 @@ const DeliverablesRow = memo(function DeliverablesRow({ row, sessionId, cwd, onO
         ? `present://file?sessionId=${encodeURIComponent(sessionId)}&seq=${row.seq}&index=${fileIndex}`
         : ''
       const key = `${sessionId}:${row.seq}:${fileIndex}:${file.path}`
-      const card = h('div', { key, className: 'dsb-deliverable' },
-        h('span', { className: 'dsb-deliverable-icon', 'aria-hidden': true }, h(FileIcon)),
-        h('span', { className: 'dsb-deliverable-text' },
-          typeof onOpenFile === 'function'
-            ? h('button', {
-              type: 'button',
-              className: 'dsb-deliverable-link',
-              title: file.path,
-              onClick: () => onOpenFile(file.path),
-            }, name)
-            : h('span', { className: 'dsb-deliverable-name', title: file.path }, name),
-          file.description ? h('span', { className: 'dsb-deliverable-desc' }, file.description) : null),
-        h('div', { className: 'dsb-deliverable-actions' },
+      const nameNode = typeof onOpenFile === 'function'
+        ? h('button', {
+          type: 'button',
+          className: 'dsb-deliverable-link',
+          title: file.path,
+          onClick: () => onOpenFile(file.path),
+        }, name)
+        : h('span', { className: 'dsb-deliverable-name', title: file.path }, name)
+      const card = h(DeepView, {
+        key,
+        settled: true,
+        inline: false,
+        className: 'dsb-deliverable',
+        ariaLabel: String(name ?? ''),
+        icon: h('span', { className: 'dsb-deliverable-icon', 'aria-hidden': true }, h(FileIcon)),
+        title: nameNode,
+        detail: file.description ? h('span', { className: 'dsb-deliverable-desc' }, file.description) : null,
+        badge: h('div', { className: 'dsb-deliverable-actions' },
           (sessionId || typeof onRevealFolder === 'function') ? h('button', {
             type: 'button',
             className: 'bt-icon-btn dsb-deliverable-act',
@@ -1549,7 +1563,8 @@ const DeliverablesRow = memo(function DeliverablesRow({ row, sessionId, cwd, onO
             title: t('Open externally'),
             onClick: () => openExternal(file.path),
           }, h(OpenExternalDeliverableIcon)) : null,
-          actionUrl ? h(SaveFileAction, { actionUrl }) : null))
+          actionUrl ? h(SaveFileAction, { actionUrl }) : null),
+      })
       return actionUrl && /\.(?:png|jpe?g|gif|webp)$/i.test(name)
         ? h(DeliveredImage, { key, card, actionUrl, name, description: file.description })
         : card

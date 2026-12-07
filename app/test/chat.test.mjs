@@ -504,7 +504,7 @@ test('DM jump reopens the session once after its initial load fails', async () =
     first.close()
     await tick()
     const failedTree = tree()
-    assert.ok(all(failedTree, node => node.props?.className === 'dsb-session-error').length)
+    assert.ok(all(failedTree, node => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes('dsb-session-error')).length)
     ui.messageJump = { sessionId: 'b1', role: 'response', messageId: 'event:2' }
     tree()
     await tick()

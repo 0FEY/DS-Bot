@@ -24,6 +24,7 @@ import { localeKey, mdLabels, t } from './i18n.js'
 import { call } from './api.js'
 import { extractProviderReason, failureLabelWithStatus, isAuthLikeFailure, shouldShowProviderReason } from './diagnostics.js'
 import { failureFacts } from './turn-error.js'
+import { DeepView } from './ui/deep-view.js'
 import { turnReasoning, turnActivity, thinkingStep, opensReply, stepLiveActivity } from './turn-reasoning.js'
 import { compressedRelayPreview, parseReplies, presentedFiles, relayRange, stackReplies } from '../shared/group-replies.js'
 import { metaToolTextName } from '../shared/meta-tools.js'
@@ -1930,24 +1931,30 @@ function GroupFailureEvent({ reply, bot }) {
       : () => Promise.resolve(writeClipboard(text))
     void Promise.resolve(write()).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1000) }).catch(() => {})
   }
-  return h('div', { className: 'bt-event bt-event-error bt-fail-row', role: 'status', title },
-    h('div', { className: 'bt-fail-row-head' },
-      h('span', { className: 'bt-fail-row-dot', 'aria-hidden': true }),
-      h('span', { className: 'bt-fail-row-text' }, t('{name} stopped: {reason}. {hint}', { name: bot.name, reason, hint })),
-      facts.length > 0
-        ? h('button', {
-            type: 'button',
-            className: 'bt-fail-row-toggle',
-            'aria-expanded': open,
-            onClick: () => setOpen(value => !value),
-          }, open ? t('Hide details') : t('Details'))
-        : null),
-    detail && !open ? h('div', { className: 'bt-fail-row-reason', 'data-provider-reason': '' }, detail) : null,
-    open && facts.length > 0
-      ? h('div', { className: 'bt-fail-row-details' },
-          h('dl', null, facts.map(([name, label, value]) => [h('dt', { key: `${name}:t` }, label), h('dd', { key: `${name}:d` }, value)])),
-          h('button', { type: 'button', className: 'bt-fail-copy', onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon), copied ? t('Copied') : t('Copy')))
-      : null)
+  return h(DeepView, {
+    settled: true,
+    inline: false,
+    className: 'bt-event bt-event-error bt-fail-row',
+    role: 'status',
+    dotTone: 'danger',
+    title: t('{name} stopped: {reason}. {hint}', { name: bot.name, reason, hint }),
+    detail: detail && !open ? h('div', { className: 'bt-fail-row-reason', 'data-provider-reason': '' }, detail) : null,
+    badge: facts.length > 0
+      ? h('button', {
+          type: 'button',
+          className: 'bt-fail-row-toggle',
+          'aria-expanded': open,
+          onClick: () => setOpen(value => !value),
+        }, open ? t('Hide details') : t('Details'))
+      : null,
+    dataAttrs: title !== undefined ? { title } : null,
+    showBody: open && facts.length > 0,
+  },
+  open && facts.length > 0
+    ? h('div', { className: 'bt-fail-row-details' },
+        h('dl', null, facts.map(([name, label, value]) => [h('dt', { key: `${name}:t` }, label), h('dd', { key: `${name}:d` }, value)])),
+        h('button', { type: 'button', className: 'bt-fail-copy', onClick: copy }, copied ? h(CheckIcon) : h(CopyIcon), copied ? t('Copied') : t('Copy')))
+    : null)
 }
 
 // One non-message row of a group round: the same event line the live view draws
