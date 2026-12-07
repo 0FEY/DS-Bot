@@ -194,6 +194,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on tools/pre-execute',
     'on tools/execute',
     'on agent/inbox/inserted',
+    'on agent/created',
     'on agent/status',
     'on agent/created',
     'on agent/disposed',

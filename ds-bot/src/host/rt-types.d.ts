@@ -1260,6 +1260,8 @@ export interface HostRuntime {
   redactGroupVaultArgument: any
   /** @owner src/host/secrets.js */
   redactSecrets: any
+  /** @owner src/host/parts.js */
+  redriveInbox: any
   /** @owner src/host/btw.js, src/host/side.js, src/host/store.js (legacy overwrite) */
   refresh: any
   /** @owner src/host/computer/index.js */
