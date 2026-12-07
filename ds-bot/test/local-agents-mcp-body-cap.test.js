@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { request } from 'node:http'
+import { Agent, request } from 'node:http'
 import { test } from 'node:test'
 import { DEFAULT_BODY_TIMEOUT_MS, DEFAULT_MAX_BODY_BYTES, LoopbackMcp } from '../src/host/local-agents/mcp.js'
 
@@ -12,30 +12,45 @@ import { DEFAULT_BODY_TIMEOUT_MS, DEFAULT_MAX_BODY_BYTES, LoopbackMcp } from '..
 // or break the next request.
 
 const CAP = 2048
-const TIMEOUT = 300
+const NORMAL_TIMEOUT = 5_000
+const SHORT_TIMEOUT = 300
 
-function openPost(mcp, { headers = {}, path = '/mcp' } = {}) {
+function openPost(mcp, { headers = {}, path = '/mcp', agent = false } = {}) {
   const url = new URL(mcp.url)
   const req = request({
     hostname: url.hostname,
     port: url.port,
     path,
     method: 'POST',
+    agent,
     headers: { 'content-type': 'application/json', authorization: `Bearer ${mcp.token}`, ...headers },
   })
   const received = new Promise((resolve, reject) => {
+    let settled = false
     let responded = false
+    const done = (fn, value) => {
+      if (settled) return
+      settled = true
+      fn(value)
+    }
     req.on('response', (res) => {
       responded = true
       let text = ''
+      let ended = false
       res.setEncoding('utf8')
       res.on('data', chunk => { text += chunk })
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: text }))
+      res.on('end', () => {
+        ended = true
+        done(resolve, { status: res.statusCode, headers: res.headers, body: text, socket: res.socket })
+      })
+      res.on('error', err => done(reject, err))
+      res.on('close', () => {
+        if (!ended) done(reject, new Error('response stream closed before end'))
+      })
     })
     // A client writing to a connection the server has already answered and
-    // drained can still see a reset; that is the client side of a finished
-    // exchange, not a server failure, so only pre-response errors reject.
-    req.on('error', (error) => { if (!responded) reject(error) })
+    // closed can still see a write reset; only pre-response errors reject.
+    req.on('error', (error) => { if (!responded) done(reject, error) })
   })
   return { req, received }
 }
@@ -73,7 +88,7 @@ async function withServer(run, { onCall, ...mcpOptions } = {}) {
   const mcp = new LoopbackMcp(
     () => [{ name: 'note_bot', description: 'd', parameters: { type: 'object', properties: {} } }],
     onCall ?? (async () => ({ text: 'done' })),
-    { maxBodyBytes: CAP, bodyTimeoutMs: TIMEOUT, ...mcpOptions },
+    { maxBodyBytes: CAP, bodyTimeoutMs: NORMAL_TIMEOUT, ...mcpOptions },
   )
   await mcp.listen()
   try {
@@ -89,7 +104,7 @@ test('loopback MCP body cap: defaults exist and constructor validation falls bac
   const plain = new LoopbackMcp(() => [], async () => ({ text: 'ok' }))
   assert.equal(plain.maxBodyBytes, DEFAULT_MAX_BODY_BYTES)
   assert.equal(plain.bodyTimeoutMs, DEFAULT_BODY_TIMEOUT_MS)
-  for (const invalid of [0, -5, 1.5, Number.NaN, '2048', undefined]) {
+  for (const invalid of [0, -5, 1.5, Number.NaN, '2048', undefined, 0x80000000, Number.MAX_SAFE_INTEGER]) {
     const mcp = new LoopbackMcp(() => [], async () => ({ text: 'ok' }), { maxBodyBytes: invalid, bodyTimeoutMs: invalid })
     assert.equal(mcp.maxBodyBytes, DEFAULT_MAX_BODY_BYTES, `maxBodyBytes ${invalid}`)
     assert.equal(mcp.bodyTimeoutMs, DEFAULT_BODY_TIMEOUT_MS, `bodyTimeoutMs ${invalid}`)
@@ -148,95 +163,179 @@ test('loopback MCP body cap: multi-byte characters cannot smuggle bytes past the
   })
 })
 
-test('loopback MCP body cap: an oversized Content-Length fails fast with a 413 before the body is read', async () => {
+test('loopback MCP body cap: an oversized Content-Length (including >15-digit uint64 integers) fails fast with 413 and Connection: close', async () => {
   await withServer(async (mcp) => {
-    const { req, received } = openPost(mcp, { headers: { 'content-length': String(CAP + 1) } })
-    // Only the first bytes of the body are ever written, and the request is
-    // never ended: the answer can only arrive because the server rejected the
-    // declared length up front instead of reading.
-    req.write('{"jsonrpc":"2.0"')
-    const res = await received
-    assert.equal(res.status, 413)
-    assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body too large' } })
-    req.destroy()
+    for (const declared of [String(CAP + 1), '9000000000000000000']) {
+      const agent = new Agent({ keepAlive: true })
+      const { req, received } = openPost(mcp, { headers: { 'content-length': declared }, agent })
+      try {
+        req.write('{"jsonrpc":"2.0"')
+        const res = await received
+        assert.equal(res.status, 413)
+        assert.equal(res.headers.connection, 'close')
+        assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body too large' } })
+        if (res.socket && !res.socket.destroyed) {
+          await new Promise(resolve => res.socket.once('close', resolve))
+        }
+      } finally {
+        req.destroy()
+        agent.destroy()
+      }
+    }
   })
 })
 
-test('loopback MCP body cap: a chunked body over the limit is rejected mid-stream with a 413', async () => {
+test('loopback MCP body cap: a chunked body over the limit is rejected mid-stream with 413 and Connection: close', async () => {
   await withServer(async (mcp) => {
     const { req, received } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
-    // One write already over the cap, and the request is never ended: the 413
-    // must come from the streaming byte count while the body is still open,
-    // which also proves the server does not buffer unboundedly first.
-    req.write('x'.repeat(CAP + 256))
-    const res = await received
-    assert.equal(res.status, 413)
-    assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body too large' } })
-    req.destroy()
+    try {
+      // One write already over the cap, and the request is never ended: the 413
+      // must come from the streaming byte count while the body is still open,
+      // which also proves the server does not buffer unboundedly first.
+      req.write('x'.repeat(CAP + 256))
+      const res = await received
+      assert.equal(res.status, 413)
+      assert.equal(res.headers.connection, 'close')
+      assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body too large' } })
+    } finally {
+      req.destroy()
+    }
   })
 })
 
-test('loopback MCP body cap: a stalled body times out with a 408', async () => {
+test('loopback MCP body cap: heavily fragmented chunked body copies into bounded slabs cleanly at exact cap and +1', async () => {
+  await withServer(async (mcp) => {
+    const exactBody = Buffer.from(initializeBodyOfBytes(CAP), 'utf8')
+    const { req: reqOk, received: recOk } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
+    try {
+      for (let i = 0; i < exactBody.length; i += 4) reqOk.write(exactBody.subarray(i, i + 4))
+      reqOk.end()
+      const ok = await recOk
+      assert.equal(ok.status, 200)
+      assert.equal(JSON.parse(ok.body).id, 1)
+    } finally {
+      reqOk.destroy()
+    }
+
+    const overBody = Buffer.from(initializeBodyOfBytes(CAP + 1), 'utf8')
+    const { req: reqOver, received: recOver } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
+    try {
+      for (let i = 0; i < overBody.length; i += 4) {
+        if (reqOver.destroyed) break
+        reqOver.write(overBody.subarray(i, i + 4))
+      }
+      if (!reqOver.destroyed) reqOver.end()
+      const over = await recOver
+      assert.equal(over.status, 413)
+    } finally {
+      reqOver.destroy()
+    }
+  })
+})
+
+test('loopback MCP body cap: a stalled body times out with 408 and Connection: close', async () => {
   await withServer(async (mcp) => {
     const started = Date.now()
     const { req, received } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
-    req.write('{"jsonrpc":"2.0"')
-    // The body never continues and the request never ends.
-    const res = await received
-    const elapsed = Date.now() - started
-    assert.equal(res.status, 408)
-    assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body timeout' } })
-    assert.ok(elapsed < TIMEOUT + 2000, `the answer arrives near the deadline, not never (took ${elapsed} ms)`)
-    req.destroy()
-  })
+    try {
+      req.write('{"jsonrpc":"2.0"')
+      // The body never continues and the request never ends.
+      const res = await received
+      const elapsed = Date.now() - started
+      assert.equal(res.status, 408)
+      assert.equal(res.headers.connection, 'close')
+      assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body timeout' } })
+      assert.ok(elapsed < SHORT_TIMEOUT + 2000, `the answer arrives near the deadline, not never (took ${elapsed} ms)`)
+    } finally {
+      req.destroy()
+    }
+  }, { bodyTimeoutMs: SHORT_TIMEOUT })
 })
 
-test('loopback MCP body cap: trickling bytes cannot extend the total read deadline (slowloris)', async () => {
+test('loopback MCP body cap: trickling bytes cannot extend the total read deadline', async () => {
   await withServer(async (mcp) => {
     const started = Date.now()
     const { req, received } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
-    req.write('{"jsonrpc":"2.0"')
-    // One byte every 40 ms: with a 300 ms deadline the body keeps receiving
-    // data right up to the timeout, so only a total deadline — not an idle
-    // timeout — can end it.
     const trickle = setInterval(() => {
       if (!req.destroyed) req.write('x')
     }, 40)
-    const res = await received
-    clearInterval(trickle)
-    const elapsed = Date.now() - started
-    assert.equal(res.status, 408)
-    assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body timeout' } })
-    assert.ok(elapsed < 1500, `a continuously trickling body must still hit the total deadline (took ${elapsed} ms)`)
-    req.destroy()
-  })
+    try {
+      req.write('{"jsonrpc":"2.0"')
+      const res = await received
+      const elapsed = Date.now() - started
+      assert.equal(res.status, 408)
+      assert.equal(res.headers.connection, 'close')
+      assert.deepEqual(JSON.parse(res.body), { jsonrpc: '2.0', id: null, error: { code: -32000, message: 'request body timeout' } })
+      assert.ok(elapsed < 1500, `a continuously trickling body must still hit the total deadline (took ${elapsed} ms)`)
+    } finally {
+      clearInterval(trickle)
+      req.destroy()
+    }
+  }, { bodyTimeoutMs: SHORT_TIMEOUT })
 })
 
-test('loopback MCP body cap: a client destroying its socket mid-body leaves the server healthy', async () => {
+test('loopback MCP body cap: a client destroying its socket mid-body during an active chunked read leaves the server healthy', async () => {
   const rejections = []
   const onUnhandled = (reason) => { rejections.push(reason) }
   process.on('unhandledRejection', onUnhandled)
   try {
     await withServer(async (mcp) => {
-      const { req, received } = openPost(mcp, { headers: { 'content-length': String(CAP * 4) } })
-      // The client side of a destroyed socket errors; that is the point of the
-      // scenario, not a failure, so the promise is consumed here.
+      let sawFirstChunkResolve
+      const sawFirstChunk = new Promise((resolve) => { sawFirstChunkResolve = resolve })
+      mcp.server.once('request', (srvReq) => {
+        srvReq.once('data', () => sawFirstChunkResolve())
+      })
+      const { req, received } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
       received.catch(() => {})
-      req.write('{"jsonrpc":"2.0","id":1')
-      // Let the server receive the headers and start reading the body before
-      // the client vanishes, so the read is genuinely mid-flight.
-      await new Promise(resolve => setTimeout(resolve, 100))
-      req.destroy()
-      // Give the server time to observe the reset and settle the read.
-      await new Promise(resolve => setTimeout(resolve, TIMEOUT + 200))
-      const health = await postJson(mcp, { jsonrpc: '2.0', id: 9, method: 'initialize', params: {} })
-      assert.equal(health.status, 200, 'the server keeps answering after a client vanished mid-body')
-      assert.equal(JSON.parse(health.body).id, 9)
+      try {
+        req.write('{"jsonrpc":"2.0","id":1')
+        await sawFirstChunk
+        req.destroy()
+        await new Promise(resolve => setTimeout(resolve, 100))
+        const health = await postJson(mcp, { jsonrpc: '2.0', id: 9, method: 'initialize', params: {} })
+        assert.equal(health.status, 200, 'the server keeps answering after a client vanished mid-body')
+        assert.equal(JSON.parse(health.body).id, 9)
+      } finally {
+        req.destroy()
+      }
     })
   } finally {
     process.removeListener('unhandledRejection', onUnhandled)
   }
   assert.deepEqual(rejections, [], 'no unhandled rejection may escape the server')
+})
+
+test('loopback MCP body cap: LoopbackMcp.close() aborts an in-flight body read cleanly without unhandled rejections', async () => {
+  const rejections = []
+  const onUnhandled = (reason) => { rejections.push(reason) }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const mcp = new LoopbackMcp(
+      () => [],
+      async () => ({ text: 'done' }),
+      { maxBodyBytes: CAP, bodyTimeoutMs: NORMAL_TIMEOUT },
+    )
+    await mcp.listen()
+    let sawFirstChunkResolve
+    const sawFirstChunk = new Promise((resolve) => { sawFirstChunkResolve = resolve })
+    mcp.server.once('request', (srvReq) => {
+      srvReq.once('data', () => sawFirstChunkResolve())
+    })
+    const { req, received } = openPost(mcp, { headers: { 'transfer-encoding': 'chunked' } })
+    received.catch(() => {})
+    try {
+      req.write('{"jsonrpc":"2.0","id":1')
+      await sawFirstChunk
+      mcp.close()
+      await new Promise(resolve => setTimeout(resolve, 120))
+    } finally {
+      req.destroy()
+      mcp.close()
+    }
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled)
+  }
+  assert.deepEqual(rejections, [], 'closing server mid-body must not leak unhandled rejections')
 })
 
 test('loopback MCP body cap: transport guards and auth still answer before the body is read', async () => {
