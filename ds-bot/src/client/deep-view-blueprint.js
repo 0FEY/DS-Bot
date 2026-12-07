@@ -4,6 +4,7 @@ import { MarkdownText } from './dsh-primitives.js'
 import { DotsIcon } from './icons.js'
 import { t } from './i18n.js'
 import { DeepView, setBlueprintCard } from './ui/deep-view.js'
+import { PLAIN_TEXT } from './view-plain.js'
 
 // -------------------------------------------------------------------------
 // show_view blueprints in DS Bot's one card. DeepView itself lives in `ui/deep-view.js`;
@@ -15,7 +16,10 @@ import { DeepView, setBlueprintCard } from './ui/deep-view.js'
 // The core components draw with the host's labels: the submit keeps ds-bot's
 // wording, the rest resolve through ds-bot's dictionary.
 const viewT = (key, params) => (key === 'Send' ? t('Send to Bot') : t(key, params))
-const VIEW_UI = { t: viewT, Markdown: MarkdownText }
+const ViewText = props => (props.text.startsWith(PLAIN_TEXT)
+  ? h('p', { className: 'bt-view-plain' }, props.text.slice(PLAIN_TEXT.length))
+  : h(MarkdownText, props))
+const VIEW_UI = { t: viewT, Markdown: ViewText }
 
 const withUi = Component => props => h(ViewUi.Provider, { value: VIEW_UI }, h(Component, props))
 

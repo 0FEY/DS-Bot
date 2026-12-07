@@ -338,6 +338,7 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 .bt-view-card:hover .dv-view-tools,.bt-view-settled:hover .dv-view-tools{opacity:1}
 .bt-view-card>.bt-q-head>.bt-card-icon{width:22px;height:22px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
+.bt-view-plain{white-space:pre-wrap;overflow-wrap:anywhere}
 /* Option rows in a blueprint read exactly like a question card's rows. */
 .bt-view-card>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
 .bt-view-card>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}

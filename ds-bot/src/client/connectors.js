@@ -14,6 +14,7 @@ import { hostText, t } from './i18n.js'
 import { CheckIcon, ChevronDownIcon } from './icons.js'
 import { useEscape } from './overlay-hooks.js'
 import { DeepView } from './widget-cell.js'
+import { plainText } from './view-plain.js'
 import { lruSet } from './memo.js'
 import { clientFacts } from './diagnostics.js'
 
@@ -485,12 +486,6 @@ export function AddMenu({ actions, run, initialKind = null, onCancel = null, rea
 // The request cards are view cards (the show_view card): a title, text blocks,
 // and a confirm row. Answered requests settle into the same card, read-only.
 
-// Bot-written text shows exactly as written: Markdown is escaped so nothing in
-// it renders, links, or hides. `\(` and `\[` open math, so brackets become character
-// references and parentheses, harmless without them, stay as they are.
-const literal = text => String(text ?? '').replace(/[\\`*_{}#+\-.!|<>~&@:$]/g, '\\$&')
-  .replaceAll('[', '&#91;').replaceAll(']', '&#93;')
-
 const MailIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
   h('rect', { x: 2.5, y: 4.5, width: 15, height: 11, rx: 2 }),
   h('path', { d: 'M3 5.5l7 5 7-5' }))
@@ -509,7 +504,7 @@ function RequestView({ sessionId, kind, request, actions, inline, title, icon, f
 const connectorView = (request, settled = false) => ({
   type: 'stack',
   children: [
-    request.purpose ? { type: 'text', text: literal(request.purpose) } : null,
+    request.purpose ? { type: 'text', text: plainText(request.purpose) } : null,
     { type: 'confirm', id: 'connect', confirmLabel: settled ? t('Connected') : t('Connect'), cancelLabel: settled ? t('Canceled') : t('Dismiss') },
   ].filter(Boolean),
 })
@@ -636,7 +631,7 @@ function mailView(request, roster, settled = false) {
         cancelLabel: settled ? t('Discarded') : t('Discard'),
         fields,
       },
-      attachments ? { type: 'text', tone: 'muted', text: literal(attachments) } : null,
+      attachments ? { type: 'text', tone: 'muted', text: plainText(attachments) } : null,
     ].filter(Boolean),
   }
 }

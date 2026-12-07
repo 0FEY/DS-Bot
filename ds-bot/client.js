@@ -46886,10 +46886,15 @@ function useCardHold(sessionId, kind, requestId, actions, inline) {
   };
 }
 
+// src/client/view-plain.js
+var PLAIN_TEXT = "";
+var plainText = (text) => PLAIN_TEXT + String(text ?? "");
+
 // src/client/deep-view-blueprint.js
 var import_react23 = require("react");
 var viewT = (key, params) => key === "Send" ? t("Send to Bot") : t(key, params);
-var VIEW_UI = { t: viewT, Markdown: import_dsh_client_ui_primitives.MarkdownText };
+var ViewText = (props) => props.text.startsWith(PLAIN_TEXT) ? (0, import_react23.createElement)("p", { className: "bt-view-plain" }, props.text.slice(PLAIN_TEXT.length)) : (0, import_react23.createElement)(import_dsh_client_ui_primitives.MarkdownText, props);
+var VIEW_UI = { t: viewT, Markdown: ViewText };
 var withUi = (Component3) => (props) => (0, import_react23.createElement)(ViewUi.Provider, { value: VIEW_UI }, (0, import_react23.createElement)(Component3, props));
 var WidgetView2 = withUi(WidgetView);
 var ViewMenuList2 = withUi(ViewMenuList);
@@ -48893,6 +48898,7 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 .bt-view-card:hover .dv-view-tools,.bt-view-settled:hover .dv-view-tools{opacity:1}
 .bt-view-card>.bt-q-head>.bt-card-icon{width:22px;height:22px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2)}
 .bt-view-expand-tools{display:flex;justify-content:flex-end;margin:0 -6px 2px 0}
+.bt-view-plain{white-space:pre-wrap;overflow-wrap:anywhere}
 /* Option rows in a blueprint read exactly like a question card's rows. */
 .bt-view-card>.bt-q-head:has(+.dv-view-body>.dv-q-list:first-child){padding-bottom:12px;border-bottom:1px solid var(--bt-q-rule)}
 .bt-view-card>.bt-q-head+.dv-view-body>.dv-q-list:first-child{margin-top:-6px}
@@ -56166,7 +56172,6 @@ function AddMenu({ actions, run: run2, initialKind = null, onCancel = null, read
     )
   );
 }
-var literal = (text) => String(text ?? "").replace(/[\\`*_{}#+\-.!|<>~&@:$]/g, "\\$&").replaceAll("[", "&#91;").replaceAll("]", "&#93;");
 var MailIcon = () => (0, import_react47.createElement)(
   "svg",
   { width: 14, height: 14, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.6, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -56198,7 +56203,7 @@ function RequestView2({ sessionId, kind, request: request2, actions, inline, tit
 var connectorView = (request2, settled = false) => ({
   type: "stack",
   children: [
-    request2.purpose ? { type: "text", text: literal(request2.purpose) } : null,
+    request2.purpose ? { type: "text", text: plainText(request2.purpose) } : null,
     { type: "confirm", id: "connect", confirmLabel: settled ? t("Connected") : t("Connect"), cancelLabel: settled ? t("Canceled") : t("Dismiss") }
   ].filter(Boolean)
 });
@@ -56338,7 +56343,7 @@ function mailView(request2, roster, settled = false) {
         cancelLabel: settled ? t("Discarded") : t("Discard"),
         fields
       },
-      attachments ? { type: "text", tone: "muted", text: literal(attachments) } : null
+      attachments ? { type: "text", tone: "muted", text: plainText(attachments) } : null
     ].filter(Boolean)
   };
 }
