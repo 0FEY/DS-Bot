@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+
+const appDir = fileURLToPath(new URL('..', import.meta.url))
 
 const { outputFiles } = await build({
   stdin: {
@@ -10,12 +13,13 @@ const { outputFiles } = await build({
       export { ToolCallCard } from './ui/src/tool-card.js'
       export { ApprovalDock } from './ui/src/approval-dock.js'
     `,
-    resolveDir: fileURLToPath(new URL('..', import.meta.url)),
+    resolveDir: appDir,
     loader: 'js',
   },
   bundle: true,
   format: 'cjs',
   platform: 'browser',
+  nodePaths: [join(appDir, 'node_modules')],
   write: false,
   logLevel: 'silent',
   external: ['react', 'react-dom'],
