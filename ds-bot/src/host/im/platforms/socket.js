@@ -372,6 +372,10 @@ const connectAgentClass = (base) => class extends base {
   }
   createSocket(req, options, callback) {
     const { proxy, secureTarget } = this.proxyTarget
+    if (req.destroyed || req.aborted) {
+      callback(new Error('the proxy CONNECT request was aborted'))
+      return
+    }
     const state = { socket: undefined }
     let adopted = false
     const orphan = () => {
@@ -394,6 +398,7 @@ const connectAgentClass = (base) => class extends base {
         if (req.destroyed || req.aborted) {
           release()
           socket.destroy()
+          callback(new Error('the proxy CONNECT request was aborted'))
           return
         }
         // Keep orphan listeners armed until Node confirms adoption via req's

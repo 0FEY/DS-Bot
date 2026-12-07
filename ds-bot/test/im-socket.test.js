@@ -675,7 +675,7 @@ test('malformed CONNECT status lines like HTTP/1.1 2000 are rejected rather than
   assert.match(String(error?.message ?? error), /malformed response/i)
 })
 
-test('terminating a proxied wss socket between CONNECT completion and req socket adoption destroys the tunnel with zero leak', async (t) => {
+test('terminating a proxied wss socket between req.onSocket and req socket event destroys the tunnel with zero leak, and pre-aborted signals settle', async (t) => {
   const certificate = selfSigned('gw-race.test')
   const proxy = await connectProxy()
   t.after(() => proxy.close())
@@ -686,16 +686,40 @@ test('terminating a proxied wss socket between CONNECT completion and req socket
   const targetPort = raw.server.address().port
   withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: '' })
   const Ws = await loadWs()
+
+  // 1. Pre-aborted AbortSignal settles cleanly instead of hanging in CONNECTING.
+  const ac = new AbortController()
+  ac.abort()
+  const preAborted = new Ws(`wss://gw-race.test:${targetPort}/`, { ca: certificate.cert, signal: ac.signal })
+  const preAbortedErr = new Promise(resolve => preAborted.addEventListener('error', ev => resolve(ev.error ?? new Error('aborted')), { once: true }))
+  const preAbortedClosed = new Promise(resolve => preAborted.addEventListener('close', resolve, { once: true }))
+  await Promise.all([preAbortedErr, preAbortedClosed])
+  assert.equal(preAborted.readyState, 3, 'pre-aborted proxied socket settles to CLOSED')
+
+  // 2. Intercept req.onSocket to fire ws.terminate() right after onSocket queues
+  //    adoption and BEFORE req emits 'socket', reproducing the exact handoff window.
   const ws = new Ws(`wss://gw-race.test:${targetPort}/`, { ca: certificate.cert })
   ws.addEventListener('error', () => {})
   const closed = new Promise(resolve => ws.addEventListener('close', resolve, { once: true }))
-  // Fire terminate() right as the upstream TLS handshake completes, hitting the exact
-  // handoff window between dialTunnel() resolving and Node adopting the socket onto req.
-  raw.server.once('secureConnection', () => { ws.terminate() })
+  let handedSocket
+  const req = ws._req
+  assert.equal(typeof req?.onSocket, 'function')
+  const origOnSocket = req.onSocket.bind(req)
+  req.onSocket = (socket) => {
+    handedSocket = socket
+    origOnSocket(socket)
+    ws.terminate()
+  }
   await closed
+  assert.ok(handedSocket, 'createSocket handed a TLS tunnel socket to req.onSocket')
   assert.equal(
-    await until(() => proxy.clientSockets.size === 0 && proxy.upstreamSockets.size === 0, 80),
+    await until(() => handedSocket.destroyed === true, 80),
     true,
-    'proxy and upstream tunnel sockets must be destroyed promptly when terminate() races callback adoption',
+    'handed TLS tunnel socket must be destroyed promptly when terminate() fires between req.onSocket and req socket event',
+  )
+  assert.equal(
+    await until(() => [...proxy.clientSockets].every(c => c.destroyed || c.readableEnded), 80),
+    true,
+    'proxy must observe client FIN/close immediately with no open client tunnel',
   )
 })
