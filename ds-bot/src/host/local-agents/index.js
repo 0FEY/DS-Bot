@@ -660,7 +660,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       version: baseFound?.version ?? null,
       signIn: signInFor(spec, baseFound?.path),
       signedIn: baseFound ? (pState?.signedIn ?? null) : null,
-      supportsQuota: available && supportsQuota(ENGINES[profile.baseRoute]?.quota, baseFound?.version),
+      supportsQuota: available && supportsQuota(spec?.quota, baseFound?.version),
       quota: quotaProbes.peek(route),
     }
   }
@@ -761,6 +761,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
           signal,
           env: target.spec.env ?? {},
           version: detectedVersion,
+          ...(target.spec.socketDir ? { socketDir: target.spec.socketDir } : {}),
           readLive: target.spec.kind === 'codex'
             ? (sig) => adapter.readLiveQuota(route, { signal: sig })
             : undefined,
@@ -780,7 +781,8 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       if (ENGINES[profile?.baseRoute] === undefined || !isValidProfileId(profile?.id)) continue
       const route = profileRoute(profile.baseRoute, profile.id)
       const baseFound = found.get(profile.baseRoute)
-      if (baseFound !== undefined && registeredRoutes.has(route) && supportsQuota(ENGINES[profile.baseRoute]?.quota, baseFound.version)) {
+      const spec = engineSpecOf(route, [], store().profiles, { home: rt.home })
+      if (baseFound !== undefined && registeredRoutes.has(route) && supportsQuota(spec?.quota, baseFound.version)) {
         routes.push(route)
       }
     }

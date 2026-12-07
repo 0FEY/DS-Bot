@@ -11,7 +11,9 @@
 // - Keep-last-good on transient refresh failures, single-flight dedup, exponential
 //   backoff, and model-turn latch so a stale CLI never bills a turn.
 import { spawn } from 'node:child_process'
+import { chmodSync, lstatSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { satisfies } from 'semver'
 import {
@@ -743,11 +745,46 @@ export function parseGrokUsagePayload(stdout) {
   }
 }
 
-export async function probeGrokQuota(path, { signal, timeoutMs = GROK_TIMEOUT_MS, env = {} } = {}) {
+function prepareGrokSocketPath(socketDir) {
+  if (typeof socketDir !== 'string' || socketDir.trim() === '' || /[\0\r\n]/.test(socketDir)) {
+    return null
+  }
+  let stat
+  try {
+    stat = lstatSync(socketDir)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return null
+  }
+  if (stat === undefined) {
+    try {
+      mkdirSync(socketDir, { recursive: true, mode: 0o700 })
+      stat = lstatSync(socketDir)
+    } catch {
+      return null
+    }
+  }
+  if (!stat.isDirectory()) return null
+  if (process.platform !== 'win32') {
+    if ((stat.mode & 0o077) !== 0) return null
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+    if (uid !== undefined && stat.uid !== uid) return null
+  }
+  try { chmodSync(socketDir, 0o700) } catch {}
+  return join(socketDir, 'leader.sock')
+}
+
+export async function probeGrokQuota(path, { signal, timeoutMs = GROK_TIMEOUT_MS, env = {}, socketDir } = {}) {
   if (latchedUnsupportedGrok.has(path)) {
     return { status: 'unsupported', unsupportedReason: 'version' }
   }
-  const launch = launchOf(path, ['usage', '--json'])
+  const args = ['usage']
+  if (socketDir !== undefined && socketDir !== null) {
+    const socketPath = prepareGrokSocketPath(socketDir)
+    if (socketPath === null) return { status: 'error', error: 'probe-failed' }
+    args.push('--leader-socket', socketPath)
+  }
+  args.push('--json')
+  const launch = launchOf(path, args)
   const result = await runProbeCommand(launch.file, launch.args, {
     signal, timeoutMs, env: probeEnv(env), spawnOptions: launch.options,
   })

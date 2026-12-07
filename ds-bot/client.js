@@ -39539,8 +39539,8 @@ button.bt-set-row:hover .bt-chevron{transform:translateX(2px);color:var(--bt-ink
 .bt-la-state{display:inline-flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
 .bt-la-state[data-state=true] .bt-cli-dot{background:var(--bt-green)}
 .bt-la-item{display:flex;flex-direction:column}
-.bt-la-quota{padding:0 16px 12px 60px}
-.bt-la-quota-compact{padding:0}
+.bt-la-quota{padding:10px 16px 12px 60px;border-top:.5px solid var(--bt-line)}
+.bt-la-quota-compact{padding:0;border-top:0}
 .bt-la-q-inline{display:flex;align-items:center;gap:10px;min-width:0}
 .bt-la-q-groups{display:flex;flex-direction:column;gap:8px}
 .bt-la-quota-group{display:flex;flex-direction:column;gap:4px;min-width:0}
@@ -70911,17 +70911,70 @@ function QuotaStrip({ result, loading, onRefresh, compact: compact2 = false }) {
     )
   );
 }
+var SIGNED_OUT_STATES = /* @__PURE__ */ new Set(["signed-out", "not-signed-in", "logged-out", "needs-login", "unauthenticated"]);
+function isSignedOutState(value) {
+  if (value === false) return true;
+  if (typeof value !== "string") return false;
+  return SIGNED_OUT_STATES.has(value.trim().toLowerCase().replace(/[\s_]+/g, "-"));
+}
+function accountsByRoute(accountsView) {
+  const list = Array.isArray(accountsView) ? accountsView : accountsView?.accounts ?? [];
+  const map = /* @__PURE__ */ new Map();
+  for (const item of list) {
+    const route = item?.route ?? (item?.profileId ? `${item.baseRoute}@${item.profileId}` : item?.baseRoute);
+    if (typeof route === "string" && route !== "") map.set(route, item);
+  }
+  return map;
+}
+function collectQuotaTargets(view, accountsView = null) {
+  if (!view || view.available === false) return [];
+  const rich = accountsByRoute(accountsView);
+  const profiles = view.profiles ?? [];
+  const items = [];
+  const seenProfiles = /* @__PURE__ */ new Set();
+  const pushProfile = (profile) => {
+    if (seenProfiles.has(profile.route)) return;
+    seenProfiles.add(profile.route);
+    if (profile.available === false || profile.supportsQuota !== true) return;
+    const extra = rich.get(profile.route);
+    if (isSignedOutState(extra?.loginState ?? profile.signedIn)) return;
+    items.push({
+      route: profile.route,
+      name: profile.displayName ?? profile.name,
+      accountLabel: typeof extra?.accountLabel === "string" && extra.accountLabel.trim() !== "" ? extra.accountLabel.trim() : null,
+      quota: profile.quota ?? null
+    });
+  };
+  for (const agent of view.detected ?? []) {
+    if (agent.supportsQuota === true) {
+      const extra = rich.get(agent.route);
+      if (!isSignedOutState(extra?.loginState ?? agent.signedIn)) {
+        items.push({
+          route: agent.route,
+          name: agent.name,
+          accountLabel: typeof extra?.accountLabel === "string" && extra.accountLabel.trim() !== "" ? extra.accountLabel.trim() : null,
+          quota: agent.quota ?? null
+        });
+      }
+    }
+    for (const profile of profiles) {
+      if (profile.baseRoute === agent.route) pushProfile(profile);
+    }
+  }
+  for (const profile of profiles) pushProfile(profile);
+  return items;
+}
 function UsageQuotasCard() {
   const [agents, setAgents] = (0, import_react75.useState)(null);
   (0, import_react75.useEffect)(() => {
     let active = true;
-    call("local-agents").then((view) => {
+    Promise.all([
+      call("local-agents"),
+      // Optional multi-account metadata (accountLabel / loginState); silently ignored on hosts without it.
+      call("local-agent-accounts").catch(() => null)
+    ]).then(([view, accountsView]) => {
       if (!active || !view || view.available === false) return;
-      const items = [
-        ...(view.detected ?? []).filter((a) => a.supportsQuota === true && a.signedIn !== false).map((a) => ({ route: a.route, name: a.name, quota: a.quota ?? null })),
-        ...(view.profiles ?? []).filter((p) => p.available !== false && p.supportsQuota === true && p.signedIn !== false).map((p) => ({ route: p.route, name: p.displayName ?? p.name, quota: p.quota ?? null }))
-      ];
-      setAgents(items);
+      setAgents(collectQuotaTargets(view, accountsView));
     }).catch(() => {
     });
     return () => {
@@ -70977,7 +71030,8 @@ function UsageQuotasCard() {
           "div",
           { className: "bt-us-quota-who" },
           (0, import_react75.createElement)(AgentLogo, { route: item.route, name: item.name, size: 20, className: "bt-us-quota-logo" }),
-          (0, import_react75.createElement)("span", { className: "bt-us-quota-name" }, item.name)
+          (0, import_react75.createElement)("span", { className: "bt-us-quota-name" }, item.name),
+          item.accountLabel ? (0, import_react75.createElement)("span", { className: "bt-us-quota-sub", title: item.accountLabel }, item.accountLabel) : null
         ),
         (0, import_react75.createElement)(QuotaStrip, {
           result: quotas[item.route] ?? null,
@@ -71142,23 +71196,72 @@ function AgentSignInRow({ agent, quotaAction }) {
     ) : null
   );
 }
-function DetectedAgentItem({ agent, quota, quotaLoading, onRefreshQuota }) {
-  const showQuota = agent.supportsQuota === true && agent.signedIn !== false;
-  if (!showQuota) return (0, import_react76.createElement)(AgentSignInRow, { agent });
+function QuotaRow({ route, initialQuota = null, render }) {
+  const id = (0, import_react76.useId)();
+  const [open, setOpen] = (0, import_react76.useState)(false);
+  const [result, setResult] = (0, import_react76.useState)(initialQuota);
+  const [loading, setLoading] = (0, import_react76.useState)(false);
+  const pending = (0, import_react76.useRef)(false);
+  const mounted2 = (0, import_react76.useRef)(true);
+  (0, import_react76.useEffect)(() => {
+    mounted2.current = true;
+    return () => {
+      mounted2.current = false;
+    };
+  }, []);
+  (0, import_react76.useEffect)(() => {
+    if (initialQuota === null || initialQuota === void 0) return;
+    setResult((prev) => {
+      if (prev === null || prev === void 0 || (initialQuota.fetchedAt ?? 0) > (prev.fetchedAt ?? 0)) {
+        return initialQuota;
+      }
+      return prev;
+    });
+  }, [initialQuota]);
+  const check = async (refresh = false) => {
+    if (pending.current) return;
+    pending.current = true;
+    setLoading(true);
+    try {
+      const next = await call("local-agent-quota", { route, ...refresh ? { refresh: true } : {} });
+      if (mounted2.current) setResult(next);
+    } catch {
+      if (mounted2.current) {
+        setResult((prev) => prev?.status === "ok" ? { ...prev, stale: true, staleError: "probe-failed" } : { status: "error", fetchedAt: null, groups: [], unsupportedReason: null, error: "probe-failed" });
+      }
+    } finally {
+      pending.current = false;
+      if (mounted2.current) setLoading(false);
+    }
+  };
+  const toggle = () => {
+    if (open) {
+      setOpen(false);
+      return;
+    }
+    setOpen(true);
+    void check(false);
+  };
   return (0, import_react76.createElement)(
     "div",
     { className: "bt-la-item" },
-    (0, import_react76.createElement)(AgentSignInRow, { agent }),
-    (0, import_react76.createElement)(QuotaStrip, { result: quota, loading: quotaLoading, onRefresh: onRefreshQuota })
+    render((0, import_react76.createElement)("button", {
+      type: "button",
+      className: "bt-soft bt-soft-sm",
+      disabled: loading && !open,
+      "aria-controls": id,
+      "aria-expanded": open,
+      onClick: toggle
+    }, open ? t("Hide quota") : t("View quota"))),
+    open ? (0, import_react76.createElement)("div", { id }, (0, import_react76.createElement)(QuotaStrip, { result, loading, onRefresh: () => void check(true) })) : null
   );
 }
-function ProfileRow({ profile, armed, disabled = false, quota, quotaLoading, onRefreshQuota, onEdit, onRemove, onBlurRemove }) {
+function ProfileRow({ profile, armed, disabled = false, quotaAction = null, onEdit, onRemove, onBlurRemove }) {
   const { copy: copy2, message } = useCopySignIn(profile.signIn);
   const version2 = shortVersion(profile.version);
   const canSignIn = profile.available !== false && Boolean(profile.signIn) && profile.signedIn !== true;
   const status = profile.available === false ? t("Not installed") : profile.signedIn === true ? t("Signed in") : profile.signedIn === false ? t("Not signed in") : null;
-  const showQuota = profile.available !== false && profile.supportsQuota === true && profile.signedIn !== false;
-  const row = (0, import_react76.createElement)(
+  return (0, import_react76.createElement)(
     "div",
     { className: "bt-set-row bt-la-row" },
     (0, import_react76.createElement)(AgentLogo, { route: profile.route, name: profile.displayName ?? profile.name, size: 32, className: "bt-cli-logo bt-la-logo" }),
@@ -71184,6 +71287,7 @@ function ProfileRow({ profile, armed, disabled = false, quota, quotaLoading, onR
         status
       ) : null,
       canSignIn ? (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", title: t("Copies the sign-in command"), onClick: copy2 }, t("Sign in")) : null,
+      quotaAction,
       (0, import_react76.createElement)("button", { type: "button", className: "bt-soft bt-soft-sm", disabled, onClick: onEdit }, t("Edit")),
       (0, import_react76.createElement)("button", {
         type: "button",
@@ -71194,13 +71298,6 @@ function ProfileRow({ profile, armed, disabled = false, quota, quotaLoading, onR
         onBlur: onBlurRemove
       }, armed ? t("Remove?") : (0, import_react76.createElement)(TrashIcon))
     )
-  );
-  if (!showQuota) return row;
-  return (0, import_react76.createElement)(
-    "div",
-    { className: "bt-la-item" },
-    row,
-    (0, import_react76.createElement)(QuotaStrip, { result: quota, loading: quotaLoading, onRefresh: onRefreshQuota })
   );
 }
 function LocalAgentsPage({ run: run2, readOnly = false }) {
@@ -71219,30 +71316,10 @@ function LocalAgentsPage({ run: run2, readOnly = false }) {
       throw err;
     }));
   };
+  const refresh = () => load("local-agent-refresh");
   (0, import_react76.useEffect)(() => {
     void load("local-agents");
   }, []);
-  const quotaTargets = (0, import_react76.useMemo)(() => {
-    if (!view || view.available === false) return [];
-    return [
-      ...(view.detected ?? []).filter((agent) => agent.supportsQuota === true && agent.signedIn !== false).map((agent) => agent.route),
-      ...(view.profiles ?? []).filter((profile) => profile.available !== false && profile.supportsQuota === true && profile.signedIn !== false).map((profile) => profile.route)
-    ];
-  }, [view]);
-  const initialQuotas = (0, import_react76.useMemo)(() => {
-    const map = {};
-    if (!view || view.available === false) return map;
-    for (const agent of view.detected ?? []) {
-      if (agent.quota) map[agent.route] = agent.quota;
-    }
-    for (const profile of view.profiles ?? []) {
-      if (profile.quota) map[profile.route] = profile.quota;
-    }
-    return map;
-  }, [view]);
-  const { quotas, loadingByRoute, refreshOne, refreshAll } = useAutoQuotas(quotaTargets, initialQuotas);
-  const refresh = () => Promise.resolve(load("local-agent-refresh")).then(() => refreshAll(true), () => {
-  });
   if (view === null) {
     return (0, import_react76.createElement)(
       "section",
@@ -71282,13 +71359,12 @@ function LocalAgentsPage({ run: run2, readOnly = false }) {
         "div",
         { className: "bt-set-card" },
         view.detected.length === 0 ? (0, import_react76.createElement)("div", { className: "bt-set-row" }, (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("No agent CLIs found"))) : null,
-        view.detected.map((agent) => (0, import_react76.createElement)(DetectedAgentItem, {
+        view.detected.map((agent) => agent.supportsQuota === true && agent.signedIn !== false ? (0, import_react76.createElement)(QuotaRow, {
           key: agent.route,
-          agent,
-          quota: quotas[agent.route] ?? null,
-          quotaLoading: loadingByRoute[agent.route] === true,
-          onRefreshQuota: () => refreshOne(agent.route)
-        }))
+          route: agent.route,
+          initialQuota: agent.quota ?? null,
+          render: (quotaAction) => (0, import_react76.createElement)(AgentSignInRow, { agent, quotaAction })
+        }) : (0, import_react76.createElement)(AgentSignInRow, { key: agent.route, agent }))
       )
     ),
     canAddProfile || profiles.length > 0 ? (0, import_react76.createElement)(
@@ -71309,40 +71385,44 @@ function LocalAgentsPage({ run: run2, readOnly = false }) {
         "div",
         { className: "bt-set-card" },
         profiles.length === 0 && editing !== "profile:new" ? (0, import_react76.createElement)("div", { className: "bt-set-row" }, (0, import_react76.createElement)("span", { className: "bt-set-hint" }, t("No profiles added"))) : null,
-        profiles.map((profile) => editing === `profile:${profile.route}` && !readOnly ? (0, import_react76.createElement)(ProfileForm, {
-          key: profile.route,
-          initial: profile,
-          detected: view.detected,
-          close: () => setEditing(null),
-          submit: (payload) => call("local-agent-profile-update", payload).then(() => load("local-agents"))
-        }) : (0, import_react76.createElement)(ProfileRow, {
-          key: profile.route,
-          profile,
-          disabled: readOnly,
-          armed: armedRemove === `profile:${profile.route}`,
-          quota: quotas[profile.route] ?? null,
-          quotaLoading: loadingByRoute[profile.route] === true,
-          onRefreshQuota: () => refreshOne(profile.route),
-          onEdit: () => {
-            if (!readOnly) {
-              setArmedRemove(null);
-              setEditing(`profile:${profile.route}`);
-            }
-          },
-          onRemove: () => {
-            if (readOnly) return;
-            const key = `profile:${profile.route}`;
-            if (armedRemove !== key) {
-              setArmedRemove(key);
-              return;
-            }
-            setArmedRemove(null);
-            void run2(call("local-agent-profile-remove", { route: profile.route })).then(() => load("local-agents"));
-          },
-          onBlurRemove: () => {
-            if (armedRemove === `profile:${profile.route}`) setArmedRemove(null);
+        profiles.map((profile) => {
+          if (editing === `profile:${profile.route}` && !readOnly) {
+            return (0, import_react76.createElement)(ProfileForm, {
+              key: profile.route,
+              initial: profile,
+              detected: view.detected,
+              close: () => setEditing(null),
+              submit: (payload) => call("local-agent-profile-update", payload).then(() => load("local-agents"))
+            });
           }
-        })),
+          const renderProfile = (quotaAction) => (0, import_react76.createElement)(ProfileRow, {
+            key: profile.route,
+            profile,
+            disabled: readOnly,
+            armed: armedRemove === `profile:${profile.route}`,
+            quotaAction,
+            onEdit: () => {
+              if (!readOnly) {
+                setArmedRemove(null);
+                setEditing(`profile:${profile.route}`);
+              }
+            },
+            onRemove: () => {
+              if (readOnly) return;
+              const key = `profile:${profile.route}`;
+              if (armedRemove !== key) {
+                setArmedRemove(key);
+                return;
+              }
+              setArmedRemove(null);
+              void run2(call("local-agent-profile-remove", { route: profile.route })).then(() => load("local-agents"));
+            },
+            onBlurRemove: () => {
+              if (armedRemove === `profile:${profile.route}`) setArmedRemove(null);
+            }
+          });
+          return profile.available !== false && profile.supportsQuota === true && profile.signedIn !== false ? (0, import_react76.createElement)(QuotaRow, { key: profile.route, route: profile.route, initialQuota: profile.quota ?? null, render: renderProfile }) : renderProfile(null);
+        }),
         editing === "profile:new" && !readOnly ? (0, import_react76.createElement)(ProfileForm, {
           key: "profile:new",
           detected: profileCapable,
@@ -80362,6 +80442,7 @@ var USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us-quota-who{display:flex;align-items:center;gap:8px;min-width:0}
 .bt-us-quota-logo{width:20px;height:20px;border-radius:6px;flex:none}
 .bt-us-quota-name{font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-us-quota-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-us-card-btn:focus-visible,.bt-us-card-reset:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-us-card-reset{height:24px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:24px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-us-card-reset:hover{background:var(--bt-hover);color:var(--bt-ink)}

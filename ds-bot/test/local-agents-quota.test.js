@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -397,4 +397,30 @@ test('QuotaProbes keeps last good reading on transient errors, backs off, and ac
   })
   assert.equal(signedOut.status, 'unsupported')
   assert.equal(signedOut.unsupportedReason, 'not-signed-in')
+})
+
+test('probeGrokQuota passes --leader-socket for isolated profiles and fails closed on symlinked socketDir', async (t) => {
+  resetQuotaLatches()
+  const cli = fakeCli(t, 'grok-isolated', `
+    const args = process.argv.slice(2)
+    const idx = args.indexOf('--leader-socket')
+    if (args[0] !== 'usage' || idx === -1 || !args[idx + 1]?.endsWith('leader.sock') || !args.includes('--json')) {
+      process.stderr.write('bad args: ' + JSON.stringify(args))
+      process.exit(1)
+    }
+    process.stdout.write(JSON.stringify({ creditUsagePercent: 25, subscriptionTier: 'supergrok' }))
+  `)
+  const socketDir = join(cli.dir, 'sock')
+  const okResult = await probeGrokQuota(cli.path, { socketDir })
+  assert.equal(okResult.status, 'ok')
+  assert.equal(okResult.planType, 'supergrok')
+  assert.equal(okResult.groups[0].windows[0].remainingFraction, 0.75)
+
+  if (process.platform !== 'win32') {
+    const linkDir = join(cli.dir, 'sock-link')
+    symlinkSync(socketDir, linkDir)
+    const badResult = await probeGrokQuota(cli.path, { socketDir: linkDir })
+    assert.equal(badResult.status, 'error')
+    assert.equal(badResult.error, 'probe-failed')
+  }
 })

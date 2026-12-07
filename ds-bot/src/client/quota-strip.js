@@ -1,7 +1,8 @@
-// Compact, auto-refreshed quota meters for local agent CLIs and isolated profiles.
-// Shared between Settings → Local agents (inline per-agent strip) and Settings → Usage
-// (top-level subscription quotas card). Follows T3 Code and Orca patterns:
-// - Automatic fetch on mount for signed-in quota-capable routes, zero manual click needed.
+// Compact, auto-refreshed quota meters for local agent CLIs and isolated accounts.
+// Auto-fetched and kept warm in Settings → Usage (top-level Quotas card) and expanded
+// on demand in Settings → Models → Local agents so the account list stays uncluttered.
+// Follows T3 Code and Orca patterns:
+// - Automatic fetch on mount in Usage for signed-in quota-capable routes & accounts.
 // - Focus/visibility-gated periodic refresh while open, zero polling when hidden/closed.
 // - Keep-last-good presentation during refreshes and transient failures (no jarring clears).
 // - Compact progress bar + tabular remaining % + relative reset countdown (exact time on hover).
@@ -300,25 +301,83 @@ export function QuotaStrip({ result, loading, onRefresh, compact = false }) {
           group.windows.map((entry, at) => h(MeterRow, { key: `${entry.window}:${entry.label ?? at}`, entry, now, datetime, percent, reserveReset: hasReset })))))))
 }
 
+const SIGNED_OUT_STATES = new Set(['signed-out', 'not-signed-in', 'logged-out', 'needs-login', 'unauthenticated'])
+
+function isSignedOutState(value) {
+  if (value === false) return true
+  if (typeof value !== 'string') return false
+  return SIGNED_OUT_STATES.has(value.trim().toLowerCase().replace(/[\s_]+/g, '-'))
+}
+
+function accountsByRoute(accountsView) {
+  const list = Array.isArray(accountsView) ? accountsView : (accountsView?.accounts ?? [])
+  const map = new Map()
+  for (const item of list) {
+    const route = item?.route ?? (item?.profileId ? `${item.baseRoute}@${item.profileId}` : item?.baseRoute)
+    if (typeof route === 'string' && route !== '') map.set(route, item)
+  }
+  return map
+}
+
+// Builds ordered quota rows from `local-agents` (and optional `local-agent-accounts`
+// metadata from the multi-account center), grouping each CLI's Global login with its
+// named accounts directly beneath it.
+export function collectQuotaTargets(view, accountsView = null) {
+  if (!view || view.available === false) return []
+  const rich = accountsByRoute(accountsView)
+  const profiles = view.profiles ?? []
+  const items = []
+  const seenProfiles = new Set()
+
+  const pushProfile = (profile) => {
+    if (seenProfiles.has(profile.route)) return
+    seenProfiles.add(profile.route)
+    if (profile.available === false || profile.supportsQuota !== true) return
+    const extra = rich.get(profile.route)
+    if (isSignedOutState(extra?.loginState ?? profile.signedIn)) return
+    items.push({
+      route: profile.route,
+      name: profile.displayName ?? profile.name,
+      accountLabel: typeof extra?.accountLabel === 'string' && extra.accountLabel.trim() !== '' ? extra.accountLabel.trim() : null,
+      quota: profile.quota ?? null,
+    })
+  }
+
+  for (const agent of view.detected ?? []) {
+    if (agent.supportsQuota === true) {
+      const extra = rich.get(agent.route)
+      if (!isSignedOutState(extra?.loginState ?? agent.signedIn)) {
+        items.push({
+          route: agent.route,
+          name: agent.name,
+          accountLabel: typeof extra?.accountLabel === 'string' && extra.accountLabel.trim() !== '' ? extra.accountLabel.trim() : null,
+          quota: agent.quota ?? null,
+        })
+      }
+    }
+    for (const profile of profiles) {
+      if (profile.baseRoute === agent.route) pushProfile(profile)
+    }
+  }
+  for (const profile of profiles) pushProfile(profile)
+  return items
+}
+
 // Top-level Quotas overview card for Settings → Usage (mirrors T3 Code's Usage → Limits).
-// Renders nothing when no quota-capable signed-in local agents are present on this machine.
+// Renders nothing when no quota-capable signed-in local agents or accounts are present.
 export function UsageQuotasCard() {
   const [agents, setAgents] = useState(null)
 
   useEffect(() => {
     let active = true
-    call('local-agents')
-      .then((view) => {
+    Promise.all([
+      call('local-agents'),
+      // Optional multi-account metadata (accountLabel / loginState); silently ignored on hosts without it.
+      call('local-agent-accounts').catch(() => null),
+    ])
+      .then(([view, accountsView]) => {
         if (!active || !view || view.available === false) return
-        const items = [
-          ...(view.detected ?? [])
-            .filter(a => a.supportsQuota === true && a.signedIn !== false)
-            .map(a => ({ route: a.route, name: a.name, quota: a.quota ?? null })),
-          ...(view.profiles ?? [])
-            .filter(p => p.available !== false && p.supportsQuota === true && p.signedIn !== false)
-            .map(p => ({ route: p.route, name: p.displayName ?? p.name, quota: p.quota ?? null })),
-        ]
-        setAgents(items)
+        setAgents(collectQuotaTargets(view, accountsView))
       })
       .catch(() => {})
     return () => { active = false }
@@ -362,7 +421,8 @@ export function UsageQuotasCard() {
       visible.map(item => h('div', { key: item.route, className: 'bt-us-quota-item' },
         h('div', { className: 'bt-us-quota-who' },
           h(AgentLogo, { route: item.route, name: item.name, size: 20, className: 'bt-us-quota-logo' }),
-          h('span', { className: 'bt-us-quota-name' }, item.name)),
+          h('span', { className: 'bt-us-quota-name' }, item.name),
+          item.accountLabel ? h('span', { className: 'bt-us-quota-sub', title: item.accountLabel }, item.accountLabel) : null),
         h(QuotaStrip, {
           result: quotas[item.route] ?? null,
           loading: loadingByRoute[item.route] === true,

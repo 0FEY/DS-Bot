@@ -981,6 +981,7 @@ export const USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us-quota-who{display:flex;align-items:center;gap:8px;min-width:0}
 .bt-us-quota-logo{width:20px;height:20px;border-radius:6px;flex:none}
 .bt-us-quota-name{font-size:13px;line-height:18px;font-weight:500;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-us-quota-sub{font-size:12px;line-height:16px;color:var(--bt-ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bt-us-card-btn:focus-visible,.bt-us-card-reset:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-us-card-reset{height:24px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:24px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .bt-us-card-reset:hover{background:var(--bt-hover);color:var(--bt-ink)}

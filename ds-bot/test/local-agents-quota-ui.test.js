@@ -10,7 +10,7 @@ function findAll(nodes, match) {
   return [...(match(nodes) ? [nodes] : []), ...findAll(nodes.children, match)]
 }
 
-test('detected agents and profiles auto-fetch clean quota bars, skip signed-out rows, and keep last good on error', async () => {
+test('LocalAgentsPage keeps quota collapsed by default and expands clean QuotaStrip on demand', async () => {
   const code = await loadClientBundle("export { LocalAgentsPage } from './src/client/local-agents-page.js'")
   const harness = makeStatefulReact()
   const module = { exports: {} }
@@ -59,9 +59,19 @@ test('detected agents and profiles auto-fetch clean quota bars, skip signed-out 
   await settle()
   tree = draw()
 
-  // Auto-fetched only signed-in quota-capable routes (base + profile), never signed-out Codex or unsupported Goose.
+  // Collapsed by default: zero automatic quota calls on mount, View quota buttons only on eligible signed-in rows.
+  assert.equal(quotaCalls().length, 0)
+  const viewBtns = findAll(tree, node => node.type === 'button' && text(node) === 'View quota')
+  assert.equal(viewBtns.length, 2)
+  assert.equal(findAll(tree, node => node.props.role === 'progressbar').length, 0)
+
+  // Expand both eligible rows (Antigravity global + Codex Work profile).
+  viewBtns[0].props.onClick()
+  viewBtns[1].props.onClick()
+  await settle()
+  tree = draw()
+
   assert.deepEqual(quotaCalls().map(c => c.route).sort(), ['local-antigravity', 'local-codex-cli@work'])
-  assert.equal(findAll(tree, node => node.type === 'button' && text(node) === 'View quota').length, 0)
   assert.ok(hasText(tree, 'Checking quota…'))
 
   const now = Date.now()
@@ -125,28 +135,23 @@ test('detected agents and profiles auto-fetch clean quota bars, skip signed-out 
   tree = draw()
   assert.ok(hasText(tree, 'Cached'))
   assert.ok(hasText(tree, '84%'))
+
+  // Clicking Hide quota collapses the strip again.
+  const hideBtns = findAll(tree, node => node.type === 'button' && text(node) === 'Hide quota')
+  assert.equal(hideBtns.length, 2)
+  hideBtns[0].props.onClick()
+  hideBtns[1].props.onClick()
+  await settle()
+  tree = draw()
+  assert.equal(findAll(tree, node => node.props.role === 'progressbar').length, 0)
 })
 
-test('UsageQuotasCard auto-loads quotas and stays hidden when no eligible local agents exist', async () => {
+test('UsageQuotasCard auto-loads quotas, supports multi-account labels, and stays hidden when empty', async () => {
   const code = await loadClientBundle("export { UsageQuotasCard } from './src/client/quota-strip.js'")
   const ok = value => ({ ok: true, json: async () => ({ ok: true, value }) })
+  const notFound = () => ({ ok: false, status: 404, json: async () => ({ ok: false, error: { code: 'bot/not-found', message: 'Not found' } }) })
 
-  // Empty case: renders nothing.
-  {
-    const harness = makeStatefulReact()
-    const mod = { exports: {} }
-    runInNewContext(code, {
-      module: mod, exports: mod.exports, btoa,
-      require: name => name === 'react' ? harness.React : {},
-      fetch: async () => ok({ detected: [], profiles: [], custom: [] }),
-    })
-    const draw = () => harness.render(harness.React.createElement(mod.exports.UsageQuotasCard))
-    draw()
-    await new Promise(resolve => setImmediate(resolve))
-    assert.equal(draw(), null)
-  }
-
-  // Populated case: renders compact Quotas card automatically.
+  // Empty case: renders nothing (even when local-agent-accounts is absent).
   {
     const harness = makeStatefulReact()
     const mod = { exports: {} }
@@ -155,10 +160,51 @@ test('UsageQuotasCard auto-loads quotas and stays hidden when no eligible local 
       require: name => name === 'react' ? harness.React : {},
       fetch: async (_url, init) => {
         const req = JSON.parse(init.body)
+        if (req.endpoint === 'local-agent-accounts') return notFound()
+        return ok({ detected: [], profiles: [], custom: [] })
+      },
+    })
+    const draw = () => harness.render(harness.React.createElement(mod.exports.UsageQuotasCard))
+    draw()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(draw(), null)
+  }
+
+  // Multi-account case: renders global + named accounts with accountLabel and skips accounts signed out in local-agent-accounts.
+  {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    const quotaRoutes = []
+    runInNewContext(code, {
+      module: mod, exports: mod.exports, btoa,
+      require: name => name === 'react' ? harness.React : {},
+      fetch: async (_url, init) => {
+        const req = JSON.parse(init.body)
         if (req.endpoint === 'local-agents') {
-          return ok({ detected: [{ route: 'local-codex-cli', name: 'Codex CLI', signedIn: true, supportsQuota: true }], profiles: [], custom: [] })
+          return ok({
+            detected: [{ route: 'local-codex-cli', name: 'Codex CLI', signedIn: true, supportsQuota: true }],
+            profiles: [
+              { route: 'local-codex-cli@work', baseRoute: 'local-codex-cli', id: 'work', name: 'Work', displayName: 'Codex CLI (Work)', available: true, signedIn: true, supportsQuota: true },
+              { route: 'local-codex-cli@old', baseRoute: 'local-codex-cli', id: 'old', name: 'Old', displayName: 'Codex CLI (Old)', available: true, signedIn: null, supportsQuota: true },
+            ],
+            custom: [],
+          })
         }
-        return ok({ status: 'ok', fetchedAt: Date.now(), groups: [{ label: null, description: null, windows: [{ window: '5h', remainingFraction: 0.9, resetAt: null, disabled: false }] }] })
+        if (req.endpoint === 'local-agent-accounts') {
+          return ok({
+            accounts: [
+              { route: 'local-codex-cli', accountLabel: 'personal@example.com', loginState: 'signed-in' },
+              { route: 'local-codex-cli@work', accountLabel: 'work@corp.com', loginState: 'signed-in' },
+              { route: 'local-codex-cli@old', accountLabel: 'old@corp.com', loginState: 'signed-out' },
+            ],
+          })
+        }
+        quotaRoutes.push(req.payload.route)
+        return ok({
+          status: 'ok',
+          fetchedAt: Date.now(),
+          groups: [{ label: null, description: null, windows: [{ window: '5h', remainingFraction: req.payload.route.includes('@work') ? 0.65 : 0.9, resetAt: null, disabled: false }] }],
+        })
       },
     })
     const draw = () => harness.render(harness.React.createElement(mod.exports.UsageQuotasCard))
@@ -167,7 +213,12 @@ test('UsageQuotasCard auto-loads quotas and stays hidden when no eligible local 
     draw()
     await new Promise(resolve => setImmediate(resolve))
     const tree = draw()
+    assert.deepEqual(quotaRoutes.sort(), ['local-codex-cli', 'local-codex-cli@work'])
     assert.ok(findAll(tree, node => text(node) === 'Quotas').length > 0)
+    assert.ok(findAll(tree, node => text(node) === 'personal@example.com').length > 0)
+    assert.ok(findAll(tree, node => text(node) === 'work@corp.com').length > 0)
+    assert.equal(findAll(tree, node => text(node) === 'old@corp.com').length, 0)
     assert.ok(findAll(tree, node => text(node) === '90%').length > 0)
+    assert.ok(findAll(tree, node => text(node) === '65%').length > 0)
   }
 })
