@@ -13,7 +13,7 @@ const { outputFiles } = await build({
   plugins: [{
     name: 'cards',
     setup(bundler) {
-      const cards = /^\.\/(btw|computer|connectors|error-boundary|handoff-card|learning-card|model-menu|queue-card|questions|secret-card|widget-cell|work-pause-card|memo)\.js$/
+      const cards = /^\.\/(approval-card|btw|computer|connectors|error-boundary|handoff-card|learning-card|model-menu|queue-card|questions|secret-card|widget-cell|work-pause-card|memo)\.js$/
       bundler.onResolve({ filter: cards }, args => ({ path: args.path.slice(2), namespace: 'card' }))
       bundler.onLoad({ filter: /.*/, namespace: 'card' }, () => ({
         contents: `const none = () => null
@@ -21,69 +21,114 @@ const { outputFiles } = await build({
           export const BtwTail = none, AppAccessTail = none, ComputerHandoffTail = none, ConnectorTail = none, MailTail = none
           export const HandoffTail = none, LearningTail = none, ModelChoiceTail = none, QuestionTail = none, SecretTail = none
           export const WidgetTail = none, WorkPauseTail = none
-          export const SessionQueueTail = none, QuestionCard = none`,
+          export const SessionQueueTail = none, QuestionCard = none, ToolApprovalCard = 'approval-card'`,
         loader: 'js',
       }))
     },
   }],
 })
 
-function page({ flow = null } = {}) {
-  const nodes = []
+// One composer seat with its siblings in order, and as many mounted tails as asked for.
+function world() {
+  const seat = { className: 'seat' }
+  const nodes = [seat]
+  let moves = 0
+  const link = node => Object.defineProperty(node, 'nextSibling', { get: () => nodes[nodes.indexOf(node) + 1] ?? null, configurable: true })
+  const drop = node => { const at = nodes.indexOf(node); if (at !== -1) nodes.splice(at, 1) }
   const parentNode = {
     insertBefore(node, ref) {
+      moves += 1
+      drop(node)
+      link(node)
       node.parentNode = parentNode
-      node.nextSibling = ref
-      node.remove = () => { nodes.splice(nodes.indexOf(node), 1) }
-      nodes.push(node)
+      node.remove = () => drop(node)
+      nodes.splice(nodes.indexOf(ref), 0, node)
     },
   }
-  const seat = { parentNode }
+  seat.parentNode = parentNode
   const anchor = { closest: selector => (selector === '[data-composer-seat]' ? seat : null) }
-  const state = { flow }
-  let observe = () => {}
-  let host = null
-  let stop = () => {}
+  const state = { flow: null }
+  const observers = []
+  let current = null
   const react = {
-    createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
+    createElement: (type, props, ...children) => ({ type, props: { ...props, children: children.length > 1 ? children : children[0] } }),
     Fragment: 'fragment',
     useRef: () => ({ current: anchor }),
-    useState: () => [host, (next) => { host = next }],
-    useLayoutEffect: (effect) => { stop = effect() },
+    useState: () => { const tail = current; return [tail.host, (next) => { tail.host = next }] },
+    useLayoutEffect: (effect) => { current.stop = effect() },
+    useCallback: fn => fn,
   }
   const module = { exports: {} }
   runInNewContext(outputFiles[0].text, {
     module, exports: module.exports,
     require: name => (name === 'react' ? react : { createPortal: (node, target) => ({ portal: node, target }) }),
     document: { body: {}, querySelector: () => state.flow, createElement: () => ({}) },
-    MutationObserver: class { constructor(fn) { observe = fn } observe() {} disconnect() {} },
+    MutationObserver: class { constructor(fn) { observers.push(fn) } observe() {} disconnect() {} },
     requestAnimationFrame: (fn) => { fn(); return 0 }, cancelAnimationFrame() {},
   })
-  const mount = module.exports.PluginTail({})
-  mount.type(mount.props)
-  return { nodes, seat, state, mutate: () => observe(), host: () => host, stop: () => stop() }
+  return {
+    ...module.exports,
+    seat, state,
+    pages: () => nodes.filter(node => node !== seat),
+    moves: () => moves,
+    mutate: () => observers.forEach(fn => fn()),
+    // Mounts an element whose type is IntoTranscript, as React would.
+    mount(element) {
+      current = { host: null, stop: () => {} }
+      const tail = current
+      element.type(element.props)
+      return tail
+    },
+  }
 }
 
 test('a blank Session draws its cards on the page, ahead of the composer seat', () => {
-  const view = page()
-  assert.equal(view.nodes.length, 1)
-  assert.equal(view.host(), view.nodes[0])
-  assert.equal(view.nodes[0].nextSibling, view.seat)
+  const view = world()
+  const tail = view.mount(view.PluginTail({}))
+  assert.equal(view.pages().length, 1)
+  assert.equal(tail.host, view.pages()[0])
+  assert.equal(view.pages()[0].nextSibling, view.seat)
   view.mutate()
-  assert.equal(view.nodes.length, 1, 'later changes reuse the same place')
+  assert.equal(view.moves(), 1, 'later changes leave it where it is')
+})
+
+test('two tails waiting on a blank Session do not keep moving each other', () => {
+  const view = world()
+  view.mount(view.PluginTail({}))
+  view.mount(view.TranscriptQuestion({}).props.children)
+  for (let round = 0; round < 5; round += 1) view.mutate()
+  assert.equal(view.pages().length, 2)
+  assert.equal(view.moves(), 2, 'one insert each')
 })
 
 test('once the transcript appears the cards move to its end', () => {
-  const view = page()
+  const view = world()
+  const tail = view.mount(view.PluginTail({}))
   const flow = { isConnected: true }
   view.state.flow = flow
   view.mutate()
-  assert.equal(view.host(), flow)
-  assert.equal(view.nodes.length, 0)
+  assert.equal(tail.host, flow)
+  assert.equal(view.pages().length, 0)
 })
 
 test('leaving the chat removes the place made for a blank Session', () => {
-  const view = page()
-  view.stop()
-  assert.equal(view.nodes.length, 0)
+  const view = world()
+  view.mount(view.PluginTail({})).stop()
+  assert.equal(view.pages().length, 0)
+})
+
+test('an approval takeover leaves the card under its call, else draws one that answers DSH', () => {
+  const view = world()
+  const answers = []
+  const matched = { key: 'ask-1', toolName: 'bash', reason: 'writes outside', answerable: true, answer: choice => answers.push(choice) }
+  const drawn = view.TranscriptApproval({ matched, sessionId: 's1', useCards: read => read({ s1: { 'approval:a': 1 } }) })
+  assert.equal(drawn.props.className, 'bt-takeover')
+  assert.equal(drawn.props.children, null, 'nothing is drawn a second time')
+
+  const alone = view.TranscriptApproval({ matched, sessionId: 's1', useCards: read => read({ s1: { 'approval:a': 0 } }) })
+  const card = alone.props.children.props.children.props.children
+  assert.equal(card.type, 'approval-card')
+  card.props.actions.answerApproval('ask-1', 'allow')
+  card.props.actions.answerApproval('ask-1', 'reject')
+  assert.deepEqual(answers, ['allowed-once', 'rejected'])
 })

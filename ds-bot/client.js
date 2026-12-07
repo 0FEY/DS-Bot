@@ -42973,8 +42973,12 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 /* A blank Session's cards sit on the page above the composer's seat. The auto margin
    keeps them at the floor and, unlike flex-end, still lets a tall card scroll into view. */
 .bt-tail-blank{flex:none;width:100%;max-width:var(--bt-composer-max-w,748px);margin:auto auto 0;box-sizing:border-box}
-.bt-tail-blank:has(>.bt-tail:empty){display:none}
-.bt-tail-blank:has(>.bt-tail:not(:empty))+[data-composer-seat]{margin-top:0!important}
+.bt-tail-blank:empty,.bt-tail-blank:has(>.bt-tail:empty){display:none}
+.bt-tail-blank:has(>.bt-tail:not(:empty))~.bt-tail-blank{margin-top:0}
+.bt-tail-blank:has(>.bt-tail:not(:empty))~[data-composer-seat]{margin-top:0!important}
+/* A question or approval takes over the composer only to send its card to the chat. */
+.bt-takeover{display:contents}
+[data-composer-seat]:has(.bt-takeover) [data-chain-overlay-fallback="conversation.composer"]{display:contents!important}
 [data-content-phase] [class*="_scrollBody"]:has(>.bt-tail-blank>.bt-tail:not(:empty)){justify-content:flex-start!important}
 [class*="_scroll"]:has(> [class*="_column"]){padding:calc(60px + env(safe-area-inset-top,0px)) calc(11px + env(safe-area-inset-right,0px)) calc(16px + env(safe-area-inset-bottom,0px)) calc(16px + env(safe-area-inset-left,0px))!important}
 body[data-bt-goal] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(90px + env(safe-area-inset-top,0px))!important}
@@ -95411,9 +95415,12 @@ function blankPage(anchor, current2) {
   if (!seat?.parentNode) return null;
   const page = current2 ?? document.createElement("div");
   page.className = "bt-tail-blank";
-  if (page.nextSibling !== seat) seat.parentNode.insertBefore(page, seat);
+  let next = page.nextSibling;
+  while (next?.className === "bt-tail-blank") next = next.nextSibling;
+  if (next !== seat) seat.parentNode.insertBefore(page, seat);
   return page;
 }
+var takeover = (card) => (0, import_react129.createElement)("div", { className: "bt-takeover" }, card === null ? null : (0, import_react129.createElement)(IntoTranscript, { blankPage }, card));
 function PluginTail(props) {
   return (0, import_react129.createElement)(
     IntoTranscript,
@@ -95423,7 +95430,18 @@ function PluginTail(props) {
   );
 }
 function TranscriptQuestion(props) {
-  return (0, import_react129.createElement)(IntoTranscript, { blankPage }, (0, import_react129.createElement)(QuestionCard, props));
+  return takeover((0, import_react129.createElement)(QuestionCard, props));
+}
+function TranscriptApproval({ matched, sessionId, useCards, resolveReason }) {
+  const drawn = useCards?.((map) => Object.entries(map?.[sessionId] ?? {}).some(([key, count]) => count > 0 && key.startsWith(approvalCardKey("")))) ?? false;
+  const answerApproval = (0, import_react129.useCallback)((_id, choice) => matched.answer(choice === "allow" ? "allowed-once" : "rejected"), [matched]);
+  if (drawn) return takeover(null);
+  const reason = matched.displayReason === void 0 ? matched.reason : resolveReason?.(matched.displayReason);
+  return takeover((0, import_react129.createElement)("div", { key: matched.key, className: "bt-q-inline" }, (0, import_react129.createElement)(ToolApprovalCard, {
+    approval: { id: matched.key, toolName: matched.toolName, reason: reason ?? matched.reason, answerable: matched.answerable !== false },
+    actions: { answerApproval },
+    shortcuts: true
+  })));
 }
 
 // src/client/paste-card-dsh.js
@@ -97368,6 +97386,11 @@ ${rules.join("\n")}` : rules.join("\n");
       inject: face,
       select: (owner) => owner.pendingInteraction?.kind === "question" ? owner.pendingInteraction : null
     }, TranscriptQuestion),
+    () => shadow("conversation.composer", {
+      priority: BOT_PRIORITY,
+      inject: () => ({ ...face(), resolveReason: (reason) => ctx.get("locale")?.resolveText?.(reason) }),
+      select: (owner) => owner.pendingInteraction?.kind === "approval" ? owner.pendingInteraction : null
+    }, TranscriptApproval),
     // The only entry above the input, and it draws nothing there: it reuses the shell's
     // queue cell (whose own list would show the team's relayed mail, #663) and moves the
     // queued sends and every waiting request card to the end of the transcript.

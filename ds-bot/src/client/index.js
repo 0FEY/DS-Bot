@@ -92,7 +92,7 @@ import { GOAL_CSS } from './goal.js'
 import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, installUserBubble } from './user-message.js'
 import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
 import { QUEUE_CSS } from './queue-card.js'
-import { PluginTail, TranscriptQuestion } from './plugin-tail.js'
+import { PluginTail, TranscriptApproval, TranscriptQuestion } from './plugin-tail.js'
 import { PASTE_CSS } from './paste-card.js'
 import { DSH_PASTE_CSS, PasteGuard } from './paste-card-dsh.js'
 import { OPENING_CSS, bindOpeningWait } from './opening.js'
@@ -1296,6 +1296,11 @@ export function apply(ctx) {
       inject: face,
       select: owner => (owner.pendingInteraction?.kind === 'question' ? owner.pendingInteraction : null),
     }, TranscriptQuestion),
+    () => shadow('conversation.composer', {
+      priority: BOT_PRIORITY,
+      inject: () => ({ ...face(), resolveReason: reason => ctx.get('locale')?.resolveText?.(reason) }),
+      select: owner => (owner.pendingInteraction?.kind === 'approval' ? owner.pendingInteraction : null),
+    }, TranscriptApproval),
     // The only entry above the input, and it draws nothing there: it reuses the shell's
     // queue cell (whose own list would show the team's relayed mail, #663) and moves the
     // queued sends and every waiting request card to the end of the transcript.

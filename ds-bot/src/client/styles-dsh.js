@@ -124,8 +124,12 @@ html[data-platform=darwin] header[class*="_header"]:has(.bt-head) :is(a,button,i
 /* A blank Session's cards sit on the page above the composer's seat. The auto margin
    keeps them at the floor and, unlike flex-end, still lets a tall card scroll into view. */
 .bt-tail-blank{flex:none;width:100%;max-width:var(--bt-composer-max-w,748px);margin:auto auto 0;box-sizing:border-box}
-.bt-tail-blank:has(>.bt-tail:empty){display:none}
-.bt-tail-blank:has(>.bt-tail:not(:empty))+[data-composer-seat]{margin-top:0!important}
+.bt-tail-blank:empty,.bt-tail-blank:has(>.bt-tail:empty){display:none}
+.bt-tail-blank:has(>.bt-tail:not(:empty))~.bt-tail-blank{margin-top:0}
+.bt-tail-blank:has(>.bt-tail:not(:empty))~[data-composer-seat]{margin-top:0!important}
+/* A question or approval takes over the composer only to send its card to the chat. */
+.bt-takeover{display:contents}
+[data-composer-seat]:has(.bt-takeover) [data-chain-overlay-fallback="conversation.composer"]{display:contents!important}
 [data-content-phase] [class*="_scrollBody"]:has(>.bt-tail-blank>.bt-tail:not(:empty)){justify-content:flex-start!important}
 [class*="_scroll"]:has(> [class*="_column"]){padding:calc(60px + env(safe-area-inset-top,0px)) calc(11px + env(safe-area-inset-right,0px)) calc(16px + env(safe-area-inset-bottom,0px)) calc(16px + env(safe-area-inset-left,0px))!important}
 body[data-bt-goal] [class*="_scroll"]:has(> [class*="_column"]){padding-top:calc(90px + env(safe-area-inset-top,0px))!important}
