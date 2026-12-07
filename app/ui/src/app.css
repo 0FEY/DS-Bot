@@ -72,7 +72,8 @@ body[data-bt-bg] .dsb-head::before{background:none}
 .dsb-scroll::-webkit-scrollbar{width:5px}
 .dsb-scroll::-webkit-scrollbar-thumb{border:0;border-radius:5px;background:var(--bt-line-2)}
 .dsb-column{max-width:min(960px,100%);min-width:0;margin:0 auto}
-.dsb-flow{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dsb-flow,.dsb-vrow{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dsb-vrow:empty{display:none}
 /* Skip offscreen layout/paint for settled transcript rows and cards while keeping floating hover tools outside containment. */
 .bt-ubody,.dsb-dsh-user-bubble{content-visibility:auto;contain-intrinsic-block-size:auto 72px}
 .bt-bubble{content-visibility:auto;contain-intrinsic-block-size:auto 100px}
@@ -80,9 +81,9 @@ body[data-bt-bg] .dsb-head::before{background:none}
 .dsb-tool{content-visibility:auto;contain-intrinsic-block-size:auto 44px}
 .dsb-deliverables{content-visibility:auto;contain-intrinsic-block-size:auto 64px}
 /* The first separator sits where DSH puts a transcript's opening time. */
-.dsb-flow>.bt-time-sep{margin:8px 0 2px}
-.dsb-flow>.bt-time-sep:first-child{margin:17px 0 6px}
-.dsb-flow>:is(.bt-urow,.bt-umsg)+.bt-astack,.dsb-flow>:is(.bt-urow,.bt-umsg)+.bt-time-sep+.bt-astack{margin-top:10px}
+.dsb-flow>.bt-time-sep,.dsb-vrow>.bt-time-sep{margin:8px 0 2px}
+.dsb-flow>.bt-time-sep:first-child,.dsb-vrow:first-child>.bt-time-sep:first-child{margin:17px 0 6px}
+.dsb-flow>:is(.bt-urow,.bt-umsg)+.bt-astack,.dsb-flow>:is(.bt-urow,.bt-umsg)+.bt-time-sep+.bt-astack,.dsb-vrow[data-vkind="u"]+.dsb-vrow>.bt-astack,.dsb-vrow[data-vkind="u"]+.dsb-vrow>.bt-time-sep+.bt-astack,.dsb-vrow[data-vkind="u"]+.bt-astack,.dsb-vrow[data-vkind="u"]+.bt-time-sep+.bt-astack{margin-top:10px}
 .dsb-pending{display:contents}
 .dsb-pending .bt-umsg,.dsb-pending .dsb-dsh-user{opacity:.72}
 .dsb-pending-meta{display:inline-flex;align-items:center;gap:5px;align-self:flex-end;margin-top:2px;font-size:11px;line-height:16px;color:var(--bt-ink-3)}

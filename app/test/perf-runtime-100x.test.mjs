@@ -53,9 +53,16 @@ test('MarkdownText is memoized and hastCache is enlarged with byte budget', () =
   assert.match(src, /const MAX_HAST_CACHE_CHARS = /)
 })
 
-test('SessionTranscript wires bidirectional viewport virtualization and fast-path SlotOutlet check', () => {
+test('SessionTranscript wires 1:1 dsb-vrow virtualization, docTop anchoring, and fast-path SlotOutlet check', () => {
   const src = readFileSync(join(appDir, 'ui', 'src', 'session-chat.js'), 'utf8')
+  const css = readFileSync(join(appDir, 'ui', 'src', 'app.css'), 'utf8')
   assert.match(src, /const VIRTUAL_THRESHOLD = 48/)
   assert.match(src, /useSlotEntries\(registry, CHAT_NODE_SLOT\)/)
   assert.match(src, /className:\s*'dsb-vspacer'/)
+  assert.match(src, /className:\s*'dsb-vrow'/)
+  assert.match(src, /'data-bt-vrow':\s*wrapVirtualRow === 'committed' \? row\.key : undefined/)
+  assert.match(src, /wrapVirtualRow:\s*virtualActive \? 'committed' : null/)
+  assert.match(src, /wrapVirtualRow:\s*virtualActive \? 'live' : null/)
+  assert.match(src, /docTop:\s*scrollTop \+ \(rect\.top - scrollerTop\)/)
+  assert.match(css, /\.dsb-vrow:empty\{display:none\}/)
 })

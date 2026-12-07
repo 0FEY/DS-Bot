@@ -1,6 +1,6 @@
 // Desktop-only lazy wrappers for Classic Agent UI modules so Bot-mode cold start never
 // downloads or parses classic-sidebar, classic-controls, classic-questions, or tool views.
-import { createElement as h, Suspense } from 'react'
+import { createElement as h, Suspense, useRef } from 'react'
 import { createChunkLoader, createRetryableLazy } from '../retryable-lazy.js'
 
 const loadClassicSidebar = createChunkLoader(
@@ -19,6 +19,10 @@ const loadComputerToolView = createChunkLoader(
   () => import('../browser-computer-tool-views.js'),
   /\/browser-computer-tool-views(?:-[^/?#]+)?\.js(?:$|[?#])/i,
 )
+const loadClassicFeedbackUi = createChunkLoader(
+  () => import('../classic-feedback-ui.js'),
+  /\/classic-feedback-ui(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+)
 
 const LazyClassicSidebar = createRetryableLazy(loadClassicSidebar, m => m.ClassicSidebar)
 const LazyClassicHeader = createRetryableLazy(loadClassicSidebar, m => m.ClassicHeader)
@@ -28,6 +32,9 @@ const LazyContextMeter = createRetryableLazy(loadClassicControls, m => m.Context
 const LazyClassicPlanReviewDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicPlanReviewDock)
 const LazyClassicQuestionDock = createRetryableLazy(loadClassicQuestions, m => m.ClassicQuestionDock)
 const LazyComputerToolView = createRetryableLazy(loadComputerToolView, m => m.ComputerToolView)
+const LazyClassicFeedbackActions = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicFeedbackActions)
+const LazyClassicFeedbackDialog = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicFeedbackDialog)
+const LazyClassicSessionFeedbackDialog = createRetryableLazy(loadClassicFeedbackUi, m => m.ClassicSessionFeedbackDialog)
 
 export const isComputerToolName = name => name === 'cua' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
 
@@ -106,4 +113,20 @@ export function ClassicQuestionDock(props) {
   const hasQuestion = useQuestions(list => Array.isArray(list) && list.some(q => q?.sessionId === props.sessionId && q?.kind !== 'plan-review'))
   if (!hasQuestion) return null
   return h(Suspense, { fallback: null }, h(LazyClassicQuestionDock, props))
+}
+export function ClassicFeedbackActions(props) {
+  if (!props?.messageId || props?.readOnly) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicFeedbackActions, props))
+}
+export function ClassicFeedbackDialog(props) {
+  const seenRef = useRef(false)
+  if (props?.draft) seenRef.current = true
+  if (!seenRef.current) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicFeedbackDialog, props))
+}
+export function ClassicSessionFeedbackDialog(props) {
+  const seenRef = useRef(false)
+  if (props?.open) seenRef.current = true
+  if (!seenRef.current) return null
+  return h(Suspense, { fallback: null }, h(LazyClassicSessionFeedbackDialog, props))
 }

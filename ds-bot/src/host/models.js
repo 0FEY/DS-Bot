@@ -10,9 +10,10 @@ import { isMissingSessionError, ownChatSessions, taskOfSession } from './threads
 import { isOverloadFailure } from './turns.js'
 import { INPUT_CONTENT_BLOCKED, normalizeFailureCode, REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID } from './overload.js'
 
-// Settings, credential, and adapter mutations already call dropCatalog() explicitly;
-// a 5-minute TTL avoids re-probing every provider and OS keychain every 10s while idle.
-const CATALOG_TTL_MS = 300_000
+const CATALOG_TTL_MS = 10_000
+// Populated catalogs are already invalidated via dropCatalog() on settings, credential,
+// and adapter mutations; keep a 60s TTL while keeping all-failed catalogs & reasoningCache at 10s.
+const CATALOG_OK_TTL_MS = 60_000
 const ROUTE_WAIT_MS = 30_000
 // Providers register one by one at every start; a provider that was added or removed
 // re-applies the team's models once after the registrations settle (#1937).
@@ -530,8 +531,11 @@ export function install(rt) {
   // that is about to be used asks for a `fresh` one. Entries for models a Bot uses
   // also carry their `reasoning`, so the picker can offer thinking levels.
   const catalog = async options => (await listedCatalog(options)).entries
-  const catalogReady = () => Date.now() - catalogCache.at < CATALOG_TTL_MS
-    && (catalogCache.value.length > 0 || catalogCache.failed?.size > 0)
+  const catalogReady = () => {
+    const hasEntries = catalogCache.value.length > 0
+    if (!hasEntries && !(catalogCache.failed?.size > 0)) return false
+    return Date.now() - catalogCache.at < (hasEntries ? CATALOG_OK_TTL_MS : CATALOG_TTL_MS)
+  }
   const keptCatalog = () => ({ entries: answerable(catalogCache.value), failed: catalogCache.failed ?? new Set() })
 
   // Fresh picker reads keep their own listing. Normal reads, including startup

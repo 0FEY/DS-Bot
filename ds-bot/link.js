@@ -11189,7 +11189,7 @@ var activeCipher = nodeCrypto === void 0 ? chachaPoly : {
   encrypt(key, nonce, ad, plaintext, out) {
     try {
       const cipher = nodeCrypto.createCipheriv("chacha20-poly1305", key, writeChaChaNonce(nonce), { authTagLength: 16 });
-      if (ad.byteLength > 0) cipher.setAAD(ad);
+      if (ad.byteLength > 0) cipher.setAAD(ad, { plaintextLength: plaintext.byteLength });
       const enc = cipher.update(plaintext);
       const fin = cipher.final();
       const tag = cipher.getAuthTag();
@@ -11204,7 +11204,7 @@ var activeCipher = nodeCrypto === void 0 ? chachaPoly : {
     const pt = inOut.subarray(0, plaintextLen);
     try {
       const cipher = nodeCrypto.createCipheriv("chacha20-poly1305", key, writeChaChaNonce(nonce), { authTagLength: 16 });
-      if (ad.byteLength > 0) cipher.setAAD(ad);
+      if (ad.byteLength > 0) cipher.setAAD(ad, { plaintextLength: pt.byteLength });
       const enc = cipher.update(pt);
       const fin = cipher.final();
       const tag = cipher.getAuthTag();
@@ -11221,7 +11221,7 @@ var activeCipher = nodeCrypto === void 0 ? chachaPoly : {
     const bodyLen = ciphertext.byteLength - 16;
     try {
       const decipher = nodeCrypto.createDecipheriv("chacha20-poly1305", key, writeChaChaNonce(nonce), { authTagLength: 16 });
-      if (ad.byteLength > 0) decipher.setAAD(ad);
+      if (ad.byteLength > 0) decipher.setAAD(ad, { plaintextLength: bodyLen });
       decipher.setAuthTag(ciphertext.subarray(bodyLen));
       const dec = decipher.update(ciphertext.subarray(0, bodyLen));
       const fin = decipher.final();
@@ -11236,7 +11236,7 @@ var activeCipher = nodeCrypto === void 0 ? chachaPoly : {
     const bodyLen = ciphertextLen - 16;
     try {
       const decipher = nodeCrypto.createDecipheriv("chacha20-poly1305", key, writeChaChaNonce(nonce), { authTagLength: 16 });
-      if (ad.byteLength > 0) decipher.setAAD(ad);
+      if (ad.byteLength > 0) decipher.setAAD(ad, { plaintextLength: bodyLen });
       decipher.setAuthTag(inOut.subarray(bodyLen, ciphertextLen));
       const dec = decipher.update(inOut.subarray(0, bodyLen));
       const fin = decipher.final();

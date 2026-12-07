@@ -32,7 +32,8 @@ import { AnsweredReply } from '../../../ds-bot/src/client/widget-cell.js'
 import { openSessionFollow } from './api.js'
 import { claimPrefetchedSessionFollow } from './boot-prefetch.js'
 import { ComputerToolView, isComputerToolName } from './browser-computer-tool-views.js'
-import { ClassicFeedbackActions, ClassicFeedbackDialog, useSessionFeedback } from './classic-feedback.js'
+import { useSessionFeedback } from './classic-feedback.js'
+import { ClassicFeedbackActions, ClassicFeedbackDialog } from './classic-feedback-ui.js'
 import { DeliveredImage } from './delivered-image.js'
 import { ImageContextMenu, ImageLightbox, defaultImageFilename } from './image-lightbox.js'
 import { resolveSubagentCatalog } from './subagent-job-tool-views.js'
@@ -1741,7 +1742,7 @@ function FastSlotFallback({ render }) {
 }
 
 function renderTranscriptRows({
-  rows, initialSpeakers = EMPTY_SPEAKERS, initialPrevTime = undefined, canLoadEarlierParts, firstUnreadKey = null, finalAssistantKeyByTurn = null,
+  rows, initialSpeakers = EMPTY_SPEAKERS, initialPrevTime = undefined, wrapVirtualRow = null, canLoadEarlierParts, firstUnreadKey = null, finalAssistantKeyByTurn = null,
   sessionId, bot, roster, mentionBots, actions, toolActions, classic, useUi, useRoster, useTurnClock, useWork, useHeldCards,
   useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, thinkingAt, registry, hasChatNodeSlot = true, lang,
   resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,
@@ -1755,9 +1756,18 @@ function renderTranscriptRows({
   let prevTime = initialPrevTime
 
   return rows.flatMap((row) => {
+    const wrap = (children) => wrapVirtualRow
+      ? [h('div', {
+        key: row.key,
+        className: 'dsb-vrow',
+        'data-bt-vrow': wrapVirtualRow === 'committed' ? row.key : undefined,
+        'data-vkind': row.kind === 'user' ? 'u' : undefined,
+      }, ...children)]
+      : children
+
     if (row.kind === 'part-start') {
       prevTime = undefined
-      return [canLoadEarlierParts
+      return wrap([canLoadEarlierParts
         ? h(EarlierParts, {
           key: row.key,
           sessionId,
@@ -1770,7 +1780,7 @@ function renderTranscriptRows({
           renderDeliverables: renderEarlierDeliverables,
           wrapBotReply: wrapEarlierBotReply,
         })
-        : h(PartLine, { key: row.key, time: row.time })]
+        : h(PartLine, { key: row.key, time: row.time })])
     }
 
     // A Bot condenses its conversation quietly; compaction checkpoints & system context injections belong to Classic mode.
@@ -1863,12 +1873,12 @@ function renderTranscriptRows({
       }, h(FastSlotFallback, { render: renderDefault }))
 
     const showNew = firstUnreadKey !== null && row.key === firstUnreadKey
-    if (!pause && !showNew) return [node]
+    if (!pause && !showNew) return wrap([node])
     const out = []
     if (showNew) out.push(h(NewDivider, { key: `${row.key}:new` }))
     if (pause) out.push(h('div', { key: `${row.key}:clock`, className: 'bt-time-sep', role: 'separator' }, clockLabel(row.time)))
     out.push(node)
-    return out
+    return wrap(out)
   })
 }
 
@@ -2005,18 +2015,15 @@ function sameMentionBotList(a, b) {
 function captureViewportAnchor(scroller, flow) {
   if (!scroller || !flow) return null
   const scrollerTop = scroller.getBoundingClientRect().top
+  const scrollTop = scroller.scrollTop
   for (let child = flow.firstElementChild; child; child = child.nextElementSibling) {
-    if (child.classList.contains('dsb-vspacer')) continue
+    if (!child.hasAttribute('data-bt-vrow')) continue
     const rect = child.getBoundingClientRect()
     if (rect.height > 0 && rect.bottom > scrollerTop) {
-      return { el: child, topOffset: rect.top - scrollerTop }
+      return { el: child, docTop: scrollTop + (rect.top - scrollerTop) }
     }
   }
   return null
-}
-
-function isFlowSeparator(el) {
-  return el.classList.contains('bt-time-sep') || el.classList.contains('bt-new-sep')
 }
 
 export function SessionTranscript({
@@ -2154,48 +2161,21 @@ export function SessionTranscript({
     && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
   if (typeof onDeferState === 'function') onDeferState(deferHead, virtualActive ? (virtualLayout.end - virtualLayout.start) : mountedCount)
   const heightBumpRafRef = useRef(0)
+  const prevTopRef = useRef({ sessionId: null, start: 0, topPx: 0 })
   const measureMountedSlice = useCallback(() => {
-    if (!virtualActive || !virtualLayout) return
-    const scroller = scrollerRef?.current
-    const flow = scroller?.querySelector?.('[data-bt-flow]')
+    if (!virtualActive) return
+    const flow = scrollerRef?.current?.querySelector?.('[data-bt-flow]')
     if (!flow) return
-    const slice = rowParts.committed.slice(virtualLayout.start, virtualLayout.end)
-    const visibleKeys = []
-    for (const row of slice) {
-      if (estimateCommittedRowHeight(row, { classic, showThinking: showThinkForVirtual }) > 0) {
-        visibleKeys.push(row.key)
-      }
-    }
-    if (visibleKeys.length === 0) return
-    // Collect direct flow children between __vtop and __vbot spacers, grouping optional
-    // preceding separators (.bt-time-sep/.bt-new-sep) onto the row they precede.
-    const groups = []
-    let pendingSepHeight = 0
-    let seenTop = virtualLayout.start === 0
-    for (let child = flow.firstElementChild; child; child = child.nextElementSibling) {
-      if (child.classList.contains('dsb-vspacer')) {
-        if (!seenTop) { seenTop = true; continue }
-        break
-      }
-      if (!seenTop) continue
-      if (child.hasAttribute('data-bt-running')) break
-      const hPx = child.getBoundingClientRect().height + 6
-      if (isFlowSeparator(child)) {
-        pendingSepHeight += hPx
-        continue
-      }
-      groups.push(hPx + pendingSepHeight)
-      pendingSepHeight = 0
-    }
-    const count = Math.min(visibleKeys.length, groups.length)
     const map = measuredHeightsRef.current.map
     let changed = false
-    for (let i = 0; i < count; i += 1) {
-      const nextH = groups[i]
-      if (!Number.isFinite(nextH) || nextH <= 0) continue
-      const prevH = map.get(visibleKeys[i])
+    for (let el = flow.firstElementChild; el; el = el.nextElementSibling) {
+      const key = el.getAttribute('data-bt-vrow')
+      if (!key) continue
+      const hPx = el.getBoundingClientRect().height
+      const nextH = hPx > 0 ? hPx + 6 : 0
+      const prevH = map.get(key)
       if (prevH === undefined || Math.abs(prevH - nextH) > 2) {
-        map.set(visibleKeys[i], nextH)
+        map.set(key, nextH)
         changed = true
       }
     }
@@ -2205,7 +2185,7 @@ export function SessionTranscript({
         setHeightTick(tick => tick + 1)
       })
     }
-  }, [virtualActive, virtualLayout, scrollerRef, rowParts.committed, classic, showThinkForVirtual])
+  }, [virtualActive, scrollerRef])
   measureFlowRowsRef.current = measureMountedSlice
   useEffect(() => () => {
     if (heightBumpRafRef.current !== 0 && typeof cancelAnimationFrame === 'function') {
@@ -2217,20 +2197,20 @@ export function SessionTranscript({
     if (virtualActive) {
       const scroller = scrollerRef?.current
       const flow = scroller?.querySelector?.('[data-bt-flow]')
-      if (!following && scroller && anchorRef.current?.el?.isConnected) {
-        const nextOffset = anchorRef.current.el.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-        const drift = nextOffset - anchorRef.current.topOffset
+      const prevTop = prevTopRef.current
+      const topChanged = prevTop.sessionId === sessionId
+        && (prevTop.start !== virtualLayout.start || Math.abs(prevTop.topPx - virtualLayout.topPx) > 0.5)
+      if (!following && topChanged && scroller && anchorRef.current?.el?.isConnected) {
+        const nextDocTop = scroller.scrollTop + (anchorRef.current.el.getBoundingClientRect().top - scroller.getBoundingClientRect().top)
+        const drift = nextDocTop - anchorRef.current.docTop
         if (Math.abs(drift) > 0.5) scroller.scrollTop += drift
       }
+      prevTopRef.current = { sessionId, start: virtualLayout.start, topPx: virtualLayout.topPx }
       measureMountedSlice()
-      if (!following && scroller && flow) {
-        anchorRef.current = captureViewportAnchor(scroller, flow)
-      } else {
-        anchorRef.current = null
-      }
+      anchorRef.current = !following && scroller && flow ? captureViewportAnchor(scroller, flow) : null
     }
     if (typeof onTailHydrated === 'function') onTailHydrated()
-  }, [mountedCount, deferHead, onTailHydrated, virtualActive, following, scrollerRef, sessionId, totalCommitted, virtualLayout?.start, virtualLayout?.end, measureMountedSlice])
+  }, [mountedCount, deferHead, onTailHydrated, virtualActive, following, scrollerRef, sessionId, totalCommitted, virtualLayout?.start, virtualLayout?.end, virtualLayout?.topPx, measureMountedSlice])
   useEffect(() => {
     if (hydrated && rawMountedCount !== Infinity) {
       setTailWindow({ sessionId, count: Infinity })
@@ -2624,8 +2604,9 @@ export function SessionTranscript({
       rows: committedTargetRows,
       initialSpeakers: sliceSpeakers,
       initialPrevTime: slicePrevTime,
+      wrapVirtualRow: virtualActive ? 'committed' : null,
     })), [
-    committedTargetRows, sliceSpeakers, slicePrevTime, canLoadEarlierParts, firstUnreadKey, finalAssistantKeyByTurn, sessionId, bot, roster, earlierMentionBots, actions, toolActions, classic,
+    committedTargetRows, sliceSpeakers, slicePrevTime, virtualActive, canLoadEarlierParts, firstUnreadKey, finalAssistantKeyByTurn, sessionId, bot, roster, earlierMentionBots, actions, toolActions, classic,
     useUi, useRoster, useTurnClock, useWork, useHeldCards,
     useBrowserHolds, useBrowserTabs, useBrowserPages, useComputer, registry, hasChatNodeSlot, lang,
     resolvedUseRoster, resolvedUseUi, resolvedUseWork, resolvedUseHeldCards,
@@ -2645,7 +2626,12 @@ export function SessionTranscript({
       }))
     : (rowParts.live.length === 0
       ? []
-      : renderTranscriptRows({ ...rowProps, rows: rowParts.live, initialSpeakers: committedSpeakers }))
+      : renderTranscriptRows({
+        ...rowProps,
+        rows: rowParts.live,
+        initialSpeakers: committedSpeakers,
+        wrapVirtualRow: virtualActive ? 'live' : null,
+      }))
   const topSpacer = virtualActive && virtualLayout.start > 0 && virtualLayout.topPx > 0
     ? [h('div', {
       key: '__vtop',
