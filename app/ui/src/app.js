@@ -629,7 +629,7 @@ export function App({ initialTeam } = {}) {
       const focus = () => {
         if (typeof document === 'undefined') return
         if (document.querySelector('[aria-modal="true"]')) return
-        document.querySelector('[data-bt-composer-input]')?.focus?.()
+        document.querySelector('[data-bt-composer-input]')?.focus?.({ preventScroll: true })
       }
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus)
       else focus()

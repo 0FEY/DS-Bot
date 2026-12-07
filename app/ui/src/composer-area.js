@@ -1036,7 +1036,7 @@ export const Composer = memo(function Composer({
         }
       }
     }
-    field.current?.focus?.()
+    field.current?.focus?.({ preventScroll: true })
   }, [chatKey, sessionId, disabled])
   useEffect(() => { if (!running) setStopping(false) }, [running, sessionId])
   useEffect(() => {
@@ -1320,7 +1320,7 @@ export const Composer = memo(function Composer({
       setReferenceTrigger({ start, end })
       setDismissedKey(null)
       setMenuIndex(0)
-      field.current?.focus?.()
+      field.current?.focus?.({ preventScroll: true })
     })
   }, [feed, sessionId, inputActions])
 
@@ -1428,7 +1428,7 @@ export const Composer = memo(function Composer({
       if (files.length === 0 && skippedDirs === 0) return
       event.preventDefault()
       addFilesLatestRef.current?.(files, skippedDirs > 0 ? { skippedDirs } : null)
-      field.current?.focus?.()
+      field.current?.focus?.({ preventScroll: true })
     }
     document.addEventListener('paste', onDocPaste)
     return () => document.removeEventListener('paste', onDocPaste)
@@ -1443,7 +1443,7 @@ export const Composer = memo(function Composer({
     setText(merged)
     setCaret(merged.length)
     const focusEnd = () => {
-      field.current?.focus?.()
+      field.current?.focus?.({ preventScroll: true })
       field.current?.setSelectionRange?.(merged.length, merged.length)
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusEnd)
@@ -1596,7 +1596,7 @@ export const Composer = memo(function Composer({
     setFailedSends(nextList)
     setError(null)
     const focusEnd = () => {
-      field.current?.focus?.()
+      field.current?.focus?.({ preventScroll: true })
       field.current?.setSelectionRange?.(nextText.length, nextText.length)
     }
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusEnd)
@@ -1785,7 +1785,7 @@ export const Composer = memo(function Composer({
       setText(nextText)
       setCaret(nextCaret)
       const focusCaret = () => {
-        field.current?.focus?.()
+        field.current?.focus?.({ preventScroll: true })
         field.current?.setSelectionRange?.(nextCaret, nextCaret)
       }
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focusCaret)
@@ -2527,7 +2527,7 @@ export const Composer = memo(function Composer({
         if (typeof event.currentTarget?.contains === 'function' && !event.currentTarget.contains(target)) return
         if (typeof target.closest === 'function' && target.closest('textarea, input, button, a, select, label, [role="button"], [role="slider"], [contenteditable="true"]')) return
         event.preventDefault()
-        field.current?.focus?.()
+        field.current?.focus?.({ preventScroll: true })
       },
     },
     h('input', { ref: fileInput, type: 'file', multiple: true, hidden: true, disabled, tabIndex: -1, onChange: onFilePick }),

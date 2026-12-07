@@ -152,3 +152,64 @@ test('floating header pill keeps optical vertical balance with synced fade mask 
   assert.match(appCss, /\.dsb-head-conn\{[^}]*top:calc\(16px \+ env\(safe-area-inset-top,0px\)\)/)
   assert.match(appCss, /\.dsb-mobile-menu\{[^}]*top:calc\(18px \+ env\(safe-area-inset-top,0px\)\)/)
 })
+
+test('chat layout chain locks full viewport height and pins composer to the bottom across Bot switches (#3444)', () => {
+  const appCss = readFileSync(new URL('../ui/src/app.css', import.meta.url), 'utf8')
+  const sidebarSlotsCss = readFileSync(new URL('../ui/src/sidebar-slots.css', import.meta.url), 'utf8')
+  const appJs = readFileSync(new URL('../ui/src/app.js', import.meta.url), 'utf8')
+  const composerAreaJs = readFileSync(new URL('../ui/src/composer-area.js', import.meta.url), 'utf8')
+
+  const ruleBodies = (css, selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return [...css.matchAll(new RegExp(`(?:^|[}\\n])${escaped}\\{([^}]*)\\}`, 'g'))].map(m => m[1]).join(';')
+  }
+  const declsOf = (css, selector) => new Set(
+    ruleBodies(css, selector).split(';').map(s => s.trim()).filter(Boolean),
+  )
+
+  // Viewport roots use overflow:clip so focus/scrollIntoView can never scroll #root/body and lift .dsb-main off the bottom.
+  const rootDecls = declsOf(appCss, 'html,body,#root')
+  assert.ok(rootDecls.has('height:100%'))
+  assert.ok(rootDecls.has('overflow:clip'))
+
+  // .dsb-frame defines an explicit single full-height row track instead of relying on implicit auto-row stretch.
+  const frameDecls = declsOf(appCss, '.dsb-frame')
+  assert.ok(frameDecls.has('display:grid'))
+  assert.ok(frameDecls.has('grid-template-rows:minmax(0,1fr)'))
+  assert.ok(frameDecls.has('overflow:clip'))
+
+  // .dsb-side and .dsb-main anchor into row 1 at height:100%, and crashed shell overlays stay out of grid flow.
+  const sideDecls = declsOf(appCss, '.dsb-side')
+  assert.ok(sideDecls.has('grid-row:1'))
+  assert.ok(sideDecls.has('height:100%'))
+  const mainDecls = declsOf(appCss, '.dsb-main')
+  for (const decl of ['grid-row:1', 'display:flex', 'flex-direction:column', 'height:100%', 'min-width:0', 'min-height:0', 'overflow:clip']) {
+    assert.ok(mainDecls.has(decl), `.dsb-main missing ${decl}`)
+  }
+  assert.ok(declsOf(appCss, '.dsb-frame>.dsb-slot-error').has('position:fixed'))
+
+  // .dsb-conversation-seat is a real flex column (not display:contents) so Bot-switch remounts cannot collapse flex height in Chromium.
+  assert.doesNotMatch(sidebarSlotsCss, /\.dsb-conversation-seat[^{]*\{[^}]*display\s*:\s*contents/)
+  const seatDecls = declsOf(sidebarSlotsCss, '.dsb-conversation-seat')
+  for (const decl of ['display:flex', 'flex-direction:column', 'flex:1 1 0%', 'min-width:0', 'min-height:0', 'height:100%']) {
+    assert.ok(seatDecls.has(decl), `.dsb-conversation-seat missing ${decl}`)
+  }
+  assert.ok(declsOf(sidebarSlotsCss, '.dsb-conversation-seat[hidden]').has('display:none'))
+
+  // .dsb-chat avoids contain:style and uses definite 0% flex-basis alongside .dsb-scroll and non-shrinking .dsb-composer-root.
+  assert.doesNotMatch(appCss, /\.dsb-chat[^{]*\{[^}]*contain\s*:\s*style/)
+  const chatDecls = declsOf(appCss, '.dsb-chat')
+  for (const decl of ['display:flex', 'flex-direction:column', 'flex:1 1 0%', 'min-width:0', 'min-height:0', 'overflow:clip']) {
+    assert.ok(chatDecls.has(decl), `.dsb-chat missing ${decl}`)
+  }
+  const scrollDecls = declsOf(appCss, '.dsb-scroll')
+  assert.ok(scrollDecls.has('flex:1 1 0%'))
+  assert.ok(scrollDecls.has('min-height:0'))
+  assert.ok(declsOf(appCss, '.dsb-composer-root').has('flex:none'))
+  assert.ok(declsOf(appCss, '.dsb-classic-panels').has('flex:1 1 0%'))
+  assert.ok(declsOf(appCss, '.dsb-classic-conversation').has('height:100%'))
+
+  // Bot-switch focus paths avoid triggering ancestor scroll.
+  assert.match(appJs, /querySelector\('\[data-bt-composer-input\]'\)\?\.focus\?\.\(\{\s*preventScroll:\s*true\s*\}\)/)
+  assert.match(composerAreaJs, /field\.current\?\.focus\?\.\(\{\s*preventScroll:\s*true\s*\}\)/)
+})
