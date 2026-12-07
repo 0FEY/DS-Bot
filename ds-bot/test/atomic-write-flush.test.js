@@ -100,6 +100,13 @@ async function spyFs(cleanup, probeDir, { onSync, onOpen } = {}) {
         return origClose.apply(this, args)
       }
     }
+    const origWrite = fh.write
+    if (typeof origWrite === 'function') {
+      fh.write = async function (buffer, offset, length, position) {
+        events.push({ op: 'fh:write', path: p, offset: position, length })
+        return origWrite.call(this, buffer, offset, length, position)
+      }
+    }
     return fh
   }
   fhProto.sync = async function (...args) {
@@ -649,14 +656,17 @@ test('memory.js WAL recovery re-syncs an existing journal row after fsync EIO be
   assert.equal(existsSync(pendingTarget), true, 'pending.json must remain when recovery syncFile still fails')
   assert.equal(spy.events.some(e => e.op === 'unlink' && e.path === pendingTarget), false)
 
-  // Step 3: once sync succeeds, recovery syncs journal.jsonl BEFORE unlinking pending.json and does not duplicate the row.
+  // Step 3: once sync succeeds, recovery rewrites the existing row bytes at their
+  // offset and syncs journal.jsonl BEFORE unlinking pending.json without duplicating the row.
   failJournalSyncFile = false
   spy.clear()
   const okRecall = await tool('bot_recall', { query: 'Survive journal sync EIO' }, 'b2')
   assert.match(okRecall, /Survive journal sync EIO/)
-  const recoverySyncDoneIdx = spy.events.findIndex(e => e.op === 'sync:done' && e.path === journalTarget)
+  const rewriteIdx = spy.events.findIndex(e => e.op === 'fh:write' && e.path === journalTarget)
+  const recoverySyncDoneIdx = findIndexAfter(spy.events, rewriteIdx, e => e.op === 'sync:done' && e.path === journalTarget)
   const unlinkPendingIdx = spy.events.findIndex(e => e.op === 'unlink' && e.path === pendingTarget)
-  assert.ok(recoverySyncDoneIdx >= 0 && unlinkPendingIdx > recoverySyncDoneIdx, 'recovery syncFile(journal.jsonl) must complete before unlinking pending.json')
+  assert.ok(rewriteIdx >= 0, 'recovery must rewrite existing journal row bytes in place to re-dirty page cache on Linux')
+  assert.ok(recoverySyncDoneIdx > rewriteIdx && unlinkPendingIdx > recoverySyncDoneIdx, 'journal rewrite + FileHandle.sync() must complete before unlinking pending.json')
   if (process.platform !== 'win32') {
     const dirSyncIdx = findIndexAfter(spy.events, recoverySyncDoneIdx, e => e.op === 'sync:done' && e.path === memoryDir)
     assert.ok(dirSyncIdx > recoverySyncDoneIdx && dirSyncIdx < unlinkPendingIdx, 'journal dir must sync before unlinking pending.json')

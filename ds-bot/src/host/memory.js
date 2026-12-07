@@ -546,7 +546,7 @@ export function install(rt) {
     try {
       fh = await openFile(path, 'r')
     } catch (error) {
-      if (error?.code === 'ENOENT') return { start: 0, text: '' }
+      if (error?.code === 'ENOENT') return { start: 0, bytes: Buffer.alloc(0), text: '' }
       unreadable(path, error)
     }
     try {
@@ -564,7 +564,8 @@ export function install(rt) {
         // keeps the text and its offset in bytes whole.
         if (start > 0 && !(last > 0 && bytes.lastIndexOf(0x0a, last - 1) >= 0)) continue
         const from = start === 0 ? 0 : bytes.indexOf(0x0a) + 1
-        return { start: start + from, text: bytes.subarray(from).toString('utf8') }
+        const tail = bytes.subarray(from)
+        return { start: start + from, bytes: tail, text: tail.toString('utf8') }
       }
     } catch (error) {
       unreadable(path, error)
@@ -573,13 +574,25 @@ export function install(rt) {
     }
   }
 
-  // Whether the change log already holds the row of a change. Only a row that parses
-  // counts: a half-written row is not proof that anything was done.
-  function journalled(text, id) {
-    return text.split('\n').some(line => {
-      if (!line.includes(id)) return false
-      try { return JSON.parse(line)?.id === id } catch { return false }
-    })
+  // Locate the exact byte span of a whole row matching `id` in `bytes`.
+  // Only a row that parses counts: a half-written row is not proof that anything was done.
+  function findJournalRowSpan(bytes, id) {
+    let pos = 0
+    while (pos < bytes.length) {
+      const nl = bytes.indexOf(0x0a, pos)
+      const lineEnd = nl === -1 ? bytes.length : nl
+      const spanEnd = nl === -1 ? bytes.length : nl + 1
+      const line = bytes.subarray(pos, lineEnd).toString('utf8')
+      if (line.includes(id)) {
+        try {
+          if (JSON.parse(line)?.id === id) {
+            return { offset: pos, slice: bytes.subarray(pos, spanEnd) }
+          }
+        } catch { /* ignore unparseable line */ }
+      }
+      pos = spanEnd
+    }
+    return undefined
   }
 
   // Whether a line of the change log is a whole row.
@@ -604,16 +617,36 @@ export function install(rt) {
     const activeLease = lease !== undefined ? lease : captureWriteLease('memory/journal')
     assertWriteLease(activeLease, 'memory/journal')
     const { path, torn } = journalFor(row.scope, row.op)
-    const { start, text } = await journalTailAsync(path)
+    const { start, bytes, text } = await journalTailAsync(path)
     const journalDir = dirname(path)
     const journalDirs = new Set()
     collectMemoryDirs(journalDirs, journalDir)
-    if (journalled(text, row.id)) {
-      // A row readable from the OS page cache after an earlier fsync EIO is not
-      // durable yet; explicitly sync the journal and its directory chain before
+    const existing = findJournalRowSpan(bytes, row.id)
+    if (existing !== undefined) {
+      // On Linux, a prior writeback failure can clear the dirty bit while leaving
+      // the row readable in page cache, so reopening and calling fsync() alone
+      // may succeed without flushing those bytes. Rewrite the exact row bytes at
+      // their existing offset to re-dirty the page, then sync file and dirs before
       // the WAL caller may remove pending.json.
       assertWriteLease(activeLease, 'memory/journal')
-      await syncFile(path)
+      const fh = await openFile(path, 'r+')
+      try {
+        let written = 0
+        while (written < existing.slice.length) {
+          const { bytesWritten } = await fh.write(
+            existing.slice,
+            written,
+            existing.slice.length - written,
+            start + existing.offset + written,
+          )
+          if (bytesWritten <= 0) throw new Error(`short write rewriting journal row ${row.id}`)
+          written += bytesWritten
+        }
+        assertWriteLease(activeLease, 'memory/journal')
+        await fh.sync()
+      } finally {
+        await fh.close().catch(() => {})
+      }
       for (const dir of journalDirs) {
         assertWriteLease(activeLease, 'memory/journal')
         await syncDir(dir)
