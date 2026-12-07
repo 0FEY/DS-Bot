@@ -11,7 +11,7 @@ import { Avatar } from '../../ui/marks.tsx'
 import type { Bot } from '../../connection.ts'
 import type { LearningProposal } from './learning.ts'
 import { initialShimmerOpacity, startShimmerLoop } from './shimmer.ts'
-import { clearPersistentStatePrefix, usePersistentState } from './draft-state.ts'
+import { clearDrafts, useDrafts, usePersistentState } from './draft-state.ts'
 import { agentEditRows, lineDiff } from '../../../../ds-bot/src/shared/learning-card-model.js'
 
 type Call = (endpoint: string, payload?: unknown) => Promise<unknown>
@@ -159,6 +159,7 @@ function LearningCard({ proposal, call, p }: { proposal: LearningProposal; call:
 
 export function QuestionCard({ question, sessionId, call, p , bare = false }: { question: Question; sessionId: string; call: Call; p: Palette; bare?: boolean }) {
   const draftKey = `question:${sessionId}:${question.id}`
+  const drafts = useDrafts()
   const [picked, setPicked] = usePersistentState<Set<string>>(`${draftKey}/picked`, () => new Set())
   const [custom, setCustom] = usePersistentState<string>(`${draftKey}/custom`, '')
   const [busy, setBusy] = useState(false)
@@ -167,7 +168,7 @@ export function QuestionCard({ question, sessionId, call, p , bare = false }: { 
 
   const send = async (selected: string[]) => {
     setBusy(true); setFailed(false)
-    try { await call('answer-question', { sessionId, questionId: question.id, answer: { selected, custom: custom.trim() } }); clearPersistentStatePrefix(draftKey); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) }
+    try { await call('answer-question', { sessionId, questionId: question.id, answer: { selected, custom: custom.trim() } }); clearDrafts(drafts, draftKey); void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success) }
     catch { setFailed(true) } finally { setBusy(false) }
   }
   const toggle = (label: string) => {
@@ -244,6 +245,7 @@ export interface SecretRequest { id: string; name?: string; kind?: string; statu
 
 export function SecretCard({ secret, call, p , bare = false }: { secret: SecretRequest; call: Call; p: Palette; bare?: boolean }) {
   const draftKey = `secret:${secret.id}`
+  const drafts = useDrafts()
   const [value, setValue] = usePersistentState<string>(`${draftKey}/value`, '')
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -251,7 +253,7 @@ export function SecretCard({ secret, call, p , bare = false }: { secret: SecretR
   const send = async (endpoint: string, payload: Record<string, unknown>) => {
     if (busy) return
     setBusy(true)
-    try { await call(endpoint, { requestId: secret.id, ...payload }); clearPersistentStatePrefix(draftKey) } catch (failure) {
+    try { await call(endpoint, { requestId: secret.id, ...payload }); clearDrafts(drafts, draftKey) } catch (failure) {
       if ((failure as { code?: string })?.code === 'unlock/canceled') { /* stay open */ }
       else if ((failure as { code?: string })?.code === 'unlock/unavailable') setFailed(true)
       else setFailed(true)

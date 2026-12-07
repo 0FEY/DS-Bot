@@ -11,7 +11,7 @@ import { radius, type as typeScale, type Palette } from '../../ui/tokens.ts'
 import { Markdown } from './markdown.tsx'
 import { computeTableWidths } from './markdown-model.ts'
 import { useTeam } from '../../team/context.tsx'
-import { clearPersistentStatePrefix, usePersistentState } from './draft-state.ts'
+import { clearDrafts, useDrafts, usePersistentState } from './draft-state.ts'
 
 const type = typeScale
 const SERIES = ['accent', 'green', 'magenta', 'violet', 'cyan', 'star']
@@ -20,9 +20,11 @@ const SERIES = ['accent', 'green', 'magenta', 'violet', 'cyan', 'star']
 // view's inputs and `let`s. A formula that fails under the current values shows
 // a placeholder only where it sits, like the desktop's errored cell.
 // `root` is the blueprint's root node (stack, options, form, …), as the computer stores it.
-export function DeepView({ sessionId, id, title, root, p, readOnly, displayOnly, bare, unframed, settled, badge, onSettled, children }: {
+export function DeepView({ sessionId, id, draftId, title, root, p, readOnly, displayOnly, bare, unframed, settled, badge, onSettled, children }: {
   sessionId?: string
   id?: string
+  // Names the draft of a card that has no view id, such as a past one in the transcript.
+  draftId?: string
   title?: string
   root?: unknown
   p: Palette
@@ -35,7 +37,9 @@ export function DeepView({ sessionId, id, title, root, p, readOnly, displayOnly,
   onSettled?: () => void
   children?: React.ReactNode
 }) {
-  const draftKey = `view:${sessionId ?? 'card'}:${id ?? 'current'}`
+  const identity = id ?? draftId
+  const draftKey = identity === undefined ? undefined : `view:${sessionId ?? 'card'}:${identity}`
+  const drafts = useDrafts()
   const [inputs, setInputs] = usePersistentState<Map<string, unknown>>(draftKey, () => collectInputs(root))
   const [lets] = useState<Map<string, unknown>>(() => collectLets(root))
   const [done, setDone] = useState<string | null>(null)
@@ -62,7 +66,7 @@ export function DeepView({ sessionId, id, title, root, p, readOnly, displayOnly,
     setFailed(null)
     const sent = { ...(values as Record<string, unknown>), ...(inputs.size > 0 ? { inputs: Object.fromEntries(inputs) } : {}) }
     call('view-reply', { sessionId, viewId: id, action: component, values: sent })
-      .then(() => { void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); clearPersistentStatePrefix(draftKey); setFailed(null); setDone(component); onSettled?.() })
+      .then(() => { void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success); clearDrafts(drafts, draftKey); setFailed(null); setDone(component); onSettled?.() })
       .catch((failure: { message?: string }) => setFailed(failure?.message ?? String(failure)))
       .finally(() => { busyRef.current = false; setBusy(false) })
   }
@@ -72,7 +76,7 @@ export function DeepView({ sessionId, id, title, root, p, readOnly, displayOnly,
     setBusy(true)
     setFailed(null)
     void call('dismiss-view', { sessionId })
-      .then(() => { clearPersistentStatePrefix(draftKey); setDone('dismiss'); onSettled?.() })
+      .then(() => { clearDrafts(drafts, draftKey); setDone('dismiss'); onSettled?.() })
       .catch((failure: { message?: string }) => setFailed(failure?.message ?? String(failure)))
       .finally(() => { busyRef.current = false; setBusy(false) })
   }
@@ -122,7 +126,7 @@ function* walk(node: unknown): Generator<Record<string, unknown>> {
 function Node({ node, val, p, surfaceBg, readOnly, inputs, setInputs, answer, done, draftKey }: {
   node: unknown; val: (v: unknown) => unknown; p: Palette; surfaceBg: string; readOnly: boolean
   inputs: Map<string, unknown>; setInputs: (fn: (m: Map<string, unknown>) => Map<string, unknown>) => void
-  answer: (id: string, action: string, values: unknown) => void; done: string | null; draftKey: string
+  answer: (id: string, action: string, values: unknown) => void; done: string | null; draftKey: string | undefined
 }) {
   if (node === null || typeof node !== 'object') return null
   const n = node as Record<string, unknown>
@@ -280,9 +284,9 @@ function Node({ node, val, p, surfaceBg, readOnly, inputs, setInputs, answer, do
   }
 }
 
-function OptionsNode({ n, p, readOnly, answer, draftKey }: { n: Record<string, unknown>; p: Palette; readOnly: boolean; answer: (id: string, action: string, values: unknown) => void; draftKey: string }) {
+function OptionsNode({ n, p, readOnly, answer, draftKey }: { n: Record<string, unknown>; p: Palette; readOnly: boolean; answer: (id: string, action: string, values: unknown) => void; draftKey: string | undefined }) {
   const id = String(n.id), options = Array.isArray(n.options) ? n.options : [], multi = n.multi === true
-  const [picked, setPicked] = usePersistentState<Set<string>>(`${draftKey}/options/${id}`, () => new Set())
+  const [picked, setPicked] = usePersistentState<Set<string>>(draftKey && `${draftKey}/options/${id}`, () => new Set())
   const toggle = (v: string) => setPicked(prev => { const s = new Set(prev); s.has(v) ? s.delete(v) : (multi ? s.add(v) : (s.clear(), s.add(v))); return s })
   return (
     <View style={{ gap: 6, marginTop: 4 }}>
@@ -300,9 +304,9 @@ function OptionsNode({ n, p, readOnly, answer, draftKey }: { n: Record<string, u
   )
 }
 
-function FormNode({ n, val, p, readOnly, answer, draftKey }: { n: Record<string, unknown>; val: (v: unknown) => unknown; p: Palette; readOnly: boolean; answer: (id: string, action: string, values: unknown) => void; draftKey: string }) {
+function FormNode({ n, val, p, readOnly, answer, draftKey }: { n: Record<string, unknown>; val: (v: unknown) => unknown; p: Palette; readOnly: boolean; answer: (id: string, action: string, values: unknown) => void; draftKey: string | undefined }) {
   const id = String(n.id), fields = Array.isArray(n.fields) ? n.fields : []
-  const [values, setValues] = usePersistentState<Record<string, string>>(`${draftKey}/form/${id}`, () => ({}))
+  const [values, setValues] = usePersistentState<Record<string, string>>(draftKey && `${draftKey}/form/${id}`, () => ({}))
   return (
     <View style={{ gap: 8, marginTop: 4 }}>
       {fields.map((f: Record<string, unknown>, i: number) => (

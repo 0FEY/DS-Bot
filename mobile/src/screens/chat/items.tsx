@@ -75,7 +75,7 @@ const dataUri = (value: unknown) => `data:${(value as { mime?: string })?.mime ?
 // One displayItems row (parts.js). Bubbles: radius 18, padding 7×12, Bot on the
 // theme's bubble color, the user on user/userInk. `prefs.width` caps the Bot
 // bubble at min(width%, 100% - 40); flat layout draws Bot text full width.
-export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessionId, open, onToggle, onLongPress, onOpenFile, onReadLongMessage, onSaveFile, onRetry, stamp, author, admin, pendingView, onViewSettled }: { item: ChatItem; p: Palette; flat: boolean; maxWidth: number | string; inRoom: boolean; sessionId?: string; open?: boolean; onToggle?: () => void; stamp?: string; author?: Bot; admin?: boolean; pendingView?: { sessionId: string; view: ShownView }; onViewSettled?: () => void; onLongPress?: (text: string) => void; onOpenFile?: (file: FileRef) => void; onReadLongMessage?: (file: FileRef) => void; onSaveFile?: (file: FileRef) => void; onRetry?: (localId: string, discard?: boolean) => void }) {
+export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessionId, open, onToggle, onLongPress, onOpenFile, onReadLongMessage, onSaveFile, onRetry, stamp, author, admin, pendingView, onViewSettled, rowKey }: { rowKey?: string; item: ChatItem; p: Palette; flat: boolean; maxWidth: number | string; inRoom: boolean; sessionId?: string; open?: boolean; onToggle?: () => void; stamp?: string; author?: Bot; admin?: boolean; pendingView?: { sessionId: string; view: ShownView }; onViewSettled?: () => void; onLongPress?: (text: string) => void; onOpenFile?: (file: FileRef) => void; onReadLongMessage?: (file: FileRef) => void; onSaveFile?: (file: FileRef) => void; onRetry?: (localId: string, discard?: boolean) => void }) {
   const { dark } = useTheme()
   const rowSessionId = item.sessionId ?? sessionId
   const authorBotId = item.botId ?? author?.id
@@ -177,7 +177,7 @@ export const Item = memo(function Item({ item, p, flat, maxWidth, inRoom, sessio
     if (item.pending === true) return null
     if (item.view !== undefined) {
       const hasControls = viewHasControls(item.view)
-      return <DeepView sessionId={rowSessionId ?? ''} title={item.title} root={item.view} p={p} readOnly={!hasControls} displayOnly={hasControls} unframed={!hasControls} />
+      return <DeepView sessionId={rowSessionId ?? ''} draftId={rowKey} title={item.title} root={item.view} p={p} readOnly={!hasControls} displayOnly={hasControls} unframed={!hasControls} />
     }
     return <DeepView settled title={item.title ?? 'View'} p={p} />
   }

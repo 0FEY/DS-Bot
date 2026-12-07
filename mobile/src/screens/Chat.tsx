@@ -22,6 +22,7 @@ import { ArrowDownIcon, FishLogo } from '../ui/icons.tsx'
 import { roomTitle } from '../ui/phrases.ts'
 import { PendingTailCard, pendingTailCards, type PendingCardEntry } from './chat/pending-tail.tsx'
 import { DeepView } from './chat/view.tsx'
+import { DraftProvider, keepDrafts, type Drafts } from './chat/draft-state.ts'
 import { splitChatViews, viewFocusKey, viewReminderLabel } from './chat/inline-views.ts'
 import { learningForChat } from './chat/learning.ts'
 import { Composer, type Photo } from './chat/composer.tsx'
@@ -169,6 +170,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   const history = useRef(createChatHistory(cached?.cursor, historyHead(kind, cached?.page)))
   const [gone, setGone] = useState(false)
   const [openSteps, setOpenSteps] = useState<Record<string, boolean>>({})
+  const drafts = useMemo<Drafts>(() => new Map(), [chatKey])
   // A failed load clears itself on the next good one.
   const [loadError, setLoadError] = useState<string | null>(null)
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -323,6 +325,9 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   ))
   const doing = bot !== undefined ? ownWorkOf(team, bot.id) : undefined
   const secrets = (team?.secretRequests?.[bot?.id ?? ''] ?? []).filter((r: { status?: string }) => r.status === 'pending')
+  // A key typed but never sent leaves memory with its request.
+  const secretDrafts = secrets.map(secret => `secret:${secret.id}`).join('|')
+  useEffect(() => { keepDrafts(drafts, 'secret:', secretDrafts.split('|')) }, [drafts, secretDrafts])
   const connectorRequests = (team?.connectorRequests?.[bot?.id ?? ''] ?? []).filter((r: { status?: string }) => r.status === 'pending')
   const mailRequests = (team?.mailRequests?.[bot?.id ?? ''] ?? []).filter((r: { status?: string }) => r.status === 'pending')
   const handoff = (team as { browserHolds?: Record<string, { callId?: string; reason?: string; note?: string }> } | null)?.browserHolds?.[bot?.id ?? '']
@@ -557,7 +562,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     key: `jump-${viewFocusKey(entry)}`,
     title: viewReminderLabel(bot?.name, entry.view.title, t),
     body: (
-      <Pressable accessibilityRole="button" onPress={() => { const index = rowsRef.current.findIndex(row => row.key === entry.rowKey); if (index >= 0) list.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 }) }} style={{ alignSelf: 'flex-start', minHeight: 36, justifyContent: 'center', paddingHorizontal: 14, borderRadius: 18, backgroundColor: p.hover }}>
+      <Pressable accessibilityRole="button" onPress={() => { jumpToRowKey(entry.rowKey) }} style={{ alignSelf: 'flex-start', minHeight: 36, justifyContent: 'center', paddingHorizontal: 14, borderRadius: 18, backgroundColor: p.hover }}>
         <Text style={[type.small, { color: p.accent, fontWeight: '600' }]}>{t('View')}</Text>
       </Pressable>
     ),
@@ -616,17 +621,19 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
   useEffect(() => clearScrollRetry, [chatKey, clearScrollRetry])
   const jumpToRowKey = useCallback((rowKey: string): boolean => {
     const index = rowsRef.current.findIndex(row => row.key === rowKey)
-    if (index < 0) return false
+    // No list yet means nothing scrolled; the caller tries again once it is mounted.
+    if (index < 0 || list.current === null) return false
     clearScrollRetry()
     scrollRetryRowKeyRef.current = rowKey
     restoredForRef.current = chatKey
-    list.current?.scrollToIndex({ index, animated: true, viewPosition: 0.5 })
+    list.current.scrollToIndex({ index, animated: true, viewPosition: 0.5 })
     return true
   }, [chatKey, clearScrollRetry])
   // Opening a chat from Needs you for an inline view scrolls straight to that card.
   // Compare focusToken by object reference (ShellB passes params object, not a primitive)
   // and mark handled only once the timer actually runs so a mid-wait refresh reschedules.
   const jumpedFocusRef = useRef<{ chatKey: string; focus: string; token: unknown } | null>(null)
+  const listReady = page !== null && chatWidth > 0
   useEffect(() => {
     if (focus === undefined) return
     const prev = jumpedFocusRef.current
@@ -641,7 +648,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       }
     }, 80)
     return () => clearTimeout(timer)
-  }, [chatKey, focus, focusToken, inlineViews, jumpToRowKey, tailKeys])
+  }, [chatKey, focus, focusToken, inlineViews, jumpToRowKey, tailKeys, listReady])
   const inlineViewSig = inlineViews.map(entry => `${entry.rowKey}:${entry.view.id ?? ''}`).join('|')
   const listExtraData = useMemo(() => ({ openSteps, inlineViewSig }), [openSteps, inlineViewSig])
   // Group rows show each member's name, color and mark; a team refresh that changes
@@ -664,7 +671,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
     const skey = item.kind === 'steps' ? row.key : row.key
     return (
       <ErrorBoundary inline>
-        <Item stamp={row.stamp} author={inRoom && item.botId !== undefined ? botsById.get(item.botId) : undefined} admin={inRoom && item.botId !== undefined && item.botId === admin}
+        <Item rowKey={row.key} stamp={row.stamp} author={inRoom && item.botId !== undefined ? botsById.get(item.botId) : undefined} admin={inRoom && item.botId !== undefined && item.botId === admin}
           item={item} p={p} flat={flat} maxWidth={item.kind === 'bot' || item.kind === 'post' ? botMax : userMax} inRoom={inRoom} sessionId={sessionId}
           pendingView={inlineByKey.get(row.key)} onViewSettled={handleViewSettled}
           onLongPress={setMenuText} onOpenFile={openFile} onReadLongMessage={readLongMessage} onSaveFile={saveFile} onRetry={retry} open={openSteps[skey]} onToggle={toggleOf(skey)} />
@@ -674,6 +681,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
 
   const empty = page !== null && messageRows.length === 0
   return (
+    <DraftProvider value={drafts}>
     <PhotoViewerCtx.Provider value={setPhotos}>
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={KEYBOARD_GAP - insets.bottom} style={[styles.screen, { backgroundColor: p.main }]}>
       {header}
@@ -793,6 +801,7 @@ export function ChatView({ bot, room, agent, focus, focusToken, header, onMissin
       <PhotoViewer open={photos} onClose={() => setPhotos(null)} />
     </KeyboardAvoidingView>
     </PhotoViewerCtx.Provider>
+    </DraftProvider>
   )
 }
 
