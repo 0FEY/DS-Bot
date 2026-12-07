@@ -8,6 +8,9 @@ import { createRuntime } from '../index.js'
 import slack from '../src/host/im/platforms/slack.js'
 import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // A fake Slack: the Web API answers from `replies`, apps.connections.open hands
 // back the fake Socket Mode URL; envelopes pushed by the test must be ACKed.

@@ -8,6 +8,9 @@ import { createRuntime } from '../index.js'
 import qq from '../src/host/im/platforms/qq.js'
 import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // A fake QQ open platform: /app/getAppAccessToken issues a token, /gateway the
 // fake socket URL, C2C and group @ events come from the test, and sends record

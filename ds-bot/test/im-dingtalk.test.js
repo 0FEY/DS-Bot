@@ -3,6 +3,9 @@ import { createServer } from 'node:http'
 import { test } from 'node:test'
 import dingtalk from '../src/host/im/platforms/dingtalk.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // A fake DingTalk: gettoken and the gateway REST on HTTP, the stream socket
 // carries SYSTEM pings and CALLBACK frames which must be ACKed.

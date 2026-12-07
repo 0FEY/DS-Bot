@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createServer as createTcpServer } from 'node:net'
+import { createServer as createTlsServer } from 'node:tls'
 
 // A minimal RFC 6455 server for adapter tests: the handshake, masked frame
 // decode, unmasked send. Text only, no fragmentation beyond reassembly.
@@ -130,16 +131,20 @@ const encodeFrame = (data, opcode) => {
 // TCP FIN as well: the server's write half stays open, so the client's close
 // event cannot come from the transport at all — only terminate() (or the ws
 // 30s close timeout) delivers it, with the close frame's real code attached.
-export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
+export function rawWsServer({ script, hangUpgrade = () => false, credentials } = {}) {
   // allowHalfOpen is essential: Node's default (false) closes the writable
   // side automatically when the client's FIN arrives, answering it whether the
   // script wants to or not — a `holdOpen` conn could never withhold its FIN,
   // and a test asserting a verdict against a blackholed teardown would pass
   // trivially on a teardown that never happened. With half-open allowed, the
-  // FIN echo below is the only answer the client ever gets.
-  const server = createTcpServer({ allowHalfOpen: true })
+  // FIN echo below is the only answer the client ever gets. `credentials`
+  // (key/cert) wraps every connection in TLS, which is what a wss: target
+  // needs; the framing above TLS is byte-identical.
+  const server = credentials
+    ? createTlsServer({ allowHalfOpen: true, ...credentials })
+    : createTcpServer({ allowHalfOpen: true })
   const connections = []
-  server.on('connection', (tcp) => {
+  server.on(credentials ? 'secureConnection' : 'connection', (tcp) => {
     const conn = {
       index: connections.length,
       tcp,
@@ -238,7 +243,7 @@ export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
     })
   })
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => {
-    const url = `ws://127.0.0.1:${server.address().port}`
+    const url = `${credentials ? 'wss' : 'ws'}://127.0.0.1:${server.address().port}`
     resolve({
       server,
       url,

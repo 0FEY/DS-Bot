@@ -3,6 +3,9 @@ import { createServer } from 'node:http'
 import { test } from 'node:test'
 import feishu, { decodeFrame, encodeFrame } from '../src/host/im/platforms/feishu.js'
 import { fakeWsServer, rawWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // Discovery uses the app credentials in the SDK's request shape. OpenAPI
 // calls still require the tenant token, not the tenantToken() result object.

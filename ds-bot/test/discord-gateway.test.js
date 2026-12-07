@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import discord from '../src/host/im/platforms/discord.js'
 import { rawWsServer } from './fake-ws.js'
+import { clearProxyEnv, connectProxy, withProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // In-memory Discord harness: a fake WebSocket class that records every constructor
 // URL, greets with an op-10 hello, and can be told to drop, refuse writes or skip
@@ -1100,4 +1103,122 @@ test('an op 7 drop racing a 4004 close under an event-loop stall never dials ahe
   await sleep(600)
   assert.equal(server.connections.length, 1, 'no reconnect is ever dialed ahead of the fatal verdict — even after the fallback deadline passed inside the stall')
   assert.equal(statuses.at(-1)?.state, 'error')
+})
+
+// ---------------------------------------------------------------------------
+// Proxy regression tests (production ws path). The blackhole fix replaced the
+// built-in WebSocket — which followed the host's HTTP(S)_PROXY environment —
+// with the ws package, which dialed direct and left every user behind an
+// HTTPS proxy (the normal way Discord is reached at all) connected on REST
+// and dead on the gateway socket. These run the real discord adapter against
+// a real CONNECT proxy and a real gateway peer whose hostname the client can
+// never resolve: the connection existing at all is the proof it tunneled.
+
+const proxiedDiscordEnv = (port, extraConfig = {}) => ({
+  fetch: async () => ({
+    ok: true, status: 200,
+    headers: { get: () => null },
+    json: async () => ({ url: `ws://gw-proxied.test:${port}` }),
+    text: async () => JSON.stringify({ url: `ws://gw-proxied.test:${port}` }),
+  }),
+  config: Object.keys(extraConfig).length > 0 ? extraConfig : undefined,
+  log: { warn() {} },
+})
+
+test('the discord gateway connects through the CONNECT proxy the environment configures (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) { healthyGateway(conn) },
+  })
+  t.after(() => server.close())
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  const port = server.server.address().port
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: '' })
+
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, proxiedDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 150), true, 'the bot reaches ready through the tunnel')
+  assert.equal(await until(() => proxy.connects.length >= 1, 40), true, 'the gateway socket went through CONNECT')
+  assert.equal(proxy.connects[0].authority, `gw-proxied.test:${port}`)
+  assert.equal(await until(() => server.connections.length >= 1, 40), true, 'exactly the tunneled connection reached the gateway')
+  assert.equal(server.connections.length, 1, 'no parallel direct connection exists — direct could not even resolve the name')
+})
+
+test('a fatal close over the CONNECT tunnel is classified fatal inside the bounded window and never reconnects (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) {
+      conn.send(discordHello(150))
+      if (conn.index !== 0) { healthyGateway(conn); return }
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(discordReady(`ws://gw-proxied.test:${server.server.address().port}`))
+          setTimeout(() => {
+            if (conn.tcp.destroyed) return
+            // The fatal close frame with its FIN withheld: over a tunnel the
+            // close event cannot arrive from the transport at all — only the
+            // bounded teardown delivers it, with the real close code.
+            conn.sendClose(4004)
+            conn.onFrame = () => {}
+          }, 30)
+          conn.onFrame = () => {}
+        }
+      }
+    },
+  })
+  t.after(() => server.close())
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  const port = server.server.address().port
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: '' })
+
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, proxiedDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(s => s.state === 'ready'), 150), true, 'the session is ready before the close')
+  const first = server.connections[0]
+  // The error verdict must land in the bounded window — the 1s grace plus
+  // slack — not the 30s ws close timer the tunnel would otherwise wait out.
+  const deadline = Date.now() + 4000
+  assert.equal(await until(() => statuses.some(s => s.state === 'error'), 160), true, 'the fatal close reaches error over the tunnel')
+  assert.ok(Date.now() < deadline, 'the verdict did not wait out the 30s ws close timer')
+  assert.match(statuses.find(s => s.state === 'error')?.error ?? '', /4004/, 'the real close code survived the tunnel teardown')
+  assert.equal(await until(() => first.ended, 60), true, 'the tunneled transport was terminated, not left blackholed')
+  await sleep(600)
+  assert.equal(server.connections.length, 1, 'no reconnect is ever dialed after the fatal verdict')
+  assert.equal(proxy.connects.length, 1, 'and no second tunnel was opened either')
+})
+
+test('no_proxy bypass leaves the gateway direct, which fails fast on the unresolvable name instead of tunneling (production ws path)', async (t) => {
+  const server = await rawWsServer({
+    script(conn) { healthyGateway(conn) },
+  })
+  t.after(() => server.close())
+  const proxy = await connectProxy()
+  t.after(() => proxy.close())
+  const port = server.server.address().port
+  withProxyEnv(t, { http_proxy: proxy.url, https_proxy: proxy.url, no_proxy: 'gw-proxied.test' })
+
+  const statuses = []
+  const handle = discord.connect({ token: 'tok' }, proxiedDiscordEnv(port), {
+    onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+
+  // The bypass dials direct; direct cannot resolve the .test name, so the
+  // connection retries in connecting forever and — the actual assertion —
+  // never opens a tunnel and never reaches the gateway.
+  await sleep(800)
+  assert.equal(proxy.connects.length, 0, 'the bypassed host never went through the proxy')
+  assert.equal(server.connections.length, 0, 'and never reached the gateway either')
+  assert.equal(statuses.some(s => s.state === 'ready'), false)
+  assert.equal(statuses.some(s => s.state === 'connecting'), true, 'the adapter keeps retrying direct, as configured')
 })

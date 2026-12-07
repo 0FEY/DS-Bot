@@ -343,7 +343,24 @@ export default {
               error.permanent = true
               throw error
             }
-            const parsed = await readJson(answer, { allowInvalid: true, signal: deadlineSignal })
+            // A permanent refusal is decided by the status line alone: when
+            // the body read itself fails or is truncated, the 4xx must not
+            // fall back to the generic retry path — re-authenticating against
+            // a definitive rejection only stalls the connection in retrying
+            // forever. The same permanent error the parsed path raises below
+            // is rethrown here, without the message the body never delivered.
+            let parsed
+            try {
+              parsed = await readJson(answer, { allowInvalid: true, signal: deadlineSignal })
+            } catch (error) {
+              if (answer.status >= 400 && answer.status < 500 && answer.status !== 429) {
+                const refused = new Error(`Feishu answered ${answer.status}`)
+                refused.status = answer.status
+                refused.permanent = true
+                throw refused
+              }
+              throw error
+            }
             return {
               ok: answer.ok,
               status: answer.status,
