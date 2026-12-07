@@ -25,7 +25,6 @@ export function DesktopQueueDock({
   pendingQueue = EMPTY_ROWS,
   actions,
   onWithdraw,
-  classic = false,
 }) {
   const rawQueue = useSessionQueues?.(map => map?.[sessionId] ?? EMPTY_ROWS) ?? EMPTY_ROWS
   const queue = useMemo(
@@ -72,7 +71,5 @@ export function DesktopQueueDock({
     renderFactorySlot,
     actions,
     onWithdraw,
-    className: classic ? 'bt-queue-dock dsb-queue-dock dsb-queue-classic' : 'bt-queue-dock dsb-queue-dock',
-    actionsClassName: 'bt-queue-actions dsb-queue-actions',
   })
 }

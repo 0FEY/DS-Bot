@@ -95079,9 +95079,7 @@ function QueueDockPresenter({
   loadImage: loadImage2,
   renderFactorySlot,
   actions,
-  onWithdraw = null,
-  className = "bt-queue-dock",
-  actionsClassName = "bt-queue-actions"
+  onWithdraw = null
 }) {
   const rowCount = queue2.length + pendingQueue.length;
   const [editing, setEditing] = (0, import_react127.useState)(null);
@@ -95124,20 +95122,20 @@ function QueueDockPresenter({
     const outcome = await applyAction(editing.id, { kind: "edit", content: [{ type: "text", text: editing.text }] }, t("Couldn’t edit the queued message — it may have started already."));
     if (outcome.settled) setEditing(null);
   };
+  const head = rowCount > 1 ? (0, import_react127.createElement)(
+    "button",
+    { type: "button", className: "bt-queue-head", "aria-controls": listId, "aria-expanded": expanded, disabled: interactionActive, onClick: () => setCollapsed((value) => !value) },
+    (0, import_react127.createElement)("span", { className: "bt-queue-lead", "aria-hidden": true }, (0, import_react127.createElement)(QueueIcon)),
+    (0, import_react127.createElement)("span", { className: "bt-queue-count" }, t("{n} queued messages", { n: rowCount })),
+    !listVisible && pendingQueue.length > 0 && (0, import_react127.createElement)("span", { className: "bt-queue-status", role: "status" }, t("Sending…")),
+    (0, import_react127.createElement)("span", { className: "bt-queue-chev", "aria-hidden": true }, expanded ? (0, import_react127.createElement)(ChevronDownIcon) : (0, import_react127.createElement)(ChevronUpIcon))
+  ) : null;
   return (0, import_react127.createElement)(
     "div",
-    { className, "data-queue-dock": "" },
+    { className: "bt-q-inline bt-queue", "data-queue-dock": "" },
     (0, import_react127.createElement)(
-      "div",
-      { className: "bt-queue-panel" },
-      rowCount > 1 && (0, import_react127.createElement)(
-        "button",
-        { type: "button", className: "bt-queue-head", "aria-controls": listId, "aria-expanded": expanded, disabled: interactionActive, onClick: () => setCollapsed((value) => !value) },
-        (0, import_react127.createElement)("span", { className: "bt-queue-lead", "aria-hidden": true }, (0, import_react127.createElement)(QueueIcon)),
-        (0, import_react127.createElement)("span", { className: "bt-queue-count" }, t("{n} queued messages", { n: rowCount })),
-        !listVisible && pendingQueue.length > 0 && (0, import_react127.createElement)("span", { className: "bt-queue-status", role: "status" }, t("Sending…")),
-        (0, import_react127.createElement)("span", { className: "bt-queue-chev", "aria-hidden": true }, expanded ? (0, import_react127.createElement)(ChevronDownIcon) : (0, import_react127.createElement)(ChevronUpIcon))
-      ),
+      DeepView,
+      { as: "div", wrap: false, className: "bt-queue-card", header: head, ariaLabel: t("{n} queued messages", { n: rowCount }) },
       (0, import_react127.createElement)(
         "ul",
         { id: listId, className: "bt-queue-list", hidden: !listVisible },
@@ -95162,7 +95160,7 @@ function QueueDockPresenter({
             ),
             queueMutable && (0, import_react127.createElement)(
               "div",
-              { className: actionsClassName },
+              { className: "bt-queue-actions" },
               editing?.id === row.id ? (0, import_react127.createElement)(
                 import_react127.Fragment,
                 null,
@@ -95200,7 +95198,7 @@ function QueueDockPresenter({
           (0, import_react127.createElement)("span", { className: "bt-queue-status", role: "status" }, t("Sending…")),
           queueMutable && (0, import_react127.createElement)(
             "div",
-            { className: actionsClassName },
+            { className: "bt-queue-actions" },
             typeof onWithdraw === "function" && (0, import_react127.createElement)(RowButton, { label: t("Withdraw to input"), title: t("Sending…"), disabled: true }, (0, import_react127.createElement)(WithdrawIcon)),
             (0, import_react127.createElement)(RowButton, { label: t("Edit queued message"), title: t("Sending…"), disabled: true }, (0, import_react127.createElement)(PencilIcon)),
             (0, import_react127.createElement)(RowButton, { label: t("Delete queued message"), title: t("Sending…"), disabled: true }, (0, import_react127.createElement)(TrashIcon)),
@@ -95256,10 +95254,8 @@ function SessionQueueDock(props) {
   return (0, import_react127.createElement)(QueueDockPresenter, { queue: queue2, running, queueMutable, updateQueue, loadImage: loadImage2, renderFactorySlot, actions });
 }
 var QUEUE_CSS = `
-.bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) - 3px);padding:0 var(--bt-composer-dock-inset,0px);flex:none}
-.bt-queue-panel{position:relative;isolation:isolate;width:100%;padding:2px 0;border-radius:var(--dsw-radius-lg,14px) var(--dsw-radius-lg,14px) 0 0;overflow:hidden}
-.bt-queue-panel:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu,var(--bt-main));backdrop-filter:var(--dsw-menu-backdrop-filter,none);content:"";pointer-events:none;position:absolute;inset:0}
-.bt-queue-panel:after{border:.5px solid var(--bt-line-2);border-bottom:none;border-radius:inherit;content:"";pointer-events:none;position:absolute;inset:0}
+.bt-queue{justify-content:flex-end}
+.bt-q.bt-queue-card{width:100%;gap:0;padding:2px 0}
 .bt-queue-head{box-sizing:border-box;width:100%;height:36px;border:0;border-radius:var(--dsw-radius-md,10px);background:none;color:var(--bt-ink);text-align:left;font:inherit;cursor:pointer;display:flex;align-items:center;gap:10px;padding:4px 12px}
 .bt-queue-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-queue-head:disabled{cursor:default}

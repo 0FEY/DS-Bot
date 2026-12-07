@@ -2,17 +2,18 @@ import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useSta
 import { maskSecrets } from '../shared/secret-mask.js'
 import { isImeComposing } from './enter-key.js'
 import { t } from './i18n.js'
+import { DeepView } from './ui/deep-view.js'
 import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronUpIcon, CloseIcon, PaperclipIcon, PencilIcon, QueueIcon, TrashIcon } from './icons.js'
 import { useEscape } from './overlay-hooks.js'
 
-// The queue dock above the composer, drawn by DS Bot in place of the shell's own
-// (same slot, same id 'queue'). The session inbox also queues the team's mail —
+// The user's queued sends, drawn by DS Bot at the end of the transcript in place of
+// the shell's own dock (whose slot and id 'queue' it takes). The session inbox also queues the team's mail —
 // requests, replies and reports a delivery sends with agent.followup arrive as
 // kind 'bot' — but they are the Bot's incoming messages, not drafts of the user.
 // The shell's dock draws every queued row as the user's own: a relay looked
 // typed, and one tap on its edit, delete or steer controls rewrote or dropped a
 // team's exchange (#663). Here only rows the user authored are listed; a Bot's
-// deliveries still reach it, they just never sit in this dock.
+// deliveries still reach it, they just never sit in this queue.
 
 // Kinds carrying the user's own queued sends: composer submissions, scheduled
 // sends and an answer filed through a question card.
@@ -110,7 +111,7 @@ function RowButton({ label, title, disabled, onClick, children }) {
   return h('button', { type: 'button', className: 'bt-queue-action', 'aria-label': label, title: title ?? label, disabled, onClick }, children)
 }
 
-// Shared queue-dock presenter used by both the DSH plugin QueueDock and the desktop
+// Shared queue presenter used by both the DSH plugin QueueDock and the desktop
 // app's DesktopQueueDock so defaults, labels, keyboard handling, and row states stay aligned.
 export function QueueDockPresenter({
   queue,
@@ -122,8 +123,6 @@ export function QueueDockPresenter({
   renderFactorySlot,
   actions,
   onWithdraw = null,
-  className = 'bt-queue-dock',
-  actionsClassName = 'bt-queue-actions',
 }) {
   const rowCount = queue.length + pendingQueue.length
   const [editing, setEditing] = useState(null)
@@ -169,13 +168,13 @@ export function QueueDockPresenter({
     const outcome = await applyAction(editing.id, { kind: 'edit', content: [{ type: 'text', text: editing.text }] }, t('Couldn’t edit the queued message — it may have started already.'))
     if (outcome.settled) setEditing(null)
   }
-  return h('div', { className, 'data-queue-dock': '' },
-    h('div', { className: 'bt-queue-panel' },
-      rowCount > 1 && h('button', { type: 'button', className: 'bt-queue-head', 'aria-controls': listId, 'aria-expanded': expanded, disabled: interactionActive, onClick: () => setCollapsed(value => !value) },
+  const head = rowCount > 1 ? h('button', { type: 'button', className: 'bt-queue-head', 'aria-controls': listId, 'aria-expanded': expanded, disabled: interactionActive, onClick: () => setCollapsed(value => !value) },
         h('span', { className: 'bt-queue-lead', 'aria-hidden': true }, h(QueueIcon)),
         h('span', { className: 'bt-queue-count' }, t('{n} queued messages', { n: rowCount })),
         !listVisible && pendingQueue.length > 0 && h('span', { className: 'bt-queue-status', role: 'status' }, t('Sending…')),
-        h('span', { className: 'bt-queue-chev', 'aria-hidden': true }, expanded ? h(ChevronDownIcon) : h(ChevronUpIcon))),
+        h('span', { className: 'bt-queue-chev', 'aria-hidden': true }, expanded ? h(ChevronDownIcon) : h(ChevronUpIcon))) : null
+  return h('div', { className: 'bt-q-inline bt-queue', 'data-queue-dock': '' },
+    h(DeepView, { as: 'div', wrap: false, className: 'bt-queue-card', header: head, ariaLabel: t('{n} queued messages', { n: rowCount }) },
       h('ul', { id: listId, className: 'bt-queue-list', hidden: !listVisible },
         listVisible && queue.map((row) => {
           const attachments = queueAttachments(row.content)
@@ -192,7 +191,7 @@ export function QueueDockPresenter({
                     ? h(QueueThumb, { key: `${item.attachment.attachmentId ?? index}:${index}`, attachment: item.attachment, loadImage, label: t('Queued image') })
                     : h(QueueFile, { key: `${item.attachment.attachmentId ?? item.attachment.name}:${item.attachment.name}:${index}`, attachment: item.attachment, label: t('Queued file {name}', { name: item.attachment.name }) }))),
                 h(Preview, { text: plain, renderFactorySlot })),
-            queueMutable && h('div', { className: actionsClassName },
+            queueMutable && h('div', { className: 'bt-queue-actions' },
               editing?.id === row.id
                 ? h(Fragment, null,
                   h(RowButton, { label: t('Save queued message'), disabled: busy !== null || editing.text.trim() === '', onClick: saveEdit }, h(CheckIcon)),
@@ -211,7 +210,7 @@ export function QueueDockPresenter({
               : h(QueueFile, { key: `${attachment.value.attachmentId ?? attachment.value.name}:${attachment.value.name}:${index}`, attachment: attachment.value, label: t('Queued file {name}', { name: attachment.value.name }) }))),
           h(Preview, { text: submission.text, renderFactorySlot }),
           h('span', { className: 'bt-queue-status', role: 'status' }, t('Sending…')),
-          queueMutable && h('div', { className: actionsClassName },
+          queueMutable && h('div', { className: 'bt-queue-actions' },
             typeof onWithdraw === 'function' && h(RowButton, { label: t('Withdraw to input'), title: t('Sending…'), disabled: true }, h(WithdrawIcon)),
             h(RowButton, { label: t('Edit queued message'), title: t('Sending…'), disabled: true }, h(PencilIcon)),
             h(RowButton, { label: t('Delete queued message'), title: t('Sending…'), disabled: true }, h(TrashIcon)),
@@ -271,10 +270,8 @@ export function SessionQueueDock(props) {
 }
 
 export const QUEUE_CSS = `
-.bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) - 3px);padding:0 var(--bt-composer-dock-inset,0px);flex:none}
-.bt-queue-panel{position:relative;isolation:isolate;width:100%;padding:2px 0;border-radius:var(--dsw-radius-lg,14px) var(--dsw-radius-lg,14px) 0 0;overflow:hidden}
-.bt-queue-panel:before{z-index:-1;border-radius:inherit;background:var(--dsw-specific-menu,var(--bt-main));backdrop-filter:var(--dsw-menu-backdrop-filter,none);content:"";pointer-events:none;position:absolute;inset:0}
-.bt-queue-panel:after{border:.5px solid var(--bt-line-2);border-bottom:none;border-radius:inherit;content:"";pointer-events:none;position:absolute;inset:0}
+.bt-queue{justify-content:flex-end}
+.bt-q.bt-queue-card{width:100%;gap:0;padding:2px 0}
 .bt-queue-head{box-sizing:border-box;width:100%;height:36px;border:0;border-radius:var(--dsw-radius-md,10px);background:none;color:var(--bt-ink);text-align:left;font:inherit;cursor:pointer;display:flex;align-items:center;gap:10px;padding:4px 12px}
 .bt-queue-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
 .bt-queue-head:disabled{cursor:default}

@@ -571,6 +571,8 @@ button.dsb-sub-crumb:focus-visible{outline:2px solid var(--bt-accent);outline-of
 
 /* Foreground tool approvals at the end of the transcript: a stack of Deep View cards (approval-card.js). */
 .dsb-approval-dock{display:flex;flex-direction:column;min-width:0}
+.dsb-failed-row{justify-content:flex-end}
+.dsb-failed-preview{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 /* Delivered files row (deliverables/presented + SaveFileAction). */
 .dsb-deliverables{display:flex;flex-direction:column;gap:6px;margin:4px 0;max-width:min(680px,100%)}

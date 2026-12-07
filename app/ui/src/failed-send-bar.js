@@ -1,10 +1,10 @@
-// Failed-send recovery bar shown above the composer when a message fails to send
-// while the user is already typing the next message (or after switching back).
-// Never overwrites the user's active draft; lets them Retry, Restore to input, or Dismiss.
+// A message that failed to send while the user was already typing the next one (or had
+// switched away), as a Deep View card at the end of the transcript. Never overwrites the
+// active draft; lets them Retry, Restore to input, or Dismiss.
 // State and reload-guard registration live in `ds-bot/src/client/team-core/drafts.js`.
 import { createElement as h } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CloseIcon } from '../../../ds-bot/src/client/icons.js'
+import { DeepView } from '../../../ds-bot/src/client/ui/deep-view.js'
 export {
   pendingFailedByChat,
   heldFailedUrls,
@@ -28,40 +28,27 @@ function previewText(entry) {
 
 export function FailedSendBar({ items, disabled = false, retryingId = null, onRetry, onRestore, onDismiss }) {
   if (!Array.isArray(items) || items.length === 0) return null
-  return h('div', { className: 'dsb-failed-list', 'data-failed-sends': '', role: 'region', 'aria-label': t('Failed to send') },
+  return h('div', { className: 'dsb-failed', 'data-failed-sends': '', role: 'region', 'aria-label': t('Failed to send') },
     items.map((entry) => {
       const busy = retryingId === entry.id
       const attCount = entry.items?.length ?? 0
       const hasText = String(entry.text ?? '').trim() !== ''
-      return h('div', { key: entry.id, className: 'dsb-failed-row', role: 'alert' },
-        h('span', { className: 'dsb-failed-dot', 'aria-hidden': true }),
-        h('div', { className: 'dsb-failed-copy' },
-          h('div', { className: 'dsb-failed-top' },
-            h('span', { className: 'dsb-failed-preview', title: entry.text || undefined }, previewText(entry)),
-            hasText && attCount > 0 ? h('span', { className: 'dsb-failed-att' }, attCount === 1 ? t('1 attachment') : t('{n} attachments', { n: attCount })) : null),
-          entry.error ? h('span', { className: 'dsb-failed-err' }, entry.error) : null),
-        h('div', { className: 'dsb-failed-acts' },
-          h('button', {
-            type: 'button',
-            className: 'dsb-failed-btn',
-            disabled: disabled || busy,
-            'aria-label': t('Retry send'),
-            onClick: () => onRetry?.(entry),
-          }, t('Retry')),
-          h('button', {
-            type: 'button',
-            className: 'dsb-failed-btn',
-            disabled: disabled || busy,
-            'aria-label': t('Restore failed message to input'),
-            onClick: () => onRestore?.(entry),
-          }, t('Restore to input')),
-          h('button', {
-            type: 'button',
-            className: 'dsb-failed-x',
-            disabled: busy,
-            'aria-label': t('Dismiss failed message'),
-            title: t('Dismiss'),
-            onClick: () => onDismiss?.(entry),
-          }, h(CloseIcon))))
+      return h('div', { key: entry.id, className: 'bt-q-inline dsb-failed-row' }, h(DeepView, {
+        as: 'div',
+        wrap: false,
+        role: 'alert',
+        dotTone: 'danger',
+        title: h('span', { className: 'dsb-failed-preview', title: entry.text || undefined }, previewText(entry)),
+        badge: hasText && attCount > 0 ? h('span', { className: 'bt-q-badge' }, attCount === 1 ? t('1 attachment') : t('{n} attachments', { n: attCount })) : null,
+        error: entry.error || '',
+        onDismiss: () => onDismiss?.(entry),
+        dismissLabel: t('Dismiss failed message'),
+        dismissTitle: t('Dismiss'),
+        dismissDisabled: busy,
+        buttons: [
+          { key: 'restore', label: t('Restore to input'), ariaLabel: t('Restore failed message to input'), disabled: disabled || busy, onClick: () => onRestore?.(entry) },
+          { key: 'retry', label: t('Retry'), variant: 'primary', ariaLabel: t('Retry send'), disabled: disabled || busy, onClick: () => onRetry?.(entry) },
+        ],
+      }))
     }))
 }

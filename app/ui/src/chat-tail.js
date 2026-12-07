@@ -68,7 +68,6 @@ export const ChatTail = memo(function ChatTail({
       useSessionQueues,
       pendingQueue,
       actions,
-      classic: isClassic,
       onWithdraw,
     })))
 })
