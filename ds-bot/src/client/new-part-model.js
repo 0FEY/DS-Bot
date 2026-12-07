@@ -5,9 +5,10 @@
 import { currentPart } from './text.js'
 import { language, t } from './i18n.js'
 import { mentionSpans } from '../shared/mentions.js'
+import { NEW_PART_ALIASES, parseNewPartLine } from './new-part-syntax.js'
 
+export { NEW_PART_ALIASES, parseNewPartLine }
 export const NEW_PART_SOURCE = 'ds-bot-new-part'
-export const NEW_PART_ALIASES = Object.freeze(['换段', '新的一段', '换到新的一段'])
 
 const LOADING_REFUSAL = 'DS Bot is still loading this chat.'
 const ATTACHMENT_REFUSAL = '/new-part does not take attachments.'
@@ -30,23 +31,6 @@ export function newPartSurface(roster, sessionId) {
   if (roster.roomsById?.[sessionId]) return 'group'
   if (roster.byId?.[sessionId]) return 'bot'
   return 'other'
-}
-
-// Parses a leading `/new-part` (or localized alias) command line, or null when unrelated.
-// `/new-partner` is ordinary text.
-export function parseNewPartLine(line) {
-  const trimmed = String(line ?? '').trim()
-  if (!trimmed.startsWith('/')) return null
-  const gap = trimmed.search(/\s/)
-  const token = gap === -1 ? trimmed : trimmed.slice(0, gap)
-  const rawName = token.slice(1)
-  if (rawName === '') return null
-  const lower = rawName.toLowerCase()
-  const isCanonical = lower === 'new-part'
-  const isAlias = !isCanonical && NEW_PART_ALIASES.some(alias => alias.toLowerCase() === lower)
-  if (!isCanonical && !isAlias) return null
-  const args = gap === -1 ? '' : trimmed.slice(gap + 1)
-  return { token, args, bare: args.trim() === '', isAlias }
 }
 
 function stripSpans(text, spans) {

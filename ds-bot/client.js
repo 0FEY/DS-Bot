@@ -26040,43 +26040,7 @@ var init_de = __esm({
   }
 });
 
-// src/client/index.js
-var index_exports = {};
-__export(index_exports, {
-  apply: () => apply,
-  inject: () => inject
-});
-module.exports = __toCommonJS(index_exports);
-
 // src/client/i18n.js
-var NAMESPACE = "ds-bot";
-var LANGUAGES = [
-  { id: "zh-TW", label: "繁體中文", fallback: "zh" },
-  { id: "ja", label: "日本語", fallback: "en" },
-  { id: "ko", label: "한국어", fallback: "en" },
-  { id: "es", label: "Español", fallback: "en" },
-  { id: "fr", label: "Français", fallback: "en" },
-  { id: "de", label: "Deutsch", fallback: "en" }
-];
-var DICTIONARY = {};
-var HOST_ERROR_TABLE = {};
-var DSH_LOCALE_PACKS = {};
-var SUPPORTED_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja", "ko", "es", "fr", "de"]);
-var DATE_LOCALES = {
-  zh: "zh-CN",
-  "zh-TW": "zh-TW",
-  ja: "ja-JP",
-  ko: "ko-KR",
-  es: "es-ES",
-  fr: "fr-FR",
-  de: "de-DE",
-  en: "en-US"
-};
-var DEFAULT_LOCALE_RETRIES = 2;
-var DEFAULT_LOCALE_RETRY_DELAY_MS = 150;
-var lastFailedChunkUrls = /* @__PURE__ */ new Map();
-var localeAttempts = /* @__PURE__ */ new Map();
-var localeTestHooks = null;
 function bustLocaleUrl(url, attempt) {
   if (typeof url !== "string" || !url) return url;
   try {
@@ -26119,48 +26083,6 @@ function importLocaleChunk(chunkKey, defaultImport, attempt) {
     throw err;
   });
 }
-var LOCALE_LOADERS = {
-  zh: async (attempt = 0) => {
-    const { ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 } = await importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt);
-    return { dict: ZH2, hostErrors: HOST_ERRORS2 };
-  },
-  "zh-TW": async (attempt = 0) => {
-    const [{ ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 }, { convertDict: convertDict2, convertHostErrors: convertHostErrors2, toTraditional: toTraditional2 }] = await Promise.all([
-      importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt),
-      importLocaleChunk("zh-tw", () => Promise.resolve().then(() => (init_zh_tw(), zh_tw_exports)), attempt)
-    ]);
-    return {
-      dict: convertDict2(ZH2),
-      hostErrors: convertHostErrors2(HOST_ERRORS2),
-      convertDict: convertDict2,
-      toTraditional: toTraditional2
-    };
-  },
-  ja: async (attempt = 0) => {
-    const { DSH_JA: DSH_JA2, HOST_ERRORS_JA: HOST_ERRORS_JA2, JA: JA2 } = await importLocaleChunk("ja", () => Promise.resolve().then(() => (init_ja(), ja_exports)), attempt);
-    return { dict: JA2, hostErrors: HOST_ERRORS_JA2, dsh: DSH_JA2 };
-  },
-  ko: async (attempt = 0) => {
-    const { DSH_KO: DSH_KO2, HOST_ERRORS_KO: HOST_ERRORS_KO2, KO: KO2 } = await importLocaleChunk("ko", () => Promise.resolve().then(() => (init_ko(), ko_exports)), attempt);
-    return { dict: KO2, hostErrors: HOST_ERRORS_KO2, dsh: DSH_KO2 };
-  },
-  es: async (attempt = 0) => {
-    const { DSH_ES: DSH_ES2, HOST_ERRORS_ES: HOST_ERRORS_ES2, ES: ES2 } = await importLocaleChunk("es", () => Promise.resolve().then(() => (init_es(), es_exports)), attempt);
-    return { dict: ES2, hostErrors: HOST_ERRORS_ES2, dsh: DSH_ES2 };
-  },
-  fr: async (attempt = 0) => {
-    const { DSH_FR: DSH_FR2, HOST_ERRORS_FR: HOST_ERRORS_FR2, FR: FR2 } = await importLocaleChunk("fr", () => Promise.resolve().then(() => (init_fr(), fr_exports)), attempt);
-    return { dict: FR2, hostErrors: HOST_ERRORS_FR2, dsh: DSH_FR2 };
-  },
-  de: async (attempt = 0) => {
-    const { DSH_DE: DSH_DE2, HOST_ERRORS_DE: HOST_ERRORS_DE2, DE: DE2 } = await importLocaleChunk("de", () => Promise.resolve().then(() => (init_de(), de_exports)), attempt);
-    return { dict: DE2, hostErrors: HOST_ERRORS_DE2, dsh: DSH_DE2 };
-  }
-};
-var loadedPacks = /* @__PURE__ */ new Map();
-var pendingLoads = /* @__PURE__ */ new Map();
-var activeSyncHooks = /* @__PURE__ */ new Set();
-var zhTwTools = null;
 function setLocaleTestHooks(hooks) {
   localeTestHooks = hooks ?? null;
   for (const lang of hooks?.resetLangs ?? []) {
@@ -26231,9 +26153,6 @@ function ensureLocale(tag, options = {}) {
 function loadAllLocales() {
   return Promise.all(Object.keys(LOCALE_LOADERS).map((lang) => ensureLocale(lang)));
 }
-var fill = (text, params) => params ? text.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : text;
-var service = null;
-var bound = null;
 function installLocale(locale, options = {}) {
   if (!locale || typeof locale.register !== "function" || typeof locale.bind !== "function") return () => {
   };
@@ -26393,8 +26312,6 @@ function localeKey() {
   const rev = service?.getSnapshot?.()?.revision ?? 0;
   return `${active}:${rev}:${loadedPacks.size}`;
 }
-var dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
-var labels = null;
 function mdLabels() {
   const [copyLabel, copiedLabel, footnotes] = [t("Copy"), t("Copied"), t("Footnotes")];
   if (labels?.code.copyLabel !== copyLabel || labels.code.copiedLabel !== copiedLabel || labels.footnotes !== footnotes) {
@@ -26402,8 +26319,1101 @@ function mdLabels() {
   }
   return labels;
 }
+var NAMESPACE, LANGUAGES, DICTIONARY, HOST_ERROR_TABLE, DSH_LOCALE_PACKS, SUPPORTED_LOCALES, DATE_LOCALES, DEFAULT_LOCALE_RETRIES, DEFAULT_LOCALE_RETRY_DELAY_MS, lastFailedChunkUrls, localeAttempts, localeTestHooks, LOCALE_LOADERS, loadedPacks, pendingLoads, activeSyncHooks, zhTwTools, fill, service, bound, dateLocale, labels;
+var init_i18n = __esm({
+  "src/client/i18n.js"() {
+    NAMESPACE = "ds-bot";
+    LANGUAGES = [
+      { id: "zh-TW", label: "繁體中文", fallback: "zh" },
+      { id: "ja", label: "日本語", fallback: "en" },
+      { id: "ko", label: "한국어", fallback: "en" },
+      { id: "es", label: "Español", fallback: "en" },
+      { id: "fr", label: "Français", fallback: "en" },
+      { id: "de", label: "Deutsch", fallback: "en" }
+    ];
+    DICTIONARY = {};
+    HOST_ERROR_TABLE = {};
+    DSH_LOCALE_PACKS = {};
+    SUPPORTED_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja", "ko", "es", "fr", "de"]);
+    DATE_LOCALES = {
+      zh: "zh-CN",
+      "zh-TW": "zh-TW",
+      ja: "ja-JP",
+      ko: "ko-KR",
+      es: "es-ES",
+      fr: "fr-FR",
+      de: "de-DE",
+      en: "en-US"
+    };
+    DEFAULT_LOCALE_RETRIES = 2;
+    DEFAULT_LOCALE_RETRY_DELAY_MS = 150;
+    lastFailedChunkUrls = /* @__PURE__ */ new Map();
+    localeAttempts = /* @__PURE__ */ new Map();
+    localeTestHooks = null;
+    LOCALE_LOADERS = {
+      zh: async (attempt = 0) => {
+        const { ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 } = await importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt);
+        return { dict: ZH2, hostErrors: HOST_ERRORS2 };
+      },
+      "zh-TW": async (attempt = 0) => {
+        const [{ ZH: ZH2, HOST_ERRORS: HOST_ERRORS2 }, { convertDict: convertDict2, convertHostErrors: convertHostErrors2, toTraditional: toTraditional2 }] = await Promise.all([
+          importLocaleChunk("zh", () => Promise.resolve().then(() => (init_zh(), zh_exports)), attempt),
+          importLocaleChunk("zh-tw", () => Promise.resolve().then(() => (init_zh_tw(), zh_tw_exports)), attempt)
+        ]);
+        return {
+          dict: convertDict2(ZH2),
+          hostErrors: convertHostErrors2(HOST_ERRORS2),
+          convertDict: convertDict2,
+          toTraditional: toTraditional2
+        };
+      },
+      ja: async (attempt = 0) => {
+        const { DSH_JA: DSH_JA2, HOST_ERRORS_JA: HOST_ERRORS_JA2, JA: JA2 } = await importLocaleChunk("ja", () => Promise.resolve().then(() => (init_ja(), ja_exports)), attempt);
+        return { dict: JA2, hostErrors: HOST_ERRORS_JA2, dsh: DSH_JA2 };
+      },
+      ko: async (attempt = 0) => {
+        const { DSH_KO: DSH_KO2, HOST_ERRORS_KO: HOST_ERRORS_KO2, KO: KO2 } = await importLocaleChunk("ko", () => Promise.resolve().then(() => (init_ko(), ko_exports)), attempt);
+        return { dict: KO2, hostErrors: HOST_ERRORS_KO2, dsh: DSH_KO2 };
+      },
+      es: async (attempt = 0) => {
+        const { DSH_ES: DSH_ES2, HOST_ERRORS_ES: HOST_ERRORS_ES2, ES: ES2 } = await importLocaleChunk("es", () => Promise.resolve().then(() => (init_es(), es_exports)), attempt);
+        return { dict: ES2, hostErrors: HOST_ERRORS_ES2, dsh: DSH_ES2 };
+      },
+      fr: async (attempt = 0) => {
+        const { DSH_FR: DSH_FR2, HOST_ERRORS_FR: HOST_ERRORS_FR2, FR: FR2 } = await importLocaleChunk("fr", () => Promise.resolve().then(() => (init_fr(), fr_exports)), attempt);
+        return { dict: FR2, hostErrors: HOST_ERRORS_FR2, dsh: DSH_FR2 };
+      },
+      de: async (attempt = 0) => {
+        const { DSH_DE: DSH_DE2, HOST_ERRORS_DE: HOST_ERRORS_DE2, DE: DE2 } = await importLocaleChunk("de", () => Promise.resolve().then(() => (init_de(), de_exports)), attempt);
+        return { dict: DE2, hostErrors: HOST_ERRORS_DE2, dsh: DSH_DE2 };
+      }
+    };
+    loadedPacks = /* @__PURE__ */ new Map();
+    pendingLoads = /* @__PURE__ */ new Map();
+    activeSyncHooks = /* @__PURE__ */ new Set();
+    zhTwTools = null;
+    fill = (text, params) => params ? text.replace(/\{(\w+)\}/g, (match, name) => name in params ? String(params[name]) : match) : text;
+    service = null;
+    bound = null;
+    dateLocale = () => DATE_LOCALES[resolveLangKey(language())] ?? "en-US";
+    labels = null;
+  }
+});
+
+// src/shared/mentions.js
+function sortedBotEntries(bots) {
+  if (!Array.isArray(bots) || bots.length === 0) return [];
+  const cached = sortedBotsCache.get(bots);
+  if (cached !== void 0 && cached.sourceLen === bots.length) {
+    let valid = true;
+    const entries3 = cached.entries;
+    if (cached.validCount === bots.length) {
+      for (let i = 0; i < entries3.length; i += 1) {
+        const entry = entries3[i];
+        if (bots[entry.index] !== entry.bot || entry.bot?.name !== entry.name) {
+          valid = false;
+          break;
+        }
+      }
+      if (valid) return entries3;
+    }
+  }
+  const entries2 = [];
+  for (let i = 0; i < bots.length; i += 1) {
+    const bot = bots[i];
+    const name = bot?.name;
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    entries2.push({ bot, name, lower, len: name.length, first: lower.charCodeAt(0), index: i });
+  }
+  entries2.sort((a, b2) => b2.len - a.len);
+  sortedBotsCache.set(bots, { sourceLen: bots.length, validCount: entries2.length, entries: entries2 });
+  return entries2;
+}
+function nameProblem(name) {
+  const text = String(name ?? "").trim();
+  if (text === "") return "A Bot needs a name";
+  if (/[@`\r\n]/.test(text)) return "A Bot name cannot contain @, ` or a line break";
+  if (ALL_WORDS.includes(text.toLowerCase())) return `"${text}" calls everyone in a group, so it cannot be a Bot name`;
+  if (USER_NAMES.includes(text.toLowerCase())) return `"${text}" stands for the user in a chat, so it cannot be a Bot name`;
+  return void 0;
+}
+function referenceSpans(text, labels2 = []) {
+  if (!labels2 || labels2.length === 0 || text.indexOf("@") === -1) return [];
+  const spans = [];
+  for (const label of [...labels2].sort((a, b2) => b2.length - a.length)) {
+    const mention = `@${label}`;
+    for (let at2 = text.indexOf(mention); at2 !== -1; at2 = text.indexOf(mention, at2 + 1)) {
+      const end = at2 + mention.length;
+      if (at2 > 0 && isAddressBefore(text.charCodeAt(at2 - 1)) || isGoesOnAt(text, end) || overlaps(spans, at2, end)) continue;
+      spans.push({ start: at2, end, label });
+      break;
+    }
+  }
+  return spans.sort((a, b2) => a.start - b2.start);
+}
+function mentionSpans(text, bots, { references = [] } = {}) {
+  const value = String(text ?? "");
+  let at2 = value.indexOf("@");
+  if (at2 === -1) return [];
+  const skip = [];
+  if (value.indexOf("`") !== -1 || value.indexOf("](") !== -1) {
+    LITERAL.lastIndex = 0;
+    for (let match = LITERAL.exec(value); match !== null; match = LITERAL.exec(value)) {
+      skip.push({ start: match.index, end: match.index + match[0].length });
+    }
+  }
+  if (references.length > 0) {
+    const refs = referenceSpans(value, references);
+    for (let i = 0; i < refs.length; i += 1) skip.push(refs[i]);
+    if (skip.length > 1) skip.sort((a, b2) => a.start - b2.start);
+  }
+  const byLength = sortedBotEntries(bots);
+  const spans = [];
+  let skipIdx = 0;
+  for (; at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
+    if (at2 > 0 && isAddressBefore(value.charCodeAt(at2 - 1))) continue;
+    while (skipIdx < skip.length && skip[skipIdx].end <= at2) skipIdx += 1;
+    if (skipIdx < skip.length && skip[skipIdx].start <= at2) {
+      at2 = skip[skipIdx].end - 1;
+      continue;
+    }
+    let bot;
+    for (let i = 0; i < byLength.length; i += 1) {
+      const c = byLength[i];
+      if (fitsAtLower(value, at2 + 1, c.lower, c.len, c.first)) {
+        bot = c.bot;
+        break;
+      }
+    }
+    let all;
+    if (!bot) {
+      for (let i = 0; i < ALL_ENTRIES.length; i += 1) {
+        const entry = ALL_ENTRIES[i];
+        if (fitsAtLower(value, at2 + 1, entry.lower, entry.len, entry.first)) {
+          all = entry.word;
+          break;
+        }
+      }
+    }
+    if (!bot && !all) continue;
+    const end = at2 + 1 + (bot ? bot.name.length : all.length);
+    spans.push(bot ? { start: at2, end, bot } : { start: at2, end, all: true });
+    at2 = end - 1;
+  }
+  return spans;
+}
+function historicalMentionSpans(text, bots, time, options) {
+  if (!Number.isFinite(time)) return mentionSpans(text, bots, options);
+  const names = [];
+  for (const bot of bots) {
+    if (!bot || Number.isFinite(bot.createdAt) && bot.createdAt > time) continue;
+    const prior = bot.mentionNames?.find((entry) => time < entry.until);
+    names.push(prior ? { name: prior.name, bot } : { name: bot.name, bot });
+  }
+  return mentionSpans(text, names, options).map((span) => span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span);
+}
+function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) {
+  if (refs === void 0) return historicalMentionSpans(text, bots, time, { references });
+  const skip = referenceSpans(text, references);
+  return refs.flatMap(({ start, end, botId }) => {
+    if (end > text.length || text[start] !== "@" || overlaps(skip, start, end)) return [];
+    const bot = bots.find((item) => item?.id === botId);
+    return bot ? [{ start, end, bot, renamed: true }] : [];
+  });
+}
+var ALL_WORDS, USER_NAMES, speakerOf, isWordAscii, isGoesOnAt, isAddressBefore, LITERAL, ALL_ENTRIES, asciiLower, fitsAtLower, overlaps, sortedBotsCache, captureMentionRefs, sliceMentionRefs;
+var init_mentions = __esm({
+  "src/shared/mentions.js"() {
+    ALL_WORDS = ["all", "everyone", "所有人", "全体"];
+    USER_NAMES = ["user", "you"];
+    speakerOf = (line) => line.botId !== void 0 && USER_NAMES.includes(String(line.who ?? "").trim().toLowerCase()) ? `Bot "${line.who}"` : line.who;
+    isWordAscii = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 45;
+    isGoesOnAt = (text, pos) => {
+      if (pos >= text.length) return false;
+      const c = text.charCodeAt(pos);
+      if (isWordAscii(c) || c === 47 || c === 92) return true;
+      if (c === 46 && pos + 1 < text.length) return isWordAscii(text.charCodeAt(pos + 1));
+      return false;
+    };
+    isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
+    LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
+    ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
+    asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
+    fitsAtLower = (text, at2, lower, len2, first) => {
+      if (at2 + len2 > text.length) return false;
+      const c0 = text.charCodeAt(at2);
+      if (c0 < 128 && first < 128 && asciiLower(c0) !== first) return false;
+      if (isGoesOnAt(text, at2 + len2)) return false;
+      return text.slice(at2, at2 + len2).toLowerCase() === lower;
+    };
+    overlaps = (spans, start, end) => spans.some((span) => start < span.end && span.start < end);
+    sortedBotsCache = /* @__PURE__ */ new WeakMap();
+    captureMentionRefs = (text, bots, options) => mentionSpans(text, bots, options).flatMap(({ start, end, bot }) => bot ? [{ start, end, botId: bot.id }] : []);
+    sliceMentionRefs = (refs, start, end) => refs?.flatMap((ref) => ref.start >= start && ref.end <= end ? [{ ...ref, start: ref.start - start, end: ref.end - start }] : []);
+  }
+});
+
+// src/shared/assistant-text.js
+var DSML_CLOSING_TAG, DSML_EDGE_TOP, DSML_EDGE_END, DSML_TAG_LINE, DSML_TAG_INLINE, stripLongNote, stripToolCallTags;
+var init_assistant_text = __esm({
+  "src/shared/assistant-text.js"() {
+    DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i;
+    DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i;
+    DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
+    DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
+    DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
+    stripLongNote = (text) => typeof text === "string" ? text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "") : "";
+    stripToolCallTags = (text) => {
+      const value = String(text ?? "");
+      if (!DSML_CLOSING_TAG.test(value)) return value;
+      return value.replace(DSML_EDGE_TOP, "").replace(DSML_EDGE_END, "").replace(DSML_TAG_LINE, "").replace(DSML_TAG_INLINE, (match, offset, whole2) => {
+        const before = offset > 0 ? whole2[offset - 1] : "";
+        const after = whole2[offset + match.length] ?? "";
+        return before && after && !/\s/.test(before) && !/\s/.test(after) ? " " : "";
+      });
+    };
+  }
+});
+
+// src/client/text.js
+function linkMentions(text, bots, selfId, time, refs) {
+  if (!text || !text.includes("@")) return text;
+  let out = "";
+  let cursor = 0;
+  for (const span of resolvedMentionSpans(text, bots, time, { refs })) {
+    if (!span.bot || span.bot.id === selfId) continue;
+    const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end);
+    out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, "\\$&")}](${MENTION_ORIGIN}${span.bot.id})`;
+    cursor = span.end;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+function fenceOpen(line) {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?$/.exec(line);
+  if (!match) return null;
+  const marker = match[1];
+  if (marker[0] === "`" && match[2].includes("`")) return null;
+  return { char: marker[0], length: marker.length };
+}
+function fenceClose(line, fence) {
+  const match = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
+  return Boolean(match && match[1][0] === fence.char && match[1].length >= fence.length);
+}
+function findCodeSpanEnd(text, from, ticks) {
+  let i = from;
+  while (i < text.length) {
+    if (text[i] === "\n") {
+      const next = i + 1;
+      const nextEnd = lineEnd(text, next);
+      if (next < text.length && isBlankLine(text, next, nextEnd)) return -1;
+      i = next;
+      continue;
+    }
+    if (text[i] === "`") {
+      let end = i;
+      while (end < text.length && text[end] === "`") end += 1;
+      if (end - i === ticks) return end;
+      i = end;
+      continue;
+    }
+    i += 1;
+  }
+  return -1;
+}
+function skipLinkWs(text, from) {
+  let i = from;
+  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
+  if (text[i] === "\r" && text[i + 1] === "\n") i += 2;
+  else if (text[i] === "\n") i += 1;
+  else return i;
+  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
+  return i;
+}
+function skipOptionalTitleAndClose(text, from) {
+  let i = skipLinkWs(text, from);
+  if (i >= text.length) return -1;
+  if (text[i] === ")") return i + 1;
+  const open = text[i];
+  if (open !== '"' && open !== "'" && open !== "(") return -1;
+  if (i === from) return -1;
+  const close = open === "(" ? ")" : open;
+  i += 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "\n") {
+      const nextEnd = lineEnd(text, i + 1);
+      if (i + 1 < text.length && isBlankLine(text, i + 1, nextEnd)) return -1;
+      i += 1;
+      continue;
+    }
+    if (open === "(" && ch === "(") return -1;
+    if (ch === close) {
+      const after = skipLinkWs(text, i + 1);
+      return text[after] === ")" ? after + 1 : -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+function normalizeFileLinks(text) {
+  if (typeof text !== "string" || !text.includes("](") || !text.includes("\\")) return text;
+  let out = "";
+  let cursor = 0;
+  let i = 0;
+  let atLineStart = true;
+  let canIndentCode = true;
+  let fence = null;
+  while (i < text.length) {
+    if (atLineStart) {
+      const end = lineEnd(text, i);
+      const line = text.slice(i, end);
+      if (fence !== null) {
+        if (fenceClose(line, fence)) fence = null;
+        i = end;
+        canIndentCode = false;
+        continue;
+      }
+      if (isBlankLine(text, i, end)) {
+        i = end;
+        canIndentCode = true;
+        continue;
+      }
+      const opened = fenceOpen(line);
+      if (opened !== null) {
+        fence = opened;
+        i = end;
+        canIndentCode = false;
+        continue;
+      }
+      if (canIndentCode && /^(?: {4}|\t)/.test(line)) {
+        i = end;
+        continue;
+      }
+      atLineStart = false;
+      canIndentCode = false;
+    }
+    const ch = text[i];
+    if (ch === "\n") {
+      atLineStart = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "`" && !isEscaped(text, i)) {
+      let ticksEnd = i;
+      while (ticksEnd < text.length && text[ticksEnd] === "`") ticksEnd += 1;
+      const spanEnd = findCodeSpanEnd(text, ticksEnd, ticksEnd - i);
+      if (spanEnd !== -1) {
+        i = spanEnd;
+        atLineStart = text[i - 1] === "\n";
+        continue;
+      }
+      i = ticksEnd;
+      continue;
+    }
+    if (ch === "]" && text[i + 1] === "(" && !isEscaped(text, i)) {
+      const destStart = skipLinkWs(text, i + 2);
+      let destInnerStart = destStart;
+      let destInnerEnd = -1;
+      let afterDest = -1;
+      if (text[destStart] === "<") {
+        destInnerStart = destStart + 1;
+        let j = destInnerStart;
+        while (j < text.length && text[j] !== ">" && text[j] !== "\n" && text[j] !== "\r") {
+          if (text[j] === "\\" && j + 1 < text.length && !DRIVE_BACKSLASH_PATH.test(text.slice(destInnerStart, destInnerStart + 3))) {
+            j += 2;
+            continue;
+          }
+          j += 1;
+        }
+        if (text[j] === ">") {
+          destInnerEnd = j;
+          afterDest = j + 1;
+        }
+      } else {
+        const isWinDrive = DRIVE_BACKSLASH_PATH.test(text.slice(destStart, destStart + 3));
+        let j = destStart;
+        let depth = 0;
+        while (j < text.length) {
+          const c = text[j];
+          if (c === " " || c === "	" || c === "\n" || c === "\r") break;
+          if (!isWinDrive && c === "\\" && j + 1 < text.length) {
+            j += 2;
+            continue;
+          }
+          if (c === "(") depth += 1;
+          else if (c === ")") {
+            if (depth === 0) break;
+            depth -= 1;
+          }
+          j += 1;
+        }
+        if (j > destStart && depth === 0) {
+          destInnerEnd = j;
+          afterDest = j;
+        }
+      }
+      if (afterDest !== -1) {
+        const linkEnd = skipOptionalTitleAndClose(text, afterDest);
+        if (linkEnd !== -1) {
+          const dest = text.slice(destInnerStart, destInnerEnd);
+          if (DRIVE_BACKSLASH_PATH.test(dest)) {
+            out += text.slice(cursor, destInnerStart) + dest.replace(/\\/g, "/");
+            cursor = destInnerEnd;
+          }
+          i = linkEnd;
+          atLineStart = text[i - 1] === "\n";
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+function mentionTarget(event) {
+  const anchor = event.target instanceof Element ? event.target.closest(`a[href^="${MENTION_ORIGIN}"]`) : null;
+  return anchor ? anchor.getAttribute("href").slice(MENTION_ORIGIN.length) : null;
+}
+function formatDateCached(ms, key, options) {
+  const value = ms instanceof Date ? ms.getTime() : ms;
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return "Invalid Date";
+  const locale = dateLocale();
+  const cacheKey = `${locale}\0${key}`;
+  let fmt2 = dateFormatters.get(cacheKey);
+  if (fmt2 === void 0) {
+    fmt2 = new Intl.DateTimeFormat(locale, options);
+    if (dateFormatters.size > 32) dateFormatters.clear();
+    dateFormatters.set(cacheKey, fmt2);
+  }
+  return fmt2.format(value);
+}
+function clockTime(ms) {
+  return formatDateCached(ms, "hm", { hour: "numeric", minute: "2-digit" });
+}
+function dayLabel(ms) {
+  const date = new Date(ms);
+  const today = /* @__PURE__ */ new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  return sameDay ? t("Today {time}", { time: clock(ms) }) : `${formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" })} ${clock(ms)}`;
+}
+function clockLabel(time, now3 = Date.now()) {
+  const date = new Date(time);
+  const days = daysBefore(date, now3);
+  const stamp = clock(time);
+  if (days === 0) return t("Today {time}", { time: stamp });
+  if (days === 1) return t("Yesterday {time}", { time: stamp });
+  const sameYear = date.getFullYear() === new Date(now3).getFullYear();
+  const day = sameYear ? formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" }) : formatDateCached(date, "wmdy", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
+  return `${day} ${stamp}`;
+}
+function messageClock(time, now3 = Date.now()) {
+  return daysBefore(new Date(time), now3) === 0 ? clock(time) : clockLabel(time, now3);
+}
+function relativeShort(ms) {
+  const diff = Math.max(0, Date.now() - ms);
+  if (diff < 6e4) return t("just now");
+  if (diff < 36e5) return t("{n} min", { n: Math.floor(diff / 6e4) });
+  if (diff < 864e5) return t("{n} h", { n: Math.floor(diff / 36e5) });
+  if (diff < 30 * 864e5) return t("{n} d", { n: Math.floor(diff / 864e5) });
+  return formatDateCached(ms, "md", { month: "short", day: "numeric" });
+}
+function elapsedLabel(ms) {
+  const total = Math.max(0, Math.floor(ms / 1e3));
+  const hours = Math.floor(total / 3600);
+  return `${hours > 0 ? `${hours}h ` : ""}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ""}${total % 60}s`;
+}
+function reminderPrompts(text) {
+  const one = /^reminder_prompt_json: (.*)$/m.exec(text);
+  const batch = /^reminders_json: (.*)$/m.exec(text);
+  try {
+    const prompts = [...one ? [JSON.parse(one[1])] : [], ...batch ? JSON.parse(batch[1]).map((entry) => entry.reminder_prompt) : []];
+    return prompts.filter((prompt) => typeof prompt === "string" && prompt.trim() !== "");
+  } catch {
+    return [];
+  }
+}
+function latestMemoryChange(news, ids) {
+  const at2 = (id) => news?.[id]?.seen ? news[id].at ?? 0 : 0;
+  return ids.reduce((best, id) => at2(id) > at2(best) ? id : best, ids[0] ?? null);
+}
+function summaryBlocks(text) {
+  const blocks2 = [];
+  let paragraph = [];
+  const flush = () => {
+    if (paragraph.length > 0) blocks2.push({ kind: "p", text: paragraph.join(" ") });
+    paragraph = [];
+  };
+  for (const raw of String(text ?? "").split("\n")) {
+    const line = raw.trim().replace(/\*\*|__/g, "");
+    const heading = /^#{1,6}\s+(.+)$/.exec(line);
+    if (heading) {
+      flush();
+      blocks2.push({ kind: "h", text: heading[1].trim() });
+    } else if (line === "") {
+      flush();
+    } else {
+      paragraph.push(line.replace(/^[-*•]\s+/, ""));
+    }
+  }
+  flush();
+  return blocks2;
+}
+function isHiddenTurn(roster, sessionId, turn) {
+  if (sessionId === void 0 || turn === void 0) return false;
+  return (roster.exchangeTurns[sessionId] ?? []).includes(turn);
+}
+function toolArgs(root) {
+  if (typeof root.args?.text === "function") {
+    return { text: (key) => root.args.text(key) ?? void 0, value: (key) => typeof root.args.value === "function" ? root.args.value(key) : void 0 };
+  }
+  let parsed;
+  const object = () => {
+    if (parsed === void 0) {
+      try {
+        parsed = JSON.parse(root.argsRaw ?? root.call?.argsRaw ?? "");
+      } catch {
+        parsed = null;
+      }
+      if (typeof parsed !== "object" || Array.isArray(parsed)) parsed = null;
+    }
+    return parsed;
+  };
+  return {
+    text: (key) => {
+      const value = object()?.[key];
+      return typeof value === "string" ? value : void 0;
+    },
+    value: (key) => object()?.[key]
+  };
+}
+function relaysBefore(contexts, steps, step) {
+  const index = steps.findIndex((entry) => entry?.step === step?.step);
+  if (index === -1) return [];
+  let prev = -Infinity;
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    if (stepShows(steps[cursor])) {
+      prev = steps[cursor].time;
+      break;
+    }
+  }
+  return (contexts ?? []).filter((data) => isRelayContext(data) && typeof data.time === "number" && data.time >= prev && data.time < step.time);
+}
+function commRunOf(order, peers, turn, hiddenTurns = []) {
+  const turns2 = [];
+  for (const entry of order) {
+    const peer = peers[entry];
+    const hidden = hiddenTurns.includes(entry);
+    if (hidden && peer === void 0) continue;
+    turns2.push({ turn: entry, peer, hidden });
+  }
+  const at2 = turns2.findIndex((entry) => entry.turn === turn);
+  if (at2 === -1 || turns2[at2].peer === void 0) return null;
+  const previous = turns2[at2 - 1];
+  if (previous?.peer !== void 0 && previous.hidden) return "folded";
+  let count = 0;
+  const peerIds = [];
+  for (let index = at2; index < turns2.length; index += 1) {
+    const entry = turns2[index];
+    if (entry.peer === void 0 || index > at2 && !turns2[index - 1].hidden) break;
+    count += entry.hidden ? 2 : 1;
+    if (!peerIds.includes(entry.peer)) peerIds.push(entry.peer);
+  }
+  return { count, peerIds };
+}
+function turnOutlineOf(list, id) {
+  return list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline;
+}
+function previewOf(list, id, hiddenTurns = []) {
+  const outline2 = turnOutlineOf(list, id);
+  if (!Array.isArray(outline2)) return "";
+  for (let index = outline2.length - 1; index >= 0; index -= 1) {
+    const entry = outline2[index];
+    if (hiddenTurns.includes(entry.turn)) continue;
+    const text = entry.response || entry.prompt || "";
+    if (text !== "") return stripHeader(text).replace(/\s+/g, " ").trim();
+  }
+  return "";
+}
+function usageOf(list, ids) {
+  let input = 0;
+  let cacheRead = 0;
+  let output = 0;
+  for (const id of ids) {
+    const usage = list.projectionsBySession?.[id]?.values?.tokenUsage;
+    if (!usage) continue;
+    input += (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    cacheRead += usage.cacheReadTokens ?? 0;
+    output += usage.outputTokens ?? 0;
+  }
+  if (input + output === 0) return "";
+  const hit = input > 0 ? Math.round(cacheRead / input * 100) : 0;
+  return t("{tokens} tok · Cache hit {hit}%", { tokens: formatTokens(input + output), hit });
+}
+function percentText(part, whole2) {
+  if (part >= whole2) return "100";
+  for (let places = 0; places < 3; places += 1) {
+    const text = (part / whole2 * 100).toFixed(places);
+    if (Number(text) < 100) return text;
+  }
+  return "99.99";
+}
+function runStatsOf(values) {
+  const stats = values?.sessionStats;
+  const usage = values?.tokenUsage;
+  const pressure = values?.contextPressure;
+  const shown = [];
+  if (stats?.turns > 0) shown.push({ key: "turns", text: stats.turns === 1 ? t("1 turn") : t("{count} turns", { count: stats.turns }) });
+  if (stats?.decodeMs > 0 && stats.decodeTokens > 0) {
+    const speed = stats.decodeTokens / (stats.decodeMs / 1e3);
+    shown.push({ key: "speed", text: t("{speed} tok/s", { speed: speed >= 10 ? Math.round(speed) : Math.round(speed * 10) / 10 }) });
+  }
+  const prompt = (usage?.uncachedInputTokens ?? 0) + (usage?.cacheReadTokens ?? 0) + (usage?.cacheWriteTokens ?? 0);
+  if (prompt > 0) shown.push({ key: "cache", text: t("Cache hit {hit}%", { hit: percentText(usage.cacheReadTokens ?? 0, prompt) }) });
+  const used = pressure?.projectedTokens ?? pressure?.pressureTokens;
+  if (Number.isFinite(used) && pressure.contextWindow > 0) {
+    shown.push({
+      key: "context",
+      text: t("Context {percent}%", { percent: Math.min(100, Math.round(used / pressure.contextWindow * 100)) }),
+      title: t("{used} of {total} tokens of context in use", { used: formatTokens(used), total: formatTokens(pressure.contextWindow) })
+    });
+  }
+  return shown;
+}
+var MENTION_ORIGIN, DRIVE_BACKSLASH_PATH, isEscaped, lineEnd, isBlankLine, MAX_DATE_MS, dateFormatters, clock, midnight, daysBefore, contentText, HEADER, currentPart, stripHeader, toolName, RELAY_ROLES, isRelayContext, stepShows, stepHasReasoning, relayPart, formatTokens;
+var init_text = __esm({
+  "src/client/text.js"() {
+    init_i18n();
+    init_mentions();
+    init_assistant_text();
+    MENTION_ORIGIN = "https://bots.local/";
+    DRIVE_BACKSLASH_PATH = /^[A-Za-z]:\\/;
+    isEscaped = (text, index) => {
+      let slashes = 0;
+      for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) slashes += 1;
+      return (slashes & 1) === 1;
+    };
+    lineEnd = (text, from) => {
+      const nl = text.indexOf("\n", from);
+      return nl === -1 ? text.length : nl + 1;
+    };
+    isBlankLine = (text, start, end) => /^[ \t]*\r?\n?$/.test(text.slice(start, end));
+    MAX_DATE_MS = 864e13;
+    dateFormatters = /* @__PURE__ */ new Map();
+    clock = clockTime;
+    midnight = (value) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
+    daysBefore = (date, now3) => Math.round((midnight(new Date(now3)) - midnight(date)) / 864e5);
+    contentText = (content) => (content ?? []).filter((block) => block?.type === "text").map((block) => typeof block.text === "string" ? stripToolCallTags(block.text) : "").join("\n");
+    HEADER = /^\[(Message from|Reply from|Work(?:\s+#W\d+)?(?:\s+from|\s+completed\s+by|\s+cancelled\s+by|\s+·)|Note from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/;
+    currentPart = (bot) => bot.sessionId ?? bot.id;
+    stripHeader = (text) => text.replace(HEADER, "");
+    toolName = (root) => root.name || root.call?.name;
+    RELAY_ROLES = /* @__PURE__ */ new Set(["request", "reply", "stopped", "ask_back", "answer"]);
+    isRelayContext = (data) => {
+      const source = data?.source;
+      if (source === null || typeof source !== "object" || source.kind !== "bot" || source.handoff === true) return false;
+      if (source.deferred === true || source.resumed === true || source.retried === true || source.silent === true) return false;
+      return RELAY_ROLES.has(source.role) && typeof source.senderSessionId === "string";
+    };
+    stepShows = (step) => (step?.blocks ?? []).some((block) => {
+      if (block === void 0 || block.kind === "tool-call") return false;
+      return block.kind === "text" || block.kind === "reasoning" ? String(block.text ?? "").trim() !== "" : true;
+    });
+    stepHasReasoning = (step) => (step?.blocks ?? []).some((block) => block?.kind === "reasoning" && String(block.text ?? "").trim() !== "");
+    relayPart = (data, groupPart) => groupPart === void 0 || (stepHasReasoning(data) ? groupPart === "reasoning" : groupPart === "response");
+    formatTokens = (count) => count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count);
+  }
+});
+
+// src/client/new-part-syntax.js
+function parseNewPartLine(line) {
+  const trimmed2 = String(line ?? "").trim();
+  if (!trimmed2.startsWith("/")) return null;
+  const gap = trimmed2.search(/\s/);
+  const token = gap === -1 ? trimmed2 : trimmed2.slice(0, gap);
+  const rawName = token.slice(1);
+  if (rawName === "") return null;
+  const lower = rawName.toLowerCase();
+  const isCanonical = lower === "new-part";
+  const isAlias = !isCanonical && NEW_PART_ALIASES.some((alias) => alias.toLowerCase() === lower);
+  if (!isCanonical && !isAlias) return null;
+  const args = gap === -1 ? "" : trimmed2.slice(gap + 1);
+  return { token, args, bare: args.trim() === "", isAlias };
+}
+var NEW_PART_ALIASES;
+var init_new_part_syntax = __esm({
+  "src/client/new-part-syntax.js"() {
+    NEW_PART_ALIASES = Object.freeze(["换段", "新的一段", "换到新的一段"]);
+  }
+});
+
+// src/client/new-part-model.js
+var new_part_model_exports = {};
+__export(new_part_model_exports, {
+  NEW_PART_ALIASES: () => NEW_PART_ALIASES,
+  NEW_PART_SOURCE: () => NEW_PART_SOURCE,
+  formatGroupNewPartOutcome: () => formatGroupNewPartOutcome,
+  matchNewPartClaim: () => matchNewPartClaim,
+  matchNewPartEnter: () => matchNewPartEnter,
+  matchNewPartSpace: () => matchNewPartSpace,
+  newPartQueryMatches: () => newPartQueryMatches,
+  newPartSurface: () => newPartSurface,
+  parseGroupNewPartArgs: () => parseGroupNewPartArgs,
+  parseNewPartLine: () => parseNewPartLine,
+  resolveNewPartCommand: () => resolveNewPartCommand,
+  runGroupNewPart: () => runGroupNewPart,
+  submitNewPart: () => submitNewPart
+});
+function joinNames2(entries2) {
+  const names = entries2.map((entry) => typeof entry === "string" ? entry : entry?.name).filter(Boolean);
+  const sep = CJK_LIST_LOCALES.has(language()) ? "、" : ", ";
+  return names.join(sep);
+}
+function newPartSurface(roster, sessionId) {
+  if (!roster?.ready) return "unknown";
+  if (roster.roomsById?.[sessionId]) return "group";
+  if (roster.byId?.[sessionId]) return "bot";
+  return "other";
+}
+function stripSpans(text, spans) {
+  if (spans.length === 0) return text;
+  let out = "";
+  let cursor = 0;
+  for (const span of spans) {
+    out += `${text.slice(cursor, span.start)} `;
+    cursor = span.end;
+  }
+  return out + text.slice(cursor);
+}
+function parseGroupNewPartArgs(args, room2, roster) {
+  const trimmed2 = String(args ?? "").trim();
+  if (trimmed2 === "") return { ok: true, botIds: void 0, all: true };
+  const memberIds = new Set(room2?.members ?? []);
+  const allBots = [];
+  const seenBot = /* @__PURE__ */ new Set();
+  for (const bot of [...roster?.bots ?? [], ...(room2?.members ?? []).map((id) => roster?.byId?.[id])]) {
+    if (!bot || seenBot.has(bot.id)) continue;
+    seenBot.add(bot.id);
+    allBots.push(bot);
+  }
+  const spans = mentionSpans(trimmed2, allBots);
+  const remainder = stripSpans(trimmed2, spans);
+  const leftover = remainder.replace(/[\s,，、;；]+/g, " ").trim();
+  const unknown = [];
+  const seenUnknown = /* @__PURE__ */ new Set();
+  const addUnknown = (name) => {
+    if (!name || seenUnknown.has(name)) return;
+    seenUnknown.add(name);
+    unknown.push(name);
+  };
+  for (const span of spans) {
+    if (span.bot && !memberIds.has(span.bot.id)) addUnknown(span.bot.name);
+  }
+  if (leftover !== "") {
+    const extraTokens = leftover.split(/\s+/).filter(Boolean);
+    if (!extraTokens.every((token) => token.startsWith("@") && token.length > 1)) {
+      return { ok: false, error: "invalid-args" };
+    }
+    for (const token of extraTokens) addUnknown(token.slice(1));
+  }
+  if (unknown.length > 0) return { ok: false, error: "unknown-member", unknown };
+  if (spans.length === 0) return { ok: false, error: "invalid-args" };
+  if (spans.some((span) => span.all === true)) return { ok: true, botIds: void 0, all: true };
+  const botIds = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const span of spans) {
+    if (!span.bot || seen.has(span.bot.id)) continue;
+    seen.add(span.bot.id);
+    botIds.push(span.bot.id);
+  }
+  if (botIds.length === 0) return { ok: false, error: "invalid-args" };
+  return { ok: true, botIds, all: false };
+}
+function formatGroupNewPartOutcome(result) {
+  const switched = Array.isArray(result?.switched) ? result.switched : [];
+  const alreadyClean = Array.isArray(result?.alreadyClean) ? result.alreadyClean : [];
+  const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
+  const busySkipped = skipped.filter((entry) => entry?.reason !== "failed");
+  const failedSkipped = skipped.filter((entry) => entry?.reason === "failed");
+  if (switched.length > 0 && skipped.length === 0) {
+    return {
+      tone: "success",
+      text: t("Started a clean part for {names}", { names: joinNames2(switched) })
+    };
+  }
+  if (switched.length > 0 && skipped.length > 0) {
+    if (busySkipped.length > 0 && failedSkipped.length > 0) {
+      return {
+        tone: "warn",
+        text: t("Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}", {
+          switched: joinNames2(switched),
+          busy: joinNames2(busySkipped),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
+    if (busySkipped.length === 0) {
+      return {
+        tone: "warn",
+        text: t("Started a clean part for {switched}; could not switch: {failed}", {
+          switched: joinNames2(switched),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
+    return {
+      tone: "warn",
+      text: t("Started a clean part for {switched}; skipped busy: {busy}", {
+        switched: joinNames2(switched),
+        busy: joinNames2(busySkipped)
+      })
+    };
+  }
+  if (alreadyClean.length > 0 && skipped.length > 0) {
+    if (busySkipped.length > 0 && failedSkipped.length > 0) {
+      return {
+        tone: "warn",
+        text: t("{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}", {
+          clean: joinNames2(alreadyClean),
+          busy: joinNames2(busySkipped),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
+    if (busySkipped.length === 0) {
+      return {
+        tone: "warn",
+        text: t("{clean} already in a clean part; could not switch: {failed}", {
+          clean: joinNames2(alreadyClean),
+          failed: joinNames2(failedSkipped)
+        })
+      };
+    }
+    return {
+      tone: "warn",
+      text: t("{clean} already in a clean part; skipped busy: {busy}", {
+        clean: joinNames2(alreadyClean),
+        busy: joinNames2(busySkipped)
+      })
+    };
+  }
+  if (alreadyClean.length > 0) {
+    if (alreadyClean.length === 1) {
+      return {
+        tone: "info",
+        text: t("{name} is already in a clean part", { name: alreadyClean[0].name })
+      };
+    }
+    return {
+      tone: "info",
+      text: t("{names} are already in a clean part", { names: joinNames2(alreadyClean) })
+    };
+  }
+  if (busySkipped.length > 0 && failedSkipped.length > 0) {
+    return {
+      tone: "error",
+      text: t("Wait for busy Bots: {busy}; could not switch: {failed}", {
+        busy: joinNames2(busySkipped),
+        failed: joinNames2(failedSkipped)
+      })
+    };
+  }
+  if (failedSkipped.length > 0) {
+    return {
+      tone: "error",
+      text: t("Could not start a new part for {names}", { names: joinNames2(failedSkipped) })
+    };
+  }
+  if (busySkipped.length > 0) {
+    if (busySkipped.length === 1) {
+      return {
+        tone: "error",
+        text: t("Wait for {name} to finish before starting a new part", { name: busySkipped[0].name })
+      };
+    }
+    return {
+      tone: "error",
+      text: t("Wait for busy Bots to finish before starting a new part: {names}", { names: joinNames2(busySkipped) })
+    };
+  }
+  return {
+    tone: "error",
+    text: t(UNAVAILABLE_REFUSAL)
+  };
+}
+async function runGroupNewPart({ room: room2, actions, botIds }) {
+  if (!room2 || typeof actions?.groupNewPart !== "function") return void 0;
+  const result = await actions.groupNewPart(room2.id, botIds === void 0 ? void 0 : { botIds });
+  const outcome = formatGroupNewPartOutcome(result);
+  if (outcome.tone === "error") {
+    const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
+    const hasBusy = skipped.some((entry) => entry?.reason !== "failed");
+    throw Object.assign(new Error(outcome.text), { code: hasBusy ? "bot/busy" : "bot/unavailable", result });
+  }
+  actions.notice?.(outcome.text, { tone: outcome.tone });
+  return { result, outcome };
+}
+function liveRoster2(roster) {
+  if (typeof roster?.getSnapshot === "function" && typeof roster?.subscribe === "function") return roster;
+  return void 0;
+}
+function readRoster2(roster) {
+  return typeof roster?.getSnapshot === "function" ? roster.getSnapshot() : roster;
+}
+function abortError2(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  return new Error("slash adjudication aborted");
+}
+function whenRosterReady2(roster, signal) {
+  const current2 = readRoster2(roster);
+  if (current2?.ready) return Promise.resolve(current2);
+  const live = liveRoster2(roster);
+  if (!live) return Promise.reject(new Error(t(LOADING_REFUSAL2)));
+  return new Promise((resolve2, reject) => {
+    if (signal?.aborted) {
+      reject(abortError2(signal));
+      return;
+    }
+    let gate = true;
+    let off = () => {
+    };
+    const stop = () => {
+      off();
+      off = () => {
+      };
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = () => {
+      const next = live.getSnapshot();
+      if (!next?.ready) return;
+      stop();
+      resolve2(next);
+    };
+    const onAbort = () => {
+      stop();
+      reject(abortError2(signal));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    off = live.subscribe(() => {
+      if (!gate) finish();
+    });
+    gate = false;
+    finish();
+  });
+}
+function resolveNewPartCommand(roster, sessionId, parsed, envelope2 = {}) {
+  const surface = newPartSurface(roster, sessionId);
+  if (surface === "other") return void 0;
+  if (surface !== "bot" && surface !== "group") throw new Error(t(LOADING_REFUSAL2));
+  if ((envelope2.attachments ?? 0) > 0 || (envelope2.quotes ?? 0) > 0) {
+    throw new Error(t(ATTACHMENT_REFUSAL2));
+  }
+  if (surface === "bot") {
+    const bot = roster.byId?.[sessionId];
+    if (!bot || currentPart(bot) !== sessionId) throw new Error(t(OLDER_PART_REFUSAL));
+    if (!parsed.bare) throw new Error(t(DM_ARGS_REFUSAL));
+    return { kind: "bot", bot, sessionId };
+  }
+  const room2 = roster.roomsById?.[sessionId];
+  if (!room2 || currentPart(room2) !== sessionId) throw new Error(t(OLDER_PART_REFUSAL));
+  const parsedArgs = parseGroupNewPartArgs(parsed.args, room2, roster);
+  if (!parsedArgs.ok) {
+    if (parsedArgs.error === "unknown-member") {
+      throw new Error(t("Unknown group member: {names}", { names: joinNames2(parsedArgs.unknown) }));
+    }
+    throw new Error(t(GROUP_ARGS_REFUSAL));
+  }
+  return { kind: "group", room: room2, sessionId, botIds: parsedArgs.botIds };
+}
+function newPartQueryMatches(query) {
+  const needle = String(query ?? "").trim().toLowerCase();
+  if (needle === "") return true;
+  if ("new-part".includes(needle)) return true;
+  if (t("Start a new part").toLowerCase().includes(needle)) return true;
+  return NEW_PART_ALIASES.some((alias) => alias.toLowerCase().includes(needle));
+}
+function matchNewPartSpace(roster, sessionId, token) {
+  const parsed = parseNewPartLine(token);
+  if (!parsed || !parsed.bare) return void 0;
+  const snap = readRoster2(roster);
+  if (!snap?.ready) return void 0;
+  const surface = newPartSurface(snap, sessionId);
+  if (surface !== "bot" && surface !== "group") return void 0;
+  const entry = surface === "group" ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId];
+  if (!entry || currentPart(entry) !== sessionId) return void 0;
+  return { claim: true, surface, token: `${parsed.token} ` };
+}
+async function matchNewPartClaim(roster, sessionId, token, signal) {
+  const parsed = parseNewPartLine(token);
+  if (!parsed || !parsed.bare) return void 0;
+  const snap = readRoster2(roster)?.ready ? readRoster2(roster) : await whenRosterReady2(roster, signal);
+  const surface = newPartSurface(snap, sessionId);
+  if (surface !== "bot" && surface !== "group") return void 0;
+  const entry = surface === "group" ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId];
+  if (!entry || currentPart(entry) !== sessionId) return void 0;
+  return { surface, token: `${parsed.token} ` };
+}
+async function matchNewPartEnter(roster, sessionId, line, envelope2, signal) {
+  const parsed = parseNewPartLine(line);
+  if (!parsed) return void 0;
+  const attachments = envelope2?.attachments ?? 0;
+  const quotes = envelope2?.quotes ?? 0;
+  const snap = readRoster2(roster)?.ready ? readRoster2(roster) : await whenRosterReady2(roster, signal);
+  const resolved = resolveNewPartCommand(snap, sessionId, parsed, { attachments, quotes });
+  if (resolved === void 0) return void 0;
+  return { claim: true, resolved };
+}
+async function submitNewPart({ roster, sessionId, line, args, attachments = [], quotes = 0, actions }) {
+  const parsed = line !== void 0 ? parseNewPartLine(line) : { token: "/new-part", args: String(args ?? ""), bare: String(args ?? "").trim() === "", isAlias: false };
+  if (!parsed) throw new Error(t(UNAVAILABLE_REFUSAL));
+  const snap = readRoster2(roster);
+  const resolved = resolveNewPartCommand(snap, sessionId, parsed, {
+    attachments: Array.isArray(attachments) ? attachments.length : Number(attachments) || 0,
+    quotes
+  });
+  if (resolved === void 0) throw new Error(t(CHAT_GONE_REFUSAL));
+  if (resolved.kind === "bot") {
+    if (typeof actions?.newPart !== "function") throw new Error(t(UNAVAILABLE_REFUSAL));
+    await actions.newPart(resolved.bot.id, sessionId, { manual: true, clean: true });
+    return { kind: "success" };
+  }
+  if (typeof actions?.groupNewPart !== "function") throw new Error(t(UNAVAILABLE_REFUSAL));
+  await runGroupNewPart({ room: resolved.room, actions, botIds: resolved.botIds });
+  return { kind: "success" };
+}
+var NEW_PART_SOURCE, LOADING_REFUSAL2, ATTACHMENT_REFUSAL2, OLDER_PART_REFUSAL, DM_ARGS_REFUSAL, GROUP_ARGS_REFUSAL, CHAT_GONE_REFUSAL, UNAVAILABLE_REFUSAL, CJK_LIST_LOCALES;
+var init_new_part_model = __esm({
+  "src/client/new-part-model.js"() {
+    init_text();
+    init_i18n();
+    init_mentions();
+    init_new_part_syntax();
+    NEW_PART_SOURCE = "ds-bot-new-part";
+    LOADING_REFUSAL2 = "DS Bot is still loading this chat.";
+    ATTACHMENT_REFUSAL2 = "/new-part does not take attachments.";
+    OLDER_PART_REFUSAL = "Open the current part to start a new part.";
+    DM_ARGS_REFUSAL = "Use /new-part with no arguments in a direct chat.";
+    GROUP_ARGS_REFUSAL = "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.";
+    CHAT_GONE_REFUSAL = "This chat is no longer available.";
+    UNAVAILABLE_REFUSAL = "Could not start a new part right now";
+    CJK_LIST_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja"]);
+  }
+});
+
+// src/client/index.js
+var index_exports = {};
+__export(index_exports, {
+  apply: () => apply,
+  inject: () => inject
+});
+module.exports = __toCommonJS(index_exports);
 
 // src/client/diagnostics.js
+init_i18n();
 var MAX = 30;
 var REPEAT_MS = 5 * 60 * 1e3;
 var entries = [];
@@ -26616,6 +27626,7 @@ ${REST_NOTE}`);
 }
 
 // src/client/api.js
+init_i18n();
 var ROUTE = "api/bot";
 var REFUSALS = /* @__PURE__ */ new Set(["bot/refused", "bot/invalid", "bot/read-only", "bot/not-found", "bot/browser-off"]);
 var call = async (endpoint, payload, signal) => {
@@ -27381,618 +28392,8 @@ function writeSidebar(value, storage = globalThis.localStorage) {
   }
 }
 
-// src/shared/mentions.js
-var ALL_WORDS = ["all", "everyone", "所有人", "全体"];
-var USER_NAMES = ["user", "you"];
-var speakerOf = (line) => line.botId !== void 0 && USER_NAMES.includes(String(line.who ?? "").trim().toLowerCase()) ? `Bot "${line.who}"` : line.who;
-var isWordAscii = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 45;
-var isGoesOnAt = (text, pos) => {
-  if (pos >= text.length) return false;
-  const c = text.charCodeAt(pos);
-  if (isWordAscii(c) || c === 47 || c === 92) return true;
-  if (c === 46 && pos + 1 < text.length) return isWordAscii(text.charCodeAt(pos + 1));
-  return false;
-};
-var isAddressBefore = (c) => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c === 95 || c === 46 || c === 47;
-var LITERAL = /```[\s\S]*?(?:```|$)|`[^`\n]*`|\[[^\]\n]*\]\([^)\s]*(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\)/g;
-var ALL_ENTRIES = ALL_WORDS.map((word) => ({ word, lower: word.toLowerCase(), len: word.length, first: word.toLowerCase().charCodeAt(0) }));
-var asciiLower = (c) => c >= 65 && c <= 90 ? c + 32 : c;
-var fitsAtLower = (text, at2, lower, len2, first) => {
-  if (at2 + len2 > text.length) return false;
-  const c0 = text.charCodeAt(at2);
-  if (c0 < 128 && first < 128 && asciiLower(c0) !== first) return false;
-  if (isGoesOnAt(text, at2 + len2)) return false;
-  return text.slice(at2, at2 + len2).toLowerCase() === lower;
-};
-var overlaps = (spans, start, end) => spans.some((span) => start < span.end && span.start < end);
-var sortedBotsCache = /* @__PURE__ */ new WeakMap();
-function sortedBotEntries(bots) {
-  if (!Array.isArray(bots) || bots.length === 0) return [];
-  const cached = sortedBotsCache.get(bots);
-  if (cached !== void 0 && cached.sourceLen === bots.length) {
-    let valid = true;
-    const entries3 = cached.entries;
-    if (cached.validCount === bots.length) {
-      for (let i = 0; i < entries3.length; i += 1) {
-        const entry = entries3[i];
-        if (bots[entry.index] !== entry.bot || entry.bot?.name !== entry.name) {
-          valid = false;
-          break;
-        }
-      }
-      if (valid) return entries3;
-    }
-  }
-  const entries2 = [];
-  for (let i = 0; i < bots.length; i += 1) {
-    const bot = bots[i];
-    const name = bot?.name;
-    if (!name) continue;
-    const lower = name.toLowerCase();
-    entries2.push({ bot, name, lower, len: name.length, first: lower.charCodeAt(0), index: i });
-  }
-  entries2.sort((a, b2) => b2.len - a.len);
-  sortedBotsCache.set(bots, { sourceLen: bots.length, validCount: entries2.length, entries: entries2 });
-  return entries2;
-}
-function nameProblem(name) {
-  const text = String(name ?? "").trim();
-  if (text === "") return "A Bot needs a name";
-  if (/[@`\r\n]/.test(text)) return "A Bot name cannot contain @, ` or a line break";
-  if (ALL_WORDS.includes(text.toLowerCase())) return `"${text}" calls everyone in a group, so it cannot be a Bot name`;
-  if (USER_NAMES.includes(text.toLowerCase())) return `"${text}" stands for the user in a chat, so it cannot be a Bot name`;
-  return void 0;
-}
-function referenceSpans(text, labels2 = []) {
-  if (!labels2 || labels2.length === 0 || text.indexOf("@") === -1) return [];
-  const spans = [];
-  for (const label of [...labels2].sort((a, b2) => b2.length - a.length)) {
-    const mention = `@${label}`;
-    for (let at2 = text.indexOf(mention); at2 !== -1; at2 = text.indexOf(mention, at2 + 1)) {
-      const end = at2 + mention.length;
-      if (at2 > 0 && isAddressBefore(text.charCodeAt(at2 - 1)) || isGoesOnAt(text, end) || overlaps(spans, at2, end)) continue;
-      spans.push({ start: at2, end, label });
-      break;
-    }
-  }
-  return spans.sort((a, b2) => a.start - b2.start);
-}
-function mentionSpans(text, bots, { references = [] } = {}) {
-  const value = String(text ?? "");
-  let at2 = value.indexOf("@");
-  if (at2 === -1) return [];
-  const skip = [];
-  if (value.indexOf("`") !== -1 || value.indexOf("](") !== -1) {
-    LITERAL.lastIndex = 0;
-    for (let match = LITERAL.exec(value); match !== null; match = LITERAL.exec(value)) {
-      skip.push({ start: match.index, end: match.index + match[0].length });
-    }
-  }
-  if (references.length > 0) {
-    const refs = referenceSpans(value, references);
-    for (let i = 0; i < refs.length; i += 1) skip.push(refs[i]);
-    if (skip.length > 1) skip.sort((a, b2) => a.start - b2.start);
-  }
-  const byLength = sortedBotEntries(bots);
-  const spans = [];
-  let skipIdx = 0;
-  for (; at2 !== -1; at2 = value.indexOf("@", at2 + 1)) {
-    if (at2 > 0 && isAddressBefore(value.charCodeAt(at2 - 1))) continue;
-    while (skipIdx < skip.length && skip[skipIdx].end <= at2) skipIdx += 1;
-    if (skipIdx < skip.length && skip[skipIdx].start <= at2) {
-      at2 = skip[skipIdx].end - 1;
-      continue;
-    }
-    let bot;
-    for (let i = 0; i < byLength.length; i += 1) {
-      const c = byLength[i];
-      if (fitsAtLower(value, at2 + 1, c.lower, c.len, c.first)) {
-        bot = c.bot;
-        break;
-      }
-    }
-    let all;
-    if (!bot) {
-      for (let i = 0; i < ALL_ENTRIES.length; i += 1) {
-        const entry = ALL_ENTRIES[i];
-        if (fitsAtLower(value, at2 + 1, entry.lower, entry.len, entry.first)) {
-          all = entry.word;
-          break;
-        }
-      }
-    }
-    if (!bot && !all) continue;
-    const end = at2 + 1 + (bot ? bot.name.length : all.length);
-    spans.push(bot ? { start: at2, end, bot } : { start: at2, end, all: true });
-    at2 = end - 1;
-  }
-  return spans;
-}
-function historicalMentionSpans(text, bots, time, options) {
-  if (!Number.isFinite(time)) return mentionSpans(text, bots, options);
-  const names = [];
-  for (const bot of bots) {
-    if (!bot || Number.isFinite(bot.createdAt) && bot.createdAt > time) continue;
-    const prior = bot.mentionNames?.find((entry) => time < entry.until);
-    names.push(prior ? { name: prior.name, bot } : { name: bot.name, bot });
-  }
-  return mentionSpans(text, names, options).map((span) => span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span);
-}
-var captureMentionRefs = (text, bots, options) => mentionSpans(text, bots, options).flatMap(({ start, end, bot }) => bot ? [{ start, end, botId: bot.id }] : []);
-var sliceMentionRefs = (refs, start, end) => refs?.flatMap((ref) => ref.start >= start && ref.end <= end ? [{ ...ref, start: ref.start - start, end: ref.end - start }] : []);
-function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) {
-  if (refs === void 0) return historicalMentionSpans(text, bots, time, { references });
-  const skip = referenceSpans(text, references);
-  return refs.flatMap(({ start, end, botId }) => {
-    if (end > text.length || text[start] !== "@" || overlaps(skip, start, end)) return [];
-    const bot = bots.find((item) => item?.id === botId);
-    return bot ? [{ start, end, bot, renamed: true }] : [];
-  });
-}
-
-// src/shared/assistant-text.js
-var DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i;
-var DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i;
-var DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i;
-var DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi;
-var DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi;
-var stripLongNote = (text) => typeof text === "string" ? text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, "") : "";
-var stripToolCallTags = (text) => {
-  const value = String(text ?? "");
-  if (!DSML_CLOSING_TAG.test(value)) return value;
-  return value.replace(DSML_EDGE_TOP, "").replace(DSML_EDGE_END, "").replace(DSML_TAG_LINE, "").replace(DSML_TAG_INLINE, (match, offset, whole2) => {
-    const before = offset > 0 ? whole2[offset - 1] : "";
-    const after = whole2[offset + match.length] ?? "";
-    return before && after && !/\s/.test(before) && !/\s/.test(after) ? " " : "";
-  });
-};
-
-// src/client/text.js
-var MENTION_ORIGIN = "https://bots.local/";
-function linkMentions(text, bots, selfId, time, refs) {
-  if (!text || !text.includes("@")) return text;
-  let out = "";
-  let cursor = 0;
-  for (const span of resolvedMentionSpans(text, bots, time, { refs })) {
-    if (!span.bot || span.bot.id === selfId) continue;
-    const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end);
-    out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, "\\$&")}](${MENTION_ORIGIN}${span.bot.id})`;
-    cursor = span.end;
-  }
-  return cursor === 0 ? text : out + text.slice(cursor);
-}
-var DRIVE_BACKSLASH_PATH = /^[A-Za-z]:\\/;
-var isEscaped = (text, index) => {
-  let slashes = 0;
-  for (let i = index - 1; i >= 0 && text[i] === "\\"; i -= 1) slashes += 1;
-  return (slashes & 1) === 1;
-};
-var lineEnd = (text, from) => {
-  const nl = text.indexOf("\n", from);
-  return nl === -1 ? text.length : nl + 1;
-};
-var isBlankLine = (text, start, end) => /^[ \t]*\r?\n?$/.test(text.slice(start, end));
-function fenceOpen(line) {
-  const match = /^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?\n?$/.exec(line);
-  if (!match) return null;
-  const marker = match[1];
-  if (marker[0] === "`" && match[2].includes("`")) return null;
-  return { char: marker[0], length: marker.length };
-}
-function fenceClose(line, fence) {
-  const match = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*\r?\n?$/.exec(line);
-  return Boolean(match && match[1][0] === fence.char && match[1].length >= fence.length);
-}
-function findCodeSpanEnd(text, from, ticks) {
-  let i = from;
-  while (i < text.length) {
-    if (text[i] === "\n") {
-      const next = i + 1;
-      const nextEnd = lineEnd(text, next);
-      if (next < text.length && isBlankLine(text, next, nextEnd)) return -1;
-      i = next;
-      continue;
-    }
-    if (text[i] === "`") {
-      let end = i;
-      while (end < text.length && text[end] === "`") end += 1;
-      if (end - i === ticks) return end;
-      i = end;
-      continue;
-    }
-    i += 1;
-  }
-  return -1;
-}
-function skipLinkWs(text, from) {
-  let i = from;
-  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
-  if (text[i] === "\r" && text[i + 1] === "\n") i += 2;
-  else if (text[i] === "\n") i += 1;
-  else return i;
-  while (i < text.length && (text[i] === " " || text[i] === "	")) i += 1;
-  return i;
-}
-function skipOptionalTitleAndClose(text, from) {
-  let i = skipLinkWs(text, from);
-  if (i >= text.length) return -1;
-  if (text[i] === ")") return i + 1;
-  const open = text[i];
-  if (open !== '"' && open !== "'" && open !== "(") return -1;
-  if (i === from) return -1;
-  const close = open === "(" ? ")" : open;
-  i += 1;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === "\\" && i + 1 < text.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === "\n") {
-      const nextEnd = lineEnd(text, i + 1);
-      if (i + 1 < text.length && isBlankLine(text, i + 1, nextEnd)) return -1;
-      i += 1;
-      continue;
-    }
-    if (open === "(" && ch === "(") return -1;
-    if (ch === close) {
-      const after = skipLinkWs(text, i + 1);
-      return text[after] === ")" ? after + 1 : -1;
-    }
-    i += 1;
-  }
-  return -1;
-}
-function normalizeFileLinks(text) {
-  if (typeof text !== "string" || !text.includes("](") || !text.includes("\\")) return text;
-  let out = "";
-  let cursor = 0;
-  let i = 0;
-  let atLineStart = true;
-  let canIndentCode = true;
-  let fence = null;
-  while (i < text.length) {
-    if (atLineStart) {
-      const end = lineEnd(text, i);
-      const line = text.slice(i, end);
-      if (fence !== null) {
-        if (fenceClose(line, fence)) fence = null;
-        i = end;
-        canIndentCode = false;
-        continue;
-      }
-      if (isBlankLine(text, i, end)) {
-        i = end;
-        canIndentCode = true;
-        continue;
-      }
-      const opened = fenceOpen(line);
-      if (opened !== null) {
-        fence = opened;
-        i = end;
-        canIndentCode = false;
-        continue;
-      }
-      if (canIndentCode && /^(?: {4}|\t)/.test(line)) {
-        i = end;
-        continue;
-      }
-      atLineStart = false;
-      canIndentCode = false;
-    }
-    const ch = text[i];
-    if (ch === "\n") {
-      atLineStart = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "`" && !isEscaped(text, i)) {
-      let ticksEnd = i;
-      while (ticksEnd < text.length && text[ticksEnd] === "`") ticksEnd += 1;
-      const spanEnd = findCodeSpanEnd(text, ticksEnd, ticksEnd - i);
-      if (spanEnd !== -1) {
-        i = spanEnd;
-        atLineStart = text[i - 1] === "\n";
-        continue;
-      }
-      i = ticksEnd;
-      continue;
-    }
-    if (ch === "]" && text[i + 1] === "(" && !isEscaped(text, i)) {
-      const destStart = skipLinkWs(text, i + 2);
-      let destInnerStart = destStart;
-      let destInnerEnd = -1;
-      let afterDest = -1;
-      if (text[destStart] === "<") {
-        destInnerStart = destStart + 1;
-        let j = destInnerStart;
-        while (j < text.length && text[j] !== ">" && text[j] !== "\n" && text[j] !== "\r") {
-          if (text[j] === "\\" && j + 1 < text.length && !DRIVE_BACKSLASH_PATH.test(text.slice(destInnerStart, destInnerStart + 3))) {
-            j += 2;
-            continue;
-          }
-          j += 1;
-        }
-        if (text[j] === ">") {
-          destInnerEnd = j;
-          afterDest = j + 1;
-        }
-      } else {
-        const isWinDrive = DRIVE_BACKSLASH_PATH.test(text.slice(destStart, destStart + 3));
-        let j = destStart;
-        let depth = 0;
-        while (j < text.length) {
-          const c = text[j];
-          if (c === " " || c === "	" || c === "\n" || c === "\r") break;
-          if (!isWinDrive && c === "\\" && j + 1 < text.length) {
-            j += 2;
-            continue;
-          }
-          if (c === "(") depth += 1;
-          else if (c === ")") {
-            if (depth === 0) break;
-            depth -= 1;
-          }
-          j += 1;
-        }
-        if (j > destStart && depth === 0) {
-          destInnerEnd = j;
-          afterDest = j;
-        }
-      }
-      if (afterDest !== -1) {
-        const linkEnd = skipOptionalTitleAndClose(text, afterDest);
-        if (linkEnd !== -1) {
-          const dest = text.slice(destInnerStart, destInnerEnd);
-          if (DRIVE_BACKSLASH_PATH.test(dest)) {
-            out += text.slice(cursor, destInnerStart) + dest.replace(/\\/g, "/");
-            cursor = destInnerEnd;
-          }
-          i = linkEnd;
-          atLineStart = text[i - 1] === "\n";
-          continue;
-        }
-      }
-    }
-    i += 1;
-  }
-  return cursor === 0 ? text : out + text.slice(cursor);
-}
-function mentionTarget(event) {
-  const anchor = event.target instanceof Element ? event.target.closest(`a[href^="${MENTION_ORIGIN}"]`) : null;
-  return anchor ? anchor.getAttribute("href").slice(MENTION_ORIGIN.length) : null;
-}
-var MAX_DATE_MS = 864e13;
-var dateFormatters = /* @__PURE__ */ new Map();
-function formatDateCached(ms, key, options) {
-  const value = ms instanceof Date ? ms.getTime() : ms;
-  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return "Invalid Date";
-  const locale = dateLocale();
-  const cacheKey = `${locale}\0${key}`;
-  let fmt2 = dateFormatters.get(cacheKey);
-  if (fmt2 === void 0) {
-    fmt2 = new Intl.DateTimeFormat(locale, options);
-    if (dateFormatters.size > 32) dateFormatters.clear();
-    dateFormatters.set(cacheKey, fmt2);
-  }
-  return fmt2.format(value);
-}
-function clockTime(ms) {
-  return formatDateCached(ms, "hm", { hour: "numeric", minute: "2-digit" });
-}
-var clock = clockTime;
-var midnight = (value) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
-var daysBefore = (date, now3) => Math.round((midnight(new Date(now3)) - midnight(date)) / 864e5);
-function dayLabel(ms) {
-  const date = new Date(ms);
-  const today = /* @__PURE__ */ new Date();
-  const sameDay = date.toDateString() === today.toDateString();
-  return sameDay ? t("Today {time}", { time: clock(ms) }) : `${formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" })} ${clock(ms)}`;
-}
-function clockLabel(time, now3 = Date.now()) {
-  const date = new Date(time);
-  const days = daysBefore(date, now3);
-  const stamp = clock(time);
-  if (days === 0) return t("Today {time}", { time: stamp });
-  if (days === 1) return t("Yesterday {time}", { time: stamp });
-  const sameYear = date.getFullYear() === new Date(now3).getFullYear();
-  const day = sameYear ? formatDateCached(date, "wmd", { weekday: "short", month: "short", day: "numeric" }) : formatDateCached(date, "wmdy", { weekday: "short", month: "short", day: "numeric", year: "numeric" });
-  return `${day} ${stamp}`;
-}
-function messageClock(time, now3 = Date.now()) {
-  return daysBefore(new Date(time), now3) === 0 ? clock(time) : clockLabel(time, now3);
-}
-function relativeShort(ms) {
-  const diff = Math.max(0, Date.now() - ms);
-  if (diff < 6e4) return t("just now");
-  if (diff < 36e5) return t("{n} min", { n: Math.floor(diff / 6e4) });
-  if (diff < 864e5) return t("{n} h", { n: Math.floor(diff / 36e5) });
-  if (diff < 30 * 864e5) return t("{n} d", { n: Math.floor(diff / 864e5) });
-  return formatDateCached(ms, "md", { month: "short", day: "numeric" });
-}
-function elapsedLabel(ms) {
-  const total = Math.max(0, Math.floor(ms / 1e3));
-  const hours = Math.floor(total / 3600);
-  return `${hours > 0 ? `${hours}h ` : ""}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ""}${total % 60}s`;
-}
-var contentText = (content) => (content ?? []).filter((block) => block?.type === "text").map((block) => typeof block.text === "string" ? stripToolCallTags(block.text) : "").join("\n");
-var HEADER = /^\[(Message from|Reply from|Work(?:\s+#W\d+)?(?:\s+from|\s+completed\s+by|\s+cancelled\s+by|\s+·)|Note from|Stopped by|Waiting given up|Group chat|Group post from|Bot team setup|Handoff · part|Secret card)(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/;
-var currentPart = (bot) => bot.sessionId ?? bot.id;
-function reminderPrompts(text) {
-  const one = /^reminder_prompt_json: (.*)$/m.exec(text);
-  const batch = /^reminders_json: (.*)$/m.exec(text);
-  try {
-    const prompts = [...one ? [JSON.parse(one[1])] : [], ...batch ? JSON.parse(batch[1]).map((entry) => entry.reminder_prompt) : []];
-    return prompts.filter((prompt) => typeof prompt === "string" && prompt.trim() !== "");
-  } catch {
-    return [];
-  }
-}
-var stripHeader = (text) => text.replace(HEADER, "");
-function latestMemoryChange(news, ids) {
-  const at2 = (id) => news?.[id]?.seen ? news[id].at ?? 0 : 0;
-  return ids.reduce((best, id) => at2(id) > at2(best) ? id : best, ids[0] ?? null);
-}
-function summaryBlocks(text) {
-  const blocks2 = [];
-  let paragraph = [];
-  const flush = () => {
-    if (paragraph.length > 0) blocks2.push({ kind: "p", text: paragraph.join(" ") });
-    paragraph = [];
-  };
-  for (const raw of String(text ?? "").split("\n")) {
-    const line = raw.trim().replace(/\*\*|__/g, "");
-    const heading = /^#{1,6}\s+(.+)$/.exec(line);
-    if (heading) {
-      flush();
-      blocks2.push({ kind: "h", text: heading[1].trim() });
-    } else if (line === "") {
-      flush();
-    } else {
-      paragraph.push(line.replace(/^[-*•]\s+/, ""));
-    }
-  }
-  flush();
-  return blocks2;
-}
-function isHiddenTurn(roster, sessionId, turn) {
-  if (sessionId === void 0 || turn === void 0) return false;
-  return (roster.exchangeTurns[sessionId] ?? []).includes(turn);
-}
-var toolName = (root) => root.name || root.call?.name;
-function toolArgs(root) {
-  if (typeof root.args?.text === "function") {
-    return { text: (key) => root.args.text(key) ?? void 0, value: (key) => typeof root.args.value === "function" ? root.args.value(key) : void 0 };
-  }
-  let parsed;
-  const object = () => {
-    if (parsed === void 0) {
-      try {
-        parsed = JSON.parse(root.argsRaw ?? root.call?.argsRaw ?? "");
-      } catch {
-        parsed = null;
-      }
-      if (typeof parsed !== "object" || Array.isArray(parsed)) parsed = null;
-    }
-    return parsed;
-  };
-  return {
-    text: (key) => {
-      const value = object()?.[key];
-      return typeof value === "string" ? value : void 0;
-    },
-    value: (key) => object()?.[key]
-  };
-}
-var RELAY_ROLES = /* @__PURE__ */ new Set(["request", "reply", "stopped", "ask_back", "answer"]);
-var isRelayContext = (data) => {
-  const source = data?.source;
-  if (source === null || typeof source !== "object" || source.kind !== "bot" || source.handoff === true) return false;
-  if (source.deferred === true || source.resumed === true || source.retried === true || source.silent === true) return false;
-  return RELAY_ROLES.has(source.role) && typeof source.senderSessionId === "string";
-};
-var stepShows = (step) => (step?.blocks ?? []).some((block) => {
-  if (block === void 0 || block.kind === "tool-call") return false;
-  return block.kind === "text" || block.kind === "reasoning" ? String(block.text ?? "").trim() !== "" : true;
-});
-var stepHasReasoning = (step) => (step?.blocks ?? []).some((block) => block?.kind === "reasoning" && String(block.text ?? "").trim() !== "");
-var relayPart = (data, groupPart) => groupPart === void 0 || (stepHasReasoning(data) ? groupPart === "reasoning" : groupPart === "response");
-function relaysBefore(contexts, steps, step) {
-  const index = steps.findIndex((entry) => entry?.step === step?.step);
-  if (index === -1) return [];
-  let prev = -Infinity;
-  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
-    if (stepShows(steps[cursor])) {
-      prev = steps[cursor].time;
-      break;
-    }
-  }
-  return (contexts ?? []).filter((data) => isRelayContext(data) && typeof data.time === "number" && data.time >= prev && data.time < step.time);
-}
-function commRunOf(order, peers, turn, hiddenTurns = []) {
-  const turns2 = [];
-  for (const entry of order) {
-    const peer = peers[entry];
-    const hidden = hiddenTurns.includes(entry);
-    if (hidden && peer === void 0) continue;
-    turns2.push({ turn: entry, peer, hidden });
-  }
-  const at2 = turns2.findIndex((entry) => entry.turn === turn);
-  if (at2 === -1 || turns2[at2].peer === void 0) return null;
-  const previous = turns2[at2 - 1];
-  if (previous?.peer !== void 0 && previous.hidden) return "folded";
-  let count = 0;
-  const peerIds = [];
-  for (let index = at2; index < turns2.length; index += 1) {
-    const entry = turns2[index];
-    if (entry.peer === void 0 || index > at2 && !turns2[index - 1].hidden) break;
-    count += entry.hidden ? 2 : 1;
-    if (!peerIds.includes(entry.peer)) peerIds.push(entry.peer);
-  }
-  return { count, peerIds };
-}
-function turnOutlineOf(list, id) {
-  return list.projectionsBySession?.[id]?.values?.turnOutline ?? list.byId[id]?.projectionValues?.turnOutline;
-}
-function previewOf(list, id, hiddenTurns = []) {
-  const outline2 = turnOutlineOf(list, id);
-  if (!Array.isArray(outline2)) return "";
-  for (let index = outline2.length - 1; index >= 0; index -= 1) {
-    const entry = outline2[index];
-    if (hiddenTurns.includes(entry.turn)) continue;
-    const text = entry.response || entry.prompt || "";
-    if (text !== "") return stripHeader(text).replace(/\s+/g, " ").trim();
-  }
-  return "";
-}
-var formatTokens = (count) => count >= 1e6 ? `${(count / 1e6).toFixed(1)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}K` : String(count);
-function usageOf(list, ids) {
-  let input = 0;
-  let cacheRead = 0;
-  let output = 0;
-  for (const id of ids) {
-    const usage = list.projectionsBySession?.[id]?.values?.tokenUsage;
-    if (!usage) continue;
-    input += (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
-    cacheRead += usage.cacheReadTokens ?? 0;
-    output += usage.outputTokens ?? 0;
-  }
-  if (input + output === 0) return "";
-  const hit = input > 0 ? Math.round(cacheRead / input * 100) : 0;
-  return t("{tokens} tok · Cache hit {hit}%", { tokens: formatTokens(input + output), hit });
-}
-function percentText(part, whole2) {
-  if (part >= whole2) return "100";
-  for (let places = 0; places < 3; places += 1) {
-    const text = (part / whole2 * 100).toFixed(places);
-    if (Number(text) < 100) return text;
-  }
-  return "99.99";
-}
-function runStatsOf(values) {
-  const stats = values?.sessionStats;
-  const usage = values?.tokenUsage;
-  const pressure = values?.contextPressure;
-  const shown = [];
-  if (stats?.turns > 0) shown.push({ key: "turns", text: stats.turns === 1 ? t("1 turn") : t("{count} turns", { count: stats.turns }) });
-  if (stats?.decodeMs > 0 && stats.decodeTokens > 0) {
-    const speed = stats.decodeTokens / (stats.decodeMs / 1e3);
-    shown.push({ key: "speed", text: t("{speed} tok/s", { speed: speed >= 10 ? Math.round(speed) : Math.round(speed * 10) / 10 }) });
-  }
-  const prompt = (usage?.uncachedInputTokens ?? 0) + (usage?.cacheReadTokens ?? 0) + (usage?.cacheWriteTokens ?? 0);
-  if (prompt > 0) shown.push({ key: "cache", text: t("Cache hit {hit}%", { hit: percentText(usage.cacheReadTokens ?? 0, prompt) }) });
-  const used = pressure?.projectedTokens ?? pressure?.pressureTokens;
-  if (Number.isFinite(used) && pressure.contextWindow > 0) {
-    shown.push({
-      key: "context",
-      text: t("Context {percent}%", { percent: Math.min(100, Math.round(used / pressure.contextWindow * 100)) }),
-      title: t("{used} of {total} tokens of context in use", { used: formatTokens(used), total: formatTokens(pressure.contextWindow) })
-    });
-  }
-  return shown;
-}
-
 // src/client/draft-keep.js
+init_text();
 var NO_FILES = [];
 var keptFiles = /* @__PURE__ */ new Map();
 var storageCache = /* @__PURE__ */ new WeakMap();
@@ -29548,6 +29949,7 @@ function createAvatarRefCache(call2) {
 }
 
 // src/client/team-core/pull.js
+init_i18n();
 var LIVE_ROSTER_FIELDS = [
   { key: "readOnly", mode: "nullable", fallback: null },
   { key: "secretStore", mode: "json", fallback: {} },
@@ -33063,6 +33465,8 @@ function useRosterPick(useRoster, fields) {
 
 // src/client/mark.js
 var import_react = require("react");
+init_text();
+init_i18n();
 var latestTurnOf = (list, part) => {
   const outline2 = turnOutlineOf(list, part);
   return Array.isArray(outline2) && outline2.length > 0 ? outline2.at(-1).turn : void 0;
@@ -33292,6 +33696,7 @@ var RoomAvatar = memo(function RoomAvatar2({ room: room2, roster, size = 36 }) {
 }, sameRoomAvatar, "RoomAvatar");
 
 // src/client/team-core/sessions.js
+init_text();
 var EMPTY_PENDING = Object.freeze([]);
 var EMPTY_TURN_FACTS = Object.freeze({ turns: void 0, openTurn: void 0 });
 var MAX_CONFIRMED_USERS = 512;
@@ -33882,6 +34287,7 @@ function orderConversations(entries2, activityOf) {
 }
 
 // src/client/team-core/feed.js
+init_text();
 var DEFAULT_RECONNECT_NOTICE_MS = 2e3;
 function createFeedController({
   store,
@@ -34091,6 +34497,7 @@ function createFeedController({
 }
 
 // src/client/reload-action.js
+init_i18n();
 var hostListeners = /* @__PURE__ */ new Set();
 var reloadGuards = /* @__PURE__ */ new Set();
 function registerReloadConfirmHost(listener) {
@@ -35329,6 +35736,8 @@ function dropSession(tabKey, sessionId) {
 }
 
 // src/client/team-core/actions.js
+init_i18n();
+init_text();
 function sectionFoldWrites() {
   const saved = /* @__PURE__ */ new Map();
   return {
@@ -38672,6 +39081,7 @@ function installCompiledStyles(source, tag) {
 }
 
 // src/client/styles.js
+init_text();
 var SHELL_CSS = `
 body{--bt-im-telegram:#229ed9;--bt-im-weixin:#07c160;--bt-im-feishu:#3370ff;--bt-im-dingtalk:#1e88e5;--bt-im-wecom:#0082ef;--bt-im-qq:#e03e3e;--bt-im-discord:#5865f2;--bt-im-slack:#4a154b;--bt-im-mark-ink:#ffffff;--bt-qr-paper:#ffffff;--bt-qr-ink:#141414;--bt-ink:#141414;--bt-danger:#e02135;--bt-warn:#8a5a00;--bt-ink-2:rgba(20,20,20,.6);--bt-ink-3:rgba(20,20,20,.36);--bt-bubble:#eeeeee;--bt-sidebar:#f7f7f7;--bt-main:#fcfcfc;--bt-line:rgba(20,20,20,.08);--bt-line-2:rgba(20,20,20,.15);--bt-line-weak:rgba(20,20,20,.1);--bt-hover:rgba(119,119,119,.09);--bt-active:rgba(119,119,119,.17);--bt-card:#ffffff;--bt-accent:#4d6bfe;--bt-green:#00c972;--bt-star:#ff9800;--bt-user:#070707;--bt-user-ink:#fcfcfc;--bt-tag-bg:rgba(20,20,20,.06);--bt-tag-ink:rgba(20,20,20,.56);--bt-knob:#ffffff;--bt-seg-track:var(--bt-hover);--bt-seg-thumb:var(--bt-card);--bt-seg-shadow:0 1px 3px rgba(0,0,0,.08);--bt-palette-scrim:rgba(0,0,0,.28);--bt-cli-tile:#ffffff;--bt-glass-bg:color-mix(in srgb,var(--bt-main) 78%,transparent);--bt-glass-border:rgba(255,255,255,.72);--bt-glass-rim:rgba(20,20,20,.09);--bt-glass-shadow:0 8px 28px -6px rgba(0,0,0,.08),0 2px 6px -1px rgba(0,0,0,.04),inset 0 1px 0 rgba(255,255,255,.82);--bt-island-rim:rgba(255,255,255,.92);--bt-island-shadow:0 22px 54px -16px rgba(15,23,42,.15),0 6px 20px -6px rgba(15,23,42,.07),0 0 0 .5px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,1),inset 0 -1px 0 rgba(15,23,42,.04);--bt-island-sheen:linear-gradient(180deg,rgba(255,255,255,.55) 0%,rgba(255,255,255,.06) 34%,transparent 60%);--bt-island-well:rgba(20,20,20,.045);--bt-island-well-focus:rgba(255,255,255,.92);--bt-island-btn:rgba(255,255,255,.75);--bt-island-btn-hover:rgba(20,20,20,.07);--bt-island-btn-shadow:0 2px 8px -2px rgba(0,0,0,.22);--bt-dialog-shadow:0 28px 90px -12px rgba(0,0,0,.22),0 8px 24px -4px rgba(0,0,0,.08),inset 0 1px 0 rgba(255,255,255,.78);--bt-card-shadow:0 1px 2px rgba(20,20,20,.03),inset 0 1px 0 rgba(255,255,255,.65);--bt-btn-shadow:0 1px 2px rgba(20,20,20,.04);--bt-nav-thumb-bg:color-mix(in srgb,var(--bt-accent) 10%,var(--bt-card));--bt-nav-thumb-shadow:0 1px 2px rgba(20,20,20,.07),inset 0 0 0 .5px color-mix(in srgb,var(--bt-accent) 22%,var(--bt-line-2));--bt-select-arrow:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23888' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");--bt-accent-soft:color-mix(in srgb,var(--bt-accent) 14%,transparent);--bt-danger-soft:color-mix(in srgb,var(--bt-danger) 14%,transparent);--bt-danger-glow:color-mix(in srgb,var(--bt-danger) 24%,transparent);-webkit-tap-highlight-color:transparent;-webkit-text-size-adjust:100%;--bt-font:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);--bt-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
 /* iOS waits out a double-tap zoom on buttons; the plugin's own controls never zoom. */
@@ -40922,6 +41332,7 @@ function OverviewIcon() {
 
 // src/client/ui/card.js
 var import_react4 = require("react");
+init_i18n();
 var ACTION_CLASS = {
   primary: "bt-q-submit",
   secondary: "bt-q-btn",
@@ -42011,6 +42422,7 @@ function SelectMenu({
 
 // src/client/ui/controls.js
 var import_react7 = require("react");
+init_i18n();
 function Switch({ on, label, disabled = false, className = "", onChange }) {
   return (0, import_react7.createElement)("button", {
     type: "button",
@@ -42207,6 +42619,7 @@ var CONTROLS_CSS = `
 // src/client/ui/dialog.js
 var import_react8 = require("react");
 var import_react_dom2 = require("react-dom");
+init_i18n();
 function Dialog({
   open = true,
   leaving = false,
@@ -42342,6 +42755,7 @@ var DIALOG_CSS = `
 
 // src/client/ui/island.js
 var import_react9 = require("react");
+init_i18n();
 function IslandNotice({ shown, icon: icon3 = null, label, className = "" }) {
   const inner = (0, import_react9.useRef)(null);
   const [width, setWidth] = (0, import_react9.useState)(0);
@@ -42607,6 +43021,7 @@ var ISLAND_CSS = `
 
 // src/client/ui/slider.js
 var import_react10 = require("react");
+init_i18n();
 function clamp3(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
@@ -43474,6 +43889,7 @@ function installDshAdapter(doc = document, subscribeCovered) {
 var import_dsh_client_ui_primitives = require("@deepseek-ai/dsh-client-ui-primitives");
 
 // src/client/sidebar-order.js
+init_text();
 function orderedTeamEntries(roster, updatedAtOf) {
   const entries2 = [
     ...(roster.bots ?? []).filter((bot) => bot.id !== roster.mainBotId).map((item) => ({ kind: "bot", item })),
@@ -43890,6 +44306,7 @@ function redactSecretsForLog(text) {
 
 // src/client/changes-card.js
 var import_react13 = require("react");
+init_i18n();
 var NAMES = 3;
 function ChangesCard({ changes, actions }) {
   if (changes === null || typeof changes !== "object") return null;
@@ -43979,6 +44396,8 @@ var ReaderIcon = lineIcon2(["M10 6.2C8.6 5 6.6 4.6 4 4.8v9.4c2.6-.2 4.6.2 6 1.4"
 
 // src/client/side-app-card.js
 var import_react15 = require("react");
+init_text();
+init_i18n();
 var APPS = { open_canvas: { app: "canvas", Icon: CanvasIcon, name: "Canvas app" }, open_reader: { app: "reader", Icon: ReaderIcon, name: "Reader app" } };
 var isOpenTool = (tool) => Object.hasOwn(APPS, tool);
 function SideAppCard({ tool, done, isError, content, arg, sessionId, actions }) {
@@ -44007,6 +44426,7 @@ function SideAppCard({ tool, done, isError, content, arg, sessionId, actions }) 
 
 // src/client/goal.js
 var import_react16 = require("react");
+init_i18n();
 var REPORTED = /* @__PURE__ */ new Set(["reported", "done"]);
 var RUNNING = /* @__PURE__ */ new Set(["active", "paused"]);
 var FACES_MAX = 4;
@@ -47001,6 +47421,7 @@ function useDockHold(sessionId, kind, requestId, actions, inline) {
 
 // src/client/view-card.js
 var import_react23 = require("react");
+init_i18n();
 var viewT = (key, params) => key === "Send" ? t("Send to Bot") : t(key, params);
 var VIEW_UI = { t: viewT, Markdown: import_dsh_client_ui_primitives.MarkdownText };
 var withUi = (Component3) => (props) => (0, import_react23.createElement)(ViewUi.Provider, { value: VIEW_UI }, (0, import_react23.createElement)(Component3, props));
@@ -47101,6 +47522,7 @@ setBlueprintCard(BlueprintCard);
 
 // src/client/error-boundary.js
 var import_react25 = require("react");
+init_i18n();
 var HAS_COMPONENT = typeof import_react25.Component === "function";
 var BaseComponent = HAS_COMPONENT ? import_react25.Component : class {
 };
@@ -47249,6 +47671,7 @@ function wrapCellBoundary(node, { key, name, title, resetKey, raised = false, ac
 
 // src/client/questions.js
 var import_react26 = require("react");
+init_i18n();
 var optionsOf2 = (question) => (question?.options ?? []).map((option) => typeof option === "string" ? { label: option } : option);
 function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, initialOwn = "", busy = false, ownAnswer = false, raised = false, enterToSend = true }) {
   const [own, setOwn] = (0, import_react26.useState)(initialOwn);
@@ -47727,6 +48150,7 @@ function AnsweredCell({ node }) {
 
 // src/client/handoff-card.js
 var import_react28 = require("react");
+init_i18n();
 var titleOf = (reason) => {
   switch (reason) {
     case "login":
@@ -47848,6 +48272,7 @@ var HANDOFF_CSS = `
 `;
 
 // src/client/approval-helpers.js
+init_i18n();
 init_zh_tw();
 var ESCALATION_PREFIX = /^(?:Allow this operation with danger-full-access permissions:|escalate sandbox to danger-full-access:)\s*/i;
 function resolveApprovalReason(entry, lang = language()) {
@@ -47885,6 +48310,7 @@ function alwaysAllowScopeLabel(alwaysAllow) {
 
 // src/client/approval-card.js
 var import_react29 = require("react");
+init_i18n();
 function isEditableElement(node) {
   if (!node || typeof node !== "object") return false;
   if (node.isContentEditable === true) return true;
@@ -48116,6 +48542,8 @@ var APPROVAL_CARD_CSS = `
 
 // src/client/computer.js
 var import_react30 = require("react");
+init_i18n();
+init_text();
 var LEVELS = [
   ["off", "Off"],
   ["view", "View only"],
@@ -48663,6 +49091,7 @@ Answer: ${actionSummary(answer, view.view)}`;
 
 // src/client/widget-cell.js
 var import_react31 = require("react");
+init_i18n();
 var Card = ViewCard;
 function walkView(node, visit) {
   if (node === null || typeof node !== "object") return;
@@ -49020,6 +49449,8 @@ body[data-bt-layout=flat] .bt-q-inline .bt-q{max-width:calc(var(--bt-flat-w,1) *
 
 // src/client/secret-card.js
 var import_react33 = require("react");
+init_text();
+init_i18n();
 var MIN_VALUE = 4;
 var MAX_OP_REF_LENGTH = 512;
 var MIN_MULTI_HEIGHT = 20;
@@ -49907,6 +50338,8 @@ var SECRET_CSS = `
 // src/client/model-menu.js
 var import_react34 = require("react");
 var import_react_dom4 = require("react-dom");
+init_text();
+init_i18n();
 var MAX_EFFORT_CACHE = 200;
 function groupModels(models2) {
   const groups = /* @__PURE__ */ new Map();
@@ -50668,6 +51101,7 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 `;
 
 // src/client/agent-preset.js
+init_i18n();
 var PRESET_COPY = /* @__PURE__ */ new Map([
   ["standard", {
     key: "Standard",
@@ -50871,6 +51305,7 @@ function createReader(ask) {
 // src/client/agent-preset-menu.js
 var import_react35 = require("react");
 var import_react_dom5 = require("react-dom");
+init_i18n();
 function useAgentPresets(actions) {
   const [state, setState] = (0, import_react35.useState)({ presets: null, dsBotDefault: null, error: "" });
   const ask = actions?.presets;
@@ -51000,6 +51435,7 @@ var AGENT_PRESET_CSS = `
 `;
 
 // src/client/bot-draft.js
+init_i18n();
 function freshBotName(roster, base = "New Bot") {
   const taken = new Set(roster.bots.map((bot) => bot.name.toLowerCase()));
   if (!taken.has(base.toLowerCase())) return base;
@@ -51046,6 +51482,7 @@ function runModeNotes({ bot, roster, target, agent }) {
 
 // src/client/agent-cards.js
 var import_react36 = require("react");
+init_i18n();
 function useLocalAgents(wanted) {
   const [view, setView] = (0, import_react36.useState)(null);
   const [scanning, setScanning] = (0, import_react36.useState)(false);
@@ -51241,6 +51678,7 @@ var AGENT_CARDS_CSS = `
 // src/client/folder-menu.js
 var import_react37 = require("react");
 var import_react_dom6 = require("react-dom");
+init_i18n();
 var MAX_EXTRA_DIRS = 8;
 var MAX_REMEMBERED = 24;
 var folderName = (path2) => String(path2).replace(/[\\/]+$/, "").split(/[\\/]/).pop() || String(path2);
@@ -52083,6 +52521,7 @@ var FOLDER_CSS = `
 
 // src/client/schedules.js
 var import_react38 = require("react");
+init_i18n();
 var POLL_MS = 3e4;
 var PENDING_POLL_MS = 1e3;
 var shared = null;
@@ -52665,6 +53104,7 @@ var SCHEDULE_CSS = `
 
 // src/client/capability-settings.js
 var import_react39 = require("react");
+init_i18n();
 var blank = () => ({ name: "", kind: "mcp", description: "", transport: "stdio", command: "", argsText: "", envText: "{}", url: "", headersText: "{}", content: "", items: [] });
 var parseMap = (text, label) => {
   let value;
@@ -52964,6 +53404,7 @@ function BotCapabilitiesCard({ bot, roster, actions, run: run2, Card: Card2, dis
 
 // src/client/avatar-library.js
 var import_react40 = require("react");
+init_i18n();
 var CHUNK = 20;
 var PAGE = 24;
 async function avatarImage(file) {
@@ -53140,6 +53581,8 @@ var AVATAR_LIBRARY_CSS = `
 
 // src/client/memory-panel.js
 var import_react41 = require("react");
+init_i18n();
+init_text();
 var POLL_MS2 = 1500;
 var MENU_EXIT_MS3 = 120;
 var MOVE_MENU_GAP = 12;
@@ -53930,6 +54373,7 @@ function parseVscodeTheme(text, fallbackLabel = "VS Code theme") {
 // src/client/appearance-page.js
 var import_react42 = require("react");
 var import_react_dom7 = require("react-dom");
+init_i18n();
 var capitalize = (word) => word[0].toUpperCase() + word.slice(1);
 var BASIC_LABELS = { accent: "Accent", bg: "Background color", text: "Text color" };
 var MORE_LABELS = { sidebar: "Sidebar", bubble: "Bubble", card: "Card", user: "Your bubble", userText: "Your bubble text" };
@@ -54967,6 +55411,7 @@ button[data-armed]{color:var(--bt-warn)}
 
 // src/client/approval-settings.js
 var import_react43 = require("react");
+init_i18n();
 var LABELS = { allow: "Approved once", reject: "Rejected", manual: "Manual review", cancelled: "Cancelled" };
 var reviewsFor = (entries2, id, group) => (entries2 ?? []).filter((entry) => group ? entry.roomId === id : entry.botId === id && !entry.roomId).slice(-20).reverse();
 function ApprovalSettings({ target, group = false, roster, Card: Card2 }) {
@@ -54992,6 +55437,7 @@ function ApprovalSettings({ target, group = false, roster, Card: Card2 }) {
 
 // src/client/bot-connectors.js
 var import_react44 = require("react");
+init_i18n();
 var isLocalAgentBot = (bot) => typeof bot?.engine === "string" && bot.engine !== "" && bot.engine !== "dsh" || isLocalRoute(bot?.model ?? bot?.appliedModel);
 function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled = false }) {
   const data = roster?.connectors;
@@ -55033,6 +55479,7 @@ function BotConnectors({ bot, roster, actions, run: run2, Card: Card2, disabled 
 
 // src/client/bot-settings.js
 var import_react45 = require("react");
+init_i18n();
 var capitalize2 = (word) => word[0].toUpperCase() + word.slice(1);
 function Row({ label, hint, stack = false, children }) {
   return (0, import_react45.createElement)(SettingRow, { label, hint, stack, asLabel: true }, children);
@@ -55661,6 +56108,8 @@ var MARKS = {
 
 // src/client/connectors.js
 var import_react47 = require("react");
+init_text();
+init_i18n();
 var TOKEN_URL = "https://github.com/settings/personal-access-tokens/new";
 function ConnectorMark({ connector }) {
   const Mark = MARKS[connector.id];
@@ -56563,6 +57012,8 @@ function isConsecutiveRecoverableCode(code, status) {
 
 // src/client/turn-error.js
 var import_react48 = require("react");
+init_text();
+init_i18n();
 var OFFICIAL = "deepseek-official";
 var ACCOUNT = "deepseek-account";
 var TOP_UP_URL = "https://platform.deepseek.com/top_up";
@@ -57161,6 +57612,9 @@ function metaToolTextName(text) {
 
 // src/client/fold.js
 var import_react49 = require("react");
+init_i18n();
+init_mentions();
+init_assistant_text();
 var FOLD_AT = { chars: 1500, lines: 25 };
 var FOLD_HUGE = { chars: 2e4, lines: Infinity };
 var ALWAYS = { chars: -1, lines: 0 };
@@ -57331,6 +57785,7 @@ function useSessionMentions(sessionId, seq) {
 // src/client/reading.js
 var import_react51 = require("react");
 var import_react_dom8 = require("react-dom");
+init_i18n();
 var GAP = 8;
 var PILL = 28;
 var MAX_WIDTH = 360;
@@ -57951,6 +58406,8 @@ function withBtwRows(items, cards) {
 
 // src/client/btw.js
 var import_react52 = require("react");
+init_i18n();
+init_text();
 var EMPTY_TURN_FACTS2 = { turns: void 0, openTurn: void 0 };
 var EMPTY_CARDS = [];
 function failureText2(card) {
@@ -58100,6 +58557,9 @@ async function* fileChunks(call2, target) {
 // src/client/user-message.js
 var import_react53 = require("react");
 var import_react_dom9 = require("react-dom");
+init_mentions();
+init_i18n();
+init_text();
 var EMPTY_REVEALED_SECRETS = /* @__PURE__ */ new Set();
 var projects = typeof import_dsh_client_ui_primitives.projectUserText === "function";
 var canDrawUserMessages = (drawsUserContent = false) => projects || drawsUserContent;
@@ -58644,6 +59104,8 @@ body:not([data-bt-layout=flat]) .bt-group-msg>.bt-pfiles{margin-left:30px}
 // src/client/cells.js
 var import_react54 = require("react");
 var import_react_dom10 = require("react-dom");
+init_text();
+init_i18n();
 var useNullUi = () => null;
 var EMPTY_PICKED = [];
 var ASSISTANT_ROSTER_FIELDS = ["bots", "byId", "roomsById", "exchangeTurns", "prefs"];
@@ -60892,6 +61354,7 @@ function ToolCell({ node, sessionId, openFile, useRoster, useUi, useWork, useHel
 // src/client/activity-row.js
 var import_react55 = require("react");
 var import_react_dom11 = require("react-dom");
+init_i18n();
 var PHRASE_HOLD_MS = 800;
 var STREAM_PAUSE_MS = 3e3;
 var drawPhrase = (pool) => t(pool[Math.min(pool.length - 1, Math.floor(Math.random() * pool.length))]);
@@ -61162,6 +61625,7 @@ function ActivityIndicator({ sessionId, away = false, useRoster, useSessionStatu
 
 // src/client/inbox-summary.js
 var import_react56 = require("react");
+init_i18n();
 var NONE3 = Object.freeze([]);
 var inboxItems = (roster) => Array.isArray(roster?.inbox?.items) ? roster.inbox.items : NONE3;
 var secretRequestOf = (roster, item) => (roster.secretRequests?.[item.botId] ?? NONE3).find((request2) => request2.id === item.ref);
@@ -61219,6 +61683,7 @@ function InboxEntry({ roster, open, rail, actions }) {
 
 // src/client/bot-status.js
 var import_react57 = require("react");
+init_i18n();
 var MINUTE = 6e4;
 var listeners3 = /* @__PURE__ */ new Set();
 var now2 = Date.now();
@@ -61283,6 +61748,8 @@ function statusFacts(bot, work, roster, { running = false } = {}) {
 // src/client/sidebar.js
 var import_react58 = require("react");
 var import_react_dom12 = require("react-dom");
+init_text();
+init_i18n();
 var MAX_COLLAPSE_RETRIES = 3;
 function useMarkedUnread(id, active, marked2, actions) {
   (0, import_react58.useEffect)(() => {
@@ -63146,6 +63613,7 @@ function summarizeModelChange(results) {
 
 // src/client/bot-models-page.js
 var import_react59 = require("react");
+init_i18n();
 var modelLine = (bot, roster) => {
   const shown = modelOf(bot, roster);
   if (shown === void 0) return t("No model picked yet");
@@ -63320,6 +63788,7 @@ var BOT_MODELS_CSS = `
 
 // src/client/feedback.js
 var import_react60 = require("react");
+init_i18n();
 var FeedbackIcon = () => (0, import_react60.createElement)(
   "svg",
   { width: 15, height: 15, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
@@ -63535,6 +64004,7 @@ var FEEDBACK_CSS = `
 
 // src/client/settings-tour.js
 var import_react61 = require("react");
+init_i18n();
 var TOUR_SEEN_KEY = "ds-bot:settings-tour-v1";
 function canAutoStartTour() {
   if (typeof window === "undefined") return false;
@@ -64012,6 +64482,7 @@ function SettingsTour({ tour, currentPage, dialogRef, hasProviders, onNavigate, 
 // src/client/settings-preferences.js
 var import_react62 = require("react");
 var import_react_dom13 = require("react-dom");
+init_i18n();
 var PREFERENCE_ITEMS = /* @__PURE__ */ new Set(["language", "transcript-view", "link-opening", "composer-enter", "performance-usage", "permission"]);
 var CHAT_CHOICES = {
   transcriptView: ["compact", "standard", "detailed", "verbose"],
@@ -64299,6 +64770,7 @@ function settingsPreferences(ctx) {
 }
 
 // src/client/shortcuts-model.js
+init_text();
 var STORAGE_KEY = "ds-bot.shortcuts.v1";
 function isMacPlatform() {
   if (typeof navigator === "undefined") return false;
@@ -64949,6 +65421,7 @@ function visibleClassicSessions(roster, sessionsById = {}) {
 
 // src/client/about.js
 var import_react63 = require("react");
+init_i18n();
 var CHEER_MS = 1800;
 var starCount = (count) => new Intl.NumberFormat(dateLocale(), { notation: "compact", maximumFractionDigits: 1 }).format(count);
 function botHint(update) {
@@ -65137,6 +65610,7 @@ var ABOUT_CSS = `
 
 // src/client/api-page.js
 var import_react64 = require("react");
+init_i18n();
 var OFF = {
   enabled: false,
   host: "127.0.0.1",
@@ -65926,6 +66400,7 @@ function BrowserMark({ source, size = 24 }) {
 
 // src/client/cookie-import-ui.js
 var import_react66 = require("react");
+init_i18n();
 var icon = (paths) => function CookieImportIcon() {
   return (0, import_react66.createElement)(
     "svg",
@@ -66856,6 +67331,7 @@ function ImportCard({ flow, page = { url: "" }, busy, canApply = true, imports, 
 }
 
 // src/client/browser-plugin-mode.js
+init_i18n();
 var KNOWN_BROWSER_LABELS = {
   "builtin:readonly": () => t("Read-only Browser"),
   "builtin:refs": () => t("Playwright (Refs)"),
@@ -66899,6 +67375,7 @@ function browserPaneMode(browserSlot, hold = null) {
 
 // src/client/browser-settings.js
 var import_react67 = require("react");
+init_i18n();
 var ACTIONS = [["post", "Post"], ["upload", "Upload"], ["download", "Download"], ["delete", "Delete"]];
 var DURATIONS = [["hour", "1 hour"], ["today", "Today"], ["week", "7 days"], ["permanent", "Permanent"]];
 var expired = (grant) => Number.isFinite(grant.until) && grant.until <= Date.now();
@@ -67220,6 +67697,7 @@ function BrowserPage({ roster, actions, run: run2, Section: Section2, Row: Row4 
 
 // src/client/cloud-account.js
 var import_react68 = require("react");
+init_i18n();
 var PROVIDER_LABELS = {
   google: "Google",
   github: "GitHub",
@@ -67459,6 +67937,7 @@ function CloudAccountPage({ roster, actions, Section: Section2, Row: Row4 }) {
 
 // src/client/connectors-page.js
 var import_react69 = require("react");
+init_i18n();
 var CATEGORIES = [["dev", "Developer"], ["docs", "Docs & files"], ["work", "Work"], ["design", "Design"], ["data", "Data"], ["commerce", "Commerce"], ["search", "Search"]];
 var FEATURED = ["github", "mail", "notion", "linear", "figma", "slack"];
 var PREVIEW = 6;
@@ -67783,6 +68262,8 @@ var CONNECTORS_PAGE_CSS = `
 
 // src/client/create-bot.js
 var import_react70 = require("react");
+init_i18n();
+init_mentions();
 var pick = (list) => list[Math.floor(Math.random() * list.length)];
 var randomLook = (avoid = {}) => {
   const shapes = DEFAULT_SHAPES.filter((shape) => shape !== avoid.shape);
@@ -68003,6 +68484,7 @@ function CreateBot({ roster, actions, start, brief = "", onBack, canGoBack, onCr
 // src/client/permission-picker.js
 var import_react71 = require("react");
 var import_react_dom14 = require("react-dom");
+init_i18n();
 var LABELS2 = {
   "read-only": "Read only",
   "workspace-write": "Workspace",
@@ -68186,6 +68668,7 @@ var PERMISSION_CSS = `
 
 // src/client/group-settings.js
 var import_react72 = require("react");
+init_i18n();
 var ROOM_MODES = [
   ["admin", "Admin leads", "The admin answers plain messages."],
   ["everyone", "Everyone", "Every member answers in turn, admin first."]
@@ -70167,6 +70650,7 @@ var stringToBytes = qrcode.stringToBytes;
 // src/client/im-page.js
 var import_react73 = require("react");
 var import_react_dom15 = require("react-dom");
+init_i18n();
 var BRAND = { telegram: "telegram", weixin: "wechat", qq: "qq", discord: "discord", slack: "slack" };
 var MONO = { feishu: "飞", dingtalk: "钉", wecom: "企" };
 var GUIDES = {
@@ -70773,6 +71257,7 @@ var IM_CSS = `
 
 // src/client/kept-private.js
 var import_react74 = require("react");
+init_i18n();
 function KeptPrivateSection({ roster, actions, run: run2, Section: Section2, Row: Row4 }) {
   const readOnly = Boolean(roster?.readOnly);
   const kept = roster.privateArchives ?? [];
@@ -70806,6 +71291,7 @@ function KeptPrivateSection({ roster, actions, run: run2, Section: Section2, Row
 // src/client/quota-strip.js
 var import_react75 = require("react");
 var import_react_dom16 = require("react-dom");
+init_i18n();
 var AUTO_REFRESH_MS = 12e4;
 var RETURN_REFETCH_MS = 6e4;
 var CLOCK_TICK_MS = 3e4;
@@ -71395,6 +71881,7 @@ function UsageQuotasCard() {
 
 // src/client/local-agents-page.js
 var import_react76 = require("react");
+init_i18n();
 function AgentForm({ initial, submit, close }) {
   const [name, setName] = (0, import_react76.useState)(initial?.name ?? "");
   const [command, setCommand] = (0, import_react76.useState)(initial?.command ?? "");
@@ -71793,6 +72280,7 @@ function browserPairingUrl(server, browserUri) {
 
 // src/client/phone-page.js
 var import_react77 = require("react");
+init_i18n();
 var OFFICIAL_RELAY = "wss://relay.dsbot.app/v1/link";
 var DEFAULT_TS = { useServe: true, servePort: 8443, localPort: 8789, publicUrl: "" };
 var DEFAULT_SSH = {
@@ -72772,6 +73260,7 @@ function DelayedLoading({ children }) {
 
 // src/client/plugins-page.js
 var import_react80 = require("react");
+init_i18n();
 var PREVIEW_COUNT = 6;
 var CATEGORIES2 = [
   ["all", "All"],
@@ -74024,6 +74513,7 @@ function PluginsPage({ roster, actions, Section: Section2, Row: Row4, initialFil
 
 // src/client/privacy-page.js
 var import_react81 = require("react");
+init_i18n();
 var linkProps2 = (href) => ({ className: "bt-soft bt-soft-sm bt-about-link", href, target: "_blank", rel: "noopener noreferrer" });
 function PrivacyPage({ actions, run: run2, Section: Section2, Row: Row4, readOnly = false }) {
   const [state, setState] = (0, import_react81.useState)(null);
@@ -75782,6 +76272,7 @@ body[data-ds-dark-theme] .bt-pv-invert-dark{filter:invert(1)}
 
 // src/client/chatgpt-settings.js
 var import_react83 = require("react");
+init_i18n();
 var STATE_TEXT = {
   unsupported: "ChatGPT sign-in requires the DS Bot desktop app and OS-backed secure storage.",
   "signed-out": "Sign in to use your ChatGPT plan",
@@ -75921,6 +76412,7 @@ function ChatGPTControls({ status, pending = null, error = "", notice = "", mode
 
 // src/client/model-editor.js
 var import_react84 = require("react");
+init_i18n();
 var SCALE = { k: 1e3, m: 1e6 };
 var CAPACITY = /^(\d+(?:\.\d+)?)\s*([kKmM])?$/;
 function parseCapacity(text) {
@@ -77207,6 +77699,7 @@ var MODEL_EDITOR_CSS = `
 
 // src/client/retry-editor.js
 var import_react85 = require("react");
+init_i18n();
 var CODE_NAMES = {
   EMPTY_RESPONSE: "Empty response",
   MALFORMED_RESPONSE: "Malformed response",
@@ -77415,6 +77908,7 @@ var RETRY_EDITOR_CSS = `
 
 // src/client/providers-page.js
 var import_react86 = require("react");
+init_i18n();
 var PROTOCOL_NAMES = {
   "openai-completions": "OpenAI Chat Completions",
   "openai-responses": "OpenAI Responses",
@@ -78294,6 +78788,7 @@ ${RETRY_EDITOR_CSS}
 
 // src/client/services-settings.js
 var import_react87 = require("react");
+init_i18n();
 var SERVICES_CSS = `
 .bt-svc{display:grid;gap:20px}
 .bt-svc-state{display:flex;align-items:center;gap:6px;font-size:12px;line-height:16px;color:var(--bt-ink-2);white-space:nowrap}
@@ -78731,6 +79226,7 @@ function percent2(part, whole2) {
 
 // src/client/settings-overview.js
 var import_react88 = require("react");
+init_i18n();
 var TEAM_SLOTS = 6;
 function useProviders(actions) {
   const [view, setView] = (0, import_react88.useState)(null);
@@ -79014,6 +79510,7 @@ function OverviewPage({ roster, actions, run: run2, icons, hasProviders, needsMo
 
 // src/client/settings-palette.js
 var import_react89 = require("react");
+init_i18n();
 var SEARCH_ENTRIES = [
   { id: "overview", label: "Overview", group: "Overview", page: "overview", icon: "overview", keywords: "home status summary 概览 首页 状态" },
   { id: "account", label: "Account", group: "Account", page: "account", icon: "account", keywords: "account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值" },
@@ -79314,6 +79811,7 @@ var isMac = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(na
 
 // src/client/shortcuts-page.js
 var import_react90 = require("react");
+init_i18n();
 function useShortcutOverrides(store = shortcutsStore) {
   const [overrides, setOverrides] = (0, import_react90.useState)(() => store.getSnapshot());
   (0, import_react90.useEffect)(() => {
@@ -79646,6 +80144,7 @@ var SHORTCUTS_PAGE_CSS = `
 
 // src/client/usage-page.js
 var import_react91 = require("react");
+init_i18n();
 var HEAT_WEEKS = 53;
 var TOP_SERIES = 7;
 var RING_R = 42;
@@ -80847,6 +81346,7 @@ button.bt-us-row:hover{background:var(--bt-hover)}
 
 // src/client/settings.js
 var import_react92 = require("react");
+init_i18n();
 var isMac2 = () => typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform ?? navigator.userAgent ?? "");
 var NAV_GROUPS = [
   { id: "overview", label: "Overview", icon: "overview", pages: [["overview", "Overview"]], section: "top" },
@@ -82984,6 +83484,7 @@ function selectReleaseNotes(entry, locale = "en") {
 
 // src/client/release-notes-dialog.js
 var import_react93 = require("react");
+init_i18n();
 init_zh_tw();
 var DEFAULT_RELEASES_URL = "https://github.com/Fei-Craft/DS-Bot/releases";
 function localizeBlock(entry, loc) {
@@ -83102,6 +83603,7 @@ function ReleaseNotesDialog({
 
 // src/client/overlay-boundary.js
 var import_react94 = require("react");
+init_i18n();
 var OverlayBoundary = class extends import_react94.Component {
   state = { failed: false, wasActive: this.props.active !== false, reset: this.props.reset };
   static getDerivedStateFromError() {
@@ -83149,6 +83651,7 @@ var OverlayBoundary = class extends import_react94.Component {
 };
 
 // src/client/notify.js
+init_i18n();
 var NOTIFY_KEY = "ds-bot:notify";
 function notifyKind({ before, after, viewing, focused, enabled, muted, group }) {
   if (before === void 0 || enabled !== true || muted === true) return void 0;
@@ -83224,6 +83727,8 @@ function notificationRows({ statuses, roster }) {
 }
 
 // src/client/tray-status.js
+init_i18n();
+init_text();
 var STATE_PRIORITY = { waiting: 3, working: 2, unread: 1, idle: 0 };
 var ICON_CACHE_MAX = 64;
 var ICON_PNG_MAX = 16384;
@@ -83491,6 +83996,7 @@ function trayLabels() {
 
 // src/client/notification-watcher.js
 var import_react95 = require("react");
+init_i18n();
 var EMPTY_OBJ = Object.freeze({});
 var useEmptyObj = () => EMPTY_OBJ;
 var useEmptyStr = () => "";
@@ -83663,6 +84169,7 @@ function toggleMuted(id) {
 
 // src/client/notifications.js
 var import_react96 = require("react");
+init_i18n();
 var bridge2 = () => typeof window === "undefined" ? void 0 : window.dsBotApp;
 function NotificationsRow() {
   const prefs = useNotifyPrefs();
@@ -83895,6 +84402,7 @@ function createSessionStatusSource(ctx) {
 // src/client/settings-shell.js
 var import_react97 = require("react");
 var import_react_dom17 = require("react-dom");
+init_i18n();
 var SETTINGS_CHILDREN = {
   "settings.launcher": { kind: "single", scope: "root" },
   "settings.trigger": { kind: "single", scope: "root" },
@@ -84854,6 +85362,8 @@ function proposalCards({ proposals = [], settled = [], failures = {} }) {
 
 // src/client/learning-card.js
 var import_react98 = require("react");
+init_text();
+init_i18n();
 var failedAnswers = /* @__PURE__ */ new Map();
 var MAX_FAILED_ANSWERS = 128;
 var recordFailedAnswer = (proposal, failure) => {
@@ -85196,6 +85706,8 @@ var LEARNING_CSS = `
 
 // src/client/task-board.js
 var import_react99 = require("react");
+init_text();
+init_i18n();
 var OPEN = ["active", "review", "blocked"];
 var URGENCY = ["blocked", "review", "active"];
 var taskUrgency = (status) => URGENCY.includes(status) ? URGENCY.indexOf(status) : URGENCY.length;
@@ -85356,6 +85868,7 @@ var TASK_CSS = `
 
 // src/client/member-status.js
 var import_react100 = require("react");
+init_i18n();
 var NO_WORK2 = { bots: {}, rooms: {}, approvals: [] };
 var NO_COMPUTER = { asks: {} };
 var FACES_MAX2 = 3;
@@ -85678,6 +86191,7 @@ var MEMBER_CSS = `
 
 // src/client/todo-island.js
 var import_react101 = require("react");
+init_i18n();
 function normalizeTodoItems(todos) {
   if (!Array.isArray(todos)) return [];
   const items = [];
@@ -85739,6 +86253,8 @@ function TodoIslandPod({ todos, open = false, onToggle }) {
 // src/client/header.js
 var import_react102 = require("react");
 var import_react_dom18 = require("react-dom");
+init_text();
+init_i18n();
 var GoArrow = () => (0, import_react102.createElement)("svg", { width: 14, height: 14, viewBox: "-12 -12 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2.2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, (0, import_react102.createElement)("path", { d: "M-7 0H7M2 -5L7 0L2 5" }));
 var MEMORY_NOTICE_MS = 3200;
 var noNews = (select) => select({});
@@ -86453,6 +86969,7 @@ function turnDetector({ loud = 0.12, quiet = 0.06, quietMs = 1200 } = {}) {
 // src/client/composer.js
 var import_react103 = require("react");
 var import_react_dom19 = require("react-dom");
+init_i18n();
 var speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition;
 var keepComposerFocus = (event) => event.preventDefault();
 var WORD_EDGE = /[\p{L}\p{N}]/u;
@@ -87292,6 +87809,8 @@ function DraftKeeper({
 }
 
 // src/client/at-menu.js
+init_i18n();
+init_text();
 var BOTS_SOURCE = "ds-bot";
 var CHATS_SOURCE = "ds-bot-chats";
 var ROOM_ALL = ["all", "everyone", "所有人", "全体"];
@@ -87381,6 +87900,7 @@ function atSources({ roster, sessions: sessions2, launched, iconFor }) {
 }
 
 // src/client/side-model.js
+init_i18n();
 var SIDE_SOURCE = "ds-bot-side";
 var SIDE_TOKEN = "/side ";
 var GROUP_REFUSAL = "Side chat is only available in a Bot's private chat.";
@@ -87514,6 +88034,7 @@ function drawerMenuKeys({ bot, room: room2, canBrowse, canTerminal, canFiles }) 
 
 // src/client/side-chat.js
 var import_react104 = require("react");
+init_i18n();
 function SideEntry({ chatId, sessionId, entry, actions }) {
   const [cancelling, setCancelling] = (0, import_react104.useState)(false);
   const question = typeof entry.question === "string" ? entry.question : "";
@@ -87853,6 +88374,7 @@ var SIDE_APP_CSS = `
 
 // src/client/work-pause-card.js
 var import_react105 = require("react");
+init_i18n();
 var EMPTY2 = [];
 function titleFor(work, fromName, toName) {
   if (work.kind === "ask_back") {
@@ -88025,6 +88547,7 @@ function presentedFileTarget(actionUrl) {
 
 // src/client/file-save.js
 var import_react106 = require("react");
+init_i18n();
 function SaveFileAction({ actionUrl, available = true, pending = false }) {
   const [busy, setBusy] = (0, import_react106.useState)(false);
   const [error, setError] = (0, import_react106.useState)(null);
@@ -88070,6 +88593,8 @@ function fileMentionSource(ctx, sessionId) {
 
 // src/client/palette.js
 var import_react107 = require("react");
+init_text();
+init_i18n();
 var PALETTE_EXIT_MS = 160;
 function CommandPalette({ start, token, roster, actions, useSessions }) {
   const [query, setQuery] = (0, import_react107.useState)(start ?? "");
@@ -88332,6 +88857,8 @@ ${shown}`, { axis: "y", ...QUICK_EDGES });
 
 // src/client/group-search.js
 var import_react108 = require("react");
+init_i18n();
+init_text();
 var EXIT_MS = 160;
 var MIN_QUERY = 2;
 var DEBOUNCE_MS = 220;
@@ -88553,6 +89080,8 @@ function GroupSearch({ room: room2, roster, token, actions }) {
 
 // src/client/group-activity.js
 var import_react109 = require("react");
+init_i18n();
+init_text();
 var STATUS = {
   starting: "Starting",
   running: "Running",
@@ -88692,6 +89221,7 @@ var GROUP_ACTIVITY_CSS = `
 
 // src/client/paste-card.js
 var import_react110 = require("react");
+init_i18n();
 var PASTE_LIMIT = 1500;
 var foldPastedText = (text) => typeof text === "string" && text.length > PASTE_LIMIT ? text : null;
 var pastedName = (text) => `Pasted text (${text.length} characters).txt`;
@@ -88754,6 +89284,7 @@ var PASTE_CSS = `
 
 // src/client/new-chat.js
 var import_react111 = require("react");
+init_i18n();
 function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
   const [query, setQuery] = (0, import_react111.useState)("");
   const [picked, setPicked] = (0, import_react111.useState)([]);
@@ -89132,6 +89663,8 @@ function inboxSummary(item, t2, nameOf2 = () => void 0) {
 
 // src/client/inbox.js
 var import_react112 = require("react");
+init_text();
+init_i18n();
 var NONE4 = [];
 var useNothing = () => void 0;
 var noop = () => {
@@ -89676,6 +90209,8 @@ var INBOX_CSS = `
 
 // src/client/exchange.js
 var import_react114 = require("react");
+init_text();
+init_i18n();
 var SHEET_EXIT_MS = 220;
 var EMPTY3 = [];
 var useNullWork = () => EMPTY3;
@@ -89983,6 +90518,8 @@ var createSpeechPlayer = (synthesize) => {
 
 // src/client/voice.js
 var import_react115 = require("react");
+init_text();
+init_i18n();
 var plainSpeech = (text) => stripHeader(text).replace(/```[\s\S]*?```/g, " ").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>|~-]+/g, " ").replace(/\s+/g, " ").trim();
 var VOICE_LABELS = {
   listening: "Listening",
@@ -90418,6 +90955,8 @@ function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, useSessi
 
 // src/client/context-menu.js
 var import_react116 = require("react");
+init_text();
+init_i18n();
 var SECTION_COLORS = ["blue", "orange", "green", "violet", "rose"];
 function sectionMoveItems(entry, roster, actions) {
   const sections = roster.sections ?? [];
@@ -90878,6 +91417,8 @@ function createFlight(env) {
 
 // src/client/group-delegations.js
 var import_react117 = require("react");
+init_i18n();
+init_text();
 var TERMINAL_STATUSES = /* @__PURE__ */ new Set(["done", "failed", "stopped"]);
 var HELD_STATUSES = /* @__PURE__ */ new Set(["paused", "needs_verification"]);
 var RECENT_VISIBLE = 5;
@@ -91001,6 +91542,8 @@ var DELEGATIONS_CSS = `
 
 // src/client/details-drawer.js
 var import_react118 = require("react");
+init_text();
+init_i18n();
 var TAB_LABELS = { details: "Details", tasks: "Tasks", browser: "Browser", computer: "Computer" };
 var hostOf2 = (url) => {
   try {
@@ -91916,6 +92459,8 @@ function changeRuns(rows2) {
 
 // src/client/side-file-views.js
 var import_react120 = require("react");
+init_text();
+init_i18n();
 var MODE_LABELS = {
   canvas: { preview: "Render", source: "Source", diff: "Changes" },
   reader: { preview: "Read", source: "Source", diff: "Changes" }
@@ -92065,6 +92610,7 @@ function useDiffCount(file, host) {
 
 // src/client/canvas-app.js
 var import_react121 = require("react");
+init_i18n();
 var CANVAS_SANDBOX = "allow-scripts";
 var DEVICES = [["fit", "Fit", null], ["phone", "Phone", 390], ["tablet", "Tablet", 768]];
 var SWAP_MS = 400;
@@ -92199,6 +92745,7 @@ function CanvasView({ tab, mode, onMode, visible }) {
 }
 
 // src/client/side-app-article.js
+init_i18n();
 var REPORT_QUOTE_MAX = 2e3;
 function lineRangeOf(source, quote) {
   const needle = String(quote ?? "").trim();
@@ -92391,6 +92938,7 @@ function siblingPath(displayPath, href) {
 // src/client/reader-app.js
 var import_react122 = require("react");
 var import_react_dom20 = require("react-dom");
+init_i18n();
 var WIDE_OUTLINE = 640;
 var READ_LINE = 24;
 function articleOutline(root) {
@@ -92734,6 +93282,7 @@ function rectsOverlap(a, b2) {
 // src/client/browser-pane.js
 var import_react123 = require("react");
 var import_react_dom21 = require("react-dom");
+init_i18n();
 attachSideAppView("canvas", {
   icon: CanvasIcon,
   label: ({ tab }) => t("Canvas: {path}", { path: tab.displayPath }),
@@ -94279,6 +94828,7 @@ function openingModel({ pending, current: current2, roster }) {
 
 // src/client/opening.js
 var import_react124 = require("react");
+init_i18n();
 var OPENING_WAIT_MS = 5e3;
 function openingPastWait(pending, target) {
   if (!pending || pending.target !== target || pending.slow === true) return pending ?? null;
@@ -94731,6 +95281,7 @@ function Overlays({ useRoster, useUi, useSessions, useSessionStatus, useActivity
 }
 
 // src/client/plugin-shortcuts.js
+init_i18n();
 function buildPluginShortcutCommands({ roster, ui, surface, actions, mainView, sessionsById }) {
   const activeBotTarget = () => {
     const snap = roster.getSnapshot();
@@ -94826,6 +95377,7 @@ function registerPluginShortcuts(shortcuts, { onError, ...deps }) {
 }
 
 // src/client/locales/all.js
+init_i18n();
 init_zh();
 init_zh_tw();
 init_ja();
@@ -94846,350 +95398,10 @@ registerLocalePack("es", { dict: ES, hostErrors: HOST_ERRORS_ES, dsh: DSH_ES });
 registerLocalePack("fr", { dict: FR, hostErrors: HOST_ERRORS_FR, dsh: DSH_FR });
 registerLocalePack("de", { dict: DE, hostErrors: HOST_ERRORS_DE, dsh: DSH_DE });
 
-// src/client/new-part-model.js
-var NEW_PART_SOURCE = "ds-bot-new-part";
-var NEW_PART_ALIASES = Object.freeze(["换段", "新的一段", "换到新的一段"]);
-var LOADING_REFUSAL2 = "DS Bot is still loading this chat.";
-var ATTACHMENT_REFUSAL2 = "/new-part does not take attachments.";
-var OLDER_PART_REFUSAL = "Open the current part to start a new part.";
-var DM_ARGS_REFUSAL = "Use /new-part with no arguments in a direct chat.";
-var GROUP_ARGS_REFUSAL = "Use /new-part for all idle Bots, or /new-part @Bot to pick specific members.";
-var CHAT_GONE_REFUSAL = "This chat is no longer available.";
-var UNAVAILABLE_REFUSAL = "Could not start a new part right now";
-var CJK_LIST_LOCALES = /* @__PURE__ */ new Set(["zh", "zh-TW", "ja"]);
-function joinNames2(entries2) {
-  const names = entries2.map((entry) => typeof entry === "string" ? entry : entry?.name).filter(Boolean);
-  const sep = CJK_LIST_LOCALES.has(language()) ? "、" : ", ";
-  return names.join(sep);
-}
-function newPartSurface(roster, sessionId) {
-  if (!roster?.ready) return "unknown";
-  if (roster.roomsById?.[sessionId]) return "group";
-  if (roster.byId?.[sessionId]) return "bot";
-  return "other";
-}
-function parseNewPartLine(line) {
-  const trimmed2 = String(line ?? "").trim();
-  if (!trimmed2.startsWith("/")) return null;
-  const gap = trimmed2.search(/\s/);
-  const token = gap === -1 ? trimmed2 : trimmed2.slice(0, gap);
-  const rawName = token.slice(1);
-  if (rawName === "") return null;
-  const lower = rawName.toLowerCase();
-  const isCanonical = lower === "new-part";
-  const isAlias = !isCanonical && NEW_PART_ALIASES.some((alias) => alias.toLowerCase() === lower);
-  if (!isCanonical && !isAlias) return null;
-  const args = gap === -1 ? "" : trimmed2.slice(gap + 1);
-  return { token, args, bare: args.trim() === "", isAlias };
-}
-function stripSpans(text, spans) {
-  if (spans.length === 0) return text;
-  let out = "";
-  let cursor = 0;
-  for (const span of spans) {
-    out += `${text.slice(cursor, span.start)} `;
-    cursor = span.end;
-  }
-  return out + text.slice(cursor);
-}
-function parseGroupNewPartArgs(args, room2, roster) {
-  const trimmed2 = String(args ?? "").trim();
-  if (trimmed2 === "") return { ok: true, botIds: void 0, all: true };
-  const memberIds = new Set(room2?.members ?? []);
-  const allBots = [];
-  const seenBot = /* @__PURE__ */ new Set();
-  for (const bot of [...roster?.bots ?? [], ...(room2?.members ?? []).map((id) => roster?.byId?.[id])]) {
-    if (!bot || seenBot.has(bot.id)) continue;
-    seenBot.add(bot.id);
-    allBots.push(bot);
-  }
-  const spans = mentionSpans(trimmed2, allBots);
-  const remainder = stripSpans(trimmed2, spans);
-  const leftover = remainder.replace(/[\s,，、;；]+/g, " ").trim();
-  const unknown = [];
-  const seenUnknown = /* @__PURE__ */ new Set();
-  const addUnknown = (name) => {
-    if (!name || seenUnknown.has(name)) return;
-    seenUnknown.add(name);
-    unknown.push(name);
-  };
-  for (const span of spans) {
-    if (span.bot && !memberIds.has(span.bot.id)) addUnknown(span.bot.name);
-  }
-  if (leftover !== "") {
-    const extraTokens = leftover.split(/\s+/).filter(Boolean);
-    if (!extraTokens.every((token) => token.startsWith("@") && token.length > 1)) {
-      return { ok: false, error: "invalid-args" };
-    }
-    for (const token of extraTokens) addUnknown(token.slice(1));
-  }
-  if (unknown.length > 0) return { ok: false, error: "unknown-member", unknown };
-  if (spans.length === 0) return { ok: false, error: "invalid-args" };
-  if (spans.some((span) => span.all === true)) return { ok: true, botIds: void 0, all: true };
-  const botIds = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const span of spans) {
-    if (!span.bot || seen.has(span.bot.id)) continue;
-    seen.add(span.bot.id);
-    botIds.push(span.bot.id);
-  }
-  if (botIds.length === 0) return { ok: false, error: "invalid-args" };
-  return { ok: true, botIds, all: false };
-}
-function formatGroupNewPartOutcome(result) {
-  const switched = Array.isArray(result?.switched) ? result.switched : [];
-  const alreadyClean = Array.isArray(result?.alreadyClean) ? result.alreadyClean : [];
-  const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
-  const busySkipped = skipped.filter((entry) => entry?.reason !== "failed");
-  const failedSkipped = skipped.filter((entry) => entry?.reason === "failed");
-  if (switched.length > 0 && skipped.length === 0) {
-    return {
-      tone: "success",
-      text: t("Started a clean part for {names}", { names: joinNames2(switched) })
-    };
-  }
-  if (switched.length > 0 && skipped.length > 0) {
-    if (busySkipped.length > 0 && failedSkipped.length > 0) {
-      return {
-        tone: "warn",
-        text: t("Started a clean part for {switched}; skipped busy: {busy}; could not switch: {failed}", {
-          switched: joinNames2(switched),
-          busy: joinNames2(busySkipped),
-          failed: joinNames2(failedSkipped)
-        })
-      };
-    }
-    if (busySkipped.length === 0) {
-      return {
-        tone: "warn",
-        text: t("Started a clean part for {switched}; could not switch: {failed}", {
-          switched: joinNames2(switched),
-          failed: joinNames2(failedSkipped)
-        })
-      };
-    }
-    return {
-      tone: "warn",
-      text: t("Started a clean part for {switched}; skipped busy: {busy}", {
-        switched: joinNames2(switched),
-        busy: joinNames2(busySkipped)
-      })
-    };
-  }
-  if (alreadyClean.length > 0 && skipped.length > 0) {
-    if (busySkipped.length > 0 && failedSkipped.length > 0) {
-      return {
-        tone: "warn",
-        text: t("{clean} already in a clean part; skipped busy: {busy}; could not switch: {failed}", {
-          clean: joinNames2(alreadyClean),
-          busy: joinNames2(busySkipped),
-          failed: joinNames2(failedSkipped)
-        })
-      };
-    }
-    if (busySkipped.length === 0) {
-      return {
-        tone: "warn",
-        text: t("{clean} already in a clean part; could not switch: {failed}", {
-          clean: joinNames2(alreadyClean),
-          failed: joinNames2(failedSkipped)
-        })
-      };
-    }
-    return {
-      tone: "warn",
-      text: t("{clean} already in a clean part; skipped busy: {busy}", {
-        clean: joinNames2(alreadyClean),
-        busy: joinNames2(busySkipped)
-      })
-    };
-  }
-  if (alreadyClean.length > 0) {
-    if (alreadyClean.length === 1) {
-      return {
-        tone: "info",
-        text: t("{name} is already in a clean part", { name: alreadyClean[0].name })
-      };
-    }
-    return {
-      tone: "info",
-      text: t("{names} are already in a clean part", { names: joinNames2(alreadyClean) })
-    };
-  }
-  if (busySkipped.length > 0 && failedSkipped.length > 0) {
-    return {
-      tone: "error",
-      text: t("Wait for busy Bots: {busy}; could not switch: {failed}", {
-        busy: joinNames2(busySkipped),
-        failed: joinNames2(failedSkipped)
-      })
-    };
-  }
-  if (failedSkipped.length > 0) {
-    return {
-      tone: "error",
-      text: t("Could not start a new part for {names}", { names: joinNames2(failedSkipped) })
-    };
-  }
-  if (busySkipped.length > 0) {
-    if (busySkipped.length === 1) {
-      return {
-        tone: "error",
-        text: t("Wait for {name} to finish before starting a new part", { name: busySkipped[0].name })
-      };
-    }
-    return {
-      tone: "error",
-      text: t("Wait for busy Bots to finish before starting a new part: {names}", { names: joinNames2(busySkipped) })
-    };
-  }
-  return {
-    tone: "error",
-    text: t(UNAVAILABLE_REFUSAL)
-  };
-}
-async function runGroupNewPart({ room: room2, actions, botIds }) {
-  if (!room2 || typeof actions?.groupNewPart !== "function") return void 0;
-  const result = await actions.groupNewPart(room2.id, botIds === void 0 ? void 0 : { botIds });
-  const outcome = formatGroupNewPartOutcome(result);
-  if (outcome.tone === "error") {
-    const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
-    const hasBusy = skipped.some((entry) => entry?.reason !== "failed");
-    throw Object.assign(new Error(outcome.text), { code: hasBusy ? "bot/busy" : "bot/unavailable", result });
-  }
-  actions.notice?.(outcome.text, { tone: outcome.tone });
-  return { result, outcome };
-}
-function liveRoster2(roster) {
-  if (typeof roster?.getSnapshot === "function" && typeof roster?.subscribe === "function") return roster;
-  return void 0;
-}
-function readRoster2(roster) {
-  return typeof roster?.getSnapshot === "function" ? roster.getSnapshot() : roster;
-}
-function abortError2(signal) {
-  if (signal?.reason instanceof Error) return signal.reason;
-  return new Error("slash adjudication aborted");
-}
-function whenRosterReady2(roster, signal) {
-  const current2 = readRoster2(roster);
-  if (current2?.ready) return Promise.resolve(current2);
-  const live = liveRoster2(roster);
-  if (!live) return Promise.reject(new Error(t(LOADING_REFUSAL2)));
-  return new Promise((resolve2, reject) => {
-    if (signal?.aborted) {
-      reject(abortError2(signal));
-      return;
-    }
-    let gate = true;
-    let off = () => {
-    };
-    const stop = () => {
-      off();
-      off = () => {
-      };
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const finish = () => {
-      const next = live.getSnapshot();
-      if (!next?.ready) return;
-      stop();
-      resolve2(next);
-    };
-    const onAbort = () => {
-      stop();
-      reject(abortError2(signal));
-    };
-    if (signal) signal.addEventListener("abort", onAbort, { once: true });
-    off = live.subscribe(() => {
-      if (!gate) finish();
-    });
-    gate = false;
-    finish();
-  });
-}
-function resolveNewPartCommand(roster, sessionId, parsed, envelope2 = {}) {
-  const surface = newPartSurface(roster, sessionId);
-  if (surface === "other") return void 0;
-  if (surface !== "bot" && surface !== "group") throw new Error(t(LOADING_REFUSAL2));
-  if ((envelope2.attachments ?? 0) > 0 || (envelope2.quotes ?? 0) > 0) {
-    throw new Error(t(ATTACHMENT_REFUSAL2));
-  }
-  if (surface === "bot") {
-    const bot = roster.byId?.[sessionId];
-    if (!bot || currentPart(bot) !== sessionId) throw new Error(t(OLDER_PART_REFUSAL));
-    if (!parsed.bare) throw new Error(t(DM_ARGS_REFUSAL));
-    return { kind: "bot", bot, sessionId };
-  }
-  const room2 = roster.roomsById?.[sessionId];
-  if (!room2 || currentPart(room2) !== sessionId) throw new Error(t(OLDER_PART_REFUSAL));
-  const parsedArgs = parseGroupNewPartArgs(parsed.args, room2, roster);
-  if (!parsedArgs.ok) {
-    if (parsedArgs.error === "unknown-member") {
-      throw new Error(t("Unknown group member: {names}", { names: joinNames2(parsedArgs.unknown) }));
-    }
-    throw new Error(t(GROUP_ARGS_REFUSAL));
-  }
-  return { kind: "group", room: room2, sessionId, botIds: parsedArgs.botIds };
-}
-function newPartQueryMatches(query) {
-  const needle = String(query ?? "").trim().toLowerCase();
-  if (needle === "") return true;
-  if ("new-part".includes(needle)) return true;
-  if (t("Start a new part").toLowerCase().includes(needle)) return true;
-  return NEW_PART_ALIASES.some((alias) => alias.toLowerCase().includes(needle));
-}
-function matchNewPartSpace(roster, sessionId, token) {
-  const parsed = parseNewPartLine(token);
-  if (!parsed || !parsed.bare) return void 0;
-  const snap = readRoster2(roster);
-  if (!snap?.ready) return void 0;
-  const surface = newPartSurface(snap, sessionId);
-  if (surface !== "bot" && surface !== "group") return void 0;
-  const entry = surface === "group" ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId];
-  if (!entry || currentPart(entry) !== sessionId) return void 0;
-  return { claim: true, surface, token: `${parsed.token} ` };
-}
-async function matchNewPartClaim(roster, sessionId, token, signal) {
-  const parsed = parseNewPartLine(token);
-  if (!parsed || !parsed.bare) return void 0;
-  const snap = readRoster2(roster)?.ready ? readRoster2(roster) : await whenRosterReady2(roster, signal);
-  const surface = newPartSurface(snap, sessionId);
-  if (surface !== "bot" && surface !== "group") return void 0;
-  const entry = surface === "group" ? snap.roomsById?.[sessionId] : snap.byId?.[sessionId];
-  if (!entry || currentPart(entry) !== sessionId) return void 0;
-  return { surface, token: `${parsed.token} ` };
-}
-async function matchNewPartEnter(roster, sessionId, line, envelope2, signal) {
-  const parsed = parseNewPartLine(line);
-  if (!parsed) return void 0;
-  const attachments = envelope2?.attachments ?? 0;
-  const quotes = envelope2?.quotes ?? 0;
-  const snap = readRoster2(roster)?.ready ? readRoster2(roster) : await whenRosterReady2(roster, signal);
-  const resolved = resolveNewPartCommand(snap, sessionId, parsed, { attachments, quotes });
-  if (resolved === void 0) return void 0;
-  return { claim: true, resolved };
-}
-async function submitNewPart({ roster, sessionId, line, args, attachments = [], quotes = 0, actions }) {
-  const parsed = line !== void 0 ? parseNewPartLine(line) : { token: "/new-part", args: String(args ?? ""), bare: String(args ?? "").trim() === "", isAlias: false };
-  if (!parsed) throw new Error(t(UNAVAILABLE_REFUSAL));
-  const snap = readRoster2(roster);
-  const resolved = resolveNewPartCommand(snap, sessionId, parsed, {
-    attachments: Array.isArray(attachments) ? attachments.length : Number(attachments) || 0,
-    quotes
-  });
-  if (resolved === void 0) throw new Error(t(CHAT_GONE_REFUSAL));
-  if (resolved.kind === "bot") {
-    if (typeof actions?.newPart !== "function") throw new Error(t(UNAVAILABLE_REFUSAL));
-    await actions.newPart(resolved.bot.id, sessionId, { manual: true, clean: true });
-    return { kind: "success" };
-  }
-  if (typeof actions?.groupNewPart !== "function") throw new Error(t(UNAVAILABLE_REFUSAL));
-  await runGroupNewPart({ room: resolved.room, actions, botIds: resolved.botIds });
-  return { kind: "success" };
-}
-
 // src/client/command-actions.js
+init_i18n();
+init_new_part_syntax();
+init_text();
 var SCHEDULED_TASK = "scheduled-task";
 var NEW_PART = "new-part";
 function commandEntries({ roster, actions }) {
@@ -95239,7 +95451,7 @@ function commandEntries({ roster, actions }) {
           if (!canStartNewPart(sessionId)) return void 0;
           const room2 = roomEntry(sessionId);
           if (room2 !== void 0) {
-            return runGroupNewPart({ room: room2, actions });
+            return Promise.resolve().then(() => (init_new_part_model(), new_part_model_exports)).then(({ runGroupNewPart: runGroupNewPart2 }) => runGroupNewPart2({ room: room2, actions }));
           }
           const target = botEntry(sessionId);
           if (target === void 0) return void 0;
@@ -95304,6 +95516,12 @@ function installCommandActions(ctx, { roster, actions }) {
     }, "ds-bot: bot command actions");
   });
 }
+
+// src/client/new-part-source.js
+init_i18n();
+init_new_part_model();
+init_text();
+var NEW_PART2 = "new-part";
 function newPartSource({ roster, actions }) {
   const canStartNewPart = (snap, sessionId) => {
     const room2 = snap?.roomsById?.[sessionId];
@@ -95315,10 +95533,10 @@ function newPartSource({ roster, actions }) {
     return bot !== void 0 && currentPart(bot) === sessionId;
   };
   const hasActionFor = (kind) => kind === "group" ? typeof actions?.groupNewPart === "function" : typeof actions?.newPart === "function";
-  const claimFor = (sessionId, { token = `/${NEW_PART} `, line } = {}) => {
+  const claimFor = (sessionId, { token = `/${NEW_PART2} `, line } = {}) => {
     const isGroup2 = roster.getSnapshot()?.roomsById?.[sessionId] !== void 0;
     return {
-      name: NEW_PART,
+      name: NEW_PART2,
       token,
       ...isGroup2 ? { hint: "@Bot" } : {},
       submit: (args, actx, attachments) => {
@@ -95345,12 +95563,12 @@ function newPartSource({ roster, actions }) {
       if (!newPartQueryMatches(req?.query)) return [];
       const isGroup2 = snap.roomsById?.[session.sessionId] !== void 0;
       return [{
-        name: NEW_PART,
+        name: NEW_PART2,
         label: t("Start a new part"),
         description: isGroup2 ? t("Start a clean part for idle Bots here, or add @Bot") : t("Start a clean conversation part; earlier messages stay searchable"),
         icon: RefreshIcon,
         ...isGroup2 ? { hint: "@Bot" } : {},
-        value: NEW_PART
+        value: NEW_PART2
       }];
     },
     onPick(pick2) {
@@ -95408,6 +95626,7 @@ function createSwitchWindow(settle) {
 }
 
 // src/client/user-text-rule.js
+init_mentions();
 var BOT_MENTION_ID = "bot-mention";
 var ORDER2 = 5;
 var EMPTY_REFERENCES = Object.freeze([]);
@@ -95512,6 +95731,7 @@ function installBotMentionRule(userText, roster) {
 
 // src/client/queue-dock.js
 var import_react127 = require("react");
+init_i18n();
 var OWN_QUEUE_KINDS = /* @__PURE__ */ new Set(["user", "schedule", "user-question-reply"]);
 var EMPTY_QUEUE = [];
 var QUEUE_TEXT_FACTS = { collapseWhitespace: true, trimWhitespace: true };
@@ -95959,6 +96179,7 @@ function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
 var DSH_PASTE_CSS = `[data-composer-card] [data-bt-paste]{display:none!important}`;
 
 // src/client/approval-notices.js
+init_i18n();
 function noticeApprovals({ work, roster, shownSession, chatCovered = () => false, openSession, since = Date.now() }) {
   if (typeof window !== "undefined" && typeof window.dsBotApp?.notify === "function") return () => {
   };
@@ -96106,6 +96327,7 @@ function singleFlight(map, key, run2) {
 
 // src/client/text-annotation.js
 var import_react129 = require("react");
+init_i18n();
 var quoteMarkdown = (text) => text.replace(/\r\n?/gu, "\n").split("\n").map((line) => `> ${line}`).join("\n");
 var annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join("\n\n");
 var annotationKey = (event) => event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.nativeEvent?.isComposing && event.keyCode !== 229 ? event.ctrlKey || event.metaKey ? "send" : "add" : null;
@@ -96550,6 +96772,7 @@ function installAgentForks({ sessions: sessions2, ownerOf, hasAgent, pending, ad
 }
 
 // src/client/bot-completions.js
+init_text();
 function watchBotCompletions({ roster, sessions: sessions2, statuses, unread, ui, onReconcile }) {
   const seen = /* @__PURE__ */ new Map();
   let lastTarget = null;
@@ -96629,6 +96852,8 @@ function watchBotCompletions({ roster, sessions: sessions2, statuses, unread, ui
 
 // src/client/index.js
 var import_react130 = require("react");
+init_text();
+init_i18n();
 var inject = ["sessions", "uiWorkspace", "uiConversation", "uiSession", "slots", "theme", "layout"];
 var WINDOWS = globalThis.navigator?.userAgentData?.platform === "Windows" || String(globalThis.navigator?.platform ?? "").startsWith("Win");
 function apply(ctx) {

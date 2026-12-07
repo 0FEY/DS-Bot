@@ -7,7 +7,10 @@ import { build } from 'esbuild'
 // The client module imports the icon set (a React module) and the interface copy; bundle
 // it with a React stand-in, as the composer's own client tests do.
 const { outputFiles } = await build({
-  entryPoints: [fileURLToPath(new URL('../src/client/command-actions.js', import.meta.url))],
+  stdin: {
+    contents: `export * from './command-actions.js'\nexport * from './new-part-source.js'\n`,
+    resolveDir: fileURLToPath(new URL('../src/client', import.meta.url)),
+  },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react'],
 })

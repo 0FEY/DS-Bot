@@ -22,7 +22,7 @@ import { mergeRescuedDraft, readRescuedForChat } from '../../../ds-bot/src/clien
 import { QuestionDock } from '../../../ds-bot/src/client/questions.js'
 import { SecretDock } from '../../../ds-bot/src/client/secret-card.js'
 import { newSendRequestId } from '../../../ds-bot/src/client/send-request.js'
-import { matchNewPartEnter, parseNewPartLine, submitNewPart } from '../../../ds-bot/src/client/new-part-model.js'
+import { parseNewPartLine } from '../../../ds-bot/src/client/new-part-syntax.js'
 import { matchSideEnter, parseSideLine, submitSide } from '../../../ds-bot/src/client/side-model.js'
 import { STORAGE } from '../../../ds-bot/src/client/storage.js'
 import { composeQuotedMessage, quotePreviewText } from '../../../ds-bot/src/client/text-annotation.js'
@@ -1790,6 +1790,7 @@ export const Composer = memo(function Composer({
     const submitEditSeq = draftEditSeqRef.current
     const startDraftRev = originChatId ? (draftRevision(originChatId) ?? 0) : null
     try {
+      const { matchNewPartEnter, submitNewPart } = await import('../../../ds-bot/src/client/new-part-model.js')
       const claim = await matchNewPartEnter(rosterRef.current, originSessionId, rawLine, {
         attachments: items.length,
         quotes: stagedQuotes.length,
