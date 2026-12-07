@@ -10,6 +10,7 @@ import {
   verifyAccessToken,
   verifyPkceS256,
 } from './crypto.js'
+import { DSBOT_FAVICON_SVG } from './oauth-pages.js'
 import {
   handleOAuth2AuthorizeGet,
   handleOAuth2AuthorizePost,
@@ -763,6 +764,17 @@ export async function handleRequest(request, env, { nowMs = Date.now(), fetchFn 
     return new Response('ok\n', {
       status: 200,
       headers: { ...BASE_SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
+
+  if (request.method === 'GET' && url.pathname === '/favicon.svg') {
+    return new Response(DSBOT_FAVICON_SVG, {
+      status: 200,
+      headers: {
+        ...BASE_SECURITY_HEADERS,
+        'content-type': 'image/svg+xml; charset=utf-8',
+        'cache-control': 'public, max-age=86400',
+      },
     })
   }
 

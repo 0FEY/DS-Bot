@@ -159,6 +159,12 @@ test('exposes OIDC Discovery and OAuth Authorization Server metadata', async () 
       assert.equal(doc.authorization_response_iss_parameter_supported, true)
       assert.deepEqual(doc.scopes_supported, ['openid', 'profile', 'email'])
     }
+
+    const faviconRes = await handleRequest(new Request(`${ISSUER}/favicon.svg`), env)
+    assert.equal(faviconRes.status, 200)
+    assert.ok(faviconRes.headers.get('content-type')?.includes('image/svg+xml'))
+    const faviconSvg = await faviconRes.text()
+    assert.ok(faviconSvg.includes('#4D6BFE') && faviconSvg.includes('dsb-whale-eyes'))
   } finally {
     env.DB.close()
   }
