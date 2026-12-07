@@ -24,6 +24,7 @@ import { createKillListStore } from './kill-list.js'
 import { normalizeExecutionWithImplied, tryNormalizeExecution } from './tiers.js'
 import { defaultRegistryUrl } from './registry-url.js'
 import { defineBotPlugin, defineBrowserProvider, PLUGIN_CATEGORIES } from './sdk.js'
+import { registerPluginTools } from './tools.js'
 
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client'
 const CUSTOM_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
@@ -3716,6 +3717,37 @@ function oversizedConsentMessage(hashError) {
     await reconcileQueue.catch(() => {})
     await unmountAll()
   }, 'ds-bot: plugins')
+
+  registerPluginTools(rt, {
+    buildPluginsView,
+    installPlugin,
+    removePlugin,
+    togglePlugin,
+    updatePlugin,
+    setSlot,
+    grantPluginConsent,
+    setBotPluginEnabled,
+    canInstallBundles: () => typeof pluginManager()?.installBundle === 'function',
+    canRemoveBundles: () => typeof pluginManager()?.removeBundle === 'function',
+    canToggleBundles: () => typeof pluginManager()?.setBundleEnabled === 'function',
+    canUpdateBundles: () => typeof pluginManager()?.updateBundle === 'function',
+    pendingRestartFor: pkgName => (pkgName ? (pendingRestartPackages.get(pkgName) ?? null) : null),
+    assertInstallAllowed: async ({ id, spec }) => {
+      await loadCatalogFresh()
+      const existingEntry = id ? findKnownEntry(id, peekCatalog().entries) : null
+      const installSpec = String(spec ?? existingEntry?.install?.spec ?? existingEntry?.packageName ?? '').trim()
+      const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
+      const specPin = analyzePackageSpecPin(installSpec)
+      await assertNotKilled({
+        ids: [
+          ...(existingEntry?.id ? [existingEntry.id] : []),
+          ...(id && !existingEntry ? [id] : []),
+        ],
+        packageName: specName ?? null,
+        version: specPin.pinned,
+      })
+    },
+  })
 
   rt.plugins = {
     registerBuiltin: registerBuiltinPlugin,

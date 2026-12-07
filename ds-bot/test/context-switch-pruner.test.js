@@ -1687,12 +1687,12 @@ test('startSwitch .finally kicks heldBack when schedule attaches right after sch
 
 test('real DSH runtime: idle compactNow overflow wraps cause in ManualCompactionError, isSizeError unwraps it and switches with 0 writeNote calls', async (t) => {
   const { rt, agent, calls, archived, runTurn } = await bootRealDshBot(t, {
-    contextWindow: 30_000,
+    contextWindow: 36_000,
     defaultMaxTokens: 2_000,
     checkRatio: 0.5,
     withPruner: false,
     onTurn: async (step) => {
-      if (step === 1) return { text: 'Initial answer.', usage: { inputTokens: 16_000, outputTokens: 200 } }
+      if (step === 1) return { text: 'Initial answer.', usage: { inputTokens: 18_000, outputTokens: 200 } }
       return { text: 'Continued on fresh part.', usage: { inputTokens: 1_500, outputTokens: 100 } }
     },
     onSteward: async () => ({ text: JSON.stringify({ action: 'compact', reason: 'condense' }) }),

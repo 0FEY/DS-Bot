@@ -86,6 +86,7 @@ export const TEAM_TOOLS = [
   'read_group_chat', 'bot_remember', 'bot_forget', 'bot_recall', 'read_browser', 'read_document',
   'list_capabilities', 'save_capability', 'delete_capability',
   'attach_capability', 'detach_capability', 'use_pack', 'drop_pack', 'group_goal', 'group_task', 'list_connectors', 'request_connector', 'retry_connector',
+  'list_plugins', 'manage_plugin',
   'open_canvas', 'open_reader',
 ]
 // Team-meta, memory, and status-inspection tools do not count as external work progress
@@ -95,7 +96,7 @@ export const NON_WORK_TOOLS = new Set([
   'list_bots', 'list_bot_models', 'post_to_group', 'group_relay',
   'bot_remember', 'bot_forget', 'bot_recall', 'remember', 'forget', 'recall',
   'read_own_chat', 'read_group_chat',
-  'list_secrets', 'list_capabilities', 'list_connectors',
+  'list_secrets', 'list_capabilities', 'list_connectors', 'list_plugins',
 ])
 export const isWorkTool = name => typeof name === 'string' && name !== '' && !NON_WORK_TOOLS.has(name)
 
@@ -174,7 +175,7 @@ export const CATALOG_PACK_TOOLS = ['use_pack', 'drop_pack']
 export const TASK_HIDDEN_TEAM_TOOLS = [
   'browser_handoff',
   'ask_user', 'show_view', 'request_secret', 'prepare_ds_bot_issue',
-  'open_canvas', 'open_reader',
+  'open_canvas', 'open_reader', 'manage_plugin',
 ]
 // A member still at work this long after its first tool call lets the round go on; it
 // posts its reply when the work is done.
