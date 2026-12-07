@@ -73,6 +73,11 @@ async function handlePeriodicSync(): Promise<void> {
     if (shouldYield() || computer === undefined || !isValidWsServerUrl(computer.server)) return
 
     const client = await openLink(computer, identity, undefined, { signal })
+    const bufferedLive: NoticeEntry[] = []
+    const offEvent = client.onEvent(({ event, data }: { event: string; data: unknown }) => {
+      if (shouldYield() || event !== 'notice') return
+      bufferedLive.push(data as NoticeEntry)
+    })
     const onAbort = () => { void client.close().catch(() => {}) }
     signal.addEventListener('abort', onAbort, { once: true })
     try {
@@ -82,16 +87,33 @@ async function handlePeriodicSync(): Promise<void> {
       const saved = await loadNoticeCursor(computer.hostDeviceId)
       if (shouldYield()) return
       if (saved === null) {
-        // First sync seeds the watermark so historical notices do not flood the phone.
+        // First sync seeds the watermark so historical notices do not flood the phone,
+        // then delivers any live notice emitted while this sync tunnel was open.
         await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
+        const cursor = createNoticeCursor()
+        cursor.connect(hello)
+        while (bufferedLive.length > 0 && !shouldYield()) {
+          const entry = bufferedLive.shift()!
+          if (!cursor.acceptLive(hello.boot, entry)) continue
+          await deliverSystemNotice(entry, {
+            hostId: computer.hostDeviceId,
+            hostName: computer.name,
+            boot: hello.boot,
+            appActive: false,
+            dedupe: true,
+          })
+        }
         return
       }
       const answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq })
       if (shouldYield()) return
       const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
+      const cursor = createNoticeCursor()
+      cursor.connect({ boot: saved.boot, seq: saved.seq })
+      const { sameBoot } = cursor.connect(hello)
       // Keep the sync tunnel open until the fetched batch finishes posting so the host
-      // does not emit a newer UnifiedPush that advances recordNoticeSeen past undelivered items;
-      // foreground resume still closes the socket immediately via onAbort.
+      // does not emit a newer UnifiedPush that advances recordNoticeSeen past undelivered items,
+      // and drain any live notices emitted over this tunnel before closing.
       const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
       for (const entry of list) {
         if (shouldYield()) return
@@ -104,10 +126,23 @@ async function handlePeriodicSync(): Promise<void> {
         })
       }
       if (shouldYield()) return
+      cursor.acceptCatchUp(hello.boot, sameBoot, answer)
       const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
       await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
+      while (bufferedLive.length > 0 && !shouldYield()) {
+        const entry = bufferedLive.shift()!
+        if (!cursor.acceptLive(nextBoot, entry)) continue
+        await deliverSystemNotice(entry, {
+          hostId: computer.hostDeviceId,
+          hostName: computer.name,
+          boot: nextBoot,
+          appActive: false,
+          dedupe: true,
+        })
+      }
     } finally {
       signal.removeEventListener('abort', onAbort)
+      offEvent()
       await client.close().catch(() => {})
     }
   } finally {

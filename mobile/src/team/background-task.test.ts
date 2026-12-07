@@ -510,18 +510,24 @@ test('periodic sync yields and closes its socket when stopBackgroundSync runs or
   assert.equal(helloCalls, 0)
 })
 
-test('periodic sync keeps socket open until catch-up batch finishes delivering so offline push cannot jump ahead', async () => {
+test('periodic sync keeps socket open until catch-up batch finishes delivering and drains live notices emitted mid-batch', async () => {
   resetMocks()
   mocks.savedCursor = { boot: 'boot-1', seq: 40 }
   const order: string[] = []
+  let eventHandler: ((ev: { event: string; data: unknown }) => void) | undefined
   mocks.openImpl = async () => ({
     onClose: () => () => {},
-    onEvent: () => () => {},
+    onEvent(fn: (ev: { event: string; data: unknown }) => void) {
+      eventHandler = fn
+      return () => { eventHandler = undefined }
+    },
     close: async () => { order.push('close') },
   })
   mocks.callBotImpl = async (_client, endpoint) => {
     if (endpoint === 'hello') return { api: 1, boot: 'boot-1', seq: 42 }
     if (endpoint === 'notices') {
+      // Duplicate live notice already covered by the snapshot must not be delivered twice.
+      eventHandler?.({ event: 'notice', data: { seq: 42, kind: 'message', botId: 'b1', name: 'Chief', text: 'Second' } })
       return {
         boot: 'boot-1',
         seq: 42,
@@ -536,10 +542,14 @@ test('periodic sync keeps socket open until catch-up batch finishes delivering s
   }
   mocks.deliverImpl = async (notice) => {
     order.push(`deliver:${notice.seq}`)
+    if (notice.seq === 41) {
+      // Host emits a new live notice while the sync tunnel is open and posting the fetched batch.
+      eventHandler?.({ event: 'notice', data: { seq: 43, kind: 'approval', botId: 'b1', name: 'Chief', text: 'Approve live' } })
+    }
     return true
   }
 
   await bgMod.runBackgroundTask({ kind: 'sync' })
-  assert.deepEqual(order, ['deliver:41', 'deliver:42', 'close'])
+  assert.deepEqual(order, ['deliver:41', 'deliver:42', 'deliver:43', 'close'])
   assert.equal(mocks.savedCursor?.seq, 42)
 })
