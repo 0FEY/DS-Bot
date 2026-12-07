@@ -40001,6 +40001,9 @@ body[data-ds-dark-theme] .bt-cli-logo{background:var(--bt-cli-tile);filter:brigh
 @media (max-width:768px){
   .bt-settings-layer{align-items:stretch;justify-content:stretch}
   .bt-settings{--bt-set-w:100vw;--bt-set-h:100vh;width:100vw;height:100vh;height:100dvh;border-radius:0;border-width:0;flex-direction:column}
+  :root[data-dsh-app-layout="drawer"] .bt-settings-layer{top:max(var(--bt-chrome-top,0px),var(--dsh-app-inset-top,0px),env(safe-area-inset-top,0px));bottom:max(var(--dsh-app-inset-bottom,0px),env(safe-area-inset-bottom,0px))}
+  :root[data-dsh-app-layout="drawer"] .bt-settings{width:100%;height:100%}
+  :root[data-dsh-app-layout="drawer"] .bt-ov-search{flex-shrink:0}
   :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-settings{padding-top:var(--bt-modal-drag-h,0px);box-sizing:border-box}
   :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-settings::before{content:"";position:absolute;inset:0 0 auto;height:var(--bt-modal-drag-h,0px);z-index:1;-webkit-app-region:drag;app-region:drag}
   :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-settings-layer[data-leaving] .bt-settings::before{-webkit-app-region:initial;app-region:initial}
@@ -42725,6 +42728,9 @@ html[data-windows-titlebar] :not([class*="_collapsed"])>[class*="_logoRow"]{heig
 html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]){padding-top:var(--bt-lc-clear)}
 html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top{height:52px;padding:0 2px 0 4px;-webkit-app-region:no-drag;app-region:no-drag}
 html[data-platform=darwin] .bt-side-top button{-webkit-app-region:no-drag}
+/* The phone host insets its root, but DS Bot's fixed sidebar lives outside it. */
+:root[data-dsh-app-layout="drawer"] .bt-leftcol{--bt-lc-clear:max(var(--dsh-app-inset-top,0px),env(safe-area-inset-top,0px))}
+:root[data-dsh-app-layout="drawer"] .bt-leftcol:not([data-left=rail]){padding-top:var(--bt-lc-clear)}
 /* Hide DSH's own sidebar toggles everywhere they mount: logoRow, macOS topStrip, and the
    shell.leading seat (narrow drawers <768px and collapsed macOS frames, which also carries
    DSH's New Session button on desktop). Left visible, the leading opener bleeds through
@@ -42764,6 +42770,9 @@ header[class*="_header"]:has(.bt-head){position:absolute!important;top:0;left:0;
 header[class*="_header"]:has(.bt-head)::before{content:"";position:absolute;inset:0 0 auto;height:calc(60px + env(safe-area-inset-top,0px));background:linear-gradient(to bottom,var(--bt-main),color-mix(in srgb,var(--bt-main) 0%,transparent));pointer-events:none;z-index:-1}
 header[class*="_header"]:has(.bt-head)>[class*="_headerLeading"]{position:absolute;left:12px;top:10px;z-index:1;pointer-events:auto}
 header[class*="_header"] .bt-head{flex:1 1 auto;width:100%}
+/* The phone host already insets the root vertically. Its floating buttons
+   need a seat in the same row, not a second top inset. */
+:root[data-dsh-app-layout="drawer"] header[class*="_header"]:has(.bt-head){padding-left:max(0px,calc(var(--dsh-app-lead,0px) - var(--bt-chat-left,0px)))!important}
 html.dsh-native-mobile-active header[class*="_header"]:has(.bt-head),header[class*="_header"][data-dsh-mobile-header]:has(.bt-head){width:auto!important;margin:0!important;padding:calc(10px + env(safe-area-inset-top,0px)) 0 10px!important;background:var(--bt-main)!important;pointer-events:auto}
 html.dsh-native-mobile-active header[class*="_header"]:has(.bt-head)::before,header[class*="_header"][data-dsh-mobile-header]:has(.bt-head)::before{content:none}
 html.dsh-native-mobile-active header[class*="_header"]:has(.bt-head)>[class*="_headerLeading"],header[class*="_header"][data-dsh-mobile-header]:has(.bt-head)>[class*="_headerLeading"]{top:calc(10px + env(safe-area-inset-top,0px))}
@@ -42890,9 +42899,16 @@ var roomRule = () => {
   room.rule = style.sheet.cssRules[0];
   return room.rule;
 };
-var margin = (side2, width, style) => {
+var writeMargin = (side2, width, style) => {
   if (width === null) style.removeProperty(`margin-${side2}`);
   else style.setProperty(`margin-${side2}`, `${width}px`, "important");
+  if (side2 === "left") {
+    if (width === null) style.removeProperty("--bt-chat-left");
+    else style.setProperty("--bt-chat-left", `${width}px`);
+  }
+};
+var margin = (side2, width, style) => {
+  writeMargin(side2, width, style);
   if (style.marginLeft || style.marginRight) style.setProperty("width", "auto", "important");
   else style.removeProperty("width");
 };
@@ -42905,6 +42921,9 @@ var chatRoom = {
   /** The margin our own left column takes while the shell sidebar is collapsed. */
   setLeft(width) {
     margin("left", width, roomRule().style);
+  },
+  setColumnLeft(column, width) {
+    writeMargin("left", width, column.style);
   },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on) {
@@ -61707,7 +61726,7 @@ function TeamSidebar(props) {
       activePanes: [],
       snapPx: snapPx2,
       clearInline(restorePanes) {
-        for (const col of state.activeCols) col.style.removeProperty("margin-left");
+        for (const col of state.activeCols) chatRoom.setColumnLeft(col, null);
         state.activeCols = [];
         for (const pane of state.activePanes) {
           if (restorePanes && pane.isConnected) pane.style.left = `${state.finalPushed}px`;
@@ -61753,7 +61772,7 @@ function TeamSidebar(props) {
           col.style.transform = `translate3d(${Math.min(0, slide - width)}px,0,0)`;
         }
         if (state.activeCols.length > 0) {
-          for (const center of state.activeCols) center.style.setProperty("margin-left", `${margin2}px`, "important");
+          for (const center of state.activeCols) chatRoom.setColumnLeft(center, margin2);
         } else if (typeof document !== "undefined") {
           chatRoom.setLeft(margin2);
         }
@@ -61872,7 +61891,7 @@ function TeamSidebar(props) {
       column.style.setProperty("--bt-lc-w", `${width}px`);
       const occupied = at2.left === "open" ? width : RAIL_WIDTH;
       const push = Math.max(0, occupied - collapsedWidthRef.current);
-      for (const col of columns2) col.style.setProperty("margin-left", `${push}px`, "important");
+      for (const col of columns2) chatRoom.setColumnLeft(col, push);
       for (const pane of panes) pane.style.left = `${occupied}px`;
     };
     let springUntil = 0;
@@ -61930,7 +61949,7 @@ function TeamSidebar(props) {
           chatRoom.setLeft(Math.max(0, dragState.landedPushed - collapsedWidthRef.current));
         }
         for (const col of columns2) {
-          col.style.removeProperty("margin-left");
+          chatRoom.setColumnLeft(col, null);
           col.style.removeProperty("transition");
         }
         column.style.removeProperty("--bt-lc-w");
