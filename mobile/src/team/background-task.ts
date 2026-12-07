@@ -50,42 +50,103 @@ async function handlePushWakeup(rawPayload?: string): Promise<void> {
   })
 }
 
+let syncAbort: AbortController | null = null
+
+export function stopBackgroundSync(): void {
+  syncAbort?.abort()
+  syncAbort = null
+}
+
 async function handlePeriodicSync(): Promise<void> {
   if (DEMO) return
   // Never open a second socket with the same phone identity while keepalive or UI link is active.
   if (keepaliveAbort !== null || isForegroundLinkOnline() || AppState.currentState === 'active') return
-  const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
-  if (!prefs.enabled || prefs.bgMode === 'off') return
-  const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
-  if (computer === undefined || !isValidWsServerUrl(computer.server)) return
-
-  const client = await openLink(computer, identity)
+  stopBackgroundSync()
+  const controller = new AbortController()
+  syncAbort = controller
+  const signal = controller.signal
+  const shouldYield = () => signal.aborted || keepaliveAbort !== null || isForegroundLinkOnline() || AppState.currentState === 'active'
   try {
-    const hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
-    if (hello.api === null) return
-    const saved = await loadNoticeCursor(computer.hostDeviceId)
-    if (saved === null) {
-      // First sync seeds the watermark so historical notices do not flood the phone.
-      await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
-      return
+    const prefs = readNotifyPrefsFromRecord(await readPrefs().catch(() => ({} as Record<string, string>)))
+    if (shouldYield() || !prefs.enabled || prefs.bgMode === 'off') return
+    const [identity, computer] = await Promise.all([loadIdentity(), loadComputer()])
+    if (shouldYield() || computer === undefined || !isValidWsServerUrl(computer.server)) return
+
+    const client = await openLink(computer, identity, undefined, { signal })
+    const bufferedLive: NoticeEntry[] = []
+    const offEvent = client.onEvent(({ event, data }: { event: string; data: unknown }) => {
+      if (shouldYield() || event !== 'notice') return
+      bufferedLive.push(data as NoticeEntry)
+    })
+    const onAbort = () => { void client.close().catch(() => {}) }
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      if (shouldYield()) return
+      const hello = await callBot<{ api: number | null; boot: string; seq: number }>(client, 'hello', {})
+      if (shouldYield() || hello.api === null) return
+      const saved = await loadNoticeCursor(computer.hostDeviceId)
+      if (shouldYield()) return
+      if (saved === null) {
+        // First sync seeds the watermark so historical notices do not flood the phone,
+        // then delivers any live notice emitted while this sync tunnel was open.
+        await saveNoticeCursor(computer.hostDeviceId, hello.boot, hello.seq)
+        const cursor = createNoticeCursor()
+        cursor.connect(hello)
+        while (bufferedLive.length > 0 && !shouldYield()) {
+          const entry = bufferedLive.shift()!
+          if (!cursor.acceptLive(hello.boot, entry)) continue
+          await deliverSystemNotice(entry, {
+            hostId: computer.hostDeviceId,
+            hostName: computer.name,
+            boot: hello.boot,
+            appActive: false,
+            dedupe: true,
+          })
+        }
+        return
+      }
+      const answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq })
+      if (shouldYield()) return
+      const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
+      const cursor = createNoticeCursor()
+      cursor.connect({ boot: saved.boot, seq: saved.seq })
+      const { sameBoot } = cursor.connect(hello)
+      // Keep the sync tunnel open until the fetched batch finishes posting so the host
+      // does not emit a newer UnifiedPush that advances recordNoticeSeen past undelivered items,
+      // and drain any live notices emitted over this tunnel before closing.
+      const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
+      for (const entry of list) {
+        if (shouldYield()) return
+        await deliverSystemNotice(entry, {
+          hostId: computer.hostDeviceId,
+          hostName: computer.name,
+          boot: nextBoot,
+          appActive: false,
+          dedupe: true,
+        })
+      }
+      if (shouldYield()) return
+      cursor.acceptCatchUp(hello.boot, sameBoot, answer)
+      const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
+      await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
+      while (bufferedLive.length > 0 && !shouldYield()) {
+        const entry = bufferedLive.shift()!
+        if (!cursor.acceptLive(nextBoot, entry)) continue
+        await deliverSystemNotice(entry, {
+          hostId: computer.hostDeviceId,
+          hostName: computer.name,
+          boot: nextBoot,
+          appActive: false,
+          dedupe: true,
+        })
+      }
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      offEvent()
+      await client.close().catch(() => {})
     }
-    const answer = await callBot<NoticeCursorAnswer>(client, 'notices', { boot: saved.boot, since: saved.seq })
-    const nextBoot = typeof answer.boot === 'string' && answer.boot.length > 0 ? answer.boot : hello.boot
-    // Both same-boot gaps and post-restart resets on an already-tracked host carry retained notices to deliver.
-    const list = Array.isArray(answer.notices) ? (answer.notices as NoticeEntry[]) : []
-    for (const entry of list) {
-      await deliverSystemNotice(entry, {
-        hostId: computer.hostDeviceId,
-        hostName: computer.name,
-        boot: nextBoot,
-        appActive: false,
-        dedupe: true,
-      })
-    }
-    const finalSeq = typeof answer.seq === 'number' ? answer.seq : hello.seq
-    await saveNoticeCursor(computer.hostDeviceId, nextBoot, finalSeq)
   } finally {
-    await client.close().catch(() => {})
+    if (syncAbort === controller) syncAbort = null
   }
 }
 
@@ -105,6 +166,7 @@ function ensureStopListener(): void {
 
 async function handleKeepalive(): Promise<void> {
   ensureStopListener()
+  stopBackgroundSync()
   stopHeadlessKeepalive()
   const controller = new AbortController()
   keepaliveAbort = controller
@@ -131,7 +193,7 @@ async function handleKeepalive(): Promise<void> {
     try {
       await updateBackgroundStatusText(t('Connecting…'))
       if (signal.aborted) break
-      client = await openLink(computer, identity)
+      client = await openLink(computer, identity, undefined, { signal })
 
       // Bind close, abort, and event listeners immediately after openLink() so an early
       // socket drop or stopKeepalive signal during hello/notices can never leave await closed hung.

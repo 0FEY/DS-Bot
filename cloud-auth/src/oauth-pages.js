@@ -33,7 +33,9 @@ export function htmlResponse(html, { status = 200, redirectOrigin = null, extraH
     pragma: 'no-cache',
     'x-frame-options': 'DENY',
     'x-content-type-options': 'nosniff',
-    'referrer-policy': 'no-referrer',
+    // Use same-origin (not no-referrer) so browsers send the real Origin header on same-origin
+    // consent form POSTs instead of "Origin: null", while still stripping Referer cross-origin.
+    'referrer-policy': 'same-origin',
     'content-security-policy': csp,
   })
   for (const [k, v] of Object.entries(extraHeaders)) {

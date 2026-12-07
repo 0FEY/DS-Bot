@@ -75,6 +75,41 @@ test('image OCR retries transient TRANSPORT failures instead of caching a 2-minu
   assert.match(line, /Image: Retry banner\./)
 })
 
+test('image OCR preserves failure.code and failure.status when vision LLM stream returns error', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-images-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const warnings = []
+  const ctx = {
+    on: () => () => {},
+    llm: {
+      providerRetryPolicy: () => ({ mode: 'disabled', maxRetries: 0 }),
+      resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+      async *stream() {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'RATE_LIMIT', status: 429, message: 'vision rate limited' } } }
+      },
+    },
+  }
+  const rt = {
+    ctx,
+    config: {},
+    home,
+    warn: (...args) => warnings.push(args),
+    catalog: async () => [{ ref: 'deepseek-account/deepseek-flash', name: 'DeepSeek-V4.1-Flash', input: ['text', 'image'] }],
+    defaultRef: () => 'deepseek-account/deepseek-flash',
+    isLocalAgentRef: () => false,
+    ownRequest: () => false,
+    tagUsage: messages => messages,
+  }
+  imagesInstall(rt)
+  await rt.imagesForGroup([{ attachmentId: 'sha256:errcode1234567890', name: 'shot.png' }], 'g1')
+  const warnCall = warnings.find(args => typeof args[0] === 'string' && args[0].includes('could not read image'))
+  assert.ok(warnCall, 'expected image OCR failure warning')
+  const err = warnCall.find(arg => arg instanceof Error)
+  assert.ok(err, 'expected Error instance passed to rt.warn')
+  assert.equal(err.code, 'RATE_LIMIT')
+  assert.equal(err.status, 429)
+})
+
 test('the image note names read_document only when DeepSeek OCR is on', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-images-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))

@@ -31,6 +31,8 @@ const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const threadStartGateAt = process.argv.indexOf('--thread-start-gate')
 const threadStartGate = threadStartGateAt === -1 ? undefined : process.argv[threadStartGateAt + 1]
+const turnErrorAt = process.argv.indexOf('--turn-error')
+const turnError = turnErrorAt === -1 ? undefined : JSON.parse(process.argv[turnErrorAt + 1])
 const record = (method, params) => {
   if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params })}\n`)
 }
@@ -122,6 +124,11 @@ async function callMcpTool(params, name, args = {}) {
 }
 
 function runTurn(thread, turnId, text, effort, images = []) {
+  if (turnError !== undefined) {
+    thread.turn = undefined
+    notice('turn/completed', { threadId: thread.id, turn: { id: turnId, status: 'failed', error: turnError } })
+    return
+  }
   if (folderHandoff) {
     const finish = (text) => {
       if (thread.turn !== turnId) return

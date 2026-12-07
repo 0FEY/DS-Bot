@@ -57,7 +57,7 @@ export const INLINE_CHANNEL_ROUTES = Object.freeze([
   'update-check', 'update-install', 'release-notes-claim', 'dsh-update-install', 'repo-stars',
   'browser-frame', 'browser-wait', 'browser-result', 'browser-takeover', 'browser-give-back', 'browser-stop',
   'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
-  'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove', 'local-agent-profile-add', 'local-agent-profile-update', 'local-agent-profile-remove',
+  'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-quotas', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove', 'local-agent-profile-add', 'local-agent-profile-update', 'local-agent-profile-remove',
   'bot-move-to-background', 'bot-steer-queue', 'bot-stop-task', 'bot-task-send', 'bot-task-read',
   'deepseek-services', 'deepseek-services-config', 'deepseek-synthesize',
   'speech-catalog', 'speech-configure', 'speech-prepare', 'speech-cancel', 'speech-transcribe',
@@ -718,6 +718,7 @@ export function install(rt) {
   READS.add('engine-inactive-sessions')
   READS.add('chatgpt')
   READS.add('local-agent-quota')
+  READS.add('local-agent-quotas')
 
   const registry = createChannelRegistry({
     inlineRoutes: INLINE_CHANNEL_ROUTES,
@@ -1831,9 +1832,15 @@ export function install(rt) {
           const botId = String(body.botId ?? '')
           if (!rt.botOf(botId)) return fail('Unknown Bot', 'bot/not-found')
           const sessionId = rt.chatOf(botId)
-          if (sessionId && rt.live.get(sessionId)?.turn !== undefined) {
-            const agent = await rt.resolveAgent(sessionId)
-            agent.cancel({ kind: 'user' })
+          if (sessionId) {
+            const turn = rt.live.get(sessionId)?.turn
+            const running = turn !== undefined && turn !== rt.effortReplayTurn?.(sessionId)
+            const stoppedReplay = rt.cancelEffortReplay?.(sessionId)
+            if (running) {
+              const agent = await rt.resolveAgent(sessionId)
+              agent.cancel({ kind: 'user' })
+            }
+            await stoppedReplay
           }
           for (const room of Object.values(rt.state.rooms ?? {})) {
             if (room.members?.includes(botId)) await rt.stopMemberWork?.(room.id, botId)
@@ -1855,6 +1862,7 @@ export function install(rt) {
         case 'local-agents':
         case 'local-agent-models':
         case 'local-agent-quota':
+        case 'local-agent-quotas':
         case 'local-agent-refresh':
         case 'local-agent-add':
         case 'local-agent-update':

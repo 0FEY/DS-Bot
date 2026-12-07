@@ -303,6 +303,95 @@ test('a chunk Telegram cannot parse goes again as plain text', async () => {
   } finally { await api.close() }
 })
 
+test('send reaches the next paragraph when an oversized bold line ends in spaces', async (t) => {
+  const api = await fakeApi()
+  api.replies.sendMessage = params => {
+    const visible = params.parse_mode === 'HTML' ? params.text.replace(/<\/?b>/g, '') : params.text
+    return visible.trim() === ''
+      ? { error: 400, description: 'Bad Request: Text must be non-empty' }
+      : { result: { message_id: 7 } }
+  }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const text = '**' + 'x'.repeat(8178) + ' '.repeat(7) + '**\n\nnext'
+  await handle.send({ key: '5' }, { text })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.deepEqual(sends.map(call => call.params.text), [
+    '<b>' + 'x'.repeat(4089) + '</b>',
+    '<b>' + 'x'.repeat(4089) + '</b>',
+    '       next',
+  ])
+})
+
+test('send reaches the next paragraph when an oversized bold line ends in zero-width spaces', async (t) => {
+  const api = await fakeApi()
+  api.replies.sendMessage = params => {
+    const visible = params.parse_mode === 'HTML' ? params.text.replace(/<\/?b>/g, '') : params.text
+    return visible.replaceAll('\u200B', '').trim() === ''
+      ? { error: 400, description: 'Bad Request: Text must be non-empty' }
+      : { result: { message_id: 7 } }
+  }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const padding = '\u200B'.repeat(7)
+  const text = '**' + 'x'.repeat(8178) + padding + '**\n\nnext'
+  await handle.send({ key: '5' }, { text })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.deepEqual(sends.map(call => call.params.text), [
+    '<b>' + 'x'.repeat(4089) + '</b>',
+    '<b>' + 'x'.repeat(4089) + '</b>',
+    padding + 'next',
+  ])
+})
+
+test('send keeps combining marks with their base and skips mark-only chunks', async (t) => {
+  const api = await fakeApi()
+  api.replies.sendMessage = params => {
+    const visible = params.text.replace(/<\/?b>/g, '').replace(/[\u030A\u0333\u033F]/g, '').trim()
+    return visible === ''
+      ? { error: 400, description: 'Bad Request: Text must be non-empty' }
+      : { result: { message_id: 7 } }
+  }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const marks = '\u030A\u0333\u033F\u030A\u0333\u033F\u030A'
+  await handle.send({ key: '5' }, { text: marks })
+  assert.equal(api.calls.filter(call => call.method === 'sendMessage').length, 0)
+  await handle.send({ key: '5' }, { text: '**' + 'x'.repeat(8178) + marks + '**\n\nnext' })
+  const sends = api.calls.filter(call => call.method === 'sendMessage').map(call => call.params.text)
+  assert.equal(sends.slice(0, -1).join('').replace(/<\/?b>/g, ''), 'x'.repeat(8178) + marks)
+  assert.match(sends.at(-2), new RegExp('x' + marks + '</b>$'))
+  assert.equal(sends.at(-1), 'next')
+})
+
+test('send delivers a standalone Arabic end-of-ayah mark', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const text = '\u06DD'
+  await handle.send({ key: '5' }, { text })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.deepEqual(sends.map(call => call.params.text), [text])
+})
+
+test('send retries every chunk of an oversized formatted line with matching plain text', async (t) => {
+  const api = await fakeApi()
+  api.replies.sendMessage = params => params.parse_mode === 'HTML'
+    ? { error: 400, description: "Bad Request: can't parse entities" }
+    : { result: { message_id: 7 } }
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const content = 'x'.repeat(5000)
+  await handle.send({ key: '5' }, { text: '**' + content + '**' })
+  const sends = api.calls.filter(call => call.method === 'sendMessage').map(call => call.params)
+  assert.deepEqual(sends.map(params => [params.parse_mode, params.text]), [
+    ['HTML', '<b>' + content.slice(0, 4089) + '</b>'],
+    [undefined, content.slice(0, 4089)],
+    ['HTML', '<b>' + content.slice(4089) + '</b>'],
+    [undefined, content.slice(4089)],
+  ])
+})
+
 const pointCount = text => Array.from(text).length
 
 // Every opened element in the rendered HTML is closed again by the time the string ends.
@@ -453,6 +542,27 @@ test('a long answer never sends an edit over the single-message limit and preser
   assertBalanced(patch.params.text)
 })
 
+for (const suffix of ['', '.', ' DONE']) {
+  test(`an edit keeps an oversized grapheme with trailing text ${JSON.stringify(suffix)}`, async (t) => {
+    const api = await fakeApi()
+    api.replies.editMessageText = params => params.parse_mode === 'HTML'
+      ? { error: 400, description: "Bad Request: can't parse entities" }
+      : { result: { message_id: params.message_id } }
+    const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+    t.after(async () => { handle.stop(); await api.close() })
+    const card = 'Which branch?'
+    const answer = '— Saved ' + '👩\u200D'.repeat(2500) + '💻' + suffix
+    await handle.edit({ key: '5' }, 7, { text: card + '\n' + answer, sentLength: card.length })
+    const edits = api.calls.filter(call => call.method === 'editMessageText')
+    const expected = Array.from(answer).slice(-4096).join('')
+    assert.deepEqual(edits.map(call => call.params.parse_mode), ['HTML', undefined])
+    for (const call of edits) {
+      assert.equal(pointCount(call.params.text), 4096, `text was ${JSON.stringify(call.params.text.slice(-20))}`)
+      assert.equal(call.params.text, expected)
+    }
+  })
+}
+
 test('over-limit formatted or escaped answers emit valid HTML and non-empty plain-text fallback', async (t) => {
   const api = await fakeApi()
   const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
@@ -483,9 +593,9 @@ test('over-limit formatted or escaped answers emit valid HTML and non-empty plai
   await handle.edit({ key: '5' }, 83, { text: `${card}\n${ltAnswer}`, sentLength: card.length })
   const ltPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 83)
   assert.ok(ltPatch, 'editMessageText called for entity-heavy answer')
-  assert.ok(pointCount(ltPatch.params.text) <= 4096)
+  assert.ok(pointCount(ltPatch.params.text.replaceAll('&lt;', '<')) <= 4096)
   assert.ok(!/(^|[^&])(?:amp|lt|gt|quot);/.test(ltPatch.params.text), 'must not split HTML entities at the cut boundary')
-  assert.equal(ltPatch.params.text.match(/&lt;/g)?.length, 1024, 'fills full 4096-char HTML budget with intact &lt; entities')
+  assert.equal(ltPatch.params.text.match(/&lt;/g)?.length, 1200, 'keeps the whole answer with intact &lt; entities')
 
   // Case 3: over-limit astral emoji answer counts code points (1 per emoji, not 2 UTF-16 units).
   const emojiAnswer = `— ${'😀'.repeat(4097)}`
@@ -500,6 +610,67 @@ test('over-limit formatted or escaped answers emit valid HTML and non-empty plai
   const paddedPatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 87)
   assert.ok(paddedPatch, 'editMessageText called for whitespace-padded answer')
   assert.equal(paddedPatch.params.text, '— Saved', 'recovers non-blank answer instead of sending 4096 spaces')
+
+  const invisibleAnswer = `— Saved${'\u200B'.repeat(4096)}`
+  await handle.edit({ key: '5' }, 88, { text: `${card}\n${invisibleAnswer}`, sentLength: card.length })
+  const invisiblePatch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === 88)
+  assert.equal(invisiblePatch?.params.text, '— Saved', 'recovers non-blank answer instead of sending only zero-width spaces')
+})
+
+test('an edit budgets escaped entities by decoded code points', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = 'Which branch?'
+  const emoji = '👩\u200D'.repeat(2044) + '💻'
+  for (const [id, suffix] of [[1, ' &ok'], [2, ' xok']]) {
+    const answer = '— Saved ' + emoji + suffix
+    await handle.edit({ key: '5' }, id, { text: card + '\n' + answer, sentLength: card.length })
+    const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === id)
+    const expected = Array.from(answer).slice(-4096).join('')
+    assert.equal(pointCount(patch.params.text.replaceAll('&amp;', '&')), 4096)
+    assert.equal(patch.params.text, expected.replaceAll('&', '&amp;'))
+  }
+})
+
+test('edits without a sent length keep the end of a line split across messages', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const text = 'x'.repeat(4090) + 'FINAL-MARKER'
+  for (const [id, sentLength] of [[1, undefined], [2, 0]]) {
+    await handle.edit({ key: '5' }, id, { text, sentLength })
+    const patch = api.calls.find(call => call.method === 'editMessageText' && call.params.message_id === id)
+    assert.equal(patch.params.text.length, 4096)
+    assert.ok(patch.params.text.endsWith('FINAL-MARKER'))
+  }
+})
+
+test('edit preserves an England flag when removing over-limit padding', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const card = 'Which branch?'
+  const answer = '— Saved \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}'
+  await handle.edit({ key: '5' }, 89, { text: card + '\n' + answer + ' '.repeat(4096), sentLength: card.length })
+  const patch = api.calls.find(call => call.method === 'editMessageText')
+  assert.deepEqual(Array.from(patch.params.text), Array.from(answer))
+
+  const flag = answer.slice('— Saved '.length)
+  const suffix = 'x'.repeat(4095)
+  await handle.edit({ key: '5' }, 90, { text: card + '\n' + flag + suffix, sentLength: card.length })
+  assert.equal(api.calls.find(call => call.params.message_id === 90).params.text, suffix)
+
+  const prefix = 'x'.repeat(4089)
+  const flaggedCard = prefix + flag
+  api.replies.editMessageText = params => params.parse_mode === 'HTML'
+    ? { error: 400, description: "Bad Request: can't parse entities" }
+    : { result: { message_id: params.message_id } }
+  await handle.edit({ key: '5' }, 91, { text: flaggedCard + '\nSaved', sentLength: flaggedCard.length })
+  assert.deepEqual(api.calls.filter(call => call.params.message_id === 91).map(call => call.params.text), [
+    prefix + '\nSaved',
+    prefix + '\nSaved',
+  ])
 })
 
 test('trimming a formatted card down to tag-only budget strips empty tags without a stray leading newline', async (t) => {
