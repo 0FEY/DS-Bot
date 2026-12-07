@@ -743,7 +743,7 @@ test('W6 PR D: ClassicPlanCard open state updates when status transitions, and C
     block: { phase: 'start', args: { text: () => '# Rollout\n\nStep 1' } },
   })
   let tree = planView.render()
-  assert.equal(all(tree, n => n.props?.className === 'dsb-plan-card')[0].props['data-open'], '')
+  assert.equal(all(tree, n => String(n.props?.className ?? '').split(' ').includes('dsb-plan-card'))[0].props['data-open'], '')
 
   // Transition pending -> dismissed (muted) collapses automatically.
   tree = planView.render({
@@ -752,14 +752,14 @@ test('W6 PR D: ClassicPlanCard open state updates when status transitions, and C
   tree = planView.render({
     block: { phase: 'result', isError: false, args: { text: () => '# Rollout\n\nStep 1' }, content: [{ type: 'text', text: 'The user dismissed the plan review' }] },
   })
-  assert.equal(all(tree, n => n.props?.className === 'dsb-plan-card')[0].props['data-open'], undefined)
+  assert.equal(all(tree, n => String(n.props?.className ?? '').split(' ').includes('dsb-plan-card'))[0].props['data-open'], undefined)
 
   // User manually opens it -> subsequent tone transition respects user's manual toggle.
   all(tree, n => n.type === 'button' && n.props?.className === 'dsb-plan-card-head')[0].props.onClick()
   tree = planView.render({
     block: { phase: 'result', isError: false, args: { text: () => '# Rollout\n\nStep 1' }, content: [{ type: 'text', text: 'The user dismissed the plan review' }] },
   })
-  assert.equal(all(tree, n => n.props?.className === 'dsb-plan-card')[0].props['data-open'], '')
+  assert.equal(all(tree, n => String(n.props?.className ?? '').split(' ').includes('dsb-plan-card'))[0].props['data-open'], '')
 
   // 2. Classic command race: switching sessions while runSessionCommand is pending ignores late error/notice.
   let rejectCmd

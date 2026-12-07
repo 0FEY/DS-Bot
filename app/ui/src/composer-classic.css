@@ -121,20 +121,18 @@
 .dsb-plan-badge[data-tone=warn]{background:color-mix(in srgb,var(--bt-warn) 14%,transparent);color:var(--bt-warn)}
 .dsb-plan-badge[data-tone=error]{background:var(--bt-danger-soft);color:var(--bt-danger)}
 
-.dsb-plan-card{margin:4px 0;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);overflow:hidden;box-sizing:border-box}
-.dsb-plan-card-bar{display:flex;align-items:center;min-width:0}
-.dsb-plan-card-head{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:8px;min-height:40px;padding:8px 8px 8px 12px;border:0;background:none;color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
-.dsb-plan-card-head:hover{background:var(--bt-hover)}
-.dsb-plan-card-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
+.bt-q.bt-q-settled.dsb-plan-card{--bt-q-py:8px;--bt-q-px:12px;gap:4px}
+.dsb-plan-card-head{flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:8px;width:100%;padding:0;border:0;background:none;color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;transition:background-color .12s ease}
+.dsb-plan-card-head:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px;border-radius:6px}
 .dsb-plan-card-ico{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:6px;background:color-mix(in srgb,var(--bt-accent) 11%,transparent);color:var(--bt-accent)}
 .dsb-plan-card-title{flex:1 1 auto;min-width:0;font-size:13.5px;line-height:19px;font-weight:600;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dsb-plan-card-tools{flex:none;display:inline-flex;align-items:center;gap:2px;padding-right:6px}
+.dsb-plan-card-tools{flex:none;display:inline-flex;align-items:center;gap:2px}
 .dsb-plan-card-tool{flex:none;width:28px;height:28px;padding:0;border:0;border-radius:8px;display:inline-grid;place-items:center;background:none;color:var(--bt-ink-3);cursor:pointer;transition:background-color .12s ease,color .12s ease}
 .dsb-plan-card-tool:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .dsb-plan-card-tool:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
-.dsb-plan-card-body{padding:12px 14px;border-top:.5px solid var(--bt-line);font-size:13.5px;line-height:20px;color:var(--bt-ink);max-height:420px;overflow-y:auto}
-.dsb-plan-card-note{padding:8px 14px;border-top:.5px solid var(--bt-line);background:color-mix(in srgb,var(--bt-warn) 8%,transparent);font-size:12.5px;line-height:18px;color:var(--bt-ink-2)}
-.dsb-plan-card-note[data-tone=error]{background:var(--bt-danger-soft);color:var(--bt-danger)}
+.dsb-plan-card-body{font-size:13.5px;line-height:20px;color:var(--bt-ink);max-height:420px;overflow-y:auto}
+.dsb-plan-card-note{padding:6px 8px;border-radius:8px;background:color-mix(in srgb,var(--bt-warn) 8%,transparent);font-size:12.5px;line-height:18px;color:var(--bt-ink-2)}
+.dsb-plan-card-note[data-tone=error]{background:color-mix(in srgb,var(--bt-danger) 10%,transparent);color:var(--bt-danger)}
 
 /* Section headings & directory breadcrumb in `/` and `@` composer menus (Commands, Skills, Files). */
 .dsb-cmenu-sec{padding:6px 10px 3px;font-size:11px;line-height:15px;font-weight:600;color:var(--bt-ink-3);letter-spacing:.01em;user-select:none}

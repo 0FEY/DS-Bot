@@ -162,6 +162,7 @@ function SettledFrame({
   dismissed = false,
   answered = false,
   inline = true,
+  role = 'group',
   expandable = false,
   open = false,
   onToggle = null,
@@ -207,7 +208,7 @@ function SettledFrame({
   const body = h('div', {
     ref: cardRef,
     className: cardClasses,
-    role: 'group',
+    role,
     'aria-label': ariaLabel ?? (typeof title === 'string' ? title : undefined),
     'data-open': open ? '' : undefined,
     'data-folding': leaving ? '' : undefined,

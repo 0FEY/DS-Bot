@@ -514,7 +514,8 @@ export function ModelChoiceDock({ sessionId, useRoster, actions }) {
       .catch((failure) => { setError(failure?.message ?? String(failure)); void actions.refreshModels?.() })
       .finally(() => setBusy(''))
   }
-  // The pick reads as the Bot's own first message, with the choices as replies under it.
+  // The pick is one request card: the Bot's sentence is its title, and the model
+  // choices answer it in the same rows a question card uses.
   const text = lost
     ? t('{model} is not available anymore. Pick another model for me.', { model: bot.model.split('/').slice(1).join('/') })
     : keyFor
@@ -522,36 +523,45 @@ export function ModelChoiceDock({ sessionId, useRoster, actions }) {
       : usable.length === 0
         ? t("Hi, I'm {name}. I don't have a model yet. How do you want to set one up?", { name: bot.name })
         : t("Hi, I'm {name}. Pick a model for me first. You can change it later in my details.", { name: bot.name })
-  const choices = usable.length === 0
-    ? setupChoices(actions).map(([label, run]) => h('button', { key: label, type: 'button', className: 'bt-model-chip', onClick: run }, label))
-    : [
-        ...groupModels(usable).map(([provider, list]) => h('div', { key: list[0].provider ?? provider, className: 'bt-model-choice-group', role: 'group', 'aria-label': provider },
+  const icon = h(BotMark, { bot, size: 22 })
+  if (keyFor) {
+    return h(ModelKeyCard, { key: keyFor.provider, model: keyFor, actions, wrap: true, icon, title: text })
+  }
+  const setupRows = () => setupChoices(actions).map(([label, run]) => h('button', {
+    key: label, type: 'button', className: 'bt-q-opt bt-model-choice-opt', onClick: run,
+  }, h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label' }, label))))
+  const body = usable.length === 0
+    ? h('div', { className: 'bt-q-list', role: 'group', 'aria-label': t('Choose a model') }, setupRows())
+    : h('div', { className: 'bt-model-choice-groups', role: 'group', 'aria-label': t('Choose a model') },
+        groupModels(usable).map(([provider, list]) => h('div', { key: list[0].provider ?? provider, className: 'bt-model-choice-group', role: 'group', 'aria-label': provider },
           h('div', { className: 'bt-model-choice-provider', 'aria-hidden': true }, provider),
-          h('div', { className: 'bt-model-choice-chips' }, list.map(model => h('button', {
-            key: model.ref, type: 'button', className: 'bt-model-chip', disabled: busy !== '', 'aria-busy': busy === model.ref || undefined,
-            'aria-label': `${model.name} · ${provider}`,
+          h('div', { className: 'bt-q-list' }, list.map(model => h('button', {
+            key: model.ref, type: 'button', className: 'bt-q-opt bt-model-choice-opt', disabled: busy !== '', 'aria-busy': busy === model.ref || undefined,
+            'aria-label': `${model.name} · ${provider}`, 'aria-description': model.ref,
             title: model.ref === roster.defaultModel ? `${model.ref} · ${t('Harness default')}` : model.ref,
             onClick: () => pick(model.ref),
-          }, model.name, busy === model.ref ? h('span', { className: 'bt-model-spin', 'aria-label': t('Saving…') }) : null))))),
-        manage ? h('button', { key: 'manage', type: 'button', className: 'bt-model-chip bt-model-chip-quiet', onClick: manage }, h(SlidersIcon), t('Manage models')) : null,
-      ]
-  return h('div', { className: 'bt-model-dock' },
-    h('div', { className: 'bt-astack', 'data-lead': '' },
-      h('div', { className: 'bt-msg' },
-        h('div', { className: 'bt-msg-line' },
-          h(BotMark, { bot, size: 22 }),
-          h('div', { className: 'bt-bubble' }, text)))),
-    keyFor
-      ? h(ModelKeyCard, { key: keyFor.provider, model: keyFor, actions })
-      : h('div', { className: 'bt-model-chips', role: 'group', 'aria-label': t('Choose a model') }, choices),
-    error ? h('div', { className: 'bt-secret-error bt-model-error', role: 'alert' }, error) : null)
+          },
+          h('span', { className: 'bt-q-body' },
+            h('span', { className: 'bt-q-label' }, model.name),
+            model.ref === roster.defaultModel ? h('span', { className: 'bt-q-desc' }, t('Harness default')) : null),
+          busy === model.ref ? h('span', { className: 'bt-model-spin', role: 'status', 'aria-label': t('Saving…') }) : null))))),
+        manage ? h('div', { key: 'manage', className: 'bt-q-list bt-model-choice-manage' },
+          h('button', { type: 'button', className: 'bt-q-opt bt-model-choice-opt', onClick: manage },
+            h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label bt-model-choice-manage-label' }, h(SlidersIcon), t('Manage models'))))) : null)
+  return h(DeepView, {
+    className: 'bt-model-choice',
+    icon,
+    title: text,
+    error,
+    ariaLabel: text,
+  }, body)
 }
 
 const DEEPSEEK_KEYS_URL = 'https://platform.deepseek.com/api_keys'
 
 // The provider's API key, saved through the host; once it is set, the provider's
 // models become the choices. `onSaved` runs once the host took the key.
-export function ModelKeyCard({ model, actions, onSaved }) {
+export function ModelKeyCard({ model, actions, onSaved, wrap = false, icon = null, title = null }) {
   const [value, setValue] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -567,12 +577,12 @@ export function ModelKeyCard({ model, actions, onSaved }) {
   }
   const official = model.provider === 'deepseek-official'
   return h(DeepView, {
-    wrap: false,
+    wrap,
     className: 'bt-model-key',
-    ariaLabel: label,
+    ariaLabel: title ?? label,
     busy,
-    icon: h(KeyIcon),
-    title: label,
+    icon: icon ?? h(KeyIcon),
+    title: title ?? label,
     error,
     footer: h('div', { className: 'bt-q-foot' },
       actions.openModels ? h('button', { type: 'button', className: 'bt-q-btn bt-model-key-other', onClick: actions.openModels }, t('Another provider')) : null,
@@ -715,22 +725,13 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 .bt-model-tick{flex:none;width:16px;height:16px;display:inline-flex;color:var(--bt-ink-2)}
 .bt-model-tick svg{animation:bt-check-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing} 60ms backwards}
 .bt-model-none{padding:8px;font-size:13px;line-height:18px;color:var(--bt-ink-2)}
-/* DSH centers the message column inside its scroll padding, which can sit a few px off this dock's center; the side shadows keep the band over the column's edges. */
-.bt-model-dock{width:100%;max-width:var(--bt-chat-w,748px);margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:8px;padding:0 0 10px;box-sizing:border-box;background:var(--bt-main);box-shadow:-12px 0 0 var(--bt-main),12px 0 0 var(--bt-main);animation:bt-model-in ${SPRING_POP.duration}ms ${SPRING_POP.easing} backwards}
-/* The scroll box clips at its padding edge, so 3px of padding keeps the chips' focus rings visible; the negative margins cancel it so the chips stay in place. */
-.bt-model-chips{display:flex;flex-wrap:wrap;gap:6px;box-sizing:border-box;padding:3px;margin:-3px 0 -3px 27px;max-width:min(566px,calc(100% - 27px));max-height:min(246px,calc(36vh + 6px));max-height:min(246px,calc(36dvh + 6px));overflow-y:auto;scrollbar-width:thin}
-.bt-model-choice-group{display:flex;flex-direction:column;gap:6px;width:100%;min-width:0}
-.bt-model-choice-provider{padding-top:4px;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-model-choice-chips{display:flex;flex-wrap:wrap;gap:6px}
-.bt-model-chip{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:5px 12px;border:.5px solid var(--bt-line-2);border-radius:999px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:13px;line-height:18px;cursor:pointer;transition:background-color .12s ease,border-color .12s ease}
-.bt-model-chip:hover:not(:disabled){background:var(--bt-hover)}
-.bt-model-chip:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
-.bt-model-chip-quiet{color:var(--bt-ink-2)}
-.bt-model-chip svg{width:14px;height:14px}
-.bt-model-chip:disabled{cursor:default}
-.bt-model-chip:disabled:not([aria-busy]){opacity:.5}
-.bt-model-error{margin-left:30px}
-.bt-q.bt-model-key{margin:0 0 0 30px;width:min(480px,calc(100% - 30px));gap:10px}
+.bt-model-choice-groups{display:flex;flex-direction:column;gap:8px;min-width:0;max-height:min(300px,42vh);max-height:min(300px,42dvh);overflow-y:auto;scrollbar-width:thin;overscroll-behavior:contain}
+.bt-model-choice-group{display:flex;flex-direction:column;gap:2px;width:100%;min-width:0}
+.bt-model-choice-provider{padding:0 8px;font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink-2);overflow-wrap:anywhere}
+.bt-model-choice-manage{margin-top:2px}
+.bt-model-choice-manage-label{display:inline-flex;align-items:center;gap:6px;color:var(--bt-ink-2)}
+.bt-model-choice-manage-label svg{width:14px;height:14px}
+.bt-model-choice-opt .bt-model-spin{margin-top:3px}
 .bt-model-key .bt-card-icon svg{width:16px;height:16px}
 .bt-model-key .bt-q-foot{margin-top:2px}
 .bt-model-key-help{display:flex;flex-direction:column;gap:2px;font-size:12px;line-height:17px;color:var(--bt-ink-2)}
@@ -738,8 +739,7 @@ menus use, with the menu item's hover, focus ring and a caret that points at the
 .bt-model-key-link:hover{text-decoration-color:currentColor}
 .bt-model-key-link:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px;border-radius:4px}
 .bt-model-key-other{margin-right:auto}
-@keyframes bt-model-in{from{opacity:0;transform:translateY(6px)}}
 .bt-model-spin{flex:none;width:14px;height:14px;border-radius:50%;border:1.5px solid var(--bt-line-2);border-top-color:var(--bt-ink-2);animation:bt-model-spin .7s linear infinite}
 @keyframes bt-model-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.bt-collapse{transition:none}.bt-model-dock{animation:none}.bt-model-spin{animation-duration:2s}.bt-model-caret,.bt-effort-fill,.bt-effort-knob{transition:none}.bt-model-tick svg{animation:none}}
+@media (prefers-reduced-motion:reduce){.bt-collapse{transition:none}.bt-model-spin{animation-duration:2s}.bt-model-caret,.bt-effort-fill,.bt-effort-knob{transition:none}.bt-model-tick svg{animation:none}}
 `

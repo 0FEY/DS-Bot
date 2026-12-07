@@ -44,7 +44,7 @@ const reply = `<div class="${markdown}">
   <pre id="pre"><code>const x = 1</code></pre>
 </div>`
 const page = (css) => `<!doctype html><html lang="zh-CN"><head><style>${tokensCss}</style><style>${frontendCss}</style><style>${css}</style></head>
-<body><div class="bt-bubble">${reply}<span class="bt-fold"><span class="bt-fold-note" id="note">显示全部 · Show all</span></span></div><div class="bt-model-dock"><div class="bt-bubble" id="greeting">你好，我是 Bot。Pick a model</div></div><div class="${markdown}"><p id="outside">Not a reply 不是回复</p></div></body></html>`
+<body><div class="bt-bubble">${reply}<span class="bt-fold"><span class="bt-fold-note" id="note">显示全部 · Show all</span></span></div><div class="${markdown}"><p id="outside">Not a reply 不是回复</p></div></body></html>`
 
 async function launchBrowser() {
   const options = { headless: true, ...(process.env.BROWSER_EXECUTABLE_PATH ? { executablePath: process.env.BROWSER_EXECUTABLE_PATH } : {}) }

@@ -551,10 +551,7 @@ button.dsb-sub-crumb:focus-visible{outline:2px solid var(--bt-accent);outline-of
 .dsb-card-error-text{flex:1 1 auto;min-width:0;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .dsb-card-error-actions{flex:none;display:inline-flex;align-items:center;gap:6px;margin-left:auto}
 .dsb-chat-error{flex:1 1 auto;min-height:0;display:flex;align-items:center;justify-content:center;padding:72px 24px 32px;box-sizing:border-box}
-.dsb-chat-error-card{display:flex;flex-direction:column;align-items:center;gap:12px;max-width:360px;width:100%;padding:16px 20px;border-radius:16px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink);text-align:center;box-sizing:border-box}
-.dsb-chat-error-head{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0}
-.dsb-chat-error-text{font-size:14px;line-height:20px;color:var(--bt-ink);overflow-wrap:anywhere}
-.dsb-chat-error-actions{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px}
+.bt-q.dsb-chat-error-card{width:min(420px,100%);margin:0}
 .bt-card-error{pointer-events:auto}
 
 /* Composer "@" mention, "+ -> Reference a chat", and "/" slash command menu. */
