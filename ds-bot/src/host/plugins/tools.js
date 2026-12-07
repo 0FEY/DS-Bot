@@ -24,38 +24,67 @@ function matchesQuery(item, query) {
   return fields.some(field => typeof field === 'string' && field.toLowerCase().includes(query))
 }
 
-function resolvePluginItem(plugins, rawTarget) {
+function resolvePluginMatch(plugins, rawTarget) {
   const target = String(rawTarget ?? '').trim()
-  if (!target) return null
+  if (!target) return { item: null, ambiguous: null }
   const exact = plugins.find(p => p.id === target)
-  if (exact) return exact
-  const byDsh = plugins.find(p => p.id === `dsh:${target}`)
-  if (byDsh) return byDsh
-  const byMcp = plugins.find(p => p.id === `mcp:${target}`)
-  if (byMcp) return byMcp
-  const byPkg = plugins.find(p => p.packageName === target)
-  if (byPkg) return byPkg
+  if (exact) return { item: exact, ambiguous: null }
+
+  const exactCandidates = []
+  const seen = new Set()
+  const add = (p) => {
+    if (!seen.has(p.id)) {
+      seen.add(p.id)
+      exactCandidates.push(p)
+    }
+  }
+  for (const p of plugins) {
+    if (
+      p.id === `dsh:${target}`
+      || p.id === `mcp:${target}`
+      || p.id === `provider:${target}`
+      || p.packageName === target
+    ) {
+      add(p)
+    }
+  }
+  if (exactCandidates.length === 1) return { item: exactCandidates[0], ambiguous: null }
+  if (exactCandidates.length > 1) return { item: null, ambiguous: exactCandidates.map(p => p.id) }
+
   const lower = target.toLowerCase()
-  const ciMatches = plugins.filter(p =>
-    p.id.toLowerCase() === lower
-    || p.id.toLowerCase() === `dsh:${lower}`
-    || p.id.toLowerCase() === `mcp:${lower}`
-    || (typeof p.packageName === 'string' && p.packageName.toLowerCase() === lower),
-  )
-  return ciMatches.length === 1 ? ciMatches[0] : null
+  const ciCandidates = []
+  for (const p of plugins) {
+    if (
+      p.id.toLowerCase() === lower
+      || p.id.toLowerCase() === `dsh:${lower}`
+      || p.id.toLowerCase() === `mcp:${lower}`
+      || p.id.toLowerCase() === `provider:${lower}`
+      || (typeof p.packageName === 'string' && p.packageName.toLowerCase() === lower)
+    ) {
+      ciCandidates.push(p)
+    }
+  }
+  if (ciCandidates.length === 1) return { item: ciCandidates[0], ambiguous: null }
+  if (ciCandidates.length > 1) return { item: null, ambiguous: ciCandidates.map(p => p.id) }
+  return { item: null, ambiguous: null }
 }
 
-function resolveBotTarget(rt, rawBot, selfBot) {
-  if (rawBot === undefined || rawBot === null || String(rawBot).trim() === '') return selfBot
+function resolveBotMatch(rt, rawBot, selfBot) {
+  if (rawBot === undefined || rawBot === null || String(rawBot).trim() === '') {
+    return { bot: selfBot, ambiguous: null }
+  }
   const query = String(rawBot).trim()
   const byId = rt.botOf(query)
-  if (byId) return byId
+  if (byId) return { bot: byId, ambiguous: null }
   const bots = Object.values(rt.state?.bots ?? {})
-  const exactName = bots.find(b => b?.name === query)
-  if (exactName) return exactName
+  const exactNames = bots.filter(b => b?.name === query)
+  if (exactNames.length === 1) return { bot: exactNames[0], ambiguous: null }
+  if (exactNames.length > 1) return { bot: null, ambiguous: exactNames.map(b => `${b.name} (${b.id})`) }
   const lower = query.toLowerCase()
-  const ci = bots.filter(b => typeof b?.name === 'string' && b.name.toLowerCase() === lower)
-  return ci.length === 1 ? ci[0] : null
+  const ciNames = bots.filter(b => typeof b?.name === 'string' && b.name.toLowerCase() === lower)
+  if (ciNames.length === 1) return { bot: ciNames[0], ambiguous: null }
+  if (ciNames.length > 1) return { bot: null, ambiguous: ciNames.map(b => `${b.name} (${b.id})`) }
+  return { bot: null, ambiguous: null }
 }
 
 function formatPluginLine(item, botId, { includeDescription = false } = {}) {
@@ -89,12 +118,21 @@ function formatActionApproval(bot, details) {
   const name = bot.name
   switch (details.action) {
     case 'install': {
-      const label = details.item ? `${details.item.name} (${details.item.id})` : details.spec
+      let label
+      if (details.item) {
+        const specSuffix = details.spec && details.item.kind !== 'mcp' ? `, spec ${details.spec}` : ''
+        label = `${details.item.name} (${details.item.id}${specSuffix})`
+      } else {
+        label = details.spec
+      }
+      const effectiveSlot = details.slot || details.item?.slot || null
+      const slotEn = effectiveSlot ? ` and switch the team "${effectiveSlot}" slot to it` : ''
+      const slotZh = effectiveSlot ? `并切换团队的「${effectiveSlot}」槽位` : ''
       const builds = details.approvedBuilds?.length ? ` with build scripts allowed for ${details.approvedBuilds.join(', ')}` : ''
       const buildsZh = details.approvedBuilds?.length ? `（并允许 ${details.approvedBuilds.join('、')} 的安装脚本）` : ''
       return {
-        en: `Allow ${name} to install plugin ${label}${builds}? Installed plugins can execute code in DS Bot for the whole team.`,
-        zh: `允许 ${name} 安装插件 ${label}${buildsZh}吗？安装后的插件会在 DS Bot 中运行代码，并影响团队所有 Bot。`,
+        en: `Allow ${name} to install plugin ${label}${slotEn}${builds}? Installed plugins can execute code in DS Bot for the whole team.`,
+        zh: `允许 ${name} 安装插件 ${label}${slotZh}${buildsZh}吗？安装后的插件会在 DS Bot 中运行代码，并影响团队所有 Bot。`,
       }
     }
     case 'remove': {
@@ -135,10 +173,12 @@ function formatActionApproval(bot, details) {
       }
     }
     case 'approve_consent': {
-      const label = `${details.item.name} (${details.item.id})`
+      const ver = details.item.version ? ` v${details.item.version}` : ''
+      const label = `${details.item.name} (${details.item.id}${ver})`
+      const why = details.item.error ? ` (${String(details.item.error).slice(0, 140)})` : ''
       return {
-        en: `Allow ${name} to approve the current version of plugin ${label} so it can run in DS Bot?`,
-        zh: `允许 ${name} 批准插件 ${label} 的当前版本并允许其在 DS Bot 中运行吗？`,
+        en: `Allow ${name} to approve the current version of plugin ${label}${why} so it can run in DS Bot?`,
+        zh: `允许 ${name} 批准插件 ${label}${why} 的当前版本并允许其在 DS Bot 中运行吗？`,
       }
     }
     case 'set_bot_enabled': {
@@ -160,6 +200,12 @@ function formatActionApproval(bot, details) {
 
 export function registerPluginTools(rt, api) {
   const { ctx } = rt
+  let mutationQueue = Promise.resolve()
+  const enqueueMutation = (fn) => {
+    const run = mutationQueue.then(fn, fn)
+    mutationQueue = run.then(() => {}, () => {})
+    return run
+  }
 
   async function requestPluginApproval(exec, bot, details) {
     const approval = ctx.get?.('approval')
@@ -181,7 +227,8 @@ export function registerPluginTools(rt, api) {
         persistent: true,
         action: details.action,
         target: details.item?.id ?? details.spec ?? '',
-        ...(details.slot ? { slot: details.slot } : {}),
+        ...(details.spec ? { spec: details.spec } : {}),
+        ...(details.slot || details.item?.slot ? { slot: details.slot || details.item.slot } : {}),
         ...(details.version ? { version: details.version } : {}),
         ...(details.approvedBuilds?.length ? { approvedBuilds: details.approvedBuilds } : {}),
         ...(details.targetBot ? { botId: details.targetBot.id } : {}),
@@ -192,7 +239,7 @@ export function registerPluginTools(rt, api) {
     }
     if (outcome === 'allowed-once') return
     if (outcome === 'rejected') {
-      throw new Error('The user did not approve this plugin change, so nothing changed.')
+      throw new Error('This plugin change was not approved (either rejected or approval prompts are disabled in this session), so nothing changed. The user can make this change in Settings → Plugins.')
     }
     if (outcome === 'cancelled') {
       throw new Error('The approval was cancelled, so nothing changed.')
@@ -281,9 +328,16 @@ export function registerPluginTools(rt, api) {
         : []
 
       const view = await api.buildPluginsView({ signal: exec.signal })
-      const item = rawId ? resolvePluginItem(view.plugins, rawId) : null
+      const resolved = rawId ? resolvePluginMatch(view.plugins, rawId) : { item: null, ambiguous: null }
+      if (resolved.ambiguous) {
+        return `"${rawId}" matches multiple plugins: ${resolved.ambiguous.join(', ')}. Pass an exact plugin id from list_plugins.`
+      }
+      const item = resolved.item
 
       if (action === 'install') {
+        if (rawId && rawSpec) {
+          return 'Provide either a catalog plugin "id" or a package "spec" for install, not both.'
+        }
         if (!item && !rawSpec) {
           return rawId
             ? `Plugin "${rawId}" was not found in the catalog. Call list_plugins(filter="all") or pass a package spec (npm package, github:owner/repo#commit, or local path).`
@@ -291,52 +345,64 @@ export function registerPluginTools(rt, api) {
         }
         if (rawSlot && !SLOT_RE.test(rawSlot)) return `Invalid plugin slot "${rawSlot}".`
         if (item?.builtin) return `${item.name} (${item.id}) is built in and already available.`
+        if (item?.kind === 'provider') {
+          return `${item.name} (${item.id}) is provided directly by the host runtime and cannot be installed here.`
+        }
+        let installSpec = ''
         if (item?.kind === 'mcp') {
           if (item.installed && item.enabled) return `${item.name} (${item.id}) is already installed and enabled.`
           if (item.status === 'killed') return `${item.name} (${item.id}) is disabled by the kill list and cannot be installed.`
+          try {
+            await api.assertInstallAllowed({ id: item.id, signal: exec.signal })
+          } catch (error) {
+            return error.message
+          }
         } else {
-          if (item?.installed && !rawSpec) {
+          if (item?.installed) {
             return `${item.name} (${item.id}) is already installed. Use enable, update, or remove first.`
           }
-          const installSpec = rawSpec || item?.installSpec || item?.packageName || ''
+          installSpec = rawSpec || item?.installSpec || item?.packageName || ''
           if (!installSpec) return 'Provide a package spec to install.'
           if (!api.canInstallBundles()) {
             return `Plugin installation is unavailable in this environment. The user can install manually via: dsh plugin add ${installSpec}`
           }
           try {
-            await api.assertInstallAllowed({ id: item?.id ?? (rawId || undefined), spec: installSpec })
+            await api.assertInstallAllowed({ id: item?.id, spec: installSpec, signal: exec.signal })
           } catch (error) {
             return error.message
           }
         }
-        const installSpec = rawSpec || item?.installSpec || item?.packageName || ''
         try {
           await requestPluginApproval(exec, bot, {
             action,
             item,
-            spec: installSpec,
+            ...(installSpec ? { spec: installSpec } : {}),
             ...(rawSlot ? { slot: rawSlot } : {}),
             ...(approvedBuilds.length > 0 ? { approvedBuilds } : {}),
           })
         } catch (error) {
           return error.message
         }
+        if (exec.signal?.aborted) return 'The plugin operation was cancelled, so nothing changed.'
         const customMeta = (!item && rawSlot) ? { slot: rawSlot } : undefined
         try {
-          const out = await api.installPlugin({
-            ...(item ? { id: item.id } : rawId ? { id: rawId } : {}),
-            ...(rawSpec ? { spec: rawSpec } : {}),
+          const out = await enqueueMutation(() => api.installPlugin({
+            ...(item ? { id: item.id } : {}),
+            ...(installSpec ? { spec: installSpec } : {}),
             ...(approvedBuilds.length > 0 ? { approvedBuilds } : {}),
             ...(customMeta ? { customMeta } : {}),
-          })
+          }))
           const result = out?.result
           const nextView = out?.view
-          const targetId = result?.bundle ? `dsh:${result.bundle}` : (item?.id ?? (result?.target || rawId))
-          const after = nextView?.plugins ? resolvePluginItem(nextView.plugins, targetId) : null
+          const nextPlugins = nextView?.plugins ?? []
+          const after = (item ? resolvePluginMatch(nextPlugins, item.id).item : null)
+            ?? (result?.bundle ? resolvePluginMatch(nextPlugins, result.bundle).item : null)
+            ?? (result?.target ? resolvePluginMatch(nextPlugins, result.target).item : null)
+          const pending = api.pendingRestartFor?.(result?.bundle || after?.packageName)
           const label = after ? `${after.name} (${after.id})` : (item ? `${item.name} (${item.id})` : installSpec)
           const notes = [`Installed ${label}.`]
-          if (result?.application === 'restart-required' || after?.status === 'restart-required') {
-            const reason = result?.restartReason || after?.restartReason
+          if (result?.application === 'restart-required' || after?.status === 'restart-required' || pending) {
+            const reason = result?.restartReason || after?.restartReason || pending?.reason
             notes.push(`Restart DS Bot to finish loading it${reason ? ` (${reason})` : ''}.`)
           } else if (after?.status === 'consent-required') {
             notes.push(`Installed disabled and requires consent approval before running${after.error ? ` (${after.error})` : ''}. Call manage_plugin(action="approve_consent", id=${JSON.stringify(after.id)}) or approve it in Settings → Plugins.`)
@@ -375,9 +441,10 @@ export function registerPluginTools(rt, api) {
         } catch (error) {
           return error.message
         }
+        if (exec.signal?.aborted) return 'The plugin operation was cancelled, so nothing changed.'
         try {
-          const nextView = await api.removePlugin(item.id)
-          const remaining = nextView?.plugins ? resolvePluginItem(nextView.plugins, item.id) : null
+          const nextView = await enqueueMutation(() => api.removePlugin(item.id))
+          const remaining = nextView?.plugins ? resolvePluginMatch(nextView.plugins, item.id).item : null
           const pending = (item.packageName ? api.pendingRestartFor?.(item.packageName) : null)
             ?? (remaining?.status === 'restart-required' ? { reason: remaining.restartReason } : null)
           const notes = [`Removed ${item.name} (${item.id}).`]
@@ -401,11 +468,17 @@ export function registerPluginTools(rt, api) {
           return `Plugin "${rawId}" is not installed. Call list_plugins to see installed plugins.`
         }
         const enabling = action === 'enable'
+        if (!enabling && item.builtin && item.slot && api.slotDefaultFor?.(item.slot) === item.id) {
+          return `${item.name} (${item.id}) is the default built-in plugin for the "${item.slot}" slot and cannot be disabled. Use action "set_slot" to switch to another plugin instead.`
+        }
         if (enabling && item.status === 'killed') {
           return `${item.name} (${item.id}) is disabled by the kill list and cannot be enabled.`
         }
         if (enabling && item.status === 'consent-required') {
           return `${item.name} (${item.id}) changed since last approval. Call manage_plugin(action="approve_consent", id=${JSON.stringify(item.id)}) to approve and enable it.`
+        }
+        if (enabling && item.status === 'unverifiable') {
+          return `${item.name} (${item.id}) could not be verified safely${item.error ? ` (${item.error})` : ''}. Remove and reinstall it instead.`
         }
         if (item.kind === 'dsh' && !item.slot && !api.canToggleBundles()) {
           return 'Plugin toggling is unavailable in this environment.'
@@ -415,12 +488,15 @@ export function registerPluginTools(rt, api) {
         } catch (error) {
           return error.message
         }
+        if (exec.signal?.aborted) return 'The plugin operation was cancelled, so nothing changed.'
         try {
-          const nextView = await api.togglePlugin(item.id, enabling)
-          const after = nextView?.plugins ? resolvePluginItem(nextView.plugins, item.id) : null
+          const nextView = await enqueueMutation(() => api.togglePlugin(item.id, enabling))
+          const after = nextView?.plugins ? resolvePluginMatch(nextView.plugins, item.id).item : null
+          const pending = item.packageName ? api.pendingRestartFor?.(item.packageName) : null
           const notes = [`${enabling ? 'Enabled' : 'Disabled'} ${item.name} (${item.id}).`]
-          if (after?.status === 'restart-required') {
-            notes.push(`Restart DS Bot to finish applying this change${after.restartReason ? ` (${after.restartReason})` : ''}.`)
+          if (after?.status === 'restart-required' || pending) {
+            const reason = after?.restartReason || pending?.reason
+            notes.push(`Restart DS Bot to finish applying this change${reason ? ` (${reason})` : ''}.`)
           } else if (item.slot && nextView?.slots?.[item.slot]?.active) {
             notes.push(`Active "${item.slot}" slot: ${nextView.slots[item.slot].active}.`)
           }
@@ -438,20 +514,35 @@ export function registerPluginTools(rt, api) {
         if (item.kind !== 'dsh' || !item.packageName) {
           return `${item.name} (${item.id}) is a ${item.kind} plugin and does not support package updates.`
         }
+        if (!item.updatable) {
+          return `${item.name} (${item.id}) cannot be updated from this host profile.`
+        }
+        if (item.status === 'killed') {
+          return `${item.name} (${item.id}) is disabled by the kill list and cannot be updated.`
+        }
         if (!api.canUpdateBundles()) {
           return 'Plugin updates are unavailable in this environment.'
         }
+        let resolvedVersion = version
         try {
-          await requestPluginApproval(exec, bot, { action, item, ...(version ? { version } : {}) })
+          const target = await api.resolveUpdateTarget({ id: item.id, version: version || undefined, signal: exec.signal })
+          resolvedVersion = target.targetVersion
+        } catch (error) {
+          return error?.message || 'Could not determine a compatible update version.'
+        }
+        try {
+          await requestPluginApproval(exec, bot, { action, item, version: resolvedVersion })
         } catch (error) {
           return error.message
         }
+        if (exec.signal?.aborted) return 'The plugin operation was cancelled, so nothing changed.'
         try {
-          const out = await api.updatePlugin(item.id, version || undefined)
-          const after = out?.view?.plugins ? resolvePluginItem(out.view.plugins, item.id) : null
-          const notes = [`Updated ${item.name} (${item.id})${after?.version ? ` to v${after.version}` : ''}.`]
-          if (out?.result?.result?.application === 'restart-required' || after?.status === 'restart-required') {
-            const reason = out?.result?.result?.restartReason || after?.restartReason
+          const out = await enqueueMutation(() => api.updatePlugin(item.id, resolvedVersion))
+          const after = out?.view?.plugins ? resolvePluginMatch(out.view.plugins, item.id).item : null
+          const pending = item.packageName ? api.pendingRestartFor?.(item.packageName) : null
+          const notes = [`Updated ${item.name} (${item.id}) to v${after?.version || resolvedVersion}.`]
+          if (out?.result?.result?.application === 'restart-required' || after?.status === 'restart-required' || pending) {
+            const reason = out?.result?.result?.restartReason || after?.restartReason || pending?.reason
             notes.push(`Restart DS Bot to finish applying the update${reason ? ` (${reason})` : ''}.`)
           } else if (after?.status === 'consent-required') {
             notes.push(`The updated plugin needs explicit consent approval before running${after.error ? ` (${after.error})` : ''}.`)
@@ -474,17 +565,29 @@ export function registerPluginTools(rt, api) {
         if (!item.installed) {
           return `${item.name} (${item.id}) is not installed yet. Call manage_plugin(action="install", id=${JSON.stringify(item.id)}) first.`
         }
+        if (item.status === 'killed') {
+          return `${item.name} (${item.id}) is disabled by the kill list and cannot be activated.`
+        }
+        if (item.status === 'consent-required') {
+          return `${item.name} (${item.id}) changed since last approval. Call manage_plugin(action="approve_consent", id=${JSON.stringify(item.id)}) first.`
+        }
+        if (item.status === 'unverifiable') {
+          return `${item.name} (${item.id}) could not be verified safely${item.error ? ` (${item.error})` : ''}. Remove and reinstall it instead.`
+        }
         try {
           await requestPluginApproval(exec, bot, { action, item, slot: rawSlot })
         } catch (error) {
           return error.message
         }
+        if (exec.signal?.aborted) return 'The plugin operation was cancelled, so nothing changed.'
         try {
-          const nextView = await api.setSlot(rawSlot, item.id)
+          const nextView = await enqueueMutation(() => api.setSlot(rawSlot, item.id))
           const slotInfo = nextView?.slots?.[rawSlot]
+          const pending = item.packageName ? api.pendingRestartFor?.(item.packageName) : null
           const notes = [`Switched the "${rawSlot}" slot to ${item.name} (${item.id}).`]
-          if (slotInfo?.status === 'restart-required') {
-            notes.push(`Restart DS Bot to finish applying this change${slotInfo.restartReason ? ` (${slotInfo.restartReason})` : ''}.`)
+          if (slotInfo?.status === 'restart-required' || pending) {
+            const reason = slotInfo?.restartReason || pending?.reason
+            notes.push(`Restart DS Bot to finish applying this change${reason ? ` (${reason})` : ''}.`)
           } else if (slotInfo?.status && slotInfo.status !== 'ready') {
             notes.push(`Slot status: ${slotInfo.status}${slotInfo.error ? ` (${slotInfo.error})` : ''}.`)
           }
@@ -510,12 +613,15 @@ export function registerPluginTools(rt, api) {
         } catch (error) {
           return error.message
         }
+        if (exec.signal?.aborted) return 'The plugin operation was cancelled, so nothing changed.'
         try {
-          const out = await api.grantPluginConsent(item.id)
-          const after = out?.view?.plugins ? resolvePluginItem(out.view.plugins, item.id) : null
+          const out = await enqueueMutation(() => api.grantPluginConsent(item.id))
+          const after = out?.view?.plugins ? resolvePluginMatch(out.view.plugins, item.id).item : null
+          const pending = item.packageName ? api.pendingRestartFor?.(item.packageName) : null
           const notes = [`Approved ${item.name} (${item.id}).`]
-          if (after?.status === 'restart-required') {
-            notes.push(`Restart DS Bot to finish activating it${after.restartReason ? ` (${after.restartReason})` : ''}.`)
+          if (after?.status === 'restart-required' || pending) {
+            const reason = after?.restartReason || pending?.reason
+            notes.push(`Restart DS Bot to finish activating it${reason ? ` (${reason})` : ''}.`)
           } else if (after?.status && after.status !== 'ready' && after.status !== 'inactive') {
             notes.push(`Current status: ${after.status}${after.error ? ` (${after.error})` : ''}.`)
           }
@@ -534,18 +640,40 @@ export function registerPluginTools(rt, api) {
         if (item.slot) {
           return `${item.name} (${item.id}) belongs to the "${item.slot}" slot, which applies to the whole team. Use action "set_slot" instead.`
         }
-        const targetBot = resolveBotTarget(rt, args.bot, bot)
+        if (!item.supportsPerBot) {
+          return `${item.name} (${item.id}) does not support per-Bot toggling because it declares no maskable tool prefixes.`
+        }
+        const botMatch = resolveBotMatch(rt, args.bot, bot)
+        if (botMatch.ambiguous) {
+          return `Bot "${args.bot}" is ambiguous: ${botMatch.ambiguous.join(', ')}. Pass a Bot id from list_bots.`
+        }
+        const targetBot = botMatch.bot
         if (!targetBot) return `No Bot named "${args.bot}" was found. Call list_bots to see exact Bot names.`
         if (targetBot.id !== bot.id && !rt.isMain(self)) {
           return 'Only a Main Bot can change plugin settings for another Bot.'
+        }
+        try {
+          rt.checkBotSettingsAccess?.(targetBot, self)
+        } catch (error) {
+          return error?.message || 'You do not have permission to change that Bot.'
         }
         try {
           await requestPluginApproval(exec, bot, { action, item, targetBot, enabled: args.enabled })
         } catch (error) {
           return error.message
         }
+        if (exec.signal?.aborted) return 'The plugin operation was cancelled, so nothing changed.'
         try {
-          await api.setBotPluginEnabled(item.id, targetBot.id, args.enabled)
+          await enqueueMutation(async () => {
+            await rt.load()
+            const liveTarget = rt.botOf(targetBot.id)
+            if (!liveTarget) throw new Error('Unknown Bot.')
+            if (liveTarget.id !== bot.id && !rt.isMain(self)) {
+              throw new Error('Only a Main Bot can change plugin settings for another Bot.')
+            }
+            rt.checkBotSettingsAccess?.(liveTarget, self)
+            await api.setBotPluginEnabled(item.id, liveTarget.id, args.enabled)
+          })
           return `${args.enabled ? 'Enabled' : 'Disabled'} ${item.name} (${item.id}) for ${targetBot.name}.`
         } catch (error) {
           return error?.message || 'Could not update per-Bot plugin setting.'

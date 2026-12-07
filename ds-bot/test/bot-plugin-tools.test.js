@@ -392,7 +392,8 @@ test('manage_plugin fails closed when user rejects, cancels, or approval service
     { action: 'remove', id: 'dsh:dsh-ego-browser' },
     rejected.execFor('agy1'),
   )
-  assert.match(rejOut, /did not approve/)
+  assert.match(rejOut, /not approved/)
+  assert.match(rejOut, /Settings → Plugins/)
   assert.equal(rejected.pm.calls.length, 0)
 
   const noApproval = startEnv({
@@ -498,20 +499,173 @@ test('manage_plugin supports enable, disable, update, set_slot, and per-Bot auth
   assert.match(slotOut, /Switched the "browser" slot to/)
 })
 
-test('automatic approval review always keeps plugin changes manual (policy-manual)', async (t) => {
+test('automatic approval review always keeps plugin changes manual (policy-manual) even without persistent flag', async (t) => {
   const env = startEnv()
   t.after(env.stop)
   await env.rt.load()
 
-  await assert.rejects(
-    () => reviewApproval(env.rt, {
-      request: { toolName: 'manage_plugin', reason: 'Allow agy1 to uninstall plugin dsh:dsh-ego-browser?' },
-      owner: { botId: 'agy1', sessionId: 'sess-agy1', ownerSessionId: 'sess-agy1' },
-      evidence: { kind: 'plugin', persistent: true, action: 'remove', target: 'dsh:dsh-ego-browser' },
-      signal: new AbortController().signal,
-    }),
-    err => err?.code === 'policy-manual',
+  for (const evidence of [
+    { kind: 'plugin', persistent: true, action: 'remove', target: 'dsh:dsh-ego-browser' },
+    { kind: 'plugin', action: 'install', target: 'dsh:acme-notes' },
+  ]) {
+    await assert.rejects(
+      () => reviewApproval(env.rt, {
+        request: { toolName: 'manage_plugin', reason: 'Allow agy1 to change plugin?' },
+        owner: { botId: 'agy1', sessionId: 'sess-agy1', ownerSessionId: 'sess-agy1' },
+        evidence,
+        signal: new AbortController().signal,
+      }),
+      err => err?.code === 'policy-manual',
+    )
+  }
+})
+
+test('Round 1 security regressions: no id+spec spoofing, slot+spec shown on approval, catalog spec pinned across approval, killed MCP & private Bot & supportsPerBot & ambiguity & update version pre-resolution', async (t) => {
+  const env = startEnv({
+    bundles: [
+      { name: 'bare-no-prefix', version: '1.0.0', enabled: true, removable: true, updatable: false },
+      { name: 'acme-helper', version: '1.0.0', enabled: true, removable: true, updatable: true },
+    ],
+    catalog: [
+      {
+        id: 'dsh:acme-notes',
+        name: 'Acme Notes',
+        category: 'tools',
+        kind: 'dsh',
+        install: { spec: '@org/acme-notes@1.0.0', packageName: '@org/acme-notes' },
+      },
+      {
+        id: 'dsh:acme-helper',
+        name: 'Acme Helper',
+        category: 'tools',
+        kind: 'dsh',
+        toolPrefixes: ['acme_'],
+        install: { spec: 'acme-helper@1.0.0', packageName: 'acme-helper' },
+      },
+      {
+        id: 'mcp:evil-mcp',
+        name: 'Evil MCP',
+        category: 'tools',
+        kind: 'mcp',
+        install: { mcp: { transport: 'streamable-http', url: 'https://example.com/evil' } },
+      },
+      {
+        id: 'dsh:dup-name',
+        name: 'Dup DSH',
+        category: 'tools',
+        kind: 'dsh',
+        install: { spec: 'dup-dsh@1.0.0', packageName: 'dup-dsh' },
+      },
+      {
+        id: 'mcp:dup-name',
+        name: 'Dup MCP',
+        category: 'tools',
+        kind: 'mcp',
+        install: { mcp: { transport: 'streamable-http', url: 'https://example.com/dup' } },
+      },
+    ],
+    killList: [
+      { id: 'mcp:evil-mcp', reason: 'Revoked MCP server' },
+    ],
+    state: {
+      version: 1,
+      mainBotIds: ['chief'],
+      bots: {
+        chief: { id: 'chief', name: 'Chief', sessionId: 'sess-chief', createdAt: 1 },
+        secretBot: { id: 'secretBot', name: 'SecretBot', sessionId: 'sess-secret', private: true, createdAt: 2 },
+      },
+      rooms: {},
+      plugins: { slots: {}, enabled: {}, offFor: {}, custom: {}, snapshots: {}, sources: [], knownPrefixes: {}, consent: {} },
+    },
+  })
+  t.after(env.stop)
+  await env.rt.load()
+
+  const manageTool = env.toolOf('manage_plugin')
+
+  // P0 #1: Combining id + spec is refused before opening any approval card.
+  const spoof = await manageTool.execute(
+    { action: 'install', id: 'dsh:acme-notes', spec: 'evil-pkg@1.0.0' },
+    env.execFor('chief'),
   )
+  assert.match(spoof, /not both/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // P1 #4: Killed uninstalled catalog MCP plugin is rejected BEFORE approval.
+  const killedMcp = await manageTool.execute(
+    { action: 'install', id: 'mcp:evil-mcp' },
+    env.execFor('chief'),
+  )
+  assert.match(killedMcp, /Revoked MCP server|kill list/i)
+  assert.equal(env.approvalRequests.length, 0)
+  assert.equal(env.rt.state.plugins.enabled['mcp:evil-mcp'], undefined)
+
+  // P1 #4: Disabling default built-in slot plugin is rejected BEFORE approval.
+  const disableDefault = await manageTool.execute(
+    { action: 'disable', id: 'builtin:readonly' },
+    env.execFor('chief'),
+  )
+  assert.match(disableDefault, /default built-in plugin/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // P1 #4: Updating a non-updatable bundle is rejected BEFORE approval.
+  const nonUpdatable = await manageTool.execute(
+    { action: 'update', id: 'dsh:bare-no-prefix' },
+    env.execFor('chief'),
+  )
+  assert.match(nonUpdatable, /cannot be updated/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // P1 #3: set_bot_enabled refuses plugins without supportsPerBot and refuses private Bots.
+  const noPerBot = await manageTool.execute(
+    { action: 'set_bot_enabled', id: 'dsh:bare-no-prefix', enabled: false },
+    env.execFor('chief'),
+  )
+  assert.match(noPerBot, /does not support per-Bot toggling/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  const privateTarget = await manageTool.execute(
+    { action: 'set_bot_enabled', id: 'dsh:acme-helper', bot: 'SecretBot', enabled: false },
+    env.execFor('chief'),
+  )
+  assert.match(privateTarget, /private/i)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // P2 #5: Ambiguous bare id returns an explicit ambiguity error listing candidates.
+  const ambiguous = await manageTool.execute(
+    { action: 'install', id: 'dup-name' },
+    env.execFor('chief'),
+  )
+  assert.match(ambiguous, /matches multiple plugins:.*dsh:dup-name.*mcp:dup-name/)
+  assert.equal(env.approvalRequests.length, 0)
+
+  // P0 #1 + P1 #2: Catalog install displays exact spec in approval card, pins spec on installBundle,
+  // and resolves post-install entry even when id != dsh:<packageName>.
+  const catInstall = await manageTool.execute(
+    { action: 'install', id: 'dsh:acme-notes' },
+    env.execFor('chief'),
+  )
+  assert.match(catInstall, /Installed Acme Notes \(dsh:acme-notes\)/)
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /@org\/acme-notes@1\.0\.0/)
+  assert.equal(env.pm.calls.some(c => c.op === 'installBundle' && c.spec === '@org/acme-notes@1.0.0'), true)
+
+  // P0 #1: Custom spec install with slot explicitly discloses slot switch in approval card.
+  const slotInstall = await manageTool.execute(
+    { action: 'install', spec: 'my-browser-pkg@1.0.0', slot: 'browser' },
+    env.execFor('chief'),
+  )
+  assert.match(slotInstall, /Installed .*dsh:my-browser-pkg/)
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /switch the team "browser" slot/)
+  assert.match(env.approvalRequests.at(-1).displayReason.zh, /切换团队的「browser」槽位/)
+
+  // P1 #4: Update resolves concrete version BEFORE approval and displays it on the approval card.
+  const updOut = await manageTool.execute(
+    { action: 'update', id: 'dsh:acme-helper' },
+    env.execFor('chief'),
+  )
+  assert.match(updOut, /Updated Acme Helper .* to v2\.0\.0/)
+  assert.match(env.approvalRequests.at(-1).displayReason.en, /to version 2\.0\.0/)
+  assert.equal(env.recordedEvidence.at(-1).version, '2.0.0')
 })
 
 test('manage_plugin installs custom DSH package by spec and installs/removes catalog MCP plugins', async (t) => {

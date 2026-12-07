@@ -737,8 +737,8 @@ export function install(rt) {
   // Load the catalog with the same failure-tolerant freshness contract used by
   // `assertNotKilled` and `listPlugins`, applying any embedded kill lists immediately
   // so mutation entrypoints never evaluate consent or kill gates against stale state.
-  async function loadCatalogFresh() {
-    const snapshot = await catalogManager.load({ sources: pluginStore().sources }).catch(() => hydrateCatalog())
+  async function loadCatalogFresh({ signal } = {}) {
+    const snapshot = await catalogManager.load({ sources: pluginStore().sources, signal }).catch(() => hydrateCatalog())
     await killListStore.load()
     if (snapshot) await applyCatalogKillLists(snapshot)
     return snapshot
@@ -2844,6 +2844,16 @@ function oversizedConsentMessage(hashError) {
     const existingEntry = customEntry ?? (id ? (findCatalogEntry(id, catalogEntries) ?? findSnapshotEntry(id)) : null)
 
     if (existingEntry?.kind === 'mcp') {
+      const rawMcp = existingEntry.install?.mcp ?? null
+      const mcpPkg = rawMcp?.packageSpec ? (registrySpecPackageName(rawMcp.packageSpec) ?? null) : null
+      const mcpPin = rawMcp?.transport === 'stdio' && rawMcp.packageSpec
+        ? analyzePackageSpecPin(rawMcp.packageSpec).pinned
+        : null
+      await assertNotKilled({
+        ids: [existingEntry.id],
+        packageName: mcpPkg,
+        version: mcpPin,
+      })
       if (!customEntry) savePluginSnapshot(store, existingEntry)
       if (existingEntry.slot) {
         const previousTarget = desiredSlotTarget(existingEntry.slot)
@@ -3731,10 +3741,24 @@ function oversizedConsentMessage(hashError) {
     canRemoveBundles: () => typeof pluginManager()?.removeBundle === 'function',
     canToggleBundles: () => typeof pluginManager()?.setBundleEnabled === 'function',
     canUpdateBundles: () => typeof pluginManager()?.updateBundle === 'function',
+    slotDefaultFor: slot => (slot ? (slotDefaults.get(slot) ?? null) : null),
     pendingRestartFor: pkgName => (pkgName ? (pendingRestartPackages.get(pkgName) ?? null) : null),
-    assertInstallAllowed: async ({ id, spec }) => {
-      await loadCatalogFresh()
+    assertInstallAllowed: async ({ id, spec, signal } = {}) => {
+      await loadCatalogFresh({ signal })
       const existingEntry = id ? findKnownEntry(id, peekCatalog().entries) : null
+      if (existingEntry?.kind === 'mcp') {
+        const rawMcp = existingEntry.install?.mcp ?? null
+        const mcpPkg = rawMcp?.packageSpec ? (registrySpecPackageName(rawMcp.packageSpec) ?? null) : null
+        const mcpPin = rawMcp?.transport === 'stdio' && rawMcp.packageSpec
+          ? analyzePackageSpecPin(rawMcp.packageSpec).pinned
+          : null
+        await assertNotKilled({
+          ids: [existingEntry.id],
+          packageName: mcpPkg,
+          version: mcpPin,
+        })
+        return
+      }
       const installSpec = String(spec ?? existingEntry?.install?.spec ?? existingEntry?.packageName ?? '').trim()
       const specName = registrySpecPackageName(installSpec) ?? existingEntry?.install?.packageName ?? existingEntry?.packageName
       const specPin = analyzePackageSpecPin(installSpec)
@@ -3746,6 +3770,31 @@ function oversizedConsentMessage(hashError) {
         packageName: specName ?? null,
         version: specPin.pinned,
       })
+    },
+    resolveUpdateTarget: async ({ id, version, signal } = {}) => {
+      const targetId = String(id ?? '').trim()
+      const pm = pluginManager()
+      if (!pm || typeof pm.updateBundle !== 'function') {
+        throw Object.assign(new Error('Plugin updates are unavailable in this environment.'), { code: 'bot/refused' })
+      }
+      await rt.load()
+      await Promise.all([refreshBundles(), loadCatalogFresh({ signal })])
+      const entry = findKnownEntry(targetId)
+      const bundle = entry ? resolveDshBundleForEntry(entry) : cachedBundles.get(targetId.replace(/^dsh:/, ''))
+      if (!bundle) throw Object.assign(new Error('Installed plugin bundle not found.'), { code: 'bot/not-found' })
+      let targetVersion = version ? String(version).trim() : ''
+      if (!targetVersion && typeof pm.listVersions === 'function') {
+        const list = await pm.listVersions(bundle.name)
+        if (list?.status === 'refused') {
+          throw Object.assign(new Error(list.reason || 'Could not query plugin versions.'), { code: 'bot/refused' })
+        }
+        const compatible = (list?.versions ?? []).filter(v => v && v.bundle !== false && !v.incompatible)
+        const stable = compatible.find(v => typeof v.version === 'string' && !v.version.includes('-'))
+        targetVersion = (stable ?? compatible[0])?.version ?? ''
+      }
+      if (!targetVersion) throw Object.assign(new Error('No compatible newer version available.'), { code: 'bot/refused' })
+      await assertNotKilled({ ids: entry?.id ? [entry.id] : [targetId], packageName: bundle.name, version: targetVersion })
+      return { packageName: bundle.name, targetVersion }
     },
   })
 
