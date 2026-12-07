@@ -1828,9 +1828,15 @@ export function install(rt) {
           const botId = String(body.botId ?? '')
           if (!rt.botOf(botId)) return fail('Unknown Bot', 'bot/not-found')
           const sessionId = rt.chatOf(botId)
-          if (sessionId && rt.live.get(sessionId)?.turn !== undefined) {
-            const agent = await rt.resolveAgent(sessionId)
-            agent.cancel({ kind: 'user' })
+          if (sessionId) {
+            const turn = rt.live.get(sessionId)?.turn
+            const running = turn !== undefined && turn !== rt.effortReplayTurn?.(sessionId)
+            const stoppedReplay = rt.cancelEffortReplay?.(sessionId)
+            if (running) {
+              const agent = await rt.resolveAgent(sessionId)
+              agent.cancel({ kind: 'user' })
+            }
+            await stoppedReplay
           }
           for (const room of Object.values(rt.state.rooms ?? {})) {
             if (room.members?.includes(botId)) await rt.stopMemberWork?.(room.id, botId)

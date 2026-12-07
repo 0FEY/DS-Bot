@@ -7,7 +7,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { ToolResultPruner } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
-import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, LlmAdapter, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import * as llmRetry from '@deepseek-ai/dsh-llm-retry'
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -34,6 +35,9 @@ async function bootRealDshBot(t, {
   checkRatio = 0.4,
   withPruner = true,
   withPersistence = false,
+  withReasoning = true,
+  alwaysRetry = false,
+  rooms = {},
   prunerConfig,
   onTurn,
   onSteward,
@@ -60,6 +64,9 @@ async function bootRealDshBot(t, {
 
   class RealContractAdapter extends LlmAdapter {
     providerInfo() { return { id: 'mock', name: 'mock' } }
+    providerRetryPolicy(provider) {
+      return alwaysRetry ? resolveRetryPolicy({ mode: 'always' }, provider) : super.providerRetryPolicy(provider)
+    }
     async listModels() { return [{ id: 'm', name: 'm', inputModalities: ['text'] }] }
     async resolveModel(provider, id) {
       return {
@@ -69,10 +76,10 @@ async function bootRealDshBot(t, {
         inputModalities: ['text'],
         context: { contextWindow },
         defaultMaxTokens,
-        reasoning: {
+        ...(withReasoning ? { reasoning: {
           defaultEffort: 'high',
           efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }],
-        },
+        } } : {}),
       }
     }
     async *stream(req) {
@@ -136,6 +143,7 @@ async function bootRealDshBot(t, {
   }
 
   root.llm.registerAdapter(['mock'], new RealContractAdapter())
+  if (alwaysRetry) await root.plugin(llmRetry).await()
   await mountAgentLoopTestHarness(root)
   const { agents, tools } = await new Promise(resolve => root.inject(['agents', 'tools'], resolve))
   tools.register(defineTool({
@@ -186,7 +194,7 @@ async function bootRealDshBot(t, {
     mainBotIds: ['m1'],
     revision: 1,
     bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Chief', instructions: '', createdAt: 1, model: 'mock/m' } },
-    rooms: {},
+    rooms,
     exchanges: [],
     exchangeTurns: {},
     questions: {},
@@ -215,6 +223,240 @@ async function bootRealDshBot(t, {
   }
 
   return { root, rt, agent, agents, calls, archived, runTurn, home }
+}
+
+for (const kind of ['chat', 'group', 'persistent provider failure']) {
+  test(`real DSH repairs an unsupported explicit thinking level in ${kind}`, { timeout: 8_000 }, async (t) => {
+    const group = kind === 'group'
+    const persistent = kind === 'persistent provider failure'
+    const failure = { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'effort refused without an explicit selection' }
+    const { root, rt, agent, agents, calls } = await bootRealDshBot(t, {
+      withReasoning: false,
+      alwaysRetry: persistent,
+      withPersistence: true,
+      rooms: group ? { room: { id: 'room', name: 'Team', members: ['m1'], sessions: { m1: 'member' }, log: [], seen: {}, seq: 0 } } : {},
+      onTurn: async () => persistent ? { error: failure } : { text: 'recovered reply' },
+    })
+    const route = { provider: 'mock', model: 'm' }
+    const target = group ? (await agents.create({ sessionId: 'member', agentOptions: route, meta: { cwd: agent.session.header.cwd } })).agent : agent
+    const replies = []
+    const failures = []
+    const settled = []
+    if (group) rt.roomWaiters.set('effort-room', {
+      sessionId: target.id, touch() {}, say: value => replies.push(value), resolve: value => settled.push(value), fail: value => failures.push(value),
+    })
+    target.model.select({ ...route, reasoningEffort: 'high' })
+    const message = createUserMessage({
+      content: [{ type: 'text', text: 'original input' }],
+      source: group ? { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'room', exchangeId: 'effort-room' } : { kind: 'user' },
+    })
+    target.followup(message)
+    const queued = createUserMessage({ content: [{ type: 'text', text: 'queued for later' }], source: { kind: 'user' } })
+    if (persistent) {
+      assert.equal(root.llm.providerRetryPolicy(route.provider).mode, 'always')
+      target.inbox.append('next-turn', queued)
+    }
+    await target.whenIdle()
+    assert.equal(await waitFor(() => calls.some(call => call.kind === 'turn')), true, 'one repaired attempt reaches the adapter')
+    await target.whenIdle()
+    assert.deepEqual(target.model.current(), route)
+    const events = target.session.snapshotEvents()
+    const ends = events.filter(event => event.type === 'turn/end').map(event => event.data.reason)
+    assert.deepEqual(ends.map(reason => reason.kind), ['error', persistent ? 'error' : 'completed'])
+    assert.equal(ends[0].error.code, failure.code)
+    assert.equal(calls.filter(call => call.kind === 'turn').length, 1)
+    assert.equal(events.filter(event => event.type === 'user/message' && event.data.id === message.id).length, 1)
+    assert.equal(events.filter(event => event.type === 'model/selection' && event.data.reasoningEffort === undefined).length, 1)
+    if (group) {
+      assert.deepEqual(failures, [])
+      assert.equal(settled.length, 1)
+      assert.deepEqual([...replies, ...settled].filter(Boolean), ['recovered reply'])
+      assert.equal(rt.roomWaiters.has('effort-room'), false)
+    }
+    if (persistent) {
+      assert.equal(rt.state.bots.m1.failures?.[target.id]?.code, failure.code)
+      assert.deepEqual(target.inbox.nextTurn.map(item => item.id), [queued.id])
+    }
+    await root.sessions.flush(target.session)
+    const disk = await root.sessionPersistence.open(target.id, 'read')
+    try {
+      const { events: recorded } = await disk.read()
+      assert.deepEqual(recorded.findLast(event => event.type === 'model/selection').data, route)
+    } finally {
+      await disk.close()
+    }
+  })
+}
+
+for (const stop of ['pinned group Stop', 'ordinary cancellation', 'rejected replay']) {
+  test(`real DSH ${stop} terminates an effort recovery without admitting the input`, { timeout: 8_000 }, async (t) => {
+    const { root, rt, agent, agents, calls } = await bootRealDshBot(t, {
+      withReasoning: false,
+      rooms: { room: { id: 'room', name: 'Team', members: ['m1'], sessions: { m1: 'member' }, log: [], seen: {}, seq: 0 } },
+      onTurn: async () => ({ text: 'unexpected reply after Stop' }),
+    })
+    const route = { provider: 'mock', model: 'm' }
+    const { agent: member } = await agents.create({ sessionId: 'member', agentOptions: route, meta: { cwd: agent.session.header.cwd } })
+    const terminals = []
+    rt.roomWaiters.set('stopped-effort-room', {
+      sessionId: member.id, touch() {}, say() {}, resolve: value => terminals.push(value), fail: value => terminals.push(value),
+    })
+    const unrelatedWaiter = { sessionId: member.id, touch() {}, resolve: () => assert.fail('unrelated waiter'), fail: () => assert.fail('unrelated waiter') }
+    rt.roomWaiters.set('unrelated-effort-room', unrelatedWaiter)
+    if (stop === 'rejected replay') {
+      root.on('agent/pre-step', (payload, next) => (payload.agent.id === member.id && payload.turn === 2
+        ? { kind: 'reject' } : next()))
+    }
+    const saving = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const save = rt.save
+    let paused = false
+    rt.save = async (...args) => {
+      if (!paused && rt.state.sessionModelSelections?.member?.requested?.model === route.model) {
+        paused = true
+        saving.resolve()
+        await release.promise
+      }
+      return save(...args)
+    }
+    const redrive = rt.redriveInbox
+    const wakes = []
+    rt.redriveInbox = target => { wakes.push(target.id); return redrive(target) }
+    member.model.select({ ...route, reasoningEffort: 'high' })
+    const message = createUserMessage({ content: [{ type: 'text', text: 'stop this input' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'room', exchangeId: 'stopped-effort-room' } })
+    const queued = createUserMessage({ content: [{ type: 'text', text: 'keep this unrelated input' }], source: { kind: 'user' } })
+    member.followup(message)
+    member.inbox.append('next-turn', queued)
+    try {
+      await saving.promise
+      await member.whenIdle()
+      assert.deepEqual(member.inbox.nextTurn.map(item => item.id), [message.id, queued.id])
+      if (stop === 'pinned group Stop') {
+        const pinned = { sessionId: member.id, roomId: 'room', botId: 'm1', turn: 1 }
+        const verify = () => assert.equal(rt.canStopRoomActivity(member.id, 1), true)
+        assert.equal(await rt.stopRoomActivity(pinned, verify), true)
+      } else if (stop === 'ordinary cancellation') {
+        member.cancel({ kind: 'user' })
+      }
+    } finally {
+      release.resolve()
+    }
+    assert.equal(await waitFor(() => terminals.length > 0), true, 'the original room waiter must settle')
+    await member.whenIdle()
+    assert.equal(terminals.length, 1)
+    if (stop === 'rejected replay') assert.equal(terminals[0]?.code, 'UNSUPPORTED_REASONING_EFFORT')
+    else assert.deepEqual(terminals, [null])
+    assert.equal(rt.roomWaiters.has('stopped-effort-room'), false)
+    assert.equal(rt.roomWaiters.get('unrelated-effort-room'), unrelatedWaiter)
+    assert.deepEqual(wakes, stop === 'rejected replay' ? [member.id] : [])
+    assert.deepEqual(calls.filter(call => call.kind === 'turn'), [])
+    assert.deepEqual(member.inbox.nextTurn.map(item => item.id), stop === 'ordinary cancellation' ? [] : [queued.id])
+  })
+}
+
+for (const scoped of ['round', 'pinned activity']) {
+  test(`real DSH ${scoped} Stop can abort claimed effort replay before admission`, { timeout: 8_000 }, async (t) => {
+    const { root, rt, agent, agents, calls } = await bootRealDshBot(t, {
+      withReasoning: false,
+      withPersistence: true,
+      rooms: { room: { id: 'room', name: 'Team', members: ['m1'], sessions: { m1: 'member' }, log: [], seen: {}, seq: 0 } },
+      onTurn: async () => ({ text: 'unexpected model call' }),
+    })
+    const route = { provider: 'mock', model: 'm' }
+    const restoreWrite = Promise.withResolvers()
+    const allowRestoreWrite = Promise.withResolvers()
+    let restoreSeq = Infinity
+    const create = root.sessionPersistence.create.bind(root.sessionPersistence)
+    root.sessionPersistence.create = async (header, options) => {
+      const handle = await create(header, options)
+      if (header.id === 'member') {
+        const persist = handle.persistContiguous.bind(handle)
+        handle.persistContiguous = async batch => {
+          if (batch.some(event => event.seq >= restoreSeq && event.type === 'agent/inbox/spliced'
+            && event.data.inserted.some(input => input.id === steered.id))) {
+            restoreWrite.resolve()
+            await allowRestoreWrite.promise
+          }
+          return persist(batch)
+        }
+      }
+      return handle
+    }
+    const { agent: member } = await agents.create({ sessionId: 'member', agentOptions: route, meta: { cwd: agent.session.header.cwd } })
+    const exchangeId = 'claimed-effort-room'
+    const terminals = []
+    rt.roomWaiters.set(exchangeId, {
+      sessionId: member.id, touch() {}, say() {}, resolve: value => terminals.push(value), fail: value => terminals.push(value),
+    })
+    const message = createUserMessage({ content: [{ type: 'text', text: 'stop this replay' }],
+      source: { kind: SOURCE_KIND, form: 'relay', role: 'room', roomId: 'room', exchangeId } })
+    const steered = createUserMessage({ content: [{ type: 'text', text: 'keep this claimed steer' }], source: { kind: 'user' } })
+    const queued = createUserMessage({ content: [{ type: 'text', text: 'keep this queued prompt' }], source: { kind: 'user' } })
+    const preparing = Promise.withResolvers()
+    const release = Promise.withResolvers()
+    const claimed = []
+    root.on('agent/status', ({ agent, status }) => {
+      // DSH reserves the replacement driver before it claims the next-step batch.
+      if (agent === member && status === 'running' && member.model.current().reasoningEffort === undefined) member.inject(steered)
+    })
+    root.on('agent/inbox/claimed', ({ agent, message, turn }) => {
+      if (agent === member && turn === 2) claimed.push(message.id)
+    })
+    root.on('agent/request', async (payload, next) => {
+      if (payload.agent === member && payload.turn === 2) {
+        preparing.resolve(payload.signal)
+        await release.promise
+      }
+      return next()
+    })
+    member.model.select({ ...route, reasoningEffort: 'high' })
+    member.followup(message)
+    member.inbox.append('next-turn', queued)
+    try {
+      const signal = await preparing.promise
+      assert.deepEqual(claimed, [steered.id, message.id])
+      assert.deepEqual(member.inbox.nextStep, [])
+      assert.deepEqual(member.inbox.nextTurn.map(item => item.id), [queued.id])
+      assert.equal(member.session.snapshotEvents().some(event => event.type === 'user/message' && event.data.id === message.id), false)
+      await root.sessions.flush(member.session)
+      restoreSeq = member.session.seq
+      const stopping = (async () => {
+        if (scoped === 'round') return rt.stopRoomTurn(member.id, exchangeId)
+        const pinned = { sessionId: member.id, roomId: 'room', botId: 'm1', turn: 1 }
+        const verify = () => assert.equal(rt.canStopRoomActivity(member.id, 1), true)
+        assert.equal(await rt.stopRoomActivity(pinned, verify), true)
+      })()
+      assert.equal(await Promise.race([restoreWrite.promise.then(() => 'writing'), stopping.then(() => 'returned')]),
+        'writing', 'Stop must wait for the restored input to reach JSONL')
+      assert.deepEqual(terminals, [], 'the waiter must not settle until the input is durable')
+      allowRestoreWrite.resolve()
+      await stopping
+      const disk = await root.sessionPersistence.open(member.id, 'read')
+      try {
+        const { events } = await disk.read()
+        const nextStep = []
+        for (const event of events) if (event.type === 'agent/inbox/spliced' && event.data.target === 'next-step') {
+          nextStep.splice(event.data.start, event.data.removedCount ?? 0, ...event.data.inserted)
+        }
+        assert.deepEqual(nextStep.map(input => input.id), [steered.id], 'a cold JSONL read must recover the unrelated steer before the driver exits')
+      } finally {
+        await disk.close()
+      }
+      assert.equal(signal.aborted, true, 'Stop must abort the driver that claimed the replay')
+      assert.deepEqual(terminals, [null])
+      assert.equal(rt.cancelEffortReplay(member.id, { exchangeId }), false, 'a stale Stop cannot settle the replay twice')
+    } finally {
+      allowRestoreWrite.resolve()
+      release.resolve()
+      await member.whenIdle()
+    }
+    assert.deepEqual(calls.filter(call => call.kind === 'turn'), [])
+    assert.deepEqual(member.session.snapshotEvents().filter(event => event.type === 'turn/end').map(event => event.data.reason.kind), ['error', 'aborted'])
+    assert.equal(rt.roomWaiters.has(exchangeId), false)
+    assert.deepEqual(member.inbox.nextStep.map(item => item.id), [steered.id])
+    assert.deepEqual(member.inbox.nextTurn.map(item => item.id), [queued.id])
+  })
 }
 
 // -----------------------------------------------------------------------------
