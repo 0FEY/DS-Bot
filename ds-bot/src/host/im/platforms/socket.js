@@ -95,3 +95,30 @@ export const terminateSocket = (target, code, reason) => {
     else target?.close?.(code, reason)
   } catch { /* already gone */ }
 }
+
+// Bounding the close handshake a peer started. ws@8.18.3 enters CLOSING the
+// moment the peer's close frame is parsed and then waits out its own 30-second
+// close timer when the TCP FIN never follows — far longer than the liveness
+// window of a heartbeat-driven gateway, where the next beat can be 41 seconds
+// away, so even a fatal close code surfaced half a minute late while the
+// connection sat in `ready` on a dead socket. There is no public event for
+// "the peer's close frame arrived", but ws parses it in its receiver and emits
+// 'conclude' there before anything else reacts, which is the earliest reliable
+// signal. The reaction is the bounded teardown every other close here gets:
+// the echo close frame ws already sent gets the grace window to finish the
+// handshake naturally — a peer that FINs promptly, the normal graceful close,
+// completes within milliseconds and the terminate timer is cancelled — and
+// only a peer withholding its FIN is terminated, which still emits 'close'
+// with the peer's real close code. A socket without ws internals (the standard
+// implementation, or a test fake) has nothing to hook and simply never arms
+// the guard: it keeps its own close timing, and nothing here ever throws on it.
+export const boundPeerClose = (target) => {
+  if (typeof target?.addEventListener !== 'function') return
+  // The receiver exists only once the upgrade completes, so the hook goes in
+  // on open. A close frame cannot arrive before that, and a socket that never
+  // opens never needs the guard.
+  target.addEventListener('open', () => {
+    if (typeof target._receiver?.on !== 'function') return
+    target._receiver.on('conclude', () => closeOrTerminate(target, 1000, 'peer closing'))
+  }, { once: true })
+}

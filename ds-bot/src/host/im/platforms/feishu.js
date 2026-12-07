@@ -7,7 +7,7 @@
 // by PATCH. The tiny protobuf codec below implements only this frame shape.
 // Protocol ported from @larksuiteoapi/node-sdk (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { createChatQueue, discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import { createChatQueue, discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes, readJson } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 import { closeOrTerminate, socketClass } from './socket.js'
 
@@ -317,19 +317,46 @@ export default {
       let url
       let pingEvery = 90_000
       try {
-        const answer = await postAppCredentials(env, `${apiBase(env, fields)}/callback/ws/endpoint`,
-          { AppID: appId, AppSecret: appSecret }, { locale: 'zh', 'user-agent': 'DS-Bot' },
-          { signal: AbortSignal.any([stopping.signal, endpoint.signal]) })
-        const body = await answer.json().catch((error) => {
-          // An aborted read is the generation ending, not a malformed answer:
-          // it must not be misread as an empty successful one.
-          if (answer.ok && (error?.name === 'AbortError' || error?.name === 'TimeoutError')) throw error
-          return {}
-        })
+        // The endpoint lookup is bounded end to end: both stop() and a
+        // superseding generation abort it through the parent signals, while
+        // fetchWithDeadline's own timer covers the response headers AND the
+        // body read — a bare stopping signal used to bypass the timeout
+        // entirely, so a server that accepted the request and stalled (even
+        // after flushing headers and a partial JSON body) hung the connection
+        // in connecting until stop().
+        const endpointAnswer = await fetchWithDeadline(
+          env.fetch,
+          `${apiBase(env, fields)}/callback/ws/endpoint`,
+          {
+            method: 'POST',
+            redirect: 'manual',
+            headers: { 'content-type': 'application/json', locale: 'zh', 'user-agent': 'DS-Bot' },
+            body: JSON.stringify({ AppID: appId, AppSecret: appSecret }),
+            signal: AbortSignal.any([stopping.signal, endpoint.signal]),
+          },
+          async (answer, deadlineSignal) => {
+            // An unexpected redirect means the credentials were forwarded to
+            // a stranger: refused permanently, like postAppCredentials.
+            if (answer.status >= 300 && answer.status < 400) {
+              const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
+              error.status = answer.status
+              error.permanent = true
+              throw error
+            }
+            const parsed = await readJson(answer, { allowInvalid: true, signal: deadlineSignal })
+            return {
+              ok: answer.ok,
+              status: answer.status,
+              body: parsed.value && typeof parsed.value === 'object' ? parsed.value : {},
+            }
+          },
+          fetchTimeoutOf(env),
+        )
+        const { ok, status, body } = endpointAnswer
         url = body.data?.URL
-        if (!answer.ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
+        if (!ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
           const deniedByPolicy = isPolicyDenial(body.msg)
-          if (deniedByPolicy && answer.status === 200 && body.code === undefined) {
+          if (deniedByPolicy && status === 200 && body.code === undefined) {
             const delay = GATEWAY_RETRY_DELAYS[gatewayRefusals]
             if (delay !== undefined) {
               if (stopped || generation !== gen) return
@@ -338,10 +365,10 @@ export default {
               return
             }
           }
-          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${answer.status}`)
+          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${status}`)
           const error = new Error(deniedByPolicy || body.code === undefined ? reason : `${reason} (code ${body.code})`)
-          error.status = answer.status
-          error.permanent = answer.ok || (answer.status >= 400 && answer.status < 500 && answer.status !== 429)
+          error.status = status
+          error.permanent = ok || (status >= 400 && status < 500 && status !== 429)
           throw error
         }
         pingEvery = pingInterval(body.data?.ClientConfig?.PingInterval) ?? pingEvery

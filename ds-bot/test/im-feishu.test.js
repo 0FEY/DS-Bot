@@ -1149,3 +1149,91 @@ test('stop() aborts an in-flight gateway endpoint lookup, whether stalled before
   await runCase('head')
   await runCase('body')
 })
+
+// The endpoint lookup's own timeout — no stop() involved: a gateway endpoint
+// service that accepts the request and stalls must not pin the connection in
+// `connecting` forever. Two stalls, because the deadline has to cover both:
+// one where the response headers never arrive, and one where the headers and
+// half the JSON body flush and the rest never follows — the shape that used
+// to slip past the head-only timeout the old lookup had. The first lookup
+// must abort inside the configured deadline and the retry must reach ready on
+// the rediscovered endpoint; in the body case the abort is also visible
+// server-side as the client dropping the half-answered response.
+test('a stalled gateway endpoint lookup times out without stop() and the retry recovers, for stalled headers and a stalled body', async (t) => {
+  const runCase = async (stall) => {
+    const state = { requests: 0, closed: 0, firstAnswerAt: 0 }
+    const json = (res, body) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const http = createServer((req, res) => {
+      if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+        json(res, { code: 0, tenant_access_token: 'fs-tok', expire: 7200 })
+        return
+      }
+      if (req.url === '/open-apis/bot/v3/info') {
+        json(res, { code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+        return
+      }
+      if (req.url !== '/callback/ws/endpoint') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      state.requests += 1
+      if (state.requests === 1) {
+        state.firstAnswerAt = Date.now()
+        res.on('close', () => { state.closed += 1 })
+        if (stall === 'body') {
+          // Headers and half the JSON body, then silence forever.
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.write('{"code":0,"msg":"success","data":{"URL":"ws://127.0.0.1:1"')
+        }
+        // 'head': accept the request and never answer at all.
+        return
+      }
+      json(res, { code: 0, msg: 'success', data: { URL: wss.url, ClientConfig: { PingInterval: 90, ReconnectInterval: 90 } } })
+    })
+    const wss = await fakeWsServer({ onSocket() {} })
+    await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+    const fake = {
+      api: `http://127.0.0.1:${http.address().port}`,
+      close: () => { wss.close(); http.closeAllConnections?.(); http.close() },
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, {
+      fetch: globalThis.fetch,
+      WebSocket: globalThis.WebSocket,
+      config: { api: fake.api, fetchTimeoutMs: 150 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn: () => {} },
+    }, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    // Every resource of the case dies with the test whether the assertions
+    // pass or fail: a regression in this test must fail fast, never hang the
+    // file on servers nobody closed.
+    t.after(() => {
+      handle.stop()
+      http.closeAllConnections?.()
+      http.close()
+      wss.close()
+    })
+
+    assert.equal(await until(() => state.requests >= 1, 60), true, `[${stall}] the first endpoint lookup is in flight`)
+    assert.equal(
+      await until(() => state.requests >= 2 && statuses.some(status => status.state === 'ready'), 120),
+      true, `[${stall}] the stalled lookup timed out, retried and reached ready — the connection never sat in connecting until stop()`,
+    )
+    const elapsed = Date.now() - state.firstAnswerAt
+    assert.ok(elapsed < 2_000, `[${stall}] the retry recovered inside the deadline window, not after a server or OS timeout (took ${elapsed}ms)`)
+    if (stall === 'body') {
+      assert.equal(state.closed, 1, '[body] the deadline aborted the half-read body — the server saw the response dropped')
+    }
+    assert.equal(statuses.some(status => status.state === 'error'), false, `[${stall}] a stalled endpoint is a retry, never a terminal error`)
+    handle.stop()
+    http.closeAllConnections?.()
+    http.close()
+    wss.close()
+  }
+  await runCase('head')
+  await runCase('body')
+})

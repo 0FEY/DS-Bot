@@ -6,7 +6,7 @@
 import { chunkMarkdown } from '../format.js'
 import { discardBody, fetchTimeoutOf, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
 import { retryDelay } from './retry.js'
-import { CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
+import { boundPeerClose, CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
 const API = 'https://discord.com/api/v10'
 const GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json'
@@ -204,10 +204,14 @@ export default {
       // inside the grace window emits 'close' with the peer's real code even
       // when the peer blackholes the TCP teardown — and the detached close
       // handler then classifies: fatal stops the connection for good, anything
-      // else reconnects. The fallback timer only covers a socket whose close
-      // event never fires at all (a test fake or a non-ws implementation); it
-      // is deliberately longer than the terminate grace so classification
-      // always wins on a real socket.
+      // else reconnects. On a socket that can terminate(), 'close' is
+      // guaranteed: terminate() destroys the transport itself, so the event
+      // fires no matter what the peer does, and no independent reconnect timer
+      // may run — one would only race ahead of the classification whenever the
+      // event loop stalls past it, dialing a second socket next to an
+      // unclassified fatal close. The fallback is kept only for a socket whose
+      // close event is not guaranteed at all (a test fake or a non-ws
+      // implementation without terminate()).
       const nextGen = ++generation
       const attempt = reconnectAttempt++
       clearTimeout(heartbeatTimer)
@@ -225,10 +229,12 @@ export default {
       if (target.readyState === 1) closeOrTerminate(target, 4000, reason)
       else terminateSocket(target, 4000, reason)
       handlers.onStatus({ state: 'connecting' })
-      reconnectTimer = setTimeout(() => {
-        if (!stopped && generation === nextGen) void open(sessionId !== undefined)
-      }, CLOSE_GRACE_MS + retryDelay(attempt))
-      reconnectTimer.unref?.()
+      if (typeof target.terminate !== 'function') {
+        reconnectTimer = setTimeout(() => {
+          if (!stopped && generation === nextGen) void open(sessionId !== undefined)
+        }, CLOSE_GRACE_MS + retryDelay(attempt))
+        reconnectTimer.unref?.()
+      }
     }
     const send = (gen, target, packet) => {
       if (stopped || generation !== gen || socket !== target) return false
@@ -401,6 +407,12 @@ export default {
         if (stopped || generation !== gen) return
         next = new Socket(url)
         socket = next
+        // A peer-initiated close frame (fatal or not) must not wait out ws's
+        // own 30-second close timer when the FIN never follows: the real
+        // Discord heartbeat interval is ~41s, so even the first watchdog beat
+        // lands after that timer. The hook bounds the peer's close handshake
+        // to the terminate grace instead.
+        boundPeerClose(next)
       } catch (error) {
         // A constructor that throws used to end the connection for good: no
         // socket, no close event, no timer. It is the same kind of transient

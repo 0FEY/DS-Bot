@@ -1422,3 +1422,161 @@ test('a permanent refusal of the periodic token refresh stops the connection and
   assert.equal(tokenCalls >= 2, true, 'the refusal came from the periodic refresh itself')
   assert.equal(socketClosed, true, 'the live socket is torn down with the connection instead of heartbeating on')
 })
+
+// The classification race under a real event-loop stall, on QQ's token-expiry
+// path: op 7 drops the socket and the gateway's 4004 close frame rides the
+// same TCP flight, so the verdict is bounded but not yet delivered when the
+// loop freezes past BOTH deadlines — the terminate grace (1s) and the removed
+// fallback reconnect timer (1.25s). In the racy design they expired in the
+// same timers phase and the fallback dialed a replacement that resumed into
+// the expiry before the close event classified it; the server saw a third
+// connection the verdict then tore down. The fixed code arms no fallback on a
+// terminable socket: the classification of 4004 — rotate the token, forget
+// the session — is the only thing that may reconnect, so exactly one recovery
+// connection appears, and it identifies (op 2) instead of resuming (op 6).
+test('an op 7 drop racing a 4004 close under an event-loop stall reconnects only through the classification (production ws path)', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+      conn.holdOpen = true
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: `s${conn.index}`, user: { id: '81', username: 'fakebot' } } }))
+          if (conn.index === 0) {
+            setTimeout(() => {
+              if (conn.tcp.destroyed) return
+              // One TCP flight: the client close()s for the reconnect request
+              // and the token-expiry frame is already the answer when the
+              // loop freezes — every timer of the race is pending.
+              conn.send(JSON.stringify({ op: 7, d: null }))
+              conn.sendClose(4004)
+              conn.onFrame = () => {}
+            }, 30)
+          }
+        }
+        if (packet.op === 6) conn.send(JSON.stringify({ op: 0, t: 'RESUMED', s: 9, d: {} }))
+        if (packet.op === 1) conn.send(JSON.stringify({ op: 11, d: null }))
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  let tokenCalls = 0
+  fake.replies['/app/getAppAccessToken'] = () => {
+    tokenCalls += 1
+    return { result: { access_token: `qqtok-${tokenCalls}`, expires_in: 7200 } }
+  }
+  const statuses = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the first socket reaches ready')
+  // The close frame arriving at the server proves dropSocket already armed
+  // every timer: freeze the loop now, past the 1.25s fallback deadline the
+  // fixed code no longer arms — the exact window the regression lived in.
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the reconnect request is answered with a close frame')
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_800)
+  const second = await until(() => raw.connections[1], 160)
+  assert.ok(second, 'the expired token does not end the connection — the classification recovers it with a fresh one')
+  assert.equal(await until(() => tokenCalls >= 2, 40), true, 'the verdict rotated the token instead of resuming into the same expiry')
+  assert.equal(await until(() => statuses.filter(status => status.state === 'ready').length >= 2, 120), true, 'the recovery reaches ready again')
+  assert.equal(
+    second.frames.some(frame => frame.opcode === 1 && JSON.parse(frame.payload).op === 2),
+    true, 'the recovery identifies because the session died with the token',
+  )
+  assert.equal(
+    second.frames.some(frame => frame.opcode === 1 && JSON.parse(frame.payload).op === 6),
+    false, 'no resume into the expired session ever leaves the client',
+  )
+  await new Promise(done => setTimeout(done, 600))
+  assert.equal(raw.connections.length, 2, 'exactly one recovery connection — nothing was dialed ahead of the verdict even though the fallback deadline passed inside the stall')
+})
+
+// The token-rotation verdict is connection state, not a property of one
+// open() call: the first open with the freshly rotated token fails to even
+// construct its socket (twice — the transient construction failure retried
+// like any dropped socket), and the retry rotates nothing, so a per-open
+// `refreshed` flag reads false again. When the socket that finally connects
+// is refused with 4004 before it ever authenticates, the fresh-token verdict
+// must still apply: rotating yet again cannot help, so the connection stops
+// permanently instead of looping refresh after refresh. The socket class is
+// the real `ws` with only the transient constructor failures injected, so the
+// close verdicts arrive exactly as they do in production.
+test('a 4004 before authentication after transient socket-construction failures still reads as the fresh token refused (production ws path)', async (t) => {
+  const RealWs = (await import('ws')).default
+  let constructions = 0
+  class FlakySocket extends RealWs {
+    constructor(...args) {
+      constructions += 1
+      // The first socket (qqtok-1) builds fine; the two constructions of the
+      // fresh-token recovery fail transiently before connecting.
+      if (constructions === 2 || constructions === 3) throw new Error('simulated transient socket construction failure')
+      super(...args)
+    }
+  }
+  const raw = await rawWsServer({
+    script(conn) {
+      conn.send(JSON.stringify({ op: 10, d: { heartbeat_interval: 30_000 } }))
+      conn.onFrame = ({ payload }) => {
+        const packet = JSON.parse(payload)
+        if (packet.op === 2) {
+          const token = /qqtok-(\d+)/.exec(String(packet.d?.token ?? ''))?.[1]
+          if (conn.index > 0 && Number(token) >= 2) {
+            // The recovery connection is refused for its token before it ever
+            // authenticates — a polite close here, because what is tested is
+            // the verdict, not the teardown.
+            conn.sendClose(4004)
+            conn.tcp.end()
+            conn.onFrame = () => {}
+            return
+          }
+          conn.send(JSON.stringify({ op: 0, t: 'READY', s: 1, d: { session_id: 's1', user: { id: '81', username: 'fakebot' } } }))
+          if (conn.index === 0) {
+            setTimeout(() => {
+              if (conn.tcp.destroyed) return
+              // The gateway expires the first token on the live socket; the
+              // recovery must rotate it.
+              conn.sendClose(4004)
+              conn.tcp.end()
+              conn.onFrame = () => {}
+            }, 30)
+          }
+        }
+        if (packet.op === 1) conn.send(JSON.stringify({ op: 11, d: null }))
+      }
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeQq()
+  t.after(() => fake.close())
+  fake.replies['/gateway'] = { result: { url: raw.url } }
+  let tokenCalls = 0
+  fake.replies['/app/getAppAccessToken'] = () => {
+    tokenCalls += 1
+    return { result: { access_token: `qqtok-${tokenCalls}`, expires_in: 7200 } }
+  }
+  const statuses = []
+  const customEnv = {
+    fetch: globalThis.fetch,
+    WebSocket: FlakySocket,
+    config: { api: fake.api, token: fake.api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: () => {} },
+  }
+  const handle = qq.connect(FIELDS, customEnv, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the first socket reaches ready on the original token')
+  assert.equal(await until(() => constructions >= 4, 120), true, 'the recovery survives two transient construction failures and connects on the third try')
+  const error = await until(() => statuses.find(status => status.state === 'error'), 160)
+  assert.ok(error, 'the 4004 on the never-authenticated fresh token is the terminal verdict, not another rotation')
+  assert.match(error.error, /4004/)
+  await new Promise(done => setTimeout(done, 800))
+  assert.equal(tokenCalls, 2, 'the token rotated exactly once — the construction retries neither reset the verdict nor re-rotated, and the terminal verdict ended the loop')
+  assert.equal(raw.connections.length, 2, 'no further socket is dialed after the fresh token itself is refused')
+  assert.equal(statuses.at(-1)?.state, 'error')
+})

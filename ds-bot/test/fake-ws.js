@@ -150,6 +150,10 @@ export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
       closeReceived: false,
       upgraded: false,
       sawUpgrade: false,
+      // A server-side transport error (an RST from a client that destroyed
+      // its socket mid-handshake, for one) lands here instead of being
+      // swallowed: the graceful-close guard asserts it stays false.
+      hadError: false,
       send(data) { if (!tcp.destroyed) tcp.write(encodeFrame(data, Buffer.isBuffer(data) ? 0x82 : 0x81)) },
       sendClose(code = 1000) {
         const payload = Buffer.alloc(2)
@@ -172,7 +176,7 @@ export function rawWsServer({ script, hangUpgrade = () => false } = {}) {
       if (!conn.holdOpen) tcp.end()
     })
     tcp.on('close', () => { conn.closed = true })
-    tcp.on('error', () => {})
+    tcp.on('error', () => { conn.hadError = true })
     if (hangUpgrade(conn.index) === true) {
       // Accept TCP, read nothing, answer nothing: the client stays inside the
       // HTTP upgrade forever, or until its own deadline reclaims the socket.

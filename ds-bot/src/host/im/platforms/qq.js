@@ -11,7 +11,7 @@ import {
   fileExtension, FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
-import { CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
+import { boundPeerClose, CLOSE_GRACE_MS, closeOrTerminate, socketClass, terminateSocket } from './socket.js'
 
 const API = 'https://api.sgroup.qq.com'
 const TOKEN_API = 'https://bots.qq.com'
@@ -180,6 +180,16 @@ export default {
 
     let terminal = false
     let pendingDrop
+    // The token the connection is trying to authenticate with was rotated but
+    // no socket has authenticated with it yet. This is connection state, not a
+    // property of one open() call: a socket construction that fails
+    // transiently before connecting retries the open with the same token, and
+    // the verdict that matters — the freshly rotated token itself is refused
+    // with 4004, so rotating again cannot help — must survive every one of
+    // those retries. It is proven false only by a socket actually
+    // authenticating (READY / RESUMED): a token the gateway once accepted is
+    // not refused at minting time.
+    let tokenRefreshed = false
     const stopPermanently = (errorMessage) => {
       terminal = true
       // Like stop(), advancing the generation invalidates every timer and
@@ -230,9 +240,14 @@ export default {
       // closeOrTerminate forces the verdict — terminate() inside the grace
       // window emits 'close' with the peer's real code even when the peer
       // blackholes the TCP teardown — and the detached close handler then
-      // classifies. The fallback timer only covers a socket whose close event
-      // never fires at all; it is deliberately longer than the terminate grace
-      // so classification always wins on a real socket.
+      // classifies. On a socket that can terminate(), 'close' is guaranteed:
+      // terminate() destroys the transport itself, so the event fires no
+      // matter what the peer does, and no independent reconnect timer may
+      // run — one would only race ahead of the classification whenever the
+      // event loop stalls past it, resuming or identifying into a refusal the
+      // gateway had already sent. The fallback is kept only for a socket
+      // whose close event is not guaranteed at all (a test fake or a non-ws
+      // implementation without terminate()).
       const nextGen = ++generation
       const attempt = reconnectAttempt++
       clearTimeout(heartbeatTimer)
@@ -249,10 +264,12 @@ export default {
       if (target.readyState === 1) closeOrTerminate(target, 4000, reason)
       else terminateSocket(target, 4000, reason)
       handlers.onStatus({ state: 'connecting' })
-      reconnectTimer = setTimeout(() => {
-        if (!stopped && !terminal && generation === nextGen) void reconnect(nextGen, { resume: sessionId !== undefined })
-      }, CLOSE_GRACE_MS + retryDelay(attempt))
-      reconnectTimer.unref?.()
+      if (typeof target.terminate !== 'function') {
+        reconnectTimer = setTimeout(() => {
+          if (!stopped && !terminal && generation === nextGen) void reconnect(nextGen, { resume: sessionId !== undefined })
+        }, CLOSE_GRACE_MS + retryDelay(attempt))
+        reconnectTimer.unref?.()
+      }
     }
 
     const send = (gen, target, packet) => {
@@ -367,6 +384,7 @@ export default {
       if (packet.t === 'READY') {
         reconnectAttempt = 0
         openFailures = 0
+        tokenRefreshed = false
         sessionId = packet.d?.session_id
         handlers.onStatus({ state: 'ready', account: { id: String(fields.appId).trim(), name: packet.d?.user?.username ? `@${packet.d.user.username}` : String(fields.appId).trim() } })
         return
@@ -374,6 +392,7 @@ export default {
       if (packet.t === 'RESUMED') {
         reconnectAttempt = 0
         openFailures = 0
+        tokenRefreshed = false
         handlers.onStatus({ state: 'ready' })
         return
       }
@@ -438,6 +457,11 @@ export default {
       if (stopped) return
       const gen = ++generation
       let authenticated = false
+      // A fresh rotation marks the connection's token as unproven and stays
+      // marked until a socket authenticates with it; an open that rotates
+      // nothing neither sets nor clears it, so transient construction retries
+      // of the same token keep the verdict pending instead of resetting it.
+      if (refreshed) tokenRefreshed = true
       clearTimeout(heartbeatTimer)
       clearTimeout(connectTimer)
       connectTimer = undefined
@@ -459,6 +483,13 @@ export default {
         next = new Socket(gatewayUrl)
         socket = next
         openFailures = 0
+        // A peer-initiated close frame must not wait out ws's own 30-second
+        // close timer when the FIN never follows: the production heartbeat
+        // interval is tens of seconds, so even the first watchdog beat lands
+        // after that timer, and a fatal verdict (4004) would surface half a
+        // minute late. The hook bounds the peer's close handshake to the
+        // terminate grace instead.
+        boundPeerClose(next)
       } catch (error) {
         // A socket that cannot be built yet is retried like a dropped one; the
         // connection is not over (#1119).
@@ -518,7 +549,7 @@ export default {
             // on a socket opened with a freshly rotated token means the fresh
             // token is refused too; that is the permanent case, and it is what
             // keeps the refresh from looping forever.
-            if (refreshed && !authenticated) {
+            if (tokenRefreshed && !authenticated) {
               stopPermanently(`QQ closed the gateway (${event.code}${event?.reason ? `: ${event.reason}` : ''})`)
               return
             }
@@ -568,7 +599,7 @@ export default {
         if (code === 4004) {
           sessionId = undefined
           sequence = undefined
-          if (refreshed && !authenticated) {
+          if (tokenRefreshed && !authenticated) {
             stopPermanently(`QQ closed the gateway (${code}${event?.reason ? `: ${event.reason}` : ''})`)
             return
           }
